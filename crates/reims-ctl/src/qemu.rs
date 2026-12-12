@@ -636,8 +636,12 @@ fn q35(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
         "qemu-xhci,id=xhci,addr=0x5,conditional-intr-mapping=on,p2=7,p3=7",
     ]);
     // With any USB device chosen, the controllers after the first that hold them and the ports
-    // a start leaves free (crate::usb::controllers).
-    for i in 1..crate::usb::controllers(c.profile, c.usb.len()) {
+    // a start leaves free (crate::usb::controllers); a host Bluetooth controller, which the start
+    // adds once QMP answers (bluetooth.rs), counts as one more.
+    if c.bluetooth.is_some() && ctx.host.os != Os::Linux {
+        bail!("{}", crate::bluetooth::ONLY);
+    }
+    for i in 1..crate::usb::controllers(c.profile, crate::bluetooth::usb_devices(c)) {
         push(&["-device", &crate::usb::more_controller_arg(i)?]);
     }
     push(&[
@@ -712,6 +716,9 @@ fn vmapple(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
     }
     if !c.usb.is_empty() && ctx.host.os != Os::Linux {
         bail!("{}", crate::usb::ONLY);
+    }
+    if c.bluetooth.is_some() {
+        bail!("{}", crate::bluetooth::ONLY);
     }
     if !c.host_disks.is_empty() {
         bail!("{}", crate::disks::ONLY);
@@ -1067,6 +1074,7 @@ pub(crate) mod tests {
                 extra_env: BTreeMap::new(),
                 usb: vec![],
                 host_disks: vec![],
+                bluetooth: None,
             },
         }
     }

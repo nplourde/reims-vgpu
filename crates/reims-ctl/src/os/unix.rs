@@ -10,6 +10,96 @@ pub use std::os::unix::fs::FileExt;
 pub use std::os::unix::net::UnixListener;
 pub use std::os::unix::net::UnixStream;
 
+/// Writes all of `bytes` to `s`, with `fd` passed beside the first byte (SCM_RIGHTS): the peer
+/// gets its own copy of the file.
+pub fn send_with_fd(s: &UnixStream, bytes: &[u8], fd: std::os::fd::BorrowedFd) -> io::Result<()> {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    let mut iov = libc::iovec {
+        iov_base: bytes.as_ptr() as *mut libc::c_void,
+        iov_len: bytes.len(),
+    };
+    // SAFETY: CMSG_SPACE only computes a size.
+    let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::c_int>() as u32) } as usize;
+    let mut control = vec![0u8; space];
+    // SAFETY: zeroed is a valid msghdr; its pointers are set below to buffers that outlive the
+    // sendmsg.
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.as_mut_ptr().cast();
+    msg.msg_controllen = space as _;
+    // SAFETY: msg_control holds CMSG_SPACE(int) bytes, room for one header and one int.
+    unsafe {
+        let c = libc::CMSG_FIRSTHDR(&msg);
+        (*c).cmsg_level = libc::SOL_SOCKET;
+        (*c).cmsg_type = libc::SCM_RIGHTS;
+        (*c).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<libc::c_int>() as u32) as _;
+        std::ptr::write_unaligned(libc::CMSG_DATA(c).cast::<libc::c_int>(), fd.as_raw_fd());
+    }
+    let sent = loop {
+        // SAFETY: msg points at live buffers.
+        let n = unsafe { libc::sendmsg(s.as_raw_fd(), &msg, 0) };
+        if n >= 0 {
+            break n as usize;
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    };
+    (&*s).write_all(&bytes[sent..])
+}
+
+/// Reads at most `buf.len()` bytes from `s`, and the file the peer passed beside them
+/// (SCM_RIGHTS), if any: the bytes read and the file.
+pub fn recv_with_fd(
+    s: &UnixStream,
+    buf: &mut [u8],
+) -> io::Result<(usize, Option<std::os::fd::OwnedFd>)> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let mut iov = libc::iovec {
+        iov_base: buf.as_mut_ptr().cast(),
+        iov_len: buf.len(),
+    };
+    // SAFETY: CMSG_SPACE only computes a size.
+    let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::c_int>() as u32) } as usize;
+    let mut control = vec![0u8; space];
+    // SAFETY: as in send_with_fd.
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.as_mut_ptr().cast();
+    msg.msg_controllen = space as _;
+    let n = loop {
+        // SAFETY: msg points at live buffers; MSG_CMSG_CLOEXEC marks the received file so.
+        let n = unsafe { libc::recvmsg(s.as_raw_fd(), &mut msg, libc::MSG_CMSG_CLOEXEC) };
+        if n >= 0 {
+            break n as usize;
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    };
+    let mut fd = None;
+    // SAFETY: the headers recvmsg filled in, walked as CMSG_FIRSTHDR and CMSG_NXTHDR say.
+    unsafe {
+        let mut c = libc::CMSG_FIRSTHDR(&msg);
+        while !c.is_null() {
+            if (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_RIGHTS {
+                let raw = std::ptr::read_unaligned(libc::CMSG_DATA(c).cast::<libc::c_int>());
+                fd = Some(std::os::fd::OwnedFd::from_raw_fd(raw));
+            }
+            c = libc::CMSG_NXTHDR(&msg, c);
+        }
+    }
+    Ok((n, fd))
+}
+
 /// What a write to a closed pipe fails with: EPIPE.
 pub const CLOSED_PIPE: i32 = libc::EPIPE;
 

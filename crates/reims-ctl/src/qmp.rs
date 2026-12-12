@@ -71,12 +71,40 @@ impl Qmp {
     }
 
     pub fn execute(&mut self, command: &str, arguments: Option<Value>) -> Result<Value> {
+        self.execute_passing(command, arguments, None)
+    }
+
+    /// [`Qmp::execute`], with `fd` sent beside the command (SCM_RIGHTS), as QMP's `getfd` and
+    /// `add-fd` take a file: QEMU keeps its own copy, and this one stays the caller's.
+    #[cfg(unix)]
+    pub fn execute_with_fd(
+        &mut self,
+        command: &str,
+        arguments: Option<Value>,
+        fd: std::os::fd::BorrowedFd,
+    ) -> Result<Value> {
+        self.execute_passing(command, arguments, Some(fd))
+    }
+
+    fn execute_passing(
+        &mut self,
+        command: &str,
+        arguments: Option<Value>,
+        #[cfg(unix)] fd: Option<std::os::fd::BorrowedFd>,
+        #[cfg(not(unix))] _fd: Option<()>,
+    ) -> Result<Value> {
         let mut msg = json!({ "execute": command });
         if let Some(a) = arguments {
             msg["arguments"] = a;
         }
         let mut bytes = serde_json::to_vec(&msg)?;
         bytes.push(b'\n');
+        #[cfg(unix)]
+        let wrote = match fd {
+            Some(fd) => crate::os::send_with_fd(&self.writer, &bytes, fd),
+            None => self.writer.write_all(&bytes),
+        };
+        #[cfg(not(unix))]
         let wrote = self.writer.write_all(&bytes);
         #[cfg(test)]
         trace::note(&self.socket, || trace::wrote(command, &wrote));

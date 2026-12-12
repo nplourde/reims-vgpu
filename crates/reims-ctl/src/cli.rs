@@ -150,6 +150,10 @@ pub enum Cmd {
     },
     /// List the GPUs a VM can be given (Linux and Windows)
     Gpus,
+    /// Print the Bluetooth broker, a script to run as root on the host, outside any container,
+    /// for VMs given the host's Bluetooth controller (set --bluetooth): `reims-ctl
+    /// bluetooth-broker | sudo python3 -` (Linux)
+    BluetoothBroker,
     /// List this host's USB devices, and give a VM some or take them back (Linux and Windows)
     #[command(after_help = usb_help())]
     Usb {
@@ -971,6 +975,11 @@ pub struct SetArgs {
     /// KEY= removes it (repeatable)
     #[arg(long = "env")]
     pub env: Vec<String>,
+    /// Give the guest the host's Bluetooth controller while the VM runs: host (hci0),
+    /// host:hciN, or off. The host's own Bluetooth has none meanwhile. x86-64 VMs on Linux
+    /// hosts; a start in a container needs the broker (reims-ctl bluetooth-broker)
+    #[arg(long, value_name = "host|host:hciN|off")]
+    pub bluetooth: Option<String>,
 }
 
 pub fn main(cli: Cli) -> Result<i32> {
@@ -1084,6 +1093,7 @@ pub fn main(cli: Cli) -> Result<i32> {
             );
         }
         Cmd::Gpus => gpus(host),
+        Cmd::BluetoothBroker => print!("{}", crate::bluetooth::BROKER_SCRIPT),
         Cmd::Snapshot { action } => snapshot_cmd(action)?,
         Cmd::Downloads { action } => match action {
             None => downloads(),
@@ -1789,6 +1799,9 @@ pub fn describe(vm: &Vm, host: Host, full: Option<&runtime::DiskFull>) -> Vec<(S
             None => "none: stop waits until the guest shuts down".into(),
         },
     );
+    if let Some(b) = c.bluetooth {
+        add("bluetooth", crate::bluetooth::describe(b.hci));
+    }
     if !c.extra_args.is_empty() {
         add(
             "extra args",
@@ -1970,6 +1983,12 @@ fn set(a: SetArgs, host: Host) -> Result<()> {
     }
     if let Some(x) = &a.extra_args {
         c.extra_args = shlex::split(x).context("--extra-args: unbalanced quotes")?;
+    }
+    if let Some(b) = &a.bluetooth {
+        c.bluetooth = crate::bluetooth::parse(b)?.map(|hci| vm::HostBluetooth { hci });
+        if c.bluetooth.is_some() && c.profile != crate::host::Profile::Q35X86_64 {
+            bail!("{}: {}", c.name, crate::bluetooth::ONLY);
+        }
     }
     for kv in &a.env {
         let (k, v) = kv

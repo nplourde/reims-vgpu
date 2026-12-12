@@ -637,7 +637,8 @@ fn running_usb(q: &mut qmp::Qmp) -> Result<Vec<usize>> {
         .max()
         .map_or(0, |i| i + 1);
     let mut used = vec![0; n];
-    for d in of("usb-host") {
+    // The host's devices, and a host Bluetooth controller's (bluetooth.rs), each on a port.
+    for d in of("usb-host").into_iter().chain(of("usb-bt-hci")) {
         let at = q.execute(
             "qom-get",
             Some(json!({ "path": format!("/machine/peripheral/{d}"), "property": "parent_bus" })),

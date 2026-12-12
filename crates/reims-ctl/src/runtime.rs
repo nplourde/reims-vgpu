@@ -1913,6 +1913,17 @@ pub fn start(
         )?;
     }
     let note = launch_note(vm.name(), &launch);
+    // The host Bluetooth controller's channel, taken before QEMU runs, so a start that cannot
+    // have it says so and starts nothing; QEMU gets it once QMP answers (bluetooth.rs).
+    #[cfg(target_os = "linux")]
+    let bluetooth = match vm.config.bluetooth {
+        Some(b) => {
+            crate::bluetooth::refuse_passthrough(&vm.config, b.hci)?;
+            let bus = crate::bluetooth::bus(&vm.config).context("no USB bus for Bluetooth")?;
+            Some((b.hci, crate::bluetooth::channel(b.hci)?, bus))
+        }
+        None => None,
+    };
     let sock = prepare_run(vm)?;
     let started = |pid, progress: &mut dyn FnMut(&str)| Started {
         pid,
@@ -1962,7 +1973,13 @@ pub fn start(
 
         let answers = || qmp::Qmp::connect(&sock, Duration::from_secs(2)).is_ok();
         match came_up(&|| pid(vm), &answers, &|| detached.ended()) {
-            CameUp::Running(p) => return Ok(started(p, progress)),
+            CameUp::Running(p) => {
+                #[cfg(target_os = "linux")]
+                if let Some((hci, fd, bus)) = &bluetooth {
+                    give_bluetooth(vm, &sock, *hci, fd, bus, progress);
+                }
+                return Ok(started(p, progress));
+            }
             CameUp::NotStarted => bail!("QEMU did not start:\n{}", tail(&vm.qemu_log(), 15)),
             CameUp::Exited => {
                 let log = tail(&vm.qemu_log(), 15);
@@ -1986,6 +2003,31 @@ pub fn start(
                 bail!("{}", exited_message(vm, &log, how));
             }
         }
+    }
+}
+
+/// Gives the running QEMU on `sock` the host's controller `hciN` on its channel `fd`, as
+/// `usb-bt-hci` on `bus` (bluetooth.rs). A failure leaves the VM running without it, and says
+/// so in the progress and the VM's log.
+#[cfg(target_os = "linux")]
+fn give_bluetooth(
+    vm: &Vm,
+    sock: &Path,
+    hci: u16,
+    fd: &std::os::fd::OwnedFd,
+    bus: &str,
+    progress: &mut dyn FnMut(&str),
+) {
+    use std::os::fd::AsFd;
+    let given = qmp::Qmp::connect(sock, Duration::from_secs(5))
+        .and_then(|mut q| crate::bluetooth::attach(&mut q, fd.as_fd(), bus));
+    let line = match given {
+        Ok(()) => format!("Bluetooth: the host's hci{hci} is the guest's while the VM runs"),
+        Err(e) => format!("Bluetooth: hci{hci} not given ({e:#}); the VM runs without it"),
+    };
+    progress(&line);
+    if let Ok(mut log) = std::fs::OpenOptions::new().append(true).open(vm.qemu_log()) {
+        let _ = writeln!(log, "reims-ctl: {line}");
     }
 }
 

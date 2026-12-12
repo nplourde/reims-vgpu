@@ -74,6 +74,18 @@ pub struct VmConfig {
     /// Linux hosts: `[[host_disk]]` tables.
     #[serde(default, rename = "host_disk", skip_serializing_if = "Vec::is_empty")]
     pub host_disks: Vec<HostDiskChoice>,
+    /// The host's Bluetooth controller the guest is given while the VM runs (bluetooth.rs),
+    /// x86-64 VMs' on Linux hosts: a `[bluetooth]` table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bluetooth: Option<HostBluetooth>,
+}
+
+/// A host Bluetooth controller given to the guest: QEMU's `usb-bt-hci` on the controller's HCI
+/// user channel (bluetooth.rs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostBluetooth {
+    /// The controller's index, N of Linux's `hciN`.
+    pub hci: u16,
 }
 
 fn default_stop_timeout() -> u64 {
@@ -2212,6 +2224,7 @@ pub(crate) mod tests {
             extra_env: BTreeMap::from([("A".into(), "b".into())]),
             usb: vec![],
             host_disks: vec![],
+            bluetooth: None,
         }
     }
 

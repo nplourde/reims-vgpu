@@ -4,6 +4,7 @@
 //! command it opens its interactive interface.
 
 mod ambrosia;
+mod bluetooth;
 #[cfg(test)]
 mod build_stamp;
 #[cfg(test)]

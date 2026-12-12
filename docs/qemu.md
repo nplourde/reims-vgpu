@@ -174,6 +174,7 @@ virtio device (`d151bcd9`, upstream's `b501f21312`).
 | while a `usb-host` device's SET_INTERFACE call runs on its worker, the main loop makes no usbfs call on the device, each of which would wait for the call: it handles no libusb events, so every usb-host device's completions wait for the call, and the device's submits and cancels wait in order in a queue of its own, made when the call returns ("x86-64 macOS guests: USB passthrough", below) | `db125fda` |
 | `qemu-xhci` posts each Transfer Event a TD's TRBs owe after a Short Packet (xHCI 4.10.1.1.2): the TRB the packet is met on, where it has ISP or IOC, and each later TRB of the TD with IOC, with the same residue. Upstream's posted one event per TD, so macOS's isoch IN TDs of an Isoch TRB chained to a Normal TRB never completed, and a passed-through camera's stream stopped before its first frame ("x86-64 macOS guests: USB passthrough", below); `tests/qtest/usb-hcd-xhci-test.c` runs TDs of two TRBs into usb-kbd's reports | `ae97f3f5`, `1890afed` |
 | `usb-host`'s `reset-on-close` (on by default): off, QEMU leaves the host device unreset as it lets go of it (its removal or close, QEMU's exit, a failed open), releasing its interfaces to the host's drivers in the configuration the guest left; reims-ctl sets it, with `guest-reset=off`, on Apple's iOS devices, which a reset left in a state from which the next VM's mode switch lost them ("arm64 guests: USB passthrough", below) | `b980d0f46d` |
+| `usb-bt-hci` (`hw/usb/dev-bt-hci.c`, Linux hosts): a USB Bluetooth dongle, as an MT7921 module with an MT7922 module's IDs (13d3:3568, which macOS's bluetoothd drives as an external dongle from its supported list), on a host controller's HCI user channel, opened by QEMU (`hci=N`, which needs CAP_NET_ADMIN in the initial user namespace) or given with QMP's `getfd` (`fd=`): commands, events and ACL go to the host's controller, whose firmware the host's driver loaded; the guest's resets, SET_INTERFACE and vendor requests never reach the hardware. It answers MediaTek's register reads of the chip's ID, firmware version and flavor with an MT7921's, and every WMT command as one that succeeded, and stalls other vendor requests, so a guest firmware loader (AirportMtkBtFw) leaves it alone. SCO is not carried. reims-ctl adds it for `set --bluetooth host` ("x86-64 macOS guests: Bluetooth", below) | `ba78aaeb` |
 | `-smbios type=17`'s `memory_type`: the memory devices' SMBIOS Memory Type, 1 to 255 (7, "RAM", without it, as upstream's always is); reims-ctl gives 26, DDR4, which About This Mac shows ("x86-64 macOS guests: About This Mac", below) | `0c91b471` |
 | `-smbios type=16`'s `error_correction`: the memory array's SMBIOS Memory Error Correction, 1 to 7 (6, multi-bit ECC, without it, as upstream's always is); reims-ctl gives the presented Mac's, 3 (none) for an iMac20,1, which System Information shows as the memory's "ECC" ("x86-64 macOS guests: About This Mac", below) | `d72b4ac3` |
 | `-smbios type=17`'s `slots` and `form_factor`: the memory array's devices, at most 256, those past the ones RAM fills empty (size 0, type and speed unknown, their locators alone named), with type 16's Number of Memory Devices counting them all; and every device's Form Factor, 1 to 255 (9, DIMM, without it). Without them the array is the devices RAM fills, as upstream's always is. reims-ctl gives an iMac20,1's four SO-DIMM slots, which System Information lists ("x86-64 macOS guests: About This Mac", below) | `445170b5` |
@@ -2321,6 +2322,39 @@ controller; whether macOS 12 to 15 guests drive a controller with 14 ports
 as 11.7.11 and 26.7.2 do (above); a guest's boot with more than two
 controllers or more than one device passed through, of which the paused
 realize above checks QEMU's side alone.
+
+### x86-64 macOS guests: Bluetooth
+
+`reims-ctl set VM --bluetooth host` (or `host:hciN`) gives an x86-64 VM on a Linux
+host the host's Bluetooth controller while it runs, as QEMU's `usb-bt-hci`, whose
+traffic goes to the controller over Linux's HCI user channel. The host's driver
+(btusb with its vendor setup) keeps the hardware and its firmware; the host's
+Bluetooth stack has no controller while the VM runs, and gets it back when QEMU
+closes the channel. Nothing the guest does at the USB level reaches the chip,
+unlike passthrough of the controller with `usb-host`, under which macOS's
+bluetoothd, polling for a controller it did not find at its start, changed the
+alternate setting of an MT7921K's SCO interface about once a second until the
+chip stopped answering, and only a power cut of the host brought it back.
+
+The kernel gives the user channel only to a process with CAP_NET_ADMIN in the
+initial user namespace. A start opens it itself where it may, and else asks the
+broker, a Python script reims-ctl prints, run as root on the host, outside any
+container: `reims-ctl bluetooth-broker | sudo python3 -`. It serves the user
+sudo ran it for, on `/run/user/UID/reims-ctl-bluetooth.sock`, which a
+distrobox's or toolbox's reims-ctl reaches. The start takes the channel before
+QEMU runs, and gives it to QEMU (`getfd`) and adds the device (`device_add`) as
+soon as QMP answers, before the guest's firmware has run, so the guest finds it
+at boot. The device takes a USB port after the host's devices the VM is given
+(`crate::usb::start_buses`). A VM given the controller's own USB device too is
+refused.
+
+Checked on macOS 26.7.1 (25G241) with an MT7921K (0e8d:0608, firmware
+20260224): bluetoothd takes it as an external dongle, SRS_7922, with the host's
+firmware (HCI revision 2411), its address and a state of On. A guest that
+already ran bluetoothd when the device came (a live `device_add`) restarted it
+once and took the dongle then. The guest's AirportMtkBtFw, which matches
+13d3:3568, stops at its first register read, which the device stalls. SCO
+(hands-free audio) is not carried.
 
 ### x86-64 macOS guests: USB passthrough on Windows hosts
 
