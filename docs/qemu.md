@@ -2350,7 +2350,8 @@ refused.
 
 Checked on macOS 26.7.1 (25G241) with an MT7921K (0e8d:0608, firmware
 20260224): bluetoothd takes it as an external dongle, SRS_7922, with the host's
-firmware (HCI revision 2411), its address and a state of On. A guest that
+firmware (HCI revision 2411), its address and a state of On. A pair of Bluetooth headphones paired
+and played through it. A guest that
 already ran bluetoothd when the device came (a live `device_add`) restarted it
 once and took the dongle then. The guest's AirportMtkBtFw, which matches
 13d3:3568, stops at its first register read, which the device stalls. SCO
