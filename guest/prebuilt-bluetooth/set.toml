@@ -1,0 +1,17 @@
+# The kexts an x86-64 macOS guest's OpenCore image injects where the VM is given the host's
+# Bluetooth adapter (reims-ctl set VM --bluetooth host): one [[kext]] per Kernel > Add entry,
+# in order, each the bundle beside this file named by BundlePath, after Graft, which it runs on.
+# The keys are OpenCore's, but sha256, the SHA-256 of the entry's executable.
+format = 1
+MinKernel = "21.0.0"
+MaxKernel = ""
+
+[[kext]]
+BundlePath = "MtkBtGraft.kext"
+ExecutablePath = "Contents/MacOS/MtkBtGraft"
+PlistPath = "Contents/Info.plist"
+Arch = "x86_64"
+MinKernel = "21.0.0"
+MaxKernel = ""
+Comment = "Patches bluetoothd for MediaTek controllers (AirportMtkBtPatcher on Graft)"
+sha256 = "373ddd580d98b94882f414b290e41113b5066a54bcae954a147882fdf9cb9aaa"

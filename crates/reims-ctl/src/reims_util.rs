@@ -338,6 +338,50 @@ pub fn kext_args(graphics: Graphics) -> Result<Vec<String>> {
     add_kexts(prebuilt::set()?, &prebuilt::guest_kexts()?)
 }
 
+/// reims-util's default boot arguments, which `--boot-args` replaces.
+pub const DEFAULT_BOOT_ARGS: &str = "keepsyms=1 tlbto_us=0 vti=9";
+
+/// What a macOS guest given the host's Bluetooth adapter boots with besides (crate::bluetooth):
+/// bluetoothd takes the path of a MediaTek controller (SRS) only with them, and an internal
+/// Broadcom controller's (BCM_4350C2) without, which stays off. Measured on macOS 26.7.1.
+pub const BLUETOOTH_BOOT_ARGS: [&str; 2] = ["bt_pcie_srs=1", "bt-transport-override=0"];
+
+/// The arguments that make the OpenCore image of the VM `c`: the kexts for its graphics
+/// ([`kext_args`]); and, where it is given the host's Bluetooth adapter, the guest's Bluetooth
+/// kexts after Graft, which they run on (Graft first where its graphics bring none), and the
+/// boot arguments they need ([`BLUETOOTH_BOOT_ARGS`]).
+pub fn image_args(c: &crate::vm::VmConfig) -> Result<Vec<String>> {
+    let graphics = c.graphics();
+    let mut args = kext_args(graphics)?;
+    if c.bluetooth.is_none() {
+        return Ok(args);
+    }
+    if graphics != Graphics::ReimsVgpu {
+        let set = prebuilt::set()?;
+        let (graft, at) = set
+            .iter()
+            .zip(prebuilt::guest_kexts()?)
+            .find(|(k, _)| k.bundle == "Graft.kext")
+            .context("this reims-ctl carries no Graft, which the guest's Bluetooth kexts run on")?;
+        args.extend(add_kexts(std::slice::from_ref(graft), &[at])?);
+    }
+    args.extend(add_kexts(
+        prebuilt::bluetooth_set()?,
+        &prebuilt::bluetooth_kexts()?,
+    )?);
+    args.extend(["--boot-args".to_string(), bluetooth_boot_args()]);
+    Ok(args)
+}
+
+/// The boot arguments of a VM given the host's Bluetooth adapter: reims-util's, and the ones
+/// bluetoothd needs.
+pub fn bluetooth_boot_args() -> String {
+    std::iter::once(DEFAULT_BOOT_ARGS)
+        .chain(BLUETOOTH_BOOT_ARGS)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// `--add-kext PATH[,MIN[,MAX]]` for each of `set`, at `bundles`: its bundle's path, then the
 /// Darwin versions it loads on, as reims-util takes them. A bound only of the newest is given
 /// with the oldest, 0.0.0, before it.
@@ -892,6 +936,16 @@ mod tests {
 
     /// Each kext of the set is added in its order, by its bundle's path and its bounds; a path
     /// reims-util would read past is refused.
+    /// A VM given the host's Bluetooth adapter boots with reims-util's boot arguments and
+    /// bluetoothd's.
+    #[test]
+    fn bluetooth_adds_bluetoothds_boot_arguments() {
+        assert_eq!(
+            bluetooth_boot_args(),
+            "keepsyms=1 tlbto_us=0 vti=9 bt_pcie_srs=1 bt-transport-override=0"
+        );
+    }
+
     #[test]
     fn kexts_are_added_in_the_sets_order_with_their_bounds() {
         static SET: &[Kext] = &[

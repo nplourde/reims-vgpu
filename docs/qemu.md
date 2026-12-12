@@ -2362,12 +2362,21 @@ Bluetooth headphones paired and played through it. A guest that
 already ran bluetoothd when the device came (a live `device_add`) restarted it
 once and took the dongle then. The guest's AirportMtkBtFw, which matches
 13d3:3568, stops at its first register read, which the device stalls, and is
-not needed. That guest needed, though, a Graft plugin patching bluetoothd for
+not needed. The guest needs, though, a Graft plugin patching bluetoothd for
 MediaTek controllers (MtkBtGraft, from AirportMtkBtPatcher) and the boot
 arguments `bt_pcie_srs=1 bt-transport-override=0`: without the boot arguments
 bluetoothd took an internal Broadcom controller's path (BCM_4350C2) and stayed
-Off, and without the plugin it took SRS_7923's and stayed Off. SCO (hands-free
-audio) is not carried.
+Off, and without the plugin it took SRS_7923's and stayed Off. reims-ctl carries
+the plugin, built from github.com/nplourde/AirportMtkWlan's
+`bluetooth/MtkBtGraft` (`guest/prebuilt-bluetooth`, its `sources.toml` saying
+which commit), and every OpenCore image it makes for a VM given the adapter
+holds Graft, then the plugin, and the boot arguments (`reims_util::image_args`).
+`set --bluetooth host` on a stopped VM, or the VM's next start, makes a new
+image presenting the same Mac where the VM's lacks any of them
+(`opencore::lacks_bluetooth`), keeping the old one as
+`opencore.before-bluetooth.qcow2` in the VM's directory, as it may be one the
+user changed. An image that has them keeps them once the VM is no longer given
+the adapter: they then do nothing. SCO (hands-free audio) is not carried.
 
 ### x86-64 macOS guests: USB passthrough on Windows hosts
 

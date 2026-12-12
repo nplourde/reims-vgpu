@@ -1,0 +1,10 @@
+# What MtkBtGraft.kext beside this file was built from: `make` in bluetooth/MtkBtGraft of
+# github.com/nplourde/AirportMtkWlan at the commit below (GPL-3.0), on an x86-64 macOS guest.
+# Its executable's UUID is F5A8919E-316B-3DE9-9FCF-6ECE9CC56F00.
+[built]
+repository = "https://github.com/nplourde/AirportMtkWlan"
+commit = "c4e198d880"
+path = "bluetooth/MtkBtGraft"
+toolchain = "Xcode 26.5 Build version 17F42"
+sdk = "MacOSX26.5.sdk"
+clang = "Apple clang version 21.0.0 (clang-2100.1.1.101)"

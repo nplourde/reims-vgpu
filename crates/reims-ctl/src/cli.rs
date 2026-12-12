@@ -2008,6 +2008,28 @@ fn set(a: SetArgs, host: Host) -> Result<()> {
     {
         println!("{}: {n}", vm.name());
     }
+    // The host's Bluetooth adapter given makes the OpenCore image with what macOS needs for it,
+    // where the VM is stopped; while it runs, its next start does.
+    if a.bluetooth.is_some()
+        && let Some(lacks) = opencore::lacks_bluetooth(&vm)
+    {
+        let name = vm.name().to_string();
+        if runtime::running(&vm) {
+            println!(
+                "{name}: its OpenCore image lacks what macOS needs for the host's Bluetooth \
+                 adapter ({lacks}): its next start makes it a new one with it"
+            );
+        } else {
+            match opencore::add_bluetooth(&mut vm, &mut |p| println!("{name}: {p}")) {
+                Ok(s) => println!("{s}"),
+                Err(e) => eprintln!(
+                    "warning: {name}: its OpenCore image lacks what macOS needs for the host's \
+                     Bluetooth adapter ({lacks}), and a new one with it couldn't be made \
+                     ({e:#}); its next start tries again"
+                ),
+            }
+        }
+    }
     // A graphics given makes the OpenCore image for it, where the VM is stopped; while it runs,
     // its next start makes one without reims-vgpu's kexts on another device, and one with this
     // reims-ctl's on reims-vgpu where it holds other builds; it warns of an image that lacks them

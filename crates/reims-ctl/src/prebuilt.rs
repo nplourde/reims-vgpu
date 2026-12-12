@@ -100,6 +100,35 @@ fn carried() -> Option<&'static [Kext]> {
     Some(tests::SET)
 }
 
+/// The kexts a VM given the host's Bluetooth adapter loads after Graft
+/// (`guest/prebuilt-bluetooth/set.toml`, crate::bluetooth); an error where this reims-ctl was
+/// built from a checkout without them.
+pub fn bluetooth_set() -> Result<&'static [Kext]> {
+    carried_bluetooth().context(
+        "this reims-ctl was built without the guest's Bluetooth kexts \
+         (guest/prebuilt-bluetooth/set.toml): run reims-ctl update",
+    )
+}
+
+/// The Bluetooth set reims-ctl carries: the embedded one.
+#[cfg(not(test))]
+fn carried_bluetooth() -> Option<&'static [Kext]> {
+    SET_BLUETOOTH
+}
+
+/// The Bluetooth set reims-ctl's tests carry: their own.
+#[cfg(test)]
+fn carried_bluetooth() -> Option<&'static [Kext]> {
+    Some(tests::SET_BLUETOOTH)
+}
+
+/// The bundles of the guest's Bluetooth kexts, written there if they are not, in the set's
+/// order, as [`guest_kexts`] writes the guest's.
+pub fn bluetooth_kexts() -> Result<Vec<PathBuf>> {
+    crate::update::refuse_replaced()?;
+    kexts_in(&dir(), bluetooth_set()?)
+}
+
 /// The arm64 guest's kexts and the module reims-ctl carries: the embedded ones.
 #[cfg(not(test))]
 fn carried_arm64() -> (Option<&'static [Kext]>, Option<&'static [u8]>) {
@@ -483,6 +512,17 @@ mod tests {
     use super::*;
 
     /// The set the tests carry ([`carried`]).
+    pub static SET_BLUETOOTH: &[Kext] = &[Kext {
+        bundle: "Bt.kext",
+        executable: Some("Contents/MacOS/Bt"),
+        min_kernel: Some("21.0.0"),
+        max_kernel: None,
+        files: &[
+            ("Contents/Info.plist", b"<plist>bt</plist>"),
+            ("Contents/MacOS/Bt", b"\xcf\xfa\xed\xfe bt"),
+        ],
+    }];
+
     pub static SET: &[Kext] = &[
         Kext {
             bundle: "A.kext",
@@ -827,6 +867,17 @@ mod tests {
     fn the_arm64_set_is_carried() {
         let set = super::SET_ARM64E.expect("guest/prebuilt-arm64e/set.toml");
         assert!(!set.is_empty());
+    }
+
+    /// Every reims-ctl carries the guest's Bluetooth set, MtkBtGraft, an x86-64 Mach-O kext
+    /// (build.rs): a checkout without guest/prebuilt-bluetooth fails here.
+    #[test]
+    fn the_bluetooth_set_is_carried() {
+        let set = super::SET_BLUETOOTH.expect("guest/prebuilt-bluetooth/set.toml");
+        assert_eq!(set.len(), 1);
+        assert_eq!(set[0].bundle, "MtkBtGraft.kext");
+        let exe = set[0].executable_bytes().expect("its executable");
+        assert_eq!(&exe[..4], b"\xcf\xfa\xed\xfe", "a 64-bit Mach-O");
     }
 
     /// The module build.rs built is an aarch64 ELF static PIE, the module format Ambrosia loads:

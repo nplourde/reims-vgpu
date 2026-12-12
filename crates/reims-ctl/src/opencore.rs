@@ -144,6 +144,19 @@ impl Config {
             == Some(true)
     }
 
+    /// The kernel's boot arguments the image sets: NVRAM's boot-args; None where it sets none.
+    pub fn boot_args(&self) -> Option<&str> {
+        self.0
+            .get("NVRAM")
+            .and_then(plist::Value::as_dictionary)
+            .and_then(|n| n.get("Add"))
+            .and_then(plist::Value::as_dictionary)
+            .and_then(|a| a.get(APPLE_NVRAM))
+            .and_then(plist::Value::as_dictionary)
+            .and_then(|vars| vars.get("boot-args"))
+            .and_then(plist::Value::as_string)
+    }
+
     /// The installer's language the image sets, as NVRAM's prev-lang:kbd holds it (`en-US:0`,
     /// `zh-Hans:252`), which starts the installer in that language rather than asking; None
     /// where the image sets none, or sets an empty value, so the installer asks.
@@ -591,6 +604,101 @@ pub enum OlderKexts {
     Set(Vec<&'static str>),
 }
 
+/// The copy of a VM's OpenCore image [`add_bluetooth`] keeps.
+pub const BEFORE_BLUETOOTH: &str = "opencore.before-bluetooth.qcow2";
+
+/// Makes a stopped VM given the host's Bluetooth adapter a new OpenCore image with what the guest
+/// needs for it ([`lacks_bluetooth`], [`reims_util::image_args`]), presenting the same Mac
+/// ([`renew`]). The old image may be one the user changed, whose own kexts and settings the new
+/// one does not carry over: a copy of it stays in the VM's directory, [`BEFORE_BLUETOOTH`],
+/// unless one is there already.
+pub fn add_bluetooth(vm: &mut Vm, progress: &mut dyn FnMut(&str)) -> Result<String> {
+    let q = vm
+        .config
+        .q35
+        .clone()
+        .context("only x86-64 VMs boot OpenCore")?;
+    let old = vm.path(&q.opencore);
+    let backup = vm.dir.join(BEFORE_BLUETOOTH);
+    let kept = if backup.exists() {
+        None
+    } else {
+        std::fs::copy(&old, &backup)
+            .with_context(|| format!("copy its OpenCore image to {}", backup.display()))?;
+        Some(backup)
+    };
+    match renew(vm, None, progress) {
+        Ok(mut s) => {
+            if let Some(b) = kept {
+                s.push_str(&format!("; the old image is kept as {}", paths::tilde(&b)));
+            }
+            Ok(s)
+        }
+        Err(e) => {
+            if let Some(b) = kept {
+                let _ = std::fs::remove_file(b);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// What a VM given the host's Bluetooth adapter (crate::bluetooth) lacks in its OpenCore image of
+/// what the guest needs for it: the guest's Bluetooth kexts as this reims-ctl carries them, loaded
+/// after Graft, and the boot arguments bluetoothd needs ([`reims_util::BLUETOOTH_BOOT_ARGS`]);
+/// None where it has them, the VM is given no adapter, or the image can't be read. An image
+/// that has them stays as it is where the VM is no longer given one: they then do nothing.
+pub fn lacks_bluetooth(vm: &Vm) -> Option<String> {
+    vm.config.bluetooth?;
+    let q = vm.config.q35.as_ref()?;
+    let image = vm.path(&q.opencore);
+    let config = Config::read(&image, q.opencore_format).ok()?;
+    let set = prebuilt::bluetooth_set().ok()?;
+    lacks_bluetooth_in(&config, set, &|path| {
+        read_file(&image, q.opencore_format, path).ok().flatten()
+    })
+}
+
+/// What `config` lacks of the Bluetooth kexts `set` and their boot arguments, the image's files
+/// read by `read`; None where it has them.
+fn lacks_bluetooth_in(
+    config: &Config,
+    set: &[Kext],
+    read: &dyn Fn(&str) -> Option<Vec<u8>>,
+) -> Option<String> {
+    let loaded = config.loaded_kexts();
+    let at = |b: &str| loaded.iter().position(|l| l.eq_ignore_ascii_case(b));
+    let mut lacks = Vec::new();
+    let graft = at("Graft.kext");
+    if graft.is_none() {
+        lacks.push("Graft.kext".to_string());
+    }
+    for k in set {
+        let held = at(k.bundle)
+            .filter(|&i| graft.is_none_or(|g| g < i))
+            .is_some_and(|_| {
+                k.executable.is_none_or(|exe| {
+                    read(&format!("EFI/OC/Kexts/{}/{exe}", k.bundle)).as_deref()
+                        == k.executable_bytes()
+                })
+            });
+        if !held {
+            lacks.push(k.bundle.to_string());
+        }
+    }
+    let args: Vec<&str> = config
+        .boot_args()
+        .unwrap_or_default()
+        .split_whitespace()
+        .collect();
+    for a in reims_util::BLUETOOTH_BOOT_ARGS {
+        if !args.contains(&a) {
+            lacks.push(format!("the boot argument {a}"));
+        }
+    }
+    (!lacks.is_empty()).then(|| lacks.join(", "))
+}
+
 /// Whether a VM's OpenCore image has OpenCore load any of the guest's kexts for reims-vgpu's own
 /// device; None where the image can't be read, or reims-ctl carries no set.
 fn loads_guest_kexts(vm: &Vm) -> Option<bool> {
@@ -665,7 +773,7 @@ pub fn renew(
     let image = vm.dir.join("opencore.qcow2");
     let new = vm.dir.join("opencore.new.qcow2");
     let dropped = holds_unused_guest_kexts(vm);
-    let kexts = reims_util::kext_args(vm.config.graphics())?;
+    let kexts = reims_util::image_args(&vm.config)?;
     let made = reims_util::opencore_as(&new, &id, picker, &kexts, &prev_lang, progress).and_then(|()| {
         let config = Config::read(&new, ImageFormat::Qcow2)
             .context("read the new OpenCore image before replacing the old one")?;
@@ -2426,6 +2534,53 @@ pub(crate) mod tests {
         assert!(!with("").shows_picker());
         assert!(!with("<key>ShowPicker</key><false/>").shows_picker());
         assert!(with("<key>ShowPicker</key><true/>").shows_picker());
+    }
+
+    /// A VM given the host's Bluetooth adapter needs Graft, then the Bluetooth kexts of this
+    /// reims-ctl's build, and bluetoothd's boot arguments; an image lacking any of them is told.
+    #[test]
+    fn an_image_lacks_bluetooth_without_its_kexts_build_or_boot_arguments() {
+        let set = crate::prebuilt::bluetooth_set().unwrap();
+        let entry = |b: &str| {
+            format!(
+                "<dict><key>BundlePath</key><string>{b}</string>\
+                 <key>Enabled</key><true/></dict>"
+            )
+        };
+        let with = |kexts: &[&str], args: &str| {
+            let plist = format!(
+                "<plist><dict><key>Kernel</key><dict><key>Add</key><array>{}</array></dict>\
+                 <key>NVRAM</key><dict><key>Add</key><dict>\
+                 <key>7C436110-AB2A-4BBB-A880-FE41995C9F82</key><dict>\
+                 <key>boot-args</key><string>{args}</string></dict></dict></dict>\
+                 </dict></plist>",
+                kexts.iter().map(|k| entry(k)).collect::<String>()
+            );
+            Config::parse(plist.as_bytes()).unwrap()
+        };
+        let carried = |_: &str| Some(b"\xcf\xfa\xed\xfe bt".to_vec());
+        let other = |_: &str| Some(b"older build".to_vec());
+        let args = crate::reims_util::bluetooth_boot_args();
+        let full = with(&["Graft.kext", "ReimsGraphics.kext", "Bt.kext"], &args);
+        assert_eq!(full.boot_args(), Some(args.as_str()));
+        assert_eq!(lacks_bluetooth_in(&full, set, &carried), None);
+        assert_eq!(
+            lacks_bluetooth_in(&full, set, &other).as_deref(),
+            Some("Bt.kext")
+        );
+        assert_eq!(
+            lacks_bluetooth_in(&with(&["Bt.kext", "Graft.kext"], &args), set, &carried).as_deref(),
+            Some("Bt.kext"),
+            "loaded before Graft"
+        );
+        assert_eq!(
+            lacks_bluetooth_in(&with(&["ReimsGraphics.kext"], "keepsyms=1"), set, &carried)
+                .as_deref(),
+            Some(
+                "Graft.kext, Bt.kext, the boot argument bt_pcie_srs=1, the boot argument \
+                 bt-transport-override=0"
+            )
+        );
     }
 
     /// The installer's language is NVRAM's prev-lang:kbd, the Apple GUID's data; an image
