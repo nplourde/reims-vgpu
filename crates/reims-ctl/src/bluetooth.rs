@@ -49,6 +49,17 @@ pub fn describe(hci: u16) -> String {
     format!("the host's hci{hci}, while the VM runs")
 }
 
+/// The host's command that starts the broker: through the distrobox `container` (its
+/// `CONTAINER_ID`) where reims-ctl runs in one, since the host may not run reims-ctl itself.
+pub fn broker_command(container: Option<&str>) -> String {
+    match container {
+        Some(c) if !c.is_empty() => {
+            format!("distrobox enter {c} -- reims-ctl bluetooth-broker | sudo python3 -")
+        }
+        _ => "reims-ctl bluetooth-broker | sudo python3 -".into(),
+    }
+}
+
 /// The socket the broker serving `uid` listens on.
 pub fn broker_socket(uid: u32) -> PathBuf {
     PathBuf::from(format!("/run/user/{uid}/reims-ctl-bluetooth.sock"))
@@ -198,10 +209,10 @@ mod linux {
         let s = crate::os::UnixStream::connect(&sock).map_err(|e| {
             anyhow::anyhow!(
                 "Bluetooth: reims-ctl may not take hci{hci} itself, and no broker answers on {} \
-                 ({e}). Start the broker on the host, outside any container:\n  \
-                 reims-ctl bluetooth-broker | sudo python3 -\n\
-                 or set --bluetooth off",
-                sock.display()
+                 ({e}). Start the broker in a terminal on the host, outside any container:\n  \
+                 {}\nor set --bluetooth off",
+                sock.display(),
+                super::broker_command(std::env::var("CONTAINER_ID").ok().as_deref())
             )
         })?;
         s.set_read_timeout(Some(Duration::from_secs(15)))?;
@@ -278,6 +289,18 @@ mod tests {
         assert!(s.contains("[bluetooth]\nhci = 1\n"), "{s}");
         let back: crate::vm::VmConfig = toml::from_str(&s).unwrap();
         assert_eq!(back.bluetooth, Some(crate::vm::HostBluetooth { hci: 1 }));
+    }
+
+    #[test]
+    fn names_the_brokers_command_through_the_container() {
+        assert_eq!(
+            broker_command(None),
+            "reims-ctl bluetooth-broker | sudo python3 -"
+        );
+        assert_eq!(
+            broker_command(Some("fedora")),
+            "distrobox enter fedora -- reims-ctl bluetooth-broker | sudo python3 -"
+        );
     }
 
     #[test]
