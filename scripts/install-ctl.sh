@@ -118,6 +118,11 @@ on_host() {
     "$@"
   fi
 }
+# in_host_group GROUP: whether the user is in GROUP on the host. In a container id -nG lists the
+# container's groups, where the host's unmapped ones show as nobody.
+in_host_group() {
+  on_host id -nG "$USER" | tr ' ' '\n' | grep -qx "$1"
+}
 
 # The broker's script, unit and service (reims-ctl's src/bluetooth.rs): installed, or brought up
 # to date, where the host has a Bluetooth controller and runs systemd; asked for once, with sudo.
@@ -589,10 +594,10 @@ if [[ $OS == Linux && $SKIP_HOST_CHECKS == 0 ]]; then
   if [[ ! -e /dev/udmabuf ]]; then
     warn "there's no /dev/udmabuf: $why. Load it with sudo modprobe udmabuf, and put udmabuf in a file in /etc/modules-load.d to keep it"
   else
-    group="$(stat -c %G /dev/udmabuf)"
+    group="$(on_host stat -c %G /dev/udmabuf)"
     if [[ -r /dev/udmabuf && -w /dev/udmabuf ]]; then
       udmabuf=1
-      if [[ $group != root ]] && ! id -nG | tr ' ' '\n' | grep -qx "$group"; then
+      if [[ $group != root ]] && ! in_host_group "$group"; then
         say "You can open /dev/udmabuf in this session, but you're not in its $group group: over ssh, where a desktop session's access doesn't apply, add yourself to it (sudo usermod -aG $group \$USER) to start VMs there"
       fi
     elif [[ $group == root ]]; then
@@ -600,8 +605,11 @@ if [[ $OS == Linux && $SKIP_HOST_CHECKS == 0 ]]; then
     else
       say "You can't open /dev/udmabuf: $why. You need its $group group"
       if ask "Add you to the $group group with sudo usermod?"; then
-        sudo usermod -aG "$group" "$USER"
-        say "Added you to $group: log in again for it to take effect"
+        if on_host sudo usermod -aG "$group" "$USER"; then
+          say "Added you to $group: log in again for it to take effect"
+        else
+          warn "sudo didn't add you: add yourself to the $group group (sudo usermod -aG $group \$USER) and log in again"
+        fi
       else
         warn "add yourself to the $group group (sudo usermod -aG $group \$USER) and log in again, or the guest can crash at higher resolutions"
       fi
@@ -633,7 +641,7 @@ if [[ $OS == Linux && $SKIP_HOST_CHECKS == 0 ]]; then
   if [[ $min_ttl =~ ^[0-9]+$ ]] && ((min_ttl > 0)); then
     warn "$min_ttl_file is $min_ttl: where the kernel can't keep the pages used in the last $min_ttl ms in memory, it kills a process, which can be a VM's QEMU, even while RAM is free (measured on hosts at 100, killing builds with most RAM free); 0 turns this off"
     if [[ -t 0 ]] && ask "Write 0 to $min_ttl_file now with sudo?"; then
-      echo 0 | sudo tee "$min_ttl_file" >/dev/null || warn "sudo didn't write it"
+      on_host sudo sh -c 'echo 0 >"$1"' sh "$min_ttl_file" || warn "sudo didn't write it"
     fi
     keep="the line $min_ttl_line in a file in /etc/tmpfiles.d, such as /etc/tmpfiles.d/reims-ctl-min-ttl.conf"
     if [[ "$(cat "$min_ttl_file" 2>/dev/null)" == 0 ]]; then
@@ -651,14 +659,20 @@ if [[ $OS == Linux && $SKIP_HOST_CHECKS == 0 ]]; then
   # line, which its tests check.
   usb_rule_file=/etc/udev/rules.d/70-reims-ctl-usb.rules
   usb_rule='SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{bDeviceClass}!="09", GROUP="kvm", MODE="0664", TAG+="uaccess"'
-  if ! grep -qsxF "$usb_rule" "$usb_rule_file"; then
+  # The file, sudo and udevadm are the host's, from a distrobox or toolbox too.
+  if ! on_host grep -qsxF "$usb_rule" "$usb_rule_file"; then
     say "A VM can be given this host's USB devices once QEMU, running as you, may open them"
     if ask "Add the udev rule $usb_rule_file, giving USB devices other than hubs to the kvm group and to you at this host's screen, with sudo?"; then
-      printf '# reims-ctl: USB devices for VMs (reims-ctl usb --help)\n%s\n' "$usb_rule" |
-        sudo tee "$usb_rule_file" >/dev/null
-      # Applied to the devices plugged in now, as to those plugged in later.
-      sudo udevadm control --reload && sudo udevadm trigger --subsystem-match=usb ||
+      # One sudo writes the rule and applies it to the devices plugged in now, as to those
+      # plugged in later; it exits 2 where it couldn't write the file.
+      rc=0
+      on_host sudo sh -c 'printf "# reims-ctl: USB devices for VMs (reims-ctl usb --help)\n%s\n" "$2" >"$1" || exit 2
+        udevadm control --reload && udevadm trigger --subsystem-match=usb' sh "$usb_rule_file" "$usb_rule" || rc=$?
+      if ((rc == 2)); then
+        warn "sudo didn't write $usb_rule_file: without it, a VM can be given only the USB devices you may open"
+      elif ((rc)); then
         warn "udev did not reload its rules: unplug a USB device and plug it in again, or restart, before giving it to a VM"
+      fi
     else
       warn "without the rule, a VM can be given only the USB devices you may open; reims-ctl usb --help shows it"
     fi
@@ -670,7 +684,7 @@ if [[ $OS == Linux && $SKIP_HOST_CHECKS == 0 ]]; then
   # are the host's, reached through distrobox-host-exec or flatpak-spawn --host.
   install_bluetooth_broker
   # Unless /dev/udmabuf's group, kvm, was the one named above.
-  if [[ ${group:-} != kvm ]] && getent group kvm >/dev/null && ! id -nG | tr ' ' '\n' | grep -qx kvm; then
+  if [[ ${group:-} != kvm ]] && on_host getent group kvm >/dev/null && ! in_host_group kvm; then
     say "You're not in the kvm group: over SSH, where a desktop session's access doesn't apply, add yourself to it (sudo usermod -aG kvm \$USER) to give VMs USB devices there"
   fi
 fi
