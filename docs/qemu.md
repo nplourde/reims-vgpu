@@ -2361,8 +2361,13 @@ a rootless distrobox's reims-ctl, as earlier over the HCI user channel. A pair o
 Bluetooth headphones paired and played through it. A guest that
 already ran bluetoothd when the device came (a live `device_add`) restarted it
 once and took the dongle then. The guest's AirportMtkBtFw, which matches
-13d3:3568, stops at its first register read, which the device stalls. SCO
-(hands-free audio) is not carried.
+13d3:3568, stops at its first register read, which the device stalls, and is
+not needed. That guest needed, though, a Graft plugin patching bluetoothd for
+MediaTek controllers (MtkBtGraft, from AirportMtkBtPatcher) and the boot
+arguments `bt_pcie_srs=1 bt-transport-override=0`: without the boot arguments
+bluetoothd took an internal Broadcom controller's path (BCM_4350C2) and stayed
+Off, and without the plugin it took SRS_7923's and stayed Off. SCO (hands-free
+audio) is not carried.
 
 ### x86-64 macOS guests: USB passthrough on Windows hosts
 
