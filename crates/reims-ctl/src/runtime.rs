@@ -1913,14 +1913,14 @@ pub fn start(
         )?;
     }
     let note = launch_note(vm.name(), &launch);
-    // The host Bluetooth controller's channel, taken before QEMU runs, so a start that cannot
-    // have it says so and starts nothing; QEMU gets it once QMP answers (bluetooth.rs).
+    // The host Bluetooth adapter's file, opened before QEMU runs, so a start that cannot have
+    // it says so and starts nothing; QEMU gets it once QMP answers (bluetooth.rs).
     #[cfg(target_os = "linux")]
     let bluetooth = match vm.config.bluetooth {
         Some(b) => {
             crate::bluetooth::refuse_passthrough(&vm.config, b.hci)?;
             let bus = crate::bluetooth::bus(&vm.config).context("no USB bus for Bluetooth")?;
-            Some((b.hci, crate::bluetooth::channel(b.hci)?, bus))
+            Some((b.hci, crate::bluetooth::adapter(b.hci)?, bus))
         }
         None => None,
     };
@@ -2006,7 +2006,7 @@ pub fn start(
     }
 }
 
-/// Gives the running QEMU on `sock` the host's controller `hciN` on its channel `fd`, as
+/// Gives the running QEMU on `sock` the host's controller `hciN`, its USB adapter's file `fd`, as
 /// `usb-bt-hci` on `bus` (bluetooth.rs). A failure leaves the VM running without it, and says
 /// so in the progress and the VM's log.
 #[cfg(target_os = "linux")]

@@ -415,8 +415,8 @@ second (seen on macOS 26.7.2). We don't know of a way to turn it off. The guest 
 lists the service as disabled and starts it again. Apple silicon guests don't have this problem:
 their bluetoothd starts once and stays running.
 
-On a Linux host with a Bluetooth controller, `reims-ctl set VM --bluetooth host` gives the guest
-the host's controller while the VM runs, and bluetoothd then finds it ([qemu.md](qemu.md),
+On a Linux host with a USB Bluetooth adapter, `reims-ctl set VM --bluetooth host` gives the guest
+the host's adapter while the VM runs, with nothing installed on the host for it, and bluetoothd then finds it ([qemu.md](qemu.md),
 "x86-64 macOS guests: Bluetooth"). It has been checked with a MediaTek MT7921K only.
 
 ## A stuck GPU closes the VM when it restarts

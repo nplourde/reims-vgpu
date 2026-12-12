@@ -55,7 +55,9 @@ pub fn send_with_fd(s: &UnixStream, bytes: &[u8], fd: std::os::fd::BorrowedFd) -
 }
 
 /// Reads at most `buf.len()` bytes from `s`, and the file the peer passed beside them
-/// (SCM_RIGHTS), if any: the bytes read and the file.
+/// (SCM_RIGHTS), if any: the bytes read and the file. The other end of [`send_with_fd`], for
+/// its test.
+#[cfg(test)]
 pub fn recv_with_fd(
     s: &UnixStream,
     buf: &mut [u8],
