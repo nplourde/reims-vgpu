@@ -9,7 +9,8 @@ seldom are. Run this as root on the host, outside any container:
 
     reims-ctl bluetooth-broker | sudo python3 -
 
-It serves the user sudo ran it for (SUDO_UID, or --uid) alone, on
+or as the systemd service scripts/install-ctl.sh installs,
+reims-ctl-bluetooth@UID.service. It serves the user sudo ran it for (SUDO_UID, or --uid) alone, on
 /run/user/UID/reims-ctl-bluetooth.sock: a request is the line `hci N`, and the
 answer the line `ok` with the channel passed beside it (SCM_RIGHTS), or
 `error WHY`. The controller goes back to the host's Bluetooth stack when the
@@ -93,19 +94,24 @@ def main():
         sys.exit("run it as root: reims-ctl bluetooth-broker | sudo python3 -")
 
     path = f"/run/user/{a.uid}/reims-ctl-bluetooth.sock"
-    try:
-        os.unlink(path)
-    except FileNotFoundError:
-        pass
-    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    srv.bind(path)
-    os.chown(path, a.uid, -1)
-    os.chmod(path, 0o600)
-    srv.listen(4)
     print(f"reims-ctl's Bluetooth broker for uid {a.uid} on {path}", flush=True)
+    srv = None
     try:
         while True:
-            conn, _ = srv.accept()
+            # The user's runtime directory is there only while they are logged in: listen
+            # once it is, and again after a logout took it, and the socket, away.
+            if srv is None or not os.path.exists(path):
+                if srv is not None:
+                    srv.close()
+                    srv = None
+                srv = listen(path, a.uid)
+                if srv is None:
+                    time.sleep(2)
+                    continue
+            try:
+                conn, _ = srv.accept()
+            except socket.timeout:
+                continue
             with conn:
                 try:
                     serve(conn, a.uid)
@@ -114,11 +120,32 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
-        try:
-            os.unlink(path)
-        except FileNotFoundError:
-            pass
+        if srv is not None:
+            srv.close()
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
 
+
+def listen(path, uid):
+    """The broker's socket at `path`, the user's alone; None while their runtime
+    directory is not there."""
+    if not os.path.isdir(os.path.dirname(path)):
+        return None
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(path)
+    os.chown(path, uid, -1)
+    os.chmod(path, 0o600)
+    srv.listen(4)
+    # accept wakes at least this often, to see the socket is still there
+    srv.settimeout(2)
+    print(f"listening on {path}", flush=True)
+    return srv
 
 if __name__ == "__main__":
     main()

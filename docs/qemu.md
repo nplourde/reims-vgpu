@@ -2339,7 +2339,12 @@ chip stopped answering, and only a power cut of the host brought it back.
 The kernel gives the user channel only to a process with CAP_NET_ADMIN in the
 initial user namespace. A start opens it itself where it may, and else asks the
 broker, a Python script reims-ctl prints, run as root on the host, outside any
-container: `reims-ctl bluetooth-broker | sudo python3 -`. It serves the user
+container: scripts/install-ctl.sh installs it, where the host has a Bluetooth
+controller and systemd, as the host's service `reims-ctl-bluetooth@UID.service`
+(from a distrobox or toolbox through `distrobox-host-exec` or `flatpak-spawn
+--host`), and `reims-ctl bluetooth-broker | sudo python3 -` runs it by hand. It
+waits for the user's runtime directory, which is there only while they are
+logged in, and listens again once a logout took it. It serves the user
 sudo ran it for, on `/run/user/UID/reims-ctl-bluetooth.sock`, which a
 distrobox's or toolbox's reims-ctl reaches. The start takes the channel before
 QEMU runs, and gives it to QEMU (`getfd`) and adds the device (`device_add`) as

@@ -66,7 +66,8 @@
 # REIMS_INSTALL_SKIP_HOST_CHECKS=1 skips the checks of this host for the VMs
 # it runs, with the changes they offer to make through sudo, and says once that
 # it skipped them: on Linux, KVM, /dev/udmabuf and its group, vm.max_map_count,
-# MGLRU's min_ttl_ms, the udev rule for USB passthrough and the kvm group; on
+# MGLRU's min_ttl_ms, the udev rule for USB passthrough, the kvm group and
+# the Bluetooth broker's service (reims-ctl set VM --bluetooth host); on
 # Windows, the Windows Hypervisor Platform. A Mac has none to skip: its one
 # check for VMs, of its macOS release, decides whether mesa, a dependency, is
 # installed. It never skips what the build needs or refuses: the host's OS and
@@ -106,6 +107,68 @@ die() {
   printf '%serror:%s %s\n' "$red" "$off" "$*" >&2
   exit 1
 }
+# on_host COMMAND...: runs COMMAND on the host, from a distrobox (distrobox-host-exec) or a
+# toolbox (flatpak-spawn --host) as from the host itself.
+on_host() {
+  if [[ -n ${CONTAINER_ID:-} ]] && command -v distrobox-host-exec >/dev/null; then
+    distrobox-host-exec "$@"
+  elif [[ -f /run/.toolboxenv ]] && command -v flatpak-spawn >/dev/null; then
+    flatpak-spawn --host "$@"
+  else
+    "$@"
+  fi
+}
+
+# The broker's script, unit and service (reims-ctl's src/bluetooth.rs): installed, or brought up
+# to date, where the host has a Bluetooth controller and runs systemd; asked for once, with sudo.
+BT_BROKER_SRC="$ROOT/crates/reims-ctl/src/bluetooth-broker.py"
+BT_BROKER=/usr/local/libexec/reims-ctl/bluetooth-broker.py
+BT_UNIT_FILE=/etc/systemd/system/reims-ctl-bluetooth@.service
+BT_UNIT="[Unit]
+Description=reims-ctl's Bluetooth broker for uid %i (reims-ctl set VM --bluetooth host)
+After=bluetooth.service
+
+[Service]
+ExecStart=/usr/bin/python3 $BT_BROKER --uid %i
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target"
+install_bluetooth_broker() {
+  compgen -G '/sys/class/bluetooth/hci*' >/dev/null || return 0
+  on_host test -d /run/systemd/system || return 0
+  on_host test -x /usr/bin/python3 || {
+    warn "the host has no /usr/bin/python3, which runs reims-ctl's Bluetooth broker: VMs can't be given its Bluetooth controller"
+    return 0
+  }
+  local service="reims-ctl-bluetooth@$(id -u).service"
+  if [[ "$(on_host cat "$BT_BROKER" 2>/dev/null)" == "$(cat "$BT_BROKER_SRC")" &&
+    "$(on_host cat "$BT_UNIT_FILE" 2>/dev/null)" == "$BT_UNIT" ]] &&
+    on_host systemctl is-active --quiet "$service" &&
+    on_host systemctl is-enabled --quiet "$service"; then
+    return 0
+  fi
+  say "A VM can be given this host's Bluetooth controller (reims-ctl set VM --bluetooth host) through a root service of the host's, $service"
+  if ! ask "Install and start it with sudo?"; then
+    warn "without it, a VM given the host's Bluetooth controller needs the broker run by hand: reims-ctl bluetooth-broker | sudo python3 -"
+    return 0
+  fi
+  # One sudo, its stdin the terminal it asks for the password on: the files go as arguments.
+  # shellcheck disable=SC2016
+  on_host sudo sh -c '
+    set -e
+    install -d -m 0755 "$(dirname "$1")"
+    printf %s "$2" | base64 -d >"$1"
+    chmod 0755 "$1"
+    printf "%s\n" "$4" >"$3"
+    systemctl daemon-reload
+    systemctl enable "$5" >/dev/null 2>&1
+    systemctl restart "$5"
+  ' sh "$BT_BROKER" "$(base64 -w0 <"$BT_BROKER_SRC")" "$BT_UNIT_FILE" "$BT_UNIT" "$service" ||
+    warn "the Bluetooth broker's service didn't start: systemctl status $service on the host says why"
+}
+
 # ask QUESTION: yes with --yes; no without a terminal to ask on.
 ask() {
   [[ $YES == 1 ]] && return 0
@@ -499,7 +562,7 @@ if [[ $SKIP_HOST_CHECKS == 1 ]]; then
   if [[ $WINDOWS == 1 ]]; then
     say "REIMS_INSTALL_SKIP_HOST_CHECKS=1: skipping this host's check for VMs, of the Windows Hypervisor Platform; reims-ctl doctor checks the host"
   elif [[ $OS == Linux ]]; then
-    say "REIMS_INSTALL_SKIP_HOST_CHECKS=1: skipping this host's checks for VMs (KVM, /dev/udmabuf and its group, vm.max_map_count, MGLRU's min_ttl_ms, the USB udev rule and the kvm group); reims-ctl doctor checks the host"
+    say "REIMS_INSTALL_SKIP_HOST_CHECKS=1: skipping this host's checks for VMs (KVM, /dev/udmabuf and its group, vm.max_map_count, MGLRU's min_ttl_ms, the USB udev rule, the kvm group and the Bluetooth broker's service); reims-ctl doctor checks the host"
   fi
 fi
 # On Windows, VMs run on the Windows Hypervisor Platform, an optional feature of
@@ -600,6 +663,12 @@ if [[ $OS == Linux && $SKIP_HOST_CHECKS == 0 ]]; then
       warn "without the rule, a VM can be given only the USB devices you may open; reims-ctl usb --help shows it"
     fi
   fi
+  # A host Bluetooth controller for VMs (reims-ctl set VM --bluetooth host): the kernel gives its
+  # HCI user channel only to root, so reims-ctl asks the broker, a root service of the host's
+  # serving this user, reims-ctl-bluetooth@UID.service, which this installs where the host has
+  # a controller and systemd. In a distrobox or toolbox the service, its script and systemctl
+  # are the host's, reached through distrobox-host-exec or flatpak-spawn --host.
+  install_bluetooth_broker
   # Unless /dev/udmabuf's group, kvm, was the one named above.
   if [[ ${group:-} != kvm ]] && getent group kvm >/dev/null && ! id -nG | tr ' ' '\n' | grep -qx kvm; then
     say "You're not in the kvm group: over SSH, where a desktop session's access doesn't apply, add yourself to it (sudo usermod -aG kvm \$USER) to give VMs USB devices there"

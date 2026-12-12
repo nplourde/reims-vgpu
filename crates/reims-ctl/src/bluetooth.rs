@@ -60,6 +60,12 @@ pub fn broker_command(container: Option<&str>) -> String {
     }
 }
 
+/// The host's systemd service of the broker serving `uid`, which scripts/install-ctl.sh
+/// installs: an instance of `reims-ctl-bluetooth@.service`.
+pub fn service(uid: u32) -> String {
+    format!("reims-ctl-bluetooth@{uid}.service")
+}
+
 /// The socket the broker serving `uid` listens on.
 pub fn broker_socket(uid: u32) -> PathBuf {
     PathBuf::from(format!("/run/user/{uid}/reims-ctl-bluetooth.sock"))
@@ -209,9 +215,12 @@ mod linux {
         let s = crate::os::UnixStream::connect(&sock).map_err(|e| {
             anyhow::anyhow!(
                 "Bluetooth: reims-ctl may not take hci{hci} itself, and no broker answers on {} \
-                 ({e}). Start the broker in a terminal on the host, outside any container:\n  \
-                 {}\nor set --bluetooth off",
+                 ({e}). scripts/install-ctl.sh installs the broker as the host's service \
+                 {}; on the host, sudo systemctl enable --now {} starts it, or run it in a \
+                 terminal on the host, outside any container:\n  {}\nOr set --bluetooth off",
                 sock.display(),
+                super::service(uid),
+                super::service(uid),
                 super::broker_command(std::env::var("CONTAINER_ID").ok().as_deref())
             )
         })?;
