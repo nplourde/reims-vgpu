@@ -99,11 +99,14 @@ pub fn helper_program() -> Result<PathBuf> {
         bail!("Wi-Fi: REIMS_WIFI_RADIO names no program: {}", p.display());
     }
     let exe = std::env::current_exe().context("find reims-ctl's own file")?;
-    let beside = exe.parent().unwrap_or(Path::new(".")).join(if cfg!(windows) {
-        "reims-wifi-radio.exe"
-    } else {
-        "reims-wifi-radio"
-    });
+    let beside = exe
+        .parent()
+        .unwrap_or(Path::new("."))
+        .join(if cfg!(windows) {
+            "reims-wifi-radio.exe"
+        } else {
+            "reims-wifi-radio"
+        });
     if beside.exists() {
         return Ok(beside);
     }
@@ -179,15 +182,19 @@ mod linux {
             .arg("--monitor-ifname")
             .arg(&w.iface)
             .arg("--socket")
-            .arg(&socket);
+            .arg(&socket)
+            // Relay only, no hostapd: the BSS the guest joins is the QEMU device's own,
+            // and the host AP exists only to teach the firmware to ACK (the STA-ADD
+            // experiment); its host is a plain Atomic one, where hostapd is not even
+            // installed. Revisit when that experiment runs.
+            .arg("--no-ap");
         let helper = crate::os::spawn_detached(cmd, log)
             .with_context(|| format!("run {}", program.display()))?;
         let Some(pid) = helper.pid() else {
             bail!("Wi-Fi: the helper did not tell reims-ctl its pid");
         };
-        std::fs::write(pid_file(vm), format!("{pid}\n")).with_context(|| {
-            format!("write {}", pid_file(vm).display())
-        })?;
+        std::fs::write(pid_file(vm), format!("{pid}\n"))
+            .with_context(|| format!("write {}", pid_file(vm).display()))?;
         // The failures that matter show in the first moments: no capabilities, no such
         // interface, the card's name in use. Wait a little, then look.
         for _ in 0..20 {

@@ -1526,10 +1526,11 @@ pub(crate) mod tests {
         let mut off = q35_vm();
         off.config.wifi = None;
         let inv = invocation(&off, &ctx(linux())).unwrap();
-        assert!(!inv
-            .args
-            .iter()
-            .any(|a| a.contains("reims-wlan-pci") || a.contains("id=wifi0")));
+        assert!(
+            !inv.args
+                .iter()
+                .any(|a| a.contains("reims-wlan-pci") || a.contains("id=wifi0"))
+        );
     }
 
     /// A q35 VM's whole command line on Linux, in order: what another host's profile leaves as
