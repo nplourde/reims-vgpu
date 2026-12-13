@@ -1,0 +1,25 @@
+# reims-wifi-radio: the host-side paravirtual Wi-Fi radio (plan
+# make-a-plan-for-polymorphic-puppy, Phase 1). One instance per running VM; it owns the host's
+# wlan interface, keeps it on one channel, relays 802.11 frames to QEMU's reims-wlan-pci device
+# over a SEQPACKET socket, and keeps the guest's MAC registered in the firmware so frames to the
+# guest are hardware-ACKed (the spikes' S2 result). Its own workspace, like reims-ctl: the helper
+# builds on the host toolchain without the library's metal2vulkan fetch.
+[package]
+name = "reims-wifi-radio"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98.1"
+publish = false
+license = "GPL-2.0-or-later OR LGPL-3.0-or-later"
+description = "Host-side paravirtual Wi-Fi radio for macOS guests: monitor-mode frame relay over nl80211"
+
+[workspace]
+
+[dependencies]
+anyhow = "1.0.104"
+clap = { version = "4.6.7", features = ["derive", "env", "wrap_help"] }
+libc = "0.2"
+
+[profile.release]
+# The helper is a small always-on daemon; keep its binary tidy like reims-ctl's.
+lto = true

@@ -1,0 +1,4 @@
+# reims-wifi-radio's own, empty like reims-ctl's: the repository root's bans (architecture
+# 17.4) are the library's, whose threads, locks and clocks come from its platform. The
+# helper links nothing of the library; a poll loop and a deadline are all the clock it
+# has ever wanted.
