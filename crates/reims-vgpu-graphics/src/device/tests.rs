@@ -1276,28 +1276,102 @@ fn unknown_and_short_commands_are_answered() {
 
 /// The refreshes' times keep to their grid, a period apart from the first, as a panel's vblanks
 /// do: a thread that wakes late for a tick still stamps the tick's time, and one held over
-/// periods skips to the grid's last tick before now, then goes on a period at a time
+/// periods skips to the grid's last tick not after now, then goes on a period at a time; the grid
+/// counts every tick it moves on by, skipped or not, as a panel's vblank counter counts them
 #[test]
 fn refresh_times_keep_to_their_grid_under_a_late_wake() {
     const PERIOD: u64 = 8_333_333;
     let start = 1_000_000_000;
     let mut grid = super::RefreshGrid::new(start);
     // On time: the thread asks before the tick, and sleeps to it.
-    assert_eq!(grid.next(PERIOD, start + 10), start + PERIOD);
+    assert_eq!(grid.advance(PERIOD, start + 10), (start + PERIOD, 1));
     // Asked 400 us after that tick (it woke late, and the refresh took its time): the next is
     // still a period after the tick, not after the wake.
     assert_eq!(
-        grid.next(PERIOD, start + PERIOD + 400_000),
-        start + 2 * PERIOD
+        grid.advance(PERIOD, start + PERIOD + 400_000),
+        (start + 2 * PERIOD, 1)
     );
-    // Held 2.5 periods past the tick it slept to: no burst, the grid's last tick before now.
+    // Held 2.5 periods past the tick it slept to: no burst, the grid's last tick before now,
+    // and the ticks at 3 and 4 periods both count.
     let now = start + 2 * PERIOD + 5 * PERIOD / 2;
-    assert_eq!(grid.next(PERIOD, now), start + 4 * PERIOD);
-    assert_eq!(grid.next(PERIOD, now + 1), start + 5 * PERIOD);
-    // A new mode's period runs from the last tick.
+    assert_eq!(grid.advance(PERIOD, now), (start + 4 * PERIOD, 2));
+    assert_eq!(grid.advance(PERIOD, now + 1), (start + 5 * PERIOD, 1));
+    // A new mode's period runs from the last tick, and its ticks count in that period.
     assert_eq!(
-        grid.next(2 * PERIOD, start + 5 * PERIOD),
-        start + 7 * PERIOD
+        grid.advance(2 * PERIOD, start + 5 * PERIOD),
+        (start + 7 * PERIOD, 1)
+    );
+    // Asked exactly on a tick past the next: that tick is the grid's, and both count.
+    assert_eq!(
+        grid.advance(2 * PERIOD, start + 11 * PERIOD),
+        (start + 11 * PERIOD, 2)
+    );
+}
+
+/// A refresh after skipped ticks moves `VBLANK`'s count on by every tick, so the guest's period
+/// (time over count between two `VBLANK`s) stays the display's, not a multiple of it
+#[test]
+fn a_vblank_after_skipped_ticks_counts_each() {
+    let mut rig = Rig::new();
+    rig.start();
+    rig.send(scanout(16, 4, 128, RGFX_ALLOCATIONS_OFFSET));
+    rig.complete();
+    let s = rig.send(vblank(1));
+    assert_eq!(rig.complete(), (s, RGFX_STATUS_OK));
+    rig.told();
+    rig.device.shared.refresh_ticks(0, 1000, 1);
+    let first = RgfxVblank::read_from_bytes(&rig.event().unwrap())
+        .unwrap()
+        .count;
+    rig.device.shared.refresh_ticks(0, 4000, 3);
+    let v = RgfxVblank::read_from_bytes(&rig.event().unwrap()).unwrap();
+    assert_eq!((v.count.wrapping_sub(first), v.host_time_ns), (3, 4000));
+}
+
+/// The refresh thread's step (`Shared::refresh_on_grid`) hands its grid's ticks to the refresh:
+/// asked three and a half periods after the grid's last tick, it refreshes once, stamped with the
+/// grid's last tick not after the ask, and that one `VBLANK`'s count moves on by the three ticks
+/// the grid passed; asked before the next tick, it waits to it, and the count moves on by one
+#[test]
+fn a_refresh_three_periods_late_is_one_vblank_counting_three_ticks() {
+    const PERIOD: u64 = 16_666_667;
+    let mut rig = Rig::new();
+    rig.start();
+    rig.send(scanout(16, 4, 128, RGFX_ALLOCATIONS_OFFSET));
+    rig.complete();
+    let s = rig.send(vblank(1));
+    assert_eq!(rig.complete(), (s, RGFX_STATUS_OK));
+    rig.told();
+    let shared = Arc::clone(&rig.device.shared);
+    let start = 1_000_000_000;
+    let mut grid = super::RefreshGrid::new(start);
+    let mut waits = Vec::new();
+    let mut wait = |tick: u64| {
+        waits.push(tick);
+        true
+    };
+    let mut refresh = |now| shared.refresh_on_grid(0, &mut grid, PERIOD, now, &mut wait);
+    assert!(refresh(start + 10));
+    let first = RgfxVblank::read_from_bytes(&rig.event().unwrap()).unwrap();
+    assert_eq!(first.host_time_ns, start + PERIOD);
+    // Three and a half periods after that tick: the ticks at 2, 3 and 4 periods have passed.
+    let late = start + PERIOD + 7 * PERIOD / 2;
+    assert!(refresh(late));
+    let v = RgfxVblank::read_from_bytes(&rig.event().unwrap()).unwrap();
+    assert_eq!(
+        (v.count.wrapping_sub(first.count), v.host_time_ns),
+        (3, start + 4 * PERIOD)
+    );
+    assert!(rig.quiet_for(5), "one VBLANK for the three ticks");
+    assert!(refresh(late + 10));
+    let w = RgfxVblank::read_from_bytes(&rig.event().unwrap()).unwrap();
+    assert_eq!(
+        (w.count.wrapping_sub(v.count), w.host_time_ns),
+        (1, start + 5 * PERIOD)
+    );
+    assert_eq!(
+        waits,
+        [start + PERIOD, start + 4 * PERIOD, start + 5 * PERIOD]
     );
 }
 

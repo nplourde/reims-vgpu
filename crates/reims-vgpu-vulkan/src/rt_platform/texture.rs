@@ -306,8 +306,15 @@ pub struct RtTexture {
     /// (`super::copied`); unset for any other.
     copied: OnceLock<Arc<Copied>>,
     /// The buffer it lies over and which bytes of it, and a view's of one: what the recorder
-    /// writes for it ([`crate::recorder`]); unset for any other.
+    /// writes for it ([`crate::recorder`]), what a lost device's tables give as its range
+    /// (`super::fault`), and the bytes of a copy a command buffer's use of it syncs
+    /// (`super::copied`'s `Used::texture`); unset for any other.
     over: OnceLock<(Weak<RtBuffer>, Range<u64>)>,
+    /// Set where it is rt's texture over both planes of the surface a buffer stands for
+    /// (`RtBuffer::ycbcr_texture`), and a view's of one: `over` names plane 0's bytes alone, and
+    /// a command buffer's use of it syncs every byte of the buffer in a copy (`super::copied`'s
+    /// `Used::texture`); unset for any other.
+    two_plane: OnceLock<()>,
     /// The buffer of the platform's own it lies over, a device-placed texture buffer's
     /// ([`make_texture_buffer`]), and a view's of one: held, so it goes with the last of them;
     /// unset for any other.
@@ -469,7 +476,8 @@ impl RtTexture {
     }
 
     /// The buffer it lies over and which bytes of it, where it lies over one, a view's of one
-    /// among them: what the recorder writes for it ([`crate::recorder`]).
+    /// among them: what the recorder writes for it ([`crate::recorder`]), and what a lost
+    /// device's tables and a copy's syncs read (`super::fault`, `super::copied`).
     pub(crate) fn over(&self) -> Option<&(Weak<RtBuffer>, Range<u64>)> {
         self.over.get()
     }
@@ -482,6 +490,18 @@ impl RtTexture {
     /// Notes that it lies over `bytes` of `buffer`: once, as the buffers' piece makes it.
     pub(super) fn set_over(&self, buffer: Weak<RtBuffer>, bytes: Range<u64>) {
         let _ = self.over.set((buffer, bytes));
+    }
+
+    /// Notes that it is rt's texture over both planes of the surface a buffer stands for
+    /// (`RtBuffer::ycbcr_texture`): once, as the buffers' piece makes it.
+    pub(super) fn set_two_plane(&self) {
+        let _ = self.two_plane.set(());
+    }
+
+    /// Whether it is rt's texture over both planes of the surface a buffer stands for, or a view
+    /// of one.
+    pub(super) fn is_two_plane(&self) -> bool {
+        self.two_plane.get().is_some()
     }
 
     /// The host's read-back (`reims_vgpu`'s `ApiPlatform::read_pixels`): the whole of level 0 and
@@ -630,6 +650,7 @@ impl RtObj<RtTexture> {
             tiled: self.tiled.clone(),
             copied: self.copied.clone(),
             over: self.over.clone(),
+            two_plane: self.two_plane.clone(),
             held: match self.held.get() {
                 Some(buffer) => OnceLock::from(buffer.clone_ref()),
                 None => OnceLock::new(),
@@ -994,6 +1015,7 @@ fn answered(
         tiled: OnceLock::new(),
         copied: OnceLock::new(),
         over: OnceLock::new(),
+        two_plane: OnceLock::new(),
         held: OnceLock::new(),
     })
 }
@@ -1060,6 +1082,7 @@ pub(super) fn drawable(
         tiled: OnceLock::new(),
         copied: OnceLock::new(),
         over: OnceLock::new(),
+        two_plane: OnceLock::new(),
         held: OnceLock::new(),
     });
     super::fault::name_role_texture(&drawable, super::fault::Role::SwapchainImage);

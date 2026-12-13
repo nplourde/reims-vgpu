@@ -1062,6 +1062,7 @@ pub(crate) mod tests {
                 q35: Some(Q35 {
                     opencore: "opencore.qcow2".into(),
                     opencore_format: ImageFormat::Qcow2,
+                    opencore_kept: None,
                     firmware_code: "OVMF_CODE.fd".into(),
                     firmware_vars: "OVMF_VARS.fd".into(),
                     installer: None,
@@ -1194,6 +1195,44 @@ pub(crate) mod tests {
             .chain(&rest[ports + 4..])
             .map(|s| s.to_string())
             .collect()
+    }
+
+    /// A VM whose settings name a QEMU, accelerator, CPU, option ROM or kept OpenCore image of its
+    /// own, as a reims-ctl of 2026-12-11 wrote them ([`crate::vm::RETIRED_PER_VM`]), runs with the
+    /// command line of the same VM naming none, on a Linux host and on a Windows one.
+    #[test]
+    fn a_vms_retired_settings_leave_its_command_line_as_it_is() {
+        let env = crate::testenv::Env::new("qemu-retired");
+        let mut vm = q35_vm();
+        vm.dir = env.root.join("t");
+        std::fs::create_dir_all(&vm.dir).unwrap();
+        vm.save().unwrap();
+        let plain = Vm::load(&vm.dir).unwrap();
+        let file = vm.dir.join(CONFIG_FILE);
+        let text = std::fs::read_to_string(&file).unwrap().replacen(
+            "[q35]\n",
+            "[q35]\naccel = \"whpx,hyperv=off\"\ncpu = \"Haswell-noTSX,stepping=3,enforce\"\n\
+             graphics_rom = \"D:/prebuilt/ReimsGraphics.rom\"\nkeep_opencore = true\n",
+            1,
+        );
+        assert!(text.contains("keep_opencore"), "{text}");
+        std::fs::write(
+            &file,
+            format!("qemu = \"D:/qemu/qemu-system-x86_64.exe\"\n{text}"),
+        )
+        .unwrap();
+        let retired = Vm::load(&vm.dir).unwrap();
+        let windows = Host {
+            os: Os::Windows,
+            arch: Arch::X86_64,
+        };
+        for host in [linux(), windows] {
+            assert_eq!(
+                invocation(&retired, &ctx(host)).unwrap().args,
+                invocation(&plain, &ctx(host)).unwrap().args,
+                "{host:?}"
+            );
+        }
     }
 
     /// An arm64 VM on an x86-64 Linux host: vmapple under TCG, a thread for each vCPU, in memfd

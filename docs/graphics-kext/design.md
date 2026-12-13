@@ -3483,13 +3483,21 @@ longest a release's answer waited for its let-go
 views included (`views-let-go-held-most-kib`). The guest bounds them: the kext
 keeps at most 256 releases unanswered, so a guest that releases without limit
 while the worker is stalled has its answers held. The age's look, on its own
-thread, waits for room and for the deferred releases instead
-(`views-let-go-bound-waits-jobs`, `views-let-go-bound-waits-bytes`). Nothing
-on ring 0's thread waits for the worker. A mapping's teardown never waits
+thread, hands the cache's views it lets go of over in pieces instead, at most
+32 views and 128 MiB each, an eighth of the bound, each taken out of the cache
+only as it goes: before each piece it waits until the piece before it and the
+teardowns that piece handed over are gone, and until the piece and a teardown
+a view fit within the bound beside what is held, with no release deferred
+(`views-let-go-bound-waits-jobs`, `views-let-go-bound-waits-bytes` count the
+waits at the bound). So the host's age puts one piece in flight at most and
+never fills the bound a guest's release meets by itself; the views not yet
+handed over wait in the cache. Nothing on ring 0's thread waits for the
+worker. A mapping's teardown never waits
 there, as it is handed over where a view's last hold goes, inside a release of
 the platform's or on the worker's own threads: one a view, of at most the
 kext's 16,384 blocks and the cache's views within its bound (1 GiB of guest
-pages), and on Linux within the views' mappings budget. Nor does a destroy's buffer, which holds no view's bytes of
+pages), the age's a piece at a time, and on Linux within the views' mappings
+budget. Nor does a destroy's buffer, which holds no view's bytes of
 its own. The one order this moves: a `SURFACE_PAGES` of another block no
 longer waits behind a release's let-go, nor for ring 0 to hand a release over,
 so a new view may be mapped beside an old view of the same pages waiting to
@@ -4101,8 +4109,9 @@ the guest moves the scanout or changes its size, so no copy is made on the way
 to the window, and no other page of the region is pinned for it. While vblank is
 enabled, the host sends `VBLANK` at each refresh of the window's screen. A
 `VBLANK` the control completion ring has no room for is dropped, and the next
-carries the count; the host counts each dropped one (`vblank-dropped`), each
-spell of that ring with no room (`control-ring-full`), and each post onto it
+carries the count, which numbers the ticks of the display's grid ("Refresh
+times"); the host counts each dropped one (`vblank-dropped`), each spell of that
+ring with no room (`control-ring-full`), and each post onto it
 that waited for room (`control-ring-post-waited`) in its degradation counts,
 and logs the first of each kind. An answer the host gives off the control
 thread waits for no room on it: a present's at its refresh, a close's or a
@@ -4216,9 +4225,20 @@ is set, for a WindowServer that reads it mid-change
 device no longer shows it.
 
 **Refresh times.** The host stamps each `VBLANK` with its refresh's time on
-the display's grid, a period after the one before, on its monotonic clock. That
-clock runs at the counter's own rate, as the guest's does (an x86-64 guest's
-`mach_absolute_time` counts its TSC, an arm64 guest's counter is the host's):
+the display's grid, a period after the one before, on its monotonic clock, and
+its count numbers the grid's ticks. Where the host's refresh thread is held past
+a tick, its next refresh comes at the grid's last tick before the thread woke,
+with no burst of the ticks it passed, and the count moves on by each of them
+(`Shared::refresh_ticks` in `reims-vgpu-graphics`). The count moves at
+every refresh, `VBLANK` on or off, and the next `VBLANK` carries the count of
+one dropped for want of room. It stands while an unplugged display's refreshes
+wait for its wake, after which the display's grid starts again, and while the
+device is quiesced for a save, which raises no `VBLANK`. Between those, two
+`VBLANK`s at one rate lie as many periods apart as their counts, and the kext
+takes the display's period from the two (`RgfxVblankClock.hpp`). The host's
+monotonic clock runs at the counter's own rate, as the guest's does (an x86-64
+guest's `mach_absolute_time` counts its TSC, an arm64 guest's counter is the
+host's):
 `CLOCK_MONOTONIC_RAW` on Linux and macOS, whose `CLOCK_MONOTONIC` NTP
 disciplines (+45.1 ppm on one Ryzen 7 7840HS host, -30.1 ppm on another,
 +3.9 ppm on the M3 Max, measured 2026-11-15), and the performance counter on
@@ -4544,7 +4564,7 @@ display has its own:
   `DISPLAY_CHANGED` of display i. Without windows every display offers
   1920 × 1080 at 60 Hz first;
 - **`VBLANK`s**, while the guest has them on for it, at each refresh of its
-  window's screen, or at the rate the guest set for it (`SET_DISPLAY_RATE`), stamped on a grid of its own and counted from 0 at a reset;
+  window's screen, or at the rate the guest set for it (`SET_DISPLAY_RATE`), stamped on a grid of its own, their count numbering its ticks from 0 at a reset ("Refresh times");
   one dropped for want of room counts as `vblank-dropped`, as now;
 - **presents and colour**: `PRESENT_SURFACE` and `DISPLAY_COLOR` of display i
   show and colour display i alone, and a present is answered at the refresh of
@@ -6587,10 +6607,17 @@ Where the host's GPU cannot import the pages as they are, the rt platform
 copies an unchanging block's pages into its copy once, as the view is made,
 and never compares them: it writes the whole copy again from the pages only at
 the completion of a command buffer that can write it, which drops the GPU's
-writes (`crates/reims-vgpu-vulkan/src/rt_platform/copied.rs`). A copy of any
-other read-only block has no base either: the whole of its pages is written
-into it at each commit that uses it, with no compare, which drops the GPU's
-writes there.
+writes (`crates/reims-vgpu-vulkan/src/rt_platform/copied.rs`), whatever bytes
+its uses reach. A copy of any other read-only block has no base either, and is
+written from its pages with no compare: whole at a commit whose uses can write
+it, at each commit that uses it while such a command buffer is in flight, and
+at the first one after the last of them completed; at any other commit, only
+the 4 KiB chunks its uses reach (`copied.rs`, "Writes dropped" and "By the
+bytes each use reaches"): the bytes a blit reads, every byte of a buffer read
+as indices, indirect arguments or tessellation factors or declared for reading
+alone, and the bytes a texture over a buffer lies over where nothing writes
+it. Either way the GPU's writes there are dropped: the chunks a command buffer
+reaches hold the pages' bytes.
 
 Memory that is neither takes a read-only block, as before, with why not in
 `PagesBlock`'s third input from bit 8 (`kRgfxPagesWhyShift`), which the kext
@@ -6825,13 +6852,23 @@ An escaped buffer over pages the process maps read-only lies over a copy of
 its pages on Linux and Windows, and the GPU may then read the copy through
 memory, with no binding naming it, after the CPU changed the pages. Metal
 requires such a reach to be made resident by the encoder (`useResource:usage:`),
-which names the buffer as a use, and the Vulkan platform's runtime brings every
-copy a command buffer's uses name up to date at its commit, and every copy where
-its work may reach memory no use names. So the host adds nothing to the commit:
-it keeps each process's count of its live escaped copies and counts each command
-buffer begun of a process that holds one (`escaped-copy-commits`). A test holds
-the runtime's copy in: a kernel that reads such a copy only through its address,
-made resident, reads the CPU's new bytes.
+which names the buffer as a use, and the Vulkan platform brings every copy a
+command buffer's uses name up to date at its commit. It also brings up to date
+each of the process's escaped copies at each commit whose commands may reach
+memory no binding names (metal2vulkan-runtime's `reads_unbound` and
+`writes_unbound`): as a read where they may only read such memory, as a write,
+its GPU writes merged back or dropped, where they may write it, and declared to
+the runtime either way, so it flushes the copy's block where the device's
+Shared memory is not host-coherent. A commit whose commands reach their
+bound slots alone syncs none of them (the Vulkan crate's
+`rt_platform/copied.rs`, "And for every command buffer of its process once it
+escaped" and "Declared to rt"). The host keeps each process's count of its
+live escaped copies and counts each command buffer begun of a process that
+holds one (`escaped-copy-commits`). The Vulkan crate's tests hold the gate
+(`an_escaped_copy_no_encoder_names_is_synced_at_its_process_s_commits_on_vulkan`
+and `an_escaped_copy_is_declared_to_rt_at_the_commit_that_syncs_it_on_vulkan`):
+a plain blit syncs none, a kernel that may only read through an address syncs
+them as reads, and a pass that may write through one syncs them both ways.
 
 **Each pages block's view is one import.** The host imports each pages block's
 view once, as a buffer over the whole view that the block's `BUFFER_OVER_PAGES`

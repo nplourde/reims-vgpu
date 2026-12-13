@@ -1211,7 +1211,8 @@ pub fn trim_aux(vm: &Vm) -> Result<()> {
 }
 
 /// The invocation `start` would run, with QEMU's real path where it is installed, of the VM as
-/// the start runs it ([`as_started`]). Refused, as `start` is, where this reims-ctl was updated
+/// the start runs it ([`as_started`]); with `headless`, as `start --headless` runs it
+/// ([`Ctx::headless`]). Refused, as `start` is, where this reims-ctl was updated
 /// since it started: the command would give the installed QEMU this build's option ROM
 /// ([`crate::update::refuse_replaced`]).
 ///
@@ -1220,7 +1221,7 @@ pub fn trim_aux(vm: &Vm) -> Result<()> {
 /// and an arm64 VM's trimmed auxiliary storage where it has none ([`trim_aux`]). A VM whose
 /// `aux.img` can't be trimmed still has its command, as one whose QEMU isn't installed does; its
 /// start says why.
-pub fn invocation_for_print(vm: &Vm, host: Host) -> Result<Invocation> {
+pub fn invocation_for_print(vm: &Vm, host: Host, headless: bool) -> Result<Invocation> {
     crate::update::refuse_replaced()?;
     let _ = trim_aux(vm);
     let vm = &as_started(vm, host, &crate::gpu::probes);
@@ -1259,7 +1260,7 @@ pub fn invocation_for_print(vm: &Vm, host: Host) -> Result<Invocation> {
             }),
         }
     });
-    qemu::invocation(vm, &ctx)
+    qemu::invocation(vm, &Ctx { headless, ..ctx })
 }
 
 /// `vm` as its start runs it, with what the start changes first, which only the start saves in
@@ -1381,15 +1382,21 @@ fn private_dir(d: &Path) -> Result<()> {
 /// What a start of a stopped VM does to its settings and OpenCore image first, before [`start`]:
 /// an update's change that waited while it ran ([`crate::migrate::at_start`]); the move of its
 /// disk from SATA to NVMe, for a VM whose settings name no controller ([`move_to_nvme`]); then a
-/// new image
-/// ([`crate::opencore::renew`]) for one on another device whose image loads reims-vgpu's guest kexts, as an image made for
-/// reims-vgpu does after a change of graphics, without them; and for one on reims-vgpu whose
-/// image holds other builds of them, or an older set of reims-vgpu's own kexts, as one an older
-/// reims-ctl made does after an update (one made before 11-08 lacks Graft), with this
-/// reims-ctl's ([`crate::opencore::older_guest_kexts`]). An image that lists none of reims-vgpu's
-/// kexts is warned of instead (`warnings`): the image may be one the user gave, whose own kexts,
-/// patches and settings a new one would not carry over. Notes go to `progress`, the new image's
-/// with what the kexts left in the guest; warnings are returned, for a start that still runs.
+/// renewal of its image ([`crate::opencore::renew_keeping`]): for one on another device whose
+/// image loads reims-vgpu's guest kexts, as an image made for reims-vgpu does after a change of
+/// graphics, a new one without them; and for one on reims-vgpu whose image holds other builds of
+/// them, or an older set of reims-vgpu's own kexts, as one an older reims-ctl made does after an
+/// update (one made before 11-08 lacks Graft), this reims-ctl's
+/// ([`crate::opencore::older_guest_kexts`]): a raw image of the user's own that loads them in
+/// order keeps everything else, and any other is made new, the old one kept: one in the VM's
+/// directory there as [`crate::opencore::OLD_IMAGE`] or [`crate::opencore::OLD_QCOW2`], by its
+/// format, and one elsewhere where it is. An image that lists none of
+/// reims-vgpu's kexts is warned of instead (`warnings`): the image may be one the user gave, whose
+/// own kexts, patches and settings a new one would not carry over. Notes go to `progress`, the
+/// new image's with what the kexts left in the guest; warnings are returned, for a start that
+/// still runs. A renewal refused where it would lose the old image
+/// ([`crate::opencore::KeepsImage`]) is warned of with what to move, and no word of
+/// update-opencore, which makes the image new keeping no old one.
 pub fn prepare(vm: &mut Vm, progress: &mut dyn FnMut(&str)) -> Vec<String> {
     let mut w = Vec::new();
     // A reims-ctl updated since it started would make the image again with its own build's
@@ -1412,8 +1419,13 @@ pub fn prepare(vm: &mut Vm, progress: &mut dyn FnMut(&str)) -> Vec<String> {
             "its OpenCore image loads reims-vgpu's macOS drivers, which {graphics} has no use \
              for: making it a new one without them, presenting the same Mac"
         ));
-        match crate::opencore::renew(vm, None, progress) {
+        match crate::opencore::renew_keeping(vm, None, progress) {
             Ok(s) => progress(s.strip_prefix(&format!("{name}: ")).unwrap_or(&s)),
+            Err(e) if e.is::<crate::opencore::KeepsImage>() => w.push(format!(
+                "{name}'s OpenCore image loads reims-vgpu's macOS drivers, which {graphics} has \
+                 no use for, and a new one without them isn't made: {e:#}; its next start then \
+                 makes it"
+            )),
             Err(e) => {
                 let first = crate::reims_util::before_update_opencore(
                     crate::reims_util::stale_note().as_deref(),
@@ -1436,18 +1448,23 @@ pub fn prepare(vm: &mut Vm, progress: &mut dyn FnMut(&str)) -> Vec<String> {
             ),
         };
         progress(&format!(
-            "its OpenCore image holds {holds}: making it a new one with this reims-ctl's, \
-             presenting the same Mac"
+            "its OpenCore image holds {holds}: replacing them with this reims-ctl's, presenting \
+             the same Mac"
         ));
-        match crate::opencore::renew(vm, None, progress) {
+        match crate::opencore::renew_keeping(vm, None, progress) {
             Ok(s) => progress(s.strip_prefix(&format!("{name}: ")).unwrap_or(&s)),
+            Err(e) if e.is::<crate::opencore::KeepsImage>() => w.push(format!(
+                "{name}'s OpenCore image holds {holds}, and this reims-ctl's don't replace them: \
+                 {e:#}; its next start then makes it a new image with them"
+            )),
             Err(e) => {
                 let first = crate::reims_util::before_update_opencore(
                     crate::reims_util::stale_note().as_deref(),
                 );
                 w.push(format!(
-                    "{name}'s OpenCore image holds {holds}, and a new one with this reims-ctl's \
-                     couldn't be made ({e:#}): {first}reims-ctl update-opencore {name} makes it"
+                    "{name}'s OpenCore image holds {holds}, and this reims-ctl's couldn't \
+                     replace them ({e:#}): {first}reims-ctl update-opencore {name} makes it a new \
+                     image with them"
                 ))
             }
         }
@@ -1880,6 +1897,52 @@ fn refind_gpu(
     vm.save()
 }
 
+/// What a frontend gives one start alone: QEMU arguments and environment that add to the VM's
+/// own in memory and are never saved. [`start`] applies them after its GPU's driver is found,
+/// where [`refind_gpu`] may save the settings; `command` applies them before printing.
+#[derive(Debug, Default)]
+pub struct StartExtras {
+    args: Vec<String>,
+    /// KEY=VALUE sets one for the run; KEY= drops the VM's own KEY for the run and unsets
+    /// nothing: QEMU still gets a KEY reims-ctl sets or inherits
+    env: Vec<(String, Option<String>)>,
+}
+
+impl StartExtras {
+    /// Reads `--extra-args` (one shell-quoted string) and `--env` before `prepare` runs, so a
+    /// typo is refused before the start's side effects.
+    pub fn parse(extra_args: Option<&str>, env: &[String]) -> Result<Self> {
+        let args = match extra_args {
+            Some(x) => crate::vm::split_args(x, "--extra-args")?,
+            None => Vec::new(),
+        };
+        let mut entries = Vec::new();
+        for kv in env {
+            let (k, v) = kv
+                .split_once('=')
+                .with_context(|| format!("--env takes KEY=VALUE, not {kv:?}"))?;
+            crate::vm::check_env_name(k)?;
+            entries.push((k.to_string(), (!v.is_empty()).then(|| v.to_string())));
+        }
+        Ok(Self { args, env: entries })
+    }
+
+    /// Adds the arguments and environment to `c` in memory.
+    pub fn apply(&self, c: &mut crate::vm::VmConfig) {
+        c.extra_args.extend(self.args.iter().cloned());
+        for (k, v) in &self.env {
+            match v {
+                Some(v) => {
+                    c.extra_env.insert(k.clone(), v.clone());
+                }
+                None => {
+                    c.extra_env.remove(k);
+                }
+            }
+        }
+    }
+}
+
 /// Starts the VM, and returns QEMU's pid once QMP answers; headless, with no window, where
 /// `headless` ([`Ctx::headless`]). A start Windows refused the VM's RAM runs once more after a
 /// wait ([`retry_after`]), telling `progress`.
@@ -1887,6 +1950,7 @@ pub fn start(
     vm: &Vm,
     host: Host,
     headless: bool,
+    extras: &StartExtras,
     progress: &mut dyn FnMut(&str),
 ) -> Result<Started> {
     // An interface left open across an update would give the VM its own build's kexts and ROM,
@@ -1907,6 +1971,9 @@ pub fn start(
     // Its GPU's driver where the host has it now, saved where it moved.
     let mut found = vm.clone();
     refind_gpu(&mut found, host, &crate::gpu::probes, progress)?;
+    // The frontend's own arguments and environment, for this start alone: after the GPU's
+    // move above is saved, so no save a start makes can carry them into vm.toml.
+    extras.apply(&mut found.config);
     let vm = &found;
     if vm.config.profile == Profile::VmappleArm64 {
         crate::ambrosia::image()?;
@@ -4116,7 +4183,13 @@ mod tests {
         reg.save().unwrap();
         // a runs.
         let mut qemu = test_qemu(&vms[0].pidfile(), 30);
-        let r = start(&vms[1], Host::current(), false, &mut |_| {});
+        let r = start(
+            &vms[1],
+            Host::current(),
+            false,
+            &StartExtras::default(),
+            &mut |_| {},
+        );
         let _ = qemu.kill();
         let _ = qemu.wait();
         let e = format!("{:#}", r.unwrap_err());
@@ -5340,7 +5413,7 @@ mod tests {
             os: Os::Linux,
             arch: crate::host::Arch::X86_64,
         };
-        let e = start(&fresh, linux, true, &mut |_| {}).unwrap_err();
+        let e = start(&fresh, linux, true, &StartExtras::default(), &mut |_| {}).unwrap_err();
         assert!(format!("{e:#}").contains("is missing"), "{e:#}");
         let q = Vm::load(&fresh.dir).unwrap().config.q35.unwrap();
         assert_eq!(q.disk_controller, Some(DiskController::Nvme));
@@ -5399,7 +5472,7 @@ mod tests {
         };
         let trimmed = vm.aux_trimmed();
         assert!(!trimmed.exists());
-        let inv = invocation_for_print(&vm, mac).unwrap();
+        let inv = invocation_for_print(&vm, mac, false).unwrap();
         let pflash = format!(
             "file={},if=pflash,format=raw",
             qemu::opt(&trimmed.to_string_lossy())
@@ -5407,7 +5480,7 @@ mod tests {
         assert!(inv.args.contains(&pflash), "{:?}", inv.args);
         assert_eq!(std::fs::read(&trimmed).unwrap(), &aux[AUX_HEADER..]);
         std::fs::write(&trimmed, b"nvram").unwrap();
-        invocation_for_print(&vm, mac).unwrap();
+        invocation_for_print(&vm, mac, false).unwrap();
         assert_eq!(std::fs::read(&trimmed).unwrap(), b"nvram");
     }
 
@@ -5432,7 +5505,7 @@ mod tests {
             arch: crate::host::Arch::X86_64,
         };
         let disk_devices = |vm: &Vm| -> Vec<String> {
-            let a = invocation_for_print(vm, linux).unwrap().args;
+            let a = invocation_for_print(vm, linux, false).unwrap().args;
             (a.iter())
                 .filter(|x| x.contains("drive=disk") || x.contains("drive=hostdisk"))
                 .cloned()
@@ -5447,7 +5520,7 @@ mod tests {
                 "ide-hd,bus=sata.3,drive=hostdisk2",
             ]
         );
-        let comment = crate::cli::script_comment(&vm);
+        let comment = crate::cli::script_comment(&vm, false);
         assert!(
             comment.contains("reims-ctl start moves the disk from SATA to NVMe"),
             "{comment}"
@@ -5457,7 +5530,7 @@ mod tests {
         let mut started = Vm::load(&vm.dir).unwrap();
         assert_eq!(moved_lines(&mut started).len(), 1);
         assert_eq!(disk_devices(&started), disk_devices(&vm));
-        assert!(!crate::cli::script_comment(&started).contains("NVMe"));
+        assert!(!crate::cli::script_comment(&started, false).contains("NVMe"));
         // With an installer attached, the disk stays on SATA, port 3, and the third disk on 5.
         vm.config.q35.as_mut().unwrap().installer = Some("/isos/BaseSystem.img".into());
         assert_eq!(
@@ -5469,6 +5542,6 @@ mod tests {
                 "ide-hd,bus=sata.5,drive=hostdisk2",
             ]
         );
-        assert!(!crate::cli::script_comment(&vm).contains("NVMe"));
+        assert!(!crate::cli::script_comment(&vm, false).contains("NVMe"));
     }
 }
