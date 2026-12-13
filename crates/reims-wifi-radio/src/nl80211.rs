@@ -12,16 +12,19 @@ use anyhow::{Context, Result, bail};
 use std::os::unix::io::RawFd;
 
 // Netlink / generic netlink constants (linux/netlink.h).
-const AF_NETLINK: i32 = 43;
-const NETLINK_GENERIC: i32 = 17;
+// libc carries both: AF_NETLINK is 16, and NETLINK_GENERIC is 16 too, a coincidence that
+// hand-written copies of them get wrong.
+const AF_NETLINK: i32 = libc::AF_NETLINK;
+const NETLINK_GENERIC: i32 = 16; // linux/netlink.h, where libc has no name for it
 const NLM_F_REQUEST: u16 = 0x01;
 const NLM_F_ACK: u16 = 0x04;
 const NLMSG_ERROR: u16 = 2;
 const NLMSG_DONE: u16 = 3;
 const GENL_ID_CTRL: u16 = 0x10;
 const CTRL_CMD_GETFAMILY: u8 = 3;
-const CTRL_ATTR_FAMILY_NAME: u16 = 1;
-const CTRL_ATTR_FAMILY_ID: u16 = 2;
+// linux/genetlink.h's enum ctrl_attr, counted from UNSPEC: ID is 1, NAME 2.
+const CTRL_ATTR_FAMILY_ID: u16 = 1;
+const CTRL_ATTR_FAMILY_NAME: u16 = 2;
 
 // nl80211 constants (linux/nl80211.h), only those this file sends.
 const NL80211_CMD_NEW_INTERFACE: u8 = 7;
@@ -77,7 +80,9 @@ impl Nl80211 {
         // through the controller family GENL_ID_CTRL.
         let mut attrs = Vec::new();
         attr_str(&mut attrs, CTRL_ATTR_FAMILY_NAME, "nl80211");
-        let body = me.xmit(GENL_ID_CTRL, CTRL_CMD_GETFAMILY, &attrs)?;
+        let body = me
+            .xmit(GENL_ID_CTRL, CTRL_CMD_GETFAMILY, &attrs)
+            .context("nl80211: resolve the family id")?;
         let mut r = body.get(4..).unwrap_or(&[]); // past the genlmsghdr
         me.family = 0;
         while let Some((ty, payload)) = next_attr(&mut r) {
@@ -224,28 +229,29 @@ fn align4(n: usize) -> usize {
 }
 
 fn attr_u32(v: &mut Vec<u8>, ty: u16, val: u32) {
-    v.extend_from_slice(&ty.to_le_bytes());
-    v.extend_from_slice(&8u16.to_le_bytes());
+    v.extend_from_slice(&8u16.to_le_bytes()); // struct rtattr: rta_len first,
+    v.extend_from_slice(&ty.to_le_bytes()); // then rta_type, as linux/netlink.h has them
     v.extend_from_slice(&val.to_le_bytes());
 }
 
 fn attr_str(v: &mut Vec<u8>, ty: u16, s: &str) {
     let len = (4 + s.len() + 1) as u16;
-    v.extend_from_slice(&ty.to_le_bytes());
     v.extend_from_slice(&len.to_le_bytes());
+    v.extend_from_slice(&ty.to_le_bytes());
     v.extend_from_slice(s.as_bytes());
     v.push(0);
     let pad = align4(s.len() + 1) - (s.len() + 1);
     v.resize(v.len() + pad, 0);
 }
 
-/// Splits one rtattr off the front of `r`, advancing it past the padding.
+/// Splits one rtattr off the front of `r`, advancing it past the padding. The kernel's
+/// own order: `rta_len` at 0, `rta_type` at 2.
 fn next_attr<'a>(r: &mut &'a [u8]) -> Option<(u16, &'a [u8])> {
     if r.len() < 4 {
         return None;
     }
-    let ty = u16::from_le_bytes([r[0], r[1]]);
-    let len = u16::from_le_bytes([r[2], r[3]]) as usize;
+    let len = u16::from_le_bytes([r[0], r[1]]) as usize;
+    let ty = u16::from_le_bytes([r[2], r[3]]);
     if len < 4 || len > r.len() {
         return None;
     }
@@ -270,4 +276,29 @@ fn next_nlmsg<'a>(r: &mut &'a [u8]) -> Option<(u16, u16, u32, &'a [u8])> {
     let body = &r[16..len];
     *r = &r[align4(len)..];
     Some((ty, flags, seq, body))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Netlink's `struct rtattr` is `rta_len` then `rta_type`, not the other way:
+    /// the kernel answers an attribute written the other way with EINVAL, and reads
+    /// its own replies back the same way.
+    #[test]
+    fn attrs_carry_len_before_type() {
+        let mut v = Vec::new();
+        attr_str(&mut v, 1, "nl80211");
+        assert_eq!(&v[0..4], &[12, 0, 1, 0]);
+        attr_u32(&mut v, 4, 7);
+        assert_eq!(&v[12..16], &[8, 0, 4, 0]);
+        let mut r: &[u8] = &v;
+        let (ty, payload) = next_attr(&mut r).unwrap();
+        assert_eq!(ty, 1);
+        assert_eq!(&payload[..7], b"nl80211");
+        let (ty, payload) = next_attr(&mut r).unwrap();
+        assert_eq!(ty, 4);
+        assert_eq!(payload, 7u32.to_le_bytes());
+        assert!(next_attr(&mut r).is_none());
+    }
 }
