@@ -137,6 +137,10 @@ fn main() -> Result<()> {
             poll_fd(listener.fd(), libc::POLLIN),
             poll_fd(monitor.fd(), libc::POLLIN),
         ];
+        // Snapshot, not a live check: an accept below sets `client` within this very
+        // iteration, and reading the live Option afterwards would index a `fds` that
+        // was built without the client slot.
+        let have_client = client.is_some();
         if let Some(c) = &client {
             fds.push(poll_fd(c.fd(), libc::POLLIN));
         }
@@ -150,7 +154,7 @@ fn main() -> Result<()> {
         }
         let ready = |i: usize| fds[i].revents & (libc::POLLIN | libc::POLLHUP) != 0;
 
-        if rc > 0 && ready(0) && client.is_none() {
+        if rc > 0 && ready(0) && !have_client {
             match listener.accept() {
                 Ok(conn) => {
                     println!("qemu connected");
@@ -195,7 +199,7 @@ fn main() -> Result<()> {
         }
 
         // Guest -> radio, and control.
-        if rc > 0 && client.is_some() && ready(2) {
+        if rc > 0 && have_client && ready(2) {
             let c = client.as_ref().unwrap();
             match c.recv(&mut msg_buf)? {
                 None => {
