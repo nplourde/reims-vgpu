@@ -19,12 +19,12 @@
 //! images with what an earlier reims-ctl wanted. reims-ctl says so where cargo's records show it
 //! ([`stale`]): `doctor` fails on it, and the first run of it in a process says it.
 //!
-//! An install builds it in an empty target directory: cargo 1.98.1 judges a git package's binary
-//! up to date across commits (measured 2026-10-13): from a target directory an earlier commit was
-//! built in, `cargo install --rev` of a later one installs the earlier commit's binary and records
-//! it as the later one's. cargo replaces a reims-util installed from another commit or from a
-//! path, and leaves one already at [`REV`] as it is, building nothing (measured 2026-10-26, cargo
-//! 1.98.1), so an install moves it to the pin and no further. The build takes 12 s on an M3 Max.
+//! An install builds it in an empty target directory and passes `--force`: cargo 1.98.1 judges a
+//! git package's binary up to date across commits (measured 2026-10-13), and across build
+//! environments too — installing from a container on another glibc over one from the old one
+//! builds nothing and leaves the incompatible binary (seen 2026-12-13, a rawhide-built
+//! reims-util surviving the switch to the bazzite45 container). `--force` rebuilds and replaces
+//! always; the build takes 12 s on an M3 Max.
 //!
 //! Installers go in the data directory's `installers`, shared by every VM: a VM uses an offline
 //! installer in place, and a raw copy of an online one, a DMG (create.rs). A download stopped
@@ -151,8 +151,10 @@ pub fn version(bin: &Path) -> Option<String> {
 
 /// Installs reims-util at [`REV`] with `cargo install`, into the bin directory it installed
 /// reims-ctl into, building afresh in the cache directory from `repo`, the reims-vgpu checkout,
-/// whose rust-toolchain.toml picks the toolchain. One from another commit or source is replaced,
-/// and one at [`REV`] is left as it is (the module doc).
+/// whose rust-toolchain.toml picks the toolchain. `--force`: without it cargo keeps an
+/// already-installed binary of the same commit, which is wrong after the build environment
+/// changes under it (a container on another glibc rebuilds nothing and leaves the old,
+/// incompatible binary in place).
 pub fn install(repo: &Path) -> Result<()> {
     let cargo = which(CARGO_FILE)
         .or_else(|| {
@@ -167,7 +169,7 @@ pub fn install(repo: &Path) -> Result<()> {
     let _ = std::fs::remove_dir_all(&target);
     let status = Command::new(&cargo)
         .args([
-            "install", "--locked", "--quiet", "--git", REPO, "--rev", REV,
+            "install", "--locked", "--force", "--quiet", "--git", REPO, "--rev", REV,
         ])
         .arg("reims-util")
         .env("CARGO_TARGET_DIR", &target)

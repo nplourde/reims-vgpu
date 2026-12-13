@@ -110,10 +110,14 @@ die() {
 # on_host COMMAND...: runs COMMAND on the host, from a distrobox (distrobox-host-exec) or a
 # toolbox (flatpak-spawn --host) as from the host itself.
 on_host() {
+  # From the home directory, which host and container share: distrobox-host-exec runs the
+  # command in the container's working directory on the host, and one only the container has,
+  # such as /run/host/..., where distrobox enter starts in a host directory, fails it with 127
+  # and no output (measured: distrobox 1.8.2.5, host-spawn 1.6.0).
   if [[ -n ${CONTAINER_ID:-} ]] && command -v distrobox-host-exec >/dev/null; then
-    distrobox-host-exec "$@"
+    (cd ~ && distrobox-host-exec "$@")
   elif [[ -f /run/.toolboxenv ]] && command -v flatpak-spawn >/dev/null; then
-    flatpak-spawn --host "$@"
+    (cd ~ && flatpak-spawn --host "$@")
   else
     "$@"
   fi
