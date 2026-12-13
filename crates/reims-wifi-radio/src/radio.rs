@@ -78,7 +78,9 @@ impl Monitor {
             .nl
             .new_interface(self.wiphy, &self.name, IFTYPE_MONITOR)?;
         nl80211::link_up(&self.name).context("bring the monitor up")?;
-        set_channel_iw(&self.name, channel)?;
+        self.nl
+            .set_channel_freq(self.wiphy, self.ifindex, chan_to_freq(channel) as u32)
+            .with_context(|| format!("pin {} to channel {channel}", self.name))?;
         self.channel = channel;
         self.frame_sock =
             frame_socket(self.ifindex).with_context(|| format!("frame socket on {}", self.name))?;
@@ -171,20 +173,6 @@ fn is_monitor(name: &str) -> bool {
     std::fs::read_to_string(format!("/sys/class/net/{name}/type"))
         .map(|t| t.trim() == "803")
         .unwrap_or(false)
-}
-
-/// `iw dev <name> set channel <n>`, the command the spikes verified. TODO: native
-/// netlink once the command number is verified against the running kernel the way this
-/// behavior has been.
-fn set_channel_iw(name: &str, channel: u16) -> Result<()> {
-    let rc = std::process::Command::new("iw")
-        .args(["dev", name, "set", "channel", &channel.to_string()])
-        .status()
-        .context("run iw(8)")?;
-    if !rc.success() {
-        bail!("iw dev {name} set channel {channel}: {rc}");
-    }
-    Ok(())
 }
 
 /// AF_PACKET raw on the monitor interface, bound to all protocols, as tcpdump and

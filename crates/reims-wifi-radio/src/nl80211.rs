@@ -2,11 +2,14 @@
 //! must own: resolve the nl80211 family, create a virtual interface, delete one.
 //!
 //! Everything else the helper does is plain sockets: the frame path is AF_PACKET on the
-//! monitor interface (which is what tcpdump and the spikes read), and the channel set is
-//! currently shelled out to `iw` in `radio.rs` because the spikes proved its behavior
-//! exactly (vif recreate + `iw ... set channel` while up) and no command number gets into
-//! this file that has not been verified against a running kernel. Replacing that child
-//! process with a verified native command is a TODO, not a gap.
+//! monitor interface (which is what tcpdump and the spikes read).
+//!
+//! No privileged step may shell out: the helper is meant to run with *file*
+//! capabilities, which the kernel does not carry across a fork+exec into `ip`(8) or
+//! `iw`, so link state and channel live here as netlink too. Every command number and
+//! attribute in this file was read off the running kernel's own uapi header with the C
+//! compiler (build container, kernel 7.3.6, 2026-12-14); the numbers differ from what
+//! any given memory of an older kernel says, and a wrong one is an EINVAL with no name.
 
 use anyhow::{Context, Result, bail};
 use std::os::unix::io::RawFd;
@@ -26,13 +29,16 @@ const CTRL_CMD_GETFAMILY: u8 = 3;
 const CTRL_ATTR_FAMILY_ID: u16 = 1;
 const CTRL_ATTR_FAMILY_NAME: u16 = 2;
 
-// nl80211 constants (linux/nl80211.h), only those this file sends.
+// nl80211 constants (linux/nl80211.h), only those this file sends; values from the
+// running kernel's header, per the module doc — not from memory.
 const NL80211_CMD_NEW_INTERFACE: u8 = 7;
 const NL80211_CMD_DEL_INTERFACE: u8 = 8;
-const NL80211_ATTR_IFINDEX: u16 = 2;
-const NL80211_ATTR_IFNAME: u16 = 3;
-const NL80211_ATTR_WPHYPHY: u16 = 4;
+const NL80211_CMD_SET_CHANNEL: u8 = 65;
+const NL80211_ATTR_WIPHY: u16 = 1;
+const NL80211_ATTR_IFINDEX: u16 = 3;
+const NL80211_ATTR_IFNAME: u16 = 4;
 const NL80211_ATTR_IFTYPE: u16 = 5;
+const NL80211_ATTR_WIPHY_FREQ: u16 = 38;
 /// `nl80211_iftype`: 3 is AP, 6 is monitor.
 pub const IFTYPE_AP: u32 = 3;
 pub const IFTYPE_MONITOR: u32 = 6;
@@ -101,7 +107,7 @@ impl Nl80211 {
     /// up, and set its channel while up (see `radio.rs`).
     pub fn new_interface(&mut self, wiphy: u32, name: &str, iftype: u32) -> Result<u32> {
         let mut attrs = Vec::new();
-        attr_u32(&mut attrs, NL80211_ATTR_WPHYPHY, wiphy);
+        attr_u32(&mut attrs, NL80211_ATTR_WIPHY, wiphy);
         attr_str(&mut attrs, NL80211_ATTR_IFNAME, name);
         attr_u32(&mut attrs, NL80211_ATTR_IFTYPE, iftype);
         self.xmit(self.family, NL80211_CMD_NEW_INTERFACE, &attrs)
@@ -126,6 +132,21 @@ impl Nl80211 {
         }
     }
 
+    /// Pins an interface to a frequency: `NL80211_CMD_SET_CHANNEL`, the same request
+    /// `iw dev <name> set channel <n>` makes — frequency only, no width attribute, so
+    /// the kernel picks 20 MHz, as bare `iw` does. The spike recipe around it (only
+    /// while up, and recreated rather than retuned, or the MT7921 goes deaf) is in
+    /// `radio.rs`.
+    pub fn set_channel_freq(&mut self, wiphy: u32, ifindex: u32, freq_mhz: u32) -> Result<()> {
+        let mut attrs = Vec::new();
+        attr_u32(&mut attrs, NL80211_ATTR_WIPHY, wiphy);
+        attr_u32(&mut attrs, NL80211_ATTR_IFINDEX, ifindex);
+        attr_u32(&mut attrs, NL80211_ATTR_WIPHY_FREQ, freq_mhz);
+        self.xmit(self.family, NL80211_CMD_SET_CHANNEL, &attrs)
+            .map(|_| ())
+            .with_context(|| format!("nl80211 SET_CHANNEL ifindex {ifindex} @ {freq_mhz} MHz"))
+    }
+
     /// One request with NLM_F_ACK: sends it, waits for the first reply of ours, and
     /// turns a netlink ERROR into an `io::Error`. `body` is the reply past the nlmsghdr;
     /// for an ACK it is empty.
@@ -148,35 +169,39 @@ impl Nl80211 {
         if sent < 0 {
             return Err(std::io::Error::last_os_error()).context("send(netlink)");
         }
+        read_reply(self.fd, seq)
+    }
+}
 
-        let mut buf = vec![0u8; 65536];
-        loop {
-            let n = unsafe { libc::recv(self.fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
-            if n < 0 {
-                return Err(std::io::Error::last_os_error()).context("recv(netlink)");
+/// Waits for the first netlink message bearing `seq` and turns a netlink ERROR into an
+/// `io::Error`. The body of a real reply, past the nlmsghdr, comes back; an ACK and a
+/// DONE are the empty body.
+fn read_reply(fd: RawFd, seq: u32) -> Result<Vec<u8>> {
+    let mut buf = vec![0u8; 65536];
+    loop {
+        let n = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
+        if n < 0 {
+            return Err(std::io::Error::last_os_error()).context("recv(netlink)");
+        }
+        let mut r = &buf[..n as usize];
+        while let Some((ty, _flags, msg_seq, body)) = next_nlmsg(&mut r) {
+            if msg_seq != seq {
+                continue; // someone else's, or a stale echo
             }
-            let mut r = &buf[..n as usize];
-            while let Some((ty, msg_flags, msg_seq, body)) = next_nlmsg(&mut r) {
-                if msg_seq != seq {
-                    continue; // someone else's, or a stale echo
-                }
-                match ty {
-                    NLMSG_ERROR => {
-                        // struct nlmsgerr { __s32 error; struct nlmsghdr msg; }: the
-                        // error code sits right past the netlink header.
-                        let err = i32::from_le_bytes(body[..4].try_into().unwrap());
-                        if err == 0 {
-                            return Ok(Vec::new()); // the ACK
-                        }
+            return match ty {
+                NLMSG_ERROR => {
+                    // struct nlmsgerr { __s32 error; struct nlmsghdr msg; }: the
+                    // error code sits right past the netlink header.
+                    let err = i32::from_le_bytes(body[..4].try_into().unwrap());
+                    if err == 0 {
+                        Ok(Vec::new()) // the ACK
+                    } else {
                         return Err(anyhow::Error::from(std::io::Error::from_raw_os_error(-err)));
                     }
-                    NLMSG_DONE => return Ok(Vec::new()),
-                    _ => {
-                        let _ = msg_flags;
-                        return Ok(body.to_vec()); // the reply, attrs past the header
-                    }
                 }
-            }
+                NLMSG_DONE => Ok(Vec::new()),
+                _ => Ok(body.to_vec()), // the reply, attrs past the header
+            };
         }
     }
 }
@@ -209,16 +234,51 @@ pub fn if_index_opt(name: &str) -> Option<u32> {
     if_index(name).ok()
 }
 
-/// Brings `name` administratively up, via `ip` rather than RTM_SETLINK: one verified
-/// command, and the spikes ran this exact call.
+/// Brings `name` administratively up: RTM_SETLINK on a route socket, raising just
+/// IFF_UP. Not `ip`(8) — file capabilities do not survive exec into a child, and this
+/// helper runs with exactly those (module doc).
 pub fn link_up(name: &str) -> Result<()> {
-    let rc = std::process::Command::new("ip")
-        .args(["link", "set", name, "up"])
-        .status()
-        .context("run ip(8)")?;
-    if !rc.success() {
-        bail!("ip link set {name} up: {rc}");
+    let ifindex = if_index(name).context("ifindex before RTM_SETLINK")?;
+    let fd =
+        unsafe { libc::socket(AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC, libc::NETLINK_ROUTE) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error()).context("socket(NETLINK_ROUTE)");
     }
+    let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+    addr.nl_family = AF_NETLINK as u16;
+    let rc = unsafe {
+        libc::connect(
+            fd,
+            std::ptr::addr_of!(addr).cast::<libc::sockaddr>(),
+            std::mem::size_of::<libc::sockaddr_nl>() as u32,
+        )
+    };
+    if rc < 0 {
+        let e = std::io::Error::last_os_error();
+        unsafe { libc::close(fd) };
+        return Err(e).context("connect(route netlink)");
+    }
+    // struct ifinfomsg is family/pad/type (4 bytes of nothing: AF_UNSPEC), index,
+    // flags, change — the last two both IFF_UP: "set exactly this bit".
+    let mut msg = Vec::with_capacity(32);
+    msg.extend_from_slice(&32u32.to_le_bytes());
+    msg.extend_from_slice(&libc::RTM_SETLINK.to_le_bytes());
+    msg.extend_from_slice(&(NLM_F_REQUEST | NLM_F_ACK).to_le_bytes());
+    msg.extend_from_slice(&1u32.to_le_bytes()); // one request on a private socket
+    msg.extend_from_slice(&0u32.to_le_bytes());
+    msg.extend_from_slice(&[0u8; 4]);
+    msg.extend_from_slice(&ifindex.to_le_bytes());
+    msg.extend_from_slice(&(libc::IFF_UP as u32).to_le_bytes());
+    msg.extend_from_slice(&(libc::IFF_UP as u32).to_le_bytes());
+    let sent = unsafe { libc::send(fd, msg.as_ptr().cast(), msg.len(), 0) };
+    if sent < 0 {
+        let e = std::io::Error::last_os_error();
+        unsafe { libc::close(fd) };
+        return Err(e).context("send(RTM_SETLINK)");
+    }
+    let ack = read_reply(fd, 1);
+    unsafe { libc::close(fd) };
+    ack.with_context(|| format!("RTM_SETLINK up {name}"))?;
     Ok(())
 }
 
