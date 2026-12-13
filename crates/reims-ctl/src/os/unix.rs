@@ -416,6 +416,11 @@ pub struct Detached {
 }
 
 impl Detached {
+    /// Its pid, where the first fork's child told it: None where the pid never came.
+    pub fn pid(&self) -> Option<i32> {
+        self.pid
+    }
+
     /// Whether it has ended: no process has its pid, or, on Linux, the process is a zombie its
     /// new parent has not collected yet. Never where its pid did not come.
     ///

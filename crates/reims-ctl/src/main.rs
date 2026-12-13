@@ -41,6 +41,7 @@ mod update;
 mod usb;
 mod view;
 mod vm;
+mod wifi;
 
 use clap::Parser;
 

@@ -1013,6 +1013,11 @@ pub struct SetArgs {
     /// hosts, with a USB Bluetooth adapter you may open, as for USB passthrough
     #[arg(long, value_name = "host|host:hciN|off")]
     pub bluetooth: Option<String>,
+    /// Give the guest the host's Wi-Fi radio while the VM runs: host (wlo1), host:iface, or
+    /// off. The host keeps its own Wi-Fi; the helper reims-wifi-radio shares the card, its
+    /// install's file capabilities doing the privilege. x86-64 VMs on Linux hosts
+    #[arg(long, value_name = "host|host:iface|off")]
+    pub wifi: Option<String>,
 }
 
 pub fn main(cli: Cli) -> Result<i32> {
@@ -1878,6 +1883,9 @@ pub fn describe(vm: &Vm, host: Host, full: Option<&runtime::DiskFull>) -> Vec<(S
     if let Some(b) = c.bluetooth {
         add("bluetooth", crate::bluetooth::describe(b.hci));
     }
+    if let Some(w) = &c.wifi {
+        add("wifi", crate::wifi::describe(w));
+    }
     if !c.extra_args.is_empty() {
         add(
             "extra args",
@@ -2064,6 +2072,12 @@ fn set(a: SetArgs, host: Host) -> Result<()> {
         c.bluetooth = crate::bluetooth::parse(b)?.map(|hci| vm::HostBluetooth { hci });
         if c.bluetooth.is_some() && c.profile != crate::host::Profile::Q35X86_64 {
             bail!("{}: {}", c.name, crate::bluetooth::ONLY);
+        }
+    }
+    if let Some(w) = &a.wifi {
+        c.wifi = crate::wifi::parse(w)?;
+        if c.wifi.is_some() && c.profile != crate::host::Profile::Q35X86_64 {
+            bail!("{}: {}", c.name, crate::wifi::ONLY);
         }
     }
     for kv in &a.env {

@@ -2007,6 +2007,12 @@ pub fn start(
         }
         None => None,
     };
+    // The host Wi-Fi radio's helper (wifi.rs), run before QEMU so the card's socket is bound
+    // before the device wants it; one already running, as after a QEMU that died, is kept.
+    #[cfg(target_os = "linux")]
+    if let Some(w) = &vm.config.wifi {
+        crate::wifi::start(vm, w, progress)?;
+    }
     let sock = prepare_run(vm)?;
     let started = |pid, progress: &mut dyn FnMut(&str)| Started {
         pid,
@@ -2211,7 +2217,21 @@ pub const COMMIT_RETRY: Duration = Duration::from_secs(10);
 /// with an error naming the disk and the ways out where QEMU paused it. A stop with a `timeout`
 /// waits it out as for any guest that does not shut down, then powers the VM off, saying what
 /// that loses.
+/// Stops the VM's QEMU ([`stop_qemu`]) and lets go of the host Wi-Fi radio its guest was given
+/// (wifi.rs): a helper with no QEMU has no reason to hold the card, whether or not QEMU came
+/// down by our asking, so the helper goes whichever way the stop went.
 pub fn stop(
+    vm: &Vm,
+    force: bool,
+    timeout: Option<Duration>,
+    mut progress: impl FnMut(&str),
+) -> Result<()> {
+    let ended = stop_qemu(vm, force, timeout, &mut progress);
+    crate::wifi::stop_radio(vm, &mut progress);
+    ended
+}
+
+fn stop_qemu(
     vm: &Vm,
     force: bool,
     timeout: Option<Duration>,

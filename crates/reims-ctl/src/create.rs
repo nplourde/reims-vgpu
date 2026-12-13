@@ -1159,6 +1159,7 @@ fn base_config(spec: &Spec, profile: Profile, disk: PathBuf, disk_format: ImageF
         usb: vec![],
         host_disks: vec![],
         bluetooth: None,
+        wifi: None,
     }
 }
 

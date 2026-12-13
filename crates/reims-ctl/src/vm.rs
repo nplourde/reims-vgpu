@@ -101,6 +101,10 @@ pub struct VmConfig {
     /// x86-64 VMs' on Linux hosts: a `[bluetooth]` table.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bluetooth: Option<HostBluetooth>,
+    /// The host's Wi-Fi radio the guest is given while the VM runs (wifi.rs), x86-64 VMs' on
+    /// Linux hosts: a `[wifi]` table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wifi: Option<HostWifi>,
 }
 
 /// A host Bluetooth controller given to the guest: QEMU's `usb-bt-hci` on the controller's HCI
@@ -109,6 +113,20 @@ pub struct VmConfig {
 pub struct HostBluetooth {
     /// The controller's index, N of Linux's `hciN`.
     pub hci: u16,
+}
+
+/// The host Wi-Fi radio given to the guest: QEMU's `reims-wlan-pci` over the host helper
+/// `reims-wifi-radio`'s socket (wifi.rs).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostWifi {
+    /// The host's wireless interface the helper owns, Linux's name: `wlo1` as a rule.
+    #[serde(default = "default_wifi_iface")]
+    pub iface: String,
+}
+
+/// The card `--wifi host` gives, Linux's name for the first internal wireless interface.
+pub fn default_wifi_iface() -> String {
+    "wlo1".into()
 }
 
 fn default_stop_timeout() -> u64 {
@@ -2348,6 +2366,7 @@ pub(crate) mod tests {
             usb: vec![],
             host_disks: vec![],
             bluetooth: None,
+            wifi: None,
         }
     }
 

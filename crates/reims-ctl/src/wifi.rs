@@ -1,0 +1,303 @@
+//! A host Wi-Fi radio given to a VM, `set --wifi host[:iface]`: QEMU's `reims-wlan-pci`
+//! (vendor/qemu's `hw/net/reims-wlan-pci.c`), a Wi-Fi card in the guest whose 802.11 frames go
+//! to the host's wireless card through the helper `reims-wifi-radio`. The helper owns the card's
+//! monitor interface and answers the guest's association on a synthetic open AP that the QEMU
+//! device itself serves; frames that are not the BSS's, AWDL among them, go to the air as they
+//! are. The card stays the host's otherwise: unlike Bluetooth (bluetooth.rs), nothing is taken
+//! from the host's drivers, and the guest's Wi-Fi and the host's own share the radio.
+//!
+//! A start runs the helper before QEMU: it binds the socket QEMU's device connects to, and it
+//! ends with the VM's stop, which releases the card (its own SIGTERM handler, main.rs of the
+//! helper). The helper needs CAP_NET_ADMIN and CAP_NET_RAW as file capabilities, which is
+//! scripts/install-ctl.sh's doing; reims-ctl starts it as the user and roots nothing.
+//!
+//! The device answers the BSS itself, so the socket's absence is not a broken VM: it is a VM
+//! whose Wi-Fi reaches no air, which is why a helper that will not start is an error at a start,
+//! not a quiet pass.
+
+use crate::vm::{HostWifi, Vm};
+use anyhow::{Context, Result, bail};
+use std::path::{Path, PathBuf};
+
+/// Why a VM cannot be given a host Wi-Fi radio.
+pub const ONLY: &str = "a host Wi-Fi radio is for x86-64 VMs on Linux hosts";
+
+/// The QEMU id of the device, and of its netdev.
+pub const QEMU_ID: &str = "wlan";
+pub const NETDEV_ID: &str = "wifi0";
+
+/// The card's PCI slot: the first no other device of the profile takes. USB controllers reach
+/// 0x1a at the very most (usb::MORE_XHCI_SLOTS), ICH9's own sound sits at 0x1b.
+pub const PCI_SLOT: &str = "0x1c";
+
+/// The netdev of the synthetic BSS: a second user-mode stack, on a network of its own; net0's
+/// slirp keeps 10.0.2, this one takes 192.168.108, the plan's. The guest's Airport gets its
+/// lease from it as from any AP.
+pub fn netdev() -> String {
+    format!("user,id={NETDEV_ID},ipv6=off,net=192.168.108.0/24")
+}
+
+/// `--wifi`'s value: `host` (the default card, `wlo1`), or `host:iface`; `off` for none.
+pub fn parse(s: &str) -> Result<Option<HostWifi>> {
+    let bad = || format!("--wifi takes host, host:iface or off, not {s:?}");
+    match s {
+        "off" | "none" => Ok(None),
+        "host" => Ok(Some(HostWifi {
+            iface: crate::vm::default_wifi_iface(),
+        })),
+        _ => {
+            let iface = s.strip_prefix("host:").with_context(bad)?;
+            if iface.is_empty()
+                || !iface
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+            {
+                bail!("{}", bad());
+            }
+            Ok(Some(HostWifi {
+                iface: iface.into(),
+            }))
+        }
+    }
+}
+
+/// How a VM's info names its radio.
+pub fn describe(w: &HostWifi) -> String {
+    format!("the host's {}, while the VM runs", w.iface)
+}
+
+/// The socket between the helper and QEMU's device, named for the VM, in the runtime directory
+/// with the QMP sockets. Unix sockets have 108 bytes for a whole path, the QMP sockets' rule
+/// (vm::qmp_socket_outside) applied here too.
+pub fn socket_path(vm_name: &str) -> PathBuf {
+    let name = format!("wifi-{vm_name}.sock");
+    let p = crate::paths::runtime_dir().join(&name);
+    if p.to_string_lossy().len() <= 100 {
+        return p;
+    }
+    crate::paths::short_runtime_dir().join(name)
+}
+
+/// The QEMU `-device` arguments of the card: the netdev of its BSS, and the helper's socket
+/// beside the device, which connects at its realize and retries every two seconds besides.
+pub fn device_arg(vm_name: &str) -> String {
+    format!(
+        "reims-wlan-pci,id={QEMU_ID},bus=pcie.0,addr={PCI_SLOT},netdev={NETDEV_ID},radio={}",
+        crate::qemu::opt(&socket_path(vm_name).to_string_lossy())
+    )
+}
+
+/// Where the helper program is: `$REIMS_WIFI_RADIO` where set, else beside reims-ctl itself,
+/// which is where `cargo install --path crates/reims-wifi-radio` and scripts/install-ctl.sh
+/// leave it. The file capabilities it needs are the install's doing, never a setuid bit.
+pub fn helper_program() -> Result<PathBuf> {
+    if let Some(p) = std::env::var_os("REIMS_WIFI_RADIO") {
+        let p = PathBuf::from(p);
+        if p.exists() {
+            return Ok(p);
+        }
+        bail!("Wi-Fi: REIMS_WIFI_RADIO names no program: {}", p.display());
+    }
+    let exe = std::env::current_exe().context("find reims-ctl's own file")?;
+    let beside = exe.parent().unwrap_or(Path::new(".")).join(if cfg!(windows) {
+        "reims-wifi-radio.exe"
+    } else {
+        "reims-wifi-radio"
+    });
+    if beside.exists() {
+        return Ok(beside);
+    }
+    bail!(
+        "Wi-Fi: no reims-wifi-radio beside {exe} and none named by REIMS_WIFI_RADIO: \
+         scripts/install-ctl.sh installs it with its CAP_NET_ADMIN and CAP_NET_RAW",
+        exe = crate::paths::tilde(&exe)
+    )
+}
+
+#[cfg(target_os = "linux")]
+pub use linux::{start, stop_radio};
+
+#[cfg(not(target_os = "linux"))]
+pub use other::{start, stop_radio};
+
+/// The helper's log and pid file, in the VM's directory beside QEMU's.
+fn log_file(vm: &Vm) -> PathBuf {
+    vm.dir.join("wifi.log")
+}
+
+fn pid_file(vm: &Vm) -> PathBuf {
+    vm.dir.join("wifi.pid")
+}
+
+/// The pid of the VM's running helper, where one is written and lives.
+fn helper_pid(vm: &Vm) -> Option<i32> {
+    let p: i32 = std::fs::read_to_string(pid_file(vm))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    crate::os::alive(p).then_some(p)
+}
+
+/// What a start and a stop of the helper do, the one place both their messages name the files.
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::*;
+
+    /// Sends `sig` to the helper's process.
+    fn signal(pid: i32, sig: i32) {
+        // SAFETY: kill only sends a signal; the pid's life is the caller's to check.
+        unsafe { libc::kill(pid, sig) };
+    }
+
+    /// Runs the helper for `vm`, unless one already runs. It must bind its socket before QEMU
+    /// wants it, so this runs before the start; a helper that dies at once (no capabilities,
+    /// the card held by NetworkManager, no such interface) ends the start with its log.
+    pub fn start(vm: &Vm, w: &HostWifi, progress: &mut dyn FnMut(&str)) -> Result<()> {
+        if let Some(p) = helper_pid(vm) {
+            progress(&format!(
+                "Wi-Fi: the host's {} is the guest's already (helper pid {p})",
+                w.iface
+            ));
+            return Ok(());
+        }
+        let program = helper_program()?;
+        let socket = socket_path(vm.name());
+        std::fs::create_dir_all(
+            socket
+                .parent()
+                .context("the Wi-Fi socket path has no directory")?,
+        )?;
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_file(vm))
+            .with_context(|| format!("open {}", log_file(vm).display()))?;
+        let mut cmd = std::process::Command::new(&program);
+        cmd.arg("--vm")
+            .arg(vm.name())
+            .arg("--monitor-ifname")
+            .arg(&w.iface)
+            .arg("--socket")
+            .arg(&socket);
+        let helper = crate::os::spawn_detached(cmd, log)
+            .with_context(|| format!("run {}", program.display()))?;
+        let Some(pid) = helper.pid() else {
+            bail!("Wi-Fi: the helper did not tell reims-ctl its pid");
+        };
+        std::fs::write(pid_file(vm), format!("{pid}\n")).with_context(|| {
+            format!("write {}", pid_file(vm).display())
+        })?;
+        // The failures that matter show in the first moments: no capabilities, no such
+        // interface, the card's name in use. Wait a little, then look.
+        for _ in 0..20 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            if !helper.ended() {
+                progress(&format!(
+                    "Wi-Fi: the host's {} is the guest's while the VM runs (helper pid {pid})",
+                    w.iface
+                ));
+                return Ok(());
+            }
+        }
+        let _ = std::fs::remove_file(pid_file(vm));
+        bail!(
+            "Wi-Fi: the helper ended at once:\n{}",
+            crate::runtime::tail(&log_file(vm), 15)
+        );
+    }
+
+    /// Ends the VM's helper, where one runs: SIGTERM, which the helper takes as a call to
+    /// release the card, then SIGKILL a few seconds on. A stop without a helper is normal: a
+    /// VM that was never given Wi-Fi, or a helper that ended with the card.
+    pub fn stop_radio(vm: &Vm, progress: &mut dyn FnMut(&str)) {
+        let Some(p) = helper_pid(vm) else {
+            std::fs::remove_file(pid_file(vm)).ok();
+            return;
+        };
+        signal(p, libc::SIGTERM);
+        for _ in 0..40 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            if !crate::os::alive(p) {
+                break;
+            }
+        }
+        if crate::os::alive(p) {
+            signal(p, libc::SIGKILL);
+            progress("Wi-Fi: the helper took SIGKILL to release the card");
+        }
+        std::fs::remove_file(pid_file(vm)).ok();
+    }
+}
+
+/// A host that runs no helper: `--wifi` settings can only come from a Linux host, and nothing
+/// is to stop when nothing was started.
+#[cfg(not(target_os = "linux"))]
+mod other {
+    use super::*;
+
+    pub fn start(_vm: &Vm, _w: &HostWifi, _progress: &mut dyn FnMut(&str)) -> Result<()> {
+        bail!("{}", ONLY);
+    }
+
+    pub fn stop_radio(_vm: &Vm, _progress: &mut dyn FnMut(&str)) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_the_choice() {
+        let w = parse("host").unwrap().unwrap();
+        assert_eq!(w.iface, "wlo1");
+        let w = parse("host:enp3s0").unwrap().unwrap();
+        assert_eq!(w.iface, "enp3s0");
+        assert_eq!(parse("off").unwrap(), None);
+        assert!(parse("wlo1").is_err());
+        assert!(parse("host:").is_err());
+        assert!(parse("host:WLO 1").is_err());
+    }
+
+    #[test]
+    fn names_the_socket_for_the_vm() {
+        let p = socket_path("tahoe");
+        assert!(p.to_string_lossy().ends_with("wifi-tahoe.sock"), "{p:?}");
+        assert!(p.to_string_lossy().len() <= 108);
+    }
+
+    /// The device rides bus pcie.0 alone in its slot, with the socket's path quoted for a
+    /// QEMU option.
+    #[test]
+    fn adds_the_card_with_its_socket() {
+        let a = device_arg("tahoe");
+        assert!(
+            a.starts_with("reims-wlan-pci,id=wlan,bus=pcie.0,addr=0x1c,netdev=wifi0,radio="),
+            "{a}"
+        );
+        assert!(
+            a.ends_with(&socket_path("tahoe").to_string_lossy().replace(',', ",,")),
+            "{a}"
+        );
+    }
+
+    /// The BSS's netdev keeps clear of net0's slirp network.
+    #[test]
+    fn the_bss_has_its_own_network() {
+        assert_eq!(netdev(), "user,id=wifi0,ipv6=off,net=192.168.108.0/24");
+    }
+
+    /// A VM's settings keep the radio as a `[wifi]` table, and leave it out without one.
+    #[test]
+    fn the_settings_keep_the_radio() {
+        let mut c = crate::vm::tests::x86_64_config();
+        assert!(!toml::to_string(&c).unwrap().contains("wifi"));
+        c.wifi = Some(HostWifi {
+            iface: "wlo1".into(),
+        });
+        let s = toml::to_string(&c).unwrap();
+        assert!(s.contains("[wifi]\niface = \"wlo1\"\n"), "{s}");
+        let back: crate::vm::VmConfig = toml::from_str(&s).unwrap();
+        assert_eq!(back.wifi.unwrap().iface, "wlo1");
+    }
+}

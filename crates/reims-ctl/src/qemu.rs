@@ -614,6 +614,16 @@ fn q35(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
             ),
         ]);
     }
+    // The host's Wi-Fi radio (wifi.rs): the guest's Airport card on its own slot, its
+    // synthetic BSS bridged to a user-mode stack of its own, the air past the helper's
+    // socket. Linux hosts' alone, like the host Bluetooth controller below.
+    if c.wifi.is_some() {
+        if ctx.host.os != Os::Linux {
+            bail!("{}", crate::wifi::ONLY);
+        }
+        push(&["-netdev", &crate::wifi::netdev()]);
+        push(&["-device", &crate::wifi::device_arg(&c.name)]);
+    }
     push(&["-vga", "none"]);
     let gfx = match graphics {
         // Every display the device takes, with the VM's count plugged in at the start, which
@@ -1076,6 +1086,7 @@ pub(crate) mod tests {
                 usb: vec![],
                 host_disks: vec![],
                 bluetooth: None,
+                wifi: None,
             },
         }
     }
@@ -1480,6 +1491,45 @@ pub(crate) mod tests {
                 }
             })
             .collect()
+    }
+
+    /// A radio given makes the guest's card sit alone in its slot over a user-mode stack of
+    /// its own, with the helper's socket beside the device; a host that is not Linux is refused.
+    #[test]
+    fn wifi_gets_its_card_and_bss() {
+        let mut vm = q35_vm();
+        vm.config.wifi = Some(crate::vm::HostWifi {
+            iface: "wlo1".into(),
+        });
+        let inv = invocation(&vm, &ctx(linux())).unwrap();
+        assert!(has(
+            &inv.args,
+            &["-netdev", "user,id=wifi0,ipv6=off,net=192.168.108.0/24"]
+        ));
+        let dev = inv
+            .args
+            .iter()
+            .find(|a| a.starts_with("reims-wlan-pci"))
+            .unwrap();
+        assert!(
+            dev.starts_with("reims-wlan-pci,id=wlan,bus=pcie.0,addr=0x1c,netdev=wifi0,radio=")
+                && dev.ends_with(
+                    crate::wifi::socket_path(&vm.config.name)
+                        .to_string_lossy()
+                        .as_ref(),
+                ),
+            "{dev}"
+        );
+        let e = invocation(&vm, &ctx(mac())).unwrap_err().to_string();
+        assert!(e.contains(crate::wifi::ONLY), "{e}");
+        // Without a radio, neither the card nor its netdev is on the command.
+        let mut off = q35_vm();
+        off.config.wifi = None;
+        let inv = invocation(&off, &ctx(linux())).unwrap();
+        assert!(!inv
+            .args
+            .iter()
+            .any(|a| a.contains("reims-wlan-pci") || a.contains("id=wifi0")));
     }
 
     /// A q35 VM's whole command line on Linux, in order: what another host's profile leaves as
