@@ -248,7 +248,7 @@ mod linux {
             };
             if bound {
                 progress(&format!(
-                    "Wi-Fi: the host's {} is the guest's while the VM runs (helper pid {pid})",
+                    "Wi-Fi: the guest shares the host's {} radio through a monitor vif of its own (helper pid {pid})",
                     w.iface
                 ));
                 return Ok(());
