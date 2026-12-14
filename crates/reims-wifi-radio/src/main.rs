@@ -254,16 +254,23 @@ fn main() -> Result<()> {
         None
     } else {
         // The AP vif, then hostapd on it; the guest's wpa_supplicant joins "reims".
-        ensure_ap_vif(&args)?;
-        Some(
+        // A failure here ends the start with the vif released, not left for the next
+        // one to find: a failed start leaves the radio as it found it.
+        match ensure_ap_vif(&args).and_then(|()| {
             hostapd::Ap::start(
                 &args.hostapd,
                 &args.ap_ifname,
                 monitor.channel(),
                 &runtime_dir,
             )
-            .context("start the \"reims\" AP")?,
-        )
+            .context("start the \"reims\" AP")
+        }) {
+            Ok(a) => Some(a),
+            Err(e) => {
+                monitor.release();
+                return Err(e);
+            }
+        }
     };
 
     // Bind last: the socket's existence is the helper's promise that the radio is up,
@@ -304,8 +311,11 @@ fn main() -> Result<()> {
     let mut said_filter = false;
     let mut frame_buf = vec![0u8; 65536];
     let mut msg_buf = vec![0u8; 65536 + 64];
+    // A failure inside the loop ends the helper, but through one exit that releases
+    // the radio: the vif must not outlive a crashed run's promise to delete it.
+    let mut failed: Option<anyhow::Error> = None;
 
-    while !STOP.load(Ordering::Relaxed) {
+    while !STOP.load(Ordering::Relaxed) && failed.is_none() {
         // A pending channel request, rate-limited: the cycle takes ~0.2 s, the latest
         // request wins, and a failure is a line in the log - not the helper's life.
         if let Some(ch) = pending_channel
@@ -370,7 +380,8 @@ fn main() -> Result<()> {
             if e.raw_os_error() == Some(libc::EINTR) {
                 continue;
             }
-            return Err(e).context("poll");
+            failed = Some(anyhow::anyhow!("poll: {e}"));
+            break;
         }
         let ready = |i: usize| fds[i].revents & (libc::POLLIN | libc::POLLHUP) != 0;
 
@@ -403,8 +414,13 @@ fn main() -> Result<()> {
         // nonblocking; we drain until it runs dry so a burst does not wait on poll.
         if rc > 0 && ready(1) {
             loop {
-                let Some(body) = monitor.recv(&mut frame_buf)? else {
-                    break;
+                let body = match monitor.recv(&mut frame_buf) {
+                    Ok(Some(body)) => body,
+                    Ok(None) => break,
+                    Err(e) => {
+                        failed = Some(e);
+                        break;
+                    }
                 };
                 if is_host_echo(body, echo_mac) {
                     continue; // the host's own traffic: not the guest's air to see
@@ -433,19 +449,21 @@ fn main() -> Result<()> {
         }
 
         // Guest -> radio, and control.
-        if rc > 0
+        if failed.is_none()
+            && rc > 0
             && have_client
             && (fds[2].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0
         {
             let c = client.as_ref().unwrap();
-            match c.recv(&mut msg_buf)? {
-                None => {
+            match c.recv(&mut msg_buf) {
+                Err(e) => failed = Some(anyhow::anyhow!("guest socket: {e}")),
+                Ok(None) => {
                     println!("qemu disconnected");
                     client = None;
                     client_gone.get_or_insert_with(Instant::now);
                 }
-                Some(0) => {}
-                Some(n) => {
+                Ok(Some(0)) => {}
+                Ok(Some(n)) => {
                     let Some(tag) = MsgType::from_byte(msg_buf[0]) else {
                         eprintln!("unknown message type {:#04x}", msg_buf[0]);
                         continue;
@@ -529,7 +547,10 @@ fn main() -> Result<()> {
         a.shutdown();
     }
     monitor.release();
-    Ok(())
+    match failed {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 fn poll_fd(fd: i32, events: i16) -> libc::pollfd {

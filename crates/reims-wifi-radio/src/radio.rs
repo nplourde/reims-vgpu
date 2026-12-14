@@ -64,8 +64,12 @@ impl Monitor {
             ifindex: 0,
         };
         // Always recreate, never skip a same-channel set: a fresh vif lands on the
-        // phy's default channel, which is not necessarily the requested one.
-        me.recreate(channel)?;
+        // phy's default channel, which is not necessarily the requested one. A failure
+        // part way through leaves no vif of ours behind for the next start to find.
+        if let Err(e) = me.recreate(channel) {
+            me.release();
+            return Err(e);
+        }
         Ok(me)
     }
 
@@ -170,9 +174,12 @@ impl Monitor {
     }
 
     /// Deletes the monitor vif on the way out, leaving the host as the helper found it.
+    /// Only ours: an ifindex of 0 is no interface at all, and none is touched.
     pub fn release(mut self) {
-        let _ = self.nl.del_interface(self.ifindex);
-        self.ifindex = 0;
+        if self.ifindex != 0 {
+            let _ = self.nl.del_interface(self.ifindex);
+            self.ifindex = 0;
+        }
     }
 }
 
