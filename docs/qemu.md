@@ -204,7 +204,7 @@ virtio device (`d151bcd9`, upstream's `b501f21312`).
 | on Windows, a memory backend's `prealloc` touches the guest's pages in up to `prealloc-threads` threads, at most 64, each taking a contiguous share of the pages (`util/oslib-win32.c`), where it touched them on one thread; each touch still writes a zero to the page's first byte, as before, and an asynchronous prealloc is still done before the call returns | `c352e26f` |
 | qemu-vdagent carries PNG and TIFF images (`QEMU_CLIPBOARD_TYPE_PNG`, `QEMU_CLIPBOARD_TYPE_TIFF`, VD_AGENT_CLIPBOARD_IMAGE_PNG/TIFF) in a buffer of up to 64 MiB, where it carried text in 1 MiB; and resets the clipboard serial only while its peer is not yet registered, as spice-vdagentd announces its capabilities twice, and the reset at the second closed the port, which the macOS agent never reopens, so its clipboard stayed dead | `10b1bdf7` |
 | on Windows, `-object win32-clipboard`, a clipboard peer that bridges QEMU's clipboard to the Windows clipboard with no display front end (`-display none`, as reims-ctl runs QEMU): text as CF_UNICODETEXT, images to the guest as PNG from the Windows "PNG" format or CF_DIB, and from the guest as both, converted with the Windows Imaging Component (`ui/win32-clipboard.c`) | `44ac7aec` |
-| `reims-wlan-pci` (1234:574c, class 0280), a Wi-Fi card whose radio is the host's: BAR 0's registers, two DMA rings with free-running indices, one MSI vector, and a `radio=` SEQPACKET socket the device dials by itself and retries every 2 s, up when the helper's Hello arrives; a synthetic AP inside the card (open BSS "reims", BSSID the guest MAC with the locally-administered bit flipped, realtime beacons, RFC 1042 both ways) bridges frames of its BSS to `netdev=` and sends everything else, AWDL above all, to the radio untouched; `tests/qtest/reims-wlan-pci-test.c` checks the rings, the drop counter, the redial, and the whole association and bridge against a fake helper (`hw/net/reims-wlan-pci.c`, `hw/net/reims-wlan-ap.c`, `include/net/reims-wlan-wire.h`) | `e46e04bc00`, `622048b161`, `d4f1e36153` |
+| `reims-wlan-pci` (1234:574c, class 0280), a Wi-Fi card whose radio is the host's: BAR 0's registers, two DMA rings with free-running indices, one MSI vector, and a `radio=` SEQPACKET socket the device dials by itself and retries every 2 s, up when the helper's Hello arrives; a synthetic AP inside the card (open BSS "reims", BSSID the guest MAC with the locally-administered bit flipped, realtime beacons, RFC 1042 both ways) bridges frames of its BSS to `netdev=` and sends everything else, AWDL above all, to the radio untouched; `tests/qtest/reims-wlan-pci-test.c` checks the rings, the drop counter, the redial, and the whole association and bridge against a fake helper; the card's state is in the VM's vmstate (ring indices, channel, MAC, counters), so a save/restore brings it back, and a restored process re-dials the radio, which a stop had closed; the milestones along the radio path are QEMU trace events (`reims_wlan_pci_*`, `reims_wlan_ap_*`) enabled at runtime through QMP (`hw/net/reims-wlan-pci.c`, `hw/net/reims-wlan-ap.c`, `include/net/reims-wlan-wire.h`) | `e46e04bc00`, `d4f1e36153`, `622048b161`, `faddeea868`, `cae5df3813` |
 
 The branch's other commits are the apple-gfx work `96e1b470` removes, and
 `cfaadbfa09`, an HVF workaround that `478c28ff70` reverts, upstream having
@@ -2397,6 +2397,43 @@ image presenting the same Mac where the VM's lacks any of them
 `opencore.before-bluetooth.qcow2` in the VM's directory, as it may be one the
 user changed. An image that has them keeps them once the VM is no longer given
 the adapter: they then do nothing. SCO (hands-free audio) is not carried.
+
+### x86-64 macOS guests: Wi-Fi
+
+`reims-ctl set VM --wifi host` (or `host:iface`) gives an x86-64 VM on a Linux
+host the host's Wi-Fi radio, as QEMU's `reims-wlan-pci` (above), whose radio
+side is `reims-wifi-radio`, a helper reims-ctl starts before QEMU and stops
+with the VM. The helper owns a monitor vif of its own, named for the VM
+(`reims<vm>mon`), on the interface's phy, and never touches the host's
+interface itself: `wlo1` stays the host's, however many VMs ride the same card.
+It relays between QEMU's SEQPACKET socket (`$XDG_RUNTIME_DIR/reims-ctl/
+wifi-VM.sock`; reims-ctl waits for a fresh inode, so a crashed run's leftover
+reads not as this start's readiness) and the vif's packet socket. It runs on
+`CAP_NET_ADMIN` and `CAP_NET_RAW` as file capabilities, which
+`scripts/install-ctl.sh` asks for once with sudo; without them it fails before
+any vif exists, and says so.
+
+Every failure path ends at one exit that releases the vif: a signal releases it
+at once, QEMU's going away starts a 30 s grace the device's redial (every 2 s)
+meets or the helper ends with the card freed, and a start whose guest never
+calls - one that failed before QEMU ran, or a QEMU that is not this fork's -
+gives the radio back after five minutes rather than hold it for no stop. The
+guest's scans sweep the phy's channels and the helper follows: every change
+re-creates the vif pinned to the channel asked, the only recipe that is not deaf
+after the first change, coalescing asks at most every 500 ms so the latest wins.
+The host's own traffic never reaches the guest - a frame whose transmitter is
+the host's MAC is the host's to see - and a deauth or disassociation from the
+guest is filtered on the way out: the BSS's own deauth flow is the QEMU device's,
+and the air is not ours to kick another network's stations off.
+
+Checked on macOS 26.7.1 (25G241) with an MT7921K (0e8d:0608): the guest scans
+the synthetic BSS `reims` on the host's channel alongside the real neighbours,
+repeat after repeat, while the host keeps `wlo1` and its own network. The
+helper's vif comes and goes with the VM's; one a crashed or failed-start run
+left behind is deleted at the next start, not inherited, and the dedicated vif
+carries the traffic without the transmit backpressure - an `EAGAIN` per frame,
+counted but never sent - that the earlier path, a monitor vif taking over the
+host's interface, drew.
 
 ### x86-64 macOS guests: USB passthrough on Windows hosts
 
