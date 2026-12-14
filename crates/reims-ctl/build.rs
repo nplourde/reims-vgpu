@@ -37,6 +37,10 @@ fn main() {
         &crate_dir.join("../../guest/prebuilt-bluetooth"),
         "guest/prebuilt-bluetooth",
     );
+    let set_wlan = set_code(
+        &crate_dir.join("../../guest/prebuilt-wlan"),
+        "guest/prebuilt-wlan",
+    );
     let module = module_code(&crate_dir.join("../../firmware/ambrosia"), &out_dir);
     let set = format!(
         "/// guest/prebuilt/set.toml's set, in its order.\n\
@@ -45,6 +49,8 @@ fn main() {
          pub static SET_ARM64E: Option<&[Kext]> = {set_arm64e};\n\
          /// guest/prebuilt-bluetooth/set.toml's set, in its order.\n\
          pub static SET_BLUETOOTH: Option<&[Kext]> = {set_bluetooth};\n\
+         /// guest/prebuilt-wlan/set.toml's set, in its order.\n\
+         pub static SET_WLAN: Option<&[Kext]> = {set_wlan};\n\
          /// The device's driver module for Ambrosia, firmware/ambrosia's ReimsGraphics.elf.\n\
          pub static AMBROSIA_MODULE: Option<&[u8]> = {module};\n",
         set_code(&crate_dir.join("../../guest/prebuilt"), "guest/prebuilt"),

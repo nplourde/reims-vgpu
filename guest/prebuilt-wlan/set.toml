@@ -1,0 +1,19 @@
+# The kexts an x86-64 macOS guest's OpenCore image injects where the VM is given the host's
+# Wi-Fi radio (reims-ctl start VM --wifi host): one [[kext]] per Kernel > Add entry, in order,
+# each the bundle beside this file named by BundlePath. It is a plain driver, not a Graft
+# consumer: OpenCore loads it as the machine's Wi-Fi, and its MtkPvRadio HAL binds the QEMU
+# reims-wlan-pci card (vendor 0x1234, device 0x574c).
+# The keys are OpenCore's, but sha256, the SHA-256 of the entry's executable.
+format = 1
+MinKernel = "21.0.0"
+MaxKernel = ""
+
+[[kext]]
+BundlePath = "AirportMtkWlan.kext"
+ExecutablePath = "Contents/MacOS/AirportMtkWlan"
+PlistPath = "Contents/Info.plist"
+Arch = "x86_64"
+MinKernel = "21.0.0"
+MaxKernel = ""
+Comment = "MediaTek Wi-Fi driver, with the paravirtual MtkPvRadio HAL for reims-wlan-pci"
+sha256 = "0c0fc26663437e6c1f23cedc321bc1026c17415aadedd3f46be4ce4515ea4ccc"

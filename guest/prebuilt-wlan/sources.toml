@@ -1,0 +1,13 @@
+# What AirportMtkWlan.kext beside this file was built from: `AWDL=1 AIRPORT_OS=tahoe
+# ./build-macos.sh Release AirportMtkWlan` in the tree below, branch reims-pv, at the commit
+# recorded there — upstream AirportMtkWlan v2.4.3 plus the hal_pv paravirtual HAL for QEMU's
+# reims-wlan-pci (GPL-2.0-or-later), on an x86-64 macOS guest.
+# Its executable's UUID is 12831E66-EB18-379D-AE0C-4FD36DD25281.
+[built]
+repository = "https://github.com/nplourde/AirportMtkWlan"
+commit = "18dcffc"
+branch = "reims-pv"
+path = "."
+toolchain = "Xcode (guest build machine)"
+sdk = "MacOSX26.sdk"
+note = "reims-pv = upstream v2.4.3 + SimpleMtkWlan/hal_pv, the paravirtual HAL matching hw/net/reims-wlan-pci.c, plus the lazy get80211Controller softc allocation (the Airport front end writes ic_event_handler before attach; returning NULL crashed the guest at boot), the S_INIT fix (enable() begins a scan so Airport's scan gate opens), channel-hopping bgscan over the helper's allow-list, driver-driven AUTH/ASSOC (no firmware SME), a work-queue scan kick (wclScanKick) that runs that dwell sweep per requested scan and ends the scan when the sweep does, and an end_scan gate that keeps a scan from joining a found BSS behind macOS's back; enable() restarts the ring indices with the device's, so a radio power cycle no longer leaves the RX ring read full and silent forever"

@@ -623,6 +623,9 @@ pub enum OlderKexts {
 /// The copy of a VM's OpenCore image [`add_bluetooth`] keeps.
 pub const BEFORE_BLUETOOTH: &str = "opencore.before-bluetooth.qcow2";
 
+/// The copy of a VM's OpenCore image [`add_wlan`] keeps.
+pub const BEFORE_WLAN: &str = "opencore.before-wlan.qcow2";
+
 /// Makes a stopped VM given the host's Bluetooth adapter a new OpenCore image with what the guest
 /// needs for it ([`lacks_bluetooth`], [`reims_util::image_args`]), presenting the same Mac
 /// ([`renew`]). The old image may be one the user changed, whose own kexts and settings the new
@@ -710,6 +713,81 @@ fn lacks_bluetooth_in(
     for a in reims_util::BLUETOOTH_BOOT_ARGS {
         if !args.contains(&a) {
             lacks.push(format!("the boot argument {a}"));
+        }
+    }
+    (!lacks.is_empty()).then(|| lacks.join(", "))
+}
+
+/// Makes a stopped VM given the host's Wi-Fi radio a new OpenCore image with the guest's Wi-Fi
+/// kexts ([`lacks_wlan`], [`reims_util::image_args`]), presenting the same Mac ([`renew`]), the
+/// way [`add_bluetooth`] does for the Bluetooth adapter's kexts; the old image stays beside it
+/// as [`BEFORE_WLAN`] unless one is there already.
+pub fn add_wlan(vm: &mut Vm, progress: &mut dyn FnMut(&str)) -> Result<String> {
+    let q = vm
+        .config
+        .q35
+        .clone()
+        .context("only x86-64 VMs boot OpenCore")?;
+    let old = vm.path(&q.opencore);
+    let backup = vm.dir.join(BEFORE_WLAN);
+    let kept = if backup.exists() {
+        None
+    } else {
+        std::fs::copy(&old, &backup)
+            .with_context(|| format!("copy its OpenCore image to {}", backup.display()))?;
+        Some(backup)
+    };
+    match renew(vm, None, progress) {
+        Ok(mut s) => {
+            if let Some(b) = kept {
+                s.push_str(&format!("; the old image is kept as {}", paths::tilde(&b)));
+            }
+            Ok(s)
+        }
+        Err(e) => {
+            if let Some(b) = kept {
+                let _ = std::fs::remove_file(b);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// What a VM given the host's Wi-Fi radio (crate::wifi) lacks in its OpenCore image of the
+/// guest's Wi-Fi kexts as this reims-ctl carries them: None where it has them, the VM is given
+/// no radio, or the image can't be read. An image that has them stays as it is where the VM is
+/// no longer given one: they then do nothing.
+pub fn lacks_wlan(vm: &Vm) -> Option<String> {
+    vm.config.wifi.as_ref()?;
+    let q = vm.config.q35.as_ref()?;
+    let image = vm.path(&q.opencore);
+    let config = Config::read(&image, q.opencore_format).ok()?;
+    let set = prebuilt::wlan_set().ok()?;
+    lacks_wlan_in(&config, set, &|path| {
+        read_file(&image, q.opencore_format, path).ok().flatten()
+    })
+}
+
+/// What `config` lacks of the Wi-Fi kexts `set`, the image's files read by `read`: a bundle it
+/// does not load, or loads from other bytes than the set's. No boot arguments: the driver needs
+/// none. None where it has them all.
+fn lacks_wlan_in(
+    config: &Config,
+    set: &[Kext],
+    read: &dyn Fn(&str) -> Option<Vec<u8>>,
+) -> Option<String> {
+    let loaded = config.loaded_kexts();
+    let mut lacks = Vec::new();
+    for k in set {
+        let held = loaded
+            .iter()
+            .any(|l| l.eq_ignore_ascii_case(k.bundle))
+            && k.executable.is_none_or(|exe| {
+                read(&format!("EFI/OC/Kexts/{}/{exe}", k.bundle)).as_deref()
+                    == k.executable_bytes()
+            });
+        if !held {
+            lacks.push(k.bundle.to_string());
         }
     }
     (!lacks.is_empty()).then(|| lacks.join(", "))

@@ -122,11 +122,40 @@ fn carried_bluetooth() -> Option<&'static [Kext]> {
     Some(tests::SET_BLUETOOTH)
 }
 
+/// The kexts a VM given the host's Wi-Fi radio loads (guest/prebuilt-wlan/set.toml,
+/// crate::wifi): the Wi-Fi driver whose paravirtual HAL binds QEMU's reims-wlan-pci; an
+/// error where this reims-ctl was built from a checkout without them.
+pub fn wlan_set() -> Result<&'static [Kext]> {
+    carried_wlan().context(
+        "this reims-ctl was built without the guest's Wi-Fi kexts \
+         (guest/prebuilt-wlan/set.toml): run reims-ctl update",
+    )
+}
+
+/// The Wi-Fi set reims-ctl carries: the embedded one.
+#[cfg(not(test))]
+fn carried_wlan() -> Option<&'static [Kext]> {
+    SET_WLAN
+}
+
+/// The Wi-Fi set reims-ctl's tests carry: their own.
+#[cfg(test)]
+fn carried_wlan() -> Option<&'static [Kext]> {
+    Some(tests::SET_WLAN)
+}
+
 /// The bundles of the guest's Bluetooth kexts, written there if they are not, in the set's
 /// order, as [`guest_kexts`] writes the guest's.
 pub fn bluetooth_kexts() -> Result<Vec<PathBuf>> {
     crate::update::refuse_replaced()?;
     kexts_in(&dir(), bluetooth_set()?)
+}
+
+/// The bundles of the guest's Wi-Fi kexts, written there if they are not, in the set's order,
+/// as [`guest_kexts`] writes the guest's.
+pub fn wlan_kexts() -> Result<Vec<PathBuf>> {
+    crate::update::refuse_replaced()?;
+    kexts_in(&dir(), wlan_set()?)
 }
 
 /// The arm64 guest's kexts and the module reims-ctl carries: the embedded ones.
@@ -523,6 +552,18 @@ mod tests {
         ],
     }];
 
+    /// The Wi-Fi set the tests carry ([`carried_wlan`]).
+    pub static SET_WLAN: &[Kext] = &[Kext {
+        bundle: "Wlan.kext",
+        executable: Some("Contents/MacOS/Wlan"),
+        min_kernel: Some("21.0.0"),
+        max_kernel: None,
+        files: &[
+            ("Contents/Info.plist", b"<plist>wlan</plist>"),
+            ("Contents/MacOS/Wlan", b"\xcf\xfa\xed\xfe wlan"),
+        ],
+    }];
+
     pub static SET: &[Kext] = &[
         Kext {
             bundle: "A.kext",
@@ -876,6 +917,15 @@ mod tests {
         let set = super::SET_BLUETOOTH.expect("guest/prebuilt-bluetooth/set.toml");
         assert_eq!(set.len(), 1);
         assert_eq!(set[0].bundle, "MtkBtGraft.kext");
+        let exe = set[0].executable_bytes().expect("its executable");
+        assert_eq!(&exe[..4], b"\xcf\xfa\xed\xfe", "a 64-bit Mach-O");
+    }
+
+    #[test]
+    fn the_wlan_set_is_carried() {
+        let set = super::SET_WLAN.expect("guest/prebuilt-wlan/set.toml");
+        assert_eq!(set.len(), 1);
+        assert_eq!(set[0].bundle, "AirportMtkWlan.kext");
         let exe = set[0].executable_bytes().expect("its executable");
         assert_eq!(&exe[..4], b"\xcf\xfa\xed\xfe", "a 64-bit Mach-O");
     }

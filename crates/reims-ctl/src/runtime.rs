@@ -1485,6 +1485,21 @@ pub fn prepare(vm: &mut Vm, progress: &mut dyn FnMut(&str)) -> Vec<String> {
             )),
         }
     }
+    // What the guest needs for the host's Wi-Fi radio (wifi.rs), the same way.
+    if let Some(lacks) = crate::opencore::lacks_wlan(vm) {
+        progress(&format!(
+            "its OpenCore image lacks what macOS needs for the host's Wi-Fi radio \
+             ({lacks}): making it a new one with it, presenting the same Mac"
+        ));
+        match crate::opencore::add_wlan(vm, progress) {
+            Ok(s) => progress(s.strip_prefix(&format!("{name}: ")).unwrap_or(&s)),
+            Err(e) => w.push(format!(
+                "{name}'s OpenCore image lacks what macOS needs for the host's Wi-Fi radio \
+                 ({lacks}), and a new one with it couldn't be made ({e:#}): the guest's \
+                 Wi-Fi stays off"
+            )),
+        }
+    }
     // The processor About This Mac names, from this host's CPU (processor.rs): after any new
     // image, which reims-util makes with OpenCore's own pick.
     if vm.config.profile == Profile::Q35X86_64 {

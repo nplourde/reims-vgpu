@@ -355,23 +355,27 @@ pub const BLUETOOTH_BOOT_ARGS: [&str; 2] = ["bt_pcie_srs=1", "bt-transport-overr
 pub fn image_args(c: &crate::vm::VmConfig) -> Result<Vec<String>> {
     let graphics = c.graphics();
     let mut args = kext_args(graphics)?;
-    if c.bluetooth.is_none() {
-        return Ok(args);
+    if c.bluetooth.is_some() {
+        if graphics != Graphics::ReimsVgpu {
+            let set = prebuilt::set()?;
+            let (graft, at) = set
+                .iter()
+                .zip(prebuilt::guest_kexts()?)
+                .find(|(k, _)| k.bundle == "Graft.kext")
+                .context("this reims-ctl carries no Graft, which the guest's Bluetooth kexts run on")?;
+            args.extend(add_kexts(std::slice::from_ref(graft), &[at])?);
+        }
+        args.extend(add_kexts(
+            prebuilt::bluetooth_set()?,
+            &prebuilt::bluetooth_kexts()?,
+        )?);
+        args.extend(["--boot-args".to_string(), bluetooth_boot_args()]);
     }
-    if graphics != Graphics::ReimsVgpu {
-        let set = prebuilt::set()?;
-        let (graft, at) = set
-            .iter()
-            .zip(prebuilt::guest_kexts()?)
-            .find(|(k, _)| k.bundle == "Graft.kext")
-            .context("this reims-ctl carries no Graft, which the guest's Bluetooth kexts run on")?;
-        args.extend(add_kexts(std::slice::from_ref(graft), &[at])?);
+    // The host's Wi-Fi radio given (crate::wifi): the guest's Wi-Fi driver, a plain kext that
+    // needs no Graft and no boot arguments of its own — its MtkPvRadio HAL binds the QEMU card.
+    if c.wifi.is_some() {
+        args.extend(add_kexts(prebuilt::wlan_set()?, &prebuilt::wlan_kexts()?)?);
     }
-    args.extend(add_kexts(
-        prebuilt::bluetooth_set()?,
-        &prebuilt::bluetooth_kexts()?,
-    )?);
-    args.extend(["--boot-args".to_string(), bluetooth_boot_args()]);
     Ok(args)
 }
 
