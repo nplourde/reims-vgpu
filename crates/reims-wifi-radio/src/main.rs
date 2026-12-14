@@ -42,6 +42,11 @@ const SAME_CHANNEL_HEAL: Duration = Duration::from_secs(30);
 /// releasing the card: the device retries every two seconds, so anything longer means
 /// the VM is gone and the stop that would free the radio may never come.
 const CLIENT_GRACE: Duration = Duration::from_secs(30);
+/// How long the helper waits for a first guest to call before giving the radio back:
+/// QEMU dials within seconds of starting, so a start that produced no call at all -
+/// one that failed before QEMU ran, or a QEMU that is not this fork's - is not going
+/// to produce one, and its vif would otherwise outlive every promise the helper makes.
+const NO_CLIENT_GIVEUP: Duration = Duration::from_secs(300);
 
 /// One host radio paravirtualized to one macOS guest.
 #[derive(Parser, Debug)]
@@ -300,8 +305,10 @@ fn main() -> Result<()> {
         ..Default::default()
     };
     let mut client: Option<ipc::Conn> = None;
-    // When the last QEMU went away, if it did: the grace above starts here.
+    // When the last QEMU went away, if it did: the grace above starts here. A guest
+    // that never called at all is measured from `started` instead.
     let mut client_gone: Option<Instant> = None;
+    let started = Instant::now();
     // The latest channel request not yet applied, and when the vif last cycled.
     let mut pending_channel: Option<u16> = None;
     let mut last_channel_set = Instant::now();
@@ -349,8 +356,17 @@ fn main() -> Result<()> {
         }
 
         // The VM's QEMU gone and not coming back within the grace: release and end,
-        // rather than hold the card for a stop that may never come.
-        if let Some(t) = client_gone
+        // rather than hold the card for a stop that may never come. A guest that never
+        // called gets the same treatment from a wider window: nothing is coming.
+        if client.is_none() && client_gone.is_none() {
+            if started.elapsed() >= NO_CLIENT_GIVEUP {
+                println!(
+                    "no guest called within {} s; giving the radio back",
+                    NO_CLIENT_GIVEUP.as_secs()
+                );
+                break;
+            }
+        } else if let Some(t) = client_gone
             && t.elapsed() >= CLIENT_GRACE
         {
             println!(
