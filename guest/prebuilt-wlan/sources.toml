@@ -2,12 +2,12 @@
 # ./build-macos.sh Release AirportMtkWlan` in the tree below, branch reims-pv, at the commit
 # recorded there — upstream AirportMtkWlan v2.4.3 plus the hal_pv paravirtual HAL for QEMU's
 # reims-wlan-pci (GPL-2.0-or-later), on an x86-64 macOS guest.
-# Its executable's UUID is 30CEC5B2-B4EB-359A-880E-51B922DBB6A1.
+# Its executable's UUID is 4382496A-7094-38F0-AD8B-DD48E77364DE.
 [built]
 repository = "https://github.com/nplourde/AirportMtkWlan"
-commit = "9b520a7"
+commit = "b9b0d10"
 branch = "reims-pv"
 path = "."
 toolchain = "Xcode (guest build machine)"
 sdk = "MacOSX26.sdk"
-note = "reims-pv = upstream v2.4.3 + SimpleMtkWlan/hal_pv, the paravirtual HAL matching hw/net/reims-wlan-pci.c, plus the lazy get80211Controller softc allocation (the Airport front end writes ic_event_handler before attach; returning NULL crashed the guest at boot), the S_INIT fix (enable() begins a scan so Airport's scan gate opens), channel-hopping bgscan over the helper's allow-list, driver-driven AUTH/ASSOC (no firmware SME), a work-queue scan kick (wclScanKick) that runs that dwell sweep per requested scan and ends the scan when the sweep does, and an end_scan gate that keeps a scan from joining a found BSS behind macOS's back; enable() restarts the ring indices with the device's, so a radio power cycle no longer leaves the RX ring read full and silent forever; enable() announces DRIVER_RESET_BEGIN/DRIVER_READY around its ring setup as mwx_init does, so WCL resumes a join deferred while a MAC reconfiguration is in flight instead of waiting out its 15 s timer (the PV HAL had no other READY source), and WCL's join gates emit MtkPvMark breadcrumbs (25-31) showing which gate a join took"
+note = "reims-pv = upstream v2.4.3 + SimpleMtkWlan/hal_pv, the paravirtual HAL matching hw/net/reims-wlan-pci.c, plus the lazy get80211Controller softc allocation (the Airport front end writes ic_event_handler before attach; returning NULL crashed the guest at boot), the S_INIT fix (enable() begins a scan so Airport's scan gate opens), channel-hopping bgscan over the helper's allow-list, driver-driven AUTH/ASSOC (no firmware SME), a work-queue scan kick (wclScanKick) that runs that dwell sweep per requested scan and ends the scan when the sweep does, and an end_scan gate that keeps a scan from joining a found BSS behind macOS's back; enable() restarts the ring indices with the device's, so a radio power cycle no longer leaves the RX ring read full and silent forever; enable() announces DRIVER_RESET_BEGIN/DRIVER_READY around its ring setup as mwx_init does, so WCL resumes a join deferred while a MAC reconfiguration is in flight instead of waiting out its 15 s timer (the PV HAL had no other READY source), and WCL's join gates emit MtkPvMark breadcrumbs (25-31) showing which gate a join took, and net80211 logs every BSS match_bss verdict (channel, basic rate, SSID, BSSID) while a join is pending, since the join loop was arming, sweeping, and finishing without ever transmitting an AUTH frame"
