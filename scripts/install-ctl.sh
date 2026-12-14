@@ -34,7 +34,9 @@
 #      with;
 #   4. installs reims-ctl with cargo install (into ~/.cargo/bin, or
 #      CARGO_INSTALL_ROOT's bin), and where arm64 VMs run reims-restore beside
-#      it, whose finish-eacs readies an arm64 VM after its first boot;
+#      it, whose finish-eacs readies an arm64 VM after its first boot; beside
+#      them both, on Linux, reims-wifi-radio, the host's Wi-Fi radio given to a
+#      VM (crates/reims-ctl/src/wifi.rs), with the file capabilities it needs;
 #   5. installs reims-util beside it, which makes a new x86-64 VM's OpenCore
 #      image and downloads its macOS installer from Apple, where x86-64 VMs
 #      run, and downloads Ambrosia, the arm64 VMs' firmware, where they run.
@@ -1028,6 +1030,40 @@ fi
 }
 [[ -z $OLD_RESTORE ]] || put_back "$RESTORE_BIN" "$OLD_RESTORE"
 [[ -x "$RESTORE_BIN" ]] || die "cargo install left no $(shown "$RESTORE_BIN")"
+# reims-wifi-radio beside them, where x86-64 VMs run: the host's Wi-Fi radio given to a
+# VM (crates/reims-ctl/src/wifi.rs starts it per VM, and QEMU's reims-wlan-pci device
+# connects to the socket it binds). A Linux-only helper, so Windows gets none. It runs as
+# the user, but needs two file capabilities - CAP_NET_ADMIN for nl80211 and the
+# interface's state, CAP_NET_RAW to put 802.11 frames on the air - which only root may
+# set on a file: asked for once with sudo. Where they are not set the helper cannot touch
+# the radio, and a VM with --wifi ends its start with the helper's log (wifi.rs), not a
+# broken VM.
+if [[ $WINDOWS != 1 ]]; then
+  say "Installing reims-wifi-radio (cargo install)"
+  WIFI_BIN="$(dirname "$BIN")/reims-wifi-radio"
+  OLD_WIFI=$(set_aside "$WIFI_BIN") || die "could not rename $(shown "$WIFI_BIN") aside for the install, as Windows needs for a program that may be running"
+  (cd "$ROOT" && CARGO_TARGET_DIR="$CACHE/ctl-target" cargo install --locked --force --quiet --path crates/reims-wifi-radio) || {
+    s=$?
+    [[ -z $OLD_WIFI ]] || put_back "$WIFI_BIN" "$OLD_WIFI"
+    exit "$s"
+  }
+  [[ -z $OLD_WIFI ]] || put_back "$WIFI_BIN" "$OLD_WIFI"
+  [[ -x "$WIFI_BIN" ]] || die "cargo install left no $(shown "$WIFI_BIN")"
+  # Its capabilities, where it has none yet. getcap and setcap come with libcap
+  # (libcap2-bin on Debian and Ubuntu); a host without them is told what to install.
+  if ! on_host getcap "$WIFI_BIN" 2>/dev/null | grep -q cap_net_admin; then
+    if command -v setcap >/dev/null; then
+      if ask "Give reims-wifi-radio its radio capabilities (CAP_NET_ADMIN, CAP_NET_RAW) with sudo setcap?"; then
+        on_host sudo setcap 'cap_net_admin,cap_net_raw+ep' "$WIFI_BIN" ||
+          warn "sudo didn't set them: until sudo setcap 'cap_net_admin,cap_net_raw+ep' $(shown "$WIFI_BIN") runs, a VM with --wifi cannot start its helper"
+      else
+        warn "reims-wifi-radio stays without its capabilities: a VM with --wifi cannot start its helper until sudo setcap 'cap_net_admin,cap_net_raw+ep' $(shown "$WIFI_BIN") runs"
+      fi
+    else
+      warn "no setcap on this host (libcap2-bin, libcap or similar): reims-wifi-radio cannot get CAP_NET_ADMIN and CAP_NET_RAW, so a VM with --wifi cannot start its helper"
+    fi
+  fi
+fi
 if [[ $WINDOWS == 1 ]]; then
   # reims-ctl, a Windows program, takes Windows paths; its update runs this
   # script in this bash. It installs reims-util beside itself where its commit

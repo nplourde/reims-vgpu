@@ -1,14 +1,20 @@
 //! A host Wi-Fi radio given to a VM, `set --wifi host[:iface]`: QEMU's `reims-wlan-pci`
 //! (vendor/qemu's `hw/net/reims-wlan-pci.c`), a Wi-Fi card in the guest whose 802.11 frames go
-//! to the host's wireless card through the helper `reims-wifi-radio`. The helper owns the card's
-//! monitor interface and answers the guest's association on a synthetic open AP that the QEMU
-//! device itself serves; frames that are not the BSS's, AWDL among them, go to the air as they
-//! are. The card stays the host's otherwise: unlike Bluetooth (bluetooth.rs), nothing is taken
-//! from the host's drivers, and the guest's Wi-Fi and the host's own share the radio.
+//! to the host's wireless card through the helper `reims-wifi-radio`. The helper owns a monitor
+//! vif of its own on the card's phy, named for the VM (`reims<vm>mon`, created by the helper and
+//! deleted when it ends), and answers the guest's association on a synthetic open AP that the
+//! QEMU device itself serves; frames that are not the BSS's, AWDL among them, go to the air as
+//! they are. The card stays the host's otherwise: unlike Bluetooth (bluetooth.rs), nothing is
+//! taken from the host's drivers - the host's own interface keeps its name, type and
+//! association, and the guest's Wi-Fi and the host's share the radio.
 //!
-//! A start runs the helper before QEMU: it binds the socket QEMU's device connects to, and it
-//! ends with the VM's stop, which releases the card (its own SIGTERM handler, main.rs of the
-//! helper). The helper needs CAP_NET_ADMIN and CAP_NET_RAW as file capabilities, which is
+//! A start runs the helper before QEMU and waits for its readiness the way the helper
+//! promises it: the helper binds its socket once the radio is up, and the start watches for
+//! that socket to appear (a fresh inode, so a crashed run's leftover does not count) rather
+//! than for a fixed sleep. The helper's life is the VM's: the VM's stop ends it with SIGTERM,
+//! which releases its vif, and so does thirty seconds with QEMU gone - the device reconnects
+//! within two seconds of any real return, so a link that stays down means the VM ended. The
+//! helper needs CAP_NET_ADMIN and CAP_NET_RAW as file capabilities, which is
 //! scripts/install-ctl.sh's doing; reims-ctl starts it as the user and roots nothing.
 //!
 //! The device answers the BSS itself, so the socket's absence is not a broken VM: it is a VM
@@ -17,6 +23,7 @@
 
 use crate::vm::{HostWifi, Vm};
 use anyhow::{Context, Result, bail};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 /// Why a VM cannot be given a host Wi-Fi radio.
@@ -132,14 +139,35 @@ fn pid_file(vm: &Vm) -> PathBuf {
     vm.dir.join("wifi.pid")
 }
 
-/// The pid of the VM's running helper, where one is written and lives.
+/// The pid of the VM's running helper, where one is written and lives - and only if the pid
+/// still belongs to a radio helper: a pid file outlives a crashed helper, and pids get
+/// recycled; signalling an unrelated process that inherited the number would be worse than
+/// useless.
 fn helper_pid(vm: &Vm) -> Option<i32> {
     let p: i32 = std::fs::read_to_string(pid_file(vm))
         .ok()?
         .trim()
         .parse()
         .ok()?;
-    crate::os::alive(p).then_some(p)
+    crate::os::alive(p).then_some(p).filter(|p| is_helper(*p))
+}
+
+/// Whether the process at `p` is a reims-wifi-radio: its command line names the program,
+/// whether it was found beside reims-ctl or by `$REIMS_WIFI_RADIO`.
+fn is_helper(p: i32) -> bool {
+    let Ok(cmdline) = std::fs::read_to_string(format!("/proc/{p}/cmdline")) else {
+        return false;
+    };
+    let args: Vec<&str> = cmdline.split('\0').filter(|a| !a.is_empty()).collect();
+    match args.first() {
+        Some(prog) => {
+            prog.ends_with("reims-wifi-radio")
+                || helper_program()
+                    .map(|want| Path::new(prog) == want)
+                    .unwrap_or(false)
+        }
+        None => false,
+    }
 }
 
 /// What a start and a stop of the helper do, the one place both their messages name the files.
@@ -153,9 +181,11 @@ mod linux {
         unsafe { libc::kill(pid, sig) };
     }
 
-    /// Runs the helper for `vm`, unless one already runs. It must bind its socket before QEMU
-    /// wants it, so this runs before the start; a helper that dies at once (no capabilities,
-    /// the card held by NetworkManager, no such interface) ends the start with its log.
+    /// Runs the helper for `vm`, unless one already runs, and waits for its readiness -
+    /// the binding of its socket, which the helper does once the radio is up - before
+    /// returning. A helper that dies at once (no capabilities, the card held by
+    /// NetworkManager, no such interface) ends the start with its log; one that never
+    /// binds within the wait is ended here, so a failed start leaves nothing running.
     pub fn start(vm: &Vm, w: &HostWifi, progress: &mut dyn FnMut(&str)) -> Result<()> {
         if let Some(p) = helper_pid(vm) {
             progress(&format!(
@@ -171,6 +201,8 @@ mod linux {
                 .parent()
                 .context("the Wi-Fi socket path has no directory")?,
         )?;
+        // A leftover socket of a crashed run must not read as this start's readiness.
+        let before = std::fs::metadata(&socket).ok().map(|m| m.ino());
         let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -179,7 +211,9 @@ mod linux {
         let mut cmd = std::process::Command::new(&program);
         cmd.arg("--vm")
             .arg(vm.name())
-            .arg("--monitor-ifname")
+            // The host's interface whose radio this shares: checked for a
+            // NetworkManager connection, read for the RX echo filter, then left be.
+            .arg("--host-iface")
             .arg(&w.iface)
             .arg("--socket")
             .arg(&socket)
@@ -196,10 +230,23 @@ mod linux {
         std::fs::write(pid_file(vm), format!("{pid}\n"))
             .with_context(|| format!("write {}", pid_file(vm).display()))?;
         // The failures that matter show in the first moments: no capabilities, no such
-        // interface, the card's name in use. Wait a little, then look.
-        for _ in 0..20 {
+        // interface, the card's name in use. Watch for the socket the helper promises
+        // once its radio is up - a fresh inode, not a crashed run's leftover.
+        for _ in 0..150 {
             std::thread::sleep(std::time::Duration::from_millis(100));
-            if !helper.ended() {
+            if helper.ended() {
+                let _ = std::fs::remove_file(pid_file(vm));
+                bail!(
+                    "Wi-Fi: the helper ended at once:\n{}",
+                    crate::runtime::tail(&log_file(vm), 15)
+                );
+            }
+            let bound = match (before, std::fs::metadata(&socket).ok().map(|m| m.ino())) {
+                (_, None) => false,
+                (Some(old), Some(now)) => now != old,
+                (None, Some(_)) => true,
+            };
+            if bound {
                 progress(&format!(
                     "Wi-Fi: the host's {} is the guest's while the VM runs (helper pid {pid})",
                     w.iface
@@ -207,9 +254,20 @@ mod linux {
                 return Ok(());
             }
         }
-        let _ = std::fs::remove_file(pid_file(vm));
+        // Alive but never ready: end it here, so a failed start leaves nothing running.
+        signal(pid, libc::SIGTERM);
+        for _ in 0..20 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            if !crate::os::alive(pid) {
+                break;
+            }
+        }
+        if crate::os::alive(pid) {
+            signal(pid, libc::SIGKILL);
+        }
+        std::fs::remove_file(pid_file(vm)).ok();
         bail!(
-            "Wi-Fi: the helper ended at once:\n{}",
+            "Wi-Fi: the helper never became ready:\n{}",
             crate::runtime::tail(&log_file(vm), 15)
         );
     }

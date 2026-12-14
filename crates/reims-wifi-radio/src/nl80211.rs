@@ -53,8 +53,13 @@ pub struct Nl80211 {
 impl Nl80211 {
     /// Opens the socket and resolves `nl80211`'s family id (a GETFAMILY round trip).
     pub fn open() -> Result<Self> {
-        let fd =
-            unsafe { libc::socket(AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC, NETLINK_GENERIC) };
+        let fd = unsafe {
+            libc::socket(
+                AF_NETLINK,
+                libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+                NETLINK_GENERIC,
+            )
+        };
         if fd < 0 {
             return Err(std::io::Error::last_os_error()).context("socket(NETLINK_GENERIC)");
         }
@@ -217,8 +222,7 @@ pub fn wiphy_index(phy: &str) -> Result<u32> {
     let idx = phy
         .strip_prefix("phy")
         .with_context(|| format!("bad phy name {phy}"))?;
-    idx
-        .parse::<u32>()
+    idx.parse::<u32>()
         .with_context(|| format!("bad phy name {phy}"))
 }
 
@@ -239,8 +243,13 @@ pub fn if_index_opt(name: &str) -> Option<u32> {
 /// helper runs with exactly those (module doc).
 pub fn link_up(name: &str) -> Result<()> {
     let ifindex = if_index(name).context("ifindex before RTM_SETLINK")?;
-    let fd =
-        unsafe { libc::socket(AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC, libc::NETLINK_ROUTE) };
+    let fd = unsafe {
+        libc::socket(
+            AF_NETLINK,
+            libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+            libc::NETLINK_ROUTE,
+        )
+    };
     if fd < 0 {
         return Err(std::io::Error::last_os_error()).context("socket(NETLINK_ROUTE)");
     }

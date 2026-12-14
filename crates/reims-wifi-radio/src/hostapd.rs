@@ -62,12 +62,7 @@ impl Ap {
     /// Creates the AP vif (`iw`-free: nl80211 through `nl`'s owner in the caller),
     /// writes the config, and starts hostapd. `runtime_dir` holds the control socket
     /// and the config, and must be private (0700) to the user.
-    pub fn start(
-        hostapd: &Path,
-        ifname: &str,
-        channel: u16,
-        runtime_dir: &Path,
-    ) -> Result<Self> {
+    pub fn start(hostapd: &Path, ifname: &str, channel: u16, runtime_dir: &Path) -> Result<Self> {
         let conf_dir = runtime_dir.join("hostapd");
         std::fs::create_dir_all(&conf_dir)
             .with_context(|| format!("create {}", conf_dir.display()))?;

@@ -1,9 +1,17 @@
 //! reims-wifi-radio: the host-side paravirtual Wi-Fi radio (plan
-//! make-a-plan-for-polymorphic-puppy). One instance per running VM. Owns a monitor vif
-//! on the host wlan, relays 802.11 frames to QEMU's reims-wlan-pci over a SEQPACKET
-//! socket, and keeps the guest's MACs registered in the firmware so unicast to the
-//! guest is hardware-ACKed - the property the Phase 0 spikes proved only an
-//! associated/STA-ADDed MAC has.
+//! make-a-plan-for-polymorphic-puppy). One instance per running VM. Owns a monitor
+//! vif of its own on the host wlan's phy - named for the VM, `reims<vm>mon`, created
+//! here and deleted on exit, never the host's interface itself - relays 802.11 frames
+//! to QEMU's reims-wlan-pci over a SEQPACKET socket, and keeps the guest's MACs
+//! registered in the firmware so unicast to the guest is hardware-ACKed: the property
+//! the Phase 0 spikes proved only an associated/STA-ADDed MAC has.
+//!
+//! The helper binds its socket last, once the radio is up: the socket's existence is
+//! its promise of readiness, which is what reims-ctl waits for before starting QEMU.
+//! Its life is the VM's: a SIGTERM releases the vif (reims-ctl's stop), and so does
+//! thirty seconds with QEMU gone - the device reconnects within two seconds of any
+//! real return, so a link that stays down means the VM ended and the card should go
+//! back to the host rather than wait for a stop that may never come.
 //!
 //! Privileges: CAP_NET_ADMIN (nl80211, interface state) and CAP_NET_RAW (AF_PACKET);
 //! see README.md for the file-capability install, no setuid, no systemd.
@@ -18,26 +26,47 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use hostapd::Method;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use wire::{FrameWriter, MsgType, Stats};
+
+/// The most time between two vif cycles: the cycle itself takes ~0.2 s and a scanning
+/// guest can ask for channels faster than that; the latest request wins and the rest
+/// coalesce into it.
+const CHANNEL_MIN_INTERVAL: Duration = Duration::from_millis(500);
+/// A same-channel request only re-creates the vif to heal a radio gone deaf for a
+/// reason nobody has seen yet; not on every ask.
+const SAME_CHANNEL_HEAL: Duration = Duration::from_secs(30);
+/// How long the helper waits for QEMU to come back once its link is down before
+/// releasing the card: the device retries every two seconds, so anything longer means
+/// the VM is gone and the stop that would free the radio may never come.
+const CLIENT_GRACE: Duration = Duration::from_secs(30);
 
 /// One host radio paravirtualized to one macOS guest.
 #[derive(Parser, Debug)]
 #[command(name = "reims-wifi-radio", version, about)]
 struct Args {
-    /// VM name this instance serves; names the socket, like `reims-ctl`'s VMs.
+    /// VM name this instance serves; names the socket and the monitor vif, like
+    /// `reims-ctl`'s VMs.
     #[arg(long)]
     vm: String,
 
-    /// Host wlan phy to own.
-    #[arg(long, default_value = "phy0")]
+    /// Host wlan phy to share the radio of. The host's own interface on it is left
+    /// alone: never taken over, never re-typed, never deleted. Empty (the default)
+    /// resolves it from the host interface's sysfs, and falls back to phy0; an explicit
+    /// one is taken as the user's word.
+    #[arg(long, default_value = "")]
     phy: String,
 
-    /// Monitor interface the helper creates and reads; the physical device's own name,
-    /// which the spikes proved can be taken over as a monitor vif.
+    /// The host's wireless interface whose radio this shares; checked for a
+    /// NetworkManager connection and read for the RX echo filter, then left be.
     #[arg(long, default_value = "wlo1")]
-    monitor_ifname: String,
+    host_iface: String,
+
+    /// The helper's own monitor vif; default `reims<vm>mon`, derived from the VM name.
+    #[arg(long)]
+    vif: Option<String>,
 
     /// AP interface carrying the "reims" SSID; a `wlo*` name so NetworkManager's
     /// unmanaged-devices pattern keeps its hands off it too.
@@ -63,7 +92,9 @@ struct Args {
     #[arg(long)]
     no_ap: bool,
 
-    /// Socket path; defaults to $XDG_RUNTIME_DIR/reims-wifi-<vm>.sock.
+    /// Socket path; defaults to $XDG_RUNTIME_DIR/reims-wifi-<vm>.sock. There is no
+    /// /tmp fallback: a predictable socket in a world-writable directory is not a
+    /// radio the helper will own.
     #[arg(long)]
     socket: Option<PathBuf>,
 }
@@ -72,6 +103,82 @@ static STOP: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn on_signal(_sig: i32) {
     STOP.store(true, Ordering::Relaxed);
+}
+
+/// The helper's own monitor vif name: `reims`, the VM's name scrubbed to the interface
+/// alphabet (lowercase letters and digits, at most seven of them), then `mon` - within
+/// the kernel's fifteen-character limit for any input. Two VMs never share a vif by
+/// accident; a leftover of one is reclaimed, never inherited, by [`radio::Monitor::own`].
+fn derive_vif_name(vm: &str) -> String {
+    let slug: String = vm
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .take(7)
+        .collect();
+    format!(
+        "reims{}mon",
+        if slug.is_empty() { "0".into() } else { slug }
+    )
+}
+
+/// Phy and interface names reach netlink attributes and sysfs paths; check them here,
+/// before anything on the radio does, so a malformed argument fails as one.
+fn check_name(what: &str, s: &str) -> Result<()> {
+    if s.is_empty()
+        || s.len() > 15
+        || !s
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        bail!("{what} {s:?} is not a safe interface or phy name");
+    }
+    Ok(())
+}
+
+/// The host interface's MAC, for the RX echo filter. None if it cannot be read, and
+/// then nothing is filtered.
+fn host_mac(iface: &str) -> Option<[u8; 6]> {
+    let s = std::fs::read_to_string(format!("/sys/class/net/{iface}/address")).ok()?;
+    let parts: Vec<&str> = s.trim().split(':').collect();
+    if parts.len() != 6 {
+        return None;
+    }
+    let mut mac = [0u8; 6];
+    for (i, p) in parts.iter().enumerate() {
+        mac[i] = u8::from_str_radix(p, 16).ok()?;
+    }
+    Some(mac)
+}
+
+/// The phy behind a host interface: `/sys/class/net/<iface>/device/ieee80211/` holds
+/// exactly one entry, the phy's name - the kernel's wireless sysfs layout, PCI and USB
+/// alike. None where it cannot be read or holds anything else, and then `--phy`'s word,
+/// or phy0, stands.
+fn phy_of_iface(iface: &str) -> Option<String> {
+    phy_of_iface_in(Path::new("/sys/class/net"), iface)
+}
+
+fn phy_of_iface_in(net_dir: &Path, iface: &str) -> Option<String> {
+    let dir = std::fs::read_dir(net_dir.join(iface).join("device").join("ieee80211")).ok()?;
+    let mut names = dir
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned());
+    let first = names.next()?;
+    // One phy per wireless device, by the kernel's own layout; anything else is not a
+    // wireless interface's ieee80211 directory and gets no word.
+    (names.next().is_none() && first.starts_with("phy")).then_some(first)
+}
+
+/// Whether a received frame is the host card's own traffic echoing back on the shared
+/// radio: an 802.11 frame whose address 2 - the transmitter, bytes 10..16 - is the
+/// host interface's MAC. The guest has no use for the host's own frames, and leaking
+/// them into its air view would only confuse it.
+fn is_host_echo(frame: &[u8], mac: Option<[u8; 6]>) -> bool {
+    match mac {
+        Some(mac) => frame.len() >= 24 && frame[10..16] == mac,
+        None => false,
+    }
 }
 
 fn main() -> Result<()> {
@@ -83,6 +190,23 @@ fn main() -> Result<()> {
         libc::signal(libc::SIGINT, h as libc::sighandler_t);
         libc::signal(libc::SIGTERM, h as libc::sighandler_t);
     }
+
+    // Names before anything touches the radio. The phy: --phy's word where given, else
+    // the host interface's own - a host with two radios should not be pinned to the
+    // wrong one by a default.
+    let phy = if args.phy.is_empty() {
+        phy_of_iface(&args.host_iface).unwrap_or_else(|| "phy0".into())
+    } else {
+        args.phy.clone()
+    };
+    check_name("phy", &phy)?;
+    check_name("host interface", &args.host_iface)?;
+    let vif = args
+        .vif
+        .clone()
+        .unwrap_or_else(|| derive_vif_name(&args.vm));
+    check_name("monitor vif", &vif)?;
+    check_name("AP interface", &args.ap_ifname)?;
     if !radio::tx_allowed(args.channel) {
         bail!(
             "channel {} is not on the transmit allow-list ({})",
@@ -90,28 +214,41 @@ fn main() -> Result<()> {
             "6, 44, 149"
         );
     }
-    radio::check_not_in_use(&args.monitor_ifname)
-        .context("refusing to take over an interface NetworkManager is using")?;
 
-    let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
-    let socket = args
-        .socket
-        .clone()
-        .unwrap_or_else(|| PathBuf::from(format!("{runtime}/reims-wifi-{}.sock", args.vm)));
-    let runtime_dir = PathBuf::from(format!("{runtime}/reims-wifi-{}", args.vm));
+    let socket = match (&args.socket, std::env::var_os("XDG_RUNTIME_DIR")) {
+        (Some(p), _) => p.clone(),
+        (None, Some(dir)) => PathBuf::from(dir).join(format!("reims-wifi-{}.sock", args.vm)),
+        (None, None) => {
+            bail!(
+                "no socket path: pass --socket or set XDG_RUNTIME_DIR; the helper does not fall back to /tmp"
+            )
+        }
+    };
+
+    // A live helper for this VM already? Say so before touching any vif, so a second
+    // start cannot reclaim the first one's radio out from under it.
+    if ipc::Listener::probe(&socket) {
+        bail!("another radio helper is listening on {}", socket.display());
+    }
+
+    // The host's interface keeps its name, type and association. NM-connected means the
+    // radio is doing real work for the host, and the channel pin below would pull it
+    // out from under that; refuse rather than break it.
+    radio::check_not_in_use(&args.host_iface)
+        .context("refusing to share a radio NetworkManager has connected")?;
+
+    let runtime_dir = socket
+        .parent()
+        .unwrap_or(Path::new("."))
+        .join(format!("reims-wifi-{}", args.vm));
     std::fs::create_dir_all(&runtime_dir)?;
     // hostapd's runtime files: owner-only, the control socket must not be reachable
     // by other users.
     std::fs::set_permissions(&runtime_dir, std::fs::Permissions::from_mode(0o700)).ok();
 
-    let listener = ipc::Listener::bind(&socket)
-        .with_context(|| format!("listen on {}", socket.display()))?;
-    let mut monitor = radio::Monitor::take_over(&args.phy, &args.monitor_ifname, args.channel)
-        .context("take over the monitor interface")?;
-    println!(
-        "reims-wifi-radio: vm {} on {} (monitor {} ch {}), socket {}",
-        args.vm, args.phy, args.monitor_ifname, monitor.channel(), socket.display()
-    );
+    let mut monitor = radio::Monitor::own(&phy, &vif, args.channel)
+        .with_context(|| format!("own the monitor vif {vif}"))?;
+    let echo_mac = host_mac(&args.host_iface);
 
     let mut ap = if args.no_ap || args.registration != Method::Hostapd {
         None
@@ -119,20 +256,100 @@ fn main() -> Result<()> {
         // The AP vif, then hostapd on it; the guest's wpa_supplicant joins "reims".
         ensure_ap_vif(&args)?;
         Some(
-            hostapd::Ap::start(&args.hostapd, &args.ap_ifname, args.channel, &runtime_dir)
-                .context("start the \"reims\" AP")?,
+            hostapd::Ap::start(
+                &args.hostapd,
+                &args.ap_ifname,
+                monitor.channel(),
+                &runtime_dir,
+            )
+            .context("start the \"reims\" AP")?,
         )
     };
 
+    // Bind last: the socket's existence is the helper's promise that the radio is up,
+    // which is what reims-ctl waits for before it starts QEMU. A failure here releases
+    // the vif rather than leaving it for the next start to find.
+    let listener = match ipc::Listener::bind(&socket) {
+        Ok(l) => l,
+        Err(e) => {
+            if let Some(a) = ap {
+                a.shutdown();
+            }
+            monitor.release();
+            return Err(e).with_context(|| format!("listen on {}", socket.display()));
+        }
+    };
+    println!(
+        "reims-wifi-radio: vm {} on {} (vif {} ch {}), socket {}",
+        args.vm,
+        phy,
+        vif,
+        monitor.channel(),
+        socket.display()
+    );
+
     let mut stats = Stats {
-        channel: args.channel,
+        channel: monitor.channel(),
         ..Default::default()
     };
     let mut client: Option<ipc::Conn> = None;
+    // When the last QEMU went away, if it did: the grace above starts here.
+    let mut client_gone: Option<Instant> = None;
+    // The latest channel request not yet applied, and when the vif last cycled.
+    let mut pending_channel: Option<u16> = None;
+    let mut last_channel_set = Instant::now();
+    // A once-a-second say-so for transmit failures: a full radio queue during a burst
+    // is counted in `tx_dropped`, not worth a line per frame in wifi.log.
+    let mut last_tx_err = Instant::now() - Duration::from_secs(60);
+    let mut said_filter = false;
     let mut frame_buf = vec![0u8; 65536];
     let mut msg_buf = vec![0u8; 65536 + 64];
 
     while !STOP.load(Ordering::Relaxed) {
+        // A pending channel request, rate-limited: the cycle takes ~0.2 s, the latest
+        // request wins, and a failure is a line in the log - not the helper's life.
+        if let Some(ch) = pending_channel
+            && last_channel_set.elapsed() >= CHANNEL_MIN_INTERVAL
+        {
+            pending_channel = None;
+            match monitor.set_channel(ch) {
+                Ok(()) => {
+                    last_channel_set = Instant::now();
+                    stats.channel = ch;
+                    println!("radio on channel {ch}");
+                    // The AP rides the same radio; restart it on the channel
+                    // actually set, so its beacons tell the truth.
+                    if let Some(old) = ap.take() {
+                        old.shutdown();
+                        if !args.no_ap {
+                            ap = hostapd::Ap::start(
+                                &args.hostapd,
+                                &args.ap_ifname,
+                                monitor.channel(),
+                                &runtime_dir,
+                            )
+                            .ok();
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("channel {ch}: {e:#}; staying on {}", monitor.channel());
+                }
+            }
+        }
+
+        // The VM's QEMU gone and not coming back within the grace: release and end,
+        // rather than hold the card for a stop that may never come.
+        if let Some(t) = client_gone
+            && t.elapsed() >= CLIENT_GRACE
+        {
+            println!(
+                "the VM has been gone for {} s; releasing the radio",
+                CLIENT_GRACE.as_secs()
+            );
+            break;
+        }
+
         let mut fds = vec![
             poll_fd(listener.fd(), libc::POLLIN),
             poll_fd(monitor.fd(), libc::POLLIN),
@@ -142,7 +359,10 @@ fn main() -> Result<()> {
         // was built without the client slot.
         let have_client = client.is_some();
         if let Some(c) = &client {
-            fds.push(poll_fd(c.fd(), libc::POLLIN));
+            fds.push(poll_fd(
+                c.fd(),
+                libc::POLLIN | libc::POLLHUP | libc::POLLERR,
+            ));
         }
         let rc = unsafe { libc::poll(fds.as_mut_ptr().cast(), fds.len() as _, 500) };
         if rc < 0 {
@@ -154,13 +374,25 @@ fn main() -> Result<()> {
         }
         let ready = |i: usize| fds[i].revents & (libc::POLLIN | libc::POLLHUP) != 0;
 
-        if rc > 0 && ready(0) && !have_client {
+        // One VM per helper: a new connection replaces the old fd outright, whether
+        // the old one hung up or merely forgot to.
+        if rc > 0 && ready(0) {
             match listener.accept() {
                 Ok(conn) => {
-                    println!("qemu connected");
                     let hello = [MsgType::Hello.byte(), wire::PROTOCOL_VERSION];
-                    let _ = conn.send(&hello);
-                    client = Some(conn);
+                    if let Err(e) = conn.send(&hello) {
+                        eprintln!("hello: {e:#}");
+                    }
+                    let replacing = client.replace(conn).is_some();
+                    println!(
+                        "{}",
+                        if replacing {
+                            "qemu reconnected"
+                        } else {
+                            "qemu connected"
+                        }
+                    );
+                    client_gone = None;
                 }
                 Err(e) => eprintln!("accept: {e:#}"),
             }
@@ -174,16 +406,17 @@ fn main() -> Result<()> {
                 let Some(body) = monitor.recv(&mut frame_buf)? else {
                     break;
                 };
+                if is_host_echo(body, echo_mac) {
+                    continue; // the host's own traffic: not the guest's air to see
+                }
                 let body = body.to_vec();
                 stats.rx_frames += 1;
                 stats.rx_bytes += body.len() as u64;
-                let sent = client
-                    .as_ref()
-                    .map(|c| {
-                        let mut w = FrameWriter::new(MsgType::RxFrames.byte());
-                        w.frame(&body);
-                        c.send(&w.finish())
-                    });
+                let sent = client.as_ref().map(|c| {
+                    let mut w = FrameWriter::new(MsgType::RxFrames.byte());
+                    w.frame(&body);
+                    c.send(&w.finish())
+                });
                 match sent {
                     None | Some(Ok(())) => {}
                     Some(Err(e)) => {
@@ -192,6 +425,7 @@ fn main() -> Result<()> {
                         }
                         eprintln!("guest socket: {e}");
                         client = None;
+                        client_gone.get_or_insert_with(Instant::now);
                         break;
                     }
                 }
@@ -199,12 +433,16 @@ fn main() -> Result<()> {
         }
 
         // Guest -> radio, and control.
-        if rc > 0 && have_client && ready(2) {
+        if rc > 0
+            && have_client
+            && (fds[2].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0
+        {
             let c = client.as_ref().unwrap();
             match c.recv(&mut msg_buf)? {
                 None => {
                     println!("qemu disconnected");
                     client = None;
+                    client_gone.get_or_insert_with(Instant::now);
                 }
                 Some(0) => {}
                 Some(n) => {
@@ -219,9 +457,25 @@ fn main() -> Result<()> {
                             };
                             for frame in frames.iter() {
                                 stats.tx_frames += 1;
+                                if wire::is_deauth_or_disassoc(frame) {
+                                    // The BSS's own deauth flow is the QEMU device's;
+                                    // anything left here is broadcast or aimed at
+                                    // another network, and the air is not ours to kick.
+                                    if !said_filter {
+                                        said_filter = true;
+                                        eprintln!(
+                                            "filtering a deauth/disassoc from the guest: not sent"
+                                        );
+                                    }
+                                    stats.tx_dropped += 1;
+                                    continue;
+                                }
                                 if let Err(e) = monitor.send(frame) {
                                     stats.tx_dropped += 1;
-                                    eprintln!("tx: {e:#}");
+                                    if last_tx_err.elapsed() >= Duration::from_secs(1) {
+                                        last_tx_err = Instant::now();
+                                        eprintln!("tx: {e:#}");
+                                    }
                                 }
                             }
                         }
@@ -230,7 +484,10 @@ fn main() -> Result<()> {
                                 continue;
                             }
                             let mac = hostapd::parse_mac(&msg_buf[1..n]).unwrap();
-                            println!("guest MAC {}: firmware registration", hostapd::fmt_mac(&mac));
+                            println!(
+                                "guest MAC {}: firmware registration",
+                                hostapd::fmt_mac(&mac)
+                            );
                             if let Some(a) = ap.as_mut()
                                 && let Err(e) = a.register_mac(mac)
                             {
@@ -247,21 +504,12 @@ fn main() -> Result<()> {
                                 eprintln!("ignoring channel {ch}: outside the allow-list");
                                 continue;
                             }
-                            monitor.set_channel(ch).context("set channel")?;
-                            stats.channel = ch;
-                            // The AP rides the same radio; restart it on the new channel.
-                            if let Some(old) = ap.take() {
-                                old.shutdown();
-                                if !args.no_ap {
-                                    ap = hostapd::Ap::start(
-                                        &args.hostapd,
-                                        &args.ap_ifname,
-                                        ch,
-                                        &runtime_dir,
-                                    )
-                                    .ok();
-                                }
+                            if ch == monitor.channel()
+                                && last_channel_set.elapsed() < SAME_CHANNEL_HEAL
+                            {
+                                continue; // already there; a cycle would only heal a deaf radio
                             }
+                            pending_channel = Some(ch);
                         }
                         MsgType::GetStats => {
                             stats.channel = monitor.channel();
@@ -300,9 +548,81 @@ fn ensure_ap_vif(args: &Args) -> Result<()> {
     if if_index_opt(&args.ap_ifname).is_some() {
         return Ok(());
     }
+    let phy = if args.phy.is_empty() {
+        phy_of_iface(&args.host_iface).unwrap_or_else(|| "phy0".into())
+    } else {
+        args.phy.clone()
+    };
     let mut nl = Nl80211::open()?;
-    let widx = wiphy_index(&args.phy)?;
+    let widx = wiphy_index(&phy)?;
     nl.new_interface(widx, &args.ap_ifname, IFTYPE_AP)
         .context("create the AP vif")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_vif_is_named_for_the_vm_and_fits() {
+        assert_eq!(derive_vif_name("Tahoe"), "reimstahoemon");
+        assert_eq!(derive_vif_name("a"), "reimsamon");
+        assert_eq!(derive_vif_name(""), "reims0mon");
+        // Any input stays within the kernel's interface-name limit, and two very
+        // different VMs never land on one name by running out of slug.
+        for vm in ["", "!!!", "verylongvmname", "Tahoe-2", "x"] {
+            let v = derive_vif_name(vm);
+            assert!(v.len() <= 15 && !v.is_empty(), "{vm} -> {v}");
+            check_name("monitor vif", &v).unwrap();
+        }
+        assert_ne!(derive_vif_name("one"), derive_vif_name("two"));
+    }
+
+    #[test]
+    fn unsafe_names_fail_before_the_radio_sees_them() {
+        check_name("phy", "phy0").unwrap();
+        check_name("iface", "wlo1").unwrap();
+        for bad in [
+            "",
+            "a/b",
+            "a..b",
+            "with space",
+            "aaaaaaaaaaaaaaaa",
+            "ünïcode",
+        ] {
+            assert!(check_name("x", bad).is_err(), "{bad:?} passed");
+        }
+    }
+
+    #[test]
+    fn the_phis_own_phy_is_read_not_assumed() {
+        let root = std::env::temp_dir().join(format!("reims-wifi-phy-{}", std::process::id()));
+        let iface = root.join("wlo1/device/ieee80211/phy7");
+        std::fs::create_dir_all(&iface).unwrap();
+        assert_eq!(phy_of_iface_in(&root, "wlo1").as_deref(), Some("phy7"));
+        // An interface with no device directory, or a directory holding more than one
+        // phy, gets no word: the caller's fallback stands.
+        assert_eq!(phy_of_iface_in(&root, "lo"), None);
+        std::fs::create_dir_all(root.join("eth0/device/ieee80211/phy1")).unwrap();
+        std::fs::create_dir_all(root.join("eth0/device/ieee80211/phy2")).unwrap();
+        assert_eq!(phy_of_iface_in(&root, "eth0"), None);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn the_hosts_own_frames_are_the_only_echoes() {
+        let mac = [0x02, 0xde, 0xad, 0x00, 0x00, 0x01];
+        // A frame with the host's MAC as transmitter (addr 2 at bytes 10..16).
+        let mut echo = vec![0u8; 24];
+        echo[10..16].copy_from_slice(&mac);
+        assert!(is_host_echo(&echo, Some(mac)));
+        // Someone else's transmitter passes.
+        let mut other = echo.clone();
+        other[10] = 0x03;
+        assert!(!is_host_echo(&other, Some(mac)));
+        // A runt has no addr 2 to compare, and no MAC means no filter.
+        assert!(!is_host_echo(&[0u8; 8], Some(mac)));
+        assert!(!is_host_echo(&echo, None));
+    }
 }

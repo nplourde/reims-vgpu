@@ -19,16 +19,50 @@ pub struct Conn {
 }
 
 impl Listener {
+    /// Whether something is listening at `path`: a connect that lands, or would block
+    /// on a full backlog, means a live helper. Only ECONNREFUSED (a stale socket file)
+    /// and ENOENT (none there) mean free; every other error counts as live too - the
+    /// caller would rather refuse to start than delete another helper's radio from
+    /// under it.
+    pub fn probe(path: &Path) -> bool {
+        let p = path.as_os_str().as_encoded_bytes();
+        if p.len() >= 108 {
+            return true; // cannot tell; refuse rather than guess
+        }
+        let fd =
+            unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0) };
+        if fd < 0 {
+            return true;
+        }
+        let mut a: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        a.sun_family = libc::AF_UNIX as u16;
+        for (d, s) in a.sun_path.iter_mut().zip(p) {
+            *d = *s as libc::c_char;
+        }
+        let rc = unsafe {
+            libc::connect(
+                fd,
+                std::ptr::addr_of!(a).cast::<libc::sockaddr>(),
+                std::mem::size_of::<libc::sockaddr_un>() as u32,
+            )
+        };
+        let live = if rc == 0 {
+            true // a listener answered
+        } else {
+            !matches!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ECONNREFUSED) | Some(libc::ENOENT)
+            )
+        };
+        unsafe { libc::close(fd) };
+        live
+    }
+
     /// Binds `path`, replacing a stale socket file from a crashed run (a live listener
     /// fails the bind with EADDRINUSE and is left alone).
     pub fn bind(path: &Path) -> Result<Self> {
-        let fd = unsafe {
-            libc::socket(
-                libc::AF_UNIX,
-                libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
-                0,
-            )
-        };
+        let fd =
+            unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0) };
         if fd < 0 {
             return Err(std::io::Error::last_os_error()).context("socket(SEQPACKET)");
         }
@@ -56,33 +90,11 @@ impl Listener {
                 return Err(e).with_context(|| format!("bind {}", path.display()));
             }
             // EADDRINUSE: either a live helper (refuse) or a socket file left by a
-            // crashed one (reclaim). A SEQPACKET connect answers which: it succeeds
-            // only against a live listener; a dead file gives ECONNREFUSED.
-            let probe = unsafe {
-                libc::socket(
-                    libc::AF_UNIX,
-                    libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
-                    0,
-                )
-            };
-            let live = probe >= 0 && unsafe {
-                let mut a: libc::sockaddr_un = std::mem::zeroed();
-                a.sun_family = libc::AF_UNIX as u16;
-                for (d, s) in a.sun_path.iter_mut().zip(path.as_os_str().as_encoded_bytes())
-                {
-                    *d = *s as libc::c_char;
-                }
-                let ok = libc::connect(
-                    probe,
-                    std::ptr::addr_of!(a).cast::<libc::sockaddr>(),
-                    std::mem::size_of::<libc::sockaddr_un>() as u32,
-                ) == 0;
-                libc::close(probe);
-                ok
-            };
-            if live {
-                return Err(std::io::Error::from_raw_os_error(libc::EADDRINUSE))
-                    .with_context(|| format!("{} in use; another radio helper is running", path.display()));
+            // crashed one (reclaim). A SEQPACKET connect answers which.
+            if Self::probe(path) {
+                return Err(std::io::Error::from_raw_os_error(libc::EADDRINUSE)).with_context(
+                    || format!("{} in use; another radio helper is running", path.display()),
+                );
             }
             std::fs::remove_file(path).ok();
             let rc = unsafe {
@@ -158,7 +170,12 @@ impl Conn {
     /// mapped to an empty read, which the poll loop only does after POLLRDNORM.
     pub fn recv(&self, buf: &mut [u8]) -> Result<Option<usize>, std::io::Error> {
         let n = unsafe {
-            libc::recv(self.fd, buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT)
+            libc::recv(
+                self.fd,
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                libc::MSG_DONTWAIT,
+            )
         };
         if n == 0 {
             return Ok(None);

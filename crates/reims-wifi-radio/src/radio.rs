@@ -1,4 +1,4 @@
-//! Radio ownership: the monitor interface's life cycle and the AF_PACKET frame path.
+//! Radio ownership: the helper's own monitor vif and the AF_PACKET frame path.
 //!
 //! The life cycle is exactly what the spikes measured (2026-12-13, kernel 7.3.6,
 //! MT7921): a channel change on a live monitor vif leaves the radio receiving nothing,
@@ -6,6 +6,12 @@
 //! The only working recipe is **delete the vif, re-add it, set the channel while up**,
 //! so `set_channel` re-creates the interface every time (~0.2 s, and the reason the
 //! guest's channel changes must be rare, which AWDL's design already wants).
+//!
+//! The vif is the helper's own, named for the VM (`reims<vm>mon`, main.rs): the host's
+//! managed interface keeps its name, its type and its association and is never deleted
+//! or re-typed - the card stays the host's. A vif of the helper's name that outlives a
+//! crashed run is the helper's to reclaim: it deletes and re-creates it, replaying its
+//! own start-up over its own remains. Any other interface is refused, never touched.
 //!
 //! The frame path is AF_PACKET `SOCK_RAW` on the monitor interface, which is how the
 //! spikes injected and captured: TX frames get the same 14-byte radiotap header wlinject
@@ -28,19 +34,25 @@ pub struct Monitor {
 }
 
 impl Monitor {
-    /// Takes `name` over (deleting whatever monitor vif it was), makes it a monitor on
-    /// `channel`, and opens the frame socket. Callers run [`check_not_in_use`] first;
-    /// a live interface of another type is refused outright.
-    pub fn take_over(phy: &str, name: &str, channel: u16) -> Result<Self> {
+    /// Owns the helper's monitor vif: `name`, a monitor on `phy`'s radio, pinned to
+    /// `channel`, with the frame socket open. The vif is created here and deleted on
+    /// [`Monitor::release`]; nothing else on the phy is touched. A vif of this name
+    /// that already exists is one a crashed run of this same helper left behind - it
+    /// is deleted and re-created fresh (the recipe above also forbids inheriting a
+    /// live vif's channel state). One of another type is refused: the helper destroys
+    /// no interface but its own.
+    pub fn own(phy: &str, name: &str, channel: u16) -> Result<Self> {
         let mut nl = nl80211::Nl80211::open()?;
         let wiphy = nl80211::wiphy_index(phy)?;
         if let Some(idx) = nl80211::if_index_opt(name) {
             if !is_monitor(name) {
-                bail!("{name} exists but is not a monitor interface; the helper only \
-                       owns monitor vifs, delete it first");
+                bail!(
+                    "{name} exists but is not a monitor interface; the helper only \
+                       owns monitor vifs, delete it first"
+                );
             }
             nl.del_interface(idx)
-                .context("delete the old monitor vif")?;
+                .context("delete the helper's leftover monitor vif")?;
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
         let mut me = Self {
@@ -100,14 +112,19 @@ impl Monitor {
     /// One frame from the radio: a datagram with its radiotap header stripped. Runt or
     /// bogus datagrams are skipped, never fatal.
     pub fn recv<'a>(&self, buf: &'a mut [u8]) -> Result<Option<&'a mut [u8]>> {
-        let n = unsafe { libc::recv(self.frame_sock, buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT) };
+        let n = unsafe {
+            libc::recv(
+                self.frame_sock,
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                libc::MSG_DONTWAIT,
+            )
+        };
         if n < 0 {
             let e = std::io::Error::last_os_error();
             // The drain loop in main polls then reads until the socket runs dry; EAGAIN
             // and ENETDOWN both mean "nothing more right now", not an error.
-            if e.raw_os_error() == Some(libc::EAGAIN)
-                || e.raw_os_error() == Some(libc::ENETDOWN)
-            {
+            if e.raw_os_error() == Some(libc::EAGAIN) || e.raw_os_error() == Some(libc::ENETDOWN) {
                 return Ok(None);
             }
             return Err(e).context("recv(monitor)");
@@ -247,8 +264,10 @@ pub fn check_not_in_use(ifname: &str) -> Result<()> {
             && dev == ifname
             && state == "connected"
         {
-            bail!("{ifname} is connected via NetworkManager; unmanage it first: \
-                   nmcli device set {ifname} managed no");
+            bail!(
+                "{ifname} is connected via NetworkManager; unmanage it first: \
+                   nmcli device set {ifname} managed no"
+            );
         }
     }
     Ok(())
