@@ -2011,14 +2011,52 @@ pub fn start(
         )?;
     }
     let note = launch_note(vm.name(), &launch);
-    // The host Bluetooth adapter's file, opened before QEMU runs, so a start that cannot have
-    // it says so and starts nothing; QEMU gets it once QMP answers (bluetooth.rs).
+    // Adapters no driver has, from a QEMU a `kill -9` ended or a suspend whose resume never
+    // came, go back to the host before anything is opened, so the next start does not face a
+    // device it cannot take (bluetooth.rs).
     #[cfg(target_os = "linux")]
-    let bluetooth = match vm.config.bluetooth {
+    if let Some(n) = Some(crate::bluetooth::give_back_orphans()).filter(|n| *n > 0) {
+        progress(&format!("Bluetooth: gave {n} adapter back to the host"));
+    }
+    // A setting from an older reims-ctl names the adapter by `hciN` alone, which Linux hands
+    // out in probe order and does not keep: remember where the adapter actually is, once.
+    #[cfg(target_os = "linux")]
+    if let Some(b) = &vm.config.bluetooth
+        && b.usb.is_none()
+        && let Some(p) = crate::bluetooth::usb_path(b.hci)
+    {
+        let mut moved = vm.clone();
+        if let Some(b) = &mut moved.config.bluetooth {
+            b.usb = Some(p);
+        }
+        moved.save()?;
+        progress("Bluetooth: saved where the adapter is, which hciN does not say");
+    }
+    // The host Bluetooth adapter's file, opened before QEMU runs, so a start that cannot have
+    // it says so; QEMU gets it once QMP answers (bluetooth.rs). What opens is what the saved
+    // identity points at now, not the number the setting names: a controller that came back
+    // after a crash wears the next number ([`crate::bluetooth::open_hci`]). An adapter that is
+    // gone, or held by something a give-back cannot reach, is no reason the VM cannot run:
+    // it starts without Bluetooth, with a word saying so.
+    #[cfg(target_os = "linux")]
+    let bluetooth = match &vm.config.bluetooth {
         Some(b) => {
-            crate::bluetooth::refuse_passthrough(&vm.config, b.hci)?;
-            let bus = crate::bluetooth::bus(&vm.config).context("no USB bus for Bluetooth")?;
-            Some((b.hci, crate::bluetooth::adapter(b.hci)?, bus))
+            let hci = crate::bluetooth::open_hci(b);
+            crate::bluetooth::refuse_passthrough(&vm.config, hci)?;
+            if let Some(w) = crate::bluetooth::mediatek_warning(hci) {
+                progress(&format!("Bluetooth: {w}"));
+            }
+            match crate::bluetooth::adapter(hci).and_then(|fd| {
+                crate::bluetooth::bus(&vm.config)
+                    .map(|bus| (fd, bus))
+                    .context("no USB bus for Bluetooth")
+            }) {
+                Ok((fd, bus)) => Some((hci, fd, bus)),
+                Err(e) => {
+                    progress(&format!("Bluetooth: {e:#}; the VM starts without it"));
+                    None
+                }
+            }
         }
         None => None,
     };
@@ -2243,6 +2281,14 @@ pub fn stop(
 ) -> Result<()> {
     let ended = stop_qemu(vm, force, timeout, &mut progress);
     crate::wifi::stop_radio(vm, &mut progress);
+    // The adapter this VM's QEMU held goes back to the host's driver however the stop ended:
+    // left unbound it is an adapter the host cannot see (bluetooth.rs).
+    #[cfg(target_os = "linux")]
+    if let Some(b) = &vm.config.bluetooth
+        && crate::bluetooth::give_back_vm(b) > 0
+    {
+        progress("Bluetooth: adapter handed back to the host");
+    }
     ended
 }
 

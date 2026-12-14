@@ -9,9 +9,10 @@
 //!
 //! A start opens the file and hands it to QEMU with QMP's `getfd`, then adds the device with
 //! `device_add`, as soon as QMP answers: before the guest's firmware has run, so the guest finds
-//! the controller at its boot. A QEMU that was killed could not give the adapter back, which
-//! then has no driver and no `hciN`: the next start gives it back to btusb first
-//! ([`unbound_adapters_in`]).
+//! the controller at its boot. QEMU gives the adapter back to btusb when the device goes or QEMU
+//! exits cleanly; a QEMU that was killed could not, which leaves the adapter with no driver and
+//! no `hciN`: `give_back_orphans`, which a start, a status and a doctor call, gives every such
+//! adapter back, and [`unbound_adapters_in`] is how it finds them.
 
 use anyhow::{Context, Result, bail};
 use serde_json::json;
@@ -133,10 +134,189 @@ pub fn usb_devices(c: &crate::vm::VmConfig) -> usize {
     c.usb.len() + usize::from(c.bluetooth.is_some())
 }
 
+/// The vendor ID of the MediaTek combo cards this works with: macOS drives their Bluetooth with
+/// MediaTek's own driver, so with any other adapter's kexts the guest shows a dead adapter.
+pub const MEDIATEK_VENDOR: u16 = 0x0e8d;
+
+/// What `set --bluetooth` and a start say where `hciN` is not a MediaTek's, where its IDs are
+/// known; None where it is one, or the host says nothing.
+pub fn mediatek_warning(hci: u16) -> Option<String> {
+    let (v, p) = usb_ids(hci)?;
+    (v != MEDIATEK_VENDOR).then(|| {
+        format!(
+            "hci{hci} is {v:04x}:{p:04x}: the guest's Bluetooth kexts are MediaTek's, so Bluetooth will not work in it"
+        )
+    })
+}
+
+/// The vendor and product of the USB device at the sysfs `dir`.
+fn ids_in(dir: &Path) -> Option<(u16, u16)> {
+    let id =
+        |f: &str| u16::from_str_radix(std::fs::read_to_string(dir.join(f)).ok()?.trim(), 16).ok();
+    Some((id("idVendor")?, id("idProduct")?))
+}
+
+/// The stable identity of the controller `hciN` under the sysfs `sys`: what its USB device is,
+/// and the port it sits on.
+pub fn usb_path_in(sys: &Path, hci: u16) -> Option<crate::vm::UsbPath> {
+    let dir = usb_dir_in(sys, hci)?;
+    let (vendor, product) = ids_in(&dir)?;
+    Some(crate::vm::UsbPath {
+        vendor,
+        product,
+        port: dir.file_name()?.to_string_lossy().into_owned(),
+    })
+}
+
+/// [`usb_path_in`] on the host's sysfs.
+pub fn usb_path(hci: u16) -> Option<crate::vm::UsbPath> {
+    usb_path_in(Path::new("/sys"), hci)
+}
+
+/// The index of the controller whose HCI interface sits on the USB device `dev`.
+fn hci_of_in(sys: &Path, dev: &Path) -> Option<u16> {
+    let want = std::fs::canonicalize(dev).ok()?;
+    hci_numbers_in(sys).into_iter().find(|n| {
+        std::fs::canonicalize(sys.join(format!("class/bluetooth/hci{n}/device")))
+            .ok()
+            .is_some_and(|d| d.parent() == Some(want.as_path()))
+    })
+}
+
+/// Every `N` with a class/bluetooth/hciN under the sysfs `sys`.
+fn hci_numbers_in(sys: &Path) -> Vec<u16> {
+    let Ok(entries) = std::fs::read_dir(sys.join("class/bluetooth")) else {
+        return Vec::new();
+    };
+    let mut v: Vec<u16> = entries
+        .flatten()
+        .filter_map(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .strip_prefix("hci")
+                .and_then(|n| n.parse().ok())
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+/// The controller of the stable identity `want` under the sysfs `sys`: the one on that port
+/// wearing those IDs, or, where the controller was moved, any one wearing them. None where the
+/// device is not there at all, which is how a start tells a moved index from a missing adapter.
+pub fn hci_at_in(sys: &Path, want: &crate::vm::UsbPath) -> Option<u16> {
+    let dev = sys.join("bus/usb/devices").join(&want.port);
+    if ids_in(&dev) == Some((want.vendor, want.product))
+        && let Some(h) = hci_of_in(sys, &dev)
+    {
+        return Some(h);
+    }
+    hci_numbers_in(sys).into_iter().find(|n| {
+        usb_dir_in(sys, *n).is_some_and(|d| ids_in(&d) == Some((want.vendor, want.product)))
+    })
+}
+
+/// [`hci_at_in`] on the host's sysfs.
+pub fn hci_at(want: &crate::vm::UsbPath) -> Option<u16> {
+    hci_at_in(Path::new("/sys"), want)
+}
+
+/// The controller a start opens: what the saved identity points at now, since Linux numbers
+/// `hciN` in probe order and a controller a killed QEMU let go of comes back as the next
+/// number, not its old one; the saved index where there is no identity or it finds nothing.
+pub fn open_hci(b: &crate::vm::HostBluetooth) -> u16 {
+    b.usb.as_ref().and_then(hci_at).unwrap_or(b.hci)
+}
+
+/// The unbound HCI drivers under the sysfs `sys` no running QEMU holds ([`held_adapters`]),
+/// which is what to give back: a running QEMU's adapter is unbound in just the same way, and
+/// reconnecting it under QEMU's feet is not a give-back. What the tests see; [`give_back`] acts
+/// on it.
+pub fn to_give_back_in(sys: &Path, held: &[PathBuf]) -> Vec<PathBuf> {
+    unbound_adapters_in(sys)
+        .into_iter()
+        .filter(|d| !held.contains(d))
+        .collect()
+}
+
+/// The sysfs directories of the USB devices the running VMs hold as their adapters, from the
+/// registry: their saved port path, the index as it still resolves where an older setting has
+/// none. A VM that cannot be read holds nothing anyone should trust; leave its adapter alone
+/// only while some QEMU runs.
+pub fn held_adapters() -> Vec<PathBuf> {
+    let sys = Path::new("/sys");
+    let mut held = Vec::new();
+    let Ok(reg) = crate::vm::Registry::load() else {
+        return held;
+    };
+    for e in &reg.vms {
+        let Ok(vm) = crate::vm::Vm::load(&e.dir) else {
+            continue;
+        };
+        let Some(b) = &vm.config.bluetooth else {
+            continue;
+        };
+        if !crate::runtime::running(&vm) {
+            continue;
+        }
+        let at = b
+            .usb
+            .as_ref()
+            .map(|u| sys.join("bus/usb/devices").join(&u.port))
+            .filter(|d| d.exists())
+            .or_else(|| usb_dir_in(sys, b.hci));
+        held.extend(at);
+    }
+    held
+}
+
+/// Reconnects every host USB Bluetooth adapter whose driver the kernel left unbound and no
+/// running VM holds: what a `kill -9`ed QEMU and a suspend whose resume never came leave an
+/// adapter that answers nothing until something puts it back. A start, a status and a doctor
+/// call it; [`give_back`] does it, and the host takes seconds to bring a controller back.
+pub fn give_back_orphans() -> usize {
+    give_back(Path::new("/sys"), &held_adapters())
+}
+
+/// The adapter of the VM's setting `b`, as sysfs knows it now: its saved port, the index as it
+/// still resolves where the setting is an older one. None where the device is gone.
+fn adapter_dir_in(sys: &Path, b: &crate::vm::HostBluetooth) -> Option<PathBuf> {
+    b.usb
+        .as_ref()
+        .map(|u| sys.join("bus/usb/devices").join(&u.port))
+        .filter(|d| d.exists())
+        .or_else(|| usb_dir_in(sys, b.hci))
+}
+
+/// Reconnects the VM's own adapter, where it has no driver: what this VM's QEMU leaves, however
+/// it ended — an adapter with no driver is one the host cannot see and the next start cannot
+/// open. Whether it is an orphan needs no running-VM check: this VM's stop just ended its hold,
+/// and two VMs on one adapter is a setting error the next [`give_back_orphans`] sorts out.
+pub fn give_back_vm(b: &crate::vm::HostBluetooth) -> usize {
+    let sys = Path::new("/sys");
+    adapter_dir_in(sys, b)
+        .filter(|d| unbound_adapters_in(sys).contains(d))
+        .map(|d| give_back_exact(std::slice::from_ref(&d)))
+        .unwrap_or(0)
+}
+
+#[cfg(target_os = "linux")]
+pub use linux::{give_back, give_back_exact};
+
+#[cfg(not(target_os = "linux"))]
+pub fn give_back(_sys: &Path, _held: &[PathBuf]) -> usize {
+    0
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn give_back_exact(_dirs: &[PathBuf]) -> usize {
+    0
+}
+
 /// The bus the Bluetooth device goes on at a start: the one after the host's USB devices'
 /// ([`crate::usb::start_buses`]).
 pub fn bus(c: &crate::vm::VmConfig) -> Option<String> {
-    c.bluetooth?;
+    c.bluetooth.as_ref()?;
     crate::usb::start_buses(c.profile, usb_devices(c)).pop()
 }
 
@@ -160,7 +340,7 @@ pub use linux::adapter;
 mod linux {
     use anyhow::{Context, Result, bail};
     use std::os::fd::{AsRawFd, OwnedFd};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::time::Duration;
 
     // Linux's <linux/usbdevice_fs.h>, which libc does not have.
@@ -209,7 +389,7 @@ mod linux {
         let named = || sys.join(format!("class/bluetooth/hci{hci}")).exists();
         let mut dir = super::usb_dir_in(sys, hci);
         if dir.is_none() && !named() {
-            let given_back = super::unbound_adapters_in(sys)
+            let given_back = super::to_give_back_in(sys, &super::held_adapters())
                 .iter()
                 .filter_map(|d| super::usb_file_in(d))
                 .filter(|f| reconnect(f).is_ok())
@@ -247,6 +427,20 @@ mod linux {
             }
         })
     }
+
+    /// Puts exactly the adapters in `dirs` back under btusb, and returns how many came back.
+    pub fn give_back_exact(dirs: &[PathBuf]) -> usize {
+        dirs.iter()
+            .filter_map(|d| super::usb_file_in(d))
+            .filter(|f| reconnect(f).is_ok())
+            .count()
+    }
+
+    /// Puts the adapters [`super::to_give_back_in`] picks back under btusb, and returns how
+    /// many came back; each takes the host seconds to show up again as an `hciN`.
+    pub fn give_back(sys: &Path, held: &[PathBuf]) -> usize {
+        give_back_exact(&super::to_give_back_in(sys, held))
+    }
 }
 
 #[cfg(test)]
@@ -263,6 +457,87 @@ mod tests {
         assert!(parse("host:hcix").is_err());
     }
 
+    /// A stand-in for /sys as Linux lays it out: the device at `pci.0/usb1/1-1` is the real
+    /// directory, and what `devices/` lists — `1-1` and its HCI interface `1-1:1.0` — are links
+    /// into it, so canonicalizing an interface finds the device under it. The interface wears
+    /// nothing when `usb_bound` is false, which is how a killed QEMU leaves an adapter.
+    fn fake_sys(usb_bound: bool) -> PathBuf {
+        static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "reims-ctl-btsys-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let real = root.join("bus/usb/devices/pci.0/usb1/1-1");
+        let iface = real.join("1-1:1.0");
+        std::fs::create_dir_all(&iface).unwrap();
+        std::fs::write(real.join("idVendor"), "0e8d\n").unwrap();
+        std::fs::write(real.join("idProduct"), "06fd\n").unwrap();
+        std::fs::write(real.join("busnum"), "1\n").unwrap();
+        std::fs::write(real.join("devnum"), "3\n").unwrap();
+        for (f, v) in [
+            ("bInterfaceClass", "e0"),
+            ("bInterfaceSubClass", "01"),
+            ("bInterfaceProtocol", "01"),
+        ] {
+            std::fs::write(iface.join(f), v).unwrap();
+        }
+        if usb_bound {
+            std::fs::create_dir_all(root.join("bus/usb/devices/driver/btintel")).unwrap();
+            std::os::unix::fs::symlink("../../../../driver/btintel", iface.join("driver")).unwrap();
+        }
+        let shown = root.join("bus/usb/devices");
+        std::fs::create_dir_all(&shown).unwrap();
+        std::os::unix::fs::symlink("pci.0/usb1/1-1", shown.join("1-1")).unwrap();
+        std::os::unix::fs::symlink("pci.0/usb1/1-1/1-1:1.0", shown.join("1-1:1.0")).unwrap();
+        let hci = root.join("class/bluetooth/hci0");
+        std::fs::create_dir_all(&hci).unwrap();
+        std::os::unix::fs::symlink("../../../bus/usb/devices/1-1:1.0", hci.join("device")).unwrap();
+        root
+    }
+
+    #[test]
+    fn finds_the_unbound_adapter_and_leaves_a_running_vm_s_alone() {
+        let free = fake_sys(false);
+        let found = unbound_adapters_in(&free);
+        // What it finds is the device under the link, where its ids and usbfs file are.
+        assert_eq!(found, vec![free.join("bus/usb/devices/pci.0/usb1/1-1")]);
+        // The held adapter is one a running VM's QEMU has; nothing gives it back.
+        assert!(to_give_back_in(&free, &found).is_empty());
+        // Another adapter, unbound: given back.
+        assert_eq!(
+            to_give_back_in(&free, &[PathBuf::from("/sys/bus/usb/devices/2-1")]),
+            found
+        );
+        // Bound is not unbound.
+        assert!(unbound_adapters_in(&fake_sys(true)).is_empty());
+    }
+
+    #[test]
+    fn names_the_adapter_by_what_it_is_not_by_which_number_it_wore() {
+        let sys = fake_sys(false);
+        let want = crate::vm::UsbPath {
+            vendor: 0x0e8d,
+            product: 0x06fd,
+            port: "1-1".into(),
+        };
+        // The identity points at it.
+        assert_eq!(hci_at_in(&sys, &want), Some(0));
+        assert_eq!(usb_path_in(&sys, 0).unwrap(), want);
+        // A wrong id on the port is no adapter; and a moved port still finds it by its ids.
+        let other = crate::vm::UsbPath {
+            vendor: 0x0a12,
+            product: 0x06fd,
+            ..want.clone()
+        };
+        assert_eq!(hci_at_in(&sys, &other), None);
+        let moved = crate::vm::UsbPath {
+            port: "9-9".into(),
+            ..want.clone()
+        };
+        assert_eq!(hci_at_in(&sys, &moved), Some(0));
+    }
+
     #[test]
     fn adds_the_device_on_the_file_getfd_named() {
         assert_eq!(
@@ -277,7 +552,7 @@ mod tests {
     fn goes_on_a_port_after_the_hosts_usb_devices() {
         let mut c = crate::vm::tests::x86_64_config();
         assert_eq!(bus(&c), None);
-        c.bluetooth = Some(crate::vm::HostBluetooth { hci: 0 });
+        c.bluetooth = Some(crate::vm::HostBluetooth { hci: 0, usb: None });
         assert_eq!(bus(&c).as_deref(), Some("xhci.0"));
         assert_eq!(usb_devices(&c), 1);
         c.usb = (0..4)
@@ -297,11 +572,14 @@ mod tests {
     fn the_settings_keep_the_controller() {
         let mut c = crate::vm::tests::x86_64_config();
         assert!(!toml::to_string(&c).unwrap().contains("bluetooth"));
-        c.bluetooth = Some(crate::vm::HostBluetooth { hci: 1 });
+        c.bluetooth = Some(crate::vm::HostBluetooth { hci: 1, usb: None });
         let s = toml::to_string(&c).unwrap();
         assert!(s.contains("[bluetooth]\nhci = 1\n"), "{s}");
         let back: crate::vm::VmConfig = toml::from_str(&s).unwrap();
-        assert_eq!(back.bluetooth, Some(crate::vm::HostBluetooth { hci: 1 }));
+        assert_eq!(
+            back.bluetooth,
+            Some(crate::vm::HostBluetooth { hci: 1, usb: None })
+        );
     }
 
     /// A sysfs tree under `root` with the USB adapter 1-9 (bus 1, device 5), its HCI interface

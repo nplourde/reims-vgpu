@@ -362,7 +362,9 @@ pub fn image_args(c: &crate::vm::VmConfig) -> Result<Vec<String>> {
                 .iter()
                 .zip(prebuilt::guest_kexts()?)
                 .find(|(k, _)| k.bundle == "Graft.kext")
-                .context("this reims-ctl carries no Graft, which the guest's Bluetooth kexts run on")?;
+                .context(
+                    "this reims-ctl carries no Graft, which the guest's Bluetooth kexts run on",
+                )?;
             args.extend(add_kexts(std::slice::from_ref(graft), &[at])?);
         }
         args.extend(add_kexts(

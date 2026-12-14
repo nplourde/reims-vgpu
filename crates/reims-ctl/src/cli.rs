@@ -1010,7 +1010,8 @@ pub struct SetArgs {
     pub env: Vec<String>,
     /// Give the guest the host's Bluetooth controller while the VM runs: host (hci0),
     /// host:hciN, or off. The host's own Bluetooth has none meanwhile. x86-64 VMs on Linux
-    /// hosts, with a USB Bluetooth adapter you may open, as for USB passthrough
+    /// hosts, with a USB Bluetooth adapter you may open, as for USB passthrough; MediaTek
+    /// adapters only, as those are the ones the guest's kexts drive
     #[arg(long, value_name = "host|host:hciN|off")]
     pub bluetooth: Option<String>,
     /// Give the guest the host's Wi-Fi radio while the VM runs: host (wlo1), host:iface, or
@@ -1297,6 +1298,13 @@ fn disk_full(vm: &Vm) -> Option<runtime::DiskFull> {
 }
 
 fn list(json: bool) -> Result<()> {
+    // Controllers no driver has are controllers the host lost: give the chance to hand them
+    // back before showing what there is (bluetooth.rs). A --json run is asked to say nothing
+    // but the listing, so it is not taken there.
+    #[cfg(target_os = "linux")]
+    if !json && let Some(n) = Some(crate::bluetooth::give_back_orphans()).filter(|n| *n > 0) {
+        println!("bluetooth: gave {n} adapter back to the host");
+    }
     let reg = Registry::load()?;
     if json {
         let mut out = Vec::new();
@@ -1880,7 +1888,7 @@ pub fn describe(vm: &Vm, host: Host, full: Option<&runtime::DiskFull>) -> Vec<(S
             None => "none: stop waits until the guest shuts down".into(),
         },
     );
-    if let Some(b) = c.bluetooth {
+    if let Some(b) = &c.bluetooth {
         add("bluetooth", crate::bluetooth::describe(b.hci));
     }
     if let Some(w) = &c.wifi {
@@ -2069,9 +2077,23 @@ fn set(a: SetArgs, host: Host) -> Result<()> {
         c.extra_args = vm::split_args(x, "--extra-args")?;
     }
     if let Some(b) = &a.bluetooth {
-        c.bluetooth = crate::bluetooth::parse(b)?.map(|hci| vm::HostBluetooth { hci });
-        if c.bluetooth.is_some() && c.profile != crate::host::Profile::Q35X86_64 {
-            bail!("{}: {}", c.name, crate::bluetooth::ONLY);
+        c.bluetooth = crate::bluetooth::parse(b)?.map(|hci| vm::HostBluetooth {
+            hci,
+            // What and where the adapter is, as sysfs says now; a start fills in what a set
+            // could not see (bluetooth.rs).
+            usb: crate::bluetooth::usb_path(hci),
+        });
+        if c.bluetooth.is_some() {
+            if c.profile != crate::host::Profile::Q35X86_64 || !cfg!(target_os = "linux") {
+                bail!("{}: {}", c.name, crate::bluetooth::ONLY);
+            }
+            if let Some(w) = c
+                .bluetooth
+                .as_ref()
+                .and_then(|b| crate::bluetooth::mediatek_warning(b.hci))
+            {
+                eprintln!("{}: bluetooth: {w}", c.name);
+            }
         }
     }
     if let Some(w) = &a.wifi {
@@ -2127,7 +2149,9 @@ fn set(a: SetArgs, host: Host) -> Result<()> {
     }
     // The host's Wi-Fi radio given makes the OpenCore image with the guest's Wi-Fi driver, the
     // same way.
-    if a.wifi.is_some() && let Some(lacks) = opencore::lacks_wlan(&vm) {
+    if a.wifi.is_some()
+        && let Some(lacks) = opencore::lacks_wlan(&vm)
+    {
         let name = vm.name().to_string();
         if runtime::running(&vm) {
             println!(
@@ -2760,6 +2784,18 @@ fn doctor_on(
             );
             let (ok, detail) = usb_check(profile);
             line(ok, "usb", detail);
+            // Bluetooth adapters the host lost: none there for a driver, none a running VM
+            // holds. They are handed back now, so this is never a failure.
+            let n = crate::bluetooth::give_back_orphans();
+            line(
+                true,
+                "bluetooth",
+                if n > 0 {
+                    format!("gave {n} adapter back to the host's driver")
+                } else {
+                    "no adapter left unclaimed".into()
+                },
+            );
             let (ok, detail) = desktop_check(
                 crate::host::has_screen(&Default::default()),
                 "found",

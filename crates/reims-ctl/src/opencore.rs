@@ -646,7 +646,10 @@ pub fn add_bluetooth(vm: &mut Vm, progress: &mut dyn FnMut(&str)) -> Result<Stri
             .with_context(|| format!("copy its OpenCore image to {}", backup.display()))?;
         Some(backup)
     };
-    match renew(vm, None, progress) {
+    // A renewal that keeps what it replaces ([`renew_keeping`]): a VM given Bluetooth renews
+    // its image whenever the set the installed reims-ctl carries differs, and every such
+    // renewal leaves the image it replaced behind, not only the first.
+    match renew_keeping(vm, None, progress) {
         Ok(mut s) => {
             if let Some(b) = kept {
                 s.push_str(&format!("; the old image is kept as {}", paths::tilde(&b)));
@@ -668,7 +671,7 @@ pub fn add_bluetooth(vm: &mut Vm, progress: &mut dyn FnMut(&str)) -> Result<Stri
 /// None where it has them, the VM is given no adapter, or the image can't be read. An image
 /// that has them stays as it is where the VM is no longer given one: they then do nothing.
 pub fn lacks_bluetooth(vm: &Vm) -> Option<String> {
-    vm.config.bluetooth?;
+    vm.config.bluetooth.as_ref()?;
     let q = vm.config.q35.as_ref()?;
     let image = vm.path(&q.opencore);
     let config = Config::read(&image, q.opencore_format).ok()?;
@@ -737,7 +740,9 @@ pub fn add_wlan(vm: &mut Vm, progress: &mut dyn FnMut(&str)) -> Result<String> {
             .with_context(|| format!("copy its OpenCore image to {}", backup.display()))?;
         Some(backup)
     };
-    match renew(vm, None, progress) {
+    // A renewal that keeps what it replaces, as [`add_bluetooth`]'s is: every renewal of a
+    // Wi-Fi VM's image leaves the image it replaced behind, not only the first.
+    match renew_keeping(vm, None, progress) {
         Ok(mut s) => {
             if let Some(b) = kept {
                 s.push_str(&format!("; the old image is kept as {}", paths::tilde(&b)));
@@ -779,12 +784,9 @@ fn lacks_wlan_in(
     let loaded = config.loaded_kexts();
     let mut lacks = Vec::new();
     for k in set {
-        let held = loaded
-            .iter()
-            .any(|l| l.eq_ignore_ascii_case(k.bundle))
+        let held = loaded.iter().any(|l| l.eq_ignore_ascii_case(k.bundle))
             && k.executable.is_none_or(|exe| {
-                read(&format!("EFI/OC/Kexts/{}/{exe}", k.bundle)).as_deref()
-                    == k.executable_bytes()
+                read(&format!("EFI/OC/Kexts/{}/{exe}", k.bundle)).as_deref() == k.executable_bytes()
             });
         if !held {
             lacks.push(k.bundle.to_string());
@@ -800,8 +802,14 @@ fn loads_guest_kexts(vm: &Vm) -> Option<bool> {
     let config = Config::read(&vm.path(&q.opencore), q.opencore_format).ok()?;
     let loaded = config.loaded_kexts();
     let set = prebuilt::set().ok()?;
+    // An image made for other graphics loads Graft.kext too when the VM is given the host's
+    // Bluetooth adapter, since its Bluetooth kexts run on it ([`reims_util::image_args`]): it
+    // is the graphics' kexts whose presence says an image was made for reims-vgpu. Counting
+    // Graft as well would renew such an image at every start, forever.
+    let counts = |k: &prebuilt::Kext| !(vm.config.bluetooth.is_some() && k.bundle == "Graft.kext");
     Some(
         set.iter()
+            .filter(|k| counts(k))
             .any(|k| loaded.iter().any(|b| b.eq_ignore_ascii_case(k.bundle))),
     )
 }

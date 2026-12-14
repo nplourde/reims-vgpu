@@ -109,10 +109,28 @@ pub struct VmConfig {
 
 /// A host Bluetooth controller given to the guest: QEMU's `usb-bt-hci` on the controller's HCI
 /// user channel (bluetooth.rs).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostBluetooth {
-    /// The controller's index, N of Linux's `hciN`.
+    /// The controller's index, N of Linux's `hciN`: what `set --bluetooth` names, and what a
+    /// start opens where `usb` says where to find the controller. Linux numbers `hciN` in probe
+    /// order, so it is not an identity; `usb` is.
     pub hci: u16,
+    /// The controller's stable identity, as reims-ctl last saw it (bluetooth.rs). A `hciN`-
+    /// only setting from an older reims-ctl has none: the next start that finds the controller
+    /// fills it in and saves it, once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usb: Option<UsbPath>,
+}
+
+/// Where a USB device lives, as sysfs names it, and what it is: an identity that survives a
+/// reboot, an unplug, and the kernel losing and regaining `hciN` (a controller a killed QEMU
+/// let go of comes back as the next number, not its old one).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsbPath {
+    pub vendor: u16,
+    pub product: u16,
+    /// The device's name under /sys/bus/usb/devices: its port path, `3-4.2`.
+    pub port: String,
 }
 
 /// The host Wi-Fi radio given to the guest: QEMU's `reims-wlan-pci` over the host helper
