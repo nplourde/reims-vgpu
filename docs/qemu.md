@@ -174,7 +174,7 @@ virtio device (`d151bcd9`, upstream's `b501f21312`).
 | while a `usb-host` device's SET_INTERFACE call runs on its worker, the main loop makes no usbfs call on the device, each of which would wait for the call: it handles no libusb events, so every usb-host device's completions wait for the call, and the device's submits and cancels wait in order in a queue of its own, made when the call returns ("x86-64 macOS guests: USB passthrough", below) | `db125fda` |
 | `qemu-xhci` posts each Transfer Event a TD's TRBs owe after a Short Packet (xHCI 4.10.1.1.2): the TRB the packet is met on, where it has ISP or IOC, and each later TRB of the TD with IOC, with the same residue. Upstream's posted one event per TD, so macOS's isoch IN TDs of an Isoch TRB chained to a Normal TRB never completed, and a passed-through camera's stream stopped before its first frame ("x86-64 macOS guests: USB passthrough", below); `tests/qtest/usb-hcd-xhci-test.c` runs TDs of two TRBs into usb-kbd's reports | `ae97f3f5`, `1890afed` |
 | `usb-host`'s `reset-on-close` (on by default): off, QEMU leaves the host device unreset as it lets go of it (its removal or close, QEMU's exit, a failed open), releasing its interfaces to the host's drivers in the configuration the guest left; reims-ctl sets it, with `guest-reset=off`, on Apple's iOS devices, which a reset left in a state from which the next VM's mode switch lost them ("arm64 guests: USB passthrough", below) | `b980d0f46d` |
-| `usb-bt-hci` (`hw/usb/dev-bt-hci.c`, Linux hosts): a USB Bluetooth dongle, as an MT7921 module with an MT7922 module's IDs (13d3:3568, which macOS's bluetoothd drives as an external dongle from its supported list), on the host's USB Bluetooth adapter through its usbfs file (`usbfs=`, a path or a `getfd` name: QEMU takes the adapter's interfaces from btusb, which set it up, and gives them back at the device's end or QEMU's exit), or on a host controller's HCI user channel (`hci=N`, which needs CAP_NET_ADMIN in the initial user namespace, or `fd=`): commands, events and ACL go to the host's controller, whose firmware the host's driver loaded; the guest's resets, SET_INTERFACE and vendor requests never reach the hardware. It answers MediaTek's register reads of the chip's ID, firmware version and flavor with an MT7921's, and every WMT command as one that succeeded, and stalls other vendor requests, so a guest firmware loader (AirportMtkBtFw) leaves it alone. SCO is not carried. reims-ctl adds it for `set --bluetooth host` ("x86-64 macOS guests: Bluetooth", below) | `9322a756` |
+| `usb-bt-hci` (`hw/usb/dev-bt-hci.c`, Linux hosts): a USB Bluetooth dongle, as an MT7921 module with an MT7922 module's IDs (13d3:3568, which macOS's bluetoothd drives as an external dongle from its supported list), on the host's USB Bluetooth adapter through its usbfs file (`usbfs=`, a path or a `getfd` name: QEMU takes the adapter's interfaces from btusb, which set it up, and gives them back at the device's end or QEMU's exit), or on a host controller's HCI user channel (`hci=N`, which needs CAP_NET_ADMIN in the initial user namespace, or `fd=`): commands, events and ACL go to the host's controller, whose firmware the host's driver loaded; the guest's resets, SET_INTERFACE and vendor requests never reach the hardware. It answers MediaTek's register reads of the chip's ID, firmware version and flavor with an MT7921's, and every WMT command as one that succeeded, and stalls other vendor requests, so a guest firmware loader (AirportMtkBtFw) leaves it alone. It gives up on the adapter only where ENODEV says it is gone: ESHUTDOWN and EHOSTUNREACH, which a suspended host answers a transfer with, wait for the adapter's return and their resubmission. SCO is not carried. reims-ctl adds it for `set --bluetooth host` ("x86-64 macOS guests: Bluetooth", below) | `9322a756`, `8ca2c38d84` |
 | `-smbios type=17`'s `memory_type`: the memory devices' SMBIOS Memory Type, 1 to 255 (7, "RAM", without it, as upstream's always is); reims-ctl gives 26, DDR4, which About This Mac shows ("x86-64 macOS guests: About This Mac", below) | `0c91b471` |
 | `-smbios type=16`'s `error_correction`: the memory array's SMBIOS Memory Error Correction, 1 to 7 (6, multi-bit ECC, without it, as upstream's always is); reims-ctl gives the presented Mac's, 3 (none) for an iMac20,1, which System Information shows as the memory's "ECC" ("x86-64 macOS guests: About This Mac", below) | `d72b4ac3` |
 | `-smbios type=17`'s `slots` and `form_factor`: the memory array's devices, at most 256, those past the ones RAM fills empty (size 0, type and speed unknown, their locators alone named), with type 16's Number of Memory Devices counting them all; and every device's Form Factor, 1 to 255 (9, DIMM, without it). Without them the array is the devices RAM fills, as upstream's always is. reims-ctl gives an iMac20,1's four SO-DIMM slots, which System Information lists ("x86-64 macOS guests: About This Mac", below) | `445170b5` |
@@ -2354,6 +2354,25 @@ run, so the guest finds it at boot. The device takes a USB port after the host's
 devices the VM is given (`crate::usb::start_buses`). A VM given the adapter's own
 USB device too is refused. A controller on another bus than USB (UART, SDIO) can
 not be given.
+
+The adapter is known by what it is, not by the number it wears: the first start
+saves its USB port path and vendor:product in the VM's settings
+(`HostBluetooth::usb`, `bluetooth::usb_path`), and every start after finds the
+same adapter by that path (`bluetooth::hci_at`) where a controller that came
+back after a crash wears the next number, or another VM's adapter moved it.
+No start fails over the adapter: one that is gone, or one that cannot be opened
+or has no USB bus to sit on, is said and the VM starts without Bluetooth
+(`runtime.rs`); an adapter whose IDs are not MediaTek's is named as one, for
+the guest's kexts are MediaTek's (`bluetooth::mediatek_warning`). The adapter
+goes back to the host at the stop: QEMU's exit notifier on a clean exit,
+`bluetooth::give_back_vm` at reims-ctl's stop, which finds it by the saved
+identity where `hciN` has moved since. An adapter a killed QEMU left without a
+driver goes back before any start, and at `reims-ctl list` and `doctor`
+(`bluetooth::give_back_orphans`) — never one a running VM holds
+(`bluetooth::held_adapters`), and a `--json` listing says nothing of them. The
+adapter's transfers end the device only where ENODEV says it is gone:
+ESHUTDOWN and EHOSTUNREACH, which a suspended host answers with, wait for the
+adapter's return and their resubmission (`hw/usb/dev-bt-hci.c`).
 
 Checked on macOS 26.7.1 (25G241) with an MT7921K (0e8d:0608, firmware
 20260224): bluetoothd takes it as an external dongle, SRS_7922, with the host's
