@@ -301,6 +301,14 @@ fn main() -> Result<()> {
         }) {
             Ok(a) => Some(a),
             Err(e) => {
+                // A failure here ends the start with the vif released, not left for
+                // the next one to find: "released" means the AP vif too, which an
+                // interface left UP holds its channel context against the next pin.
+                if let (Some(idx), Ok(mut nl)) =
+                    (nl80211::if_index_opt(&ap_ifname), nl80211::Nl80211::open())
+                {
+                    let _ = nl.del_interface(idx);
+                }
                 monitor.release();
                 return Err(e);
             }

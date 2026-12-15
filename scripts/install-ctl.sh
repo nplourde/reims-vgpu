@@ -1059,13 +1059,33 @@ if [[ $WINDOWS != 1 ]]; then
     cp "$WIFI_BUILT" "$WIFI_BIN.new" && chmod 0700 "$WIFI_BIN.new" && mv -f "$WIFI_BIN.new" "$WIFI_BIN" ||
       die "could not install $(shown "$WIFI_BIN")"
   fi
-  # Its capabilities, where it has none yet. getcap and setcap come with libcap
-  # (libcap2-bin on Debian and Ubuntu); a host without them is told what to install.
-  if ! on_host getcap "$WIFI_BIN" 2>/dev/null | grep -q cap_net_admin; then
+  # Its capabilities, where none are usable yet. getcap cannot tell the difference
+  # between caps and caps the kernel ignores: a setcap run inside a container writes
+  # a v3 xattr naming the container's root id, which the host's init user namespace
+  # drops at exec - getcap still prints it as if it worked, and the helper then hits
+  # EPERM. So where a python3 can read the xattr, ask it instead: v2, or v3 rooted
+  # at 0, with CAP_NET_ADMIN (12) and CAP_NET_RAW (13) both permitted.
+  CAPS_PY='import os,struct,sys
+try:
+  v=os.getxattr(sys.argv[1],"security.capability")
+except OSError:
+  sys.exit(1)
+rev=v[3]
+ok=(rev==2 and len(v)==20) or (rev==3 and len(v)==24 and v[20:24]==bytes(4))
+perm=struct.unpack("<I",v[4:8])[0]
+sys.exit(0 if ok and (perm&0x3000)==0x3000 else 1)'
+  if on_host command -v python3 >/dev/null 2>&1; then
+    caps_missing() { ! on_host python3 -c "$CAPS_PY" "$WIFI_BIN"; }
+  else
+    caps_missing() { ! on_host getcap "$WIFI_BIN" 2>/dev/null | grep -q cap_net_admin; }
+  fi
+  if caps_missing; then
     if command -v setcap >/dev/null; then
       if ask "Give reims-wifi-radio its radio capabilities (CAP_NET_ADMIN, CAP_NET_RAW) with sudo setcap?"; then
         on_host sudo setcap 'cap_net_admin,cap_net_raw+ep' "$WIFI_BIN" ||
           warn "sudo didn't set them: until sudo setcap 'cap_net_admin,cap_net_raw+ep' $(shown "$WIFI_BIN") runs, a VM with --wifi cannot start its helper"
+        caps_missing &&
+          warn "the capabilities are set where the host cannot use them: setcap must run as the host's root, not a container's - run on the host sudo setcap 'cap_net_admin,cap_net_raw+ep' $(shown "$WIFI_BIN") (run0 or pkexec answer a prompt instead of a password in a terminal)"
       else
         warn "reims-wifi-radio stays without its capabilities: a VM with --wifi cannot start its helper until sudo setcap 'cap_net_admin,cap_net_raw+ep' $(shown "$WIFI_BIN") runs"
       fi
