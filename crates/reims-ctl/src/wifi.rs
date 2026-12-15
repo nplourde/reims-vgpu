@@ -37,11 +37,73 @@ pub const NETDEV_ID: &str = "wifi0";
 /// 0x1a at the very most (usb::MORE_XHCI_SLOTS), ICH9's own sound sits at 0x1b.
 pub const PCI_SLOT: &str = "0x1c";
 
-/// The netdev of the synthetic BSS: a second user-mode stack, on a network of its own; net0's
-/// slirp keeps 10.0.2, this one takes 192.168.108, the plan's. The guest's Airport gets its
-/// lease from it as from any AP.
-pub fn netdev() -> String {
-    format!("user,id={NETDEV_ID},ipv6=off,net=192.168.108.0/24")
+/// The netdev of the synthetic BSS: by default a user-mode stack of its own, clear of net0's
+/// slirp (which keeps 10.0.2; this one takes 192.168.108, the plan's); with `[wifi] bridge`,
+/// the host's bridge, so the guest's Airport rides the LAN itself and gets its lease from the
+/// router as from any AP. The helper's setuid qemu-bridge-helper creates the tap and enslaves
+/// it, so QEMU itself stays unprivileged.
+pub fn netdev(wifi: Option<&HostWifi>) -> Result<String> {
+    match wifi.and_then(|w| w.bridge.as_deref()) {
+        None => Ok(format!("user,id={NETDEV_ID},ipv6=off,net=192.168.108.0/24")),
+        Some(br) => {
+            bridge_check(br)?;
+            let helper = bridge_helper()?;
+            Ok(bridge_netdev(br, helper))
+        }
+    }
+}
+
+/// The bridge netdev's arguments, given what the host's checks resolved.
+pub fn bridge_netdev(br: &str, helper: &str) -> String {
+    format!("bridge,id={NETDEV_ID},br={br},helper={helper}")
+}
+
+/// Where the host's setuid qemu-bridge-helper lives, if it has one: `-netdev bridge` hands tap
+/// creation and the enslave to it, and it serves only the bridges /etc/qemu/bridge.conf lists.
+const BRIDGE_HELPERS: &[&str] = &[
+    "/usr/libexec/qemu-bridge-helper",
+    "/usr/lib/qemu/qemu-bridge-helper",
+];
+
+pub fn bridge_helper() -> Result<&'static str> {
+    BRIDGE_HELPERS
+        .iter()
+        .copied()
+        .find(|p| Path::new(p).is_file())
+        .with_context(|| {
+            format!(
+                "no qemu-bridge-helper found (looked in {}); the bridge needs one",
+                BRIDGE_HELPERS.join(", ")
+            )
+        })
+}
+
+/// That `[wifi] bridge` names something the guest can ride: a name, a bridge that exists, and
+/// one the host's setuid helper is allowed to enslave to.
+pub fn bridge_check(br: &str) -> Result<()> {
+    let bad = || format!("--wifi-bridge takes a bridge's name, not {br:?}");
+    if br.is_empty()
+        || !br
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+    {
+        bail!("{}", bad());
+    }
+    if !Path::new(&format!("/sys/class/net/{br}")).exists() {
+        bail!("the host has no bridge named {br:?}");
+    }
+    let conf = Path::new("/etc/qemu/bridge.conf");
+    if conf.is_file() {
+        let text = std::fs::read_to_string(conf)
+            .with_context(|| format!("cannot read {}", conf.display()))?;
+        if !text.lines().any(|l| l.trim() == format!("allow {br}")) {
+            bail!(
+                "the host's qemu-bridge-helper only enslaves to the bridges /etc/qemu/bridge.conf \
+                 lists; add 'allow {br}' to that file, as root"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// `--wifi`'s value: `host` (the default card, `wlo1`), or `host:iface`; `off` for none.
@@ -51,6 +113,7 @@ pub fn parse(s: &str) -> Result<Option<HostWifi>> {
         "off" | "none" => Ok(None),
         "host" => Ok(Some(HostWifi {
             iface: crate::vm::default_wifi_iface(),
+            bridge: None,
         })),
         _ => {
             let iface = s.strip_prefix("host:").with_context(bad)?;
@@ -63,6 +126,7 @@ pub fn parse(s: &str) -> Result<Option<HostWifi>> {
             }
             Ok(Some(HostWifi {
                 iface: iface.into(),
+                bridge: None,
             }))
         }
     }
@@ -70,7 +134,10 @@ pub fn parse(s: &str) -> Result<Option<HostWifi>> {
 
 /// How a VM's info names its radio.
 pub fn describe(w: &HostWifi) -> String {
-    format!("the host's {}, while the VM runs", w.iface)
+    match &w.bridge {
+        Some(br) => format!("the host's {}, on the host's bridge {br}, while the VM runs", w.iface),
+        None => format!("the host's {}, while the VM runs", w.iface),
+    }
 }
 
 /// The socket between the helper and QEMU's device, named for the VM, in the runtime directory
@@ -362,10 +429,18 @@ mod tests {
         );
     }
 
-    /// The BSS's netdev keeps clear of net0's slirp network.
+    /// The BSS's netdev keeps clear of net0's slirp network, and rides the host's bridge when
+    /// the settings say so.
     #[test]
     fn the_bss_has_its_own_network() {
-        assert_eq!(netdev(), "user,id=wifi0,ipv6=off,net=192.168.108.0/24");
+        assert_eq!(
+            netdev(None).unwrap(),
+            "user,id=wifi0,ipv6=off,net=192.168.108.0/24"
+        );
+        assert_eq!(
+            bridge_netdev("br0", "/usr/libexec/qemu-bridge-helper"),
+            "bridge,id=wifi0,br=br0,helper=/usr/libexec/qemu-bridge-helper"
+        );
     }
 
     /// A VM's settings keep the radio as a `[wifi]` table, and leave it out without one.
@@ -375,10 +450,16 @@ mod tests {
         assert!(!toml::to_string(&c).unwrap().contains("wifi"));
         c.wifi = Some(HostWifi {
             iface: "wlo1".into(),
+            bridge: None,
         });
         let s = toml::to_string(&c).unwrap();
         assert!(s.contains("[wifi]\niface = \"wlo1\"\n"), "{s}");
         let back: crate::vm::VmConfig = toml::from_str(&s).unwrap();
         assert_eq!(back.wifi.unwrap().iface, "wlo1");
+        c.wifi.as_mut().unwrap().bridge = Some("br0".into());
+        let s = toml::to_string(&c).unwrap();
+        assert!(s.contains("bridge = \"br0\""), "{s}");
+        let back: crate::vm::VmConfig = toml::from_str(&s).unwrap();
+        assert_eq!(back.wifi.unwrap().bridge.as_deref(), Some("br0"));
     }
 }

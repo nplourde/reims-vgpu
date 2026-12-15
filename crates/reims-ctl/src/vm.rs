@@ -140,6 +140,10 @@ pub struct HostWifi {
     /// The host's wireless interface the helper owns, Linux's name: `wlo1` as a rule.
     #[serde(default = "default_wifi_iface")]
     pub iface: String,
+    /// The host bridge the card's synthetic BSS rides on instead of its own user-mode stack
+    /// (wifi.rs): `[wifi] bridge = "br0"`. None keeps the NAT network of 192.168.108.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bridge: Option<String>,
 }
 
 /// The card `--wifi host` gives, Linux's name for the first internal wireless interface.

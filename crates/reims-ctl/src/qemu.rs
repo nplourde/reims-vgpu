@@ -621,7 +621,7 @@ fn q35(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
         if ctx.host.os != Os::Linux {
             bail!("{}", crate::wifi::ONLY);
         }
-        push(&["-netdev", &crate::wifi::netdev()]);
+        push(&["-netdev", &crate::wifi::netdev(c.wifi.as_ref())?]);
         push(&["-device", &crate::wifi::device_arg(&c.name)]);
     }
     push(&["-vga", "none"]);
@@ -1500,6 +1500,7 @@ pub(crate) mod tests {
         let mut vm = q35_vm();
         vm.config.wifi = Some(crate::vm::HostWifi {
             iface: "wlo1".into(),
+            bridge: None,
         });
         let inv = invocation(&vm, &ctx(linux())).unwrap();
         assert!(has(

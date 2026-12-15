@@ -1019,6 +1019,11 @@ pub struct SetArgs {
     /// install's file capabilities doing the privilege. x86-64 VMs on Linux hosts
     #[arg(long, value_name = "host|host:iface|off")]
     pub wifi: Option<String>,
+    /// The host bridge the guest's Wi-Fi rides on instead of its NAT network: a bridge's name,
+    /// or off. Needs a radio (--wifi); the host's setuid qemu-bridge-helper must exist and be
+    /// allowed to enslave to the bridge (/etc/qemu/bridge.conf lists what it serves)
+    #[arg(long, value_name = "bridge|off")]
+    pub wifi_bridge: Option<String>,
 }
 
 pub fn main(cli: Cli) -> Result<i32> {
@@ -2097,9 +2102,28 @@ fn set(a: SetArgs, host: Host) -> Result<()> {
         }
     }
     if let Some(w) = &a.wifi {
+        // Re-giving the radio keeps the bridge it rode, if any; --wifi-bridge below overrides.
+        let carried = c.wifi.as_ref().and_then(|w| w.bridge.clone());
         c.wifi = crate::wifi::parse(w)?;
         if c.wifi.is_some() && c.profile != crate::host::Profile::Q35X86_64 {
             bail!("{}: {}", c.name, crate::wifi::ONLY);
+        }
+        if let (Some(new), Some(b)) = (c.wifi.as_mut(), carried) {
+            new.bridge = Some(b);
+        }
+    }
+    if let Some(b) = &a.wifi_bridge {
+        if b == "off" || b == "none" {
+            if let Some(w) = c.wifi.as_mut() {
+                w.bridge = None;
+            }
+        } else {
+            crate::wifi::bridge_check(b)?;
+            crate::wifi::bridge_helper()?;
+            match c.wifi.as_mut() {
+                Some(w) => w.bridge = Some(b.clone()),
+                None => bail!("{}: --wifi-bridge needs a radio; give --wifi host first", c.name),
+            }
         }
     }
     for kv in &a.env {
