@@ -2039,6 +2039,8 @@ pub fn start(
     // gone, or held by something a give-back cannot reach, is no reason the VM cannot run:
     // it starts without Bluetooth, with a word saying so.
     #[cfg(target_os = "linux")]
+    let mut bluetooth_without: Option<String> = None;
+    #[cfg(target_os = "linux")]
     let bluetooth = match &vm.config.bluetooth {
         Some(b) => {
             let hci = crate::bluetooth::open_hci(b);
@@ -2053,7 +2055,9 @@ pub fn start(
             }) {
                 Ok((fd, bus)) => Some((hci, fd, bus)),
                 Err(e) => {
-                    progress(&format!("Bluetooth: {e:#}; the VM starts without it"));
+                    let line = format!("Bluetooth: {e:#}; the VM starts without it");
+                    progress(&line);
+                    bluetooth_without = Some(line);
                     None
                 }
             }
@@ -2078,6 +2082,16 @@ pub fn start(
         }
     }
     let sock = prepare_run(vm)?;
+    // A Bluetooth this start could not open is written into this run's log, where
+    // give_bluetooth's verdict already goes: the console line is gone by the time anyone asks
+    // why the guest's Bluetooth is off, and a start that quietly ran without it must not be
+    // quiet in the log too.
+    #[cfg(target_os = "linux")]
+    if let Some(line) = bluetooth_without {
+        if let Ok(mut log) = std::fs::OpenOptions::new().append(true).open(vm.qemu_log()) {
+            let _ = writeln!(log, "reims-ctl: {line}");
+        }
+    }
     let started = |pid, progress: &mut dyn FnMut(&str)| Started {
         pid,
         note: note.clone(),
