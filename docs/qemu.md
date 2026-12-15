@@ -204,7 +204,7 @@ virtio device (`d151bcd9`, upstream's `b501f21312`).
 | on Windows, a memory backend's `prealloc` touches the guest's pages in up to `prealloc-threads` threads, at most 64, each taking a contiguous share of the pages (`util/oslib-win32.c`), where it touched them on one thread; each touch still writes a zero to the page's first byte, as before, and an asynchronous prealloc is still done before the call returns | `c352e26f` |
 | qemu-vdagent carries PNG and TIFF images (`QEMU_CLIPBOARD_TYPE_PNG`, `QEMU_CLIPBOARD_TYPE_TIFF`, VD_AGENT_CLIPBOARD_IMAGE_PNG/TIFF) in a buffer of up to 64 MiB, where it carried text in 1 MiB; and resets the clipboard serial only while its peer is not yet registered, as spice-vdagentd announces its capabilities twice, and the reset at the second closed the port, which the macOS agent never reopens, so its clipboard stayed dead | `10b1bdf7` |
 | on Windows, `-object win32-clipboard`, a clipboard peer that bridges QEMU's clipboard to the Windows clipboard with no display front end (`-display none`, as reims-ctl runs QEMU): text as CF_UNICODETEXT, images to the guest as PNG from the Windows "PNG" format or CF_DIB, and from the guest as both, converted with the Windows Imaging Component (`ui/win32-clipboard.c`) | `44ac7aec` |
-| `reims-wlan-pci` (1234:574c, class 0280), a Wi-Fi card whose radio is the host's: BAR 0's registers, two DMA rings with free-running indices, one MSI vector, and a `radio=` SEQPACKET socket the device dials by itself and retries every 2 s, up when the helper's Hello arrives; a synthetic AP inside the card (open BSS "reims", BSSID the guest MAC with the locally-administered bit flipped, realtime beacons, RFC 1042 both ways) bridges frames of its BSS to `netdev=` and sends everything else, AWDL above all, to the radio untouched; `tests/qtest/reims-wlan-pci-test.c` checks the rings, the drop counter, the redial, and the whole association and bridge against a fake helper; the card's state is in the VM's vmstate (ring indices, channel, MAC, counters), so a save/restore brings it back, and a restored process re-dials the radio, which a stop had closed; the milestones along the radio path are QEMU trace events (`reims_wlan_pci_*`, `reims_wlan_ap_*`) enabled at runtime through QMP; the AP answers to the MAC the station actually uses - learned from the join and corrected by the station's first ToDS data frame, since macOS randomizes the address per boot and masks it per process in management frames - its association response carries the supported-rates element the guest's net80211 requires, and the properties `x-ap-quiet`, `x-ap-silent`, `x-ap-noassoc` and `x-no-bridge-rx` (all off) isolate the join path for debugging; a stopped VM gets no DMA (no beacons, the radio socket unread until it runs again), the association migrates in a `reims-wlan-pci/ap` subsection once the guest has joined, a status bit already pending raises the interrupt when the guest enables it, and `CHANNEL_REQ` takes 1-233 at one retune per 500 ms, the latest request deferred rather than lost (`hw/net/reims-wlan-pci.c`, `hw/net/reims-wlan-ap.c`, `include/net/reims-wlan-wire.h`) | `e46e04bc00`, `d4f1e36153`, `622048b161`, `faddeea868`, `cae5df3813`, `3772a5e0dc`, `7af68c7678` |
+| `reims-wlan-pci` (1234:574c, class 0280), a Wi-Fi card whose radio is the host's: BAR 0's registers, two DMA rings with free-running indices, one MSI vector, and a `radio=` SEQPACKET socket the device dials by itself and retries every 2 s, up when the helper's Hello arrives; a synthetic AP inside the card (open BSS "reims", BSSID the guest MAC with the locally-administered bit flipped, realtime beacons, RFC 1042 both ways) bridges frames of its BSS to `netdev=` and sends everything else, AWDL above all, to the radio untouched; `tests/qtest/reims-wlan-pci-test.c` checks the rings, the drop counter, the redial, and the whole association and bridge against a fake helper; the card's state is in the VM's vmstate (ring indices, channel, MAC, counters), so a save/restore brings it back, and a restored process re-dials the radio, which a stop had closed; the milestones along the radio path are QEMU trace events (`reims_wlan_pci_*`, `reims_wlan_ap_*`) enabled at runtime through QMP; the AP answers to the MAC the station actually uses - learned from the join and corrected by the station's first ToDS data frame, since macOS randomizes the address per boot and masks it per process in management frames - its association response carries the supported-rates element the guest's net80211 requires, and the properties `x-ap-quiet`, `x-ap-silent`, `x-ap-noassoc` and `x-no-bridge-rx` (all off) isolate the join path for debugging; a stopped VM gets no DMA (no beacons, the radio socket unread until it runs again), the association migrates in a `reims-wlan-pci/ap` subsection once the guest has joined, a status bit already pending raises the interrupt when the guest enables it, and `CHANNEL_REQ` takes 1-233 at one retune per 500 ms, the latest request deferred rather than lost (`hw/net/reims-wlan-pci.c`, `hw/net/reims-wlan-ap.c`, `include/net/reims-wlan-wire.h`) | `e46e04bc00`, `d4f1e36153`, `622048b161`, `faddeea868`, `cae5df3813`, `3772a5e0dc`, `7af68c7678`, `026b7a5267` |
 
 The branch's other commits are the apple-gfx work `96e1b470` removes, and
 `cfaadbfa09`, an HVF workaround that `478c28ff70` reverts, upstream having
@@ -2444,6 +2444,27 @@ background scans airportd asks for every twenty seconds, and ICMP from the
 guest reaches the netdev's gateway and, through its NAT, the internet, at zero
 loss over minutes. The BSS is open: no encryption is negotiated yet, so WPA2
 and WPA3 networks seen through the real radio are listed but cannot be joined.
+
+`reims-ctl set VM --wifi-bridge br0` instead rides a bridge the host already
+has: the card's `wifi0` netdev becomes a tap enslaved to `br0`, through QEMU's
+setuid `qemu-bridge-helper` - reims-ctl passes its path explicitly, as this
+fork's QEMU bakes in a sysconfdir that has none - and the guest leaves the VM's
+NAT for the host's LAN: an address from the router's DHCP, the router as
+gateway, the router's DNS. `--wifi-bridge off` returns the VM to its NAT
+netdev; giving `--wifi host` again keeps an existing bridge. QEMU needs no
+capabilities for the tap - the helper creates it, enslaves it and removes it
+with the VM - but the bridge must be named in `/etc/qemu/bridge.conf`
+(`allow br0`).
+
+Checked on the same machine against the router's DHCP (192.168.4.0/22): the
+guest joins the synthetic BSS, leases an address from the router, pings the
+gateway and the internet bound to en1 at zero loss, takes the router's IPv6
+router advertisement, and holds the link across airportd's scans. The endless
+leave/rejoin cycle an earlier run showed was DHCP never arriving: the AP's
+`can_receive` gated on the association, and a peer that gets 0 back from
+`qemu_send_packet_async()` stops reading its source (`tap_read_poll(false)` in
+`tap_send()`), so one broadcast arriving before the guest joined silenced the
+tap for the whole run (`026b7a5267`).
 
 ### x86-64 macOS guests: USB passthrough on Windows hosts
 
