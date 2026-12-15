@@ -14,10 +14,13 @@
 //! own start-up over its own remains. Any other interface is refused, never touched.
 //!
 //! The frame path is AF_PACKET `SOCK_RAW` on the monitor interface, which is how the
-//! spikes injected and captured: TX frames get the same 14-byte radiotap header wlinject
-//! used (present = rates + channel; rate 6 Mb/s; the driver rewrites the rate itself
-//! anyway, and channel flags are 0 because Linux keys off the frequency). RX drops the
-//! radiotap header the kernel prepends, whatever its length field says.
+//! spikes injected and captured: TX frames get a 16-byte radiotap header (present =
+//! rates + channel; rate 6 Mb/s; the driver rewrites the rate itself anyway, and
+//! channel flags are 0 because Linux keys off the frequency). mac80211 locates the
+//! 802.11 header at exactly `it_len` bytes in (`ieee80211_monitor_start_xmit`), so
+//! the declared length must equal the real one: a shorter one injects whatever bytes
+//! sit at that offset instead of the guest's frame. RX drops the radiotap header the
+//! kernel prepends, whatever its length field says.
 
 use crate::nl80211::{self, IFTYPE_MONITOR};
 use anyhow::{Context, Result, bail};
@@ -161,16 +164,10 @@ impl Monitor {
         Ok(Some(&mut buf[hdr..n]))
     }
 
-    /// One frame to the radio: the guest's plain 802.11 frame with the wlinject radiotap
+    /// One frame to the radio: the guest's plain 802.11 frame with a radiotap
     /// header prepended.
     pub fn send(&self, body: &[u8]) -> Result<()> {
-        let mut msg = Vec::with_capacity(14 + body.len());
-        // radiotap: it_version, it_pad, it_len(14), it_present = rates | channel.
-        msg.extend_from_slice(&[0, 0, 14, 0, 0x0c, 0, 0, 0]);
-        msg.push(0x8c); // 6 Mb/s OFDM, what wlinject sent
-        msg.push(0); // pad to the u16-aligned channel field
-        msg.extend_from_slice(&chan_to_freq(self.channel).to_le_bytes());
-        msg.extend_from_slice(&0u16.to_le_bytes()); // channel flags: Linux keys off freq
+        let mut msg = tx_radiotap(chan_to_freq(self.channel));
         msg.extend_from_slice(body);
 
         let sa = sockaddr_ll(self.ifindex);
@@ -269,6 +266,23 @@ pub fn chan_to_freq(channel: u16) -> u16 {
     }
 }
 
+/// The radiotap header every injected frame carries: present = rate + channel,
+/// rate 6 Mb/s (the rate field counts half-Mb/s units), the channel's frequency
+/// with flags 0. `it_len` equals the real length because mac80211 locates the
+/// 802.11 header at exactly that offset; a shorter one injects the wrong bytes.
+fn tx_radiotap(freq_mhz: u16) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(16);
+    // radiotap: it_version, it_pad, it_len(16), it_present = rates | channel.
+    msg.extend_from_slice(&[0, 0, 16, 0, 0x0c, 0, 0, 0]);
+    msg.push(0x0c); // rate: 6 Mb/s; the field counts half-Mb/s units.
+    msg.push(0); // pad: the channel field aligns to 2 bytes from the header start.
+    // The channel field is a u32 frequency plus a u16 flags word; Linux keys
+    // off the frequency and leaves the flags 0.
+    msg.extend_from_slice(&(freq_mhz as u32).to_le_bytes());
+    msg.extend_from_slice(&0u16.to_le_bytes());
+    msg
+}
+
 /// The Wi-Fi Direct social channels - where AWDL and AirDrop discover and
 /// negotiate peers - every one of them legal without DFS in Canada (`iw reg
 /// get`: 2400-2483, U-NII-1 5150-5250, U-NII-3 5730-5850). The spike's three
@@ -312,6 +326,30 @@ pub fn check_not_in_use(ifname: &str) -> Result<()> {
 /// way there (`connecting (…)`).
 fn in_use(state: &str) -> bool {
     state.starts_with("connected") || state.starts_with("connecting")
+}
+
+#[cfg(test)]
+mod tx_radiotap_tests {
+    #[test]
+    fn declares_its_real_length_and_a_valid_rate() {
+        let h = super::tx_radiotap(5745);
+        assert_eq!(h.len(), 16);
+        // it_len equals the real header: mac80211 finds the 802.11 frame here.
+        assert_eq!(u16::from_le_bytes([h[2], h[3]]), 16);
+        // present bits: rate (bit 2) and channel (bit 3).
+        assert_eq!(u32::from_le_bytes([h[4], h[5], h[6], h[7]]), 0x0c);
+        // the rate field counts half-Mb/s units; 12 is 6 Mb/s, a rate every band has.
+        assert_eq!(h[8], 12);
+        assert_eq!(u32::from_le_bytes([h[10], h[11], h[12], h[13]]), 5745);
+        assert_eq!(u16::from_le_bytes([h[14], h[15]]), 0);
+    }
+
+    #[test]
+    fn frequency_follows_the_channel() {
+        assert_eq!(super::chan_to_freq(149), 5745);
+        assert_eq!(super::chan_to_freq(6), 2437);
+        assert_eq!(super::chan_to_freq(44), 5220);
+    }
 }
 
 #[cfg(test)]
