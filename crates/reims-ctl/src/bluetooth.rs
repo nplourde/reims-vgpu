@@ -241,33 +241,24 @@ pub fn to_give_back_in(sys: &Path, held: &[PathBuf]) -> Vec<PathBuf> {
 
 /// The sysfs directories of the USB devices the running VMs hold as their adapters, from the
 /// registry: their saved port path, the index as it still resolves where an older setting has
-/// none. A VM that cannot be read holds nothing anyone should trust; leave its adapter alone
-/// only while some QEMU runs.
-pub fn held_adapters() -> Vec<PathBuf> {
+/// none, each as [`adapter_dir_in`] resolves it, so they compare with what
+/// [`unbound_adapters_in`] finds. None where the registry or a VM in it cannot be read: what
+/// such a VM holds is unknown, and an adapter it may be running on is not to be given back.
+pub fn held_adapters() -> Option<Vec<PathBuf>> {
     let sys = Path::new("/sys");
     let mut held = Vec::new();
-    let Ok(reg) = crate::vm::Registry::load() else {
-        return held;
-    };
+    let reg = crate::vm::Registry::load().ok()?;
     for e in &reg.vms {
-        let Ok(vm) = crate::vm::Vm::load(&e.dir) else {
-            continue;
-        };
+        let vm = crate::vm::Vm::load(&e.dir).ok()?;
         let Some(b) = &vm.config.bluetooth else {
             continue;
         };
         if !crate::runtime::running(&vm) {
             continue;
         }
-        let at = b
-            .usb
-            .as_ref()
-            .map(|u| sys.join("bus/usb/devices").join(&u.port))
-            .filter(|d| d.exists())
-            .or_else(|| usb_dir_in(sys, b.hci));
-        held.extend(at);
+        held.extend(adapter_dir_in(sys, b));
     }
-    held
+    Some(held)
 }
 
 /// Reconnects every host USB Bluetooth adapter whose driver the kernel left unbound and no
@@ -275,16 +266,17 @@ pub fn held_adapters() -> Vec<PathBuf> {
 /// adapter that answers nothing until something puts it back. A start, a status and a doctor
 /// call it; [`give_back`] does it, and the host takes seconds to bring a controller back.
 pub fn give_back_orphans() -> usize {
-    give_back(Path::new("/sys"), &held_adapters())
+    held_adapters().map_or(0, |held| give_back(Path::new("/sys"), &held))
 }
 
 /// The adapter of the VM's setting `b`, as sysfs knows it now: its saved port, the index as it
-/// still resolves where the setting is an older one. None where the device is gone.
-fn adapter_dir_in(sys: &Path, b: &crate::vm::HostBluetooth) -> Option<PathBuf> {
+/// still resolves where the setting is an older one. None where the device is gone. The path is
+/// the device's own, under the `/sys/bus/usb/devices` link, as [`unbound_adapters_in`] gives
+/// it: the two are compared.
+pub fn adapter_dir_in(sys: &Path, b: &crate::vm::HostBluetooth) -> Option<PathBuf> {
     b.usb
         .as_ref()
-        .map(|u| sys.join("bus/usb/devices").join(&u.port))
-        .filter(|d| d.exists())
+        .and_then(|u| std::fs::canonicalize(sys.join("bus/usb/devices").join(&u.port)).ok())
         .or_else(|| usb_dir_in(sys, b.hci))
 }
 
@@ -389,7 +381,9 @@ mod linux {
         let named = || sys.join(format!("class/bluetooth/hci{hci}")).exists();
         let mut dir = super::usb_dir_in(sys, hci);
         if dir.is_none() && !named() {
-            let given_back = super::to_give_back_in(sys, &super::held_adapters())
+            let given_back = super::held_adapters()
+                .map(|held| super::to_give_back_in(sys, &held))
+                .unwrap_or_default()
                 .iter()
                 .filter_map(|d| super::usb_file_in(d))
                 .filter(|f| reconnect(f).is_ok())
@@ -511,6 +505,28 @@ mod tests {
         );
         // Bound is not unbound.
         assert!(unbound_adapters_in(&fake_sys(true)).is_empty());
+    }
+
+    #[test]
+    fn a_saved_port_names_the_same_directory_the_unbound_scan_finds() {
+        // The saved port is a name under the /sys/bus/usb/devices link; the scan gives the
+        // device under it. A held adapter must compare equal, or a running VM's adapter
+        // reads as an orphan and its own stop never gives it back.
+        let sys = fake_sys(false);
+        let b = crate::vm::HostBluetooth {
+            hci: 7,
+            usb: Some(crate::vm::UsbPath {
+                vendor: 0x0e8d,
+                product: 0x06fd,
+                port: "1-1".into(),
+            }),
+        };
+        let held = adapter_dir_in(&sys, &b).unwrap();
+        assert_eq!(vec![held.clone()], unbound_adapters_in(&sys));
+        assert!(to_give_back_in(&sys, &[held]).is_empty());
+        // An index-only setting resolves to the same directory.
+        let by_index = crate::vm::HostBluetooth { hci: 0, usb: None };
+        assert_eq!(adapter_dir_in(&sys, &by_index), adapter_dir_in(&sys, &b));
     }
 
     #[test]
