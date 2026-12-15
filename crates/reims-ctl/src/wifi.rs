@@ -170,6 +170,13 @@ fn is_helper(p: i32) -> bool {
     }
 }
 
+/// Whether reims-ctl runs in a distrobox or toolbox container rather than on the host.
+fn in_container() -> bool {
+    std::env::var_os("CONTAINER_ID").is_some()
+        || Path::new("/run/.containerenv").exists()
+        || Path::new("/run/.toolboxenv").exists()
+}
+
 /// What a start and a stop of the helper do, the one place both their messages name the files.
 #[cfg(target_os = "linux")]
 mod linux {
@@ -187,16 +194,25 @@ mod linux {
     /// NetworkManager, no such interface) ends the start with its log; one that never
     /// binds within the wait is ended here, so a failed start leaves nothing running.
     pub fn start(vm: &Vm, w: &HostWifi, progress: &mut dyn FnMut(&str)) -> Result<()> {
-        if let Some(p) = helper_pid(vm) {
-            progress(&format!(
-                "Wi-Fi: the host's {} is the guest's already (helper pid {p})",
+        // A helper still running from a QEMU that died is in its grace period, which may end
+        // before this start's QEMU dials it: a fresh one, not a borrowed remainder.
+        if helper_pid(vm).is_some() {
+            stop_radio(vm, progress);
+        }
+        // In a distrobox or toolbox the helper's file capabilities belong to the container's
+        // user namespace, which owns none of the host's network devices: nl80211 refuses it.
+        if in_container() {
+            bail!(
+                "Wi-Fi: reims-ctl runs in a container here, where the helper's capabilities do \
+                 not reach the host's {}: start the VM from a terminal on the host",
                 w.iface
-            ));
-            return Ok(());
+            );
         }
         let program = helper_program()?;
         let socket = socket_path(vm.name());
-        std::fs::create_dir_all(
+        // The socket's directory is the user's alone: one another user made first could hold
+        // a socket of theirs in the helper's place (paths::short_runtime_dir is under /tmp).
+        crate::os::private_dir(
             socket
                 .parent()
                 .context("the Wi-Fi socket path has no directory")?,

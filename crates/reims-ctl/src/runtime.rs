@@ -2062,9 +2062,20 @@ pub fn start(
     };
     // The host Wi-Fi radio's helper (wifi.rs), run before QEMU so the card's socket is bound
     // before the device wants it; one already running, as after a QEMU that died, is kept.
+    // A helper that will not run is no reason the VM cannot: the card's own BSS still answers
+    // the guest, only the air is out of reach - the rule Bluetooth follows above. A helper that
+    // runs and a start that then fails would leave it holding its vif for minutes: the guard
+    // ends it on every way out but a started VM.
+    #[cfg(target_os = "linux")]
+    let mut radio = RadioGuard(None);
     #[cfg(target_os = "linux")]
     if let Some(w) = &vm.config.wifi {
-        crate::wifi::start(vm, w, progress)?;
+        match crate::wifi::start(vm, w, progress) {
+            Ok(()) => radio.0 = Some(vm),
+            Err(e) => progress(&format!(
+                "{e:#}\nWi-Fi: the guest's card reaches no air this run; the VM starts anyway"
+            )),
+        }
     }
     let sock = prepare_run(vm)?;
     let started = |pid, progress: &mut dyn FnMut(&str)| Started {
@@ -2120,6 +2131,10 @@ pub fn start(
                 if let Some((hci, fd, bus)) = &bluetooth {
                     give_bluetooth(vm, &sock, *hci, fd, bus, progress);
                 }
+                #[cfg(target_os = "linux")]
+                {
+                    radio.0 = None;
+                }
                 return Ok(started(p, progress));
             }
             CameUp::NotStarted => bail!("QEMU did not start:\n{}", tail(&vm.qemu_log(), 15)),
@@ -2144,6 +2159,20 @@ pub fn start(
                 }
                 bail!("{}", exited_message(vm, &log, how));
             }
+        }
+    }
+}
+
+/// Ends the VM's Wi-Fi helper when dropped holding it: a start that ran the helper and then
+/// failed leaves no helper pinning the radio's vif (wifi.rs). A started VM's start empties it.
+#[cfg(target_os = "linux")]
+struct RadioGuard<'a>(Option<&'a Vm>);
+
+#[cfg(target_os = "linux")]
+impl Drop for RadioGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(vm) = self.0 {
+            crate::wifi::stop_radio(vm, &mut |_| {});
         }
     }
 }
@@ -2282,9 +2311,11 @@ pub fn stop(
     let ended = stop_qemu(vm, force, timeout, &mut progress);
     crate::wifi::stop_radio(vm, &mut progress);
     // The adapter this VM's QEMU held goes back to the host's driver however the stop ended:
-    // left unbound it is an adapter the host cannot see (bluetooth.rs).
+    // left unbound it is an adapter the host cannot see (bluetooth.rs). Only once QEMU is
+    // gone, though: a stop that timed out leaves a QEMU still driving it.
     #[cfg(target_os = "linux")]
     if let Some(b) = &vm.config.bluetooth
+        && !running(vm)
         && crate::bluetooth::give_back_vm(b) > 0
     {
         progress("Bluetooth: adapter handed back to the host");
