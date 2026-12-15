@@ -76,14 +76,31 @@ impl Monitor {
     /// Re-creates the monitor vif pinned to `channel`, the only recipe that is not deaf
     /// after the first change (module doc). A same-channel set still recreates: cheap,
     /// and it heals a radio that went deaf for a reason we have not seen yet.
+    ///
+    /// The old vif is gone before the new one is made, so a failure part way would leave
+    /// the guest with no radio at all: it goes back to the channel it was on, and the
+    /// error says the move did not happen. [`Self::channel`] is always where the radio is.
     pub fn set_channel(&mut self, channel: u16) -> Result<()> {
-        self.recreate(channel)
+        let before = self.channel;
+        let Err(e) = self.recreate(channel) else {
+            return Ok(());
+        };
+        if before != 0 && before != channel {
+            self.recreate(before).with_context(|| {
+                format!(
+                    "move to channel {channel} failed ({e:#}), and so did the return to {before}"
+                )
+            })?;
+            return Err(e.context(format!("stayed on channel {before}")));
+        }
+        Err(e)
     }
 
     fn recreate(&mut self, channel: u16) -> Result<()> {
         if self.ifindex != 0 {
             let _ = self.nl.del_interface(self.ifindex);
             self.ifindex = 0;
+            self.channel = 0;
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
         if self.frame_sock >= 0 {
@@ -179,6 +196,7 @@ impl Monitor {
         if self.ifindex != 0 {
             let _ = self.nl.del_interface(self.ifindex);
             self.ifindex = 0;
+            self.channel = 0;
         }
     }
 }
@@ -269,13 +287,39 @@ pub fn check_not_in_use(ifname: &str) -> Result<()> {
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         if let Some((dev, state)) = line.split_once(':')
             && dev == ifname
-            && state == "connected"
+            && in_use(state)
         {
             bail!(
-                "{ifname} is connected via NetworkManager; unmanage it first: \
-                   nmcli device set {ifname} managed no"
+                "{ifname} is {state} through NetworkManager, and this card has one radio: \
+                 the guest's channel would pull the host's own Wi-Fi off its network. \
+                 Disconnect the host's Wi-Fi (the host on a wired link) to give the guest the air"
             );
         }
     }
     Ok(())
+}
+
+/// Whether a NetworkManager device state is the host using its Wi-Fi: connected in any
+/// flavour (`connected`, `connected (externally)`, `connected (site only)`), or on its
+/// way there (`connecting (…)`).
+fn in_use(state: &str) -> bool {
+    state.starts_with("connected") || state.starts_with("connecting")
+}
+
+#[cfg(test)]
+mod nm_tests {
+    #[test]
+    fn every_connected_state_is_in_use() {
+        for st in [
+            "connected",
+            "connected (externally)",
+            "connected (site only)",
+            "connecting (getting IP configuration)",
+        ] {
+            assert!(super::in_use(st), "{st}");
+        }
+        for st in ["disconnected", "unavailable", "unmanaged", "deactivating"] {
+            assert!(!super::in_use(st), "{st}");
+        }
+    }
 }

@@ -180,22 +180,6 @@ impl FrameWriter {
     }
 }
 
-/// Whether an 802.11 frame is a management deauthentication (subtype 12) or
-/// disassociation (subtype 10) frame, per the frame control's first byte: bits 2-3 are
-/// the type (0 = management), bits 4-7 the subtype.
-///
-/// The helper drops these from the guest's TX path. The BSS's own deauth and disassoc
-/// flow lives inside the QEMU device, which consumes frames addressed to its BSS before
-/// they reach the helper; so a deauth that does reach the helper is either broadcast or
-/// aimed at another network's BSSID, and putting it on the air would kick networks the
-/// host and its neighbours belong to.
-pub fn is_deauth_or_disassoc(frame: &[u8]) -> bool {
-    match frame.first() {
-        Some(&fc) => (fc & 0x0c) == 0x00 && matches!(fc >> 4, 0x0a | 0x0c),
-        None => false,
-    }
-}
-
 /// Radio counters, in reply to [`MsgType::GetStats`]; the guest surfaces them in its
 /// `airportd`/`ioaudit` output, and they are what we watch during bring-up. Body, after
 /// the tag byte, is this struct in little-endian field order.
@@ -270,21 +254,6 @@ mod tests {
         let mut w = FrameWriter::new(MsgType::RxFrames.byte());
         assert!(!w.frame(&[]));
         assert!(!w.frame(&[0u8; MAX_FRAME + 1]));
-    }
-
-    #[test]
-    fn deauth_and_disassoc_are_named_and_nothing_else_is() {
-        // Management subtype 12 (0xc) and 10 (0xa), with flags in byte 1: the to-DS
-        // bit does not change the subtype.
-        assert!(is_deauth_or_disassoc(&[0xc0, 0x00]));
-        assert!(is_deauth_or_disassoc(&[0xc0, 0x01])); // to-DS bit set, still deauth
-        assert!(is_deauth_or_disassoc(&[0xa0, 0x00]));
-        // Beacons (subtype 8), auth (11), action (13), data and QoS data are not.
-        assert!(!is_deauth_or_disassoc(&[0x80, 0x00]));
-        assert!(!is_deauth_or_disassoc(&[0xb0, 0x00]));
-        assert!(!is_deauth_or_disassoc(&[0xd0, 0x00])); // action, not deauth
-        assert!(!is_deauth_or_disassoc(&[0x08, 0x00]));
-        assert!(!is_deauth_or_disassoc(&[])); // a runt is nothing to filter
     }
 
     #[test]

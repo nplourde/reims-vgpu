@@ -1039,16 +1039,26 @@ fi
 # the radio, and a VM with --wifi ends its start with the helper's log (wifi.rs), not a
 # broken VM.
 if [[ $WINDOWS != 1 ]]; then
-  say "Installing reims-wifi-radio (cargo install)"
+  say "Building reims-wifi-radio"
   WIFI_BIN="$(dirname "$BIN")/reims-wifi-radio"
-  OLD_WIFI=$(set_aside "$WIFI_BIN") || die "could not rename $(shown "$WIFI_BIN") aside for the install, as Windows needs for a program that may be running"
-  (cd "$ROOT" && CARGO_TARGET_DIR="$CACHE/ctl-target" cargo install --locked --force --quiet --path crates/reims-wifi-radio) || {
-    s=$?
-    [[ -z $OLD_WIFI ]] || put_back "$WIFI_BIN" "$OLD_WIFI"
-    exit "$s"
-  }
-  [[ -z $OLD_WIFI ]] || put_back "$WIFI_BIN" "$OLD_WIFI"
-  [[ -x "$WIFI_BIN" ]] || die "cargo install left no $(shown "$WIFI_BIN")"
+  WIFI_TARGET="$CACHE/wifi-target"
+  (cd "$ROOT/crates/reims-wifi-radio" && CARGO_TARGET_DIR="$WIFI_TARGET" cargo build --release --locked --quiet) ||
+    die "cargo build of reims-wifi-radio failed"
+  WIFI_BUILT="$WIFI_TARGET/release/reims-wifi-radio"
+  [[ -x "$WIFI_BUILT" ]] || die "cargo build left no $(shown "$WIFI_BUILT")"
+  # File capabilities live on the file and go with any rewrite of it, so an update whose
+  # helper did not change leaves the installed one - and its capabilities, and the sudo
+  # that set them - alone. A changed one goes in by rename, which a running helper
+  # survives on the old inode; owner-only (0700), since what it can do with its
+  # capabilities is the user's business, not every local account's.
+  if [[ -x "$WIFI_BIN" ]] && cmp -s "$WIFI_BUILT" "$WIFI_BIN"; then
+    say "reims-wifi-radio unchanged: kept, with its capabilities"
+    chmod 0700 "$WIFI_BIN"
+  else
+    say "Installing reims-wifi-radio"
+    cp "$WIFI_BUILT" "$WIFI_BIN.new" && chmod 0700 "$WIFI_BIN.new" && mv -f "$WIFI_BIN.new" "$WIFI_BIN" ||
+      die "could not install $(shown "$WIFI_BIN")"
+  fi
   # Its capabilities, where it has none yet. getcap and setcap come with libcap
   # (libcap2-bin on Debian and Ubuntu); a host without them is told what to install.
   if ! on_host getcap "$WIFI_BIN" 2>/dev/null | grep -q cap_net_admin; then

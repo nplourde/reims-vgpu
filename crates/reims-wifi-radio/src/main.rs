@@ -16,6 +16,7 @@
 //! Privileges: CAP_NET_ADMIN (nl80211, interface state) and CAP_NET_RAW (AF_PACKET);
 //! see README.md for the file-capability install, no setuid, no systemd.
 
+mod filter;
 mod hostapd;
 mod ipc;
 mod nl80211;
@@ -73,10 +74,10 @@ struct Args {
     #[arg(long)]
     vif: Option<String>,
 
-    /// AP interface carrying the "reims" SSID; a `wlo*` name so NetworkManager's
-    /// unmanaged-devices pattern keeps its hands off it too.
-    #[arg(long, default_value = "wlo1ap")]
-    ap_ifname: String,
+    /// AP interface carrying the "reims" SSID; default `reimsap<hash>`, derived from
+    /// the VM name like the monitor vif.
+    #[arg(long)]
+    ap_ifname: Option<String>,
 
     /// Channel to pin the radio to; the CA allow-list is enforced, 149 is the plan's
     /// default because AWDL wants the 5 GHz high band.
@@ -110,21 +111,60 @@ extern "C" fn on_signal(_sig: i32) {
     STOP.store(true, Ordering::Relaxed);
 }
 
-/// The helper's own monitor vif name: `reims`, the VM's name scrubbed to the interface
-/// alphabet (lowercase letters and digits, at most seven of them), then `mon` - within
-/// the kernel's fifteen-character limit for any input. Two VMs never share a vif by
-/// accident; a leftover of one is reclaimed, never inherited, by [`radio::Monitor::own`].
+/// A short, stable hash of the VM's whole name: two VMs whose names share a prefix
+/// (`Sequoia1`, `Sequoia2`) must not derive one vif name and reclaim each other's radio.
+/// 32-bit FNV-1a, its low 24 bits as six hex digits.
+fn name_hash(vm: &str) -> String {
+    let mut h: u32 = 0x811c_9dc5;
+    for b in vm.bytes() {
+        h ^= u32::from(b);
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    format!("{:06x}", h & 0x00ff_ffff)
+}
+
+/// The helper's own monitor vif name: `reims`, up to four characters of the VM's name
+/// scrubbed to the interface alphabet, then [`name_hash`] of the whole name - at most
+/// fifteen characters, the kernel's limit. Readable enough to tell whose it is, unique
+/// enough that a leftover one is this VM's to reclaim ([`radio::Monitor::own`]).
 fn derive_vif_name(vm: &str) -> String {
     let slug: String = vm
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
         .map(|c| c.to_ascii_lowercase())
-        .take(7)
+        .take(4)
         .collect();
-    format!(
-        "reims{}mon",
-        if slug.is_empty() { "0".into() } else { slug }
-    )
+    format!("reims{slug}{}", name_hash(vm))
+}
+
+/// The AP interface's default name, per VM like the monitor's: `reimsap` and the hash.
+fn derive_ap_name(vm: &str) -> String {
+    format!("reimsap{}", name_hash(vm))
+}
+
+/// A VM name as reims-ctl allows one (vm.rs `check_name`): it is joined into runtime
+/// paths, so nothing that could climb out of them.
+fn check_vm(vm: &str) -> Result<()> {
+    let ok = !vm.is_empty()
+        && vm.len() <= 64
+        && !vm.starts_with(['-', '.'])
+        && vm
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    if !ok {
+        bail!("--vm {vm:?} is not a VM name (1 to 64 letters, digits, '-', '_' or '.')");
+    }
+    Ok(())
+}
+
+/// The interfaces this helper creates and deletes are its own, `reims`-named: a helper
+/// that holds CAP_NET_ADMIN must not be pointed at someone else's monitor vif.
+fn check_owned_name(what: &str, s: &str) -> Result<()> {
+    check_name(what, s)?;
+    if !s.starts_with("reims") {
+        bail!("{what} {s:?} must start with \"reims\": the helper only owns interfaces of its own");
+    }
+    Ok(())
 }
 
 /// Phy and interface names reach netlink attributes and sysfs paths; check them here,
@@ -175,17 +215,6 @@ fn phy_of_iface_in(net_dir: &Path, iface: &str) -> Option<String> {
     (names.next().is_none() && first.starts_with("phy")).then_some(first)
 }
 
-/// Whether a received frame is the host card's own traffic echoing back on the shared
-/// radio: an 802.11 frame whose address 2 - the transmitter, bytes 10..16 - is the
-/// host interface's MAC. The guest has no use for the host's own frames, and leaking
-/// them into its air view would only confuse it.
-fn is_host_echo(frame: &[u8], mac: Option<[u8; 6]>) -> bool {
-    match mac {
-        Some(mac) => frame.len() >= 24 && frame[10..16] == mac,
-        None => false,
-    }
-}
-
 fn main() -> Result<()> {
     let args = Args::parse();
     // fn item -> fn pointer first: casting the item straight to an integer is what the
@@ -204,14 +233,19 @@ fn main() -> Result<()> {
     } else {
         args.phy.clone()
     };
+    check_vm(&args.vm)?;
     check_name("phy", &phy)?;
     check_name("host interface", &args.host_iface)?;
     let vif = args
         .vif
         .clone()
         .unwrap_or_else(|| derive_vif_name(&args.vm));
-    check_name("monitor vif", &vif)?;
-    check_name("AP interface", &args.ap_ifname)?;
+    check_owned_name("monitor vif", &vif)?;
+    let ap_ifname = args
+        .ap_ifname
+        .clone()
+        .unwrap_or_else(|| derive_ap_name(&args.vm));
+    check_owned_name("AP interface", &ap_ifname)?;
     if !radio::tx_allowed(args.channel) {
         bail!(
             "channel {} is not on the transmit allow-list ({})",
@@ -253,7 +287,7 @@ fn main() -> Result<()> {
 
     let mut monitor = radio::Monitor::own(&phy, &vif, args.channel)
         .with_context(|| format!("own the monitor vif {vif}"))?;
-    let echo_mac = host_mac(&args.host_iface);
+    let mut air = filter::Filter::new(host_mac(&args.host_iface));
 
     let mut ap = if args.no_ap || args.registration != Method::Hostapd {
         None
@@ -261,14 +295,9 @@ fn main() -> Result<()> {
         // The AP vif, then hostapd on it; the guest's wpa_supplicant joins "reims".
         // A failure here ends the start with the vif released, not left for the next
         // one to find: a failed start leaves the radio as it found it.
-        match ensure_ap_vif(&args).and_then(|()| {
-            hostapd::Ap::start(
-                &args.hostapd,
-                &args.ap_ifname,
-                monitor.channel(),
-                &runtime_dir,
-            )
-            .context("start the \"reims\" AP")
+        match ensure_ap_vif(&phy, &ap_ifname).and_then(|()| {
+            hostapd::Ap::start(&args.hostapd, &ap_ifname, monitor.channel(), &runtime_dir)
+                .context("start the \"reims\" AP")
         }) {
             Ok(a) => Some(a),
             Err(e) => {
@@ -341,7 +370,7 @@ fn main() -> Result<()> {
                         if !args.no_ap {
                             ap = hostapd::Ap::start(
                                 &args.hostapd,
-                                &args.ap_ifname,
+                                &ap_ifname,
                                 monitor.channel(),
                                 &runtime_dir,
                             )
@@ -438,8 +467,8 @@ fn main() -> Result<()> {
                         break;
                     }
                 };
-                if is_host_echo(body, echo_mac) {
-                    continue; // the host's own traffic: not the guest's air to see
+                if !air.rx(body) {
+                    continue; // the host's own traffic, or other people's: not the guest's
                 }
                 let body = body.to_vec();
                 stats.rx_frames += 1;
@@ -491,14 +520,14 @@ fn main() -> Result<()> {
                             };
                             for frame in frames.iter() {
                                 stats.tx_frames += 1;
-                                if wire::is_deauth_or_disassoc(frame) {
-                                    // The BSS's own deauth flow is the QEMU device's;
-                                    // anything left here is broadcast or aimed at
-                                    // another network, and the air is not ours to kick.
+                                if let Err(why) = air.tx(frame) {
+                                    // The BSS's own frames are the QEMU device's; what is
+                                    // refused here would act on other people's networks
+                                    // or wear someone else's address (filter.rs).
                                     if !said_filter {
                                         said_filter = true;
                                         eprintln!(
-                                            "filtering a deauth/disassoc from the guest: not sent"
+                                            "filtering guest frames the air is not the guest's for (first: {why:?}); not sent"
                                         );
                                     }
                                     stats.tx_dropped += 1;
@@ -518,6 +547,7 @@ fn main() -> Result<()> {
                                 continue;
                             }
                             let mac = hostapd::parse_mac(&msg_buf[1..n]).unwrap();
+                            air.set_station(mac);
                             println!(
                                 "guest MAC {}: firmware registration",
                                 hostapd::fmt_mac(&mac)
@@ -580,19 +610,14 @@ fn poll_fd(fd: i32, events: i16) -> libc::pollfd {
 /// Creates the AP-type vif hostapd will use, if it does not exist yet. hostapd wants
 /// the netdev to exist; the type has to be ours, so the helper makes it through the
 /// same nl80211 handle path the monitor uses.
-fn ensure_ap_vif(args: &Args) -> Result<()> {
+fn ensure_ap_vif(phy: &str, ap_ifname: &str) -> Result<()> {
     use nl80211::{IFTYPE_AP, Nl80211, if_index_opt, wiphy_index};
-    if if_index_opt(&args.ap_ifname).is_some() {
+    if if_index_opt(ap_ifname).is_some() {
         return Ok(());
     }
-    let phy = if args.phy.is_empty() {
-        phy_of_iface(&args.host_iface).unwrap_or_else(|| "phy0".into())
-    } else {
-        args.phy.clone()
-    };
     let mut nl = Nl80211::open()?;
-    let widx = wiphy_index(&phy)?;
-    nl.new_interface(widx, &args.ap_ifname, IFTYPE_AP)
+    let widx = wiphy_index(phy)?;
+    nl.new_interface(widx, ap_ifname, IFTYPE_AP)
         .context("create the AP vif")?;
     Ok(())
 }
@@ -603,17 +628,34 @@ mod tests {
 
     #[test]
     fn the_vif_is_named_for_the_vm_and_fits() {
-        assert_eq!(derive_vif_name("Tahoe"), "reimstahoemon");
-        assert_eq!(derive_vif_name("a"), "reimsamon");
-        assert_eq!(derive_vif_name(""), "reims0mon");
-        // Any input stays within the kernel's interface-name limit, and two very
-        // different VMs never land on one name by running out of slug.
+        let t = derive_vif_name("Tahoe");
+        assert!(t.starts_with("reimstaho") && t.len() == 15, "{t}");
+        // Stable across runs: a leftover is found by name at the next start.
+        assert_eq!(t, derive_vif_name("Tahoe"));
+        // Any input stays within the kernel's interface-name limit and is one the helper
+        // will own.
         for vm in ["", "!!!", "verylongvmname", "Tahoe-2", "x"] {
             let v = derive_vif_name(vm);
             assert!(v.len() <= 15 && !v.is_empty(), "{vm} -> {v}");
-            check_name("monitor vif", &v).unwrap();
+            check_owned_name("monitor vif", &v).unwrap();
+            check_owned_name("AP interface", &derive_ap_name(vm)).unwrap();
         }
+        // Names that share their first characters still get vifs of their own.
+        assert_ne!(derive_vif_name("Sequoia1"), derive_vif_name("Sequoia2"));
         assert_ne!(derive_vif_name("one"), derive_vif_name("two"));
+        assert_ne!(derive_ap_name("Sequoia1"), derive_ap_name("Sequoia2"));
+    }
+
+    #[test]
+    fn the_helper_owns_only_reims_interfaces_and_takes_only_vm_names() {
+        assert!(check_owned_name("monitor vif", "mon0").is_err());
+        assert!(check_owned_name("monitor vif", "wlo1").is_err());
+        check_owned_name("monitor vif", "reimsx").unwrap();
+        check_vm("Tahoe").unwrap();
+        check_vm("macOS-26.7_b").unwrap();
+        for bad in ["", "../x", "a/b", ".hidden", "-x", "with space"] {
+            assert!(check_vm(bad).is_err(), "{bad:?} passed");
+        }
     }
 
     #[test]
@@ -645,21 +687,5 @@ mod tests {
         std::fs::create_dir_all(root.join("eth0/device/ieee80211/phy2")).unwrap();
         assert_eq!(phy_of_iface_in(&root, "eth0"), None);
         std::fs::remove_dir_all(&root).ok();
-    }
-
-    #[test]
-    fn the_hosts_own_frames_are_the_only_echoes() {
-        let mac = [0x02, 0xde, 0xad, 0x00, 0x00, 0x01];
-        // A frame with the host's MAC as transmitter (addr 2 at bytes 10..16).
-        let mut echo = vec![0u8; 24];
-        echo[10..16].copy_from_slice(&mac);
-        assert!(is_host_echo(&echo, Some(mac)));
-        // Someone else's transmitter passes.
-        let mut other = echo.clone();
-        other[10] = 0x03;
-        assert!(!is_host_echo(&other, Some(mac)));
-        // A runt has no addr 2 to compare, and no MAC means no filter.
-        assert!(!is_host_echo(&[0u8; 8], Some(mac)));
-        assert!(!is_host_echo(&echo, None));
     }
 }
