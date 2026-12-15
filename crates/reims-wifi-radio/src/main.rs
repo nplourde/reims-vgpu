@@ -247,10 +247,15 @@ fn main() -> Result<()> {
         .unwrap_or_else(|| derive_ap_name(&args.vm));
     check_owned_name("AP interface", &ap_ifname)?;
     if !radio::tx_allowed(args.channel) {
+        let allowed = radio::TX_CHANNELS
+            .iter()
+            .map(|c| c.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
         bail!(
             "channel {} is not on the transmit allow-list ({})",
             args.channel,
-            "6, 44, 149"
+            allowed
         );
     }
 

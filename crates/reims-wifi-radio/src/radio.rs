@@ -269,10 +269,18 @@ pub fn chan_to_freq(channel: u16) -> u16 {
     }
 }
 
-/// The channels the helper will transmit on in Canada, from the spikes' regulatory
-/// reading of `iw phy`: it refuses others rather than trusting a guest to stay legal.
+/// The Wi-Fi Direct social channels - where AWDL and AirDrop discover and
+/// negotiate peers - every one of them legal without DFS in Canada (`iw reg
+/// get`: 2400-2483, U-NII-1 5150-5250, U-NII-3 5730-5850). The spike's three
+/// (6, 44, 149) left a peer that searched on 1, 11, 153 or 161 unheard; DFS
+/// channels stay out - injecting there wants CAC the helper has no business
+/// doing.
+pub const TX_CHANNELS: [u16; 11] = [1, 6, 11, 36, 40, 44, 48, 149, 153, 157, 161];
+
+/// The channels the helper will transmit on: it refuses others rather than
+/// trusting a guest to stay legal.
 pub fn tx_allowed(channel: u16) -> bool {
-    matches!(channel, 6 | 44 | 149)
+    TX_CHANNELS.contains(&channel)
 }
 
 /// Refuses to take the device over while NetworkManager has it connected (the plan),

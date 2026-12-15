@@ -52,8 +52,9 @@ monitor vif is up when the guest's Airport kext probes.
 * **Channel changes must recreate the vif.** On kernel 7.3.6 + MT7921, `set channel` on a
   live monitor vif leaves the radio deaf; `ip link` down/up does not heal it and `set
   channel` while down is EBUSY. `radio.rs` deletes and re-adds the vif (≈0.2 s) every
-  change — hence channel is pinned and guest channel changes are rejected outside {6, 44,
-  149} (the CA TX allow-list from `iw phy`).
+  change — hence channel is pinned and guest channel changes are rejected outside the
+  CA TX allow-list: the Wi-Fi Direct social channels 1/6/11, 36/40/44/48 and
+  149/153/157/161, all legal without DFS (`iw reg get`).
 * **ACK needs firmware knowledge of the MAC.** `hostapd.rs` implements the two candidate
   ways to teach it; which one to keep is the Phase 1 experiment below.
 
