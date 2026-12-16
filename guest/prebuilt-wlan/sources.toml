@@ -5,7 +5,7 @@
 # Its executable's UUID is B4812FC2-E119-327C-96CC-EF14E9F4B5F0.
 [built]
 repository = "https://github.com/nplourde/AirportMtkWlan"
-commit = "8ff5a33"
+commit = "466f0db"
 branch = "reims-pv"
 path = "."
 toolchain = "Xcode (guest build machine)"
