@@ -2,10 +2,10 @@
 # ./build-macos.sh Release AirportMtkWlan` in the tree below, branch reims-pv, at the commit
 # recorded there — upstream AirportMtkWlan v2.4.3 plus the hal_pv paravirtual HAL for QEMU's
 # reims-wlan-pci (GPL-2.0-or-later), on an x86-64 macOS guest.
-# Its executable's UUID is D65C0F52-4100-370E-8DF6-69AA00D0F2C4.
+# Its executable's UUID is 6E26510E-89E2-3723-9056-E8706FF01167.
 [built]
 repository = "https://github.com/nplourde/AirportMtkWlan"
-commit = "0b57b2f"
+commit = "93d2bf4"
 branch = "reims-pv"
 path = "."
 toolchain = "Xcode (guest build machine)"
