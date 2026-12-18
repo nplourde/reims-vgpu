@@ -350,26 +350,6 @@ impl Monitor {
         self.channel
     }
 
-    /// Frames the phy has put on the air through the kernel's own counters, read
-    /// from the two vifs' sysfs statistics (world-readable, no capabilities).
-    /// Firmware-scheduled anchor beacons are not counted there; frames that go
-    /// out through the host transmit path are (measured 2026-12-18: after each
-    /// join the anchor's counter freezes at the handshake's ~30 frames, while
-    /// beacons keep flying and no frame from the guest is visible on the air -
-    /// the host transmit path goes quiet, and recreating the vifs did not
-    /// bring it back).
-    pub fn phy_tx_packets(&self) -> u64 {
-        [&self.name, &self.ap_name]
-            .iter()
-            .map(|n| {
-                std::fs::read_to_string(format!("/sys/class/net/{n}/statistics/tx_packets"))
-                    .ok()
-                    .and_then(|s| s.trim().parse().ok())
-                    .unwrap_or(0)
-            })
-            .sum()
-    }
-
     /// The frame socket fd, for the main poll loop.
     pub fn fd(&self) -> RawFd {
         self.frame_sock

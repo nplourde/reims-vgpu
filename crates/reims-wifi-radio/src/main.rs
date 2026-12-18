@@ -381,16 +381,18 @@ fn main() -> Result<()> {
     // to send, what the radio refused. Bring-up watches this rather than counting
     // error lines by hand.
     let mut last_report = Instant::now();
-    // The injection stall watchdog: the phy's own transmit counter, and the
-    // frame count it last moved by. On the MT7921K the host transmit path dies
-    // after a few dozen injected frames per vif lifetime - sendto keeps
-    // succeeding, nothing reaches the air, and beacons keep flying so RX looks
-    // fine (radio.rs). If that many guest frames go out with the phy counter
-    // frozen, the vif pair is recreated: the same heal `set_channel` documents
-    // for a radio that went deaf, applied on evidence rather than a schedule.
-    const STALL_FRAMES: u64 = 96;
-    let mut phy_tx_seen = monitor.phy_tx_packets();
-    let mut tx_at_pulse = 0u64;
+    // No injection stall watchdog. The only runtime signal for "the frame
+    // reached the air" is the phy's tx_packets counter, and it is blind to
+    // monitor injection here: measured 2026-12-18, an ESP32-C6 air tap heard
+    // injected probe requests on the channel while the monitor vif's
+    // tx_packets held at 0 across 60 of them. A watchdog waiting on that
+    // counter reads "frozen" for healthy injection and recycles the whole vif
+    // pair each fire - ~0.7 s of radio silence plus a reset of the guest's
+    // identity vifs - so it fires over and over and only silences the guest.
+    // No sound counter exists to wait on; a real transmit wedge is a driver
+    // fault no in-process heal fixes (recreating the vifs was measured not to
+    // bring it back), and the deaf-radio cases a heal does fix are covered by
+    // heal_anchor on this tick and by the retune path.
     let mut frame_buf = vec![0u8; 65536];
     let mut msg_buf = vec![0u8; 65536 + 64];
     // A failure inside the loop ends the helper, but through one exit that releases
@@ -408,8 +410,7 @@ fn main() -> Result<()> {
             // wifi daemon re-types it to station seconds after every creation
             // (radio.rs `heal_anchor`). The creation-time heal covers the
             // adoption; this covers a re-type at any later point of the run.
-            // A failure is a line in the log: the next tick tries again, and a
-            // dead tx path stalls the watchdog into a recycle all the same.
+            // A failure is a line in the log: the next tick tries again.
             match monitor.heal_anchor() {
                 Ok(true) => println!(
                     "anchor was re-typed to station; restored its AP and beacon on channel {}",
@@ -417,30 +418,6 @@ fn main() -> Result<()> {
                 ),
                 Ok(false) => {}
                 Err(e) => eprintln!("anchor heal: {e:#}"),
-            }
-            // The stall check rides the accounting tick. A counter that went
-            // down is a vif recreated elsewhere in this run (a retune), which
-            // is its own fresh start; one that stood still while STALL_FRAMES
-            // guest frames went out is the MT7921K stall, healed by the same
-            // set_channel the retune uses.
-            let phy_tx = monitor.phy_tx_packets();
-            if phy_tx != phy_tx_seen {
-                phy_tx_seen = phy_tx;
-                tx_at_pulse = stats.tx_frames;
-            } else if stats.tx_frames.saturating_sub(tx_at_pulse) >= STALL_FRAMES {
-                eprintln!(
-                    "injection stall: {} frames sent since the phy last transmitted (counter {phy_tx}); recreating the vifs",
-                    stats.tx_frames - tx_at_pulse
-                );
-                tx_at_pulse = stats.tx_frames;
-                let ch = monitor.channel();
-                if let Err(e) = monitor.set_channel(ch) {
-                    failed = Some(e.context("stall recycle"));
-                    break;
-                } else {
-                    phy_tx_seen = monitor.phy_tx_packets();
-                    println!("radio recycled on channel {ch}");
-                }
             }
         }
         // A pending channel request, rate-limited and settled: the cycle takes ~0.2 s,
