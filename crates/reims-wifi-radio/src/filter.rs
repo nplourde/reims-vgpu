@@ -46,6 +46,10 @@ pub struct Filter {
     station: Option<[u8; 6]>,
     learned: Vec<[u8; 6]>,
     host: Option<[u8; 6]>,
+    /// The BSSID the guest's AUTH/ASSOC requests named: the guest is joining, or
+    /// has joined, that BSS, so its group-addressed data is for the guest (rx).
+    bssid: Option<[u8; 6]>,
+    explicit: Option<[Option<[u8; 6]>; 2]>,
 }
 
 fn addr(frame: &[u8], at: usize) -> Option<[u8; 6]> {
@@ -68,13 +72,25 @@ impl Filter {
         }
     }
 
-    /// The station MAC the device registered (SET_MAC).
+    /// The station MAC the device registered (SET_MAC). A fresh registration is
+    /// the guest taking up a new identity, which leaves any BSS it had joined.
     pub fn set_station(&mut self, mac: [u8; 6]) {
         self.station = Some(mac);
+        self.bssid = None;
     }
 
     fn is_guest(&self, a: &[u8; 6]) -> bool {
+        if let Some(ids) = self.explicit {
+            return ids.contains(&Some(*a));
+        }
         self.station.as_ref() == Some(a) || self.learned.contains(a)
+    }
+
+    /// Negotiated identities replace learning, including retired rotations.
+    pub fn identities(&mut self, ids: [Option<[u8; 6]>; 2]) {
+        self.explicit = Some(ids);
+        self.station = ids[0];
+        self.learned.clear();
     }
 
     fn learn(&mut self, a: [u8; 6]) {
@@ -99,16 +115,35 @@ impl Filter {
         if ty == TYPE_CTRL {
             return Err(Refused::Control);
         }
+        // Note the BSS the guest joins and leaves before any refusal: the
+        // deauths it sends are refused by MGMT_REFUSED below, yet they still
+        // mean the guest no longer lives in that BSS, and the AUTH and
+        // (RE)ASSOC requests name their target in addr1 even though a
+        // not-yet-associated guest may send other frames too.
+        if ty == TYPE_MGMT {
+            if matches!(sub, 0 | 2 | 11) {
+                self.bssid = addr(frame, 4);
+            } else if matches!(sub, 10 | 12) {
+                self.bssid = None;
+            }
+        }
         if ty == TYPE_MGMT && MGMT_REFUSED.contains(&sub) {
             return Err(Refused::Subtype(sub));
         }
         let ta = addr(frame, 10).ok_or(Refused::Short)?;
-        let allowed =
-            !is_group(&ta) && self.host != Some(ta) && (self.station == Some(ta) || is_local(&ta));
+        let allowed = !is_group(&ta)
+            && self.host != Some(ta)
+            && if self.explicit.is_some() {
+                self.is_guest(&ta)
+            } else {
+                self.station == Some(ta) || is_local(&ta)
+            };
         if !allowed {
             return Err(Refused::Transmitter);
         }
-        self.learn(ta);
+        if self.explicit.is_none() {
+            self.learn(ta);
+        }
         Ok(())
     }
 
@@ -134,7 +169,19 @@ impl Filter {
         }
         match ty {
             TYPE_MGMT => true,
-            TYPE_DATA => addr(frame, 16) == Some(AWDL_BSSID),
+            // AWDL's own, and the BSS the guest joined: its broadcast DHCP and
+            // ARP replies arrive group-addressed (measured 2026-12-18: the
+            // join completed on the air yet the guest kept 169.254.x because
+            // the DHCP OFFER was filtered here).
+            TYPE_DATA => {
+                let bssid = match frame.get(1).map(|f| f & 3) {
+                    Some(0) => addr(frame, 16),
+                    Some(1) => addr(frame, 4),
+                    Some(2) => addr(frame, 10),
+                    _ => None,
+                };
+                bssid == Some(AWDL_BSSID) || (self.bssid.is_some() && bssid == self.bssid)
+            }
             _ => false,
         }
     }
@@ -143,6 +190,21 @@ impl Filter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_identities_do_not_relearn_retired_addresses() {
+        let mut f = filter();
+        f.identities([Some(STA), Some(AWDL)]);
+        assert!(f.tx(&frame(0xd0, BCAST, AWDL, AWDL_BSSID)).is_ok());
+        assert!(f.rx(&frame(0x08, AWDL, PEER, AWDL_BSSID)));
+        f.identities([Some(STA), None]);
+        assert!(!f.rx(&frame(0x08, AWDL, PEER, AWDL_BSSID)));
+        assert_eq!(
+            f.tx(&frame(0xd0, BCAST, AWDL, AWDL_BSSID)),
+            Err(Refused::Transmitter)
+        );
+        assert!(f.rx(&frame(0x08, STA, PEER, AWDL_BSSID)));
+    }
 
     const STA: [u8; 6] = [0x52, 0x54, 0x00, 0x11, 0x22, 0x33];
     const AWDL: [u8; 6] = [0x6a, 0x01, 0x02, 0x03, 0x04, 0x05];
@@ -232,5 +294,23 @@ mod tests {
         assert!(f.rx(&frame(0x08, STA, PEER, AWDL_BSSID)));
         first[5] = 0x80;
         assert!(f.rx(&frame(0x08, first, PEER, AWDL_BSSID)));
+    }
+
+    #[test]
+    fn group_data_reaches_the_guest_only_for_the_bss_it_joined() {
+        const BSS: [u8; 6] = [0x58, 0xe6, 0xc5, 0x15, 0x24, 0xb5];
+        let mut f = filter();
+        // Before joining anything, a foreign BSS's broadcast data is not the
+        // guest's; the guest's AUTH names the BSS it joins.
+        assert!(!f.rx(&frame(0x08, BCAST, BSS, BSS)));
+        assert_eq!(f.tx(&frame(0x00, BSS, STA, BSS)), Ok(())); // ASSOC-REQ
+        assert!(f.rx(&frame(0x08, BCAST, BSS, BSS))); // its DHCP OFFER
+        let mut other = BSS;
+        other[5] += 1;
+        assert!(!f.rx(&frame(0x08, BCAST, other, other)));
+        // Deauthing leaves the BSS; the frame is refused on the air, yet the
+        // bookkeeping still happens.
+        let _ = f.tx(&frame(0xc0, BSS, STA, BSS)); // DEAUTH
+        assert!(!f.rx(&frame(0x08, BCAST, BSS, BSS)));
     }
 }
