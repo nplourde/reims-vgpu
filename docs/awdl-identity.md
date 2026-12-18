@@ -96,3 +96,12 @@ kext provisioning: when `[wifi]` is configured, `reims-ctl start` replaces
 an OpenCore WLAN executable that differs from its embedded set. The local
 test instead starts its helper explicitly and adds `reims-wlan-pci` with
 `--extra-args`, using the cloned OpenCore image with the experimental kext.
+
+### The test guest's GUI session
+
+AWDL's real enable comes from the logged-in user's frameworks, so a test
+boot needs a user session, not a root console. The test overlay's guest
+now has auto-login enabled, so a boot lands at the desktop by itself;
+keep it that way for future experiment disks, and ask for an
+already-prepared auto-login image rather than asking the owner to log in
+through a viewer.
