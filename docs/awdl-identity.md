@@ -79,3 +79,20 @@ were denied by the GUI session boundary. Do not route around that with
 guest sudo or daemon changes. Actual retune latency, inbound AWDL data,
 real-peer interoperability and repeated bidirectional file transfers
 remain unproven. The existing 900 ms channel settling policy is unchanged.
+
+### Experimental QEMU packaging
+
+Use the complete QEMU packaging steps, not just configure and ninja.
+`reims-vgpu-compile` from the same library dist tree must be beside the
+QEMU executable; `rt_platform::stage::helper_run` resolves it there.
+The first experimental build omitted this copy. The guest loaded its
+kext and answered SSH, but its console viewer was blank and no GUI login
+completed. Installing the helper corrects the packaging defect; whether
+it fixes that screen still needs the restarted guest's observation.
+Enable slirp explicitly on this host for the management SSH forwarding.
+
+Also keep test Wi-Fi injection separate from the VM manager's automatic
+kext provisioning: when `[wifi]` is configured, `reims-ctl start` replaces
+an OpenCore WLAN executable that differs from its embedded set. The local
+test instead starts its helper explicitly and adds `reims-wlan-pci` with
+`--extra-args`, using the cloned OpenCore image with the experimental kext.
