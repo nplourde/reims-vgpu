@@ -30,15 +30,32 @@ const CTRL_ATTR_FAMILY_ID: u16 = 1;
 const CTRL_ATTR_FAMILY_NAME: u16 = 2;
 
 // nl80211 constants (linux/nl80211.h), only those this file sends; values from the
-// running kernel's header, per the module doc — not from memory.
+// running kernel's header, per the module doc - not from memory.
 const NL80211_CMD_NEW_INTERFACE: u8 = 7;
 const NL80211_CMD_DEL_INTERFACE: u8 = 8;
 const NL80211_CMD_SET_CHANNEL: u8 = 65;
+// The AP anchor: START_AP (15) and STOP_AP (16) start and stop beaconing on an
+// AP vif. The anchor exists to give the phy a channel context, which is what
+// the MT7921's injection path needs before it puts any frame on the air
+// (measured: 14k monitor-injected frames without one, tx_packets stayed 0);
+// its beacon carries our own SSID and asks nothing of anyone. iw refuses to
+// create AP vifs without hostapd, but that is iw's own refusal: the kernel
+// and this firmware take the vif (Supported interface modes lists AP, and the
+// phy's combinations allow `#{AP} <= 1`).
+const NL80211_CMD_START_AP: u8 = 15;
+const NL80211_CMD_STOP_AP: u8 = 16;
 const NL80211_ATTR_WIPHY: u16 = 1;
 const NL80211_ATTR_IFINDEX: u16 = 3;
 const NL80211_ATTR_IFNAME: u16 = 4;
 const NL80211_ATTR_IFTYPE: u16 = 5;
 const NL80211_ATTR_WIPHY_FREQ: u16 = 38;
+// START_AP's beacon parameters, per nl80211_start_ap: interval, DTIM period,
+// the beacon head and an auth type (0, WLAN_AUTH_OPEN) are what an in-kernel-
+// SME driver needs; no tail, so mac80211 builds the TIM itself.
+const NL80211_ATTR_BEACON_INTERVAL: u16 = 12;
+const NL80211_ATTR_DTIM_PERIOD: u16 = 13;
+const NL80211_ATTR_BEACON_HEAD: u16 = 14;
+const NL80211_ATTR_AUTH_TYPE: u16 = 53;
 /// `nl80211_iftype`: 3 is AP, 6 is monitor.
 pub const IFTYPE_AP: u32 = 3;
 pub const IFTYPE_MONITOR: u32 = 6;
@@ -133,6 +150,43 @@ impl Nl80211 {
             Err(e) => match e.downcast_ref::<std::io::Error>() {
                 Some(e) if e.raw_os_error() == Some(libc::ENODEV) => Ok(()),
                 _ => Err(e).with_context(|| format!("nl80211 DEL_INTERFACE {ifindex}")),
+            },
+        }
+    }
+
+    /// Starts AP operation on the vif `ifindex` at `freq_mhz`: `NL80211_CMD_START_AP`
+    /// with the beacon head we built, no tail (mac80211 inserts the TIM), auth open,
+    /// interval 100 TU and DTIM 1. The vif exists to hold the channel context the
+    /// MT7921's transmit paths need; what it beacons is ours, and it answers nothing.
+    pub fn start_ap(&mut self, ifindex: u32, freq_mhz: u32, head: &[u8]) -> Result<()> {
+        let mut attrs = Vec::new();
+        attr_u32(&mut attrs, NL80211_ATTR_IFINDEX, ifindex);
+        attr_u32(&mut attrs, NL80211_ATTR_WIPHY_FREQ, freq_mhz);
+        attr_u32(&mut attrs, NL80211_ATTR_AUTH_TYPE, 0); // WLAN_AUTH_OPEN
+        attr_u32(&mut attrs, NL80211_ATTR_BEACON_INTERVAL, 100);
+        attr_u32(&mut attrs, NL80211_ATTR_DTIM_PERIOD, 1);
+        attr_bytes(&mut attrs, NL80211_ATTR_BEACON_HEAD, head);
+        self.xmit(self.family, NL80211_CMD_START_AP, &attrs)
+            .map(|_| ())
+            .with_context(|| format!("nl80211 START_AP on ifindex {ifindex} @ {freq_mhz} MHz"))
+    }
+
+    /// Stops AP operation on the vif `ifindex`, if it is beaconing at all. An
+    /// interface that is gone, or never started, is success: this runs on teardown
+    /// paths that must not fail for want of a state they are leaving.
+    pub fn stop_ap(&mut self, ifindex: u32) -> Result<()> {
+        let mut attrs = Vec::new();
+        attr_u32(&mut attrs, NL80211_ATTR_IFINDEX, ifindex);
+        match self.xmit(self.family, NL80211_CMD_STOP_AP, &attrs) {
+            Ok(_) => Ok(()),
+            Err(e) => match e.downcast_ref::<std::io::Error>() {
+                Some(e)
+                    if e.raw_os_error() == Some(libc::ENODEV)
+                        || e.raw_os_error() == Some(libc::EINVAL) =>
+                {
+                    Ok(())
+                }
+                _ => Err(e).with_context(|| format!("nl80211 STOP_AP on ifindex {ifindex}")),
             },
         }
     }
@@ -301,6 +355,15 @@ fn attr_u32(v: &mut Vec<u8>, ty: u16, val: u32) {
     v.extend_from_slice(&8u16.to_le_bytes()); // struct rtattr: rta_len first,
     v.extend_from_slice(&ty.to_le_bytes()); // then rta_type, as linux/netlink.h has them
     v.extend_from_slice(&val.to_le_bytes());
+}
+
+fn attr_bytes(v: &mut Vec<u8>, ty: u16, b: &[u8]) {
+    let len = (4 + b.len()) as u16;
+    v.extend_from_slice(&len.to_le_bytes());
+    v.extend_from_slice(&ty.to_le_bytes());
+    v.extend_from_slice(b);
+    let pad = align4(b.len()) - b.len();
+    v.resize(v.len() + pad, 0);
 }
 
 fn attr_str(v: &mut Vec<u8>, ty: u16, s: &str) {

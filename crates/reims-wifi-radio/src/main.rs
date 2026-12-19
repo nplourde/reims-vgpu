@@ -36,6 +36,13 @@ use wire::{FrameWriter, MsgType, Stats};
 /// guest can ask for channels faster than that; the latest request wins and the rest
 /// coalesce into it.
 const CHANNEL_MIN_INTERVAL: Duration = Duration::from_millis(500);
+/// How long a channel request must stand unchallenged before the vif cycles.
+/// A synced AWDL guest hops every TBTT (~51 ms) following its master; chasing
+/// that with 0.2 s recreates lands the radio on whichever hop was queued last
+/// and deaf everywhere else. Announce-level contact lives on the channel the
+/// guest's AWDL state machine dwells on, so the helper follows only settled
+/// requests: a TBTT-rate oscillation never reaches the radio.
+const CHANNEL_SETTLE: Duration = Duration::from_millis(900);
 /// A same-channel request only re-creates the vif to heal a radio gone deaf for a
 /// reason nobody has seen yet; not on every ask.
 const SAME_CHANNEL_HEAL: Duration = Duration::from_secs(30);
@@ -353,11 +360,16 @@ fn main() -> Result<()> {
     let started = Instant::now();
     // The latest channel request not yet applied, and when the vif last cycled.
     let mut pending_channel: Option<u16> = None;
+    let mut pending_since = Instant::now();
     let mut last_channel_set = Instant::now();
     // A once-a-second say-so for transmit failures: a full radio queue during a burst
     // is counted in `tx_dropped`, not worth a line per frame in wifi.log.
     let mut last_tx_err = Instant::now() - Duration::from_secs(60);
     let mut said_filter = false;
+    // A once-a-short-while accounting line: what the air gave, what the guest asked
+    // to send, what the radio refused. Bring-up watches this rather than counting
+    // error lines by hand.
+    let mut last_report = Instant::now();
     let mut frame_buf = vec![0u8; 65536];
     let mut msg_buf = vec![0u8; 65536 + 64];
     // A failure inside the loop ends the helper, but through one exit that releases
@@ -365,9 +377,18 @@ fn main() -> Result<()> {
     let mut failed: Option<anyhow::Error> = None;
 
     while !STOP.load(Ordering::Relaxed) && failed.is_none() {
-        // A pending channel request, rate-limited: the cycle takes ~0.2 s, the latest
-        // request wins, and a failure is a line in the log - not the helper's life.
+        if last_report.elapsed() >= Duration::from_secs(5) {
+            last_report = Instant::now();
+            println!(
+                "stats: rx {} tx {} dropped {} ch {}",
+                stats.rx_frames, stats.tx_frames, stats.tx_dropped, stats.channel
+            );
+        }
+        // A pending channel request, rate-limited and settled: the cycle takes ~0.2 s,
+        // the latest request wins once nothing newer follows it for CHANNEL_SETTLE,
+        // and a failure is a line in the log - not the helper's life.
         if let Some(ch) = pending_channel
+            && pending_since.elapsed() >= CHANNEL_SETTLE
             && last_channel_set.elapsed() >= CHANNEL_MIN_INTERVAL
         {
             pending_channel = None;
@@ -550,7 +571,30 @@ fn main() -> Result<()> {
                                     stats.tx_dropped += 1;
                                     if last_tx_err.elapsed() >= Duration::from_secs(1) {
                                         last_tx_err = Instant::now();
-                                        eprintln!("tx: {e:#}");
+                                        // The frame's class decides what cfg80211 will
+                                        // let an unassociated wdev carry: its first two
+                                        // bytes are the frame control (type and subtype),
+                                        // and byte 24 is the Action category when the
+                                        // frame is one.
+                                        let fc = if frame.len() >= 2 {
+                                            format!("{:02x}{:02x}", frame[0], frame[1])
+                                        } else {
+                                            String::from("--")
+                                        };
+                                        let cat = frame
+                                            .get(24)
+                                            .map_or(String::from("--"), |c| format!("{c:02x}"));
+                                        let hex: String = frame
+                                            .iter()
+                                            .take(160)
+                                            .map(|b| format!("{b:02x}"))
+                                            .collect::<Vec<_>>()
+                                            .join(" ");
+                                        eprintln!(
+                                            "tx: {e:#} (fc={fc} category={cat} len={})",
+                                            frame.len()
+                                        );
+                                        eprintln!("tx frame: {hex}");
                                     }
                                 }
                             }
@@ -587,6 +631,7 @@ fn main() -> Result<()> {
                                 continue; // already there; a cycle would only heal a deaf radio
                             }
                             pending_channel = Some(ch);
+                            pending_since = Instant::now();
                         }
                         MsgType::GetStats => {
                             stats.channel = monitor.channel();

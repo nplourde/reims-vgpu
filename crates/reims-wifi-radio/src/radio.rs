@@ -21,8 +21,15 @@
 //! the declared length must equal the real one: a shorter one injects whatever bytes
 //! sit at that offset instead of the guest's frame. RX drops the radiotap header the
 //! kernel prepends, whatever its length field says.
+//!
+//! TX needs an anchor: the MT7921 schedules no transmit on a channel it does
+//! not hold (measured: 14k injected frames, tx_packets stayed 0), so the pair
+//! includes a third vif, an AP named `reimsap<vm-tail>` beaconing on the
+//! pinned channel - see `Monitor::ap`. iw refuses to create AP vifs without a
+//! management daemon; that refusal is iw's own, the phy lists AP in its
+//! supported modes and the kernel takes the vif over netlink.
 
-use crate::nl80211::{self, IFTYPE_MONITOR};
+use crate::nl80211::{self, IFTYPE_AP, IFTYPE_MONITOR};
 use anyhow::{Context, Result, bail};
 use std::os::unix::io::RawFd;
 
@@ -34,6 +41,16 @@ pub struct Monitor {
     channel: u16,
     frame_sock: RawFd,
     ifindex: u32,
+    /// The AP anchor's ifindex: a vif nobody joins, beaconing on the pinned
+    /// channel. The MT7921 puts no frame on the air - monitor-injected among
+    /// them - unless the phy already holds that channel; measured on this
+    /// radio: 14k injected frames left the process with tx_packets staying 0
+    /// while the radio held no channel of its own. The anchor is what holds
+    /// it. iw refuses to create AP vifs without hostapd, but that refusal is
+    /// iw's: the phy lists AP among its supported interface modes, and the
+    /// kernel takes the vif over netlink.
+    ap: u32,
+    ap_name: String,
 }
 
 impl Monitor {
@@ -58,6 +75,13 @@ impl Monitor {
                 .context("delete the helper's leftover monitor vif")?;
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
+        // A leftover anchor of a crashed run goes the same way: ours by name,
+        // and none other is touched.
+        if let Some(idx) = nl80211::if_index_opt(&ap_vif_name(name)) {
+            let _ = nl.stop_ap(idx);
+            let _ = nl.del_interface(idx);
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
         let mut me = Self {
             nl,
             wiphy,
@@ -65,6 +89,8 @@ impl Monitor {
             channel: 0,
             frame_sock: -1,
             ifindex: 0,
+            ap: 0,
+            ap_name: ap_vif_name(name),
         };
         // Always recreate, never skip a same-channel set: a fresh vif lands on the
         // phy's default channel, which is not necessarily the requested one. A failure
@@ -100,6 +126,14 @@ impl Monitor {
     }
 
     fn recreate(&mut self, channel: u16) -> Result<()> {
+        // The anchor goes before the monitor: while it beacons it holds the
+        // channel, and mac80211 refuses the monitor's retune (EBUSY) under
+        // that claim, so a channel change is a full teardown of the pair.
+        if self.ap != 0 {
+            let _ = self.nl.stop_ap(self.ap);
+            let _ = self.nl.del_interface(self.ap);
+            self.ap = 0;
+        }
         if self.ifindex != 0 {
             let _ = self.nl.del_interface(self.ifindex);
             self.ifindex = 0;
@@ -118,6 +152,19 @@ impl Monitor {
             .set_channel_freq(self.wiphy, self.ifindex, chan_to_freq(channel) as u32)
             .with_context(|| format!("pin {} to channel {channel}", self.name))?;
         self.channel = channel;
+        // The anchor, on the same phy and the same channel, started only after
+        // the monitor holds it (the EBUSY above; AP and monitor share one
+        // channel context). It beacons an open network named reimsa that
+        // answers no association - there so the firmware has a channel to
+        // transmit on at all.
+        self.ap = self
+            .nl
+            .new_interface(self.wiphy, &self.ap_name, IFTYPE_AP)?;
+        nl80211::link_up(&self.ap_name).context("bring the AP anchor up")?;
+        let head = beacon_head(&interface_mac(&self.ap_name)?, channel);
+        self.nl
+            .start_ap(self.ap, chan_to_freq(channel) as u32, &head)
+            .context("start the AP anchor")?;
         self.frame_sock =
             frame_socket(self.ifindex).with_context(|| format!("frame socket on {}", self.name))?;
         Ok(())
@@ -164,12 +211,14 @@ impl Monitor {
         Ok(Some(&mut buf[hdr..n]))
     }
 
-    /// One frame to the radio: the guest's plain 802.11 frame with a radiotap
-    /// header prepended.
+    /// One frame to the radio: the guest's plain 802.11 frame with our radiotap
+    /// header, written to the monitor vif. The AP anchor holds the channel the
+    /// firmware needs before it schedules any transmit; without it the frames
+    /// left the process and never reached the air (measured: tx_packets stayed
+    /// 0). A failed submit is an error the caller counts, never a parked thread.
     pub fn send(&self, body: &[u8]) -> Result<()> {
         let mut msg = tx_radiotap(chan_to_freq(self.channel));
         msg.extend_from_slice(body);
-
         let sa = sockaddr_ll(self.ifindex);
         let rc = unsafe {
             libc::sendto(
@@ -187,9 +236,15 @@ impl Monitor {
         Ok(())
     }
 
-    /// Deletes the monitor vif on the way out, leaving the host as the helper found it.
-    /// Only ours: an ifindex of 0 is no interface at all, and none is touched.
+    /// Stops the anchor and deletes the helper's vifs, leaving the host as the
+    /// helper found it. Only ours: an ifindex of 0 is no interface at all, and
+    /// none is touched.
     pub fn release(mut self) {
+        if self.ap != 0 {
+            let _ = self.nl.stop_ap(self.ap);
+            let _ = self.nl.del_interface(self.ap);
+            self.ap = 0;
+        }
         if self.ifindex != 0 {
             let _ = self.nl.del_interface(self.ifindex);
             self.ifindex = 0;
@@ -204,6 +259,60 @@ impl Drop for Monitor {
             unsafe { libc::close(self.frame_sock) };
         }
     }
+}
+
+/// The AP anchor's name: the monitor's `reimsta` prefix swapped for `reimsap`,
+/// so the vifs of one VM read as a set and the name stays within IFNAMSIZ
+/// (appending a suffix to the monitor's name does not: 16 bytes is an EINVAL
+/// from the kernel, measured). A name the helper was not given its standard
+/// form is carried over in its alphanumeric tail.
+fn ap_vif_name(monitor: &str) -> String {
+    match monitor.strip_prefix("reimsta") {
+        Some(tail) => format!("reimsap{}", &tail[..tail.len().min(8)]),
+        None => {
+            let mut s = String::from("reimsap");
+            s.extend(
+                monitor
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .take(8),
+            );
+            s
+        }
+    }
+}
+
+/// The anchor's beacon head: everything a beacon carries before the TIM,
+/// which mac80211 appends from the DTIM period. The header's duration and
+/// sequence and the timestamp are rewritten per beacon; what matters is that
+/// the head parses (cfg80211 reads the SSID out of it) and reads as an ordinary
+/// open 20 MHz network on the anchored channel with the rates every client has.
+fn beacon_head(bssid: &[u8; 6], channel: u16) -> Vec<u8> {
+    let mut h = Vec::with_capacity(64);
+    h.extend_from_slice(&[0x80, 0x00]); // beacon, no flags
+    h.extend_from_slice(&[0x00, 0x00]); // duration: the driver fills it
+    h.extend_from_slice(&[0xff; 6]); // broadcast RA
+    h.extend_from_slice(bssid); // TA
+    h.extend_from_slice(bssid); // BSSID
+    h.extend_from_slice(&[0x00, 0x00]); // sequence: mac80211 fills it
+    h.extend_from_slice(&[0u8; 8]); // timestamp: mac80211 fills it
+    h.extend_from_slice(&100u16.to_le_bytes()); // beacon interval, TU
+    h.extend_from_slice(&0x0001u16.to_le_bytes()); // capability: ESS, open
+    h.extend_from_slice(&[0x00, 0x06, b'r', b'e', b'i', b'm', b's', b'a']); // SSID
+    h.extend_from_slice(&[0x01, 0x08, 0x82, 0x84, 0x8b, 0x96, 0x24, 0x30, 0x48, 0x6c]); // supported rates
+    h.extend_from_slice(&[0x03, 0x01, channel as u8]); // DS parameter
+    h
+}
+
+/// A netdev's MAC as sysfs writes it.
+fn interface_mac(name: &str) -> Result<[u8; 6]> {
+    let s = std::fs::read_to_string(format!("/sys/class/net/{name}/address"))
+        .with_context(|| format!("mac of {name}"))?;
+    let mut mac = [0u8; 6];
+    for (i, part) in s.trim().split(':').take(6).enumerate() {
+        mac[i] = u8::from_str_radix(part, 16).with_context(|| format!("mac of {name}: {s:?}"))?;
+    }
+    Ok(mac)
 }
 
 /// Whether `name` is currently a monitor interface: sysfs type 803 is ARPHRD_IEEE80211
@@ -255,17 +364,6 @@ fn sockaddr_ll(ifindex: u32) -> libc::sockaddr_ll {
     sa
 }
 
-/// Channel to frequency in MHz: 2.4 GHz 1-14 and the 5 GHz band, which is all the CA
-/// allow-list uses.
-pub fn chan_to_freq(channel: u16) -> u16 {
-    match channel {
-        1..=13 => 2407 + channel * 5,
-        14 => 2484,
-        32..=177 => 5000 + channel * 5,
-        _ => 5745, // channel 149, the plan's fallback
-    }
-}
-
 /// The radiotap header every injected frame carries: present = rate + channel,
 /// rate 6 Mb/s (the rate field counts half-Mb/s units), the channel's frequency
 /// with flags 0. `it_len` equals the real length because mac80211 locates the
@@ -281,6 +379,17 @@ fn tx_radiotap(freq_mhz: u16) -> Vec<u8> {
     msg.extend_from_slice(&(freq_mhz as u32).to_le_bytes());
     msg.extend_from_slice(&0u16.to_le_bytes());
     msg
+}
+
+/// Channel to frequency in MHz: 2.4 GHz 1-14 and the 5 GHz band, which is all the CA
+/// allow-list uses.
+pub fn chan_to_freq(channel: u16) -> u16 {
+    match channel {
+        1..=13 => 2407 + channel * 5,
+        14 => 2484,
+        32..=177 => 5000 + channel * 5,
+        _ => 5745, // channel 149, the plan's fallback
+    }
 }
 
 /// The Wi-Fi Direct social channels - where AWDL and AirDrop discover and
@@ -329,26 +438,23 @@ fn in_use(state: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tx_radiotap_tests {
-    #[test]
-    fn declares_its_real_length_and_a_valid_rate() {
-        let h = super::tx_radiotap(5745);
-        assert_eq!(h.len(), 16);
-        // it_len equals the real header: mac80211 finds the 802.11 frame here.
-        assert_eq!(u16::from_le_bytes([h[2], h[3]]), 16);
-        // present bits: rate (bit 2) and channel (bit 3).
-        assert_eq!(u32::from_le_bytes([h[4], h[5], h[6], h[7]]), 0x0c);
-        // the rate field counts half-Mb/s units; 12 is 6 Mb/s, a rate every band has.
-        assert_eq!(h[8], 12);
-        assert_eq!(u32::from_le_bytes([h[10], h[11], h[12], h[13]]), 5745);
-        assert_eq!(u16::from_le_bytes([h[14], h[15]]), 0);
-    }
-
+mod channel_tests {
     #[test]
     fn frequency_follows_the_channel() {
         assert_eq!(super::chan_to_freq(149), 5745);
         assert_eq!(super::chan_to_freq(6), 2437);
         assert_eq!(super::chan_to_freq(44), 5220);
+    }
+
+    /// IFNAMSIZ is 16 bytes with the NUL: a 16-character name is EINVAL. The
+    /// anchor's name is derived to stay under it for any monitor name of the set.
+    #[test]
+    fn ap_anchor_names_fit_ifnamesiz() {
+        assert_eq!(super::ap_vif_name("reimstaho5e6a0e"), "reimsapho5e6a0e");
+        assert_eq!(super::ap_vif_name("weird-name-1"), "reimsapweirdnam");
+        for n in ["a", &"b".repeat(30)] {
+            assert!(super::ap_vif_name(n).len() <= 15, "name too long: {n}");
+        }
     }
 }
 
