@@ -108,6 +108,12 @@ struct Args {
     #[arg(long)]
     no_ap: bool,
 
+    /// Withhold real access points' discovery frames (beacons, probe responses) from the
+    /// guest, leaving AWDL peer-to-peer alone: for a guest meant to run standalone AWDL
+    /// (AirDrop) rather than keep joining a neighbour's network it hears.
+    #[arg(long)]
+    hide_infra: bool,
+
     /// Socket path; defaults to $XDG_RUNTIME_DIR/reims-wifi-<vm>.sock. There is no
     /// /tmp fallback: a predictable socket in a world-writable directory is not a
     /// radio the helper will own.
@@ -309,7 +315,7 @@ fn main() -> Result<()> {
 
     let mut monitor = radio::Monitor::own(&phy, &vif, args.channel, &args.host_iface)
         .with_context(|| format!("own the monitor vif {vif}"))?;
-    let mut air = filter::Filter::new(host_mac(&args.host_iface));
+    let mut air = filter::Filter::new(host_mac(&args.host_iface), args.hide_infra);
 
     let mut ap = if args.no_ap || args.registration != Method::Hostapd {
         None
@@ -403,8 +409,12 @@ fn main() -> Result<()> {
         if last_report.elapsed() >= Duration::from_secs(5) {
             last_report = Instant::now();
             println!(
-                "stats: rx {} tx {} dropped {} ch {}",
-                stats.rx_frames, stats.tx_frames, stats.tx_dropped, stats.channel,
+                "stats: rx {} tx {} dropped {} hidden {} ch {}",
+                stats.rx_frames,
+                stats.tx_frames,
+                stats.tx_dropped,
+                air.hidden_infra(),
+                stats.channel,
             );
             // The anchor's AP is what the firmware transmits under, and a host
             // wifi daemon re-types it to station seconds after every creation
@@ -510,7 +520,7 @@ fn main() -> Result<()> {
                         failed = Some(e);
                         break;
                     }
-                    air = filter::Filter::new(host_mac(&args.host_iface));
+                    air = filter::Filter::new(host_mac(&args.host_iface), args.hide_infra);
                     have_client = false;
                     let mut hello = vec![MsgType::Hello.byte(), wire::PROTOCOL_VERSION];
                     hello.extend_from_slice(&wire::CAP_IDENTITIES.to_le_bytes());
@@ -566,7 +576,7 @@ fn main() -> Result<()> {
                         if let Err(e) = identities.clear(&mut monitor) {
                             failed = Some(e);
                         }
-                        air = filter::Filter::new(host_mac(&args.host_iface));
+                        air = filter::Filter::new(host_mac(&args.host_iface), args.hide_infra);
                         client = None;
                         client_gone.get_or_insert_with(Instant::now);
                         break;
@@ -590,7 +600,7 @@ fn main() -> Result<()> {
                     if let Err(e) = identities.clear(&mut monitor) {
                         failed = Some(e);
                     }
-                    air = filter::Filter::new(host_mac(&args.host_iface));
+                    air = filter::Filter::new(host_mac(&args.host_iface), args.hide_infra);
                     client = None;
                     client_gone.get_or_insert_with(Instant::now);
                 }

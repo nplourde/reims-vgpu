@@ -50,6 +50,10 @@ pub struct Filter {
     /// has joined, that BSS, so its group-addressed data is for the guest (rx).
     bssid: Option<[u8; 6]>,
     explicit: Option<[Option<[u8; 6]>; 2]>,
+    /// Withhold real access points' discovery frames from the guest (see `rx`).
+    hide_infra: bool,
+    /// How many discovery frames `hide_infra` has withheld, for the stats line.
+    hidden_infra: u64,
 }
 
 fn addr(frame: &[u8], at: usize) -> Option<[u8; 6]> {
@@ -65,9 +69,10 @@ fn is_local(a: &[u8; 6]) -> bool {
 }
 
 impl Filter {
-    pub fn new(host: Option<[u8; 6]>) -> Self {
+    pub fn new(host: Option<[u8; 6]>, hide_infra: bool) -> Self {
         Self {
             host,
+            hide_infra,
             ..Default::default()
         }
     }
@@ -148,10 +153,12 @@ impl Filter {
     }
 
     /// Whether a frame heard on the air is the guest's to see: unicast to one of its
-    /// addresses; group-addressed management (beacons, probe responses, AWDL's action
-    /// frames); group-addressed AWDL data. Not the host card's own traffic, nor the guest's
-    /// own frames echoing back, nor anyone else's unicast or data.
-    pub fn rx(&self, frame: &[u8]) -> bool {
+    /// addresses; group-addressed management (AWDL's action frames); group-addressed AWDL
+    /// data. Not the host card's own traffic, nor the guest's own frames echoing back, nor
+    /// anyone else's unicast or data. With `hide_infra`, the infrastructure discovery a
+    /// guest would join a neighbour's network from - real access points' beacons and probe
+    /// responses - is withheld too, leaving AWDL peer-to-peer alone.
+    pub fn rx(&mut self, frame: &[u8]) -> bool {
         let Some(&fc) = frame.first() else {
             return false;
         };
@@ -163,6 +170,25 @@ impl Filter {
             && (self.host == Some(ta) || (ty != TYPE_CTRL && self.is_guest(&ta)))
         {
             return false;
+        }
+        // Infrastructure discovery: a beacon or probe response names an access point the
+        // guest could join, and a guest that keeps hearing one keeps arming a join to it -
+        // measured 2026-12-18, the guest cycled join attempts against networks it could
+        // not finish, each stalling in auth until WCL aborted it, and its AWDL starved
+        // of a channel all the while. An AirDrop guest wants AWDL peer-to-peer, not a
+        // neighbour's network, so with hide_infra every real access point's discovery is
+        // withheld, whichever address it answers to: a real BSS is burned-in
+        // (universally administered), while AWDL peers randomise locally administered
+        // ones and AWDL's own BSSID is fixed.
+        if self.hide_infra && ty == TYPE_MGMT && matches!(fc >> 4, 0x5 | 0x8) {
+            let awdl = match addr(frame, 16) {
+                Some(b) => b == AWDL_BSSID || is_local(&b),
+                None => false,
+            };
+            if !awdl {
+                self.hidden_infra += 1;
+                return false;
+            }
         }
         if !is_group(&ra) {
             return self.is_guest(&ra);
@@ -184,6 +210,12 @@ impl Filter {
             }
             _ => false,
         }
+    }
+
+    /// How many infrastructure discovery frames `hide_infra` has withheld from the
+    /// guest, for the helper's stats line.
+    pub fn hidden_infra(&self) -> u64 {
+        self.hidden_infra
     }
 }
 
@@ -212,6 +244,9 @@ mod tests {
     const PEER: [u8; 6] = [0x7e, 0xaa, 0xbb, 0xcc, 0xdd, 0xee];
     const BCAST: [u8; 6] = [0xff; 6];
     const NEIGHBOUR: [u8; 6] = [0x00, 0x1b, 0x63, 0x01, 0x02, 0x03];
+    /// A real access point's burned-in BSSID: universally administered, so not an
+    /// AWDL peer's randomised address and not AWDL's fixed BSSID.
+    const REAL_AP: [u8; 6] = [0x68, 0x4a, 0x76, 0x23, 0xc5, 0xc6];
 
     fn frame(fc: u8, a1: [u8; 6], a2: [u8; 6], a3: [u8; 6]) -> Vec<u8> {
         let mut f = vec![0u8; 24];
@@ -223,7 +258,7 @@ mod tests {
     }
 
     fn filter() -> Filter {
-        let mut f = Filter::new(Some(HOST));
+        let mut f = Filter::new(Some(HOST), false);
         f.set_station(STA);
         f
     }
@@ -312,5 +347,29 @@ mod tests {
         // bookkeeping still happens.
         let _ = f.tx(&frame(0xc0, BSS, STA, BSS)); // DEAUTH
         assert!(!f.rx(&frame(0x08, BCAST, BSS, BSS)));
+    }
+
+    #[test]
+    fn hide_infra_withholds_real_access_points_and_leaves_awdl_alone() {
+        // Default, off: a neighbour's beacon reaches the guest, as it always has.
+        let mut plain = filter();
+        assert!(plain.rx(&frame(0x80, BCAST, REAL_AP, REAL_AP)));
+        assert_eq!(plain.hidden_infra(), 0);
+
+        let mut f = Filter::new(Some(HOST), true);
+        f.set_station(STA);
+        // A real access point's discovery, broadcast or unicast to the guest: withheld,
+        // so the guest never learns of the network to join it.
+        assert!(!f.rx(&frame(0x80, BCAST, REAL_AP, REAL_AP))); // beacon
+        assert!(!f.rx(&frame(0x50, BCAST, REAL_AP, REAL_AP))); // probe response
+        assert!(!f.rx(&frame(0x50, STA, REAL_AP, REAL_AP))); // probe response to the guest
+        // AWDL's own BSSID and an AWDL peer's randomised address are not a neighbour's
+        // network: their discovery reaches the guest.
+        assert!(f.rx(&frame(0x80, BCAST, AWDL_BSSID, AWDL_BSSID)));
+        assert!(f.rx(&frame(0x50, BCAST, AWDL_BSSID, AWDL_BSSID)));
+        assert!(f.rx(&frame(0x80, BCAST, PEER, PEER)));
+        // Action frames are not discovery: they pass whatever their BSSID.
+        assert!(f.rx(&frame(0xd0, BCAST, REAL_AP, AWDL_BSSID)));
+        assert_eq!(f.hidden_infra(), 3);
     }
 }
