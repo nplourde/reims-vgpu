@@ -1,0 +1,278 @@
+# The radio work: what the branches have done so far
+
+A running record of the Wi-Fi, Bluetooth and AWDL work on the local branches,
+and where it stands against the goal:
+
+> **Wi-Fi and Bluetooth working on the x86-64 macOS guest, with AirDrop,
+> Continuity and Screen Mirroring working.**
+
+Recorded 2026-12-19. [qemu.md](qemu.md) holds what the fork does today (its
+"x86-64 macOS guests: Bluetooth" and ": Wi-Fi" sections, and the fork table's
+`usb-bt-hci` and `reims-wlan-pci` rows); this file holds what each branch did
+to get there, what is measured and what is not, and what is still open. Where
+a claim is checked against a run it is tagged *measured*; the rest is read
+from code or from the experiment records named below.
+
+## The shape of the answer
+
+- **Guest Wi-Fi** is a paravirtual card: QEMU's `reims-wlan-pci` (1234:574c),
+  whose radio side is `reims-wifi-radio`, a host helper that owns a monitor
+  vif on the host's MT7921K and relays 802.11 frames over a SEQPACKET socket.
+  Inside the card a synthetic AP (open BSS `reims`) terminates infrastructure
+  traffic; AWDL frames go to the real air untouched. The guest's driver is
+  `AirportMtkWlan`'s paravirtual HAL (`hal_pv`, `MtkPvRadio`), carried as
+  `guest/prebuilt-wlan`.
+- **Guest Bluetooth** is the host's USB adapter through QEMU's `usb-bt-hci`
+  (`reims-ctl set VM --bluetooth host`), presented as a MediaTek MT7921
+  module; the guest needs `MtkBtGraft` (`guest/prebuilt-bluetooth`, a Graft
+  plugin patching bluetoothd for MediaTek controllers) and its
+  `AirportMtkBtFw`.
+- **AirDrop, Continuity and Mirroring ride on that**: AWDL (the peer-to-peer
+  Wi-Fi the Apple features synchronize on) is the hard part — channel
+  hopping in step with real peers, frames the air answers, action-frame
+  exchange. AWDL is the open front; the infrastructure path underneath it is
+  done.
+
+## The branches, in the order they were built
+
+One line, not a forest: every radio branch descends from `bluetooth-host`,
+which descends from `d06718de7` (the fork's master at the time). The local
+`master` (`ca7d20a94`) is 93 commits behind `origin/master` and carries no
+radio work; it is the base everything below was measured against.
+
+```
+d06718de7 ─ bluetooth-host (0252a661e, Dec 12) ─ Wi-Fi chain (51 commits, Dec 13–15)
+                                    │                    ├─ steelbrain/awdl-action-pad (e0687794e)  waypoint
+                                    │                    ├─ steelbrain/awdl27 (de5c39e74)           waypoint
+                                    │                    └─ steelbrain/c6-scan = wifi-radio-spike (5cd7b8d12)  committed tip
+                                    └─ steelbrain/awdl-identity (c891aa5ca, Dec 18)  5 commits past the tip
+```
+
+### bluetooth-host — the host's Bluetooth adapter (Dec 12, 10 commits, pushed to `fork/bluetooth-host`)
+
+- `7a5c0606e` takes vendor/qemu from nplourde's fork, with `usb-bt-hci` (pin
+  `9322a756`); `8e36ddf99` gives a VM the host's Bluetooth controller:
+  `reims-ctl set VM --bluetooth host`.
+- The adapter's path went through one design change: a root broker as a
+  systemd service (`a9d72f3cb`) was replaced by handing QEMU the adapter over
+  usbfs directly, with no root broker (`2138d9372`); `77ad13a4e` has
+  `install-ctl` check and change the host's groups, udev rule and `min_ttl`
+  from containers, and `822f73394` names the broker's command through the
+  distrobox reims-ctl runs in.
+- `d846d2c93` puts what macOS needs for the host's adapter in the OpenCore
+  image (`MtkBtGraft` from `guest/prebuilt-bluetooth`, the old image kept as
+  `opencore.before-bluetooth.qcow2`); without the plugin bluetoothd took an
+  internal Broadcom controller's path (BCM_4350C2) and stayed dead.
+  `63d5024fa` and `eb3f27100` record the outcome.
+- **State: working.** *Measured* on macOS 26.7.1 (25G241) with an MT7921K
+  (0e8d:0608, firmware 20260224): bluetoothd takes the adapter as an external
+  dongle (SRS_7922), and Bluetooth headphones paired and played through the
+  VM. The guest's `AirportMtkBtFw` matches the device and is not needed for
+  firmware the device never loads.
+
+### The Wi-Fi chain — `wifi-radio-spike` and `steelbrain/c6-scan` (same tip, `5cd7b8d12`, Dec 13–15, 51 commits)
+
+Built phase by phase on the original plan (Track B,
+`~/.claude/plans/make-a-plan-for-polymorphic-puppy.md`):
+
+- **Phase 0, spikes** (`5dce20ce4`, `spikes/wifi/`): monitor mode, a radiotap
+  injector (`wlinject`) and the three ACK methods. The finding that shaped
+  everything after it: *measured*, a plain monitor-injected frame to an
+  unknown peer gets no hardware ACK — only an associated / STA-known MAC is
+  answered — so the design keeps the guest's MACs registered in the firmware.
+  Two installer fixes rode along.
+- **Phase 1, the helper** (`2a04511af`): `crates/reims-wifi-radio`, its own
+  workspace, one instance per running VM: it owns a monitor vif named for the
+  VM, never touches the host's interface, and relays between QEMU and the
+  packet socket.
+- **Phase 3, the QEMU device** (`4473d6a31`, `63c8c5d76`, `c378e1d0e`):
+  `reims-wlan-pci` with the synthetic AP inside the card (`reims-wlan-ap`),
+  its qtest, and the fork-table row. vendor/qemu's pin moved to `026b7a52`
+  (branch `usb-bt-hci`), which carries both devices.
+- **Phase 4, reims-ctl** (`6786ff4e9` `--wifi host` and a start that runs the
+  helper; `884a186c9` relay-only at first; `08132529d` bakes the guest's
+  driver into the OpenCore image; `cc265b584` `--wifi-bridge br0`, the guest
+  riding the host's bridge instead of its NAT; the lifecycle family
+  `4b94247cb`/`c84f8bea6`/`f9d6d08df`/`ee6293d4b`/`5fa4596f8`/`d736457fe`:
+  Wi-Fi never blocks a start, a failed start ends its helper, a vif of its
+  own that lives no longer than the VM, no vif left behind). The chain also
+  carries the Bluetooth lifecycle fixes found while Wi-Fi and BT ran
+  together: the host keeps the adapter until the VM needs it back
+  (`3fb1eb230`), handback compares the adapter's real sysfs path
+  (`f72658cb2`), a start that cannot open Bluetooth says so in the run's log
+  (`03f5d0455`), and `549ab325d` gives `bt-hci` suspend retries while
+  `reims-wlan-pci` leaves a stopped VM alone and migrates its join.
+- **Phase 2, the guest driver** (AirportMtkWlan `reims-pv`, vendored as
+  `guest/prebuilt-wlan`; the chain's `guest:` commits name each kext commit):
+  the join path (match_bss verdicts logged, the dwell sweep run for a pending
+  join, `end_scan` gating, `S_INIT` scan kick), the panic hunt (the
+  `free_allnodes`/`ic_bss` use-after-free, mbuf segment lengths, zeroed
+  nodes, the `m_defrag` XNU-KPI corruption), node-ref and TX-slot fixes,
+  background scans that keep the link, AWDL over the ring (`da2aa073a`), the
+  companion-skywalk ack (`9fc3b661a`), `setAwdlMacAddress` so AWDL window
+  starts flow (`c8f03e38c`), the channel answers as `hal_mwx` gives them
+  (`f0a40169b`, `3c9e60d13`, `cbeeb0de9`), action frames fed to the core's
+  learner (`2aed31d22`), rejection naming, ring logging and whole-frame
+  dumps (`3e6cdd7d0`, `afa97d9f2`, `3cfa32909`, `e0687794e`), the
+  spec-correct 16-byte radiotap TX header (`0ef8e6df2`), and ACKs heard on
+  the air counted as the PV radio's TX status (`5cd7b8d12`).
+- **The helper's air discipline**: filter both ways, own only reims vifs
+  (`54ff69c9e`), the TX allow-list covering every Wi-Fi Direct social channel
+  Canada allows without DFS (`1dcf5fff5` — the lead that moved Wi-Fi Direct
+  discovery, which lives on the social channels), channel coalescing, vif
+  healing.
+- **State: working.** *Measured* on the same machine: the guest scans the
+  synthetic BSS repeatably alongside the real neighbours;
+  `networksetup -setairportnetwork` associates, DHCP leases, the link holds
+  active across airportd's twenty-second background scans, and ICMP from the
+  guest reaches the gateway and the internet at zero loss over minutes —
+  through the NAT and through the bridge against the router's DHCP
+  (192.168.4.0/22), IPv6 SLAAC included. The BSS is open: WPA2/WPA3 over the
+  air was dropped on purpose (decision log, 2026-12-15) — a real LAN lease
+  rides `--wifi-bridge` instead.
+
+### The waypoints
+
+- `steelbrain/awdl-action-pad` (`e0687794e`, 48 commits up): the chain as far
+  as the AWDL action-frame diagnostics — named rejections, byte dumps, whole
+  rejected frames, the ring log the watcher reads.
+- `steelbrain/awdl27` (`de5c39e74`, 50 up): two more — AWDL frames the host
+  driver padded for alignment are accepted (`58b3b17fb`), and the PV driver
+  delivers received AWDL data to `awdl0` (`de5c39e74`).
+
+Both are ancestors of the tip; nothing waits on them.
+
+### steelbrain/awdl-identity — independent radio identities (Dec 18, 5 commits past the tip, `c891aa5ca`)
+
+- `7ba8fb595` prototypes independent host radio identities for AWDL: the
+  helper registers a station and an AWDL identity on managed netdevs of the
+  host phy, QEMU maps the operation to BAR0 0x40–0x58, and the guest's AWDL
+  runs under its own MAC while infrastructure keeps the station's. Its
+  evidence and gates are in `docs/awdl-identity.md` on that branch: *measured*
+  on MT7921K/C6, 5/5 directed action completions to each registered identity,
+  0/5 to unrelated and removed addresses, station preservation through AWDL
+  rotation; inbound no-DS data remains unverified (C6 rejected the
+  submission).
+- `229b25e0b` and `43ebd2cb8` record two experimental-packaging facts (the
+  QEMU packaging needs `reims-vgpu-compile` beside the executable; the test
+  guest keeps auto-login on). `5cae92752` removes the injection-stall
+  watchdog that fired on a blind counter. `c891aa5ca` adds `--hide-infra`:
+  real access points' discovery withheld from the guest on request.
+- Its vendor/qemu is `bf6b0d4c70` (the local PV AWDL identity bridge) with a
+  deliberate uncommitted SSID isolation (`reims` → `RWLP-LAB` in
+  `reims-wlan-ap.h`).
+- **State, from the branch's handoff record** (HANDOFF.md, untracked in its
+  worktree): Stage 1 — stable schedule tracking — **met on channel 149**:
+  sync enabled ~50 s after boot, window tracking ~66 s, 32/32 window matches,
+  a brief stale re-lock in ~1 s, two real peers audible and fresh, guest MI
+  requests climbing. Stage 2 — genuine service discovery — **unresolved**:
+  *measured* one-directional AirDrop discovery, the guest visible on the
+  iPhone but the iPhone not visible on the guest (`native=unnamed`,
+  `PeerNameMatched=No`, `MIAirDrop=No` despite a PTR decoded). Stage 3 —
+  transfer — **not started**. A known regression: the guest infra-roams onto
+  the real AP `RWLP-LAB`, bgscan stops deferring once the window goes stale,
+  the radio hops {6, 44, 149} and AWDL dies (ActiveChannel=0); recovery is a
+  cold restart. Zero-body action frames remain unexplained. Crafted monitor
+  injections were seen byte-intact by another local packet socket — host byte
+  transparency, *not* over-the-air proof.
+
+## In flight, uncommitted (as of 2026-12-19)
+
+- **Main checkout, `wifi-radio-spike`** — the TX anchor and channel settle:
+  - a third vif, an AP beaconing on the pinned channel: *measured*, the
+    MT7921 puts no frame on the air — monitor-injected among them — unless
+    the phy already holds that channel (14k injected frames, `tx_packets`
+    stayed 0). `iw`'s refusal to create AP vifs without hostapd is iw's own;
+    the kernel takes the vif over netlink (`START_AP`/`STOP_AP`).
+  - `CHANNEL_SETTLE` (900 ms): a synced AWDL guest hops every TBTT (~51 ms);
+    chasing that with 0.2 s recreates lands the radio on whichever hop was
+    queued last and deaf everywhere else, so the helper follows only settled
+    requests.
+  - a once-a-short-while stats line (`stats: rx … tx … dropped … ch …`) and
+    TX-failure diagnostics (frame control, action category, hex dump).
+  - the kext rebuilt with it (`guest/prebuilt-wlan`).
+- **`steelbrain/c6-scan` worktree** (same tip, larger diff, 1041 insertions) —
+  the same settle/anchor work plus:
+  - a BSSID-aware RX filter: the BSS the guest's AUTH/ASSOC named is the one
+    whose group-addressed data reaches it — *measured* 2026-12-18, the join
+    completed on the air yet the guest kept 169.254.x because the DHCP OFFER
+    was filtered at the AWDL BSSID; deauth bookkeeping leaves the BSS even
+    where the frame is refused on the air.
+  - a standalone pin-matrix probe (`REIMS_WIFI_STA_TEST`), the host interface
+    taken administratively down for the run and back as found
+    (`--host-iface`), and a `REIMS_WIFI_RADIO_DEBUG_CTRL` positive control.
+  - its vendor/qemu is uninitialized; the work is helper- and kext-side.
+- **The guest kext repo** (`~/Source/AirportMtkWlan-upstream` and its
+  worktrees): `reims-pv` has moved past the vendored `067466f` to `4cca6bf`
+  (the AWDL data pump transmits on radios without completion reports);
+  `reims-pv-swkey` benches channel-6-only scans; `steelbrain/c6-dwell` drains
+  pending PV receive frames before leaving each scan channel.
+
+## What is proven, and what is not
+
+Proven (measured on the runs named above):
+
+- Bluetooth: headphones paired and played through the VM on the host's
+  adapter.
+- Wi-Fi infrastructure: join, DHCP, zero-loss internet through NAT and
+  bridge, link held across airportd's scans; the guest sees the synthetic
+  BSS repeatably.
+- Universal Clipboard guest↔iPhone over the emulated radio — the BTLE
+  announcement + AWDL transfer path is functional (decision log,
+  2026-12-15). This is the one Apple feature that works end to end today.
+- AWDL Stage 1 on channel 149: stable schedule tracking, 32/32 window
+  matches, ~1 s re-lock.
+- Host byte transparency of the injection path (local packet-socket capture;
+  not over-the-air proof).
+
+Not proven, or open:
+
+- Over-the-air delivery and hardware ACKs — local capture does not
+  establish either.
+- Two-directional AirDrop discovery (Stage 2): the asymmetry above, name
+  resolution failing despite a decoded PTR.
+- AirDrop transfer (Stage 3): not completed; `PeerBa*`, `RxDataUnicast`,
+  `PeerTxSamples`, `WindowAirDropPTRFirmwareSent` are the watch points.
+- iPhone Mirroring: does not work yet (the guest is signed into iCloud, which
+  it requires).
+- The infra-roam collapse (guest roams onto `RWLP-LAB`, radio hops, AWDL
+  dies) and the zero-body action frames.
+- Inbound no-DS data, real retune latency, real-peer interoperability,
+  repeated bidirectional transfers.
+- WPA2/WPA3 over the air: dropped deliberately, not broken.
+- Continuity beyond Universal Clipboard, and Mirroring: no dedicated work
+  yet — they stand on AWDL, so Stage 2/3 gate them.
+
+## Where things live
+
+| what | where |
+|---|---|
+| this repository's branches | `bluetooth-host` (pushed to `fork/bluetooth-host`), the Wi-Fi chain on `wifi-radio-spike` (main checkout, dirty) and `steelbrain/c6-scan` (worktree `~/.cache/reims-c6-scan`, dirty), waypoints `steelbrain/awdl-action-pad` (worktree `~/.cache/reims-worktrees/awdl-pad`) and `steelbrain/awdl27`, `steelbrain/awdl-identity` (worktree `~/.cache/reims-awdl-identity`, dirty) |
+| the guest kext source | `github.com/nplourde/AirportMtkWlan` (upstream v2.4.3 + `hal_pv`), locally `~/Source/AirportMtkWlan-upstream` (owner's reference, `reims-pv` @ `4cca6bf`) with worktrees `~/.cache/awdl-identity-guest` (`steelbrain/awdl-identity` @ `d5d568d`), `~/.cache/awdl-pv-swkey`, `~/.cache/mtk-c6-dwell` |
+| the vendored guest sets | `guest/prebuilt-wlan` (AirportMtkWlan + hal_pv; `sources.toml` records the build and every fix), `guest/prebuilt-bluetooth` (MtkBtGraft) |
+| QEMU | the `vendor/qemu` submodule, branch `usb-bt-hci`, local-only: the experiment stays local, its device changes are never pushed upstream or to a remote |
+| the plan and the spikes | `~/.claude/plans/make-a-plan-for-polymorphic-puppy.md` (Track B plan, phases, decision log, the AWDL run history), `spikes/wifi/` (Phase 0 runbook) |
+| the experiment's own records | `docs/awdl-identity.md` (on `steelbrain/awdl-identity`), HANDOFF.md (untracked, in that worktree), `/tmp/opencode/` tools and logs (scratch: `airsniff`, `injtest`, `ringpull.py`, `deploy-kext.sh`) |
+| the test guest | `IdentityPV` under reims-ctl; the deployed kext lives in `opencore.qcow2`'s ESP (`/EFI/OC/Kexts/AirportMtkWlan.kext`), so a fresh disk overlay chained on `disk.pre-149.qcow2` preserves it; auto-login on, never headless |
+
+## Next steps (as recorded in the identity branch's handoff)
+
+1. AirDrop on "Everyone" (not Contacts Only) on the iPhone, AirDrop open in
+   the VM window and on the iPhone; watch whether the guest starts
+   recognizing the iPhone's AirDrop PTR.
+2. Recheck both repositories' HEADs and the live guest counters before
+   trusting any saved state; the deployed kext answers via
+   `ioreg -r -w0 -c MtkAWDLInterface`, the ring via `ringpull.py`.
+3. Diagnose the one-directional discovery on a stable run: does the guest
+   receive the iPhone's service advertisement, and why does name resolution
+   fail; separate local MI parsing from remote peer advertisements.
+4. If the infra-roam collapse recurs when AirDrop opens, fix the scan/bgscan
+   vs AWDL-window conflict as its own commit with tests
+   (`MtkPvRadio.cpp` `getAwdlChannel` and the announcement TX;
+   `MtkAwdlInterface.cpp` schedule/evidence, `refreshChannel`'s reset, the
+   announcement and PTR gates); avoid a peer-following reset loop.
+5. On transfer: watch `PeerBa*`, `RxDataUnicast`, `PeerTxSamples`,
+   `WindowAirDropPTRFirmwareSent` for a completed small transfer.
+6. Require genuine service discovery, then a small successful AirDrop
+   transfer, before declaring the goal complete. Never claim hardware ACK or
+   interoperability from local packet-socket capture.
