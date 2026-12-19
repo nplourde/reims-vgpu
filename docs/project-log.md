@@ -1,0 +1,254 @@
+# Project log — the guest's radio
+
+The tracker for the project, and the record of what verifies what. The
+narrative — what each branch did, commit by commit — is [radio.md](radio.md);
+this file holds the objectives, the milestones, the tasks, and the
+verification, for past, current and future work. It is updated as the work
+moves; the branches' own commits stay the record of the code.
+
+## Objective
+
+**Bluetooth and Wi-Fi working on the x86-64 macOS guest, with AirDrop,
+Continuity and Mirroring working.**
+
+What "working" means for each piece — the acceptance bar a milestone must
+clear:
+
+| piece | done means |
+|---|---|
+| Wi-Fi, infrastructure | the guest joins, leases, holds the link across airportd's background scans, and reaches the internet (NAT or the host's bridge), repeat after repeat, without a panic |
+| Bluetooth | the guest's bluetoothd drives the host's adapter; a pairing and audio play through the VM |
+| AWDL | the guest's `awdl0` tracks a real peer's schedule on the air, in both directions |
+| AirDrop | discovery both ways with a real iPhone, then a completed transfer |
+| Continuity | the peer features behave — Universal Clipboard today, the rest after AirDrop |
+| Mirroring | iPhone Mirroring shows the phone in the guest (the guest is signed into iCloud, which it requires) |
+
+Standing rules this log inherits from [AGENTS.md](../AGENTS.md):
+
+- **A boot is the only check of what guests choose.** Unit tests never see
+  which code a guest's frameworks pick from the device's answers; every
+  guest-side claim ends at a cold boot of the real guest.
+- **A claim is tagged measured or read from code**; an untagged claim is not
+  verified. Local packet-socket capture proves host byte transparency, never
+  over-the-air delivery.
+- **Every merge ends green**: the tree passes what the tree before it passed.
+- The VM always runs with its display, never headless, with auto-login on, so
+  the guest reaches its desktop and its screen can be checked. A boot holds
+  the GPU it boots on and never overlaps GPU work.
+
+## Verification vocabulary
+
+| tag | what it is |
+|---|---|
+| unit | a named test in `crates/reims-wifi-radio` (15 at the committed tip; its own workspace, built in the `bazzite45` container), or in the library workspace |
+| qtest | vendor/qemu's device tests (`tests/qtest/reims-wlan-pci-test.c`; 4/4 at the last recorded run, per the identity handoff) |
+| guest suite | the kext repo's tests in the guest (47 Python tests at the last recorded pass, per the identity handoff; Ruby needs `RUBYOPT=-EUTF-8`) |
+| boot | a cold VM on the host's radio, checked in the guest (`log show`, `ioreg` counters, `netstat -m`) and at the host's air |
+| measured | a number taken from a run and recorded (docs, the plan file, HANDOFF.md) |
+
+## Milestones
+
+| # | milestone | status | landed | verified by |
+|---|---|---|---|---|
+| M1 | Bluetooth: the host's adapter in the guest | **done** | 2026-12-12 | boot |
+| M2 | Phase 0 spikes: can the MT7921 be our fake radio | **done** | 2026-12-13 | measured |
+| M3 | Wi-Fi infrastructure: join, lease, internet | **done** | 2026-12-15 | unit + qtest + boot |
+| M4 | AWDL plumbing: the kext answers, the ring, data to `awdl0` | **done** | 2026-12-15 | unit + qtest + boot |
+| M5 | AWDL schedule tracking (Stage 1) | **met on channel 149** | 2026-12-18 | measured, in a boot |
+| M6 | Two-way AirDrop discovery (Stage 2) | **open** — one-directional | — | gate: both sides, stable run |
+| M7 | AirDrop transfer (Stage 3) | **not started** | — | gate: a completed transfer |
+| M8 | Continuity beyond Universal Clipboard | **partly done** — clipboard works | 2026-12-15 | boot + feature check |
+| M9 | iPhone Mirroring | **open** | — | gate: mirrored screen seen |
+| M10 | Integration: the branches land with their checks | **open** | — | AGENTS.md checks + cold boots |
+
+## Past work
+
+### M1 — Bluetooth (branch `bluetooth-host`, Dec 12)
+
+Tasks, all committed: the QEMU fork taken with `usb-bt-hci` (`7a5c0606e`);
+`reims-ctl set VM --bluetooth host` (`8e36ddf99`); the adapter handed to QEMU
+over usbfs with no root broker, after the systemd-broker experiment
+(`a9d72f3cb`, `2138d9372`); host prep from containers — groups, udev rule,
+`min_ttl` (`77ad13a4e`); `MtkBtGraft` in the OpenCore image, the old image
+kept (`d846d2c93`); the lifecycle fixes found while Wi-Fi and BT ran together
+live on the Wi-Fi chain (`3fb1eb230`, `f72658cb2`, `03f5d0455`).
+
+Verification: **boot**, *measured* on macOS 26.7.1 (25G241) with an MT7921K
+(0e8d:0608, firmware 20260224): bluetoothd takes the adapter as an external
+dongle (SRS_7922); Bluetooth headphones paired and played through the VM.
+Without `MtkBtGraft` bluetoothd took an internal Broadcom's path and stayed
+dead — the plugin is the gate, and the boot shows it.
+
+### M2 — Phase 0 spikes (Dec 13, `spikes/wifi/`)
+
+Tasks: the monitor-mode runbook, the radiotap injector (`wlinject`), the
+three ACK methods (`5dce20ce4`).
+
+Verification: *measured* — a plain monitor-injected frame to an unknown peer
+gets no hardware ACK; only an associated / STA-known MAC is answered. That
+finding is why the design keeps the guest's MACs registered in the firmware,
+and why the ACK counting of M4 exists. The plan's honest risk list (S2 could
+kill the approach) was retired by this measurement and by the C6
+sender-completion evidence of the identity work (M5).
+
+### M3 — Wi-Fi infrastructure (the Wi-Fi chain, Dec 13–15)
+
+Tasks: the helper scaffold (`2a04511af`) — a monitor vif of its own per VM,
+never the host's interface; the QEMU device and its synthetic AP
+(`4473d6a31`, `63c8c5d76`), with the uplink fix for an unassociated BSS
+(`026b7a5267` in vendor/qemu); `reims-ctl --wifi host` and the helper's
+lifecycle (`6786ff4e9`, `884a186c9`, `4b94247cb`, `c84f8bea6`, `f9d6d08df`,
+`ee6293d4b`, `5fa4596f8`, `d736457fe`); the kext baked into OpenCore
+(`08132529d`); bridge riding (`cc265b584`); the guest driver's join path and
+the panic hunt (the `guest:` commits of the chain, kext `reims-pv`); the
+helper's air discipline (`54ff69c9e`, `1dcf5fff5`, `0ef8e6df2`).
+
+Verification: unit tests in the helper crate; the QEMU qtest for the rings,
+the redial, the association and the bridge; **boots**, *measured*: the guest
+scans the synthetic BSS repeatably, `networksetup -setairportnetwork`
+associates, DHCP leases, ICMP to the gateway and the internet at zero loss
+over minutes — through the NAT and through the bridge against the router's
+DHCP (192.168.4.0/22), IPv6 SLAAC included — and the link holds across
+airportd's twenty-second scans. No panic since the `m_defrag` fix (Dec 14),
+`netstat -m` steady (code review 2, recorded in the plan file). The BSS is
+open by decision: WPA2/WPA3 over the air was dropped 2026-12-15, a real LAN
+lease rides `--wifi-bridge` instead.
+
+### M4 — AWDL plumbing (Dec 15, the chain's AWDL commits)
+
+Tasks: the kext answers that let AWDL exist — `setAwdlMacAddress`
+(`c8f03e38c`), the channel answers as `hal_mwx` gives them (`f0a40169b`,
+`3c9e60d13`, `cbeeb0de9`), the companion-skywalk ack (`9fc3b661a`); AWDL over
+the ring (`da2aa073a`), data to `awdl0` (`de5c39e74`), padded frames accepted
+(`58b3b17fb`); the diagnostics ladder — rejections named, logged, dumped
+(`3e6cdd7d0`, `afa97d9f2`, `3cfa32909`, `e0687794e`); ACKs heard counted as
+TX status (`5cd7b8d12`).
+
+Verification: unit + qtest + **boots** across runs 19–26 (recorded in the
+plan file): the "Did not get AW start event" warnings gone, window starts
+posted (1,744 in run 26), MI records decoded, AirDrop PTRs queued (286),
+window tracking reached at 46.8 s with 32/32 candidate matches. Transfer
+success was not yet tested — that is M7.
+
+### M5 — AWDL schedule tracking, Stage 1 (branch `steelbrain/awdl-identity`, Dec 18)
+
+Tasks: independent host radio identities for AWDL (`7ba8fb595`, wire and
+BAR0 documented in `docs/awdl-identity.md`); the watchdog removal
+(`5cae92752`); `--hide-infra` (`c891aa5ca`); the guest side in the kext repo
+(`~/.cache/awdl-identity-guest`, `steelbrain/awdl-identity` @ `d5d568d`:
+software crypto, the identity prototype, the standalone parked-scan fix,
+standalone channel 149, action-frame categories, Block-Ack setup).
+
+Verification: *measured* in boots on channel 149 — sync enabled ~50 s after
+boot, window tracking ~66 s, **32/32 window matches (100%)**, a brief stale
+re-lock in ~1 s, two real peers audible and fresh, guest MI requests
+climbing. C6 sender-completion: 5/5 directed action completions to each
+registered identity, 0/5 to unrelated and removed addresses. The ≥75% Stage 1
+gate is met. The channel-6 run (4/10 matches) is superseded by the approved
+standalone-149 experiment; inbound no-DS data remains unverified (C6
+rejected the submission).
+
+### M8, partly — Universal Clipboard (Dec 15)
+
+*Measured*: Universal Clipboard works guest↔iPhone over the emulated radio —
+the BTLE announcement + AWDL transfer path is functional (decision log, plan
+file). The one Apple feature that works end to end today.
+
+## Current work (in flight, 2026-12-19)
+
+All of it uncommitted, in the places named; each lands as its own commit with
+its tests, per AGENTS.md.
+
+| task | where | state | verification still owed |
+|---|---|---|---|
+| TX anchor: a third vif, an AP beaconing on the pinned channel — the MT7921 puts no frame on the air unless the phy holds the channel (*measured*: 14k injected frames, `tx_packets` stayed 0) | main checkout, `wifi-radio-spike` | written | boot + host measurement: frames leave the radio |
+| Channel settle, 900 ms: follow only settled requests — a synced AWDL guest hops every TBTT (~51 ms) and chasing it lands the radio deaf everywhere else | main checkout | written | boot with a synced peer: the radio dwells on the guest's channel |
+| Stats line every 5 s; TX-failure hex dump with frame control and action category | main checkout | written | helper log during bring-up |
+| BSSID-aware RX filter: group-addressed data of the BSS the guest joined reaches it (*measured* 2026-12-18: the join completed yet the guest kept 169.254.x — the DHCP OFFER was filtered) | `steelbrain/c6-scan` worktree | written, unit test named `group_data_reaches_the_guest_only_for_the_bss_it_joined` | boot: the guest leases from the real AP's DHCP |
+| Pin-matrix probe (`REIMS_WIFI_STA_TEST`); host interface taken administratively down for the run (`--host-iface`); `REIMS_WIFI_RADIO_DEBUG_CTRL` positive control | `steelbrain/c6-scan` worktree | written | bench run; boot |
+| Guest kext moves past the vendored `067466f`: `reims-pv` @ `4cca6bf` (data pump transmits on radios without completion reports), `steelbrain/c6-dwell` (drain pending PV RX before leaving each scan channel), `reims-pv-swkey` (channel-6-only scans, bench) | the kext repo's worktrees | written | guest build + boot |
+| Identity experiment's open gates: Stage 2 diagnosis (M6) | `steelbrain/awdl-identity` + HANDOFF.md | committed work, diagnosis pending | see M6 below |
+
+## Future work
+
+### M6 — Two-way AirDrop discovery (Stage 2)
+
+Tasks, in the order the handoff records them:
+
+1. iPhone's AirDrop on "Everyone" (not Contacts Only); AirDrop open in the VM
+   window and on the iPhone; watch whether the guest recognizes the iPhone's
+   AirDrop PTR.
+2. Recheck both repositories' HEADs and the live guest counters before
+   trusting saved state; the deployed kext answers via
+   `ioreg -r -w0 -c MtkAWDLInterface`, the ring via `ringpull.py`.
+3. Diagnose the asymmetry on a stable run — the guest is visible on the
+   iPhone, the iPhone not visible on the guest (`native=unnamed`,
+   `PeerNameMatched=No`, `MIAirDrop=No` despite a PTR decoded): does the
+   guest receive the iPhone's service advertisement, and why does name
+   resolution fail; separate local MI parsing from remote peer
+   advertisements.
+4. If the infra-roam collapse recurs when AirDrop opens (the guest roams onto
+   `RWLP-LAB`, bgscan stops deferring, the radio hops {6, 44, 149}, AWDL
+   dies), fix the scan/bgscan vs AWDL-window conflict as its own commit with
+   tests — `MtkPvRadio.cpp` `getAwdlChannel` and the announcement TX;
+   `MtkAwdlInterface.cpp` schedule/evidence, `refreshChannel`'s reset of
+   learned peers, the announcement and PTR gates. Avoid a peer-following
+   reset loop; preserve associated behavior.
+5. Explain the zero-body action frames: their station SA, broadcast BSSID and
+   zero body differ from our AWDL builders; source attribution is unproven.
+
+Gate: a stable run with discovery measured **both ways** — the iPhone sees
+the guest, the guest sees the iPhone with names resolved — and no roam
+collapse. Never claim interoperability from local packet-socket capture.
+
+### M7 — AirDrop transfer (Stage 3)
+
+Tasks: on a run that passes M6, watch `PeerBa*`, `RxDataUnicast`,
+`PeerTxSamples`, `WindowAirDropPTRFirmwareSent` for a completed small
+transfer; then repeated bidirectional transfers.
+
+Gate: a small AirDrop transfer completed and measured, then repeated. The
+handoff's rule stands: require genuine service discovery, then a small
+successful transfer, before declaring the original goal complete.
+
+### M8 — Continuity beyond Universal Clipboard
+
+Tasks: after M6/M7, walk the Continuity features (handoff and the rest) on
+boots; each gets its own check. Gate: the features behave in a boot, with
+the guest signed into iCloud as today.
+
+### M9 — iPhone Mirroring
+
+Tasks: iPhone Mirroring with the guest signed into iCloud (which it
+requires). Gate: the mirrored screen observed at the guest, never headless.
+
+### M10 — Integration: the branches land
+
+Tasks: decide the landing order — what merges where, and what stays
+local-only (the identity experiment's QEMU device changes never leave the
+machine). Run the checks each change reaches (AGENTS.md's table): the helper
+crate's unit tests, clippy and rustfmt in its workspace; `make check-ctl` for
+reims-ctl; `cargo xtask check` for anything the library or C API touches; the
+guest suite plus the prebuilt sets for a kext change; `make qemu` and the
+qtests plus a boot for a QEMU change. Windows tests never hold a merge.
+Boot each guest cold and fail on any `reims-vgpu: fatal` line.
+
+Gate: every merge green on its tree, each guest cold-booted with the change.
+
+### Deliberately not planned
+
+- **WPA2/WPA3 over the air**: dropped 2026-12-15 (decision log) — the BSS
+  stays open, a real LAN rides `--wifi-bridge`. Reopening it is the owner's
+  call, and it starts from scratch: RSNIE elements, PSK/SAE key management
+  and a four-way handshake in both QEMU's AP and the guest's net80211.
+
+## Risks carried forward (from the plan's honest list)
+
+- **Throughput will be far below bare metal**: no A-MPDU, every frame
+  injected in software; tens of Mbps is the realistic target.
+- **Single channel 149**: iPhones on a 2.4 GHz network meet AWDL on 6 too —
+  supporting 6 means a second synthetic AP setting (the `reims-pv-swkey`
+  bench explores channel-6-only scans).
+- **The identity experiment's constraints hold**: standard nl80211 netdevs
+  only — no kernel modules, supplicants, associations, credentials or raw
+  MCU commands; disposable guest overlays; the QEMU experiment stays local.
