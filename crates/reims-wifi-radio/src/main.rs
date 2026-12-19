@@ -18,6 +18,7 @@
 
 mod filter;
 mod hostapd;
+mod identity;
 mod ipc;
 mod nl80211;
 mod radio;
@@ -66,14 +67,16 @@ struct Args {
     vm: String,
 
     /// Host wlan phy to share the radio of. The host's own interface on it is left
-    /// alone: never taken over, never re-typed, never deleted. Empty (the default)
-    /// resolves it from the host interface's sysfs, and falls back to phy0; an explicit
-    /// one is taken as the user's word.
+    /// alone: never taken over, never re-typed, never deleted - only taken
+    /// administratively down for the run and back as found (`--host-iface`). Empty
+    /// (the default) resolves it from the host interface's sysfs, and falls back to
+    /// phy0; an explicit one is taken as the user's word.
     #[arg(long, default_value = "")]
     phy: String,
 
     /// The host's wireless interface whose radio this shares; checked for a
-    /// NetworkManager connection and read for the RX echo filter, then left be.
+    /// NetworkManager connection and read for the RX echo filter, taken
+    /// administratively down for the run and back as found, then left be.
     #[arg(long, default_value = "wlo1")]
     host_iface: String,
 
@@ -104,6 +107,12 @@ struct Args {
     /// monitor-only experiments; a guest on it will associate to nothing.
     #[arg(long)]
     no_ap: bool,
+
+    /// Withhold real access points' discovery frames (beacons, probe responses) from the
+    /// guest, leaving AWDL peer-to-peer alone: for a guest meant to run standalone AWDL
+    /// (AirDrop) rather than keep joining a neighbour's network it hears.
+    #[arg(long)]
+    hide_infra: bool,
 
     /// Socket path; defaults to $XDG_RUNTIME_DIR/reims-wifi-<vm>.sock. There is no
     /// /tmp fallback: a predictable socket in a world-writable directory is not a
@@ -266,6 +275,10 @@ fn main() -> Result<()> {
         );
     }
 
+    // Standalone diagnostic only: exits before serving any VM.
+    if std::env::var_os("REIMS_WIFI_STA_TEST").is_some() {
+        return radio::pin_matrix_probe(&phy, &args.host_iface);
+    }
     let socket = match (&args.socket, std::env::var_os("XDG_RUNTIME_DIR")) {
         (Some(p), _) => p.clone(),
         (None, Some(dir)) => PathBuf::from(dir).join(format!("reims-wifi-{}.sock", args.vm)),
@@ -284,7 +297,10 @@ fn main() -> Result<()> {
 
     // The host's interface keeps its name, type and association. NM-connected means the
     // radio is doing real work for the host, and the channel pin below would pull it
-    // out from under that; refuse rather than break it.
+    // out from under that; refuse rather than break it. An interface up but idle is
+    // not doing real work: Monitor::own takes it administratively down for the run -
+    // the pin's gate refuses the monitor a running interface beside it - and release
+    // brings it back as found.
     radio::check_not_in_use(&args.host_iface)
         .context("refusing to share a radio NetworkManager has connected")?;
 
@@ -297,9 +313,9 @@ fn main() -> Result<()> {
     // by other users.
     std::fs::set_permissions(&runtime_dir, std::fs::Permissions::from_mode(0o700)).ok();
 
-    let mut monitor = radio::Monitor::own(&phy, &vif, args.channel)
+    let mut monitor = radio::Monitor::own(&phy, &vif, args.channel, &args.host_iface)
         .with_context(|| format!("own the monitor vif {vif}"))?;
-    let mut air = filter::Filter::new(host_mac(&args.host_iface));
+    let mut air = filter::Filter::new(host_mac(&args.host_iface), args.hide_infra);
 
     let mut ap = if args.no_ap || args.registration != Method::Hostapd {
         None
@@ -353,6 +369,7 @@ fn main() -> Result<()> {
         channel: monitor.channel(),
         ..Default::default()
     };
+    let mut identities = identity::Identities::default();
     let mut client: Option<ipc::Conn> = None;
     // When the last QEMU went away, if it did: the grace above starts here. A guest
     // that never called at all is measured from `started` instead.
@@ -370,6 +387,18 @@ fn main() -> Result<()> {
     // to send, what the radio refused. Bring-up watches this rather than counting
     // error lines by hand.
     let mut last_report = Instant::now();
+    // No injection stall watchdog. The only runtime signal for "the frame
+    // reached the air" is the phy's tx_packets counter, and it is blind to
+    // monitor injection here: measured 2026-12-18, an ESP32-C6 air tap heard
+    // injected probe requests on the channel while the monitor vif's
+    // tx_packets held at 0 across 60 of them. A watchdog waiting on that
+    // counter reads "frozen" for healthy injection and recycles the whole vif
+    // pair each fire - ~0.7 s of radio silence plus a reset of the guest's
+    // identity vifs - so it fires over and over and only silences the guest.
+    // No sound counter exists to wait on; a real transmit wedge is a driver
+    // fault no in-process heal fixes (recreating the vifs was measured not to
+    // bring it back), and the deaf-radio cases a heal does fix are covered by
+    // heal_anchor on this tick and by the retune path.
     let mut frame_buf = vec![0u8; 65536];
     let mut msg_buf = vec![0u8; 65536 + 64];
     // A failure inside the loop ends the helper, but through one exit that releases
@@ -380,9 +409,26 @@ fn main() -> Result<()> {
         if last_report.elapsed() >= Duration::from_secs(5) {
             last_report = Instant::now();
             println!(
-                "stats: rx {} tx {} dropped {} ch {}",
-                stats.rx_frames, stats.tx_frames, stats.tx_dropped, stats.channel
+                "stats: rx {} tx {} dropped {} hidden {} ch {}",
+                stats.rx_frames,
+                stats.tx_frames,
+                stats.tx_dropped,
+                air.hidden_infra(),
+                stats.channel,
             );
+            // The anchor's AP is what the firmware transmits under, and a host
+            // wifi daemon re-types it to station seconds after every creation
+            // (radio.rs `heal_anchor`). The creation-time heal covers the
+            // adoption; this covers a re-type at any later point of the run.
+            // A failure is a line in the log: the next tick tries again.
+            match monitor.heal_anchor() {
+                Ok(true) => println!(
+                    "anchor was re-typed to station; restored its AP and beacon on channel {}",
+                    monitor.channel()
+                ),
+                Ok(false) => {}
+                Err(e) => eprintln!("anchor heal: {e:#}"),
+            }
         }
         // A pending channel request, rate-limited and settled: the cycle takes ~0.2 s,
         // the latest request wins once nothing newer follows it for CHANNEL_SETTLE,
@@ -413,7 +459,8 @@ fn main() -> Result<()> {
                     }
                 }
                 Err(e) => {
-                    eprintln!("channel {ch}: {e:#}; staying on {}", monitor.channel());
+                    failed = Some(e.context("retune and identity replay"));
+                    break;
                 }
             }
         }
@@ -446,7 +493,7 @@ fn main() -> Result<()> {
         // Snapshot, not a live check: an accept below sets `client` within this very
         // iteration, and reading the live Option afterwards would index a `fds` that
         // was built without the client slot.
-        let have_client = client.is_some();
+        let mut have_client = client.is_some();
         if let Some(c) = &client {
             fds.push(poll_fd(
                 c.fd(),
@@ -469,7 +516,14 @@ fn main() -> Result<()> {
         if rc > 0 && ready(0) {
             match listener.accept() {
                 Ok(conn) => {
-                    let hello = [MsgType::Hello.byte(), wire::PROTOCOL_VERSION];
+                    if let Err(e) = identities.clear(&mut monitor) {
+                        failed = Some(e);
+                        break;
+                    }
+                    air = filter::Filter::new(host_mac(&args.host_iface), args.hide_infra);
+                    have_client = false;
+                    let mut hello = vec![MsgType::Hello.byte(), wire::PROTOCOL_VERSION];
+                    hello.extend_from_slice(&wire::CAP_IDENTITIES.to_le_bytes());
                     if let Err(e) = conn.send(&hello) {
                         eprintln!("hello: {e:#}");
                     }
@@ -519,6 +573,10 @@ fn main() -> Result<()> {
                             break; // guest ring full: drop, never stall the radio
                         }
                         eprintln!("guest socket: {e}");
+                        if let Err(e) = identities.clear(&mut monitor) {
+                            failed = Some(e);
+                        }
+                        air = filter::Filter::new(host_mac(&args.host_iface), args.hide_infra);
                         client = None;
                         client_gone.get_or_insert_with(Instant::now);
                         break;
@@ -531,6 +589,7 @@ fn main() -> Result<()> {
         if failed.is_none()
             && rc > 0
             && have_client
+            && client.is_some()
             && (fds[2].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0
         {
             let c = client.as_ref().unwrap();
@@ -538,6 +597,10 @@ fn main() -> Result<()> {
                 Err(e) => failed = Some(anyhow::anyhow!("guest socket: {e}")),
                 Ok(None) => {
                     println!("qemu disconnected");
+                    if let Err(e) = identities.clear(&mut monitor) {
+                        failed = Some(e);
+                    }
+                    air = filter::Filter::new(host_mac(&args.host_iface), args.hide_infra);
                     client = None;
                     client_gone.get_or_insert_with(Instant::now);
                 }
@@ -548,6 +611,48 @@ fn main() -> Result<()> {
                         continue;
                     };
                     match tag {
+                        MsgType::Identity => {
+                            let sequence = msg_buf
+                                .get(1..5)
+                                .map(|s| u32::from_le_bytes(s.try_into().unwrap()));
+                            let Some(sequence) = sequence else {
+                                continue;
+                            };
+                            let mut status = 1;
+                            if let Some(request) = wire::IdentityRequest::parse(&msg_buf[1..n]) {
+                                match identities.replace(
+                                    &mut monitor,
+                                    request.kind,
+                                    request.mac,
+                                    host_mac(&args.host_iface),
+                                ) {
+                                    Ok(true) => {
+                                        air.identities(identities.macs);
+                                        stats.mac_registered =
+                                            u8::from(identities.macs[0].is_some());
+                                        status = 0;
+                                    }
+                                    Ok(false) => status = 3,
+                                    Err(e) => {
+                                        // Invalid requests are rejected before the backend is
+                                        // touched below; any error here may be failed rollback.
+                                        if request.mac.is_some_and(|m| {
+                                            Some(m) == host_mac(&args.host_iface)
+                                                || Some(m) == identities.macs[1 - request.kind]
+                                        }) {
+                                            status = 1;
+                                        } else {
+                                            failed = Some(e);
+                                            status = 3;
+                                        }
+                                    }
+                                }
+                            }
+                            if let Err(e) = c.send(&wire::identity_result(sequence, status)) {
+                                failed = Some(e.into());
+                            }
+                            println!("identity request {sequence}: status {status}");
+                        }
                         MsgType::TxFrames => {
                             let Some(frames) = wire::Frames::parse(&msg_buf[1..n]) else {
                                 continue;
@@ -609,6 +714,22 @@ fn main() -> Result<()> {
                                 "guest MAC {}: firmware registration",
                                 hostapd::fmt_mac(&mac)
                             );
+                            // The card's monitor filter passes unicast only to the vif's
+                            // own address (measured 2026-12-18, radio::Monitor::rekey):
+                            // until the vif carries the guest's MAC, every unicast the AP
+                            // answers the guest with - the auth and assoc replies, the
+                            // join's whole answer - is dropped below the helper, and the
+                            // guest waits for an answer that reached it.
+                            match monitor.rekey(&mac) {
+                                Ok(()) => println!(
+                                    "re-keyed the monitor vif to {}",
+                                    hostapd::fmt_mac(&mac)
+                                ),
+                                Err(e) => eprintln!(
+                                    "re-key the monitor vif to {}: {e:#}",
+                                    hostapd::fmt_mac(&mac)
+                                ),
+                            }
                             if let Some(a) = ap.as_mut()
                                 && let Err(e) = a.register_mac(mac)
                             {

@@ -232,6 +232,23 @@ one. A new trap found the same way goes here.
 - A filter that matches workspace records by a looked-up value also matches every record that lacks the field, and a release through it removes other people's work. On 2026-11-19 a lane released its two boot workspaces with a loop over `potluck --json status` that kept each record whose `branch` equalled the branch a two-entry table gave for its id (`want.get(id) == branch`). For an id not in the table the lookup gives `None`, and a workspace made with no branch has none either, so `None == None` kept every branchless workspace. `potluck release` removes a workspace, ending only its hold while a job is queued or running in it, and the loop removed 30 workspaces of other lanes' and metal2vulkan's runs before it was stopped; nothing brings them back. How to spot the next one: a release of an id that is not a literal from one's own job, or whose record's branch was not checked, one id at a time, to be a non-empty string equal to one's own branch.
 - A proof run only where a test passes both without the fix and with it proves nothing about the fix. reims-ctl's `linux_names_a_replaced_running_binary_deleted` failed on GitHub's ubuntu-26.04 runner, whose `/bin/sleep` is uutils' one binary of every utility, and its fix (837b29e48b) ran the test's copy, `sleeper`, with argv[0] `sleep`, on the claim that uutils picks the utility by argv[0]. Its proof was `make check-ctl` on a lab node with GNU coreutils, where the test passed before the fix and after it. uutils picks the utility by its executable's file name, and the next run on the runner failed the same way ("coreutils: unknown program 'sleeper'", run 47237404825, 2026-12-04). How to spot the next one: a fix of a failure seen on one system counts as proven once its test has failed there, or on a reproduction of that system, without the fix (red) and passed with it (green); a check where the test passes without the fix shows only that the fix breaks nothing there.
 
+## Paravirtual Wi-Fi
+
+- A monitor's directed receive delivery is not proof that the radio acknowledges
+  the destination. On the MT7921K, rekeying the monitor changed directed action
+  delivery from 0/5 to 5/5 while the sender still reported 0/5 completions.
+  Registering a managed context for the same address changed completions to
+  5/5. Two managed contexts preserved independent acknowledgements through
+  rotation and disable. To spot the next one: compare transmitter completion
+  status against an unrelated-address control, not only a monitor capture.
+- WCL's private station address is not necessarily `ic_myaddr`. Its
+  `if_setlladdr` shim writes `arpcom.ac_enaddr`; the bare-metal HAL copies that
+  into `ic_myaddr` at hardware initialization. The PV HAL initially published
+  its attach-time address even after BSD acquired a private address. To spot
+  the next one: compare the BSD interface address, the net80211 transmitter
+  address and the physical registered context after a WCL address change;
+  trace the shim's actual destination instead of inferring it from its name.
+
 ## Reims OS
 
 - Plymouth draws text, not the splash, when the kernel has a serial console. Reims OS's live ISO boots with `console=ttyS0,115200 console=tty0`, so that check-iso and the proof VMs read its serial log. Plymouth sees the serial console and forces its details (text) mode on every display, so the screen showed boot text where the splash should be, while systemd still logged "Started Show Plymouth Boot Screen" and the theme was in the initramfs. The installed system, with no serial console, showed the splash, which hid the cause. The fix is `plymouth.ignore-serial-consoles` on the same command line. To spot it: a splash that shows on one image and not on another that has `console=ttyS0`. The unit's start and the theme in the initramfs say nothing about what the screen shows; only a screendump does.

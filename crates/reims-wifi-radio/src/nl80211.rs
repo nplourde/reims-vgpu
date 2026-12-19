@@ -31,6 +31,8 @@ const CTRL_ATTR_FAMILY_NAME: u16 = 2;
 
 // nl80211 constants (linux/nl80211.h), only those this file sends; values from the
 // running kernel's header, per the module doc - not from memory.
+const NL80211_CMD_GET_INTERFACE: u8 = 5;
+const NL80211_CMD_SET_INTERFACE: u8 = 6;
 const NL80211_CMD_NEW_INTERFACE: u8 = 7;
 const NL80211_CMD_DEL_INTERFACE: u8 = 8;
 const NL80211_CMD_SET_CHANNEL: u8 = 65;
@@ -140,6 +142,44 @@ impl Nl80211 {
         if_index(name).with_context(|| format!("after NEW_INTERFACE {name}"))
     }
 
+    /// The 802.11 interface type of the vif at `ifindex`: GET_INTERFACE, whose reply is
+    /// a NEW_INTERFACE record like the one at creation; `NL80211_ATTR_IFTYPE` out of it.
+    /// The type is not in sysfs (every wifi netdev reads ARPHRD_ETHER whatever its 802.11
+    /// mode), so this is the only way to see one re-typed behind the helper's back.
+    pub fn iftype(&mut self, ifindex: u32) -> Result<u32> {
+        let mut attrs = Vec::new();
+        attr_u32(&mut attrs, NL80211_ATTR_IFINDEX, ifindex);
+        let body = self
+            .xmit(self.family, NL80211_CMD_GET_INTERFACE, &attrs)
+            .with_context(|| format!("nl80211 GET_INTERFACE ifindex {ifindex}"))?;
+        let mut r = body.get(4..).unwrap_or(&[]); // past the genlmsghdr
+        while let Some((ty, payload)) = next_attr(&mut r) {
+            if ty == NL80211_ATTR_IFTYPE && payload.len() >= 4 {
+                return Ok(u32::from_le_bytes([
+                    payload[0], payload[1], payload[2], payload[3],
+                ]));
+            }
+        }
+        bail!("nl80211 GET_INTERFACE ifindex {ifindex}: no IFTYPE in the reply")
+    }
+
+    /// Re-types the vif at `ifindex`: NL80211_CMD_SET_INTERFACE, the command a wifi
+    /// daemon uses to take an interface over. Asking for the type the vif already has
+    /// is a no-op the kernel answers with success - `nl80211_set_interface` reaches
+    /// `cfg80211_change_iface` only when the type differs (read from the source,
+    /// 2026-12-18). A type change on a *running* vif, though, needs the card's
+    /// `change_interface` op, which mt7921 does not carry: mac80211 answers EBUSY
+    /// (measured 2026-12-18). Callers that must re-type take the vif admin-down
+    /// first - that path needs no driver call (radio.rs `heal_anchor`).
+    pub fn set_iftype(&mut self, ifindex: u32, iftype: u32) -> Result<()> {
+        let mut attrs = Vec::new();
+        attr_u32(&mut attrs, NL80211_ATTR_IFINDEX, ifindex);
+        attr_u32(&mut attrs, NL80211_ATTR_IFTYPE, iftype);
+        self.xmit(self.family, NL80211_CMD_SET_INTERFACE, &attrs)
+            .map(|_| ())
+            .with_context(|| format!("nl80211 SET_INTERFACE ifindex {ifindex} to type {iftype}"))
+    }
+
     /// Deletes the interface with this ifindex. ENODEV (already gone) is success, which
     /// is what makes the recreate recipe retryable.
     pub fn del_interface(&mut self, ifindex: u32) -> Result<()> {
@@ -237,7 +277,21 @@ impl Nl80211 {
 /// DONE are the empty body.
 fn read_reply(fd: RawFd, seq: u32) -> Result<Vec<u8>> {
     let mut buf = vec![0u8; 65536];
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let mut poll = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut poll, 1, remaining.as_millis().min(2000) as i32) };
+        if ready == 0 || remaining.is_zero() {
+            bail!("netlink reply timed out");
+        }
+        if ready < 0 {
+            return Err(std::io::Error::last_os_error()).context("poll(netlink)");
+        }
         let n = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
         if n < 0 {
             return Err(std::io::Error::last_os_error()).context("recv(netlink)");
@@ -251,7 +305,12 @@ fn read_reply(fd: RawFd, seq: u32) -> Result<Vec<u8>> {
                 NLMSG_ERROR => {
                     // struct nlmsgerr { __s32 error; struct nlmsghdr msg; }: the
                     // error code sits right past the netlink header.
-                    let err = i32::from_le_bytes(body[..4].try_into().unwrap());
+                    let err = i32::from_le_bytes(
+                        body.get(..4)
+                            .context("short netlink error")?
+                            .try_into()
+                            .unwrap(),
+                    );
                     if err == 0 {
                         Ok(Vec::new()) // the ACK
                     } else {
@@ -296,6 +355,22 @@ pub fn if_index_opt(name: &str) -> Option<u32> {
 /// IFF_UP. Not `ip`(8) — file capabilities do not survive exec into a child, and this
 /// helper runs with exactly those (module doc).
 pub fn link_up(name: &str) -> Result<()> {
+    set_link_flags(name, true)
+}
+
+/// Takes `name` administratively down: the same RTM_SETLINK clearing just IFF_UP.
+/// The pin matrix holds the host interface out of the phy's running interfaces
+/// with it while a monitor is pinned (radio.rs); the helper never starts while
+/// NetworkManager has this interface connected, so down is a state no one is
+/// missing.
+pub fn link_down(name: &str) -> Result<()> {
+    set_link_flags(name, false)
+}
+
+/// RTM_SETLINK raising or clearing just IFF_UP on `name`: struct ifinfomsg's
+/// `change` names the bit this request owns and `flags` its wanted value - the
+/// kernel applies `flags & change`, leaving the rest of the device's flags alone.
+fn set_link_flags(name: &str, up: bool) -> Result<()> {
     let ifindex = if_index(name).context("ifindex before RTM_SETLINK")?;
     let fd = unsafe {
         libc::socket(
@@ -322,7 +397,9 @@ pub fn link_up(name: &str) -> Result<()> {
         return Err(e).context("connect(route netlink)");
     }
     // struct ifinfomsg is family/pad/type (4 bytes of nothing: AF_UNSPEC), index,
-    // flags, change — the last two both IFF_UP: "set exactly this bit".
+    // flags, change — change is IFF_UP both ways ("the bit this request owns"),
+    // flags carries its wanted value.
+    let want = if up { libc::IFF_UP as u32 } else { 0 };
     let mut msg = Vec::with_capacity(32);
     msg.extend_from_slice(&32u32.to_le_bytes());
     msg.extend_from_slice(&libc::RTM_SETLINK.to_le_bytes());
@@ -331,7 +408,7 @@ pub fn link_up(name: &str) -> Result<()> {
     msg.extend_from_slice(&0u32.to_le_bytes());
     msg.extend_from_slice(&[0u8; 4]);
     msg.extend_from_slice(&ifindex.to_le_bytes());
-    msg.extend_from_slice(&(libc::IFF_UP as u32).to_le_bytes());
+    msg.extend_from_slice(&want.to_le_bytes());
     msg.extend_from_slice(&(libc::IFF_UP as u32).to_le_bytes());
     let sent = unsafe { libc::send(fd, msg.as_ptr().cast(), msg.len(), 0) };
     if sent < 0 {
@@ -341,7 +418,124 @@ pub fn link_up(name: &str) -> Result<()> {
     }
     let ack = read_reply(fd, 1);
     unsafe { libc::close(fd) };
-    ack.with_context(|| format!("RTM_SETLINK up {name}"))?;
+    ack.with_context(|| format!("RTM_SETLINK {} {name}", if up { "up" } else { "down" }))?;
+    Ok(())
+}
+
+/// Sets `name`'s MTU: RTM_SETLINK with an IFLA_MTU attribute on a route socket,
+/// the same channel as `link_up` (module doc) and for the same reason. A monitor
+/// interface left at the default 1500 refuses a sendto of an encrypted full-MTU
+/// data frame (802.11 header + QoS + CCMP IV + MIC put an Ethernet-MTU frame
+/// past 1500), and the guest's padded DHCP DISCOVERs die there: the join
+/// completes, no lease ever starts, and airportd leaves after its timeout
+/// (measured 2026-12-18: `sendto(monitor): Message too long` at len 1538..1547
+/// on every DISCOVER and padded multicast, en1 stuck at 169.254.x).
+pub fn link_mtu(name: &str, mtu: u32) -> Result<()> {
+    let ifindex = if_index(name).context("ifindex before RTM_SETLINK mtu")?;
+    let fd = unsafe {
+        libc::socket(
+            AF_NETLINK,
+            libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+            libc::NETLINK_ROUTE,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error()).context("socket(NETLINK_ROUTE)");
+    }
+    let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+    addr.nl_family = AF_NETLINK as u16;
+    let rc = unsafe {
+        libc::connect(
+            fd,
+            std::ptr::addr_of!(addr).cast::<libc::sockaddr>(),
+            std::mem::size_of::<libc::sockaddr_nl>() as u32,
+        )
+    };
+    if rc < 0 {
+        let e = std::io::Error::last_os_error();
+        unsafe { libc::close(fd) };
+        return Err(e).context("connect(route netlink)");
+    }
+    // ifinfomsg with no flag change, then IFLA_MTU (linux/if_link.h: 4).
+    let mut msg = Vec::with_capacity(40);
+    msg.extend_from_slice(&40u32.to_le_bytes());
+    msg.extend_from_slice(&libc::RTM_SETLINK.to_le_bytes());
+    msg.extend_from_slice(&(NLM_F_REQUEST | NLM_F_ACK).to_le_bytes());
+    msg.extend_from_slice(&1u32.to_le_bytes()); // one request on a private socket
+    msg.extend_from_slice(&0u32.to_le_bytes());
+    msg.extend_from_slice(&[0u8; 4]);
+    msg.extend_from_slice(&ifindex.to_le_bytes());
+    msg.extend_from_slice(&0u32.to_le_bytes()); // flags
+    msg.extend_from_slice(&0u32.to_le_bytes()); // change: touch no flag
+    attr_u32(&mut msg, 4, mtu); // IFLA_MTU
+    let sent = unsafe { libc::send(fd, msg.as_ptr().cast(), msg.len(), 0) };
+    if sent < 0 {
+        let e = std::io::Error::last_os_error();
+        unsafe { libc::close(fd) };
+        return Err(e).context("send(RTM_SETLINK mtu)");
+    }
+    let ack = read_reply(fd, 1);
+    unsafe { libc::close(fd) };
+    ack.with_context(|| format!("RTM_SETLINK mtu {name}"))?;
+    Ok(())
+}
+
+/// Sets `name`'s hardware address: RTM_SETLINK with an IFLA_ADDRESS attribute
+/// (linux/if_link.h: 1), the same channel as `link_up` and for the same reason.
+/// What it is for, measured on this radio 2026-12-18: the monitor vif delivers
+/// unicast only to its own address - five probe requests the board sent unicast
+/// to a MAC the software filter knew never reached the vif, while the same
+/// board's broadcast probe requests and beacons arrived throughout - so a guest
+/// whose MAC the vif does not carry is deaf to every unicast the AP answers it
+/// with. `radio::Monitor::rekey` is the caller that re-keys the vif to the
+/// guest's registered MAC.
+pub fn link_address(name: &str, mac: &[u8; 6]) -> Result<()> {
+    let ifindex = if_index(name).context("ifindex before RTM_SETLINK address")?;
+    let fd = unsafe {
+        libc::socket(
+            AF_NETLINK,
+            libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+            libc::NETLINK_ROUTE,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error()).context("socket(NETLINK_ROUTE)");
+    }
+    let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+    addr.nl_family = AF_NETLINK as u16;
+    let rc = unsafe {
+        libc::connect(
+            fd,
+            std::ptr::addr_of!(addr).cast::<libc::sockaddr>(),
+            std::mem::size_of::<libc::sockaddr_nl>() as u32,
+        )
+    };
+    if rc < 0 {
+        let e = std::io::Error::last_os_error();
+        unsafe { libc::close(fd) };
+        return Err(e).context("connect(route netlink)");
+    }
+    // ifinfomsg with no flag change, then IFLA_ADDRESS: the 6-byte MAC.
+    let mut msg = Vec::with_capacity(48);
+    msg.extend_from_slice(&44u32.to_le_bytes());
+    msg.extend_from_slice(&libc::RTM_SETLINK.to_le_bytes());
+    msg.extend_from_slice(&(NLM_F_REQUEST | NLM_F_ACK).to_le_bytes());
+    msg.extend_from_slice(&1u32.to_le_bytes()); // one request on a private socket
+    msg.extend_from_slice(&0u32.to_le_bytes());
+    msg.extend_from_slice(&[0u8; 4]);
+    msg.extend_from_slice(&ifindex.to_le_bytes());
+    msg.extend_from_slice(&0u32.to_le_bytes()); // flags
+    msg.extend_from_slice(&0u32.to_le_bytes()); // change: touch no flag
+    attr_bytes(&mut msg, 1, mac); // IFLA_ADDRESS
+    let sent = unsafe { libc::send(fd, msg.as_ptr().cast(), msg.len(), 0) };
+    if sent < 0 {
+        let e = std::io::Error::last_os_error();
+        unsafe { libc::close(fd) };
+        return Err(e).context("send(RTM_SETLINK address)");
+    }
+    let ack = read_reply(fd, 1);
+    unsafe { libc::close(fd) };
+    ack.with_context(|| format!("RTM_SETLINK address {name}"))?;
     Ok(())
 }
 

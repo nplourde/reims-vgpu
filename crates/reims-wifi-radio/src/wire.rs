@@ -25,8 +25,8 @@ pub enum MsgType {
     TxFrames = 0x02,
     /// Helper -> device: one or more 802.11 frames received from the radio.
     RxFrames = 0x03,
-    /// Device -> helper: the guest's current AWDL (or infrastructure) MAC; the helper
-    /// registers it with the firmware so unicast to the guest is hardware-ACKed.
+    /// Legacy device -> helper: the guest's station MAC. New devices use Identity
+    /// for both independently acknowledged contexts.
     SetMac = 0x04,
     /// Device -> helper: pin the radio to a channel (`u16`_le). The helper ignores
     /// channels outside its regulatory allow-list and keeps the last good one.
@@ -35,6 +35,12 @@ pub enum MsgType {
     GetStats = 0x06,
     /// Helper -> device: a [`Stats`] snapshot, in reply to [`MsgType::GetStats`].
     Stats = 0x07,
+    /// Device -> helper: u32 request, u8 kind (0 station, 1 AWDL),
+    /// u8 enabled (0/1), six MAC bytes. Disabled requests carry a zero MAC.
+    Identity = 0x08,
+    /// Helper -> device: u32 request, u32 status (0 success, 1 invalid,
+    /// 2 unavailable, 3 backend failure).
+    IdentityResult = 0x09,
 }
 
 impl MsgType {
@@ -53,6 +59,8 @@ impl MsgType {
             0x05 => Self::SetChannel,
             0x06 => Self::GetStats,
             0x07 => Self::Stats,
+            0x08 => Self::Identity,
+            0x09 => Self::IdentityResult,
             _ => return None,
         })
     }
@@ -61,6 +69,45 @@ impl MsgType {
 /// Current protocol version, sent in [`MsgType::Hello`]. Bump on any incompatible
 /// change; the helper refuses a mismatched QEMU rather than misparsing frames.
 pub const PROTOCOL_VERSION: u8 = 1;
+
+/// Optional Hello extension: u32 capabilities after the original version byte.
+/// Old devices ignore it; new devices never send Identity to an old helper.
+pub const CAP_IDENTITIES: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IdentityRequest {
+    pub sequence: u32,
+    pub kind: usize,
+    pub mac: Option<[u8; 6]>,
+}
+
+pub fn valid_mac(mac: &[u8; 6]) -> bool {
+    mac[0] & 1 == 0 && *mac != [0; 6]
+}
+
+impl IdentityRequest {
+    pub fn parse(body: &[u8]) -> Option<Self> {
+        if body.len() != 12 || body[4] > 1 || body[5] > 1 {
+            return None;
+        }
+        let mac: [u8; 6] = body[6..12].try_into().ok()?;
+        if (body[5] == 1 && !valid_mac(&mac)) || (body[5] == 0 && mac != [0; 6]) {
+            return None;
+        }
+        Some(Self {
+            sequence: u32::from_le_bytes(body[..4].try_into().ok()?),
+            kind: body[4] as usize,
+            mac: (body[5] == 1).then_some(mac),
+        })
+    }
+}
+
+pub fn identity_result(sequence: u32, status: u32) -> Vec<u8> {
+    let mut msg = vec![MsgType::IdentityResult.byte()];
+    msg.extend_from_slice(&sequence.to_le_bytes());
+    msg.extend_from_slice(&status.to_le_bytes());
+    msg
+}
 
 /// Largest 802.11 MSDU, so a batch is sized with headroom for the tag and counts.
 pub const MAX_FRAME: usize = 2352;
@@ -223,6 +270,28 @@ impl Stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identity_requests_are_exact_and_validate_enable_and_mac() {
+        let mut b = vec![7, 0, 0, 0, 1, 1, 2, 1, 2, 3, 4, 5];
+        assert_eq!(IdentityRequest::parse(&b).unwrap().sequence, 7);
+        assert!(IdentityRequest::parse(&b[..11]).is_none());
+        b.push(0);
+        assert!(IdentityRequest::parse(&b).is_none());
+        b.pop();
+        b[5] = 2;
+        assert!(IdentityRequest::parse(&b).is_none());
+        b[5] = 1;
+        b[6] = 3;
+        assert!(IdentityRequest::parse(&b).is_none());
+        b[5] = 0;
+        assert!(IdentityRequest::parse(&b).is_none());
+        b[6..].fill(0);
+        assert_eq!(IdentityRequest::parse(&b).unwrap().mac, None);
+        b[4] = 2;
+        assert!(IdentityRequest::parse(&b).is_none());
+        assert_eq!(identity_result(7, 3), vec![9, 7, 0, 0, 0, 3, 0, 0, 0]);
+    }
 
     #[test]
     fn frames_round_trip() {
