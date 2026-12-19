@@ -144,7 +144,7 @@ Built phase by phase on the original plan (Track B,
 
 Both are ancestors of the tip; nothing waits on them.
 
-### steelbrain/awdl-identity — independent radio identities (Dec 18, 5 commits past the tip, `c891aa5ca`)
+### steelbrain/awdl-identity — independent radio identities (Dec 18, 5 commits; merged into `wifi-radio-spike` Dec 19 as `51ae0b474`)
 
 - `7ba8fb595` prototypes independent host radio identities for AWDL: the
   helper registers a station and an AWDL identity on managed netdevs of the
@@ -178,37 +178,59 @@ Both are ancestors of the tip; nothing waits on them.
   injections were seen byte-intact by another local packet socket — host byte
   transparency, *not* over-the-air proof.
 
-## In flight, uncommitted (as of 2026-12-19)
+## The merge of Dec 19 — the in-flight work lands on `wifi-radio-spike`
 
-- **Main checkout, `wifi-radio-spike`** — the TX anchor and channel settle:
-  - a third vif, an AP beaconing on the pinned channel: *measured*, the
-    MT7921 puts no frame on the air — monitor-injected among them — unless
-    the phy already holds that channel (14k injected frames, `tx_packets`
-    stayed 0). `iw`'s refusal to create AP vifs without hostapd is iw's own;
-    the kernel takes the vif over netlink (`START_AP`/`STOP_AP`).
-  - `CHANNEL_SETTLE` (900 ms): a synced AWDL guest hops every TBTT (~51 ms);
-    chasing that with 0.2 s recreates lands the radio on whichever hop was
-    queued last and deaf everywhere else, so the helper follows only settled
-    requests.
-  - a once-a-short-while stats line (`stats: rx … tx … dropped … ch …`) and
-    TX-failure diagnostics (frame control, action category, hex dump).
-  - the kext rebuilt with it (`guest/prebuilt-wlan`).
-- **`steelbrain/c6-scan` worktree** (same tip, larger diff, 1041 insertions) —
-  the same settle/anchor work plus:
-  - a BSSID-aware RX filter: the BSS the guest's AUTH/ASSOC named is the one
-    whose group-addressed data reaches it — *measured* 2026-12-18, the join
-    completed on the air yet the guest kept 169.254.x because the DHCP OFFER
-    was filtered at the AWDL BSSID; deauth bookkeeping leaves the BSS even
-    where the frame is refused on the air.
-  - a standalone pin-matrix probe (`REIMS_WIFI_STA_TEST`), the host interface
-    taken administratively down for the run and back as found
-    (`--host-iface`), and a `REIMS_WIFI_RADIO_DEBUG_CTRL` positive control.
-  - its vendor/qemu is uninitialized; the work is helper- and kext-side.
-- **The guest kext repo** (`~/Source/AirportMtkWlan-upstream` and its
-  worktrees): `reims-pv` has moved past the vendored `067466f` to `4cca6bf`
-  (the AWDL data pump transmits on radios without completion reports);
-  `reims-pv-swkey` benches channel-6-only scans; `steelbrain/c6-dwell` drains
-  pending PV receive frames before leaving each scan channel.
+The in-flight helper work was committed as a WIP snapshot (`dcd4d1906`:
+the TX anchor AP vif, the 900 ms channel settle, the stats line, the kext
+rebuilt at `4cca6bf`), and `steelbrain/awdl-identity` merged on top as
+`51ae0b474`. The identity branch turned out to be the committed, evolved
+form of the same work, so the resolution kept it throughout:
+
+- the TX anchor with `Monitor::heal_anchor` — the AP the firmware transmits
+  under, restored when a host wifi daemon re-types it to station (*measured*:
+  NetworkManager + wpa_supplicant re-type every anchor ~40 ms after birth;
+  the heal is checked at creation and on the accounting tick);
+- `CHANNEL_SETTLE` (900 ms): a synced AWDL guest hops every TBTT (~51 ms);
+  chasing that recreates lands the radio on whichever hop was queued last
+  and deaf everywhere else, so the helper follows only settled requests;
+- the host interface taken administratively down for the run and restored
+  as found on release (`--host-iface`), the standalone pin-matrix probe
+  (`REIMS_WIFI_STA_TEST`), `--hide-infra`, the independent radio identities,
+  and the injection-stall watchdog removal its measured ESP32-C6 evidence
+  documents (tx_packets is blind to monitor injection; a watchdog on it
+  recycles healthy vifs and only silences the guest);
+- the BSSID-aware RX filter, whose unit test
+  `group_data_reaches_the_guest_only_for_the_bss_it_joined` is in the merged
+  tree (*measured* 2026-12-18: the join completed on the air yet the guest
+  kept 169.254.x because the DHCP OFFER was filtered at the AWDL BSSID).
+
+The snapshot's one unique piece survived the resolution: the TX-failure
+diagnostics — frame control, action category and a hex dump per refused
+frame, once a second, beside the five-field stats line. The merge's QEMU
+pin is `bf6b0d4c70` (the local PV AWDL identity bridge); the main
+checkout's module store fetched it across and checked it out.
+
+Verified on the merged tree: the helper crate's 21 unit tests green,
+`cargo fmt --check` and `cargo clippy --all-targets` clean. Owed: the QEMU
+rebuild at the new pin with its 4 qtests, and a cold boot.
+
+What stays uncommitted, deliberately:
+
+- the SSID isolation (`reims` → `RWLP-LAB` in
+  `include/hw/net/reims-wlan-ap.h`), uncommitted in the awdl-identity
+  worktree's QEMU checkout — the local experiment's own SSID, not part of
+  the merge;
+- the `steelbrain/c6-scan` worktree's diff: a snapshot older than both the
+  identity branch and the merge — everything it holds is in the merged tree
+  in more evolved form. A cleanup candidate, not a source of lost work.
+
+The guest kext repo (`~/Source/AirportMtkWlan-upstream` and its worktrees)
+is not part of this repo's merge: `reims-pv` @ `4cca6bf` (the AWDL data pump
+transmits on radios without completion reports) is vendored through the WIP
+commit's `guest/prebuilt-wlan`; `reims-pv-swkey` (channel-6-only scans,
+bench) and `steelbrain/c6-dwell` (drain pending PV receive frames before
+leaving each scan channel) are not vendored and wait on a guest build and a
+boot.
 
 ## What is proven, and what is not
 
@@ -249,7 +271,7 @@ Not proven, or open:
 
 | what | where |
 |---|---|
-| this repository's branches | `bluetooth-host` (pushed to `fork/bluetooth-host`), the Wi-Fi chain on `wifi-radio-spike` (main checkout, dirty) and `steelbrain/c6-scan` (worktree `~/.cache/reims-c6-scan`, dirty), waypoints `steelbrain/awdl-action-pad` (worktree `~/.cache/reims-worktrees/awdl-pad`) and `steelbrain/awdl27`, `steelbrain/awdl-identity` (worktree `~/.cache/reims-awdl-identity`, dirty) |
+| this repository's branches | `bluetooth-host` (pushed to `fork/bluetooth-host`), the Wi-Fi chain on `wifi-radio-spike` (main checkout, clean, merged through `51ae0b474`) and `steelbrain/c6-scan` (worktree `~/.cache/reims-c6-scan`, dirty — its diff superseded by the merge), waypoints `steelbrain/awdl-action-pad` (worktree `~/.cache/reims-worktrees/awdl-pad`) and `steelbrain/awdl27`, `steelbrain/awdl-identity` (worktree `~/.cache/reims-awdl-identity`, merged; its QEMU checkout holds the uncommitted SSID isolation) |
 | the guest kext source | `github.com/nplourde/AirportMtkWlan` (upstream v2.4.3 + `hal_pv`), locally `~/Source/AirportMtkWlan-upstream` (owner's reference, `reims-pv` @ `4cca6bf`) with worktrees `~/.cache/awdl-identity-guest` (`steelbrain/awdl-identity` @ `d5d568d`), `~/.cache/awdl-pv-swkey`, `~/.cache/mtk-c6-dwell` |
 | the vendored guest sets | `guest/prebuilt-wlan` (AirportMtkWlan + hal_pv; `sources.toml` records the build and every fix), `guest/prebuilt-bluetooth` (MtkBtGraft) |
 | QEMU | the `vendor/qemu` submodule, branch `usb-bt-hci`, local-only: the experiment stays local, its device changes are never pushed upstream or to a remote |

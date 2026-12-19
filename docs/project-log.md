@@ -40,8 +40,8 @@ Standing rules this log inherits from [AGENTS.md](../AGENTS.md):
 
 | tag | what it is |
 |---|---|
-| unit | a named test in `crates/reims-wifi-radio` (15 at the committed tip; its own workspace, built in the `bazzite45` container), or in the library workspace |
-| qtest | vendor/qemu's device tests (`tests/qtest/reims-wlan-pci-test.c`; 4/4 at the last recorded run, per the identity handoff) |
+| unit | a named test in `crates/reims-wifi-radio` (21 at the committed tip; its own workspace, built in the `bazzite45` container), or in the library workspace |
+| qtest | vendor/qemu's device tests (`tests/qtest/reims-wlan-pci-test.c`; 4 — radio, control, ap, identities; the identities test came with the identity bridge pin `bf6b0d4c70`, recorded passing there, re-run on the merged tree owed after its rebuild) |
 | guest suite | the kext repo's tests in the guest (47 Python tests at the last recorded pass, per the identity handoff; Ruby needs `RUBYOPT=-EUTF-8`) |
 | boot | a cold VM on the host's radio, checked in the guest (`log show`, `ioreg` counters, `netstat -m`) and at the host's air |
 | measured | a number taken from a run and recorded (docs, the plan file, HANDOFF.md) |
@@ -59,7 +59,7 @@ Standing rules this log inherits from [AGENTS.md](../AGENTS.md):
 | M7 | AirDrop transfer (Stage 3) | **not started** | — | gate: a completed transfer |
 | M8 | Continuity beyond Universal Clipboard | **partly done** — clipboard works | 2026-12-15 | boot + feature check |
 | M9 | iPhone Mirroring | **open** | — | gate: mirrored screen seen |
-| M10 | Integration: the branches land with their checks | **open** | — | AGENTS.md checks + cold boots |
+| M10 | Integration: the branches land with their checks | **partly done** — the radio chain merged on `wifi-radio-spike` (2026-12-19); its checks in flight; master landing deferred | 2026-12-19 so far | AGENTS.md checks + cold boots |
 
 ## Past work
 
@@ -156,18 +156,35 @@ file). The one Apple feature that works end to end today.
 
 ## Current work (in flight, 2026-12-19)
 
-All of it uncommitted, in the places named; each lands as its own commit with
-its tests, per AGENTS.md.
+### The radio chain merged on `wifi-radio-spike` (M10, landed 2026-12-19)
+
+The in-flight helper work was committed as a WIP snapshot (`dcd4d1906`:
+the TX anchor AP vif, the 900 ms channel settle, the stats line, the kext
+rebuilt at `reims-pv` @ `4cca6bf`), and `steelbrain/awdl-identity` merged
+on top as `51ae0b474`. The identity branch is the committed, evolved
+superset of the same work — the anchor with its heal against a host wifi
+daemon's re-type, the settle, the host interface taken down for the run,
+the pin-matrix probe, `--hide-infra`, the independent identities, the
+watchdog removal — and the resolution kept it throughout, keeping the
+snapshot's one unique piece: the TX-failure diagnostics (frame control,
+action category, hex dump). The QEMU pin moved to `bf6b0d4c70` (the local
+identity bridge); the main checkout's module store fetched it across.
+
+Verified on the merged tree: 21/21 helper-crate unit tests, `cargo
+fmt --check` and `cargo clippy --all-targets` clean. Owed: the QEMU
+rebuild at the new pin with its 4 qtests, and a cold boot. The narrative
+is in [radio.md](radio.md), "The merge of Dec 19".
+
+### What remains open
 
 | task | where | state | verification still owed |
 |---|---|---|---|
-| TX anchor: a third vif, an AP beaconing on the pinned channel — the MT7921 puts no frame on the air unless the phy holds the channel (*measured*: 14k injected frames, `tx_packets` stayed 0) | main checkout, `wifi-radio-spike` | written | boot + host measurement: frames leave the radio |
-| Channel settle, 900 ms: follow only settled requests — a synced AWDL guest hops every TBTT (~51 ms) and chasing it lands the radio deaf everywhere else | main checkout | written | boot with a synced peer: the radio dwells on the guest's channel |
-| Stats line every 5 s; TX-failure hex dump with frame control and action category | main checkout | written | helper log during bring-up |
-| BSSID-aware RX filter: group-addressed data of the BSS the guest joined reaches it (*measured* 2026-12-18: the join completed yet the guest kept 169.254.x — the DHCP OFFER was filtered) | `steelbrain/c6-scan` worktree | written, unit test named `group_data_reaches_the_guest_only_for_the_bss_it_joined` | boot: the guest leases from the real AP's DHCP |
-| Pin-matrix probe (`REIMS_WIFI_STA_TEST`); host interface taken administratively down for the run (`--host-iface`); `REIMS_WIFI_RADIO_DEBUG_CTRL` positive control | `steelbrain/c6-scan` worktree | written | bench run; boot |
-| Guest kext moves past the vendored `067466f`: `reims-pv` @ `4cca6bf` (data pump transmits on radios without completion reports), `steelbrain/c6-dwell` (drain pending PV RX before leaving each scan channel), `reims-pv-swkey` (channel-6-only scans, bench) | the kext repo's worktrees | written | guest build + boot |
-| Identity experiment's open gates: Stage 2 diagnosis (M6) | `steelbrain/awdl-identity` + HANDOFF.md | committed work, diagnosis pending | see M6 below |
+| The merged tree's checks: `make qemu` at `bf6b0d4c70`, the 4 qtests, a cold boot of `IdentityPV` — display on, auto-login, GPU held, no overlap with GPU work | main checkout | QEMU rebuild in flight | qtests green; a boot with no `reims-vgpu: fatal` line |
+| SSID isolation (`reims` → `RWLP-LAB`, `include/hw/net/reims-wlan-ap.h`) — the local experiment's own SSID, never pushed | the awdl-identity worktree's QEMU checkout | uncommitted, deliberate | none — local experiment |
+| Guest kext branches not yet vendored: `reims-pv-swkey` (channel-6-only scans, bench), `steelbrain/c6-dwell` (drain pending PV RX before leaving each scan channel) | the kext repo's worktrees | written | guest build + boot |
+| Identity experiment's open gates: Stage 2 diagnosis (M6) | merged tree + HANDOFF.md | committed work, diagnosis pending | see M6 below |
+| Cleanup: the `steelbrain/c6-scan` worktree (its diff superseded by the merge) and the `steelbrain/radio-docs` worktree (redundant after the docs merge) | `~/.cache` | waits for the owner's cleanup | none |
+| Master landing: local `master` is 93 commits behind `origin/master`; landing there is a separate step — fast-forward master, a real merge, the full checks (the guest kext-set checks need a Mac) | this repository | deferred by decision | the full check on the landing tree |
 
 ## Future work
 
@@ -224,14 +241,22 @@ requires). Gate: the mirrored screen observed at the guest, never headless.
 
 ### M10 — Integration: the branches land
 
-Tasks: decide the landing order — what merges where, and what stays
-local-only (the identity experiment's QEMU device changes never leave the
-machine). Run the checks each change reaches (AGENTS.md's table): the helper
-crate's unit tests, clippy and rustfmt in its workspace; `make check-ctl` for
-reims-ctl; `cargo xtask check` for anything the library or C API touches; the
-guest suite plus the prebuilt sets for a kext change; `make qemu` and the
-qtests plus a boot for a QEMU change. Windows tests never hold a merge.
-Boot each guest cold and fail on any `reims-vgpu: fatal` line.
+Done 2026-12-19: the landing order — everything on the radio chain except
+`steelbrain/awdl-identity` was already an ancestor of `wifi-radio-spike`;
+the identity branch merged on top as `51ae0b474`, the QEMU experiment
+stays local-only (its device changes are never pushed). The checks it
+reaches: the helper crate's unit tests, clippy and rustfmt in its
+workspace (done, green); `make qemu` and the qtests plus a boot for the
+QEMU pin move (in flight); `make check-ctl` and `cargo xtask check` for
+anything reims-ctl or the library touches (the merge touches neither);
+the guest suite plus the prebuilt sets for a kext change (the vendored
+`4cca6bf` set needs a Mac for its checks). Windows tests never hold a
+merge. Boot each guest cold and fail on any `reims-vgpu: fatal` line.
+
+Remaining: the merged tree's qtests and cold boot; then the master
+landing as its own step — fast-forward local `master` to `origin/master`,
+a real merge of the chain, the full checks on the landing tree (the guest
+kext-set checks need a Mac).
 
 Gate: every merge green on its tree, each guest cold-booted with the change.
 
