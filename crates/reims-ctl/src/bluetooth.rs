@@ -576,6 +576,7 @@ mod tests {
                 id: format!("1234:000{i}"),
                 port: None,
                 name: String::new(),
+                serial: None,
             })
             .collect();
         assert_eq!(usb_devices(&c), 5);

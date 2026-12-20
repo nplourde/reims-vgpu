@@ -213,7 +213,6 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 [[package]]
 name = "metal2vulkan"
 version = "0.2.0"
-source = "git+https://github.com/steelbrain/metal2vulkan?rev=be289d6d80ebe0f837402283ef1805ba4ab09677#be289d6d80ebe0f837402283ef1805ba4ab09677"
 dependencies = [
  "ash",
  "metal2vulkan-air",
@@ -224,7 +223,6 @@ dependencies = [
 [[package]]
 name = "metal2vulkan-air"
 version = "0.2.0"
-source = "git+https://github.com/steelbrain/metal2vulkan?rev=be289d6d80ebe0f837402283ef1805ba4ab09677#be289d6d80ebe0f837402283ef1805ba4ab09677"
 dependencies = [
  "sha2 0.11.1",
 ]
@@ -232,7 +230,6 @@ dependencies = [
 [[package]]
 name = "metal2vulkan-runtime"
 version = "0.2.0"
-source = "git+https://github.com/steelbrain/metal2vulkan?rev=be289d6d80ebe0f837402283ef1805ba4ab09677#be289d6d80ebe0f837402283ef1805ba4ab09677"
 dependencies = [
  "ash",
  "libc",
@@ -431,6 +428,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "reims-vgpu-bt-arbiter"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "log",
+ "reims-vgpu-wireless",
+]
+
+[[package]]
 name = "reims-vgpu-c"
 version = "0.1.0"
 dependencies = [
@@ -442,6 +448,7 @@ dependencies = [
  "reims-vgpu",
  "reims-vgpu-graphics",
  "reims-vgpu-vulkan",
+ "reims-vgpu-wireless",
  "tikv-jemallocator",
  "windows-sys",
 ]
@@ -514,6 +521,14 @@ dependencies = [
  "sdl3-sys",
  "sha2 0.10.9",
  "windows-sys",
+]
+
+[[package]]
+name = "reims-vgpu-wireless"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "parking_lot",
 ]
 
 [[package]]

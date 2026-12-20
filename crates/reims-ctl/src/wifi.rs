@@ -135,7 +135,10 @@ pub fn parse(s: &str) -> Result<Option<HostWifi>> {
 /// How a VM's info names its radio.
 pub fn describe(w: &HostWifi) -> String {
     match &w.bridge {
-        Some(br) => format!("the host's {}, on the host's bridge {br}, while the VM runs", w.iface),
+        Some(br) => format!(
+            "the host's {}, on the host's bridge {br}, while the VM runs",
+            w.iface
+        ),
         None => format!("the host's {}, while the VM runs", w.iface),
     }
 }
