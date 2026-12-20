@@ -190,6 +190,17 @@ it is already an ancestor (62 commits behind the tip), so merging it is a
 no-op — its work has been in the chain since the Wi-Fi chain was built on
 it.
 
+The same day the work went to the fork, on the owner's ask: the chain
+pushed as `steelbrain/guest-radio` to `nplourde/reims-vgpu` (origin,
+`steelbrain/reims-vgpu`, refuses nplourde's pushes, so the fork is where
+the work lives until the master landing), and the QEMU work with it — the
+submodule's branch renamed from `usb-bt-hci` to `guest-radio` and pushed
+to `nplourde/qemu-reims-vgpu` at the tree's pin `bf6b0d4c70`, so the
+remote carries the whole verified tree and a clone's `git submodule
+update` resolves. The earlier "the experiment stays local" decision ends
+there for the committed work; the SSID-isolation hunk stays uncommitted
+and local, as recorded above.
+
 ### What remains open
 
 | task | where | state | verification still owed |
@@ -257,8 +268,10 @@ requires). Gate: the mirrored screen observed at the guest, never headless.
 
 Done 2026-12-19: the landing order — everything on the radio chain except
 `steelbrain/awdl-identity` was already an ancestor of `wifi-radio-spike`;
-the identity branch merged on top as `51ae0b474`, the QEMU experiment
-stays local-only (its device changes are never pushed). Every check the
+the identity branch merged on top as `51ae0b474`, the QEMU work pushed to
+the fork the same day (its branch renamed to `guest-radio`, so the tree's
+pin resolves from the remote; the SSID-isolation hunk stays uncommitted
+and local). Every check the
 merge reaches is green: the helper crate's unit tests, clippy and rustfmt
 in its workspace; `make qemu` and the 4 qtests at the new pin; the cold
 boot with its display — recorded in [radio.md](radio.md) and the task
