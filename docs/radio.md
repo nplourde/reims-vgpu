@@ -375,6 +375,68 @@ vif gone. The round's disk clones went with it; the logs stay
 The master landing — local `master` fast-forwards to the branch, the
 QEMU pin reconciles — stays its own step.
 
+### The radio's own boot and the clipboard proof — Dec 19 night into Dec 20
+
+What the cold boot above left owed was the radio's own proof: one VM
+carrying all three devices — the display, `reims-wlan-pci`, and the
+host's `hci0` — booted cold and used against the owner's iPhone
+(iPhone17,1). It ran from 23:35 into the morning, and Universal
+Clipboard passed both ways, first try.
+
+The pieces (kept, with the test window's log slice, under
+`~/.cache/awdl-identity-vm/clipboard-evidence-1220/`): the owner's
+live identity guest `IdentityPV` — its own disk, not a clone, for the
+devices already paired on it; the identity session's QEMU (its Dec 19
+18:46 binary at the chain's `bf6b0d4c70` pin — this boot tests the
+radio, not the merged library, whose boot is the record above); and
+the chain tip's helper, capped at `~/.cache/reims-mergeboot/`, run
+`--vm identitytest --no-ap`: this host has no hostapd, so the join BSS
+that flag covers stayed down. The anchor is not that BSS — the
+monitor's own start brings the firmware's TX anchor up regardless
+(`radio.rs`), and the run did have both its vifs. The guest joined
+nothing and needed to: the test rides the guest's AWDL identity and
+Bluetooth, not a network. Ahead of the boot the OpenCore image's
+`AirportMtkWlan` was redeployed from HEAD's prebuilt (`28129b05…`,
+v2.4.3), the previous image kept as `opencore.pre-head-kext-12192330.qcow2`.
+
+In the guest, as every boot checks it (measured): Graft 0.4.0,
+MtkBtGraft and AirportMtkWlan 2.4.3 loaded; `en1` up and `status:
+active` at a self-assigned address; `awdl0` up; Bluetooth State On,
+SRS_7922 over USB, the host's hci0 given to the VM for the run.
+
+The test, 07:00:02 to 07:01:41 (measured, the guest's `log stream` of
+sharingd, rapportd and useractivityd):
+
+- **VM to iPhone**: `Paste V2 Requested from remote 39CC0FC1-…` (the
+  iPhone's CLink identity), then the guest's own `pbsize: 1593,
+  payload size limit: 10240` → `Pboard is small enough to send via
+  BTLE payload` → `Pasteboard Sent Info`;
+- **iPhone to VM**: `Received pboard available advertisement` → type
+  info `Requesting complete: 2911 bytes, error: (null)` → payload v2 →
+  `Requesting complete: 5604 bytes, error: (null)` → `PBData came with
+  stream request, was a small pboard`;
+- about them, the Continuity machinery whole over the emulated radios:
+  the `continuity.encryption` IDS exchange at 07:00:06, `Handoff
+  active for device` at 07:01:10, `Successfully decrypted advertisement
+  (sharing flags + advertisementPayload)` at 07:01:39.
+
+The finding is what carried them. Both rides were rapportd's `P2P
+transport over BLE` — the BT-paired companion link — taken on the
+guest's own size rule (`pbsize 1593 ≤ 10240`): items under the BTLE
+payload limit never needed more. The AWDL data transport never formed
+(measured): `rapportd` cycled `stateChange cnx state no transport`
+through the night and no AWDL association with the iPhone appeared.
+The guest beaconed and its radio followed its 136 channel requests all
+night (120 on 149, 13 on 44, 3 on 6) and met no peer; the helper
+refused 11898 guest frames at transmit against the 7486 it sent — its
+filter's refusal of frames whose addresses are not the guest's, and
+queue bursts — and the clipboard never noticed. So Universal Clipboard
+stands proven end to end, the one Apple feature at that bar, and M6's
+AWDL association stays the open gate untouched by this run: what the
+clipboard needed of the radios, Bluetooth alone carried.
+
+The VM and its helper were left running when this record was written.
+
 ## What is proven, and what is not
 
 Proven (measured on the runs named above):
@@ -384,9 +446,11 @@ Proven (measured on the runs named above):
 - Wi-Fi infrastructure: join, DHCP, zero-loss internet through NAT and
   bridge, link held across airportd's scans; the guest sees the synthetic
   BSS repeatably.
-- Universal Clipboard guest↔iPhone over the emulated radio — the BTLE
-  announcement + AWDL transfer path is functional (decision log,
-  2026-12-15). This is the one Apple feature that works end to end today.
+- Universal Clipboard guest↔iPhone over the emulated radio: re-proven
+  both directions in the radio's own boot of Dec 20, above. Small
+  items ride the BT-paired companion link there; the 2026-12-15 run
+  recorded an AWDL transfer path, and the Dec 20 run formed no AWDL
+  transport. This is the one Apple feature that works end to end today.
 - AWDL Stage 1 on channel 149: stable schedule tracking, 32/32 window
   matches, ~1 s re-lock.
 - Host byte transparency of the injection path (local packet-socket capture;

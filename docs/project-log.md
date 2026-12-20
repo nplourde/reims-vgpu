@@ -57,7 +57,7 @@ Standing rules this log inherits from [AGENTS.md](../AGENTS.md):
 | M5 | AWDL schedule tracking (Stage 1) | **met on channel 149** | 2026-12-18 | measured, in a boot |
 | M6 | Two-way AirDrop discovery (Stage 2) | **open** — one-directional | — | gate: both sides, stable run |
 | M7 | AirDrop transfer (Stage 3) | **not started** | — | gate: a completed transfer |
-| M8 | Continuity beyond Universal Clipboard | **partly done** — clipboard works | 2026-12-15 | boot + feature check |
+| M8 | Continuity beyond Universal Clipboard | **partly done** — clipboard works | 2026-12-15 | boot + feature check; re-proven both ways 2026-12-20 |
 | M9 | iPhone Mirroring | **open** | — | gate: mirrored screen seen |
 | M10 | Integration: the branches land with their checks | **radio chain done** — merged on the radio chain (2026-12-19), every check it reaches green including the cold boot; the chain's branch is now `guest-radio` (renamed from `wifi-radio-spike`; matching the QEMU branch's name); master landing deferred | 2026-12-19 | AGENTS.md checks + cold boots |
 
@@ -234,13 +234,24 @@ zero `reims-vgpu: fatal` lines, the radio relaying both ways with no
 drops; the record is in [radio.md](radio.md), "The merged tree's cold
 boot".
 
+### The radio's own boot and the clipboard proof (Dec 19–20)
+
+The proof the cold boot did not carry — all three devices in one VM,
+used against a real iPhone — ran the same night into Dec 20:
+Universal Clipboard both ways at 07:00, VM → iPhone 1593 bytes and
+iPhone → VM 5604, both `error: (null)`, over rapportd's BT companion
+link; the AWDL transport formed none of the night, so M6 keeps its
+open row exactly as it was. The narrative and the measured detail are
+in [radio.md](radio.md), "The radio's own boot and the clipboard
+proof".
+
 ### What remains open
 
 | task | where | state | verification still owed |
 |---|---|---|---|
 | SSID isolation (`reims` → `RWLP-LAB`, `include/hw/net/reims-wlan-ap.h`) — the local experiment's own SSID, never pushed | the awdl-identity worktree's QEMU checkout | uncommitted, deliberate | none — local experiment |
 | Guest kext branches not yet vendored: `reims-pv-swkey` (channel-6-only scans, bench), `steelbrain/c6-dwell` (drain pending PV RX before leaving each scan channel) | the kext repo's worktrees | written | guest build + boot |
-| Identity experiment's open gates: Stage 2 diagnosis (M6) | merged tree + identity-session archive below | committed work, diagnosis pending | see M6 below |
+| Identity experiment's open gates: Stage 2 diagnosis (M6) | merged tree + identity-session archive below | committed work, diagnosis pending; the Dec 20 clipboard boot formed no AWDL association either — the clipboard rode the BT companion link (radio.md) | see M6 below |
 | Cleanup: the `steelbrain/c6-scan` worktree (its diff superseded by the merge) and the `steelbrain/radio-docs` worktree (redundant after the docs merge) | `~/.cache` | waits for the owner's cleanup | none |
 | Master landing: `origin/master` is merged into `guest-radio` (`209661a39`), so landing fast-forwards local `master` to the branch and reconciles the QEMU pin (the tree's `bf6b0d4c70` against master's `6770eb319`) | this repository | deferred by decision | the full check on the landing tree (the guest kext-set checks need a Mac) |
 
