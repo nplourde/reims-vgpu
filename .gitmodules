@@ -1,4 +1,4 @@
 [submodule "vendor/qemu"]
 	path = vendor/qemu
 	url = https://github.com/nplourde/qemu-reims-vgpu
-	branch = usb-bt-hci
+	branch = guest-radio
