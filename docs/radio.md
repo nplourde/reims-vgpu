@@ -284,6 +284,53 @@ bench) and `steelbrain/c6-dwell` (drain pending PV receive frames before
 leaving each scan channel) are not vendored and wait on a guest build and a
 boot.
 
+### The sync of Dec 19 — `origin/master` merged into `guest-radio`
+
+The same day, ahead of the master landing and on the owner's ask, the
+branch was synced with master: `origin/master` (`85d71eb02`) merged into
+`guest-radio` as `209661a39`, a merge commit — no rebase, no force-push.
+The two lines edited different files — master's window-plane and queue
+work, its reims-ctl changes and its new `reims-vgpu-bt-arbiter` and
+`reims-vgpu-wireless` crates against the chain's own radio integration —
+and the conflicts were the few places they met:
+
+- runtime.rs's stop region: the union keeps the chain's stop order
+  (`stop_qemu`, `wifi::stop_radio`, the Bluetooth give-back,
+  `usb::hold_ios` last) with master's progress callback, and master's
+  `collapsible_if` became a let-chain, the house style;
+- install-ctl.sh: master's reworded restore description and its
+  `usb_hold_rule` flow, inside the chain's `on_host` single-sudo write,
+  with its wifi-radio clause;
+- bluetooth.rs: the chain's test initializers take master's new
+  `vm::UsbDevice.serial` field;
+- vendor/qemu: kept at the chain's pin `bf6b0d4c70`; master's QEMU
+  advance reconciles at the landing, with boots;
+- Cargo.lock: master's, with the metal2vulkan pin at master's
+  `1d75f200c1`; the chain's only lock delta was write-back noise.
+
+The merged tree was checked on this Bazzite host, builds in the
+`bazzite45` container: reims-ctl and reims-restore green — fmt, clippy
+and 617 tests — and `cargo xtask check` reached 4421 tests, 4418
+passed, 173 skipped, 3 failed. The three are this host's own properties,
+not the merge's: every file the failing tests read is byte-identical
+between the merged tree and master — their own files, the graphics code
+under test, the Vulkan platform and the wire constants alike — so
+running them on the merged tree is running master on this host, and each
+failed again run alone. One is a test of a drop that cannot be written,
+whose doc asks for "a user other than root": the check ran as root, whose
+writes the mode it stages does not refuse. One is the per-device check of
+the contexts' VA range: this box's NVIDIA driver (620.85.02, RTX 3060
+and RTX 5060 Ti) places host memory's device addresses inside
+`[2^46, 2^47)`, where every device named in `buffer.rs`'s "A pinned
+address" measured absent. One reads the table's blue one code below the
+pass's, the ledger's documented NVIDIA rounding. [lessons.md](lessons.md)
+records the trap.
+
+The merged tree's cold boot is owed: the boot script refuses to start
+while the identity run holds the host's only radio. The master landing —
+local `master` fast-forwards to the branch, the QEMU pin reconciles —
+stays its own step.
+
 ## What is proven, and what is not
 
 Proven (measured on the runs named above):

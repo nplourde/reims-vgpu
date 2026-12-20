@@ -202,6 +202,34 @@ update` resolves. The earlier "the experiment stays local" decision ends
 there for the committed work; the SSID-isolation hunk stays uncommitted
 and local, as recorded above.
 
+### The sync of Dec 19 — `origin/master` merged into `guest-radio`
+
+On the owner's ask, the same day: `origin/master` (`85d71eb02`) merged
+into `guest-radio` as `209661a39` — a merge commit, no rebase and no
+force-push — so the branch carries master's window-plane and queue work,
+its reims-ctl changes and its new `reims-vgpu-bt-arbiter` and
+`reims-vgpu-wireless` crates beside the chain's own radio integration.
+The two lines edited different files; the conflicts were the few places
+they met: runtime.rs's stop region (the chain's stop order with master's
+progress callback), install-ctl.sh (master's restore description and
+`usb_hold_rule` flow in the chain's `on_host` write), bluetooth.rs's test
+initializers (master's `vm::UsbDevice.serial`), the QEMU gitlink (kept at
+the chain's `bf6b0d4c70`; master's `6770eb319` reconciles at the landing)
+and Cargo.lock (master's, metal2vulkan at `1d75f200c1`). The resolution
+is in the commit message; the narrative is in [radio.md](radio.md), "The
+sync of Dec 19".
+
+Verified on the merged tree on this Bazzite host: reims-ctl and
+reims-restore green (fmt, clippy, 617 tests), and `cargo xtask check`
+reached 4421 tests — 4418 passed, 173 skipped, 3 failed. The three are
+this host's own properties, not the merge's: every file the three tests
+read is byte-identical to master's, each failed again run alone, and each
+is a property of this box's NVIDIA driver (620.85.02) or its root
+environment ([lessons.md](lessons.md) records them). The guest kext-set
+checks (`make -C guest test`) need a Mac and did not run here; the sync
+brought master's guest kext and bundle changes into the tree, so the
+merged tree's cold boot is owed before the landing.
+
 ### What remains open
 
 | task | where | state | verification still owed |
@@ -210,7 +238,8 @@ and local, as recorded above.
 | Guest kext branches not yet vendored: `reims-pv-swkey` (channel-6-only scans, bench), `steelbrain/c6-dwell` (drain pending PV RX before leaving each scan channel) | the kext repo's worktrees | written | guest build + boot |
 | Identity experiment's open gates: Stage 2 diagnosis (M6) | merged tree + HANDOFF.md | committed work, diagnosis pending | see M6 below |
 | Cleanup: the `steelbrain/c6-scan` worktree (its diff superseded by the merge) and the `steelbrain/radio-docs` worktree (redundant after the docs merge) | `~/.cache` | waits for the owner's cleanup | none |
-| Master landing: local `master` is 93 commits behind `origin/master`; landing there is a separate step — fast-forward master, a real merge, the full checks (the guest kext-set checks need a Mac) | this repository | deferred by decision | the full check on the landing tree |
+| Cold boot of the merged tree (the sync's owed verification) | `~/.cache/reims-mergeboot/boot-merged-tree.sh` | waits for the identity run to release the radio | the boot, no `reims-vgpu: fatal` |
+| Master landing: `origin/master` is merged into `guest-radio` (`209661a39`), so landing fast-forwards local `master` to the branch and reconciles the QEMU pin (the tree's `bf6b0d4c70` against master's `6770eb319`) | this repository | deferred by decision | the full check on the landing tree (the guest kext-set checks need a Mac) |
 
 ## Future work
 
