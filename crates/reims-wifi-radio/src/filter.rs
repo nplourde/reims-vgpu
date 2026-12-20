@@ -59,8 +59,7 @@ pub struct Filter {
     hide_infra: bool,
     /// How many discovery frames `hide_infra` has withheld, for the stats line.
     hidden_infra: u64,
-    /// Traffic between the guest and a real AWDL peer that this model has no
-    /// answer for, counted by class (see `observe`).
+    /// Candidate peer traffic and acknowledgements, counted by class.
     diagnoses: BTreeMap<String, u64>,
 }
 
@@ -227,27 +226,33 @@ impl Filter {
         }
     }
 
-    /// The air's traffic this model has no answer for, for the helper's log.
-    /// An AirDrop transfer with a real iPhone is exactly this: data and setup
-    /// actions between the guest and a real AWDL peer, whose link carries its
-    /// peer's address as BSSID rather than AWDL's fixed one (measured
-    /// 2026-12-19: discovery ran on the action plane alone, and every transfer
-    /// died before a socket). The helper is the run's only sniffer, so this
-    /// counts each class of it - frames aimed at the guest, the guest's own
-    /// frames to a stranger, and strangers' group data on a locally
-    /// administered BSSID - and `observe` returns a class's first frame's
-    /// header once, so the log shows what is on the air without a second tool.
+    /// Count candidate peer traffic and return each class's first header.
+    /// This runs before the receive filter, so a sighting is not proof of
+    /// delivery. Different BSSIDs alone do not identify AWDL: infrastructure
+    /// traffic to the station also appears here. Group vendor actions are
+    /// identified by the AWDL signature, subtype and transmitter. An ACK has
+    /// no transmitter address, so its receiver identifies only our destination
+    /// identity, not which peer acknowledged which frame.
     pub fn observe(&mut self, frame: &[u8]) -> Option<String> {
         let &fc = frame.first()?;
         let ty = (fc >> 2) & 0x3;
-        if ty == TYPE_CTRL {
-            return None;
-        }
         let a1 = addr(frame, 4)?;
         let a2 = addr(frame, 10);
         let to_us = self.is_guest(&a1);
         let from_us = a2.is_some_and(|a| self.is_guest(&a));
-        let class = if ty == TYPE_DATA {
+        let class = if ty == TYPE_CTRL {
+            if fc != 0xd4 || !to_us || frame.len() < 10 {
+                return None;
+            }
+            let identity = if self.explicit.is_some_and(|ids| ids[1] == Some(a1)) {
+                "awdl"
+            } else if self.station == Some(a1) {
+                "station"
+            } else {
+                "learned"
+            };
+            format!("ack to guest {identity}")
+        } else if ty == TYPE_DATA {
             let bssid = match frame.get(1).map(|f| f & 3) {
                 Some(0) => addr(frame, 16),
                 Some(1) => Some(a1),
@@ -259,14 +264,28 @@ impl Filter {
             } else if from_us {
                 "from guest"
             } else if is_group(&a1) && is_local(&bssid) && Some(bssid) != self.bssid {
-                // A real AWDL link's group data: a stranger's BSSID is its
-                // peer's randomised address, which this model never joins.
+                // Candidate peer-to-peer traffic, not proof of an AWDL link.
                 "stranger group"
             } else {
                 return None;
             };
             format!("data {dir} fc {fc:02x} bssid {}", hex(&bssid))
-        } else if ty == TYPE_MGMT && matches!(fc >> 4, 13 | 4) && (to_us || from_us) {
+        } else if ty == TYPE_MGMT
+            && fc >> 4 == 13
+            && frame.get(24..29) == Some(&[127, 0x00, 0x17, 0xf2, 8])
+        {
+            let subtype = frame.get(29).copied().unwrap_or(0xff);
+            let direction = if to_us {
+                "to guest"
+            } else if from_us {
+                "from guest"
+            } else if is_group(&a1) {
+                "group"
+            } else {
+                return None;
+            };
+            format!("awdl action {direction} subtype {subtype} from {}", hex(&a2?))
+        } else if ty == TYPE_MGMT && fc >> 4 == 13 && (to_us || from_us) {
             let cat = frame.get(24).copied().unwrap_or(0xff);
             format!(
                 "action {} cat {cat}",
@@ -295,8 +314,7 @@ impl Filter {
         }
     }
 
-    /// The `observe` tally, as one line for the stats log: empty when the air
-    /// has only held what the model already passes.
+    /// The bounded `observe` tally as one line for the stats log.
     pub fn diagnoses(&self) -> String {
         self.diagnoses
             .iter()
@@ -443,11 +461,10 @@ mod tests {
     }
 
     #[test]
-    fn observe_names_the_real_peer_traffic_the_model_cannot_pass() {
+    fn observe_counts_candidate_data_and_directed_setup_actions() {
         let mut f = filter();
         f.identities([Some(STA), Some(AWDL)]);
-        // A real AWDL peer's unicast data to the guest, on the peer's own
-        // BSSID: a class of its own, reported once with its header.
+        // Candidate unicast data on another BSSID is reported once.
         let line = f
             .observe(&frame(0x08, AWDL, PEER, PEER))
             .expect("first frame of a class");
@@ -467,7 +484,7 @@ mod tests {
                 .expect("from-guest class")
                 .contains("from guest")
         );
-        // A real AWDL link's group data counts; a real access point's does not.
+        // Group data on a local BSSID counts; a burned-in neighbour's does not.
         assert!(
             f.observe(&frame(0x08, BCAST, PEER, PEER))
                 .expect("stranger-group class")
@@ -481,6 +498,40 @@ mod tests {
             f.diagnoses()
                 .contains("data to guest fc 08 bssid 7e:aa:bb:cc:dd:ee=2")
         );
+    }
+
+    #[test]
+    fn observe_counts_broadcast_awdl_actions_and_separates_ack_identities() {
+        let mut f = filter();
+        f.identities([Some(STA), Some(AWDL)]);
+        let mut action = frame(0xd0, BCAST, PEER, AWDL_BSSID);
+        action.extend_from_slice(&[127, 0x00, 0x17, 0xf2, 8, 3]);
+        assert!(
+            f.observe(&action)
+                .unwrap()
+                .contains("awdl action group subtype 3 from 7e:aa:bb:cc:dd:ee")
+        );
+        assert!(f.observe(&action).is_none());
+        action[29] = 0;
+        assert!(f.observe(&action).unwrap().contains("subtype 0"));
+        // Same vendor but not the AWDL type must not count as AWDL.
+        action[28] = 9;
+        assert!(f.observe(&action).is_none());
+        action.truncate(28);
+        assert!(f.observe(&action).is_none());
+
+        let mut ack = frame(0xd4, AWDL, PEER, AWDL_BSSID);
+        ack.truncate(10); // ACKs have no source address.
+        assert!(f.observe(&ack).unwrap().contains("ack to guest awdl"));
+        assert!(f.observe(&ack).is_none());
+        ack[4..10].copy_from_slice(&STA);
+        assert!(f.observe(&ack).unwrap().contains("ack to guest station"));
+        ack[4..10].copy_from_slice(&PEER);
+        assert!(f.observe(&ack).is_none());
+        ack.truncate(9);
+        assert!(f.observe(&ack).is_none());
+        assert!(f.diagnoses().contains("ack to guest awdl=2"));
+        assert!(f.diagnoses().contains("awdl action group subtype 3"));
     }
 
     #[test]

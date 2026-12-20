@@ -572,3 +572,33 @@ AirDrop attempt with this kext is the next gate. Build, tests, disassembly
 and boot evidence are under the local `identity-handshake-build` directory
 beside `identity-blocker`. This deployment changes the experiment's
 OpenCore image, not the committed prebuilt set.
+
+The owner's next iPhone-to-VM attempt failed. With the new identity active
+the helper observed data transmitted by guest AWDL
+`12:eb:c4:6f:5b:84` to iPhone AWDL `ca:a4:de:30:a2:4b`, on
+`00:25:00:ff:94:73`, with no helper TX drops. Guest AWDL unicast RX stayed
+zero. The other BSSID in the data diagnostics,
+`68:4a:76:24:d3:c6`, belonged to infrastructure frames with ToDS/FromDS
+set and the station address, not a measured iPhone AWDL data link.
+Consequently the earlier hypothesis that a real peer necessarily uses its
+own MAC as the data BSSID is not established by this trace; widening the
+data gates on that basis is premature.
+
+The diagnostic was extended to include group-addressed AWDL vendor actions
+by sender/subtype and ACKs by receiver identity. It does not change frame
+acceptance. The iPhone's broadcast vendor actions were observed at subtype
+16 with the fixed AWDL BSSID. An ACK has no source address and cannot alone
+attribute a completion to that iPhone. The trace at
+`round-logs/identity-radio-peer-actions-1220.log` is the next setup and
+acknowledgement diagnostic; the transfer remains unverified.
+
+A three-packet guest `ping6 -n -c 3 -I awdl0
+fe80::c8a4:deff:fe30:a24b` then resolved the peer's scoped address and sent
+three probes, with zero replies and zero guest AWDL unicast RX. The guest
+kept AWDL enabled and the helper's TX-drop count stayed zero. The new
+diagnostic observed the iPhone's broadcast actions, but no ACK-to-AWDL
+class in that capture interval. Absence from this monitor capture is not
+proof that the hardware sent or received no ACK: peer delivery and radio
+completion remain the next diagnostic, rather than a file-transfer or
+cryptographic-protocol change. `identity-handshake-build/peer-ping.txt`
+keeps the probe and counters.
