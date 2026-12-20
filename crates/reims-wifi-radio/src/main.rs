@@ -47,6 +47,22 @@ const CHANNEL_SETTLE: Duration = Duration::from_millis(900);
 /// A same-channel request only re-creates the vif to heal a radio gone deaf for a
 /// reason nobody has seen yet; not on every ask.
 const SAME_CHANNEL_HEAL: Duration = Duration::from_secs(30);
+
+/// Every accepted request supersedes the old one. Staying on the current
+/// channel cancels a pending hop even when no same-channel heal is due.
+fn replace_channel_request(
+    pending: &mut Option<u16>,
+    requested: u16,
+    current: u16,
+    since_retune: Duration,
+) {
+    *pending = if requested == current && since_retune < SAME_CHANNEL_HEAL {
+        None
+    } else {
+        Some(requested)
+    };
+}
+
 /// How long the helper waits for QEMU to come back once its link is down before
 /// releasing the card: the device retries every two seconds, so anything longer means
 /// the VM is gone and the stop that would free the radio may never come.
@@ -778,12 +794,12 @@ fn main() -> Result<()> {
                                 eprintln!("ignoring channel {ch}: outside the allow-list");
                                 continue;
                             }
-                            if ch == monitor.channel()
-                                && last_channel_set.elapsed() < SAME_CHANNEL_HEAL
-                            {
-                                continue; // already there; a cycle would only heal a deaf radio
-                            }
-                            pending_channel = Some(ch);
+                            replace_channel_request(
+                                &mut pending_channel,
+                                ch,
+                                monitor.channel(),
+                                last_channel_set.elapsed(),
+                            );
                             pending_since = Instant::now();
                         }
                         MsgType::GetStats => {
@@ -836,6 +852,31 @@ fn ensure_ap_vif(phy: &str, ap_ifname: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_request_to_stay_cancels_an_older_pending_hop() {
+        let mut pending = None;
+        replace_channel_request(&mut pending, 44, 149, Duration::ZERO);
+        assert_eq!(pending, Some(44));
+        replace_channel_request(&mut pending, 149, 149, Duration::ZERO);
+        assert_eq!(pending, None);
+    }
+
+    #[test]
+    fn newer_hops_and_due_same_channel_heals_replace_the_pending_request() {
+        let mut pending = Some(44);
+        replace_channel_request(&mut pending, 6, 149, Duration::ZERO);
+        assert_eq!(pending, Some(6));
+        replace_channel_request(&mut pending, 149, 149, SAME_CHANNEL_HEAL);
+        assert_eq!(pending, Some(149));
+        replace_channel_request(
+            &mut pending,
+            149,
+            149,
+            SAME_CHANNEL_HEAL - Duration::from_nanos(1),
+        );
+        assert_eq!(pending, None);
+    }
 
     #[test]
     fn the_vif_is_named_for_the_vm_and_fits() {

@@ -306,6 +306,17 @@ one. A new trap found the same way goes here.
   `failed_retune_restores_both_identities_from_before_the_teardown` injects
   failure at each identity and covers same-channel recovery too.
 
+- "Already there" still supersedes an older queued move. During a Dec 20
+  AirDrop transfer attempt, the guest's AWDL channel and QEMU's live MMIO
+  channel register both read 149, but the physical AP anchor and helper
+  stayed on 44. The helper ignored a request for its current channel while
+  an older request for 44 remained pending; QEMU and the guest then
+  suppressed further requests for 149 because they had already sent it.
+  To spot the next one: compare the requested register with `iw dev`,
+  then trace every early return in a latest-request-wins queue.
+  `a_request_to_stay_cancels_an_older_pending_hop` pins the cancellation;
+  an unnecessary same-channel heal is skipped without keeping the old hop.
+
 ## Reims OS
 
 - Plymouth draws text, not the splash, when the kernel has a serial console. Reims OS's live ISO boots with `console=ttyS0,115200 console=tty0`, so that check-iso and the proof VMs read its serial log. Plymouth sees the serial console and forces its details (text) mode on every display, so the screen showed boot text where the splash should be, while systemd still logged "Started Show Plymouth Boot Screen" and the theme was in the initramfs. The installed system, with no serial console, showed the splash, which hid the cause. The fix is `plymouth.ignore-serial-consoles` on the same command line. To spot it: a splash that shows on one image and not on another that has `console=ttyS0`. The unit's start and the theme in the initramfs say nothing about what the screen shows; only a screendump does.
