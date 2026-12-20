@@ -11,11 +11,16 @@
 //! that passes the TX rules makes its transmitter one of the guest's addresses, and unicast
 //! on the air is shown to the guest only when it is aimed at one of them.
 
+use std::collections::{BTreeMap, btree_map::Entry};
+
 /// AWDL's fixed BSSID: every AWDL data frame carries it as address 3.
 pub const AWDL_BSSID: [u8; 6] = [0x00, 0x25, 0x00, 0xff, 0x94, 0x73];
 
 /// How many guest addresses are remembered: the station MAC plus a few AWDL rotations.
 const MAX_GUEST_ADDRS: usize = 8;
+
+/// How many frame classes `observe` will name before it only counts within them.
+const MAX_DIAG_CLASSES: usize = 24;
 
 /// The frame types of the first frame-control byte.
 const TYPE_MGMT: u8 = 0;
@@ -54,6 +59,9 @@ pub struct Filter {
     hide_infra: bool,
     /// How many discovery frames `hide_infra` has withheld, for the stats line.
     hidden_infra: u64,
+    /// Traffic between the guest and a real AWDL peer that this model has no
+    /// answer for, counted by class (see `observe`).
+    diagnoses: BTreeMap<String, u64>,
 }
 
 fn addr(frame: &[u8], at: usize) -> Option<[u8; 6]> {
@@ -66,6 +74,13 @@ fn is_group(a: &[u8; 6]) -> bool {
 
 fn is_local(a: &[u8; 6]) -> bool {
     a[0] & 0x02 != 0
+}
+
+fn hex(a: &[u8]) -> String {
+    a.iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join(":")
 }
 
 impl Filter {
@@ -212,6 +227,84 @@ impl Filter {
         }
     }
 
+    /// The air's traffic this model has no answer for, for the helper's log.
+    /// An AirDrop transfer with a real iPhone is exactly this: data and setup
+    /// actions between the guest and a real AWDL peer, whose link carries its
+    /// peer's address as BSSID rather than AWDL's fixed one (measured
+    /// 2026-12-19: discovery ran on the action plane alone, and every transfer
+    /// died before a socket). The helper is the run's only sniffer, so this
+    /// counts each class of it - frames aimed at the guest, the guest's own
+    /// frames to a stranger, and strangers' group data on a locally
+    /// administered BSSID - and `observe` returns a class's first frame's
+    /// header once, so the log shows what is on the air without a second tool.
+    pub fn observe(&mut self, frame: &[u8]) -> Option<String> {
+        let &fc = frame.first()?;
+        let ty = (fc >> 2) & 0x3;
+        if ty == TYPE_CTRL {
+            return None;
+        }
+        let a1 = addr(frame, 4)?;
+        let a2 = addr(frame, 10);
+        let to_us = self.is_guest(&a1);
+        let from_us = a2.is_some_and(|a| self.is_guest(&a));
+        let class = if ty == TYPE_DATA {
+            let bssid = match frame.get(1).map(|f| f & 3) {
+                Some(0) => addr(frame, 16),
+                Some(1) => Some(a1),
+                Some(2) => a2,
+                _ => None,
+            }?;
+            let dir = if to_us {
+                "to guest"
+            } else if from_us {
+                "from guest"
+            } else if is_group(&a1) && is_local(&bssid) && Some(bssid) != self.bssid {
+                // A real AWDL link's group data: a stranger's BSSID is its
+                // peer's randomised address, which this model never joins.
+                "stranger group"
+            } else {
+                return None;
+            };
+            format!("data {dir} fc {fc:02x} bssid {}", hex(&bssid))
+        } else if ty == TYPE_MGMT && matches!(fc >> 4, 13 | 4) && (to_us || from_us) {
+            let cat = frame.get(24).copied().unwrap_or(0xff);
+            format!(
+                "action {} cat {cat}",
+                if to_us { "to guest" } else { "from guest" }
+            )
+        } else {
+            return None;
+        };
+        let classes_full = self.diagnoses.len() >= MAX_DIAG_CLASSES;
+        match self.diagnoses.entry(class.clone()) {
+            Entry::Occupied(mut e) => {
+                *e.get_mut() += 1;
+                None
+            }
+            Entry::Vacant(_) if classes_full => None,
+            Entry::Vacant(e) => {
+                e.insert(1);
+                let head = frame
+                    .iter()
+                    .take(64)
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                Some(format!("first {class}: {head}"))
+            }
+        }
+    }
+
+    /// The `observe` tally, as one line for the stats log: empty when the air
+    /// has only held what the model already passes.
+    pub fn diagnoses(&self) -> String {
+        self.diagnoses
+            .iter()
+            .map(|(class, n)| format!("{class}={n}"))
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+
     /// How many infrastructure discovery frames `hide_infra` has withheld from the
     /// guest, for the helper's stats line.
     pub fn hidden_infra(&self) -> u64 {
@@ -347,6 +440,47 @@ mod tests {
         // bookkeeping still happens.
         let _ = f.tx(&frame(0xc0, BSS, STA, BSS)); // DEAUTH
         assert!(!f.rx(&frame(0x08, BCAST, BSS, BSS)));
+    }
+
+    #[test]
+    fn observe_names_the_real_peer_traffic_the_model_cannot_pass() {
+        let mut f = filter();
+        f.identities([Some(STA), Some(AWDL)]);
+        // A real AWDL peer's unicast data to the guest, on the peer's own
+        // BSSID: a class of its own, reported once with its header.
+        let line = f
+            .observe(&frame(0x08, AWDL, PEER, PEER))
+            .expect("first frame of a class");
+        assert!(line.starts_with("first data to guest fc 08 bssid 7e:aa:bb:cc:dd:ee: 08 00"));
+        assert!(f.observe(&frame(0x08, AWDL, PEER, PEER)).is_none());
+        // A setup action aimed at the guest is named by its category.
+        let mut act = frame(0xd0, AWDL, PEER, PEER);
+        act.push(127); // the Apple AWDL vendor action's category
+        assert!(
+            f.observe(&act)
+                .expect("action class")
+                .contains("action to guest cat 127")
+        );
+        // The guest's own frames to a stranger are the other half of a transfer.
+        assert!(
+            f.observe(&frame(0x08, PEER, AWDL, PEER))
+                .expect("from-guest class")
+                .contains("from guest")
+        );
+        // A real AWDL link's group data counts; a real access point's does not.
+        assert!(
+            f.observe(&frame(0x08, BCAST, PEER, PEER))
+                .expect("stranger-group class")
+                .contains("stranger group")
+        );
+        assert!(
+            f.observe(&frame(0x08, BCAST, NEIGHBOUR, NEIGHBOUR))
+                .is_none()
+        );
+        assert!(
+            f.diagnoses()
+                .contains("data to guest fc 08 bssid 7e:aa:bb:cc:dd:ee=2")
+        );
     }
 
     #[test]

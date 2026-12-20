@@ -416,6 +416,10 @@ fn main() -> Result<()> {
                 air.hidden_infra(),
                 stats.channel,
             );
+            let diagnoses = air.diagnoses();
+            if !diagnoses.is_empty() {
+                println!("air: {diagnoses}");
+            }
             // The anchor's AP is what the firmware transmits under, and a host
             // wifi daemon re-types it to station seconds after every creation
             // (radio.rs `heal_anchor`). The creation-time heal covers the
@@ -555,6 +559,12 @@ fn main() -> Result<()> {
                         break;
                     }
                 };
+                // Count what this model has no answer for before deciding on
+                // it: a real iPhone's transfer traffic is what the next line
+                // is for, dropped or not (filter.rs `observe`).
+                if let Some(line) = air.observe(body) {
+                    println!("air: {line}");
+                }
                 if !air.rx(body) {
                     continue; // the host's own traffic, or other people's: not the guest's
                 }
