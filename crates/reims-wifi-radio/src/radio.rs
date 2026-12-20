@@ -232,7 +232,7 @@ impl Monitor {
         self.ap = self
             .nl
             .new_interface(self.wiphy, &self.ap_name, IFTYPE_AP)?;
-        exclude_from_network_manager(&self.ap_name)?;
+        exclude_from_network_manager(&self.ap_name, 2)?;
         std::thread::sleep(std::time::Duration::from_millis(250));
         // NM can re-type between NEW_INTERFACE and the exclusion reply.
         nl80211::link_down(&self.ap_name)?;
@@ -325,11 +325,7 @@ impl Monitor {
         match nl80211::link_address(&self.name, mac) {
             Ok(()) => Ok(()),
             Err(e) => {
-                let busy = e
-                    .chain()
-                    .filter_map(|c| c.downcast_ref::<std::io::Error>())
-                    .any(|e| e.raw_os_error() == Some(libc::EBUSY));
-                if !busy {
+                if !is_ebusy(&e) {
                     return Err(e.context("re-key the monitor vif's address"));
                 }
                 eprintln!(
@@ -341,6 +337,38 @@ impl Monitor {
                 nl80211::link_up(&self.name)
                     .context("bring the monitor back up after the re-key")?;
                 r.context("re-key the monitor vif's address (admin-down)")
+            }
+        }
+    }
+
+    /// The helper's vifs a host wifi daemon could adopt: the anchor and every
+    /// identity vif that exists. The monitor itself is a monitor interface —
+    /// NM does not adopt it as a connectivity device, and it is not excluded.
+    pub fn daemon_adoptable_vifs(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        if self.ap != 0 {
+            names.push(self.ap_name.clone());
+        }
+        for slot in 0..2 {
+            if self.identities[slot].is_some() {
+                names.push(identity_name(&self.name, slot));
+            }
+        }
+        names
+    }
+
+    /// Re-asserts NetworkManager's exclusion of the helper's adoptable vifs.
+    /// The runtime exclusion does not survive an NM restart (measured
+    /// 2026-12-20: an NM SIGSEGV re-adopted the identity vifs, and the next
+    /// retune's registration raced them into EBUSY and ended the run), so
+    /// every accounting tick re-asserts it for every vif that exists. A
+    /// refusal is a line in the log: the next tick tries again, and a
+    /// registration that meets the daemon retries too
+    /// ([`crate::identity::Backend::add`]).
+    pub fn reassert_nm_exclusion(&self) {
+        for name in self.daemon_adoptable_vifs() {
+            if let Err(e) = exclude_from_network_manager(&name, 1) {
+                eprintln!("NM re-exclusion of {name} failed: {e:#}");
             }
         }
     }
@@ -448,18 +476,42 @@ impl crate::identity::Backend for Monitor {
         }
         let idx = self.nl.new_interface(self.wiphy, &name, 2)?;
         self.identities[slot] = Some((idx, mac));
-        let result = (|| {
-            exclude_from_network_manager(&name)?;
-            std::thread::sleep(std::time::Duration::from_millis(250));
-            nl80211::link_down(&name)?;
-            self.nl.set_iftype(idx, 2)?;
-            nl80211::link_address(&name, &mac)?;
-            nl80211::link_up(&name)?;
-            if interface_mac(&name)? != mac || self.nl.iftype(idx)? != 2 {
-                bail!("identity changed during registration");
+        // A host wifi daemon's adoption races this registration: the daemon
+        // re-types and re-addresses the fresh station vif while it holds it,
+        // and the hold window answers EBUSY for the link_up (measured
+        // 2026-12-20: an NM restart re-adopted the identity vifs mid-retune,
+        // and the vif's link_up failed EBUSY once, ending the run). The
+        // exclusion is re-asserted and the whole sequence retried before the
+        // identity is refused; a registration that still meets the daemon
+        // loses the identity, not the run.
+        let result = 'register: {
+            for attempt in 1..=3 {
+                let r = (|| {
+                    exclude_from_network_manager(&name, 2)?;
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    nl80211::link_down(&name)?;
+                    self.nl.set_iftype(idx, 2)?;
+                    nl80211::link_address(&name, &mac)?;
+                    nl80211::link_up(&name)?;
+                    if interface_mac(&name)? != mac || self.nl.iftype(idx)? != 2 {
+                        bail!("identity changed during registration");
+                    }
+                    Ok(())
+                })();
+                match r {
+                    Ok(()) => break 'register Ok(()),
+                    Err(e) if attempt < 3 => {
+                        eprintln!(
+                            "{name}: identity registration refused (attempt {attempt}): \
+                             {e:#}; re-asserting the exclusion and retrying"
+                        );
+                        std::thread::sleep(std::time::Duration::from_millis(150));
+                    }
+                    Err(e) => break 'register Err(e),
+                }
             }
-            Ok(())
-        })();
+            unreachable!()
+        };
         if let Err(e) = result {
             self.nl.del_interface(idx)?;
             self.identities[slot] = None;
@@ -484,7 +536,10 @@ fn identity_name(monitor: &str, slot: usize) -> String {
 /// Only our temporary netdevs are excluded. File capabilities are not needed
 /// by nmcli: it uses the logged-in user's NetworkManager D-Bus permission.
 /// An installed, running manager that refuses exclusion makes setup fail.
-fn exclude_from_network_manager(name: &str) -> Result<()> {
+/// `wait_secs` bounds nmcli's wait for the manager: the creation paths give
+/// it room to settle; the per-tick re-assertion ([`Monitor::reassert_nm_exclusion`])
+/// does not stall the loop on a manager that is restarting.
+fn exclude_from_network_manager(name: &str, wait_secs: u8) -> Result<()> {
     use std::process::{Command, Stdio};
     let running = Command::new("nmcli")
         .args(["--wait", "2", "-t", "-f", "RUNNING", "general"])
@@ -497,13 +552,29 @@ fn exclude_from_network_manager(name: &str) -> Result<()> {
         _ => {}
     }
     if !Command::new("nmcli")
-        .args(["--wait", "2", "device", "set", name, "managed", "no"])
+        .args([
+            "--wait",
+            &wait_secs.to_string(),
+            "device",
+            "set",
+            name,
+            "managed",
+            "no",
+        ])
         .status()?
         .success()
     {
         bail!("NetworkManager refused to release {name}");
     }
     Ok(())
+}
+
+/// Whether any link in `e` carries the kernel's EBUSY: the errno a running vif
+/// or a daemon's hold answers for (a re-key, an identity registration, a pin).
+fn is_ebusy(e: &anyhow::Error) -> bool {
+    e.chain()
+        .filter_map(|c| c.downcast_ref::<std::io::Error>())
+        .any(|e| e.raw_os_error() == Some(libc::EBUSY))
 }
 
 impl Drop for Monitor {

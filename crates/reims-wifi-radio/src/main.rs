@@ -433,6 +433,13 @@ fn main() -> Result<()> {
                 Ok(false) => {}
                 Err(e) => eprintln!("anchor heal: {e:#}"),
             }
+            // NM's runtime exclusion does not survive an NM restart, and a
+            // re-adopted vif races the next retune's registration (measured
+            // 2026-12-20: an NM SIGSEGV re-adopted the identity vifs, and the
+            // retune that followed met EBUSY and ended the run). Re-assert it
+            // every tick for every vif that exists; a refusal is a line in
+            // the log, the next tick tries again.
+            monitor.reassert_nm_exclusion();
         }
         // A pending channel request, rate-limited and settled: the cycle takes ~0.2 s,
         // the latest request wins once nothing newer follows it for CHANNEL_SETTLE,
@@ -463,8 +470,15 @@ fn main() -> Result<()> {
                     }
                 }
                 Err(e) => {
-                    failed = Some(e.context("retune and identity replay"));
-                    break;
+                    // The comment above this block says it: a retune failure is
+                    // a line in the log, not the helper's life (measured
+                    // 2026-12-20: an EBUSY retune ended the run and took the
+                    // guest's radio down with it). The request stays pending so
+                    // the next tick retries it, rate-limited like a success;
+                    // until then the radio keeps the channel it holds.
+                    eprintln!("retune to channel {ch} failed: {e:#}");
+                    pending_channel = Some(ch);
+                    last_channel_set = Instant::now();
                 }
             }
         }
