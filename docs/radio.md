@@ -42,10 +42,11 @@ which descends from `d06718de7` (the fork's master at the time). The local
 `master` (`ca7d20a94`) is 93 commits behind `origin/master` and carries no
 radio work; it is the base everything below was measured against. The
 chain's own branch was renamed on Dec 19: `wifi-radio-spike` became
-`steelbrain/guest-radio`, the objective's own words; the narrative below
-keeps the name each branch carried when its work was recorded, and
-`bluetooth-host` is checked into the chain (it is an ancestor of the
-current tip — merging it is a no-op).
+`guest-radio`, the objective's own words, the `steelbrain/` prefix dropped
+so the superproject's branch carries the QEMU branch's name; the
+narrative below keeps the name each branch carried when its work was
+recorded, and `bluetooth-host` is checked into the chain (it is an
+ancestor of the current tip — merging it is a no-op).
 
 ```
 d06718de7 ─ bluetooth-host (0252a661e, Dec 12) ─ Wi-Fi chain (51 commits, Dec 13–15)
@@ -322,7 +323,7 @@ Not proven, or open:
 
 | what | where |
 |---|---|
-| this repository's branches | `bluetooth-host` (pushed to `fork/bluetooth-host`; an ancestor of the chain), the Wi-Fi chain on `steelbrain/guest-radio` (main checkout, clean, merged through `51ae0b474`; renamed from `wifi-radio-spike` on Dec 19) and `steelbrain/c6-scan` (worktree `~/.cache/reims-c6-scan`, dirty — its diff superseded by the merge), waypoints `steelbrain/awdl-action-pad` (worktree `~/.cache/reims-worktrees/awdl-pad`) and `steelbrain/awdl27`, `steelbrain/awdl-identity` (worktree `~/.cache/reims-awdl-identity`, merged; its QEMU checkout holds the uncommitted SSID isolation) |
+| this repository's branches | `bluetooth-host` (pushed to `fork/bluetooth-host`; an ancestor of the chain), the Wi-Fi chain on `guest-radio` (main checkout, clean, merged through `51ae0b474`; renamed from `wifi-radio-spike` on Dec 19, then `steelbrain/guest-radio` to `guest-radio` so both repositories' branches match, pushed to `fork/guest-radio`) and `steelbrain/c6-scan` (worktree `~/.cache/reims-c6-scan`, dirty — its diff superseded by the merge), waypoints `steelbrain/awdl-action-pad` (worktree `~/.cache/reims-worktrees/awdl-pad`) and `steelbrain/awdl27`, `steelbrain/awdl-identity` (worktree `~/.cache/reims-awdl-identity`, merged; its QEMU checkout holds the uncommitted SSID isolation) |
 | the guest kext source | `github.com/nplourde/AirportMtkWlan` (upstream v2.4.3 + `hal_pv`), locally `~/Source/AirportMtkWlan-upstream` (owner's reference, `reims-pv` @ `4cca6bf`) with worktrees `~/.cache/awdl-identity-guest` (`steelbrain/awdl-identity` @ `d5d568d`), `~/.cache/awdl-pv-swkey`, `~/.cache/mtk-c6-dwell` |
 | the vendored guest sets | `guest/prebuilt-wlan` (AirportMtkWlan + hal_pv; `sources.toml` records the build and every fix), `guest/prebuilt-bluetooth` (MtkBtGraft) |
 | QEMU | the `vendor/qemu` submodule, branch `guest-radio` (renamed from `usb-bt-hci` on Dec 19 and pushed to `nplourde/qemu-reims-vgpu`, so the tree's pin `bf6b0d4c70` resolves from the remote; the SSID-isolation experiment stays uncommitted and local) |

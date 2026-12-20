@@ -59,7 +59,7 @@ Standing rules this log inherits from [AGENTS.md](../AGENTS.md):
 | M7 | AirDrop transfer (Stage 3) | **not started** | — | gate: a completed transfer |
 | M8 | Continuity beyond Universal Clipboard | **partly done** — clipboard works | 2026-12-15 | boot + feature check |
 | M9 | iPhone Mirroring | **open** | — | gate: mirrored screen seen |
-| M10 | Integration: the branches land with their checks | **radio chain done** — merged on the radio chain (2026-12-19), every check it reaches green including the cold boot; the chain's branch is now `steelbrain/guest-radio` (renamed from `wifi-radio-spike`); master landing deferred | 2026-12-19 | AGENTS.md checks + cold boots |
+| M10 | Integration: the branches land with their checks | **radio chain done** — merged on the radio chain (2026-12-19), every check it reaches green including the cold boot; the chain's branch is now `guest-radio` (renamed from `wifi-radio-spike`; matching the QEMU branch's name); master landing deferred | 2026-12-19 | AGENTS.md checks + cold boots |
 
 ## Past work
 
@@ -156,7 +156,7 @@ file). The one Apple feature that works end to end today.
 
 ## Current work (in flight, 2026-12-19)
 
-### The radio chain merged (M10, landed 2026-12-19; branch `steelbrain/guest-radio`, then `wifi-radio-spike`)
+### The radio chain merged (M10, landed 2026-12-19; branch `guest-radio`, then `wifi-radio-spike`)
 
 The in-flight helper work was committed as a WIP snapshot (`dcd4d1906`:
 the TX anchor AP vif, the 900 ms channel settle, the stats line, the kext
@@ -183,15 +183,16 @@ back to the host on removal, and no `reims-vgpu: fatal` line. The
 narrative is in [radio.md](radio.md), "The merge of Dec 19".
 
 Two bookkeeping notes from Dec 19: the chain's branch was renamed from
-`wifi-radio-spike` to `steelbrain/guest-radio` — the objective's own
-words — and carries into the master landing; earlier narrative keeps the
-old name. And `bluetooth-host` was checked against the chain the same day:
+`wifi-radio-spike` to `guest-radio` — the objective's own words, and the
+name the QEMU branch carries, so both repositories match — and carries
+into the master landing; earlier narrative keeps the old name. And
+`bluetooth-host` was checked against the chain the same day:
 it is already an ancestor (62 commits behind the tip), so merging it is a
 no-op — its work has been in the chain since the Wi-Fi chain was built on
 it.
 
 The same day the work went to the fork, on the owner's ask: the chain
-pushed as `steelbrain/guest-radio` to `nplourde/reims-vgpu` (origin,
+pushed to `nplourde/reims-vgpu` (origin,
 `steelbrain/reims-vgpu`, refuses nplourde's pushes, so the fork is where
 the work lives until the master landing), and the QEMU work with it — the
 submodule's branch renamed from `usb-bt-hci` to `guest-radio` and pushed
