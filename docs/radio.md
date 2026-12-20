@@ -326,10 +326,54 @@ address" measured absent. One reads the table's blue one code below the
 pass's, the ledger's documented NVIDIA rounding. [lessons.md](lessons.md)
 records the trap.
 
-The merged tree's cold boot is owed: the boot script refuses to start
-while the identity run holds the host's only radio. The master landing —
-local `master` fast-forwards to the branch, the QEMU pin reconciles —
-stays its own step.
+### The merged tree's cold boot — Dec 19, after the sync
+
+The sync's owed boot ran the same evening. Ahead of it, the 19:30 run —
+a boot of the identity guest on the pre-merge artifacts, which predated
+the sync — was stopped on the owner's word, releasing the host's only
+radio (phy4, under wlo1) and leaving its logs as the comparison
+baseline, kept under `prev-1930/`.
+
+The boot script (`~/.cache/reims-mergeboot/boot-merged-tree.sh`)
+cold-booted the identity session's guest — reflink clones of its disks —
+on the merged tree's pieces. QEMU had to be rebuilt (`make && make
+qemu`): the standing binary predated the merge, and the merged
+`reims_vgpu.h` grew 362 lines, so the library QEMU links statically had
+to be the merged tree's; the rebuilt binary's build stamp reads
+`v11.1.0-4065-gbf6b0d4c70`, the chain's QEMU pin. The helper needed no
+rebuild — its workspace is the chain's own, zero diff from chain tip to
+merge — and the ROM's bytes were unchanged. The OpenCore clone's kext
+set was refreshed from the merged `guest/prebuilt` by the repo's
+`opencore-add-kexts.sh`: the merge rebuilt the three reims kexts,
+RgfxGate carrying the Metal bundle inside it, while the image's radio
+kexts, untouched by the merge, stayed.
+
+The boot, display on — `reims-vgpu: window shown: display 0`:
+
+- macOS 26.7.1 boots; all five kexts load (Graft, RgfxGate, MtkBtGraft,
+  AirportMtkWlan, ReimsGraphics); zero `reims-vgpu: fatal` lines across
+  the run's three logs;
+- `en1` active on the synthetic BSS at RSSI −30, SNR 65; `awdl0` up; the
+  helper relays both ways on ch 149 — rx 9661, tx 573, `dropped 0` —
+  follows the guest's own channel requests (hops to 44 and 6 and back
+  to 149) and answers its eleven identity requests;
+- the degradation profile is the baseline's `metal2vulkan-degrade-*`
+  set (25 of its 26 codes reached; the unreached one,
+  `device-rounded-resolve`, is a rounded resolve this run never
+  performed), plus 47 codes the merged library carries that the baseline
+  did not — runtime (`rt-*`, `heap-trim-*`, …) and decode counters,
+  none a failure or a death;
+- no AWDL peer was heard in the run's window (`cachedPeerCount:0`
+  throughout): the M6 gate's open territory, unchanged by the merge.
+
+The stop followed the established procedure — the ACPI power-down via
+QMP (accepted, ignored by the guest), SIGTERM after the 60 s grace, the
+helper's SIGTERM releasing the radio: phy4 back to wlo1 alone, every
+vif gone. The round's disk clones went with it; the logs stay
+(`~/.cache/reims-mergeboot/`).
+
+The master landing — local `master` fast-forwards to the branch, the
+QEMU pin reconciles — stays its own step.
 
 ## What is proven, and what is not
 

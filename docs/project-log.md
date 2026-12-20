@@ -228,7 +228,11 @@ is a property of this box's NVIDIA driver (620.85.02) or its root
 environment ([lessons.md](lessons.md) records them). The guest kext-set
 checks (`make -C guest test`) need a Mac and did not run here; the sync
 brought master's guest kext and bundle changes into the tree, so the
-merged tree's cold boot is owed before the landing.
+merged tree's cold boot was owed before the landing. It ran that evening
+on rebuilt artifacts and passed — window shown, all five kexts loaded,
+zero `reims-vgpu: fatal` lines, the radio relaying both ways with no
+drops; the record is in [radio.md](radio.md), "The merged tree's cold
+boot".
 
 ### What remains open
 
@@ -238,7 +242,6 @@ merged tree's cold boot is owed before the landing.
 | Guest kext branches not yet vendored: `reims-pv-swkey` (channel-6-only scans, bench), `steelbrain/c6-dwell` (drain pending PV RX before leaving each scan channel) | the kext repo's worktrees | written | guest build + boot |
 | Identity experiment's open gates: Stage 2 diagnosis (M6) | merged tree + HANDOFF.md | committed work, diagnosis pending | see M6 below |
 | Cleanup: the `steelbrain/c6-scan` worktree (its diff superseded by the merge) and the `steelbrain/radio-docs` worktree (redundant after the docs merge) | `~/.cache` | waits for the owner's cleanup | none |
-| Cold boot of the merged tree (the sync's owed verification) | `~/.cache/reims-mergeboot/boot-merged-tree.sh` | waits for the identity run to release the radio | the boot, no `reims-vgpu: fatal` |
 | Master landing: `origin/master` is merged into `guest-radio` (`209661a39`), so landing fast-forwards local `master` to the branch and reconciles the QEMU pin (the tree's `bf6b0d4c70` against master's `6770eb319`) | this repository | deferred by decision | the full check on the landing tree (the guest kext-set checks need a Mac) |
 
 ## Future work
