@@ -661,7 +661,10 @@ fn main() -> Result<()> {
                             if let Err(e) = c.send(&wire::identity_result(sequence, status)) {
                                 failed = Some(e.into());
                             }
-                            println!("identity request {sequence}: status {status}");
+                            println!(
+                                "identity request {sequence}: status {status}, active {:02x?}",
+                                identities.macs
+                            );
                         }
                         MsgType::TxFrames => {
                             let Some(frames) = wire::Frames::parse(&msg_buf[1..n]) else {
@@ -677,6 +680,11 @@ fn main() -> Result<()> {
                                         said_filter = true;
                                         eprintln!(
                                             "filtering guest frames the air is not the guest's for (first: {why:?}); not sent"
+                                        );
+                                        eprintln!(
+                                            "rejected TX header {:02x?}; registered identities {:02x?}",
+                                            &frame[..frame.len().min(24)],
+                                            identities.macs
                                         );
                                     }
                                     stats.tx_dropped += 1;
