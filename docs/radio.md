@@ -602,3 +602,31 @@ proof that the hardware sent or received no ACK: peer delivery and radio
 completion remain the next diagnostic, rather than a file-transfer or
 cryptographic-protocol change. `identity-handshake-build/peer-ping.txt`
 keeps the probe and counters.
+
+The hardened helper — a retune EBUSY is a line in the log, not the run's
+end, and the NM exclusion is re-asserted every tick — held ch 149 for over
+eleven minutes on the IdentityPV VM, anchored by an open AP (Security:
+None, -30 dBm, same room). The AWDL data plane verified up and stable
+across the round: `IPv6Enabled` and the queues enabled, `st=4 run=1` on
+the ring the whole window, window epochs advancing (158), and
+`DataLinkDowns` pinned at the cumulative 13 the earlier retune storm
+left. The guest's TX reached the air: the helper's `data from guest`
+count rose to 36 across the round, and the iPhone's broadcast vendor
+actions reached 847 — the guest kext's peer-candidate frame count matches
+the helper's air count exactly, so the relay delivers them.
+
+Guest AWDL unicast RX stayed zero, and a controlled `ping6 -c 6` to the
+peer's derived address `fe80::c8a4:deff:fe30:a24b` drew no reply and no
+NDP resolution — the same result the earlier three-packet probe to that
+address got. The EUI-64 address derived from the iPhone's randomized AWDL
+MAC remains an unconfirmed target, not a verdict on the data plane.
+
+The M6 asymmetry persists on this run: the guest tracks the iPhone
+(`ca:a4:de:30:a2:4b chan=149 arpa=1`) but `native=stale`,
+`PeerNameMatched=No` and `MIAirDropPTR=0`, so discovery is not yet
+bidirectional with a resolved name. Window timing jittered:
+`GapReanchors` rose from 2 to 18 and `RxWhileSyncOff` reached 945. M7
+transfer stays unverified, and its gate sits behind M6's: the next step
+is a fresh AirDrop attempt with this kext and the peer-delivery /
+radio-completion diagnosis, on a run where the guest resolves the
+iPhone's name.
