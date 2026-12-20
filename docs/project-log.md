@@ -42,9 +42,9 @@ Standing rules this log inherits from [AGENTS.md](../AGENTS.md):
 |---|---|
 | unit | a named test in `crates/reims-wifi-radio` (21 at the committed tip; its own workspace, built in the `bazzite45` container), or in the library workspace |
 | qtest | vendor/qemu's device tests (`tests/qtest/reims-wlan-pci-test.c`; 4 — radio, control, ap, identities; the identities test came with the identity bridge pin `bf6b0d4c70`, re-run green on the merged tree after its rebuild) |
-| guest suite | the kext repo's tests in the guest (47 Python tests at the last recorded pass, per the identity handoff; Ruby needs `RUBYOPT=-EUTF-8`) |
+| guest suite | the kext repo's tests in the guest (47 Python tests at the last recorded pass, per the identity-session archive below; Ruby needs `RUBYOPT=-EUTF-8`) |
 | boot | a cold VM on the host's radio, checked in the guest (`log show`, `ioreg` counters, `netstat -m`) and at the host's air |
-| measured | a number taken from a run and recorded (docs, the plan file, HANDOFF.md) |
+| measured | a number taken from a run and recorded (docs, the plan file, the identity-session archive below) |
 
 ## Milestones
 
@@ -240,7 +240,7 @@ boot".
 |---|---|---|---|
 | SSID isolation (`reims` → `RWLP-LAB`, `include/hw/net/reims-wlan-ap.h`) — the local experiment's own SSID, never pushed | the awdl-identity worktree's QEMU checkout | uncommitted, deliberate | none — local experiment |
 | Guest kext branches not yet vendored: `reims-pv-swkey` (channel-6-only scans, bench), `steelbrain/c6-dwell` (drain pending PV RX before leaving each scan channel) | the kext repo's worktrees | written | guest build + boot |
-| Identity experiment's open gates: Stage 2 diagnosis (M6) | merged tree + HANDOFF.md | committed work, diagnosis pending | see M6 below |
+| Identity experiment's open gates: Stage 2 diagnosis (M6) | merged tree + identity-session archive below | committed work, diagnosis pending | see M6 below |
 | Cleanup: the `steelbrain/c6-scan` worktree (its diff superseded by the merge) and the `steelbrain/radio-docs` worktree (redundant after the docs merge) | `~/.cache` | waits for the owner's cleanup | none |
 | Master landing: `origin/master` is merged into `guest-radio` (`209661a39`), so landing fast-forwards local `master` to the branch and reconciles the QEMU pin (the tree's `bf6b0d4c70` against master's `6770eb319`) | this repository | deferred by decision | the full check on the landing tree (the guest kext-set checks need a Mac) |
 
@@ -248,7 +248,7 @@ boot".
 
 ### M6 — Two-way AirDrop discovery (Stage 2)
 
-Tasks, in the order the handoff records them:
+Tasks, in the order the identity-session archive below records them:
 
 1. iPhone's AirDrop on "Everyone" (not Contacts Only); AirDrop open in the VM
    window and on the iPhone; watch whether the guest recognizes the iPhone's
@@ -283,7 +283,7 @@ Tasks: on a run that passes M6, watch `PeerBa*`, `RxDataUnicast`,
 transfer; then repeated bidirectional transfers.
 
 Gate: a small AirDrop transfer completed and measured, then repeated. The
-handoff's rule stands: require genuine service discovery, then a small
+identity session's rule stands: require genuine service discovery, then a small
 successful transfer, before declaring the original goal complete.
 
 ### M8 — Continuity beyond Universal Clipboard
@@ -338,3 +338,182 @@ Gate: every merge green on its tree, each guest cold-booted with the change.
 - **The identity experiment's constraints hold**: standard nl80211 netdevs
   only — no kernel modules, supplicants, associations, credentials or raw
   MCU commands; disposable guest overlays; the QEMU experiment stays local.
+
+## Identity-session archive — former HANDOFF.md
+
+Consolidated on Dec 19 from
+`~/.cache/reims-awdl-identity/HANDOFF.md`, so that untracked file can be
+deleted without losing any of its contents. The complete source follows
+verbatim in the block below, including its historical instructions and
+saved-state claims; it is a record, not a fresh verification or an override
+of today's host and repository rules.
+
+The current milestones, tasks and verification above take precedence:
+
+- The committed identity and QEMU work has since merged into `guest-radio`
+  and been pushed to the forks. Only the uncommitted local QEMU experiment
+  stays local; the archive's blanket no-push statements predate that decision.
+- The guest HEAD `d821864` is the archive's saved checkpoint; M5 above
+  records the later `d5d568d`. Recheck HEADs and deployment before resuming.
+- The SSID-isolation header is `include/hw/net/reims-wlan-ap.h`, not the
+  archive's `hw/net/reims-wlan-ap.c`; the local diff also touches
+  `hw/net/reims-wlan-pci.c` and `hw/net/trace-events`.
+- The identity run is stopped. The subsequent merged-tree cold boot passed
+  and its disposable clones were removed; logs remain under
+  `~/.cache/reims-mergeboot/`. Saved launch commands and counters below
+  describe the earlier identity session, not a currently running VM.
+- This host has no passwordless agent account. A sudo step that prompts for
+  a password stops and is reported; no password workaround is authorized.
+  Build host binaries in `bazzite45`, run them on the host, and recheck the
+  availability of scratch tools before using the saved commands.
+
+### Complete original handoff (historical)
+
+````markdown
+# AWDL identity / AirDrop handoff
+
+## Original goal
+
+Register independent station and AWDL MAC identities through guest kext →
+QEMU `reims-wlan-pci` → Linux radio helper / physical MT7921K, then demonstrate
+AirDrop discovery, synchronization, and transfer with a nearby real peer.
+
+## Progress
+
+- Identity plumbing and the standalone parked-scan channel fix are deployed.
+  Guest `awdl0` is up; standalone channel queries now succeed in parked S_SCAN.
+- Latest live observations (cold-restarted run on ch 149): sync enabled ~50 s
+  after boot, window tracking ~66 s, 32/32 window match (100%),
+  ActiveChannel=149; two real peers audible and fresh (`ca:a4:de:30:a2:4b`,
+  `0e:f0:fe:17:f3:df`, both arpa=1); guest MI requests climbing.
+- RX diagnostics are armed. Earlier `0xe00002d8` rejections were sync-off
+  refusals, not malformed-frame failures (seen again this run before sync).
+- Stage 1 (stable schedule tracking, ≥75% match) is MET on channel 149:
+  window tracking holds, a brief stale re-locks in ~1 s. The earlier
+  channel-6 run (4/10 matches, cycling collecting/low-agreement/stale) is
+  superseded by the approved standalone-149 experiment.
+- A regression collapsed an earlier 149 run: the guest infra-roamed onto the
+  real AP `RWLP-LAB` (two BSSIDs), bgscan stopped being deferred once the
+  window went stale, the radio hopped {6,44,149}, and AWDL died
+  (ActiveChannel=0, "no schedule", en1/awdl0 inactive). Recovery was a cold
+  restart (VM stop, helper relaunch on 149, VM start); the deployed kext
+  survived because it lives in `opencore.qcow2`'s ESP, not the guest overlay.
+- User-reported one-directional AirDrop discovery: the guest was visible on
+  the iPhone, the iPhone was not visible on the guest. Stage 2 (genuine
+  service discovery) is unresolved and needs a stable run to diagnose.
+- No successful AirDrop transfer yet (stage 3 not started). Local MI
+  diagnostics do not establish the remote peer's AirDrop visibility.
+- Crafted monitor injections were seen byte-intact by another local packet
+  socket. This supports host byte transparency but is NOT independent proof
+  of over-the-air delivery or hardware ACKs.
+- Zero-body action frames remain unexplained. Their station SA, broadcast
+  BSSID, and zero body differ from our AWDL builders. TX locking was inspected,
+  but neither source attribution nor memory-order correctness is proven.
+
+## Key decisions / constraints
+
+- QEMU experiment stays local; never upstream its device changes or push.
+- Standard nl80211 netdevs only: no new kernel modules, supplicants,
+  associations, credentials, or raw MCU commands.
+- Use disposable guest overlays, normal VM display (never headless), and keep
+  auto-login enabled. Build kexts with Xcode inside the Tahoe guest.
+- Preserve other worktrees and unrelated changes. Associated channel queries
+  must continue reporting the BSS channel.
+- Standalone channel 149 is approved and deployed: the user approved the
+  standalone-149 experiment, committed as `d821864` on `steelbrain/awdl-identity`
+  (3 files, +38/−30, all 12 `tests/awdl` pass). Not pushed. The associated
+  branch is untouched.
+
+## Modified files / saved work
+
+- Reims branch `steelbrain/awdl-identity`, last recorded HEAD `c891aa5ca`:
+  - `crates/reims-wifi-radio/src/main.rs`, `src/radio.rs`: helper identity/TX/RX
+    work; `--hide-infra` committed in `c891aa5ca` (21 tests, fmt/clippy passed).
+  - Prior watchdog removal: `5cae92752`.
+- `vendor/qemu/hw/net/reims-wlan-pci.c` and related local device work:
+  last recorded submodule commit `bf6b0d4c70`.
+  `vendor/qemu/hw/net/reims-wlan-ap.c` has deliberate uncommitted SSID isolation
+  (`reims` → `RWLP-LAB`). Current root status reports modified submodule.
+- Guest worktree `/home/nicolas/.cache/awdl-identity-guest`,
+  branch `steelbrain/awdl-identity`, last recorded HEAD `d821864`
+  (standalone-149 experiment; tree clean, not pushed). Earlier identity
+  commits: `f85fc2e`, `da189ce`, and the standalone parked-scan fix in
+  `SimpleMtkWlan/hal_pv/MtkPvRadio.cpp`.
+- Temporary tools:
+  `/tmp/opencode/airsniff/src/main.rs` (rebind-safe capture),
+  `/tmp/opencode/injtest/src/main.rs` (pattern injection).
+  Capability-bearing executables live under `~/.cache/{airsniff,injtest}/`.
+- Logs/tools: `/tmp/opencode/identity-radio.log`,
+  `airsniff-correlated.txt`, `inj-airsniff.txt`, `ringpull.py`,
+  `deploy-kext.sh`. Deployment payload: `/tmp/opencode/kext-awdl-fix/`.
+- Guest tests previously passed: 47 Python tests; Ruby needs
+  `RUBYOPT=-EUTF-8`. QEMU qtests previously 4/4.
+
+## Exact next steps
+
+1. Have the user set the iPhone's AirDrop to "Everyone" (not "Contacts Only")
+   and re-open AirDrop in the VM window and on the iPhone (SSH-launched UI does
+   not reach the logged-in GUI session). Then watch whether the guest starts
+   recognizing the iPhone's AirDrop PTR.
+2. Recheck both repositories' HEAD/status and live guest counters; do not
+   assume the saved state still holds. Guest SSH:
+   `ssh -p 2222 -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=no -i ~/.ssh/id_ed25519 nicolas@127.0.0.1`.
+   Query `ioreg -r -w0 -c MtkAWDLInterface`; read the ring with
+   `python3 /tmp/opencode/ringpull.py`. Preserve unfiltered snapshots.
+3. Diagnose the one-directional discovery asymmetry on the stable run: whether
+   the guest receives the iPhone's service advertisement and why name
+   resolution fails (`native=unnamed`, `PeerNameMatched=No`, `MIAirDrop=No`
+   despite a PTR decoded). Separate local MI service parsing from remote peer
+   advertisements. Correlate peer RX, actual helper channel, schedule epochs,
+   samples/matches, and state changes.
+4. If the infra-roam/channel-hop collapse recurs the moment AirDrop is opened,
+   investigate the guest scan/bgscan vs AWDL window conflict and land a fix as
+   its own commit with tests: `MtkPvRadio.cpp:1427` (`getAwdlChannel`),
+   `:1508` (announcement TX); `AirportMtkWlan/MtkAwdlInterface.cpp:900–1015`
+   (schedule/evidence), `:1036` (`refreshChannel` resets all learned peers on
+   channel change), `:1261–1355` (announcement and PTR gates). Avoid a
+   peer-following reset loop; preserve associated behavior.
+5. On transfer: watch `PeerBa*`, `RxDataUnicast`, `PeerTxSamples`,
+   `WindowAirDropPTRFirmwareSent` for a completed small transfer.
+6. Require genuine service discovery, then a small successful AirDrop transfer,
+   before declaring the original goal complete. Stable schedule tracking
+   (stage 1) is met on channel 149. Do not claim hardware ACK or
+   interoperability from local packet-socket capture.
+
+### Operational notes
+
+### OpenCode-specific instructions
+
+- Use the passwordless **agent account** for agent operations where available;
+  do not request or embed the owner's password. Confirm the account name and
+  connection details from the existing environment rather than guessing.
+- Always start IdentityPV with its normal graphical display. Never pass
+  `--headless`; SSH access is not a replacement for the guest window.
+- Keep the disposable guest's auto-login enabled. Ask the user to open AirDrop
+  in the VM window if SSH-launched UI does not reach the logged-in GUI session.
+- Run experiments only on disposable disk overlays/copies, never the original
+  guest disk. Start the radio helper before starting the VM.
+- Preserve the owner's work in `~/Source/AirportMtkWlan-upstream` (read-only
+  reference) and `~/.cache/reims-c6-scan`; do not reset or overwrite either.
+- Keep QEMU changes local, and never push unless explicitly asked.
+- Use `/tmp/opencode` for transient tools/logs and `~/.cache` for persistent
+  worktrees, builds, and capability-bearing executables.
+
+### Connection and lifecycle details
+
+- Guest `/private/tmp/awdl-src` is gone after reboot; recopy host sources.
+- Helper exits after client disconnect/idle. Restart helper before VM; socket:
+  `/run/user/1000/reims-wifi-identitytest.sock`.
+- Last helper invocation: `reims-wifi-radio --vm identitytest --channel 149 --no-ap --hide-infra`.
+- The deployed kext lives in `opencore.qcow2`'s ESP
+  (`/EFI/OC/Kexts/AirportMtkWlan.kext`), independent of the guest disk
+  overlay; a fresh overlay chained on `disk.pre-149.qcow2` preserves it.
+  `deploy-kext.sh` replaces the binary there (VM must be stopped).
+- Cold-restart recovery: stop the VM, SIGTERM the helper, relaunch the helper
+  on 149, then start the VM. Use when en1/awdl0 go inactive or the radio is
+  stuck off-channel.
+- VM launch:
+  `REIMS_CTL_QEMU="$HOME/.cache/reims-awdl-identity/build/qemu/qemu-system-x86_64" bash /tmp/opencode/identity-ctl start IdentityPV --extra-args '-device reims-wlan-pci,radio=/run/user/1000/reims-wifi-identitytest.sock'`.
+- Reapply `cap_net_admin,cap_net_raw+ep` after rebuilding helper; `/tmp` is
+  nosuid. Guest sudo requires a password.
+````
