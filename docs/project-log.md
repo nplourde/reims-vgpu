@@ -41,7 +41,7 @@ Standing rules this log inherits from [AGENTS.md](../AGENTS.md):
 | tag | what it is |
 |---|---|
 | unit | a named test in `crates/reims-wifi-radio` (21 at the committed tip; its own workspace, built in the `bazzite45` container), or in the library workspace |
-| qtest | vendor/qemu's device tests (`tests/qtest/reims-wlan-pci-test.c`; 4 — radio, control, ap, identities; the identities test came with the identity bridge pin `bf6b0d4c70`, recorded passing there, re-run on the merged tree owed after its rebuild) |
+| qtest | vendor/qemu's device tests (`tests/qtest/reims-wlan-pci-test.c`; 4 — radio, control, ap, identities; the identities test came with the identity bridge pin `bf6b0d4c70`, re-run green on the merged tree after its rebuild) |
 | guest suite | the kext repo's tests in the guest (47 Python tests at the last recorded pass, per the identity handoff; Ruby needs `RUBYOPT=-EUTF-8`) |
 | boot | a cold VM on the host's radio, checked in the guest (`log show`, `ioreg` counters, `netstat -m`) and at the host's air |
 | measured | a number taken from a run and recorded (docs, the plan file, HANDOFF.md) |
@@ -59,7 +59,7 @@ Standing rules this log inherits from [AGENTS.md](../AGENTS.md):
 | M7 | AirDrop transfer (Stage 3) | **not started** | — | gate: a completed transfer |
 | M8 | Continuity beyond Universal Clipboard | **partly done** — clipboard works | 2026-12-15 | boot + feature check |
 | M9 | iPhone Mirroring | **open** | — | gate: mirrored screen seen |
-| M10 | Integration: the branches land with their checks | **partly done** — the radio chain merged on `wifi-radio-spike` (2026-12-19); its checks in flight; master landing deferred | 2026-12-19 so far | AGENTS.md checks + cold boots |
+| M10 | Integration: the branches land with their checks | **radio chain done** — merged on `wifi-radio-spike` (2026-12-19), every check it reaches green including the cold boot; master landing deferred | 2026-12-19 | AGENTS.md checks + cold boots |
 
 ## Past work
 
@@ -170,16 +170,22 @@ snapshot's one unique piece: the TX-failure diagnostics (frame control,
 action category, hex dump). The QEMU pin moved to `bf6b0d4c70` (the local
 identity bridge); the main checkout's module store fetched it across.
 
-Verified on the merged tree: 21/21 helper-crate unit tests, `cargo
-fmt --check` and `cargo clippy --all-targets` clean. Owed: the QEMU
-rebuild at the new pin with its 4 qtests, and a cold boot. The narrative
-is in [radio.md](radio.md), "The merge of Dec 19".
+Verified on the merged tree, all of it green: 21/21 helper-crate unit
+tests, `cargo fmt --check` and `cargo clippy --all-targets` clean, the QEMU
+rebuild at the new pin with its 4 qtests, and the cold boot of `IdentityPV`
+(display on, auto-login, the identity run's disks as clones): macOS 26.7.1
+boots with every kext loaded, `en1` and `awdl0` active, the helper relaying
+both ways on ch 149 and following the guest's own channel requests, the
+kext's ring reaching window tracking with real peers audible and
+`MtkAwdlFollowingMaster = Yes`, Bluetooth hot-added over the merged
+`usb-bt-hci` taken by the guest as an external dongle (SRS_7922) and given
+back to the host on removal, and no `reims-vgpu: fatal` line. The
+narrative is in [radio.md](radio.md), "The merge of Dec 19".
 
 ### What remains open
 
 | task | where | state | verification still owed |
 |---|---|---|---|
-| The merged tree's checks: `make qemu` at `bf6b0d4c70`, the 4 qtests, a cold boot of `IdentityPV` — display on, auto-login, GPU held, no overlap with GPU work | main checkout | QEMU rebuild in flight | qtests green; a boot with no `reims-vgpu: fatal` line |
 | SSID isolation (`reims` → `RWLP-LAB`, `include/hw/net/reims-wlan-ap.h`) — the local experiment's own SSID, never pushed | the awdl-identity worktree's QEMU checkout | uncommitted, deliberate | none — local experiment |
 | Guest kext branches not yet vendored: `reims-pv-swkey` (channel-6-only scans, bench), `steelbrain/c6-dwell` (drain pending PV RX before leaving each scan channel) | the kext repo's worktrees | written | guest build + boot |
 | Identity experiment's open gates: Stage 2 diagnosis (M6) | merged tree + HANDOFF.md | committed work, diagnosis pending | see M6 below |
@@ -244,17 +250,18 @@ requires). Gate: the mirrored screen observed at the guest, never headless.
 Done 2026-12-19: the landing order — everything on the radio chain except
 `steelbrain/awdl-identity` was already an ancestor of `wifi-radio-spike`;
 the identity branch merged on top as `51ae0b474`, the QEMU experiment
-stays local-only (its device changes are never pushed). The checks it
-reaches: the helper crate's unit tests, clippy and rustfmt in its
-workspace (done, green); `make qemu` and the qtests plus a boot for the
-QEMU pin move (in flight); `make check-ctl` and `cargo xtask check` for
-anything reims-ctl or the library touches (the merge touches neither);
-the guest suite plus the prebuilt sets for a kext change (the vendored
-`4cca6bf` set needs a Mac for its checks). Windows tests never hold a
-merge. Boot each guest cold and fail on any `reims-vgpu: fatal` line.
+stays local-only (its device changes are never pushed). Every check the
+merge reaches is green: the helper crate's unit tests, clippy and rustfmt
+in its workspace; `make qemu` and the 4 qtests at the new pin; the cold
+boot with its display — recorded in [radio.md](radio.md) and the task
+table above. `make check-ctl` and `cargo xtask check` are not reached (the
+merge touches neither reims-ctl nor the library); the prebuilt kext sets'
+checks need a Mac. Windows tests never hold a merge. Boot each guest cold
+and fail on any `reims-vgpu: fatal` line.
 
-Remaining: the merged tree's qtests and cold boot; then the master
-landing as its own step — fast-forward local `master` to `origin/master`,
+Remaining: the owner's AirDrop-send attempt on this VM (its next step, the
+guest rebooted — its disks are intact); then the master landing
+as its own step — fast-forward local `master` to `origin/master`,
 a real merge of the chain, the full checks on the landing tree (the guest
 kext-set checks need a Mac).
 

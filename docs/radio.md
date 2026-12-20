@@ -211,8 +211,54 @@ pin is `bf6b0d4c70` (the local PV AWDL identity bridge); the main
 checkout's module store fetched it across and checked it out.
 
 Verified on the merged tree: the helper crate's 21 unit tests green,
-`cargo fmt --check` and `cargo clippy --all-targets` clean. Owed: the QEMU
-rebuild at the new pin with its 4 qtests, and a cold boot.
+`cargo fmt --check` and `cargo clippy --all-targets` clean, the QEMU
+rebuild at `bf6b0d4c70` with its 4 qtests green, and the cold boot clean
+(below).
+
+### The verification boot of Dec 19
+
+The merged tree's own pieces — the `build/qemu` QEMU at the new pin, the
+merged tree's `ReimsGraphics.rom`, the merged helper — cold-booted the
+identity session's guest (reflink clones of its disks; the boot script lives
+at `~/.cache/reims-mergeboot/boot-merged-tree.sh`). The live identity run
+had to yield the radio — it is the host's only one: its VM took an ACPI
+power-down (macOS ignored it; SIGTERM after a 60 s grace), its helper
+released the radio on SIGTERM, and every leftover vif went with it.
+
+The boot, display on — `reims-vgpu: window shown: display 0` even under
+`-display none`, the library opening its own window per display:
+
+- macOS 26.7.1 (25G241) boots; every kext loads (Graft, RgfxGate,
+  ReimsGraphics, MtkBtGraft, AirportMtkWlan); no `reims-vgpu: fatal` line
+  in the run's log;
+- `en1` and `awdl0` both active; the helper relays both ways on ch 149
+  (rx and tx climbing, `dropped 0`) and follows the guest's own channel
+  requests — a scan hop to 6 and back was followed, the settle keeping the
+  radio from chasing every TBTT (the `awdl0` ifa status field later reads
+  `inactive` while the cluster holds — the ring's `lk=4` and `ioreg`'s
+  `FollowingMaster` are the measure, not that field);
+- the snapshot's TX anchor carried the guest's frames (the helper's tx
+  climbing, the guest's `TxAttempts` climbing) with no refused-frame
+  diagnostics in the helper's log;
+- the kext's ring reaches window tracking ~82 s after boot, samples locked
+  on 149 (`ch=149 ok=1 ... lk=4`), and hears real peers over the air
+  (action RX at rssi −45, 73 of 256 candidates submitted);
+  `MtkAwdlFollowingMaster = Yes`, the guest's MI requests climbing — the
+  identity session's healthy profile, reproduced on the merged tree;
+- Bluetooth, hot-added the way `reims-ctl` does it (the host adapter's
+  usbfs file through QMP `getfd`, then `device_add usb-bt-hci`): the guest
+  enumerated it (MediaTek Inc. Wireless_Device, 13D3:3568) and bluetoothd,
+  with MtkBtGraft loaded, took it as an external dongle — State: On,
+  Chipset: SRS_7922, the host adapter's own address and firmware revision
+  (HCI Revision:2411), scanning a paired iPhone already; `device_del`
+  gave the adapter back to btusb and `hci0` came back on the host. The
+  Dec 12 profile, reproduced on the merged tree.
+
+Two host facts the boot script now carries: the repo tree's filesystem is
+nosuid, so the kernel ignores file capabilities there at exec — the helper
+runs from a copy under `~/.cache`, setcap'ed where they take; and the
+guest's `disk.qcow2` is an overlay on `disk.pre-149.qcow2` by relative
+path — the two clone together or the VM refuses to start.
 
 What stays uncommitted, deliberately:
 
