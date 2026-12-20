@@ -507,3 +507,68 @@ Not proven, or open:
 6. Require genuine service discovery, then a small successful AirDrop
    transfer, before declaring the goal complete. Never claim hardware ACK or
    interoperability from local packet-socket capture.
+
+## Dec 20 — the transfer's missing guest identity
+
+The owner observed the VM on the iPhone and the iPhone in the VM, with the
+VM briefly disappearing and reappearing on the phone. This is two-way
+discovery observed, not yet a stable discovery or successful transfer.
+After the transfer tap the guest had queued 46 IPv6 unicasts, received zero
+unicast data frames, and recorded no block-ack setup request.
+
+The immediate outbound blocker is measured at the guest/helper boundary.
+The guest's AWDL address was `b2:32:c7:e7:78:b2`; the helper rejected an
+action frame with that transmitter while its registered identities were
+`[Some(02:87:fa:f1:64:2a), None]`. QEMU's AWDL staging, enable and request
+sequence registers were all zero. The guest nevertheless reported
+`MtkAwdlDevActive=Yes`.
+
+The loaded kext UUID, `E90885E5-9E95-3E09-857F-6115DE73395C`, matches the
+committed `guest/prebuilt-wlan` binary. Reading that binary's
+`MtkPvRadio::setAwdlMacAddress` shows a local-state-only implementation,
+not the newer source's register writes and helper acknowledgement. Thus
+the source's identity implementation was not what this boot ran. The
+identity fix must be built and deployed before treating a missing peer
+response or the synthetic-BSSID data gates as the transfer's first blocker.
+Evidence is kept locally under
+`~/.cache/awdl-identity-vm/airdrop-evidence-1220/identity-blocker`.
+
+The experiment launcher is
+`~/.cache/awdl-identity-vm/restart-identitypv.sh`. It starts the diagnostic
+helper, uses the archived QEMU binary with a checked hash and an explicit
+ROM directory, attaches Bluetooth after guest startup, and checks guest
+Bluetooth state, address and loaded firmware. Capturing QEMU's command
+line alone missed dynamically attached Bluetooth; using a mutable build
+path also failed to preserve the experiment's binary. An AWDL identity
+mismatch is logged separately and keeps the VM alive for diagnosis,
+rather than tearing down an interactive discovery test at a startup
+deadline.
+
+The experiment's replacement kext was then built from the clean guest
+source at `d5d568d`, with `AWDL=1 AIRPORT_OS=tahoe`, on the guest's Xcode
+26.5 (17F42). All `tests/awdl/test-*.py` passed; the fresh source archive
+needed its `build/` directory created before the MCU-timeout test could
+make its temporary directory. The built UUID is
+`B5E190D3-7B69-3918-B29F-583DCA93FAF3`, SHA256
+`bfca142732b6eeaf110ad71dfe1ec73fa0282f00a21f2b6e6bc78b8bdd405725`.
+Its disassembly contains the identity register writes and acknowledgement
+reads missing from the old prebuilt. An extracted-function test also
+passed invalid-address/capability refusal, pending and successful enable,
+MAC rotation, disable, stale-sequence refusal and failed-acknowledgement
+refusal. This is a host-side model test, not a hardware rotation proof.
+
+After backing up `opencore.qcow2` as
+`opencore.pre-identity-handshake-1220.qcow2`, `opencore-add-kexts.sh`
+replaced only AirportMtkWlan in a new image; `qemu-img check` passed before
+installation. The cold boot loaded the new UUID and Bluetooth came on.
+The helper registered AWDL `12:eb:c4:6f:5b:84` in its second slot and
+created `reimsiden258ci1` with that address, matching guest `awdl0`.
+Startup exercised disable/re-enable (requests 16, 17 and 18 went from
+enabled to empty to enabled, each status 0). The observed helper stats
+then had `tx 234 dropped 0`, unlike the old kext's increasing transmitter
+refusals. These verify registration, not peer delivery or a completed
+transfer. The guest's sync state still changes during startup; a fresh
+AirDrop attempt with this kext is the next gate. Build, tests, disassembly
+and boot evidence are under the local `identity-handshake-build` directory
+beside `identity-blocker`. This deployment changes the experiment's
+OpenCore image, not the committed prebuilt set.

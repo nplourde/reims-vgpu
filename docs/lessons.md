@@ -266,6 +266,20 @@ one. A new trap found the same way goes here.
 
 ## Paravirtual Wi-Fi
 
+- The deployed kext, not the source checkout, decides whether the guest
+  registers its AWDL identity. On Dec 20 the loaded AirportMtkWlan UUID
+  `E90885E5-9E95-3E09-857F-6115DE73395C` matched `guest/prebuilt-wlan`,
+  whose `setAwdlMacAddress` only copied the address into local state and
+  returned success. The newer guest source programmed the identity
+  registers and waited for the helper's acknowledgement, but was not the
+  binary running. The guest reported `MtkAwdlDevActive=Yes` while QEMU's
+  AWDL request sequence remained zero and the helper's AWDL slot was empty;
+  the helper rejected action frames from the guest's real `awdl0` address.
+  To spot the next one: match the loaded UUID to the deployed binary,
+  inspect that binary's implementation, and compare guest state with the
+  device's sequence and the helper's registered addresses before diagnosing
+  peer setup or changing a frame filter. A successful identity reply at
+  helper startup can acknowledge a disabled slot, not an enabled address.
 - A monitor's directed receive delivery is not proof that the radio acknowledges
   the destination. On the MT7921K, rekeying the monitor changed directed action
   delivery from 0/5 to 5/5 while the sender still reported 0/5 completions.

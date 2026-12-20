@@ -55,8 +55,8 @@ Standing rules this log inherits from [AGENTS.md](../AGENTS.md):
 | M3 | Wi-Fi infrastructure: join, lease, internet | **done** | 2026-12-15 | unit + qtest + boot |
 | M4 | AWDL plumbing: the kext answers, the ring, data to `awdl0` | **done** | 2026-12-15 | unit + qtest + boot |
 | M5 | AWDL schedule tracking (Stage 1) | **met on channel 149** | 2026-12-18 | measured, in a boot |
-| M6 | Two-way AirDrop discovery (Stage 2) | **open** — one-directional | — | gate: both sides, stable run |
-| M7 | AirDrop transfer (Stage 3) | **not started** | — | gate: a completed transfer |
+| M6 | Two-way AirDrop discovery (Stage 2) | **open** — both directions observed Dec 20, stability not verified | — | gate: both sides, stable run |
+| M7 | AirDrop transfer (Stage 3) | **in progress** — rebuilt experiment kext registers AWDL identity; transfer still unverified | — | gate: a completed transfer |
 | M8 | Continuity beyond Universal Clipboard | **partly done** — clipboard works | 2026-12-15 | boot + feature check; re-proven both ways 2026-12-20 |
 | M9 | iPhone Mirroring | **open** | — | gate: mirrored screen seen |
 | M10 | Integration: the branches land with their checks | **radio chain done** — merged on the radio chain (2026-12-19), every check it reaches green including the cold boot; the chain's branch is now `guest-radio` (renamed from `wifi-radio-spike`; matching the QEMU branch's name); master landing deferred | 2026-12-19 | AGENTS.md checks + cold boots |
