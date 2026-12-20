@@ -45,6 +45,9 @@
 //! rotating or removing one left the other at 5/5. Monitor rekey alone
 //! delivered unicast but completed 0/5: receive delivery is not ACK evidence.
 //! The identities are replayed after channel recreation, before traffic resumes.
+//! Measured 2026-12-20: an EBUSY recreating the second identity left only the
+//! station live. Rollback must replay the pre-retune MACs, not that partial
+//! live list, or the guest's still-registered AWDL address disappears.
 
 use crate::nl80211::{self, IFTYPE_AP, IFTYPE_MONITOR};
 use anyhow::{Context, Result, bail};
@@ -154,7 +157,7 @@ impl Monitor {
         // Always recreate, never skip a same-channel set: a fresh vif lands on the
         // phy's default channel, which is not necessarily the requested one. A failure
         // part way through leaves no vif of ours behind for the next start to find.
-        if let Err(e) = me.recreate(channel) {
+        if let Err(e) = me.recreate(channel, [None; 2]) {
             me.release();
             return Err(e);
         }
@@ -170,22 +173,13 @@ impl Monitor {
     /// error says the move did not happen. [`Self::channel`] is always where the radio is.
     pub fn set_channel(&mut self, channel: u16) -> Result<()> {
         let before = self.channel;
-        let Err(e) = self.recreate(channel) else {
-            return Ok(());
-        };
-        if before != 0 && before != channel {
-            self.recreate(before).with_context(|| {
-                format!(
-                    "move to channel {channel} failed ({e:#}), and so did the return to {before}"
-                )
-            })?;
-            return Err(e.context(format!("stayed on channel {before}")));
-        }
-        Err(e)
+        let identities = self.identities.map(|entry| entry.map(|(_, mac)| mac));
+        retune(before, channel, identities, |target, desired| {
+            self.recreate(target, desired)
+        })
     }
 
-    fn recreate(&mut self, channel: u16) -> Result<()> {
-        let identities = self.identities;
+    fn recreate(&mut self, channel: u16, identities: [Option<[u8; 6]>; 2]) -> Result<()> {
         for slot in (0..2).rev() {
             crate::identity::Backend::remove(self, slot)?;
         }
@@ -212,7 +206,7 @@ impl Monitor {
         self.ifindex = self
             .nl
             .new_interface(self.wiphy, &self.name, IFTYPE_MONITOR)?;
-        if let Some((_, station)) = identities[0] {
+        if let Some(station) = identities[0] {
             nl80211::link_address(&self.name, &station)?;
         }
         nl80211::link_up(&self.name).context("bring the monitor up")?;
@@ -261,7 +255,7 @@ impl Monitor {
         self.frame_sock =
             frame_socket(self.ifindex).with_context(|| format!("frame socket on {}", self.name))?;
         for (slot, identity) in identities.iter().enumerate() {
-            if let Some((_, mac)) = identity {
+            if let Some(mac) = identity {
                 crate::identity::Backend::add(self, slot, *mac)?;
             }
         }
@@ -977,8 +971,95 @@ fn in_use(state: &str) -> bool {
     state.starts_with("connected") || state.starts_with("connecting")
 }
 
+/// A failed recreation can leave only some identities live. Both attempts
+/// receive the original desired MACs, even for a same-channel recovery.
+fn retune(
+    before: u16,
+    channel: u16,
+    identities: [Option<[u8; 6]>; 2],
+    mut recreate: impl FnMut(u16, [Option<[u8; 6]>; 2]) -> Result<()>,
+) -> Result<()> {
+    let Err(e) = recreate(channel, identities) else {
+        return Ok(());
+    };
+    if before != 0 {
+        recreate(before, identities).with_context(|| {
+            format!("move to channel {channel} failed ({e:#}), and so did the return to {before}")
+        })?;
+        return Err(e.context(format!("stayed on channel {before}")));
+    }
+    Err(e)
+}
+
 #[cfg(test)]
 mod channel_tests {
+    use super::*;
+
+    #[test]
+    fn failed_retune_restores_both_identities_from_before_the_teardown() {
+        let desired = [Some([2, 1, 2, 3, 4, 5]), Some([2, 1, 2, 3, 4, 6])];
+        for failed_slot in 0..2 {
+            for target in [44, 149] {
+                let mut live = desired;
+                let mut calls = Vec::new();
+                let error = retune(149, target, desired, |channel, identities| {
+                    calls.push((channel, identities));
+                    live = [None; 2];
+                    for slot in 0..2 {
+                        if calls.len() == 1 && slot == failed_slot {
+                            bail!("injected identity {slot} EBUSY");
+                        }
+                        live[slot] = identities[slot];
+                    }
+                    Ok(())
+                })
+                .unwrap_err();
+                assert_eq!(calls, vec![(target, desired), (149, desired)]);
+                assert_eq!(live, desired);
+                assert!(error.to_string().contains("stayed on channel 149"));
+            }
+        }
+    }
+
+    #[test]
+    fn successful_retune_replays_disabled_and_enabled_identity_slots() {
+        for desired in [
+            [None, None],
+            [Some([2, 1, 2, 3, 4, 5]), None],
+            [None, Some([2, 1, 2, 3, 4, 6])],
+        ] {
+            let mut calls = Vec::new();
+            retune(149, 44, desired, |channel, identities| {
+                calls.push((channel, identities));
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(calls, vec![(44, desired)]);
+        }
+    }
+
+    #[test]
+    fn failed_return_is_reported_and_initial_setup_has_no_return_channel() {
+        let mut calls = Vec::new();
+        let error = retune(149, 44, [None; 2], |channel, _| {
+            calls.push(channel);
+            bail!("injected");
+        })
+        .unwrap_err();
+        assert_eq!(calls, vec![44, 149]);
+        assert!(error.to_string().contains("and so did the return to 149"));
+
+        calls.clear();
+        assert!(
+            retune(0, 149, [None; 2], |channel, _| {
+                calls.push(channel);
+                bail!("injected");
+            })
+            .is_err()
+        );
+        assert_eq!(calls, vec![149]);
+    }
+
     #[test]
     fn frequency_follows_the_channel() {
         assert_eq!(super::chan_to_freq(149), 5745);

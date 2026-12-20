@@ -295,6 +295,17 @@ one. A new trap found the same way goes here.
   address and the physical registered context after a WCL address change;
   trace the shim's actual destination instead of inferring it from its name.
 
+- A retune's rollback restores the original identities, not its partial live
+  list. On Dec 20, the MT7921K refused bringing up the AWDL identity during
+  a move from 44 to 149 with EBUSY. Recreating 44 then saved the station-only
+  live list, so later successful moves to 149 kept no AWDL identity while
+  the guest still believed it registered. To spot the next one: after a
+  recovered retune error, compare both guest addresses with the managed
+  interfaces in `iw dev`, not only the monitor's channel. Snapshot desired
+  MACs before teardown and pass that same snapshot to both attempts;
+  `failed_retune_restores_both_identities_from_before_the_teardown` injects
+  failure at each identity and covers same-channel recovery too.
+
 ## Reims OS
 
 - Plymouth draws text, not the splash, when the kernel has a serial console. Reims OS's live ISO boots with `console=ttyS0,115200 console=tty0`, so that check-iso and the proof VMs read its serial log. Plymouth sees the serial console and forces its details (text) mode on every display, so the screen showed boot text where the splash should be, while systemd still logged "Started Show Plymouth Boot Screen" and the theme was in the initramfs. The installed system, with no serial console, showed the splash, which hid the cause. The fix is `plymouth.ignore-serial-consoles` on the same command line. To spot it: a splash that shows on one image and not on another that has `console=ttyS0`. The unit's start and the theme in the initramfs say nothing about what the screen shows; only a screendump does.
