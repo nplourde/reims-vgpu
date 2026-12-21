@@ -665,13 +665,17 @@ follows the phone as master — and is not a bug on its own.
 **The blocker is the data link, not announcement TX.** At 21:54 EST,
 sync requested and the advertisement climbing: `IPv6UnicastQueued=239`,
 `IPv6UnicastFirmwareSent=0`; `DataLinkDownReason="sync disabled"`,
-`DataPauses=1` and `DataLinkDowns=6` frozen although sync is back on —
-the data link never recovered after sync was re-enabled, and the
-guest's queued unicasts cannot leave. The window never settles into
-Eligible: `WindowState` oscillates "window tracking" ↔ "collecting
-samples" (`windowEvidence.samples < 8`), `WindowDeferred` climbs (13,600
-at 21:54), and the channel mismatch stands — `MasterChannel=6`,
-`FollowingMaster=Yes`, `ActiveChannel=149`.
+`DataPauses=1` and `DataLinkDowns=6` frozen although sync is back on.
+The window never settles into Eligible: `WindowState` oscillates
+"window tracking" ↔ "collecting samples" (`windowEvidence.samples < 8`),
+`WindowDeferred` climbs (13,600 at 21:54), and the channel mismatch
+stands — `MasterChannel=6`, `FollowingMaster=Yes`, `ActiveChannel=149`.
+
+*Corrected in "Dec 20, late night": the data link had recovered.
+`IPv6UnicastFirmwareSent` reads 0 always — the PV radio makes no TX
+completion reports — and `DataLinkDowns` climbs with every idle sync-off
+cycle; the phone's frozen ACKs were the guest's AWDL identity stuck
+cleared at the radio, not a stalled link.*
 
 The probes separated the phone's identities decisively: `da:ec:c1:0e:7a:7f`
 answers ACKs 85/90 at 0.4–1.5 ms; `ca:a4:de:30:a2:4b` answers 0/90 —
@@ -693,3 +697,86 @@ transfer gate sits behind both. The open threads: why the data link
 does not resume after sync (`syncIPv6State`, `MtkAwdlInterface.cpp`
 ~1567), the identity flap (the guest's AWDL MAC answers some identity
 requests and `None` others), and the Waiting-vs-Eligible window gate.
+
+## Dec 20, late night — the identity flap, confirmed
+
+The data path was never the blocker. With the guest awake and sync on,
+the ring drains to completion (`SkywalkAccepted` = `RadioQueued` = 512,
+no pause latched), and the phone ACKed 153 frames in lockstep — then
+froze while the guest's data kept climbing. `MtkAwdlDataLinkDowns` had
+been climbing all along (7 → 8 in four minutes, 9 by the stop), reason
+"sync disabled": the stack cycles AWDL sync off and on with idle, and
+each cycle re-registers the guest's identity through
+`syncHardwareMac`.
+
+The trace found the desync there. The PV radio's `setAwdlMacAddress`
+is submit-once, poll-on-next-call: a fresh submit writes the kick —
+the helper's identity set updates at kick time — and returns
+`NotReady`; `Success` only when the state already matches or a pending
+request polled and confirmed. The disable path cleared its bookkeeping
+only on `Success`, so a submitted disable left `hardwareMacActive`
+true and `appliedHardwareMac` at the wanted MAC, and the enable path's
+early return on that stale bookkeeping never resubmitted: the helper's
+identity stuck cleared while the interface believed it registered, and
+the host's air filter dropped every guest frame until the next disable
+cycle. The measured window: 1819 lines of helper log with guest TX
+gone and no KICK lines in it.
+
+The fix (kext `0dd5a4e`, the kext repo's `steelbrain/awdl-identity`,
+unpushed) makes the identity follow the channel, not the data plane:
+sync-off windows no longer clear it — announcements stay gated by the
+stack's sync flag and data by `ipv6Enabled`, so a registered identity
+across a sync-off window transmits nothing — and the disable path
+clears its bookkeeping on every return but `Success`, symmetric with
+the enable path, so an enable arriving before the confirmation
+resubmits instead of early-returning. Both parts are needed: either
+alone leaves the flap or the channel-loss desync.
+`tests/awdl/test-identity-registration.py` extracts `syncHardwareMac`
+and the radio's `setAwdlMacAddress` against a fake helper that takes
+the kick at submit: the identity stays registered across eight sync
+cycles, a channel-loss disable clears bookkeeping at once, and the
+enable after it resubmits. The old code fails the rig's invariant at
+the measured stuck state.
+
+Built in the guest's tree, deployed to IdentityPV's OpenCore image
+(binary `cb4d95eb…`, backup
+`opencore.pre-identity-sticky-0dd5a4e.qcow2`) and restarted through
+the one launcher. The live retest confirms the fix: the restarted
+guest, with a fresh identity `c6:aa:a0:ec:24:3a`, registered once at
+boot and was never cleared — the old round's log showed 10 Some / 9
+None-cleared after registration over 23 requests, the new round holds
+its registration with `MtkAwdlDataLinkDowns` at 0 (the old kext reached
+9) and the helper's air filter dropping nothing (`dropped 0`) while
+the phone's action frames climb on channel 149. A 15-minute sampler
+(22:48–23:03 EST, every 20 s) found the identity registered and
+`DataLinkDowns` at 0 in all 45 samples. Of the evening's open
+threads: the data link's non-recovery is retracted — it had recovered;
+the identity flap is confirmed, fixed and verified; the
+Waiting-vs-Eligible window gate stays open.
+
+**Discovery is gated by Bluetooth, and the phone lists the guest
+without any data reaching it.** The guest's sharingd starts its AirDrop
+Bonjour server only when it hears a sender's AirDrop BLE advertisement
+("Found BLE device", "Device in everyone mode", "Starting AirDrop
+Bonjour Server") and stops it when that goes away — measured: boot at
+22:46:17, first start 22:49:41, stop 22:57:20, restart 22:59:07 with the
+phone's picker open. The phone listed the guest about 45 s after that
+restart. This is the delay after each boot: the guest advertises
+AirDrop on AWDL only once its Bluetooth is up and has heard the phone's
+picker. The guest's `RxDataUnicast` stayed 0 throughout (multicast 3 →
+4), so the listing needs no phone → guest unicast.
+
+**The transfer still waits, and no unicast crosses in either
+direction.** A send from the phone to the listed guest stayed at
+"Waiting…" with no notification in the guest: the helper's monitor saw
+no frame addressed to the guest and no ACK to it, and `RxDataUnicast`
+stayed 0. The guest's own unicast (104 frames, a TCP/IPv6 segment among
+them) went to `ca:a4:de:30:a2:4b`, a second, unrelated iPhone nearby in
+Everyone mode — not the owner's phone, which is `da:ec:c1:0e:7a:7f`. The
+evening's read of `ca:a4…` as the owner's phone's dead identity was
+wrong: it is that other phone, and it never ACKs the guest either. With
+announcements and a little multicast arriving from both phones and no
+unicast either way with either phone, the window gate — the phones not
+taking the guest as available when they would transmit, and the
+guest's unicast not landing in theirs — is the leading suspect for
+M7. No probes go to the unrelated phone.

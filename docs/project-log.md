@@ -266,14 +266,60 @@ resolved names is still open.
 
 Three findings shape the next step. Idle turns sync off and `caffeinate
 -dimsu` restores it — keeping the guest awake is a test condition, not a
-workaround. The decisive blocker is the data link: 239 IPv6 unicasts
-queued, none sent to firmware, `DataLinkDownReason` frozen at "sync
-disabled" although sync is requested — the link never recovered after
-sync was re-enabled. And the window never settles into Eligible
-("window tracking" ↔ "collecting samples", `WindowDeferred` climbing),
-with `MasterChannel=6` against `ActiveChannel=149`. The narrative and
+workaround. The evening read the decisive blocker as the data link —
+239 IPv6 unicasts queued, none sent to firmware, `DataLinkDownReason`
+frozen at "sync disabled" although sync is requested — and the window
+never settles into Eligible ("window tracking" ↔ "collecting samples",
+`WindowDeferred` climbing), with `MasterChannel=6` against
+`ActiveChannel=149`. The data-link half was corrected the same night
+(see below): the link had recovered; the phone's frozen ACKs were the
+guest's AWDL identity stuck cleared at the radio. The narrative and
 the probe evidence are in [radio.md](radio.md), "Dec 20, evening — the
-guest is on the air; the data link is the blocker".
+guest is on the air; the data link is the blocker", and "Dec 20, late
+night — the identity flap, confirmed".
+
+### The identity flap, fixed (Dec 20 late night, the kext repo)
+
+The evening's "link never recovered" read was wrong. The data path was
+proven healthy in the same trace — the ring drains to completion
+(`SkywalkAccepted` = `RadioQueued` = 512, no pause latched), and the
+phone ACKed 153 frames in lockstep before freezing — and the trace
+found the real cause in `syncHardwareMac`: the PV radio's
+`setAwdlMacAddress` is submit-once / poll-on-next-call, a submitted
+disable returns `NotReady` with the helper's identity kick already
+written, and the disable path cleared its bookkeeping only on
+`Success`. The stale "still active" record let the next enable
+early-return without resubmitting: the identity stuck cleared at the
+radio while the interface believed it registered, and the host's air
+filter dropped every guest frame until the next disable cycle. The
+stack's idle sync cycles flapped the identity every cycle — measured:
+`MtkAwdlDataLinkDowns` 7 → 8 in four minutes, a 1819-line silent
+window, the phone's ACKs frozen while the guest's data climbed.
+
+Fixed in kext `0dd5a4e` (the kext repo's `steelbrain/awdl-identity`,
+unpushed): the identity now follows the channel, not the data plane,
+and the disable path clears its bookkeeping on every return but
+`Success`. `tests/awdl/test-identity-registration.py` pins the
+identity across sync cycles and the stuck state's regression — the old
+code fails the rig's invariant at the measured stuck state. Built in
+the guest's tree, deployed to IdentityPV's OpenCore image (binary
+`cb4d95eb…`, backup `opencore.pre-identity-sticky-0dd5a4e.qcow2`) and
+restarted through `restart-identitypv.sh`. The live retest confirms:
+the restarted guest registered its fresh identity once and was never
+cleared — 1 Some / 0 None after registration, where the old round
+showed 10 Some / 9 None over 23 requests — with `MtkAwdlDataLinkDowns`
+at 0 (the old kext reached 9) and the helper's air filter dropping
+nothing; a 15-minute sampler found it registered in all 45 samples.
+
+The retest also timed discovery: the guest's sharingd starts its AirDrop
+Bonjour server only on hearing the phone's AirDrop BLE advertisement, so
+after each boot the guest appears on the phone only once its Bluetooth
+is up and the phone's picker is open — about 45 s after the trigger,
+with no phone → guest unicast needed. The M7 send still stayed at
+"Waiting…": no unicast crossed in either direction, and the guest's own
+unicast went to `ca:a4:de:30:a2:4b`, an unrelated iPhone nearby (the
+evening's "dead identity" of the owner's phone, misread). The window gate
+is the leading suspect ([radio.md](radio.md), "Dec 20, late night").
 
 ### What remains open
 
@@ -281,7 +327,7 @@ guest is on the air; the data link is the blocker".
 |---|---|---|---|
 | SSID isolation (`reims` → `RWLP-LAB`, `include/hw/net/reims-wlan-ap.h`) — the local experiment's own SSID, never pushed | the awdl-identity worktree's QEMU checkout | uncommitted, deliberate | none — local experiment |
 | Guest kext branches not yet vendored: `reims-pv-swkey` (channel-6-only scans, bench), `steelbrain/c6-dwell` (drain pending PV RX before leaving each scan channel) | the kext repo's worktrees | written | guest build + boot |
-| Identity experiment's open gates: Stage 2 diagnosis (M6) | merged tree + identity-session archive below | committed work; Dec 20 evening: M6 one-way achieved, the blocker is now the stalled data link and the unsettled window (radio.md) | see M6 below |
+| Identity experiment's open gates: Stage 2 diagnosis (M6) | merged tree + identity-session archive below | committed work; Dec 20 evening: M6 one-way achieved; late night: the data-link read retracted, the identity flap confirmed and fixed (kext `0dd5a4e`), the window gate open (radio.md) | see M6 below |
 | Cleanup: the `steelbrain/c6-scan` worktree (its diff superseded by the merge) and the `steelbrain/radio-docs` worktree (redundant after the docs merge) | `~/.cache` | waits for the owner's cleanup | none |
 | Master landing: `origin/master` is merged into `guest-radio` (`209661a39`), so landing fast-forwards local `master` to the branch and reconciles the QEMU pin (the tree's `bf6b0d4c70` against master's `6770eb319`) | this repository | deferred by decision | the full check on the landing tree (the guest kext-set checks need a Mac) |
 
