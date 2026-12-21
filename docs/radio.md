@@ -630,3 +630,66 @@ transfer stays unverified, and its gate sits behind M6's: the next step
 is a fresh AirDrop attempt with this kext and the peer-delivery /
 radio-completion diagnosis, on a run where the guest resolves the
 iPhone's name.
+
+## Dec 20, evening — the guest is on the air; the data link is the blocker
+
+The evening's run kept the retune fixes alive — the helper's
+`0821f7401` (restore both radio identities after a failed retune) and
+`9e49a280b` (cancel stale radio hops the guest asks to leave), on
+`steelbrain/awdl-retune-identities`, over the kext's `f2c4a38` (report
+programmed AWDL window channels, skip idle slots) — and corrected three
+readings of the afternoon.
+
+**The guest transmits.** The helper's air-log counters for
+`action/data from guest` are stale for the guest's own broadcast frames;
+a direct `tcpdump` on the host's monitor vif — invoked without the
+`timeout` wrapper that breaks passwordless sudo — shows the guest's AWDL
+address `6a:46:9d:d1:12:86` transmitting Vendor Action#0 broadcasts at
+about 13/s on channel 149, alongside the phone's announcements. The
+afternoon's "silent guest" read was the diagnostic, not the air.
+
+**Idle turns sync off; waking the guest restores it.** With the guest
+idle — zero power assertions — the stack disables AWDL sync, and
+`TxQueued`/`AwStartPosted` stop climbing with it. `caffeinate -dimsu`
+(needs no sudo) restores `UserIsActive=1`, and with it sync and the
+advertisement: `MIAirDropPTR=1`, `MIServicesCurrent=9`, `MiSent`
+climbing — 15,423 at 21:40 to 16,969 at 21:54 EST, `TxQueued` in
+lockstep and no interface flapping. Keeping the guest awake is a
+legitimate test condition, not a workaround. Two diagnostics read wrong
+and are set aside: `MtkAwdlConfig.getAWDL_SYNC_ENABLED=0` is the call's
+result code (success), not the enabled value, and `RadioSyncActive` is
+only ever written `false`. The guest's announcement masterIndication
+flag `00` (against the phone's `03`) is likely correct — the guest
+follows the phone as master — and is not a bug on its own.
+
+**The blocker is the data link, not announcement TX.** At 21:54 EST,
+sync requested and the advertisement climbing: `IPv6UnicastQueued=239`,
+`IPv6UnicastFirmwareSent=0`; `DataLinkDownReason="sync disabled"`,
+`DataPauses=1` and `DataLinkDowns=6` frozen although sync is back on —
+the data link never recovered after sync was re-enabled, and the
+guest's queued unicasts cannot leave. The window never settles into
+Eligible: `WindowState` oscillates "window tracking" ↔ "collecting
+samples" (`windowEvidence.samples < 8`), `WindowDeferred` climbs (13,600
+at 21:54), and the channel mismatch stands — `MasterChannel=6`,
+`FollowingMaster=Yes`, `ActiveChannel=149`.
+
+The probes separated the phone's identities decisively: `da:ec:c1:0e:7a:7f`
+answers ACKs 85/90 at 0.4–1.5 ms; `ca:a4:de:30:a2:4b` answers 0/90 —
+dead, though the guest still carries it as a stale candidate (`age_ms`
+over 36 minutes). The live phone is a fresh sync peer (`frames=23810
+sync=23810 arpa=1 age_ms=290` at 21:54), but the kext resolves no name
+for it (`native=unnamed`, `PeerNameMatched=No`); the guest's sharingd
+runs its discovery pipeline — validated endpoints, browse client
+updated — with the contents redacted (`<private>`), and a transfer
+attempt from the phone stayed at "Waiting…" with no acceptance popup in
+the VM. Under the neighbouring APO storm on channel 149 (RTS/CTS at
+-25 dBm, ~200 fps) action frames get ACKed and plain data never, which
+blocks a clean probe of the data path until the air is quiet.
+
+M6's one-way side is achieved: the guest is discoverable on the phone
+while it is awake, its advertisement measured healthy end to end.
+Two-way discovery with a resolved name is still open, and M7's
+transfer gate sits behind both. The open threads: why the data link
+does not resume after sync (`syncIPv6State`, `MtkAwdlInterface.cpp`
+~1567), the identity flap (the guest's AWDL MAC answers some identity
+requests and `None` others), and the Waiting-vs-Eligible window gate.

@@ -55,7 +55,7 @@ Standing rules this log inherits from [AGENTS.md](../AGENTS.md):
 | M3 | Wi-Fi infrastructure: join, lease, internet | **done** | 2026-12-15 | unit + qtest + boot |
 | M4 | AWDL plumbing: the kext answers, the ring, data to `awdl0` | **done** | 2026-12-15 | unit + qtest + boot |
 | M5 | AWDL schedule tracking (Stage 1) | **met on channel 149** | 2026-12-18 | measured, in a boot |
-| M6 | Two-way AirDrop discovery (Stage 2) | **open** — both directions observed Dec 20, stability not verified | — | gate: both sides, stable run |
+| M6 | Two-way AirDrop discovery (Stage 2) | **open** — one-way achieved Dec 20 evening: the guest is discoverable on the phone while awake, its advertisement measured healthy; the phone is not yet surfaced on the guest with a resolved name, and the data link is stalled | — | gate: both sides, stable run |
 | M7 | AirDrop transfer (Stage 3) | **in progress** — AWDL data plane verified up and stable Dec 20 (guest TX confirmed on air); transfer still unverified, gated on M6 discovery (the guest does not resolve the iPhone's name) | — | gate: a completed transfer |
 | M8 | Continuity beyond Universal Clipboard | **partly done** — clipboard works | 2026-12-15 | boot + feature check; re-proven both ways 2026-12-20 |
 | M9 | iPhone Mirroring | **open** | — | gate: mirrored screen seen |
@@ -154,7 +154,7 @@ rejected the submission).
 the BTLE announcement + AWDL transfer path is functional (decision log, plan
 file). The one Apple feature that works end to end today.
 
-## Current work (in flight, 2026-12-19)
+## Current work (in flight, 2026-12-20)
 
 ### The radio chain merged (M10, landed 2026-12-19; branch `guest-radio`, then `wifi-radio-spike`)
 
@@ -245,13 +245,43 @@ open row exactly as it was. The narrative and the measured detail are
 in [radio.md](radio.md), "The radio's own boot and the clipboard
 proof".
 
+### The one-way discovery milestone (Dec 20 evening, branch `steelbrain/awdl-retune-identities`)
+
+The evening's run recorded M6's one-way milestone and corrected the
+afternoon's read. Tasks, all committed: the kext's window-channel report
+and idle-slot skip (`f2c4a38`, the kext repo's `steelbrain/awdl-identity`);
+the helper's retune identity restore (`0821f7401`) and stale-hop
+cancellation (`9e49a280b`), built, deployed with setcap and live-verified
+through the one launcher (`restart-identitypv.sh`).
+
+Milestone, *measured*: the guest is discoverable on the phone while it is
+awake — `MiSent` 15,423 → 16,969 over 14 minutes, `MIAirDropPTR=1`,
+`MIServicesCurrent=9`, and a direct `tcpdump` shows the guest's AWDL MAC
+transmitting Vendor Action#0 broadcasts at ~13/s on channel 149 (the
+helper's air-log counters are stale for those frames). The phone is a
+fresh AWDL sync peer on the guest side (`da:ec:c1:0e:7a:7f`, 23,810 sync
+frames, age 290 ms), but the kext resolves no name for it
+(`PeerNameMatched=No`, `native=unnamed`), so two-way discovery with
+resolved names is still open.
+
+Three findings shape the next step. Idle turns sync off and `caffeinate
+-dimsu` restores it — keeping the guest awake is a test condition, not a
+workaround. The decisive blocker is the data link: 239 IPv6 unicasts
+queued, none sent to firmware, `DataLinkDownReason` frozen at "sync
+disabled" although sync is requested — the link never recovered after
+sync was re-enabled. And the window never settles into Eligible
+("window tracking" ↔ "collecting samples", `WindowDeferred` climbing),
+with `MasterChannel=6` against `ActiveChannel=149`. The narrative and
+the probe evidence are in [radio.md](radio.md), "Dec 20, evening — the
+guest is on the air; the data link is the blocker".
+
 ### What remains open
 
 | task | where | state | verification still owed |
 |---|---|---|---|
 | SSID isolation (`reims` → `RWLP-LAB`, `include/hw/net/reims-wlan-ap.h`) — the local experiment's own SSID, never pushed | the awdl-identity worktree's QEMU checkout | uncommitted, deliberate | none — local experiment |
 | Guest kext branches not yet vendored: `reims-pv-swkey` (channel-6-only scans, bench), `steelbrain/c6-dwell` (drain pending PV RX before leaving each scan channel) | the kext repo's worktrees | written | guest build + boot |
-| Identity experiment's open gates: Stage 2 diagnosis (M6) | merged tree + identity-session archive below | committed work, diagnosis pending; the Dec 20 clipboard boot formed no AWDL association either — the clipboard rode the BT companion link (radio.md) | see M6 below |
+| Identity experiment's open gates: Stage 2 diagnosis (M6) | merged tree + identity-session archive below | committed work; Dec 20 evening: M6 one-way achieved, the blocker is now the stalled data link and the unsettled window (radio.md) | see M6 below |
 | Cleanup: the `steelbrain/c6-scan` worktree (its diff superseded by the merge) and the `steelbrain/radio-docs` worktree (redundant after the docs merge) | `~/.cache` | waits for the owner's cleanup | none |
 | Master landing: `origin/master` is merged into `guest-radio` (`209661a39`), so landing fast-forwards local `master` to the branch and reconciles the QEMU pin (the tree's `bf6b0d4c70` against master's `6770eb319`) | this repository | deferred by decision | the full check on the landing tree (the guest kext-set checks need a Mac) |
 
