@@ -11,7 +11,9 @@ Recorded 2026-12-19. [qemu.md](qemu.md) holds what the fork does today (its
 `usb-bt-hci` and `reims-wlan-pci` rows); this file holds what each branch did
 to get there, what is measured and what is not, and what is still open — the
 objectives, milestones and verification tracker for past, current and future
-work is [project-log.md](project-log.md). Where a claim is checked against a
+work is [project-log.md](project-log.md), and how the pieces fit together —
+Bluetooth, Wi-Fi, AWDL and AirDrop, guest to air — is
+[radio-architecture.md](radio-architecture.md). Where a claim is checked against a
 run it is tagged *measured*; the rest is read from code or from the
 experiment records named below.
 
