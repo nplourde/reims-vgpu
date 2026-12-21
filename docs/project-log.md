@@ -57,15 +57,68 @@ See [radio.md](radio.md), which is the single source of truth for:
   TLV and a zeroed HT capability TLV; these are investigation leads, not
   proven blockers.
 
+## Architecture review
+
+The current device split is sound: keep the Bluetooth HCI relay, the
+synthetic Wi-Fi AP, explicit station/AWDL identities and the sticky
+identity fix. A static review of the host helper and guest kext found
+that the next work should fix contracts before treating announcement
+differences as the AirDrop cause. No code or tests were changed by this
+review.
+
+### High-priority risks
+
+- **Retune recovery can lose identities.** `Monitor::retune` can fail
+  both the target recreation and rollback, while the main loop treats
+  the error as recoverable. A later retry can snapshot only the
+  partially live identities, even though the guest still believes both
+  are registered. Preserve desired identities separately from live
+  resources, distinguish a successful rollback from a failed one, and
+  fail closed if the radio cannot be restored. Add a test for two failed
+  recreations followed by a retry.
+- **AWDL has multiple unsynchronised schedules.** Native availability
+  events use a local 65.536 ms grid and the requested channel sequence;
+  announcements advertise sixteen slots on one fixed channel; the
+  helper applies channel changes only after a 900 ms settle and then
+  recreates the radio. Establish one authoritative schedule and clock
+  mapping. For the fixed-channel phase, the events, advertisements and
+  physical channel must agree.
+- **The private Tahoe ABI is not safely gated.** The kext reads
+  `IO80211AWDLPeerManager` fields at build-specific offsets before
+  validating the object layout. Support an explicit set of known builds
+  and fail closed before any private dereference on unknown builds.
+
+### Medium-priority risks
+
+- **Capability answers contradict the PV radio.** The PV HAL reports no
+  HT/VHT/HE hardware, while the Skywalk interface fabricates VHT
+  capability data and the copied HT TLV is zeroed. Define an honest PV
+  capability profile based on what the complete path can actually
+  transmit and receive; do not copy a phone's capabilities merely to
+  match its announcement.
+- **Anchor names can collide.** The TX-anchor name keeps only a short
+  prefix and can be identical for different VMs. Preserve the VM hash
+  in every owned interface name, and enforce ownership of the physical
+  radio: unique names alone cannot make two channel controllers safe on
+  one phy.
+
+The missing election-v1 TLV and zeroed HT TLV remain measured
+differences, not proven causes of the phone's refusal to exchange data.
+The Bluetooth-triggered discovery delay is observed, but its complete
+reboot-delay explanation is still open; seeing another iPhone does not
+prove which captured MAC belongs to it.
+
 ## Open gates
 
-1. Make the guest's advertised AWDL schedule, posted availability
+1. Preserve desired identities through retune failure and test complete
+   rollback failure.
+2. Make the guest's advertised AWDL schedule, posted availability
    events and physical channel residence agree.
-2. Decide and report an honest paravirtual HT/VHT capability profile.
-3. Retest after each AWDL change until the phone sends a data frame to
+3. Gate the Tahoe private ABI by supported build/layout before access.
+4. Decide and report an honest paravirtual HT/VHT capability profile.
+5. Remove anchor-name collisions and enforce one radio owner per phy.
+6. Retest after each AWDL change until the phone sends a data frame to
    the guest and a small AirDrop transfer completes.
-4. Resolve the remaining infrastructure risks: retune rollback,
-   interface-name collisions and Tahoe private-ABI version gating.
 
 ## Verification rules
 
