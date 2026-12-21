@@ -780,3 +780,46 @@ unicast either way with either phone, the window gate — the phones not
 taking the guest as available when they would transmit, and the
 guest's unicast not landing in theirs — is the leading suspect for
 M7. No probes go to the unrelated phone.
+
+**The air capture during a send.** `tcpdump` on the helper's monitor
+vif needs no password (`sudo -n /usr/bin/tcpdump`, with `-Z nicolas` so
+the capture can write into the user's directories). Two captures on
+channel 149: 30 s idle (23:05) and 120 s across the owner's send
+attempt (23:06:33–23:08:33, 104,092 frames, none dropped).
+- The guest is on the air: 1055 PSFs and 453 MIFs in the 120 s, and
+  394 data frames, 160 of them unicast TCP/IPv6 to the unrelated
+  iPhone (the guest's AirDrop window checking a receiver it listed),
+  none ACKed.
+- The owner's phone sent 838 frames, every one a broadcast MIF. No data
+  frame at all, no frame addressed to the guest, no ACK to the guest:
+  the phone never opened a data exchange with the guest, not even an
+  mDNS query.
+- Nothing addressed the guest from any transmitter.
+
+**How the guest's announcements differ from the phone's**, read from
+the raw TLVs (Wireshark's decoder stops at the guest's HT TLV and hides
+the rest, so its tag list is not to be trusted here):
+
+| TLV | phone MIF | guest MIF | guest PSF |
+|---|---|---|---|
+| 4 sync, 18 channel sequence, 12 data path, 17 VHT, 21 version, 6 service params | yes | yes | yes |
+| 5 election (v1) | yes | **no** | **no** |
+| 24 election v2 | yes | **no** | yes |
+| 20 sync tree | no | no | yes |
+| 7 HT capabilities | 9 bytes, `00006f001fffff0000` | **4 zero bytes** | **4 zero bytes** |
+| 16 arpa, 2 service records (`_airdrop` PTR/SRV) | yes | yes | no |
+| 33 (undecoded) | yes | no | no |
+
+The guest's MIF — the frame that carries its AirDrop records — has no
+election TLV of either version, and every guest frame carries an
+all-zero, 4-byte HT TLV where the phone's is 9 bytes of real
+capabilities. Either could make the phone treat the guest as a peer it
+does not synchronise or exchange data with: an AWDL peer is placed in
+the sync tree by its election parameters, and its data rates come from
+its HT/VHT TLVs. The earlier read that the guest lacked the phone's
+service records is retracted: its MIFs carry arpa and the `_airdrop`
+records. The guest's channel sequence offers channel 149 in all 16
+slots, against the phone's 149/6/off pattern, which a peer may take as
+always available and which is not by itself a fault. These are the
+next things to fix, measured one at a time against the phone's
+behaviour (first data frame from the phone to the guest).
