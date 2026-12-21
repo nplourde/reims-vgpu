@@ -351,6 +351,28 @@ one. A new trap found the same way goes here.
   counts against the injection rate, and compare a frozen counter with
   the registered identities before reading it as a failure.
 
+- Callback history may record changes, not calls. The Dec 21 AWDL review
+  incorrectly dated all three sync-disabled link downs before boot+41.8 s
+  from `MtkAwdlCallback21`. `MtkAWDLInterface::record()` records only a
+  change in a callback's return code, and retains only the first 48 such
+  events; repeated successful sync-setting calls need not appear. The
+  claimed separation from the transfer window was unsupported. To spot
+  the next one: read the history writer's guard before treating its last
+  timestamp as the last invocation. A total call count and current value
+  do not date intervening state transitions.
+
+- Batched properties are snapshots, not live counters or delivery proof.
+  The Dec 21 AWDL investigation treated unchanged properties as stopped
+  traffic and a published TX-rejection value as a bound on drops.
+  `observeData()` publishes seen/unicast/multicast counts only for the
+  first eight frames and every 512 thereafter, before the link/channel
+  gate; parse failures publish on a separate 64-frame cadence. Link-down
+  queue rejection increments `dataRejected` without publishing it there.
+  To spot the next one: trace both the increment and every publication
+  site, and the gates between counting and delivery. Use timestamped
+  events or a capture spanning the send, not stale property differences,
+  to establish what happened in a window.
+
 ## Reims OS
 
 - Plymouth draws text, not the splash, when the kernel has a serial console. Reims OS's live ISO boots with `console=ttyS0,115200 console=tty0`, so that check-iso and the proof VMs read its serial log. Plymouth sees the serial console and forces its details (text) mode on every display, so the screen showed boot text where the splash should be, while systemd still logged "Started Show Plymouth Boot Screen" and the theme was in the initramfs. The installed system, with no serial console, showed the splash, which hid the cause. The fix is `plymouth.ignore-serial-consoles` on the same command line. To spot it: a splash that shows on one image and not on another that has `console=ttyS0`. The unit's start and the theme in the initramfs say nothing about what the screen shows; only a screendump does.

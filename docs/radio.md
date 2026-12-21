@@ -24,7 +24,7 @@ is read from the code.
 | Universal Clipboard | Bluetooth companion link | working both ways with an iPhone (*measured*) |
 | AWDL | guest kext → `reims-wlan-pci` → `reims-wifi-radio` → the host's radio | on the air, synchronised with a real peer on channel 149 (*measured*) |
 | AirDrop discovery | Bluetooth trigger, AWDL advertisement | the guest is listed on the iPhone, and the guest lists iPhones (*measured*) |
-| AirDrop transfer | TCP/IPv6 over AWDL | not working: the phone opens no data exchange with the guest (*measured*, §6.4) |
+| AirDrop transfer | TCP/IPv6 over AWDL | not working: the guest answers the phone's TCP SYNs, but the handshake does not complete (*measured*, §6.4) |
 | iPhone Mirroring, other Continuity | AWDL | not started; they stand on the AWDL data path |
 
 ## 2. The whole picture
@@ -412,16 +412,29 @@ acceptance prompt when the sender's request arrives.
 
 ### 6.4 Where it stops today
 
-*Measured* (this document, “Where it stops today”): with the guest
-listed and a send in progress, the phone sent only broadcast MIFs — no
-data frame, nothing addressed to the guest, not even an mDNS query —
-and the guest's own unicast to another iPhone was never ACKed. The guest
-is on the air, synchronised and registered; the phones do not open a
-data exchange with it. Compared with the phone's frames, the guest's
-announcements lack election v1, and carry a zeroed 4-byte HT
-capabilities TLV, which macOS builds so from the driver's capability
-answers. Those are the next fixes, each measured by whether the phone
-starts sending data to the guest.
+*Measured*, Dec 21, round `restart-20261221-115900`, guest kext
+`768fcad`: the rebuilt election-v1 and HT-capabilities announcements
+(TLV 5, length 21; TLV 7, length 9) are present in the capture. The phone
+sends TCP SYNs to the guest, which answers in about 2 ms; the handshake
+does not complete, and the owner's send times out. This supersedes the
+earlier observation of broadcast-only traffic, not a working transfer.
+
+The guest's unicast data appears repeatedly with the same 802.11 sequence
+number, about 60–100 ms apart, and the guest reports no radio-heard ACKs.
+This supports a guest-to-phone delivery problem, but the local monitor
+and missing ACK observations do not establish whether the phone heard
+the frames or transmitted an ACK. Read from OWL's `src/tx.c`,
+`ieee80211_init_awdl_data_hdr` also sends plain non-QoS data with zero
+duration; those differences from the phone's frames alone do not
+establish malformed guest TX or rule out a device-specific issue.
+
+The three recorded link downs have unresolved timing. The kext's
+`record()` timestamps return-code changes, not every callback, so its
+last recorded sync-setting callback cannot date the last sync toggle.
+Current enabled state and batched RX counters cannot exclude intervening
+downs. Gate 2 (schedule/announcement agreement and delivery) remains
+open; a timestamped transition record and a capture covering a new
+owner-initiated send are still needed.
 
 ## 7. Observing it
 
@@ -431,8 +444,11 @@ starts sending data to the guest.
   (`MtkAwdlActiveChannel`, `MtkAwdlDevActive`), peers and window state
   (`MtkAwdlWindowState`, `MtkAwdlFollowingMaster`), announcement and
   data counters (`MtkAwdlMiSent`, `MtkAwdlRxDataUnicast`). They publish
-  in batches (every 512 frames for some), and the kext's `IOLog` lines
-  do not reach the unified log. sharingd's AirDrop decisions are in
+  in batches (every 512 frames for some): unchanged properties need not
+  mean unchanged counters. RX seen/unicast/multicast counts precede the
+  link/channel gate and do not prove delivery. `MtkAwdlCallback*`
+  records return-code changes, not every invocation. The kext's `IOLog`
+  lines do not reach the unified log. sharingd's AirDrop decisions are in
   `log show --predicate 'process == "sharingd"'` (categories
   `AirDropNW*`).
 - **Host**: the helper's log (`stats:`, `air:`, identity requests and
@@ -440,7 +456,9 @@ starts sending data to the guest.
   vif, with `-s 0` (the guest's MIFs run to about 1 KB; a short snap
   length hides their last TLVs) and `-Z` the user so the capture can be
   written in the user's directories; read AWDL TLVs from the raw bytes,
-  as Wireshark's AWDL decoder stops at the guest's malformed HT TLV.
+  recording the kext revision and capture window with each result.
+  Older captures have a malformed HT TLV that stops Wireshark's AWDL
+  decoder; the lengths above apply to the corrected kext.
   The host's own transmissions are seen there as they are injected,
   which is not proof they left the antenna: an independent receiver (the
   ESP32-C6 air tap of the experiments) or a peer's ACKs are.
