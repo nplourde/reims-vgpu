@@ -323,14 +323,18 @@ evening's "dead identity" of the owner's phone, misread).
 An air capture across the owner's send (`sudo -n /usr/bin/tcpdump`
 needs no password; 120 s, 104,092 frames) shows the owner's phone sent
 only broadcast MIFs: no data frame, nothing addressed to the guest. It
-never opened a data exchange. Compared TLV by TLV from the raw bytes,
-the guest's MIF has no election TLV (neither v1 nor v2), and every guest
-frame carries an all-zero 4-byte HT TLV where the phone's carries 9
-bytes of capabilities. The guest's MIFs do carry arpa and the `_airdrop`
-records, so the earlier "missing service records" read is retracted.
-The election and HT TLVs are the next fixes, each measured by whether
-the phone starts sending data to the guest ([radio.md](radio.md), "The
-air capture during a send").
+never opened a data exchange. Compared TLV by TLV from the raw bytes of
+a full-length capture, the guest sends no election v1 TLV (the kext
+rebuilds only v2), and every guest frame carries an all-zero 4-byte HT
+TLV where the phone's carries 9 bytes of capabilities — the OS builds it
+so in its template from the driver's capability answers, beside a VHT
+TLV that does advertise. (A first read, from captures whose 512-byte
+snap length cut the guest's 961-byte MIFs, had the MIF missing its
+election TLVs; it carries them.) The guest's MIFs carry arpa and the
+`_airdrop` records, so the earlier "missing service records" read is
+retracted. The HT capabilities and the v1 election TLV are the next
+fixes, each measured by whether the phone starts sending data to the
+guest ([radio.md](radio.md), "The air capture during a send").
 
 ### What remains open
 
@@ -338,7 +342,7 @@ air capture during a send").
 |---|---|---|---|
 | SSID isolation (`reims` → `RWLP-LAB`, `include/hw/net/reims-wlan-ap.h`) — the local experiment's own SSID, never pushed | the awdl-identity worktree's QEMU checkout | uncommitted, deliberate | none — local experiment |
 | Guest kext branches not yet vendored: `reims-pv-swkey` (channel-6-only scans, bench), `steelbrain/c6-dwell` (drain pending PV RX before leaving each scan channel) | the kext repo's worktrees | written | guest build + boot |
-| Identity experiment's open gates: Stage 2 diagnosis (M6) | merged tree + identity-session archive below | committed work; Dec 20 evening: M6 one-way achieved; late night: the data-link read retracted, the identity flap confirmed and fixed (kext `0dd5a4e`), discovery shown to be BLE-gated, and the phone's send measured to open no data exchange — the guest's MIF lacks election TLVs and its HT TLV is zeroed (radio.md) | see M6 below |
+| Identity experiment's open gates: Stage 2 diagnosis (M6) | merged tree + identity-session archive below | committed work; Dec 20 evening: M6 one-way achieved; late night: the data-link read retracted, the identity flap confirmed and fixed (kext `0dd5a4e`), discovery shown to be BLE-gated, and the phone's send measured to open no data exchange — the guest sends no election v1 TLV and its HT TLV is zeroed (radio.md) | see M6 below |
 | Cleanup: the `steelbrain/c6-scan` worktree (its diff superseded by the merge) and the `steelbrain/radio-docs` worktree (redundant after the docs merge) | `~/.cache` | waits for the owner's cleanup | none |
 | Master landing: `origin/master` is merged into `guest-radio` (`209661a39`), so landing fast-forwards local `master` to the branch and reconciles the QEMU pin (the tree's `bf6b0d4c70` against master's `6770eb319`) | this repository | deferred by decision | the full check on the landing tree (the guest kext-set checks need a Mac) |
 

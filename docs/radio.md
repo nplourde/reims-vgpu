@@ -797,26 +797,35 @@ attempt (23:06:33–23:08:33, 104,092 frames, none dropped).
 - Nothing addressed the guest from any transmitter.
 
 **How the guest's announcements differ from the phone's**, read from
-the raw TLVs (Wireshark's decoder stops at the guest's HT TLV and hides
-the rest, so its tag list is not to be trusted here):
+the raw TLVs of a full-length capture (`-s 0`, 15 s at 23:27; Wireshark's
+decoder stops at the guest's HT TLV and hides the rest, and the first
+captures' 512-byte snap length cut the guest's 961-byte MIFs before
+their last TLVs, so neither is to be trusted here):
 
 | TLV | phone MIF | guest MIF | guest PSF |
 |---|---|---|---|
-| 4 sync, 18 channel sequence, 12 data path, 17 VHT, 21 version, 6 service params | yes | yes | yes |
+| 4 sync, 18 channel sequence, 12 data path, 17 VHT, 21 version, 6 service params, 24 election v2 | yes | yes | yes |
 | 5 election (v1) | yes | **no** | **no** |
-| 24 election v2 | yes | **no** | yes |
-| 20 sync tree | no | no | yes |
+| 20 sync tree | no | yes | yes |
 | 7 HT capabilities | 9 bytes, `00006f001fffff0000` | **4 zero bytes** | **4 zero bytes** |
-| 16 arpa, 2 service records (`_airdrop` PTR/SRV) | yes | yes | no |
+| 16 arpa, 2 service records (`_airdrop` PTR/SRV) | yes | yes (6 records, 961 bytes) | no |
 | 33 (undecoded) | yes | no | no |
 
-The guest's MIF — the frame that carries its AirDrop records — has no
-election TLV of either version, and every guest frame carries an
-all-zero, 4-byte HT TLV where the phone's is 9 bytes of real
-capabilities. Either could make the phone treat the guest as a peer it
-does not synchronise or exchange data with: an AWDL peer is placed in
-the sync tree by its election parameters, and its data rates come from
-its HT/VHT TLVs. The earlier read that the guest lacked the phone's
+Two differences stand. The guest sends no election v1 TLV: the kext
+strips TLV 5 from the OS's templates and rebuilds only v2
+(`buildAnnouncement`, `include/HAL/MtkAwdlAnnouncement.hpp`). And every
+guest frame carries an all-zero, 4-byte HT TLV where the phone's is 9
+bytes of real capabilities. That HT TLV is the OS's own: the kext copies
+TLV 7 from the sync-frame template unchanged, and the template already
+holds it zeroed (`MtkAwdlTemplateTlv7 = "len=4 hex=00000000"`) beside a
+VHT TLV that does advertise capabilities (`bf0c02008003feff0000feff0000`)
+— the stack builds it from the driver's capability answers, so the
+driver tells the OS it has VHT but no HT. Either difference could make
+the phone treat the guest as a peer it does not exchange data with: an
+AWDL peer's data rates come from its HT/VHT TLVs, and the phone sends
+both election versions. *An earlier read of the first captures, that
+the guest's MIF carried no election TLV at all, was the snap length's
+cut.* The earlier read that the guest lacked the phone's
 service records is retracted: its MIFs carry arpa and the `_airdrop`
 records. The guest's channel sequence offers channel 149 in all 16
 slots, against the phone's 149/6/off pattern, which a peer may take as
