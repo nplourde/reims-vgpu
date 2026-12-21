@@ -433,8 +433,33 @@ The three recorded link downs have unresolved timing. The kext's
 last recorded sync-setting callback cannot date the last sync toggle.
 Current enabled state and batched RX counters cannot exclude intervening
 downs. Gate 2 (schedule/announcement agreement and delivery) remains
-open; a timestamped transition record and a capture covering a new
-owner-initiated send are still needed.
+open.
+
+*Measured*, later Dec 21, kext `ea70a79`, guest capture starting
+17:39:25: peer SYNs reach the macOS `awdl0` capture and macOS generates
+SYN-ACKs. All 84 outgoing TCP packets match the complete IPv6/TCP bytes
+in the host's monitor records, with valid TCP checksums, and no completing
+TCP ACK is captured. Timestamped link history and fresh counter samples
+show the link stays up through the reported failure, without new
+link-down TX losses, wrong-channel RX drops or Skywalk drops.
+
+Radiotap review identifies that round's repeated monitor records as
+submission plus TX-status echo, **not two observed air transmissions**:
+84 submissions and 84 status records with `TX_FAIL=0x0001` and zero
+reported retries. The flag records the lack of a driver ACK indication;
+untracked or timed-out hardware status can also leave that indication
+absent. The local capture therefore establishes submission integrity,
+not RF transmission or phone reception. Review the radiotap headers
+before interpreting earlier rounds' similar repeats as retransmissions.
+
+The same round contains two incoming A-MSDUs (five SYNs total) that
+do not reach `awdl0`; the native decoder explicitly rejects aggregates,
+and its rejection counter rises by two. Guest-driver candidate `8055473`
+adds an OWL-style subframe walk using the existing LLC/AWDL decoder and
+net80211-style whole-aggregate validation. Its full macOS suite and
+Tahoe kext build pass; it is not yet deployed. This fixes a demonstrated
+receive gap, not an established explanation of the nonaggregated
+handshake failure. Gate 2 remains open.
 
 ## 7. Observing it
 
