@@ -284,7 +284,10 @@ impl Filter {
             } else {
                 return None;
             };
-            format!("awdl action {direction} subtype {subtype} from {}", hex(&a2?))
+            format!(
+                "awdl action {direction} subtype {subtype} from {}",
+                hex(&a2?)
+            )
         } else if ty == TYPE_MGMT && fc >> 4 == 13 && (to_us || from_us) {
             let cat = frame.get(24).copied().unwrap_or(0xff);
             format!(
