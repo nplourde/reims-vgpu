@@ -68,14 +68,9 @@ review.
 
 ### High-priority risks
 
-- **Retune recovery can lose identities.** `Monitor::retune` can fail
-  both the target recreation and rollback, while the main loop treats
-  the error as recoverable. A later retry can snapshot only the
-  partially live identities, even though the guest still believes both
-  are registered. Preserve desired identities separately from live
-  resources, distinguish a successful rollback from a failed one, and
-  fail closed if the radio cannot be restored. Add a test for two failed
-  recreations followed by a retry.
+- **Retune recovery can lose identities.** A failed rollback can turn
+  a partial set of live interfaces into the next retry's target. See
+  [the reproduction and recovery plan](#gate-1-retune-recovery).
 - **AWDL has multiple unsynchronised schedules.** Native availability
   events use a local 65.536 ms grid and the requested channel sequence;
   announcements advertise sixteen slots on one fixed channel; the
@@ -110,8 +105,7 @@ prove which captured MAC belongs to it.
 
 ## Open gates
 
-1. Preserve desired identities through retune failure and test complete
-   rollback failure.
+1. [Preserve desired identities through retune failure](#gate-1-retune-recovery).
 2. Make the guest's advertised AWDL schedule, posted availability
    events and physical channel residence agree.
 3. Gate the Tahoe private ABI by supported build/layout before access.
@@ -119,6 +113,81 @@ prove which captured MAC belongs to it.
 5. Remove anchor-name collisions and enforce one radio owner per phy.
 6. Retest after each AWDL change until the phone sends a data frame to
    the guest and a small AirDrop transfer completes.
+
+## Gate 1: retune recovery
+
+**Invariant:** before the helper resumes traffic, the monitor must have
+a usable frame socket and TX anchor on the reported channel. Both live
+identity slots must match the last confirmed station and AWDL MACs,
+including any disabled slot. A failed attempt cannot change that target.
+
+### Proof of the failure
+
+At `aeea4f4cd`, a temporary Rust harness ran the actual `Monitor::set_channel`
+and `retune` bodies from `crates/reims-wifi-radio/src/radio.rs` with a
+fake `recreate` backend and error formatting. Start on 149 with distinct
+station and AWDL MACs. Request 44. Each injected failure clears the live
+slots, restores the station, then fails to add AWDL. After an error, call
+`set_channel(44)` again with faults exhausted, as the main loop would.
+
+| Failures injected | Channels attempted | Final successful call restored |
+|---|---|---|
+| None | 44 | Both MACs |
+| Target only | 44 → 149 → 44 | Both MACs |
+| Target and rollback | 44 → 149 → 44 | **Station only** |
+
+The third call in the last row received `[Some(station), None]` and
+returned `Ok(())`. `set_channel` snapshots `self.identities` on entry
+(`radio.rs:174–179`), but `recreate` removes those resources before
+rebuilding them. `main.rs:463–499` retries either error alike. The existing
+double-failure test (`radio.rs:1042–1061`) starts with both slots disabled
+and checks the error, not the next call. This reproduces a helper state
+bug under injected faults; it does not establish what stalled AirDrop.
+
+### Implementation sequence
+
+1. **Pin the failure first.** Extend `radio.rs` channel tests to drive
+   the production retry boundary with a fake backend. Assert the exact
+   MACs supplied on every attempt and the final live set. Confirm the
+   double-failure case fails on the baseline while both controls pass.
+2. **Separate intent from resources.** Pass the confirmed `Identities::macs`
+   from `main.rs` into the retune operation. Keep interface indices and
+   partial progress in `Monitor`. Use the same immutable MAC snapshot for
+   the move, rollback and recovery. Preserve legacy station handling and
+   never restore a disabled or superseded identity.
+3. **Make outcomes explicit.** On success publish the new channel. On
+   verified rollback keep the old channel and normal retry/cancellation
+   policy. If both fail, suspend frame forwarding and identity success
+   replies. Make one bounded recovery attempt on the requested channel
+   before returning to the poll loop. Verify the socket, anchor and
+   identities before resuming. If recovery fails, close the client and
+   exit through normal cleanup so QEMU sees radio loss. Retain all errors.
+4. **Test the boundaries.** Repeat for a same-channel heal, failure at
+   either slot, an absent AWDL identity and failure before socket creation.
+   Force persistent failure: assert bounded attempts, no traffic or
+   successful completion from partial state, disconnect and cleanup.
+   After recovery, rotate or disable AWDL and verify the old MAC stays gone.
+
+### Evidence required to close the gate
+
+- **Automated:** retain the failing baseline assertion and passing fixed
+  trace for the same scenario. Run the helper workspace's full tests,
+  `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`.
+- **Hardware:** on the dedicated MT7921K, use the helper smoke test to
+  register two test MACs, retune 149 → 44 → 149, then disable AWDL and
+  disconnect. Record channel, anchor type, both live MACs and cleanup
+  against helper results. Use an independent sender on supported channels
+  to compare directed-action ACKs for registered and retired test MACs.
+  Report normal hardware retunes separately from injected failures.
+- **Guest:** cold-boot the visible auto-login IdentityPV clone through
+  `restart-identitypv.sh` with the tested helper. Record its revision,
+  Bluetooth readiness, `awdl0` MAC, `MtkAwdlDevActive`, helper identities
+  and traffic before and after a retune. A run without a retune verifies
+  startup only. Keep the traces with the round logs.
+
+Gate 1 closes on verified recovery or clean radio loss under persistent
+failure, with no silent identity loss. A completed file transfer remains
+the separate AirDrop acceptance test.
 
 ## Verification rules
 
