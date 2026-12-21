@@ -317,6 +317,40 @@ one. A new trap found the same way goes here.
   `a_request_to_stay_cancels_an_older_pending_hop` pins the cancellation;
   an unnecessary same-channel heal is skipped without keeping the old hop.
 
+- The MT7921K's monitor never reports a channel, before a registration or
+  after. The Dec 21 smoke run's first attempt verified the retune by
+  reading the monitor's channel and failed on a phy that held 149: the
+  monitor's `iw dev` dump carries addr and type but no channel line at
+  every stage of the run. The channel's over-the-air evidence is the
+  anchor AP's beacon line (the helper moves the anchor with the radio);
+  the helper's own stats line reports its channel. To spot the next one:
+  a channel check that reads a monitor dump on this phy; read the anchor's
+  line or the helper's stats instead.
+- Injected frames' seqs are renumbered by the MT7921K, so seq-matched TX
+  status never round-trips. The Dec 21 probes' status events came back
+  with seqs 0, 0x1, 0x30 against injected seqs that were none of them,
+  and 75 of 75 injections per variant counted as unmatched, while the
+  helper's monitor heard every injected frame on the air. The Dec 13
+  spike's "TX-status echo proves air TX" (spikes/wifi/README.md, S1)
+  does not survive seq-level matching on this card: the status events
+  exist, but their seqs are the card's, not the sender's. Verdict
+  evidence for injected traffic is RX-side: count the peer's ACK control
+  frames (fc d4, addr1 the injected source) and cross-check with a
+  second receiver hearing the injections. To spot the next one: an
+  injection claim whose only proof is a TX-status match by seq.
+- The helper's air summary must be read against the tap and the
+  registered identities, not against the sender. On the MT7921K the
+  monitor heard each injected frame ~twice (run 2: 152 = 2x76; run 3:
+  150 = 2x75, cause unresolved) while the sender's own socket saw no
+  loopback of its injections; and the guest-keyed counters freeze the
+  moment an identity is retired (filter.rs: negotiated identities
+  replace learning, retired rotations included), so a frozen ACK count
+  after a rotation is the attribution leaving, not the TX stalling - run
+  2's 74 phone ACKs froze at the rotation while the phone's own group
+  actions kept climbing to 542. To spot the next one: halve monitor
+  counts against the injection rate, and compare a frozen counter with
+  the registered identities before reading it as a failure.
+
 ## Reims OS
 
 - Plymouth draws text, not the splash, when the kernel has a serial console. Reims OS's live ISO boots with `console=ttyS0,115200 console=tty0`, so that check-iso and the proof VMs read its serial log. Plymouth sees the serial console and forces its details (text) mode on every display, so the screen showed boot text where the splash should be, while systemd still logged "Started Show Plymouth Boot Screen" and the theme was in the initramfs. The installed system, with no serial console, showed the splash, which hid the cause. The fix is `plymouth.ignore-serial-consoles` on the same command line. To spot it: a splash that shows on one image and not on another that has `console=ttyS0`. The unit's start and the theme in the initramfs say nothing about what the screen shows; only a screendump does.
