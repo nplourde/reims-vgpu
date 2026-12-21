@@ -189,6 +189,20 @@ Gate 1 closes on verified recovery or clean radio loss under persistent
 failure, with no silent identity loss. A completed file transfer remains
 the separate AirDrop acceptance test.
 
+### Status
+
+Implemented in the helper on `steelbrain/awdl-retune-identities`
+(`adfd0ef67`): the retune replays the caller's confirmed identity set on
+every attempt, `set_channel` answers `Retune::Moved`/`RolledBack`/
+`Unverified`, and `Monitor::recover` verifies the frame socket, TX anchor
+and both identity slots before traffic resumes. The automated evidence is
+in place - the helper workspace's full tests, `cargo fmt --check` and
+`cargo clippy --all-targets -- -D warnings` all pass in the container, and
+the boundary tests in `radio.rs` pin the retry, recovery and
+persistent-failure cases. The hardware smoke test on the MT7921K and the
+visible cold boot of the IdentityPV clone are still to run before the gate
+closes.
+
 ## Verification rules
 
 - A guest claim ends in a visible cold boot; unit tests do not prove what
