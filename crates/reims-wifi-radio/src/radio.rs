@@ -48,10 +48,45 @@
 //! Measured 2026-12-20: an EBUSY recreating the second identity left only the
 //! station live. Rollback must replay the pre-retune MACs, not that partial
 //! live list, or the guest's still-registered AWDL address disappears.
+//!
+//! The MACs a retune replays are the caller's confirmed set, never this
+//! monitor's live list: a failed move tears the live list down partway, and
+//! a retry that snapshot it returns success with a slot the guest still
+//! holds registered missing. A move whose rollback also fails leaves the
+//! radio unverified - traffic stays suspended while one bounded recovery
+//! attempt runs on the requested channel, and the radio verifies (frame
+//! socket, TX anchor, both identity slots read back from the kernel) before
+//! traffic resumes. A recovery that fails ends the run rather than resume
+//! half-restored: QEMU sees the radio loss, not a silent identity loss.
 
 use crate::nl80211::{self, IFTYPE_AP, IFTYPE_MONITOR};
 use anyhow::{Context, Result, bail};
 use std::os::unix::io::RawFd;
+
+/// Where a retune attempt actually left the radio. The caller's policy
+/// follows the variant (main.rs): [`Retune::Moved`] publishes the channel,
+/// [`Retune::RolledBack`] keeps the normal retry, and
+/// [`Retune::Unverified`] suspends traffic until one bounded recovery
+/// verifies the radio or the run ends.
+#[derive(Debug)]
+pub enum Retune {
+    /// The move succeeded: the radio is on the requested channel with the
+    /// confirmed identities, verified by construction - the rebuild
+    /// replays every slot of `confirmed` before it returns.
+    Moved,
+    /// The move failed and the return to the old channel verified: the
+    /// radio is on the channel it held before, with the confirmed
+    /// identities. The error is the move's, saying the stay.
+    RolledBack(anyhow::Error),
+    /// The move failed and so did the return: nothing about the radio is
+    /// verified. The error chains both failures. The caller must not
+    /// forward traffic or answer identity requests until
+    /// [`Monitor::recover`] verifies the radio or the run ends. (The
+    /// sub-case of a failed move with no channel to return to - a
+    /// monitor that never held one - is unreachable in the poll loop:
+    /// [`Monitor::own`] pins the first channel or fails the run there.)
+    Unverified(anyhow::Error),
+}
 
 /// The monitor interface: recreated on every channel change, per the recipe above.
 pub struct Monitor {
@@ -169,14 +204,57 @@ impl Monitor {
     /// and it heals a radio that went deaf for a reason we have not seen yet.
     ///
     /// The old vif is gone before the new one is made, so a failure part way would leave
-    /// the guest with no radio at all: it goes back to the channel it was on, and the
-    /// error says the move did not happen. [`Self::channel`] is always where the radio is.
-    pub fn set_channel(&mut self, channel: u16) -> Result<()> {
+    /// the guest with no radio at all: the move returns [`Retune::RolledBack`] or
+    /// [`Retune::Unverified`] saying where the radio actually is, and the caller's
+    /// policy follows it. The MACs replayed are `confirmed`, the caller's last
+    /// confirmed identities - never this monitor's live list, which a failed move
+    /// tears down partway (module doc); the same snapshot drives the move, the
+    /// return and [`Self::recover`]. [`Self::channel`] is always where the radio
+    /// is, whatever the outcome.
+    pub fn set_channel(&mut self, channel: u16, confirmed: [Option<[u8; 6]>; 2]) -> Retune {
         let before = self.channel;
-        let identities = self.identities.map(|entry| entry.map(|(_, mac)| mac));
-        retune(before, channel, identities, |target, desired| {
+        retune(before, channel, confirmed, |target, desired| {
             self.recreate(target, desired)
         })
+    }
+
+    /// One bounded recovery attempt on `channel` after a retune whose move and
+    /// return both failed ([`Retune::Unverified`]): the vif pair is rebuilt on
+    /// the requested channel with `confirmed`, and the radio is then verified
+    /// against the invariant (module doc) before the caller resumes traffic.
+    /// The attempt is bounded to one - a failure here ends the run through
+    /// normal cleanup, so QEMU sees the radio lost rather than the helper
+    /// resuming from a half-restored radio.
+    pub fn recover(&mut self, channel: u16, confirmed: [Option<[u8; 6]>; 2]) -> Result<()> {
+        self.recreate(channel, confirmed)?;
+        self.verify(channel, confirmed)
+    }
+
+    /// Verifies the radio against the invariant: a usable frame socket, the TX
+    /// anchor an AP on the reported channel, and both identity slots matching
+    /// `confirmed`, disabled slots included. An anchor re-typed by a host wifi
+    /// daemon is put back first ([`Self::heal_anchor`]); a heal that fails here
+    /// is an error, not the tick's loggable line, because the radio is about
+    /// to be declared recovered.
+    fn verify(&mut self, channel: u16, confirmed: [Option<[u8; 6]>; 2]) -> Result<()> {
+        if self.frame_sock < 0 {
+            bail!("the frame socket is not open");
+        }
+        if self.channel != channel {
+            bail!(
+                "the radio is on channel {}, not the requested {channel}",
+                self.channel
+            );
+        }
+        if self.ap == 0 {
+            bail!("the TX anchor is gone");
+        }
+        self.heal_anchor()?;
+        let live = self.identities.map(|entry| entry.map(|(_, mac)| mac));
+        if live != confirmed {
+            bail!("the live identities {live:?} do not match the confirmed set {confirmed:?}");
+        }
+        Ok(())
     }
 
     fn recreate(&mut self, channel: u16, identities: [Option<[u8; 6]>; 2]) -> Result<()> {
@@ -971,38 +1049,49 @@ fn in_use(state: &str) -> bool {
     state.starts_with("connected") || state.starts_with("connecting")
 }
 
-/// A failed recreation can leave only some identities live. Both attempts
-/// receive the original desired MACs, even for a same-channel recovery.
+/// A failed recreation can leave only some identities live, and a retry that
+/// took the live list as its intent would return success with a slot the guest
+/// still holds registered missing. Every attempt - move, return, and the
+/// caller's recovery - receives the caller's confirmed MACs, the same
+/// immutable snapshot, even for a same-channel recovery; a disabled slot
+/// stays disabled and a superseded identity stays superseded.
 fn retune(
     before: u16,
     channel: u16,
     identities: [Option<[u8; 6]>; 2],
     mut recreate: impl FnMut(u16, [Option<[u8; 6]>; 2]) -> Result<()>,
-) -> Result<()> {
+) -> Retune {
     let Err(e) = recreate(channel, identities) else {
-        return Ok(());
+        return Retune::Moved;
     };
-    if before != 0 {
-        recreate(before, identities).with_context(|| {
-            format!("move to channel {channel} failed ({e:#}), and so did the return to {before}")
-        })?;
-        return Err(e.context(format!("stayed on channel {before}")));
+    if before == 0 {
+        // No channel to return to (unreachable in the poll loop, the
+        // variant's doc): the failed move left the radio unverified.
+        return Retune::Unverified(e);
     }
-    Err(e)
+    match recreate(before, identities) {
+        Ok(()) => Retune::RolledBack(e.context(format!("stayed on channel {before}"))),
+        Err(return_err) => Retune::Unverified(return_err.context(format!(
+            "move to channel {channel} failed ({e:#}), and so did the return to {before}"
+        ))),
+    }
 }
 
 #[cfg(test)]
 mod channel_tests {
     use super::*;
 
+    const STATION: [u8; 6] = [2, 1, 2, 3, 4, 5];
+    const AWDL: [u8; 6] = [2, 1, 2, 3, 4, 6];
+
     #[test]
     fn failed_retune_restores_both_identities_from_before_the_teardown() {
-        let desired = [Some([2, 1, 2, 3, 4, 5]), Some([2, 1, 2, 3, 4, 6])];
+        let desired = [Some(STATION), Some(AWDL)];
         for failed_slot in 0..2 {
             for target in [44, 149] {
                 let mut live = desired;
                 let mut calls = Vec::new();
-                let error = retune(149, target, desired, |channel, identities| {
+                let outcome = retune(149, target, desired, |channel, identities| {
                     calls.push((channel, identities));
                     live = [None; 2];
                     for slot in 0..2 {
@@ -1012,52 +1101,408 @@ mod channel_tests {
                         live[slot] = identities[slot];
                     }
                     Ok(())
-                })
-                .unwrap_err();
+                });
+                match outcome {
+                    Retune::RolledBack(e) => {
+                        assert!(e.to_string().contains("stayed on channel 149"), "{e:#}");
+                    }
+                    other => panic!("{other:?}"),
+                }
+                // Every attempt - the move and the return alike - carries
+                // the confirmed set, never the partial live list.
                 assert_eq!(calls, vec![(target, desired), (149, desired)]);
                 assert_eq!(live, desired);
-                assert!(error.to_string().contains("stayed on channel 149"));
             }
         }
     }
 
     #[test]
     fn successful_retune_replays_disabled_and_enabled_identity_slots() {
-        for desired in [
-            [None, None],
-            [Some([2, 1, 2, 3, 4, 5]), None],
-            [None, Some([2, 1, 2, 3, 4, 6])],
-        ] {
+        for desired in [[None, None], [Some(STATION), None], [None, Some(AWDL)]] {
             let mut calls = Vec::new();
-            retune(149, 44, desired, |channel, identities| {
+            let outcome = retune(149, 44, desired, |channel, identities| {
                 calls.push((channel, identities));
                 Ok(())
-            })
-            .unwrap();
+            });
+            assert!(matches!(outcome, Retune::Moved), "{outcome:?}");
             assert_eq!(calls, vec![(44, desired)]);
         }
     }
 
     #[test]
-    fn failed_return_is_reported_and_initial_setup_has_no_return_channel() {
+    fn a_double_failure_is_unverified_and_initial_setup_has_no_return_channel() {
         let mut calls = Vec::new();
-        let error = retune(149, 44, [None; 2], |channel, _| {
+        let outcome = retune(149, 44, [None; 2], |channel, _| {
             calls.push(channel);
             bail!("injected");
-        })
-        .unwrap_err();
+        });
+        match outcome {
+            Retune::Unverified(e) => {
+                // Both failures stay in the chain: the return's context
+                // carries the move's.
+                assert!(e.to_string().contains("and so did the return to 149"));
+                assert!(e.chain().any(|cause| cause.to_string() == "injected"));
+            }
+            other => panic!("{other:?}"),
+        }
         assert_eq!(calls, vec![44, 149]);
-        assert!(error.to_string().contains("and so did the return to 149"));
 
         calls.clear();
-        assert!(
-            retune(0, 149, [None; 2], |channel, _| {
-                calls.push(channel);
-                bail!("injected");
-            })
-            .is_err()
-        );
+        let outcome = retune(0, 149, [None; 2], |channel, _| {
+            calls.push(channel);
+            bail!("injected");
+        });
+        // No channel to return to: the failed move alone, unverified.
+        match outcome {
+            Retune::Unverified(e) => assert_eq!(e.to_string(), "injected"),
+            other => panic!("{other:?}"),
+        }
         assert_eq!(calls, vec![149]);
+    }
+
+    /// A fake radio standing in for the monitor across retune calls: the
+    /// live identity slots and the channel each rebuild leaves behind, a
+    /// log of every attempt's (channel, MACs), and a fault schedule. A
+    /// rebuild tears the live slots down before rebuilding them - the
+    /// measured shape of a failed move (module doc) - so the tests can
+    /// watch what intent a retry carries.
+    #[derive(Default)]
+    struct FakeRadio {
+        live: [Option<[u8; 6]>; 2],
+        channel: u16,
+        attempts: Vec<(u16, [Option<[u8; 6]>; 2])>,
+        /// Which rebuild fails - counted over the whole sequence - and
+        /// where.
+        faults: Vec<Option<Fault>>,
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Fault {
+        /// An identity slot's registration is refused after the earlier
+        /// slots are back - the measured EBUSY shape (module doc).
+        Identity(usize),
+        /// The rebuild fails before the monitor, the anchor or the socket
+        /// exists: the radio is gone, not merely half-restored.
+        Early,
+    }
+
+    impl FakeRadio {
+        fn fault(&self, call: usize) -> Option<Fault> {
+            self.faults.get(call).copied().flatten()
+        }
+
+        fn rebuild(&mut self, channel: u16, desired: [Option<[u8; 6]>; 2]) -> Result<()> {
+            let call = self.attempts.len();
+            self.attempts.push((channel, desired));
+            // Teardown first: the old vifs go before the new ones are
+            // made, so a rebuild that fails partway leaves the live
+            // slots torn down (module doc).
+            self.live = [None; 2];
+            self.channel = 0;
+            if self.fault(call) == Some(Fault::Early) {
+                bail!("interface creation refused");
+            }
+            // The radio exists: the channel lands with the pin, before
+            // the identities (radio.rs `recreate`).
+            self.channel = channel;
+            for slot in 0..2 {
+                let Some(mac) = desired[slot] else {
+                    continue;
+                };
+                if self.fault(call) == Some(Fault::Identity(slot)) {
+                    bail!("identity {slot} registration refused (EBUSY)");
+                }
+                self.live[slot] = Some(mac);
+            }
+            Ok(())
+        }
+    }
+
+    /// What one run of the loop's policy left behind.
+    struct PolicyRun {
+        attempts: Vec<(u16, [Option<[u8; 6]>; 2])>,
+        live: [Option<[u8; 6]>; 2],
+        channel: u16,
+        published: bool,
+    }
+
+    /// Runs one scenario through the fake radio and the main loop's retune
+    /// policy (main.rs): a move that returns Moved publishes the channel;
+    /// RolledBack re-pends the request and the next tick retries it;
+    /// Unverified suspends traffic and recovers once on the requested
+    /// channel - verifying the rebuilt radio the way Monitor::verify
+    /// does - and a failed recovery ends the run without publishing. The
+    /// loop is bounded to `ticks` so a policy that re-pends forever
+    /// cannot spin.
+    fn run_policy(
+        radio: &mut FakeRadio,
+        confirmed: [Option<[u8; 6]>; 2],
+        request: u16,
+        ticks: usize,
+    ) -> PolicyRun {
+        let start = radio.attempts.len();
+        let mut published = false;
+        let mut pending = Some(request);
+        for _ in 0..ticks {
+            let Some(ch) = pending.take() else {
+                break;
+            };
+            // The set_channel wrapper, mirrored: the channel the radio
+            // holds and the caller's confirmed set - never a snapshot of
+            // the live list.
+            let before = radio.channel;
+            let outcome = retune(before, ch, confirmed, |target, desired| {
+                radio.rebuild(target, desired)
+            });
+            match outcome {
+                Retune::Moved => {
+                    published = true;
+                    break;
+                }
+                Retune::RolledBack(_) => {
+                    // The request stays pending; the next tick retries.
+                    pending = Some(ch);
+                }
+                Retune::Unverified(_) => {
+                    // One bounded recovery on the requested channel,
+                    // then the verification before resuming.
+                    if radio.rebuild(ch, confirmed).is_ok() {
+                        assert_eq!(radio.live, confirmed);
+                        assert_eq!(radio.channel, ch);
+                        published = true;
+                    }
+                    // A failed recovery ends the run: no publish, no
+                    // traffic from partial state.
+                    break;
+                }
+            }
+        }
+        PolicyRun {
+            attempts: radio.attempts[start..].to_vec(),
+            live: radio.live,
+            channel: radio.channel,
+            published,
+        }
+    }
+
+    /// The production retry boundary the gate exists for
+    /// (docs/project-log.md, Gate 1): a move whose rollback also fails
+    /// leaves the live list torn down partway, and the attempt that
+    /// follows must carry the confirmed set - both MACs - not that
+    /// partial list, or the radio resumes with a slot the guest still
+    /// holds registered missing. The evidence table's three rows: no
+    /// fault, the target faulted only, and the target and the return
+    /// faulted.
+    #[test]
+    fn the_retry_boundary_carries_the_confirmed_set_never_the_partial_live_list() {
+        let confirmed = [Some(STATION), Some(AWDL)];
+
+        // No fault: the move succeeds first time, both MACs replayed.
+        let mut radio = FakeRadio {
+            live: confirmed,
+            channel: 149,
+            ..Default::default()
+        };
+        let run = run_policy(&mut radio, confirmed, 44, 3);
+        assert!(run.published);
+        assert_eq!(run.attempts, vec![(44, confirmed)]);
+        assert_eq!(run.live, confirmed);
+        assert_eq!(run.channel, 44);
+
+        // The target faulted only: the move fails, the return verifies,
+        // and the retry moves with the confirmed set.
+        let mut radio = FakeRadio {
+            live: confirmed,
+            channel: 149,
+            faults: vec![Some(Fault::Identity(1))],
+            ..Default::default()
+        };
+        let run = run_policy(&mut radio, confirmed, 44, 3);
+        assert!(run.published);
+        assert_eq!(
+            run.attempts,
+            vec![(44, confirmed), (149, confirmed), (44, confirmed)]
+        );
+        assert_eq!(run.live, confirmed);
+        assert_eq!(run.channel, 44);
+
+        // The target and the return faulted: unverified, so the policy
+        // recovers once on the requested channel. Every attempt - the
+        // move, the return and the recovery - carries the confirmed set;
+        // the partial live list the failed return left behind
+        // ([Some(STATION), None]) is intent for nothing.
+        let mut radio = FakeRadio {
+            live: confirmed,
+            channel: 149,
+            faults: vec![Some(Fault::Identity(1)), Some(Fault::Identity(1))],
+            ..Default::default()
+        };
+        let run = run_policy(&mut radio, confirmed, 44, 3);
+        assert!(run.published);
+        assert_eq!(
+            run.attempts,
+            vec![(44, confirmed), (149, confirmed), (44, confirmed)]
+        );
+        assert_eq!(run.live, confirmed);
+        assert_eq!(run.channel, 44);
+    }
+
+    /// A same-channel heal: the request equals the channel the radio
+    /// holds, so the return is to the same channel. A faulted move rolls
+    /// back onto the channel it never left, with the confirmed set, and
+    /// the retry heals.
+    #[test]
+    fn a_same_channel_heal_rolls_back_onto_the_channel_it_never_left() {
+        let confirmed = [Some(STATION), Some(AWDL)];
+        let mut radio = FakeRadio {
+            live: confirmed,
+            channel: 44,
+            faults: vec![Some(Fault::Identity(1))],
+            ..Default::default()
+        };
+        let run = run_policy(&mut radio, confirmed, 44, 3);
+        assert!(run.published);
+        assert_eq!(
+            run.attempts,
+            vec![(44, confirmed), (44, confirmed), (44, confirmed)]
+        );
+        assert_eq!(run.live, confirmed);
+        assert_eq!(run.channel, 44);
+    }
+
+    /// A disabled identity slot: the guest dropped the AWDL identity, the
+    /// confirmed set carries None, and no retune restores the old MAC -
+    /// the rebuild tears a stale slot down and leaves it down.
+    #[test]
+    fn a_disabled_identity_slot_is_never_restored_by_a_retune() {
+        let confirmed = [Some(STATION), None];
+        // A stale AWDL vif still live while the confirmed set says the
+        // identity is disabled.
+        let mut radio = FakeRadio {
+            live: [Some(STATION), Some(AWDL)],
+            channel: 149,
+            faults: vec![Some(Fault::Identity(0))],
+            ..Default::default()
+        };
+        let run = run_policy(&mut radio, confirmed, 44, 3);
+        assert!(run.published);
+        assert_eq!(
+            run.attempts,
+            vec![(44, confirmed), (149, confirmed), (44, confirmed)]
+        );
+        assert_eq!(run.live, confirmed);
+        assert!(run.live[1].is_none());
+    }
+
+    /// A failure before the radio exists: the rebuild fails before the
+    /// monitor, the anchor or the socket - the radio is gone, not merely
+    /// half-restored. A move's failure with a verified return stays a
+    /// rollback; both failures leave the run to recover on the request.
+    #[test]
+    fn a_failure_before_the_radio_exists_leaves_nothing_to_verify() {
+        let confirmed = [Some(STATION), Some(AWDL)];
+
+        // The move fails early; the return verifies: a rollback.
+        let mut radio = FakeRadio {
+            live: confirmed,
+            channel: 149,
+            faults: vec![Some(Fault::Early)],
+            ..Default::default()
+        };
+        let run = run_policy(&mut radio, confirmed, 44, 3);
+        assert!(run.published);
+        assert_eq!(
+            run.attempts,
+            vec![(44, confirmed), (149, confirmed), (44, confirmed)]
+        );
+        assert_eq!(run.live, confirmed);
+        assert_eq!(run.channel, 44);
+
+        // The move and the return both fail early: unverified with no
+        // radio at all, and the recovery rebuilds it on the request.
+        let mut radio = FakeRadio {
+            live: confirmed,
+            channel: 149,
+            faults: vec![Some(Fault::Early), Some(Fault::Early)],
+            ..Default::default()
+        };
+        let run = run_policy(&mut radio, confirmed, 44, 3);
+        assert!(run.published);
+        assert_eq!(
+            run.attempts,
+            vec![(44, confirmed), (149, confirmed), (44, confirmed)]
+        );
+        assert_eq!(run.live, confirmed);
+        assert_eq!(run.channel, 44);
+    }
+
+    /// A persistent failure: every rebuild - the move, the return and the
+    /// single recovery - is refused. The attempts stay bounded, nothing
+    /// publishes over partial state, and the run ends; main.rs closes
+    /// the client and releases the radio through its normal cleanup,
+    /// which this policy's break is what that cleanup follows.
+    #[test]
+    fn a_persistent_failure_bounds_the_attempts_and_publishes_nothing() {
+        let confirmed = [Some(STATION), Some(AWDL)];
+        let mut radio = FakeRadio {
+            live: confirmed,
+            channel: 149,
+            faults: vec![
+                Some(Fault::Identity(1)),
+                Some(Fault::Identity(1)),
+                Some(Fault::Identity(1)),
+            ],
+            ..Default::default()
+        };
+        let run = run_policy(&mut radio, confirmed, 44, 5);
+        assert!(!run.published);
+        // Bounded: one move, one return, one recovery - and no fourth.
+        assert_eq!(
+            run.attempts,
+            vec![(44, confirmed), (149, confirmed), (44, confirmed)]
+        );
+        // The partial state the last failed rebuild left: the guest's
+        // AWDL identity is not live, and nothing resumed over it.
+        assert_eq!(run.live, [Some(STATION), None]);
+        assert_eq!(run.channel, 44);
+    }
+
+    /// After a recovered retune, the guest rotates or disables the AWDL
+    /// identity: the confirmed set now carries the new MAC or None, and
+    /// every later retune's intent is that set - the old MAC stays gone
+    /// from every attempt and from the live list.
+    #[test]
+    fn a_rotated_or_disabled_identity_stays_gone_across_later_retunes() {
+        const ROTATED: [u8; 6] = [2, 1, 2, 3, 4, 7];
+        for (label, ending) in [
+            ("rotated", [Some(STATION), Some(ROTATED)]),
+            ("disabled", [Some(STATION), None]),
+        ] {
+            // A recovered retune: the move and the return fault, the
+            // recovery verifies on the request.
+            let mut radio = FakeRadio {
+                live: [Some(STATION), Some(AWDL)],
+                channel: 149,
+                faults: vec![Some(Fault::Identity(1)), Some(Fault::Identity(1))],
+                ..Default::default()
+            };
+            let first = run_policy(&mut radio, [Some(STATION), Some(AWDL)], 44, 3);
+            assert!(first.published, "{label}");
+            assert_eq!(first.live, [Some(STATION), Some(AWDL)], "{label}");
+
+            // The guest rotates or disables the AWDL identity; the next
+            // retune's intent is the new confirmed set.
+            let second = run_policy(&mut radio, ending, 149, 3);
+            assert!(second.published, "{label}");
+            assert_eq!(second.live, ending, "{label}");
+            assert_eq!(second.channel, 149, "{label}");
+            // The old MAC is intent for nothing: no attempt of the
+            // second retune carries it.
+            for (channel, macs) in &second.attempts {
+                assert_eq!(*channel, 149, "{label}");
+                assert_ne!(macs[1], Some(AWDL), "{label}");
+            }
+        }
     }
 
     #[test]

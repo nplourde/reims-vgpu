@@ -458,43 +458,85 @@ fn main() -> Result<()> {
             monitor.reassert_nm_exclusion();
         }
         // A pending channel request, rate-limited and settled: the cycle takes ~0.2 s,
-        // the latest request wins once nothing newer follows it for CHANNEL_SETTLE,
-        // and a failure is a line in the log - not the helper's life.
+        // the latest request wins once nothing newer follows it for CHANNEL_SETTLE.
+        // What a failure does next follows the outcome (radio::Retune): a verified
+        // rollback keeps the normal retry - a line in the log, not the helper's life -
+        // and an unverified radio is recovered once here, with a failed recovery
+        // ending the run.
         if let Some(ch) = pending_channel
             && pending_since.elapsed() >= CHANNEL_SETTLE
             && last_channel_set.elapsed() >= CHANNEL_MIN_INTERVAL
         {
             pending_channel = None;
-            match monitor.set_channel(ch) {
-                Ok(()) => {
-                    last_channel_set = Instant::now();
-                    stats.channel = ch;
-                    println!("radio on channel {ch}");
-                    // The AP rides the same radio; restart it on the channel
-                    // actually set, so its beacons tell the truth.
-                    if let Some(old) = ap.take() {
-                        old.shutdown();
-                        if !args.no_ap {
-                            ap = hostapd::Ap::start(
-                                &args.hostapd,
-                                &ap_ifname,
-                                monitor.channel(),
-                                &runtime_dir,
-                            )
-                            .ok();
+            // The retune's intent is the last confirmed identities, never the
+            // monitor's live list: a failed move tears the live list down
+            // partway, and a retry that took it as intent would return success
+            // with a slot the guest still holds registered missing (radio.rs
+            // module doc). One immutable snapshot for the move, the return and
+            // the recovery alike; a disabled slot stays disabled, a superseded
+            // identity stays superseded.
+            let confirmed = identities.macs;
+            // Whether the radio verifiably holds `ch` once the move settles:
+            // a Moved retune by construction, a recovered one through
+            // Monitor::verify. A RolledBack leaves it on the channel it held,
+            // and the request stays pending for the next tick.
+            let verified = match monitor.set_channel(ch, confirmed) {
+                radio::Retune::Moved => true,
+                radio::Retune::RolledBack(e) => {
+                    // The comment above this block says it: a retune failure that
+                    // left the radio verified is a line in the log, not the
+                    // helper's life (measured 2026-12-20: an EBUSY retune ended
+                    // the run and took the guest's radio down with it). The
+                    // request stays pending so the next tick retries it; until
+                    // then the radio keeps the channel it holds and traffic
+                    // continues on it.
+                    eprintln!("retune to channel {ch} failed: {e:#}");
+                    pending_channel = Some(ch);
+                    false
+                }
+                radio::Retune::Unverified(e) => {
+                    // Both the move and the return failed: nothing about the
+                    // radio is verified. Traffic stays suspended - no frame
+                    // forwarding, no identity success replies - while one
+                    // bounded recovery attempt runs on the requested channel.
+                    // This arm never returns to the poll loop with the radio
+                    // unverified: a verified recovery publishes like a move,
+                    // and a failed one ends the run.
+                    match monitor.recover(ch, confirmed) {
+                        Ok(()) => {
+                            println!(
+                                "retune recovered: the radio is verified on channel {ch} after a failed move and a failed return"
+                            );
+                            true
+                        }
+                        Err(re) => {
+                            // Persistent failure: end the run through normal
+                            // cleanup - the client socket closes with the
+                            // process, which is how QEMU sees the radio lost
+                            // rather than a silent identity loss. Every error
+                            // stays in the chain: the move's, the return's,
+                            // the recovery's.
+                            failed = Some(e.context(format!(
+                                "the recovery on channel {ch} also failed: {re:#}"
+                            )));
+                            break;
                         }
                     }
                 }
-                Err(e) => {
-                    // The comment above this block says it: a retune failure is
-                    // a line in the log, not the helper's life (measured
-                    // 2026-12-20: an EBUSY retune ended the run and took the
-                    // guest's radio down with it). The request stays pending so
-                    // the next tick retries it, rate-limited like a success;
-                    // until then the radio keeps the channel it holds.
-                    eprintln!("retune to channel {ch} failed: {e:#}");
-                    pending_channel = Some(ch);
-                    last_channel_set = Instant::now();
+            };
+            // Rate-limit the next request like a success, moved or recovered;
+            // publish the channel only where the radio verifiably holds it.
+            last_channel_set = Instant::now();
+            if verified {
+                stats.channel = ch;
+                println!("radio on channel {ch}");
+                // The AP rides the same radio; restart it on the channel
+                // actually set, so its beacons tell the truth.
+                if let Some(old) = ap.take() {
+                    old.shutdown();
+                    if !args.no_ap {
+                        ap = hostapd::Ap::start(&args.hostapd, &ap_ifname, ch, &runtime_dir).ok();
+                    }
                 }
             }
         }

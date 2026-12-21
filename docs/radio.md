@@ -220,8 +220,16 @@ step is netlink it does itself, never a shelled-out `ip` or `iw`.
   - **identity vifs**, one per guest identity (§4.5).
 - **Channel following.** On the MT7921 a live monitor that changes
   channel goes deaf, so every change recreates the monitor, the anchor
-  and the identity vifs on the new channel (`Monitor::recreate`), and a
-  failed retune restores the old channel with the identities it had.
+  and the identity vifs on the new channel (`Monitor::recreate`). A
+  retune replays the guest's confirmed identities on every attempt —
+  move, return and recovery alike — so a failed attempt can never hand
+  the next one a half-torn-down live list and a silent identity loss.
+  A failed retune whose return verifies keeps the old channel and the
+  normal retry; when the return fails too, traffic stays suspended
+  while one bounded recovery rebuilds on the requested channel and
+  verifies the frame socket, the TX anchor and both identity slots
+  before traffic resumes, and a recovery that fails ends the run so
+  QEMU sees the radio lost rather than a half-restored radio.
   Requests outside the allow-list — the Wi-Fi Direct social channels
   Canada allows without DFS: 1, 6, 11, 36, 40, 44, 48, 149, 153, 157,
   161 — are ignored. A request must stand 900 ms (`CHANNEL_SETTLE`)
