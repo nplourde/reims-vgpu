@@ -24,7 +24,7 @@ is read from the code.
 | Universal Clipboard | Bluetooth companion link | working both ways with an iPhone (*measured*) |
 | AWDL | guest kext → `reims-wlan-pci` → `reims-wifi-radio` → the host's radio | on the air, synchronised with a real peer on channel 149 (*measured*) |
 | AirDrop discovery | Bluetooth trigger, AWDL advertisement | the guest is listed on the iPhone, and the guest lists iPhones (*measured*) |
-| AirDrop transfer | TCP/IPv6 over AWDL | not working: the sessions the peer holds are Continuity Companion Link, those handshakes stall in both directions, and no capture ever connects to the AirDrop port the guest advertises (8770); the peer's frames reach the guest and macOS answers, but no captured ACK addresses the guest, and the echo of every guest unicast carries `TX_FAIL` — which this host's driver emits for every injected unicast, so it says nothing about the air; the cause is not established (*measured*, §6.4) |
+| AirDrop transfer | TCP/IPv6 over AWDL | not working: the sessions the peer holds are Continuity Companion Link, those handshakes stall in both directions, and no capture ever connects to the AirDrop port the guest advertises (8770); the peer's frames reach the guest and macOS answers, but no captured ACK addresses the guest, and the echo of every guest unicast carries `TX_FAIL` — which this host's driver emits for every injected unicast, so it says nothing about the air, and a channel-6 bench shows the host path does inject every frame class and its monitor does see peer ACKs, so that silence is the peer's, not the instrument's (*measured*, §6.4); the cause is not established |
 | iPhone Mirroring, other Continuity | AWDL | not started; they stand on the AWDL data path |
 
 ## 2. The whole picture
@@ -681,6 +681,10 @@ the air went", is now read in code rather than inferred.
   pump pass flushing its queue, which fits §5.2's probe pacing per pass
   rather than per frame. A schedule gate cannot explain 102 failures.
 - Missing ACKs from the guest: the peer shows no retry trains (above).
+- The helper's injection going silently missing, and a host monitor
+  blind to peer ACKs: the channel-6 bench (below) had all four frame
+  classes on the air, and its monitor captured an ACK for each of the
+  twenty unicast probes.
 - Aggregates: the Dec 21 round's two incoming A-MSDUs, which the native
   decoder rejected, are handled by candidate `8055473`'s subframe walk;
   that fixed a receive gap, not the nonaggregated handshake.
@@ -712,6 +716,36 @@ departure budget through `completionReports=false`; PV unicast is paced
 only by the probe (2 ms, with an early refill after fresh peer RX), and
 `sendGate` and the doze threshold have no callers. Announcements and MIFs
 are timed to the peer's AW; data is not.
+
+**The channel-6 bench (2026-12-22)** measures the injection and
+witness path free of the guest. `forensics/c6bench.py` (round
+`round-logs/c6bench-20261222-152247`, recorded in the Dec round's
+provenance file) injected 20 frames of each of four classes through the
+helper's monitor vif on channel 6 toward the ESP32-C6's own SoftAP, from
+two locally administered test MACs registered as the helper's station
+and AWDL identities: a broadcast probe request, a unicast probe request,
+non-QoS unicast data, and QoS data carrying the guest's own header
+fields. The witnesses were the C6's air tap over serial and the helper's
+own monitor feed written to pcap. All four classes reached the air: the
+tap printed the probes by transmitter and SSID, and printed each data
+frame as a retry storm of about fourteen copies with the test addresses
+exact; the C6 AP answered twenty of twenty unicast probes with ACKs that
+the host monitor captured, and answered the data frames of the
+unassociated senders with none — which the storms independently confirm
+at the sender. (The first run of this bench packed the data classes'
+frame-control words byte-reversed, and the tap read them back as
+management; its account, the C6 sketch's line formats and window rules,
+and the run counts — two of the set's at most three — are in the
+provenance file. The classes ran one per tap window because the sketch's
+data line prints no length or QoS flag and cannot otherwise tell the
+two data classes apart.) What the bench decides: this host's injection
+path does not silently lose unicast data, the host monitor sees peer
+ACKs when they are sent, and an infrastructure AP ACKs an unassociated
+sender's probes but refuses its data, so a captured data frame with no
+ACK is that peer's real refusal and not measurement blindness. What it
+leaves open: an AWDL peer is not an infrastructure AP, and whether the
+channel-149 silence is the phones' refusal or their absence needs the
+independent 5 GHz capture, which is the owner's call.
 
 **The situation now**: the guest forms an AWDL session with the iPhone
 holding `ca:a4:de:30:a2:4b` — elected master, its services registered,
