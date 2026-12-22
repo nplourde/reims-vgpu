@@ -418,6 +418,28 @@ one. A new trap found the same way goes here.
   classify radiotap records before inferring peer behaviour. No captured
   ACK is weaker evidence than proof that the peer transmitted none.
 
+- A monitor never shows its own radio's ACKs. The Dec 22 AirDrop review
+  first read the gate-2 capture's lack of ACKs to the phone as the guest
+  never acknowledging the phone's frames, and planned a fix for it. The
+  MT7921 ACKs for the guest's registered identity in hardware, and those
+  ACKs are not looped back to the monitor vif on the same radio; the
+  phone's 36 unicast records showed no repeat within 20 ms, so they were
+  ACKed. The negative that does count is the other direction: no ACK to
+  the guest while the tap captured 1626 ACKs to other stations. To spot
+  the next one: judge our side's ACKs by the peer's retry trains, and a
+  peer's ACKs only against ACKs the same tap does capture.
+
+- A TX-status echo's delay says more than its flag. In the gate-2 capture
+  all 102 guest unicasts completed with `TX_FAIL` and zero retries, 64 ms
+  to 1.1 s after submission. An unacknowledged unicast that went out
+  completes its retries within milliseconds, so those frames waited in
+  the host's TX path, and the zero retry count fits a flush or a status
+  timeout rather than a retry series on the air. To spot the next one:
+  pair each 11-byte echo with its 16-byte submission by sequence number
+  (the monitor's echo keeps the submitted number, which matched 102 of
+  102 here, unlike the card's own status events above) and read the delay distribution before attributing `TX_FAIL` to the
+  peer.
+
 ## Reims OS
 
 - Plymouth draws text, not the splash, when the kernel has a serial console. Reims OS's live ISO boots with `console=ttyS0,115200 console=tty0`, so that check-iso and the proof VMs read its serial log. Plymouth sees the serial console and forces its details (text) mode on every display, so the screen showed boot text where the splash should be, while systemd still logged "Started Show Plymouth Boot Screen" and the theme was in the initramfs. The installed system, with no serial console, showed the splash, which hid the cause. The fix is `plymouth.ignore-serial-consoles` on the same command line. To spot it: a splash that shows on one image and not on another that has `console=ttyS0`. The unit's start and the theme in the initramfs say nothing about what the screen shows; only a screendump does.
