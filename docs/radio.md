@@ -24,7 +24,7 @@ is read from the code.
 | Universal Clipboard | Bluetooth companion link | working both ways with an iPhone (*measured*) |
 | AWDL | guest kext → `reims-wlan-pci` → `reims-wifi-radio` → the host's radio | on the air, synchronised with a real peer on channel 149 (*measured*) |
 | AirDrop discovery | Bluetooth trigger, AWDL advertisement | the guest is listed on the iPhone, and the guest lists iPhones (*measured*) |
-| AirDrop transfer | TCP/IPv6 over AWDL | not working: the phone's frames reach the guest and macOS answers, but the phone ACKs none of the guest's unicast frames, each of which completes on the host with `TX_FAIL` 64 ms–1.1 s after submission; the cause is not established (*measured*, §6.4) |
+| AirDrop transfer | TCP/IPv6 over AWDL | not working: the peer's frames reach the guest and macOS answers, but no captured ACK addresses the guest, and the echo of every guest unicast carries `TX_FAIL` — which this host's driver emits for every injected unicast, so it says nothing about the air; the cause is not established (*measured*, §6.4) |
 | iPhone Mirroring, other Continuity | AWDL | not started; they stand on the AWDL data path |
 
 ## 2. The whole picture
@@ -423,33 +423,51 @@ failed. Numbers below are from that capture unless another round is
 named; the scripts that reproduce them are kept with the round's
 evidence, outside the repository.
 
-**The peer in the captures is not the owner's phone.** *Measured*: two
-iPhones were on channel 149 over the Dec 20–21 rounds.
-`da:ec:c1:0e:7a:7f` is the owner's phone — the smoke scripts name it
-"the owner's phone - the only allowed probe target (never the unrelated
-iPhone `ca:a4:de:30:a2:4b`)". The AWDL session the guest actually ran is
-with the unrelated one: in gate-2 all 102 of its unicast submissions go
-to `ca:a4:de:30:a2:4b`, its 35 unicast records reach the guest, and the
-helper counts 171 880 of its group actions; the owner's phone transmits
-nothing in the capture — zero frames, zero log mentions. It was heard on
-air in the Dec 20 rounds (838 tx frames in `restart-20261220-224617`'s
-`air-send.pcap`; 62 249 group actions in `restart-20261220-184746`'s
-helper log), and no capture holds it addressing a unicast frame to the
-guest.
+**The session peer is `ca:a4:de:30:a2:4b`; which iPhone that is stays
+open.** *Measured*: over the Dec 20–21 rounds the pinned channel held at
+least three AWDL iPhone addresses — `ca:a4:de:30:a2:4b`,
+`da:ec:c1:0e:7a:7f` and `06:0a:fe:65:38:a4` — with `da:ec` and `ca:a4`
+coexisting in smoke run 2 (`restart-20261221-065732`: 423 and 426 tx
+frames), and the owner says two of their iPhones were nearby during the
+Dec 21 sends. The earlier naming — `da:ec` as "the owner's phone" (the
+smoke scripts' label) and `ca:a4` as an unrelated bystander — is
+withdrawn below: nothing in the evidence supports either label, and
+`da:ec` never holds a session with the guest.
+
+What the captures do fix is behaviour, and it names one MAC across the
+surviving rounds. `ca:a4:de:30:a2:4b` is elected AWDL top master in
+`restart-20261221-081107`; its AWDL SERVICE_RESPONSE TXT records decode
+to "Nicolas Plourde's iPhone" (`_applicatingservicepairing`,
+`_appsvcprepair`, `_companion-link`); the guest's rapportd ties its
+link-local `fe80::c8a4:deff:fe30:a24b` to CLink UUID
+`f2f2e83f-726a-4059-94e4-af3bee319122`; and in the owner-initiated
+failed send of 17:39–17:40
+(`round-guestcapture-20261221-172502`) its SYN opens the session TCP
+with the guest, which answers in about 2 ms, while the guest's 44 SYNs
+to its port 59543 are rapportd CLink. Two iPhones are on air in that
+send window — `ca:a4` transmits 1185 frames, `06:0a:fe:65:38:a4` 426,
+`da:ec` zero — and only `ca:a4` holds a session, so the phone the owner
+sent with is the device holding `ca:a4` in those rounds. Whether that is
+the owner's main phone or the second one cannot be settled from the
+captures: an AWDL address rotates between rounds, a restored iPhone
+carries the same device name, and no guest log ties a sharingd device
+record to an AWDL address. Identity here is therefore behavioural: the
+peer is whoever opens the session TCP during the owner's send, and a MAC
+is that round's label for it, not the device's name.
 
 **What works** (*measured*):
-- Discovery and synchronisation with the bystander iPhone: 1628 AWDL
+- Discovery and synchronisation with the session peer: 1628 AWDL
   action frames from it and 1579 from the guest, counted by addr2. Its
   schedule has 16 TU AWs, 3–8 of its 16 entries explicitly on channel
   149, a channel-6 entry, and the rest unspecified.
-- The bystander opens TCP to the guest, and macOS answers. In the Dec 21
+- The peer opens TCP to the guest, and macOS answers. In the Dec 21
   guest-capture round (kext `ea70a79`) its SYNs reached `awdl0`, macOS
   answered each in about 2 ms, and all 84 outgoing packets match the
   monitor's submissions byte for byte, with valid TCP checksums; the
   link stayed up through the failure.
 - Peer-to-guest delivery at the MAC. The guest's AWDL address was
   registered as the AWDL identity (the helper's identity request 5), and
-  the bystander's 36 unicast records to it (11 sequence numbers) contain
+  the peer's 36 unicast records to it (11 sequence numbers) contain
   no repeat within 20 ms: no retry train, so the identity ACKed them
   (§4.5).
 - Guest broadcasts reach the peer: its session answers the guest's
@@ -463,10 +481,11 @@ monitor capture (`air-send.pcap` of 224617, `mon-retest-115900.pcap`,
 frames, all to `ca:a4:de:30:a2:4b`, and no ACK addressing the guest is
 in any of them, while the same taps captured 1626 ACKs to other stations
 (gate-2). Each submission is echoed exactly once — 11-byte radiotap,
-present bits 15 and 17, flag `0x0001`, zero retries, 64 ms to 1.1 s
-after submission (`IEEE80211_RADIOTAP_TX_FLAGS`,
-`IEEE80211_RADIOTAP_DATA_RETRIES`, `IEEE80211_RADIOTAP_F_TX_FAIL`: the
-host's `include/net/ieee80211_radiotap.h`). The handshake stalls on the
+present bits 15 and 17, flag `0x0001`, zero retries
+(`IEEE80211_RADIOTAP_TX_FLAGS`, `IEEE80211_RADIOTAP_DATA_RETRIES`,
+`IEEE80211_RADIOTAP_F_TX_FAIL`: the host's
+`include/net/ieee80211_radiotap.h`), 64 ms to 1.1 s after submission in
+gate-2. The handshake stalls on the
 guest's SYN-ACKs.
 
 **The rounds "where the phone ACKed" never proved a phone** (*measured*).
@@ -474,56 +493,98 @@ A captured ACK is a 10-byte frame whose only address is the RA — the
 transmitter of the frame it acknowledges — so the sender is not in the
 frame and the helper's `ack to guest` counters attribute by RA alone:
 - `restart-20261220-184746`: 153 `ack to guest awdl` records,
-  RA = the guest's `6a:46:9d:d1:12:86`. Guest unicast went to the
-  bystander in every capture that survives, so these ACKs are attributable
-  at most to the bystander; that round saved no capture to check further.
+  RA = the guest's `6a:46:9d:d1:12:86`. Guest unicast went to
+  `ca:a4:de:30:a2:4b` in every capture that survives, so these ACKs are
+  attributable at most to the device then holding that address; that
+  round saved no capture to check further.
 - Smoke run 2 (`restart-20261221-065732`): 74 ACKs with RA
   `02:73:b6:11:ac:22`, the probe's source, while every frame the probe
-  injected was addressed to `da:ec` and its helper counters show the
-  owner's phone on channel 149 throughout. Only the addressed receiver
-  may ACK, so these are consistent only with the owner's phone — the one
-  piece of evidence that it ever acknowledged anything of ours. It cannot
-  be pinned to a probe variant: the echoes renumbered the sequence
-  numbers (`odd_status=225`).
+  injected was addressed to `da:ec` and its helper counters show that
+  device on channel 149 throughout. Only the addressed receiver may ACK,
+  so these are consistent only with the device then holding `da:ec` —
+  the one piece of evidence that it ever acknowledged anything of ours.
+  It cannot be pinned to a probe variant: the echoes renumbered the
+  sequence numbers (`odd_status=225`).
 - The probes' own ACK counters never worked: probe 3 attributes status by
   submitted sequence number (which the echoes renumber — `statuses=0`,
   `odd_status=225`), and probe 4 matched `TA == target` at byte 10 of a
   10-byte frame — its "the phone was not heard" verdict and zero ACKs are
   dead instruments, not absence; the same window's helper counters show
   the phone's frames on air.
-What differs in the ACK rounds is which iPhone was on the channel. gate-2
-had no owner's phone on air at all, and its only peer — the bystander —
-ACKed no guest-sourced frame in any round.
+What differs in the ACK rounds is which address was on the channel.
+gate-2's capture holds no `da:ec` frames at all, and its one peer —
+the device then holding `ca:a4` — ACKed no guest-sourced frame in any
+round.
 
-**The host path** (*read from code*: `crates/reims-wifi-radio/src/radio.rs`;
-*measured*: the round logs). The helper injects each guest frame itself:
-`Monitor::send` prepends a fixed 16-byte radiotap header (present `0x0c`,
-rate 6 Mb/s, the channel's frequency) and `sendto`s an `AF_PACKET`
-`SOCK_RAW` socket, `O_NONBLOCK`, on the monitor vif (`frame_socket`); an
-AP vif anchor holds the channel, without which the firmware schedules no
-transmit at all (measured there: 14k injected frames, `tx_packets`
-stayed 0). gate-2's stats lines report `dropped 0`, so the kernel
-accepted everything the guest submitted; whether each accepted frame
-reached the air is unobservable at a monitor that never shows this
-radio's own TX. The 74 run-2 ACKs are the only external evidence that
-this path ever put a unicast on air and had it received. The internals
-asked for — the WCID an injected unicast gets, the queue that holds it,
-the TX-status timeout, the retry limit — cannot be answered from this
-machine: the kernel is `7.3.9-ogc1.1.fc45` and `/usr/src/kernels` is
-kernel-devel's headers (`net/mac80211` ships Kconfig, Makefile and
-tests, no `.c`); the source read remains open. What the shapes constrain:
-nearly every submission is echoed, the echo carries `F_TX_FAIL` for every
-guest unicast in every captured round — including `restart-20261220-184746`,
-whose 13 logged guest unicasts all echoed `F_TX_FAIL` in the same minutes
-as its 153 attributed ACKs — and the channel-cancel round's probe echoed
-7 of its 18 attributable statuses *without* the FAIL flag at latencies of
-1.4 s to 30.5 s falling monotonically with send order: an end-of-run
-flush, not a fresh ACK correlation. So no echo flag has yet discriminated
-a delivered frame from an undelivered one, and a delivered-but-echoed-FAIL
-frame is consistent with every capture. The one candidate the shapes
-support (*inferred*, unread): a status the host cannot correlate with an
-ACK for want of a station context, which reports failure whichever way
-the air went.
+**The host path** (*read from code*: `crates/reims-wifi-radio/src/radio.rs`
+and upstream Linux v7.3.9 from `git.kernel.org`, paths below relative to
+`net/` and `drivers/net/wireless/mediatek/`; *measured*:
+the round logs and captures. This host runs Fedora `7.3.9-ogc1.1.fc45`,
+whose patch set was not diffed against the upstream files read, so a
+Fedora-specific difference in what follows stays possible). The helper
+injects each guest frame itself: `Monitor::send` prepends a fixed
+16-byte radiotap header (present `0x0c`, rate 6 Mb/s, the channel's
+frequency — no TX flags, so no `RADIOTAP_TX_FLAGS_NOACK`) and `sendto`s
+an `AF_PACKET` `SOCK_RAW` socket, `O_NONBLOCK`, on the monitor vif
+(`frame_socket`); gate-2's stats lines report `dropped 0` throughout, so
+the kernel accepted everything the guest submitted. An AP vif anchor
+holds the channel, without which the firmware schedules no transmit at
+all (measured there: 14k injected frames, `tx_packets` stayed 0).
+
+mac80211's monitor path marks every injected frame
+`IEEE80211_TX_CTL_REQ_TX_STATUS | IEEE80211_TX_CTL_INJECTED`
+(`mac80211/tx.c:2444`) and transmits it with no receiver-address station lookup
+(`ieee80211_xmit(sdata, NULL, skb)`, `mac80211/tx.c:2595`), so the driver sees a
+vif with no station and attaches the frame to the monitor vif's own wcid
+(`mt76/mt792x_core.c:194`); `mt76_tx_status_skb_add` then tracks a unicast
+against that wcid's packet-id table (`mt76/tx.c:122`, `mt76/tx.c:155`) and
+the TXWI asks the firmware for a per-packet status
+(`MT_TXD5_TX_STATUS_HOST`, `mt76/mt76_connac_mac.c:581`). That tracking is
+not an ACK correlation the monitor can win: the frame is closed as received
+only if the firmware's TXS event reports the ACK (`mt7921_mac_add_txs`,
+`mt7921/mac.c:447`; `mt76_connac2_mac_add_txs_skb`,
+`mt76/mt76_connac_mac.c:769`) — which is what withholds `F_TX_FAIL` from
+the echo (`mac80211/status.c:318`). No unicast echo on this host ever
+lacked `F_TX_FAIL`, none reported a retry, and none arrived off
+cadence: no captured frame completed off a TXS. They completed off
+mt76's stale scan, which finds a tracked frame `MT_TX_STATUS_SKB_TIMEOUT`
+(`HZ/4`) old since its DMA completion (`mt76/tx.c:196`,
+`mt76/mt76.h:494`) and closes it `MT_TX_CB_TXS_FAILED` (`mt76/tx.c:205`) —
+a failure mt7921e reports as such, because its PCI `drv_flags` lack
+`MT_DRV_IGNORE_TXS_FAILED` (`mt7921/pci.c:265`), the flag that would
+turn a failed status into a reported ACK (`mt76/tx.c:103`). Whether the
+firmware answers a monitor-wcid injection with an ACK at all is a
+firmware question source cannot settle; the echo stream says it never
+answered these frames. mac80211 echoes every completion to the monitor
+interfaces — unconditionally while any tx-monitor exists
+(`mac80211/status.c:1138`, `mac80211/status.c:943`). *Measured*, on the
+host monitor captures of the 17:39–17:40 round: all 96 guest unicast
+submissions to the peer echoed exactly once, 11-byte radiotap present
+bits 15 and 17, flag `F_TX_FAIL`, zero retries, 58 ms to 158 ms later —
+the `HZ/4` band, on the `mt792x_mac_work` scan cadence
+(`mt76/mt792x_mac.c:29`, `mt76/mt792x.h:40`). gate-2's 102 echoes had
+the same shape at 64 ms to 1.1 s, spreading as its backlog deepened; the
+channel-cancel round's 1.4 s to 30.5 s, order-shrinking statuses are the
+teardown flush — the forced `mt76_tx_status_check` at DMA reset
+(`mt76/mt792x_dma.c:381`); 7 of that round's 18 attributable statuses
+carry no flag, and it saved no capture, so that mix stays unattributed.
+The echoes of submissions are the host's own TX-side records; nothing on
+a monitor proves one reached the air (this radio's
+TX counters were measured blind to monitor injection while an ESP32 tap
+heard the frames). For broadcast, mac80211 itself marks a multicast
+destination `IEEE80211_TX_CTL_NO_ACK` before the driver sees the frame
+(`mac80211/tx.c:1324`), so mt76 does not track it (`mt76/tx.c:135`) and
+completes it at DMA completion (`mt76/tx.c:305`); the echo path filters on
+neither address nor that flag, so upstream source predicts a flagless
+echo — and this host echoed none of the round's 8 807 broadcast
+submissions at all. That last suppression is this host stack's, not
+upstream source's, and cannot be attributed between Fedora's patch set
+and the firmware from source here; it is pinned by the measurement.
+Either way the conclusion stands: the echo is a status-timeout flush,
+never an ACK indicator — its flag is structural for unicast and its
+absence is total for broadcast — and the old candidate, "a status the
+host cannot correlate with an ACK which reports failure whichever way
+the air went", is now read in code rather than inferred.
 
 **Ruled out as the main cause**:
 - The guest's peer-window timing. The chronological replay of the kext's
@@ -552,10 +613,17 @@ schedule generations; the claim that firmware enforces the peer's AWDL
 schedule (the WTBL construction does not show it); the dating of the
 Dec 21 link downs from callback history; "the guest never ACKs";
 attributing the TCP session, the 36 unicast records and the ACKed rounds
-to the owner's phone (in every surviving capture the session peer is the
-bystander `ca:a4:de:30:a2:4b`); "earlier rounds captured the phone's
-ACKs to the guest's injections" as proven sender; and the probes' ACK
-verdicts (their counters could not fire).
+to the address the smoke scripts called the owner's phone (in every
+surviving capture the session peer is `ca:a4:de:30:a2:4b`);
+"`da:ec:c1:0e:7a:7f` is the owner's phone, `ca:a4:de:30:a2:4b` is an
+unrelated bystander, and there were exactly two iPhones" (at least three
+AWDL addresses shared the channel, the owner names two nearby iPhones
+for the Dec 21 sends, `da:ec` holds no session with the guest in any
+capture, and an AWDL address is not a device's name); "earlier rounds
+captured the phone's ACKs to the guest's injections" as proven sender;
+the probes' ACK verdicts (their counters could not fire); and every use
+of the guest frame's TX-status echo as a delivery or ACK indicator (it
+is this driver's `HZ/4` status-timeout flush: see The host path).
 
 *Read from code*: PV leaves `dataInFlight` at zero, reports TX BA state
 only as Idle/Disabled, and turns off `serviceData`'s schedule pause and
@@ -564,32 +632,39 @@ only by the probe (2 ms, with an early refill after fresh peer RX), and
 `sendGate` and the doze threshold have no callers. Announcements and MIFs
 are timed to the peer's AW; data is not.
 
-**The situation now**: an AirDrop session forms with whichever iPhone is
-on the pinned channel — in every captured round, the bystander — and the
-guest's unicast toward it has no delivery evidence at any layer (no ACK,
-no discriminating echo, peer retransmissions). The owner's phone was
-AWDL-active on channel 149 the evening of Dec 20, was absent from the
-channel in gate-2, and has never been seen addressing a unicast to the
-guest, so no capture yet holds a guest↔owner-phone session to fail.
-`TX_FAIL` is not the failure mechanism: it is constant across rounds that
-did and did not earn attributed ACKs.
+**The situation now**: the guest forms an AWDL session with the iPhone
+holding `ca:a4:de:30:a2:4b` — elected master, its services registered,
+it opens the session TCP during the owner's send — and the guest's
+unicast toward it has no delivery evidence at any layer: no ACK
+addressing the guest, no peer retry trains, and, now that the host path
+is read, an echo that never carried the information anyway. This is the
+owner's own send failing on a device carrying an iPhone of the owner's
+name; the old comfort that no capture held a guest↔owner-phone session
+to fail rests on the withdrawn labels and is gone. `TX_FAIL` is not the
+failure mechanism: it is what this driver reports for every injected
+unicast, whichever way the air went.
 
 **One recommended change**: delivery and presence accounting in the
 helper. Alongside the existing `ack to guest` count, correlate each
 monitor ACK whose RA is a registered identity with the frames the helper
 injected seconds earlier and log delivered-versus-echoed counts per
 identity, with a last-heard stamp per observed peer MAC on the stats
-line. *Why*: the RA oracle is the only delivery evidence these taps
-produce, and as a bare count it has attributed nothing in five captures —
-it could not tell gate-2's zero ACKs from a phone that was not there, nor
-184746's 153 from a bystander ACKing the guest's own traffic; the stamp
-additionally makes a send round's validity checkable from the log (gate-2
-ran a "send to the phone" with the phone off air). *Covering test*: unit
-tests at `filter.rs`'s `observe()` counter pattern (filter.rs 528–537) —
-feed the counted submits and matching 10-byte ACK frames, assert the
-delivered count and the last-heard stamp. Its procedure companion costs
-nothing: run the owner's send only when the helper log shows the owner's
-phone heard on the pinned channel in the minute before.
+line. *Why*: with the echo retired as an indicator, the RA oracle is the
+only delivery evidence these taps produce, and as a bare count it has
+attributed nothing in five captures — it could not tell gate-2's zero
+ACKs from a device that was not there, nor 184746's 153 from a station
+ACKing some third party's traffic; the stamp additionally makes a send
+round's
+validity checkable from the log (gate-2 ran a "send to the phone" whose
+named device was off air). *Covering test*: unit tests at `filter.rs`'s
+`observe()` counter pattern (filter.rs 528–537) — feed the counted
+submits and matching 10-byte ACK frames, assert the delivered count and
+the last-heard stamp. Its procedure companion costs nothing, and is
+behavioural, not remembered: a send round counts only when the address
+that opens the session TCP during the send had been heard on the pinned
+channel in the minute before — that address's own TA count in the same
+window, never a MAC or name carried over from an earlier round, which
+rotate.
 
 ## 7. Observing it
 

@@ -456,15 +456,29 @@ one. A new trap found the same way goes here.
 
 - A probe or send round can run with its target peer off the air.
   Gate-2, the last failing AirDrop send: the guest submitted 102 unicast
-  frames to an unrelated bystander iPhone and the owner's phone
-  transmitted zero frames in the whole capture, zero mentions in the
-  helper log - so "the phone ACKed nothing" was not testable in that
-  round at all, and the session it described belonged to the bystander.
-  Two iPhones were active over the Dec 20-21 rounds and the notes named
-  them inconsistently. To spot the next one: before any statement about
-  a peer's response, count frames whose TA equals the peer MAC in the
-  same window (zero voids the round), and re-check which MAC is the
-  target from the round's own scripts before narrating "the phone".
+  frames to `ca:a4:de:30:a2:4b` while the address the round's scripts
+  named as the phone, `da:ec:c1:0e:7a:7f`, transmitted zero frames in the
+  whole capture - so "the phone ACKed nothing" was not testable in that
+  round at all. To spot the next one: before any statement about a peer's
+  response, count frames whose TA equals the peer address in the same
+  window (zero voids the round), and take the peer from behaviour in that
+  window - the address that opens the session TCP during the send - not
+  from a MAC the scripts carried between rounds.
+
+- An AWDL MAC is not a device's identity. A Dec 22 note named
+  `da:ec:c1:0e:7a:7f` "the owner's phone" and `ca:a4:de:30:a2:4b` "an
+  unrelated bystander" and counted exactly two iPhones; both labels came
+  from smoke-script comments, not from evidence, the round's own evidence
+  record had already withdrawn the bystander claim, and the next note
+  restated it anyway. *Measured*: at least three AWDL iPhone addresses
+  shared channel 149 across the Dec 20-21 rounds, two of them coexisting
+  in one capture, and the session peer is `ca:a4:de:30:a2:4b` in every
+  surviving capture. AWDL addresses rotate between rounds, so a MAC names
+  a device only within the round that saw it. To spot the next one:
+  identify the peer per round by behaviour - elected master, advertised
+  device name, who opens the session TCP during the owner's send - never
+  by a remembered MAC or name, and re-read a past round's evidence record
+  and its withdrawals before narrating that round.
 
 - `TX_FAIL` in an injected frame's status echo is not a peer verdict.
   Every guest unicast in every captured round echoed `F_TX_FAIL` with
@@ -476,8 +490,15 @@ one. A new trap found the same way goes here.
   rounds that earned ACKs and rounds that did not identifies no failure.
   To spot the next one: tabulate echo flag distributions across rounds
   before attributing a mechanism to one flag value, and treat a
-  delivered-but-echoed-FAIL frame as fully consistent with the captures
-  until a status source that can correlate ACKs is read.
+  delivered-but-echoed-FAIL frame as fully consistent with the captures.
+  The Dec 22 read of upstream v7.3.9 closed the mechanism: an injected
+  unicast is tracked against the monitor vif's own wcid, the echo is
+  unconditional while a tx-monitor exists, and with mt7921e's `drv_flags`
+  lacking `MT_DRV_IGNORE_TXS_FAILED` a tracked frame completes only off
+  the `HZ/4` status-timeout scan reported failed - so `F_TX_FAIL` with
+  zero retries is what this driver echoes for every injected unicast
+  whichever way the air went, and the echo is never an ACK indicator
+  (docs/radio.md 6.4, "The host path", carries the file:line read).
 
 ## Reims OS
 
