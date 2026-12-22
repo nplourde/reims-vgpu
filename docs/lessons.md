@@ -402,12 +402,21 @@ one. A new trap found the same way goes here.
   constant. The Dec 21 AirDrop diagnosis turned on the writers, not the
   readers: over the PV HAL `dataInFlight` is never set and
   `peerBaState` only ever reaches Idle/Disabled, and the pump's
-  away-window gate sits behind `completionReports`, so `serviceData`'s
-  windowing — live cooperation with firmware on bare metal — reduces on
-  PV to blind 2 ms probe pacing, and the phone hardware-ACKed 0 of the
-  guest's 234 data frames. To spot the next one: grep where a value is
+  away-window gate sits behind `completionReports`, so PV bypasses
+  that gate and uses probe pacing (including a fresh-RX exception).
+  This establishes a code-path difference, not the transfer's cause.
+  To spot the next one: grep where a value is
   written before reasoning from what reads it; a constant-fed input
   deletes its consumers' behaviour silently, counters and all.
+
+- A schedule's unspecified entry is not proof that the peer is away.
+  The Dec 21 AWDL overlay treated zero entries as absence, ignored the
+  sync down-counter, reused earlier generations of a repeated bitmap,
+  and counted submission/status pairs twice. This produced unsupported
+  burst timing and ACK conclusions. Replay the actual scheduler in
+  chronological order, distinguish explicit-away from unknown, and
+  classify radiotap records before inferring peer behaviour. No captured
+  ACK is weaker evidence than proof that the peer transmitted none.
 
 ## Reims OS
 
