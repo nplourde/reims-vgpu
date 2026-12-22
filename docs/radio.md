@@ -24,7 +24,7 @@ is read from the code.
 | Universal Clipboard | Bluetooth companion link | working both ways with an iPhone (*measured*) |
 | AWDL | guest kext → `reims-wlan-pci` → `reims-wifi-radio` → the host's radio | on the air, synchronised with a real peer on channel 149 (*measured*) |
 | AirDrop discovery | Bluetooth trigger, AWDL advertisement | the guest is listed on the iPhone, and the guest lists iPhones (*measured*) |
-| AirDrop transfer | TCP/IPv6 over AWDL | not working: the guest answers the phone's TCP SYNs, but the handshake does not complete (*measured*, §6.4) |
+| AirDrop transfer | TCP/IPv6 over AWDL | not working: the phone hardware-ACKs none of the guest's AWDL data — the PV data plane sends at an arbitrary phase against the peer's AW schedule, where bare-metal firmware windows TX into it (*measured*, §6.4) |
 | iPhone Mirroring, other Continuity | AWDL | not started; they stand on the AWDL data path |
 
 ## 2. The whole picture
@@ -358,7 +358,12 @@ firmware's part in the kext, on a host clock:
 `awdl0` carries link-local IPv6. The kext takes the stack's Ethernet
 packets from Skywalk, frames them as AWDL data (an AWDL LLC header,
 checksums recomputed), and sends them through the same TX path; it
-pauses data when the followed peer's schedule says the peer is away. It
+pauses data when the followed peer's schedule says the peer is away —
+that pause is the bulk-flow path, and what paces a trickle instead is
+the bounded probe, one unicast per 2 ms at any phase. The bare-metal
+firmware's own windowing of transmit (the WTBL radiates peer unicast
+only inside the peer's AW on its scheduled channel) has no PV
+counterpart; §6.4's Dec 21 diagnosis is exactly that gap. It
 parses received AWDL data back into Ethernet for Skywalk, answers a
 peer's Block Ack requests itself (responder only), counts the ACKs the
 helper passes back as the radio's only TX status (the radio reports no
@@ -460,6 +465,51 @@ net80211-style whole-aggregate validation. Its full macOS suite and
 Tahoe kext build pass; it is not yet deployed. This fixes a demonstrated
 receive gap, not an established explanation of the nonaggregated
 handshake failure. Gate 2 remains open.
+
+*Measured*, later Dec 21 again, kext `e632c22` (the QoS/pacing fix and
+pump diagnostics), round `restart-20261221-202402`, capture
+`monitor-gate2-225027.pcap`: gate 2's framing check passes — all 204
+guest→phone data frames are QoS TID 0 with the A-MSDU bit clear — and
+the transfer still fails. The phone is not action-silent (an earlier
+zero misread action frames' addr3, the AWDL BSSID, as the transmitter —
+lessons.md): it sent 1628 AWDL action frames against the guest's 1579,
+both near 11/s with Apple-OUI sync TLVs. Cluster timing is healthy;
+only the data plane fails. The phone hardware-ACKed **none** of the 204
+guest unicast data frames, and the kext's own
+`MtkAwdlRadioTxStatusAcks` agrees. The phone's schedule is the idle
+class: AW 16 TU, 3–8 of the 16 extended-AW entries on channel 149 plus
+one ch 6 slot, through nine sequence generations in 142 s. The guest's
+data left in nine bursts, and the three largest (78, 80 and 52 frames,
+88% of all its data) each began while the phone's own TLV-18 sequence
+scheduled it off channel 149.
+
+That is the diagnosis, read with `serviceData`'s code. On bare metal
+the MT7921 firmware owns AWDL's windowing of transmit — the peer
+schedule goes into the WTBL, unicast radiates only inside the peer's AW
+on its scheduled channel, the firmware hardware-ACKs and reports
+per-frame TX status — and everything in the pump that reads firmware
+answers exists to cooperate with it. Over the PV HAL those answers are
+constants: `readAwdlAnnouncementCompletions` never sets `dataInFlight`
+(the in-flight bound never binds), `peerBaState` is only Idle/Disabled
+(the BA and aggregation paths never open), the away-window gate is
+behind `completionReports`, and the presence fallback wants a phone
+data ACK within the last 20 ms — which never comes. What then paces
+unicast is the bounded probe alone: one frame per 2 ms at an arbitrary
+phase against the peer's AW grid. A phone that listens on 149 for only
+3–8 of every 16 AWs is asked to catch frames it is scheduled never to
+hear, so it ACKs none and the session starves while both stacks retry.
+The base driver's AirDrop support is proven on real MT7921/MT7922 cards
+(its README), so the gap is this PV adaptation, not the AWDL core.
+
+The fix candidate takes the firmware's window into the kext's PV path:
+gate non-group unicast on the followed peer's predicted presence on the
+active channel from its schedule entries — with the idle peer's AW-start
+inlet the driver already documents (such a peer is reliably awake only
+at the first `awWindowUS` of each AW) — retime the data pump to wake
+inside the next predicted window, and publish a held-frames counter. It
+lands with a suite case (a peer schedule that says away defers the
+unicast); then one owner-initiated phone send, whose gate is a nonzero
+phone ACK count and a completed handshake.
 
 ## 7. Observing it
 

@@ -388,6 +388,27 @@ one. A new trap found the same way goes here.
   Guest-to-monitor byte equality establishes submission integrity, not
   peer reception.
 
+- Action frames name their transmitter in addr2, not addr3. The Dec 21
+  AirDrop forensics first counted AWDL action frames by addr3 — the
+  fixed AWDL BSSID — and concluded the phone sent none; it sent 1628, at
+  the same ~11/s as the guest's, and the "healthy sync but silent peer"
+  contradiction vanished when the parse moved to `frame[10:16]`. To spot
+  the next one: management frames carry RA/TA/BSSID in addr1/2/3 (data
+  frames carry RA/TA/BSSID in a DS-bit-dependent order); check which
+  address field a per-station count actually keys on before treating a
+  zero as absence.
+
+- A consumer reading a HAL answer is dead logic when that HAL feeds a
+  constant. The Dec 21 AirDrop diagnosis turned on the writers, not the
+  readers: over the PV HAL `dataInFlight` is never set and
+  `peerBaState` only ever reaches Idle/Disabled, and the pump's
+  away-window gate sits behind `completionReports`, so `serviceData`'s
+  windowing — live cooperation with firmware on bare metal — reduces on
+  PV to blind 2 ms probe pacing, and the phone hardware-ACKed 0 of the
+  guest's 234 data frames. To spot the next one: grep where a value is
+  written before reasoning from what reads it; a constant-fed input
+  deletes its consumers' behaviour silently, counters and all.
+
 ## Reims OS
 
 - Plymouth draws text, not the splash, when the kernel has a serial console. Reims OS's live ISO boots with `console=ttyS0,115200 console=tty0`, so that check-iso and the proof VMs read its serial log. Plymouth sees the serial console and forces its details (text) mode on every display, so the screen showed boot text where the splash should be, while systemd still logged "Started Show Plymouth Boot Screen" and the theme was in the initramfs. The installed system, with no serial console, showed the splash, which hid the cause. The fix is `plymouth.ignore-serial-consoles` on the same command line. To spot it: a splash that shows on one image and not on another that has `console=ttyS0`. The unit's start and the theme in the initramfs say nothing about what the screen shows; only a screendump does.
