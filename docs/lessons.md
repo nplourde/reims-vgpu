@@ -440,6 +440,45 @@ one. A new trap found the same way goes here.
   102 here, unlike the card's own status events above) and read the delay distribution before attributing `TX_FAIL` to the
   peer.
 
+- An overheard ACK proves receipt, not sender. A 10-byte ACK carries one
+  address: the RA of the station whose frame it acknowledges; the
+  transmitter is nowhere in the frame. The Dec 20-22 AirDrop review read
+  the helper's `ack to guest` counts as "the phone ACKed our injections"
+  on RA matching alone, and `awdl-ack-probe4.c` "fixed" ACK detection by
+  requiring `TA == target` at byte 10 of a 10-byte frame, so it could
+  never fire and its zero-ACK counts and "the phone was not heard"
+  verdicts were dead instruments while the helper's counters showed
+  dozens of that phone's frames in the same window. To spot the next
+  one: an ACK is attributable to a sender only when exactly one station
+  on the channel could have been the addressed receiver of the frame it
+  ACKs; match ACKs as `fc 0xd4`, length 10, RA at bytes 4-10, and never
+  read a TA from one.
+
+- A probe or send round can run with its target peer off the air.
+  Gate-2, the last failing AirDrop send: the guest submitted 102 unicast
+  frames to an unrelated bystander iPhone and the owner's phone
+  transmitted zero frames in the whole capture, zero mentions in the
+  helper log - so "the phone ACKed nothing" was not testable in that
+  round at all, and the session it described belonged to the bystander.
+  Two iPhones were active over the Dec 20-21 rounds and the notes named
+  them inconsistently. To spot the next one: before any statement about
+  a peer's response, count frames whose TA equals the peer MAC in the
+  same window (zero voids the round), and re-check which MAC is the
+  target from the round's own scripts before narrating "the phone".
+
+- `TX_FAIL` in an injected frame's status echo is not a peer verdict.
+  Every guest unicast in every captured round echoed `F_TX_FAIL` with
+  zero retries - including the round that counted 153 attributed ACKs to
+  the same address in the same minutes, and the channel-cancel round
+  whose probe echoed 7 of 18 attributable statuses without the FAIL flag
+  at 1.4 s to 30.5 s, falling monotonically with send order: an
+  end-of-run flush, not fresh ACK correlation. A flag constant across
+  rounds that earned ACKs and rounds that did not identifies no failure.
+  To spot the next one: tabulate echo flag distributions across rounds
+  before attributing a mechanism to one flag value, and treat a
+  delivered-but-echoed-FAIL frame as fully consistent with the captures
+  until a status source that can correlate ACKs is read.
+
 ## Reims OS
 
 - Plymouth draws text, not the splash, when the kernel has a serial console. Reims OS's live ISO boots with `console=ttyS0,115200 console=tty0`, so that check-iso and the proof VMs read its serial log. Plymouth sees the serial console and forces its details (text) mode on every display, so the screen showed boot text where the splash should be, while systemd still logged "Started Show Plymouth Boot Screen" and the theme was in the initramfs. The installed system, with no serial console, showed the splash, which hid the cause. The fix is `plymouth.ignore-serial-consoles` on the same command line. To spot it: a splash that shows on one image and not on another that has `console=ttyS0`. The unit's start and the theme in the initramfs say nothing about what the screen shows; only a screendump does.
