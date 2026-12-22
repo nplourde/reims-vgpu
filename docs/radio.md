@@ -472,10 +472,19 @@ connections to 49152, some 40 s apart, all stall in the handshake.
 145100 and 172502): the guest's mDNS announces `_airdrop._tcp` SRV on
 port 8770, targeting the UUID domain
 `19b1ddad-1ebb-4b11-86fd-77ed22b24de8.local`, stable across boots while
-the instance hash changes; no capture holds a connection to 8770.
-`ca:a4` connects to the guest's 49152 instead, and about a second after
-an attempt opens a second TCP to a per-boot ephemeral guest listener:
-64382 in 145100, 171320 and 172502 — one boot, guest
+the instance hash changes; no capture holds a connection to 8770, so no
+captured send ever dials the port either device announces for AirDrop —
+in the phone's own capture its `sharingd` announces 8770 and its log
+shows it listening there. The listener the phone does reach is the
+guest's `rapportd`: its log registers `_companion-link._tcp` on awdl0
+at port 49152 and starts its “AirDrop listener (legacy mode)” on the
+same port (*measured*, Dec 20 guest `log show`; the `CLink-<hash>`
+instance name changes per boot, the UUID hostname and port do not), and
+the guest's tcp tap answers the phone's SYNs from 49152 in ~2 ms. Which
+guest process announces the 8770 SRV, and which of the phone's
+subsystems dials 49152, the kept logs do not say. About a second after
+an attempt `ca:a4` opens a second TCP to a per-boot ephemeral guest
+listener: 64382 in 145100, 171320 and 172502 — one boot, guest
 `aa:06:e7:7c:67:06` — 57056 in 1849, 55333 in gate-2. Both listeners
 are the guest's and both answer: in the 172502 guest-side tap the guest
 SYN-ACKs the phone's SYN to 64382 within 2.5 ms of receiving it. Which
