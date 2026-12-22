@@ -499,6 +499,27 @@ one. A new trap found the same way goes here.
   zero retries is what this driver echoes for every injected unicast
   whichever way the air went, and the echo is never an ACK indicator
   (docs/radio.md 6.4, "The host path", carries the file:line read).
+- Name a flow's service from the port's owner before naming the flow. A
+  census of the AWDL captures counted every TCP the phone held with the
+  guest as an AirDrop session, and drew from it which iPhone had made
+  the sends. The ports' owners say otherwise: the guest's `log show`
+  registers rapportd's `_companion-link._tcp` at 49152 (with its
+  AirDrop listener in legacy mode on the same port), the phone's log
+  has `rapportd` dialling peers' CLink SRV records at its own 59543 and
+  `sharingd` listening at 8770 — the counted sessions are Continuity,
+  which a peer holds with or without any send, so they name the
+  Continuity peer and no sender, and no capture ever held a connection
+  on AirDrop's advertised port. The same sweep nearly missed a round's
+  whole record from the other side of care: round
+  `restart-20261221-115900` reads as zero-TCP from its own directory,
+  whose `mon-115900.pcap` holds one AWDL IPv6 frame, while its send
+  window — with the phone's SYNs answered by the guest — sits in
+  `airdrop-retest-1221/mon-retest-115900.pcap`. How to spot the next
+  one: before naming a flow in a census, resolve its port to a process
+  from the device's own logs and ask whether that service speaks without
+  the event being studied; when a census says a round carried none of
+  what it looks for, list every capture of the round by path first —
+  the decisive one may not sit where the round's other artefacts do.
 
 ## Reims OS
 

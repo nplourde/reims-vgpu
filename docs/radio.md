@@ -24,7 +24,7 @@ is read from the code.
 | Universal Clipboard | Bluetooth companion link | working both ways with an iPhone (*measured*) |
 | AWDL | guest kext → `reims-wlan-pci` → `reims-wifi-radio` → the host's radio | on the air, synchronised with a real peer on channel 149 (*measured*) |
 | AirDrop discovery | Bluetooth trigger, AWDL advertisement | the guest is listed on the iPhone, and the guest lists iPhones (*measured*) |
-| AirDrop transfer | TCP/IPv6 over AWDL | not working: the peer's frames reach the guest and macOS answers, but no captured ACK addresses the guest, and the echo of every guest unicast carries `TX_FAIL` — which this host's driver emits for every injected unicast, so it says nothing about the air; the cause is not established (*measured*, §6.4) |
+| AirDrop transfer | TCP/IPv6 over AWDL | not working: the sessions the peer holds are Continuity Companion Link, those handshakes stall in both directions, and no capture ever connects to the AirDrop port the guest advertises (8770); the peer's frames reach the guest and macOS answers, but no captured ACK addresses the guest, and the echo of every guest unicast carries `TX_FAIL` — which this host's driver emits for every injected unicast, so it says nothing about the air; the cause is not established (*measured*, §6.4) |
 | iPhone Mirroring, other Continuity | AWDL | not started; they stand on the AWDL data path |
 
 ## 2. The whole picture
@@ -423,8 +423,9 @@ failed. Numbers below are from that capture unless another round is
 named; the scripts that reproduce them are kept with the round's
 evidence, outside the repository.
 
-**The session peer is `ca:a4:de:30:a2:4b`; which iPhone that is stays
-open.** *Measured*: over the Dec 20–21 rounds the pinned channel held at
+**`ca:a4:de:30:a2:4b` holds every Continuity session with the guest;
+which iPhone made the sends is not established.** *Measured*: over the
+Dec 20–21 rounds the pinned channel held at
 least three AWDL iPhone addresses — `ca:a4:de:30:a2:4b`,
 `da:ec:c1:0e:7a:7f` and `06:0a:fe:65:38:a4` — with `da:ec` and `ca:a4`
 coexisting in smoke run 2 (`restart-20261221-065732`: 423 and 426 tx
@@ -442,24 +443,33 @@ to "Nicolas Plourde's iPhone" (`_applicatingservicepairing`,
 link-local `fe80::c8a4:deff:fe30:a24b` to CLink UUID
 `f2f2e83f-726a-4059-94e4-af3bee319122`; and in the owner-initiated
 failed send of 17:39–17:40
-(`round-guestcapture-20261221-172502`) its SYN opens the session TCP
-with the guest, which answers in about 2 ms, while the guest's 44 SYNs
-to its port 59543 are rapportd CLink. Two iPhones are on air in that
-send window — `ca:a4` transmits 1185 frames, `06:0a:fe:65:38:a4` 426,
-`da:ec` zero — and only `ca:a4` holds a session, so the phone the owner
-sent with is the device holding `ca:a4` in those rounds. Whether that is
-the owner's main phone or the second one cannot be settled from the
-captures: an AWDL address rotates between rounds, a restored iPhone
-carries the same device name, and no guest log ties a sharingd device
-record to an AWDL address. Identity here is therefore behavioural: the
-peer is whoever opens the session TCP during the owner's send, and a MAC
-is that round's label for it, not the device's name.
+(`round-guestcapture-20261221-172502`) its SYN opens a TCP to the
+guest's 49152, which answers in about 2 ms, while the guest's three
+connections to its port 59543, 72 SYN air frames, are its own
+Companion Link attempts to the phone's rapportd port. Two iPhones are
+on air in that send window — `ca:a4` transmits 1185 frames,
+`06:0a:fe:65:38:a4` 426, `da:ec` zero — and only `ca:a4` holds TCP
+with the guest.
 
-A session census of every surviving capture says the same address holds
-that role in every session of Dec 21 (*measured*, 2026-12-22, recounted
-frame by frame over the monitor captures — the first census's tshark
-counts missed frames and are superseded; the script is
-`forensics/tcp_syn_census.py` with the evidence). `ca:a4` is the only
+Those TCP sessions are Continuity Companion Link, not AirDrop, by
+their ports' owners (below), and that withdraws two claims made here
+on 2026-12-21. “The peer is whoever opens the session TCP during the
+owner's send” is withdrawn: a peer holds Companion Link without any
+send — the guest's SYNs to 59543 are in every capture, the pre-send
+air capture of 224617 (`air-2305.pcap`) among them — so the address
+holding TCP with the guest is its Continuity peer, not shown to be the
+iPhone that made the sends. Identity is not behavioural after all: an
+AWDL address rotates between rounds, a restored iPhone carries the same
+device name, and no guest log ties a sharingd device record to an AWDL
+address. “No second iPhone AirDropped with the guest” is withdrawn
+too, replaced below by the narrower measured statement.
+
+A TCP census of every surviving capture says the same address holds
+every phone side connection in every session of Dec 21 (*measured*,
+2026-12-22, recounted frame by frame over the monitor captures — the
+first census's tshark counts missed frames and are superseded; the
+scripts are `forensics/tcp_syn_census.py` and
+`forensics/tcp_retest115900.py` with the evidence). `ca:a4` is the only
 opener of TCP to a guest receive port in each of the 145100, 171320,
 172502, 1849 (`round-transfer-8055473-1849`, guest
 `f6:55:13:51:b7:c1` of the aggregate build `8055473` boot) and gate-2
@@ -467,6 +477,12 @@ captures: 50, 13, 13, 65 and 37 air frames to the guest's 49152, SYN
 retransmissions included, holding 4, 1, 1, 5 and 3 distinct connections,
 and no other address opens one in any capture. In 1849 its six
 connections to 49152, some 40 s apart, all stall in the handshake.
+115900 was first read as holding no TCP because only
+`mon-115900.pcap`, 4000 frames with one AWDL IPv6 frame, was checked;
+the round's send window is in `mon-retest-115900.pcap`, filed beside
+the other round rather than in the round's directory, and it holds two
+`ca:a4` connections to that boot's ephemeral listener 53317 and one to
+49152 whose SYNs predate the capture.
 
 **The port the guest advertises for AirDrop is never used** (*measured*,
 145100 and 172502): the guest's mDNS announces `_airdrop._tcp` SRV on
@@ -482,10 +498,11 @@ same port (*measured*, Dec 20 guest `log show`; the `CLink-<hash>`
 instance name changes per boot, the UUID hostname and port do not), and
 the guest's tcp tap answers the phone's SYNs from 49152 in ~2 ms. Which
 guest process announces the 8770 SRV, and which of the phone's
-subsystems dials 49152, the kept logs do not say. About a second after
-an attempt `ca:a4` opens a second TCP to a per-boot ephemeral guest
-listener: 64382 in 145100, 171320 and 172502 — one boot, guest
-`aa:06:e7:7c:67:06` — 57056 in 1849, 55333 in gate-2. Both listeners
+subsystems dials 49152, the kept logs do not say. Near an attempt
+`ca:a4` opens a second TCP to a per-boot ephemeral guest listener:
+64382 in 145100, 171320 and 172502 — one boot, guest
+`aa:06:e7:7c:67:06` — 53317 in 115900, 57056 in 1849, 55333 in gate-2.
+Both listeners
 are the guest's and both answer: in the 172502 guest-side tap the guest
 SYN-ACKs the phone's SYN to 64382 within 2.5 ms of receiving it. Which
 process owns those ephemeral listeners the captures do not say.
@@ -500,20 +517,30 @@ same channel sees every send of both sides. The phone retries at the
 app layer: six connections to 49152 over five minutes, and a burst of
 six simultaneous connections to its second port at 18:48:51. What each
 side does receive from the other, and why no ACK is ever seen, the
-captures do not settle. `da:ec` holds zero frames in every Dec 21
-capture and appears paging only on Dec 20; `06:0a` is present in the
-145100 tail, 171320 and 172502, and besides AWDL action frames sends
-only IPv6 multicast (mDNS, MLD). Neither exchanges unicast data with a
-guest, so no second iPhone AirDropped with the guest in any captured
-send; what a second iPhone did outside these captures the captures
-cannot see.
+captures do not settle. The stalled flow is Companion Link, so the
+failure is not AirDrop's alone, and it runs both ways (*measured*, all
+captures): the guest opens one to six connections to the phone's CLink
+port 59543 — six in 145100, one in 171320, three in 172502, two in
+115900, three in 1849, two in gate-2, one in each 224617 file — each
+retransmitting its SYN 20 to 26 times on air, and no capture holds a
+SYN-ACK from the phone on any of them; where the phone dials a guest
+listener instead, the guest answers and ends the connection with a RST
+once the retries exhaust. AirDrop's own channel never stalls because it
+is never opened: no capture carries a connection on 8770. `da:ec` holds
+zero frames in every Dec 21 capture and appears paging only on Dec 20;
+`06:0a` is present in the 145100 tail, 171320 and 172502, and besides
+AWDL action frames sends only IPv6 multicast (mDNS, MLD). Neither
+exchanges unicast data with a guest in these captures; what a second
+iPhone did, inside an AirDrop UI or otherwise, outside what these
+captures hold, the captures cannot see.
 
 **What works** (*measured*):
-- Discovery and synchronisation with the session peer: 1628 AWDL
+- Discovery and synchronisation with the Continuity peer: 1628 AWDL
   action frames from it and 1579 from the guest, counted by addr2. Its
   schedule has 16 TU AWs, 3–8 of its 16 entries explicitly on channel
   149, a channel-6 entry, and the rest unspecified.
-- The peer opens TCP to the guest, and macOS answers. In the Dec 21
+- The peer opens Companion Link TCP to the guest's 49152, and macOS
+  answers. In the Dec 21
   guest-capture round (kext `ea70a79`) its SYNs reached `awdl0`, macOS
   answered each in about 2 ms, and all 84 outgoing packets match the
   monitor's submissions byte for byte, with valid TCP checksums; the
@@ -667,7 +694,8 @@ schedule (the WTBL construction does not show it); the dating of the
 Dec 21 link downs from callback history; "the guest never ACKs";
 attributing the TCP session, the 36 unicast records and the ACKed rounds
 to the address the smoke scripts called the owner's phone (in every
-surviving capture the session peer is `ca:a4:de:30:a2:4b`);
+surviving capture the address holding TCP with the guest is
+`ca:a4:de:30:a2:4b`);
 "`da:ec:c1:0e:7a:7f` is the owner's phone, `ca:a4:de:30:a2:4b` is an
 unrelated bystander, and there were exactly two iPhones" (at least three
 AWDL addresses shared the channel, the owner names two nearby iPhones
@@ -687,15 +715,16 @@ are timed to the peer's AW; data is not.
 
 **The situation now**: the guest forms an AWDL session with the iPhone
 holding `ca:a4:de:30:a2:4b` — elected master, its services registered,
-it opens the session TCP during the owner's send — and the guest's
-unicast toward it has no delivery evidence at any layer: no ACK
-addressing the guest, no peer retry trains, and, now that the host path
-is read, an echo that never carried the information anyway. This is the
-owner's own send failing on a device carrying an iPhone of the owner's
-name; the old comfort that no capture held a guest↔owner-phone session
-to fail rests on the withdrawn labels and is gone. `TX_FAIL` is not the
-failure mechanism: it is what this driver reports for every injected
-unicast, whichever way the air went.
+and the Companion Link TCP it holds with the guest never completes —
+and the guest's unicast toward it has no delivery evidence at any
+layer: no ACK addressing the guest, no peer retry trains, and, now that
+the host path is read, an echo that never carried the information
+anyway. The owner's sends failed, and the only peer the captures show
+in TCP sessions with the guest is an iPhone named for the owner, though
+which iPhone made the sends stays open; the old comfort that no capture
+held a guest↔owner-phone session to fail rests on the withdrawn labels
+and is gone. `TX_FAIL` is not the failure mechanism: it is what this
+driver reports for every injected unicast, whichever way the air went.
 
 **One recommended change**: delivery and presence accounting in the
 helper. Alongside the existing `ack to guest` count, correlate each
@@ -714,7 +743,8 @@ named device was off air). *Covering test*: unit tests at `filter.rs`'s
 submits and matching 10-byte ACK frames, assert the delivered count and
 the last-heard stamp. Its procedure companion costs nothing, and is
 behavioural, not remembered: a send round counts only when the address
-that opens the session TCP during the send had been heard on the pinned
+that holds the Companion Link TCP with the guest during the send had
+been heard on the pinned
 channel in the minute before — that address's own TA count in the same
 window, never a MAC or name carried over from an earlier round, which
 rotate.
