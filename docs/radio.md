@@ -455,6 +455,20 @@ record to an AWDL address. Identity here is therefore behavioural: the
 peer is whoever opens the session TCP during the owner's send, and a MAC
 is that round's label for it, not the device's name.
 
+A session census of every surviving capture says the same address holds
+that role in every session of Dec 21 (*measured*, 2026-12-22 census).
+`ca:a4` is the only opener of TCP to a guest receive port in each of the
+145100, 171320, 172502, 1849 (`round-transfer-8055473-1849`, guest
+`f6:55:13:51:b7:c1` of the aggregate build `8055473` boot) and gate-2
+captures, with 44, 8, 10, 53 and 34 SYNs, and no other address opens one
+in any capture; in 1849 its five sessions, some 50 s apart, all stall at
+handshake size. `da:ec` holds zero frames in every Dec 21 capture and
+appears paging only on Dec 20; `06:0a` is present in the 145100 tail,
+171320 and 172502, and besides AWDL action frames sends only IPv6
+multicast (mDNS, MLD). Neither exchanges unicast data with a guest, so
+no second iPhone AirDropped with the guest in any captured send; what a
+second iPhone did outside these captures the captures cannot see.
+
 **What works** (*measured*):
 - Discovery and synchronisation with the session peer: 1628 AWDL
   action frames from it and 1579 from the guest, counted by addr2. Its
