@@ -456,18 +456,48 @@ peer is whoever opens the session TCP during the owner's send, and a MAC
 is that round's label for it, not the device's name.
 
 A session census of every surviving capture says the same address holds
-that role in every session of Dec 21 (*measured*, 2026-12-22 census).
-`ca:a4` is the only opener of TCP to a guest receive port in each of the
-145100, 171320, 172502, 1849 (`round-transfer-8055473-1849`, guest
+that role in every session of Dec 21 (*measured*, 2026-12-22, recounted
+frame by frame over the monitor captures — the first census's tshark
+counts missed frames and are superseded; the script is
+`forensics/tcp_syn_census.py` with the evidence). `ca:a4` is the only
+opener of TCP to a guest receive port in each of the 145100, 171320,
+172502, 1849 (`round-transfer-8055473-1849`, guest
 `f6:55:13:51:b7:c1` of the aggregate build `8055473` boot) and gate-2
-captures, with 44, 8, 10, 53 and 34 SYNs, and no other address opens one
-in any capture; in 1849 its five sessions, some 50 s apart, all stall at
-handshake size. `da:ec` holds zero frames in every Dec 21 capture and
-appears paging only on Dec 20; `06:0a` is present in the 145100 tail,
-171320 and 172502, and besides AWDL action frames sends only IPv6
-multicast (mDNS, MLD). Neither exchanges unicast data with a guest, so
-no second iPhone AirDropped with the guest in any captured send; what a
-second iPhone did outside these captures the captures cannot see.
+captures: 50, 13, 13, 65 and 37 air frames to the guest's 49152, SYN
+retransmissions included, holding 4, 1, 1, 5 and 3 distinct connections,
+and no other address opens one in any capture. In 1849 its six
+connections to 49152, some 40 s apart, all stall in the handshake.
+
+**The port the guest advertises for AirDrop is never used** (*measured*,
+145100 and 172502): the guest's mDNS announces `_airdrop._tcp` SRV on
+port 8770, targeting the UUID domain
+`19b1ddad-1ebb-4b11-86fd-77ed22b24de8.local`, stable across boots while
+the instance hash changes; no capture holds a connection to 8770.
+`ca:a4` connects to the guest's 49152 instead, and about a second after
+an attempt opens a second TCP to a per-boot ephemeral guest listener:
+64382 in 145100, 171320 and 172502 — one boot, guest
+`aa:06:e7:7c:67:06` — 57056 in 1849, 55333 in gate-2. Both listeners
+are the guest's and both answer: in the 172502 guest-side tap the guest
+SYN-ACKs the phone's SYN to 64382 within 2.5 ms of receiving it. Which
+process owns those ephemeral listeners the captures do not say.
+
+**The stall, at the 802.11 layer** (*measured*, 1849): each side repeats
+its handshake segments as fresh 802.11 sequence numbers — one of the
+phone's SYNs goes out 13 times over 20 s (8–11 distinct sequence
+numbers), one of the guest's SYN-ACKs some 50 times over 45 s (~24
+distinct numbers) — no TCP ACK of any kind appears on the wire, and the
+guest's TCP ends each connection with a RST, while the monitor on the
+same channel sees every send of both sides. The phone retries at the
+app layer: six connections to 49152 over five minutes, and a burst of
+six simultaneous connections to its second port at 18:48:51. What each
+side does receive from the other, and why no ACK is ever seen, the
+captures do not settle. `da:ec` holds zero frames in every Dec 21
+capture and appears paging only on Dec 20; `06:0a` is present in the
+145100 tail, 171320 and 172502, and besides AWDL action frames sends
+only IPv6 multicast (mDNS, MLD). Neither exchanges unicast data with a
+guest, so no second iPhone AirDropped with the guest in any captured
+send; what a second iPhone did outside these captures the captures
+cannot see.
 
 **What works** (*measured*):
 - Discovery and synchronisation with the session peer: 1628 AWDL
