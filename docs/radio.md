@@ -482,8 +482,12 @@ lands when a rotation happens to follow a set the firmware already knows.
 A QEMU shim replays the guest's own address just before an enable that
 still misses it, per set, swallowing the replay's completion
 (`vendor/qemu` branch `steelbrain/bt-hci-adv-replay`, `hw/usb/mtk-adv.c`,
-unit-tested); it is not merged and not yet shown on a boot. Until it
-lands, §6.1's delay after each boot is this gate.
+unit-tested). Shown on a boot (*measured*, round `restart-20261223-163455`):
+its two replays complete `0x00`, the guest's advertising cycles complete
+with `status=0` and its daemon stays in `Advertising`, and its `0x2039`
+peaks at 12 a minute against the ~66 Hz of the rounds whose shim misread
+the wire. The branch has not landed in the QEMU tree users get; until it
+does, §6.1's delay after each boot is this gate.
 
 **What works** (*measured* in that round unless named):
 - The phone and the guest hear each other's AWDL announcements, and the
@@ -527,10 +531,10 @@ the air this may start to matter: one sent outside the peer's windows is
 retried about 15 times and then lost.
 
 **Next**: carry the phone's A-MSDUs (the helper's and the kext's frame
-limits), try a VM-to-phone send, and run a boot with the
-`bt-hci-adv-replay` shim to see the discovery delay go. Unicast data now
-goes at the band's lowest rate, so transfers stay slow; a faster rate is
-work for after those.
+limits), try a VM-to-phone send, and land the `bt-hci-adv-replay` shim,
+whose boot now shows the gate passed, in the QEMU tree users get. Unicast
+data now goes at the band's lowest rate, so transfers stay slow; a faster
+rate is work for after those.
 
 ## 7. Observing it
 
