@@ -535,6 +535,17 @@ one. A new trap found the same way goes here.
   what it looks for, list every capture of the round by path first —
   the decisive one may not sit where the round's other artefacts do.
 
+- An injected frame's radiotap rate is a request, and mt76 ignores it. The
+  driver fixes a rate for management and group frames and leaves unicast
+  data's to the firmware, which used 1 Mb/s: valid on channel 6,
+  impossible on 149. Broadcasts, probes and a channel-6 bench all worked
+  while every unicast data frame on 149 vanished, with no error, and six
+  rounds went into timing, ACK and peer theories. To spot the next one:
+  when one frame class is lost, compare how the driver builds each class
+  before theorising about the peer; read the on-air rate, not only the
+  presence, of a class that works; and bench on the band that fails. A
+  monitor on the sending radio cannot show the loss.
+
 ## Reims OS
 
 - Plymouth draws text, not the splash, when the kernel has a serial console. Reims OS's live ISO boots with `console=ttyS0,115200 console=tty0`, so that check-iso and the proof VMs read its serial log. Plymouth sees the serial console and forces its details (text) mode on every display, so the screen showed boot text where the splash should be, while systemd still logged "Started Show Plymouth Boot Screen" and the theme was in the initramfs. The installed system, with no serial console, showed the splash, which hid the cause. The fix is `plymouth.ignore-serial-consoles` on the same command line. To spot it: a splash that shows on one image and not on another that has `console=ttyS0`. The unit's start and the theme in the initramfs say nothing about what the screen shows; only a screendump does.
