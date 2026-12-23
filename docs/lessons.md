@@ -454,6 +454,20 @@ one. A new trap found the same way goes here.
   ACKs; match ACKs as `fc 0xd4`, length 10, RA at bytes 4-10, and never
   read a TA from one.
 
+- A bench class that varies several variables together cannot read a
+  peer's silence, and a silence read as refusal hides every frame the
+  peer did send back. The channel-6 bench (2026-12-22, docs/radio.md
+  §6.4) sent its four classes with identity slot, frame type and address
+  3 changing together, so its zero data ACKs could not name which of
+  the three the silence hinged on; and its first account read "the AP
+  refuses data from unassociated senders" off the missing ACKs while the
+  same captures held 414 deauthifications (reason 6) answering those
+  frames and nine ACKs following the bench's own broadcast probes,
+  neither of them counted. How to spot the next one: in any bench whose
+  verdict is a silence, change one variable per class, and enumerate
+  every frame the peer sent back, by type, address and reason, before
+  reading the missing one as refusal.
+
 - A probe or send round can run with its target peer off the air.
   Gate-2, the last failing AirDrop send: the guest submitted 102 unicast
   frames to `ca:a4:de:30:a2:4b` while the address the round's scripts
