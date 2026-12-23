@@ -24,7 +24,7 @@ is read from the code.
 | Universal Clipboard | Bluetooth companion link | working both ways with an iPhone (*measured*) |
 | AWDL | guest kext → `reims-wlan-pci` → `reims-wifi-radio` → the host's radio | on the air, synchronised with a real peer on channel 149 (*measured*) |
 | AirDrop discovery | Bluetooth trigger, AWDL advertisement | the guest is listed on the iPhone, and the guest lists iPhones (*measured*) |
-| AirDrop transfer | TCP/IPv6 over AWDL | not working yet: the guest's unicast data never reached the air on channel 149, for want of a rate 5 GHz has; fixed in the helper and measured on the air without a VM, no send tried since (§6.4) |
+| AirDrop transfer | QUIC over UDP/IPv6 on AWDL | phone to VM works: a 2,031,557-byte photo completed 2026-12-23, in about 9 minutes and slow because the host drops the phone's A-MSDU frames; VM to phone not tried since the rate fix (§6.4) |
 | iPhone Mirroring, other Continuity | AWDL | not started; they stand on the AWDL data path |
 
 ## 2. The whole picture
@@ -418,11 +418,18 @@ acceptance prompt when the sender's request arrives.
 
 ### 6.4 Where it stops today
 
-No AirDrop transfer has completed. The reason every TCP connection over
-AWDL stalled was found and fixed in the helper on 2026-12-23
-(`c03439ad6`); no send has been tried with the fix yet. The
-investigation that led here is in this file's history up to `2f05e50ed`
-and in the rounds' provenance files, outside the repository.
+A phone-to-VM AirDrop has completed: 2026-12-23, round
+`restart-20261223-114810`, helper `c03439ad6` and kext `e632c22`
+(*measured*, below). `IMG_3399.HEIC`, 2,031,557 bytes, arrived with its
+SHA-256 `dc2d8ede…00b4` matching and decodes at 5712×4284; the upload
+ran 12:05:01 to about 12:13:55, the phone's about 6.5 MB of UDP payload
+for 2 MB of file. It carried the file over UDP, not TCP: current macOS
+runs AirDrop's transfer over QUIC, and no AirDrop TCP connection to 8770
+was ever there to stall. A VM-to-phone send has not been tried since the
+rate fix. Its two known faults — the slow data path and the slow
+discovery — are measured below. The investigation that led here is in
+this file's history up to `2f05e50ed` and in the rounds' provenance
+files, outside the repository.
 
 **The fault: unicast data had no rate 5 GHz can send.** The guest's
 SYN-ACKs, and its own connects, never reached the air on channel 149.
@@ -455,6 +462,29 @@ The last failed send, round `restart-20261222-230611` with helper
 guest submitted 372 unicast data frames and none was heard, against 5528
 of 5606 broadcast actions and 51 of 53 multicast data frames.
 
+**Why it is slow: the phone's A-MSDUs are dropped.** *Measured* in the
+completed round (12:05:01–12:07:10): of 632 phone frames over 2048 B —
+A-MSDUs of two 1293 B subframes — the guest answered 1; of 611 frames of
+1000–2048 B, 600. The helper's `wire.rs` `MAX_FRAME` is 2352 and drops
+the larger frames uncounted; the device's limit is 2352 and the kext's
+slot 2048, so carrying them is a change to both, not a constant.
+
+**Why discovery starts late: the MT7921's LE advertising gate.** *Measured*
+in the same round's `usbmon-long.pcap` and HCI trace: LE Set Extended
+Advertising Enable (`0x2039`) for the set with a random own address is
+answered `0x12` at about 66 cycles a second until the guest's own LE Set
+Advertising Set Random Address (`0x2035`) succeeds in the address
+rotation at 12:03:08, after which the enable succeeds and the phone's
+first AirDrop HELLO follows at 12:03:17. The firmware answers `0x42` to
+`0x2035` while the set's parameters (`0x2036`) are not yet created, and
+macOS's driver always sends the address first — so the set's address only
+lands when a rotation happens to follow a set the firmware already knows.
+A QEMU shim replays the guest's own address just before an enable that
+still misses it, per set, swallowing the replay's completion
+(`vendor/qemu` branch `steelbrain/bt-hci-adv-replay`, `hw/usb/mtk-adv.c`,
+unit-tested); it is not merged and not yet shown on a boot. Until it
+lands, §6.1's delay after each boot is this gate.
+
 **What works** (*measured* in that round unless named):
 - The phone and the guest hear each other's AWDL announcements, and the
   phone's schedule is tracked.
@@ -470,7 +500,9 @@ AirDrop's listener is `sharingd`'s, on 8770. No capture through Dec 21
 holds a connection to 8770, so the stalled connections there are
 Continuity's, and Companion Link connects with or without a send: a
 connection does not show who sent. The owner of the guest's per-boot
-listeners (53317, 55333, 57056, 64382) is unknown.
+listeners (53317, 55333, 57056, 64382) is unknown. The completed
+transfer moved over UDP, so these TCP sessions were never AirDrop's
+data channel.
 
 **What the monitor's records mean**:
 - An 11-byte-radiotap copy of a submission is mac80211's status echo. Its
@@ -494,10 +526,11 @@ Announcements are timed to the peer's window; data is not. With frames on
 the air this may start to matter: one sent outside the peer's windows is
 retried about 15 times and then lost.
 
-**Next**: one owner-initiated send with helper `c03439ad6` and the
-MacBook on channel 149. It passes on a completed TCP handshake, then on a
-transfer. Unicast data now goes at the band's lowest rate, so a large
-transfer will be slow; a faster rate is work for after the first one.
+**Next**: carry the phone's A-MSDUs (the helper's and the kext's frame
+limits), try a VM-to-phone send, and run a boot with the
+`bt-hci-adv-replay` shim to see the discovery delay go. Unicast data now
+goes at the band's lowest rate, so transfers stay slow; a faster rate is
+work for after those.
 
 ## 7. Observing it
 
