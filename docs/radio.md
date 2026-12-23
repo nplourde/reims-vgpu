@@ -24,7 +24,7 @@ is read from the code.
 | Universal Clipboard | Bluetooth companion link | working both ways with an iPhone (*measured*) |
 | AWDL | guest kext → `reims-wlan-pci` → `reims-wifi-radio` → the host's radio | on the air, synchronised with a real peer on channel 149 (*measured*) |
 | AirDrop discovery | Bluetooth trigger, AWDL advertisement | the guest is listed on the iPhone, and the guest lists iPhones (*measured*) |
-| AirDrop transfer | TCP/IPv6 over AWDL | not working: the sessions the peer holds are Continuity Companion Link, those handshakes stall in both directions, and no capture ever connects to the AirDrop port the guest advertises (8770); the peer's frames reach the guest and macOS answers, but no captured ACK addresses the guest, and the echo of every guest unicast carries `TX_FAIL` — which this host's driver emits for every injected unicast, so it says nothing about the air, and a channel-6 bench shows the host path does inject every frame class and its monitor does see ACKs to unicast probes, but no ACK to a data frame has been confirmed on any monitor here, so the guest's missing data ACKs are weak evidence, not refusals (*measured*, §6.4); the cause is not established |
+| AirDrop transfer | TCP/IPv6 over AWDL | not working: the sessions the peer holds are Continuity Companion Link, those handshakes stall in both directions, and no capture ever connects to the AirDrop port the guest advertises (8770); the peer's frames reach the guest and macOS answers, but no captured ACK addresses the guest, and the echo of every guest unicast carries `TX_FAIL` — which this host's driver emits for every injected unicast, so it says nothing about the air, and a channel-6 bench rerun beside an independent MacBook monitor shows the host path injects every frame class and the host monitor captures exactly the ACKs the sniffer captures (40 of 40), the bench's AP simply not ACKing an unassociated sender's data at all (*measured*, §6.4), so the guest's missing data ACKs on channel 149 are unlikely instrument blindness; the cause is not established |
 | iPhone Mirroring, other Continuity | AWDL | not started; they stand on the AWDL data path |
 
 ## 2. The whole picture
@@ -681,13 +681,15 @@ the air went", is now read in code rather than inferred.
   pump pass flushing its queue, which fits §5.2's probe pacing per pass
   rather than per frame. A schedule gate cannot explain 102 failures.
 - Missing ACKs from the guest: the peer shows no retry trains (above).
-- The helper's injection going silently missing: the channel-6 bench
-  (below) had all four frame classes on the air, and its tap printed
-  copies of every data frame sent. A host monitor blind to peer ACKs is
-  half ruled out: that monitor captured an ACK for each of the forty
-  unicast probes the two runs sent, but no ACK to a data frame has ever
-  been confirmed on it, so the bench's and the guest's data-frame
-  silences may yet be the instrument's (below).
+- The helper's injection going silently missing, and a host monitor
+  blind to peer ACKs: the channel-6 bench (below) had all four frame
+  classes on the air, and its tap printed copies of every data frame
+  sent; rerun beside an independent MacBook monitor, the helper's
+  monitor captured 40 of 40 of the peer ACKs the sniffer captured. No
+  ACK to a data frame has ever been confirmed on any monitor here
+  because no captured peer ever sent one: the bench's AP received the
+  unassociated senders' data and refused it with reason-6
+  deauthentications and no ACK (below).
 - Aggregates: the Dec 21 round's two incoming A-MSDUs, which the native
   decoder rejected, are handled by candidate `8055473`'s subframe walk;
   that fixed a receive gap, not the nonaggregated handshake.
@@ -721,55 +723,74 @@ only by the probe (2 ms, with an early refill after fresh peer RX), and
 are timed to the peer's AW; data is not.
 
 **The channel-6 bench (2026-12-22)** measures the injection and
-witness path free of the guest. `forensics/c6bench.py` (round
-`round-logs/c6bench-20261222-152247`, recorded in the Dec round's
-provenance file) injected 20 frames of each of four classes through the
-helper's monitor vif on channel 6 toward the ESP32-C6's own SoftAP, from
-two locally administered test MACs registered as the helper's station
-and AWDL identities: a broadcast probe request, a unicast probe request,
-non-QoS unicast data, and QoS data carrying the guest's own header
-fields. The witnesses were the C6's air tap over serial and the helper's
-own monitor feed written to pcap. All four classes reached the air: the
-tap printed the probes by transmitter and SSID, and printed the data
-frames as a retry storm — 577 copies of the runs' forty data frames,
-about fourteen copies each — with the test addresses exact.
+witness path free of the guest. `forensics/c6bench.py` and its rerun
+`c6bench3.py` (rounds `round-logs/c6bench-20261222-152247` and
+`round-logs/c6bench3-20261222-224938`, recorded in the Dec round's
+provenance file) injected 20 frames of each class through the helper's
+monitor vif on channel 6 toward the ESP32-C6's own SoftAP, from two
+locally administered test MACs registered as the helper's station and
+AWDL identities. Run 1's data classes flew with byte-reversed
+frame-control words and the tap read them back as management; its
+account survives for the probes only. Run 2 sent a broadcast probe and
+a unicast probe from slot 0 and QoS and non-QoS data from slot 1
+carrying the guest's own header fields, one class per tap window, with
+identity slot, frame type and address 3 changing together. The rerun
+changed one variable at a time after an idle tap window: a unicast
+probe from slot 0 and one from slot 1, then QoS data carrying the
+AWDL's fixed BSSID as address 3 from slot 0 and from slot 1 — and it
+ran beside an independent witness, a MacBook capturing channel 6 in
+monitor mode (`forensics/mac-sniffer/mac-capture.sh`; 20 MHz, frames
+kept with their FCS, radiotap bad-FCS flag 0x40, 88261 frames over
+90 s, no kernel drops).
 
-The ACK reading is narrower than it first looked. The monitor captured
-49 ACKs with a test address as RA. Forty of them, twenty per run,
-followed a unicast-probe submission within a millisecond: every unicast
-probe sent was answered. Nine followed one of our own broadcast probes
-within a millisecond — eight inside one run's broadcast-probe window,
-one inside the other run's interleaved stream — and since a station
-never ACKs a broadcast, those are unexplained. No ACK with a data
-sender's address as RA was ever captured. The same files show the C6
-received that data and acted on it: 414 deauthentications from the C6 to
-the data sender's address, all reason 6 — class 2 frame from a
-nonauthenticated STA, the standard refusal of data from an unassociated
-sender — of which 411 of 414 carry no Retry bit, and its `ack ap`
-counter rose from 4 to 396 over the second run. Whether the C6 then did
-not ACK the data, or did and the MT7921K missed it as monitor, is open;
-and the run changed identity slot, frame type and address 3 together
-with the class, so it cannot say which of them the silence hangs on.
-(The first run of this bench packed the data classes' frame-control
-words byte-reversed, and the tap read them back as management; its
-account, the C6 sketch's line formats and window rules, and the run
-counts — two of the set's at most three — are in the provenance file.
-The classes ran one per tap window because the sketch's data line prints
-no length or QoS flag and cannot otherwise tell the two data classes
-apart.) What the bench decides: this host's injection path does not
-silently lose any of the four classes, the host monitor captures peer
-ACKs to unicast probes, and the C6 receives unassociated senders' data
-and deauths it. What it does not decide, and this section's first
-account took it to: whether an ACK to injected data reaches this monitor
-at all — none has been confirmed, so this bench's data silence and the
-guest's on channel 149 are weak evidence, and the readings that the C6
-refuses unassociated senders' data and that a captured data frame with
-no ACK is the peer's real refusal, not the instrument's silence, are
-withdrawn. What stays open: an AWDL peer is not an infrastructure AP,
-and whether the channel-149 silence is the phones' refusal or their
-absence needs the independent 5 GHz capture; the Mac sniffer below, with
-this bench rerun beside it with one variable changed per class, is that
-check.
+All classes reached the air. The sniffer heard all twenty frames of
+each of the rerun's four classes; the probe classes came exactly
+twenty times each, the data classes about three hundred — one injected
+data frame is retransmitted by the host card's MAC some fifteen times,
+injected management is not (`tx_frames` equals the submissions,
+`tx_dropped` 0) — which is what run 2's tap printed as a 577-copy
+retry storm. And the C6 heard them: it answered the rerun's data with
+240 reason-6 deauthentications — class 2 frame from a nonauthenticated
+STA, the standard refusal of data from an unassociated sender — both
+monitors capturing 120 toward each data sender.
+
+The ACK question is settled for this bench's channel by the two
+witnesses agreeing. Each captured exactly the same 40 ACKs: every
+probe of both slots was ACKed (twenty per slot; on the sniffer all
+forty pair one-to-one with their probe submission, gaps 480–481 µs),
+and no data frame of either slot was ACKed on either monitor. The
+idle window was ACK-free for both witnesses and no ACK ever addressed
+a broadcast, so the card conjures nothing by itself. This host's
+monitor therefore misses nothing of what ACKs on this air — its
+capture matched the independent sniffer's frame for frame — and the
+C6 simply does not ACK an unassociated sender's data: it receives it,
+deauths it, and sends no ACK. The identity slot decides nothing within
+this bench (slot-1 probes 20/20 ACKed, slot-0 data 0/20); the frame
+type does — with address 3 still confounded with it (the probes carry
+the AP's BSSID, the data the AWDL's). No ACK to a data frame has been
+confirmed on any monitor here because no captured peer ever sent one,
+not from blindness. Two run-2 readings retire: the C6 tap printed 18
+of its received data-frame copies in the rerun and none of slot 0's
+(its deauths prove it heard slot 0's data), so the tap's print path is
+no census of what the C6 receives; and the sketch's `ack ap` counter
+moved 4→396 across run 2 but 0→0 across the rerun with 40 ACKs sent
+and 236 deauths on the air, so its semantics are opaque and its run-2
+rise was no evidence about delivered data. The nine runs-1–2 stray
+ACKs that followed our own broadcast probes (which no station ACKs)
+did not recur: the rerun sent no broadcast and its idle window stayed
+clean; why those nine paired with broadcast submissions is
+unexplained.
+
+What the bench decides: this host's injection path silently loses none
+of the classes; the host monitor's ACK capture matches the independent
+sniffer's exactly; this AP ACKs unicast probes from unauthenticated
+senders of either identity kind and refuses their data with reason-6
+deauths and no ACK; and the host card retries injected data
+fifteen-fold, which the air shows even though the driver's `TX_FAIL`
+echo says nothing (above). What stays open: an AWDL peer is not an
+infrastructure AP, and whether the channel-149 silence toward the
+guest is the iPhones' refusal or their absence needs a send beside the
+sniffer at 5 GHz, which is the owner's call.
 
 **The situation now**: the guest forms an AWDL session with the iPhone
 holding `ca:a4:de:30:a2:4b` — elected master, its services registered,
@@ -784,11 +805,13 @@ held a guest↔owner-phone session to fail rests on the withdrawn labels
 and is gone. `TX_FAIL` is not the failure mechanism: it is what this
 driver reports for every injected unicast, whichever way the air went.
 
-**One recommended change**, pending the bench rerun: delivery and
-presence accounting in the helper. Its correlation counts ACKs whose RA
-is a registered identity, and no ACK to injected data has yet been
-confirmed on this monitor (above); the rerun with the Mac sniffer decides
-whether that oracle works for data frames at all. Alongside the existing `ack to guest` count, correlate each
+**One recommended change**: delivery and presence accounting in the
+helper. Its correlation counts ACKs whose RA is a registered identity,
+and the rerun beside the MacBook sniffer showed that oracle captures
+every ACK the air carries on the bench channel (40 of 40, above); what
+it cannot show is an ACK the peer never sends, so a missing delivery
+count is no evidence until the presence stamp shows the peer itself
+there. Alongside the existing `ack to guest` count, correlate each
 monitor ACK whose RA is a registered identity with the frames the helper
 injected seconds earlier and log delivered-versus-echoed counts per
 identity, with a last-heard stamp per observed peer MAC on the stats
@@ -835,7 +858,10 @@ rotate.
   decoder; the lengths above apply to the corrected kext.
   The host's own transmissions are seen there as they are injected,
   which is not proof they left the antenna: an independent receiver (the
-  ESP32-C6 air tap of the experiments) or a peer's ACKs are.
+  ESP32-C6 air tap of the experiments, or a MacBook in monitor mode —
+  `forensics/mac-sniffer/mac-capture.sh CHANNEL SECONDS OUTDIR` runs a
+  remote radiotap capture with TSFT and FCS, 20 MHz only, bad FCS in
+  radiotap flag 0x40) or a peer's ACKs are.
 
 ## 8. Known limits
 
