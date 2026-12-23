@@ -792,46 +792,76 @@ infrastructure AP, and whether the channel-149 silence toward the
 guest is the iPhones' refusal or their absence needs a send beside the
 sniffer at 5 GHz, which is the owner's call.
 
-**The situation now**: the guest forms an AWDL session with the iPhone
-holding `ca:a4:de:30:a2:4b` — elected master, its services registered,
-and the Companion Link TCP it holds with the guest never completes —
-and the guest's unicast toward it has no delivery evidence at any
-layer: no ACK addressing the guest, no peer retry trains, and, now that
-the host path is read, an echo that never carried the information
-anyway. The owner's sends failed, and the only peer the captures show
-in TCP sessions with the guest is an iPhone named for the owner, though
-which iPhone made the sends stays open; the old comfort that no capture
-held a guest↔owner-phone session to fail rests on the withdrawn labels
-and is gone. `TX_FAIL` is not the failure mechanism: it is what this
-driver reports for every injected unicast, whichever way the air went.
+**The same MacBook, on the AWDL channel.** It watched channel 149 in
+two four-minute windows around the failed send below, and nothing in
+what it recorded needs an inference. It heard the guest's side of this
+session wherever the guest transmits at large: 2643 and 2885 broadcast
+Actions in the two windows, and 51 multicast data frames of the guest's
+IPv6 mDNS. It heard the iPhone's unicast to the guest: 106 copies of
+`ca:a4:de:30:a2:4b` → `aa:3f:75:94:19:5a` QoS data. It heard this
+channel's ordinary noise: 1798 and 2293 ACKs and tens of thousands of
+RTS, CTS and BlockAcks, and data frames by the thousand, every one of
+them a local station's outside this AWDL cluster. It did not hear
+one data frame from the guest to a single address: of the 976 QoS data
+frames the guest submitted that session — 1952 copies, every submit
+echoed twice at its own tap's monitor — not one appeared in either
+window, none good and none bad-FCS, while its own broadcasts from the
+same radio were heard by the thousands in the same files. No ACK heard
+in eight minutes has the guest's address as its RA. (*Measured*: the
+round's `host-monitor.pcap` and `macsniff-part3-20261222`'s `send/` and
+`send2/` captures, hashes in `part3-hashes.txt`.) A radio that puts
+5528 Actions and 51 multicast data frames of a session on the air and
+none of that session's 976 unicast data frames is not a radio the
+monitor missed; the same monitor heard that iPhone's 106 unicast data
+frames to it in the same seconds. The iPhone's own MAC reads the same
+way (*measured*, the guest tap): across the session it sent 17 RTSes to
+the guest's address, and no CTS answered any of them — a tap's
+visibility for firmware-emitted control responses is unread, but 17
+RTSes are a station still aiming at the guest.
 
-**One recommended change**: delivery and presence accounting in the
-helper. Its correlation counts ACKs whose RA is a registered identity,
-and the rerun beside the MacBook sniffer showed that oracle captures
-every ACK the air carries on the bench channel (40 of 40, above); what
-it cannot show is an ACK the peer never sends, so a missing delivery
-count is no evidence until the presence stamp shows the peer itself
-there. Alongside the existing `ack to guest` count, correlate each
-monitor ACK whose RA is a registered identity with the frames the helper
-injected seconds earlier and log delivered-versus-echoed counts per
-identity, with a last-heard stamp per observed peer MAC on the stats
-line. *Why*: with the echo retired as an indicator, the RA oracle is the
-only delivery evidence these taps produce, and as a bare count it has
-attributed nothing in five captures — it could not tell gate-2's zero
-ACKs from a device that was not there, nor 184746's 153 from a station
-ACKing some third party's traffic; the stamp additionally makes a send
-round's
-validity checkable from the log (gate-2 ran a "send to the phone" whose
-named device was off air). *Covering test*: unit tests at `filter.rs`'s
-`observe()` counter pattern (filter.rs 528–537) — feed the counted
-submits and matching 10-byte ACK frames, assert the delivered count and
-the last-heard stamp. Its procedure companion costs nothing, and is
-behavioural, not remembered: a send round counts only when the address
-that holds the Companion Link TCP with the guest during the send had
-been heard on the pinned
-channel in the minute before — that address's own TA count in the same
-window, never a MAC or name carried over from an earlier round, which
-rotate.
+**The situation now**: the send was run on 2026-12-22, and it failed at
+both endpoints. The owner tapped the guest in the iPhone's picker at
+23:27:40; the phone showed *waiting* and then *failed*. In the guest,
+`rapportd`'s Companion Link connect SYNed 4544→38888 with TCP backoff
+for 14 s (26 tap copies) and died of `kTimeoutErr` at 23:27:54; the
+guest SYN-ACKed the iPhone's connects to its port 192 some 40 times and
+RSTed one, and the iPhone ACKed none of it. Our side counted everything
+a success: the kext's `TxAccepted 1307, TxPending 0`, the helper's
+`send` with no drop, the tap's echo of every copy; the MacBook,
+hearing everything else of this session on this channel at these
+minutes, heard none of it (above). So the plan's either-or is spent:
+the iPhone refused nothing — it SYNs and RTSes toward the guest all
+session and its TCP waits honestly — and no instrument blindness covers
+the gap, because each of the two monitors here hears everything the
+other's absence-of-evidence would need. The guest's unicast data dies
+between the helper's accepted write and the air, inside our own data
+TX path, which reports success at every step it owns. What stays open
+is which step eats it, and the bench draws the boundary: an injected
+unicast data frame has been confirmed on the air exactly once, on the
+bench's channel 6 (the 40 of 40, both monitors), and the anchor that
+lets this firmware schedule any transmit at all stands on the pinned
+channel, 149 with the monitor in this session (radio.rs 28–31,
+99–107) — the same anchor and monitor put this session's broadcasts on
+that air by the thousand. Injected unicast on the session's own channel
+has never been seen on air in six rounds. Why this radio emits the one
+class there and not the other is not in the code we have read.
+
+**One recommended change**: run the ch-6 unicast bench on channel 149,
+helper's own `send`, no VM: twenty QoS data frames in the guest's shape
+toward an AWDL address, a multicast data frame of the same shape as a
+positive control of the class the air is known to carry there, the
+MacBook watching, which this round proved it hears AWDL data at (106
+frames). The bench's own trust is already established (40 of 40 on
+channel 6, both monitors). If unicast reaches the air on 149 where the
+session's did not, what eats it is something only the guest's own
+submission path does differently — its queueing, its frame bytes, the
+state the VM session leaves the radio in — and that becomes the next
+read; if unicast injects are absent there too, the radio emits
+injected unicast only on channel 6 and not on 149, a floor difference
+measured for the first time, and the fix belongs in how the helper
+holds and transmits on 5 GHz AWDL channels. A frame that cannot be
+injected cannot be sent, so either answer moves the bug somewhere with
+a name.
 
 ## 7. Observing it
 
