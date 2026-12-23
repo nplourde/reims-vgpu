@@ -494,7 +494,7 @@ impl Monitor {
     pub fn send(&self, body: &[u8]) -> Result<()> {
         let mut msg = tx_radiotap(chan_to_freq(self.channel));
         msg.extend_from_slice(body);
-        let sa = sockaddr_ll(self.ifindex);
+        let sa = sockaddr_ll(self.ifindex, tx_protocol(body));
         let rc = unsafe {
             libc::sendto(
                 self.frame_sock,
@@ -948,7 +948,7 @@ fn frame_socket(ifindex: u32) -> Result<RawFd> {
     if fd < 0 {
         return Err(std::io::Error::last_os_error()).context("socket(AF_PACKET)");
     }
-    let sa = sockaddr_ll(ifindex);
+    let sa = sockaddr_ll(ifindex, ETH_P_ALL);
     let rc = unsafe {
         libc::bind(
             fd,
@@ -968,10 +968,35 @@ fn frame_socket(ifindex: u32) -> Result<RawFd> {
     Ok(fd)
 }
 
-fn sockaddr_ll(ifindex: u32) -> libc::sockaddr_ll {
+/// Every protocol: what the socket receives, and a send that names none.
+const ETH_P_ALL: u16 = 0x0003;
+/// 802.1X, mac80211's control port protocol.
+const ETH_P_PAE: u16 = 0x888e;
+
+/// The protocol a frame is sent under, which decides its rate on an mt76 radio.
+///
+/// The driver fixes the rate of management and group-addressed frames to the band's
+/// lowest, and leaves a unicast data frame's to the firmware, whatever the radiotap
+/// header asks for. With no station entry for the peer the firmware's is 1 Mb/s on
+/// channel 6 (measured 2026-12-22), a rate 5 GHz does not have. mac80211 gives a frame
+/// of the control port protocol `IEEE80211_TX_CTL_USE_MINRATE`, for which the driver
+/// fixes the rate of a unicast data frame too (`ieee80211_tx_h_check_control_port_protocol`,
+/// `mt76_connac2_mac_write_txwi_80211`, Linux 7.3.9). The protocol is the kernel's own
+/// note on the packet: the frame's bytes are unchanged.
+fn tx_protocol(frame: &[u8]) -> u16 {
+    let data = frame.first().is_some_and(|fc| fc & 0x0c == 0x08);
+    let unicast = frame.get(4).is_some_and(|a| a & 0x01 == 0);
+    if data && unicast {
+        ETH_P_PAE
+    } else {
+        ETH_P_ALL
+    }
+}
+
+fn sockaddr_ll(ifindex: u32, protocol: u16) -> libc::sockaddr_ll {
     let mut sa: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
     sa.sll_family = libc::AF_PACKET as u16;
-    sa.sll_protocol = 3u16.to_be(); // ETH_P_ALL
+    sa.sll_protocol = protocol.to_be();
     sa.sll_ifindex = ifindex as i32;
     sa
 }
@@ -1074,6 +1099,47 @@ fn retune(
         Err(return_err) => Retune::Unverified(return_err.context(format!(
             "move to channel {channel} failed ({e:#}), and so did the return to {before}"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tx_protocol_tests {
+    use super::*;
+
+    /// A frame's first ten bytes: frame control, duration, address 1.
+    fn head(fc0: u8, addr1: [u8; 6]) -> Vec<u8> {
+        let mut f = vec![fc0, 0, 0, 0];
+        f.extend_from_slice(&addr1);
+        f
+    }
+
+    #[test]
+    fn only_unicast_data_goes_out_as_the_control_port_protocol() {
+        let peer = [0xca, 0xa4, 0xde, 0x30, 0xa2, 0x4b];
+        let mdns = [0x33, 0x33, 0, 0, 0, 0xfb];
+        // QoS data and plain data to one station: the frames whose rate the driver
+        // would otherwise leave to the firmware.
+        assert_eq!(tx_protocol(&head(0x88, peer)), ETH_P_PAE);
+        assert_eq!(tx_protocol(&head(0x08, peer)), ETH_P_PAE);
+        // Group data and management, unicast or not, have a fixed rate already.
+        assert_eq!(tx_protocol(&head(0x08, mdns)), ETH_P_ALL);
+        assert_eq!(tx_protocol(&head(0xd0, [0xff; 6])), ETH_P_ALL);
+        assert_eq!(tx_protocol(&head(0x40, peer)), ETH_P_ALL);
+        // A runt names no receiver.
+        assert_eq!(tx_protocol(&[0x88, 0]), ETH_P_ALL);
+        assert_eq!(tx_protocol(&[]), ETH_P_ALL);
+    }
+
+    #[test]
+    fn the_address_carries_the_protocol_in_network_order() {
+        assert_eq!(
+            sockaddr_ll(7, ETH_P_PAE).sll_protocol.to_ne_bytes(),
+            [0x88, 0x8e]
+        );
+        assert_eq!(
+            sockaddr_ll(7, ETH_P_ALL).sll_protocol.to_ne_bytes(),
+            [0x00, 0x03]
+        );
     }
 }
 
