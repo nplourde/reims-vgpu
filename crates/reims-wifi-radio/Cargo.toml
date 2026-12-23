@@ -13,7 +13,28 @@ publish = false
 license = "GPL-2.0-or-later OR LGPL-3.0-or-later"
 description = "Host-side paravirtual Wi-Fi radio for macOS guests: monitor-mode frame relay over nl80211"
 
+# The bins are named below so the probe, whose path cargo would
+# otherwise auto-discover, stays out of a normal build by its required
+# feature rather than joining the build under its file name.
+autobins = false
+
 [workspace]
+
+[[bin]]
+name = "reims-wifi-radio"
+path = "src/main.rs"
+
+# The AWDL Bluetooth LE probe: a measurement tool, never part of the
+# helper or of `cargo build`. scripts/internal/build-awdl-ble-probe.sh
+# builds it with --features test-bin.
+[[bin]]
+name = "awdl-ble-probe"
+path = "src/bin/awdl_ble_probe.rs"
+required-features = ["test-bin"]
+
+[features]
+# The probe and any built-on-demand test binary of its kind.
+test-bin = []
 
 [dependencies]
 anyhow = "1.0.104"
