@@ -53,7 +53,114 @@ the VM and helper have been stopped.
 | AWDL | Bidirectional data and peer schedule tracking work on channel 149 (*measured*); general hopping is not validated |
 | AirDrop | Discovery and transfers work both ways, receipt confirmed, including a fresh-boot retest (*measured*) |
 | Universal Clipboard | Works both ways with an iPhone (*measured*) |
-| Other Continuity and iPhone Mirroring | Not validated; AirDrop success does not establish them |
+| Handoff | Not validated; proposed next functional milestone |
+| iPhone Mirroring | Eligibility not assessed; no implementation or session validation yet |
+| Other Continuity | Not validated; select individual features before defining implementation work |
+
+## Radio roadmap — 2026-12-24
+
+This roadmap covers the Linux-host radio integration, not the graphics
+library's platform roadmap. Milestones below distinguish implementation,
+validation, publication and proposed work; a proposed round is not
+authorization to install, boot a VM or operate the owner's phone.
+
+### Completed baseline
+
+- **Transport and user-visible radio features:** infrastructure networking,
+  Bluetooth pairing/audio, bidirectional Universal Clipboard and AirDrop,
+  with the evidence and timing limits recorded below.
+- **Normal installation and packaging:** tested guest artifacts carried by
+  reims-ctl, advertising shim and helper fixes published, Linux installer
+  and visible normal-path boot passed at `95c0c1f90`.
+- **Packaging consistency guards:** 28 guard tests and 59 xtask tests
+  passed; source freshness and reproducible builds are not established.
+- **Support scope:** Linux-only radio hosts documented and published on
+  `guest-radio` at `8a19a1a4d`. Windows/macOS-host radio validation is
+  out of scope, not a pending milestone.
+- **Throughput:** accepted on the existing MT7921K. The measured
+  ~3.1 Mb/s VM-to-phone result is not an open tuning task.
+
+### M1 — land the runtime-directory prevention fix
+
+**State:** implemented and tested locally at `867174989`, not merged,
+pushed or installed. This roadmap branch is based on that commit.
+
+The helper no longer prepares an unused hostapd directory in `--no-ap`
+or other non-hostapd runs. All 54 helper/probe tests, formatting and
+clippy passed; the three new filesystem tests cover absent directories,
+preserved contents/permissions and optional hostapd creation/errors.
+
+**Exit:** review the exact diff and required helper checks, then merge
+and publish when authorized. Keep the installed version distinguished
+from committed source; install only in an owner-approved update window.
+No new directory-deletion scheme, VM round or phone retest is implied.
+
+### M2 — validate Handoff, then fix only demonstrated gaps
+
+**State:** proposed next functional milestone; no Handoff run exists in
+the current evidence.
+
+1. Check the chosen app's Handoff prerequisites, supported guest/device
+   versions, account/settings and nearby-device conditions with the owner.
+   Account sign-in and security prompts remain owner actions; no account
+   or token data belongs in committed evidence.
+2. In an approved visible disposable VM round, use one supported app
+   (Safari is the proposed candidate) and a benign page chosen by the
+   owner. Keep original disks and the existing radio hardware unchanged.
+3. Test phone → VM and VM → phone separately. Record advertisement/UI
+   visibility, invocation, opened content and owner confirmation.
+   Seeing a peer or a listening socket is not successful Handoff.
+4. If a direction fails, identify the first failed stage: prerequisites,
+   discovery, session establishment or app continuation. Change code only
+   when logs or a reproducer establish a defect in our path.
+
+**Exit:** both directions continue the chosen activity with receiver
+confirmation and a recorded build/configuration, or a precise external
+prerequisite blocker is documented. A blocker is not a pass. Confirm
+normal shutdown returns both radios; regression checks are selected from
+actual changes, not an automatic repeat of every completed AirDrop round.
+
+### M3 — qualify iPhone Mirroring before implementation
+
+**State:** proposed feasibility gate, not a promised supported feature.
+
+Check the feature's documented hardware/model, OS, regional, account and
+security prerequisites against the actual guest and phone. Record what
+is supported and what the VM really provides; a configured Mac model
+does not prove the guest has the required hardware/security capabilities.
+Do not infer eligibility from working AirDrop or Universal Clipboard.
+
+**Exit:** an evidence-backed proceed/no-go assessment. If unsupported
+platform or security requirements block the VM, record the limit rather
+than bypassing them or starting speculative radio changes. Read-only
+qualification can precede M2 if it requires no new run or account action.
+
+### M4 — validate a Mirroring session, only if M3 permits it
+
+**State:** conditional; no implementation task is scheduled.
+
+In a separately approved window, assess normal setup, a live displayed
+phone session, input delivery, disconnect/reconnect and clean shutdown.
+Use the supported system flow, without recording personal phone content.
+Measure latency/frame delivery only after functional success; the
+accepted adapter ceiling remains a constraint, not an invitation to
+reopen hardware selection or mt76 work.
+
+**Exit:** an actual usable session with owner confirmation and measured
+limitations, or a bounded failure report. Do not call discovery alone
+Mirroring support.
+
+### Deferred, not release blockers
+
+- Other Continuity features: choose and define a separate acceptance bar
+  before adding a milestone; Handoff success does not establish them.
+- General channel hopping, broader guest builds/adapters, multi-VM radio
+  ownership and the old hardware retune/ACK validation remain bounded by
+  the known limits below; they are not silently marked complete.
+- Source freshness/reproducibility and graphics Makefile integration of
+  radio checks remain separate packaging improvements.
+- No hardware replacement, driver-rate patch, architecture migration,
+  Windows/macOS-host radio validation or save/restore project is planned.
 
 ### What made AirDrop work
 
@@ -134,7 +241,8 @@ guest for the run. [radio.md](radio.md) describes each boundary.
   separate work. No save/restore validation is planned for this setup;
   the owner does not use VM snapshots or suspend-to-file.
 
-No new implementation or retest is scheduled at this checkpoint.
+The roadmap above proposes the next feature gates; no new feature
+implementation or phone round has been authorized by updating this file.
 Architecture options discussed earlier (external devices, capability-based
 backends) are directions for a later decision, not approved migrations.
 
@@ -153,16 +261,17 @@ resuming; do not rebuild or restart merely to confirm this checkpoint.
 The Mac sniffer's installed helper is retained; uninstalling its
 privileged helper and sudo rule requires a separate owner action.
 
-The Linux radio milestone is closed at published `guest-radio`
-`95c0c1f90`, including the packaging guards; the QEMU gitlink and guest
-source pin are published too. Later disposable validation VMs and their
+The Linux radio baseline is validated at `95c0c1f90`, with support-scope
+documentation published on `guest-radio` at `8a19a1a4d`; the QEMU gitlink
+and guest source pin are published too. Later disposable validation VMs and their
 registrations were removed, with logs retained and source disks
 unchanged. Only Tahoe remains registered. The empty helper working
 directory observed after those rounds came from unconditional hostapd
 directory preparation, even though normal launches use `--no-ap`.
-The helper now skips that preparation for relay-only runs, avoiding the
-residue without deleting directories on shutdown. Pre-existing directories
-and their contents are left alone; this is not a sweep of old runtime data.
+The local fix `867174989` skips that preparation for relay-only runs,
+avoiding the residue without deleting directories on shutdown. It is not
+yet merged or installed. Pre-existing directories and their contents are
+left alone; this is not a sweep of old runtime data.
 
 The support-scope clarification changes no installed artifact.
 The owner's unrelated `Cargo.lock` change remains intentionally

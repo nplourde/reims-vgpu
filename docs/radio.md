@@ -44,7 +44,9 @@ packaging-guard validation, is complete at published `guest-radio`
 | AWDL | guest kext → `reims-wlan-pci` → `reims-wifi-radio` → the host's radio | on the air, synchronised with a real peer on channel 149 (*measured*) |
 | AirDrop discovery | Bluetooth trigger, AWDL advertisement | the guest is listed on the iPhone, and the guest lists iPhones; on a fresh boot with the §6.4 advertising shim the guest was listed about 30 s after the picker opened, against 3½ minutes before it (*measured*) |
 | AirDrop transfer | QUIC over UDP/IPv6 on AWDL | works both ways with confirmed receipt. Phone to VM: photo bulk (UPLOAD → decompression success) 1.71 s, awdl0 received +2,685,755 B. VM to phone: awdl0 transmitted +7,590,444 B over 19.4 s (~3.1 Mb/s), receipt confirmed. Final cold-boot small-item retest also passed (§6.4). |
-| iPhone Mirroring, other Continuity | AWDL | not started; they stand on the AWDL data path |
+| Handoff | guest Continuity services over the radio integration | not validated; proposed next functional milestone |
+| iPhone Mirroring | guest/device platform eligibility and session support | eligibility not assessed; AirDrop does not establish support |
+| Other Continuity | feature-specific guest services and prerequisites | not validated; no blanket support claim |
 
 ### Radio prebuilt packaging guards
 
@@ -685,6 +687,12 @@ the limits in §8.
 
 ## 8. Known limits
 
+The proposed feature gates and their acceptance criteria are in
+[project-log.md](project-log.md#radio-roadmap--2026-12-24): land the local
+runtime-directory fix, validate Handoff, then qualify Mirroring before
+attempting a session. The roadmap is not authorization for new VM/phone
+rounds or a claim those features work.
+
 - The paravirtual radio reports no TX completions, no RX rate, a fixed
   RSSI and 20 MHz width; the guest's AWDL stays on one channel.
 - AW timing runs on the host's clock, not a TSF; announcement timestamps
@@ -696,10 +704,11 @@ the limits in §8.
   the air is not carried, by decision.
 - One helper and one guest per VM; the guest gets the host's Bluetooth
   adapter whole.
-- Normal `--no-ap` launches create no hostapd working directory. Only the
-  optional hostapd path prepares it; relay-only startup leaves existing
-  directories and their contents untouched rather than deleting them on
-  shutdown.
+- The local runtime-directory fix `867174989` makes `--no-ap` launches
+  skip hostapd working-directory preparation; it is not yet merged or
+  installed. Only the optional hostapd path prepares it. Relay-only
+  startup leaves existing directories and their contents untouched rather
+  than deleting them on shutdown.
 - Docs to bring in line with the code: qemu.md names the monitor vif
   `reims<vm>mon` (the code names it `reims` + a slug + a hash) and
   describes channel coalescing from before the 900 ms settle. The
