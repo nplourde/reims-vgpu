@@ -425,6 +425,7 @@ fn main() -> Result<()> {
     let mut rx_amsdu_reject_unsupported: u64 = 0;
     let mut rx_amsdu_reject_not_awdl: u64 = 0;
     let mut rx_amsdu_reject_malformed: u64 = 0;
+    let mut rx_amsdu_malformed_dumped: u64 = 0;
     let mut rx_dropped: u64 = 0;
     let mut identities = identity::Identities::default();
     let mut client: Option<ipc::Conn> = None;
@@ -692,7 +693,16 @@ fn main() -> Result<()> {
                         rx_amsdu_reject_unsupported += 1;
                     }
                     Some(amsdu::RejectReason::NotAwdl) => rx_amsdu_reject_not_awdl += 1,
-                    Some(amsdu::RejectReason::Malformed) => rx_amsdu_reject_malformed += 1,
+                    Some(amsdu::RejectReason::Malformed) => {
+                        rx_amsdu_reject_malformed += 1;
+                        // The first few malformed aggregates, hex, so a
+                        // real sender's shape can be read from the log.
+                        if rx_amsdu_malformed_dumped < 3 {
+                            rx_amsdu_malformed_dumped += 1;
+                            let hex: String = body.iter().map(|b| format!("{b:02x}")).collect();
+                            println!("amsdu-reject dump len {}: {hex}", body.len());
+                        }
+                    }
                     None => {}
                 }
                 rx_amsdu_split += split as u64;
