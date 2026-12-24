@@ -24,7 +24,7 @@ is read from the code.
 | Universal Clipboard | Bluetooth companion link | working both ways with an iPhone (*measured*) |
 | AWDL | guest kext → `reims-wlan-pci` → `reims-wifi-radio` → the host's radio | on the air, synchronised with a real peer on channel 149 (*measured*) |
 | AirDrop discovery | Bluetooth trigger, AWDL advertisement | the guest is listed on the iPhone, and the guest lists iPhones (*measured*) |
-| AirDrop transfer | QUIC over UDP/IPv6 on AWDL | phone to VM works: a 2,031,557-byte photo completed 2026-12-23, in about 9 minutes and slow because the host drops the phone's A-MSDU frames; VM to phone not tried since the rate fix (§6.4) |
+| AirDrop transfer | QUIC over UDP/IPv6 on AWDL | phone to VM works: a 2,031,557-byte photo completed 2026-12-23 in about 9 minutes, slow because the host dropped the phone's A-MSDU frames; the helper now splits A-MSDUs and a photo completed in about 9 s of UPLOAD on 2026-12-23 (§6.4); VM to phone not tried since the rate fix (§6.4) |
 | iPhone Mirroring, other Continuity | AWDL | not started; they stand on the AWDL data path |
 
 ## 2. The whole picture
@@ -462,12 +462,22 @@ The last failed send, round `restart-20261222-230611` with helper
 guest submitted 372 unicast data frames and none was heard, against 5528
 of 5606 broadcast actions and 51 of 53 multicast data frames.
 
-**Why it is slow: the phone's A-MSDUs are dropped.** *Measured* in the
+**Why it was slow: the phone's A-MSDUs were dropped.** *Measured* in the
 completed round (12:05:01–12:07:10): of 632 phone frames over 2048 B —
 A-MSDUs of two 1293 B subframes — the guest answered 1; of 611 frames of
-1000–2048 B, 600. The helper's `wire.rs` `MAX_FRAME` is 2352 and drops
+1000–2048 B, 600. The helper's `wire.rs` `MAX_FRAME` is 2352 and dropped
 the larger frames uncounted; the device's limit is 2352 and the kext's
-slot 2048, so carrying them is a change to both, not a constant.
+slot 2048.
+
+*Fixed 2026-12-23, helper only* (`crates/reims-wifi-radio/src/amsdu.rs`):
+the helper's receive path splits AWDL A-MSDUs into ordinary QoS Data
+frames — validating the whole aggregate first, keeping each subframe's
+addresses, LLC and IPv6 bytes, and clearing the A-MSDU-present bit —
+so the 2352 and 2048 limits never see an aggregate. The kext and QEMU
+limits are unchanged. *Measured* in round `restart-20261223-224359`:
+6,652 subframes split, 0 rejects, 0 wire-size drops; a photo's UPLOAD
+pipelined at 22:46:43.672 completed with decompression succeeded at
+22:46:52.300, and the owner confirmed receipt.
 
 **Why discovery starts late: the MT7921's LE advertising gate.** *Measured*
 in the same round's `usbmon-long.pcap` and HCI trace: LE Set Extended
@@ -530,8 +540,7 @@ Announcements are timed to the peer's window; data is not. With frames on
 the air this may start to matter: one sent outside the peer's windows is
 retried about 15 times and then lost.
 
-**Next**: carry the phone's A-MSDUs (the helper's and the kext's frame
-limits), try a VM-to-phone send, and land the `bt-hci-adv-replay` shim,
+**Next**: try a VM-to-phone send, and land the `bt-hci-adv-replay` shim,
 whose boot now shows the gate passed, in the QEMU tree users get. Unicast
 data now goes at the band's lowest rate, so transfers stay slow; a faster
 rate is work for after those.
