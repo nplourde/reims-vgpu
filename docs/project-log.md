@@ -1,213 +1,121 @@
 # Project log — the guest's radio
 
-This is the compact tracker for the radio work. The complete current
-architecture, implementation details, evidence, limits and references
-are in [radio.md](radio.md). Historical investigation notes were
-condensed here when the architecture document became canonical; the
-branches and commits remain the detailed change record.
+This is the compact tracker for the radio work. [radio.md](radio.md) is
+the canonical architecture, evidence and limits document. Older
+investigation plans and superseded diagnoses remain in git history;
+they are not current blockers.
 
-## Objective
+## Checkpoint — 2026-12-24
 
-Bluetooth and Wi-Fi working on the x86-64 macOS guest, with AirDrop,
-Continuity and Mirroring working.
+AirDrop discovery and transfers work in both directions on the tested
+Linux/MT7921K host and x86-64 macOS 26.7.1 guest, with receipt confirmed
+on each device. The final from-scratch boot passed. Retesting is closed;
+the VM and helper have been stopped.
 
-## Acceptance bars
+| piece | current state |
+|---|---|
+| Infrastructure Wi-Fi | Join, DHCP, IPv6 and Internet over the synthetic AP, NAT or bridge work (*measured*) |
+| Bluetooth | Pairing and audio work; the advertising-address replay fixes the measured startup failure (*measured*) |
+| AWDL | Bidirectional data and peer schedule tracking work on channel 149 (*measured*); general hopping is not validated |
+| AirDrop | Discovery and transfers work both ways, receipt confirmed, including a fresh-boot retest (*measured*) |
+| Universal Clipboard | Works both ways with an iPhone (*measured*) |
+| Other Continuity and iPhone Mirroring | Not validated; AirDrop success does not establish them |
 
-| piece | done means | current state |
-|---|---|---|
-| Infrastructure Wi-Fi | Join, DHCP, stable link across scans, Internet over NAT or bridge | **Working**, measured |
-| Bluetooth | Guest bluetoothd drives the host adapter; pairing and audio work | **Working**, measured |
-| AWDL | `awdl0` tracks a real peer's schedule in both directions | One-way schedule tracking measured; inbound data open |
-| AirDrop | Discovery both ways, then a completed transfer | Discovery listed both ways; transfer still waits |
-| Continuity | Universal Clipboard and other peer features work | Universal Clipboard measured; others depend on AWDL |
-| Mirroring | iPhone Mirroring shows the phone in the guest | Not started |
+### What made AirDrop work
 
-## Current architecture
+- **Unicast transmission:** `c03439ad6` gives injected unicast data the
+  kernel's control-port protocol label, making the driver choose a
+  valid rate. Independent channel-149 capture: 0/20 frames before,
+  20/20 after, at 6 Mb/s. The frame bytes do not change.
+- **Receive throughput:** `65615c705`, `fce291a66` and `33c92a466` split
+  AWDL A-MSDUs in the helper before the transport's frame-size limits.
+  No guest or QEMU buffer-size change was needed.
+- **Bluetooth discovery:** QEMU caches the guest's advertising-set random
+  addresses and replays them before enable when needed. The shim is
+  integrated into the local QEMU `guest-radio` branch at `74f13705fb`,
+  recorded by the main repository's `6d9f3b233` gitlink update.
 
-See [radio.md](radio.md), which is the single source of truth for:
+### Measurements
 
-- Bluetooth's `usb-bt-hci` path and the unused emulated-controller/
-  arbiter design;
-- the paravirtual Wi-Fi card, synthetic AP, host radio helper and
-  identity registration;
-- AWDL control/data paths and the AirDrop discovery/transfer boundary;
-- commands, diagnostics, test evidence, known limits and references,
-  including OWL.
+| validation | result |
+|---|---|
+| Phone → VM, MB-scale photo | UPLOAD → decompression success: 1.71 s; guest awdl0 receive-byte increase 2,685,755 B; reported file size 2,451,150 B; receipt confirmed |
+| VM → phone | UPLOAD: 19.4 s; guest awdl0 transmit-byte increase 7,590,444 B, about 3.1 Mb/s; receipt confirmed |
+| Discovery, fresh boot `restart-20261224-071502` | Owner estimated about 30 s after opening the picker; guest endpoint advertised 32 s after awdl0 came up |
+| From-scratch retest `restart-20261224-093945` | Endpoint advertised +33 s, awdl0 up +56 s, first upload +71 s after reboot command; owner reported immediate listing; small item completed in about 1.1 s |
 
-## Milestones
+Bulk timings exclude discovery and user interaction. Interface byte
+counts include overhead and are not RF airtime measurements. The final
+retest's wire interval was 49 ms for a small item; it is not another
+MB-scale throughput measurement.
 
-- **Bluetooth:** QEMU relays the host MT7921K USB adapter over usbfs;
-  macOS 26.7.1 sees it as an external controller and headphones pair and
-  play through the guest.
-- **Infrastructure Wi-Fi:** the guest joins the synthetic open `reims`
-  BSS, receives DHCP and reaches the gateway/Internet over NAT and a
-  host bridge, with IPv6 and zero-loss runs recorded.
-- **AWDL Stage 1:** the guest advertises and tracks a real peer on
-  channel 149; stable window matching and re-lock were measured.
-- **AirDrop discovery:** the guest is listed on the iPhone and the guest
-  lists nearby iPhones. Discovery is Bluetooth-triggered; the guest's
-  AirDrop Bonjour server starts after it hears the phone's AirDrop BLE
-  advertisement.
-- **Identity fix:** kext `0dd5a4e` keeps the AWDL identity registered
-  across sync cycles. The live retest held it in all 45 samples over 15
-  minutes with zero data-link downs.
-- **Transfer investigation:** a full-length air capture during a phone
-  send showed only broadcast announcements from the phone, no data frame
-  addressed to the guest. The guest's announcements have no election-v1
-  TLV and a zeroed HT capability TLV; these are investigation leads, not
-  proven blockers.
+### Tested revisions and evidence
 
-## Architecture review
+- Guest driver candidate: `e632c22`, with its existing aggregate decoder.
+- Helper binary used for the final rounds:
+  `reims-wifi-radio-amsdu-le-531538293`, built with the subsequent
+  little-endian LLC fix `33c92a466`; the binary's name alone is not its
+  complete source provenance.
+- QEMU: `74f13705fb`, including the advertising replay shim and its
+  follow-up wire-layout/completion fixes.
+- Container checks and visible boots are recorded with hashes in the
+  local report. This checkpoint adds documentation only and reruns no
+  code checks.
 
-The current device split is sound: keep the Bluetooth HCI relay, the
-synthetic Wi-Fi AP, explicit station/AWDL identities and the sticky
-identity fix. A static review of the host helper and guest kext found
-that the next work should fix contracts before treating announcement
-differences as the AirDrop cause. No code or tests were changed by this
-review.
+Local evidence root: `~/.cache/awdl-identity-vm/`. The indexed provenance
+and `report-20261223.md` (especially §§7–10) live under
+`airdrop-retest-1221/qospacing-build-e632c22/`. Logs and captures stay
+outside git; round directories retain their original names.
 
-### High-priority risks
+## Architecture and remaining limits
 
-- **Retune recovery can lose identities.** A failed rollback can turn
-  a partial set of live interfaces into the next retry's target. See
-  [the reproduction and recovery plan](#gate-1-retune-recovery).
-- **AWDL has multiple unsynchronised schedules.** Native availability
-  events use a local 65.536 ms grid and the requested channel sequence;
-  announcements advertise sixteen slots on one fixed channel; the
-  helper applies channel changes only after a 900 ms settle and then
-  recreates the radio. Establish one authoritative schedule and clock
-  mapping. For the fixed-channel phase, the events, advertisements and
-  physical channel must agree.
-- **The private Tahoe ABI is not safely gated.** The kext reads
-  `IO80211AWDLPeerManager` fields at build-specific offsets before
-  validating the object layout. Support an explicit set of known builds
-  and fail closed before any private dereference on unknown builds.
+Keep the current split: AirportMtkWlan's PV HAL in the guest, the
+synthetic infrastructure AP and radio relay in QEMU, and the host helper
+owning the real Wi-Fi interfaces. Bluetooth gives the adapter to the
+guest for the run. [radio.md](radio.md) describes each boundary.
 
-### Medium-priority risks
+- **Next performance work:** a faster valid VM-transmit rate. The current
+  minimum-rate path is functional; do not trade away correctness for
+  throughput.
+- **Portability:** only the named host/card/guest combination is validated.
+  Other adapters, host operating systems and macOS private layouts need
+  their own checks. The helper has MT7921-specific channel/identity
+  requirements; it is not yet a generic radio backend.
+- **AWDL timing/capabilities:** the PV path lacks firmware completions and
+  general channel hopping. Its advertised capabilities and private Tahoe
+  ABI need review before broadening support, not speculative changes
+  justified by a transfer failure that has been fixed.
+- **Retune recovery:** `adfd0ef67` preserves the caller's confirmed
+  identities across move, rollback and recovery, with fault-injection
+  tests. The old tracker also required hardware retune/independent-ACK
+  and guest-retune evidence. A fixed-channel cold boot and successful
+  transfer do not satisfy that separate acceptance bar; do not claim it
+  closed without the corresponding records.
+- **Radio ownership:** preserve per-VM interface ownership and check
+  interface-combination limits before attempting multiple VMs on one phy.
+- **Unvalidated features:** other Continuity features and Mirroring remain
+  separate work. No save/restore validation is planned for this setup;
+  the owner does not use VM snapshots or suspend-to-file.
 
-- **Capability answers contradict the PV radio.** The PV HAL reports no
-  HT/VHT/HE hardware, while the Skywalk interface fabricates VHT
-  capability data and the copied HT TLV is zeroed. Define an honest PV
-  capability profile based on what the complete path can actually
-  transmit and receive; do not copy a phone's capabilities merely to
-  match its announcement.
-- **Anchor names can collide.** The TX-anchor name keeps only a short
-  prefix and can be identical for different VMs. Preserve the VM hash
-  in every owned interface name, and enforce ownership of the physical
-  radio: unique names alone cannot make two channel controllers safe on
-  one phy.
+No new implementation or retest is scheduled at this checkpoint.
+Architecture options discussed earlier (external devices, capability-based
+backends) are directions for a later decision, not approved migrations.
 
-The missing election-v1 TLV and zeroed HT TLV remain measured
-differences, not proven causes of the phone's refusal to exchange data.
-The Bluetooth-triggered discovery delay is observed, but its complete
-reboot-delay explanation is still open; seeing another iPhone does not
-prove which captured MAC belongs to it.
+## Teardown and resumption
 
-## Open gates
+The final IdentityPV VM and helper were stopped via the graphics QMP stop
+request. The helper socket and owned radio interfaces were removed;
+`wlo1` was returned to managed mode, administratively down as before.
+Experiment-specific scratch was moved out of `/tmp/opencode` to
+`~/.cache/awdl-identity-vm/archive/scratch-20261224-teardown/`.
+Unrelated benchmark scratch was left untouched.
 
-1. [Preserve desired identities through retune failure](#gate-1-retune-recovery).
-2. Make the guest's advertised AWDL schedule, posted availability
-   events and physical channel residence agree.
-3. Gate the Tahoe private ABI by supported build/layout before access.
-4. Decide and report an honest paravirtual HT/VHT capability profile.
-5. Remove anchor-name collisions and enforce one radio owner per phy.
-6. Retest after each AWDL change until the phone sends a data frame to
-   the guest and a small AirDrop transfer completes.
+The launch scripts, built binaries, disk images and capture tools are
+retained under the evidence root. Inspect their paths/hashes before
+resuming; do not rebuild or restart merely to confirm this checkpoint.
+The Mac sniffer's installed helper is retained; uninstalling its
+privileged helper and sudo rule requires a separate owner action.
 
-## Gate 1: retune recovery
-
-**Invariant:** before the helper resumes traffic, the monitor must have
-a usable frame socket and TX anchor on the reported channel. Both live
-identity slots must match the last confirmed station and AWDL MACs,
-including any disabled slot. A failed attempt cannot change that target.
-
-### Proof of the failure
-
-At `aeea4f4cd`, a temporary Rust harness ran the actual `Monitor::set_channel`
-and `retune` bodies from `crates/reims-wifi-radio/src/radio.rs` with a
-fake `recreate` backend and error formatting. Start on 149 with distinct
-station and AWDL MACs. Request 44. Each injected failure clears the live
-slots, restores the station, then fails to add AWDL. After an error, call
-`set_channel(44)` again with faults exhausted, as the main loop would.
-
-| Failures injected | Channels attempted | Final successful call restored |
-|---|---|---|
-| None | 44 | Both MACs |
-| Target only | 44 → 149 → 44 | Both MACs |
-| Target and rollback | 44 → 149 → 44 | **Station only** |
-
-The third call in the last row received `[Some(station), None]` and
-returned `Ok(())`. `set_channel` snapshots `self.identities` on entry
-(`radio.rs:174–179`), but `recreate` removes those resources before
-rebuilding them. `main.rs:463–499` retries either error alike. The existing
-double-failure test (`radio.rs:1042–1061`) starts with both slots disabled
-and checks the error, not the next call. This reproduces a helper state
-bug under injected faults; it does not establish what stalled AirDrop.
-
-### Implementation sequence
-
-1. **Pin the failure first.** Extend `radio.rs` channel tests to drive
-   the production retry boundary with a fake backend. Assert the exact
-   MACs supplied on every attempt and the final live set. Confirm the
-   double-failure case fails on the baseline while both controls pass.
-2. **Separate intent from resources.** Pass the confirmed `Identities::macs`
-   from `main.rs` into the retune operation. Keep interface indices and
-   partial progress in `Monitor`. Use the same immutable MAC snapshot for
-   the move, rollback and recovery. Preserve legacy station handling and
-   never restore a disabled or superseded identity.
-3. **Make outcomes explicit.** On success publish the new channel. On
-   verified rollback keep the old channel and normal retry/cancellation
-   policy. If both fail, suspend frame forwarding and identity success
-   replies. Make one bounded recovery attempt on the requested channel
-   before returning to the poll loop. Verify the socket, anchor and
-   identities before resuming. If recovery fails, close the client and
-   exit through normal cleanup so QEMU sees radio loss. Retain all errors.
-4. **Test the boundaries.** Repeat for a same-channel heal, failure at
-   either slot, an absent AWDL identity and failure before socket creation.
-   Force persistent failure: assert bounded attempts, no traffic or
-   successful completion from partial state, disconnect and cleanup.
-   After recovery, rotate or disable AWDL and verify the old MAC stays gone.
-
-### Evidence required to close the gate
-
-- **Automated:** retain the failing baseline assertion and passing fixed
-  trace for the same scenario. Run the helper workspace's full tests,
-  `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`.
-- **Hardware:** on the dedicated MT7921K, use the helper smoke test to
-  register two test MACs, retune 149 → 44 → 149, then disable AWDL and
-  disconnect. Record channel, anchor type, both live MACs and cleanup
-  against helper results. Use an independent sender on supported channels
-  to compare directed-action ACKs for registered and retired test MACs.
-  Report normal hardware retunes separately from injected failures.
-- **Guest:** cold-boot the visible auto-login IdentityPV clone through
-  `restart-identitypv.sh` with the tested helper. Record its revision,
-  Bluetooth readiness, `awdl0` MAC, `MtkAwdlDevActive`, helper identities
-  and traffic before and after a retune. A run without a retune verifies
-  startup only. Keep the traces with the round logs.
-
-Gate 1 closes on verified recovery or clean radio loss under persistent
-failure, with no silent identity loss. A completed file transfer remains
-the separate AirDrop acceptance test.
-
-### Status
-
-Implemented in the helper on `steelbrain/awdl-retune-identities`
-(`adfd0ef67`): the retune replays the caller's confirmed identity set on
-every attempt, `set_channel` answers `Retune::Moved`/`RolledBack`/
-`Unverified`, and `Monitor::recover` verifies the frame socket, TX anchor
-and both identity slots before traffic resumes. The automated evidence is
-in place - the helper workspace's full tests, `cargo fmt --check` and
-`cargo clippy --all-targets -- -D warnings` all pass in the container, and
-the boundary tests in `radio.rs` pin the retry, recovery and
-persistent-failure cases. The hardware smoke test on the MT7921K and the
-visible cold boot of the IdentityPV clone are still to run before the gate
-closes.
-
-## Verification rules
-
-- A guest claim ends in a visible cold boot; unit tests do not prove what
-  macOS frameworks choose from device answers.
-- Local packet capture proves host byte transparency, not over-the-air
-  delivery. A peer's ACK or an independent receiver is required for that.
-- The VM runs with its display and auto-login, never headless; its boot
-  holds the GPU and does not overlap GPU work.
+Work is local on `steelbrain/awdl-retune-identities`; no push is part of
+this checkpoint. The QEMU gitlink is committed. The owner's unrelated
+`Cargo.lock` change remains intentionally uncommitted.
