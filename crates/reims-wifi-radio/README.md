@@ -1,5 +1,31 @@
 # reims-wifi-radio
 
+## Current support and normal launch
+
+The radio stack supports **Linux hosts only**, with the validated
+x86-64 macOS 26.7.1 guest and MT7921K adapter. Windows and macOS hosts
+are not supported for this integration; macOS remains the guest OS.
+This scope does not change the graphics library's or VM manager's
+cross-platform support policy.
+
+The normal installed path is `scripts/install-ctl.sh`, followed by
+reims-ctl's `--wifi host` configuration. reims-ctl starts and stops the
+helper and supplies its socket path. The installed path, bidirectional
+AirDrop and packaging guards have been validated on Linux; the milestone
+is published on `guest-radio` at `95c0c1f90`.
+
+Use [the radio architecture/status](../../docs/radio.md),
+[the project checkpoint](../../docs/project-log.md), and
+[the VM radio instructions](../../docs/qemu.md#x86-64-macos-guests-wi-fi)
+for current operation and limits.
+
+## Historical phase-1 scaffold notes (superseded)
+
+The following preserves the original experiment notes. Its untested
+assumptions, manual setup and "not yet wired" statements describe that
+phase, not the current installed path. Do not use it as current setup
+instructions.
+
 Host-side paravirtual Wi-Fi radio for macOS guests (plan
 `make-a-plan-for-polymorphic-puppy`). One instance per running VM: it owns the host's
 wlan, keeps it on one channel, relays 802.11 frames to QEMU's `reims-wlan-pci` device
@@ -11,7 +37,7 @@ ACK, so the peer retries and drops it).
 This is its own workspace, like `reims-ctl`: it builds on the host toolchain without the
 library's `metal2vulkan` fetch.
 
-## Build
+### Build
 
 Inside the `bazzite45` distrobox (nightly, matches the rest of the tree):
 
@@ -19,7 +45,7 @@ Inside the `bazzite45` distrobox (nightly, matches the rest of the tree):
 cd crates/reims-wifi-radio && cargo build --release
 ```
 
-## Install (root, once)
+### Install (root, once)
 
 Bazzite is Atomic: file capabilities survive in `/var/home` (not nosuid), so the helper
 needs no setuid and no systemd unit. It keeps its MAC registration across VM restarts,
@@ -36,7 +62,7 @@ The host wlan must be off NetworkManager's books first (once, persists):
 sudo nmcli device set wlo1 managed no
 ```
 
-## Run
+### Run
 
 ```sh
 reims-wifi-radio --vm Tahoe
@@ -47,7 +73,7 @@ QEMU's `reims-wlan-pci` device connects to `$XDG_RUNTIME_DIR/reims-wifi-<vm>.soc
 Start the helper **after** NetworkManager is idle and **before** the guest boots so the
 monitor vif is up when the guest's Airport kext probes.
 
-## The two things this host proved the design on
+### The two things this host proved the design on
 
 * **Channel changes must recreate the vif.** On kernel 7.3.6 + MT7921, `set channel` on a
   live monitor vif leaves the radio deaf; `ip link` down/up does not heal it and `set
@@ -58,7 +84,7 @@ monitor vif is up when the guest's Airport kext probes.
 * **ACK needs firmware knowledge of the MAC.** `hostapd.rs` implements the two candidate
   ways to teach it; which one to keep is the Phase 1 experiment below.
 
-## Open: how the guest's AWDL MAC gets an ACK (run against the iPhone)
+### Open: how the guest's AWDL MAC gets an ACK (run against the iPhone)
 
 `--registration` picks the mechanism; the default is `hostapd`.
 
@@ -81,7 +107,7 @@ hostapd is absent on Atomic hosts by default (`rpm -q hostapd` → not installed
 with `rpm-ostree install hostapd` (reboot) or ship a static build; until then
 `--registration join` runs without it, and `--no-ap` runs the frame relay alone.
 
-## Status (Phase 1 scaffold)
+### Status (Phase 1 scaffold)
 
 Implemented: nl80211 vif create/delete, monitor take-over + recreate-on-channel-change,
 AF_PACKET TX/RX with the wlinject radiotap header, the SEQPACKET control/data protocol

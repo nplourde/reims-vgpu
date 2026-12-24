@@ -14,6 +14,25 @@ user-facing behaviour of `--bluetooth host` and `--wifi host` is
 Where a statement is checked against a run it says *measured*; the rest
 is read from the code.
 
+### Supported host and guest scope
+
+The radio stack described here supports **Linux hosts only**. Windows
+and macOS hosts are not supported for this radio integration; their
+radio install/boot checks are out of scope, not pending release gates.
+This does not change the graphics library's or VM manager's separate
+cross-platform support policy.
+
+The validated guest configuration is x86-64 macOS 26.7.1 with the
+published AirportMtkWlan `e632c22` build, on the tested Linux/MT7921K
+host. macOS is the guest OS, not the supported host OS. Passing the
+offline guard tests inside a macOS VM establishes Python/bash
+compatibility, not macOS-host radio support.
+
+The Linux radio milestone, including the installed normal-launch and
+packaging-guard validation, is complete at published `guest-radio`
+`95c0c1f90`. The detailed checkpoint and remaining feature limits are in
+[project-log.md](project-log.md).
+
 ## 1. Where things stand
 
 | feature | path | state |
@@ -679,8 +698,9 @@ the limits in §8.
   adapter whole.
 - Docs to bring in line with the code: qemu.md names the monitor vif
   `reims<vm>mon` (the code names it `reims` + a slug + a hash) and
-  describes channel coalescing from before the 900 ms settle; the
-  helper's README still calls it a scaffold.
+  describes channel coalescing from before the 900 ms settle. The
+  helper README preserves its superseded scaffold notes as historical,
+  not current launch instructions.
 
 ## 9. References
 

@@ -9,11 +9,22 @@ they are not current blockers.
 
 ### Packaging follow-up
 
-The validated lane was fast-forwarded into published `guest-radio` at
-`d7c8a3c74`. QEMU `74f13705fb` and the guest-driver source `e632c22`
-are published as well. The normal installed launch was validated; the
-local packaging audit and acceptance record are under
-`~/.cache/awdl-identity-vm/radio-packaging-audit-20261224/`.
+The radio lane and packaging guards are merged and published on
+`guest-radio` at `95c0c1f90`. QEMU `74f13705fb` and the guest-driver
+source `e632c22` are published as well. The normal Linux installed launch
+was validated at both the artifact-refresh and guard checkpoints.
+Local records are under `~/.cache/awdl-identity-vm/`:
+`radio-packaging-audit-20261224/` holds the initial packaging acceptance;
+`radio-prebuilt-guards-20261224/results.md` holds the subsequent installer,
+visible boot, disk-safety and teardown results.
+
+**Support scope:** Linux hosts only for this radio stack; Windows and
+macOS hosts are not supported. The owner closed those host-validation
+requirements as out of scope. Earlier records of pending Windows work
+and the omitted macOS-host install/boot are historical, not open release
+gates. The macOS VM's 28 guard tests on Apple Python 3.9.6/bash 3.2 remain
+tooling-compatibility evidence, not macOS-host support. The graphics
+library and VM manager retain their separate cross-platform policies.
 
 The radio packaging follow-up adds offline guards for both radio sets'
 inventory, hashes, full source IDs, build metadata and bundle/Mach-O
@@ -26,8 +37,9 @@ or build reproducibility is made.
 The graphics-only `make -C guest prebuilt-check` entry point is unchanged:
 editing its hashed build inputs would require Mac rebuilds. Its radio
 integration remains deferred; use the explicit radio guard documented in
-[radio.md](radio.md). No installation, VM boot or phone retest is part of
-this guard-only change.
+[radio.md](radio.md). Linux installation and visible boot from
+`95c0c1f90` passed; no additional phone retest was needed because the
+validated radio artifact bytes were unchanged.
 
 AirDrop discovery and transfers work in both directions on the tested
 Linux/MT7921K host and x86-64 macOS 26.7.1 guest, with receipt confirmed
@@ -101,9 +113,11 @@ guest for the run. [radio.md](radio.md) describes each boundary.
   VM-to-phone throughput; adapter replacement and host-driver patches are
   outside this task.
 - **Portability:** only the named host/card/guest combination is validated.
-  Other adapters, host operating systems and macOS private layouts need
-  their own checks. The helper has MT7921-specific channel/identity
-  requirements; it is not yet a generic radio backend.
+  Other adapters and macOS guest private layouts would need their own
+  checks if support is broadened. Windows/macOS hosts are outside the
+  radio support scope, not a portability backlog. The helper has
+  MT7921-specific channel/identity requirements; it is not yet a generic
+  radio backend.
 - **AWDL timing/capabilities:** the PV path lacks firmware completions and
   general channel hopping. Its advertised capabilities and private Tahoe
   ABI need review before broadening support, not speculative changes
@@ -139,8 +153,14 @@ resuming; do not rebuild or restart merely to confirm this checkpoint.
 The Mac sniffer's installed helper is retained; uninstalling its
 privileged helper and sudo rule requires a separate owner action.
 
-The validation lane is now published on `guest-radio` at `d7c8a3c74`;
-the QEMU gitlink and guest source pin are published too. Packaging guards
-are a separate, unmerged task on `steelbrain/radio-prebuilt-guards`.
+The Linux radio milestone is closed at published `guest-radio`
+`95c0c1f90`, including the packaging guards; the QEMU gitlink and guest
+source pin are published too. Later disposable validation VMs and their
+registrations were removed, with logs retained and source disks
+unchanged. Only Tahoe remains registered. The empty helper working
+directory left after shutdown is a harmless observation for a separate
+maintenance task, not an open radio acceptance gate.
+
+The support-scope clarification changes no installed artifact.
 The owner's unrelated `Cargo.lock` change remains intentionally
-uncommitted.
+uncommitted; no further install, boot or phone validation is scheduled.

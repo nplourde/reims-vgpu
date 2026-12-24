@@ -2460,6 +2460,13 @@ realize above checks QEMU's side alone.
 
 ### x86-64 macOS guests: Bluetooth
 
+The host-radio integration in this section and the Wi-Fi section below
+supports **Linux hosts only**. Windows and macOS hosts are not supported
+for these radio features; macOS here is the guest. This does not change
+the general VM/graphics host support described elsewhere in this document.
+The validated Linux radio milestone is published at `guest-radio`
+`95c0c1f90`; see [radio.md](radio.md) for the tested configuration and limits.
+
 `reims-ctl set VM --bluetooth host` (or `host:hciN`) gives an x86-64 VM on a Linux
 host the host's USB Bluetooth adapter while it runs, as QEMU's `usb-bt-hci`, whose
 traffic goes to the adapter through its usbfs file, `/dev/bus/usb/BBB/DDD`. QEMU
@@ -2533,6 +2540,10 @@ user changed. An image that has them keeps them once the VM is no longer given
 the adapter: they then do nothing. SCO (hands-free audio) is not carried.
 
 ### x86-64 macOS guests: Wi-Fi
+
+Like the Bluetooth integration above, this is supported on Linux hosts
+only, for macOS guests. Windows/macOS-host radio validation is outside
+the support scope, not an outstanding release requirement.
 
 `reims-ctl set VM --wifi host` (or `host:iface`) gives an x86-64 VM on a Linux
 host the host's Wi-Fi radio, as QEMU's `reims-wlan-pci` (above), whose radio
