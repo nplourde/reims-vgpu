@@ -1059,7 +1059,7 @@ mod tests {
             ip[7] = 64;
             let mut p = Vec::with_capacity(16 + 1277);
             p.extend_from_slice(&[0xaa, 0xaa, 0x03, 0x00, 0x17, 0xf2, 0x08, 0x00]);
-            p.extend_from_slice(&0x0403u16.to_be_bytes());
+            p.extend_from_slice(&0x0403u16.to_le_bytes());
             p.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x86, 0xdd]);
             p.extend_from_slice(&ip);
             p

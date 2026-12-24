@@ -180,8 +180,10 @@ fn valid_awdl_payload(mut body: &[u8]) -> bool {
     if body.len() < 16 || body[..8] != LLC_PREFIX {
         return false;
     }
-    if u16::from_be_bytes([body[8], body[9]]) != LLC_TYPE
-        || u16::from_be_bytes([body[12], body[13]]) != 0
+    // The LLC type and group fields are little-endian on the wire,
+    // as the guest decoder's read16 reads them.
+    if u16::from_le_bytes([body[8], body[9]]) != LLC_TYPE
+        || u16::from_le_bytes([body[12], body[13]]) != 0
         || body[14] != 0x86
         || body[15] != 0xdd
     {
@@ -221,7 +223,7 @@ mod tests {
     fn awdl_payload(ip: &[u8]) -> Vec<u8> {
         let mut p = Vec::with_capacity(16 + ip.len());
         p.extend_from_slice(&LLC_PREFIX);
-        p.extend_from_slice(&LLC_TYPE.to_be_bytes());
+        p.extend_from_slice(&LLC_TYPE.to_le_bytes());
         p.extend_from_slice(&0x0000u16.to_be_bytes()); // sequence
         p.extend_from_slice(&0x0000u16.to_be_bytes()); // group
         p.extend_from_slice(&[0x86, 0xdd]);
