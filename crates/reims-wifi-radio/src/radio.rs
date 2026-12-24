@@ -983,6 +983,14 @@ const ETH_P_PAE: u16 = 0x888e;
 /// fixes the rate of a unicast data frame too (`ieee80211_tx_h_check_control_port_protocol`,
 /// `mt76_connac2_mac_write_txwi_80211`, Linux 7.3.9). The protocol is the kernel's own
 /// note on the packet: the frame's bytes are unchanged.
+///
+/// That fixed rate is the ceiling of this path, not a setting: connac2 picks it from
+/// the sending interface's `basic_rates` alone, empty on a monitor vif, so it falls
+/// back to the band's lowest legacy rate — OFDM 6 Mb/s at 5 GHz, CCK 1 Mb/s at
+/// 2.4 GHz (`mt76_connac2_mac_tx_rate_val`, table `mt76_rates`). No other rate is
+/// reachable here: connac2 never reads the radiotap rate, and a monitor vif has no
+/// basic-rates or bitrate-mask API. 6 Mb/s at 5 GHz is the fastest the MT7921
+/// injects a data frame.
 fn tx_protocol(frame: &[u8]) -> u16 {
     let data = frame.first().is_some_and(|fc| fc & 0x0c == 0x08);
     let unicast = frame.get(4).is_some_and(|a| a & 0x01 == 0);

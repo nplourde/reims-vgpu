@@ -468,6 +468,25 @@ frames of each class from each helper, no VM (round
 That the firmware picks 1 Mb/s on channel 149 as well is an inference:
 a frame that is not sent shows no rate.
 
+**6 Mb/s is a ceiling, not a setting.** *Read from code* (Linux v7.3.9):
+for the frames it fixes, the MT7921's driver takes the rate from one
+input, the sending interface's `basic_rates`
+(`mt76_connac2_mac_tx_rate_val`, connac2: `ffs(conf->basic_rates) - 1`).
+mac80211 sets that set at association and AP start and never for a
+monitor vif, so the empty set falls back to `mt76_rates` index 0, offset
+4 on 5 GHz (`mac80211.c`'s table: CCK 1–11, then OFDM 6–54): the band's
+lowest legacy rate — OFDM 6 Mb/s at 5 GHz, which is the pin the sniffer
+measured, and CCK 1 Mb/s at 2.4 GHz (*predicted*; AWDL data runs only at
+5 GHz). Nothing else reaches that choice: the radiotap rate byte does
+reach `info->control.rates[0]` (mac80211 parses it and skips rate
+control, `ieee80211_parse_tx_radiotap`) but connac2's `write_txwi` never
+reads it, and the bitrate mask and `mcast_rate` have no nl80211 API on a
+monitor vif. The injection interface therefore carries no data frame at
+any rate other than the band's lowest on an MT7921: 6 Mb/s is what a
+VM→phone transfer gets, and only a host driver change or another
+adapter raises it. The helper keeps the PAE submission — it is the rate
+that works — and `tx_radiotap`'s rate byte is decoration.
+
 The last failed send, round `restart-20261222-230611` with helper
 `adfd0ef67`, matches (*measured*): inside the MacBook's two windows the
 guest submitted 372 unicast data frames and none was heard, against 5528
