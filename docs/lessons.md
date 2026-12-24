@@ -268,6 +268,18 @@ one. A new trap found the same way goes here.
 
 ## Paravirtual Wi-Fi
 
+- **Artifact consistency is not source freshness.** The normal-launch audit
+  found a packaged Wi-Fi kext older than the successfully tested one.
+  An executable hash matching its manifest cannot detect that class of
+  staleness: the old binary and old record agree. The radio prebuilt guards
+  now cover complete inventories, hashes, full commit IDs and bundle/Mach-O
+  identities, with negative fixtures for disagreement. Updating a set
+  still requires comparing its provenance with the intended tested build;
+  never describe a passing hash check as proof that it contains the
+  latest fixes. The graphics sets also hash their Makefile and checker:
+  changing those merely to add a validation recipe requires new build
+  records, not rewriting old source hashes while claiming no rebuild.
+
 - The deployed kext, not the source checkout, decides whether the guest
   registers its AWDL identity. On Dec 20 the loaded AirportMtkWlan UUID
   `E90885E5-9E95-3E09-857F-6115DE73395C` matched `guest/prebuilt-wlan`,

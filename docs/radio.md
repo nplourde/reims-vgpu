@@ -27,6 +27,32 @@ is read from the code.
 | AirDrop transfer | QUIC over UDP/IPv6 on AWDL | works both ways with confirmed receipt. Phone to VM: photo bulk (UPLOAD → decompression success) 1.71 s, awdl0 received +2,685,755 B. VM to phone: awdl0 transmitted +7,590,444 B over 19.4 s (~3.1 Mb/s), receipt confirmed. Final cold-boot small-item retest also passed (§6.4). |
 | iPhone Mirroring, other Continuity | AWDL | not started; they stand on the AWDL data path |
 
+### Radio prebuilt packaging guards
+
+`python3 -I -B guest/tools/radio_prebuilt.py` checks both external radio
+sets without a Mac toolchain or network access. `cargo xtask check` runs
+it and its synthetic-fixture tests; `scripts/install-ctl.sh` runs it
+before embedding the sets into reims-ctl, including with `--skip-qemu`.
+It requires a full source commit and build command, hashes every
+packaged output (including Info.plist and set.toml), rejects missing or
+unrecorded files and symlinks, and compares the manifest, bundle identity,
+architecture and Mach-O UUID with the record. The validated executables
+are not rebuilt or changed by this check.
+
+These are **integrity and provenance-metadata checks, not freshness
+checks**. A consistently recorded old set passes. They cannot prove that
+the executable was built from its named commit; provenance review and
+functional validation are still required when updating a set. Do not
+refresh hashes to silence unexpected changes.
+
+`make -C guest prebuilt-check` retains its graphics/Graft-only scope.
+Its Makefile and checker are hashed build inputs of both graphics sets;
+adding a recipe there requires the corresponding Mac rebuild/records
+rather than rewriting their source hashes without a build.
+
+Run the guard's tests directly with
+`python3 -I -B guest/tools/radio_prebuilt_test.py` (Python 3.9 or later).
+
 ## 2. The whole picture
 
 ```

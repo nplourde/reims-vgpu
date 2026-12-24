@@ -3,8 +3,22 @@
 # Its executable's UUID is F5A8919E-316B-3DE9-9FCF-6ECE9CC56F00.
 [built]
 repository = "https://github.com/nplourde/AirportMtkWlan"
-commit = "c4e198d880"
+commit = "c4e198d88021f72141bc3c6da16ae12c8617e6fd"
 path = "bluetooth/MtkBtGraft"
 toolchain = "Xcode 26.5 Build version 17F42"
 sdk = "MacOSX26.5.sdk"
 clang = "Apple clang version 21.0.0 (clang-2100.1.1.101)"
+command = "make"
+
+[artifact]
+bundle = "MtkBtGraft.kext"
+identifier = "local.MtkBtGraft"
+version = "0.1.0"
+uuid = "F5A8919E-316B-3DE9-9FCF-6ECE9CC56F00"
+
+# Packaging inventory, recorded without rebuilding or changing the validated binary.
+# Integrity and provenance metadata, not proof of source freshness or reproducibility.
+[outputs]
+"set.toml" = "a8646eec6cb67d873aeee19b80636b4203907959840ed2037887ea0cb07b1cc6"
+"MtkBtGraft.kext/Contents/Info.plist" = "40d900df134be999a30c4914445334d971325ce3a902f8e61c7739f7203826c6"
+"MtkBtGraft.kext/Contents/MacOS/MtkBtGraft" = "373ddd580d98b94882f414b290e41113b5066a54bcae954a147882fdf9cb9aaa"

@@ -1093,6 +1093,12 @@ fi
 
 # ------------------------------------------------------------------ reims-ctl
 
+# Check the externally built radio bundles before cargo embeds them, including with
+# --skip-qemu. No network lookup or Mac toolchain is needed to validate their records.
+say "Checking the guest radio sets"
+python3 -I -B "$ROOT/guest/tools/radio_prebuilt.py" ||
+  die "guest radio set validation failed; restore the reviewed bundles and their records"
+
 # set_aside FILE: FILE renamed beside itself to FILE.old-N, the first N free, and copied back to
 # FILE; prints FILE.old-N, and nothing where there is no FILE. For Windows, which on NTFS refuses
 # to replace or delete a program's file while the program runs ("Access is denied", os error 5),

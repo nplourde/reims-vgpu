@@ -7,6 +7,28 @@ they are not current blockers.
 
 ## Checkpoint — 2026-12-24
 
+### Packaging follow-up
+
+The validated lane was fast-forwarded into published `guest-radio` at
+`d7c8a3c74`. QEMU `74f13705fb` and the guest-driver source `e632c22`
+are published as well. The normal installed launch was validated; the
+local packaging audit and acceptance record are under
+`~/.cache/awdl-identity-vm/radio-packaging-audit-20261224/`.
+
+The radio packaging follow-up adds offline guards for both radio sets'
+inventory, hashes, full source IDs, build metadata and bundle/Mach-O
+identity. They run in `cargo xtask check` and the installer's
+pre-embedding step, without modifying the validated bundle files.
+This covers G3's consistency gap, not the distinct problem of detecting
+a consistently recorded but obsolete build. No claim of source freshness
+or build reproducibility is made.
+
+The graphics-only `make -C guest prebuilt-check` entry point is unchanged:
+editing its hashed build inputs would require Mac rebuilds. Its radio
+integration remains deferred; use the explicit radio guard documented in
+[radio.md](radio.md). No installation, VM boot or phone retest is part of
+this guard-only change.
+
 AirDrop discovery and transfers work in both directions on the tested
 Linux/MT7921K host and x86-64 macOS 26.7.1 guest, with receipt confirmed
 on each device. The final from-scratch boot passed. Retesting is closed;
@@ -74,9 +96,10 @@ synthetic infrastructure AP and radio relay in QEMU, and the host helper
 owning the real Wi-Fi interfaces. Bluetooth gives the adapter to the
 guest for the run. [radio.md](radio.md) describes each boundary.
 
-- **Next performance work:** a faster valid VM-transmit rate. The current
-  minimum-rate path is functional; do not trade away correctness for
-  throughput.
+- **Throughput closed on this hardware:** `6a36e0427` records mt76's
+  minimum-rate injection ceiling. Keep the MT7921K and accept the measured
+  VM-to-phone throughput; adapter replacement and host-driver patches are
+  outside this task.
 - **Portability:** only the named host/card/guest combination is validated.
   Other adapters, host operating systems and macOS private layouts need
   their own checks. The helper has MT7921-specific channel/identity
@@ -116,6 +139,8 @@ resuming; do not rebuild or restart merely to confirm this checkpoint.
 The Mac sniffer's installed helper is retained; uninstalling its
 privileged helper and sudo rule requires a separate owner action.
 
-Work is local on `steelbrain/awdl-retune-identities`; no push is part of
-this checkpoint. The QEMU gitlink is committed. The owner's unrelated
-`Cargo.lock` change remains intentionally uncommitted.
+The validation lane is now published on `guest-radio` at `d7c8a3c74`;
+the QEMU gitlink and guest source pin are published too. Packaging guards
+are a separate, unmerged task on `steelbrain/radio-prebuilt-guards`.
+The owner's unrelated `Cargo.lock` change remains intentionally
+uncommitted.

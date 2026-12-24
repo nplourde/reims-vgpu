@@ -370,6 +370,17 @@ agents' and queues' included.
     source tree, kexts and SDK) as its `tools/vendor.py` copies it, with its
     record, `guest/graft/source.toml`, and a new Graft replaces the
     directory and its record together.
+  - the externally built radio kext sets, `guest/prebuilt-wlan` and
+    `guest/prebuilt-bluetooth`, with their `set.toml` and `sources.toml`.
+    Their source repository, full commit, build command and artifact
+    identity are recorded beside the bundles. Update each bundle and its
+    record together from a provenance-verified Mac build; do not regenerate
+    hashes merely to bless unexpected bytes. `python3 -I -B
+    guest/tools/radio_prebuilt.py`, also run by `cargo xtask check` and
+    the installer before embedding, checks the complete inventory,
+    hashes and bundle identity. This establishes packaging consistency,
+    not source freshness or a reproducible build. These radio records do
+    not use the graphics sets' in-tree source-hash mechanism.
 - **Never commit Apple binaries.** The build needs none: the option ROM is
   built from `firmware/`, and the kexts from `guest/`. The committed
   metallibs hold only our shaders and constant samplers, with no Apple code

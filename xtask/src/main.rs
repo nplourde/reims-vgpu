@@ -381,6 +381,19 @@ fn cmd_check(args: &[String]) -> Res<bool> {
         // (firmware/prebuilt.sh, guest/tools/prebuilt.py).
         ok &= make(&["-C", "firmware", "prebuilt-check"])?;
         ok &= make(&["-C", "guest", "prebuilt-check"])?;
+        // Radio sets are built in an external source tree. Check their packaging records,
+        // not the graphics sets' source hashes or a moving upstream branch.
+        for script in [
+            "guest/tools/radio_prebuilt_test.py",
+            "guest/tools/radio_prebuilt.py",
+        ] {
+            let status = std::process::Command::new("python3")
+                .args(["-I", "-B", script])
+                .current_dir(repo_root())
+                .status()
+                .map_err(|e| format!("python3 {script}: {e}"))?;
+            ok &= status.success();
+        }
     }
     if !flag(args, "--no-cargo") && lints {
         let features = TESTED_FEATURES;
