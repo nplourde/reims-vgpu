@@ -23,7 +23,7 @@ is read from the code.
 | Wi-Fi, real networks | through the real radio | listed; open networks only, WPA2/WPA3 deliberately not carried |
 | Universal Clipboard | Bluetooth companion link | working both ways with an iPhone (*measured*) |
 | AWDL | guest kext → `reims-wlan-pci` → `reims-wifi-radio` → the host's radio | on the air, synchronised with a real peer on channel 149 (*measured*) |
-| AirDrop discovery | Bluetooth trigger, AWDL advertisement | the guest is listed on the iPhone, and the guest lists iPhones (*measured*) |
+| AirDrop discovery | Bluetooth trigger, AWDL advertisement | the guest is listed on the iPhone, and the guest lists iPhones; on a fresh boot with the §6.4 advertising shim the guest was listed about 30 s after the picker opened, against 3½ minutes before it (*measured*) |
 | AirDrop transfer | QUIC over UDP/IPv6 on AWDL | works both ways with confirmed receipt. Phone to VM: a 2,451,150-byte photo's bulk (UPLOAD request → decompression succeeded) ran 1.71 s on 2026-12-23 with A-MSDUs split in the helper, ~90× the ~129 s bulk a smaller 2,031,557-byte file took before the split. VM to phone: ~7.6 MB over air in 19.4 s, the iPhone received it. Both bulk runs are at the band's lowest rate on the VM's own transmit (§6.4) |
 | iPhone Mirroring, other Continuity | AWDL | not started; they stand on the AWDL data path |
 
@@ -400,6 +400,12 @@ advertisement goes away. *Measured* in the guest: "Found BLE device",
 minutes after boot the first time, and again on each opening of the
 phone's picker. This is why the guest appears on the phone only some
 time after each boot: its Bluetooth must be up and must hear the phone.
+The 3½ minutes is before the §6.4 advertising-gate shim. *Measured*
+2026-12-24 on a fresh boot with it (round `restart-20261224-071502`):
+the guest's `awdl0` came up as the owner opened the picker, the phone
+joined as an AWDL peer 5 s later, the guest advertised its AirDrop
+endpoint 32 s after that, and the owner timed the VM appearing in the
+picker at about 30 s after opening it.
 
 ### 6.2 Listing
 
@@ -486,7 +492,9 @@ smaller 2,031,557 B file (the window above), so bulk throughput is about
 `Finished sending UPLOAD` 23:14:46.333 = 19.4 s (~3.1 Mb/s over air),
 the guest got the phone's `UPLOAD response` at 23:14:46.537, and the
 owner confirmed the iPhone received it — the first VM→phone send with
-confirmed receipt.
+confirmed receipt. The split survives a fresh boot: round
+`restart-20261224-071502` split 148 subframes, 0 rejects, 0 wire-size
+drops.
 
 **Why discovery starts late: the MT7921's LE advertising gate.** *Measured*
 in the same round's `usbmon-long.pcap` and HCI trace: LE Set Extended
@@ -505,8 +513,13 @@ unit-tested). Shown on a boot (*measured*, round `restart-20261223-163455`):
 its two replays complete `0x00`, the guest's advertising cycles complete
 with `status=0` and its daemon stays in `Advertising`, and its `0x2039`
 peaks at 12 a minute against the ~66 Hz of the rounds whose shim misread
-the wire. The branch has not landed in the QEMU tree users get; until it
-does, §6.1's delay after each boot is this gate.
+the wire. Shown on a fresh boot with the shim in `vendor/qemu` (*measured*,
+round `restart-20261224-071502`): its two replays complete `0x00`, 108
+`0x2039` commands go through the whole boot, and the guest is listed on
+the phone about 30 s after the picker opens — §6.1, against the 3½
+minutes before the shim. This work branch's `vendor/qemu` carries it;
+it has not landed in the QEMU tree users get, whose delay after each
+boot is this gate.
 
 **What works** (*measured* in that round unless named):
 - The phone and the guest hear each other's AWDL announcements, and the
@@ -549,11 +562,10 @@ Announcements are timed to the peer's window; data is not. With frames on
 the air this may start to matter: one sent outside the peer's windows is
 retried about 15 times and then lost.
 
-**Next**: the A-MSDU carrying and the VM-to-phone send are both done
-and measured above; what remains is a faster VM-transmit rate (unicast
-data now goes at the band's lowest rate, so bulk stays modest) and
-fresh-boot discovery timing to confirm the advertising-gate fix makes
-the VM appear promptly.
+**Next**: the A-MSDU carrying, the VM-to-phone send and the fresh-boot
+discovery timing are all done and measured above; what remains is a
+faster VM-transmit rate (unicast data now goes at the band's lowest
+rate, so bulk stays modest).
 
 ## 7. Observing it
 
