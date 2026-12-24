@@ -16,6 +16,7 @@
 //! Privileges: CAP_NET_ADMIN (nl80211, interface state) and CAP_NET_RAW (AF_PACKET);
 //! see README.md for the file-capability install, no setuid, no systemd.
 
+mod amsdu;
 mod filter;
 mod hostapd;
 mod identity;
@@ -247,6 +248,33 @@ fn phy_of_iface_in(net_dir: &Path, iface: &str) -> Option<String> {
     (names.next().is_none() && first.starts_with("phy")).then_some(first)
 }
 
+/// What of one received MPDU goes to the guest, as `(frames, refused, split)`:
+/// the frames to send, whether the MPDU was an aggregate refused whole, and
+/// how many of the frames came from splitting an aggregate. A plain frame
+/// passes the identity filter as it always did; an A-MSDU is split first,
+/// and each subframe passes the filter on its own destination, so a
+/// subframe never bypasses the guest-identity check. `stats.rx_frames`
+/// counts the frames this returns (delivered MSDUs, after splitting).
+fn rx_deliverable(air: &mut filter::Filter, body: &[u8]) -> (Vec<Vec<u8>>, bool, usize) {
+    match amsdu::deaggregate(body) {
+        amsdu::Aggregate::Plain => (
+            if air.rx(body) {
+                vec![body.to_vec()]
+            } else {
+                Vec::new()
+            },
+            false,
+            0,
+        ),
+        amsdu::Aggregate::Split(frames) => {
+            let kept: Vec<Vec<u8>> = frames.into_iter().filter(|f| air.rx(f)).collect();
+            let split = kept.len();
+            (kept, false, split)
+        }
+        amsdu::Aggregate::Reject => (Vec::new(), true, 0),
+    }
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
     // fn item -> fn pointer first: casting the item straight to an integer is what the
@@ -385,6 +413,12 @@ fn main() -> Result<()> {
         channel: monitor.channel(),
         ..Default::default()
     };
+    // Receive-path aggregate accounting, for the stats line: subframes
+    // delivered from A-MSDUs, aggregates refused whole, and frames the
+    // wire batching refused for size. The wire Stats struct is unchanged.
+    let mut rx_amsdu_split: u64 = 0;
+    let mut rx_amsdu_reject: u64 = 0;
+    let mut rx_dropped: u64 = 0;
     let mut identities = identity::Identities::default();
     let mut client: Option<ipc::Conn> = None;
     // When the last QEMU went away, if it did: the grace above starts here. A guest
@@ -425,12 +459,15 @@ fn main() -> Result<()> {
         if last_report.elapsed() >= Duration::from_secs(5) {
             last_report = Instant::now();
             println!(
-                "stats: rx {} tx {} dropped {} hidden {} ch {}",
+                "stats: rx {} tx {} dropped {} hidden {} ch {} amsdu-split {} amsdu-reject {} rx-dropped {}",
                 stats.rx_frames,
                 stats.tx_frames,
                 stats.tx_dropped,
                 air.hidden_infra(),
                 stats.channel,
+                rx_amsdu_split,
+                rx_amsdu_reject,
+                rx_dropped,
             );
             let diagnoses = air.diagnoses();
             if !diagnoses.is_empty() {
@@ -622,7 +659,7 @@ fn main() -> Result<()> {
         // optimization once the guest kext's rings are sized. The frame socket is
         // nonblocking; we drain until it runs dry so a burst does not wait on poll.
         if rc > 0 && ready(1) {
-            loop {
+            'drain: loop {
                 let body = match monitor.recv(&mut frame_buf) {
                     Ok(Some(body)) => body,
                     Ok(None) => break,
@@ -637,31 +674,40 @@ fn main() -> Result<()> {
                 if let Some(line) = air.observe(body) {
                     println!("air: {line}");
                 }
-                if !air.rx(body) {
-                    continue; // the host's own traffic, or other people's: not the guest's
+                // The host's own traffic, or other people's: not the guest's.
+                // An A-MSDU is split first, and each subframe passes the
+                // identity filter on its own destination.
+                let (frames, refused, split) = rx_deliverable(&mut air, body);
+                if refused {
+                    rx_amsdu_reject += 1;
                 }
-                let body = body.to_vec();
-                stats.rx_frames += 1;
-                stats.rx_bytes += body.len() as u64;
-                let sent = client.as_ref().map(|c| {
+                rx_amsdu_split += split as u64;
+                for body in frames {
+                    // A frame the wire batching refuses (over MAX_FRAME) is
+                    // counted and dropped, never sent as an empty batch.
                     let mut w = FrameWriter::new(MsgType::RxFrames.byte());
-                    w.frame(&body);
-                    c.send(&w.finish())
-                });
-                match sent {
-                    None | Some(Ok(())) => {}
-                    Some(Err(e)) => {
-                        if e.raw_os_error() == Some(libc::EAGAIN) {
-                            break; // guest ring full: drop, never stall the radio
+                    if !w.frame(&body) {
+                        rx_dropped += 1;
+                        continue;
+                    }
+                    stats.rx_frames += 1;
+                    stats.rx_bytes += body.len() as u64;
+                    let sent = client.as_ref().map(|c| c.send(&w.finish()));
+                    match sent {
+                        None | Some(Ok(())) => {}
+                        Some(Err(e)) => {
+                            if e.raw_os_error() == Some(libc::EAGAIN) {
+                                break 'drain; // guest ring full: drop, never stall the radio
+                            }
+                            eprintln!("guest socket: {e}");
+                            if let Err(e) = identities.clear(&mut monitor) {
+                                failed = Some(e);
+                            }
+                            air = filter::Filter::new(host_mac(&args.host_iface), args.hide_infra);
+                            client = None;
+                            client_gone.get_or_insert_with(Instant::now);
+                            break 'drain;
                         }
-                        eprintln!("guest socket: {e}");
-                        if let Err(e) = identities.clear(&mut monitor) {
-                            failed = Some(e);
-                        }
-                        air = filter::Filter::new(host_mac(&args.host_iface), args.hide_infra);
-                        client = None;
-                        client_gone.get_or_insert_with(Instant::now);
-                        break;
                     }
                 }
             }
@@ -966,6 +1012,47 @@ mod tests {
         ] {
             assert!(check_name("x", bad).is_err(), "{bad:?} passed");
         }
+    }
+
+    #[test]
+    fn an_awdl_aggregate_delivers_both_subframes_through_the_receive_path() {
+        // The measured phone shape, constructed from scratch: one
+        // 2,641-byte A-MSDU, two 1,293-byte subframes, both to the
+        // guest's AWDL address. The production receive boundary
+        // (deaggregate, then the identity filter per subframe) must
+        // deliver both, each within the wire and kext limits.
+        let guest = [0x6a, 0x01, 0x02, 0x03, 0x04, 0x05];
+        let peer = [0x7e, 0xaa, 0xbb, 0xcc, 0xdd, 0xee];
+        let mut air = filter::Filter::new(None, false);
+        air.identities([None, Some(guest)]);
+        let make_sub = |seed: u8| -> Vec<u8> {
+            let mut f = Vec::with_capacity(15 + 1293);
+            f.extend_from_slice(&1306u16.to_le_bytes());
+            f.extend_from_slice(&guest);
+            f.extend_from_slice(&peer);
+            f.push(0x10);
+            f.extend((0..1293).map(|i| seed.wrapping_add(i as u8)));
+            f
+        };
+        let mut frame = vec![0u8; 25];
+        frame[0] = 0x88; // QoS Data
+        frame[4..10].copy_from_slice(&guest);
+        frame[10..16].copy_from_slice(&peer);
+        frame[16..22].copy_from_slice(&filter::AWDL_BSSID);
+        frame[24] = 0x80; // A-MSDU-present
+        frame.extend_from_slice(&make_sub(0x11));
+        frame.extend_from_slice(&make_sub(0x22));
+        assert_eq!(frame.len(), 2641);
+        let (kept, refused, split) = rx_deliverable(&mut air, &frame);
+        assert!(!refused);
+        assert_eq!(split, 2);
+        assert_eq!(kept.len(), 2);
+        assert!(
+            kept.iter()
+                .all(|f| f.len() <= wire::MAX_FRAME && f.len() <= 2048)
+        );
+        assert_eq!(&kept[0][25..], &make_sub(0x11)[15..]);
+        assert_eq!(&kept[1][25..], &make_sub(0x22)[15..]);
     }
 
     #[test]
