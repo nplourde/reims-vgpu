@@ -158,8 +158,11 @@ The Linux radio milestone is closed at published `guest-radio`
 source pin are published too. Later disposable validation VMs and their
 registrations were removed, with logs retained and source disks
 unchanged. Only Tahoe remains registered. The empty helper working
-directory left after shutdown is a harmless observation for a separate
-maintenance task, not an open radio acceptance gate.
+directory observed after those rounds came from unconditional hostapd
+directory preparation, even though normal launches use `--no-ap`.
+The helper now skips that preparation for relay-only runs, avoiding the
+residue without deleting directories on shutdown. Pre-existing directories
+and their contents are left alone; this is not a sweep of old runtime data.
 
 The support-scope clarification changes no installed artifact.
 The owner's unrelated `Cargo.lock` change remains intentionally

@@ -268,6 +268,15 @@ one. A new trap found the same way goes here.
 
 ## Paravirtual Wi-Fi
 
+- **Unused backend setup can leave runtime residue.** The helper prepared
+  `reims-wifi-<vm>/` for hostapd before selecting its backend, so normal
+  `--no-ap` runs left an empty directory after an otherwise clean stop.
+  Prepare it only when hostapd is selected. Avoiding the unused allocation
+  handles clean exit and failed relay-only startup without adding a
+  teardown deletion that could race another run or erase diagnostics.
+  Tests check absent and pre-existing directories, retained contents and
+  permissions, and the optional hostapd path's creation/error behavior.
+
 - **Artifact consistency is not source freshness.** The normal-launch audit
   found a packaged Wi-Fi kext older than the successfully tested one.
   An executable hash matching its manifest cannot detect that class of

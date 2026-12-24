@@ -279,6 +279,18 @@ fn rx_deliverable(
     }
 }
 
+/// Only hostapd needs a working directory. Relay-only runs (reims-ctl's --no-ap)
+/// must neither create it nor change a leftover directory another run may use.
+fn prepare_hostapd_runtime_dir(path: &Path, registration: Method, no_ap: bool) -> Result<()> {
+    if no_ap || registration != Method::Hostapd {
+        return Ok(());
+    }
+    std::fs::create_dir_all(path)?;
+    // hostapd's control socket must not be reachable by other users.
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).ok();
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
     // fn item -> fn pointer first: casting the item straight to an integer is what the
@@ -356,10 +368,7 @@ fn main() -> Result<()> {
         .parent()
         .unwrap_or(Path::new("."))
         .join(format!("reims-wifi-{}", args.vm));
-    std::fs::create_dir_all(&runtime_dir)?;
-    // hostapd's runtime files: owner-only, the control socket must not be reachable
-    // by other users.
-    std::fs::set_permissions(&runtime_dir, std::fs::Permissions::from_mode(0o700)).ok();
+    prepare_hostapd_runtime_dir(&runtime_dir, args.registration, args.no_ap)?;
 
     let mut monitor = radio::Monitor::own(&phy, &vif, args.channel, &args.host_iface)
         .with_context(|| format!("own the monitor vif {vif}"))?;
@@ -964,6 +973,74 @@ fn ensure_ap_vif(phy: &str, ap_ifname: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn runtime_test_path(kind: &str) -> PathBuf {
+        let scratch = Path::new("/tmp/opencode");
+        let root = if scratch.is_dir() {
+            scratch.to_path_buf()
+        } else {
+            std::env::temp_dir()
+        };
+        root.join(format!("reims-wifi-{kind}-{}", std::process::id()))
+    }
+
+    #[test]
+    fn relay_only_never_creates_a_hostapd_runtime_dir() {
+        // Even a nonexistent parent remains absent, on either relay-only path.
+        let parent = runtime_test_path("unused-runtime");
+        assert!(!parent.exists());
+        for (method, no_ap) in [
+            (Method::Hostapd, true),
+            (Method::Join, false),
+            (Method::Join, true),
+        ] {
+            prepare_hostapd_runtime_dir(&parent.join("runtime"), method, no_ap).unwrap();
+            assert!(!parent.exists());
+        }
+    }
+
+    #[test]
+    fn relay_only_preserves_an_existing_runtime_dir_and_its_contents() {
+        let path = runtime_test_path("preserved-runtime");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o750)).unwrap();
+        let marker = path.join("another-runs-file");
+        std::fs::write(&marker, b"keep").unwrap();
+        for (method, no_ap) in [(Method::Hostapd, true), (Method::Join, false)] {
+            prepare_hostapd_runtime_dir(&path, method, no_ap).unwrap();
+            assert_eq!(std::fs::read(&marker).unwrap(), b"keep");
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o750
+            );
+        }
+        std::fs::remove_file(marker).unwrap();
+        std::fs::remove_dir(path).unwrap();
+    }
+
+    #[test]
+    fn hostapd_still_gets_a_private_runtime_dir_and_reports_creation_failure() {
+        let root = runtime_test_path("hostapd-runtime");
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("runtime");
+        prepare_hostapd_runtime_dir(&path, Method::Hostapd, false).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let blocker = root.join("file");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        // Relay-only startup does not need the directory, even if creating it
+        // would fail. Hostapd retains its existing startup error in that case.
+        prepare_hostapd_runtime_dir(&blocker.join("runtime"), Method::Hostapd, true).unwrap();
+        assert!(
+            prepare_hostapd_runtime_dir(&blocker.join("runtime"), Method::Hostapd, false).is_err()
+        );
+        assert_eq!(std::fs::read(&blocker).unwrap(), b"not a directory");
+        std::fs::remove_file(blocker).unwrap();
+        std::fs::remove_dir(path).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
 
     #[test]
     fn a_request_to_stay_cancels_an_older_pending_hop() {

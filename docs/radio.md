@@ -696,6 +696,10 @@ the limits in §8.
   the air is not carried, by decision.
 - One helper and one guest per VM; the guest gets the host's Bluetooth
   adapter whole.
+- Normal `--no-ap` launches create no hostapd working directory. Only the
+  optional hostapd path prepares it; relay-only startup leaves existing
+  directories and their contents untouched rather than deleting them on
+  shutdown.
 - Docs to bring in line with the code: qemu.md names the monitor vif
   `reims<vm>mon` (the code names it `reims` + a slug + a hash) and
   describes channel coalescing from before the 900 ms settle. The
