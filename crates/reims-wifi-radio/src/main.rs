@@ -248,14 +248,18 @@ fn phy_of_iface_in(net_dir: &Path, iface: &str) -> Option<String> {
     (names.next().is_none() && first.starts_with("phy")).then_some(first)
 }
 
-/// What of one received MPDU goes to the guest, as `(frames, refused, split)`:
-/// the frames to send, whether the MPDU was an aggregate refused whole, and
-/// how many of the frames came from splitting an aggregate. A plain frame
-/// passes the identity filter as it always did; an A-MSDU is split first,
-/// and each subframe passes the filter on its own destination, so a
-/// subframe never bypasses the guest-identity check. `stats.rx_frames`
-/// counts the frames this returns (delivered MSDUs, after splitting).
-fn rx_deliverable(air: &mut filter::Filter, body: &[u8]) -> (Vec<Vec<u8>>, bool, usize) {
+/// What of one received MPDU goes to the guest, as `(frames, refusal, split)`:
+/// the frames to send, why the MPDU was an aggregate refused whole (if it
+/// was), and how many of the frames came from splitting an aggregate. A
+/// plain frame passes the identity filter as it always did; an A-MSDU is
+/// split first, and each subframe passes the filter on its own
+/// destination, so a subframe never bypasses the guest-identity check.
+/// `stats.rx_frames` counts the frames this returns (delivered MSDUs,
+/// after splitting).
+fn rx_deliverable(
+    air: &mut filter::Filter,
+    body: &[u8],
+) -> (Vec<Vec<u8>>, Option<amsdu::RejectReason>, usize) {
     match amsdu::deaggregate(body) {
         amsdu::Aggregate::Plain => (
             if air.rx(body) {
@@ -263,15 +267,15 @@ fn rx_deliverable(air: &mut filter::Filter, body: &[u8]) -> (Vec<Vec<u8>>, bool,
             } else {
                 Vec::new()
             },
-            false,
+            None,
             0,
         ),
         amsdu::Aggregate::Split(frames) => {
             let kept: Vec<Vec<u8>> = frames.into_iter().filter(|f| air.rx(f)).collect();
             let split = kept.len();
-            (kept, false, split)
+            (kept, None, split)
         }
-        amsdu::Aggregate::Reject => (Vec::new(), true, 0),
+        amsdu::Aggregate::Reject(reason) => (Vec::new(), Some(reason), 0),
     }
 }
 
@@ -414,10 +418,13 @@ fn main() -> Result<()> {
         ..Default::default()
     };
     // Receive-path aggregate accounting, for the stats line: subframes
-    // delivered from A-MSDUs, aggregates refused whole, and frames the
-    // wire batching refused for size. The wire Stats struct is unchanged.
+    // delivered from A-MSDUs, aggregates refused whole by reason, and
+    // frames the wire batching refused for size. The wire Stats struct
+    // is unchanged.
     let mut rx_amsdu_split: u64 = 0;
-    let mut rx_amsdu_reject: u64 = 0;
+    let mut rx_amsdu_reject_unsupported: u64 = 0;
+    let mut rx_amsdu_reject_not_awdl: u64 = 0;
+    let mut rx_amsdu_reject_malformed: u64 = 0;
     let mut rx_dropped: u64 = 0;
     let mut identities = identity::Identities::default();
     let mut client: Option<ipc::Conn> = None;
@@ -459,14 +466,16 @@ fn main() -> Result<()> {
         if last_report.elapsed() >= Duration::from_secs(5) {
             last_report = Instant::now();
             println!(
-                "stats: rx {} tx {} dropped {} hidden {} ch {} amsdu-split {} amsdu-reject {} rx-dropped {}",
+                "stats: rx {} tx {} dropped {} hidden {} ch {} amsdu-split {} amsdu-reject unsupported={} not-awdl={} malformed={} rx-dropped {}",
                 stats.rx_frames,
                 stats.tx_frames,
                 stats.tx_dropped,
                 air.hidden_infra(),
                 stats.channel,
                 rx_amsdu_split,
-                rx_amsdu_reject,
+                rx_amsdu_reject_unsupported,
+                rx_amsdu_reject_not_awdl,
+                rx_amsdu_reject_malformed,
                 rx_dropped,
             );
             let diagnoses = air.diagnoses();
@@ -677,9 +686,14 @@ fn main() -> Result<()> {
                 // The host's own traffic, or other people's: not the guest's.
                 // An A-MSDU is split first, and each subframe passes the
                 // identity filter on its own destination.
-                let (frames, refused, split) = rx_deliverable(&mut air, body);
-                if refused {
-                    rx_amsdu_reject += 1;
+                let (frames, refusal, split) = rx_deliverable(&mut air, body);
+                match refusal {
+                    Some(amsdu::RejectReason::Unsupported) => {
+                        rx_amsdu_reject_unsupported += 1;
+                    }
+                    Some(amsdu::RejectReason::NotAwdl) => rx_amsdu_reject_not_awdl += 1,
+                    Some(amsdu::RejectReason::Malformed) => rx_amsdu_reject_malformed += 1,
+                    None => {}
                 }
                 rx_amsdu_split += split as u64;
                 for body in frames {
@@ -1025,34 +1039,50 @@ mod tests {
         let peer = [0x7e, 0xaa, 0xbb, 0xcc, 0xdd, 0xee];
         let mut air = filter::Filter::new(None, false);
         air.identities([None, Some(guest)]);
+        // An AWDL data payload: LLC, then an IPv6 packet whose length
+        // field agrees with its size.
+        let make_payload = |seed: u8| -> Vec<u8> {
+            let mut ip = vec![seed; 1277];
+            ip[0] = 0x60;
+            ip[4..6].copy_from_slice(&1237u16.to_be_bytes());
+            ip[6] = 59;
+            ip[7] = 64;
+            let mut p = Vec::with_capacity(16 + 1277);
+            p.extend_from_slice(&[0xaa, 0xaa, 0x03, 0x00, 0x17, 0xf2, 0x08, 0x00]);
+            p.extend_from_slice(&0x0403u16.to_be_bytes());
+            p.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x86, 0xdd]);
+            p.extend_from_slice(&ip);
+            p
+        };
         let make_sub = |seed: u8| -> Vec<u8> {
-            let mut f = Vec::with_capacity(15 + 1293);
-            f.extend_from_slice(&1306u16.to_le_bytes());
+            let payload = make_payload(seed);
+            let mut f = Vec::with_capacity(14 + payload.len());
             f.extend_from_slice(&guest);
             f.extend_from_slice(&peer);
-            f.push(0x10);
-            f.extend((0..1293).map(|i| seed.wrapping_add(i as u8)));
+            f.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            f.extend_from_slice(&payload);
             f
         };
-        let mut frame = vec![0u8; 25];
+        let mut frame = vec![0u8; 26];
         frame[0] = 0x88; // QoS Data
         frame[4..10].copy_from_slice(&guest);
         frame[10..16].copy_from_slice(&peer);
         frame[16..22].copy_from_slice(&filter::AWDL_BSSID);
         frame[24] = 0x80; // A-MSDU-present
         frame.extend_from_slice(&make_sub(0x11));
+        frame.push(0); // padding to the 4-octet boundary from the subframe
         frame.extend_from_slice(&make_sub(0x22));
         assert_eq!(frame.len(), 2641);
-        let (kept, refused, split) = rx_deliverable(&mut air, &frame);
-        assert!(!refused);
+        let (kept, refusal, split) = rx_deliverable(&mut air, &frame);
+        assert!(refusal.is_none());
         assert_eq!(split, 2);
         assert_eq!(kept.len(), 2);
         assert!(
             kept.iter()
                 .all(|f| f.len() <= wire::MAX_FRAME && f.len() <= 2048)
         );
-        assert_eq!(&kept[0][25..], &make_sub(0x11)[15..]);
-        assert_eq!(&kept[1][25..], &make_sub(0x22)[15..]);
+        assert_eq!(&kept[0][26..], &make_sub(0x11)[14..]);
+        assert_eq!(&kept[1][26..], &make_sub(0x22)[14..]);
     }
 
     #[test]
