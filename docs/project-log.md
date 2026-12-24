@@ -53,7 +53,7 @@ the VM and helper have been stopped.
 | AWDL | Bidirectional data and peer schedule tracking work on channel 149 (*measured*); general hopping is not validated |
 | AirDrop | Discovery and transfers work both ways, receipt confirmed, including a fresh-boot retest (*measured*) |
 | Universal Clipboard | Works both ways with an iPhone (*measured*) |
-| Handoff | Not validated; proposed next functional milestone |
+| Handoff | Works both ways with an iPhone: Safari activities continued in each direction with receiver confirmation (*measured*) |
 | iPhone Mirroring | Eligibility not assessed; no implementation or session validation yet |
 | Other Continuity | Not validated; select individual features before defining implementation work |
 
@@ -97,8 +97,20 @@ No new directory-deletion scheme, VM round or phone retest is implied.
 
 ### M2 — validate Handoff, then fix only demonstrated gaps
 
-**State:** proposed next functional milestone; no Handoff run exists in
-the current evidence.
+**State:** complete 2026-12-24. Bidirectional Safari Handoff passed
+between the owner's iPhone and an x86-64 macOS 26.7.1 guest on the
+installed `95c0c1f90` stack (QEMU `20261224-143318-95c0c1f90`):
+phone → VM (apple.com) was seen as the VM Dock tile, invoked there,
+and completed with the VM Safari at the intended URL; VM → phone
+(example.com) was seen as the iPhone App Switcher tile and loaded on
+the phone, receiver-confirmed. The booted guest carried the validated
+WLAN build and BT build as loaded kext identities. No failure stage
+appeared, so no code change followed the round. The round also found
+the standing Tahoe image still carrying an older WLAN build, addressed
+as an image-refresh task, not a renewal defect: the pre-start renewal
+compares executable bytes and Tahoe had simply not started since the
+validated set was installed. Evidence:
+`~/.cache/awdl-identity-vm/handoff-milestone-20261224/` (local).
 
 1. Check the chosen app's Handoff prerequisites, supported guest/device
    versions, account/settings and nearby-device conditions with the owner.

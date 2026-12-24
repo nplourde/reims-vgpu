@@ -44,7 +44,7 @@ packaging-guard validation, is complete at published `guest-radio`
 | AWDL | guest kext → `reims-wlan-pci` → `reims-wifi-radio` → the host's radio | on the air, synchronised with a real peer on channel 149 (*measured*) |
 | AirDrop discovery | Bluetooth trigger, AWDL advertisement | the guest is listed on the iPhone, and the guest lists iPhones; on a fresh boot with the §6.4 advertising shim the guest was listed about 30 s after the picker opened, against 3½ minutes before it (*measured*) |
 | AirDrop transfer | QUIC over UDP/IPv6 on AWDL | works both ways with confirmed receipt. Phone to VM: photo bulk (UPLOAD → decompression success) 1.71 s, awdl0 received +2,685,755 B. VM to phone: awdl0 transmitted +7,590,444 B over 19.4 s (~3.1 Mb/s), receipt confirmed. Final cold-boot small-item retest also passed (§6.4). |
-| Handoff | guest Continuity services over the radio integration | not validated; proposed next functional milestone |
+| Handoff | guest Continuity services over the radio integration | works both ways with an iPhone (*measured*): phone → VM continued apple.com into the VM's Safari, and VM → phone continued example.com from the VM's Safari through the App Switcher tile onto the iPhone; discovery, invocation and completion recorded separately, receiver-confirmed on each side (2026-12-24, the `95c0c1f90` stack, guest image renewed with the validated radio payloads) |
 | iPhone Mirroring | guest/device platform eligibility and session support | eligibility not assessed; AirDrop does not establish support |
 | Other Continuity | feature-specific guest services and prerequisites | not validated; no blanket support claim |
 
