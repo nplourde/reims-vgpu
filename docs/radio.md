@@ -24,7 +24,7 @@ is read from the code.
 | Universal Clipboard | Bluetooth companion link | working both ways with an iPhone (*measured*) |
 | AWDL | guest kext → `reims-wlan-pci` → `reims-wifi-radio` → the host's radio | on the air, synchronised with a real peer on channel 149 (*measured*) |
 | AirDrop discovery | Bluetooth trigger, AWDL advertisement | the guest is listed on the iPhone, and the guest lists iPhones (*measured*) |
-| AirDrop transfer | QUIC over UDP/IPv6 on AWDL | phone to VM works: a 2,031,557-byte photo completed 2026-12-23 in about 9 minutes, slow because the host dropped the phone's A-MSDU frames; the helper now splits A-MSDUs and a photo completed in about 9 s of UPLOAD on 2026-12-23 (§6.4); VM to phone not tried since the rate fix (§6.4) |
+| AirDrop transfer | QUIC over UDP/IPv6 on AWDL | works both ways with confirmed receipt. Phone to VM: a 2,451,150-byte photo's bulk (UPLOAD request → decompression succeeded) ran 1.71 s on 2026-12-23 with A-MSDUs split in the helper, ~90× the ~129 s bulk a smaller 2,031,557-byte file took before the split. VM to phone: ~7.6 MB over air in 19.4 s, the iPhone received it. Both bulk runs are at the band's lowest rate on the VM's own transmit (§6.4) |
 | iPhone Mirroring, other Continuity | AWDL | not started; they stand on the AWDL data path |
 
 ## 2. The whole picture
@@ -425,11 +425,11 @@ SHA-256 `dc2d8ede…00b4` matching and decodes at 5712×4284; the upload
 ran 12:05:01 to about 12:13:55, the phone's about 6.5 MB of UDP payload
 for 2 MB of file. It carried the file over UDP, not TCP: current macOS
 runs AirDrop's transfer over QUIC, and no AirDrop TCP connection to 8770
-was ever there to stall. A VM-to-phone send has not been tried since the
-rate fix. Its two known faults — the slow data path and the slow
-discovery — are measured below. The investigation that led here is in
-this file's history up to `2f05e50ed` and in the rounds' provenance
-files, outside the repository.
+was ever there to stall. A VM-to-phone send has since been proven on a
+boot with confirmed receipt (§6.4). Its two known faults — the slow data
+path and the slow discovery — are measured below. The investigation that
+led here is in this file's history up to `2f05e50ed` and in the rounds'
+provenance files, outside the repository.
 
 **The fault: unicast data had no rate 5 GHz can send.** The guest's
 SYN-ACKs, and its own connects, never reached the air on channel 149.
@@ -475,9 +475,18 @@ frames — validating the whole aggregate first, keeping each subframe's
 addresses, LLC and IPv6 bytes, and clearing the A-MSDU-present bit —
 so the 2352 and 2048 limits never see an aggregate. The kext and QEMU
 limits are unchanged. *Measured* in round `restart-20261223-224359`:
-6,652 subframes split, 0 rejects, 0 wire-size drops; a photo's UPLOAD
-pipelined at 22:46:43.672 completed with decompression succeeded at
-22:46:52.300, and the owner confirmed receipt.
+6,652 subframes split, 0 rejects, 0 wire-size drops. A phone→VM photo
+(2,451,150 B, de-duplicated in Photos so the byte count is from the
+guest's awdl0 counters, which saw +2,685,755 B) ran `UPLOAD request`
+23:13:41.130 → `decompression succeeded` 23:13:42.838 = **1.71 s** of
+bulk; the same class of send before the split took ~129 s of bulk for a
+smaller 2,031,557 B file (the window above), so bulk throughput is about
+90×. The owner confirmed receipt. A VM→phone send the same boot
+(awdl0 `Obytes` +7,590,444 B) ran `Sending UPLOAD` 23:14:26.970 →
+`Finished sending UPLOAD` 23:14:46.333 = 19.4 s (~3.1 Mb/s over air),
+the guest got the phone's `UPLOAD response` at 23:14:46.537, and the
+owner confirmed the iPhone received it — the first VM→phone send with
+confirmed receipt.
 
 **Why discovery starts late: the MT7921's LE advertising gate.** *Measured*
 in the same round's `usbmon-long.pcap` and HCI trace: LE Set Extended
@@ -540,10 +549,11 @@ Announcements are timed to the peer's window; data is not. With frames on
 the air this may start to matter: one sent outside the peer's windows is
 retried about 15 times and then lost.
 
-**Next**: try a VM-to-phone send, and land the `bt-hci-adv-replay` shim,
-whose boot now shows the gate passed, in the QEMU tree users get. Unicast
-data now goes at the band's lowest rate, so transfers stay slow; a faster
-rate is work for after those.
+**Next**: the A-MSDU carrying and the VM-to-phone send are both done
+and measured above; what remains is a faster VM-transmit rate (unicast
+data now goes at the band's lowest rate, so bulk stays modest) and
+fresh-boot discovery timing to confirm the advertising-gate fix makes
+the VM appear promptly.
 
 ## 7. Observing it
 
