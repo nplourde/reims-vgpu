@@ -936,7 +936,7 @@ fn is_monitor(name: &str) -> bool {
 }
 
 /// AF_PACKET raw on the monitor interface, bound to all protocols, as tcpdump and
-/// wlinject use it.
+/// the Phase 0 spikes used it.
 fn frame_socket(ifindex: u32) -> Result<RawFd> {
     let fd = unsafe {
         libc::socket(

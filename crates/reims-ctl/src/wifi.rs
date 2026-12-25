@@ -312,12 +312,10 @@ mod linux {
             .arg("--host-iface")
             .arg(&w.iface)
             .arg("--socket")
-            .arg(&socket)
-            // Relay only, no hostapd: the BSS the guest joins is the QEMU device's own,
-            // and the host AP exists only to teach the firmware to ACK (the STA-ADD
-            // experiment); its host is a plain Atomic one, where hostapd is not even
-            // installed. Revisit when that experiment runs.
-            .arg("--no-ap");
+            // The helper is relay only: the BSS the guest joins is the QEMU
+            // device's own, and the guest's MACs are registered by the helper's
+            // identity vifs, not by a host AP.
+            .arg(&socket);
         let helper = crate::os::spawn_detached(cmd, log)
             .with_context(|| format!("run {}", program.display()))?;
         let Some(pid) = helper.pid() else {

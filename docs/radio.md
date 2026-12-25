@@ -705,16 +705,9 @@ rounds or a claim those features work.
   the air is not carried, by decision.
 - One helper and one guest per VM; the guest gets the host's Bluetooth
   adapter whole.
-- The local runtime-directory fix `867174989` makes `--no-ap` launches
-  skip hostapd working-directory preparation; it is not yet merged or
-  installed. Only the optional hostapd path prepares it. Relay-only
-  startup leaves existing directories and their contents untouched rather
-  than deleting them on shutdown.
 - Docs to bring in line with the code: qemu.md names the monitor vif
   `reims<vm>mon` (the code names it `reims` + a slug + a hash) and
-  describes channel coalescing from before the 900 ms settle. The
-  helper README preserves its superseded scaffold notes as historical,
-  not current launch instructions.
+  describes channel coalescing from before the 900 ms settle.
 
 ## 9. References
 

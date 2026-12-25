@@ -398,9 +398,9 @@ says what to do.
   with seqs 0, 0x1, 0x30 against injected seqs that were none of them,
   and 75 of 75 injections per variant counted as unmatched, while the
   helper's monitor heard every injected frame on the air. The Dec 13
-  spike's "TX-status echo proves air TX" (spikes/wifi/README.md, S1)
-  does not survive seq-level matching on this card: the status events
-  exist, but their seqs are the card's, not the sender's. Verdict
+  spike's "TX-status echo proves air TX" (the Phase 0 spikes' S1, since
+  removed) does not survive seq-level matching on this card: the status
+  events exist, but their seqs are the card's, not the sender's. Verdict
   evidence for injected traffic is RX-side: count the peer's ACK control
   frames (fc d4, addr1 the injected source) and cross-check with a
   second receiver hearing the injections. To spot the next one: an

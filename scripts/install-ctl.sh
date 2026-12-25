@@ -84,8 +84,7 @@
 # it runs, with the changes they offer to make through sudo, and says once that
 # it skipped them: on Linux, the kernel's version, KVM, /dev/udmabuf and its
 # group, vm.max_map_count, MGLRU's min_ttl_ms, the udev rule for USB
-# passthrough, the kvm group and an earlier reims-ctl's Bluetooth broker
-# service, to remove; on Windows, the Windows Hypervisor Platform. A
+# passthrough and the kvm group; on Windows, the Windows Hypervisor Platform. A
 # Mac has none to skip: its one check for VMs, of its macOS release, decides
 # whether mesa, a dependency, is installed. It never skips what the build needs
 # or refuses: the host's OS and architecture, the CLANG64 shell, a path with a
@@ -149,27 +148,6 @@ on_host() {
 # container's groups, where the host's unmapped ones show as nobody.
 in_host_group() {
   on_host id -nG "$USER" | tr ' ' '\n' | grep -qx "$1"
-}
-
-# An earlier reims-ctl gave VMs the host's Bluetooth controller through a root broker, a service
-# of the host's, reims-ctl-bluetooth@UID.service, with its script; QEMU now drives the USB adapter
-# itself (reims-ctl's src/bluetooth.rs), so they go, asked for once, with sudo.
-BT_UNIT_FILE=/etc/systemd/system/reims-ctl-bluetooth@.service
-BT_BROKER_DIR=/usr/local/libexec/reims-ctl
-remove_bluetooth_broker() {
-  on_host test -e "$BT_UNIT_FILE" || return 0
-  say "An earlier reims-ctl's Bluetooth broker, the host's service reims-ctl-bluetooth@.service, is no longer used: QEMU drives the USB Bluetooth adapter itself"
-  if ! ask "Stop and remove the service and its script ($BT_BROKER_DIR) with sudo?"; then
-    warn "the unused service stays: sudo systemctl disable --now 'reims-ctl-bluetooth@*' and sudo rm $BT_UNIT_FILE remove it"
-    return 0
-  fi
-  # shellcheck disable=SC2016
-  on_host sudo sh -c '
-    for u in $(systemctl list-units --all --plain --no-legend "reims-ctl-bluetooth@*" | cut -d" " -f1); do
-      systemctl disable --now "$u" >/dev/null 2>&1
-    done
-    rm -f "$1" && rm -rf "$2" && systemctl daemon-reload
-  ' sh "$BT_UNIT_FILE" "$BT_BROKER_DIR" || warn "sudo didn't remove $BT_UNIT_FILE"
 }
 
 # ask QUESTION: yes with --yes; no without a terminal to ask on.
@@ -704,7 +682,7 @@ if [[ $SKIP_HOST_CHECKS == 1 ]]; then
   if [[ $WINDOWS == 1 ]]; then
     say "REIMS_INSTALL_SKIP_HOST_CHECKS=1: skipping this host's check for VMs, of the Windows Hypervisor Platform; reims-ctl doctor checks the host"
   elif [[ $OS == Linux ]]; then
-    say "REIMS_INSTALL_SKIP_HOST_CHECKS=1: skipping this host's checks for VMs (the kernel's version, KVM, /dev/udmabuf and its group, vm.max_map_count, MGLRU's min_ttl_ms, the USB udev rule, the kvm group and an earlier Bluetooth broker service); reims-ctl doctor checks the host"
+    say "REIMS_INSTALL_SKIP_HOST_CHECKS=1: skipping this host's checks for VMs (the kernel's version, KVM, /dev/udmabuf and its group, vm.max_map_count, MGLRU's min_ttl_ms, the USB udev rule, the kvm group); reims-ctl doctor checks the host"
   fi
 fi
 # On Windows, VMs run on the Windows Hypervisor Platform, an optional feature of
@@ -856,10 +834,6 @@ if [[ $OS == Linux && $SKIP_HOST_CHECKS == 0 ]]; then
       warn "$without"
     fi
   fi
-  # A host Bluetooth controller for VMs (reims-ctl set VM --bluetooth host) needs nothing of the
-  # host but the USB udev rule above; an earlier reims-ctl's root broker for it goes. In a
-  # distrobox or toolbox its service and systemctl are the host's.
-  remove_bluetooth_broker
   # Unless /dev/udmabuf's group, kvm, was the one named above.
   if [[ ${group:-} != kvm ]] && on_host getent group kvm >/dev/null && ! in_host_group kvm; then
     say "You're not in the kvm group: over SSH, where a desktop session's access doesn't apply, add yourself to it (sudo usermod -aG kvm \$USER) to give VMs USB devices there"

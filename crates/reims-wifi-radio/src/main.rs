@@ -3,8 +3,7 @@
 //! vif of its own on the host wlan's phy - named for the VM, `reims<vm>mon`, created
 //! here and deleted on exit, never the host's interface itself - relays 802.11 frames
 //! to QEMU's reims-wlan-pci over a SEQPACKET socket, and keeps the guest's MACs
-//! registered in the firmware so unicast to the guest is hardware-ACKed: the property
-//! the Phase 0 spikes proved only an associated/STA-ADDed MAC has.
+//! registered as managed netdevs so unicast to the guest is hardware-ACKed.
 //!
 //! The helper binds its socket last, once the radio is up: the socket's existence is
 //! its promise of readiness, which is what reims-ctl waits for before starting QEMU.
@@ -18,7 +17,6 @@
 
 mod amsdu;
 mod filter;
-mod hostapd;
 mod identity;
 mod ipc;
 mod nl80211;
@@ -27,8 +25,6 @@ mod wire;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use hostapd::Method;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -101,29 +97,10 @@ struct Args {
     #[arg(long)]
     vif: Option<String>,
 
-    /// AP interface carrying the "reims" SSID; default `reimsap<hash>`, derived from
-    /// the VM name like the monitor vif.
-    #[arg(long)]
-    ap_ifname: Option<String>,
-
     /// Channel to pin the radio to; the CA allow-list is enforced, 149 is the plan's
     /// default because AWDL wants the 5 GHz high band.
     #[arg(long, default_value_t = 149)]
     channel: u16,
-
-    /// MAC-registration method; `join` is the spike-proven fallback (see hostapd.rs).
-    #[arg(long, value_enum, default_value_t = Method::Hostapd)]
-    registration: Method,
-
-    /// hostapd binary; absent on Atomic hosts by default, install it or use
-    /// `--registration join`.
-    #[arg(long, default_value = "/usr/sbin/hostapd")]
-    hostapd: PathBuf,
-
-    /// Run without the AP: frame relay only, no ACK registration. For bring-up and
-    /// monitor-only experiments; a guest on it will associate to nothing.
-    #[arg(long)]
-    no_ap: bool,
 
     /// Withhold real access points' discovery frames (beacons, probe responses) from the
     /// guest, leaving AWDL peer-to-peer alone: for a guest meant to run standalone AWDL
@@ -168,11 +145,6 @@ fn derive_vif_name(vm: &str) -> String {
         .take(4)
         .collect();
     format!("reims{slug}{}", name_hash(vm))
-}
-
-/// The AP interface's default name, per VM like the monitor's: `reimsap` and the hash.
-fn derive_ap_name(vm: &str) -> String {
-    format!("reimsap{}", name_hash(vm))
 }
 
 /// A VM name as reims-ctl allows one (vm.rs `check_name`): it is joined into runtime
@@ -279,18 +251,6 @@ fn rx_deliverable(
     }
 }
 
-/// Only hostapd needs a working directory. Relay-only runs (reims-ctl's --no-ap)
-/// must neither create it nor change a leftover directory another run may use.
-fn prepare_hostapd_runtime_dir(path: &Path, registration: Method, no_ap: bool) -> Result<()> {
-    if no_ap || registration != Method::Hostapd {
-        return Ok(());
-    }
-    std::fs::create_dir_all(path)?;
-    // hostapd's control socket must not be reachable by other users.
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).ok();
-    Ok(())
-}
-
 fn main() -> Result<()> {
     let args = Args::parse();
     // fn item -> fn pointer first: casting the item straight to an integer is what the
@@ -317,11 +277,6 @@ fn main() -> Result<()> {
         .clone()
         .unwrap_or_else(|| derive_vif_name(&args.vm));
     check_owned_name("monitor vif", &vif)?;
-    let ap_ifname = args
-        .ap_ifname
-        .clone()
-        .unwrap_or_else(|| derive_ap_name(&args.vm));
-    check_owned_name("AP interface", &ap_ifname)?;
     if !radio::tx_allowed(args.channel) {
         let allowed = radio::TX_CHANNELS
             .iter()
@@ -364,41 +319,9 @@ fn main() -> Result<()> {
     radio::check_not_in_use(&args.host_iface)
         .context("refusing to share a radio NetworkManager has connected")?;
 
-    let runtime_dir = socket
-        .parent()
-        .unwrap_or(Path::new("."))
-        .join(format!("reims-wifi-{}", args.vm));
-    prepare_hostapd_runtime_dir(&runtime_dir, args.registration, args.no_ap)?;
-
     let mut monitor = radio::Monitor::own(&phy, &vif, args.channel, &args.host_iface)
         .with_context(|| format!("own the monitor vif {vif}"))?;
     let mut air = filter::Filter::new(host_mac(&args.host_iface), args.hide_infra);
-
-    let mut ap = if args.no_ap || args.registration != Method::Hostapd {
-        None
-    } else {
-        // The AP vif, then hostapd on it; the guest's wpa_supplicant joins "reims".
-        // A failure here ends the start with the vif released, not left for the next
-        // one to find: a failed start leaves the radio as it found it.
-        match ensure_ap_vif(&phy, &ap_ifname).and_then(|()| {
-            hostapd::Ap::start(&args.hostapd, &ap_ifname, monitor.channel(), &runtime_dir)
-                .context("start the \"reims\" AP")
-        }) {
-            Ok(a) => Some(a),
-            Err(e) => {
-                // A failure here ends the start with the vif released, not left for
-                // the next one to find: "released" means the AP vif too, which an
-                // interface left UP holds its channel context against the next pin.
-                if let (Some(idx), Ok(mut nl)) =
-                    (nl80211::if_index_opt(&ap_ifname), nl80211::Nl80211::open())
-                {
-                    let _ = nl.del_interface(idx);
-                }
-                monitor.release();
-                return Err(e);
-            }
-        }
-    };
 
     // Bind last: the socket's existence is the helper's promise that the radio is up,
     // which is what reims-ctl waits for before it starts QEMU. A failure here releases
@@ -406,9 +329,6 @@ fn main() -> Result<()> {
     let listener = match ipc::Listener::bind(&socket) {
         Ok(l) => l,
         Err(e) => {
-            if let Some(a) = ap {
-                a.shutdown();
-            }
             monitor.release();
             return Err(e).with_context(|| format!("listen on {}", socket.display()));
         }
@@ -586,14 +506,6 @@ fn main() -> Result<()> {
             if verified {
                 stats.channel = ch;
                 println!("radio on channel {ch}");
-                // The AP rides the same radio; restart it on the channel
-                // actually set, so its beacons tell the truth.
-                if let Some(old) = ap.take() {
-                    old.shutdown();
-                    if !args.no_ap {
-                        ap = hostapd::Ap::start(&args.hostapd, &ap_ifname, ch, &runtime_dir).ok();
-                    }
-                }
             }
         }
 
@@ -877,12 +789,9 @@ fn main() -> Result<()> {
                             if n < 7 {
                                 continue;
                             }
-                            let mac = hostapd::parse_mac(&msg_buf[1..n]).unwrap();
+                            let mac = parse_mac(&msg_buf[1..n]).unwrap();
                             air.set_station(mac);
-                            println!(
-                                "guest MAC {}: firmware registration",
-                                hostapd::fmt_mac(&mac)
-                            );
+                            println!("guest MAC {}: firmware registration", fmt_mac(&mac));
                             // The card's monitor filter passes unicast only to the vif's
                             // own address (measured 2026-12-18, radio::Monitor::rekey):
                             // until the vif carries the guest's MAC, every unicast the AP
@@ -890,19 +799,10 @@ fn main() -> Result<()> {
                             // join's whole answer - is dropped below the helper, and the
                             // guest waits for an answer that reached it.
                             match monitor.rekey(&mac) {
-                                Ok(()) => println!(
-                                    "re-keyed the monitor vif to {}",
-                                    hostapd::fmt_mac(&mac)
-                                ),
-                                Err(e) => eprintln!(
-                                    "re-key the monitor vif to {}: {e:#}",
-                                    hostapd::fmt_mac(&mac)
-                                ),
-                            }
-                            if let Some(a) = ap.as_mut()
-                                && let Err(e) = a.register_mac(mac)
-                            {
-                                eprintln!("register: {e:#}");
+                                Ok(()) => println!("re-keyed the monitor vif to {}", fmt_mac(&mac)),
+                                Err(e) => {
+                                    eprintln!("re-key the monitor vif to {}: {e:#}", fmt_mac(&mac))
+                                }
                             }
                             stats.mac_registered = 1;
                         }
@@ -937,9 +837,6 @@ fn main() -> Result<()> {
     }
 
     println!("releasing the radio");
-    if let Some(a) = ap {
-        a.shutdown();
-    }
     monitor.release();
     match failed {
         Some(e) => Err(e),
@@ -955,92 +852,27 @@ fn poll_fd(fd: i32, events: i16) -> libc::pollfd {
     }
 }
 
-/// Creates the AP-type vif hostapd will use, if it does not exist yet. hostapd wants
-/// the netdev to exist; the type has to be ours, so the helper makes it through the
-/// same nl80211 handle path the monitor uses.
-fn ensure_ap_vif(phy: &str, ap_ifname: &str) -> Result<()> {
-    use nl80211::{IFTYPE_AP, Nl80211, if_index_opt, wiphy_index};
-    if if_index_opt(ap_ifname).is_some() {
-        return Ok(());
+/// The six MAC bytes of a [`MsgType::SetMac`] body.
+fn parse_mac(b: &[u8]) -> Option<[u8; 6]> {
+    if b.len() < 6 {
+        return None;
     }
-    let mut nl = Nl80211::open()?;
-    let widx = wiphy_index(phy)?;
-    nl.new_interface(widx, ap_ifname, IFTYPE_AP)
-        .context("create the AP vif")?;
-    Ok(())
+    let mut m = [0u8; 6];
+    m.copy_from_slice(&b[..6]);
+    Some(m)
+}
+
+/// A MAC as `aa:bb:cc:dd:ee:ff`, for the log lines.
+fn fmt_mac(mac: &[u8; 6]) -> String {
+    mac.iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join(":")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn runtime_test_path(kind: &str) -> PathBuf {
-        let scratch = Path::new("/tmp/opencode");
-        let root = if scratch.is_dir() {
-            scratch.to_path_buf()
-        } else {
-            std::env::temp_dir()
-        };
-        root.join(format!("reims-wifi-{kind}-{}", std::process::id()))
-    }
-
-    #[test]
-    fn relay_only_never_creates_a_hostapd_runtime_dir() {
-        // Even a nonexistent parent remains absent, on either relay-only path.
-        let parent = runtime_test_path("unused-runtime");
-        assert!(!parent.exists());
-        for (method, no_ap) in [
-            (Method::Hostapd, true),
-            (Method::Join, false),
-            (Method::Join, true),
-        ] {
-            prepare_hostapd_runtime_dir(&parent.join("runtime"), method, no_ap).unwrap();
-            assert!(!parent.exists());
-        }
-    }
-
-    #[test]
-    fn relay_only_preserves_an_existing_runtime_dir_and_its_contents() {
-        let path = runtime_test_path("preserved-runtime");
-        std::fs::create_dir(&path).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o750)).unwrap();
-        let marker = path.join("another-runs-file");
-        std::fs::write(&marker, b"keep").unwrap();
-        for (method, no_ap) in [(Method::Hostapd, true), (Method::Join, false)] {
-            prepare_hostapd_runtime_dir(&path, method, no_ap).unwrap();
-            assert_eq!(std::fs::read(&marker).unwrap(), b"keep");
-            assert_eq!(
-                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-                0o750
-            );
-        }
-        std::fs::remove_file(marker).unwrap();
-        std::fs::remove_dir(path).unwrap();
-    }
-
-    #[test]
-    fn hostapd_still_gets_a_private_runtime_dir_and_reports_creation_failure() {
-        let root = runtime_test_path("hostapd-runtime");
-        std::fs::create_dir(&root).unwrap();
-        let path = root.join("runtime");
-        prepare_hostapd_runtime_dir(&path, Method::Hostapd, false).unwrap();
-        assert_eq!(
-            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o700
-        );
-        let blocker = root.join("file");
-        std::fs::write(&blocker, b"not a directory").unwrap();
-        // Relay-only startup does not need the directory, even if creating it
-        // would fail. Hostapd retains its existing startup error in that case.
-        prepare_hostapd_runtime_dir(&blocker.join("runtime"), Method::Hostapd, true).unwrap();
-        assert!(
-            prepare_hostapd_runtime_dir(&blocker.join("runtime"), Method::Hostapd, false).is_err()
-        );
-        assert_eq!(std::fs::read(&blocker).unwrap(), b"not a directory");
-        std::fs::remove_file(blocker).unwrap();
-        std::fs::remove_dir(path).unwrap();
-        std::fs::remove_dir(root).unwrap();
-    }
 
     #[test]
     fn a_request_to_stay_cancels_an_older_pending_hop() {
@@ -1079,12 +911,10 @@ mod tests {
             let v = derive_vif_name(vm);
             assert!(v.len() <= 15 && !v.is_empty(), "{vm} -> {v}");
             check_owned_name("monitor vif", &v).unwrap();
-            check_owned_name("AP interface", &derive_ap_name(vm)).unwrap();
         }
         // Names that share their first characters still get vifs of their own.
         assert_ne!(derive_vif_name("Sequoia1"), derive_vif_name("Sequoia2"));
         assert_ne!(derive_vif_name("one"), derive_vif_name("two"));
-        assert_ne!(derive_ap_name("Sequoia1"), derive_ap_name("Sequoia2"));
     }
 
     #[test]
