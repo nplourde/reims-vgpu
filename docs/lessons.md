@@ -312,6 +312,15 @@ says what to do.
 
 ## Paravirtual Wi-Fi
 
+- A Wi-Fi image-renewal test must not inherit the host's Bluetooth
+  service state. `the_first_start_with_wireless_on_adds_the_wifi_cards_driver`
+  passed where no sharing service was installed, but on a host with one
+  it tried to add Bluetooth NVRAM names to its sparse synthetic qcow2
+  image and failed on an unallocated cluster. Give this Wi-Fi-only
+  fixture a QEMU stand-in with no Bluetooth properties. Keep its warning
+  and image-renewal assertions; the host's service state is not part of
+  what this test exercises.
+
 - **Unused backend setup can leave runtime residue.** The helper prepared
   `reims-wifi-<vm>/` for hostapd before selecting its backend, so normal
   `--no-ap` runs left an empty directory after an otherwise clean stop.

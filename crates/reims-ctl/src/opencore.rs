@@ -5332,6 +5332,11 @@ pub(crate) mod tests {
     #[test]
     fn the_first_start_with_wireless_on_adds_the_wifi_cards_driver() {
         let env = crate::testenv::Env::new("wifi-driver-start");
+        // This tests Wi-Fi driver renewal, not Bluetooth NVRAM edits. A host
+        // with its sharing service installed would otherwise add Bluetooth
+        // names to the deliberately sparse image made by this fixture.
+        let qemu = crate::testenv::program(&env.root.join("qemu"), "#!/bin/sh\nexit 0\n");
+        env.set("REIMS_CTL_QEMU", &qemu);
         let dir = env.root.join("vm");
         std::fs::create_dir_all(&dir).unwrap();
         let own = image_with_set(carried_a(), &[("EFI/OC/Drivers/Own.efi", b"own")]);
