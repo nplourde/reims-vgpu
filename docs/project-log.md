@@ -54,6 +54,7 @@ the VM and helper have been stopped.
 | AirDrop | Discovery and transfers work both ways, receipt confirmed, including a fresh-boot retest (*measured*) |
 | Universal Clipboard | Works both ways with an iPhone (*measured*) |
 | Handoff | Works both ways with an iPhone: Safari activities continued in each direction with receiver confirmation (*measured*) |
+| Continuity Camera | Photos and document scans work from an iPhone into the guest with confirmed, readable results (*measured*); webcam use not validated |
 | iPhone Mirroring | Eligibility not assessed; no implementation or session validation yet |
 | Other Continuity | Not validated; select individual features before defining implementation work |
 
@@ -82,8 +83,11 @@ authorization to install, boot a VM or operate the owner's phone.
 
 ### M1 — land the runtime-directory prevention fix
 
-**State:** implemented and tested locally at `867174989`, not merged,
-pushed or installed. This roadmap branch is based on that commit.
+**State:** installed. The commit landed on `guest-radio` with its
+fast-forward to `17a4e31a4` and is in the installed
+`2026-12-24.17a4e31` helper; nothing is pushed. The two VM rounds run
+after the install created no `reims-wifi-<vm>` runtime directory while
+their helpers ran and left none after a clean stop.
 
 The helper no longer prepares an unused hostapd directory in `--no-ap`
 or other non-hostapd runs. All 54 helper/probe tests, formatting and
@@ -162,10 +166,28 @@ reopen hardware selection or mt76 work.
 limitations, or a bounded failure report. Do not call discovery alone
 Mirroring support.
 
+### M5 — Continuity Camera: photos and scans
+
+**State:** complete 2026-12-24. Take Photo and Scan Documents both
+passed between the owner's iPhone and an x86-64 macOS 26.7.1 guest on
+the installed `17a4e31a4` stack (QEMU kept at
+`20261224-143318-95c0c1f90`): TextEdit offered the iPhone, the phone's
+camera and document scanner opened on invocation, and both results
+arrived in the guest document — a full-resolution 1440×1920 JPEG that
+decoded and re-rendered after save and reopen, and a one-page,
+auto-corrected, legible scan PDF — receiver-confirmed by the owner and
+verified as saved bytes. One guest observation: the offer appeared only
+after the guest's `com.apple.mediacontinuityd` agent was started by
+hand (active count zero before it; no crash after). No failure
+occurred in our path; the radios carried discovery and both transfers.
+Webcam streaming was outside the milestone. Evidence:
+`~/.cache/awdl-identity-vm/continuity-camera-m5-20261224/` (local).
+
 ### Deferred, not release blockers
 
-- Other Continuity features: choose and define a separate acceptance bar
-  before adding a milestone; Handoff success does not establish them.
+- Other Continuity features: Continuity Camera photos and scans were
+  chosen, defined and validated as M5 above. The remaining features
+  still need individual acceptance bars before becoming milestones.
 - General channel hopping, broader guest builds/adapters, multi-VM radio
   ownership and the old hardware retune/ACK validation remain bounded by
   the known limits below; they are not silently marked complete.
