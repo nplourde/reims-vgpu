@@ -39,10 +39,9 @@
 #   4. installs reims-ctl with cargo install (into ~/.cargo/bin, or
 #      CARGO_INSTALL_ROOT's bin), which links qemu/current to the QEMU just
 #      built, which matches it, and removes old builds that nothing runs
-#      (__record-install); where arm64 VMs run, reims-restore beside it, the
-#      restore's own command line; beside them both, on Linux,
-#      reims-wifi-radio, the host's Wi-Fi radio given to a VM
-#      (crates/reims-ctl/src/wifi.rs), with the file capabilities it needs;
+#      (__record-install); beside it, on Linux, reims-wifi-radio, the
+#      host's Wi-Fi radio given to a VM (crates/reims-ctl/src/wifi.rs),
+#      with the file capabilities it needs;
 #   5. installs reims-util beside it, which makes a new x86-64 VM's OpenCore
 #      image and downloads its macOS installer from Apple, where x86-64 VMs
 #      run, and downloads Ambrosia, the arm64 VMs' firmware, where they run.
@@ -1229,24 +1228,7 @@ install_ctl() { # its crate
 (cd "$ROOT" && CARGO_TARGET_DIR="$BUILDS/ctl-target" cargo build --release --locked --quiet --manifest-path crates/reims-ctl-gui/Cargo.toml)
 replacing "$BIN" install_ctl reims-ctl
 [[ -x "$BIN" ]] || die "cargo install left no $(shown "$BIN")"
-# reims-restore beside it, where arm64 VMs run: the restore's own command line, which inspects
-# and downloads IPSWs and restores one by hand. A step of its own, as QEMU's aarch64-softmmu
-# target is one entry of QEMU_TARGETS: neither needs the other, nor anything of an x86-64 VM's.
-say "Installing reims-restore (cargo install)"
-RESTORE_BIN="$(dirname "$BIN")/reims-restore"
-OLD_RESTORE=""
-if [[ $WINDOWS == 1 ]]; then
-  RESTORE_BIN="$(dirname "$BIN")/reims-restore.exe"
-  OLD_RESTORE=$(set_aside "$RESTORE_BIN") || die "could not rename $(shown "$RESTORE_BIN") aside for the install, as Windows needs for a program that may be running"
-fi
-(cd "$ROOT" && CARGO_TARGET_DIR="$CACHE/ctl-target" cargo install --locked --force --quiet --path crates/reims-restore) || {
-  s=$?
-  [[ -z $OLD_RESTORE ]] || put_back "$RESTORE_BIN" "$OLD_RESTORE"
-  exit "$s"
-}
-[[ -z $OLD_RESTORE ]] || put_back "$RESTORE_BIN" "$OLD_RESTORE"
-[[ -x "$RESTORE_BIN" ]] || die "cargo install left no $(shown "$RESTORE_BIN")"
-# reims-wifi-radio beside them, where x86-64 VMs run: the host's Wi-Fi radio given to a
+# reims-wifi-radio beside it, where x86-64 VMs run: the host's Wi-Fi radio given to a
 # VM (crates/reims-ctl/src/wifi.rs starts it per VM, and QEMU's reims-wlan-pci device
 # connects to the socket it binds). A Linux-only helper, so Windows gets none. It runs as
 # the user, but needs two file capabilities - CAP_NET_ADMIN for nl80211 and the
