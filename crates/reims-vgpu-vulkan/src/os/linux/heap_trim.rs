@@ -1,6 +1,6 @@
-//! Handing back to Linux the heap that a heavy pipeline make leaves free ([`make_ended`]). This
-//! runs only where the process's allocator is glibc's (`target_env = "gnu"`). musl's allocator,
-//! macOS's and Windows' differ and are out of scope: there `crate::os`'s `make_ended` does nothing.
+//! Handing back to Linux the heap that a heavy pipeline make leaves free ([`make_ended`]). The
+//! allocator is glibc's here. macOS's and Windows' differ and are out of scope: there
+//! `crate::os`'s `make_ended` does nothing.
 //!
 //! **Why.** A pipeline's make lowers its functions (rt's translation) in the process, on the thread
 //! that makes it, and then the driver compiles them. Past rt's stage bound the compile helper does
@@ -17,6 +17,15 @@
 //!
 //! `malloc_trim(0)` hands back the free pages of every arena, below the top too. It took that
 //! make's 158 MiB to 32 MiB, and a larger kernel's 307 MiB to 32 MiB.
+//!
+//! **Which heap.** Those measurements are from before the library's allocator was jemalloc
+//! (`reims-vgpu-c`), which now holds what a make's lowering allocates. The trim reaches glibc's
+//! heap alone: the driver's compiler's, the rest of the process's C code's, and Rust's where a
+//! binary keeps glibc's allocator, as the tests do. jemalloc hands its own free pages back as they
+//! age. With a Tahoe guest at rest, after four rounds of opening and quitting six apps, 516 MiB of
+//! QEMU were anonymous, of which purging every jemalloc arena handed back 7 MiB and
+//! `malloc_trim(0)` after it 9 MiB (**measured** on a Radeon 780M, RADV), so nothing purges
+//! jemalloc's here. What it holds in the seconds after a burst of heavy makes is not measured.
 //!
 //! **Why not the allocator's settings.** `M_TRIM_THRESHOLD` and `M_TOP_PAD` decide only how much
 //! of a heap's free top glibc keeps. The memory here lies below the top, which no setting hands
@@ -37,7 +46,9 @@
 //! ring's) that allocates from the arena being walked waits until that walk ends, at most the
 //! trim's own time. A cold launch of the modelling app on a 780M (Linux, glibc) ran 13 trims, the
 //! longest 5.04 ms; whether any such thread waited on one was not measured. Each trim's time is
-//! logged.
+//! logged. Where the system refuses the thread, short of memory or of threads as a heavy make can
+//! leave it, the make goes on with the heap as glibc keeps it, logged, and the next heavy make asks
+//! for the thread again ([`start`]).
 //!
 //! **Coalesced.** One trim runs at a time. All the makes that end while it runs ask, together, for
 //! one more trim, which runs after it. A burst of heavy makes therefore trims at most one trim
@@ -53,14 +64,13 @@
 //! per kind). The counts line carries the trims (`heap-trims`), their time in microseconds
 //! (`heap-trim-us`) and the resident KiB they handed back (`heap-trim-returned-kib`).
 
-use std::sync::Once;
 use std::time::Duration;
 
-use crate::core::platform::os::{Clock as _, Threads as _};
+use crate::core::platform::os::Clock as _;
 use crate::core::sync::{Condvar, Mutex};
 
 use super::clock::LinuxClock;
-use super::threads::LinuxThreads;
+use super::threads::try_spawn_thread;
 
 /// The wall time at which a make counts as heavy, so that a trim follows it. Measured in cold
 /// launches of the modelling app on a Radeon 780M, an RTX 3090 and Iris Xe: 15 to 16 makes per
@@ -77,6 +87,9 @@ const STACK: usize = 256 * 1024;
 /// The trim line's kind, which makes the line once per kind (`core::logging`).
 const KIND: &str = "heap trimmed";
 
+/// The kind of the line of a trim thread the system refused, one line per kind.
+const REFUSED: &str = "heap trim thread refused";
+
 /// The counts line's code for the trims run. No degradation.
 const TRIMS: &str = "heap-trims";
 /// The counts line's code for the trims' time, in microseconds. No degradation.
@@ -87,8 +100,8 @@ const RETURNED_KIB: &str = "heap-trim-returned-kib";
 /// The process's trims (the module docs).
 static TRIMMER: Trimmer = Trimmer::new();
 
-/// Starts the trim thread at the first heavy make.
-static STARTED: Once = Once::new();
+/// Whether the trim thread runs, started at the first heavy make.
+static STARTED: Mutex<bool> = Mutex::new(false);
 
 /// A compile-pool make ended after `took` of wall time. Where that reaches [`HEAVY`], a trim of
 /// the heap follows on the trim thread, coalesced with the others asked for (the module docs).
@@ -96,8 +109,31 @@ pub fn make_ended(took: Duration) {
     if !heavy(took) {
         return;
     }
-    STARTED.call_once(|| LinuxThreads::new().spawn(THREAD, STACK, Box::new(serve)));
-    TRIMMER.ask();
+    if start(&STARTED, STACK) {
+        TRIMMER.ask();
+    }
+}
+
+/// Starts the trim thread, with `stack` bytes of stack, where `started` says it does not run;
+/// whether it runs. The process goes on without it where the system refuses it (the module docs,
+/// "Where"). It drops the floor it inherited, as a display window's thread does.
+fn start(started: &Mutex<bool>, stack: usize) -> bool {
+    let mut started = started.lock();
+    if !*started {
+        let body = || {
+            super::hints::drop_inherited_floor();
+            serve();
+        };
+        match try_spawn_thread(THREAD, stack, Box::new(body)) {
+            Ok(()) => *started = true,
+            Err(error) => log::warn!(
+                kind:% = REFUSED;
+                "no thread to trim the heap after a heavy pipeline make ({error}): the memory it \
+                 left free stays with the process until the next heavy make asks again"
+            ),
+        }
+    }
+    *started
 }
 
 /// Whether a make of `took` is heavy, so that a trim follows it.
@@ -167,9 +203,9 @@ fn trim(asks: u32) {
         (Some(before), Some(after)) => before.total.saturating_sub(after.total),
         _ => 0,
     };
-    crate::answer::count_kind(TRIMS);
-    crate::answer::count_kind_by(TRIM_US, u64::try_from(took.as_micros()).unwrap_or(u64::MAX));
-    crate::answer::count_kind_by(RETURNED_KIB, returned / 1024);
+    crate::answer::count_measure(TRIMS);
+    crate::answer::count_measure_by(TRIM_US, u64::try_from(took.as_micros()).unwrap_or(u64::MAX));
+    crate::answer::count_measure_by(RETURNED_KIB, returned / 1024);
     let mib = |bytes: u64| bytes as f64 / f64::from(1u32 << 20);
     let shown = |r: Option<Resident>| match r {
         Some(r) => format!(
@@ -261,6 +297,17 @@ mod tests {
         trimmer.serve_one(|asks| trims.push(asks));
         assert_eq!(trims, [1, 3]);
         assert_eq!(*trimmer.asked.lock(), 0, "nothing more asked");
+    }
+
+    /// A trim thread the system refuses, here for a stack larger than the address space, as one
+    /// short of memory or threads refuses any, leaves the process running, where it ended it, and
+    /// is asked for again at the next heavy make
+    #[test]
+    fn a_refused_trim_thread_leaves_the_process_running_and_is_asked_again() {
+        let started = Mutex::new(false);
+        assert!(!start(&started, 1 << 47), "no such stack");
+        assert!(start(&started, STACK), "made at the next heavy make");
+        assert!(start(&started, 1 << 47), "and once: it runs");
     }
 
     /// The trim thread waits until a make asks, and then trims once

@@ -1,0 +1,926 @@
+//! The host's Bluetooth sharing service, which gives a VM's Bluetooth adapter the host's own while
+//! the host goes on using it ([`crate::wireless`]), and its one installation,
+//! `reims-ctl bluetooth-sharing install`.
+//!
+//! The service is the program [`NAME`] (`crates/reims-vgpu-bt-arbiter`), which an install of
+//! reims-vgpu puts beside QEMU ([`beside_qemu`]). It takes the host's adapter whole and gives the
+//! host's own Bluetooth a virtual one, which needs CAP_NET_ADMIN and /dev/vhci, so systemd runs it
+//! as root: a copy of root's own (in [`PROGRAMS`]), as a service that ran the user's file would
+//! give root to whatever writes there. Its socket unit listens on [`SOCKET`], the user's alone, and
+//! starts it as the first VM's adapter connects; it ends by itself 5 minutes after the last one
+//! left, and the host has its adapter back.
+//!
+//! AirDrop's service ([`crate::airdrop`]) is installed, renewed and removed with it, where this
+//! computer's Wi-Fi card can do AirDrop: a program and two units of its own, which run as a user
+//! systemd makes up for them, with the rights over the network a Wi-Fi card is shared by.
+//!
+//! Nothing here runs unless the user asks for it: [`install`] says first what it installs
+//! ([`what`]) and runs one shell script through one `sudo`, and [`remove`] takes all of it out.
+
+use crate::airdrop;
+use crate::bluetooth_address::Address;
+use crate::bluetooth_advertising::{self, SETS};
+use crate::host::{Host, Os, Profile};
+use anyhow::{Context, Result, bail};
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+/// The service's program, and its units' name.
+pub const NAME: &str = "reims-vgpu-bt-arbiter";
+
+/// Where root's copies of the programs are, which the services run.
+const PROGRAMS: &str = "/usr/local/libexec";
+/// Where systemd reads the units of this host's administrator.
+const UNITS: &str = "/etc/systemd/system";
+/// The socket a VM's adapter connects to (`reims_vgpu_wireless::bluetooth::sharing::SOCKET`).
+const SOCKET: &str = "/run/reims-vgpu-bt-arbiter/guests";
+/// The socket a VM's Wi-Fi card connects to for AirDrop.
+pub const AIRDROP_SOCKET: &str = "/run/reims-vgpu-awdl-radio/guests";
+/// The service's state: whose each paired device's key is, the host's or a VM's, which root alone
+/// reads, and which adapter it took first ([`ADAPTER`]).
+const STATE: &str = "/var/lib/reims-vgpu-bt-arbiter";
+/// What AirDrop's service wrote down of each Wi-Fi card, root's alone to read, and the link to it,
+/// as systemd places them for a service of a made-up user. A renewal keeps it, so a card that hung
+/// stays off until the service is removed.
+const AIRDROP_KEPT: [&str; 2] = [
+    "/var/lib/private/reims-vgpu-awdl-radio",
+    "/var/lib/reims-vgpu-awdl-radio",
+];
+/// The file in the service's state with the address of the adapter it took first, which it goes on
+/// taking where the host has several, and every user may read.
+const ADAPTER: &str = "adapter";
+/// Linux's list of the UNIX sockets there are, by their paths.
+const LISTENERS: &str = "/proc/net/unix";
+/// Linux's Bluetooth controllers, and their links.
+const CONTROLLERS: &str = "/sys/class/bluetooth";
+/// There where systemd runs the host (sd_booted(3)).
+const SYSTEMD: &str = "/run/systemd/system";
+
+/// The command that installs the service, or renews it.
+pub const INSTALL: &str = "reims-ctl bluetooth-sharing install";
+
+/// What an install does, said before it asks: with AirDrop's service where `airdrop`.
+pub fn what(airdrop: bool) -> &'static str {
+    if airdrop { WHAT_WITH_AIRDROP } else { WHAT }
+}
+
+/// [`what`] with AirDrop's service.
+const WHAT_WITH_AIRDROP: &str = "\
+To share this host's Bluetooth with your VMs, and give them AirDrop through its Wi-Fi card,
+reims-ctl installs two system services, once, with sudo:
+  reims-vgpu-bt-arbiter and reims-vgpu-awdl-radio in /usr/local/libexec
+  a .socket and a .service unit of each in /etc/systemd/system
+They run only while they are needed. Only programs you run can reach them.
+Bluetooth's runs as root and may control network and Bluetooth adapters.
+AirDrop's may change this host's network settings, which it needs to share the Wi-Fi card. It
+touches your Wi-Fi card only, and can read AirDrop's own radio frames and no other traffic. It tries
+the card once, for some seconds, right after the install.
+This host goes on using its Bluetooth and Wi-Fi. Its Bluetooth devices drop for a few seconds when a
+VM starts to share them, and again when the service ends, 5 minutes after the last VM stopped.
+A VM with wireless on can connect to Bluetooth devices you paired with this host, such as headphones
+or a phone, without asking you again. Such a device may then reconnect to the VM while the VM runs,
+and not to this host. So turn wireless on only for VMs you trust.
+reims-ctl bluetooth-sharing remove takes both out again.";
+
+/// [`what`] without it.
+const WHAT: &str = "\
+To share this host's Bluetooth with your VMs, reims-ctl installs a system service, once, with sudo:
+  the program /usr/local/libexec/reims-vgpu-bt-arbiter
+  the systemd unit /etc/systemd/system/reims-vgpu-bt-arbiter.socket
+  the systemd unit /etc/systemd/system/reims-vgpu-bt-arbiter.service
+The service runs as root, allowed to control network and Bluetooth adapters, and only while a VM
+uses Bluetooth. Only programs you run can reach it.
+This host goes on using its Bluetooth. Its Bluetooth devices drop for a few seconds when a VM starts
+to share them, and again when the service ends, 5 minutes after the last VM stopped.
+A VM with wireless on can connect to Bluetooth devices you paired with this host, such as headphones
+or a phone, without asking you again. Such a device may then reconnect to the VM while the VM runs,
+and not to this host. So turn wireless on only for VMs you trust.
+reims-ctl bluetooth-sharing remove takes it out again.";
+
+/// What it asks then.
+pub const QUESTION: &str = "Install it now with sudo?";
+
+/// One of the two services: its units' name, and its files.
+struct Service {
+    name: &'static str,
+    /// Root's copy of its program, which it runs.
+    program: PathBuf,
+    socket_unit: PathBuf,
+    service_unit: PathBuf,
+    /// The socket a VM's device connects to.
+    socket: PathBuf,
+}
+
+impl Service {
+    /// The service `name` with its program in `programs`, its units in `units` and its `socket`.
+    fn new(name: &'static str, programs: &Path, units: &Path, socket: PathBuf) -> Service {
+        Service {
+            name,
+            program: programs.join(name),
+            socket_unit: units.join(format!("{name}.socket")),
+            service_unit: units.join(format!("{name}.service")),
+            socket,
+        }
+    }
+
+    /// The shell's line that removes the folder systemd made for its socket, where that is empty.
+    fn leave_run(&self) -> String {
+        let folder = self.socket.parent().unwrap_or(Path::new("/"));
+        format!("rmdir {} 2>/dev/null || :\n", quoted(folder))
+    }
+
+    /// Whether any of it is installed.
+    fn is_there(&self) -> bool {
+        [&self.program, &self.socket_unit, &self.service_unit]
+            .iter()
+            .any(|p| p.exists())
+    }
+
+    /// The socket unit, which says of itself what it is: the guests' socket, the user `user`'s
+    /// alone.
+    fn socket_text(&self, description: &str, user: u32) -> String {
+        format!(
+            "# Written by {INSTALL}\n\
+             [Unit]\n\
+             Description={description}\n\
+             \n\
+             [Socket]\n\
+             ListenStream={}\n\
+             FileDescriptorName=guests\n\
+             SocketUser={user}\n\
+             SocketMode=0600\n\
+             RemoveOnStop=yes\n\
+             \n\
+             [Install]\n\
+             WantedBy=sockets.target\n",
+            self.socket.display()
+        )
+    }
+
+    /// The service unit, whose `[Service]` has `own` after the program. A service that crashes
+    /// leaves the VM's device waiting on the socket, for which systemd would start it again at once
+    /// and for ever: after 5 starts in a minute it stops listening. A VM that is restarted makes no
+    /// such start, as a service goes on for a while after the last one left.
+    fn service_text(&self, description: &str, own: &str) -> String {
+        format!(
+            "# Written by {INSTALL}\n\
+             [Unit]\n\
+             Description={description}\n\
+             StartLimitIntervalSec=60\n\
+             StartLimitBurst=5\n\
+             \n\
+             [Service]\n\
+             Type=notify\n\
+             ExecStart={}\n\
+             {own}",
+            self.program.display()
+        )
+    }
+}
+
+/// A service an install puts there: its files, its units' texts, and the bytes its program has.
+struct Part<'a> {
+    service: &'a Service,
+    socket_text: String,
+    service_text: String,
+    size: u64,
+    /// The shell's line an install runs once these files are in place, before the service can
+    /// start: empty, or a line that ends well.
+    settle: String,
+}
+
+/// The files the services are made of, and what they are found by: the host's own, or a test's.
+pub struct Files {
+    bluetooth: Service,
+    airdrop: Service,
+    airdrop_kept: [PathBuf; 2],
+    listeners: PathBuf,
+    state: PathBuf,
+    controllers: PathBuf,
+}
+
+/// Whether a VM of this user's can use the service.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    /// It is not installed.
+    NotInstalled,
+    /// It is installed for another user of the host.
+    AnotherUsers,
+    /// It is installed, and systemd does not listen on its socket: the socket unit was stopped, or
+    /// failed as the service did too often ([`Service::service_text`]), after which it stays off.
+    NotListening,
+    /// It is installed for this user, and starts as a VM's adapter connects.
+    Ready,
+}
+
+/// How one of the services is installed ([`Files::installed`]). Of each file, whether it is the one
+/// this reims-ctl's install puts there; None where there is none, or this user can't read it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Installed {
+    pub name: &'static str,
+    pub state: State,
+    pub program: Option<bool>,
+    pub socket_unit: Option<bool>,
+    pub service_unit: Option<bool>,
+}
+
+/// The index of the adapter the service takes of `there`, the host's real ones, each with its address
+/// where that is known: the one it wrote down, `recorded`, or else the first. The service's own rule
+/// is `crates/reims-vgpu-bt-arbiter`'s, and the tests of both read its cases, `adapter-rule.txt`.
+fn chosen(there: &[(u16, Option<Address>)], recorded: Option<Address>) -> Option<u16> {
+    let index = |a: &(u16, Option<Address>)| a.0;
+    let own = (there.iter()).filter(|(_, a)| recorded.is_some() && *a == recorded);
+    (own.map(index).min()).or_else(|| there.iter().map(index).min())
+}
+
+impl Files {
+    /// The host's.
+    pub fn host() -> Files {
+        Files {
+            bluetooth: Service::new(NAME, PROGRAMS.as_ref(), UNITS.as_ref(), SOCKET.into()),
+            airdrop: Service::new(
+                airdrop::NAME,
+                PROGRAMS.as_ref(),
+                UNITS.as_ref(),
+                AIRDROP_SOCKET.into(),
+            ),
+            airdrop_kept: AIRDROP_KEPT.map(PathBuf::from),
+            listeners: LISTENERS.into(),
+            state: STATE.into(),
+            controllers: CONTROLLERS.into(),
+        }
+    }
+
+    /// The host's Bluetooth adapters, by their indexes, the lowest first: each controller hciN of a
+    /// device of its own, not a virtual one, as the service gives the host's own Bluetooth.
+    fn adapters(&self) -> Vec<u16> {
+        let found = std::fs::read_dir(&self.controllers);
+        let mut adapters: Vec<u16> = (found.into_iter().flatten().flatten())
+            .filter_map(|entry| {
+                let index = entry
+                    .file_name()
+                    .to_str()?
+                    .strip_prefix("hci")?
+                    .parse()
+                    .ok()?;
+                let node = std::fs::canonicalize(entry.path()).ok()?;
+                let real = !node.components().any(|c| c.as_os_str() == "virtual");
+                real.then_some(index)
+            })
+            .collect();
+        adapters.sort_unstable();
+        adapters
+    }
+
+    /// Whether the host has a Bluetooth adapter.
+    pub fn has_adapter(&self) -> bool {
+        !self.adapters().is_empty()
+    }
+
+    /// The address of the adapter the service shares, or will once a VM's adapter connects, by the
+    /// rule it takes one by: the one it took first of all, which it wrote down, where the host has
+    /// it, or else the first by index. What an adapter's is, `address_of` its index says. None where
+    /// that does not tell, as of an adapter that says none and may be the one written down.
+    pub fn shared_address(&self, address_of: &dyn Fn(u16) -> Option<Address>) -> Option<Address> {
+        let there: Vec<_> = (self.adapters().into_iter())
+            .map(|index| (index, address_of(index)))
+            .collect();
+        let recorded = Address::read(&self.state.join(ADAPTER));
+        let taken = chosen(&there, recorded)?;
+        let address = there.iter().find(|(index, _)| *index == taken)?.1;
+        let unsure = recorded.is_some() && there.iter().any(|(_, a)| a.is_none());
+        address.filter(|_| address == recorded || !unsure)
+    }
+
+    /// Whether the adapter the service shares leaves advertising sets to a guest
+    /// ([`crate::bluetooth_advertising`]), as the service wrote down, and the service is the one
+    /// this install carries: an older one, put back, leaves the newer one's word there.
+    pub fn leaves_sets(&self, address_of: &dyn Fn(u16) -> Option<Address>) -> bool {
+        self.leaves_sets_with(address_of, beside_qemu().ok().as_deref(), user())
+    }
+
+    /// [`Files::leaves_sets`] with the program `carried` and the service's `user`.
+    fn leaves_sets_with(
+        &self,
+        address_of: &dyn Fn(u16) -> Option<Address>,
+        carried: Option<&Path>,
+        user: u32,
+    ) -> bool {
+        self.is_carried(carried, user)
+            && (self.shared_address(address_of))
+                .and_then(|address| bluetooth_advertising::written(&self.state.join(SETS), address))
+                .is_some_and(|sets| sets > 0)
+    }
+
+    /// How many advertising sets the adapter the service shares leaves a guest, as the service wrote
+    /// down when it last took that adapter.
+    pub fn sets_left(&self, address_of: &dyn Fn(u16) -> Option<Address>) -> Option<u8> {
+        let address = self.shared_address(address_of)?;
+        bluetooth_advertising::written(&self.state.join(SETS), address)
+    }
+
+    /// How each service is installed, Bluetooth's and AirDrop's, against what an install of this
+    /// reims-ctl puts there.
+    pub fn installed(&self) -> [Installed; 2] {
+        let user = user();
+        let carried = beside_qemu().ok();
+        let of = |part: Part, carried: Option<PathBuf>| {
+            let whole = |path: &Path| std::fs::read(path).ok();
+            let unit = |path: &Path, text: &str| whole(path).map(|b| b == text.as_bytes());
+            let program = whole(&part.service.program);
+            Installed {
+                name: part.service.name,
+                state: self.state_of(part.service),
+                socket_unit: unit(&part.service.socket_unit, &part.socket_text),
+                service_unit: unit(&part.service.service_unit, &part.service_text),
+                program: program.map(|p| carried.and_then(|c| whole(&c)) == Some(p)),
+            }
+        };
+        let airdrop = carried.as_ref().map(|c| c.with_file_name(airdrop::NAME));
+        [
+            of(self.bluetooth_part(user, 0), carried),
+            of(self.airdrop_part(user, 0), airdrop),
+        ]
+    }
+
+    /// Whether the Bluetooth sharing service installed is the one this install carries.
+    pub fn is_this_installs(&self) -> bool {
+        self.is_carried(beside_qemu().ok().as_deref(), user())
+    }
+
+    /// [`Files::is_this_installs`] with the program `carried` and the service's `user`.
+    fn is_carried(&self, carried: Option<&Path>, user: u32) -> bool {
+        carried.is_some_and(|program| !self.stale(program, user))
+    }
+
+    /// Whether a VM of this user's can use the Bluetooth sharing service.
+    pub fn state(&self) -> State {
+        self.state_of(&self.bluetooth)
+    }
+
+    /// Whether it can use AirDrop's.
+    pub fn airdrop_state(&self) -> State {
+        self.state_of(&self.airdrop)
+    }
+
+    fn state_of(&self, service: &Service) -> State {
+        if !service.socket_unit.exists() {
+            State::NotInstalled
+        } else if !self.listens(&service.socket) {
+            State::NotListening
+        } else if crate::os::is_anothers(&service.socket) {
+            State::AnotherUsers
+        } else {
+            State::Ready
+        }
+    }
+
+    /// Whether anything listens on `socket`, by Linux's list: a connection to it, which would tell
+    /// too, starts the service. A failed unit can leave the socket's file.
+    fn listens(&self, socket: &Path) -> bool {
+        /// The flags of a socket that listens (`__SO_ACCEPTCON`, net/unix/af_unix.c).
+        const LISTENS: &str = "00010000";
+        let listeners = std::fs::read_to_string(&self.listeners).unwrap_or_default();
+        listeners.lines().any(|line| {
+            // Num RefCount Protocol Flags Type St Inode Path
+            let mut fields = line.split_whitespace();
+            fields.nth(3) == Some(LISTENS) && fields.nth(3).map(Path::new) == Some(socket)
+        })
+    }
+
+    /// Whether what is installed of the Bluetooth sharing service is not what an install of
+    /// `program` for `user` puts there, as after an update of reims-vgpu. It works on, as it did.
+    fn stale(&self, program: &Path, user: u32) -> bool {
+        stale(&self.bluetooth_part(user, 0), program)
+    }
+
+    /// [`Files::stale`] of AirDrop's service.
+    fn airdrop_stale(&self, program: &Path, user: u32) -> bool {
+        stale(&self.airdrop_part(user, 0), program)
+    }
+
+    /// Which services at hand are older than an install of `program`, with AirDrop's beside it, for
+    /// `user`. None where Bluetooth's is not at hand: what is said of that comes first.
+    fn old(&self, program: &Path, user: u32) -> Option<Old> {
+        if self.state() != State::Ready {
+            return None;
+        }
+        let airdrop = self.airdrop_state() == State::Ready
+            && self.airdrop_stale(&program.with_file_name(airdrop::NAME), user);
+        match (self.stale(program, user), airdrop) {
+            (true, true) => Some(Old::Both),
+            (true, false) => Some(Old::Bluetooth),
+            (false, true) => Some(Old::AirDrop),
+            (false, false) => None,
+        }
+    }
+
+    /// The Bluetooth sharing service for `user`, whose program has `size` bytes. It can't have a
+    /// network namespace of its own: Bluetooth's sockets are the host's alone
+    /// (net/bluetooth/af_bluetooth.c, `bt_sock_create`).
+    ///
+    /// A service from before the program's `--mend` could leave the host's own Bluetooth without
+    /// the adapter as it ended, which an install does to it. The program puts that right as the
+    /// install's `settle`, and after each end of the service, a crash's among them.
+    fn bluetooth_part(&self, user: u32, size: u64) -> Part<'_> {
+        let own = format!(
+            "StateDirectory={NAME}\n\
+             StateDirectoryMode=0755\n\
+             CapabilityBoundingSet=CAP_NET_ADMIN\n\
+             NoNewPrivileges=yes\n\
+             DevicePolicy=closed\n\
+             DeviceAllow=/dev/vhci rw\n\
+             DeviceAllow=/dev/rfkill rw\n\
+             RestrictAddressFamilies=AF_UNIX AF_BLUETOOTH\n\
+             ProtectSystem=strict\n\
+             ProtectHome=yes\n\
+             PrivateTmp=yes\n\
+             ExecStopPost=-{} --mend\n",
+            self.bluetooth.program.display()
+        );
+        let service = &self.bluetooth;
+        let settle = format!(
+            "STATE_DIRECTORY={} {} --mend || :\n",
+            quoted(&self.state),
+            quoted(&service.program)
+        );
+        Part {
+            socket_text: service.socket_text(
+                "The Bluetooth sharing service's socket for reims-ctl's VMs",
+                user,
+            ),
+            service_text: service.service_text(
+                "Shares this host's Bluetooth adapter with reims-ctl's VMs",
+                &own,
+            ),
+            service,
+            size,
+            settle,
+        }
+    }
+
+    /// AirDrop's service for `user`, whose program has `size` bytes. It gives CAP_NET_RAW away
+    /// itself before it listens to a VM, and holds no file but its state, and no device. The
+    /// kernel's settings stay open to it, as it turns IPv6 off on the interfaces it makes.
+    fn airdrop_part(&self, user: u32, size: u64) -> Part<'_> {
+        let own = format!(
+            "DynamicUser=yes\n\
+             StateDirectory={}\n\
+             AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW\n\
+             CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW\n\
+             NoNewPrivileges=yes\n\
+             PrivateDevices=yes\n\
+             RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_PACKET\n\
+             SystemCallFilter=@system-service\n\
+             MemoryDenyWriteExecute=yes\n\
+             ProtectSystem=strict\n\
+             ProtectHome=yes\n\
+             PrivateTmp=yes\n",
+            airdrop::NAME
+        );
+        let service = &self.airdrop;
+        Part {
+            socket_text: service
+                .socket_text("The AirDrop service's socket for reims-ctl's VMs", user),
+            service_text: service.service_text(
+                "Gives reims-ctl's VMs AirDrop through this host's Wi-Fi card",
+                &own,
+            ),
+            service,
+            size,
+            settle: String::new(),
+        }
+    }
+
+    /// The shell script that takes the services out, as root, those of which something is there.
+    /// The sockets stop first, which would start the services again.
+    fn remove_script(&self) -> String {
+        let mut services = vec![&self.bluetooth, &self.airdrop];
+        services.retain(|s| s.is_there());
+        let mut kept = vec![quoted(&self.state)];
+        if self.airdrop.is_there() {
+            kept.extend(self.airdrop_kept.iter().map(|p| quoted(p)));
+        }
+        let files: Vec<_> = (services.iter())
+            .flat_map(|s| [&s.socket_unit, &s.service_unit, &s.program])
+            .map(|p| quoted(p))
+            .collect();
+        format!(
+            "set -eu\n\
+             systemctl disable --now {} || :\n\
+             systemctl stop {} || :\n\
+             rm -f -- {}\n\
+             rm -rf -- {}\n\
+             {}\
+             systemctl daemon-reload\n",
+            units(&services, &["socket"]),
+            units(&services, &["service"]),
+            files.join(" "),
+            kept.join(" "),
+            services.iter().map(|s| s.leave_run()).collect::<String>()
+        )
+    }
+
+    /// AirDrop's service, where any of it is installed.
+    fn airdrop_there(&self) -> Option<&Service> {
+        Some(&self.airdrop).filter(|s| s.is_there())
+    }
+}
+
+/// The services that are an older install's ([`Files::old`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Old {
+    Bluetooth,
+    AirDrop,
+    Both,
+}
+
+impl Old {
+    /// This host's, by this install and for the user that runs reims-ctl.
+    fn here() -> Option<Old> {
+        Files::host().old(&beside_qemu().ok()?, user())
+    }
+
+    /// What is told of them at a VM's start.
+    fn says(self) -> String {
+        let (services, them) = match self {
+            Old::Bluetooth => ("Bluetooth sharing service is", "it"),
+            Old::AirDrop => ("AirDrop service is", "it"),
+            Old::Both => ("Bluetooth sharing and AirDrop services are", "them"),
+        };
+        format!(
+            "this host's {services} from an earlier version of reims-vgpu: {INSTALL} renews {them}"
+        )
+    }
+}
+
+/// Whether what is installed of `part` is not what an install with the program `carried` puts
+/// there.
+fn stale(part: &Part, carried: &Path) -> bool {
+    let same =
+        |path: &Path, text: &str| std::fs::read(path).is_ok_and(|bytes| bytes == text.as_bytes());
+    let copy = match (std::fs::read(&part.service.program), std::fs::read(carried)) {
+        (Ok(installed), Ok(carried)) => installed == carried,
+        // Nothing to renew it with.
+        (_, Err(_)) => true,
+        (Err(_), _) => false,
+    };
+    !copy
+        || !same(&part.service.socket_unit, &part.socket_text)
+        || !same(&part.service.service_unit, &part.service_text)
+}
+
+/// The names of `services`' units of these `kinds`, as systemctl takes them.
+fn units(services: &[&Service], kinds: &[&str]) -> String {
+    let names = (services.iter())
+        .flat_map(|s| kinds.iter().map(move |kind| format!("{}.{kind}", s.name)))
+        .collect::<Vec<_>>();
+    names.join(" ")
+}
+
+/// The shell script that installs `parts`, as root, from their programs on its standard input, one
+/// after the other: the user's own process reads the user's files.
+///
+/// Every new file is whole beside its place, and a copy of each one it replaces, before anything
+/// installed is touched: a full disk ends it there. From then on whatever fails, or a Ctrl-C, has
+/// it put the copies back and start the services that were there. systemd refuses to start a socket
+/// whose service runs, so both stop first. A service that failed too often may start again.
+fn install_script(parts: &[Part]) -> String {
+    let services: Vec<_> = parts.iter().map(|p| p.service).collect();
+    let folder = quoted(services[0].program.parent().unwrap_or(Path::new("/")));
+    let all = format!("{}.all", quoted(&services[0].program));
+    let size: u64 = parts.iter().map(|p| p.size).sum();
+    let files: Vec<_> = (services.iter())
+        .flat_map(|s| [&s.program, &s.socket_unit, &s.service_unit])
+        .map(|p| quoted(p))
+        .collect();
+    let lines = |of: &dyn Fn(&String) -> String| files.iter().map(of).collect::<String>();
+    let (both, sockets) = (
+        units(&services, &["socket", "service"]),
+        units(&services, &["socket"]),
+    );
+    let own = |of: &dyn Fn(&Service, String, String) -> String| {
+        let line = |s: &&Service| {
+            let both = units(&[*s], &["socket", "service"]);
+            of(s, quoted(&s.socket_unit), both)
+        };
+        services.iter().map(line).collect::<String>()
+    };
+    // What goes back, once the first of it has gone.
+    let back = [
+        own(&|s, unit, _| {
+            format!(
+                "[ -e {unit}.old ] || systemctl disable --now {}.socket\n",
+                s.name
+            )
+        }),
+        format!("systemctl stop {both}\n"),
+        lines(&|f| format!("if [ -e {f}.old ]; then mv -f {f}.old {f}; else rm -f {f}; fi\n")),
+        "systemctl daemon-reload\n".into(),
+        own(&|s, unit, both| {
+            format!(
+                "if [ -e {unit} ]; then\n\
+                 systemctl reset-failed {both} 2>/dev/null\n\
+                 systemctl enable --now {}.socket\n\
+                 else\n\
+                 {}\
+                 fi\n",
+                s.name,
+                s.leave_run()
+            )
+        }),
+    ]
+    .concat();
+    let beside: String = files.iter().map(|f| format!(" {f}.new {f}.old")).collect();
+    let mut script = format!(
+        "set -eu\n\
+         umask 022\n\
+         begun=\n\
+         finish() {{\n\
+         r=$?\n\
+         trap - EXIT\n\
+         trap '' HUP INT TERM\n\
+         set +e\n\
+         if [ $r != 0 ] && [ -n \"$begun\" ]; then\n\
+         {back}\
+         echo 'The install failed, and what was there before is back.' >&2\n\
+         elif [ $r != 0 ]; then\n\
+         echo 'The install failed before it changed anything.' >&2\n\
+         fi\n\
+         rm -f {all}{beside}\n\
+         exit $r\n\
+         }}\n\
+         trap finish EXIT\n\
+         trap 'exit 1' HUP INT TERM\n\
+         mkdir -p {folder}\n\
+         rm -f{beside}\n\
+         cat >{all}\n\
+         [ $(wc -c <{all}) -eq {size} ]\n"
+    );
+    let mut first = 1;
+    for p in parts {
+        let s = p.service;
+        let [program, socket_unit, service_unit] =
+            [&s.program, &s.socket_unit, &s.service_unit].map(|p| quoted(p));
+        script.push_str(&format!(
+            "tail -c +{first} {all} | head -c {size} >{program}.new\n\
+             [ $(wc -c <{program}.new) -eq {size} ]\n\
+             chmod 755 {program}.new\n\
+             printf %s {} >{socket_unit}.new\n\
+             printf %s {} >{service_unit}.new\n",
+            crate::qemu::quote(&p.socket_text),
+            crate::qemu::quote(&p.service_text),
+            size = p.size,
+        ));
+        first += p.size;
+    }
+    script.push_str(&format!("rm -f {all}\n"));
+    script.push_str(&lines(&|f| format!("[ ! -e {f} ] || cp -p {f} {f}.old\n")));
+    script.push_str("begun=yes\n");
+    script.push_str(&own(&|_, unit, both| {
+        format!("[ ! -e {unit} ] || systemctl stop {both} || :\n")
+    }));
+    script.push_str(&lines(&|f| format!("mv -f {f}.new {f}\n")));
+    script.push_str(&format!(
+        "! command -v restorecon >/dev/null || restorecon {}\n\
+         systemctl daemon-reload\n\
+         systemctl reset-failed {both} 2>/dev/null || :\n\
+         {}\
+         systemctl enable --now {sockets}\n",
+        files.join(" "),
+        parts.iter().map(|p| p.settle.as_str()).collect::<String>(),
+    ));
+    script
+}
+
+/// `path` as a shell's word.
+fn quoted(path: &Path) -> String {
+    crate::qemu::quote(&path.display().to_string())
+}
+
+/// The program an install of reims-vgpu puts beside QEMU, for the service to be installed from.
+fn beside_qemu() -> Result<PathBuf> {
+    let qemu = crate::install::qemu_binary(Profile::Q35X86_64)?;
+    let program = qemu.with_file_name(NAME);
+    if !program.is_file() {
+        bail!(
+            "{} is missing: {}",
+            program.display(),
+            crate::install::run_install_again()
+        );
+    }
+    Ok(program)
+}
+
+/// AirDrop's program beside QEMU and what it says of this computer's Wi-Fi card, where this install
+/// has AirDrop.
+fn airdrop_here(host: Host) -> Option<(PathBuf, airdrop::Card)> {
+    let qemu = crate::install::qemu_binary(Profile::Q35X86_64).ok()?;
+    Some((airdrop::program(host, &qemu)?, airdrop::card(host, &qemu)?))
+}
+
+/// AirDrop's program, where an install on `host` puts its service there too: where this computer's
+/// Wi-Fi card can do it, or it is there, to be renewed.
+fn with_airdrop(host: Host) -> Option<PathBuf> {
+    airdrop_here(host)
+        .filter(|(_, card)| card.can || Files::host().airdrop_there().is_some())
+        .map(|(program, _)| program)
+}
+
+/// What an install on `host` does ([`what`]).
+pub fn what_here(host: Host) -> &'static str {
+    what(with_airdrop(host).is_some())
+}
+
+/// The user the service is installed for: whoever runs reims-ctl.
+#[cfg(unix)]
+fn user() -> u32 {
+    crate::os::uid()
+}
+
+/// No Windows host has the service.
+#[cfg(windows)]
+fn user() -> u32 {
+    0
+}
+
+/// What is told of the service at a VM's start where it is an older install's, or AirDrop's is;
+/// None where they are this one's, or not there.
+pub fn renewal() -> Option<String> {
+    Old::here().map(Old::says)
+}
+
+/// How the service stands on this host, for `reims-ctl bluetooth-sharing`.
+pub fn status(host: Host) -> String {
+    if host.os != Os::Linux {
+        return ONLY_LINUX.into();
+    }
+    let files = Files::host();
+    let adapter = match files.has_adapter() {
+        true => "",
+        false => " This host has no Bluetooth adapter now.",
+    };
+    let old = Old::here();
+    let state = match files.state() {
+        State::NotInstalled => format!("not installed: {INSTALL} installs it"),
+        State::AnotherUsers => {
+            format!("installed for another user: {INSTALL} makes it yours instead")
+        }
+        State::NotListening => format!("installed, but {NOT_LISTENING}"),
+        State::Ready => match old {
+            Some(Old::Bluetooth | Old::Both) => {
+                format!("installed, from an earlier version: {INSTALL} renews it")
+            }
+            Some(Old::AirDrop) | None => {
+                "installed: a VM with --wireless on has this host's Bluetooth".into()
+            }
+        },
+    };
+    let airdrop = match airdrop_here(host) {
+        Some((_, card)) => {
+            let old = matches!(old, Some(Old::AirDrop | Old::Both));
+            let says = airdrop::service_says(&card, files.airdrop_state(), old);
+            format!(" {says}")
+        }
+        None => String::new(),
+    };
+    format!("The Bluetooth sharing service is {state}.{adapter}{airdrop}")
+}
+
+/// Why nothing of this is there on another host.
+const ONLY_LINUX: &str = "Bluetooth sharing is for Linux hosts";
+
+/// What a socket that is not there is a matter of.
+pub const NOT_LISTENING: &str = "it is stopped (systemctl status reims-vgpu-bt-arbiter says why): \
+                                 reims-ctl bluetooth-sharing install starts it again";
+
+/// Whether the user, told what an install does ([`what`]), wants it: asked by `confirm`.
+fn offer(airdrop: bool, confirm: &dyn Fn(&str) -> bool) -> bool {
+    println!("{}", what(airdrop));
+    confirm(QUESTION)
+}
+
+/// The program an [`install`] gives the service, or why the user can't install it on `host`.
+pub fn installable(host: Host) -> Result<PathBuf> {
+    refuse_elsewhere(host)?;
+    if user() == 0 {
+        bail!(
+            "run {INSTALL} as the user who runs the VMs, without sudo: it asks for sudo itself, and \
+             the service is that user's alone"
+        );
+    }
+    beside_qemu()
+}
+
+/// Installs the service for the user that runs reims-ctl, or renews it, and AirDrop's with it where
+/// this computer's Wi-Fi card can do it, once `confirm` said yes to what it does.
+pub fn install(host: Host, confirm: &dyn Fn(&str) -> bool) -> Result<String> {
+    let program = installable(host)?;
+    let airdrop = with_airdrop(host);
+    if !offer(airdrop.is_some(), confirm) {
+        return Ok("Nothing was installed".into());
+    }
+    let files = Files::host();
+    let size = |program: &Path| {
+        let there = std::fs::metadata(program).with_context(|| program.display().to_string());
+        there.map(|m| m.len())
+    };
+    let mut parts = vec![files.bluetooth_part(user(), size(&program)?)];
+    if let Some(airdrop) = &airdrop {
+        parts.push(files.airdrop_part(user(), size(airdrop)?));
+    }
+    let mut programs = Command::new("cat")
+        .arg("--")
+        .arg(&program)
+        .args(&airdrop)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .context("run cat")?;
+    let from = programs.stdout.take().map_or(Stdio::null(), Stdio::from);
+    let done = as_root(&install_script(&parts), from, "");
+    // It ended as its reader did.
+    let _ = programs.wait();
+    done?;
+    if files.state() != State::Ready {
+        bail!("the Bluetooth sharing service is installed, but {NOT_LISTENING}");
+    }
+    if airdrop.is_none() {
+        return Ok("The Bluetooth sharing service is installed".into());
+    }
+    match files.airdrop_state() {
+        State::Ready => {
+            println!("Trying this host's Wi-Fi card for AirDrop, which takes some seconds");
+            // The first question to the service, while the user is there.
+            let says = airdrop_here(host).map(|(_, card)| format!(". {}", card.says));
+            let says = says.unwrap_or_default();
+            Ok(format!(
+                "The Bluetooth sharing and AirDrop services are installed{says}"
+            ))
+        }
+        _ => bail!(
+            "the Bluetooth sharing service is installed, and so is AirDrop's, but that is stopped \
+             (systemctl status {} says why): {INSTALL} starts it again",
+            airdrop::NAME
+        ),
+    }
+}
+
+/// Takes the service out, and what it kept, and AirDrop's where it is there.
+pub fn remove(host: Host) -> Result<String> {
+    refuse_elsewhere(host)?;
+    let files = Files::host();
+    let airdrop = files.airdrop_there().is_some();
+    if files.state() == State::NotInstalled && !airdrop {
+        return Ok("The Bluetooth sharing service is not installed".into());
+    }
+    if airdrop {
+        println!(
+            "Removing the Bluetooth sharing and AirDrop services, their programs and their units, \
+             with sudo"
+        );
+    } else {
+        println!("Removing the Bluetooth sharing service, its program and its units, with sudo");
+    }
+    let half = ", so it may be half done: run it again";
+    as_root(&files.remove_script(), Stdio::null(), half)?;
+    Ok(if airdrop {
+        "The Bluetooth sharing and AirDrop services are removed: VMs have no Bluetooth of this \
+         host's and no AirDrop"
+    } else {
+        "The Bluetooth sharing service is removed: VMs have no Bluetooth of this host's"
+    }
+    .into())
+}
+
+/// Refuses a host the service is not for.
+fn refuse_elsewhere(host: Host) -> Result<()> {
+    if host.os != Os::Linux {
+        bail!("{ONLY_LINUX}");
+    }
+    if !Path::new(SYSTEMD).is_dir() {
+        bail!("the Bluetooth sharing service needs systemd, which this host doesn't run");
+    }
+    Ok(())
+}
+
+/// Runs the shell script `script` as root through sudo, which asks for the user's password at
+/// their terminal, with `input` as its standard input. Where it fails, the error ends with what
+/// that `leaves`. Ctrl-C there ends sudo alone
+/// ([`crate::os::run_in_terminal`]): the interface may be making a VM meanwhile.
+fn as_root(script: &str, input: Stdio, leaves: &str) -> Result<()> {
+    let mut sudo = Command::new("sudo");
+    sudo.args(["sh", "-c", script]).stdin(input);
+    match crate::os::run_in_terminal(sudo) {
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            bail!("sudo is not installed, which the Bluetooth sharing service is installed with")
+        }
+        Err(e) => Err(e).context("run sudo"),
+        Ok(s) if !s.success() => bail!("sudo did not finish it ({s}){leaves}"),
+        Ok(_) => Ok(()),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests;

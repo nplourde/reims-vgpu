@@ -37,8 +37,9 @@
 //! times. A call that gets through while the spin still holds the GPU fails the test. Run on
 //! the VA-API host's AMD GPUs, one test at a time
 //! (`--test-threads=1`: a test sets the process's way back), on the render
-//! node `RVG_VAAPI_NODE` names (`/dev/dri/renderD128` where it is unset).
+//! node `RVG_VAAPI_NODE` names (`crate::vaapi::tested_node`).
 
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use crate::core::runtime::{Runtime, StdRuntime};
@@ -51,7 +52,7 @@ use super::tests::{NO_SYNC_SURFACE2, WAIT, within_5_s};
 use super::{Deadline, by};
 use crate::vaapi::va::display::{Display, Error};
 use crate::vaapi::va::h264::H264Decoder;
-use crate::vaapi::va::readback::{ReadbackWay, read_back_by};
+use crate::vaapi::va::readback::BY_IMAGE;
 use crate::vaapi::va::spin::{self, NoSpin, Ring, Spin};
 use crate::vaapi::va::surface::{SurfaceFormat, SurfacePool};
 
@@ -80,7 +81,7 @@ const COMPUTE_SPINS: usize = 16;
 const COPY_RINGS: [(Ring, usize); 2] = [(Ring::Graphics, 1), (Ring::Compute, COMPUTE_SPINS)];
 
 fn node() -> String {
-    std::env::var("RVG_VAAPI_NODE").unwrap_or_else(|_| "/dev/dri/renderD128".into())
+    crate::vaapi::tested_node::render_node()
 }
 
 /// The spins `rings` names, `count` on each `ring` of the display's GPU, in that order, the first
@@ -229,7 +230,7 @@ struct Restore;
 
 impl Drop for Restore {
     fn drop(&mut self) {
-        read_back_by(None);
+        BY_IMAGE.store(false, Ordering::Relaxed);
     }
 }
 
@@ -247,7 +248,7 @@ fn a_get_image_read_back_on_a_held_gpu_fails_by_its_deadline() {
             return Ok(());
         };
         let _restore = Restore;
-        read_back_by(Some(ReadbackWay::GetImage));
+        BY_IMAGE.store(true, Ordering::Relaxed);
         let mut decoder = H264Decoder::new(&display, &avcc).expect("a decoder");
         begin(&mut decoder, &samples);
         let frames = decoded(&mut decoder, &samples);

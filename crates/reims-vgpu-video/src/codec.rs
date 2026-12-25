@@ -16,6 +16,8 @@
 //! - [`hevc`] is HEVC's: NAL units, `hvcC`, parameter sets with their
 //!   reference picture sets, slice segment headers, order counts and the
 //!   DPB, over an `Accelerator` likewise. It shares H.264's bit reader.
+//! - [`kept`] keeps the part of an H.264 or HEVC stream that makes its
+//!   decoder's state again in another process.
 //! - [`vp9`] is VP9's: superframes, `vpcC`, the uncompressed header and
 //!   what it keeps between frames, the derived quantizer scales and filter
 //!   levels, and the eight reference slots, over an `Accelerator` that
@@ -64,6 +66,7 @@ mod dpb;
 pub mod encode;
 pub mod h264;
 pub mod hevc;
+pub mod kept;
 mod num;
 pub mod vp9;
 
@@ -112,13 +115,13 @@ impl std::fmt::Display for PictureStart {
 }
 
 /// The fuzzers' harness: each codec's tests have a `fuzz` module of their
-/// own.
+/// own, and the paravirtual protocol's messages one.
 #[cfg(test)]
 #[expect(
     unsafe_code,
     reason = "its counting allocator implements GlobalAlloc, and it reads the CPU time"
 )]
-mod fuzz_support;
+pub(crate) mod fuzz_support;
 
 /// The unit tests count their allocations, so that each fuzz input is
 /// held to a memory bound.

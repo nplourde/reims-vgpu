@@ -159,11 +159,11 @@ whether the kernel's root hash validation has a check of its own beyond the payl
 lane reads it).
 
 The cost: an in-guest update that patches the system volume (a delta) checks the running seal
-against Apple's root hash, so it doesn't apply to our seal; such updates fall back to a full
-install at best. The LocalPolicy has a backstop the seal does not: the guest re-signs it in-guest
-on a nonce update but can't decode the project's chain, so the anchor bundle refuses the update
-("The LocalPolicy" above) and the writer's policy is kept; a system-volume delta has no such
-refusal.
+against Apple's root hash, so it wouldn't apply to our seal. No update gets that far: Software
+Update personalizes the new release before its download, and for that begins a local policy nonce
+update, which the boot policy kext refuses ("The LocalPolicy" below). In a 26.6.2 guest both the
+delta to 26.7.5 and the full update to 27.3.1 stop there ("failed to generate boot policy nonce",
+MobileSoftwareUpdateErrorDomain 1260), and the guest restarts as it was **[measured]**.
 
 ## Tickets
 
@@ -195,10 +195,16 @@ zero byte) stitched to a manifest whose MANP holds, on a fresh VZ restore of 27.
 | `spih` | the Cryptex1 ticket's SHA-384 |
 | `stng` | 1 |
 | `vuid` | the volume group's UUID, 16 bytes |
+| `kuid` | the KEK group's UUID, 16 zero bytes, from macOS 27.3 (27.2.1's restore writes none) |
 
-and an `lpol` object with the IM4P's SHA-384 (`DGST`) and `EKEY` true. The recoveryOS policy
-beside it has `rolp` true in place of `hrlp`, `spih` and `stng`. Each is named for its `lpnh` in
-upper-case hex.
+and an `lpol` object with the IM4P's SHA-384 (`DGST`) and `EKEY` true. The recoveryOS policy beside
+it has `rolp` true in place of `hrlp`, `spih` and `stng`. Each is named for its `lpnh` in upper-case
+hex. `kuid` is there because Apple's restore writes it: a 27.3.1 guest whose policies had none
+booted, and its users had their secure tokens and were volume owners **[measured]**: what an
+upgraded VM's users need for both is the Data volume's keybag ("Upgrading a VM"). `bputil -d` can't
+decode the policies of any VM restored here, with `kuid` or without, 26.6.2's among them
+**[measured]**; it may be that it checks them against Apple's own certificates, which are not the
+ones these are signed with **[inferred]**.
 
 VZ's restore OS signs these with a key built into Apple's restore OS, whose chain is `img4 test
 secp384r1 Root Certificate Authority`, then `Hacktivation secp384r1 Intermediate Certificate`,
@@ -397,16 +403,64 @@ Data out and has the first boot make it, by EACS:
   failed", `template_migration_failure_error` in NVRAM, then a recovery boot); with both as a
   restore of macOS leaves them, 6 of 6 completed **[measured, M3 Max under HVF]**. Which of the
   two it reads is not known.
-- A first boot whose template migration fails writes `recovery-boot-mode` into NVRAM's
-  `system` partition and restarts the VM, Data left unfinished; a first boot whose EACS
-  completes writes none (`aux::recovery_boot_mode`) **[measured]**. So the restore also keeps
-  the disk as it wrote it (`disk.pre-eacs`): a clone, which takes no space, where the file system
-  makes one (APFS's `clonefile`, btrfs's and XFS's `FICLONE`), else a sparse copy, whose space
-  the restore's check before it writes anything counts where a probe finds the file system makes
-  no clone (`pipeline::makes_clones`), and which it checks again and reports as it copies. `finish_eacs` after such a boot puts the disk and
-  the auxiliary storage back as the restore left them, counts the failed boot in `eacs-tries`
-  and asks for one more first boot; after 3 failed boots it leaves the VM as it is and asks for
-  a new restore. Finishing removes both files.
+- A first boot whose template migration fails writes `recovery-boot-mode` into NVRAM's `system`
+  partition and restarts the VM, Data left unfinished; a first boot whose EACS completes writes
+  none (`aux::recovery_boot_mode`) **[measured]**. So the restore also keeps the disk as it wrote
+  it (`disk.pre-eacs`) where the file system makes a clone, which takes no space (APFS's
+  `clonefile`, btrfs's and XFS's `FICLONE`, the block clone of Windows' ReFS, a Dev Drive's file
+  system). Where it makes none (ext4 or NTFS, say), the restore keeps no copy and says so in its
+  log. A copy wrote the disk's every byte again, 25 GiB of 27.3's, which took 73.8 s of a 283.2 s
+  create on a local ext4 **[measured]**, for a rollback no recorded first boot was readied by: its
+  only runs were 27.0.1's retries below, which failed again, and no first boot cut short is
+  recorded. `finish_eacs` after such a boot puts the disk and the auxiliary storage back as the
+  restore left them, from the disk's clone, counts the failed boot in `eacs-tries` and asks for
+  one more first boot; after 20 failed boots (`EACS_MAX_TRIES`), or at once where the restore kept
+  no clone, it leaves the VM as it is and asks for a new restore. Finishing removes both files.
+- The template migration also fails by chance. Of 33 first boots of one restored 14.6.1 disk,
+  each from a clone of it, 24 failed, in 15 to 17 s, and 9 made the Data volume, in 20 to 22 s;
+  neither reims-ctl's version, QEMU's, the guest set's, the serial number nor the disk's
+  `discard` decided which **[measured, M3 Max under HVF]**. At that rate the 3 tries of an
+  earlier reims-ctl left 4 VMs in 10 to be restored again, and 20 leave about 1 in 500. The cause
+  is a race inside the guest. `templateMigrator` looks at the new Data volume some 50 ms after its
+  mount, and `fseventsd` starts on the volume at the same time. In a boot that failed,
+  `fseventsd`'s first line came after the refusal, "Volume was rejected for invalid system
+  contents. Failed to get contents of target disk."; in one that passed, it came before that point
+  **[measured, one boot of each]**. The check refuses a volume whose root lists no entry, and the
+  first entry there is the directory `fseventsd` makes **[inferred]**.
+- The first boot can also stand still for good. macOS 15.6.1's `mobile_obliterator` lists the
+  volumes of the iBoot system container by name, and a volume has no name in DiskArbitration until
+  `diskarbitrationd` has probed it. Where one has none yet, `mobile_obliterator` crashes, before it
+  erased anything, and nothing runs it again or resets the VM: the screen keeps the logo over an
+  empty bar **[measured, from the memory of one such VM]**. Where QEMU emulates the CPU, 2 of 9
+  first boots of one restored disk ended so, one of them 100 s after QEMU's start; the others made
+  the Data volume, in 4 to 8 minutes, and so did, in 7, one of the crashed VMs started again as it
+  was **[measured, TCG on an x86-64 Linux host, 4 vCPUs]**. It was not seen under HVF. So at an
+  emulated first boot reims-ctl reads the kernel's console, which says that the program crashed, from a
+  buffer in QEMU's memory (`first_boot.rs`), ends QEMU and starts the boot again. The disk needs
+  nothing put back, and the boot counts in `eacs-tries` as a failed one does
+  (`pipeline::eraser_crashed`). Where that boot had made the keystore's keys, as such a one had
+  **[measured once]**, `finish_eacs` puts the iBoot system container and the nonces back and counts
+  it in `eacs-tries` itself, as it does any boot that ended with the request left and no Data
+  volume, one the user stopped among them.
+- What makes a VM's first start succeed is those tries. reims-ctl also gives that boot, and no
+  later one, the kernel argument `serial=3`, in the `BootArgs` of Ambrosia's configuration bundle
+  (`FIRST_BOOT_ARGS`, crates/reims-ctl/src/prebuilt.rs), and sends its serial port nowhere
+  (`-serial none`; where QEMU emulates the CPU, to the buffer above). That lowers the failures and
+  does not end them. The same disk's first boots
+  that made the Data volume, each from a clone of it **[all measured, M3 Max under HVF]**:
+
+  | test | argument | serial port | made it |
+  |---|---|---|---|
+  | four settings in turn, 9 boots of each | none | a file | 3 of 9 |
+  | the same test | `serial=3` | a file | 9 of 9 |
+  | the port's target in turn, 20 boots of each | `serial=3` | a file | 19 of 20 |
+  | the same test | `serial=3` | nowhere | 12 of 20 |
+
+  Why the argument helps, and a file more, is not known. It is not a slower check alone: from the
+  last NVRAM write before the check to the first after it, the boot that failed with a file took
+  127 ms, and the 28 that passed with one 85 to 138 ms **[measured]**. reims-ctl does not use the
+  file, as nothing bounds its size, it would hold the guest's console, and it saves one failed boot
+  of about 16 s in some first starts.
 - From QEMU's start to the reset, the first boot took 95 s on 14.6.1, 105 s on 15.6.1 and 96 s
   on 26.6.2 and 27.2.1, on the M3 Max under HVF with Ambrosia 0.1.3; each VM then went through
   Setup Assistant, its first account and two restarts, and with FileVault turned on, restarted
@@ -414,7 +468,7 @@ Data out and has the first boot make it, by EACS:
   27.0.1 (26A434) never completes it: its template migration failed in 5 of 5 first boots, 3 of
   them `finish_eacs`'s retries, with network access and without, from volumes laid out as
   27.2.1's are but for their release's names **[measured]**. Its cause is not known. So
-  `finish_eacs`'s give-up after the third failed boot of such a build (`ALWAYS_FAILS`, read from
+  `finish_eacs`'s give-up after the last failed boot of such a build (`ALWAYS_FAILS`, read from
   `SFR/current/SystemVersion.plist` in `isc.pre-eacs`) asks for the current release, not for the
   same one restored again.
 
@@ -429,20 +483,63 @@ at any other end (a stop, a signal, the window closed) the wait ends, and so it 
 command ends first, and the VM's next start finishes what that boot did. The CLI's `restore`
 names that boot, and leaves it to reims-ctl.
 
+## Upgrading a VM
+
+An upgrade (`upgrade.rs`) is a restore into a new directory, around what a VM that has started
+holds of its own. The VM is only read.
+
+- **The Data volume** stays block for block where it is. The new disk is a clone of the old one with
+  everything else punched out of it, and the main container is formed anew around the volume's
+  blocks, with the old container's UUID, the volume's slot, object ID and superblock, and a
+  transaction past the old one's. `apfs/src/keep.rs` finds the blocks: it walks the volume's object
+  map, extent-reference tree and snapshot metadata tree, and the count its superblock keeps must
+  agree.
+- **Its keybag** is one more block, which holds macOS's unlock record of each user with a secure
+  token. Neither the walk nor the superblock's count has it: only the container's keybag names it
+  (`apfs/src/keybag.rs`). An upgrade that left its block free lost the records to a log file in
+  macOS 27.3.1's first minutes **[measured]**.
+- **Every used block has an owner** known here, or nothing is written: the container's own
+  structures, its object map, the volumes, their superblocks and snapshots, the keybags, and the
+  blocks waiting to be freed add up to what the space manager marks used.
+- **Preboot's records** of the users, the login window, the network and the language are copied;
+  the rest of Preboot is the new macOS's.
+- **The ECID, NVRAM and the ean storage** are the VM's, but for the ean storage's `aptk`, the new
+  SFR manifest. The new LocalPolicies are signed for the policy nonces NVRAM has, so the first start
+  needs no change of them.
+
+There is no EACS: the Data volume is there. In its place Preboot gets
+`/<G>/var/db/.com.apple.templatemigration`, an XML plist with `MigrationMode` 0
+(`plan::migration_cookie`), which asks for macOS's own migration: the first start is in the boot
+mode `migration`, and BaseSystem's `migrationModeSwitcher` runs `templateMigrator`, which sets the
+Data volume's content aside, copies the new macOS's `/System/Library/Templates/Data` in its place
+and moves back what is the user's **[read from 27.3.1's code]**. A 26.6.2 VM's first start as 27.3.1
+did all that in the one boot, about 85 s without a display, removed the request, and left
+`/Library/Apple` the template's, byte for byte. Every user file outside `~/Library` was as before,
+by owner, mode, size and time, and so were the users, their passwords and secure tokens, an
+installed package and an app **[measured]**. Without the request `/Library/Apple`, `/private/etc`
+and the rest of the old macOS's template stay, and 27.3.1 says at the login that XProtect is
+damaged, as 26.6.2's is **[measured]**. SIP lets nothing in macOS write the file, so only an upgrade
+from outside can.
+
+Refused are an encrypted Data volume, one with snapshots, a disk whose
+guest was not shut down (its block 0 is not the newest checkpoint), and any volume role, feature,
+flag or keybag entry not known here.
+
 ## The ECID and the result
 
 The tool writes into the VM's directory `disk.img`, `aux.img`, `aux.img.trimmed`, and
 `machine-identifier.bin`: VZ's form, a binary plist `{ECID: n}`. The ECID is random unless one is
-given. Every ticket and policy is bound to it. It also writes `isc.pre-eacs`, `aux.pre-eacs` and
-`disk.pre-eacs`, which `finish_eacs` consumes.
+given. Every ticket and policy is bound to it. It also writes `isc.pre-eacs` and `aux.pre-eacs`,
+and where the file system makes clones `disk.pre-eacs`, which `finish_eacs` consumes.
 
 ## Reading the IPSW
 
 The IPSW is never unpacked to disk:
-- A stored zip member is read in place, at any offset.
-- A deflated member is streamed. Every member's CRC-32 is checked as it streams.
+- A stored zip member is read in place, at any offset, or streamed; a deflated one is streamed.
+  Every member's CRC-32 is checked as it streams ("Failure handling" has what is read in place).
 - An Apple Encrypted Archive (`*.dmg.aea`, from 15.x on) is decrypted segment by segment
-  (`aea.rs`). Its key comes from Apple's key service:
+  (`aea.rs`), and while reads move forward, up to four threads decode the segments after theirs
+  (`ahead.rs`). Its key comes from Apple's key service:
   1. The archive's auth data names `com.apple.wkms.fcs-key-url`. This is checked to be
      `https://wkms-public.apple.com/...`.
   2. That URL answers a P-256 private key in PEM.
@@ -469,24 +566,37 @@ Each image is read where it lies, as the disk is written: nothing is unpacked to
   14.6.1 **[measured]**; the copies kept for `finish_eacs`; APFS's metadata), and the auxiliary
   storage twice. Every file is written uncompressed, so this is more than a restore by
   Virtualization.framework takes, which compresses some (a 27.2.1 restore took 25.1 GiB from a
-  23.8 GiB IPSW **[measured]**). The disk is at least 32 GiB.
+  23.8 GiB IPSW **[measured]**). The disk is at least 32 GiB, and at most
+  2840 GiB: a larger main container has more chunk-info blocks than a space manager of one block
+  lists, and the writer forms one. macOS takes the writer's containers up to that size: disks of
+  128, 2048 and 2840 GiB, each with 2000 files and attached to a macOS 26.6.2 guest, passed
+  `fsck_apfs` as written, and again after macOS wrote 1 GiB and 3000 files to each and deleted
+  half of the 3000, and the 2000 files read back as written **[measured, TCG on an x86-64 Linux
+  host]**. At 128 and 2048 GiB what macOS wrote read back the same after a remount; at 2840 GiB
+  that was not run, nor was an `fsck_apfs` after the remount at any size. macOS 15.6.1 restored onto
+  a disk of 2840 GiB made its Data volume in its first boot and reached Setup Assistant, and did
+  again when it was started after a forced stop, with 19 GiB of the sparse disk in use **[measured
+  once, HVF on an M3 Max]**.
 - SIGINT or SIGTERM cancels a restore from the CLI, and the temporary files are removed. The
   restore stops between steps, and inside the containers' write, whose seal reads the whole
   system volume and whose copies write every file: the seal's read asks before each file and
   each 8 MiB of one, and each copy before each MiB, so the cancel ends the write within one of
   them. A second signal ends the process at once.
-- A member that fails its CRC, an image that fails its manifest digest, or an archive segment
-  that fails its HMAC or checksum stops the restore with what failed. A stored member read in
-  place, such as the system image, has its CRC-32 checked as it is read front to back: the read
-  that reaches its end fails if it is wrong.
+- A member that fails its CRC-32, or an archive segment that fails its HMAC or checksum, stops the
+  restore with what failed. A system image that is no archive (14.x's) is read in place out of
+  order, so it is read once whole for its CRC-32 before the disk is made. The CRC-32 is the
+  IPSW's own, so this finds damage, not an IPSW someone altered. The manifest's digests go into
+  the requests for the tickets, and no image is checked against them.
 - These also stop it with clear errors: TSS refusing (build not signed), the key service
   refusing, network errors after retries, a full disk, and an IPSW without a virtual Mac identity.
 
 ## Downloading IPSWs
 
-`reims-restore download latest` (and `reims-ctl create --ipsw latest`) downloads the current
-macOS's IPSW from Apple; `reims-restore list` lists it and those downloaded. Apple offers only
-its current release: another is restored from an IPSW the user has.
+`reims-ctl create --ipsw latest` downloads the IPSW of the newest macOS that reims-vgpu
+supports from Apple. An earlier release downloads by its version (15.6.1), by the first numbers
+of one for the newest that begins with them (15), or by its build (24G90), from the tool's own
+table ("The table of earlier releases"). reims-ctl's interface lists the current release, the
+table's and those downloaded. Any other release is restored from an IPSW the user has.
 
 Apple's sources, as **measured** on 2026-11-11 (macOS 27.0.1 host, 27.2.1 current):
 - `https://mesu.apple.com/assets/macos/com_apple_macOSIPSW/com_apple_macOSIPSW.xml`, the
@@ -501,17 +611,73 @@ Apple's sources, as **measured** on 2026-11-11 (macOS 27.0.1 host, 27.2.1 curren
 - Neither the iTunes version list (`s.mzstatic.com/version`) nor the software update catalogs
   list Mac IPSWs.
 
-So no Apple catalog names the IPSWs of earlier releases: their URLs on Apple's CDN hold a UUID
-and can't be derived, and the tool keeps no list of them. The owner's call (2026-11-11): the
-current release is downloaded, and any other comes from an IPSW the user has.
+So no Apple catalog names the IPSWs of earlier releases, and their URLs on Apple's CDN hold a
+UUID and can't be derived. The files stay there: every release for the virtual Mac from 14.0
+(23A344) to 27.3.1 (26C91), 46 builds, was still on the CDN, and TSS signed the boot ticket of
+each **[measured, 2026-12-22]**. TSS refused a build Apple never issued with status 94, for the
+boot, SFR and Cryptex1 tickets, and signed the LocalPolicy's manifest for it, whose request
+names no build **[measured]**.
+
+### The table of earlier releases
+
+`releases.rs` holds the earlier releases to download: each one's version, build, URL, size and
+SHA-1. The owner's call (2026-12-22): what Apple still offers, the tool offers. It replaces his
+call of 2026-11-11, by which only the current release was downloaded. The table is short on
+purpose, since an entry is a promise that the release installs: the last release of each major
+version from macOS 14 (14.6.1, 15.6.1, 26.6.2, and 27.3.1, the current one on 2026-12-22, which
+Apple's catalog drops as the next one comes), and 27.2.1, the release the restore's tickets and
+layout were checked against. No build of `ALWAYS_FAILS` is in it. At run time the tool talks
+to Apple alone.
+
+An entry goes in once each of these holds:
+- a restore of it by this tool has reached Setup Assistant;
+- the CDN answers its URL with the size in the entry, and the BuildManifest there, read by
+  ranges, gives its version and build;
+- TSS signs the four requests a restore makes, for a random ECID;
+- the whole file's SHA-1 is the entry's.
+
+All five entries hold these: each was restored on 2026-12-22, and its first boot made the Data
+volume, was finished, and went on to Setup Assistant's first page **[measured, an arm64 Mac under
+HVF with Ambrosia 0.1.4]**.
+
+As a new release replaces the current one in Apple's catalog, the one replaced is offered no more
+unless the table has it.
+
+A release the guest's display driver shows nothing on is refused before its download, and a restore
+of its IPSW before anything is written, with one to install instead (`releases::check_display`):
+macOS's display class changes between releases, and the driver takes only the sizes
+`guest/kext/src/RgfxLegacySwapLayout.hpp` lists. `releases::DISPLAY_CLASSES` holds the class's size
+in each arm64 macOS whose IPSW Apple serves, read from its kernelcache **[measured]**, and
+`releases::DRIVEN` the driver's sizes, which a test holds to that header. A release newer than the
+last one read is refused too. One in neither goes on, and the user is told first that nobody tried
+it.
+
+`catalog::offered` puts the catalog's releases and the table's together, one in both once, and
+`catalog::pick` chooses by name among them and the IPSWs on disk. `latest` is the newest of them
+that the guest's display driver is known to show (`releases::works`), so a release Apple brings out
+stops no create: until this tool knows it, `latest` goes on taking the one before, and says in one
+line that a newer one is out. Asked for by its version, the newer one is refused as above. Where
+Apple's catalog can't be read, `latest` is the newest IPSW on disk that works, else the table's
+newest.
+
+Before a download, `signed.rs` asks Apple whether the release can still be installed: it reads
+the BuildManifest from the CDN by ranged requests and asks TSS for the boot, SFR and Cryptex1
+tickets of a random ECID. A refusal of the build (status 94 or 69) ends the create before any of
+the IPSW is fetched, and names the table's releases TSS does sign, which it asks for each. Every
+other failure (TSS or the CDN out of reach, another status, no answer within a minute) is not a
+refusal: the download goes on with a note, and the restore asks again. A restore whose tickets
+TSS refuses says the same.
+
+### The download
 
 A download (`download.rs`) goes into `<name>.part` in its directory and only ever appends to
 it: it learns the file's length first (a request for its first byte), checks the space the
 rest takes, continues a part by a ranged request, and starts over by unlinking the part and
 making a new one, never by truncating or rewriting a file in place. A part as long as the file
-is only hashed. The whole file's SHA-1 is checked against the catalog's before it is renamed to
-Apple's name, so the name never holds a file that isn't whole and checked; one that doesn't
-match is removed. Each download holds a lock (`.<name>.lock`), so one runs at a time, looks
+is only hashed. A file of another length than the table's is refused before any of it is
+fetched. The whole file's SHA-1 is checked against the catalog's or the table's before it is
+renamed to Apple's name, so the name never holds a file that isn't whole and checked; one that
+doesn't match is removed. Each download holds a lock (`.<name>.lock`), so one runs at a time, looks
 for the finished file again once it holds it, and removes it after the rename. A cancel (Ctrl-C
 or SIGTERM, which reims-ctl's and the CLI's handlers turn into the cancel flag) ends the
 download within a tenth of a second, however long a request or a body stalls, since each runs

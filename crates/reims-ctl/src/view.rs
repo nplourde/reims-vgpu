@@ -9,7 +9,7 @@
 //!   removed when it ends, or by the next viewer where it was killed (`FrameDir`). For it,
 //!   reims-graphics-pci reads back what its display shows from the library at each of the
 //!   console's updates (vendor/qemu hw/display/reims-graphics-pci.c,
-//!   `rvg_graphics_device_read_display`).
+//!   `rvg_graphics_device_display_frame_at`).
 //! - Input is `input-send-event`: the USB tablet's absolute position and buttons, and the USB
 //!   keyboard's keys (keys.rs).
 //!
@@ -33,14 +33,15 @@
 //! Four threads: input (terminal events to QMP's), QMP (input out, frames in), the encoder
 //! (encode.rs), and this one, which alone writes to the terminal.
 
-mod encode;
-mod keys;
+pub(crate) mod encode;
+pub(crate) mod keys;
 mod term;
 
 pub use term::Protocol;
 
 use crate::qmp::Qmp;
 use crate::runtime;
+use crate::screen::{FrameDir, KEYS_PER_SEC, Target, exchange, send_input, take_batch};
 use crate::vm::Vm;
 use anyhow::{Context, Result, bail};
 use encode::{Encoded, Frame, Payload, Place};
@@ -58,10 +59,9 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
-use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::{IsTerminal, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -87,24 +87,17 @@ impl Default for Options {
 /// their cells by the terminal, so only the ratio matters to them.
 const ASSUMED_CELL: (u16, u16) = (8, 16);
 
-/// Scancodes the guest's keyboard may have queued, of QEMU's 16.
-const KEY_QUEUE: f64 = 12.0;
-/// Scancodes the guest takes from the queue a second, at most.
-const KEYS_PER_SEC: f64 = 100.0;
-
 /// Shows `vm`'s display until Control-] or the VM stops; what to tell the user after, if
 /// anything.
 pub fn run(vm: &Vm, opts: &Options) -> Result<Option<String>> {
     let name = vm.name().to_string();
-    if runtime::pid(vm).is_none() {
-        bail!("{name} is not running: reims-ctl start {name}");
-    }
+    runtime::refuse_silent(vm)?;
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         bail!("reims-ctl view draws in a terminal: run it in one");
     }
-    let target = Target::for_vm(vm);
+    let target = Target::of(vm, 0);
     let dir = FrameDir::new()?;
-    let file = dir.0.join("frame.ppm");
+    let file = dir.frame();
     // A screendump before the terminal is taken, so that what stops one shows plainly.
     Qmp::connect(&target.socket, Duration::from_secs(5))
         .and_then(|mut q| q.execute("screendump", Some(target.screendump(&file))))
@@ -190,88 +183,6 @@ pub fn run(vm: &Vm, opts: &Options) -> Result<Option<String>> {
     result
 }
 
-/// Where QMP finds the display.
-struct Target {
-    socket: PathBuf,
-    /// The display device's id: qemu.rs gives reims-graphics-pci or vmware-svga the id gfx.
-    device: &'static str,
-}
-
-impl Target {
-    fn for_vm(vm: &Vm) -> Target {
-        Target {
-            socket: vm.qmp_socket(),
-            device: "gfx",
-        }
-    }
-
-    fn with_device(&self, mut v: Value) -> Value {
-        v["device"] = json!(self.device);
-        v["head"] = json!(0);
-        v
-    }
-
-    fn screendump(&self, file: &Path) -> Value {
-        self.with_device(json!({ "filename": file, "format": "ppm" }))
-    }
-}
-
-/// The directory QEMU writes frames into, removed when the viewer ends. A viewer that a signal
-/// ended (killed, or its terminal closed) leaves its directory, a frame of up to some MB, in
-/// memory where it is under `/dev/shm`; the next viewer removes it ([`sweep_frame_dirs`]).
-struct FrameDir(PathBuf);
-
-impl FrameDir {
-    fn new() -> Result<FrameDir> {
-        let base = std::env::var_os("XDG_RUNTIME_DIR")
-            .map(PathBuf::from)
-            .filter(|p| p.is_dir())
-            .or_else(|| Some(PathBuf::from("/dev/shm")).filter(|p| p.is_dir()))
-            .unwrap_or_else(std::env::temp_dir);
-        sweep_frame_dirs(&base);
-        let dir = base.join(format!("{FRAME_DIR_PREFIX}{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        crate::os::create_private_dir(&dir).with_context(|| format!("create {}", dir.display()))?;
-        Ok(FrameDir(dir))
-    }
-}
-
-impl Drop for FrameDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// A frame directory's name, before its viewer's pid.
-const FRAME_DIR_PREFIX: &str = "reims-ctl-view-";
-
-/// Removes the frame directories in `base` that viewers which no longer run left: those of this
-/// user's named for a pid no process has. A running viewer's stays, as does any other entry.
-fn sweep_frame_dirs(base: &Path) {
-    let Ok(entries) = std::fs::read_dir(base) else {
-        return;
-    };
-    for e in entries.flatten() {
-        let pid = e.file_name().to_str().and_then(|n| {
-            n.strip_prefix(FRAME_DIR_PREFIX)
-                .and_then(|p| p.parse::<i32>().ok())
-        });
-        let Some(pid) = pid.filter(|p| *p > 0) else {
-            continue;
-        };
-        // The entry itself, not what a link names.
-        if !e
-            .metadata()
-            .is_ok_and(|m| m.is_dir() && crate::os::owned_by_me(&m))
-        {
-            continue;
-        }
-        if crate::os::gone(pid) {
-            let _ = std::fs::remove_dir_all(e.path());
-        }
-    }
-}
-
 /// The terminal while the viewer has it: ratatui's (raw, the alternate screen), and the modes
 /// the viewer turns on, which it turns off again however it ends.
 struct TermGuard {
@@ -353,7 +264,7 @@ impl Drop for TermGuard {
         let _ = out.flush();
         // Reports that came in before the terminal stopped sending them go unread.
         crate::os::flush_input();
-        ratatui::restore();
+        crate::os::restore_terminal();
     }
 }
 
@@ -442,6 +353,10 @@ fn main_loop(
     let mut pending: Option<Vec<u8>> = None;
     let mut tick = Instant::now();
     loop {
+        // The interface that shows it ends, as its terminal closed.
+        if crate::os::closed() {
+            return Ok(None);
+        }
         if dirty {
             let s = sh.screen();
             terminal.draw(|f| draw(f, v, &s))?;
@@ -860,50 +775,6 @@ fn queue(pending: &mut VecDeque<Vec<Ev>>, g: Vec<Ev>) {
     }
 }
 
-/// The next `input-send-event`'s events, from the front of `pending`: as many groups as the
-/// keyboard's queue takes on top of the `queued` scancodes, which they add to, up to and with
-/// the first that presses or releases a button.
-fn take_batch(pending: &mut VecDeque<Vec<Ev>>, queued: &mut f64) -> Vec<Ev> {
-    let mut batch = Vec::new();
-    while let Some(g) = pending.front() {
-        let k = f64::from(g.iter().map(|e| e.slots()).sum::<u32>());
-        // A tap with every modifier (14) goes alone into an empty queue.
-        if *queued + k > KEY_QUEUE && *queued > 0.0 {
-            break;
-        }
-        *queued += k;
-        let g = pending.pop_front().unwrap();
-        let click = g.iter().any(|e| e.is_click());
-        batch.extend(g);
-        if click {
-            break;
-        }
-    }
-    batch
-}
-
-/// Runs `command` on the VM's QMP socket in an exchange of its own: connected for it alone, and
-/// closed once QEMU answers. QEMU serves the socket one client at a time (qmp.rs), so a
-/// connection the viewer kept between its exchanges would keep every other client out while it
-/// views: a report's ask for the counts, a stop's keys and power button, a resume, a USB
-/// device's attach, the interface's probe for a pause.
-fn exchange(t: &Target, command: &str, arguments: Value) -> Result<Value> {
-    Qmp::connect(&t.socket, Duration::from_secs(5))?.execute(command, Some(arguments))
-}
-
-fn send_input(t: &Target, evs: Vec<Ev>) -> Result<()> {
-    let mut events = Vec::new();
-    for e in evs {
-        e.json(&mut events);
-    }
-    exchange(
-        t,
-        "input-send-event",
-        t.with_device(json!({ "events": events })),
-    )
-    .map(drop)
-}
-
 fn qmp_thread(c: Capture) {
     let mut pending: VecDeque<Vec<Ev>> = VecDeque::new();
     // Scancodes the guest has yet to take from its queue, by estimate.
@@ -1053,58 +924,15 @@ fn encoder_thread(sh: Arc<Shared>, proto: Protocol, rx: Receiver<Option<Frame>>,
 mod tests {
     use super::*;
 
-    /// The next viewer removes the frame directory a killed one left, and keeps a running
-    /// viewer's and every other entry
-    #[test]
-    fn a_killed_viewers_frame_dir_is_removed_by_the_next() {
-        let base = std::env::temp_dir().join(format!("reims-ctl-sweep-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&base).unwrap();
-        let mut ended = std::process::Command::new("true").spawn().unwrap();
-        ended.wait().unwrap();
-        let dir = |name: String| {
-            let d = base.join(name);
-            std::fs::create_dir(&d).unwrap();
-            std::fs::write(d.join("frame.ppm"), "P6").unwrap();
-            d
-        };
-        let killed = dir(format!("{FRAME_DIR_PREFIX}{}", ended.id()));
-        let running = dir(format!("{FRAME_DIR_PREFIX}{}", std::process::id()));
-        let others = [
-            dir(format!("{FRAME_DIR_PREFIX}x")),
-            dir(format!("{FRAME_DIR_PREFIX}0")),
-            dir(format!("{FRAME_DIR_PREFIX}-1")),
-            dir("reims-ctl-qmp".into()),
-        ];
-        sweep_frame_dirs(&base);
-        let left = (
-            killed.exists(),
-            running.exists(),
-            others.iter().all(|d| d.exists()),
-        );
-        let _ = std::fs::remove_dir_all(&base);
-        assert_eq!(left, (false, true, true), "(killed, running, others)");
-    }
-
     /// The viewer holds the VM's QMP socket, which QEMU serves one client at a time (qmp.rs),
     /// only for each of its exchanges: a report's ask for the counts, a stop's keys and power
     /// button, and the interface's probes get in between them, while the viewer sends input
     /// as its last frame is still being drawn too.
     #[test]
     fn the_viewer_leaves_qmp_to_others_between_its_exchanges() {
-        use std::io::BufRead;
         let dir = crate::testenv::SocketDir::new("view-qmp");
         let sock = dir.0.join("qmp.sock");
-        let listener = crate::os::UnixListener::bind(&sock).unwrap();
-        std::thread::spawn(move || {
-            for mut conn in listener.incoming().map_while(Result::ok) {
-                let _ = conn.write_all(b"{\"QMP\": {}}\n");
-                let reader = std::io::BufReader::new(conn.try_clone().unwrap());
-                for _ in reader.lines().map_while(Result::ok) {
-                    let _ = conn.write_all(b"{\"return\": {}}\n");
-                }
-            }
-        });
+        crate::testenv::one_client_qmp(&sock);
         let sh = Arc::new(Shared {
             stop: AtomicBool::new(false),
             // The frame captured last is still being drawn.
@@ -1128,6 +956,7 @@ mod tests {
             target: Target {
                 socket: sock.clone(),
                 device: "gfx",
+                head: 0,
             },
             file: dir.0.join("frame.ppm"),
             vm: Vm {
@@ -1201,29 +1030,6 @@ mod tests {
                 vec![Ev::Abs(4, 4)]
             ]
         );
-    }
-
-    #[test]
-    fn a_click_ends_its_batch_and_keys_fill_the_queue() {
-        let press = vec![Ev::Abs(5, 5), Ev::Btn("left", true)];
-        let release = vec![Ev::Abs(5, 5), Ev::Btn("left", false)];
-        let mut q = VecDeque::from(vec![press.clone(), release.clone(), vec![Ev::Abs(6, 6)]]);
-        let mut queued = 0.0;
-        assert_eq!(take_batch(&mut q, &mut queued), press);
-        assert_eq!(take_batch(&mut q, &mut queued), release);
-        assert_eq!(take_batch(&mut q, &mut queued), vec![Ev::Abs(6, 6)]);
-        assert_eq!(queued, 0.0);
-        // Two Cmd taps of 6 scancodes fill the 12; the third waits.
-        let cmd_z = keys::tap(Mods::CMD, "z");
-        let mut q = VecDeque::from(vec![cmd_z.clone(), cmd_z.clone(), cmd_z.clone()]);
-        assert_eq!(take_batch(&mut q, &mut queued).len(), 8);
-        assert_eq!((queued, q.len()), (12.0, 1));
-        assert!(take_batch(&mut q, &mut queued).is_empty());
-        // A tap bigger than the allowance goes once the queue is empty.
-        let all = keys::tap(Mods::CMD | Mods::OPT | Mods::CTRL | Mods::SHIFT, "left");
-        let mut q = VecDeque::from(vec![all.clone()]);
-        queued = 0.0;
-        assert_eq!(take_batch(&mut q, &mut queued), all);
     }
 
     #[test]

@@ -48,6 +48,20 @@ struct Set {
     /// again with after a pause.
     duration: u16,
     events: u8,
+    /// The random address it has on R.
+    address: Address,
+}
+
+/// The random address one of R's sets has.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Address {
+    /// None its stack gave it: its stack's LE random address goes on it as it is enabled.
+    #[default]
+    Unset,
+    /// The guest's identity, for an own address type that names the public address.
+    Identity,
+    /// Its stack's, by LE Set Advertising Set Random Address.
+    Given,
 }
 
 /// Each stack's sets, by its own handle, onto R's, with whether R advertises on each.
@@ -159,6 +173,19 @@ impl Sets {
         }
     }
 
+    /// The address R's set `r` has.
+    pub fn address(&self, r: u8) -> Address {
+        let set = self.map.iter().find(|(_, s)| s.r == r);
+        set.map(|(_, s)| s.address).unwrap_or_default()
+    }
+
+    /// R's set `r` has `address`.
+    pub fn set_address(&mut self, r: u8, address: Address) {
+        if let Some(s) = self.by_r(r) {
+            s.address = address;
+        }
+    }
+
     /// R's sets R advertises on: all of them, or (`filtered`) those using the filter accept
     /// list.
     pub fn on_r(&self, filtered: bool) -> Vec<u8> {
@@ -247,6 +274,11 @@ pub fn onto_r(sets: &mut Sets, stack: Stack, share: u8, c: &Command) -> Onto {
         0x2039 => {
             let enable = u8_at(&c.params, 0);
             let count = u8_at(&c.params, 1);
+            // A set not named whole would read as one with the handle 0.
+            let named = usize::from(count).saturating_mul(4).saturating_add(2);
+            if c.params.len() != named {
+                return Onto::Answer(INVALID);
+            }
             if count == 0 && enable == 0 {
                 let mine = sets.of(stack);
                 if mine.is_empty() {

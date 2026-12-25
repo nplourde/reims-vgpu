@@ -2,14 +2,15 @@
 # repository root.
 #
 #   make        the library as a plain library (cargo xtask dist) in its dist
-#               tree, target/dist-vulkan: libreims_vgpu.a and the shared
-#               library (.so on Linux, .dylib on a Mac, over MoltenVK), with
-#               reims_vgpu.h and reims-vgpu.pc
+#               tree, target/dist-vulkan: libreims_vgpu.a, reims_vgpu.h and
+#               reims-vgpu.pc
 #   make qemu   the library as a plain library (cargo xtask dist), then
 #               vendor/qemu's qemu-system-x86_64 with reims-graphics-pci on
 #               its C API, linked statically through pkg-config, in
 #               build/qemu (docs/qemu.md), with a copy of the dist tree's
-#               stage helper, reims-vgpu-compile, beside it
+#               stage helper, reims-vgpu-compile, beside it, and on Linux
+#               of the Bluetooth sharing and AirDrop services' programs,
+#               reims-vgpu-bt-arbiter and reims-vgpu-awdl-radio
 #   make vulkan-links
 #               on a Mac, links in build/lib to Homebrew's Vulkan loader and
 #               Mesa's KosmicKrisp driver, which the library's rt platform
@@ -17,17 +18,12 @@
 #               beside it (make qemu makes them too); nothing elsewhere
 #   make check-ctl
 #               reims-ctl's checks (AGENTS.md, "Checking a change") in each
-#               of its two workspaces, crates/reims-ctl and crates/reims-restore
+#               of its three workspaces, crates/reims-ctl, crates/reims-ctl-gui
+#               and crates/reims-restore
 #               (with reims-apfs), which cargo xtask check reaches neither of:
-#               rustfmt, clippy, clippy for x86-64 Windows and the tests; it
-#               stops where x86_64-w64-mingw32-gcc is not on the PATH
-#   make codes  write docs/degradation-codes.md, the register of every
-#               degradation code, from the library's sources (cargo xtask codes)
-#   make codes-check
-#               fail when the committed register differs from the one the
-#               sources give, or a count names its code in a shape the scanner
-#               does not read (cargo xtask codes --check, which cargo xtask
-#               check runs too)
+#               rustfmt, clippy and rustdoc, both for x86-64 Windows too, and
+#               the tests; it stops where x86_64-w64-mingw32-gcc is not on the
+#               PATH
 #   make clean  remove build/, QEMU's build included
 #
 # QEMU_CONFIGURE adds options to QEMU's configure and runs it again.
@@ -50,8 +46,12 @@ RUST_DIST := $(RUST_TARGET)/dist-vulkan
 # from beside the process's executable
 # (crates/reims-vgpu-vulkan/src/rt_platform/stage.rs).
 HELPER := reims-vgpu-compile$(if $(filter Windows_NT,$(OS)),.exe)
+# The Bluetooth sharing and AirDrop services' programs, which reims-ctl installs
+# the services from (crates/reims-ctl/src/bluetooth_sharing.rs): a Linux dist
+# tree has them.
+SERVICES := $(if $(filter Linux,$(shell uname -s)),reims-vgpu-bt-arbiter reims-vgpu-awdl-radio)
 
-.PHONY: all qemu vulkan-links check-ctl codes codes-check clean
+.PHONY: all qemu vulkan-links check-ctl clean
 
 all:
 	CARGO_TARGET_DIR="$(RUST_TARGET)" cargo xtask dist
@@ -64,9 +64,7 @@ vendor/qemu/configure:
 # binary records no path to the library; reims-graphics-pci calls its C API
 # (reims_vgpu.h). Configure runs once, out of tree, and again whenever
 # QEMU_CONFIGURE is set or config.status was made from another source or with
-# another PKG_CONFIG_PATH, or names an option vendor/qemu's configure no longer
-# takes (--enable-pvg, --apple-gfx-backend, --pvg-framework) or the
-# aarch64-softmmu target an earlier make qemu built. It also runs again when
+# another PKG_CONFIG_PATH. It also runs again when
 # reims-vgpu.pc differs from the one it last read: meson keeps the package's
 # flags from configure, so a framework the library came to need (its
 # Libs.private) would otherwise be missing from QEMU's link. And it runs again
@@ -99,7 +97,6 @@ qemu: all vendor/qemu/configure vulkan-links
 	@if [ ! -f "$(QEMU_BUILD)/build.ninja" ] || [ -n "$(QEMU_CONFIGURE)" ] \
 			|| ! grep -qF -- "exec '$(QEMU_SRC)/configure'" "$(QEMU_BUILD)/config.status" 2>/dev/null \
 			|| ! grep -qxF -- "PKG_CONFIG_PATH='$(QEMU_PKG_CONFIG)'" "$(QEMU_BUILD)/config.status" \
-			|| grep -qE -- "'--(enable-pvg|apple-gfx-backend=|pvg-framework=|target-list=aarch64-softmmu)" "$(QEMU_BUILD)/config.status" \
 			|| ! cmp -s "$(QEMU_PKG_CONFIG)/reims-vgpu.pc" "$(QEMU_PC_READ)" \
 			|| [ -n "$$(cd "$(QEMU_SRC)" && find $(QEMU_CONFIGURE_INPUTS) -newer "$(QEMU_BUILD)/config-host.mak" 2>/dev/null)" ]; then \
 		cd "$(QEMU_BUILD)" && PKG_CONFIG_PATH="$(QEMU_PKG_CONFIG)" "$(QEMU_SRC)/configure" \
@@ -110,6 +107,7 @@ qemu: all vendor/qemu/configure vulkan-links
 	@git -C "$(QEMU_SRC)" rev-parse HEAD >"$(QEMU_BUILD)/qemu-source" 2>/dev/null || rm -f "$(QEMU_BUILD)/qemu-source"
 	ninja -C "$(QEMU_BUILD)" $(filter-out -j,$(filter -j%,$(MAKEFLAGS))) qemu-system-x86_64
 	cp -p "$(RUST_DIST)/bin/$(HELPER)" "$(QEMU_BUILD)/$(HELPER)"
+	$(if $(SERVICES),cp -p $(SERVICES:%="$(RUST_DIST)/bin/%") "$(QEMU_BUILD)/")
 
 # On a Mac, the library's rt platform loads the Vulkan loader and Mesa's
 # KosmicKrisp driver only from beside the process's executable or from ../lib
@@ -136,19 +134,24 @@ vulkan-links:
 	done
 
 # reims-ctl's checks, run in each of its workspaces by --manifest-path, never
-# through the library's xtask: reims-ctl and reims-restore are workspaces of
-# their own, so they build without the metal2vulkan the library's workspace
-# fetches. The cheapest step first, and the first failure stops it. clippy for
+# through the library's xtask: reims-ctl, reims-ctl-gui and reims-restore are
+# workspaces of their own, so they build without the metal2vulkan the
+# library's workspace fetches. The cheapest step first, and the first failure stops it. clippy for
 # x86_64-pc-windows-gnullvm, the Windows build, is the one check on the Mac or
-# Linux that sees a break of it (docs/lessons.md): its build scripts compile
+# Linux that sees a break of it, as a dependency written for Unix alone
+# makes: its build scripts compile
 # C for Windows (ring's, under ureq's rustls) with MinGW's gcc and ar, which
 # a Mac has from Homebrew's mingw-w64. Where they are missing it says so and
-# stops, before any step runs. On Windows, where reims-ctl builds for that
+# stops, before any step runs. It adds the target to the toolchain, which
+# lists none (rust-toolchain.toml). On Windows, where reims-ctl builds for that
 # target natively (MSYS2's CLANG64), the host's clippy is that check, and it
-# says so in place of a second run.
-CTL_WORKSPACES := crates/reims-ctl crates/reims-restore
+# says so in place of a second run. rustdoc runs for the same two targets, its
+# warnings denied, private items and every feature in: a link in a doc to an
+# item that only some hosts build breaks on the others alone.
+CTL_WORKSPACES := crates/reims-ctl crates/reims-ctl-gui crates/reims-restore
 CTL_WINDOWS := x86_64-pc-windows-gnullvm
 CTL_MINGW := x86_64-w64-mingw32
+CTL_DOC := --workspace --no-deps --document-private-items --all-features
 
 check-ctl:
 ifneq ($(OS),Windows_NT)
@@ -166,11 +169,23 @@ endif
 	done
 ifeq ($(OS),Windows_NT)
 	@echo "check-ctl: clippy for $(CTL_WINDOWS): the clippy above, this host's"
+	@for w in $(CTL_WORKSPACES); do \
+		echo "check-ctl: rustdoc in $$w"; \
+		RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path $$w/Cargo.toml $(CTL_DOC) || exit 1; \
+	done
 else
+	rustup target add $(CTL_WINDOWS)
 	@for w in $(CTL_WORKSPACES); do \
 		echo "check-ctl: clippy for $(CTL_WINDOWS) in $$w"; \
 		CC_x86_64_pc_windows_gnullvm=$(CTL_MINGW)-gcc AR_x86_64_pc_windows_gnullvm=$(CTL_MINGW)-ar \
 			cargo clippy --manifest-path $$w/Cargo.toml --workspace --all-targets --target $(CTL_WINDOWS) -- -D warnings || exit 1; \
+	done
+	@for w in $(CTL_WORKSPACES); do \
+		echo "check-ctl: rustdoc in $$w"; \
+		RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path $$w/Cargo.toml $(CTL_DOC) || exit 1; \
+		echo "check-ctl: rustdoc for $(CTL_WINDOWS) in $$w"; \
+		CC_x86_64_pc_windows_gnullvm=$(CTL_MINGW)-gcc AR_x86_64_pc_windows_gnullvm=$(CTL_MINGW)-ar RUSTDOCFLAGS="-D warnings" \
+			cargo doc --manifest-path $$w/Cargo.toml $(CTL_DOC) --target $(CTL_WINDOWS) || exit 1; \
 	done
 endif
 	@for w in $(CTL_WORKSPACES); do \
@@ -178,12 +193,6 @@ endif
 		cargo test --manifest-path $$w/Cargo.toml --workspace || exit 1; \
 	done
 	@echo "check-ctl: ok"
-
-codes:
-	cargo xtask codes
-
-codes-check:
-	cargo xtask codes --check
 
 clean:
 	rm -rf "$(BUILD_DIR)"

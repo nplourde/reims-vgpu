@@ -1,0 +1,632 @@
+//! The desktop session, on hosts and VMs made for each test.
+
+use super::*;
+use crate::testenv::Env;
+
+/// Every field's help, and every question and line this names, without a key of the terminal
+/// interface.
+#[test]
+fn a_window_names_no_key_of_the_terminal() {
+    for (keyed, said) in [
+        (
+            "Stop (x) asks the guest to shut down first.",
+            "Stop asks the guest to shut down first.",
+        ),
+        (
+            "take a snapshot first (t). The",
+            "take a snapshot first. The",
+        ),
+        ("an IPSW (Tab completes), such as", "an IPSW, such as"),
+        ("tahoe is not running: s starts it", "tahoe is not running"),
+        ("only power off (K) pulls", "only power off pulls"),
+        (
+            "Online (about 1 GB) or (a) one",
+            "Online (about 1 GB) or one",
+        ),
+        (
+            "this host has 8 cores (16 threads).",
+            "this computer has 8 cores (16 threads).",
+        ),
+        (
+            "mac: running (pid 471); its window is open",
+            "mac is running; its window is open",
+        ),
+        ("mac already runs (pid 471)", "mac already runs"),
+        (
+            "close programs, or give the VM less with reims-ctl set my.mac --memory SIZE",
+            "close programs, or give the VM less in its settings",
+        ),
+        (
+            "To get the picture back, run reims-ctl stop mac, then start it again.",
+            "To get the picture back, shut it down, then start it again.",
+        ),
+        (
+            "which can show the window: `reims-ctl set mac --gpu 2` gives the VM that GPU",
+            "which can show the window: choose it in its settings",
+        ),
+        (
+            "with reims-ctl set mac; and --memory SIZE",
+            "with reims-ctl set mac; and --memory SIZE",
+        ),
+        ("(x) at the start", "(x) at the start"),
+        ("ends in (", "ends in ("),
+    ] {
+        assert_eq!(plain(keyed), said);
+    }
+}
+
+fn session(host: Host) -> (Desk, Receiver<Event>) {
+    let (tx, rx) = channel();
+    let mut app = App::with(host);
+    app.reload().unwrap();
+    app.gpus = Some(Vec::new());
+    app.macos_versions = Some(Ok(vec![reims_util::Version {
+        name: "macOS Tahoe 26".into(),
+        slug: "tahoe".into(),
+    }]));
+    app.ipsw_catalog = Some(Ok(Vec::new()));
+    (Desk::new(app, tx), rx)
+}
+
+fn linux() -> Host {
+    Host {
+        os: Os::Linux,
+        arch: crate::host::Arch::X86_64,
+    }
+}
+
+/// Whether `s` names a key of the terminal interface in a way [`plain`] does not know.
+fn keyed(s: &str) -> bool {
+    let words: Vec<&str> = s.split_whitespace().collect();
+    let verb = [
+        "starts", "resumes", "powers", "lists", "makes", "shows", "changes", "takes",
+    ];
+    s.contains("Tab completes")
+        || s.contains("Esc ")
+        || words.windows(2).any(|w| {
+            let key = w[0].trim_start_matches('(');
+            key.len() == 1
+                && key != "A"
+                && key != "a"
+                && key.as_bytes()[0].is_ascii_alphabetic()
+                && verb.contains(&w[1])
+        })
+        || words.iter().any(|w| {
+            let w = w.trim_end_matches(['.', ',', ';', ':']);
+            w.len() == 3 && w.starts_with('(') && w.ends_with(')')
+        })
+}
+
+/// The create form of each kind, and what it asks, filled in and submitted wrongly: the error
+/// shows in the same form, which stays as it was filled in.
+#[test]
+fn a_form_opens_takes_its_values_and_says_what_is_wrong() {
+    let _env = Env::new("desktop-form");
+    let (mut desk, _rx) = session(linux());
+    for kind in ["q35-x86_64", "vmapple-arm64"] {
+        desk.event(
+            Event::Ask(Ask::Create(kind)),
+            &mut (Box::new(|_| {}) as Sink),
+        );
+        let Some(Dialog::Form {
+            id, purpose, form, ..
+        }) = desk.board().dialog
+        else {
+            panic!("no form: {:?}", desk.board());
+        };
+        assert_eq!(purpose, Purpose::Create(kind));
+        for f in &form.fields {
+            assert!(!keyed(&f.help), "{}: {}", f.key, f.help);
+        }
+        let mut form = *form;
+        form.set_text("name", "not a name");
+        form.set_text("cpus", "3");
+        desk.event(
+            Event::Ask(Ask::Submit(form)),
+            &mut (Box::new(|_| {}) as Sink),
+        );
+        let Some(Dialog::Form {
+            id: again,
+            form,
+            error,
+            busy,
+            ..
+        }) = desk.board().dialog
+        else {
+            panic!("no form: {:?}", desk.board());
+        };
+        assert_eq!((again, busy), (id, None));
+        assert!(error.is_some());
+        assert_eq!(form.text("cpus"), "3");
+        desk.event(Event::Ask(Ask::Close), &mut (Box::new(|_| {}) as Sink));
+        assert_eq!(desk.board().dialog, None);
+    }
+}
+
+/// Where nothing runs and there is no VM, the thread sleeps until something happens; a window
+/// without the focus has the VMs read only while one runs.
+#[test]
+fn nothing_wakes_the_thread_where_nothing_happens() {
+    let _env = Env::new("desktop-idle");
+    let (mut desk, _rx) = session(linux());
+    assert_eq!(desk.reads_after(), None);
+    desk.app.activity.insert("tahoe".into(), "creating".into());
+    assert!(desk.reads_after().unwrap() <= Duration::from_secs(1));
+    let mut none = Box::new(|_| {}) as Sink;
+    desk.event(Event::Ask(Ask::Focus(false)), &mut none);
+    let every = desk.reads_after().unwrap();
+    assert!(every > Duration::from_secs(3), "{every:?}");
+    desk.app.activity.clear();
+    assert_eq!(desk.reads_after(), None);
+}
+
+/// A VM being made is in the list, with its step, before its settings are.
+#[test]
+fn a_vm_being_made_shows_its_step() {
+    let _env = Env::new("desktop-making");
+    let (mut desk, _rx) = session(linux());
+    desk.app
+        .activity
+        .insert("tahoe".into(), "macOS: 41% of 1.1 GB".into());
+    desk.app.say("tahoe: macOS: 41% of 1.1 GB", Level::Info);
+    let board = desk.board();
+    assert_eq!(board.vms.len(), 1);
+    assert!(board.vms[0].making);
+    assert_eq!(board.vms[0].word, "macOS: 41% of 1.1 GB");
+    // Its card says it: the status line does not say it again.
+    assert_eq!(board.status, None);
+}
+
+#[test]
+fn a_question_says_which_answer_loses_something() {
+    let _env = Env::new("desktop-question");
+    let (mut desk, _rx) = session(linux());
+    desk.app.overlay = Some(Overlay::Confirm {
+        title: "Delete tahoe?".into(),
+        body: "Stop (x) first.".into(),
+        options: vec![
+            ("Cancel", Action::None),
+            (
+                "Delete it and its files",
+                Action::Delete {
+                    vm: "tahoe".into(),
+                    keep_files: false,
+                },
+            ),
+        ],
+        choice: 0,
+    });
+    let Some(Dialog::Question {
+        title,
+        body,
+        answers,
+    }) = desk.board().dialog
+    else {
+        panic!("no question");
+    };
+    assert_eq!(body, "Stop first.");
+    assert!(answers[0].cancels && !answers[0].grave);
+    assert!(answers[1].grave && !answers[1].cancels);
+    // One given to another question, which was there until just now, answers nothing.
+    told(&mut desk, Event::Ask(Ask::Answer("Another?".into(), 1)));
+    assert!(desk.board().dialog.is_some());
+    told(&mut desk, Event::Ask(Ask::Answer(title, 0)));
+    assert_eq!(desk.board().dialog, None);
+}
+
+/// A VM whose folder was deleted by hand shows as missing, with what to do, and is taken off the
+/// list by an answer that loses nothing.
+#[test]
+fn a_vm_whose_folder_is_gone_is_taken_off_the_list() {
+    let env = Env::new("desktop-missing");
+    let mut reg = Registry::default();
+    reg.add("tahoe", &env.root.join("tahoe")).unwrap();
+    reg.save().unwrap();
+    let (mut desk, _rx) = session(linux());
+    let board = desk.board();
+    let card = &board.vms[0];
+    assert_eq!((card.look, card.word.as_str()), (Look::Broken, "missing"));
+    assert_eq!(
+        card.menu,
+        [(VmCommand::Delete, "Take off the list…".to_string())]
+    );
+    let more = card.more.as_ref().unwrap();
+    assert!(more.state.contains("is not there"), "{}", more.state);
+    assert_eq!(more.problems, [Problem::from(MISSING)]);
+
+    let ask = Ask::Vm("tahoe".into(), VmCommand::Delete);
+    told(&mut desk, Event::Ask(ask));
+    let Some(Dialog::Question { title, answers, .. }) = desk.board().dialog else {
+        panic!("no question");
+    };
+    assert!(answers.len() == 2 && !answers[1].grave);
+    told(&mut desk, Event::Ask(Ask::Answer(title, 1)));
+    let board = desk.board();
+    assert!(board.vms.is_empty());
+    let (said, _) = board.status.unwrap();
+    assert!(said.starts_with("tahoe is off the list"), "{said}");
+    assert!(Registry::load().unwrap().vms.is_empty());
+}
+
+#[test]
+fn the_doctor_s_lines_are_checks() {
+    let lines = [
+        "ok   qemu: /q (11.2.0)",
+        "FAIL kernel: 7.1",
+        "     more",
+        "ok   files: a: b",
+    ];
+    let checks = checks_of(&lines.map(String::from));
+    assert_eq!(checks.len(), 3);
+    assert_eq!((checks[0].ok, checks[0].what.as_str()), (true, "qemu"));
+    assert!(!checks[1].ok);
+    assert_eq!(checks[1].detail, "7.1\nmore");
+    assert_eq!(checks[2].detail, "a: b");
+}
+
+fn told(desk: &mut Desk, event: Event) {
+    desk.event(event, &mut (Box::new(|_| {}) as Sink));
+}
+
+/// The open form's number and error.
+fn open_form(desk: &Desk) -> Option<(u64, Option<String>)> {
+    match desk.board().dialog {
+        Some(Dialog::Form { id, error, .. }) => Some((id, error)),
+        _ => None,
+    }
+}
+
+/// A create form whose work `id` makes the VM `name`.
+fn making(desk: &mut Desk, name: &str, id: u64) -> u64 {
+    told(desk, Event::Ask(Ask::Create("vmapple-arm64")));
+    let Some(Overlay::Form(_, f)) = &mut desk.app.overlay else {
+        panic!("no form");
+    };
+    f.set_text("name", name);
+    f.busy = Some((id, "restoring".into()));
+    let number = f.id;
+    desk.app.activity.insert(name.into(), "restoring".into());
+    number
+}
+
+/// The question whether to close the window while a VM is made gives way to its form again, and
+/// so does a click on that VM in the list; another form in its place is another one.
+#[test]
+fn a_form_whose_work_runs_is_found_again() {
+    let _env = Env::new("desktop-found");
+    let (mut desk, _rx) = session(linux());
+    let form = making(&mut desk, "mac", 7);
+    // Closed twice, it asks once.
+    told(&mut desk, Event::Ask(Ask::Quit));
+    told(&mut desk, Event::Ask(Ask::Quit));
+    let Some(Dialog::Question { title, .. }) = desk.board().dialog else {
+        panic!("no question");
+    };
+    told(&mut desk, Event::Ask(Ask::Answer(title, 0)));
+    assert_eq!(open_form(&desk).unwrap().0, form);
+
+    told(&mut desk, Event::Ask(Ask::Create("vmapple-arm64")));
+    assert_ne!(open_form(&desk).unwrap().0, form);
+    told(&mut desk, Event::Ask(Ask::Close));
+    assert_eq!(open_form(&desk), None);
+    told(&mut desk, Event::Ask(Ask::Select("mac".into())));
+    assert_eq!(open_form(&desk).unwrap().0, form);
+
+    // Its work fails while another form is open: it opens after that one, as itself.
+    told(&mut desk, Event::Ask(Ask::Create("vmapple-arm64")));
+    let failed = Msg::Done("mac".into(), 7, Err("no room".into()));
+    told(&mut desk, Event::Msg(failed));
+    assert_ne!(open_form(&desk).unwrap().0, form);
+    told(&mut desk, Event::Ask(Ask::Close));
+    assert_eq!(open_form(&desk), Some((form, Some("no room".into()))));
+}
+
+/// A new VM that was given no name gets one where its macOS names none either.
+#[test]
+fn a_vm_without_a_name_is_not_refused_for_it() {
+    let _env = Env::new("desktop-unnamed");
+    let (mut desk, _rx) = session(linux());
+    told(&mut desk, Event::Ask(Ask::Create("vmapple-arm64")));
+    let Some(Dialog::Form { form, .. }) = desk.board().dialog else {
+        panic!("no form");
+    };
+    let mut form = *form;
+    form.set_text("name", "");
+    form.set_text("cpus", "many");
+    told(&mut desk, Event::Ask(Ask::Submit(form)));
+    let Some(Dialog::Form { form, error, .. }) = desk.board().dialog else {
+        panic!("no form");
+    };
+    assert!(error.is_some_and(|e| e.starts_with("CPU cores: a number")));
+    assert_eq!(form.text("name"), "");
+}
+
+/// What was last said goes when it is closed, and shows again when it is said again.
+#[test]
+fn what_was_said_can_be_closed_and_said_again() {
+    let _env = Env::new("desktop-hush");
+    let (mut desk, _rx) = session(linux());
+    for _ in 0..2 {
+        desk.app.say("tahoe is not running", Level::Info);
+        assert!(desk.board().status.is_some());
+        told(&mut desk, Event::Ask(Ask::Hush));
+        assert_eq!(desk.board().status, None);
+    }
+}
+
+/// While a VM shuts down its card says how long the person has to save, and no longer once macOS is
+/// told to, once it is off, or once another work of it runs.
+#[test]
+fn a_vm_shutting_down_says_how_long_there_is_to_save() {
+    let _env = Env::new("desktop-save");
+    let (mut desk, _rx) = session(linux());
+    let began = Instant::now();
+    let after = Duration::from_secs(30);
+    desk.stopping.insert("tahoe".into(), (began, after));
+    assert_eq!(desk.save_within("tahoe"), None);
+    (desk.app.activity).insert("tahoe".into(), "shutting down".into());
+    assert_eq!(desk.save_within("tahoe"), Some(30));
+    (desk.app.activity).insert("tahoe".into(), runtime::ENDING.into());
+    assert_eq!(desk.save_within("tahoe"), None, "macOS is off");
+    (desk.app.activity).insert("tahoe".into(), "shutting down".into());
+    if let Some(past) = began.checked_sub(after) {
+        desk.stopping.insert("tahoe".into(), (past, after));
+        assert_eq!(desk.save_within("tahoe"), None);
+    }
+    desk.app.activity.clear();
+    told(&mut desk, Event::Ask(Ask::Hush));
+    assert!(desk.stopping.is_empty());
+}
+
+/// A device goes by what it is, not by its place in a list that is read again meanwhile.
+#[cfg(not(windows))]
+#[test]
+fn a_device_that_is_gone_is_not_given_nor_its_neighbour() {
+    let env = Env::new("desktop-give");
+    let dir = env.root.join("vms/tahoe");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut vm = super::super::tests::vm_row("tahoe").vm.unwrap();
+    vm.dir = dir.clone();
+    vm.save().unwrap();
+    let mut reg = Registry::default();
+    reg.add("tahoe", &dir).unwrap();
+    reg.save().unwrap();
+    let (mut desk, _rx) = session(linux());
+    let device = |port: &str, product| usb::HostDevice {
+        vendor: 0x0781,
+        product,
+        port: port.into(),
+        bus: 1,
+        address: 2,
+        name: format!("stick {port}"),
+        kinds: Vec::new(),
+        held: false,
+        serial: None,
+    };
+    let list = |devices| Overlay::Usb {
+        vm: "tahoe".into(),
+        devices,
+        at: None,
+    };
+    desk.app.overlay = Some(list(vec![device("1-1", 1), device("1-2", 2)]));
+    let Some(Dialog::Given { rows, .. }) = desk.board().dialog else {
+        panic!("no list");
+    };
+    assert_ne!(rows[0].key, rows[1].key);
+    desk.app.overlay = Some(list(vec![device("1-2", 2)]));
+    told(&mut desk, Event::Ask(Ask::Give(rows[0].key.clone())));
+    let usb = desk.app.vm_named("tahoe").unwrap().config.usb;
+    assert!(usb.is_empty(), "{usb:?}");
+    assert!(matches!(desk.board().dialog, Some(Dialog::Given { .. })));
+}
+
+/// Where the Windows Hypervisor Platform is off, a button turns it on, once; what comes of it is
+/// said, and it is not offered again before the restart that it needs.
+#[test]
+fn the_hypervisor_platform_is_turned_on_once() {
+    let _env = Env::new("desktop-platform");
+    let (mut desk, _rx) = session(linux());
+    let off = format!(
+        "FAIL hypervisor platform: {}",
+        crate::host::whpx_problem(None).unwrap()
+    );
+    let restart = format!(
+        "FAIL hypervisor platform: {}",
+        crate::host::whpx_problem(Some(false)).unwrap()
+    );
+    assert!(!checks_of(&[restart])[0].can_turn_on);
+    told(&mut desk, Event::Ask(Ask::TurnOn));
+    assert!(!desk.board().turning_on, "nothing is off");
+    told(
+        &mut desk,
+        Event::Checks(checks_of(std::slice::from_ref(&off))),
+    );
+    assert!(desk.board().checks.unwrap()[0].can_turn_on);
+    told(&mut desk, Event::Ask(Ask::TurnOn));
+    assert!(desk.board().turning_on);
+
+    told(&mut desk, Event::TurnedOn(Err("it is still off".into())));
+    let board = desk.board();
+    assert!(!board.turning_on && board.checks.unwrap()[0].can_turn_on);
+    assert!(board.status.unwrap().0.ends_with("it is still off"));
+
+    told(&mut desk, Event::TurnedOn(Ok(())));
+    let board = desk.board();
+    assert!(board.status.unwrap().0.contains("restart Windows"));
+    assert!(!board.checks.unwrap()[0].can_turn_on);
+    told(&mut desk, Event::Checks(checks_of(&[off])));
+    assert!(!desk.board().checks.unwrap()[0].can_turn_on);
+}
+
+/// A Mac without packages its VMs need gets one button that installs them all, or that leads to
+/// Homebrew where there is none, and is checked again each time the person comes back, until none
+/// is missing.
+#[test]
+fn a_macs_missing_packages_are_installed_from_the_window() {
+    let _env = Env::new("desktop-mend");
+    let (mut desk, _rx) = session(linux());
+    let qemu = |how: &str| format!("FAIL qemu: QEMU needs more: {how} brew install glib mesa");
+    let vulkan = "FAIL vulkan: a link leads nowhere: run brew install mesa".to_string();
+    let mends = |lines: &[String]| -> Vec<Option<Mend>> {
+        checks_of(lines).into_iter().map(|c| c.mend).collect()
+    };
+    let here = [qemu("run"), vulkan.clone()];
+    let all = Mend::Install("brew install glib mesa".into());
+    assert_eq!(mends(&here), [Some(all), None]);
+    let none = [qemu("install Homebrew (https://brew.sh), then run"), vulkan];
+    assert_eq!(mends(&none), [Some(Mend::GetHomebrew), None]);
+    assert_eq!(mends(&["ok   qemu: 11.1".to_string()]), [None]);
+    let other = "FAIL vulkan: run brew install zstd".to_string();
+    let checks = checks_of(&[here[0].clone(), here[1].clone(), other]);
+    let with_first: Vec<bool> = checks.iter().map(|c| c.mended_with(&checks[0])).collect();
+    assert_eq!(with_first, [true, true, false], "glib and mesa are there");
+    assert!(!checks[0].mended_with(&checks[1]), "it mends nothing");
+
+    told(&mut desk, Event::Checks(checks_of(&here)));
+    told(&mut desk, Event::Ask(Ask::Focus(false)));
+    told(&mut desk, Event::Ask(Ask::Focus(true)));
+    assert!(desk.checks.is_some(), "nothing was begun");
+    told(&mut desk, Event::Ask(Ask::Mend));
+    let said = desk.board().status.unwrap().0;
+    assert!(said.starts_with("brew install glib mesa runs"), "{said}");
+    for lines in [&here[..], &["ok   qemu: 11.1".to_string()]] {
+        told(&mut desk, Event::Ask(Ask::Focus(false)));
+        told(&mut desk, Event::Ask(Ask::Focus(true)));
+        assert!(desk.checks.is_none(), "it is checked again");
+        told(&mut desk, Event::Checks(checks_of(lines)));
+    }
+    told(&mut desk, Event::Ask(Ask::Focus(false)));
+    told(&mut desk, Event::Ask(Ask::Focus(true)));
+    assert!(desk.checks.is_some(), "nothing is missing any more");
+    assert_eq!(desk.board().status, None, "no command runs any more");
+}
+
+/// The screen that shows is looked at often while its VM starts, seldom from then on, and without
+/// the focus not at all by then; and none where none shows.
+#[test]
+fn the_screen_that_shows_is_looked_at_again() {
+    let _env = Env::new("desktop-watch");
+    let (mut desk, _rx) = session(linux());
+    let ago = |d: Duration| Instant::now().checked_sub(d).unwrap();
+    assert_eq!(desk.next_picture(), None);
+    let sight = Sight {
+        vm: "tahoe".into(),
+        most: (640, 400),
+    };
+    told(&mut desk, Event::Ask(Ask::Watch(Some(sight.clone()))));
+    assert_eq!(desk.next_picture(), None, "it does not run");
+    desk.seen.insert("tahoe".into(), (7, Instant::now()));
+    assert_eq!(desk.next_picture(), Some(Duration::ZERO), "none yet");
+    desk.pictured = Some(Instant::now());
+    let soon = desk.next_picture().unwrap();
+    assert!(!soon.is_zero() && soon <= WHILE_IT_STARTS);
+    // It started a while ago.
+    desk.seen.insert("tahoe".into(), (7, ago(STARTS_FOR)));
+    assert!(desk.next_picture().unwrap() > WHILE_IT_STARTS);
+    told(&mut desk, Event::Ask(Ask::Focus(false)));
+    assert_eq!(desk.next_picture(), None);
+    // Back to the window: at once.
+    told(&mut desk, Event::Ask(Ask::Focus(true)));
+    assert_eq!(desk.next_picture(), Some(Duration::ZERO));
+    desk.pictured = Some(Instant::now());
+    // A window of another size waits for the next.
+    let wide = Sight {
+        most: (1280, 800),
+        ..sight
+    };
+    told(&mut desk, Event::Ask(Ask::Watch(Some(wide))));
+    assert!(!desk.next_picture().unwrap().is_zero());
+    told(&mut desk, Event::Ask(Ask::Watch(None)));
+    assert_eq!(desk.next_picture(), None);
+}
+
+/// A start is one line in the window. What asks something of the person stands with the VM's
+/// problems while that start's QEMU runs, and the rest apart.
+#[test]
+fn a_start_says_that_the_vm_runs() {
+    let mut desk = samples::desk();
+    let began = Began {
+        pid: 7,
+        line: "tahoe is running".into(),
+        heed: vec!["this computer has no sound output device".into()],
+        cut: Some("tahoe's QEMU runs in the cgroup of the process that started it".into()),
+        done: vec!["its OpenCore image now names the processor".into()],
+    };
+    let said = Said {
+        began: Some(began),
+        ..Said::stating("tahoe: running (pid 7); and more".into(), "tahoe", Some(7))
+    };
+    desk.app.rows[0].pid = Some(7);
+    desk.app.done("tahoe", said);
+    let board = desk.board();
+    assert_eq!(board.status, Some(("tahoe is running".into(), Tone::Ok)));
+    let more = board.vms[0].more.as_ref().unwrap();
+    let problems: Vec<&str> = more.problems.iter().map(|p| p.said.as_str()).collect();
+    assert_eq!(problems, ["this computer has no sound output device", CUT]);
+    assert_eq!(more.started.len(), 2);
+    desk.app.rows[0].pid = Some(8);
+    let board = desk.board();
+    let more = board.vms[0].more.as_ref().unwrap();
+    assert!(more.problems.is_empty() && more.started.is_empty());
+    desk.app.say("tahoe: stopped", Level::Info);
+    assert_eq!(desk.board().status.unwrap().0, "tahoe: stopped");
+}
+
+/// A VM without sound devices is told of with no command to run, and is marked for the button.
+#[test]
+fn a_vm_without_audio_is_told_in_the_window_s_words() {
+    let mut desk = samples::desk();
+    let row = &mut desk.app.rows[0];
+    let config = &mut row.vm.as_mut().unwrap().config;
+    config.audio.hear(None);
+    row.problems = Some(config.incompatibilities());
+    let board = desk.board();
+    let more = board.vms[0].more.as_ref().unwrap();
+    assert_eq!(
+        more.problems,
+        [Problem {
+            said: NO_SOUND.into(),
+            no_sound: true
+        }]
+    );
+}
+
+/// Audio turned on from the window is in the VM's settings, heard or silent, and its notice goes.
+#[test]
+fn the_window_turns_audio_on() {
+    let env = Env::new("desktop-sound");
+    let mut vm = Vm {
+        dir: env.root.join("t"),
+        config: crate::vm::tests::x86_64_config(),
+    };
+    vm.config.audio.hear(None);
+    std::fs::create_dir_all(&vm.dir).unwrap();
+    vm.save().unwrap();
+    let name = vm.name().to_string();
+    let mut reg = Registry::default();
+    reg.add(&name, &vm.dir).unwrap();
+    reg.save().unwrap();
+    let (mut desk, rx) = session(linux());
+    let off = |desk: &Desk| {
+        let board = desk.board();
+        let more = board.vms[0].more.as_ref().unwrap();
+        more.problems.iter().any(|p| p.no_sound)
+    };
+    assert!(off(&desk));
+    for (heard, backend) in [(false, Some(SILENT)), (true, None)] {
+        let ask = Ask::Sound {
+            vm: name.clone(),
+            heard,
+        };
+        told(&mut desk, Event::Ask(ask));
+        while !desk.app.activity.is_empty() {
+            let event = rx.recv_timeout(Duration::from_secs(60)).unwrap();
+            told(&mut desk, event);
+        }
+        let audio = Vm::load(&vm.dir).unwrap().config.audio;
+        assert_eq!((audio.enabled, audio.backend.as_deref()), (true, backend));
+        assert!(!off(&desk));
+        let (said, tone) = desk.board().status.unwrap();
+        assert_eq!((said, tone), (format!("{name}'s audio is on"), Tone::Ok));
+    }
+}

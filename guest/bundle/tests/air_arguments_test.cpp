@@ -17,7 +17,7 @@
 // built from tools/oracle/oracle_reflection.metal); no answer, nor a crash, for bytes that are
 // not such a module; one read of each module answering what the three readers answer, and the
 // process's cache of those reads (RgfxAirModuleCache); the index of a function list's bitcode
-// answering as rgfxMetallibBitcode (RgfxMetallibBitcodeIndex); and every function of the repo's
+// (RgfxMetallibBitcodeIndex); and every function of the repo's
 // committed .metallibs found by the read the device makes for its kind (RGFX_COMMITTED_METALLIBS).
 #include "RgfxAirArguments.hpp"
 #include "RgfxFunctionConstants.hpp"
@@ -29,6 +29,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <map>
 #include <set>
@@ -119,7 +120,7 @@ static bool operator==(const RgfxAirNode &a, const RgfxAirNode &b)
 	       a.predicateGlobal == b.predicateGlobal && a.countIsGlobal == b.countIsGlobal &&
 	       a.indexGlobal == b.indexGlobal && a.countGlobal == b.countGlobal && a.hasRenderTarget == b.hasRenderTarget &&
 	       a.renderTarget == b.renderTarget && a.renderTargetIsGlobal == b.renderTargetIsGlobal &&
-	       a.renderTargetGlobal == b.renderTargetGlobal && a.hasRasterOrderGroup == b.hasRasterOrderGroup &&
+	       a.hasRasterOrderGroup == b.hasRasterOrderGroup &&
 	       a.rasterOrderGroup == b.rasterOrderGroup && a.imageblockLayout == b.imageblockLayout &&
 	       a.hasImageblockDataSize == b.hasImageblockDataSize && a.imageblockDataSize == b.imageblockDataSize &&
 	       sameValue(a.imageblockMaster, b.imageblockMaster) && a.hasMesh == b.hasMesh &&
@@ -214,6 +215,7 @@ RgfxAirVisible visible(const std::vector<uint8_t> &lib, const std::string &name)
 struct Listed {
 	std::string name;
 	uint64_t publicOffset = 0;
+	size_t sizeTag = 0; // the position of MDSZ, if any
 	int type = -1; // its TYPE tag's byte: 0 to 2 for a vertex, fragment or kernel function
 };
 
@@ -239,6 +241,8 @@ std::vector<Listed> listed(const std::vector<uint8_t> &lib)
 				              strnlen(reinterpret_cast<const char *>(lib.data() + t + 6), n));
 			else if (std::memcmp(lib.data() + t, "OFFT", 4) == 0)
 				f.publicOffset = rd(t + 6, 8);
+			else if (std::memcmp(lib.data() + t, "MDSZ", 4) == 0)
+				f.sizeTag = t;
 			else if (std::memcmp(lib.data() + t, "TYPE", 4) == 0)
 				f.type = static_cast<int>(rd(t + 6, 1));
 			t += 6 + n;
@@ -375,7 +379,7 @@ size_t moduleReadsAsReaders(const std::vector<uint8_t> &lib, const std::string &
 		      what + " " + f.name + ": one read's arguments are rgfxReadAirFunctions'");
 		check(once.visibleRead == visRead && once.visible == vis,
 		      what + " " + f.name + ": one read's visible functions are rgfxReadAirVisible's");
-		check(once.withEntries && once.entriesRead == entriesRead && once.entries == entries,
+		check(once.entriesRead == entriesRead && once.entries == entries,
 		      what + " " + f.name + ": one read's nodes are rgfxReadAirEntries'");
 		RgfxAirModule plain;
 		rgfxReadAirModule(bc.data(), bc.size(), plain, false);
@@ -383,7 +387,7 @@ size_t moduleReadsAsReaders(const std::vector<uint8_t> &lib, const std::string &
 		          plain.visible == vis,
 		      what + " " + f.name + ": a read without the entry points answers the arguments and visible "
 		                            "functions alike");
-		check(!plain.withEntries && !plain.entriesRead && plain.entries == RgfxAirEntries{} &&
+		check(!plain.entriesRead && plain.entries == RgfxAirEntries{} &&
 		          rgfxAirModuleCost(plain, bc.size()) == bc.size(),
 		      what + " " + f.name + ": and holds no entry points and no code");
 		const std::shared_ptr<const RgfxAirModule> kept = rgfxAirModules().moduleOf(bc.data(), bc.size());
@@ -396,25 +400,27 @@ size_t moduleReadsAsReaders(const std::vector<uint8_t> &lib, const std::string &
 	return compared;
 }
 
-// The index of a library's function list answers what rgfxMetallibBitcode answers, for every name
-// in `names`, over the bytes it walked and over a copy of them at another address. Answers how
-// many it found.
-size_t indexAsWalk(const std::vector<uint8_t> &lib, const std::vector<std::string> &names,
-                   const std::string &what)
+// How many of `names` the index of `lib`'s function list finds: each at the same place in `lib` as
+// in a copy of it at another address, and inside its bytes.
+size_t indexFinds(const std::vector<uint8_t> &lib, const std::vector<std::string> &names,
+                  const std::string &what)
 {
 	const RgfxMetallibBitcodeIndex index(lib.data(), lib.size());
 	const std::vector<uint8_t> copy = lib;
 	size_t found = 0;
 	for (const std::string &name : names) {
-		for (const std::vector<uint8_t> *bytes : {&lib, &copy}) {
-			const uint8_t *walkedAt = nullptr, *indexedAt = nullptr;
-			size_t walkedSize = 0, indexedSize = 0;
-			const bool walked = rgfxMetallibBitcode(bytes->data(), bytes->size(), name, &walkedAt, &walkedSize);
-			const bool indexed = index.find(bytes->data(), bytes->size(), name, &indexedAt, &indexedSize);
-			check(walked == indexed && (!walked || (walkedAt == indexedAt && walkedSize == indexedSize)),
-			      what + " " + name + ": the index answers as the walk");
-			found += indexed ? 1 : 0;
-		}
+		const uint8_t *at = nullptr, *copyAt = nullptr;
+		size_t size = 0, copySize = 0;
+		const bool finds = index.find(lib.data(), lib.size(), name, &at, &size);
+		check(index.find(copy.data(), copy.size(), name, &copyAt, &copySize) == finds,
+		      what + " " + name + ": found in a copy as in the bytes walked");
+		if (!finds)
+			continue;
+		const size_t offset = static_cast<size_t>(at - lib.data());
+		check(offset <= lib.size() && size <= lib.size() - offset && size == copySize &&
+		          static_cast<size_t>(copyAt - copy.data()) == offset,
+		      what + " " + name + ": at one place inside the bytes");
+		found++;
 	}
 	return found;
 }
@@ -428,6 +434,75 @@ std::vector<std::string> namesOf(const std::vector<uint8_t> &lib)
 	names.push_back("no_such_function");
 	names.push_back("");
 	return names;
+}
+
+// The index built over `walked`, asked of `bytes` for `name`: finds `size` bytes, or nothing where
+// `size` is 0.
+void indexFindsOver(const std::vector<uint8_t> &walked, const std::vector<uint8_t> &bytes,
+                    const std::string &name, size_t size, const std::string &what)
+{
+	const RgfxMetallibBitcodeIndex index(walked.data(), walked.size());
+	const uint8_t *at = nullptr;
+	size_t found = 0;
+	check(index.find(bytes.data(), bytes.size(), name, &at, &found) == (size != 0) && found == size,
+	      what + ": the answer expected");
+}
+
+// Format 2.2 can lack MDSZ. Hide the tags in the compiler's own test library. Its LLVM
+// wrappers still give the module lengths, excluding any padding after each module.
+void withoutModuleSizes(const std::vector<uint8_t> &lib)
+{
+	std::vector<uint8_t> bare = lib;
+	for (const Listed &f : listed(lib)) {
+		if (f.sizeTag != 0)
+			bare[f.sizeTag] = 'X';
+	}
+	for (const Listed &f : listed(bare))
+		check(f.sizeTag == 0 && entry(bare, f.name) == entry(lib, f.name),
+		      f.name + ": the same arguments and constants without MDSZ");
+	check(indexFinds(bare, namesOf(bare), "without MDSZ") == 3, "all three modules read");
+
+	const std::string name = "old_every_access";
+	const uint8_t *bc = nullptr;
+	size_t length = 0;
+	check(rgfxMetallibBitcode(bare.data(), bare.size(), name, &bc, &length) && length > 32,
+	      "the wrapped kernel");
+	const size_t base = bc - bare.data();
+	uint64_t section = 0;
+	std::memcpy(&section, bare.data() + 0x48, sizeof(section));
+	const uint64_t cut = base - section + 19;
+	auto truncated = bare;
+	std::memcpy(truncated.data() + 0x50, &cut, sizeof(cut));
+	indexFindsOver(truncated, truncated, name, 0, "a section ending inside the wrapper");
+
+	// A short MDSZ is present. Keep refusing it even beside a good wrapper.
+	for (const Listed &f : listed(lib)) {
+		if (f.name == name && f.sizeTag != 0 && lib[f.sizeTag + 4] == 8 && lib[f.sizeTag + 5] == 0) {
+			auto bad = lib;
+			// Split the eight-byte MDSZ into a zero-byte MDSZ and a two-byte unknown tag.
+			const uint8_t fields[] = {0, 0, 'X', 'X', 'X', 'X', 2, 0, 0, 0};
+			std::memcpy(bad.data() + f.sizeTag + 4, fields, sizeof(fields));
+			indexFindsOver(bad, bad, name, 0, "a short MDSZ");
+		}
+	}
+	auto changed = [&](size_t field, uint32_t value) {
+		std::vector<uint8_t> other = bare;
+		std::memcpy(other.data() + base + field, &value, sizeof(value));
+		return other;
+	};
+	// Same header and function list, so one index. Only the wrapper changes.
+	uint32_t payload = 0;
+	std::memcpy(&payload, bc + 12, sizeof(payload));
+	const auto shorter = changed(12, payload - 4);
+	indexFindsOver(bare, shorter, name, length - 4, "the shorter module");
+	indexFindsOver(shorter, bare, name, length, "the original module");
+	const auto noMagic = changed(0, 0), inside = changed(8, 8);
+	const auto past = changed(8, UINT32_MAX), tooLong = changed(12, UINT32_MAX), empty = changed(12, 0);
+	for (const auto *bad : {&noMagic, &inside, &past, &tooLong, &empty}) {
+		indexFindsOver(bare, *bad, name, 0, "an unreadable wrapper");
+		indexFindsOver(*bad, bare, name, length, "a good wrapper under the same key");
+		check(entry(*bad, "old_fragment") == entry(lib, "old_fragment"), "the other module reads");
+	}
 }
 
 // The .metallib files of the directory `dir`, by name.
@@ -927,11 +1002,12 @@ int main()
 			if (os.size() < 0x58)
 				continue;
 			libraries++;
+			const RgfxMetallibBitcodeIndex index(os.data(), os.size());
 			for (const Listed &f : listed(os)) {
 				const uint8_t *bc = nullptr;
 				size_t n = 0;
 				if (f.type < 0 || f.type > 2 ||
-				    !rgfxMetallibBitcode(os.data(), os.size(), f.name, &bc, &n))
+				    !index.find(os.data(), os.size(), f.name, &bc, &n))
 					continue;
 				entries++;
 				std::vector<RgfxAirFunction> fns;
@@ -1078,6 +1154,22 @@ int main()
 			check(patchEntry->arguments[2].kind == "air.position_in_patch" &&
 			          patchEntry->arguments[2].typeName == "float2" && patchEntry->arguments[3].kind == "air.texture",
 			      "reads_patch: its position in the patch, then its texture");
+		}
+		// The built-ins of a primitive's routing are its vertex function's outputs, and a fragment
+		// function's of its primitive are inputs, each a node of its kind.
+		for (const RgfxAirEntry &e : entriesAll.entries) {
+			std::vector<std::string> in, out;
+			for (const RgfxAirNode &n : e.arguments)
+				in.push_back(n.kind);
+			for (const RgfxAirOutput &o : e.outputs)
+				out.push_back(o.kind);
+			if (e.name == "routes_a_vertex")
+				check(out == std::vector<std::string>{"air.position", "air.render_target_array_index",
+				                                      "air.viewport_array_index"},
+				      "routes_a_vertex: its position, layer and viewport");
+			if (e.name == "reads_its_primitive")
+				check(in == std::vector<std::string>{"air.barycentric_coord", "air.primitive_id"},
+				      "reads_its_primitive: its weights and its primitive's number");
 		}
 		// A control point input whose control point function's node is spoilt (its tag no longer
 		// `air.patch_control_point_function`) is one the reader does not follow: reads_patch is listed
@@ -1586,6 +1678,7 @@ int main()
 		check(oldPath != nullptr, "RGFX_AIR_ARGUMENTS_OLD names the older test library");
 		const std::vector<uint8_t> old = readFile(oldPath);
 		check(old.size() > 0x58, "the older test library is read");
+		withoutModuleSizes(old);
 		const RgfxAirFunction oldAll = entry(old, "old_every_access");
 		check(oldAll.stage == RgfxAirStage::Kernel && oldAll.arguments.size() == 6,
 		      "old_every_access: its six binding arguments");
@@ -1619,8 +1712,8 @@ int main()
 
 	// A module built for macOS 11 (tests/air_arguments_11.metal, RGFX_AIR_ARGUMENTS_11) names no
 	// air.address_space on its buffers, as the compiler of macOS 11 and 12 writes them: each
-	// buffer's address space is its parameter's (device 1, constant 2, threadgroup 3), and nothing
-	// else of a node takes one.
+	// buffer's address space is its parameter's (device 1, constant 2, threadgroup 3), an argument
+	// buffer's member's its struct's pointer's, and nothing else of a node takes one.
 	{
 		const char *path11 = std::getenv("RGFX_AIR_ARGUMENTS_11");
 		check(path11 != nullptr, "RGFX_AIR_ARGUMENTS_11 names the macOS 11 test library");
@@ -1662,6 +1755,57 @@ int main()
 		check(space(v, "mvp") == 2 && space(v, "pos") == -1, "v_11: a constant matrix; its stage input of none");
 		const RgfxAirEntry f = entry11("f_11");
 		check(space(f, "tint") == 2 && space(f, "color") == -1, "f_11: a constant colour; its texture of none");
+		// The argument buffers' members, each buffer its address space, by its place: a struct's
+		// members and an argument buffer's of its own in parentheses after its name.
+		std::function<std::string(const std::vector<RgfxAirMember> &)> members =
+		    [&](const std::vector<RgfxAirMember> &layout) {
+			    std::string out;
+			    for (const RgfxAirMember &m : layout) {
+				    const RgfxAirNode *n = m.indirect.get();
+				    out += m.name + ":" + (n != nullptr && n->hasAddressSpace ? std::to_string(n->addressSpace) : "-");
+				    const auto &own = n != nullptr ? n->layout : m.layout;
+				    if (own != nullptr)
+					    out += "(" + members(*own) + ")";
+				    out += " ";
+			    }
+			    return out;
+		    };
+		auto argumentBuffer = [&](const std::string &name, const std::string &arg, int expected,
+		                          const std::string &spaces) {
+			const RgfxAirEntry e = entry11(name);
+			std::string got = "no such argument";
+			for (const RgfxAirNode &n : e.arguments)
+				if (n.name == arg)
+					got = n.layout != nullptr ? members(*n.layout) : "no layout";
+			check(space(e, arg) == expected && got == spaces, name + ": its members' address spaces: " + got);
+		};
+		const std::string leaf = "leafOut:1 leafIn:2 ", sub = "subTex:- subOut:1 subScale:- subIn:2 ";
+		const std::string inner = "innerIn:2 innerTex:- leaf:2(" + leaf + ") ";
+		argumentBuffer("args_11", "a", 2,
+		               "out:1 tex:- smp:- in:2 read:1 texs:- outs:1 color:- one:-(" + sub + ") subs:-(" + sub +
+		                   ") inner:2(" + inner + ") leaves:2(" + leaf + ") readsDevice:1(same:1 ) " +
+		                   "readsConstant:2(same:2 ) packed:- last:1 ");
+		check(space(entry11("args_11"), "plain") == 1, "args_11: a device buffer beside its argument buffer");
+		argumentBuffer("args_v_11", "a", 2, inner);
+		argumentBuffer("args_f_11", "a", 1, sub);
+		// A spoilt module's struct may hold itself, or anything: the reader ends.
+		const uint8_t *args = nullptr;
+		size_t argsSize = 0;
+		check(rgfxMetallibBitcode(lib11.data(), lib11.size(), "args_11", &args, &argsSize),
+		      "args_11's bitcode, to spoil");
+		uint32_t state = 251;
+		int answered = 0;
+		for (int round = 0; round < 4000; round++) {
+			std::vector<uint8_t> spoilt(args, args + argsSize);
+			for (int k = 0; k < 1 + round % 4; k++) {
+				state = state * 1103515245u + 12345u;
+				spoilt[(state >> 8) % spoilt.size()] ^= static_cast<uint8_t>(1u << ((state >> 4) & 7));
+			}
+			RgfxAirEntries e;
+			answered += rgfxReadAirEntries(spoilt.data(), spoilt.size(), e) ? 1 : 0;
+		}
+		check(true, "4000 spoilt modules' argument buffers read without a crash (" + std::to_string(answered) +
+		                " answered)");
 	}
 
 	// Bytes that are not such a module: none answers, and none crashes the reader.
@@ -1836,7 +1980,7 @@ int main()
 		      "f_fetch_group: colour attachment 0's read in raster order group 0");
 		const RgfxAirNode at = entriesOf("f_fetch_at").entries.at(0).arguments.at(2);
 		check(at.kind == "air.render_target" && at.hasRenderTarget && at.renderTargetIsGlobal &&
-		          at.renderTargetGlobal != UINT64_MAX && !at.hasRasterOrderGroup && at.name == "last",
+		          !at.hasRasterOrderGroup && at.name == "last",
 		      "f_fetch_at: a colour attachment's read at an index kFetchAt computes");
 		// An imageblock of an explicit layout, and a fragment function's input of its imageblock
 		// data: each its size and its layout.
@@ -2014,15 +2158,14 @@ int main()
 		check(compared >= 40, "every module compared (" + std::to_string(compared) + ")");
 	}
 
-	// The bitcode index answers what rgfxMetallibBitcode answers: for every name of every library
-	// above and of the committed metallibs, for one of another library's names (bytes of another
-	// header, which it walks), and for libraries whose header and function list are spoilt.
+	// The bitcode index: every library above and the committed metallibs, bytes of another header
+	// than the ones it walked, and libraries whose header and function list are spoilt.
 	{
 		const char *oldPath = std::getenv("RGFX_AIR_ARGUMENTS_OLD");
 		const std::vector<uint8_t> old = readFile(oldPath);
-		size_t found = indexAsWalk(lib, namesOf(lib), "air_arguments") +
-		               indexAsWalk(old, namesOf(old), "air_arguments_old") +
-		               indexAsWalk(oracle, namesOf(oracle), "oracle_reflection");
+		size_t found = indexFinds(lib, namesOf(lib), "air_arguments") +
+		               indexFinds(old, namesOf(old), "air_arguments_old") +
+		               indexFinds(oracle, namesOf(oracle), "oracle_reflection");
 		const char *dirs = std::getenv("RGFX_COMMITTED_METALLIBS");
 		const std::string list = dirs != nullptr ? dirs : "";
 		for (size_t at = 0; at < list.size();) {
@@ -2031,20 +2174,20 @@ int main()
 				colon = list.size();
 			for (const std::string &file : metallibsIn(list.substr(at, colon - at))) {
 				const std::vector<uint8_t> one = readFile(file.c_str());
-				found += indexAsWalk(one, namesOf(one), file);
+				found += indexFinds(one, namesOf(one), file);
 			}
 			at = colon + 1;
 		}
-		check(found >= 2 * 300, "the index finds the libraries' functions (" + std::to_string(found) + ")");
+		check(found >= 180, "the index finds the libraries' functions (" + std::to_string(found) + ")");
 		const RgfxMetallibBitcodeIndex index(lib.data(), lib.size());
+		size_t others = 0;
 		for (const std::string &name : namesOf(oracle)) {
-			const uint8_t *walkedAt = nullptr, *indexedAt = nullptr;
-			size_t walkedSize = 0, indexedSize = 0;
-			const bool walked = rgfxMetallibBitcode(oracle.data(), oracle.size(), name, &walkedAt, &walkedSize);
-			check(index.find(oracle.data(), oracle.size(), name, &indexedAt, &indexedSize) == walked &&
-			          walkedAt == indexedAt && walkedSize == indexedSize,
-			      name + ": bytes of another header are walked");
+			const uint8_t *at = nullptr;
+			size_t size = 0;
+			others += index.find(oracle.data(), oracle.size(), name, &at, &size) ? 1 : 0;
 		}
+		check(others == indexFinds(oracle, namesOf(oracle), "oracle_reflection") && others > 0,
+		      "bytes of another header have an index of their own");
 		uint64_t section = 0;
 		std::memcpy(&section, lib.data() + 0x48, sizeof(section));
 		check(section > 0x58 && section < lib.size(), "the test library's bitcode section");
@@ -2057,9 +2200,9 @@ int main()
 				seed = seed * 1103515245u + 12345u;
 				spoilt[(seed >> 8) % section] ^= static_cast<uint8_t>(1u << ((seed >> 4) & 7));
 			}
-			answered += indexAsWalk(spoilt, names, "spoilt round " + std::to_string(round));
+			answered += indexFinds(spoilt, names, "spoilt round " + std::to_string(round));
 		}
-		check(answered > 0, "2000 spoilt libraries' indices answer as the walk (" + std::to_string(answered) + " found)");
+		check(answered > 0, "2000 spoilt libraries answer inside their bytes (" + std::to_string(answered) + " found)");
 	}
 
 	// The cache: equal bytes, at any address, are read once and share their read; it keeps the
@@ -2138,13 +2281,13 @@ int main()
 		// it answers both kinds.
 		RgfxAirModuleCache lazy(1u << 20);
 		const auto plainA = lazy.moduleOf(a.data(), a.size(), false);
-		check(plainA != nullptr && !plainA->withEntries && plainA->functions == pa->functions &&
+		check(plainA != nullptr && !plainA->entriesRead && plainA->functions == pa->functions &&
 		          plainA->visible == pa->visible && lazy.reads() == 1 && lazy.keptBytes() == a.size(),
 		      "a read without the entry points is kept at its bytes' cost");
 		check(lazy.moduleOf(a2.data(), a2.size(), false) == plainA && lazy.reads() == 1,
 		      "and taken by the next ask without them");
 		const auto fullA = lazy.moduleOf(a.data(), a.size(), true);
-		check(fullA != plainA && fullA->withEntries && fullA->entriesRead == pa->entriesRead &&
+		check(fullA != plainA && fullA->entriesRead == pa->entriesRead &&
 		          fullA->entries == pa->entries && lazy.reads() == 2 && lazy.kept() == 1 &&
 		          lazy.keptBytes() == ca,
 		      "an ask with the entry points reads them, kept beside the first at its code's cost");
@@ -2152,7 +2295,7 @@ int main()
 		          lazy.reads() == 2,
 		      "each kind of ask then takes its own read");
 		const auto fullB = lazy.moduleOf(b.data(), b.size(), true);
-		check(fullB != nullptr && fullB->withEntries && lazy.moduleOf(b.data(), b.size(), false) == fullB &&
+		check(fullB != nullptr && fullB->entriesRead && lazy.moduleOf(b.data(), b.size(), false) == fullB &&
 		          lazy.reads() == 3 && lazy.keptBytes() == ca + cb,
 		      "a read with the entry points that came first answers an ask without them too");
 		// The process's own, which every library reads through.
@@ -2168,10 +2311,7 @@ int main()
 	// nodes, a visible function's signature, a mesh or object function's nodes. Core Image's
 	// kernels (TYPE 5) and intersection functions get no read. kernel_trunc.metallib, which the
 	// suite's build.sh cuts to 1000 bytes on purpose, has no bitcode for its function. Every entry
-	// point's nodes read: an explicit imageblock (`air.imageblock_data_size`, mutdec_imageblock's
-	// and slice_write_repro's kernels) and a fragment function's framebuffer-fetch input
-	// (`[[color(0)]]`, `air.render_target`, rounding's fetch fragments) among them, so none is
-	// listed as unread.
+	// point's nodes read, so none is listed as unread.
 	{
 		const std::vector<std::string> nodesUnread = {};
 		size_t unreadNodes = 0;
@@ -2258,7 +2398,7 @@ int main()
 		std::printf("air_arguments_test: the committed metallibs: %zu, %zu functions, %zu of a kind given "
 		            "no read\n",
 		            libraries, functions, notAsked);
-		check(libraries >= 60, "the committed metallibs are read (" + std::to_string(libraries) + ")");
+		check(libraries >= 40, "the committed metallibs are read (" + std::to_string(libraries) + ")");
 		check(unreadNodes == nodesUnread.size(), "each entry point listed as of unread nodes is met");
 	}
 

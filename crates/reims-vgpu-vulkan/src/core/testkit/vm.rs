@@ -25,7 +25,7 @@ use crate::core::sync::Mutex;
 
 use super::calllog::{Arg, CallLog};
 use super::guest_ram::{GuestRam, PAGE_SIZE, RawRegion, copy_between};
-use super::script::Script;
+use super::script::{HeldCall, Script};
 use crate::core::host::HostPtr;
 use crate::core::num::{self, ToU64, ToUsize};
 use crate::core::platform::ObjId;
@@ -49,9 +49,6 @@ pub const VM_WRITE_FAULT: DeathSite = DeathSite {
     line: 0,
 };
 
-/// The page shift of [`PAGE_SIZE`].
-pub const PAGE_SHIFT: u32 = PAGE_SIZE.trailing_zeros();
-
 const CLASS: &str = "mach_vm";
 
 #[derive(Debug)]
@@ -73,11 +70,8 @@ impl Area {
 
     /// The page indices covering `off..off+len` (whole pages).
     fn pages(&self, off: u64, len: u64) -> std::ops::Range<usize> {
-        let first = num::div0(off, PAGE_SIZE);
-        let end = num::div0(
-            num::align_up_wrapping(off.wrapping_add(len), PAGE_SIZE),
-            PAGE_SIZE,
-        );
+        let first = off / PAGE_SIZE;
+        let end = num::align_up_wrapping(off.wrapping_add(len), PAGE_SIZE) / PAGE_SIZE;
         first.to_usize()..end.to_usize().min(self.prot.len())
     }
 
@@ -130,6 +124,9 @@ impl Alias {
         ) else {
             return;
         };
+        if d == self.shadow && s == self.shadow {
+            return;
+        }
         for (i, ((dv, sv), sh)) in d
             .iter()
             .zip(s.iter())
@@ -183,6 +180,8 @@ struct VmState {
     /// The budget [`HostVm::view_room`] answers the room under, less the remaps live, where no
     /// room is set ([`FakeVm::set_view_budget`]).
     view_budget: Option<u64>,
+    /// What holds the next [`HostVm::view_room`] ([`FakeVm::hold_view_room`]).
+    view_room_held: Option<HeldCall>,
     /// What [`HostVm::view_mappings`] answers for the view at each first byte, in place of its
     /// remaps ([`FakeVm::set_view_mappings`]).
     view_mappings: std::collections::BTreeMap<u64, u64>,
@@ -236,7 +235,7 @@ impl VmState {
 }
 
 fn pages_of(len: u64) -> u64 {
-    num::div0(num::align_up_wrapping(len, PAGE_SIZE), PAGE_SIZE)
+    num::align_up_wrapping(len, PAGE_SIZE) / PAGE_SIZE
 }
 
 /// Mach VM on fake memory. `Clone` shares the address space.
@@ -260,6 +259,13 @@ impl FakeVm {
     /// Has [`HostVm::view_room`] answer `mappings` from now on (`None` at first, as Mach's).
     pub fn set_view_room(&self, mappings: Option<u64>) {
         self.state.lock().view_room = mappings;
+    }
+
+    /// Has `held` hold the next [`HostVm::view_room`] on the thread that asks, with nothing of the
+    /// fake's locked, until the test lets it go: what a test does on another thread meanwhile is
+    /// done before the answer, however late that thread runs.
+    pub fn hold_view_room(&self, held: HeldCall) {
+        self.state.lock().view_room_held = Some(held);
     }
 
     /// Has [`HostVm::view_room`] answer, where no room is set ([`FakeVm::set_view_room`]), the
@@ -330,17 +336,6 @@ impl FakeVm {
         self.state.lock().sync();
     }
 
-    /// Whether every page of `addr..addr+len` is mapped.
-    pub fn is_mapped(&self, addr: HostPtr, len: u64) -> bool {
-        let g = self.state.lock();
-        g.find(addr, len).is_some_and(|(i, off)| {
-            g.areas.get(i).is_some_and(|a| {
-                a.pages(off, len)
-                    .all(|p| a.mapped.get(p).copied().unwrap_or(false))
-            })
-        })
-    }
-
     /// Whether every page of `addr..addr+len` is mapped and writable.
     pub fn is_writable(&self, addr: HostPtr, len: u64) -> bool {
         let g = self.state.lock();
@@ -356,7 +351,7 @@ impl FakeVm {
         let g = self.state.lock();
         let (i, off) = g.find(addr, 0)?;
         let a = g.areas.get(i)?;
-        a.prot.get(num::div0(off, PAGE_SIZE).to_usize()).copied()
+        a.prot.get((off / PAGE_SIZE).to_usize()).copied()
     }
 
     /// Reads `len` bytes at `addr` after a sync; `None` if unmapped or not readable.
@@ -399,10 +394,6 @@ impl HostVm for FakeVm {
         PAGE_SIZE
     }
 
-    fn page_shift(&self) -> u32 {
-        PAGE_SHIFT
-    }
-
     fn allocate_anywhere(&self, len: u64) -> Result<HostAddr, KernReturn> {
         let step = self.call(
             "mach_vm_allocate",
@@ -419,39 +410,6 @@ impl HostVm for FakeVm {
         let addr = region.addr();
         g.areas.push(Area::new(region));
         Ok(addr)
-    }
-
-    fn allocate_fixed_overwrite(&self, addr: HostAddr, len: u64) -> Result<(), KernReturn> {
-        let step = self.call(
-            "mach_vm_allocate",
-            vec![
-                Arg::Ptr(addr.addr()),
-                Arg::U64(len),
-                Arg::Str("FIXED|OVERWRITE".into()),
-            ],
-        );
-        step.getter("mach_vm_allocate");
-        if let Some(kr) = step.get::<KernReturn>() {
-            return Err(kr);
-        }
-        let mut g = self.state.lock();
-        g.sync();
-        let (i, off) = g.find(addr, len).ok_or(KERN_INVALID_ADDRESS)?;
-        let region = match g.areas.get(i) {
-            Some(a) => a.region.clone(),
-            None => return Err(KERN_INVALID_ADDRESS),
-        };
-        g.unmap_dst(&region, off, len);
-        if let Some(a) = g.areas.get_mut(i) {
-            let _ = a.region.zero(off, len);
-            for p in a.pages(off, len) {
-                if let (Some(m), Some(pr)) = (a.mapped.get_mut(p), a.prot.get_mut(p)) {
-                    *m = true;
-                    *pr = VmProt::READ | VmProt::WRITE;
-                }
-            }
-        }
-        Ok(())
     }
 
     fn remap_shared_overwrite(
@@ -616,8 +574,13 @@ impl HostVm for FakeVm {
 
     /// As set ([`FakeVm::set_view_room`]), else the room under the budget set
     /// ([`FakeVm::set_view_budget`]), less the remaps live, a view through dma-bufs counted as its
-    /// mappings ([`FakeVm::set_views_through`]); unlogged, as no Mach call answers it.
+    /// mappings ([`FakeVm::set_views_through`]); unlogged, as no Mach call answers it. Held first
+    /// where a test asked for that ([`FakeVm::hold_view_room`]).
     fn view_room(&self) -> Option<u64> {
+        let held = self.state.lock().view_room_held.take();
+        if let Some(held) = held {
+            held.hold();
+        }
         self.state.lock().room()
     }
 
@@ -661,7 +624,6 @@ mod tests {
         let (vm, log, _) = vm();
         let a = vm.allocate_anywhere(100).unwrap();
         assert_eq!(a.addr() as u64 % PAGE_SIZE, 0);
-        assert!(vm.is_mapped(a, PAGE_SIZE));
         assert!(vm.is_writable(a, PAGE_SIZE));
         assert_eq!(vm.read(a, 4).unwrap(), vec![0; 4]);
         assert!(vm.write(a, &[1, 2]));
@@ -669,11 +631,11 @@ mod tests {
         assert_eq!(log.calls_to("mach_vm_allocate")[0].args[0], Arg::U64(100));
         // The host's page: 16 KiB on arm64, 4 KiB on x86-64.
         let page = if cfg!(target_arch = "x86_64") {
-            (0x1000, 12)
+            0x1000
         } else {
-            (0x4000, 14)
+            0x4000
         };
-        assert_eq!((vm.page_size(), vm.page_shift()), page);
+        assert_eq!(vm.page_size(), page);
     }
 
     /// A scripted kern_return fails the call
@@ -714,11 +676,6 @@ mod tests {
             vm.remap_shared_overwrite(dst, HostPtr::NULL, 0x4000),
             Err(KERN_INVALID_ADDRESS)
         );
-        // overwrite breaks the alias
-        vm.allocate_fixed_overwrite(dst2, 0x4000).unwrap();
-        ram.write_u32(0x1000_4000, 1);
-        vm.sync();
-        assert_eq!(vm.read(dst2, 4).unwrap(), vec![0; 4]);
     }
 
     /// A view of runs is their remaps one after another, in order, each from the end of the
@@ -817,16 +774,8 @@ mod tests {
         let (vm, _, _) = vm();
         let a = vm.allocate_anywhere(0x4000).unwrap();
         assert_eq!(vm.deallocate(a, 0x4000), KernReturn::SUCCESS);
-        assert!(!vm.is_mapped(a, 1));
         assert!(vm.read(a, 1).is_none());
         assert_eq!(vm.deallocate(HostPtr::from_addr(8), 8), KernReturn::SUCCESS);
         assert!(!vm.write(HostPtr::from_addr(8), &[0]));
-        // fixed overwrite maps it again, zeroed
-        vm.allocate_fixed_overwrite(a, 0x4000).unwrap();
-        assert!(vm.is_mapped(a, 0x4000));
-        assert_eq!(
-            vm.allocate_fixed_overwrite(HostPtr::from_addr(8), 8),
-            Err(KERN_INVALID_ADDRESS)
-        );
     }
 }

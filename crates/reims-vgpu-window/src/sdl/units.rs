@@ -1,29 +1,23 @@
-//! SDL's sizes, and a windowed window's first size in them. SDL's sizes are points on Wayland and
-//! on macOS, and pixels on X11, where a desktop at a content scale above 1 has more than one of
-//! them to the host's point: read from SDL 3.4.18's code, its X11 driver makes a window of the
+//! SDL's sizes, and a windowed window's first size in them. SDL's sizes are points on Wayland, and
+//! pixels on X11, where a desktop at a content scale above 1 has more than one of
+//! them to the host's point: read from SDL 3.4.22's code, its X11 driver makes a window of the
 //! size asked for in pixels, its display bounds and usable bounds are pixels, its modes have a
 //! pixel density of 1, and the content scale is the desktop's (`Xft.dpi` over 96, else GDK's
 //! scale). Wayland's modes have the output's scale as their density, with SDL's sizes in points.
 //! Windows's are as X11's, in a process SDL declares per-monitor DPI aware (`native/windows.rs`):
-//! read from SDL 3.4.18's code, its windows driver makes a window's client area of the size asked
+//! read from SDL 3.4.22's code, its windows driver makes a window's client area of the size asked
 //! for in pixels, its display bounds and usable bounds (the monitor's work area) are pixels, its
 //! modes have a pixel density of 1, and the content scale is the monitor's effective DPI over 96.
 //!
 //! So a window's pixels over its size in SDL's sizes are its screen's scale on Wayland alone: on
 //! X11 and Windows they are 1 at any scale, and the screen's scale is SDL's display scale of the
 //! window, which SDL documents as the pixel density times the content scale of the window's screen
-//! (`SDL_GetWindowDisplayScale`, docs/README-highdpi.md, read in SDL 3.4.18's code: X11's and
+//! (`SDL_GetWindowDisplayScale`, docs/README-highdpi.md, read in SDL 3.4.22's code: X11's and
 //! Windows' drivers have no window content scale of their own, and Wayland's is the window's
 //! buffer scale). The scale a window's guest is told is chosen as a screen's is
 //! ([`pixels_per_point`]), from the window's density and that display scale.
 //!
-//! Linux and Windows size their windows here (`native/sdl_thread/sdl.rs`); macOS's SDL windows
-//! open in the frames AppKit's window takes, in points.
-
-#![cfg_attr(
-    all(not(any(target_os = "linux", target_os = "windows")), not(test)),
-    expect(dead_code, reason = "macOS's SDL windows open in AppKit's frames")
-)]
+//! `native/sdl_thread/sdl.rs` sizes the windows by these.
 
 use super::shell::MIN_CONTENT;
 use crate::geometry::{self, Lead, Shape};
@@ -85,9 +79,23 @@ impl Units {
 
     /// The pixels SDL makes of `size`, one of its sizes: the size times the pixels per unit,
     /// rounded halfway away from zero, as SDL's Wayland backend rounds a window's buffer from its
-    /// size in points (its `PointToPixel`, read from SDL 3.4.18's code); on X11 the size itself.
+    /// size in points (its `PointToPixel`, read from SDL 3.4.22's code); on X11 the size itself.
     fn pixels_of(self, size: i32) -> i64 {
         (f64::from(size) * self.pixels + 1e-6).round() as i64
+    }
+
+    /// Where a window centred at `at` opens beside those `taken`, each where its content starts:
+    /// there, or moved right and down by [`geometry::CASCADE`] points for each it would lie over,
+    /// so that two windows on one screen do not show as one. One less than half a step off, as a
+    /// window manager may have placed it, counts as there.
+    pub(crate) fn cascaded(self, at: (i32, i32), taken: &[(i32, i32)]) -> (i32, i32) {
+        let step = self.whole(geometry::CASCADE).max(1);
+        let near = |a: i32, b: i32| (i64::from(a) - i64::from(b)).abs() * 2 < i64::from(step);
+        let (mut x, mut y) = at;
+        while taken.iter().any(|t| near(t.0, x) && near(t.1, y)) {
+            (x, y) = (x + step, y + step);
+        }
+        (x, y)
     }
 
     /// The largest of SDL's sizes up to `size`, and not below `min`, whose pixels are a multiple
@@ -159,10 +167,7 @@ impl Units {
 }
 
 /// A window's edge or corner, which Windows' sizing loop names (`WM_SIZING`'s `WMSZ_*`).
-#[cfg_attr(
-    not(any(windows, test)),
-    expect(dead_code, reason = "Windows alone sizes a drag's rectangle")
-)]
+#[cfg(any(windows, test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Edge {
     /// `WMSZ_LEFT`.
@@ -183,10 +188,7 @@ pub(crate) enum Edge {
     BottomRight,
 }
 
-#[cfg_attr(
-    not(any(windows, test)),
-    expect(dead_code, reason = "Windows alone sizes a drag's rectangle")
-)]
+#[cfg(any(windows, test))]
 impl Edge {
     /// The edge `WMSZ_*` `value` names (winuser.h: 1 left to 8 bottom right).
     pub(crate) fn of_wmsz(value: usize) -> Option<Edge> {
@@ -221,10 +223,7 @@ impl Edge {
 /// up the difference, and the others stay: a drag of a side edge keeps the top edge and the
 /// opposite side, a drag of the top or bottom edge the left edge and the opposite one, and a
 /// corner's drag the opposite corner.
-#[cfg_attr(
-    not(any(windows, test)),
-    expect(dead_code, reason = "Windows alone sizes a drag's rectangle")
-)]
+#[cfg(any(windows, test))]
 pub(crate) fn shaped_drag(
     edge: Edge,
     rect: [i32; 4],
@@ -263,12 +262,14 @@ pub(crate) fn shaped_drag(
 /// of [`geometry::MODE_WIDTH_STEP`] pixels wide and of [`geometry::MODE_HEIGHT_STEP`] high, and
 /// at least [`MIN_CONTENT`] points. The guest is offered the window's pixels rounded down to
 /// those steps ([`geometry::offered_mode`]), so such a window shows the guest's whole mode, with
-/// no black beside it.
+/// no black beside it. For a window that keeps `shape`, the most whole steps of it inside the
+/// size that fits, whose pixels SDL makes exactly those steps ([`Units::shaped`]).
 pub(crate) fn windowed_size(
     mode: (u16, u16),
     usable: Option<(i32, i32)>,
     title_room: f64,
     units: Units,
+    shape: Option<Shape>,
 ) -> (i32, i32) {
     let per_point = units.per_point();
     let room = usable.map_or((0.0, 0.0), |(w, h)| {
@@ -278,39 +279,15 @@ pub(crate) fn windowed_size(
         )
     });
     let (width, height) = geometry::initial_content_size(mode, room);
+    let size = (units.whole(width), units.whole(height));
+    if let Some(shape) = shape {
+        return units.shaped(size, shape, Lead::Both);
+    }
     let min = units.min_content();
     (
-        units.aligned(
-            units.whole(width).max(min.0),
-            min.0,
-            geometry::MODE_WIDTH_STEP,
-        ),
-        units.aligned(
-            units.whole(height).max(min.1),
-            min.1,
-            geometry::MODE_HEIGHT_STEP,
-        ),
+        units.aligned(size.0.max(min.0), min.0, geometry::MODE_WIDTH_STEP),
+        units.aligned(size.1.max(min.1), min.1, geometry::MODE_HEIGHT_STEP),
     )
-}
-
-/// [`windowed_size`] for a window that keeps `shape`: the most whole steps of it inside that
-/// size, whose pixels SDL makes exactly those steps ([`Units::shaped`]).
-pub(crate) fn windowed_size_shaped(
-    mode: (u16, u16),
-    usable: Option<(i32, i32)>,
-    title_room: f64,
-    units: Units,
-    shape: Shape,
-) -> (i32, i32) {
-    let per_point = units.per_point();
-    let room = usable.map_or((0.0, 0.0), |(w, h)| {
-        (
-            f64::from(w) / per_point,
-            f64::from(h) / per_point - title_room,
-        )
-    });
-    let (width, height) = geometry::initial_content_size(mode, room);
-    units.shaped((units.whole(width), units.whole(height)), shape, Lead::Both)
 }
 
 /// `size`, a content size in `units` the person gave a window, made the largest up to it whose
@@ -318,10 +295,7 @@ pub(crate) fn windowed_size_shaped(
 /// [`geometry::MODE_HEIGHT_STEP`] high, and at least [`MIN_CONTENT`] points: the size whose
 /// pixels the guest is offered whole ([`geometry::offered_mode`]), so the image fills the window
 /// with no black beside it.
-#[cfg_attr(
-    not(any(windows, test)),
-    expect(dead_code, reason = "Windows alone sets a size after the person's")
-)]
+#[cfg(any(windows, test))]
 pub(crate) fn offered_size(size: (i32, i32), units: Units) -> (i32, i32) {
     let min = units.min_content();
     (
@@ -335,10 +309,7 @@ pub(crate) fn offered_size(size: (i32, i32), units: Units) -> (i32, i32) {
 /// (its position's x changed) its right edge stays, and where the top edge, its bottom edge, so a
 /// drag of the left or top edge trims the edge the person dragged, as a drag of the right or
 /// bottom edge does.
-#[cfg_attr(
-    not(any(windows, test)),
-    expect(dead_code, reason = "Windows alone sets a size after the person's")
-)]
+#[cfg(any(windows, test))]
 pub(crate) fn fitted_position(
     was: (i32, i32),
     position: (i32, i32),
@@ -400,6 +371,21 @@ mod tests {
         );
     }
 
+    /// A second window centred on one screen opens below and right of the first, not over it, and a
+    /// third past both, in points at any scale; a window elsewhere moves none
+    #[test]
+    fn windows_on_one_screen_open_apart() {
+        let units = Units::new(1.0, 1.0);
+        let first = (100, 50);
+        assert_eq!(units.cascaded(first, &[]), first);
+        assert_eq!(units.cascaded(first, &[first]), (124, 74));
+        assert_eq!(units.cascaded(first, &[(124, 74), first]), (148, 98));
+        // Placed a few pixels off by the window manager.
+        assert_eq!(units.cascaded(first, &[(103, 41)]), (124, 74));
+        assert_eq!(units.cascaded(first, &[(100, 300), (400, 50)]), first);
+        assert_eq!(Units::new(1.0, 2.0).cascaded(first, &[first]), (148, 98));
+    }
+
     /// A screen's scale is its mode's density above 1, else its content scale
     #[test]
     fn a_screen_s_scale_is_its_density_else_its_content_scale() {
@@ -441,42 +427,45 @@ mod tests {
         // Wayland at 1×, and at 2×: points, the usable bounds in points.
         let wayland = Units::new(1.0, 1.0);
         assert_eq!(
-            windowed_size(fhd, Some((2560, 1400)), ROOM, wayland),
+            windowed_size(fhd, Some((2560, 1400)), ROOM, wayland, None),
             (1920, 1080)
         );
         let wayland_2x = Units::new(2.0, 1.0);
         assert_eq!(
-            windowed_size(fhd, Some((1920, 1080)), ROOM, wayland_2x),
+            windowed_size(fhd, Some((1920, 1080)), ROOM, wayland_2x, None),
             (1832, 1032)
         );
         // Wayland at 150%: whole pixels, 1280 points of 1.5 pixels.
         let wayland_150 = Units::new(1.5, 1.0);
         assert_eq!(
-            windowed_size((1280, 800), Some((1707, 960)), ROOM, wayland_150),
+            windowed_size((1280, 800), Some((1707, 960)), ROOM, wayland_150, None),
             (1280, 800)
         );
         // X11 at a content scale of 2: pixels, two to the point; 1920 × 1080 shrinks to fit
         // 1920 × 1008 points, 3584 × 2016 pixels.
         let x11_2x = Units::new(1.0, 2.0);
         assert_eq!(
-            windowed_size(fhd, Some((3840, 2112)), ROOM, x11_2x),
+            windowed_size(fhd, Some((3840, 2112)), ROOM, x11_2x, None),
             (3584, 2016)
         );
         // 1280 × 800 fits there whole, at 2560 × 1600 pixels.
         assert_eq!(
-            windowed_size((1280, 800), Some((3840, 2112)), ROOM, x11_2x),
+            windowed_size((1280, 800), Some((3840, 2112)), ROOM, x11_2x, None),
             (2560, 1600)
         );
         // X11 at 150%: 1280 × 800 points are 1920 × 1200 pixels.
         let x11_150 = Units::new(1.0, 1.5);
         assert_eq!(
-            windowed_size((1280, 800), Some((2560, 1392)), ROOM, x11_150),
+            windowed_size((1280, 800), Some((2560, 1392)), ROOM, x11_150, None),
             (1920, 1200)
         );
         // The smallest content, 320 × 200 points, in pixels at 2.
         assert_eq!(x11_2x.min_content(), (640, 400));
         assert_eq!(wayland_2x.min_content(), (320, 200));
-        assert_eq!(windowed_size((200, 150), None, ROOM, x11_2x), (640, 400));
+        assert_eq!(
+            windowed_size((200, 150), None, ROOM, x11_2x, None),
+            (640, 400)
+        );
     }
 
     /// At the fractional scales desktops offer, a window opens a multiple of 16 pixels wide and an
@@ -502,7 +491,7 @@ mod tests {
             let x11 = Units::new(1.0, scale);
             for mode in modes {
                 for (units, usable) in [(wayland, points), (x11, (3840, 2160))] {
-                    let size = windowed_size(mode, Some(usable), ROOM, units);
+                    let size = windowed_size(mode, Some(usable), ROOM, units, None);
                     let pixels = (units.pixels_of(size.0), units.pixels_of(size.1));
                     assert!(
                         pixels.0 % 16 == 0 && pixels.1 % 2 == 0,
@@ -514,7 +503,7 @@ mod tests {
         // Wayland at 2.1: 1570 points are 3297 pixels, and 1562 the next size down that comes to
         // a multiple of 16.
         let wayland_21 = Units::new(2.1, 1.0);
-        let size = windowed_size((2560, 1600), Some((1829, 1029)), ROOM, wayland_21);
+        let size = windowed_size((2560, 1600), Some((1829, 1029)), ROOM, wayland_21, None);
         assert_eq!(size, (1562, 981));
         assert_eq!(
             (wayland_21.pixels_of(size.0), wayland_21.pixels_of(size.1)),
@@ -523,14 +512,14 @@ mod tests {
         // At 1.5: 2227 points are 3341 pixels (3340.5 rounded away from zero), 2208 are 3312.
         let wayland_15 = Units::new(1.5, 1.0);
         assert_eq!(
-            windowed_size((2560, 1600), Some((2560, 1440)), ROOM, wayland_15),
+            windowed_size((2560, 1600), Some((2560, 1440)), ROOM, wayland_15, None),
             (2208, 1392)
         );
         assert_eq!(wayland_15.pixels_of(2208), 3312);
         // X11 at 2.1: 3660 × 2059 pixels, 3648 wide and one fewer high.
         let x11_21 = Units::new(1.0, 2.1);
         assert_eq!(
-            windowed_size((1920, 1080), Some((3840, 2160)), ROOM, x11_21),
+            windowed_size((1920, 1080), Some((3840, 2160)), ROOM, x11_21, None),
             (3648, 2058)
         );
         // The ten sizes from 965 to 974 points are odd at 2.1 (2027 to 2045 pixels); 964 is even,
@@ -553,12 +542,12 @@ mod tests {
         const ROOM: f64 = 48.0;
         let sixteen_nine = shape(16, 9);
         assert_eq!(
-            windowed_size_shaped(
+            windowed_size(
                 (1920, 1080),
                 Some((2560, 1400)),
                 ROOM,
                 Units::new(1.0, 1.0),
-                sixteen_nine
+                Some(sixteen_nine)
             ),
             (1920, 1080)
         );
@@ -579,7 +568,7 @@ mod tests {
                 let wayland = Units::new(scale, 1.0);
                 let x11 = Units::new(1.0, scale);
                 for (units, usable) in [(wayland, points), (x11, (3840, 2160))] {
-                    let size = windowed_size_shaped(mode, Some(usable), ROOM, units, s);
+                    let size = windowed_size(mode, Some(usable), ROOM, units, Some(s));
                     let pixels = units.pixels_of_size(size);
                     assert!(s.holds(pixels), "{s:?} at {scale}: {size:?}, {pixels:?}");
                 }

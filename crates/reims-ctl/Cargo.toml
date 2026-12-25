@@ -1,5 +1,5 @@
-# reims-ctl: creates, boots and manages macOS VMs on QEMU with reims-vgpu (README.md). It links
-# nothing of the library: it runs the QEMU that scripts/install-ctl.sh builds on it, with the
+# reims-ctl: creates, boots and manages macOS VMs on QEMU with reims-vgpu
+# (docs/using-reims-ctl.md). It links nothing of the library: it runs the QEMU that scripts/install-ctl.sh builds on it, with the
 # option ROM and guest kexts it carries (src/prebuilt.rs). Its own workspace, so it builds
 # without the rest of the tree (or the metal2vulkan the library's workspace fetches).
 [package]
@@ -13,8 +13,16 @@ description = "Create, boot and manage macOS VMs on QEMU with reims-vgpu"
 
 [workspace]
 
+[features]
+# Boards for the desktop interface's tests and pictures (src/tui/desktop/samples.rs).
+samples = []
+
 [dependencies]
+# Prints clap's help as clap does, without its styles where stdout is no terminal (cli.rs, parse).
+anstream = "1.0.0"
 anyhow = "1.0.104"
+# What QEMU's memory kept of a first boot's console (first_boot.rs), as reims-restore has it.
+base64 = "0.22.1"
 clap = { version = "4.6.7", features = ["derive", "env", "wrap_help"] }
 crc32fast = "1.5.2"
 flate2 = "1.1.10"
@@ -28,9 +36,13 @@ ratatui = "0.30.2"
 # Restores an arm64 VM's macOS from an IPSW (restore.rs): this repository's crate, its own
 # workspace.
 reims-restore = { path = "../reims-restore" }
+# The restore's reader of a partition table, for an OpenCore image's and a system disk's
+# (opencore.rs), and files read at offsets on Windows (os.rs).
+reims-apfs = { path = "../reims-restore/apfs" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.153"
-# Checks the Ambrosia release an arm64 VM boots on against its pin (ambrosia.rs).
+# Checks the Ambrosia release an arm64 VM boots on against its pin (ambrosia.rs), and a release of
+# reims-vgpu against its SHA256SUMS (release.rs).
 sha2 = "0.11.1"
 shlex = "2.0.1"
 toml = "1.1.2"
@@ -38,14 +50,21 @@ toml = "1.1.2"
 # records) over their files as they are, keeping what another build of reims-ctl wrote there in
 # its place and form (record.rs).
 toml_edit = "0.25.17"
+# The cells a terminal draws a text in (cells.rs), counted as ratatui counts them.
+unicode-width = "0.2.2"
 # Downloads that release's zip from its release page (ambrosia.rs), with rustls, as reims-restore
-# downloads from Apple.
+# downloads from Apple; and an update from a release (release.rs).
 ureq = "3.5.1"
-# Reads the image out of the release's zip (ambrosia.rs), whose files are stored.
+# A suspended VM's state (suspend/packed.rs), whose C source zstd-sys builds: neither the older
+# formats, nor dictionaries' training.
+zstd = { version = "0.14.3", default-features = false }
+# Reads the image out of the release's zip (ambrosia.rs), whose files are stored, and what a
+# release's zip takes unpacked (release.rs).
 zip = { version = "9.5.1", default-features = false }
 
 [dev-dependencies]
-# Its tests' restored arm64 VMs (reims-restore's pipeline::testkit).
+# Its tests' restored arm64 VMs (reims-restore's pipeline::testkit) and local HTTP server
+# (test_server).
 reims-restore = { path = "../reims-restore", features = ["testkit"] }
 
 [build-dependencies]
@@ -63,17 +82,22 @@ windows-sys = { version = "0.61.2", features = [
     "Wdk_System_Threading",
     "Win32_Foundation",
     "Win32_Media_Audio",
+    "Win32_NetworkManagement_WiFi",
     "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_Storage_FileSystem",
+    "Win32_System_Com",
     "Win32_System_Console",
     "Win32_System_IO",
     "Win32_System_Ioctl",
     "Win32_System_LibraryLoader",
+    "Win32_System_Power",
     "Win32_System_Registry",
     "Win32_System_StationsAndDesktops",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [target.'cfg(any(target_os = "linux", windows))'.dependencies]
@@ -83,3 +107,8 @@ ash = { version = "0.38", default-features = false, features = ["std", "loaded"]
 
 [profile.release]
 debug = "line-tables-only"
+
+# zstd's C sources take the profile's debug setting as all of a C compiler's debug information,
+# 10 MB of it, for functions no backtrace of ours needs lines in.
+[profile.release.package.zstd-sys]
+debug = false

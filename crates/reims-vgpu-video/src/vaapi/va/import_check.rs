@@ -70,7 +70,7 @@ use super::ffi;
 #[cfg(unix)]
 use super::host_memory::HostMemory;
 use super::image::Image;
-use super::surface::{SurfaceFormat, SurfacePool};
+use super::surface::{SurfaceFormat, SurfacePool, to_usize};
 #[cfg(unix)]
 use super::zero_copy::ImportPlanes;
 use super::zero_copy::PackedTarget;
@@ -676,10 +676,6 @@ impl DeviceMemory for TrialMemory {
     }
 }
 
-fn to_usize(value: u32) -> usize {
-    usize::try_from(value).unwrap_or(usize::MAX)
-}
-
 #[cfg(test)]
 #[cfg(unix)]
 mod tests {
@@ -1035,7 +1031,7 @@ mod tests {
     #[ignore = "needs a VA-API GPU: run on the VA-API host"]
     fn the_check_lends_no_way_a_decoder_shape_comes_out_wrong_through() {
         use crate::vaapi::va::gated::GatedRuntime;
-        let node = std::env::var("RVG_VAAPI_NODE").unwrap_or_else(|_| "/dev/dri/renderD128".into());
+        let node = crate::vaapi::tested_node::render_node();
         let display = Display::open(&node, std::sync::Arc::new(GatedRuntime)).expect("a display");
         let writes = display.import_writes();
         let mut lent_wrong = Vec::new();
@@ -1134,7 +1130,7 @@ mod tests {
         use crate::core::backend::DeviceWrite;
         use crate::vaapi::va::gated::GatedRuntime;
 
-        let node = std::env::var("RVG_VAAPI_NODE").unwrap_or_else(|_| "/dev/dri/renderD128".into());
+        let node = crate::vaapi::tested_node::render_node();
         let display = Display::open(&node, Arc::new(GatedRuntime)).expect("a display");
         let mut failed = Vec::new();
         for format in TWO_PLANES {

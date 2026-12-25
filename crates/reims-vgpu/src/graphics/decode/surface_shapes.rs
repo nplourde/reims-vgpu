@@ -1,4 +1,4 @@
-//! `TEXTURE_FROM_IOSURFACE` over a device cache in the per-shape form (`surface_cache::shapes`):
+//! `TEXTURE_FROM_IOSURFACE` over a device cache (`surface_cache::shapes`):
 //! the guest's texture is a view, at the guest's resource index and in the guest's format, of
 //! its shape's image, which the cache keeps for every texture of that shape over the surface.
 //!
@@ -21,47 +21,38 @@
 //!
 //! A texture takes a shape where it is a 2D texture of one level, one slice and one sample in a
 //! colour format of texels ([`shapes::texel_bytes`]) lying wholly inside the cache's buffer; any
-//! other, and one whose image or view the platform does not make, lies over the buffer as in the
-//! default form, counted (`ShapeCounts::unshaped`).
+//! other, and one whose image or view the platform does not make, lies over the buffer itself,
+//! counted (`ShapeCounts::unshaped`). A two-plane XR10 texture that takes
+//! its surface's alpha bytes ([`xr10_alpha`]) lies over that buffer too: a shape's blits
+//! move only colour words. A render into it refreshes shapes over either plane. On the Vulkan
+//! platform a blit of the format copies its colour words alone, and a render pass writes its
+//! alpha plane as an attachment of its own (read from code at metal2vulkan 1d75f200c1:
+//! `blit.rs`'s `buffer_copy`, whose one use of the second plane is the texel pitch, and
+//! `pass.rs`'s `planes`).
 //!
-//! In the default form a texture over a cache lies over its buffer, and holds a reference to the
-//! shape the per-shape form would give it in the cache's shadow, which has no image: the counts
-//! of the bytes the per-shape form's bound would hold read it (`CacheCounts::shape_bound_most`),
-//! and nothing the guest sees changes.
-//!
-//! Every surface takes a device cache in the per-shape form: no texture lies in place over a
+//! Every surface takes a device cache: no texture lies in place over a
 //! surface's pages, but a shape's image that the platform makes in place over them where it may
 //! (`shapes`, "In place"), of the usage the texture that makes the shape declares; a later
 //! texture of the shape that the image does not take, its usage or its format, moves the shape
 //! to an image of its kind's usage ([`widens`]). A `SURFACE_PAGES` that asks whether its block needs one is answered that it
 //! does, and one that names its block uncached, or cached where the platform made no cache, is
-//! refused ([`UNCACHED_COPIED`]), so the kext gives the surface a copy block. A block named
-//! cached whose pages the host makes no view of, or no buffer over (no mapping of them, or none
-//! the platform imports), takes its cache all the same, its pages copied by the host's CPU
-//! through its mapping of the guest's RAM ([`surface_cache::Caches::make_copied`]), counted
-//! ([`PAGES_COPIED`], each kind of why logged once): a copy block's textures would be no
-//! shape's, and the platform makes no texture over a surface's buffer that is not one. Runs that
-//! are not the surface's bytes in whole guest pages, or that the host maps no part of, are
-//! refused still.
+//! refused ([`UNCACHED_COPIED`]), so the kext gives the surface a copy block. Runs that are not
+//! the surface's bytes in whole guest pages, or that the host maps no part of, are refused too.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-
-use reims_vgpu_graphics::wire::{
-    RGFX_STATUS_OK, RGFX_STATUS_REFUSED, RgfxPageRun, RgfxSurfacePages, RgfxTextureFromIOSurface,
-};
+use reims_vgpu_graphics::wire::{RGFX_STATUS_REFUSED, RgfxTextureFromIOSurface};
 use reims_vgpu_vulkan::core::platform::Platform;
 use reims_vgpu_vulkan::core::platform::resource::{Buffer as _, Texture as _};
 use reims_vgpu_vulkan::core::platform::types::{NsRange, PixelFormatInfo};
 use reims_vgpu_vulkan::core::platform::values::TextureDesc;
-use reims_vgpu_vulkan::core::raise::RaiseResult;
 use reims_vgpu_vulkan::core::sync::Mutex;
+use reims_vgpu_vulkan::counted;
 use reims_vgpu_vulkan::gpu::no_texture::{views_with_usage, views_without_usage};
 
 use super::surface_cache::shapes::{
     self, DRAWN_FORMAT_STORAGE, FORMAT_STORAGE, ShapeCounts, ShapeKey, ShapeUse,
 };
 use super::surface_cache::{
-    self, CacheLayout, InPlaceAsk, InPlaceMaker, STORAGE_PRIVATE, ShapeMaker,
+    self, InPlaceAsk, InPlaceMaker, InPlaceRefusedAhead, STORAGE_PRIVATE, ShapeMaker,
 };
 use super::{GraphicsDecoder, ObjHandle, TEXTURE_USAGE_WRITES, texture_desc};
 
@@ -94,11 +85,6 @@ pub(super) fn shape_image_desc(pixel_format: u64, key: &ShapeKey) -> TextureDesc
     }
 }
 
-/// Whether a texture over a plain shape took the storage shape for its format was logged
-/// ([`FORMAT_STORAGE`]): its line is logged the first time alone, the rest counted
-/// (docs/conventions.md).
-static FORMAT_STORAGE_LOGGED: AtomicBool = AtomicBool::new(false);
-
 /// The counts' code of a texture in format `view` over a drawn plane shape of format `plane`
 /// that took the storage shape of its extent ([`DRAWN_FORMAT_STORAGE`]), made once a pair and
 /// kept for the process (the counts keep codes as `&'static str`), and whether the pair is met
@@ -117,35 +103,12 @@ fn drawn_format_code(plane: u64, view: u64) -> (&'static str, bool) {
     (code, true)
 }
 
-/// The degradation code of a block refused as uncached in the per-shape form, which the kext
+/// The degradation code of a block refused as uncached, which the kext
 /// gives a copy block instead (module doc).
 pub(super) const UNCACHED_COPIED: &str = "rt-surface-uncached-copied";
 
-/// Whether a block was refused as uncached ([`UNCACHED_COPIED`]): its line is logged the first
-/// time alone, the rest counted (docs/conventions.md).
-static UNCACHED_LOGGED: AtomicBool = AtomicBool::new(false);
-
-/// The degradation code of a block named cached in the per-shape form whose pages the host made
-/// no view of, or no buffer over, which takes its cache with its pages copied by the host's CPU
-/// (module doc).
-pub(super) const PAGES_COPIED: &str = "rt-surface-pages-copied";
-
-/// Counts a block named cached that took its cache copied for `why` ([`PAGES_COPIED`]), its
-/// pages in `runs` runs: the first of each kind of `why` writes its line, the rest at debug
-/// (docs/conventions.md).
-fn pages_copied(pages: &RgfxSurfacePages, runs: usize, why: &str) {
-    reims_vgpu_vulkan::answer::count_kind(PAGES_COPIED);
-    log::warn!(
-        target: "reims_vgpu::graphics", kind:% = why;
-        "the IOSurface block of {:#x} bytes at {:#x}: no view of its {:#x} bytes in {runs} runs \
-         ({why}); its device cache takes them copied, the host's CPU moving their bytes \
-         ({PAGES_COPIED}; the rest are counted)",
-        pages.block_size, pages.block_offset, pages.length
-    );
-}
-
 impl<P: Platform> GraphicsDecoder<P> {
-    /// Takes the per-shape form from now on (module doc), each shape's image made by `maker`,
+    /// Has each shape's image made by `maker` from now on (module doc),
     /// placed where `places` and its first fill is made with its make
     /// (`surface_cache::shapes`, "Placed images"), the shapes' clock the platform's, for their
     /// age rule (`surface_cache::shapes`, "The bound"): set once, at the device's make, before
@@ -169,6 +132,16 @@ impl<P: Platform> GraphicsDecoder<P> {
     ) {
         let region = std::sync::Arc::clone(&self.shared.region);
         self.surface_caches.set_in_place(maker, memory, region);
+        let shared = std::sync::Arc::downgrade(&self.shared);
+        (self.surface_caches).set_written_over(std::sync::Arc::new(move |runs| {
+            (shared.upgrade()).is_some_and(|shared| shared.may_be_written(runs))
+        }));
+    }
+
+    /// Asks `refused` ahead of each import of a surface's pages for an image in place
+    /// (`surface_cache::shapes`, "In place"): set once, with [`Self::set_surface_in_place`].
+    pub(crate) fn set_surface_refused_ahead(&self, refused: InPlaceRefusedAhead<P>) {
+        self.surface_caches.set_refused_ahead(refused);
     }
 
     /// Whether the guest's driver took `SURFACE_HOLD`, as it starts
@@ -182,6 +155,13 @@ impl<P: Platform> GraphicsDecoder<P> {
     #[cfg(test)]
     pub(crate) fn surface_hold_taken(&self) -> bool {
         self.surface_caches.hold_taken()
+    }
+
+    /// Moves no image of a surface whose block `shown` names, by its region offset, as one a
+    /// display holds (`surface_cache::shapes`, "A surface the display holds"): set once, as the
+    /// device is made.
+    pub(crate) fn set_surface_shown(&self, shown: super::surface_cache::ShownOver) {
+        self.surface_caches.set_shown_over(shown);
     }
 
     /// Wakes the guest's CPU locks waiting on a cached surface's hold word through `wake`, given
@@ -200,8 +180,8 @@ impl<P: Platform> GraphicsDecoder<P> {
         self.surface_caches.start_age_timer(platform);
     }
 
-    /// Refuses the block at `block` as uncached in the per-shape form (module doc): any device
-    /// cache it had goes, as at a release, and so does any view of its pages, the refusal counted
+    /// Refuses the block at `block` as uncached (module doc): any device
+    /// cache it had goes, as at a release, and so do its named pages, the refusal counted
     /// ([`UNCACHED_COPIED`]). [`RGFX_STATUS_REFUSED`].
     pub(super) fn refuse_uncached(&self, device: &P::Device, block: u64) -> u32 {
         self.uncache_surface(device, block);
@@ -209,91 +189,39 @@ impl<P: Platform> GraphicsDecoder<P> {
         drop(old);
         self.surface_caches
             .count_shapes(|c| c.uncached_refused += 1);
-        reims_vgpu_vulkan::answer::count_kind(UNCACHED_COPIED);
-        if !UNCACHED_LOGGED.swap(true, Ordering::Relaxed) {
-            log::warn!(
-                target: "reims_vgpu::graphics", kind:% = UNCACHED_COPIED;
-                "the IOSurface block at {block:#x}: named with no device cache, which every \
-                 surface takes in the per-shape form; refused, the surface takes a copy block \
-                 ({UNCACHED_COPIED}; the rest are counted)"
-            );
-        }
-        RGFX_STATUS_REFUSED
-    }
-
-    /// The block `pages` names cached in the per-shape form, whose view of its `runs` the host
-    /// refused (`why`), given its device cache with its pages copied by the host's CPU (module
-    /// doc), laid out as the kext's ask gave its surface, else as `carried` (`decode`'s
-    /// `cache_surface`): [`RGFX_STATUS_OK`], counted ([`PAGES_COPIED`]) and logged the first time.
-    /// `None` where the host's mapping of the guest's RAM does not hold the pages, or no cache was
-    /// made, for the caller's refusal.
-    pub(super) fn cache_copied(
-        &self,
-        device: &P::Device,
-        pages: &RgfxSurfacePages,
-        runs: &[RgfxPageRun],
-        carried: CacheLayout,
-        why: &str,
-    ) -> Option<u32> {
-        let block = pages.block_offset;
-        let (copied, host_pages, laid_out) = {
-            let mut views = self.shared.surface_views.lock();
-            let copied = views.host_pages_in_order(runs);
-            (copied, views.host_runs(runs), views.take_layout(block))
-        };
-        let copied = copied?;
-        let layout = laid_out.map_or(carried, CacheLayout::Asked);
-        // The CPU's generation the kext wrote into the block's header as it cached the block.
-        let generation = surface_cache::cpu_generation(&self.shared.region, block).unwrap_or(0);
-        let made = self.surface_caches.make_copied(
-            device,
-            block,
-            pages.length,
-            pages.block_size,
-            &copied,
-            host_pages,
-            generation,
-            layout,
+        counted!(
+            warn,
+            UNCACHED_COPIED,
+            "the IOSurface block at {block:#x}: named with no device cache, which every \
+             surface takes; refused, the surface takes a copy block \
+             ({UNCACHED_COPIED}; the rest are counted)"
         );
-        match made {
-            Ok(true) => {}
-            Ok(false) => return None,
-            Err(raise) => {
-                log::warn!(
-                    target: "reims_vgpu::graphics", kind:% = raise;
-                    "the IOSurface block at {block:#x}: the platform raised at its device cache \
-                     with its pages copied ({raise:?})"
-                );
-                return None;
-            }
-        }
-        self.surface_caches.count_shapes(|c| c.pages_copied += 1);
-        pages_copied(pages, runs.len(), why);
-        Some(RGFX_STATUS_OK)
+        RGFX_STATUS_REFUSED
     }
 
     /// The texture `m` asks, of the format `info` describes, as a view of its shape's image over
     /// the cache of the block at `block` (module doc), with the shape it holds a reference to.
-    /// `None` where the caches take the default form, or the texture takes no shape here, which
-    /// is counted where the block has a cache in the per-shape form.
+    /// `None` where the texture takes no shape here, counted where the block has a cache.
     pub(super) fn shaped_surface_texture(
         &self,
         device: &P::Device,
         m: &RgfxTextureFromIOSurface,
         block: Option<u64>,
         info: &PixelFormatInfo,
-    ) -> RaiseResult<Option<(P::Texture, ShapeUse)>> {
+        has_alpha_plane: bool,
+    ) -> Option<(P::Texture, ShapeUse)> {
         let caches = &self.surface_caches;
-        let Some(block) = block.filter(|&block| caches.shaped() && caches.has(block)) else {
-            return Ok(None);
-        };
+        let block = block.filter(|&block| caches.has(block))?;
         let unshaped = |count: fn(&mut ShapeCounts)| {
             caches.count_shapes(|c| {
                 count(c);
                 c.unshaped += 1;
             });
-            Ok(None)
+            None
         };
+        if has_alpha_plane {
+            return unshaped(|_| {});
+        }
         let Some(key) = self.surface_shape_key(m, info) else {
             return unshaped(|_| {});
         };
@@ -311,15 +239,14 @@ impl<P: Platform> GraphicsDecoder<P> {
         // over the pages where it may, of the usage the texture declares (`shapes`, "In place").
         let usage = u64::from(d.usage);
         let plane = match key.storage {
-            true => caches.writable_plane(&self.platform, device, block, &key, usage),
+            true => caches.writable_plane(device, block, &key, usage),
             false => None,
         };
         let ask = InPlaceAsk {
             usage,
             generation: surface_cache::cpu_generation(&self.shared.region, block),
         };
-        let held =
-            plane.or_else(|| caches.shape(&self.platform, device, block, key, (&image, ask)));
+        let held = plane.or_else(|| caches.shape(device, block, key, (&image, ask)));
         let Some(mut held) = held else {
             return unshaped(|_| {});
         };
@@ -355,8 +282,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             let image = TextureDesc { usage: 0, ..image };
             // A storage shape serves every texture of its extent: the Unknown usage in place too.
             let ask = InPlaceAsk { usage: 0, ..ask };
-            let Some(storage) = caches.shape(&self.platform, device, block, key, (&image, ask))
-            else {
+            let Some(storage) = caches.shape(device, block, key, (&image, ask)) else {
                 return unshaped(|_| {});
             };
             held = storage;
@@ -372,22 +298,18 @@ impl<P: Platform> GraphicsDecoder<P> {
                 one_of,
                 swizzle,
                 m.resource_id,
-            )?,
-            None => image.new_texture_view_at_index(pixel_format, m.resource_id)?,
+            ),
+            None => image.new_texture_view_at_index(pixel_format, m.resource_id),
         };
         let Some(view) = view else {
             return unshaped(|c| c.views_refused += 1);
         };
-        // The rt platform's boot diagnostics name the usage the guest declared of the view.
-        reims_vgpu_vulkan::rt_platform::diag::declared(&view, u64::from(d.usage));
         let shape = ShapeUse {
             block,
             writes: takes_storage(m),
-            video_plane: caches.video_plane(block, &reference),
             reference,
-            diag: reims_vgpu_vulkan::rt_platform::diag::token(&view),
         };
-        Ok(Some((view, shape)))
+        Some((view, shape))
     }
 
     /// Whether the plain shape of `shape_format` the texture `m` asks lies over takes it as a
@@ -405,17 +327,16 @@ impl<P: Platform> GraphicsDecoder<P> {
             return true;
         }
         caches.count_shapes(|c| c.format_storage += 1);
-        reims_vgpu_vulkan::answer::count_kind(FORMAT_STORAGE);
-        reims_vgpu_vulkan::rt_platform::diag::plain_view_refused(shape_format, pixel_format);
-        if !FORMAT_STORAGE_LOGGED.swap(true, Ordering::Relaxed) {
-            log::info!(
-                target: "reims_vgpu::graphics", kind:% = FORMAT_STORAGE;
-                "the texture {:#x} over plane {} of the IOSurface {}: in format {pixel_format}, \
-                 neither its plain shape's format {shape_format} nor its sRGB sibling, it takes \
-                 the storage shape of its extent ({FORMAT_STORAGE}; the rest are counted)",
-                m.obj_id, m.plane, m.iosurface_id
-            );
-        }
+        counted!(
+            info,
+            FORMAT_STORAGE,
+            "the texture {:#x} over plane {} of the IOSurface {}: in format {pixel_format}, \
+             neither its plain shape's format {shape_format} nor its sRGB sibling, it takes \
+             the storage shape of its extent ({FORMAT_STORAGE}; the rest are counted)",
+            m.obj_id,
+            m.plane,
+            m.iosurface_id
+        );
         false
     }
 
@@ -435,7 +356,7 @@ impl<P: Platform> GraphicsDecoder<P> {
         reims_vgpu_vulkan::answer::count_kind(code);
         if first {
             log::info!(
-                target: "reims_vgpu::graphics", kind:% = code;
+                kind:% = code;
                 "the texture {:#x} over plane {} of the IOSurface {}: in format {pixel_format}, \
                  neither its drawn video plane's format {shape_format} nor its sRGB sibling, the \
                  views rt imports the plane's Direct3D 11 texture with, it takes the storage \
@@ -480,30 +401,6 @@ impl<P: Platform> GraphicsDecoder<P> {
         let row = key.width.saturating_mul(texel_bytes);
         (key.span().end <= length && key.bytes_per_row >= row).then_some(key)
     }
-
-    /// In the default form, the shape the per-shape form would give the texture `m`, made over the
-    /// buffer of the block at `block`'s cache, of the format `info` describes: kept in the
-    /// cache's shadow (`SurfaceCaches::shadow_shape`) for the counts of the bytes the per-shape
-    /// form's bound would hold, with no image and nothing the guest sees. `None` in the per-shape
-    /// form, where the block has no cache or one for the host's video, and where the texture
-    /// would take no shape.
-    pub(super) fn shadow_surface_shape(
-        &self,
-        m: &RgfxTextureFromIOSurface,
-        block: Option<u64>,
-        info: &PixelFormatInfo,
-    ) -> Option<ShapeUse> {
-        let block = block?;
-        let key = self.surface_shape_key(m, info)?;
-        let reference = self.surface_caches.shadow_shape(block, &key)?;
-        Some(ShapeUse {
-            block,
-            writes: takes_storage(m),
-            reference,
-            diag: None,
-            video_plane: None,
-        })
-    }
 }
 
 /// Whether an image in place over a surface's pages of usage `image_usage` and format
@@ -547,6 +444,45 @@ pub(super) fn move_usage(image_format: u64, usage: u64, formats: &[u64]) -> Opti
     takes(flagged).then_some(flagged)
 }
 
+/// The bytes of plane 1 that a read or a render of a surface's `RGB10A8_2P_XR10` reaches.
+/// Over plane 0 the platform makes both planes over the buffer, an alpha byte a texel
+/// in the second. It takes 0x8 alone as ShaderRead. Storage textures, including those
+/// of Unknown usage, keep their shapes as the runtime refuses them over the buffer.
+pub(super) fn xr10_alpha(
+    m: &RgfxTextureFromIOSurface,
+    plane: &super::SurfacePlane,
+) -> Option<std::ops::Range<u64>> {
+    let usage = u64::from(m.desc.usage);
+    if m.desc.pixel_format != 550
+        || plane.plane != 0
+        || takes_storage(m)
+        || (usage != 8 && usage & PLAIN_USAGE == 0)
+    {
+        return None;
+    }
+    let facts = plane.facts?;
+    let width = u64::from(m.desc.width);
+    let pitch = facts.chroma_bytes_per_row;
+    if facts.plane_count < 2 || width == 0 || pitch < width {
+        return None;
+    }
+    let last = u64::from(m.desc.height.checked_sub(1)?);
+    let start = facts.chroma_offset;
+    let last_row = start.checked_add(pitch.checked_mul(last)?)?;
+    Some(start..last_row.checked_add(width)?)
+}
+
+/// The two-plane `RGB10A8_2P_XR10` textures over plane 0 of a surface that were made
+/// over its device cache's buffer itself with their alpha bytes ([`xr10_alpha`]), where a shape
+/// would keep only the colour words (the module doc). Counted at each make; no degradation, a
+/// record of how often a boot takes the path.
+pub(super) const XR10_BOTH_PLANES: &str = "rt-surface-xr10-both-planes";
+
+/// The views in their texture's own format that the platform made of a texture
+/// [`XR10_BOTH_PLANES`] counts, or of a view of one. Counted at each make; no degradation, a
+/// record. A view the platform refuses is not counted here, but under its refusal's code.
+pub(super) const XR10_BOTH_PLANES_VIEWS: &str = "rt-surface-xr10-both-planes-views";
+
 /// Whether the texture `m` asks takes storage (`shapes`, "The shape"), and so may be written
 /// where it is bound: its usage is Unknown or holds `ShaderWrite` or `ShaderAtomic`.
 fn takes_storage(m: &RgfxTextureFromIOSurface) -> bool {
@@ -557,9 +493,9 @@ fn takes_storage(m: &RgfxTextureFromIOSurface) -> bool {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-    use reims_vgpu_graphics::wire::{RGFX_STATUS_CACHE, RGFX_STATUS_OK};
+    use reims_vgpu_graphics::wire::RGFX_STATUS_OK;
     use reims_vgpu_vulkan::core::testkit::FakePlatform;
     use reims_vgpu_vulkan::core::testkit::calllog::{Arg, Call};
 
@@ -567,7 +503,6 @@ mod tests {
     use reims_vgpu_vulkan::core::platform::Handle as _;
     use reims_vgpu_vulkan::core::platform::command::{CommandBuffer as _, CommandQueue as _};
     use reims_vgpu_vulkan::core::platform::device::GpuDevice as _;
-    use reims_vgpu_vulkan::core::raise::OnFault;
     use reims_vgpu_vulkan::core::testkit::objects::{CompleteOn, World};
 
     #[cfg(unix)]
@@ -578,22 +513,22 @@ mod tests {
     use reims_vgpu_vulkan::core::sync::Mutex;
 
     use super::super::no_raise;
+    use super::super::surface_cache::RELEASE_PACE_THREAD;
     use super::super::surface_cache::tests::{
-        NO_REACH, blit_with, blits_with, buffer_bytes, cache_id, cached, complete_round,
-        complete_staged, copies, counted, download, download_answered, encoder_message,
-        encoder_with, fail_staged, lock_while_read, pages_id, queues, ram_at, ram_bytes, reading,
-        release, surface_texture, surface_texture_as, surface_textures, surfaces_message,
-        use_flagged, use_surfaces,
+        NO_REACH, blit_with, blits_with, buffer_bytes, cache_generation, cache_id, complete_one,
+        complete_round, complete_staged, copies, counted, download, download_answered,
+        encoder_message, encoder_with, eventually, fail_one, fail_staged, failed, idle_pieces,
+        lock_while_read, pages_id, queues, ram_at, ram_bytes, reading, release, surface_texture,
+        surface_texture_as, surface_textures, surfaces_message, use_flagged, use_surfaces, ways,
+        write_buffer,
     };
-    use super::super::surface_pages::tests::{BLOCK, HOLD_AT, Rig, one_plane, rig};
+    use super::super::surface_pages::tests::{BLOCK, HOLD_AT, Rig, rig};
     use super::*;
     use crate::platform::ApiPlatform as _;
     use crate::platform::InPlaceRefused;
     use reims_vgpu_vulkan::core::testkit::Step;
     use reims_vgpu_vulkan::core::testkit::impls::resource::{RETARGET, TEXTURE_SLOT_WRITES};
     use reims_vgpu_vulkan::rt_platform::RestoreFence;
-
-    const ON: OnFault = OnFault::Return;
 
     /// A shape's image (`ApiPlatform::own_texture`).
     const IMAGE: &str = "newTextureWithDescriptor:";
@@ -616,12 +551,13 @@ mod tests {
     /// The (pixel format, usage) of each shape's image the rig's decoder made, in order.
     type Made = Arc<Mutex<Vec<(u64, u64)>>>;
 
-    /// The rig's decoder takes the per-shape form, each image the platform's own texture, kept
-    /// in the list returned.
+    /// The rig's decoder makes shapes' images, each the platform's own texture, kept in the list
+    /// returned, and its caches' buffers are deferred ([`Rig::over_buffers`]).
     fn take_shapes(r: &Rig) -> Made {
         let p = Arc::clone(&r.p);
         let made = Made::default();
         let kept = Arc::clone(&made);
+        r.over_buffers(false);
         r.dec.set_surface_shapes(
             Arc::new(
                 move |device: &<FakePlatform as Platform>::Device,
@@ -674,12 +610,13 @@ mod tests {
         (r, placed)
     }
 
-    /// The rig's decoder takes the per-shape form with a maker that places images, the fake's own
+    /// [`take_shapes`] with a maker that places images, the fake's own
     /// textures standing in for placed ones: whether each make asked one placed, in order.
     fn places(r: &Rig) -> Placed {
         let p = Arc::clone(&r.p);
         let placed = Placed::default();
         let kept = Arc::clone(&placed);
+        r.over_buffers(false);
         r.dec.set_surface_shapes(
             Arc::new(
                 move |device: &<FakePlatform as Platform>::Device,
@@ -694,8 +631,8 @@ mod tests {
         placed
     }
 
-    /// [`cached`]'s rig in the per-shape form, its texture resource ids held, with buffer 10 over
-    /// the block's two pages.
+    /// [`cached`]'s rig with shapes' images ([`take_shapes`]), its texture resource ids held, with
+    /// buffer 10 over the block's two pages.
     fn shaped() -> Rig {
         shaped_made().0
     }
@@ -731,6 +668,207 @@ mod tests {
     fn texture(r: &mut Rig, obj_id: u64, format: u32, size: (u32, u32)) {
         let message = surface_texture(obj_id, 10, format, size);
         assert_eq!(r.dec.decode(&r.device, &message).unwrap(), Ok(()));
+    }
+
+    /// A surface's colour words over buffer 10, with the alpha bytes of its second plane
+    /// where given. Each plane is 32 by 8 texels at a 128-byte pitch.
+    fn xr10(usage: u32, plane: u32, alpha: Option<(u64, u64)>) -> Vec<u8> {
+        use super::super::surface_cache::tests::with_facts;
+        use reims_vgpu_graphics::wire::{
+            RGFX_SURFACE_FACTS_OFFSET, RGFX_YCBCR_MATRIX_NONE, RgfxSurfaceFacts,
+        };
+        use zerocopy::FromBytes as _;
+        let mut message = surface_texture_as(30, 10, 550, (32, 8), (usage, 0));
+        let m = RgfxTextureFromIOSurface::mut_from_bytes(&mut message).unwrap();
+        m.plane = plane;
+        m.offset = u64::from(plane) * 2048;
+        if let Some(at) = alpha {
+            message = with_facts(message, (32, 8), at);
+            let tail = &mut message[RGFX_SURFACE_FACTS_OFFSET as usize..];
+            let facts = RgfxSurfaceFacts::mut_from_bytes(tail).unwrap();
+            facts.surface_pixel_format = u32::from_be_bytes(*b"b3a8");
+            facts.ycbcr_matrix = RGFX_YCBCR_MATRIX_NONE;
+        }
+        message
+    }
+
+    /// The two-plane XR10 texture over plane zero of a surface lies over the buffer itself
+    /// where the platform takes both planes. A shape's blits move the colour words alone.
+    /// The platform is asked plane 0 with the surface's facts, which give it plane 1, the
+    /// alpha bytes, at 2048 with a 128-byte pitch: a texture over plane 0 alone fails it.
+    #[test]
+    fn an_xr10_surface_takes_both_planes_where_a_shape_would_keep_only_colour() {
+        use reims_vgpu_vulkan::core::platform::values::SurfaceFacts;
+        let both = Some((2048, 128));
+        // Plane 0 at 0, rows 128 apart, of a surface with planes, its alpha plane given.
+        let asked = vec![
+            Arg::U64(0),
+            Arg::U64(0),
+            Arg::U64(128),
+            Arg::Bool(true),
+            Arg::val(&Some(SurfaceFacts {
+                pixel_format: u32::from_be_bytes(*b"b3a8"),
+                plane_count: 2,
+                width: 32,
+                height: 8,
+                chroma_offset: 2048,
+                chroma_bytes_per_row: 128,
+                ycbcr_matrix: None,
+            })),
+        ];
+        for (usage, plane, alpha, over) in [
+            (1, 0, both, true),
+            (4, 0, both, true),
+            (5, 0, both, true),
+            (8, 0, both, true),
+            (0x15, 0, both, true),
+            (0x10005, 0, both, true),
+            (0, 0, both, false),
+            (2, 0, both, false),
+            (3, 0, both, false),
+            (7, 0, both, false),
+            (0x25, 0, both, false),
+            (5, 1, both, false),
+            (5, 0, None, false),
+            (5, 0, Some((2048, 16)), false),
+            (5, 0, Some((1 << 30, 128)), false),
+            (5, 0, Some((u64::MAX - 1, 128)), false),
+            (5, 0, Some((2048, u64::MAX)), false),
+        ] {
+            let (mut r, made) = shaped_made();
+            let mark = r.p.call_log().mark();
+            let message = xr10(usage, plane, alpha);
+            assert_eq!(r.dec.decode(&r.device, &message).unwrap(), Ok(()));
+            let calls = r.p.call_log().since(mark);
+            let label = (usage, plane, alpha);
+            assert_eq!(made.lock().is_empty(), over, "{label:?}");
+            assert_eq!(!surface_textures(&calls).is_empty(), over, "{label:?}");
+            if over {
+                let asked_of: Vec<_> = (calls.iter())
+                    .filter(|c| c.sel == "newTextureWithDescriptor:iosurface:plane:")
+                    .map(|c| c.args[1..].to_vec())
+                    .collect();
+                assert_eq!(asked_of, std::slice::from_ref(&asked), "{label:?}");
+            }
+        }
+    }
+
+    /// A clear of the two-plane texture reaches the colour and alpha shapes at the end of
+    /// the encoder, leaving an image in the gap between the two alone. A blit moves only
+    /// colour words.
+    #[test]
+    fn an_xr10_surface_clear_reaches_both_planes_and_a_blit_only_the_first() {
+        use super::super::surface_cache::tests::encoder_begin;
+        use reims_vgpu_graphics::ops::{
+            RGFX_OP_ENCODER_BEGIN_RENDER, RgfxRenderPassColorAttachment, RgfxRenderPassDesc,
+        };
+        use zerocopy::{FromBytes as _, IntoBytes as _};
+
+        let mut r = shaped();
+        let cache = cache_id(&r);
+        assert_eq!(
+            r.dec
+                .decode(&r.device, &xr10(5, 0, Some((2048, 128))))
+                .unwrap(),
+            Ok(())
+        );
+        let colour = texture_image(&mut r, 21, 80, (32, 8));
+        let mut at = |id, offset, plane| {
+            let mut message = surface_texture_as(id, 10, 10, (32, 8), (1, 0));
+            let m = RgfxTextureFromIOSurface::mut_from_bytes(&mut message).unwrap();
+            m.offset = offset;
+            m.plane = plane;
+            let mark = r.p.call_log().mark();
+            assert_eq!(r.dec.decode(&r.device, &message).unwrap(), Ok(()));
+            views(&r.p.call_log().since(mark))[0].0
+        };
+        let gap = at(22, 1024, 0);
+        let alpha = at(23, 2048, 1);
+        use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 0, false)]);
+        complete_staged(&r);
+
+        let pass = RgfxRenderPassDesc {
+            color_count: 1,
+            ..RgfxRenderPassDesc::default()
+        };
+        let attachment = RgfxRenderPassColorAttachment {
+            texture_obj_id: 30,
+            load_action: 2,  // Clear
+            store_action: 1, // Store
+            clear_color_bits: [0, 0, 0, 0.25f64.to_bits()],
+            ..RgfxRenderPassColorAttachment::default()
+        };
+        let mut body = pass.as_bytes().to_vec();
+        body.extend_from_slice(attachment.as_bytes());
+        let message = encoder_begin(0x101, true, (RGFX_OP_ENCODER_BEGIN_RENDER, &body), &[]);
+        let refreshed = |calls: &[Call]| {
+            let mut list: Vec<_> = fills(calls)
+                .into_iter()
+                .filter(|f| [colour, gap, alpha].contains(&f.2))
+                .collect();
+            list.sort_unstable();
+            list
+        };
+        let mark = r.p.call_log().mark();
+        assert_eq!(r.dec.decode(&r.device, &message).unwrap(), Ok(()));
+        assert_eq!(
+            refreshed(&r.p.call_log().since(mark)),
+            [(cache, 0, colour), (cache, 2048, alpha)]
+        );
+        complete_staged(&r);
+
+        let mark = r.p.call_log().mark();
+        write(&mut r, 0x102, 30, (32, 8));
+        assert_eq!(refreshed(&r.p.call_log().since(mark)), [(cache, 0, colour)]);
+    }
+
+    /// Each two-plane XR10 texture made over the buffer with its alpha bytes
+    /// is counted ([`XR10_BOTH_PLANES`]), usage 0x8 alone among them; one over plane 1, or of
+    /// storage usage, which takes its shape, is not.
+    #[test]
+    fn an_xr10_surface_texture_over_both_planes_is_counted() {
+        let both = Some((2048, 128));
+        for (usage, plane, counted) in [(5, 0, 1), (8, 0, 1), (5, 1, 0), (3, 0, 0)] {
+            let mut r = shaped();
+            let before = crate::platform::counted(XR10_BOTH_PLANES);
+            let message = xr10(usage, plane, both);
+            assert_eq!(r.dec.decode(&r.device, &message).unwrap(), Ok(()));
+            let now = crate::platform::counted(XR10_BOTH_PLANES);
+            assert_eq!(now - before, counted, "{:?}", (usage, plane));
+        }
+    }
+
+    /// A view in its own format of a two-plane XR10 texture over the buffer, and one of that
+    /// view, are counted ([`XR10_BOTH_PLANES_VIEWS`]); a view in its own format of the
+    /// texture's shape, where its storage usage took one, is not.
+    #[test]
+    fn an_xr10_surface_texture_s_own_format_views_are_counted() {
+        use reims_vgpu_graphics::wire::{RGFX_CMD_TEXTURE_VIEW, RgfxMsgHeader, RgfxTextureView};
+        use zerocopy::IntoBytes as _;
+        let view = |obj_id: u64, parent_obj_id: u64, pixel_format: u32| RgfxTextureView {
+            header: RgfxMsgHeader::of(RGFX_CMD_TEXTURE_VIEW, size_of::<RgfxTextureView>(), 0),
+            obj_id,
+            parent_obj_id,
+            resource_id: 0x40 + obj_id,
+            pixel_format,
+            ..RgfxTextureView::default()
+        };
+        let both = Some((2048, 128));
+        for (usage, views, counted) in [
+            (5, [(31, 30, 550), (32, 31, 550)], 2),
+            (3, [(31, 30, 550), (32, 31, 550)], 0),
+        ] {
+            let mut r = shaped();
+            let message = xr10(usage, 0, both);
+            assert_eq!(r.dec.decode(&r.device, &message).unwrap(), Ok(()));
+            let before = crate::platform::counted(XR10_BOTH_PLANES_VIEWS);
+            for (obj_id, parent, format) in views {
+                let message = view(obj_id, parent, format);
+                assert_eq!(r.dec.decode(&r.device, message.as_bytes()).unwrap(), Ok(()));
+            }
+            let now = crate::platform::counted(XR10_BOTH_PLANES_VIEWS);
+            assert_eq!(now - before, counted, "usage {usage:#x}");
+        }
     }
 
     /// [`texture`], and the image of its shape, which its view is of.
@@ -776,11 +914,7 @@ mod tests {
             return;
         }
         let m = RgfxBufferCreate {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_BUFFER_CREATE,
-                size: size_of::<RgfxBufferCreate>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(RGFX_CMD_BUFFER_CREATE, size_of::<RgfxBufferCreate>(), 0),
             obj_id: SOURCE,
             length: 0x1_0000,
             ..RgfxBufferCreate::default()
@@ -863,11 +997,7 @@ mod tests {
         };
         use zerocopy::IntoBytes as _;
         let destroy = RgfxObjectDestroy {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_OBJECT_DESTROY,
-                size: size_of::<RgfxObjectDestroy>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(RGFX_CMD_OBJECT_DESTROY, size_of::<RgfxObjectDestroy>(), 0),
             obj_id,
         };
         assert_eq!(r.dec.decode(&r.device, destroy.as_bytes()).unwrap(), Ok(()));
@@ -899,15 +1029,13 @@ mod tests {
             .collect()
     }
 
-    /// In the per-shape form a texture over a cache is a view, at the guest's resource index and
+    /// A texture over a cache is a view, at the guest's resource index and
     /// in the guest's format, of its shape's image, and no texture lies over the buffer: a second
     /// texture of the same shape, in its format or the format's sRGB sibling, is another view of
     /// the same image; one of another size has an image of its own, and so has one that takes
     /// storage, which promotes the plain one where the cache is idle
     /// ([`a_texture_that_takes_storage_over_a_plain_shape_of_an_idle_cache_promotes_it`]). Each
-    /// holds its shape, and writes it where its usage lets a shader write. In the default form
-    /// the texture lies over the buffer, and holds only its shape in the cache's shadow, which
-    /// makes no image
+    /// holds its shape, and writes it where its usage lets a shader write
     #[test]
     fn a_texture_over_a_cache_is_a_view_of_its_shapes_image() {
         let mut r = shaped();
@@ -940,20 +1068,6 @@ mod tests {
         };
         assert_eq!(shape(21), Some((BLOCK, false)));
         assert_eq!(shape(25), Some((BLOCK, true)), "ShaderWrite writes");
-
-        let mut r = cached();
-        r.dec.hold_resource_ids(0, 1);
-        assert_eq!(r.buffer(10, BLOCK, 2 * r.page), Ok(()));
-        let mark = r.p.call_log().mark();
-        texture(&mut r, 21, 80, (32, 8));
-        let calls = r.p.call_log().since(mark);
-        assert_eq!(surface_textures(&calls), [(cache_id(&r), 0, 128)]);
-        assert!(views(&calls).is_empty());
-        assert!(calls.iter().all(|c| c.sel != IMAGE));
-        let entry = r.dec.entry(21).unwrap();
-        let shadow = entry.shape.as_ref().map(|s| (s.block, s.writes));
-        assert_eq!(shadow, Some((BLOCK, false)), "the shadow's");
-        assert_eq!(r.dec.caches().counts().shapes, ShapeCounts::default());
     }
 
     /// Where the platform places shapes' images, a new shape of a cache no command buffer uses,
@@ -967,7 +1081,7 @@ mod tests {
         let (mut r, placed) = placing();
         let pages = pages_id(&r);
         use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 2, false)]);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         let mark = r.p.call_log().mark();
         let image = texture_image(&mut r, 21, 80, (32, 8));
         let calls = r.p.call_log().since(mark);
@@ -982,7 +1096,7 @@ mod tests {
         assert_eq!(*placed.lock(), [true], "found, not made");
 
         let queue = r.device.new_command_queue().unwrap();
-        let cb = queue.command_buffer(ON).unwrap().unwrap();
+        let cb = queue.command_buffer().unwrap();
         let (_, uses) = (r.dec.surface_caches)
             .before(&r.device, &cb, &reading(BLOCK, 0), &NO_REACH)
             .unwrap();
@@ -996,9 +1110,9 @@ mod tests {
         assert_eq!((counts.placed, counts.unplaced_busy), (1, 1));
         assert_eq!(counts.made, 2);
         (r.dec.surface_caches)
-            .finish(&r.device, 1, None, &cb, uses.unwrap(), || cb.commit(ON))
+            .finish(&r.device, 1, &cb, uses.unwrap(), || cb.commit())
             .unwrap();
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
 
         let (mut r, made) = shaped_made();
         texture(&mut r, 21, 80, (32, 8));
@@ -1032,7 +1146,7 @@ mod tests {
         assert_eq!((counts.placed, counts.unplaced_zeros), (0, 1));
         let mark = r.p.call_log().mark();
         use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 0, false)]);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         assert!(fills(&r.p.call_log().since(mark)).is_empty(), "taken");
         assert_eq!(r.p.call_log().count(MAKE_MEMORY), 0, "left unmade");
         let counts = r.dec.caches().counts().shapes;
@@ -1046,14 +1160,14 @@ mod tests {
         assert_eq!(attached, RGFX_STATUS_OK);
         let mark = r.p.call_log().mark();
         let downloaded = download(&r, BLOCK);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         let calls = r.p.call_log().since(mark);
         assert!(downloaded.load(Ordering::SeqCst));
         assert!(written_back(&calls).is_empty(), "nothing written");
         assert!(fills(&calls).is_empty());
 
         write(&mut r, 0x101, 21, (32, 8));
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         let mark = r.p.call_log().mark();
         let new = texture_image(&mut r, 22, 80, (16, 4));
         assert_eq!(*placed.lock(), [false, true]);
@@ -1079,7 +1193,7 @@ mod tests {
         buffer_made(&r);
         let mark = r.p.call_log().mark();
         use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 0, false)]);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         assert_eq!(fills(&r.p.call_log().since(mark)), [(cache, 0, image)]);
         let counts = r.dec.caches().counts().shapes;
         assert_eq!((counts.zero_taken, counts.fills), (0, 1));
@@ -1097,7 +1211,7 @@ mod tests {
         compute_pipeline(&mut r, 31);
         let written = writable_image(&mut r, 25);
         computes(&mut r, 0x100, &[bind_pipeline(31), bind_texture(25, 0)]);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         assert_eq!(r.p.call_log().count(MAKE_MEMORY), 0, "zeros taken");
         assert_eq!(r.dec.caches().counts().shapes.zero_taken, 1);
 
@@ -1177,13 +1291,13 @@ mod tests {
         assert!(surface_textures(&calls).is_empty(), "none over the buffer");
         assert_eq!(retargets(&calls), [(handle(&r, 21).0, other, 0x40 + 21)]);
         use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 0, false)]);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
 
         let mark = r.p.call_log().mark();
         write(&mut r, 0x101, 21, (32, 8));
         let (out, into) = overlaps(&r.p.call_log().since(mark), &[plain, other]);
         assert!(out.is_empty() && into.is_empty(), "{out:?} {into:?}");
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         let counts = r.dec.caches().counts().shapes;
         assert_eq!((counts.format_storage, counts.order_case), (1, 1));
         assert_eq!((counts.promotions, counts.order_copies), (1, 0));
@@ -1216,7 +1330,7 @@ mod tests {
             usage: 0x1 | 0x4 | 0x10,
             ..TextureDesc::default()
         });
-        let plane = (r.device.new_texture(ON, &desc).unwrap()).expect("the plane's image");
+        let plane = (r.device.new_texture(&desc)).expect("the plane's image");
         let plane_id = plane.id().0;
         let key = ShapeKey {
             plane: 0,
@@ -1230,15 +1344,10 @@ mod tests {
         r.dec.surface_caches.add_drawn_plane(BLOCK, key, plane);
         let code = format!("{DRAWN_FORMAT_STORAGE}-10-as-13");
         let was = counted(&code);
-        let video_plane = |r: &Rig, n: u64| {
-            let entry = r.dec.entry(n).unwrap();
-            entry.shape.as_ref().map(|s| s.video_plane)
-        };
 
         let own = texture_as_image(&mut r, 21, 10, (32, 8), 0x5);
         let sibling = texture_as_image(&mut r, 22, 11, (32, 8), 0x1);
         assert_eq!([own, sibling], [plane_id; 2], "views of the plane");
-        assert_eq!([21, 22].map(|n| video_plane(&r, n)), [Some(Some(0)); 2]);
         assert!(made.lock().is_empty(), "no image of their own");
         assert_eq!(r.dec.caches().counts().shapes.drawn_format_storage, 0);
         assert_eq!(counted(&code), was);
@@ -1246,7 +1355,6 @@ mod tests {
         let other = texture_as_image(&mut r, 23, 13, (32, 8), 0x5);
         assert_ne!(other, plane_id);
         assert_eq!(*made.lock(), [(13, 0)], "a storage shape of its extent");
-        assert_eq!(video_plane(&r, 23), Some(None), "no video plane");
         assert_eq!(texture_as_image(&mut r, 24, 10, (32, 8), 0x5), other);
         let counts = r.dec.caches().counts().shapes;
         assert_eq!((counts.drawn_format_storage, counts.format_storage), (1, 0));
@@ -1310,14 +1418,14 @@ mod tests {
         let asked = (counts.order_case, counts.promotions, counts.promotions_owed);
         assert_eq!(asked, (1, 1, 0));
         use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 0, false)]);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
 
         let mark = r.p.call_log().mark();
         write(&mut r, 0x101, 21, (32, 8));
         write(&mut r, 0x102, 25, (32, 8));
         let (out, into) = overlaps(&r.p.call_log().since(mark), &[plain, storage]);
         assert!(out.is_empty() && into.is_empty(), "{out:?} {into:?}");
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
 
         assert_eq!(texture_as_image(&mut r, 26, 80, (32, 8), 0x5), storage);
         assert_eq!(texture_as_image(&mut r, 27, 70, (32, 8), 0x1), storage);
@@ -1341,7 +1449,7 @@ mod tests {
         assert_eq!(r.dec.caches().counts().shapes.promotions, 1);
         assert_eq!(texture_as_image(&mut r, 26, 80, (32, 8), 0x5), storage);
         use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 0, false)]);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         let alive = |r: &Rig| r.p.world().find(ObjId(plain)).is_some();
         let held = r.dec.caches().live().cache_bytes;
         assert!(alive(&r), "texture 21's view keeps it");
@@ -1350,7 +1458,7 @@ mod tests {
         assert!(alive(&r));
         assert_eq!(r.dec.caches().live().cache_bytes, held, "until a begin");
         use_surfaces(&mut r, 1, 0x101, &[(BLOCK, 0, false)]);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         assert!(!alive(&r), "let go of");
         let image = 32 * 8 * 4;
         assert_eq!(r.dec.caches().live().cache_bytes, held - image);
@@ -1376,14 +1484,14 @@ mod tests {
         let plain = texture_as_image(&mut r, 21, 80, (32, 8), 0x5);
         let named = handle(&r, 21);
         use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 0, false)]);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         write(&mut r, 0x101, 21, (32, 8));
         let storage = texture_as_image(&mut r, 25, 80, (32, 8), 0x2);
         assert_ne!(storage, plain);
         assert_eq!(*made.lock(), [(80, 0x5), (80, 0)]);
         let counts = r.dec.caches().counts().shapes;
         assert_eq!((counts.promotions, counts.promotions_owed), (0, 1));
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
 
         let mark = r.p.call_log().mark();
         write(&mut r, 0x102, 21, (32, 8));
@@ -1407,13 +1515,13 @@ mod tests {
             counts.promotion_waits,
         );
         assert_eq!(promoted, (1, 32 * 8 * 4, 0));
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
 
         let mark = r.p.call_log().mark();
         let downloaded = download(&r, BLOCK);
         let calls = r.p.call_log().since(mark);
         assert_eq!(written_back(&calls), [(storage, cache, 0)]);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         assert!(downloaded.load(Ordering::SeqCst));
         assert_eq!(texture_as_image(&mut r, 26, 80, (32, 8), 0x5), storage);
     }
@@ -1475,7 +1583,7 @@ mod tests {
     fn owed_in_flight(r: &mut Rig) -> (u64, u64) {
         let plain = texture_as_image(r, 21, 80, (32, 8), 0x5);
         use_surfaces(r, 1, 0x100, &[(BLOCK, 0, false)]);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(r);
         write(r, 0x101, 21, (32, 8));
         let storage = texture_as_image(r, 25, 80, (32, 8), 0x2);
         let counts = r.dec.caches().counts().shapes;
@@ -1560,7 +1668,7 @@ mod tests {
             assert_eq!((counts.promotion_waits, counts.order_copies), (1, order));
         }
 
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         r.p.world().clock.advance(bound);
         let mark = r.p.call_log().mark();
         write(&mut r, 0x106, 21, (32, 8));
@@ -1571,6 +1679,79 @@ mod tests {
         assert_eq!((counts.promotions, counts.promotion_waits), (1, 1));
         assert_eq!(counts.promotion_owed_ns, 2 * bound_ns, "owed from its ask");
         assert_eq!(counts.order_copies, 4, "none past the promotion");
+    }
+
+    /// The rig's block held by a display while the flag is set, as `HeldBlocks` tells.
+    fn shown_while_set(r: &Rig) -> Arc<AtomicBool> {
+        let shown = Arc::new(AtomicBool::new(true));
+        let asked = Arc::clone(&shown);
+        (r.dec).set_surface_shown(Arc::new(move |block| {
+            block == BLOCK && asked.load(Ordering::SeqCst)
+        }));
+        shown
+    }
+
+    /// A promotion of a surface a display holds stays owed, the cache otherwise idle, so no view
+    /// is retargeted under a draw of the display's: not at its ask, nor at a begin, which waits
+    /// for nothing on the CPU, is counted, and keeps both shapes current by rule 1. The first
+    /// begin once the display let go of it makes it (`shapes`, "A surface the display holds")
+    #[test]
+    fn a_promotion_of_a_surface_the_display_holds_waits_for_a_begin_past_the_hold() {
+        let (mut r, _) = shaped_made();
+        let plain = texture_as_image(&mut r, 21, 80, (32, 8), 0x5);
+        use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 0, false)]);
+        write(&mut r, 0x101, 21, (32, 8));
+        r.p.world().complete_all(CompleteOn::Caller);
+
+        let shown = shown_while_set(&r);
+        let mark = r.p.call_log().mark();
+        let storage = texture_as_image(&mut r, 25, 80, (32, 8), 0x2);
+        assert_ne!(storage, plain);
+        for (n, cb) in (0x102..0x105).enumerate() {
+            let waited = while_waiting(&mut r, |_| {}, |r| write(r, cb, 21, (32, 8)));
+            assert!(!waited, "no CPU wait for a draw");
+            r.p.world().complete_all(CompleteOn::Caller);
+            let counts = r.dec.caches().counts().shapes;
+            let begins = u64::try_from(n).unwrap() + 1;
+            assert_eq!((counts.promotions, counts.moves_shown), (0, begins));
+        }
+        let calls = r.p.call_log().since(mark);
+        assert!(retargets(&calls).is_empty(), "no view moved under the hold");
+        let (_, into) = overlaps(&calls, &[plain, storage]);
+        assert_eq!(into.last(), Some(&(storage, texels(32, 8))), "rule 1's");
+
+        shown.store(false, Ordering::SeqCst);
+        let mark = r.p.call_log().mark();
+        write(&mut r, 0x105, 21, (32, 8));
+        assert_eq!(retargets(&r.p.call_log().since(mark)).len(), 1);
+        let counts = r.dec.caches().counts().shapes;
+        assert_eq!((counts.promotions, counts.moves_shown), (1, 3));
+    }
+
+    /// A present of a surface promoted with a copy still under way waits for the copy, which its
+    /// draw would not, and for nothing once it has finished (`shapes`, "A surface the display
+    /// holds")
+    #[test]
+    fn a_present_waits_for_the_copy_of_a_promotion_under_way() {
+        let (mut r, _) = shaped_made();
+        let plain = texture_as_image(&mut r, 21, 80, (32, 8), 0x5);
+        use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 0, false)]);
+        write(&mut r, 0x101, 21, (32, 8));
+        r.p.world().complete_all(CompleteOn::Caller);
+        let fill = |r: &Rig| {
+            (r.dec.surface_caches.fill_now(&r.device, BLOCK, 0)).expect("no raise of the platform")
+        };
+        assert!(fill(&r).is_none(), "nothing under way");
+
+        let mark = r.p.call_log().mark();
+        let storage = texture_as_image(&mut r, 25, 80, (32, 8), 0x2);
+        let calls = r.p.call_log().since(mark);
+        assert_eq!(texture_copies(&calls), [(plain, storage)]);
+        let wait = fill(&r).expect("the copy's wait");
+        assert!(!wait.done());
+        r.p.world().complete_all(CompleteOn::Caller);
+        assert!(wait.done());
+        assert!(fill(&r).is_none(), "the copy has finished");
     }
 
     /// A copy between two textures: `newTextureViewWithPixelFormat:` of an image, the view a
@@ -1586,7 +1767,7 @@ mod tests {
     }
 
     /// A plain shape in one colour format promoted into a storage shape in another of its
-    /// texel's size, as boot m3-max-85063's `R8Unorm` plain shape into an `R8Uint` storage one,
+    /// texel's size, as boot 85063's `R8Unorm` plain shape into an `R8Uint` storage one,
     /// takes the plain image's bytes, a write among them, by one copy within one pixel format:
     /// into a view of the storage image in the plain image's format, as Metal's copy between two
     /// textures is of one format (metal2vulkan-runtime refuses any other). Nothing is refused, the
@@ -1621,11 +1802,11 @@ mod tests {
             let plain = texture_as_image(&mut r, 21, plain_format, size, 0x5);
             let named = handle(&r, 21);
             use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 0, false)]);
-            r.p.world().complete_all(CompleteOn::Caller);
+            complete_staged(&r);
             write(&mut r, 0x101, 21, size);
             let storage = texture_as_image(&mut r, 25, storage_format, size, 0x2);
             assert_ne!(storage, plain);
-            r.p.world().complete_all(CompleteOn::Caller);
+            complete_staged(&r);
 
             let mark = r.p.call_log().mark();
             write(&mut r, 0x102, 21, size);
@@ -1667,7 +1848,7 @@ mod tests {
                 u64::from(size.0 * size.1) * bytes,
                 "{pair:?}"
             );
-            r.p.world().complete_all(CompleteOn::Caller);
+            complete_staged(&r);
         }
     }
 
@@ -1731,7 +1912,7 @@ mod tests {
         let counts = r.dec.caches().counts().shapes;
         assert_eq!((counts.promotions, counts.promotions_refused), (0, 1));
         use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 0, false)]);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
 
         let mark = r.p.call_log().mark();
         write(&mut r, 0x101, 21, (32, 8));
@@ -1779,37 +1960,6 @@ mod tests {
         assert_eq!(r.dec.caches().counts().shapes.promoted_at_make, 1);
     }
 
-    /// In the default form the counts read what the per-shape form would hold, and nothing else
-    /// changes: at each new most of the caches' bytes, those of surfaces a texture's shape
-    /// references apart from those of surfaces none does; and the most the bound would hold,
-    /// each referenced shape and the 4 unreferenced of each cache used last, by their texels
-    #[test]
-    fn the_default_form_counts_what_the_per_shape_form_would_hold() {
-        let mut r = cached();
-        let page = r.page;
-        r.dec.hold_resource_ids(0, 1);
-        assert_eq!(r.buffer(10, BLOCK, 2 * page), Ok(()));
-        texture(&mut r, 21, 80, (32, 8));
-        let other = BLOCK + 0x10000;
-        assert_eq!(r.pages_cached(other, &[(4, 1)], page, true), RGFX_STATUS_OK);
-        let counts = r.dec.caches().counts();
-        assert_eq!(counts.held_most, 3 * page);
-        let split = (counts.held_referenced, counts.held_kept, counts.held_video);
-        assert_eq!(split, (2 * page, page, 0), "referenced, kept, video");
-        assert_eq!(counts.shape_bound_most, 32 * 8 * 4);
-        // Six shapes more, each unreferenced once made: the bound keeps four of them.
-        for (n, width) in (1..=6).enumerate() {
-            let obj_id = 22 + n as u64;
-            texture(&mut r, obj_id, 80, (width, 8));
-            destroy(&mut r, obj_id);
-        }
-        // Widths 1 to 5 at width 5's make; then 2 to 6, width 1 gone, at width 6's.
-        let counts = r.dec.caches().counts();
-        assert_eq!(counts.shape_bound_most, (32 + 2 + 3 + 4 + 5 + 6) * 8 * 4);
-        assert_eq!(counts.held_most, 3 * page, "no bytes held for the shadow");
-        assert_eq!(counts.shapes, ShapeCounts::default());
-    }
-
     /// A new shape owes its fill, which the next command buffer that names the block makes: the
     /// cache's first fill, its buffer holding no memory, copies every shape's bytes straight from
     /// the pages; a shape made later is filled alone in the next that names the block, straight
@@ -1835,19 +1985,19 @@ mod tests {
         assert!(copies(&calls).is_empty(), "no copy into the buffer");
         let second = fills(&calls);
         assert_eq!(second.len(), 1);
-        assert_eq!(second[0].0, pages);
+        assert_ne!(second[0].0, cache, "from a piece of its own");
         assert_ne!(second[0].2, first[0].2, "the new shape's image");
         // Nothing owed: nothing filled.
         let mark = r.p.call_log().mark();
         use_surfaces(&mut r, 1, 0x102, &[(BLOCK, 2, false)]);
         assert!(fills(&r.p.call_log().since(mark)).is_empty());
         // The buffer's memory made, a newer generation: the buffer, then every shape from it.
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         buffer_made(&r);
         let mark = r.p.call_log().mark();
         use_surfaces(&mut r, 1, 0x103, &[(BLOCK, 3, false)]);
         let calls = r.p.call_log().since(mark);
-        assert_eq!(copies(&calls), [(pages, cache)]);
+        assert_eq!(ways(&calls, cache), ["in"]);
         let third = fills(&calls);
         assert_eq!(third.len(), 2);
         assert!(
@@ -1990,9 +2140,12 @@ mod tests {
         clock.advance(period / 2 + Duration::from_millis(2));
         let row = 8 * 4;
         let mut looks = 0;
-        while r.dec.caches().counts().shapes.aged == 0 {
+        while timer(&r) != Some((None, 1)) {
             looks += 1;
-            assert!(looks < 20_000, "the timer's pass ran within 20 s");
+            assert!(
+                looks < 20_000,
+                "one pass within 20 s, no shape left waiting"
+            );
             std::thread::sleep(Duration::from_millis(1));
         }
         let counts = r.dec.caches().counts().shapes;
@@ -2000,7 +2153,6 @@ mod tests {
         assert_eq!((counts.aged, counts.dropped), (1, 1));
         assert_eq!(counts.aged_bytes, 4 * row);
         assert_eq!(r.dec.caches().live().cache_bytes, 32 * row);
-        assert_eq!(timer(&r), Some((None, 1)), "one pass; no shape waits");
     }
 
     /// Past the caches' budget the shapes no texture references are trimmed least recently used
@@ -2029,12 +2181,78 @@ mod tests {
         assert_eq!((counts.found, counts.again), (1, 0), "the newest kept");
     }
 
+    /// The caches' budget follows what the GPU has free: read again on the age rule's timer while a
+    /// shape waits for it, 10 s after it was last read and no earlier, it trims no shape where it
+    /// grew past what they hold, and trims them again where it shrank
+    #[test]
+    fn the_caches_budget_is_read_again_while_shapes_wait() {
+        use std::time::Duration;
+        // [`shaped`]'s rig, the timer started before its cache, as at the device's make.
+        let mut r = rig(8);
+        let page = r.page;
+        take_shapes(&r);
+        r.dec.start_shape_age_timer();
+        let (free, reads) = (Arc::new(AtomicU64::new(500)), Arc::new(AtomicU64::new(0)));
+        r.dec.set_cache_budget(500);
+        let (of, read) = (Arc::clone(&free), Arc::clone(&reads));
+        r.dec.follow_cache_budget(move || {
+            read.fetch_add(1, Ordering::SeqCst);
+            of.load(Ordering::SeqCst)
+        });
+        r.dec.hold_resource_ids(0, 1);
+        assert_eq!(
+            r.pages_cached(BLOCK, &[(1, 2)], 2 * page, true),
+            RGFX_STATUS_OK
+        );
+        queues(&mut r);
+        assert_eq!(r.buffer(10, BLOCK, 2 * page), Ok(()));
+        // The shapes the budget trimmed: those that went, but for the age rule's.
+        let trimmed = |r: &Rig| {
+            let counts = r.dec.caches().counts().shapes;
+            counts.dropped - counts.aged
+        };
+        // The timer's next pass, which reads `bytes`.
+        let read_again = |r: &Rig, bytes: u64| {
+            free.store(bytes, Ordering::SeqCst);
+            (r.p.virtual_clock()).advance(shapes::UNREFERENCED_FOR + Duration::from_millis(2));
+            let mut looks = 0;
+            while r.dec.caches().cache_budget() != Some(bytes) {
+                looks += 1;
+                assert!(looks < 20_000, "the budget read again within 20 s");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+
+        // Shapes of 8 rows of 4-byte texels, 32 bytes a texel of width: two past the budget.
+        texture(&mut r, 21, 80, (10, 8));
+        destroy(&mut r, 21);
+        texture(&mut r, 22, 80, (11, 8));
+        assert_eq!(trimmed(&r), 1, "past the budget read at the start");
+
+        destroy(&mut r, 22);
+        read_again(&r, 4096);
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        r.dec.read_cache_budget_again();
+        assert_eq!(reads.load(Ordering::SeqCst), 1, "not due again yet");
+        for (obj_id, width) in [(23, 12), (24, 13)] {
+            texture(&mut r, obj_id, 80, (width, 8));
+            destroy(&mut r, obj_id);
+        }
+        texture(&mut r, 25, 80, (14, 8));
+        assert_eq!(trimmed(&r), 1, "none within the budget it grew to");
+
+        read_again(&r, 500);
+        texture(&mut r, 26, 80, (5, 8));
+        destroy(&mut r, 26);
+        texture(&mut r, 27, 80, (1, 8));
+        assert_eq!(trimmed(&r), 2, "past the budget it shrank to");
+    }
+
     /// A shape a command buffer writes is dirty from its finish: a download copies it into the
     /// cache's buffer, at its place there, before it copies the buffer into the pages (rule 3),
     /// the buffer holding the pages here, its memory made before the first fill ([`buffer_made`]),
-    /// and once: the next download, nothing written since, writes nothing back. The surface reads
-    /// back then, and the next writer's early copy into the pages writes the shape back first
-    /// too. A release after a write writes it back before its copy
+    /// and once: the next download, nothing written since, writes nothing back. A release after a
+    /// write writes it back before its copy
     #[test]
     fn a_download_or_release_writes_a_dirty_shape_back_before_its_copy() {
         let mut r = shaped();
@@ -2043,7 +2261,7 @@ mod tests {
         let cache = cache_id(&r);
         let image = texture_image(&mut r, 21, 80, (32, 8));
         write(&mut r, 0x100, 21, (32, 8));
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         let mark = r.p.call_log().mark();
         let downloaded = download(&r, BLOCK);
         let calls = r.p.call_log().since(mark);
@@ -2055,7 +2273,7 @@ mod tests {
             1,
             "then the buffer into the pages"
         );
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         assert!(downloaded.load(Ordering::SeqCst));
         let counts = r.dec.caches().counts().shapes;
         assert_eq!(
@@ -2068,23 +2286,8 @@ mod tests {
         let calls = r.p.call_log().since(mark);
         assert!(written_back(&calls).is_empty(), "clean");
         assert!(copies(&calls).is_empty(), "nothing written");
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         assert!(again.load(Ordering::SeqCst));
-
-        let mark = r.p.call_log().mark();
-        write(&mut r, 0x101, 21, (32, 8));
-        let calls = r.p.call_log().since(mark);
-        assert_eq!(
-            written_back(&calls),
-            [(image, cache, 0)],
-            "the early copy's"
-        );
-        let back = first(&calls, TO_BUFFER);
-        assert!(copies(&calls[..back]).is_empty(), "written back first");
-        assert_eq!(copies(&calls[back..]).len(), 1);
-        r.p.world().complete_all(CompleteOn::Caller);
-        let counts = r.dec.caches().counts();
-        assert_eq!((counts.early, counts.shapes.written_back), (1, 2));
 
         let mut r = shaped();
         r.dec.surface_caches.set_no_straight_downloads();
@@ -2092,7 +2295,7 @@ mod tests {
         let cache = cache_id(&r);
         let image = texture_image(&mut r, 21, 80, (32, 8));
         write(&mut r, 0x100, 21, (32, 8));
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         let mark = r.p.call_log().mark();
         let released = release(&r, BLOCK);
         let calls = r.p.call_log().since(mark);
@@ -2100,7 +2303,7 @@ mod tests {
         let back = first(&calls, TO_BUFFER);
         assert!(copies(&calls[..back]).is_empty(), "written back first");
         assert_eq!(copies(&calls[back..]).len(), 1);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         assert!(released.load(Ordering::SeqCst));
         assert_eq!(r.dec.caches().counts().shapes.written_back, 1);
     }
@@ -2117,14 +2320,14 @@ mod tests {
         let cache = cache_id(&r);
         let image = texture_image(&mut r, 21, 80, (32, 8));
         write(&mut r, 0x100, 21, (32, 8));
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         r.p.script().push(TO_BUFFER, Step::Nil);
         let before = counted("surface-copy-refused");
         let mark = r.p.call_log().mark();
         let (done, refused) = download_answered(&r, BLOCK);
         let calls = r.p.call_log().since(mark);
         assert!(copies(&calls).is_empty(), "nothing into the pages");
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         assert!(refused.load(Ordering::SeqCst), "refused");
         assert!(!done.load(Ordering::SeqCst), "never done");
         assert_eq!(counted("surface-copy-refused"), before + 1);
@@ -2134,7 +2337,7 @@ mod tests {
         let calls = r.p.call_log().since(mark);
         assert_eq!(written_back(&calls), [(image, cache, 0)]);
         assert_eq!(copies(&calls).len(), 1);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         assert!(done.load(Ordering::SeqCst) && !refused.load(Ordering::SeqCst));
     }
 
@@ -2146,15 +2349,15 @@ mod tests {
     fn a_download_given_no_command_buffer_is_refused_while_a_shape_holds_a_write() {
         let mut r = shaped();
         r.dec.surface_caches.set_no_straight_downloads();
-        let (cache, pages) = (cache_id(&r), pages_id(&r));
+        let cache = cache_id(&r);
         let image = texture_image(&mut r, 21, 80, (32, 8));
         write(&mut r, 0x100, 21, (32, 8));
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         r.p.script().push("commandBuffer", Step::Nil);
         let before = counted("surface-copy-refused");
         let mark = r.p.call_log().mark();
         let (done, refused) = download_answered(&r, BLOCK);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         assert_eq!(r.p.script().pending(), 0, "no command buffer");
         assert!(
             copies(&r.p.call_log().since(mark)).is_empty(),
@@ -2167,12 +2370,8 @@ mod tests {
         let (done, refused) = download_answered(&r, BLOCK);
         let calls = r.p.call_log().since(mark);
         assert_eq!(written_back(&calls), [(image, cache, 0)]);
-        assert_eq!(
-            copies(&calls).last(),
-            Some(&(cache, pages)),
-            "into the pages"
-        );
-        r.p.world().complete_all(CompleteOn::Caller);
+        assert_eq!(ways(&calls, cache), ["in", "out"], "into the pages");
+        complete_staged(&r);
         assert!(done.load(Ordering::SeqCst) && !refused.load(Ordering::SeqCst));
     }
 
@@ -2187,16 +2386,16 @@ mod tests {
         use reims_vgpu_vulkan::core::testkit::impls::resource::MAKE_MEMORY;
         let mut r = shaped();
         r.dec.surface_caches.set_no_straight_downloads();
-        let (cache, pages) = (cache_id(&r), pages_id(&r));
+        let cache = cache_id(&r);
         let image = texture_image(&mut r, 21, 80, (32, 8));
         write(&mut r, 0x100, 21, (32, 8));
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         assert_eq!(r.p.call_log().count(MAKE_MEMORY), 0, "filled straight");
         r.p.script().always(MAKE_MEMORY, Step::value(false));
         let before = counted("surface-copy-refused");
         let mark = r.p.call_log().mark();
         let (done, refused) = download_answered(&r, BLOCK);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         let calls = r.p.call_log().since(mark);
         assert!(calls.iter().any(|c| c.sel == MAKE_MEMORY), "asked");
         assert!(copies(&calls).is_empty(), "nothing copied");
@@ -2208,12 +2407,8 @@ mod tests {
         let (done, refused) = download_answered(&r, BLOCK);
         let calls = r.p.call_log().since(mark);
         assert_eq!(written_back(&calls), [(image, cache, 0)]);
-        assert_eq!(
-            copies(&calls).last(),
-            Some(&(cache, pages)),
-            "into the pages"
-        );
-        r.p.world().complete_all(CompleteOn::Caller);
+        assert_eq!(ways(&calls, cache), ["in", "out"], "into the pages");
+        complete_staged(&r);
         assert!(done.load(Ordering::SeqCst) && !refused.load(Ordering::SeqCst));
     }
 
@@ -2235,7 +2430,7 @@ mod tests {
         let calls = r.p.call_log().since(mark);
         let failed = |sel: &str| calls.iter().filter(|c| c.sel == sel).count();
         assert_eq!((failed(FAIL_INTERNAL), failed(FAIL_OUT_OF_MEMORY)), (1, 0));
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         let mark = r.p.call_log().mark();
         use_surfaces(&mut r, 1, 0x101, &[(BLOCK, 2, false)]);
         let filled = fills(&r.p.call_log().since(mark));
@@ -2265,7 +2460,7 @@ mod tests {
         assert!(fills(&calls).is_empty(), "nothing filled");
         let failed = |sel: &str| calls.iter().filter(|c| c.sel == sel).count();
         assert_eq!((failed(FAIL_INTERNAL), failed(FAIL_OUT_OF_MEMORY)), (1, 0));
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         let mark = r.p.call_log().mark();
         use_surfaces(&mut r, 1, 0x101, &[(BLOCK, 2, false)]);
         let calls = r.p.call_log().since(mark);
@@ -2273,6 +2468,31 @@ mod tests {
         assert_eq!(filled.len(), 1, "filled at the next use");
         assert_eq!(filled[0].0, pages);
         assert!(!calls.iter().any(|c| c.sel == FAIL_INTERNAL));
+    }
+
+    /// A fill of a cache's shapes whose command buffer ends in error is owed again: the command
+    /// buffer that waited for it fails with Metal's internal error, where it completed over the
+    /// shape's older texels before, and the next use of that generation fills the shape from the
+    /// pages
+    #[test]
+    fn a_shapes_fill_that_ends_in_error_fails_its_buffer_and_is_owed_again() {
+        let mut r = shaped();
+        let pages = pages_id(&r);
+        let image = texture_image(&mut r, 21, 80, (32, 8));
+        let before = counted("surface-copy-refused");
+        let mark = r.p.call_log().mark();
+        use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 2, false)]);
+        assert_eq!(fills(&r.p.call_log().since(mark)).len(), 1, "a fill");
+        fail_staged(&r);
+        assert_eq!(failed(&r.p.call_log().since(mark)), (1, 0));
+        assert_eq!(counted("surface-copy-refused"), before + 1);
+        let mark = r.p.call_log().mark();
+        use_surfaces(&mut r, 1, 0x101, &[(BLOCK, 2, false)]);
+        let calls = r.p.call_log().since(mark);
+        let filled = fills(&calls);
+        assert_eq!(filled.len(), 1, "filled again");
+        assert_eq!((filled[0].0, filled[0].2), (pages, image));
+        assert_eq!(failed(&calls), (0, 0));
     }
 
     /// A new shape's fill that the platform makes no command buffer for is not made: the command
@@ -2284,7 +2504,7 @@ mod tests {
         let mut r = shaped();
         texture(&mut r, 21, 80, (32, 8));
         use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 2, false)]);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         let new = texture_image(&mut r, 22, 80, (16, 4));
         r.p.script().after("commandBuffer", 1, Step::Nil);
         let before = counted("surface-copy-refused");
@@ -2296,7 +2516,7 @@ mod tests {
         assert!(fills(&calls).is_empty(), "nothing filled");
         let failed = |sel: &str| calls.iter().filter(|c| c.sel == sel).count();
         assert_eq!((failed(FAIL_INTERNAL), failed(FAIL_OUT_OF_MEMORY)), (1, 0));
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         let mark = r.p.call_log().mark();
         use_surfaces(&mut r, 1, 0x102, &[(BLOCK, 2, false)]);
         let calls = r.p.call_log().since(mark);
@@ -2318,12 +2538,12 @@ mod tests {
         let a = texture_image(&mut r, 21, 80, (32, 8));
         let b = texture_image(&mut r, 22, 80, (16, 4));
         use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 0, false)]);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         r.p.script().push(TO_BUFFER, Step::Nil);
         let before = counted("surface-copy-refused");
         let mark = r.p.call_log().mark();
         write(&mut r, 0x101, 21, (32, 8));
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         let calls = r.p.call_log().since(mark);
         assert!(calls.iter().any(|c| c.sel == TO_BUFFER), "asked");
         let (_, into) = overlaps(&calls, &[a, b]);
@@ -2344,12 +2564,12 @@ mod tests {
         texture_image(&mut r, 21, 80, (32, 8));
         texture_image(&mut r, 22, 80, (16, 4));
         use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 0, false)]);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         r.p.script().push("updateFence:", Step::Nil);
         let before = counted("surface-fence-refused");
         let mark = r.p.call_log().mark();
         write(&mut r, 0x101, 21, (32, 8));
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         let calls = r.p.call_log().since(mark);
         assert!(calls.iter().any(|c| c.sel == "updateFence:"), "asked");
         let failed = |sel: &str| calls.iter().filter(|c| c.sel == sel).count();
@@ -2367,12 +2587,12 @@ mod tests {
         compute_pipeline(&mut r, 31);
         writable_image(&mut r, 25);
         texture_image(&mut r, 22, 80, (16, 4));
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         r.p.script().push("updateFence:", Step::Nil);
         let before = counted("surface-fence-refused");
         let mark = r.p.call_log().mark();
         computes(&mut r, 0x100, &[bind_pipeline(31), bind_texture(25, 0)]);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         let calls = r.p.call_log().since(mark);
         assert!(calls.iter().any(|c| c.sel == "updateFence:"), "asked");
         let failed = |sel: &str| calls.iter().filter(|c| c.sel == sel).count();
@@ -2383,7 +2603,7 @@ mod tests {
     /// A buffer-to-buffer copy (`copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:`).
     const BUFFER_COPY: &str = "copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:";
 
-    /// In the per-shape form a cache's buffer is made deferred, its memory made at the first use
+    /// A cache's buffer is made deferred, its memory made at the first use
     /// that copies through it, once, before that copy: a texture over the cache, a view of its
     /// shape's image, makes none, nor does the cache's fill, which goes straight into the shape;
     /// the first copy through the buffer, a download's after a write, makes it, and nothing after
@@ -2404,12 +2624,12 @@ mod tests {
             "no copy through it yet"
         );
         write(&mut r, 0x100, 21, (32, 8));
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         assert_eq!(r.p.call_log().count(MAKE_MEMORY), 0, "filled straight");
 
         let mark = r.p.call_log().mark();
         let downloaded = download(&r, BLOCK);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         let calls = r.p.call_log().since(mark);
         let made = first(&calls, MAKE_MEMORY);
         assert!(
@@ -2419,9 +2639,9 @@ mod tests {
         assert!(!calls.iter().any(|c| c.sel == FAIL_OUT_OF_MEMORY));
         assert!(downloaded.load(Ordering::SeqCst));
         write(&mut r, 0x101, 21, (32, 8));
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         let downloaded = download(&r, BLOCK);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         assert!(downloaded.load(Ordering::SeqCst));
         assert_eq!(r.p.call_log().count(MAKE_MEMORY), 1, "made once");
     }
@@ -2445,7 +2665,7 @@ mod tests {
         assert_eq!(live.cache_bytes, shape, "the shape alone");
         assert_eq!(live.largest[0].held, shape);
         write(&mut r, 0x100, 21, (32, 8));
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         let live = r.dec.caches().live();
         let straight = (live.buffer_made_bytes, live.cache_bytes);
         assert_eq!(straight, (0, shape), "filled straight");
@@ -2453,7 +2673,7 @@ mod tests {
         let shapes = shape + 16 * 4 * 4;
         texture_image(&mut r, 22, 80, (16, 4));
         use_surfaces(&mut r, 1, 0x101, &[(BLOCK, 0, false)]);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         let live = r.dec.caches().live();
         assert_eq!(
             live.buffer_made_bytes,
@@ -2479,31 +2699,33 @@ mod tests {
         assert_eq!(r.dec.caches().counts().held_most, 2 * page + shapes);
 
         use_surfaces(&mut r, 1, 0x102, &[(BLOCK, 3, false)]);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         let live = r.dec.caches().live();
         assert_eq!(live.buffer_made_bytes, 2 * page);
         assert_eq!(live.once_fill_bytes, 0, "copied through twice");
     }
 
-    /// A buffer whose memory a download made counts, once copied through, as the download's; one
+    /// A buffer whose memory a download made, going through it, counts, once copied through, as
+    /// the download's; one
     /// a command of the guest's made, which names the buffer itself, counts made with no copy of
     /// the caches' own through it, and is not among those copied through once
     #[test]
     fn the_buffers_copied_through_once_are_told_by_what_made_them() {
         use reims_vgpu_graphics::wire::{RGFX_SURFACE_PAGES_ATTACH, RGFX_SURFACE_PAGES_CACHED};
         let (mut r, _) = placing_deferred();
+        r.dec.surface_caches.set_no_straight_downloads();
         let page = r.page;
         compute_pipeline(&mut r, 31);
         writable_image(&mut r, 25);
         computes(&mut r, 0x100, &[bind_pipeline(31), bind_texture(25, 0)]);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         assert_eq!(r.dec.caches().live().buffer_made_bytes, 0, "zeros taken");
         let flags = RGFX_SURFACE_PAGES_CACHED | RGFX_SURFACE_PAGES_ATTACH;
         let attached = r.pages_flagged(BLOCK, 7, &[(1, 2)], 2 * page, flags);
         assert_eq!(attached, RGFX_STATUS_OK);
         let mark = r.p.call_log().mark();
         let downloaded = download(&r, BLOCK);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         assert!(downloaded.load(Ordering::SeqCst));
         assert_eq!(
             written_back(&r.p.call_log().since(mark)).len(),
@@ -2525,7 +2747,7 @@ mod tests {
         let (mut r, _) = placing_deferred();
         texture_image(&mut r, 21, 80, (32, 8));
         write_from(&mut r, 0x100, 21, (32, 8), 10);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         let live = r.dec.caches().live();
         assert_eq!(live.buffer_made_bytes, 2 * r.page);
         let once = (
@@ -2553,13 +2775,13 @@ mod tests {
         texture_image(&mut r, 21, 80, (32, 8));
         r.p.script().always(MAKE_MEMORY, Step::value(false));
         write(&mut r, 0x100, 21, (32, 8));
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         assert_eq!(r.p.call_log().count(MAKE_MEMORY), 0, "filled straight");
         assert_eq!(r.p.call_log().count(FAIL_OUT_OF_MEMORY), 0);
         texture_image(&mut r, 22, 80, (16, 4));
         let mark = r.p.call_log().mark();
         use_surfaces(&mut r, 1, 0x101, &[(BLOCK, 0, false)]);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         let calls = r.p.call_log().since(mark);
         assert!(calls.iter().any(|c| c.sel == MAKE_MEMORY), "asked");
         assert_eq!(
@@ -2615,7 +2837,7 @@ mod tests {
             true,
             (RGFX_OP_BLIT_FILL_BUFFER, fill.as_bytes().to_vec()),
         );
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         let calls = r.p.call_log().since(mark);
         assert!(calls.iter().any(|c| c.sel == MAKE_MEMORY), "asked");
         let failed = calls.iter().filter(|c| c.sel == FAIL_OUT_OF_MEMORY).count();
@@ -2631,7 +2853,7 @@ mod tests {
         };
         let mark = r.p.call_log().mark();
         let downloaded = download(&r, BLOCK);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         assert!(downloaded.load(Ordering::SeqCst), "done");
         let calls = r.p.call_log().since(mark);
         assert_eq!(
@@ -2655,11 +2877,11 @@ mod tests {
         let a = texture_image(&mut r, 21, 80, (32, 8));
         let b = texture_image(&mut r, 22, 80, (16, 4));
         use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 0, false)]);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         r.p.script().always(MAKE_MEMORY, Step::value(false));
         let mark = r.p.call_log().mark();
         write(&mut r, 0x101, 21, (32, 8));
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         let calls = r.p.call_log().since(mark);
         assert!(calls.iter().any(|c| c.sel == MAKE_MEMORY), "asked");
         let (_, into) = overlaps(&calls, &[a, b]);
@@ -2677,20 +2899,16 @@ mod tests {
     fn a_new_shape_takes_a_dirty_shapes_writes() {
         use reims_vgpu_vulkan::core::testkit::impls::resource::MAKE_MEMORY;
         let mut r = shaped();
-        let (cache, pages) = (cache_id(&r), pages_id(&r));
+        let cache = cache_id(&r);
         let written = texture_image(&mut r, 21, 80, (32, 8));
         write(&mut r, 0x100, 21, (32, 8));
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         assert_eq!(r.p.call_log().count(MAKE_MEMORY), 0, "filled straight");
         let new = texture_image(&mut r, 22, 80, (16, 4));
         let mark = r.p.call_log().mark();
         use_surfaces(&mut r, 1, 0x101, &[(BLOCK, 0, false)]);
         let calls = r.p.call_log().since(mark);
-        assert_eq!(
-            copies(&calls),
-            [(pages, cache)],
-            "the pages into the buffer"
-        );
+        assert_eq!(ways(&calls, cache), ["in"], "the pages into the buffer");
         assert_eq!(written_back(&calls), [(written, cache, 0)]);
         assert_eq!(fills(&calls), [(cache, 0, new)]);
         let refill = first(&calls, BUFFER_COPY);
@@ -2709,18 +2927,14 @@ mod tests {
             (1, 1)
         );
         assert_eq!((counts.buffer_refills, counts.buffer_refills_named), (1, 0));
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
 
         let mark = r.p.call_log().mark();
         let downloaded = download(&r, BLOCK);
         let calls = r.p.call_log().since(mark);
         assert!(written_back(&calls).is_empty(), "clean");
-        assert_eq!(
-            copies(&calls),
-            [(cache, pages)],
-            "the buffer into the pages"
-        );
-        r.p.world().complete_all(CompleteOn::Caller);
+        assert_eq!(ways(&calls, cache), ["out"], "the buffer into the pages");
+        complete_staged(&r);
         assert!(downloaded.load(Ordering::SeqCst));
     }
 
@@ -2738,7 +2952,7 @@ mod tests {
         let b = texture_image(&mut r, 22, 80, (16, 4));
         let mark = r.p.call_log().mark();
         use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 2, false)]);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         let calls = r.p.call_log().since(mark);
         assert!(copies(&calls).is_empty(), "none into the buffer");
         assert_eq!(fills(&calls), [(pages, 0, a), (pages, 0, b)]);
@@ -2758,7 +2972,7 @@ mod tests {
 
         let mark = r.p.call_log().mark();
         let downloaded = download(&r, BLOCK);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         assert!(downloaded.load(Ordering::SeqCst));
         assert!(
             copies(&r.p.call_log().since(mark)).is_empty(),
@@ -2767,7 +2981,7 @@ mod tests {
 
         let mark = r.p.call_log().mark();
         use_surfaces(&mut r, 1, 0x101, &[(BLOCK, 3, false)]);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         let calls = r.p.call_log().since(mark);
         assert_eq!(
             fills(&calls),
@@ -2783,8 +2997,7 @@ mod tests {
     /// written since, makes the buffer's memory and copies the pages into it first, then the
     /// shape's write over them, then the buffer into the pages, counted with the pages' bytes:
     /// the bytes beside the shape are the pages' own, not the zeros of the memory's make. Once
-    /// the buffer holds the pages, the next copy through it, the writer's early copy behind the
-    /// download, takes none
+    /// the buffer holds the pages, the next copy through it takes none
     #[test]
     fn a_copy_through_a_buffer_its_fill_went_past_takes_the_pages_first() {
         use reims_vgpu_vulkan::core::testkit::impls::resource::MAKE_MEMORY;
@@ -2793,13 +3006,13 @@ mod tests {
             r.dec.surface_caches.set_no_straight_downloads();
             let image = texture_image(&mut r, 21, 80, (32, 8));
             write(&mut r, 0x100, 21, (32, 8));
-            r.p.world().complete_all(CompleteOn::Caller);
+            complete_staged(&r);
             assert_eq!(r.p.call_log().count(MAKE_MEMORY), 0, "filled straight");
-            let ids = (cache_id(&r), pages_id(&r), image);
+            let ids = (cache_id(&r), image);
             (r, ids)
         };
-        let takes_first = |calls: &[Call], (cache, pages, image): (u64, u64, u64)| {
-            assert_eq!(copies(calls), [(pages, cache), (cache, pages)]);
+        let takes_first = |calls: &[Call], (cache, image): (u64, u64)| {
+            assert_eq!(ways(calls, cache), ["in", "out"]);
             assert_eq!(written_back(calls), [(image, cache, 0)]);
             let (made, refill) = (first(calls, MAKE_MEMORY), first(calls, BUFFER_COPY));
             assert!(made < refill, "made first");
@@ -2813,29 +3026,68 @@ mod tests {
         let mark = r.p.call_log().mark();
         let downloaded = download(&r, BLOCK);
         takes_first(&r.p.call_log().since(mark), ids);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         assert!(downloaded.load(Ordering::SeqCst));
         let counts = r.dec.caches().counts();
         let refilled = (counts.buffer_refills, counts.buffer_refilled_bytes);
         assert_eq!(refilled, (1, 2 * r.page));
         let mark = r.p.call_log().mark();
         write(&mut r, 0x101, 21, (32, 8));
+        complete_staged(&r);
+        let downloaded = download(&r, BLOCK);
         let calls = r.p.call_log().since(mark);
-        let (cache, pages, image) = ids;
-        assert_eq!(copies(&calls), [(cache, pages)], "the early copy, alone");
+        let (cache, image) = ids;
+        assert_eq!(ways(&calls, cache), ["out"], "the download's alone");
         assert_eq!(written_back(&calls), [(image, cache, 0)]);
-        r.p.world().complete_all(CompleteOn::Caller);
-        let counts = r.dec.caches().counts();
-        assert_eq!((counts.early, counts.buffer_refills), (1, 1));
+        complete_staged(&r);
+        assert!(downloaded.load(Ordering::SeqCst));
+        assert_eq!(r.dec.caches().counts().buffer_refills, 1);
         assert_eq!(r.p.call_log().count(MAKE_MEMORY), 1, "made once");
 
         let (r, ids) = written();
         let mark = r.p.call_log().mark();
         let released = release(&r, BLOCK);
+        // The pieces it lacks are made first, on the pace's thread.
+        assert!(eventually(|| {
+            complete_staged(&r);
+            released.load(Ordering::SeqCst)
+        }));
         takes_first(&r.p.call_log().since(mark), ids);
-        r.p.world().complete_all(CompleteOn::Caller);
-        assert!(released.load(Ordering::SeqCst));
         assert_eq!(r.dec.caches().counts().buffer_refills, 1);
+    }
+
+    /// A release whose copy goes through a buffer that holds no memory has it made on the
+    /// releases' pace's thread, once, so the ring-0 thread that asked it waits for no make, though
+    /// a kept piece is idle for each the copy takes: the pages' fill of the buffer, which lacks
+    /// them, and the copy out
+    #[test]
+    fn a_releases_buffer_memory_is_made_off_its_ring() {
+        use reims_vgpu_vulkan::core::testkit::impls::device::SCRATCH_BUFFER;
+        use reims_vgpu_vulkan::core::testkit::impls::resource::MAKE_MEMORY;
+        let mut r = shaped();
+        r.dec.surface_caches.set_no_straight_downloads();
+        texture_image(&mut r, 21, 80, (32, 8));
+        write(&mut r, 0x100, 21, (32, 8));
+        complete_staged(&r);
+        assert_eq!(r.p.call_log().count(MAKE_MEMORY), 0, "filled straight");
+        idle_pieces(&r, 2);
+        let mark = r.p.call_log().mark();
+        let released = release(&r, BLOCK);
+        assert!(eventually(|| {
+            complete_staged(&r);
+            released.load(Ordering::SeqCst)
+        }));
+        let calls = r.p.call_log().since(mark);
+        let made_by = |sel| -> Vec<Option<&str>> {
+            (calls.iter().filter(|c| c.sel == sel))
+                .map(|c| c.thread.as_deref())
+                .collect()
+        };
+        assert_eq!(made_by(MAKE_MEMORY), [Some(RELEASE_PACE_THREAD)]);
+        assert!(
+            !made_by(SCRATCH_BUFFER).contains(&Some(RELEASE_PACE_THREAD)),
+            "no piece lacked"
+        );
     }
 
     /// A command that names a cache's buffer while it lacks the pages its shapes took, its
@@ -2843,22 +3095,22 @@ mod tests {
     /// can copy the pages into the buffer ahead of it inside its encoder. Its command buffer fails
     /// with Metal's internal error, and the buffer's memory stays unmade. It is counted
     /// (`rt-shape-lacking-named`), as the guest's bundle names no cache's buffer in a command;
-    /// the buffer lacks the pages still, so the next copy through it, a download's, takes them
-    /// first
+    /// the buffer lacks the pages still, so the download that follows has it take them, and
+    /// moves none of its bytes out, as no command wrote it
     #[test]
     fn a_command_naming_a_buffer_that_lacks_the_pages_is_dropped_and_fails_its_buffer() {
         use reims_vgpu_vulkan::core::testkit::impls::command::{FAIL_INTERNAL, FAIL_OUT_OF_MEMORY};
         use reims_vgpu_vulkan::core::testkit::impls::resource::MAKE_MEMORY;
         let mut r = shaped();
-        let (cache, pages) = (cache_id(&r), pages_id(&r));
+        let cache = cache_id(&r);
         texture_image(&mut r, 21, 80, (32, 8));
         use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 0, false)]);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         assert_eq!(r.p.call_log().count(MAKE_MEMORY), 0, "filled straight");
         let was = counted(shapes::LACKING_NAMED);
         let mark = r.p.call_log().mark();
         write_from(&mut r, 0x101, 21, (32, 8), 10);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         let calls = r.p.call_log().since(mark);
         assert_eq!(
             r.p.call_log().count(MAKE_MEMORY),
@@ -2878,12 +3130,8 @@ mod tests {
         let mark = r.p.call_log().mark();
         let downloaded = download(&r, BLOCK);
         let calls = r.p.call_log().since(mark);
-        assert_eq!(
-            copies(&calls),
-            [(pages, cache), (cache, pages)],
-            "the pages first"
-        );
-        r.p.world().complete_all(CompleteOn::Caller);
+        assert_eq!(ways(&calls, cache), ["in"], "nothing wrote it since");
+        complete_staged(&r);
         assert!(downloaded.load(Ordering::SeqCst));
         assert_eq!(r.dec.caches().counts().buffer_refills, 1);
     }
@@ -2892,9 +3140,8 @@ mod tests {
     /// pages took (`surface_cache`'s module doc, "Straight downloads"): a command that names it
     /// then, with no fill asked to bring the pages, is dropped as one naming a buffer whose
     /// memory is not made is, where it read the buffer's older bytes before. Its command buffer
-    /// fails with Metal's internal error, counted (`rt-shape-lacking-named`). Its early copy, the
-    /// writer's after a download (`surface_cache`'s `SurfaceCaches::early_copies`), goes through
-    /// the buffer, which takes the pages first
+    /// fails with Metal's internal error, counted (`rt-shape-lacking-named`). The next download
+    /// has the buffer take the pages, and moves none of its bytes out, as no command wrote it
     #[test]
     fn a_command_naming_a_made_buffer_a_straight_download_left_lacking_is_dropped() {
         use reims_vgpu_vulkan::core::testkit::impls::command::{FAIL_INTERNAL, FAIL_OUT_OF_MEMORY};
@@ -2903,10 +3150,10 @@ mod tests {
         let (cache, pages) = (cache_id(&r), pages_id(&r));
         let image = texture_image(&mut r, 25, 80, (32, 8));
         write(&mut r, 0x100, 25, (32, 8));
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         let mark = r.p.call_log().mark();
         let downloaded = download(&r, BLOCK);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         assert!(downloaded.load(Ordering::SeqCst));
         let calls = r.p.call_log().since(mark);
         assert_eq!(written_back(&calls), [(image, pages, 0)], "straight");
@@ -2921,7 +3168,7 @@ mod tests {
         let was = counted(shapes::LACKING_NAMED);
         let mark = r.p.call_log().mark();
         write_from(&mut r, 0x101, 25, (32, 8), 10);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         let calls = r.p.call_log().since(mark);
         let id = |a: &Arg| a.as_obj().map_or(0, |o| o.0);
         assert!(
@@ -2933,12 +3180,13 @@ mod tests {
         let counts = r.dec.caches().counts();
         assert_eq!(counts.lacking_named, 1);
         assert_eq!(counted(shapes::LACKING_NAMED) - was, 1);
-        assert_eq!(
-            copies(&calls),
-            [(pages, cache), (cache, pages)],
-            "the early copy takes the pages first"
-        );
-        assert_eq!((counts.early, counts.buffer_refills), (1, 1));
+        let mark = r.p.call_log().mark();
+        let downloaded = download(&r, BLOCK);
+        let calls = r.p.call_log().since(mark);
+        assert_eq!(ways(&calls, cache), ["in"], "nothing wrote it since");
+        complete_staged(&r);
+        assert!(downloaded.load(Ordering::SeqCst));
+        assert_eq!(r.dec.caches().counts().buffer_refills, 1);
     }
 
     /// A texture over a cache's buffer itself (`TEXTURE_FROM_BUFFER` of buffer 10) made while
@@ -2954,17 +3202,17 @@ mod tests {
         use reims_vgpu_vulkan::core::testkit::impls::resource::MAKE_MEMORY;
         use zerocopy::IntoBytes as _;
         let mut r = shaped();
-        let (cache, pages) = (cache_id(&r), pages_id(&r));
+        let cache = cache_id(&r);
         texture_image(&mut r, 21, 80, (32, 8));
         use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 0, false)]);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         assert_eq!(r.p.call_log().count(MAKE_MEMORY), 0, "filled straight");
         let m = RgfxTextureFromBuffer {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_TEXTURE_FROM_BUFFER,
-                size: size_of::<RgfxTextureFromBuffer>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(
+                RGFX_CMD_TEXTURE_FROM_BUFFER,
+                size_of::<RgfxTextureFromBuffer>(),
+                0,
+            ),
             obj_id: 30,
             resource_id: 0x41,
             buffer_obj_id: 10,
@@ -2986,16 +3234,12 @@ mod tests {
         let mark = r.p.call_log().mark();
         assert_eq!(r.dec.decode(&r.device, m.as_bytes()).unwrap(), Ok(()));
         let calls = r.p.call_log().since(mark);
-        assert_eq!(
-            copies(&calls),
-            [(pages, cache)],
-            "the pages into the buffer"
-        );
+        assert_eq!(ways(&calls, cache), ["in"], "the pages into the buffer");
         assert!(
             first(&calls, MAKE_MEMORY) < first(&calls, BUFFER_COPY),
             "made first"
         );
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         let counts = r.dec.caches().counts();
         assert_eq!((counts.buffer_refills, counts.buffer_refills_named), (1, 1));
         assert_eq!(counts.lacking_named, 0);
@@ -3016,7 +3260,6 @@ mod tests {
         // download whole, four pieces' length, its memory made first so the blit reads the pages
         // ([`buffer_made`]).
         let mut r = rig(8);
-        r.dec.set_staged_surface_copies();
         let page = r.page;
         r.dec.surface_caches.set_staging_piece(page / 2);
         take_shapes(&r);
@@ -3082,7 +3325,7 @@ mod tests {
         let cache = cache_id(&r);
         let written = texture_image(&mut r, 21, 80, (32, 8));
         use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 0, false)]);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         let writes = [RgfxOpSurfaceUse {
             flags: RGFX_SURFACE_USE_WRITES,
             ..reading(BLOCK, 0)[0]
@@ -3095,7 +3338,7 @@ mod tests {
             r.device.new_command_queue().unwrap(),
             r.device.new_command_queue().unwrap(),
         );
-        let writer = queue.command_buffer(ON).unwrap().unwrap();
+        let writer = queue.command_buffer().unwrap();
         let (_, writer_uses) = (r.dec.surface_caches)
             .before(&r.device, &writer, &writes, &NO_REACH)
             .unwrap();
@@ -3104,7 +3347,7 @@ mod tests {
 
         let new = texture_image(&mut r, 22, 80, (16, 4));
         let mark = r.p.call_log().mark();
-        let reader = queue.command_buffer(ON).unwrap().unwrap();
+        let reader = queue.command_buffer().unwrap();
         let (waits, reader_uses) = (r.dec.surface_caches)
             .before(&r.device, &reader, &reading(BLOCK, 0), &NO_REACH)
             .unwrap();
@@ -3116,20 +3359,18 @@ mod tests {
         );
         assert_eq!(r.dec.caches().counts().shapes.fills_deferred, 1);
 
-        let later = other.command_buffer(ON).unwrap().unwrap();
+        let later = other.command_buffer().unwrap();
         let (_, later_uses) = (r.dec.surface_caches)
             .before(&r.device, &later, &writes, &NO_REACH)
             .unwrap();
         let mut later_uses = later_uses.unwrap();
         later_uses.saw_shapes_written([shape(&r)]);
         (r.dec.surface_caches)
-            .finish(&r.device, 2, None, &later, later_uses, || later.commit(ON))
+            .finish(&r.device, 2, &later, later_uses, || later.commit())
             .unwrap();
         let mark = r.p.call_log().mark();
         (r.dec.surface_caches)
-            .finish(&r.device, 1, None, &writer, writer_uses, || {
-                writer.commit(ON)
-            })
+            .finish(&r.device, 1, &writer, writer_uses, || writer.commit())
             .unwrap();
         let calls = r.p.call_log().since(mark);
         assert_eq!(
@@ -3143,7 +3384,7 @@ mod tests {
             "written back first"
         );
         drop(reader_uses);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
 
         let mark = r.p.call_log().mark();
         let downloaded = download(&r, BLOCK);
@@ -3154,7 +3395,7 @@ mod tests {
             "the later's write"
         );
         assert_eq!(copies(&calls).len(), 1);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         assert!(downloaded.load(Ordering::SeqCst));
         let counts = r.dec.caches().counts().shapes;
         let made = (
@@ -3163,6 +3404,74 @@ mod tests {
             counts.written_back,
         );
         assert_eq!(made, (1, 1, 2));
+    }
+
+    /// A shape written by a command buffer counted after a deferred fill was asked keeps its write
+    /// until that fill is made, though the texture that wrote it goes and more unreferenced shapes
+    /// than the bound keeps come after it, the least recently used going first: a download
+    /// writes it back
+    #[test]
+    fn a_shape_written_behind_a_deferred_fill_keeps_its_write_past_the_bound() {
+        let mut r = shaped();
+        let written = texture_image(&mut r, 21, 80, (32, 8));
+        use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 0, false)]);
+        complete_staged(&r);
+        let writes = [RgfxOpSurfaceUse {
+            flags: RGFX_SURFACE_USE_WRITES,
+            ..reading(BLOCK, 0)[0]
+        }];
+        let queue = r.device.new_command_queue().unwrap();
+        let other = r.device.new_command_queue().unwrap();
+        // The first command buffer's walk goes on, so the new shape's fill waits for it.
+        let first = queue.command_buffer().unwrap();
+        let (_, first_uses) = (r.dec.surface_caches)
+            .before(&r.device, &first, &writes, &NO_REACH)
+            .unwrap();
+        texture_image(&mut r, 22, 80, (16, 4));
+        let reader = queue.command_buffer().unwrap();
+        let (waits, reader_uses) = (r.dec.surface_caches)
+            .before(&r.device, &reader, &reading(BLOCK, 0), &NO_REACH)
+            .unwrap();
+        assert!(waits, "the fill is deferred");
+
+        // A later one writes the shape and is finished; then its texture goes, and six more
+        // shapes come and go.
+        let later = other.command_buffer().unwrap();
+        let (_, later_uses) = (r.dec.surface_caches)
+            .before(&r.device, &later, &writes, &NO_REACH)
+            .unwrap();
+        let mut later_uses = later_uses.unwrap();
+        let shape = {
+            let entry = r.dec.entry(21).unwrap();
+            entry.shape.as_ref().unwrap().reference.clone_ref()
+        };
+        later_uses.saw_shapes_written([(BLOCK, shape)]);
+        (r.dec.surface_caches)
+            .finish(&r.device, 2, &later, later_uses, || later.commit())
+            .unwrap();
+        destroy(&mut r, 21);
+        for (n, width) in (1..=6).enumerate() {
+            let obj_id = 50 + n as u64;
+            texture(&mut r, obj_id, 80, (width, 8));
+            destroy(&mut r, obj_id);
+        }
+
+        (r.dec.surface_caches)
+            .finish(&r.device, 1, &first, first_uses.unwrap(), || first.commit())
+            .unwrap();
+        drop(reader_uses);
+        complete_staged(&r);
+        let mark = r.p.call_log().mark();
+        let downloaded = download(&r, BLOCK);
+        let calls = r.p.call_log().since(mark);
+        complete_staged(&r);
+        assert!(downloaded.load(Ordering::SeqCst));
+        let back = written_back(&calls);
+        assert_eq!(
+            back.iter().filter(|&&(image, ..)| image == written).count(),
+            1,
+            "the later's write goes into the pages: {back:?}"
+        );
     }
 
     /// A write through one shape reaches the other shapes of its plane at the end of the encoder
@@ -3181,7 +3490,7 @@ mod tests {
         let gone = texture_image(&mut r, 23, 80, (8, 2));
         use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 0, false)]);
         destroy(&mut r, 23);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
 
         let mark = r.p.call_log().mark();
         write(&mut r, 0x101, 21, (32, 8));
@@ -3201,44 +3510,41 @@ mod tests {
         );
         assert_eq!(rule_1, (1, 16 * 4 * 4, 1));
         assert_eq!((counts.dropped, counts.unordered), (1, 0));
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
 
         let mark = r.p.call_log().mark();
         let downloaded = download(&r, BLOCK);
         let calls = r.p.call_log().since(mark);
         assert_eq!(written_back(&calls), [(a, cache, 0)], "A alone is dirty");
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         assert!(downloaded.load(Ordering::SeqCst));
 
-        // B's write reaches A, its texels at its own size; B alone is dirty then, so the early
-        // copy that follows the download's write writes B alone back.
+        // B's write reaches A, its texels at its own size; B alone is dirty then, so a download
+        // writes B alone back.
         let mark = r.p.call_log().mark();
         write(&mut r, 0x102, 22, (16, 4));
+        complete_staged(&r);
+        let downloaded = download(&r, BLOCK);
         let calls = r.p.call_log().since(mark);
         let (out, into) = overlaps(&calls, &[a, b]);
         assert_eq!(into, [(a, texels(16, 4))]);
         assert_eq!(
             out,
             [(b, texels(16, 4)), (b, texels(16, 4))],
-            "rule 1's, then the early copy's"
+            "rule 1's, then the download's"
         );
         assert_eq!(written_back(&calls), [(b, cache, 0), (b, cache, 0)]);
-        r.p.world().complete_all(CompleteOn::Caller);
-        assert_eq!(r.dec.caches().counts().early, 1);
+        complete_staged(&r);
+        assert!(downloaded.load(Ordering::SeqCst));
 
-        // B unreferenced and clean: A's next write drops it, with no fence and no copy into a
-        // shape; the early copy writes A back.
+        // B unreferenced and clean: A's next write drops it, with no fence and no copy.
         destroy(&mut r, 22);
         let mark = r.p.call_log().mark();
         write(&mut r, 0x103, 21, (32, 8));
         let calls = r.p.call_log().since(mark);
         assert!(calls.iter().all(|c| c.sel != "updateFence:"), "no fence");
         let (out, into) = overlaps(&calls, &[a, b]);
-        assert!(into.is_empty());
-        assert!(
-            out.iter()
-                .all(|(image, size)| (*image, size) == (a, &texels(32, 8)))
-        );
+        assert!(out.is_empty() && into.is_empty(), "{out:?} {into:?}");
         assert_eq!(r.dec.caches().counts().shapes.overlap_dropped, 2, "B too");
     }
 
@@ -3251,9 +3557,9 @@ mod tests {
         let a = texture_image(&mut r, 21, 80, (32, 8));
         let b = texture_image(&mut r, 22, 80, (16, 4));
         use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 0, false)]);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         write(&mut r, 0x101, 22, (16, 4));
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         destroy(&mut r, 22);
         let mark = r.p.call_log().mark();
         write(&mut r, 0x102, 21, (32, 8));
@@ -3274,7 +3580,7 @@ mod tests {
         let a = texture_image(&mut r, 21, 80, (32, 8));
         let b = texture_image(&mut r, 22, 80, (16, 4));
         use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 0, false)]);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         source(&mut r);
         let mark = r.p.call_log().mark();
         let ops = [write_op(22, (16, 4)), write_op(21, (32, 8))];
@@ -3285,12 +3591,12 @@ mod tests {
             (vec![(a, texels(16, 4))], vec![(b, texels(16, 4))])
         );
         assert_eq!(r.dec.caches().counts().shapes.unordered, 1);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         let mark = r.p.call_log().mark();
         let downloaded = download(&r, BLOCK);
         let back = written_back(&r.p.call_log().since(mark));
         assert_eq!(back.len(), 2, "both written");
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         assert!(downloaded.load(Ordering::SeqCst));
     }
 
@@ -3308,14 +3614,14 @@ mod tests {
             ..Reach::default()
         };
         let queue = r.device.new_command_queue().unwrap();
-        let cb = queue.command_buffer(ON).unwrap().unwrap();
+        let cb = queue.command_buffer().unwrap();
         let (_, uses) = (r.dec.surface_caches)
             .before(&r.device, &cb, &writes, &work)
             .unwrap();
         (r.dec.surface_caches)
-            .finish(&r.device, 1, None, &cb, uses.unwrap(), || cb.commit(ON))
+            .finish(&r.device, 1, &cb, uses.unwrap(), || cb.commit())
             .unwrap();
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(r);
     }
 
     /// A write a command buffer's walk did not see (through an argument buffer with no use named:
@@ -3332,7 +3638,7 @@ mod tests {
         let plain = texture_as_image(&mut r, 21, 80, (16, 8), 0x5);
         let storage = texture_as_image(&mut r, 25, 80, (32, 8), 0x2);
         use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 0, false)]);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
 
         writes_unseen(&mut r);
         let counts = r.dec.caches().counts().shapes;
@@ -3347,7 +3653,7 @@ mod tests {
             .position(|c| c.sel == FILL && fills(std::slice::from_ref(c))[0].2 == plain)
             .unwrap();
         assert!(back < fill, "the write first");
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
     }
 
     /// An unseen write of a block with two storage shapes is no known shape's: counted, and no
@@ -3359,7 +3665,7 @@ mod tests {
         texture_as_image(&mut r, 21, 80, (32, 8), 0x2);
         texture_as_image(&mut r, 25, 80, (16, 8), 0x2);
         use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 0, false)]);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         writes_unseen(&mut r);
         let counts = r.dec.caches().counts().shapes;
         assert_eq!((counts.unseen_taken, counts.unseen), (0, 1));
@@ -3367,12 +3673,12 @@ mod tests {
         use_surfaces(&mut r, 1, 0x101, &[(BLOCK, 0, false)]);
         let calls = r.p.call_log().since(mark);
         assert!(written_back(&calls).is_empty() && fills(&calls).is_empty());
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
 
         let mut r = shaped();
         texture_as_image(&mut r, 21, 80, (32, 8), 0x5);
         use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 0, false)]);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         writes_unseen(&mut r);
         let counts = r.dec.caches().counts().shapes;
         assert_eq!((counts.unseen_taken, counts.unseen), (0, 1));
@@ -3398,7 +3704,7 @@ mod tests {
         let a = texture_image(&mut r, 21, 80, (32, 8));
         over_buffer(&mut r, 30, (32, 8));
         use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 0, false)]);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
 
         let mark = r.p.call_log().mark();
         write(&mut r, 0x101, 21, (16, 4));
@@ -3411,7 +3717,7 @@ mod tests {
         let wait = first(&calls, "waitForFence:");
         assert!(update < wait && wait < first(&calls, TO_BUFFER));
         assert_eq!(r.dec.caches().counts().shapes.unshaped_out, 1);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
 
         destroy(&mut r, 30);
         let mark = r.p.call_log().mark();
@@ -3435,7 +3741,7 @@ mod tests {
         let a = texture_as_image(&mut r, 21, 80, (32, 8), 0x2);
         over_buffer(&mut r, 30, (32, 8));
         use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 0, false)]);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         writes_unseen(&mut r);
         assert_eq!(r.dec.caches().counts().shapes.unseen_taken, 1);
 
@@ -3443,7 +3749,7 @@ mod tests {
         use_surfaces(&mut r, 1, 0x102, &[(BLOCK, 0, false)]);
         let calls = r.p.call_log().since(mark);
         assert_eq!(written_back(&calls), [(a, cache, 0)]);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
 
         // Clean now: the next command buffer copies nothing.
         let mark = r.p.call_log().mark();
@@ -3466,7 +3772,7 @@ mod tests {
         over_buffer(&mut r, 30, (32, 8));
         use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 0, false)]);
         destroy(&mut r, 22);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
 
         let mark = r.p.call_log().mark();
         write(&mut r, 0x101, 30, (32, 8));
@@ -3483,7 +3789,7 @@ mod tests {
         assert!(update < wait && wait < into_a);
         let counts = r.dec.caches().counts().shapes;
         assert_eq!((counts.unshaped_in, counts.overlap_dropped), (1, 1));
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
 
         // A read through it: a copy out of it into the source buffer.
         let mark = r.p.call_log().mark();
@@ -3525,23 +3831,23 @@ mod tests {
         let cache = cache_id(&r);
         let image = texture_image(&mut r, 21, 80, (32, 8));
         write(&mut r, 0x100, 21, (32, 8));
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         let writes = [RgfxOpSurfaceUse {
             flags: RGFX_SURFACE_USE_WRITES,
             ..reading(BLOCK, 0)[0]
         }];
         let queue = r.device.new_command_queue().unwrap();
         let run = |r: &mut Rig, reach: &Reach| {
-            let cb = queue.command_buffer(ON).unwrap().unwrap();
+            let cb = queue.command_buffer().unwrap();
             let mark = r.p.call_log().mark();
             let (_, uses) = (r.dec.surface_caches)
                 .before(&r.device, &cb, &writes, reach)
                 .unwrap();
             let calls = r.p.call_log().since(mark);
             (r.dec.surface_caches)
-                .finish(&r.device, 1, None, &cb, uses.unwrap(), || cb.commit(ON))
+                .finish(&r.device, 1, &cb, uses.unwrap(), || cb.commit())
                 .unwrap();
-            r.p.world().complete_all(CompleteOn::Caller);
+            complete_staged(r);
             calls
         };
         let video = Reach {
@@ -3562,7 +3868,7 @@ mod tests {
             "the picture into the shape"
         );
         assert!(written_back(&calls).is_empty());
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
 
         let work = Reach {
             work: true,
@@ -3591,10 +3897,10 @@ mod tests {
         use reims_vgpu_vulkan::core::testkit::impls::resource::MAKE_MEMORY;
         for encoded in [false, true] {
             let mut r = shaped();
-            let (cache, pages) = (cache_id(&r), pages_id(&r));
+            let cache = cache_id(&r);
             texture_image(&mut r, 21, 80, (32, 8));
             use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 0, false)]);
-            r.p.world().complete_all(CompleteOn::Caller);
+            complete_staged(&r);
             assert_eq!(r.p.call_log().count(MAKE_MEMORY), 0, "filled straight");
             let reach = Reach {
                 video: true,
@@ -3602,13 +3908,13 @@ mod tests {
                 ..Reach::default()
             };
             let queue = r.device.new_command_queue().unwrap();
-            let cb = queue.command_buffer(ON).unwrap().unwrap();
+            let cb = queue.command_buffer().unwrap();
             let mark = r.p.call_log().mark();
             let (_, uses) = (r.dec.surface_caches)
                 .before(&r.device, &cb, &reading(BLOCK, 0), &reach)
                 .unwrap();
             let calls = r.p.call_log().since(mark);
-            assert_eq!(copies(&calls), [(pages, cache)], "encoded {encoded}");
+            assert_eq!(ways(&calls, cache), ["in"], "encoded {encoded}");
             assert!(
                 first(&calls, MAKE_MEMORY) < first(&calls, BUFFER_COPY),
                 "made first"
@@ -3616,9 +3922,9 @@ mod tests {
             let counts = r.dec.caches().counts();
             assert_eq!((counts.buffer_refills, counts.buffer_refills_named), (1, 1));
             (r.dec.surface_caches)
-                .finish(&r.device, 1, None, &cb, uses.unwrap(), || cb.commit(ON))
+                .finish(&r.device, 1, &cb, uses.unwrap(), || cb.commit())
                 .unwrap();
-            r.p.world().complete_all(CompleteOn::Caller);
+            complete_staged(&r);
             assert_eq!(r.dec.caches().counts().lacking_named, 0);
             assert_eq!(r.p.call_log().count(MAKE_MEMORY), 1);
         }
@@ -3672,7 +3978,6 @@ mod tests {
     /// [`video_shaped`], and the images its decoder makes ([`take_shapes`]).
     #[cfg(unix)]
     fn video_shaped_made() -> (Rig, Made) {
-        use reims_vgpu_vulkan::core::platform::values::PagesInPlace;
         let layout = nv12_layout();
         let mut r = rig(16);
         let page = r.page;
@@ -3680,15 +3985,10 @@ mod tests {
         r.dec.set_unified_memory(true);
         r.dec.set_dma_buf_caches();
         let world = Arc::clone(r.p.world());
-        world.answer_surface_pages(PagesInPlace::No("off the device's alignment".into()));
         world.give_exported_surfaces(true);
         r.dec.hold_resource_ids(0, 1);
         assert_eq!(
-            r.pages_asking(BLOCK, &[(1, 4)], 4 * page, Some(layout)),
-            RGFX_STATUS_CACHE
-        );
-        assert_eq!(
-            r.pages_cached(BLOCK, &[(1, 4)], 4 * page, true),
+            r.pages_cached_laid_out(BLOCK, &[(1, 4)], 4 * page, Some(layout)),
             RGFX_STATUS_OK
         );
         queues(&mut r);
@@ -3702,11 +4002,7 @@ mod tests {
     fn other_video_cache(r: &mut Rig, block: u64, buffer: u64) {
         let page = r.page;
         assert_eq!(
-            r.pages_asking(block, &[(5, 4)], 4 * page, Some(nv12_layout())),
-            RGFX_STATUS_CACHE
-        );
-        assert_eq!(
-            r.pages_cached(block, &[(5, 4)], 4 * page, true),
+            r.pages_cached_laid_out(block, &[(5, 4)], 4 * page, Some(nv12_layout())),
             RGFX_STATUS_OK
         );
         assert_eq!(r.buffer(buffer, block, 4 * page), Ok(()));
@@ -3774,73 +4070,39 @@ mod tests {
         fills(calls).into_iter().map(|(b, _, i)| (b, i)).collect()
     }
 
-    /// The render passes' descriptors the fake platform makes.
-    #[cfg(unix)]
-    type Passes = Arc<Mutex<Vec<<FakePlatform as Platform>::RenderPassDescriptor>>>;
-
     /// A render pass begun ([`shapes::fill_clears`]).
     #[cfg(unix)]
     const PASS: &str = "renderCommandEncoderWithDescriptor:";
 
-    /// A render pass's colour attachment's (load action, store action, clear colour).
+    /// The argument of each render pass begun in `calls`: the pass.
     #[cfg(unix)]
-    type Attachment = (Option<u64>, Option<u64>, Option<ClearColor>);
-
-    /// The attachment of a pass that clears its image to zeros and stores it:
-    /// `MTLLoadActionClear`, `MTLStoreActionStore`, 0.0 in each channel.
-    #[cfg(unix)]
-    const CLEARS: Attachment = (
-        Some(2),
-        Some(1),
-        Some(ClearColor {
-            red: 0.0,
-            green: 0.0,
-            blue: 0.0,
-            alpha: 0.0,
-        }),
-    );
-
-    /// The render passes' descriptors the fake platform makes from here on, kept alive (up to
-    /// `n`), so a test reads what each pass's attachments were set to.
-    #[cfg(unix)]
-    fn keep_passes(r: &Rig, n: usize) -> Passes {
-        use reims_vgpu_vulkan::core::platform::Handle as _;
-        use reims_vgpu_vulkan::core::testkit::objects::kind;
-        let kept = Passes::default();
-        for _ in 0..n {
-            let kept = Arc::clone(&kept);
-            (r.p.world()).on_new::<kind::RenderPassDescriptor>(move |p| {
-                kept.lock().push(p.clone_ref());
-            });
-        }
-        kept
+    fn passes(calls: &[Call]) -> Vec<&Arg> {
+        (calls.iter().filter(|c| c.sel == PASS))
+            .map(|c| &c.args[0])
+            .collect()
     }
 
-    /// The image of each render pass begun in `calls`, each of one colour attachment, and that
-    /// attachment's (load action, store action, clear colour); each pass's descriptor one that
-    /// `kept` holds.
+    /// The pass that clears `r`'s image `id`, its one colour attachment, to zeros and stores it, as
+    /// [`passes`] holds it: `MTLLoadActionClear`, `MTLStoreActionStore`, 0.0 in each channel.
     #[cfg(unix)]
-    fn passes(calls: &[Call], kept: &Passes) -> Vec<(u64, Attachment)> {
-        use reims_vgpu_vulkan::core::platform::Handle as _;
-        use reims_vgpu_vulkan::core::testkit::impls::descriptor::PassModel;
-        let kept = kept.lock();
-        (calls.iter())
-            .filter(|c| c.sel == PASS)
-            .map(|c| {
-                let id = c.args[0].as_obj();
-                let pass = (kept.iter().find(|p| Some(p.id()) == id)).expect("a kept descriptor");
-                pass.with_model(|m: &PassModel| {
-                    assert_eq!(
-                        m.colors.keys().collect::<Vec<_>>(),
-                        [&0u64],
-                        "one attachment"
-                    );
-                    let a = &m.colors[&0];
-                    let image = a.texture_id().map_or(0, |t| t.0);
-                    (image, (a.load_action, a.store_action, a.clear_color))
-                })
-            })
-            .collect()
+    fn clears(r: &Rig, id: u64) -> Arg {
+        use reims_vgpu_vulkan::core::platform::ObjId;
+        use reims_vgpu_vulkan::core::platform::values::{AttachmentDesc, RenderPassDesc};
+        use reims_vgpu_vulkan::core::testkit::objects::kind;
+        let image = r.p.world().find(ObjId(id)).expect("a live object");
+        let image = image.cast::<kind::Texture>().expect("a texture");
+        let pass: RenderPassDesc<'_, FakePlatform> = RenderPassDesc::of_color(AttachmentDesc {
+            load_action: 2,
+            store_action: 1,
+            clear: ClearColor {
+                red: 0.0,
+                green: 0.0,
+                blue: 0.0,
+                alpha: 0.0,
+            },
+            ..AttachmentDesc::color(&image)
+        });
+        Arg::val(&pass)
     }
 
     /// A video cache's planes (`surface_cache::exported`) owe their fill at their make, as any new
@@ -3859,7 +4121,6 @@ mod tests {
         use reims_vgpu_vulkan::core::testkit::impls::device::EXPORTED_SURFACE_PLANE;
         let mut r = video_shaped();
         let cache = cache_id(&r);
-        let kept = keep_passes(&r, 4);
         let mark = r.p.call_log().mark();
         let luma = plane_texture(&mut r, 21, 0);
         let calls = r.p.call_log().since(mark);
@@ -3869,7 +4130,7 @@ mod tests {
             .filter(|&&s| s == EXPORTED_SURFACE_PLANE)
             .count();
         assert_eq!(surfaces, 2, "the surface's planes: {sels:?}");
-        assert!(passes(&calls, &kept).is_empty(), "no clear: {sels:?}");
+        assert!(passes(&calls).is_empty(), "no clear: {sels:?}");
         assert!(fills(&calls).is_empty(), "no copy into them");
         assert!(
             !sels.contains(&"newBufferWithLength:options:"),
@@ -3892,7 +4153,7 @@ mod tests {
         assert!(fills(&r.p.call_log().since(mark)).is_empty());
 
         let queue = r.device.new_command_queue().unwrap();
-        let cb = queue.command_buffer(ON).unwrap().unwrap();
+        let cb = queue.command_buffer().unwrap();
         let decode = Reach {
             video: true,
             decoded: vec![(BLOCK, nv12_planes())],
@@ -3909,10 +4170,7 @@ mod tests {
         let calls = r.p.call_log().since(mark);
         assert!(fills(&calls).is_empty(), "none at the decode's begin");
         assert!(copies(&calls).is_empty(), "the decode takes the first fill");
-        assert!(
-            passes(&calls, &kept).is_empty(),
-            "no clear at the decode's begin"
-        );
+        assert!(passes(&calls).is_empty(), "no clear at the decode's begin");
         let counts = r.dec.caches().counts().shapes;
         assert_eq!((counts.plane_fills_taken, counts.plane_fills), (2, 0));
         // The decode op, on its thread.
@@ -3931,9 +4189,9 @@ mod tests {
             .decoded(Some(&r.device), BLOCK, true)
             .unwrap();
         (r.dec.surface_caches)
-            .finish(&r.device, 1, None, &cb, uses.unwrap(), || cb.commit(ON))
+            .finish(&r.device, 1, &cb, uses.unwrap(), || cb.commit())
             .unwrap();
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         let targets = (r.dec.surface_caches.surface_targets(BLOCK)).expect("the planes");
         assert!(targets.iter().all(|t| !t.zeros), "a later decode's");
         let calls = r.p.call_log().since(0);
@@ -3998,7 +4256,7 @@ mod tests {
         assert!(r.dec.surface_caches.surface_targets(OTHER).is_some());
     }
 
-    /// The planes of a recording on an RTX 3090 (m3-max-81235, a macOS 26.7.2 guest's screen
+    /// The planes of a recording on an RTX 3090 (job 81235, a macOS 26.7.2 guest's screen
     /// recording, 2026-12-02): a 3648x2038 NV12 picture, its luma 3648x2038 `R8` and its chroma
     /// 1824x1019 `RG8`, each row 3648 bytes, the planes' rows allocated to 2048 and 1024, the
     /// chroma's from the luma's 2048th row.
@@ -4158,7 +4416,7 @@ mod tests {
         write(&mut r, 0x101, 21, (64, 16));
         let counts = r.dec.caches().counts().shapes;
         assert_eq!((counts.order_copies, counts.overlap_copies), (0, 0));
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         let mark = r.p.call_log().mark();
         let downloaded = download(&r, BLOCK);
         let calls = r.p.call_log().since(mark);
@@ -4167,7 +4425,7 @@ mod tests {
             [(luma, cache, 0)],
             "the luma plane is dirty"
         );
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         assert!(downloaded.load(Ordering::SeqCst));
 
         // `ShaderWrite | ShaderAtomic`: the storage shape of the chroma plane's extent, of the
@@ -4180,6 +4438,33 @@ mod tests {
             "the storage shape's image"
         );
         assert_eq!(r.dec.caches().counts().shapes.order_case, 1);
+    }
+
+    /// A write through a storage shape beside a video plane that no texture references and nothing
+    /// wrote reaches the plane too, as a plane shape always takes its plane's writes: the
+    /// writer's encoder updates the writers' fence, which the copy into the plane waits for
+    /// (rule 1, [`a_write_through_one_shape_reaches_its_planes_other_shapes`])
+    #[cfg(unix)]
+    #[test]
+    fn a_write_beside_an_idle_video_plane_updates_the_fence_its_copy_waits_for() {
+        const R8_UINT: (u32, &str) = (13, "MTLPixelFormatR8Uint");
+        const RG8_SINT: (u32, &str) = (34, "MTLPixelFormatRG8Sint");
+        let (mut r, made) = recording_shaped();
+        // The luma plane's writer makes the surface's planes; the chroma plane has no texture.
+        recording_texture(&mut r, 21, 0, R8_UINT, 0x7);
+        // `ShaderWrite | ShaderAtomic`: a storage shape of the chroma plane's extent beside it.
+        recording_texture(&mut r, 25, 1, RG8_SINT, 0x22);
+        assert_eq!(made.lock().len(), 1, "the storage shape's image");
+
+        let mark = r.p.call_log().mark();
+        write(&mut r, 0x101, 25, (16, 16));
+        let calls = r.p.call_log().since(mark);
+        let counts = r.dec.caches().counts().shapes;
+        assert_eq!(counts.overlap_copies, 1, "the chroma plane takes the write");
+        let update = first(&calls, "updateFence:");
+        let wait = first(&calls, "waitForFence:");
+        assert!(update < wait && wait < first(&calls, TO_BUFFER));
+        r.p.world().complete_all(CompleteOn::Caller);
     }
 
     /// A texture that writes a dma-buf cache's plane whole, the route VA-API's caches take, is a
@@ -4227,7 +4512,7 @@ mod tests {
                 (2, 0, 0),
                 "copied {copied}"
             );
-            r.p.world().complete_all(CompleteOn::Caller);
+            complete_staged(&r);
             let mark = r.p.call_log().mark();
             let downloaded = download(&r, BLOCK);
             let calls = r.p.call_log().since(mark);
@@ -4237,7 +4522,7 @@ mod tests {
                 [(writer, cache, luma)],
                 "copied {copied}: the luma plane is dirty"
             );
-            r.p.world().complete_all(CompleteOn::Caller);
+            complete_staged(&r);
             assert!(downloaded.load(Ordering::SeqCst), "copied {copied}");
         }
     }
@@ -4322,7 +4607,7 @@ mod tests {
         encode_texture(&mut r, 32, 1);
         write(&mut r, 0x101, 21, (64, 16));
         write(&mut r, 0x102, 22, (64, 16));
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         let queue = r.device.new_command_queue().unwrap();
         let encode = Reach {
             video: true,
@@ -4330,16 +4615,16 @@ mod tests {
             ..Reach::default()
         };
         let run = |r: &mut Rig| {
-            let cb = queue.command_buffer(ON).unwrap().unwrap();
+            let cb = queue.command_buffer().unwrap();
             let mark = r.p.call_log().mark();
             let (_, uses) = (r.dec.surface_caches)
                 .before(&r.device, &cb, &reading(BLOCK, 0), &encode)
                 .unwrap();
             let calls = r.p.call_log().since(mark);
             (r.dec.surface_caches)
-                .finish(&r.device, 1, None, &cb, uses.unwrap(), || cb.commit(ON))
+                .finish(&r.device, 1, &cb, uses.unwrap(), || cb.commit())
                 .unwrap();
-            r.p.world().complete_all(CompleteOn::Caller);
+            complete_staged(r);
             calls
         };
         // The first video op over the cache's buffer has it take the pages, the planes' writes
@@ -4352,7 +4637,7 @@ mod tests {
         // The next frame's colour conversion writes the planes again.
         write(&mut r, 0x104, 21, (64, 16));
         write(&mut r, 0x105, 22, (64, 16));
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         let calls = run(&mut r);
         assert!(
             written_back(&calls).is_empty(),
@@ -4370,7 +4655,7 @@ mod tests {
         // A storage shape beside the chroma plane, written: written back first.
         let atomic = recording_texture(&mut r, 25, 1, RG8_SINT, 0x22);
         write(&mut r, 0x103, 25, (16, 16));
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         let calls = run(&mut r);
         let back: Vec<u64> = written_back(&calls).iter().map(|w| w.0).collect();
         assert!(
@@ -4402,10 +4687,10 @@ mod tests {
         let atomic = recording_texture(&mut r, 25, 1, RG8_SINT, 0x22);
         write(&mut r, 0x101, 21, (64, 16));
         write(&mut r, 0x103, 25, (16, 16));
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         let queue = r.device.new_command_queue().unwrap();
         // A reader of the cache, begun and not finished.
-        let reader = queue.command_buffer(ON).unwrap().unwrap();
+        let reader = queue.command_buffer().unwrap();
         let (_, read) = (r.dec.surface_caches)
             .before(&r.device, &reader, &reading(BLOCK, 0), &NO_REACH)
             .unwrap();
@@ -4414,7 +4699,7 @@ mod tests {
             named: vec![(BLOCK, true)],
             ..Reach::default()
         };
-        let cb = queue.command_buffer(ON).unwrap().unwrap();
+        let cb = queue.command_buffer().unwrap();
         let mark = r.p.call_log().mark();
         let (_, uses) = (r.dec.surface_caches)
             .before(&r.device, &cb, &reading(BLOCK, 0), &encode)
@@ -4434,9 +4719,7 @@ mod tests {
         assert_eq!(r.dec.caches().counts().shapes.video_fill_waits, 1);
         let mark = r.p.call_log().mark();
         (r.dec.surface_caches)
-            .finish(&r.device, 1, None, &reader, read.unwrap(), || {
-                reader.commit(ON)
-            })
+            .finish(&r.device, 1, &reader, read.unwrap(), || reader.commit())
             .unwrap();
         let back: Vec<u64> = (written_back(&r.p.call_log().since(mark)).iter())
             .map(|w| w.0)
@@ -4446,9 +4729,9 @@ mod tests {
             "the fill, made at the reader's finish, writes the storage shape back: {back:?}"
         );
         (r.dec.surface_caches)
-            .finish(&r.device, 2, None, &cb, uses.unwrap(), || cb.commit(ON))
+            .finish(&r.device, 2, &cb, uses.unwrap(), || cb.commit())
             .unwrap();
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
     }
 
     /// A decode over a new video cache's planes waits for no fill of them: the decode takes the
@@ -4464,11 +4747,10 @@ mod tests {
         use super::super::surface_cache::Reach;
         let mut r = video_shaped();
         let cache = cache_id(&r);
-        let kept = keep_passes(&r, 8);
         plane_texture(&mut r, 21, 0);
         plane_texture(&mut r, 22, 1);
         let queue = r.device.new_command_queue().unwrap();
-        let cb = queue.command_buffer(ON).unwrap().unwrap();
+        let cb = queue.command_buffer().unwrap();
         let decode = Reach {
             video: true,
             decoded: vec![(BLOCK, nv12_planes())],
@@ -4496,9 +4778,9 @@ mod tests {
             "the picture lands in the planes"
         );
         (r.dec.surface_caches)
-            .finish(&r.device, 1, None, &cb, uses.unwrap(), || cb.commit(ON))
+            .finish(&r.device, 1, &cb, uses.unwrap(), || cb.commit())
             .unwrap();
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         let mark = r.p.call_log().mark();
         use_surfaces(&mut r, 1, 0x101, &[(BLOCK, 0, false)]);
         assert!(
@@ -4512,7 +4794,7 @@ mod tests {
             0,
             "no zeros of the cache's buffer"
         );
-        assert!(passes(&calls, &kept).is_empty(), "no clear");
+        assert!(passes(&calls).is_empty(), "no clear");
         let filled = filled_images(&calls);
         assert!(filled.is_empty(), "no copy into them: {filled:?}");
         let memory = (r.dec.caches().buffer(BLOCK)).is_some_and(|b| b.memory_made());
@@ -4548,11 +4830,10 @@ mod tests {
         use super::super::surface_cache::Reach;
         let mut r = video_shaped();
         let cache = cache_id(&r);
-        let kept = keep_passes(&r, 8);
         let luma = plane_texture(&mut r, 21, 0);
         let chroma = plane_texture(&mut r, 22, 1);
         let queue = r.device.new_command_queue().unwrap();
-        let cb = queue.command_buffer(ON).unwrap().unwrap();
+        let cb = queue.command_buffer().unwrap();
         let decode = Reach {
             video: true,
             decoded: vec![(BLOCK, nv12_planes())],
@@ -4566,17 +4847,17 @@ mod tests {
             .before(&r.device, &cb, &writes, &decode)
             .unwrap();
         (r.dec.surface_caches)
-            .finish(&r.device, 1, None, &cb, uses.unwrap(), || cb.commit(ON))
+            .finish(&r.device, 1, &cb, uses.unwrap(), || cb.commit())
             .unwrap();
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         assert_eq!(r.dec.caches().counts().shapes.plane_fills, 0);
         let mark = r.p.call_log().mark();
         use_surfaces(&mut r, 1, 0x101, &[(BLOCK, 0, false)]);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         let calls = r.p.call_log().since(mark);
         assert_eq!(
-            passes(&calls, &kept),
-            [(luma, CLEARS), (chroma, CLEARS)],
+            passes(&calls),
+            [&clears(&r, luma), &clears(&r, chroma)],
             "each cleared"
         );
         let filled = filled_images(&calls);
@@ -4603,7 +4884,7 @@ mod tests {
         let mut r = video_shaped();
         let cache = cache_id(&r);
         let queue = r.device.new_command_queue().unwrap();
-        let reader = queue.command_buffer(ON).unwrap().unwrap();
+        let reader = queue.command_buffer().unwrap();
         let (_, uses) = (r.dec.surface_caches)
             .before(&r.device, &reader, &reading(BLOCK, 0), &NO_REACH)
             .unwrap();
@@ -4615,11 +4896,9 @@ mod tests {
         );
         assert_eq!(r.dec.caches().counts().shapes.plane_fills, 0);
         (r.dec.surface_caches)
-            .finish(&r.device, 1, None, &reader, uses.unwrap(), || {
-                reader.commit(ON)
-            })
+            .finish(&r.device, 1, &reader, uses.unwrap(), || reader.commit())
             .unwrap();
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         let mark = r.p.call_log().mark();
         use_surfaces(&mut r, 1, 0x101, &[(BLOCK, 0, false)]);
         let filled = filled_images(&r.p.call_log().since(mark));
@@ -4684,7 +4963,7 @@ mod tests {
         }];
         // A writer holds the cache, and a download of it waits for it.
         let writer_queue = r.device.new_command_queue().unwrap();
-        let writer = writer_queue.command_buffer(ON).unwrap().unwrap();
+        let writer = writer_queue.command_buffer().unwrap();
         let (_, writer_uses) = (r.dec.surface_caches)
             .before(&r.device, &writer, &writes, &NO_REACH)
             .unwrap();
@@ -4692,7 +4971,7 @@ mod tests {
         assert!(!downloaded.load(Ordering::SeqCst), "behind the writer");
         // A decode into the planes, counted behind the download: what it wrote waits there.
         let decode_queue = r.device.new_command_queue().unwrap();
-        let decode_cb = decode_queue.command_buffer(ON).unwrap().unwrap();
+        let decode_cb = decode_queue.command_buffer().unwrap();
         let decode = Reach {
             video: true,
             decoded: vec![(BLOCK, nv12_planes())],
@@ -4709,8 +4988,8 @@ mod tests {
             .decoded(Some(&r.device), BLOCK, true)
             .unwrap();
         (r.dec.surface_caches)
-            .finish(&r.device, 2, None, &decode_cb, decode_uses.unwrap(), || {
-                decode_cb.commit(ON)
+            .finish(&r.device, 2, &decode_cb, decode_uses.unwrap(), || {
+                decode_cb.commit()
             })
             .unwrap();
         // A reader's plain shape over the luma plane, made now, and the reader, counted after the
@@ -4718,7 +4997,7 @@ mod tests {
         let plain = quarter_luma_texture(&mut r, 30);
         assert!(![luma, chroma].contains(&plain), "a plain shape's image");
         let reader_queue = r.device.new_command_queue().unwrap();
-        let reader = reader_queue.command_buffer(ON).unwrap().unwrap();
+        let reader = reader_queue.command_buffer().unwrap();
         let (_, reader_uses) = (r.dec.surface_caches)
             .before(&r.device, &reader, &reading(BLOCK, 0), &NO_REACH)
             .unwrap();
@@ -4736,8 +5015,8 @@ mod tests {
         // reader's fill follows.
         let mark = r.p.call_log().mark();
         (r.dec.surface_caches)
-            .finish(&r.device, 1, None, &writer, writer_uses.unwrap(), || {
-                writer.commit(ON)
+            .finish(&r.device, 1, &writer, writer_uses.unwrap(), || {
+                writer.commit()
             })
             .unwrap();
         let calls = r.p.call_log().since(mark);
@@ -4772,11 +5051,11 @@ mod tests {
             "written back before the fill"
         );
         (r.dec.surface_caches)
-            .finish(&r.device, 3, None, &reader, reader_uses.unwrap(), || {
-                reader.commit(ON)
+            .finish(&r.device, 3, &reader, reader_uses.unwrap(), || {
+                reader.commit()
             })
             .unwrap();
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         assert!(downloaded.load(Ordering::SeqCst), "the download answered");
         assert_eq!(r.dec.caches().counts().shapes.zero_taken, 0);
     }
@@ -4787,12 +5066,13 @@ mod tests {
     /// picture lands in the buffer (its textures not showing the planes whole, or the cache having
     /// no surface) makes it, once, and zeros it for the host's video, which writes it with no
     /// work of the platform's, before its wait for the cache's fills (`SurfaceCaches`'s
-    /// `zero_for_video`)
+    /// `zero_for_video`), and is counted, `video-landing-buffer`
     #[cfg(unix)]
     #[test]
     fn a_decode_into_a_caches_surface_makes_no_memory_of_its_buffer() {
         use reims_vgpu_vulkan::core::platform::resource::Buffer as _;
         use reims_vgpu_vulkan::core::testkit::impls::resource::MAKE_MEMORY;
+        let in_buffers = || crate::platform::counted("video-landing-buffer");
         // (the textures show the planes whole, the platform makes the surface): whether the
         // picture lands in the surface.
         for (whole, surfaces) in [(true, true), (false, true), (true, false)] {
@@ -4802,12 +5082,14 @@ mod tests {
             r.p.world().give_exported_surfaces(surfaces);
             plane_texture_with(&mut r, 21, 10, 0, whole);
             plane_texture_with(&mut r, 22, 10, 1, whole);
-            r.p.world().complete_all(CompleteOn::Caller);
+            complete_staged(&r);
             // A fill's command buffer completes as it is committed, so a wait for it ends.
             r.p.world().set_auto_complete(Some(CompleteOn::Thread));
             let mark = r.p.call_log().mark();
+            let before = in_buffers();
             let (luma, chroma) = r.dec.video_planes(0, 21, 22, true).unwrap();
             let apart = whole && surfaces;
+            assert_eq!(in_buffers() - before, u64::from(!apart), "{case}: counted");
             assert_eq!(
                 (luma.surface.is_some(), chroma.surface.is_some()),
                 (apart, apart),
@@ -4841,12 +5123,12 @@ mod tests {
             .count()
     }
 
-    /// A cache made for the host's video in the per-shape form is a deferred buffer whose memory
+    /// A cache made for the host's video is a deferred buffer whose memory
     /// is made at its first use, exported then (a dma-buf for VA-API, an exportable buffer for
     /// NVDEC), with no zeros at its make (the module doc of `surface_cache`, "Deferred memory")
     #[cfg(unix)]
     #[test]
-    fn a_video_cache_in_the_per_shape_form_is_made_deferred() {
+    fn a_cache_for_the_hosts_video_is_made_deferred() {
         use reims_vgpu_graphics::wire::RGFX_SURFACE_PAGES_CACHED;
         use reims_vgpu_vulkan::core::platform::resource::Buffer as _;
         use reims_vgpu_vulkan::core::testkit::impls::device::{
@@ -4911,7 +5193,7 @@ mod tests {
         assert!(!memory(&r));
         let queue = r.device.new_command_queue().unwrap();
         for (round, want) in [(1, 1), (0, 0)].into_iter().enumerate() {
-            let cb = queue.command_buffer(ON).unwrap().unwrap();
+            let cb = queue.command_buffer().unwrap();
             let decode = Reach {
                 video: true,
                 decoded: vec![(BLOCK, nv12_planes())],
@@ -4948,11 +5230,11 @@ mod tests {
                 );
                 assert_eq!(r.dec.caches().counts().shapes.video_fill_waits, 1);
             }
-            r.p.world().complete_all(CompleteOn::Caller);
+            complete_staged(&r);
             (r.dec.surface_caches)
-                .finish(&r.device, 1, None, &cb, uses.unwrap(), || cb.commit(ON))
+                .finish(&r.device, 1, &cb, uses.unwrap(), || cb.commit())
                 .unwrap();
-            r.p.world().complete_all(CompleteOn::Caller);
+            complete_staged(&r);
             assert!(memory(&r), "decode {round}: made");
         }
         assert_eq!(r.dec.caches().counts().shapes.video_zeroed, 1);
@@ -4972,10 +5254,10 @@ mod tests {
         let cache = cache_id(&r);
         r.p.world().give_exported_surfaces(false);
         let luma = plane_texture(&mut r, 21, 0);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         let mark = r.p.call_log().mark();
         use_surfaces(&mut r, 1, 0x101, &[(BLOCK, 1, false)]);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         let calls = r.p.call_log().since(mark);
         let memory = |r: &Rig| (r.dec.caches().buffer(BLOCK)).is_some_and(|b| b.memory_made());
         assert!(!memory(&r), "the pages' fill went straight");
@@ -4989,7 +5271,7 @@ mod tests {
         assert_eq!(zeros_into(&calls, cache), 0);
 
         let queue = r.device.new_command_queue().unwrap();
-        let cb = queue.command_buffer(ON).unwrap().unwrap();
+        let cb = queue.command_buffer().unwrap();
         let decode = Reach {
             video: true,
             decoded: vec![(BLOCK, nv12_planes())],
@@ -5015,9 +5297,9 @@ mod tests {
             .expect("the pages into the buffer");
         assert!(zeros < pages, "the pages over the zeros");
         (r.dec.surface_caches)
-            .finish(&r.device, 1, None, &cb, uses.unwrap(), || cb.commit(ON))
+            .finish(&r.device, 1, &cb, uses.unwrap(), || cb.commit())
             .unwrap();
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         assert_eq!(r.dec.caches().counts().shapes.video_zeroed, 1);
     }
 
@@ -5030,11 +5312,11 @@ mod tests {
         use zerocopy::IntoBytes as _;
         let air = [1u8, 2, 3, 4];
         let mut library = RgfxLibraryCreate {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_LIBRARY_CREATE,
-                size: (RGFX_LIBRARY_BYTES_OFFSET as usize + air.len()).next_multiple_of(8) as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(
+                RGFX_CMD_LIBRARY_CREATE,
+                (RGFX_LIBRARY_BYTES_OFFSET as usize + air.len()).next_multiple_of(8),
+                0,
+            ),
             obj_id: 30,
             byte_length: air.len() as u64,
             ..RgfxLibraryCreate::default()
@@ -5047,11 +5329,7 @@ mod tests {
         let name = b"cmain".as_slice();
         let total = (head as usize + name.len()).next_multiple_of(8);
         let mut pipeline = RgfxComputePipelineCreate {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_COMPUTE_PIPELINE_CREATE,
-                size: total as u32,
-                seqno: 1,
-            },
+            header: RgfxMsgHeader::of(RGFX_CMD_COMPUTE_PIPELINE_CREATE, total, 1),
             obj_id,
             function_library_obj_id: 30,
             name_offset: head,
@@ -5084,10 +5362,10 @@ mod tests {
     /// A compute encoder's op that binds pipeline `obj_id`.
     fn bind_pipeline(obj_id: u64) -> (u16, Vec<u8>) {
         use reims_vgpu_graphics::ops::compute::{
-            RGFX_OP_COMPUTE_SET_COMPUTE_PIPELINE_STATE, RgfxComputeOpSetComputePipelineState,
+            RGFX_OP_COMPUTE_SET_COMPUTE_PIPELINE_STATE, RgfxOpSetPipelineState,
         };
         use zerocopy::IntoBytes as _;
-        let m = RgfxComputeOpSetComputePipelineState {
+        let m = RgfxOpSetPipelineState {
             pipeline_obj_id: obj_id,
         };
         (
@@ -5098,11 +5376,9 @@ mod tests {
 
     /// A compute encoder's op that binds texture `obj_id` (0 for nil) at slot `index`.
     fn bind_texture(obj_id: u64, index: u64) -> (u16, Vec<u8>) {
-        use reims_vgpu_graphics::ops::compute::{
-            RGFX_OP_COMPUTE_SET_TEXTURE, RgfxComputeOpSetTexture,
-        };
+        use reims_vgpu_graphics::ops::compute::{RGFX_OP_COMPUTE_SET_TEXTURE, RgfxOpSetTexture};
         use zerocopy::IntoBytes as _;
-        let m = RgfxComputeOpSetTexture {
+        let m = RgfxOpSetTexture {
             texture_obj_id: obj_id,
             index,
         };
@@ -5136,11 +5412,11 @@ mod tests {
         let mark = r.p.call_log().mark();
         computes(&mut r, 0x100, ops);
         let asked = slots_asked(&r.p.call_log().since(mark));
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         let mark = r.p.call_log().mark();
         let downloaded = download(&r, BLOCK);
         let back = written_back(&r.p.call_log().since(mark));
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         assert!(downloaded.load(Ordering::SeqCst));
         let written = match back.as_slice() {
             [] => false,
@@ -5194,21 +5470,13 @@ mod tests {
         assert!(asked.is_empty());
     }
 
-    /// In the per-shape form every surface takes a device cache: a block that asks whether it
-    /// needs one is answered that it does, with no view made, and takes its cache when named
-    /// cached; a block named uncached is refused, so the kext gives it a copy block, keeping no
-    /// view, counted
+    /// Every surface takes a device cache: a block named uncached is refused, its pages not named,
+    /// counted, so the kext gives it a copy block.
     #[test]
     fn every_surface_takes_a_device_cache() {
         let mut r = rig(16);
         let page = r.page;
         take_shapes(&r);
-        let layout = one_plane(page, page - 16, 2);
-        assert_eq!(
-            r.pages_asking(BLOCK, &[(1, 2)], 2 * page, Some(layout)),
-            RGFX_STATUS_CACHE
-        );
-        assert!(r.dec.views_of_surfaces().view(BLOCK).is_none());
         assert_eq!(
             r.pages_cached(BLOCK, &[(1, 2)], 2 * page, true),
             RGFX_STATUS_OK
@@ -5219,96 +5487,9 @@ mod tests {
             r.pages_cached(second, &[(3, 2)], 2 * page, false),
             RGFX_STATUS_REFUSED
         );
-        assert!(r.dec.views_of_surfaces().view(second).is_none());
+        assert!(r.dec.views_of_surfaces().by_runs(second).is_none());
         assert!(!r.dec.caches().has(second));
         assert_eq!(r.dec.caches().counts().shapes.uncached_refused, 1);
-    }
-
-    /// Each block that takes its cache copied is counted ([`PAGES_COPIED`]), and the first of
-    /// each kind of why is logged at WARN, the rest at debug (docs/conventions.md): two whys of
-    /// two kinds twice each make two lines.
-    #[test]
-    fn each_block_taking_its_cache_copied_is_counted_and_logged_once_a_kind() {
-        use std::sync::Arc;
-
-        use reims_vgpu_vulkan::core::logging;
-
-        let lines = Arc::new(Mutex::new(Vec::new()));
-        let seen = Arc::clone(&lines);
-        assert!(logging::set_hook(
-            log::LevelFilter::Warn,
-            Box::new(move |_, _, message| seen.lock().push(message.to_owned())),
-        ));
-        let before = crate::platform::counted(PAGES_COPIED);
-        let pages = RgfxSurfacePages::default();
-        for _ in 0..2 {
-            pages_copied(&pages, 1, "NoBuffer");
-            pages_copied(&pages, 1, "NotMapped");
-        }
-        logging::clear_hook();
-        assert_eq!(crate::platform::counted(PAGES_COPIED) - before, 4);
-        let lines = lines.lock().clone();
-        let said = (lines.iter())
-            .filter(|line| line.contains("its device cache takes them copied"))
-            .count();
-        assert_eq!(said, 2, "{lines:?}");
-    }
-
-    /// In the per-shape form a block named cached whose pages the host makes no buffer over takes
-    /// its device cache all the same, answered OK where it was refused, counted, with no view:
-    /// the block's buffers are its cache, a texture over them a view of a shape's image, and the
-    /// cache's first fill copies the pages into a staging buffer of its own, which the GPU copies
-    /// straight into the shape's image, none into the cache. In the default form the block is
-    /// refused still, and the kext gives the surface a copy block
-    #[test]
-    fn a_cached_block_with_no_view_takes_its_cache_copied() {
-        let mut r = rig(8);
-        let page = r.page;
-        take_shapes(&r);
-        r.dec.hold_resource_ids(0, 1);
-        // The platform makes no buffer over the pages' view (`buffer_over`).
-        r.p.script().push("newBufferWithDescriptor:", Step::Nil);
-        assert_eq!(
-            r.pages_cached(BLOCK, &[(1, 2)], 2 * page, true),
-            RGFX_STATUS_OK
-        );
-        assert!(r.dec.caches().has(BLOCK));
-        assert!(r.dec.views_of_surfaces().view(BLOCK).is_none());
-        assert_eq!(r.dec.caches().counts().shapes.pages_copied, 1);
-        let cache = cache_id(&r);
-        queues(&mut r);
-        let mark = r.p.call_log().mark();
-        assert_eq!(r.buffer(10, BLOCK, 2 * page), Ok(()));
-        let sels = r.p.call_log().sels_since(mark);
-        assert!(
-            !sels.iter().any(|s| s.starts_with("newBuffer")),
-            "no buffer made: its buffers are the cache"
-        );
-        let mark = r.p.call_log().mark();
-        texture(&mut r, 21, 80, (32, 8));
-        let calls = r.p.call_log().since(mark);
-        assert!(surface_textures(&calls).is_empty(), "none over the buffer");
-        assert_eq!(views(&calls).len(), 1, "a view of its shape's image");
-        let mark = r.p.call_log().mark();
-        use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 2, false)]);
-        let calls = r.p.call_log().since(mark);
-        let filled = copies(&calls);
-        assert!(filled.is_empty(), "none into the cache: {filled:?}");
-        let shapes = fills(&calls);
-        assert_eq!(shapes.len(), 1, "the cache's first fill");
-        assert_ne!(
-            shapes[0].0, cache,
-            "the shape from a staging buffer of its own"
-        );
-        assert_eq!(r.dec.caches().counts().shapes.straight_fills, 1);
-
-        let mut r = rig(8);
-        r.p.script().push("newBufferWithDescriptor:", Step::Nil);
-        assert_eq!(
-            r.pages_cached(BLOCK, &[(1, 2)], 2 * page, true),
-            RGFX_STATUS_REFUSED
-        );
-        assert!(!r.dec.caches().has(BLOCK));
     }
 
     /// A copy of one buffer into another ([`super::super::surface_cache::Way`]'s parts).
@@ -5340,7 +5521,6 @@ mod tests {
         use super::super::surface_pages::tests::RAM;
         use reims_vgpu_graphics::wire::{RGFX_SURFACE_PAGES_CACHED, RgfxPageRun};
         let mut r = rig(8);
-        r.dec.set_staged_surface_copies();
         let page = r.page;
         take_shapes(&r);
         r.dec.hold_resource_ids(0, 1);
@@ -5412,7 +5592,7 @@ mod tests {
         (written_back(&calls), out)
     }
 
-    /// In the per-shape form a staged download moves only the bytes the host's copies wrote
+    /// A staged download moves only the bytes the host's copies wrote
     /// into the cache's buffer since its last copy out (the module doc of `surface_cache`,
     /// "Written ranges"): the shape written back, at its place, on the GPU and on the host's
     /// CPU. A shape written next outside the earlier one's bytes moves its own alone, so the
@@ -5487,11 +5667,11 @@ mod tests {
         let (cache, pages) = (cache_id(&r), pages_id(&r));
         let image = texture_image(&mut r, 25, 80, (32, 8));
         write(&mut r, 0x100, 25, (32, 8));
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
 
         let mark = r.p.call_log().mark();
         let done = download(&r, BLOCK);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         assert!(done.load(Ordering::SeqCst), "answered");
         let calls = r.p.call_log().since(mark);
         assert!(
@@ -5520,8 +5700,8 @@ mod tests {
         use_surfaces(&mut r, 2, 0x101, &[(BLOCK, 0, false)]);
         let calls = r.p.call_log().since(mark);
         assert_eq!(
-            copies(&calls),
-            [(pages, cache)],
+            ways(&calls, cache),
+            ["in"],
             "the pages into the buffer first"
         );
         assert_eq!(fills(&calls), [(cache, 0, new)]);
@@ -5532,10 +5712,7 @@ mod tests {
     /// the dirty shapes' writes: here after a blit from buffer 10, the buffer over the surface's
     /// pages, whose bytes the walk cannot tell. A release after a shape's write alone goes
     /// straight, the shape into the pages' view and nothing out of the buffer, as a download
-    /// does (`surface_cache`'s module doc, "Straight downloads"). The writer after a download
-    /// that read back its one write takes an early copy instead (`surface_cache`'s
-    /// `SurfaceCaches::early_copies`), which goes through the buffer, so the release is of a
-    /// cache no download read back
+    /// does (`surface_cache`'s module doc, "Straight downloads")
     #[test]
     fn a_download_after_a_write_over_the_buffer_goes_through_it() {
         let mut r = shaped();
@@ -5543,10 +5720,10 @@ mod tests {
         let (cache, pages) = (cache_id(&r), pages_id(&r));
         let image = texture_image(&mut r, 25, 80, (32, 8));
         write_from(&mut r, 0x100, 25, (32, 8), 10);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         let mark = r.p.call_log().mark();
         let done = download(&r, BLOCK);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         assert!(done.load(Ordering::SeqCst), "answered");
         let calls = r.p.call_log().since(mark);
         assert_eq!(written_back(&calls), [(image, cache, 0)], "into the buffer");
@@ -5555,16 +5732,25 @@ mod tests {
         assert_eq!(out[0].0, pages, "and the buffer into the pages");
 
         let mut r = shaped();
-        let (cache, pages) = (cache_id(&r), pages_id(&r));
+        let cache = cache_id(&r);
         let image = texture_image(&mut r, 25, 80, (32, 8));
         write(&mut r, 0x100, 25, (32, 8));
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         let mark = r.p.call_log().mark();
         let released = release(&r, BLOCK);
-        r.p.world().complete_all(CompleteOn::Caller);
-        assert!(released.load(Ordering::SeqCst), "answered");
+        assert!(
+            eventually(|| {
+                complete_staged(&r);
+                released.load(Ordering::SeqCst)
+            }),
+            "answered"
+        );
         let calls = r.p.call_log().since(mark);
-        assert_eq!(written_back(&calls), [(image, pages, 0)], "straight");
+        let straight = written_back(&calls);
+        assert!(
+            matches!(straight[..], [(from, to, 0)] if from == image && to != cache),
+            "straight: {straight:?}"
+        );
         assert!(
             copies_out(&calls, cache).is_empty(),
             "none out of the buffer"
@@ -5626,6 +5812,233 @@ mod tests {
         assert_eq!((shapes.written_back, shapes.downloaded), (0, 1));
     }
 
+    /// The parts a straight download copies of [`writable_at`]'s texture 25, 1 KiB at the
+    /// surface's first byte, in `calls`: of each, the surface's byte it starts at, the image, the
+    /// piece, the byte of the piece and its size in texels.
+    fn parts_of_1k(calls: &[Call]) -> Vec<(u64, u64, u64, u64, Arg)> {
+        use reims_vgpu_vulkan::core::platform::types::MtlOrigin;
+        let at_byte = |origin: &Arg| {
+            (0..8u64)
+                .flat_map(|y| (0..32u64).map(move |x| (x, y)))
+                .find(|&(x, y)| *origin == Arg::val(&MtlOrigin { x, y, z: 0 }))
+                .map(|(x, y)| y * 128 + x * 4)
+                .expect("a texel of the shape")
+        };
+        (calls.iter())
+            .filter(|c| c.sel == TO_BUFFER)
+            .map(|c| {
+                let id = |i: usize| c.args[i].as_obj().map_or(0, |o| o.0);
+                (
+                    at_byte(&c.args[3]),
+                    id(0),
+                    id(5),
+                    c.args[6].as_u64().unwrap_or(u64::MAX),
+                    c.args[4].clone(),
+                )
+            })
+            .collect()
+    }
+
+    /// [`shaped_staged`]'s rig in pieces of 208 bytes, a row and five eighths of its texture 25,
+    /// which a shader wrote: its image.
+    fn written_over_pieces(r: &mut Rig) -> u64 {
+        r.dec.surface_caches.set_staging_piece(208);
+        let image = writable_at(r, 25, 0);
+        shader_writes(r, 0x100, 25);
+        complete_staged(r);
+        image
+    }
+
+    /// A straight download whose shapes' extent takes more pieces than a copy circulates goes in
+    /// rounds, each out of the shape's image into its piece: whole rows in one run, and of a row
+    /// that crosses a piece's end each part in its own round, split between texels. The pages
+    /// then hold the shape's bytes, each at its place, and those beside it as they were, and no
+    /// memory was made for the cache's buffer (`surface_cache`'s module doc, "Straight
+    /// downloads")
+    #[test]
+    fn a_long_straight_download_goes_in_rounds_out_of_the_shapes_image() {
+        use reims_vgpu_vulkan::core::num::ToUsize as _;
+        let mut r = shaped_staged();
+        let image = written_over_pieces(&mut r);
+        let cache = cache_id(&r);
+        let length = 2 * r.page;
+        let before = ram_bytes(&r, 1, length, Some(0x5a));
+        let texel_bytes: Vec<u8> = (0..1024u32).map(|at| (at * 7 % 253) as u8).collect();
+
+        let mark = r.p.call_log().mark();
+        let done = download(&r, BLOCK);
+        // Each part's bytes into its piece as the GPU would copy them, a round at a time.
+        let mut seen = 0;
+        let mut rounds = 0;
+        let mut into = Vec::new();
+        while let Some(&round) = r.p.world().committed().first() {
+            let parts = parts_of_1k(&r.p.call_log().since(mark));
+            for &(from, _, piece, at, _) in &parts[seen..] {
+                let end = (from - from % 208 + 208).min(1024);
+                let bytes = &texel_bytes[from.to_usize()..end.to_usize()];
+                write_buffer(&r, piece, at, bytes);
+                into.push(piece);
+            }
+            seen = parts.len();
+            assert!(!done.load(Ordering::SeqCst), "round {rounds}: not answered");
+            complete_round(&r, round);
+            rounds += 1;
+        }
+        assert_eq!(rounds, 5, "1 KiB in pieces of 208 bytes");
+        assert!(done.load(Ordering::SeqCst), "answered");
+        into.sort_unstable();
+        into.dedup();
+        assert_eq!(into.len(), 2, "two pieces circulate");
+        let calls = r.p.call_log().since(mark);
+        assert!(
+            copies_out(&calls, cache).is_empty(),
+            "none out of the buffer"
+        );
+        let parts = parts_of_1k(&calls);
+        assert!(parts.iter().all(|p| p.1 == image), "out of the image");
+        // (the surface's byte, the piece's, the texels) of each part, in the rounds' order.
+        let got: Vec<(u64, u64, Arg)> = (parts.iter().map(|p| (p.0, p.3, p.4.clone()))).collect();
+        assert_eq!(
+            got,
+            [
+                (0, 0, texels(32, 1)),
+                (128, 128, texels(20, 1)),
+                (208, 0, texels(12, 1)),
+                (256, 48, texels(32, 1)),
+                (384, 176, texels(8, 1)),
+                (416, 0, texels(24, 1)),
+                (512, 96, texels(28, 1)),
+                (624, 0, texels(4, 1)),
+                (640, 16, texels(32, 1)),
+                (768, 144, texels(16, 1)),
+                (832, 0, texels(16, 1)),
+                (896, 64, texels(32, 1)),
+            ]
+        );
+        let pages = ram_bytes(&r, 1, length, None);
+        assert_eq!(pages[..1024], texel_bytes[..], "the shape's bytes");
+        assert_eq!(pages[1024..], before[1024..], "the rest as it was");
+        let made = r.dec.caches().buffer(BLOCK).unwrap().memory_made();
+        assert!(!made, "no memory made for the buffer");
+        let shapes = r.dec.caches().counts().shapes;
+        assert_eq!((shapes.written_back, shapes.downloaded), (0, 1));
+    }
+
+    /// A promotion between the rounds of a long straight download leaves the plain image as the
+    /// first round found it: nothing writes it, the texture made over it is a view of the storage
+    /// image, and a command buffer that writes the surface waits for the last round. The later
+    /// rounds copy out of the plain image, which stays until the download landed, though the
+    /// texture made over it goes meanwhile (`surface_cache`'s `RoundsFrom`)
+    #[test]
+    fn a_promotion_between_a_long_downloads_rounds_leaves_its_image_unwritten() {
+        use reims_vgpu_vulkan::core::platform::ObjId;
+        let mut r = shaped_staged();
+        r.dec.surface_caches.set_staging_piece(208);
+        let plain = texture_as_image(&mut r, 21, 80, (32, 8), 0x5);
+        write(&mut r, 0x100, 21, (32, 8));
+        complete_staged(&r);
+        let named = handle(&r, 21).0;
+        let mark = r.p.call_log().mark();
+        let done = download(&r, BLOCK);
+        assert_eq!(r.p.world().committed().len(), 2, "two rounds in flight");
+        let first = parts_of_1k(&r.p.call_log().since(mark)).len();
+
+        let storage = texture_as_image(&mut r, 25, 80, (32, 8), 0x2);
+        write(&mut r, 0x101, 21, (32, 8));
+        destroy(&mut r, 21);
+        use_surfaces(&mut r, 1, 0x102, &[(BLOCK, 0, false)]);
+        let calls = r.p.call_log().since(mark);
+        let moved = retargets(&calls);
+        assert_eq!(moved.len(), 1, "{moved:?}");
+        assert_eq!((moved[0].0, moved[0].1), (named, storage), "promoted");
+        let alive = |r: &Rig| r.p.world().find(ObjId(plain)).is_some();
+        assert!(alive(&r), "its later rounds read it");
+        let own = (calls.iter())
+            .find(|c| c.sel == "encodeSignalEvent:value:" && c.args[1].as_u64() == Some(1))
+            .and_then(|c| c.args[0].as_obj())
+            .expect("the copy's own event");
+        assert!(
+            (calls.iter()).any(|c| c.sel == "encodeWaitForEvent:value:"
+                && c.args[0].as_obj() == Some(own)
+                && c.args[1].as_u64() == Some(2)),
+            "the writer waits for the last round"
+        );
+
+        complete_staged(&r);
+        assert!(done.load(Ordering::SeqCst), "answered");
+        let calls = r.p.call_log().since(mark);
+        let parts = parts_of_1k(&calls);
+        assert!(first < 12, "rounds left at the promotion");
+        assert_eq!(parts.len(), 12);
+        assert!(parts.iter().all(|p| p.1 == plain), "each out of the image");
+        let written = (fills(&calls).iter().map(|f| f.2))
+            .chain(texture_copies(&calls).iter().map(|c| c.1))
+            .any(|into| into == plain);
+        assert!(!written, "nothing into it");
+        use_surfaces(&mut r, 1, 0x103, &[(BLOCK, 0, false)]);
+        complete_staged(&r);
+        assert!(!alive(&r), "let go of at the first begin once it landed");
+    }
+
+    /// A shape is not moved in place over its pages while a download into them is on its way, as
+    /// they lack the bytes of its later rounds: a begin between two rounds leaves it on its own
+    /// image, which every round copies out of, and the first begin once the download landed moves
+    /// it (`shapes`, "In place")
+    #[test]
+    fn a_shape_moves_in_place_only_once_a_long_download_landed() {
+        let mut r = shaped_staged_deferred();
+        r.dec.surface_caches.set_staging_piece(208);
+        let made = in_place(&r, |_| None);
+        let own = writable_at(&mut r, 25, 0);
+        shader_writes(&mut r, 0x100, 25);
+        complete_staged(&r);
+        attach_pages(&mut r);
+        let before = ram_bytes(&r, 1, 2 * r.page, None);
+        let mark = r.p.call_log().mark();
+        let done = download(&r, BLOCK);
+        use_surfaces(&mut r, 1, 0x101, &[(BLOCK, 0, false)]);
+        assert!(!done.load(Ordering::SeqCst), "on its way");
+        // An image over the pages would show the command buffer these bytes, not the shader's.
+        let pages = ram_bytes(&r, 1, 2 * r.page, None);
+        assert_eq!(pages, before, "the pages hold the old bytes");
+        assert!(made.lock().is_empty(), "no image in place asked for");
+        let shapes = r.dec.caches().counts().shapes;
+        assert_eq!(shapes.moved_in_place, 0, "the shape on its own image");
+        complete_staged(&r);
+        assert!(done.load(Ordering::SeqCst), "answered");
+        let calls = r.p.call_log().since(mark);
+        assert!(retargets(&calls).is_empty(), "not moved");
+        let parts = parts_of_1k(&calls);
+        assert_eq!(parts.len(), 12);
+        assert!(parts.iter().all(|p| p.1 == own), "each out of its image");
+
+        use_surfaces(&mut r, 1, 0x102, &[(BLOCK, 0, false)]);
+        assert_eq!(made.lock().len(), 1, "moved once the pages hold its bytes");
+        assert_eq!(r.dec.caches().counts().shapes.moved_in_place, 1);
+        complete_staged(&r);
+    }
+
+    /// A long straight download the platform refuses a later round of is answered refused, and
+    /// its shape is dirty again: the next download copies all of it
+    /// (`surface_cache`'s module doc, "Refused copies")
+    #[test]
+    fn a_long_straight_download_refused_at_a_later_round_takes_its_shape_again() {
+        let mut r = shaped_staged();
+        written_over_pieces(&mut r);
+        let (done, refused) = download_answered(&r, BLOCK);
+        r.p.script().push(TO_BUFFER, Step::Nil);
+        complete_staged(&r);
+        assert!(refused.load(Ordering::SeqCst), "refused");
+        assert!(!done.load(Ordering::SeqCst), "never done");
+
+        let mark = r.p.call_log().mark();
+        let (done, refused) = download_answered(&r, BLOCK);
+        complete_staged(&r);
+        assert!(done.load(Ordering::SeqCst) && !refused.load(Ordering::SeqCst));
+        let parts = parts_of_1k(&r.p.call_log().since(mark));
+        assert_eq!(parts.len(), 12, "every part again: {parts:?}");
+    }
+
     /// Where the caches' copies are staged, a straight download whose copy's command buffer ends
     /// in error, as the Vulkan platform ends each once its device is lost, moves none of its
     /// piece's bytes into the pages and is answered refused; the dirty shape it took is dirty
@@ -5675,6 +6088,73 @@ mod tests {
             before[1024..],
             "the rest as the pages held them"
         );
+    }
+
+    /// A new shape over bytes a download still brings to the pages takes the shape's write, not
+    /// the pages' older bytes, which the host's CPU reads while the download's copy is in flight:
+    /// its fill goes through the cache's buffer, which takes the pages, then on the GPU the shape
+    /// the download took, though its texture is gone and more unreferenced shapes than the bound
+    /// keeps came after it; so do the shapes of two downloads in flight (`surface_cache`'s module
+    /// doc, "Straight fills")
+    #[test]
+    fn a_shape_made_while_a_download_is_in_flight_takes_the_write_it_brings() {
+        for downloads in 1..=2 {
+            let mut r = shaped_staged();
+            let cache = cache_id(&r);
+            let one = writable_at(&mut r, 25, 0);
+            let two = writable_at(&mut r, 26, 2048);
+            use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 0, false)]);
+            complete_staged(&r);
+            shader_writes(&mut r, 0x101, 25);
+            complete_staged(&r);
+            let mut done = vec![download(&r, BLOCK)];
+            if downloads == 2 {
+                shader_writes(&mut r, 0x102, 26);
+                done.push(download(&r, BLOCK));
+            }
+            destroy(&mut r, 25);
+            for (n, width) in (1..=6).enumerate() {
+                let obj_id = 50 + n as u64;
+                texture(&mut r, obj_id, 80, (width, 8));
+                destroy(&mut r, obj_id);
+            }
+            assert!(!done.iter().any(|d| d.load(Ordering::SeqCst)), "in flight");
+
+            let mark = r.p.call_log().mark();
+            let new = writable_pitched(&mut r, 27, 0, 256);
+            use_surfaces(&mut r, 1, 0x103, &[(BLOCK, 0, false)]);
+            let calls = r.p.call_log().since(mark);
+            let brought = [(one, cache, 0), (two, cache, 2048)];
+            assert_eq!(written_back(&calls), brought[..downloads], "{downloads}");
+            let filled = fills(&calls);
+            assert!(filled.contains(&(cache, 0, new)), "{filled:?}");
+            assert!(first(&calls, TO_BUFFER) < first(&calls, FILL));
+            complete_staged(&r);
+            assert!(done.iter().all(|d| d.load(Ordering::SeqCst)), "answered");
+        }
+    }
+
+    /// A new shape over bytes a shape in place over the pages holds takes the write of a command
+    /// buffer that has not ended through the cache's buffer too: the pages the host's CPU reads
+    /// lack the write until the GPU makes it (`shapes`, "In place")
+    #[test]
+    fn a_shape_made_while_a_writer_in_place_runs_takes_its_write() {
+        let mut r = shaped_staged();
+        in_place(&r, |offset| (offset != 0).then_some("pitch"));
+        let cache = cache_id(&r);
+        let image = writable_at(&mut r, 25, 0);
+        assert_eq!(r.dec.caches().counts().shapes.in_place, 1);
+        use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 0, false)]);
+        complete_staged(&r);
+        shader_writes(&mut r, 0x101, 25);
+        let mark = r.p.call_log().mark();
+        let new = writable_at(&mut r, 27, 512);
+        use_surfaces(&mut r, 1, 0x102, &[(BLOCK, 0, false)]);
+        let calls = r.p.call_log().since(mark);
+        assert_eq!(written_back(&calls), [(image, cache, 0)]);
+        assert_eq!(fills(&calls), [(cache, 512, new)]);
+        assert!(first(&calls, TO_BUFFER) < first(&calls, FILL));
+        complete_staged(&r);
     }
 
     /// A staged straight download's CPU copy takes a dirty shape's rows that lie at its pitch
@@ -5800,23 +6280,6 @@ mod tests {
         }
     }
 
-    /// [`shaped`]'s rig on a device that copies the guest's RAM by its runs: the cache's copies go
-    /// between it and the pages' runs, with no view.
-    fn shaped_by_runs() -> Rig {
-        let mut r = rig(8);
-        r.p.world().copy_guest_ram(true);
-        let page = r.page;
-        take_shapes(&r);
-        r.dec.hold_resource_ids(0, 1);
-        assert_eq!(
-            r.pages_cached(BLOCK, &[(1, 2)], 2 * page, true),
-            RGFX_STATUS_OK
-        );
-        queues(&mut r);
-        assert_eq!(r.buffer(10, BLOCK, 2 * page), Ok(()));
-        r
-    }
-
     /// The host's buffer of the guest's buffer [`SOURCE`].
     fn source_id(r: &Rig) -> u64 {
         match r.dec.object(SOURCE) {
@@ -5857,19 +6320,19 @@ mod tests {
     /// Mac's does (`surface_cache`'s module doc, "Synchronized surfaces"): inside the guest's blit
     /// encoder, before its end and its command buffer's commit, the cache's buffer takes the pages
     /// first (the shape's fill went straight from them), then the texture's shape, then the
-    /// buffer goes into the pages through their view; no command buffer of the host's is made for
-    /// it. Counted. The cache keeps its record: the shape is dirty at the buffer's finish, so the
-    /// download after it copies the write again
+    /// buffer goes into the pages through a staging piece; no command buffer of the host's is made
+    /// for it. Counted. The cache keeps its record: the shape is dirty at the buffer's finish, so
+    /// the download after it copies the write again
     #[test]
-    fn a_synchronize_copies_the_write_into_the_pages_through_their_view() {
+    fn a_synchronize_copies_the_write_into_the_pages() {
         let mut r = shaped();
-        let (cache, pages) = (cache_id(&r), pages_id(&r));
+        let cache = cache_id(&r);
         let (calls, image, write, end) = write_and_sync(&mut r, false);
         let inside = &calls[write..end];
         assert_eq!(written_back(inside), [(image, cache, 0)], "the shape");
         assert_eq!(
-            copies(inside),
-            [(pages, cache), (cache, pages)],
+            ways(inside, cache),
+            ["in", "out"],
             "the pages into the buffer, then the buffer into the pages"
         );
         let commits = (calls[write..].iter())
@@ -5877,49 +6340,211 @@ mod tests {
             .count();
         assert_eq!(commits, 1, "the guest's alone");
         assert_eq!(r.dec.caches().counts().synchronized, 1);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
 
         let mark = r.p.call_log().mark();
         let downloaded = download(&r, BLOCK);
-        r.p.world().complete_all(CompleteOn::Caller);
+        complete_staged(&r);
         assert!(downloaded.load(Ordering::SeqCst));
         let calls = r.p.call_log().since(mark);
         assert_eq!(written_back(&calls), [(image, cache, 0)], "again");
-        assert_eq!(copies(&calls), [(cache, pages)]);
+        assert_eq!(ways(&calls, cache), ["out"]);
     }
 
-    /// A guest's `synchronizeResource:` of a texture over a surface whose cache copies by the
-    /// pages' runs copies the write into the pages by them, inside the guest's blit encoder: the
-    /// texture's shape goes into the buffer, which took the pages from their runs at the command
-    /// buffer's begin, and the buffer goes into the runs, before the encoder's end
+    /// A guest's synchronize of a view of a texture over the cache's buffer itself, which no shape
+    /// holds, copies the write into the surface's pages as one of the texture does: inside the
+    /// guest's blit encoder, by `synchronizeResource:` and by `synchronizeTexture:slice:level:`
     #[test]
-    fn a_synchronize_copies_the_write_into_the_pages_by_their_runs() {
-        use reims_vgpu_vulkan::core::testkit::impls::blit::{
-            BUFFER_TO_GUEST_RAM, GUEST_RAM_RUNS_TO_BUFFER, GUEST_RAM_TO_BUFFER,
-        };
-        let mut r = shaped_by_runs();
+    fn a_synchronize_of_a_view_over_the_buffer_copies_the_write_into_the_pages() {
+        use reims_vgpu_graphics::wire::{RGFX_CMD_TEXTURE_VIEW, RgfxMsgHeader, RgfxTextureView};
+        use zerocopy::IntoBytes as _;
+        let mut r = shaped();
         let cache = cache_id(&r);
-        let (calls, image, write, end) = write_and_sync(&mut r, true);
-        let inside = &calls[write..end];
-        let id = |a: &Arg| a.as_obj().map_or(0, |o| o.0);
-        let at = |sel: &str| (inside.iter()).position(|c| c.sel == sel);
-        let into = (inside.iter())
-            .position(|c| [GUEST_RAM_TO_BUFFER, GUEST_RAM_RUNS_TO_BUFFER].contains(&c.sel));
-        let back = (inside.iter()).position(|c| c.sel == TO_BUFFER && id(&c.args[0]) == image);
-        let out = at(BUFFER_TO_GUEST_RAM);
+        // The platform makes the buffer's memory as it makes a texture over it; the fake does not.
+        // Without it the surface's first fill goes past the buffer, whose write is then none.
+        buffer_made(&r);
+        over_buffer(&mut r, 30, (32, 8));
+        let view = RgfxTextureView {
+            header: RgfxMsgHeader::of(RGFX_CMD_TEXTURE_VIEW, size_of::<RgfxTextureView>(), 0),
+            obj_id: 31,
+            parent_obj_id: 30,
+            resource_id: 0x40 + 31,
+            pixel_format: 252, // Depth32Float
+            ..RgfxTextureView::default()
+        };
+        assert_eq!(r.dec.decode(&r.device, view.as_bytes()).unwrap(), Ok(()));
+        source(&mut r);
+        let from = source_id(&r);
+        use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 0, false)]);
+        complete_staged(&r);
+
+        for (n, (obj_id, resource)) in (1u64..).zip([(30, false), (31, false), (31, true)]) {
+            let mark = r.p.call_log().mark();
+            let ops = [write_op(30, (32, 8)), sync_op(obj_id, resource)];
+            blits_with(&mut r, 0x100 + n, true, &ops);
+            let calls = r.p.call_log().since(mark);
+            let of = format!("texture {obj_id}, resource {resource}");
+            let id = |a: &Arg| a.as_obj().map_or(0, |o| o.0);
+            let write = (calls.iter())
+                .position(|c| c.sel == FILL && id(&c.args[0]) == from)
+                .expect("the guest's write");
+            let end = write + first(&calls[write..], "endEncoding");
+            assert!(
+                ways(&calls[write..end], cache).contains(&"out"),
+                "the buffer into the pages, in the guest's encoder: {of}"
+            );
+            assert_eq!(r.dec.caches().counts().synchronized, n, "{of}");
+            complete_staged(&r);
+        }
+    }
+
+    /// A write through a texture over the cache's buffer itself, which no shape holds, is copied
+    /// out again after a copy of it that ended in error: that download is answered refused, and
+    /// the next one copies the buffer again before it is answered done (`surface_cache`'s module
+    /// doc, "Refused copies")
+    #[test]
+    fn a_write_over_the_buffer_is_copied_again_after_a_copy_that_ended_in_error() {
+        let mut r = shaped_staged();
+        let cache = cache_id(&r);
+        buffer_made(&r);
+        over_buffer(&mut r, 30, (32, 8));
+        source(&mut r);
+        use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 0, false)]);
+        complete_staged(&r);
+        blits_with(&mut r, 0x101, true, &[write_op(30, (32, 8))]);
+        complete_staged(&r);
+
+        let asked = |r: &Rig| {
+            let mark = r.p.call_log().mark();
+            let answers = download_answered(r, BLOCK);
+            let calls = copies(&r.p.call_log().since(mark));
+            let out = calls.iter().filter(|&&(from, _)| from == cache).count();
+            (out, answers)
+        };
+        let (out, (done, refused)) = asked(&r);
+        assert_eq!(out, 1, "the buffer, into a piece");
+        fail_staged(&r);
+        assert!(refused.load(Ordering::SeqCst) && !done.load(Ordering::SeqCst));
+
+        let (out, (done, refused)) = asked(&r);
+        assert_eq!(out, 1, "again");
+        complete_staged(&r);
+        assert!(done.load(Ordering::SeqCst) && !refused.load(Ordering::SeqCst));
+    }
+
+    /// The one command buffer in flight, a download's copy; then, `write` having encoded and the
+    /// GPU having ended a write with it in flight still, the copy of a second download, that
+    /// download's answers with it.
+    #[allow(clippy::type_complexity)] // the two copies and the answers the tests read
+    fn copy_behind(
+        r: &mut Rig,
+        write: impl FnOnce(&mut Rig),
+    ) -> (
+        [reims_vgpu_vulkan::core::platform::ObjId; 2],
+        (Arc<AtomicBool>, Arc<AtomicBool>),
+    ) {
+        let first = r.p.world().committed();
+        let [first] = first[..] else {
+            panic!("one copy in flight: {first:?}");
+        };
+        let behind = |r: &Rig| {
+            let mut ids = r.p.world().committed();
+            ids.retain(|&id| id != first);
+            ids
+        };
+        write(r);
+        while let Some(&id) = behind(r).first() {
+            complete_one(r, id);
+            r.dec.caches().lands_out().flush();
+        }
+        let answers = download_answered(r, BLOCK);
+        let second = behind(r);
+        let [second] = second[..] else {
+            panic!("one copy behind it: {second:?}");
+        };
+        ([first, second], answers)
+    }
+
+    /// A download made while the copy of the one before it is in flight moves only what was
+    /// written since, so where that copy ends in error its own lands short too, though the GPU
+    /// carried it out: it is answered refused, not done over pages that lack the first one's
+    /// bytes, and the next download takes the shapes of both (`surface_cache`'s module doc,
+    /// "Refused copies")
+    #[test]
+    fn a_download_behind_a_copy_that_ends_in_error_is_refused_and_both_are_copied_again() {
+        let mut r = shaped_staged();
+        let one = writable_at(&mut r, 25, 0);
+        let two = writable_at(&mut r, 26, 2048);
+        shader_writes(&mut r, 0x100, 25);
+        complete_staged(&r);
+        let asked = |r: &Rig| {
+            let mark = r.p.call_log().mark();
+            let answers = download_answered(r, BLOCK);
+            let back = written_back(&r.p.call_log().since(mark));
+            let mut images: Vec<u64> = back.iter().map(|&(image, _, _)| image).collect();
+            images.sort_unstable();
+            (images, answers)
+        };
+        let (images, (done, refused)) = asked(&r);
+        assert_eq!(images, [one]);
+
+        let mark = r.p.call_log().mark();
+        let ([first, second], (done_too, refused_too)) =
+            copy_behind(&mut r, |r| shader_writes(r, 0x101, 26));
+        let back = written_back(&r.p.call_log().since(mark));
+        assert!(back.iter().all(|&(image, _, _)| image == two), "{back:?}");
+        fail_one(&r, first, 1);
+        complete_one(&r, second);
+        r.dec.caches().lands_out().flush();
+        assert!(refused.load(Ordering::SeqCst) && !done.load(Ordering::SeqCst));
+        assert!(refused_too.load(Ordering::SeqCst) && !done_too.load(Ordering::SeqCst));
+
+        let (images, (done, refused)) = asked(&r);
+        let mut both = [one, two];
+        both.sort_unstable();
+        assert_eq!(images, both, "the shapes of both");
+        complete_staged(&r);
+        assert!(done.load(Ordering::SeqCst) && !refused.load(Ordering::SeqCst));
+    }
+
+    /// The same for writes over the cache's buffer itself, which no shape holds, with the second
+    /// copy's end seen first: its download waits for the first copy's, and the next download
+    /// copies the buffer again
+    #[test]
+    fn a_download_behind_a_copy_in_flight_waits_for_it_and_is_refused_with_it() {
+        let mut r = shaped_staged();
+        let cache = cache_id(&r);
+        buffer_made(&r);
+        over_buffer(&mut r, 30, (32, 8));
+        source(&mut r);
+        use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 0, false)]);
+        complete_staged(&r);
+        blits_with(&mut r, 0x101, true, &[write_op(30, (32, 8))]);
+        complete_staged(&r);
+        let (done, refused) = download_answered(&r, BLOCK);
+
+        let ([first, second], (done_too, refused_too)) = copy_behind(&mut r, |r| {
+            blits_with(r, 0x102, true, &[write_op(30, (32, 8))]);
+        });
+        complete_one(&r, second);
+        r.dec.caches().lands_out().flush();
+        let answered = [&done, &refused, &done_too, &refused_too];
         assert!(
-            into.is_none() && back.is_some() && back < out,
-            "no copy of the runs into the buffer {into:?}, the shape {back:?}, the buffer into \
-             the runs {out:?}"
+            answered.iter().all(|a| !a.load(Ordering::SeqCst)),
+            "none yet"
         );
-        assert!(
-            (inside.iter())
-                .filter(|c| c.sel == BUFFER_TO_GUEST_RAM)
-                .all(|c| c.args.iter().any(|a| id(a) == cache)),
-            "out of the cache"
-        );
-        assert_eq!(r.dec.caches().counts().synchronized, 1);
-        r.p.world().complete_all(CompleteOn::Caller);
+        fail_one(&r, first, 1);
+        r.dec.caches().lands_out().flush();
+        assert!(refused.load(Ordering::SeqCst) && !done.load(Ordering::SeqCst));
+        assert!(refused_too.load(Ordering::SeqCst) && !done_too.load(Ordering::SeqCst));
+
+        let mark = r.p.call_log().mark();
+        let (done, refused) = download_answered(&r, BLOCK);
+        let calls = copies(&r.p.call_log().since(mark));
+        let out = calls.iter().filter(|&&(from, _)| from == cache).count();
+        assert_eq!(out, 1, "the buffer again");
+        complete_staged(&r);
+        assert!(done.load(Ordering::SeqCst) && !refused.load(Ordering::SeqCst));
     }
 
     /// A guest's `synchronizeTexture:slice:level:` of a texture over a surface whose cache's
@@ -5967,6 +6592,72 @@ mod tests {
         assert_eq!(r.dec.caches().counts().synchronized, 1);
     }
 
+    /// A synchronize in the last encoder of a command buffer whose length and encoders would have
+    /// it dealt to two threads (`split`, "Two threads at once") copies the write its first encoder
+    /// made into the surface's pages, before the buffer's completion is posted: the buffer is
+    /// walked whole, as a chunk walked on the helper would not have seen the write, nor its
+    /// landing have reached the buffer's completion
+    #[test]
+    fn a_synchronize_in_a_long_buffer_lands_its_first_encoder_s_write() {
+        use reims_vgpu_graphics::ops::{RGFX_OP_ENCODER_BEGIN_BLIT, RGFX_OP_ENCODER_END};
+        let mut r = shaped_staged();
+        let cache = cache_id(&r);
+        texture_image(&mut r, 21, 80, (32, 8));
+        source(&mut r);
+        r.p.world().split_command_buffers();
+        r.dec.set_context(Some(0));
+        r.dec.set_deal_min_bytes(Some(0));
+        r.dec.set_deal_chunk_bytes(Some(0));
+        r.dec.set_helper_first(true);
+        let mut ops = vec![write_op(21, (32, 8))];
+        for _ in 0..7 {
+            ops.push((RGFX_OP_ENCODER_END, Vec::new()));
+            ops.push((RGFX_OP_ENCODER_BEGIN_BLIT, Vec::new()));
+        }
+        ops.push(sync_op(21, false));
+        let mark = r.p.call_log().mark();
+        blits_with(&mut r, 0x100, true, &ops);
+        let out = copies_out(&r.p.call_log().since(mark), cache);
+        assert_eq!(out.len(), 1, "the shape's KiB, into a piece: {out:?}");
+        assert_eq!((out[0].1, out[0].3), (0, 1024));
+        buffer_bytes(&r, out[0].0, Some(0xc3));
+        complete_staged(&r);
+        let pages = ram_bytes(&r, 1, 1024, None);
+        assert!(
+            pages.iter().all(|&b| b == 0xc3),
+            "the write in the pages: {:x?}",
+            &pages[..8]
+        );
+    }
+
+    /// A command buffer whose synchronize's staged copy is still to land has left its queue's
+    /// count as its completion handler ended, its `CB_COMPLETE` unposted: a save's read of the
+    /// command buffers in flight ([`GraphicsDecoder::buffers_in_flight`]) answers none only once
+    /// the copy has landed and the completion is posted, as a snapshot records neither
+    #[test]
+    #[allow(clippy::disallowed_methods)] // test scaffolding: the save's thread
+    fn no_buffer_is_in_flight_only_once_its_staged_synchronize_has_landed() {
+        let mut r = shaped_staged();
+        let posted = Arc::new(AtomicU64::new(0));
+        let sink = Arc::clone(&posted);
+        r.dec.set_completion_sink(Arc::new(move |_| {
+            sink.fetch_add(1, Ordering::SeqCst);
+        }));
+        write_and_sync(&mut r, false);
+        let lands_out = r.dec.caches().lands_out();
+        lands_out.hold();
+        r.p.world().complete_all(CompleteOn::Caller);
+        assert_eq!(posted.load(Ordering::SeqCst), 0, "its landing is held");
+        let (dec, seen) = (r.dec.sibling(), Arc::clone(&posted));
+        let saving = std::thread::spawn(move || {
+            let buffers = dec.buffers_in_flight();
+            (buffers, seen.load(Ordering::SeqCst))
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        lands_out.release();
+        assert_eq!(saving.join().unwrap(), (0, 1));
+    }
+
     /// A guest's `synchronizeTexture:slice:level:` of a texture over a surface whose cache's
     /// copies are staged, in a command buffer that ends in error, moves none of its staging
     /// piece's bytes into the pages: its `CB_COMPLETE` is posted with the pages as they were,
@@ -6003,33 +6694,221 @@ mod tests {
         );
     }
 
-    /// A guest's `synchronizeTexture:slice:level:` of a texture whose shape lies in place over
-    /// the surface's pages, after the blit that wrote it, lands none of the shape's rows in the
-    /// pages through a staging piece: the image is the pages, which hold the write already, and
-    /// the host's CPU moves a piece's bytes into the pages only once the command buffer
-    /// completes, so it would land the bytes as of the synchronize over what the buffer's later
-    /// work wrote through the image. The rig's image in place is a buffer of the fake's own, not
-    /// its RAM, so a landing shows in the pages as the piece's bytes, as the test sets them
-    /// (`shapes`, "In place")
+    /// A guest's `synchronizeTexture:slice:level:` or `synchronizeResource:` of a texture whose
+    /// shape lies in place over the surface's pages, after the blit that wrote it, copies nothing:
+    /// the image is the pages, which hold the write already, so the cache's buffer takes neither
+    /// the pages nor the shape, holds no memory, and no piece takes the shape's rows, whose bytes
+    /// as of the synchronize would land over what the buffer's later work wrote through the
+    /// image. The download that follows copies nothing either, the write counted as one the
+    /// pages took. The rig's image in place is a buffer of the fake's own, not its RAM, so a
+    /// landing would show in the pages (`shapes`, "In place")
     #[test]
-    fn a_synchronize_of_a_shape_in_place_lands_none_of_its_rows() {
-        let mut r = shaped_staged();
-        let made = in_place(&r, |_| None);
-        let cache = cache_id(&r);
-        let length = 2 * r.page;
-        let before = ram_bytes(&r, 1, length, None);
-        let (calls, _, write, end) = write_and_sync(&mut r, false);
-        assert_eq!(made.lock().len(), 1, "its shape in place");
-        let out = copies_out(&calls[write..end], cache);
-        for &(piece, ..) in &out {
-            buffer_bytes(&r, piece, Some(0xc3));
+    fn a_synchronize_of_a_shape_in_place_copies_nothing() {
+        use reims_vgpu_vulkan::core::testkit::impls::resource::MAKE_MEMORY;
+        for resource in [false, true] {
+            let mut r = shaped_staged();
+            let made = in_place(&r, |_| None);
+            let cache = cache_id(&r);
+            let length = 2 * r.page;
+            let before = ram_bytes(&r, 1, length, None);
+            let (calls, _, write, end) = write_and_sync(&mut r, resource);
+            assert_eq!(made.lock().len(), 1, "its shape in place");
+            let synced = &calls[write..end];
+            let copied = copies(synced);
+            assert!(copied.is_empty(), "no copy between buffers: {copied:?}");
+            assert!(written_back(synced).is_empty(), "nor of the shape");
+            complete_staged(&r);
+
+            let (back, out) = staged_download(&r, cache, 0xc3);
+            assert!(back.is_empty() && out.is_empty(), "{back:?} {out:?}");
+            assert!(
+                ram_bytes(&r, 1, length, None) == before,
+                "no copy landed in the pages"
+            );
+            assert_eq!(r.p.call_log().count(MAKE_MEMORY), 0, "no memory made");
+            let counts = r.dec.caches().counts();
+            assert_eq!((counts.synchronized, counts.buffer_refills), (0, 0));
+            let shapes = counts.shapes;
+            assert_eq!(
+                (
+                    shapes.in_place_writes,
+                    shapes.in_place_dirty,
+                    shapes.written_back
+                ),
+                (1, 0, 0),
+                "the pages took the write"
+            );
         }
-        complete_staged(&r);
-        let after = ram_bytes(&r, 1, length, None);
-        let landed = (after.iter().zip(&before)).filter(|(a, b)| a != b).count();
-        assert_eq!(landed, 0, "the pages took a piece's bytes: {out:?}");
-        assert!(out.is_empty(), "no piece takes the shape's rows: {out:?}");
-        assert_eq!(r.dec.caches().counts().synchronized, 1);
+    }
+
+    /// After a synchronize of a shape in place, which copies nothing, each reader of the cache's
+    /// buffer still gets the write: a new shape over the same bytes that does not lie in place is
+    /// filled from the pages as they are then, or, while the writer runs, from the buffer once
+    /// the image went into it; a texture over the buffer itself has the buffer take the pages
+    /// first; and a texture the image does not take gets the image's texels (`shapes`, "In
+    /// place"). The test sets the pages' bytes for the GPU's write
+    #[test]
+    fn a_reader_of_the_buffer_after_a_synchronize_in_place_gets_the_write() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Reader {
+            Shape,
+            ShapeWhileItRuns,
+            OverTheBuffer,
+            Wider,
+        }
+        for reader in [
+            Reader::Shape,
+            Reader::ShapeWhileItRuns,
+            Reader::OverTheBuffer,
+            Reader::Wider,
+        ] {
+            let mut r = shaped_staged();
+            in_place(&r, |offset| (offset != 0).then_some("pitch"));
+            let cache = cache_id(&r);
+            let length = 2 * r.page;
+            let (_, image, ..) = write_and_sync(&mut r, false);
+            assert_eq!(r.dec.caches().counts().shapes.in_place, 1);
+            if reader != Reader::ShapeWhileItRuns {
+                complete_staged(&r);
+            }
+            let pages = ram_bytes(&r, 1, length, Some(0x5a));
+            let mark = r.p.call_log().mark();
+            match reader {
+                Reader::Shape | Reader::ShapeWhileItRuns => {
+                    let new = writable_at(&mut r, 27, 512);
+                    use_surfaces(&mut r, 1, 0x101, &[(BLOCK, 0, false)]);
+                    let calls = r.p.call_log().since(mark);
+                    let filled = fills(&calls);
+                    assert_eq!(filled.len(), 1, "{reader:?}: {filled:?}");
+                    let (from, at, to) = filled[0];
+                    assert_eq!(to, new, "{reader:?}");
+                    if reader == Reader::Shape {
+                        assert_ne!(from, cache, "straight from the pages");
+                        assert_eq!(at, 0, "its bytes alone in the piece");
+                        assert!(
+                            buffer_bytes(&r, from, None)[..1024] == pages[512..1536],
+                            "the pages as they are now"
+                        );
+                    } else {
+                        assert_eq!((from, at), (cache, 512), "through the buffer");
+                        assert_eq!(written_back(&calls), [(image, cache, 0)]);
+                        assert!(first(&calls, TO_BUFFER) < first(&calls, FILL));
+                    }
+                }
+                Reader::OverTheBuffer => {
+                    over_buffer(&mut r, 30, (32, 8));
+                    let calls = r.p.call_log().since(mark);
+                    let into: Vec<u64> = (copies(&calls).into_iter())
+                        .filter(|&(_, to)| to == cache)
+                        .map(|(from, _)| from)
+                        .collect();
+                    assert_eq!(into.len(), 1, "the pages into the buffer: {into:?}");
+                    assert!(
+                        buffer_bytes(&r, into[0], None)[..1024] == pages[..1024],
+                        "the pages as they are now"
+                    );
+                    assert_eq!(r.dec.caches().counts().buffer_refills, 1);
+                }
+                Reader::Wider => {
+                    let wider = texture_as_image(&mut r, 28, 80, (32, 8), 0x5);
+                    let calls = r.p.call_log().since(mark);
+                    assert_eq!(texture_copies(&calls), [(image, wider)]);
+                }
+            }
+            complete_staged(&r);
+        }
+    }
+
+    /// A synchronize copies as before where another shape of the surface, not in place, holds a
+    /// write the pages lack: written by the same encoder, by an earlier command buffer, or by
+    /// this one while an earlier one's write through the shape in place still runs. The buffer
+    /// takes the pages first, read by the host's CPU before the GPU wrote them, so the shape in
+    /// place goes into the buffer over them with the other's write; the pages take the other
+    /// shape's rows alone, then and at the next download (`shapes`, "In place")
+    #[test]
+    fn a_synchronize_beside_a_write_out_of_place_copies_the_shape_in_place_over_the_refill() {
+        // What wrote the shape out of place, and whether the shape in place is dirty after.
+        for (case, dirty) in [("the same", true), ("an earlier", true), ("this", false)] {
+            let mut r = shaped_staged();
+            in_place(&r, |offset| (offset != 0).then_some("pitch"));
+            let cache = cache_id(&r);
+            let length = 2 * r.page;
+            let inside = writable_at(&mut r, 25, 0);
+            let apart = writable_at(&mut r, 26, 2048);
+            assert_eq!(r.dec.caches().counts().shapes.in_place, 1);
+            use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 0, false)]);
+            complete_staged(&r);
+            let before = ram_bytes(&r, 1, length, None);
+            source(&mut r);
+            let from = source_id(&r);
+            let (write_in, write_apart) = (write_op(25, (32, 8)), write_op(26, (32, 8)));
+            let ops = match case {
+                "the same" => vec![write_in, write_apart, sync_op(25, false)],
+                "an earlier" => {
+                    blits_with(&mut r, 0x101, true, &[write_apart]);
+                    complete_staged(&r);
+                    vec![write_in, sync_op(25, false)]
+                }
+                _ => {
+                    blits_with(&mut r, 0x101, true, &[write_in]);
+                    vec![write_apart, sync_op(26, false)]
+                }
+            };
+            let mark = r.p.call_log().mark();
+            blits_with(&mut r, 0x102, true, &ops);
+            let calls = r.p.call_log().since(mark);
+            let id = |a: &Arg| a.as_obj().map_or(0, |o| o.0);
+            let write = (calls.iter())
+                .position(|c| c.sel == FILL && id(&c.args[0]) == from)
+                .expect("the guest's write");
+            let end = write + first(&calls[write..], "endEncoding");
+            let synced = &calls[write..end];
+            let refilled = (synced.iter())
+                .position(|c| c.sel == COPY && id(&c.args[2]) == cache)
+                .expect("the pages into the buffer");
+            assert!(
+                refilled < first(synced, TO_BUFFER),
+                "{case}: the pages first"
+            );
+            let mut back = written_back(synced);
+            back.sort_unstable();
+            back.dedup();
+            let mut both = [(inside, cache, 0), (apart, cache, 2048)];
+            both.sort_unstable();
+            assert_eq!(back, both, "{case}: both writes over them");
+            // The GPU copies both shapes' rows into the piece; the CPU lands the other's alone.
+            let out = copies_out(synced, cache);
+            let others =
+                |out: &[(u64, u64, u64, u64)]| out.iter().any(|c| (c.1, c.3) == (2048, 1024));
+            assert!(others(&out), "{case}: the other's rows: {out:?}");
+            for &(piece, ..) in &out {
+                buffer_bytes(&r, piece, Some(0xc3));
+            }
+            complete_staged(&r);
+            let holds = |value: u8| {
+                let pages = ram_bytes(&r, 1, length, None);
+                (pages.iter().zip(&before).enumerate()).all(|(at, (&now, &was))| {
+                    now == if (2048..3072).contains(&at) {
+                        value
+                    } else {
+                        was
+                    }
+                })
+            };
+            assert!(holds(0xc3), "{case}: the other's rows alone in the pages");
+            assert_eq!(r.dec.caches().counts().synchronized, 1);
+
+            let (mut back, out) = staged_download(&r, cache, 0x3c);
+            back.sort_unstable();
+            let brought = if dirty {
+                both.to_vec()
+            } else {
+                vec![(apart, cache, 2048)]
+            };
+            assert_eq!(back, brought, "{case}: the download's");
+            assert!(others(&out), "{case}: the other's rows again: {out:?}");
+            assert!(holds(0x3c), "{case}: the other's rows alone again");
+        }
     }
 
     /// A staged download after a writer that wrote nothing the host copied into the cache's
@@ -6037,9 +6916,8 @@ mod tests {
     /// it write no shape wrote none) moves nothing and makes no staging buffer, counted, and is
     /// answered; its buffer,
     /// which lacks the pages its shape's straight fill took, takes none of them, and makes no
-    /// memory, so the next fill goes straight again. The next such writer of the surface, which
-    /// reads its writes back, makes none for an early copy, which copied pages take none of;
-    /// nor does its release
+    /// memory, so the next fill goes straight again. Nor does a release
+    /// after another such writer
     #[test]
     fn a_staged_download_with_nothing_written_moves_nothing() {
         use reims_vgpu_vulkan::core::testkit::impls::resource::MAKE_MEMORY;
@@ -6076,11 +6954,6 @@ mod tests {
         assert_eq!(shapes.straight_fills, 2, "straight again");
         computes(&mut r, 0x102, &[bind_pipeline(31)]);
         complete_staged(&r);
-        assert_eq!(
-            r.p.call_log().count(MAKE_MEMORY),
-            0,
-            "nor for an early copy behind the writer, which copied pages take none of"
-        );
         let released = release(&r, BLOCK);
         complete_staged(&r);
         assert!(released.load(Ordering::SeqCst));
@@ -6101,10 +6974,12 @@ mod tests {
         use reims_vgpu_vulkan::core::testkit::impls::resource::MAKE_MEMORY;
         let mut r = shaped_staged();
         r.dec.surface_caches.set_no_straight_downloads();
-        r.dec.surface_caches.set_staging_piece(1024);
+        const PIECE: u64 = 960;
+        r.dec.surface_caches.set_staging_piece(PIECE);
         let cache = cache_id(&r);
         let length = 2 * r.page;
-        // 32 by 8 at a pitch of 128 from byte 64: row 7, bytes 960 to 1088, crosses 1024.
+        // 32 by 8 at a pitch of 128 from byte 64, which its pieces are laid from: row 7, bytes 960
+        // to 1088, crosses the first one's end, byte 1024.
         let image = writable_at(&mut r, 25, 64);
         let mark = r.p.call_log().mark();
         use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 2, false)]);
@@ -6121,7 +6996,7 @@ mod tests {
         assert_ne!(head, tail, "two pieces");
         assert_eq!(
             filled,
-            [(head, 64, image), (head, 960, image), (tail, 0, image)]
+            [(head, 0, image), (head, 896, image), (tail, 0, image)]
         );
         let parts: Vec<(Arg, Arg)> = (calls.iter())
             .filter(|c| c.sel == FILL)
@@ -6157,11 +7032,12 @@ mod tests {
             .collect();
         assert_eq!(
             into.len() as u64,
-            length / 1024,
+            length.div_ceil(PIECE),
             "the pages into the buffer, by piece"
         );
         let held: Vec<u8> = (into.iter())
-            .flat_map(|&piece| buffer_bytes(&r, piece, None)[..1024].to_vec())
+            .flat_map(|&piece| buffer_bytes(&r, piece, None)[..PIECE as usize].to_vec())
+            .take(length as usize)
             .collect();
         assert!(held == poked, "the pages as they are now");
         assert_eq!(written_back(&calls), [(image, cache, 64)]);
@@ -6209,8 +7085,8 @@ mod tests {
                         return Err(refused);
                     }
                     let descriptor = p.texture_descriptor(desc);
-                    match over.new_texture(ON, &descriptor, offset, bytes_per_row) {
-                        Ok(Some(image)) => Ok(image),
+                    match over.new_texture(&descriptor, offset, bytes_per_row) {
+                        Some(image) => Ok(image),
                         _ => Err(InPlaceRefused::of("fake")),
                     }
                 },
@@ -6218,6 +7094,27 @@ mod tests {
             memory,
         );
         made
+    }
+
+    /// The rig's decoder asks, before each import of the pages for an image in place, the
+    /// platform's answer `refuse` gives (`ApiPlatform::shape_image_refused`), of the surface's
+    /// length, the byte of it, and the descriptor: each ask, as (length, offset, pitch), in order.
+    fn refused_ahead(
+        r: &Rig,
+        refuse: impl Fn(u64, &TextureDesc) -> Option<InPlaceRefused> + Send + Sync + 'static,
+    ) -> InPlaceMade {
+        let asked = InPlaceMade::default();
+        let kept = Arc::clone(&asked);
+        r.dec.set_surface_refused_ahead(Arc::new(
+            move |_: &<FakePlatform as Platform>::Device,
+                  length: u64,
+                  desc: &TextureDesc,
+                  (offset, bytes_per_row): (u64, u64)| {
+                kept.lock().push((length, offset, bytes_per_row));
+                refuse(offset, desc)
+            },
+        ));
+        asked
     }
 
     /// The rig's decoder makes each new shape's image in place over its pages as rt makes one
@@ -6242,6 +7139,18 @@ mod tests {
         ahead: impl Fn() + Send + Sync + 'static,
         window: impl Fn() + Send + Sync + 'static,
     ) -> InPlaceMade {
+        in_place_restoring_in(r, None, ahead, window)
+    }
+
+    /// [`in_place_restoring_with`]'s, every import of the pages lying in the `memory` kind of
+    /// memory (`ApiPlatform::pages_memory_kind`), where the caches know before the import that a
+    /// make over it copies the pages' bytes out and back.
+    fn in_place_restoring_in(
+        r: &Rig,
+        memory: Option<&'static str>,
+        ahead: impl Fn() + Send + Sync + 'static,
+        window: impl Fn() + Send + Sync + 'static,
+    ) -> InPlaceMade {
         use super::super::surface_pages::tests::RAM;
         use reims_vgpu_vulkan::core::num::ToUsize as _;
         let p = Arc::clone(&r.p);
@@ -6258,8 +7167,8 @@ mod tests {
                       fence: &mut dyn RestoreFence| {
                     kept.lock().push((desc.usage, offset, bytes_per_row));
                     let descriptor = p.texture_descriptor(desc);
-                    let image = match over.new_texture(ON, &descriptor, offset, bytes_per_row) {
-                        Ok(Some(image)) => image,
+                    let image = match over.new_texture(&descriptor, offset, bytes_per_row) {
+                        Some(image) => image,
                         _ => return Err(InPlaceRefused::of("fake")),
                     };
                     ahead();
@@ -6279,7 +7188,7 @@ mod tests {
                     Ok(image)
                 },
             ),
-            None,
+            memory,
         );
         made
     }
@@ -6292,6 +7201,19 @@ mod tests {
         if let Some(thread) = thread.lock().take() {
             thread.join().expect("the guest's lock");
         }
+    }
+
+    /// Whether `done`, which a thread the make's window ([`in_place_restoring`]) started sets past
+    /// its call, is set within the window: returns once it is, or once the thread's call waits
+    /// for the make (`hold_begin_waits`), however late the thread comes.
+    fn done_or_waits(caches: &super::super::Caches<FakePlatform>, done: &AtomicBool) -> bool {
+        assert!(
+            crate::graphics::tests::eventually(|| {
+                done.load(Ordering::SeqCst) || caches.lock().counts().shapes.hold_begin_waits > 0
+            }),
+            "the thread neither went on nor waited"
+        );
+        done.load(Ordering::SeqCst)
     }
 
     /// The guest's read-write lock of the rig's surface, as the kext takes one of a surface its
@@ -6376,8 +7298,8 @@ mod tests {
     fn a_descriptor_refused_for_its_kind_of_memory_imports_no_pages_again() {
         let mut r = shaped_staged();
         let host = InPlaceRefused {
-            why: "host-memory",
             memory: Some("host-memory"),
+            ..InPlaceRefused::of("host-memory")
         };
         let made = in_place_of(&r, Some("host-memory"), move |_, desc| {
             (desc.height == 8).then_some(host)
@@ -6414,6 +7336,7 @@ mod tests {
         );
 
         // Another descriptor, 16 by 4, imports the pages and is made in place.
+        complete_staged(&r);
         let mark = r.p.call_log().mark();
         texture_as_image(&mut r, 27, 80, (16, 4), 0x2);
         assert_eq!(imports(&r.p.call_log().since(mark)), 1, "asked");
@@ -6421,21 +7344,301 @@ mod tests {
         assert_eq!(r.dec.caches().counts().shapes.in_place, 1);
     }
 
-    /// A refusal in place that depends on the buffer or its place (here `pitch`), and one over a
-    /// buffer of another kind of memory than every import of the pages lies in (here `own`, as on
-    /// rt a copy of pages whose pointer it refused), is not kept: a later make of the same
-    /// descriptor imports the pages and asks the platform again (`shapes`, "In place")
+    /// A refusal in place for the pitch, which holds for every buffer of the kind of memory every
+    /// import of the pages lies in, is kept by the image's descriptor and its pitch: a later
+    /// make of the same descriptor at that pitch, at another place, is refused for it with no
+    /// import of the pages, and one at another pitch imports them and is made in place
+    /// (`shapes`, "In place")
+    #[test]
+    fn a_descriptor_refused_for_its_pitch_imports_no_pages_again_at_that_pitch() {
+        let mut r = shaped_staged();
+        let made = in_place_of(&r, Some("host-memory"), |offset, _| {
+            (offset < 4096).then_some(InPlaceRefused {
+                memory: Some("host-memory"),
+                bytes_per_row: Some(128),
+                ..InPlaceRefused::of("pitch")
+            })
+        });
+        let mark = r.p.call_log().mark();
+        writable_pitched(&mut r, 25, 0, 128);
+        assert_eq!(imports(&r.p.call_log().since(mark)), 1, "the first imports");
+        complete_staged(&r);
+        let mark = r.p.call_log().mark();
+        writable_pitched(&mut r, 26, 2048, 128);
+        assert_eq!(imports(&r.p.call_log().since(mark)), 0, "the pitch's again");
+        assert_eq!(made.lock().len(), 1, "the platform asked once");
+        let shapes = r.dec.caches().counts().shapes;
+        assert_eq!((shapes.in_place_refused, shapes.in_place_known), (2, 1));
+
+        complete_staged(&r);
+        let mark = r.p.call_log().mark();
+        writable_pitched(&mut r, 27, 4096, 256);
+        assert_eq!(imports(&r.p.call_log().since(mark)), 1, "another pitch");
+        assert_eq!(made.lock().len(), 2);
+        assert_eq!(r.dec.caches().counts().shapes.in_place, 1);
+    }
+
+    /// An image in place the platform refuses before the import has no page of its surface
+    /// imported (an import made and freed unused is one no submission used), and nothing asked of
+    /// the maker: the shape takes the platform's own image, refused for the platform's why. A
+    /// refusal of the place (here `render-reach`) is asked again at the next make of the
+    /// descriptor, which imports nothing either; one of the pitch is known from then on, with
+    /// nothing asked; and a make the platform refuses nothing of imports the pages and is made
+    /// in place (`shapes`, "In place")
+    #[test]
+    fn a_make_refused_ahead_of_the_import_imports_nothing() {
+        let place = InPlaceRefused::of("render-reach");
+        let pitch = InPlaceRefused {
+            memory: Some("host-memory"),
+            bytes_per_row: Some(128),
+            ..InPlaceRefused::of("pitch")
+        };
+        for (refused, asks, known) in [(place, 2, 0), (pitch, 1, 1)] {
+            let code = format!("rt-shape-in-place-refused-{}", refused.why);
+            let was = counted(&code);
+            let mut r = shaped_staged();
+            let length = 2 * r.page;
+            let made = in_place_of(&r, Some("host-memory"), |_, _| None);
+            let asked = refused_ahead(&r, move |_, desc| (desc.height == 8).then_some(refused));
+            let mark = r.p.call_log().mark();
+            writable_at(&mut r, 25, 0);
+            complete_staged(&r);
+            writable_at(&mut r, 26, 2048);
+            complete_staged(&r);
+            let calls = r.p.call_log().since(mark);
+            assert_eq!(imports(&calls), 0, "{refused:?}: no import");
+            assert!(made.lock().is_empty(), "{refused:?}: no image asked");
+            let images = calls.iter().filter(|c| c.sel == IMAGE).count();
+            assert_eq!(images, 2, "{refused:?}: the platform's own images");
+            assert_eq!(asked.lock()[0], (length, 0, 128), "{refused:?}");
+            assert_eq!(asked.lock().len(), asks, "{refused:?}");
+            assert_eq!(counted(&code) - was, 2, "{refused:?}: counted by its why");
+            let shapes = r.dec.caches().counts().shapes;
+            assert_eq!(
+                (shapes.in_place_refused, shapes.in_place_known),
+                (2, known),
+                "{refused:?}"
+            );
+
+            let mark = r.p.call_log().mark();
+            texture_as_image(&mut r, 27, 80, (16, 4), 0x2);
+            assert_eq!(imports(&r.p.call_log().since(mark)), 1, "{refused:?}");
+            assert_eq!(asked.lock().len(), asks + 1, "{refused:?}: asked first");
+            assert_eq!(made.lock().len(), 1, "{refused:?}");
+            assert_eq!(r.dec.caches().counts().shapes.in_place, 1, "{refused:?}");
+        }
+    }
+
+    /// A move in place asks the platform before the import as a make does: one refused there
+    /// imports no page and leaves the shape on its own image for good (`shapes`, "In place")
+    #[test]
+    fn a_move_refused_ahead_of_the_import_imports_nothing() {
+        let mut r = shaped_staged_deferred();
+        let made = in_place(&r, |_| None);
+        let asked = refused_ahead(&r, |_, _| Some(InPlaceRefused::of("render-reach")));
+        written_before_its_pages(&mut r);
+        let mark = r.p.call_log().mark();
+        for cb in [0x201, 0x202] {
+            use_surfaces(&mut r, 1, cb, &[(BLOCK, 0, false)]);
+            complete_staged(&r);
+        }
+        assert_eq!(imports(&r.p.call_log().since(mark)), 0);
+        assert!(made.lock().is_empty());
+        assert_eq!(asked.lock().len(), 1, "asked once: refused for good");
+        let shapes = r.dec.caches().counts().shapes;
+        assert_eq!(
+            (shapes.moved_in_place, shapes.moved_in_place_refused),
+            (0, 1)
+        );
+    }
+
+    /// Where every make in place copies the pages' bytes out and back, one asked while a
+    /// command buffer in flight uses the surface is refused as `busy` before the pages are
+    /// imported, as its hold would be refused after; the next begin once the buffer has finished
+    /// imports them and moves the shape in place (`shapes`, "In place")
+    #[test]
+    fn a_make_over_a_busy_cache_imports_nothing() {
+        let mut r = shaped_staged();
+        let made = in_place_of(&r, Some("host-memory"), |_, _| None);
+        use_surfaces(&mut r, 1, 0x101, &[(BLOCK, 0, false)]);
+        let code = "rt-shape-in-place-refused-busy";
+        let was = counted(code);
+        let mark = r.p.call_log().mark();
+        writable_at(&mut r, 25, 0);
+        assert_eq!(imports(&r.p.call_log().since(mark)), 0);
+        assert!(made.lock().is_empty(), "no image asked");
+        assert_eq!(counted(code) - was, 1);
+        let shapes = r.dec.caches().counts().shapes;
+        assert_eq!((shapes.in_place, shapes.hold_busy), (0, 1));
+
+        complete_staged(&r);
+        let mark = r.p.call_log().mark();
+        use_surfaces(&mut r, 1, 0x102, &[(BLOCK, 0, false)]);
+        complete_staged(&r);
+        assert_eq!(imports(&r.p.call_log().since(mark)), 1, "at the move");
+        assert_eq!(made.lock().len(), 1);
+        assert_eq!(r.dec.caches().counts().shapes.moved_in_place, 1);
+    }
+
+    /// A make over pages a process holds a no-copy buffer over too, while a command buffer of
+    /// that process's is committed and not completed, is refused as `busy` before the pages are
+    /// imported, though the buffer names no surface: its shaders may write the pages through the
+    /// first import, whose writes the second would undo. The begin after its end moves the shape
+    /// in place. One over other pages, and one the process maps read-only, refuse nothing
+    /// (`shapes`, "The hold")
+    #[test]
+    fn a_make_over_pages_a_no_copy_buffer_s_work_may_write_imports_nothing() {
+        use reims_vgpu_graphics::wire::{RGFX_SURFACE_PAGES_PRIVATE, RGFX_SURFACE_PAGES_READ_ONLY};
+        let over = BLOCK + 0x8000;
+        let read_only = RGFX_SURFACE_PAGES_PRIVATE | RGFX_SURFACE_PAGES_READ_ONLY;
+        // The surface's pages are 1 and 2.
+        for (first, pages, flags, refuses) in [
+            (2, 2, RGFX_SURFACE_PAGES_PRIVATE, true),
+            (0, 4, RGFX_SURFACE_PAGES_PRIVATE, true),
+            (3, 2, RGFX_SURFACE_PAGES_PRIVATE, false),
+            (2, 2, read_only, false),
+        ] {
+            let case = format!("{pages} pages from page {first}, flags {flags:#x}");
+            let mut r = shaped_staged();
+            r.dec.set_view_imports(Arc::new(|_, _, _, _, then| {
+                Some((0x1000_0000, then, crate::platform::fake_known_switch()))
+            }));
+            let made = in_place_of(&r, Some("host-memory"), |_, _| None);
+            let named = r.pages_flagged(over, 0, &[(first, pages)], pages * r.page, flags);
+            assert_eq!(named, RGFX_STATUS_OK, "{case}");
+            assert_ne!(r.dec.pages_address(&r.device, over), 0, "{case}: imported");
+            use_flagged(&mut r, 2, 0x101, &[]);
+            assert_eq!(r.p.world().committed().len(), 1, "{case}: in flight");
+
+            let mark = r.p.call_log().mark();
+            writable_at(&mut r, 25, 0);
+            let at_the_make = usize::from(!refuses);
+            assert_eq!(imports(&r.p.call_log().since(mark)), at_the_make, "{case}");
+            assert_eq!(made.lock().len(), at_the_make, "{case}");
+            let shapes = r.dec.caches().counts().shapes;
+            assert_eq!(shapes.hold_busy, u64::from(refuses), "{case}");
+
+            complete_staged(&r);
+            use_surfaces(&mut r, 1, 0x102, &[(BLOCK, 0, false)]);
+            complete_staged(&r);
+            assert_eq!(imports(&r.p.call_log().since(mark)), 1, "{case}: once");
+            assert_eq!(made.lock().len(), 1, "{case}");
+            let shapes = r.dec.caches().counts().shapes;
+            assert_eq!(shapes.moved_in_place, u64::from(refuses), "{case}");
+        }
+    }
+
+    /// A no-copy buffer's pages about to be imported, which a surface's image in place lies over
+    /// too, wait for the command buffer that writes the image, though the buffer's process is not
+    /// the writer's, and a begin that uses the surface then waits until the import is made. Past
+    /// the bound the wait ends with the work in flight, counted. Pages that are none of the
+    /// surface's, and those of a read-only block, whose import is a copy, wait for nothing
+    /// (`surface_pages`, "An import over pages imported already")
+    #[test]
+    fn an_import_of_a_surface_s_pages_waits_for_its_writers() {
+        use super::super::surface_pages::tests::RAM;
+        use reims_vgpu_graphics::wire::{
+            RGFX_SURFACE_PAGES_PRIVATE, RGFX_SURFACE_PAGES_READ_ONLY, RgfxPageRun, RgfxSurfacePages,
+        };
+        use std::time::Duration;
+        let mut r = shaped_staged();
+        r.dec.set_view_imports(Arc::new(|_, _, _, _, then| {
+            Some((0x1000_0000, then, crate::platform::fake_known_switch()))
+        }));
+        in_place_of(&r, Some("host-memory"), |_, _| None);
+        writable_at(&mut r, 25, 0);
+        assert_eq!(r.dec.caches().counts().shapes.in_place, 1);
+        let page = r.page;
+        // The hold of an import of two pages from `first`; the surface's are 1 and 2.
+        let hold = move |dec: &GraphicsDecoder<FakePlatform>, first: u64, flags: u32| {
+            let pages = RgfxSurfacePages {
+                context: 1,
+                block_offset: BLOCK + 0x8000,
+                block_size: 0x2000,
+                length: 2 * page,
+                run_count: 1,
+                ..RgfxSurfacePages::default()
+            };
+            let runs = [RgfxPageRun {
+                address: RAM + first * page,
+                length: 2 * page,
+            }];
+            let over = dec.imports_anew(&pages, &runs, flags);
+            over.map(|over| dec.hold_surface_writers(&over))
+        };
+        let read_only = RGFX_SURFACE_PAGES_PRIVATE | RGFX_SURFACE_PAGES_READ_ONLY;
+
+        shader_writes(&mut r, 0x100, 25);
+        assert!(hold(&r.dec, 3, RGFX_SURFACE_PAGES_PRIVATE).is_some());
+        assert!(hold(&r.dec, 2, read_only).is_none());
+        let code = "rt-pages-import-over-work";
+        let was = counted(code);
+        let short = Duration::from_millis(50);
+        let long = Duration::from_secs(10);
+        std::thread::scope(|scope| {
+            let (held, holds) = std::sync::mpsc::channel();
+            let (let_go, lets_go) = std::sync::mpsc::channel::<()>();
+            let dec = r.dec.sibling();
+            scope.spawn(move || {
+                let hold = hold(&dec, 2, RGFX_SURFACE_PAGES_PRIVATE);
+                held.send(hold.is_some()).unwrap();
+                let _ = lets_go.recv_timeout(long);
+                drop(hold);
+            });
+            assert!(holds.recv_timeout(short).is_err(), "it waits for the write");
+            complete_staged(&r);
+            assert_eq!(holds.recv_timeout(long), Ok(true), "the write ended");
+
+            let caches = Arc::clone(&r.dec.surface_caches);
+            let waits = move || caches.lock().counts().shapes.hold_begin_waits;
+            scope.spawn(move || {
+                assert!(
+                    crate::graphics::tests::eventually(|| waits() == 1),
+                    "the begin waits for the import"
+                );
+                let_go.send(()).unwrap();
+            });
+            use_surfaces(&mut r, 1, 0x101, &[(BLOCK, 0, true)]);
+        });
+        let shapes = r.dec.caches().counts().shapes;
+        assert_eq!((shapes.hold_begin_waits, shapes.hold_begin_gave_up), (1, 0));
+        assert_eq!(counted(code), was, "imported over no work");
+        complete_staged(&r);
+
+        shader_writes(&mut r, 0x102, 25);
+        std::thread::scope(|scope| {
+            let (held, holds) = std::sync::mpsc::channel();
+            let dec = r.dec.sibling();
+            scope.spawn(move || {
+                let hold = hold(&dec, 2, RGFX_SURFACE_PAGES_PRIVATE);
+                held.send(hold.is_some()).unwrap();
+            });
+            let past = (0..1000).any(|_| {
+                r.p.world().clock.advance(super::super::IMPORT_WAIT / 4);
+                holds.recv_timeout(Duration::from_millis(10)) == Ok(true)
+            });
+            assert!(past, "the wait ends at its bound");
+        });
+        assert_eq!(counted(code) - was, 1, "imported over the work");
+        complete_staged(&r);
+    }
+
+    /// A refusal in place that depends on the buffer or its place (here `alignment`), and one
+    /// over a buffer of another kind of memory than every import of the pages lies in (here
+    /// `own`, as on rt a copy of pages whose pointer it refused), is not kept: a later make of
+    /// the same descriptor imports the pages and asks the platform again (`shapes`, "In place")
     #[test]
     fn a_refusal_of_a_place_or_of_another_memory_is_asked_again() {
-        let pitch = InPlaceRefused::of("pitch");
+        let place = InPlaceRefused::of("alignment");
         let copy = InPlaceRefused {
-            why: "linear",
             memory: Some("own"),
+            ..InPlaceRefused::of("linear")
         };
-        for refused in [pitch, copy] {
+        for refused in [place, copy] {
             let mut r = shaped_staged();
             let made = in_place_of(&r, Some("host-memory"), move |_, _| Some(refused));
             writable_at(&mut r, 25, 0);
+            complete_staged(&r);
             let mark = r.p.call_log().mark();
             writable_at(&mut r, 26, 2048);
             let calls = r.p.call_log().since(mark);
@@ -6514,6 +7717,42 @@ mod tests {
         );
     }
 
+    /// A fill reads of the surface's pages only the rows of the shapes it fills: none, with no
+    /// piece taken, where every shape lies in place over them, and the other shape's alone where
+    /// one does not. The cache is of the use's CPU generation either way (`surface_cache`,
+    /// "Straight fills")
+    #[test]
+    fn a_fill_reads_no_page_of_a_shape_in_place() {
+        let codes = [
+            "rt-fills-cache-view",
+            "rt-fills-cache-view-kib",
+            "rt-staging-pieces",
+        ];
+        for (other, moved) in [(false, [0, 0, 0]), (true, [1, 1, 1])] {
+            let mut r = shaped_staged();
+            let _ = in_place(&r, |offset| (offset != 0).then_some("pitch"));
+            writable_at(&mut r, 25, 0);
+            if other {
+                // 8 rows of 32 texels of 4 bytes, 1 KiB of the surface's two pages.
+                writable_at(&mut r, 26, 2048);
+            }
+            use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 0, false)]);
+            complete_staged(&r);
+            assert_eq!(r.dec.caches().counts().shapes.in_place, 1);
+            ram_bytes(&r, 1, 2 * r.page, Some(0x42));
+            let before = codes.map(counted);
+            let mark = r.p.call_log().mark();
+            use_surfaces(&mut r, 1, 0x101, &[(BLOCK, 1, false)]);
+            let calls = r.p.call_log().since(mark);
+            complete_staged(&r);
+            let after = codes.map(counted);
+            let taken = [0, 1, 2].map(|i| after[i] - before[i]);
+            assert_eq!(taken, moved, "another shape: {other}");
+            assert_eq!(fills(&calls).len(), usize::from(other));
+            assert_eq!(cache_generation(&r), Some(1), "another shape: {other}");
+        }
+    }
+
     /// A surface whose CPU generation a read-write lock moved takes no shape in place until a
     /// use carrying `RGFX_SURFACE_USE_REFILL` at that generation shows the lock's unlock came,
     /// counted by why: the begin of that use moves the shape so refused in place, and a later new
@@ -6543,6 +7782,103 @@ mod tests {
         assert_eq!(*made.lock(), [(0x2, 0, 128), (0x2, 2048, 128)]);
         let shapes = r.dec.caches().counts().shapes;
         assert_eq!((shapes.moved_in_place, shapes.in_place), (1, 1));
+    }
+
+    /// The kext's refill record of the rig's surface written in [`BLOCK`]'s header: at the CPU
+    /// generation `generation`, `owed` where a CPU lock may be held at it still, else settled, the
+    /// surface's unlock seed 7 (the kext's `rgfxRefillWord`).
+    fn note_refill(r: &Rig, generation: u64, owed: bool) {
+        use super::super::surface_cache::REFILL_RECORD_OFFSET;
+        let word = (generation << 34) | (u64::from(owed) << 32) | 7;
+        let at = BLOCK + REFILL_RECORD_OFFSET;
+        assert!(r.dec.region.write(at, &word.to_le_bytes()));
+    }
+
+    /// A surface the guest cached while a CPU held it locked for writing, a lock that moved no
+    /// generation, has no page imported for a shape in place, neither at the shape's make nor at
+    /// a begin, while its refill record tells of the lock: the make and the import copy or probe
+    /// bytes the CPU may write. The shape is refused as `unsettled`, no try of its move spent, and
+    /// moves in place at the first begin once a process saw the lock let go of (`shapes`, "In
+    /// place")
+    #[test]
+    fn a_surface_cached_under_a_lock_moves_in_place_once_it_is_unlocked() {
+        let mut r = shaped_staged();
+        let made = in_place_of(&r, Some("host-memory"), |_, _| None);
+        note_refill(&r, 0, true);
+        let code = "rt-shape-in-place-refused-unsettled";
+        let was = counted(code);
+        let mark = r.p.call_log().mark();
+        writable_at(&mut r, 25, 0);
+        for cb in [0x101, 0x102] {
+            use_surfaces(&mut r, 1, cb, &[(BLOCK, 0, false)]);
+            complete_staged(&r);
+        }
+        assert_eq!(imports(&r.p.call_log().since(mark)), 0, "under the lock");
+        assert!(made.lock().is_empty(), "no image asked");
+        assert_eq!(counted(code) - was, 1);
+        let shapes = r.dec.caches().counts().shapes;
+        assert_eq!((shapes.in_place, shapes.moved_in_place), (0, 0));
+        assert_eq!(shapes.moved_in_place_raced, 0, "no try spent");
+
+        note_refill(&r, 0, false);
+        let mark = r.p.call_log().mark();
+        use_surfaces(&mut r, 1, 0x103, &[(BLOCK, 0, false)]);
+        complete_staged(&r);
+        assert_eq!(imports(&r.p.call_log().since(mark)), 1, "at the move");
+        assert_eq!(made.lock().len(), 1);
+        assert_eq!(r.dec.caches().counts().shapes.moved_in_place, 1);
+    }
+
+    /// Of two CPU locks that hold a surface for writing at once, the first one's unlock has the
+    /// next use carry `RGFX_SURFACE_USE_REFILL` while the second still writes, its refill record
+    /// owed again: that use's begin moves no shape in place over the pages, and the first once
+    /// the second is let go of does (`shapes`, "In place")
+    #[test]
+    fn a_surface_a_second_lock_holds_takes_no_shape_in_place_at_the_first_s_unlock() {
+        use super::super::surface_cache::CPU_GEN_OFFSET;
+        use reims_vgpu_graphics::ops::RGFX_SURFACE_USE_REFILL;
+        let mut r = shaped_staged();
+        let made = in_place_of(&r, Some("host-memory"), |_, _| None);
+        note_refill(&r, 2, true);
+        let at = BLOCK + CPU_GEN_OFFSET;
+        assert!(r.dec.region.write(at, &2u64.to_le_bytes()));
+        writable_at(&mut r, 25, 0);
+        let mark = r.p.call_log().mark();
+        use_flagged(&mut r, 1, 0x100, &[(BLOCK, 2, RGFX_SURFACE_USE_REFILL)]);
+        complete_staged(&r);
+        assert_eq!(imports(&r.p.call_log().since(mark)), 0, "one lock is held");
+        assert!(made.lock().is_empty(), "no image asked");
+        assert_eq!(r.dec.caches().counts().shapes.moved_in_place, 0);
+
+        note_refill(&r, 2, false);
+        use_flagged(&mut r, 1, 0x101, &[(BLOCK, 2, RGFX_SURFACE_USE_REFILL)]);
+        complete_staged(&r);
+        assert_eq!(*made.lock(), [(0x2, 0, 128)], "moved once both are let go");
+        assert_eq!(r.dec.caches().counts().shapes.moved_in_place, 1);
+    }
+
+    /// Where the platform names no kind of memory before the import, the first make in place over
+    /// a block finds only at its fence that it copies the pages' bytes out and back: the hold
+    /// refuses it as `unsettled` where a CPU lock may be held, though the generation did not move,
+    /// nothing copied out or back and the word lowered (`shapes`, "The hold")
+    #[test]
+    fn a_lock_held_since_before_the_hold_refuses_the_make_in_place() {
+        let mut r = shaped_staged();
+        note_refill(&r, 0, true);
+        let windows = Arc::new(AtomicU64::new(0));
+        let opened = Arc::clone(&windows);
+        let made = in_place_restoring(&r, move || {
+            opened.fetch_add(1, Ordering::SeqCst);
+        });
+        writable_at(&mut r, 25, 0);
+        assert_eq!(made.lock().len(), 1, "asked");
+        assert_eq!(windows.load(Ordering::SeqCst), 0, "nothing copied out");
+        let shapes = r.dec.caches().counts().shapes;
+        assert_eq!(
+            (shapes.in_place, shapes.hold_unsettled, shapes.hold_spans),
+            (0, 1, 0)
+        );
+        assert_eq!(hold_word(&r), 0, "lowered");
     }
 
     /// A guest that makes a texture over a surface and then locks the surface, writes it and
@@ -6584,6 +7920,98 @@ mod tests {
             "made under the hold, which the lock waited on"
         );
         assert_eq!(hold_word(&r), 0, "lowered");
+    }
+
+    /// A guest that locks a surface, writes it and unlocks it while the host imports the
+    /// surface's pages for a shape in place keeps its write whole, though the import writes the
+    /// first byte of a page back as it found it before the write: the import is made under the
+    /// hold, which the lock waits on, writing once it is made (`shapes`, "The hold")
+    #[test]
+    #[allow(clippy::disallowed_methods)] // test scaffolding: the import's write on its own thread
+    fn a_write_under_a_lock_inside_the_import_is_kept() {
+        use super::super::surface_pages::tests::RAM;
+        use reims_vgpu_vulkan::core::testkit::HeldCall;
+        let mut r = shaped_staged();
+        in_place_restoring_in(&r, Some("host-memory"), || {}, || {});
+        let (lock, locked) = lock_and_write(&r, 1, 0x5a);
+        let pages = r.ram.host_addr(RAM + r.page).unwrap().as_ptr::<u8>() as usize;
+        let import = HeldCall::new();
+        r.p.script()
+            .push("newBufferWithDescriptor:", Step::Hold(import.clone()));
+        let driver = std::thread::spawn(move || {
+            let imported = import.reached(std::time::Duration::from_secs(10));
+            assert!(imported, "the pages are imported");
+            // SAFETY: a byte of the rig's RAM, which the guest's lock alone writes now.
+            let found = unsafe { std::ptr::read_volatile(pages as *const u8) };
+            lock();
+            // SAFETY: as above; the lock wrote by now, or waits on the hold.
+            unsafe { std::ptr::write_volatile(pages as *mut u8, found) };
+            import.open();
+        });
+        writable_at(&mut r, 25, 0);
+        driver.join().expect("the import's write");
+        join_lock(&locked);
+        let bytes = ram_bytes(&r, 1, 1024, None);
+        let kept = bytes.iter().filter(|&&b| b == 0x5a).count();
+        assert_eq!(kept, 1024, "the guest's write kept: {:x?}", &bytes[..8]);
+        let shapes = r.dec.caches().counts().shapes;
+        assert_eq!(
+            (shapes.hold_imports, shapes.hold_unsettled, shapes.in_place),
+            (1, 1, 0),
+            "imported under the hold, the make refused as the lock moved the generation"
+        );
+        assert!(shapes.hold_waited > 0, "the lock waited on the import");
+    }
+
+    /// A read-write lock the guest took after the make was decided and before the pages' import
+    /// refuses the make as `unsettled` with no page imported, as the hold is raised, and the
+    /// generation read, ahead of the import (`shapes`, "The hold")
+    #[test]
+    fn a_lock_ahead_of_the_import_s_hold_imports_nothing() {
+        use super::super::surface_cache::CPU_GEN_OFFSET;
+        let mut r = shaped_staged();
+        let made = in_place_of(&r, Some("host-memory"), |_, _| None);
+        let region = Arc::clone(&r.dec.region);
+        refused_ahead(&r, move |_, _| {
+            assert!(region.write(BLOCK + CPU_GEN_OFFSET, &1u64.to_le_bytes()));
+            None
+        });
+        let mark = r.p.call_log().mark();
+        writable_at(&mut r, 25, 0);
+        assert_eq!(imports(&r.p.call_log().since(mark)), 0);
+        assert!(made.lock().is_empty(), "no image asked");
+        let shapes = r.dec.caches().counts().shapes;
+        assert_eq!((shapes.hold_unsettled, shapes.hold_imports), (1, 0));
+        assert_eq!(hold_word(&r), 0, "lowered");
+    }
+
+    /// An import over which the hold refused the image, a lock having moved the generation since,
+    /// is kept by the cache: the shape's move at the begin that shows the unlock lies over it,
+    /// with no second import, and no import is freed that no work used (`shapes`, "In place")
+    #[test]
+    fn an_import_the_hold_refused_over_is_taken_by_the_shape_s_move() {
+        use super::super::surface_cache::CPU_GEN_OFFSET;
+        use reims_vgpu_graphics::ops::RGFX_SURFACE_USE_REFILL;
+        let mut r = shaped_staged();
+        let region = Arc::clone(&r.dec.region);
+        let lock = move || {
+            assert!(region.write(BLOCK + CPU_GEN_OFFSET, &1u64.to_le_bytes()));
+        };
+        let made = in_place_restoring_in(&r, Some("host-memory"), lock, || {});
+        let mark = r.p.call_log().mark();
+        writable_at(&mut r, 25, 0);
+        assert_eq!(imports(&r.p.call_log().since(mark)), 1, "at the make");
+        assert_eq!(made.lock().len(), 1);
+        let shapes = r.dec.caches().counts().shapes;
+        assert_eq!((shapes.in_place, shapes.hold_unsettled), (0, 1));
+
+        let mark = r.p.call_log().mark();
+        use_flagged(&mut r, 1, 0x101, &[(BLOCK, 1, RGFX_SURFACE_USE_REFILL)]);
+        complete_staged(&r);
+        assert_eq!(imports(&r.p.call_log().since(mark)), 0, "at the move");
+        assert_eq!(made.lock().len(), 2);
+        let shapes = r.dec.caches().counts().shapes;
+        assert_eq!((shapes.moved_in_place, shapes.hold_imports), (1, 1));
     }
 
     /// A read-write lock the guest took after the make was decided and before the hold was
@@ -6642,6 +8070,7 @@ mod tests {
             let Some((mut dec, device)) = sibling.lock().take() else {
                 return;
             };
+            let caches = Arc::clone(&dec.surface_caches);
             let message = message.clone();
             let begun = Arc::new(AtomicBool::new(false));
             let done = Arc::clone(&begun);
@@ -6649,8 +8078,7 @@ mod tests {
                 assert_eq!(dec.decode(&device, &message).unwrap(), Ok(()));
                 done.store(true, Ordering::SeqCst);
             }));
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            seen.store(begun.load(Ordering::SeqCst), Ordering::SeqCst);
+            seen.store(done_or_waits(&caches, &begun), Ordering::SeqCst);
         });
         writable_at(&mut r, 25, 0);
         join_lock(&thread);
@@ -6669,9 +8097,10 @@ mod tests {
     }
 
     /// A `BLOCK_RELEASE` of the block, taken while a make in place copies its pages out and back,
-    /// is answered only once the bytes are back: the guest takes the pages back at the answer,
-    /// and the make's copy back would write the bytes it saved over what the guest then writes
-    /// there. Counted as a begin's wait (`shapes`, "The hold")
+    /// is answered only once the bytes are back, however long the make takes (here 5 s on the
+    /// platform's clock): the guest takes the pages back at the answer, and the make's copy back
+    /// would write the bytes it saved over what the guest then writes there. The thread that
+    /// carries the release out goes on meanwhile. Counted as a begin's wait (`shapes`, "The hold")
     #[test]
     #[allow(clippy::disallowed_methods)] // test scaffolding: the release on a thread of its own
     fn a_release_inside_a_make_in_place_is_answered_after_its_span() {
@@ -6685,10 +8114,12 @@ mod tests {
             Arc::clone(&answered),
             Arc::clone(&thread),
         );
+        let world = Arc::clone(r.p.world());
         let made = in_place_restoring(&r, move || {
             let Some((dec, device)) = sibling.lock().take() else {
                 return;
             };
+            let caches = Arc::clone(&dec.surface_caches);
             let set = Arc::clone(&done);
             *started.lock() = Some(std::thread::spawn(move || {
                 dec.block_released(
@@ -6700,17 +8131,18 @@ mod tests {
                     no_raise(),
                 );
             }));
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            done_or_waits(&caches, &done);
+            world.clock.advance(std::time::Duration::from_secs(5));
+            join_lock(&started);
             seen.store(done.load(Ordering::SeqCst), Ordering::SeqCst);
         });
-        // `writable_at`'s create, whose texture a release answered inside the span leaves with
-        // no cache to lie in.
+        // `writable_at`'s create, whose texture the release, carried out inside the span, leaves
+        // with no cache to lie in.
         let message = surface_texture_as(25, 10, 80, (32, 8), (0x2, 0));
         assert_eq!(r.dec.decode(&r.device, &message).unwrap(), Ok(()));
-        join_lock(&thread);
         assert!(
             !inside.load(Ordering::SeqCst),
-            "the release waited for the span"
+            "the release's answer waited for the span"
         );
         assert_eq!(*made.lock(), [(0x2, 0, 128)], "made in place");
         assert!(answered.load(Ordering::SeqCst), "answered after it");
@@ -6734,14 +8166,14 @@ mod tests {
             let Some(dec) = sibling.lock().take() else {
                 return;
             };
+            let caches = Arc::clone(&dec.surface_caches);
             let waited = Arc::new(AtomicBool::new(false));
             let done = Arc::clone(&waited);
             *started.lock() = Some(std::thread::spawn(move || {
                 dec.wait_copies_into(BLOCK, &[]);
                 done.store(true, Ordering::SeqCst);
             }));
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            seen.store(waited.load(Ordering::SeqCst), Ordering::SeqCst);
+            seen.store(done_or_waits(&caches, &waited), Ordering::SeqCst);
         });
         writable_at(&mut r, 25, 0);
         join_lock(&thread);
@@ -6816,10 +8248,11 @@ mod tests {
     }
 
     /// A copy of the cache into the surface's pages in flight (a download of a shader's write)
-    /// refuses a make in place over them as `busy`: the copy would land between the make's copy of
-    /// the bytes out and its copy of them back, which would lose it. Here the copy lands inside
+    /// refuses a make in place over them as `busy`, before the platform is asked: the pages lack
+    /// its bytes, and it would land between the copy out and the copy back of a make that copies
+    /// the pages' bytes, which would lose it. Here the copy lands inside
     /// the make's span where the make goes on; refused, it lands after, and the pages keep it
-    /// (`shapes`, "The hold").
+    /// (`shapes`, "In place").
     #[test]
     fn a_copy_into_the_pages_in_flight_refuses_the_make_in_place() {
         let mut r = shaped_staged();
@@ -6848,7 +8281,7 @@ mod tests {
         let code = "rt-shape-in-place-refused-busy";
         let was = counted(code);
         writable_pitched(&mut r, 27, 0, 256);
-        assert_eq!(made.lock().len(), 1, "asked");
+        assert!(made.lock().is_empty(), "not asked");
         assert_eq!(counted(code) - was, 1);
         assert_eq!(r.dec.caches().counts().shapes.in_place, 0);
         complete_staged(&r);
@@ -7055,8 +8488,8 @@ mod tests {
                         made.len() == 1
                     };
                     let descriptor = p.texture_descriptor(desc);
-                    let image = match over.new_texture(ON, &descriptor, offset, bytes_per_row) {
-                        Ok(Some(image)) => image,
+                    let image = match over.new_texture(&descriptor, offset, bytes_per_row) {
+                        Some(image) => image,
                         _ => return Err(InPlaceRefused::of("fake")),
                     };
                     fence.before().map_err(InPlaceRefused::of)?;
@@ -7215,6 +8648,25 @@ mod tests {
         assert_eq!(made.lock().len(), 1, "no second make in place");
     }
 
+    /// A shape in place of a surface a display holds is not moved for a texture its image does
+    /// not take, which lies over the buffer instead, counted (`shapes`, "A surface the display
+    /// holds")
+    #[test]
+    fn a_shown_surface_s_in_place_image_is_not_moved_for_a_texture_it_does_not_take() {
+        let mut r = shaped_staged();
+        let made = in_place(&r, |_| None);
+        texture_as_image(&mut r, 25, 80, (32, 8), 0x1);
+        assert_eq!(made.lock().len(), 1);
+        shown_while_set(&r);
+        let mark = r.p.call_log().mark();
+        let over = surface_texture_as(26, 10, 80, (32, 8), (0x5, 0));
+        assert_eq!(r.dec.decode(&r.device, &over).unwrap(), Ok(()));
+        let calls = r.p.call_log().since(mark);
+        assert!(retargets(&calls).is_empty() && texture_copies(&calls).is_empty());
+        let shapes = r.dec.caches().counts().shapes;
+        assert_eq!((shapes.moved_widened, shapes.widened_unshaped), (0, 1));
+    }
+
     /// A shape in place that owes a fill from the buffer, a write the buffer takes that its
     /// in-place image lacks (here an unseen write through the block's one storage shape, of
     /// another extent of the plane), moved to an image of its kind's usage by a texture its
@@ -7313,7 +8765,6 @@ mod tests {
     fn shaped_staged_deferred() -> Rig {
         use reims_vgpu_graphics::wire::{RGFX_SURFACE_PAGES_CACHED, RGFX_SURFACE_PAGES_DEFERRED};
         let mut r = rig(8);
-        r.dec.set_staged_surface_copies();
         let page = r.page;
         r.dec.set_deferred_budget(8 * page);
         take_shapes(&r);
@@ -7355,6 +8806,416 @@ mod tests {
         complete_staged(r);
         assert!(done.load(Ordering::SeqCst), "answered");
         own
+    }
+
+    /// The first download of a fresh deferred surface, its pages named at the lock that asks it,
+    /// copies the shape the GPU wrote straight into a staging piece and its rows alone into the
+    /// pages, as any later one does: nothing goes through the cache's buffer, which read zero as
+    /// the pages did and is never made (`SurfaceCaches::make_deferred`). A byte a writer that
+    /// takes no lock put beside the rows before the download stays
+    #[test]
+    fn a_fresh_surfaces_first_download_goes_straight_into_its_pages() {
+        let mut r = shaped_staged_deferred();
+        let cache = cache_id(&r);
+        let length = 2 * r.page;
+        let own = writable_at(&mut r, 25, 0);
+        shader_writes(&mut r, 0x100, 25);
+        complete_staged(&r);
+        attach_pages(&mut r);
+        let before = ram_bytes(&r, 1, length, Some(0x5a));
+
+        let mark = r.p.call_log().mark();
+        let done = download(&r, BLOCK);
+        let calls = r.p.call_log().since(mark);
+        assert!(
+            copies_out(&calls, cache).is_empty(),
+            "none out of the buffer"
+        );
+        let back = written_back(&calls);
+        assert_eq!(back.len(), 1, "{back:?}");
+        let (image, piece, at) = back[0];
+        assert_eq!((image, at), (own, 0), "the shape at its place in the piece");
+        assert_ne!(piece, cache, "into a piece, not the buffer");
+        buffer_bytes(&r, piece, Some(0xc3));
+        complete_staged(&r);
+        assert!(done.load(Ordering::SeqCst), "answered");
+        let pages = ram_bytes(&r, 1, length, None);
+        assert!(pages[..1024].iter().all(|&b| b == 0xc3), "the shape's rows");
+        assert_eq!(pages[1024..], before[1024..], "the rest as it was");
+        assert!(
+            !r.dec.caches().buffer(BLOCK).unwrap().memory_made(),
+            "no memory made for the buffer"
+        );
+        let shapes = r.dec.caches().counts().shapes;
+        assert_eq!((shapes.written_back, shapes.downloaded), (0, 1));
+    }
+
+    /// Where the guest's CPU wrote a fresh deferred surface under a read-write lock between its
+    /// pages' naming and its first download, which moved the CPU's generation past the cache's,
+    /// the pages are the newer: the download copies nothing over them, and the next use of the
+    /// surface fills its shape from them
+    #[test]
+    fn a_fresh_surfaces_first_download_copies_nothing_over_a_newer_cpu_write() {
+        use super::super::surface_cache::CPU_GEN_OFFSET;
+        let mut r = shaped_staged_deferred();
+        let length = 2 * r.page;
+        let own = writable_at(&mut r, 25, 0);
+        shader_writes(&mut r, 0x100, 25);
+        complete_staged(&r);
+        attach_pages(&mut r);
+        let written = ram_bytes(&r, 1, length, Some(0x5a));
+        assert!(
+            r.dec
+                .region
+                .write(BLOCK + CPU_GEN_OFFSET, &1u64.to_le_bytes())
+        );
+
+        let mark = r.p.call_log().mark();
+        let done = download(&r, BLOCK);
+        complete_staged(&r);
+        assert!(done.load(Ordering::SeqCst), "answered");
+        let calls = r.p.call_log().since(mark);
+        assert!(written_back(&calls).is_empty(), "no shape copied");
+        assert_eq!(ram_bytes(&r, 1, length, None), written, "the CPU's bytes");
+
+        let mark = r.p.call_log().mark();
+        use_surfaces(&mut r, 1, 0x101, &[(BLOCK, 1, false)]);
+        let filled = fills(&r.p.call_log().since(mark));
+        assert_eq!(filled.len(), 1, "{filled:?}");
+        let (piece, at, image) = filled[0];
+        assert_eq!(
+            (at, image),
+            (0, own),
+            "the shape, from its rows' first byte"
+        );
+        let bytes = buffer_bytes(&r, piece, None);
+        assert_eq!(bytes[..1024], written[..1024], "the CPU's write");
+        complete_staged(&r);
+    }
+
+    /// The Vulkan platform's decoder over the test's own RAM, whose surfaces' shapes are the
+    /// platform's images, as the device's are, with deferred blocks and queue 1, and what keeps
+    /// the RAM's map.
+    struct FreshOnVulkan {
+        device: <reims_vgpu_vulkan::RtPlatform as Platform>::Device,
+        ram: super::super::surface_pages::guest_ram::Ram,
+        dec: GraphicsDecoder<reims_vgpu_vulkan::RtPlatform>,
+        page: u64,
+        _lease: Box<dyn std::any::Any + Send + Sync>,
+    }
+
+    /// A surface of one plane over a [`FreshOnVulkan`]'s: its Metal pixel format and that
+    /// format's bytes a texel, its size in texels and its bytes a row.
+    #[derive(Clone, Copy, Debug)]
+    struct Plane {
+        format: u32,
+        texel: u64,
+        size: (u32, u32),
+        pitch: u64,
+    }
+
+    impl Plane {
+        fn row(self) -> u64 {
+            u64::from(self.size.0) * self.texel
+        }
+
+        fn rows(self) -> u64 {
+            u64::from(self.size.1)
+        }
+
+        /// The byte the test writes at byte `at` of the plane's texels, laid out with no gap:
+        /// never 0, and other than its neighbours'. Below 0x7c, so no half float is a NaN: some
+        /// drivers copy a compressed float image as values, which changes the bits of a
+        /// signalling NaN.
+        fn byte(at: u64) -> u8 {
+            1 + (at % 113) as u8
+        }
+    }
+
+    impl FreshOnVulkan {
+        /// The resource index of the surface's texture.
+        const INDEX: u64 = 0x4b;
+
+        /// One whose RAM holds `bytes` and no fewer.
+        fn of_bytes(bytes: u64) -> Self {
+            use reims_vgpu_graphics::wire::{
+                RGFX_CMD_QUEUE_CREATE, RgfxMsgHeader, RgfxQueueCreate,
+            };
+            use zerocopy::IntoBytes as _;
+
+            use super::super::surface_pages::tests::rt_pages_rig;
+            let host = reims_vgpu_vulkan::RtPlatform::process().vm().page_size();
+            let (platform, device, ram, lease, mut dec, page) = rt_pages_rig(bytes.div_ceil(host));
+            dec.set_deferred_budget(bytes * 2);
+            let images = platform;
+            dec.set_surface_shapes(
+                Arc::new(
+                    move |device: &<reims_vgpu_vulkan::RtPlatform as Platform>::Device,
+                          desc: &TextureDesc,
+                          placed: bool| match placed {
+                        true => images.placed_shape_image(device, desc),
+                        false => images.shape_image(device, desc),
+                    },
+                ),
+                reims_vgpu_vulkan::RtPlatform::PLACED_SHAPE_IMAGES,
+            );
+            dec.make_staging_pieces_ahead();
+            dec.hold_resource_ids(0, 1);
+            // The texture's index, the guest's to place a texture at, as the host reserves them
+            // all.
+            device.reserve_resource_indices(0, &[Self::INDEX]);
+            let queue = RgfxQueueCreate {
+                header: RgfxMsgHeader::of(RGFX_CMD_QUEUE_CREATE, size_of::<RgfxQueueCreate>(), 0),
+                obj_id: 1,
+                ..RgfxQueueCreate::default()
+            };
+            assert_eq!(dec.decode(&device, queue.as_bytes()).unwrap(), Ok(()));
+            Self {
+                device,
+                ram,
+                dec,
+                page,
+                _lease: lease,
+            }
+        }
+
+        /// The bytes of the surface's pages for `plane`.
+        fn length(&self, plane: Plane) -> u64 {
+            (plane.pitch * plane.rows()).next_multiple_of(self.page)
+        }
+
+        /// The surface's `SURFACE_PAGES` at `block`: deferred, with no page named, or, at its
+        /// first lock, its pages from byte `first` of the RAM.
+        fn pages(&self, block: u64, plane: Plane, first: Option<u64>) {
+            use reims_vgpu_graphics::wire::{
+                RGFX_CMD_SURFACE_PAGES, RGFX_STATUS_OK, RGFX_SURFACE_PAGES_ATTACH,
+                RGFX_SURFACE_PAGES_CACHED, RGFX_SURFACE_PAGES_DEFERRED, RgfxMsgHeader, RgfxPageRun,
+                RgfxSurfacePages,
+            };
+
+            use super::super::surface_pages::guest_ram::RAM;
+            let length = self.length(plane);
+            let runs: Vec<RgfxPageRun> = (first.into_iter())
+                .map(|at| RgfxPageRun {
+                    address: RAM + at,
+                    length,
+                })
+                .collect();
+            let m = RgfxSurfacePages {
+                header: RgfxMsgHeader::of(RGFX_CMD_SURFACE_PAGES, size_of::<RgfxSurfacePages>(), 0),
+                context: 0,
+                run_count: runs.len() as u32,
+                block_offset: block,
+                block_size: 0x2000,
+                runs_offset: block + 0x1000,
+                length,
+            };
+            let naming = match first {
+                Some(_) => RGFX_SURFACE_PAGES_ATTACH,
+                None => RGFX_SURFACE_PAGES_DEFERRED,
+            };
+            let flags = RGFX_SURFACE_PAGES_CACHED | naming;
+            let status = self.dec.surface_pages(&self.device, &m, &runs, flags);
+            assert_eq!(status, RGFX_STATUS_OK, "{plane:?}");
+        }
+
+        /// A fresh deferred surface at `block`, its texture written whole by a blit whose bytes
+        /// are [`Plane::byte`]'s, then its pages named from byte `first` of the RAM; objects
+        /// `id`, `id + 1` and `id + 2` its buffer, its texture and the blit's source.
+        fn written(&mut self, block: u64, plane: Plane, first: u64, id: u64) {
+            use reims_vgpu_graphics::ops::RGFX_OP_ENCODER_BEGIN_BLIT;
+            use reims_vgpu_graphics::ops::blit::{
+                RGFX_OP_BLIT_COPY_BUFFER_TO_TEXTURE, RgfxBlitOpCopyBufferToTexture,
+            };
+            use reims_vgpu_graphics::wire::{
+                RGFX_CMD_BUFFER_CREATE, RGFX_CMD_BUFFER_OVER_SURFACE_PAGES, RgfxBufferCreate,
+                RgfxBufferOverSurfacePages, RgfxMsgHeader, RgfxTextureFromIOSurface,
+            };
+            use reims_vgpu_vulkan::core::platform::resource::Buffer as _;
+            use zerocopy::{FromBytes as _, IntoBytes as _};
+
+            use super::super::surface_cache::tests::encoder_begin_on;
+            self.pages(block, plane, None);
+            let over = RgfxBufferOverSurfacePages {
+                header: RgfxMsgHeader::of(
+                    RGFX_CMD_BUFFER_OVER_SURFACE_PAGES,
+                    size_of::<RgfxBufferOverSurfacePages>(),
+                    0,
+                ),
+                obj_id: id,
+                block_offset: block,
+                block_size: 0x1000,
+                length: self.length(plane),
+                options: 0,
+                reserved_34: 0,
+            };
+            let texture = surface_texture_as(id + 1, id, plane.format, plane.size, (0x1, 0));
+            let mut texture = RgfxTextureFromIOSurface::read_from_bytes(&texture).unwrap();
+            texture.bytes_per_row = plane.pitch;
+            texture.resource_id = Self::INDEX;
+            let packed = plane.row() * plane.rows();
+            let source = RgfxBufferCreate {
+                header: RgfxMsgHeader::of(RGFX_CMD_BUFFER_CREATE, size_of::<RgfxBufferCreate>(), 0),
+                obj_id: id + 2,
+                length: packed,
+                ..RgfxBufferCreate::default()
+            };
+            for message in [over.as_bytes(), texture.as_bytes(), source.as_bytes()] {
+                assert_eq!(self.dec.decode(&self.device, message).unwrap(), Ok(()));
+            }
+            let Some(ObjHandle::Buffer(buffer)) = self.dec.object(id + 2) else {
+                panic!("the blit's source");
+            };
+            let bytes: Vec<u8> = (0..packed).map(Plane::byte).collect();
+            let into = buffer.contents().as_ptr::<u8>();
+            // SAFETY: the Shared buffer holds `packed` bytes, and no command uses it yet.
+            unsafe { into.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
+            let copy = RgfxBlitOpCopyBufferToTexture {
+                source_buffer_obj_id: id + 2,
+                destination_texture_obj_id: id + 1,
+                source_bytes_per_row: plane.row(),
+                source_bytes_per_image: packed,
+                source_size_width: u64::from(plane.size.0),
+                source_size_height: plane.rows(),
+                source_size_depth: 1,
+                ..RgfxBlitOpCopyBufferToTexture::default()
+            };
+            let copy = (
+                RGFX_OP_BLIT_COPY_BUFFER_TO_TEXTURE,
+                copy.as_bytes().to_vec(),
+            );
+            let begin = (RGFX_OP_ENCODER_BEGIN_BLIT, &[][..]);
+            let message = encoder_begin_on(block, 0x100 + id, true, begin, &[copy]);
+            assert_eq!(self.dec.decode(&self.device, &message).unwrap(), Ok(()));
+            self.dec.end_message();
+            self.pages(block, plane, Some(first));
+        }
+
+        /// The `SURFACE_DOWNLOAD` of the block at `block`, waited for: the time to its answer.
+        fn downloaded(&self, block: u64) -> std::time::Duration {
+            use reims_vgpu_vulkan::core::platform::os::clock::Clock as _;
+            let (answer, answered) = std::sync::mpsc::channel();
+            let refused = answer.clone();
+            let now = || self.dec.platform.clock().now_mono();
+            let begun = now();
+            self.dec.surface_download(
+                &self.device,
+                block,
+                Box::new(move || answer.send(true).expect("waited for")),
+                Box::new(move |_| refused.send(false).expect("waited for")),
+            );
+            let done = answered.recv_timeout(std::time::Duration::from_secs(20));
+            assert_eq!(done, Ok(true), "answered done");
+            now().saturating_duration_since(begun)
+        }
+
+        /// The RAM's bytes from byte `first`, `length` of them.
+        fn bytes(&mut self, first: u64, length: u64) -> &mut [u8] {
+            use reims_vgpu_vulkan::core::num::ToUsize as _;
+            let at = self.ram.at.wrapping_add(first.to_usize());
+            // SAFETY: bytes of the test's own RAM, mapped while it lives, which no copy moves
+            // while the test reads or writes them: each download was waited for.
+            unsafe { std::slice::from_raw_parts_mut(at, length.to_usize()) }
+        }
+    }
+
+    /// On the Vulkan platform the first download of a fresh deferred surface gives its pages the
+    /// texels the GPU wrote, every row at its pitch, for rows narrower than the pitch and for
+    /// whole ones, of 4 and of 8 bytes a texel, in one piece and in rounds of several, whose ends
+    /// lie inside a row, and leaves as it was each byte between the rows
+    /// and past the last, those a writer that takes no lock put there; no memory is made for the
+    /// cache's buffer. As through the buffer, which every texel's bytes are the same as
+    #[test]
+    fn on_vulkan_a_fresh_surfaces_first_download_writes_its_rows_alone() {
+        let plane = |format, texel, size, pitch| Plane {
+            format,
+            texel,
+            size,
+            pitch,
+        };
+        let planes = [
+            plane(80, 4, (30, 9), 256),
+            plane(80, 4, (1920, 1080), 7680),
+            plane(115, 8, (500, 301), 4096),
+            plane(115, 8, (3840, 2160), 30720),
+            plane(80, 4, (2000, 2100), 8192),
+        ];
+        for plane in planes {
+            for straight in [true, false] {
+                let mut v = FreshOnVulkan::of_bytes(plane.pitch * plane.rows() + (1 << 20));
+                if !straight {
+                    v.dec.surface_caches.set_no_straight_downloads();
+                }
+                let length = v.length(plane);
+                v.written(BLOCK, plane, v.page, 10);
+                // A fresh surface's pages read zero; the test's RAM does not. The copy through the
+                // buffer writes the bytes between the rows as zeros, none past the last.
+                v.bytes(v.page, length)
+                    .fill(if straight { 0xfe } else { 0 });
+                v.downloaded(BLOCK);
+                let made = v.dec.caches().buffer(BLOCK).unwrap().memory_made();
+                assert_eq!(made, !straight, "{plane:?}: the buffer's memory");
+                let pages = v.bytes(v.page, length).to_vec();
+                let mut wrong = 0;
+                for (at, &byte) in (0..).zip(&pages) {
+                    let (row, x) = (at / plane.pitch, at % plane.pitch);
+                    let expected = match row < plane.rows() && x < plane.row() {
+                        true => Plane::byte(row * plane.row() + x),
+                        false if straight => 0xfe,
+                        false => 0,
+                    };
+                    wrong += u64::from(byte != expected);
+                }
+                assert_eq!(wrong, 0, "{plane:?}, straight {straight}: bytes");
+            }
+        }
+    }
+
+    /// What a fresh deferred surface's first download costs the lock that waits for it, straight
+    /// into its pages against through its cache's buffer, whose memory it makes: the median and
+    /// longest of eight, each of a surface of its own, taken in turn, after two of each for
+    /// warmth. A 1920 x 1080 BGRA surface, and the 3840 x 2160 one of half floats the guest's
+    /// video service converts a frame into
+    #[test]
+    #[ignore = "a measurement"]
+    fn a_fresh_surfaces_first_download_costs_on_vulkan() {
+        for (format, texel, size) in [(80, 4, (1920, 1080)), (115, 8, (3840, 2160))] {
+            let plane = Plane {
+                format,
+                texel,
+                size,
+                pitch: u64::from(size.0) * texel,
+            };
+            let mut taken = [Vec::new(), Vec::new()];
+            for round in 0..20u64 {
+                let straight = round % 2 == 0;
+                let mut v = FreshOnVulkan::of_bytes(plane.pitch * plane.rows() + (1 << 20));
+                if !straight {
+                    v.dec.surface_caches.set_no_straight_downloads();
+                }
+                let length = v.length(plane);
+                // The guest's kernel zeroed the pages at their first touch.
+                v.bytes(v.page, length).fill(0);
+                v.written(BLOCK, plane, v.page, 10);
+                // The write ends and the pieces are made before the lock.
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                let time = v.downloaded(BLOCK);
+                let made = v.dec.caches().buffer(BLOCK).unwrap().memory_made();
+                if round >= 4 {
+                    taken[usize::from(!straight)].push((time, made));
+                }
+            }
+            for (way, mut times) in ["straight", "through the buffer"].iter().zip(taken) {
+                times.sort_unstable();
+                let made = times.iter().filter(|t| t.1).count();
+                println!(
+                    "{plane:?}: {way}: median {:?}, longest {:?}, memory made {made} of {}",
+                    times[times.len() / 2].0,
+                    times[times.len() - 1].0,
+                    times.len()
+                );
+            }
+        }
     }
 
     /// A deferred surface's shape made before the CPU's first lock named its pages takes the
@@ -7408,6 +9269,206 @@ mod tests {
         let shapes = r.dec.caches().counts().shapes;
         assert_eq!((shapes.in_place_writes, shapes.downloaded), (1, downloaded));
         assert_eq!(made.lock().len(), 1, "moved once");
+    }
+
+    /// [`shaped_staged_deferred`]'s rig on a platform whose every make in place copies the pages'
+    /// bytes out and back in `took`, the shape of texture 25 made before the pages, written and
+    /// downloaded, each command buffer of which took the GPU `copied`, no time given where 0, and
+    /// texture 26's made in place at its make: what a make takes is known.
+    fn moves_priced(took: std::time::Duration, copied: std::time::Duration) -> (Rig, InPlaceMade) {
+        let mut r = shaped_staged_deferred();
+        let p = Arc::clone(&r.p);
+        let made = in_place_restoring_in(
+            &r,
+            Some("host-memory"),
+            || {},
+            move || p.virtual_clock().advance(took),
+        );
+        let complete = |r: &Rig| {
+            if !copied.is_zero() {
+                takes(r, copied);
+            }
+            complete_staged(r);
+        };
+        writable_at(&mut r, 25, 0);
+        shader_writes(&mut r, 0x100, 25);
+        complete(&r);
+        attach_pages(&mut r);
+        let done = download(&r, BLOCK);
+        complete(&r);
+        assert!(done.load(Ordering::SeqCst), "answered");
+        writable_at(&mut r, 26, 2048);
+        assert_eq!(*made.lock(), [(0x2, 2048, 128)], "a new shape's own make");
+        (r, made)
+    }
+
+    /// Every command buffer of `r` committed and not completed takes the GPU `took`.
+    fn takes(r: &Rig, took: std::time::Duration) {
+        for id in r.p.world().committed() {
+            let took = u64::try_from(took.as_nanos()).unwrap();
+            assert!(r.p.world().set_gpu_times(id, 1_000, 1_000 + took));
+        }
+    }
+
+    /// Where a make in place copies the pages' bytes out and back, so waits for the GPU's work
+    /// before it, a shape the guest's GPU writes and its CPU reads each frame keeps its own image,
+    /// copied out at each download, until the GPU has spent as long in those copies as a make
+    /// takes: the next begin then moves it in place, and its later downloads copy nothing
+    /// (`shapes`, "What a move costs")
+    #[test]
+    fn a_shape_moves_in_place_only_once_its_downloads_cost_what_a_make_does() {
+        use std::time::Duration;
+        let price = Duration::from_millis(5);
+        let (mut r, made) = moves_priced(price, Duration::from_micros(1));
+        let copied_out = |r: &Rig| {
+            let shapes = r.dec.caches().counts().shapes;
+            shapes.downloaded + shapes.written_back
+        };
+        let mut frames = 0;
+        loop {
+            shader_writes(&mut r, 0x200 + frames, 25);
+            takes(&r, Duration::from_micros(1));
+            complete_staged(&r);
+            let counts = r.dec.caches().counts();
+            let paid = Duration::from_nanos(counts.out_gpu_ns) >= price;
+            let moved = counts.shapes.moved_in_place;
+            assert_eq!(moved, u64::from(paid), "{} ns of copies", counts.out_gpu_ns);
+            if paid {
+                break;
+            }
+            let copied = copied_out(&r);
+            let done = download(&r, BLOCK);
+            takes(&r, Duration::from_millis(2));
+            complete_staged(&r);
+            assert!(done.load(Ordering::SeqCst), "answered");
+            assert_eq!(copied_out(&r), copied + 1, "its own image copied out");
+            frames += 1;
+            assert!(frames < 10, "its downloads never cost a make");
+        }
+        assert!(frames > 1, "one download cost a make");
+        assert_eq!(made.lock().len(), 2, "moved once");
+        let copied = copied_out(&r);
+        let done = download(&r, BLOCK);
+        complete_staged(&r);
+        assert!(done.load(Ordering::SeqCst), "answered");
+        assert_eq!(copied_out(&r), copied, "written in the pages");
+        assert_eq!(r.dec.caches().counts().shapes.in_place_writes, 1);
+    }
+
+    /// Has each look at the clock that times the CPU's part of a staged copy come a millisecond
+    /// after the last.
+    fn slow_looks(r: &Rig) {
+        use reims_vgpu_vulkan::core::platform::os::clock::Clock as _;
+        let p = Arc::clone(&r.p);
+        r.dec.surface_caches.time_copies_by(Arc::new(move || {
+            p.virtual_clock()
+                .advance(std::time::Duration::from_millis(1));
+            p.clock().now_mono()
+        }));
+    }
+
+    /// The host's CPU's part of a staged download, which moves the copied bytes into the pages, is
+    /// a cost of the shape's copies beside the GPU's: at a millisecond each, five downloads cost
+    /// what a make in place of five takes (`shapes`, "What a move costs")
+    #[test]
+    fn a_shape_moves_in_place_once_the_cpu_s_part_of_its_downloads_costs_what_a_make_does() {
+        use std::time::Duration;
+        let ms = Duration::from_millis;
+        let (mut r, _) = moves_priced(ms(5), Duration::from_micros(1));
+        slow_looks(&r);
+        for downloads in 0..=5 {
+            shader_writes(&mut r, 0x200 + downloads, 25);
+            takes(&r, Duration::from_micros(1));
+            complete_staged(&r);
+            let moved = r.dec.caches().counts().shapes.moved_in_place;
+            assert_eq!(moved, u64::from(downloads == 5), "{downloads} downloads");
+            let done = download(&r, BLOCK);
+            takes(&r, Duration::from_micros(1));
+            complete_staged(&r);
+            assert!(done.load(Ordering::SeqCst), "answered");
+        }
+    }
+
+    /// A shape whose copies the platform gives no GPU times moves in place at the first begin that
+    /// may move it, whatever a make takes, as nothing says what its copies cost (`shapes`, "What a
+    /// move costs")
+    #[test]
+    fn a_shape_whose_copies_have_no_gpu_times_moves_in_place_at_the_first_begin_that_may() {
+        use std::time::Duration;
+        for (copied, moves) in [(Duration::ZERO, 1), (Duration::from_micros(1), 0)] {
+            let (mut r, made) = moves_priced(Duration::from_millis(5), copied);
+            assert_eq!(r.dec.caches().counts().out_gpu_ns > 0, !copied.is_zero());
+            use_surfaces(&mut r, 1, 0x101, &[(BLOCK, 0, false)]);
+            complete_staged(&r);
+            let shapes = r.dec.caches().counts().shapes;
+            assert_eq!(shapes.moved_in_place, moves, "a copy of {copied:?}");
+            assert_eq!(made.lock().len() as u64, 1 + moves);
+        }
+    }
+
+    /// A shape the guest's CPU writes each frame moves in place once its fills from the pages
+    /// have cost the GPU as much as a make takes, and is filled no more; until then each begin
+    /// that shows an unlock, where the shape may move, fills its own image (`shapes`, "What a move
+    /// costs")
+    #[test]
+    fn a_shape_moves_in_place_only_once_its_fills_cost_what_a_make_does() {
+        use reims_vgpu_graphics::ops::RGFX_SURFACE_USE_REFILL;
+        use std::time::Duration;
+        let price = Duration::from_millis(5);
+        let (mut r, made) = moves_priced(price, Duration::from_micros(1));
+        let mut frame = 0;
+        loop {
+            let before = r.dec.caches().counts();
+            let paid = Duration::from_nanos(before.fill_gpu_ns) >= price;
+            frame += 1;
+            assert!(frame < 10, "its fills never cost a make");
+            lock_at(&r, frame);
+            ram_bytes(&r, 1, 1024, Some(0x20));
+            let used = [(BLOCK, frame, RGFX_SURFACE_USE_REFILL)];
+            use_flagged(&mut r, 1, 0x200 + frame, &used);
+            takes(&r, Duration::from_millis(2));
+            complete_staged(&r);
+            let after = r.dec.caches().counts();
+            assert_eq!(
+                after.shapes.moved_in_place,
+                u64::from(paid),
+                "{} ns of fills",
+                before.fill_gpu_ns
+            );
+            if paid {
+                break;
+            }
+            assert!(after.fill_gpu_ns > before.fill_gpu_ns, "filled");
+        }
+        assert!(frame > 2, "one fill cost a make");
+        assert_eq!(made.lock().len(), 2, "moved once");
+    }
+
+    /// The host's CPU's part of a fill, which reads the pages into the pieces the GPU copies from,
+    /// is a cost of the shape's copies beside the GPU's: a shape the guest's CPU writes each frame
+    /// moves in place though the GPU spent next to nothing in its fills (`shapes`, "What a move
+    /// costs")
+    #[test]
+    fn a_shape_moves_in_place_once_the_cpu_s_part_of_its_fills_costs_what_a_make_does() {
+        use reims_vgpu_graphics::ops::RGFX_SURFACE_USE_REFILL;
+        use std::time::Duration;
+        let price = Duration::from_millis(5);
+        let (mut r, _) = moves_priced(price, Duration::from_micros(1));
+        slow_looks(&r);
+        let mut frame = 0;
+        while r.dec.caches().counts().shapes.moved_in_place == 0 {
+            frame += 1;
+            assert!(frame < 10, "its fills never cost a make");
+            lock_at(&r, frame);
+            ram_bytes(&r, 1, 1024, Some(0x20));
+            let used = [(BLOCK, frame, RGFX_SURFACE_USE_REFILL)];
+            use_flagged(&mut r, 1, 0x200 + frame, &used);
+            takes(&r, Duration::from_micros(1));
+            complete_staged(&r);
+        }
+        assert!(frame > 2, "one fill cost a make");
+        let gpu = Duration::from_nanos(r.dec.caches().counts().fill_gpu_ns);
+        assert!(gpu < price / 10, "the GPU's part alone was {gpu:?}");
     }
 
     /// A guest that locks a surface, writes it and unlocks it while the begin of a command buffer
@@ -7493,6 +9554,38 @@ mod tests {
         assert_eq!(r.dec.caches().counts().shapes.moved_in_place, 1);
     }
 
+    /// A begin moves no shape of a surface a display holds in place, counted, and asks the
+    /// platform for no image; the first past the hold does (`shapes`, "A surface the display
+    /// holds")
+    #[test]
+    fn a_move_in_place_of_a_surface_the_display_holds_waits_for_a_begin_past_the_hold() {
+        use reims_vgpu_graphics::ops::RGFX_SURFACE_USE_REFILL;
+        let mut r = shaped_staged_deferred();
+        let made = in_place(&r, |_| None);
+        let page = r.page;
+        written_before_its_pages(&mut r);
+        lock_at(&r, 1);
+        ram_bytes(&r, 1, 2 * page, Some(0x22));
+
+        let shown = shown_while_set(&r);
+        let mark = r.p.call_log().mark();
+        use_flagged(&mut r, 1, 0x101, &[(BLOCK, 1, RGFX_SURFACE_USE_REFILL)]);
+        complete_staged(&r);
+        assert!(made.lock().is_empty(), "no image asked for");
+        assert!(retargets(&r.p.call_log().since(mark)).is_empty());
+        let shapes = r.dec.caches().counts().shapes;
+        assert_eq!((shapes.moved_in_place, shapes.moves_shown), (0, 1));
+
+        shown.store(false, Ordering::SeqCst);
+        let mark = r.p.call_log().mark();
+        use_flagged(&mut r, 1, 0x102, &[(BLOCK, 1, RGFX_SURFACE_USE_REFILL)]);
+        complete_staged(&r);
+        assert_eq!(*made.lock(), [(0x2, 0, 128)]);
+        assert_eq!(retargets(&r.p.call_log().since(mark)).len(), 1);
+        let shapes = r.dec.caches().counts().shapes;
+        assert_eq!((shapes.moved_in_place, shapes.moves_shown), (1, 1));
+    }
+
     /// A begin moves nothing of a block whose header holds a CPU generation other than its use's,
     /// though the use shows the unlock of the lock that moved its own: a read-write lock taken
     /// since, which the guest may hold still, writing the pages. The begin of the use that shows
@@ -7533,7 +9626,7 @@ mod tests {
     /// shape made before the pages moves in place at the first such use's begin, and no later
     /// download copies anything out of the cache or counts a straight download (where the
     /// moves waited for a begin after the unlock's, every lend's lock moved the generation first,
-    /// and a block downloaded every frame: 458 times in m3-max-85387)
+    /// and a block downloaded every frame: 458 times in job 85387)
     #[test]
     fn a_surface_lent_each_frame_moves_in_place_at_the_first_use_that_shows_a_lend_s_unlock() {
         use reims_vgpu_graphics::ops::RGFX_SURFACE_USE_REFILL;
@@ -7810,12 +9903,12 @@ mod tests {
                             usage: 0x3,
                             generation: None,
                         };
-                        let found = caches.shape(&*p, device, BLOCK, key, (&image, ask));
+                        let found = caches.shape(device, BLOCK, key, (&image, ask));
                         assert!(found.is_some(), "texture 25's shape");
                     }
                     let descriptor = p.texture_descriptor(desc);
-                    match over.new_texture(ON, &descriptor, offset, bytes_per_row) {
-                        Ok(Some(image)) => Ok(image),
+                    match over.new_texture(&descriptor, offset, bytes_per_row) {
+                        Some(image) => Ok(image),
                         _ => Err(InPlaceRefused::of("fake")),
                     }
                 },
@@ -7877,8 +9970,8 @@ mod tests {
                         held.lock().push(own.expect("the moving shape"));
                     }
                     let descriptor = p.texture_descriptor(desc);
-                    match over.new_texture(ON, &descriptor, offset, bytes_per_row) {
-                        Ok(Some(image)) => Ok(image),
+                    match over.new_texture(&descriptor, offset, bytes_per_row) {
+                        Some(image) => Ok(image),
                         _ => Err(InPlaceRefused::of("fake")),
                     }
                 },
@@ -7930,19 +10023,15 @@ mod tests {
                     into_window.lock().send(()).unwrap();
                     gone.lock().recv().unwrap();
                     let descriptor = p.texture_descriptor(desc);
-                    match over.new_texture(ON, &descriptor, offset, bytes_per_row) {
-                        Ok(Some(image)) => Ok(image),
+                    match over.new_texture(&descriptor, offset, bytes_per_row) {
+                        Some(image) => Ok(image),
                         _ => Err(InPlaceRefused::of("fake")),
                     }
                 },
             ),
             None,
         );
-        let (caches, p, device) = (
-            Arc::clone(&r.dec.surface_caches),
-            Arc::clone(&r.p),
-            r.device.clone_ref(),
-        );
+        let (caches, device) = (Arc::clone(&r.dec.surface_caches), r.device.clone_ref());
         std::thread::scope(|scope| {
             let made = scope.spawn(move || {
                 let key = ShapeKey {
@@ -7959,7 +10048,7 @@ mod tests {
                     usage: 0x2,
                     generation: Some(0),
                 };
-                let held = caches.shape(&*p, &device, BLOCK, key, (&image, ask));
+                let held = caches.shape(&device, BLOCK, key, (&image, ask));
                 held.and_then(|(shape, _)| caches.in_place_usage(BLOCK, &shape))
             });
             in_window.recv().unwrap();
@@ -7976,6 +10065,146 @@ mod tests {
             );
         });
         assert_eq!(r.dec.caches().counts().shapes.in_place, 0);
+    }
+
+    /// The kext names a block again over other pages after a make in place was decided and before
+    /// its hold: the guest has the old pages back, so the make's copy of them out and back would
+    /// undo what the CPU writes there meanwhile, and a hold raised on the block's new surface keeps
+    /// no such write out, though its CPU generation is the one the make was decided at. The make is
+    /// refused as `busy`, nothing copied out or back, and the texture lies in no cache (`shapes`,
+    /// "The hold")
+    #[test]
+    fn a_make_in_place_over_a_block_named_again_ahead_of_its_hold_copies_nothing() {
+        let mut r = shaped_staged();
+        let page = r.page;
+        let (into_ahead, in_ahead) = std::sync::mpsc::channel::<()>();
+        let (go, gone) = std::sync::mpsc::channel::<()>();
+        let (into_ahead, gone) = (Mutex::new(into_ahead), Mutex::new(gone));
+        let windows = Arc::new(AtomicU64::new(0));
+        let opened = Arc::clone(&windows);
+        let made = in_place_restoring_with(
+            &r,
+            move || {
+                into_ahead.lock().send(()).unwrap();
+                gone.lock().recv().unwrap();
+            },
+            move || {
+                opened.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        let (caches, device) = (Arc::clone(&r.dec.surface_caches), r.device.clone_ref());
+        std::thread::scope(|scope| {
+            let making = scope.spawn(move || {
+                let key = ShapeKey {
+                    plane: 0,
+                    offset: 0,
+                    bytes_per_row: 128,
+                    width: 32,
+                    height: 8,
+                    texel_bytes: 4,
+                    storage: true,
+                };
+                let image = shape_image_desc(80, &key);
+                let ask = InPlaceAsk {
+                    usage: 0x2,
+                    generation: Some(0),
+                };
+                let held = caches.shape(&device, BLOCK, key, (&image, ask));
+                held.is_some()
+            });
+            in_ahead.recv().unwrap();
+            assert_eq!(
+                r.pages_cached(BLOCK, &[(3, 2)], 2 * page, true),
+                RGFX_STATUS_OK,
+                "named again over other pages"
+            );
+            go.send(()).unwrap();
+            assert!(!making.join().unwrap(), "in no cache");
+        });
+        assert_eq!(made.lock().len(), 1, "asked");
+        assert_eq!(windows.load(Ordering::SeqCst), 0, "nothing copied out");
+        let shapes = r.dec.caches().counts().shapes;
+        assert_eq!(
+            (shapes.in_place, shapes.hold_busy, shapes.hold_spans),
+            (0, 1, 0)
+        );
+        assert_eq!(hold_word(&r), 0, "never raised");
+    }
+
+    /// A begin's move of a shape in place whose block the kext names again over other pages while
+    /// the image is made, the caches' lock let go of, leaves the block's new cache without the
+    /// import of the old pages: the next shape in place over the block lies over an import of the
+    /// new ones (`shapes`, "In place")
+    #[test]
+    fn a_move_in_place_over_a_block_named_again_meanwhile_keeps_no_import_of_it() {
+        let mut r = shaped_staged_deferred();
+        let page = r.page;
+        let (into_window, in_window) = std::sync::mpsc::channel::<()>();
+        let (go, gone) = std::sync::mpsc::channel::<()>();
+        let (into_window, gone) = (Mutex::new(into_window), Mutex::new(gone));
+        let imports = Arc::new(Mutex::new(Vec::new()));
+        let (p, seen) = (Arc::clone(&r.p), Arc::clone(&imports));
+        r.dec.set_surface_in_place(
+            Arc::new(
+                move |_: &<FakePlatform as Platform>::Device,
+                      over: &<FakePlatform as Platform>::Buffer,
+                      desc: &TextureDesc,
+                      (offset, bytes_per_row): (u64, u64),
+                      _: &mut dyn RestoreFence| {
+                    let moves = seen.lock().is_empty();
+                    seen.lock().push(Arg::obj(over).as_obj().unwrap().0);
+                    if moves {
+                        into_window.lock().send(()).unwrap();
+                        gone.lock().recv().unwrap();
+                    }
+                    let descriptor = p.texture_descriptor(desc);
+                    match over.new_texture(&descriptor, offset, bytes_per_row) {
+                        Some(image) => Ok(image),
+                        _ => Err(InPlaceRefused::of("fake")),
+                    }
+                },
+            ),
+            None,
+        );
+        written_before_its_pages(&mut r);
+        let (mut dec, device) = (r.dec.sibling(), r.device.clone_ref());
+        let begin = surfaces_message(1, 0x101, &[(BLOCK, 0, false)], false);
+        std::thread::scope(|scope| {
+            let begun = scope.spawn(move || dec.decode(&device, &begin).unwrap());
+            in_window.recv().unwrap();
+            assert_eq!(
+                r.pages_cached(BLOCK, &[(3, 2)], 2 * page, true),
+                RGFX_STATUS_OK,
+                "named again over other pages"
+            );
+            go.send(()).unwrap();
+            assert_eq!(begun.join().unwrap(), Ok(()));
+        });
+        complete_staged(&r);
+        assert_eq!(r.dec.caches().counts().shapes.moved_in_place, 0, "raced");
+
+        let key = ShapeKey {
+            plane: 0,
+            offset: 0,
+            bytes_per_row: 128,
+            width: 32,
+            height: 8,
+            texel_bytes: 4,
+            storage: true,
+        };
+        let ask = InPlaceAsk {
+            usage: 0x2,
+            generation: Some(0),
+        };
+        let image = shape_image_desc(80, &key);
+        let caches = &r.dec.surface_caches;
+        assert!(
+            (caches.shape(&r.device, BLOCK, key, (&image, ask))).is_some(),
+            "a shape over the new pages"
+        );
+        let imports = imports.lock();
+        assert_eq!(imports.len(), 2, "both made in place");
+        assert_ne!(imports[0], imports[1], "over the new pages");
     }
 
     /// A command buffer whose video ops name a cache's buffer readies it at its begin: its
@@ -8000,7 +10229,7 @@ mod tests {
 
         // The video buffer's begin, on a queue of its own: an encode names the cache's buffer.
         let queue = r.device.new_command_queue().unwrap();
-        let cb = queue.command_buffer(ON).unwrap().unwrap();
+        let cb = queue.command_buffer().unwrap();
         let reach = Reach {
             video: true,
             named: vec![(BLOCK, true)],
@@ -8070,11 +10299,11 @@ mod tests {
         use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 0, false)]);
         complete_staged(&r);
         let m = RgfxTextureFromBuffer {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_TEXTURE_FROM_BUFFER,
-                size: size_of::<RgfxTextureFromBuffer>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(
+                RGFX_CMD_TEXTURE_FROM_BUFFER,
+                size_of::<RgfxTextureFromBuffer>(),
+                0,
+            ),
             obj_id: 30,
             resource_id: 0x41,
             buffer_obj_id: 10,

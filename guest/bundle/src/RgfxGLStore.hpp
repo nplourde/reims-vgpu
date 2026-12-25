@@ -54,7 +54,7 @@
 #include "RgfxGLLowering.hpp"
 
 /// The key of a variant (newFunctionWithPluginData:bitcodeType:): `identity`
-/// (RgfxGLLoweringIdentity: the bundle's build, the system's generator and LLVM, the OS build,
+/// (RgfxGLLoweringIdentity: the lowering's sources, the system's generator and LLVM, the OS build,
 /// the generator's builtins and environment), the GL IR's `irLength` bytes at `ir` (after its
 /// length word), the plugin data's `pluginLength` bytes at `plugin`, the bitcode type and the
 /// function's MTLFunctionType. Each field is its tag, its u64 length and its bytes, so no two
@@ -66,8 +66,13 @@ std::string RgfxGLVariantKey(const std::string &identity, const uint8_t *ir, siz
 /// (RgfxGLSpecializeStageIn): the variant's key and the descriptor's (RgfxGLStageIn::key).
 std::string RgfxGLStageInKey(const std::string &variantKey, const std::string &stageInKey);
 
+/// The key of a variant lowered to agree with a pipeline (RgfxGLLinkText): the variant's key and
+/// what is asked of it (RgfxGLLink::key).
+std::string RgfxGLLinkKey(const std::string &variantKey, const std::string &linkKey);
+
 /// A lowered variant as an entry's value: "RGFXGLV1", its stage, and its metallib, entry, return
-/// data and stage input text, each after its u64 length.
+/// data and stage input text, each after its u64 length. A later bundle reads what an earlier one
+/// wrote, so a change of these bytes takes another tag, as a change of an entry's does.
 std::vector<uint8_t> RgfxGLEncodeLowered(const RgfxGLLowered &lowered);
 
 /// The variant `value` holds, in `out`; false where it is not one RgfxGLEncodeLowered wrote.
@@ -123,7 +128,7 @@ public:
 private:
 	struct Writes; // the queue putLater's writes go to (RgfxGLStore.mm)
 
-	void trim(); // with lock_ held
+	void trim(); // without lock_ held: it lists the directory and removes files
 	bool off();
 
 	const std::string directory_;

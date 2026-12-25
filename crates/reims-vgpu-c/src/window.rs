@@ -9,13 +9,13 @@ use std::ffi::c_void;
 use std::sync::Arc;
 
 use reims_vgpu::{
-    CloseFn, KeyFn, MomentumPhase, PointerFn, ScrollEvent, ScrollFn, ScrollPhase, Shape, WheelFn,
+    CloseFn, KeyFn, MomentumPhase, PointerFn, ResumeFn, ScrollEvent, ScrollFn, ScrollPhase, Shape,
     WindowCallbacks, WindowConfig,
 };
 
 use crate::ffi;
 use crate::sized::{self, HostStruct};
-use crate::table::{RvgDestroyFn, Table};
+use crate::table::Ctx;
 
 /// The left button, in an RvgWindowPointerFn's `buttons`.
 pub const RVG_WINDOW_BUTTON_LEFT: u32 = 1;
@@ -60,15 +60,6 @@ pub type RvgWindowPointerFn = Option<
     ),
 >;
 
-/// `wheel(ctx, dy, dx)`: wheel notches. `dy` above 0 is the wheel turned away from the person
-/// (up), `dx` above 0 is to the left: the device's own direction, whatever the host's scrolling
-/// setting, so the guest's applies.
-///
-/// Thread, and what it may call: as RvgWindowPointerFn. Not called where the table has
-/// `scroll`, nor for scrolling the guest's own devices take (as `scroll`). Without either,
-/// scrolling goes nowhere.
-pub type RvgWindowWheelFn = Option<unsafe extern "C-unwind" fn(ctx: *mut c_void, dy: i32, dx: i32)>;
-
 /// `key(ctx, usage, down)`: the key with USB HID keyboard usage `usage` (page 0x07) went down
 /// or up. A held key is one down: the guest repeats it. Every key still down gets its up when
 /// the window loses focus, releases capture or closes.
@@ -86,6 +77,13 @@ pub type RvgWindowKeyFn =
 /// Thread, and what it may call: as RvgWindowPointerFn. Without it, closing the window does
 /// nothing and asks nothing, and Quit is ignored.
 pub type RvgWindowCloseFn = Option<unsafe extern "C-unwind" fn(ctx: *mut c_void)>;
+
+/// `resume(ctx)`: the person chose Resume in the dialog that says the host's disk is full
+/// (rvg_graphics_device_disk_full): the host runs the VM again, and calls that function again
+/// where it stops again.
+///
+/// Thread, and what it may call: as RvgWindowPointerFn. Without it, Resume does nothing.
+pub type RvgWindowResumeFn = Option<unsafe extern "C-unwind" fn(ctx: *mut c_void)>;
 
 /// In an RvgWindowScroll's `phase`: the event is in no gesture (a notched wheel, a device that
 /// reports no phases, or momentum scrolling).
@@ -136,8 +134,7 @@ pub struct RvgWindowScroll {
     /// Where the event is in the momentum scrolling after its gesture:
     /// RVG_WINDOW_SCROLL_MOMENTUM_*.
     pub momentum: u32,
-    /// The event as the wheel notches RvgWindowWheelFn would have had, for a guest that takes
-    /// no smooth scrolling: up.
+    /// The event as wheel notches, for a guest that takes no smooth scrolling: up.
     pub notches_dy: i32,
     /// As `notches_dy`, to the left.
     pub notches_dx: i32,
@@ -155,8 +152,7 @@ pub struct RvgWindowScroll {
 /// tablet has no wheel for; the window's distance then reaches its precise device at the same 10
 /// points a line where the window reports lines.
 ///
-/// Thread, and what it may call: as RvgWindowPointerFn. With it, scrolling comes here and not to
-/// `wheel`.
+/// Thread, and what it may call: as RvgWindowPointerFn. Without it, scrolling goes nowhere.
 pub type RvgWindowScrollFn =
     Option<unsafe extern "C-unwind" fn(ctx: *mut c_void, scroll: *const RvgWindowScroll)>;
 
@@ -170,15 +166,14 @@ pub type RvgWindowScrollFn =
 pub struct RvgWindowCallbacks {
     /// sizeof(RvgWindowCallbacks) as the host was compiled.
     pub struct_size: u32,
+    /// The host's own pointer, which every callback gets as its `ctx`. The release of the device
+    /// waits for no callback already running, so the host keeps it usable after that.
     pub ctx: *mut c_void,
-    /// Runs once after the device's release has closed the window, when no callback of the
-    /// table runs again.
-    pub destroy: RvgDestroyFn,
     pub pointer: RvgWindowPointerFn,
-    pub wheel: RvgWindowWheelFn,
     pub key: RvgWindowKeyFn,
     pub close: RvgWindowCloseFn,
     pub scroll: RvgWindowScrollFn,
+    pub resume: RvgWindowResumeFn,
 }
 
 // SAFETY: repr(C), a u32 first; a pointer and optional function pointers.
@@ -248,12 +243,7 @@ pub struct RvgWindowConfig {
 }
 
 // SAFETY: repr(C), a u32 first; integers and a pointer.
-unsafe impl HostStruct for RvgWindowConfig {
-    /// The first version ends at `mode_height`, padded to the struct's alignment: the second's
-    /// `ratio_width` and `ratio_height` lie in that padding, so its size is the first's, and a
-    /// host built before them zeroes the struct, as a designated initializer does.
-    const V1_SIZE: usize = size_of::<RvgWindowConfig>();
-}
+unsafe impl HostStruct for RvgWindowConfig {}
 
 /// Why a window config is refused ([`RvgWindowConfig::to_config`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -276,53 +266,40 @@ impl RvgWindowConfig {
         };
         Ok(WindowConfig {
             mode,
-            keeps_its_size: false,
             shape,
             callbacks,
         })
     }
 }
 
-/// The Rust API's closures over a window table: each holds the table, and calls its function
-/// with the table's `ctx`.
-pub(crate) fn window_callbacks(t: &Arc<Table>, c: &RvgWindowCallbacks) -> WindowCallbacks {
+/// The Rust API's closures over a window table: each calls its function with the table's `ctx`.
+pub(crate) fn window_callbacks(c: &RvgWindowCallbacks) -> WindowCallbacks {
+    let t = Ctx::new(c.ctx);
     WindowCallbacks {
         pointer: c.pointer.map(|f| {
-            let t = t.clone();
             let c: PointerFn = Arc::new(move |x, y, width, height, buttons| {
                 // SAFETY: the host's function over its ctx.
                 ffi::host_call("pointer", || unsafe {
-                    f(t.ctx(), x, y, width, height, buttons)
+                    f(t.get(), x, y, width, height, buttons)
                 });
             });
             c
         }),
-        wheel: c.wheel.map(|f| {
-            let t = t.clone();
-            let c: WheelFn = Arc::new(move |dy, dx| {
-                // SAFETY: the host's function over its ctx.
-                ffi::host_call("wheel", || unsafe { f(t.ctx(), dy, dx) });
-            });
-            c
-        }),
         key: c.key.map(|f| {
-            let t = t.clone();
             let c: KeyFn = Arc::new(move |usage, down| {
                 // SAFETY: the host's function over its ctx.
-                ffi::host_call("key", || unsafe { f(t.ctx(), usage, down) });
+                ffi::host_call("key", || unsafe { f(t.get(), usage, down) });
             });
             c
         }),
         close: c.close.map(|f| {
-            let t = t.clone();
             let c: CloseFn = Arc::new(move || {
                 // SAFETY: the host's function over its ctx.
-                ffi::host_call("close", || unsafe { f(t.ctx()) });
+                ffi::host_call("close", || unsafe { f(t.get()) });
             });
             c
         }),
         scroll: c.scroll.map(|f| {
-            let t = t.clone();
             let c: ScrollFn = Arc::new(move |e: ScrollEvent| {
                 let scroll = RvgWindowScroll {
                     struct_size: sized::size_u32::<RvgWindowScroll>(),
@@ -334,14 +311,21 @@ pub(crate) fn window_callbacks(t: &Arc<Table>, c: &RvgWindowCallbacks) -> Window
                     notches_dx: e.notches.1,
                 };
                 // SAFETY: the host's function over its ctx, and the event, live for the call.
-                ffi::host_call("scroll", || unsafe { f(t.ctx(), &raw const scroll) });
+                ffi::host_call("scroll", || unsafe { f(t.get(), &raw const scroll) });
             });
             c
         }),
-        // The C API's host has no guest desktop to carry a captured pointer across, nor a guest's
-        // mouse to drive: the library gives a graphics device's own windows theirs.
+        // The C API's host has no guest desktop to carry a drag past the window's edge across, nor
+        // a guest's mouse to drive: the library gives a graphics device's own windows theirs.
         beyond: None,
         motion: None,
+        resume: c.resume.map(|f| {
+            let c: ResumeFn = Arc::new(move || {
+                // SAFETY: the host's function over its ctx.
+                ffi::host_call("resume", || unsafe { f(t.get()) });
+            });
+            c
+        }),
     }
 }
 

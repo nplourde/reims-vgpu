@@ -4,8 +4,8 @@
  * doorbell, the process's context and its window.
  *   - The window (RgfxAcceleratorUserClientWindow.cpp): the range of the process where its part
  *     of the region lies, each byte at the window's base plus its region offset. The kext maps
- *     in only what is the client's: its blocks, the shared blocks of the surface planes it
- *     holds and the scanout it is granted, and nothing of the rings, the device page or another
+ *     in only what is the client's: its blocks and the shared blocks of the surface planes it
+ *     holds, and nothing of the rings, the device page or another
  *     process's. The bundle's RgfxRegion and RgfxRingWriter write rings and resources there,
  *     in place in the device's memory. The device info comes from a selector.
  *   - externalMethod(kRgfxAccelMethodDoorbell): writes a ring id to RGFX_REG_DOORBELL
@@ -70,18 +70,16 @@ public:
 	// no other process is given (RgfxBlockTable).
 	bool isWindowServer() const { return windowServer; }
 
-	// A shared event's port's calls (RgfxSharedEventUserClient), for the port's caller `caller`
-	// in its context `ctx`: whether this client holds that context open for that task
-	// (rgfxPortCallerHolds); and the export and the import, each an ask of this client's, so its
-	// close waits for them, posted on the control ring and answered by the device: the export's
-	// SHARED_EVENT_NAME of the caller's shared event `eventId` as `name`, its status in
-	// `*status` and whether it was posted in `*posted`; the import's SHARED_EVENT_IMPORT of the
-	// caller's new shared event `eventId` from `name`, its status and the event's value in
-	// `*status` and `*value`, destroyed behind where the device did not answer in time. Each
-	// names the caller's queue `listen`, which must be one of this client's.
-	// kIOReturnBadArgument where the context is not this client's or is closing, or `listen` is no
-	// queue of it; else postLifecycle's return.
-	bool holdsContext(task_t caller, UInt64 ctx);
+	// A shared event's export and import in this client's context `ctx`
+	// (RgfxAccelerator::exportSharedEventToken and importSharedEventToken), each an ask of this
+	// client's, so its close waits for them, posted on the control ring and answered by the
+	// device: the export's SHARED_EVENT_NAME of the caller's shared event `eventId` as `name`, its
+	// status in `*status` and whether it was posted in `*posted`; the import's SHARED_EVENT_IMPORT
+	// of the caller's new shared event `eventId` from `name`, its status and the event's value in
+	// `*status` and `*value`, destroyed behind where the device did not answer in time. Each names
+	// the caller's queue `listen`, which must be one of this client's. kIOReturnBadArgument where
+	// the context is not this client's or is closing, or `listen` is no queue of it; else
+	// postLifecycle's return.
 	IOReturn exportSharedEvent(UInt64 ctx, UInt64 eventId, UInt64 listen, UInt64 name,
 	                           UInt32 *status, bool *posted);
 	IOReturn importSharedEvent(UInt64 ctx, UInt64 eventId, UInt64 listen, UInt64 name,
@@ -98,29 +96,11 @@ public:
 	                             bool *posted);
 	IOReturn importSharedTexture(UInt64 ctx, UInt64 objId, UInt64 resourceId, UInt64 name,
 	                             UInt32 *status, RgfxTextureDescriptor *desc);
-	// IOConnectAddClient(this client's connection, port), which the bundle calls before it calls
-	// on a port it was handed: kIOReturnSuccess where the port is a shared event's port of this
-	// client's accelerator (rgfxPortIsShareOf), kIOReturnBadArgument where it is another user
-	// client. The kernel looks the port up in the caller's space and sends it nothing, and
-	// answers kIOReturnBadArgument itself for a port that is no IOKit connection, so a send right
-	// of another process's own port is refused at once, where an IOKit call made on it kills the
-	// caller (measured on the 5300M and the 630, oracle_events connect). Connects nothing.
-	IOReturn connectClient(IOUserClient *client) override;
-
-	// A diagnostic's (RgfxAcceleratorContexts.cpp, nameAgedClients): the IOSurface of ID
-	// `surfaceId` as this client's process finds it (rgfxSurfaceLocksLookup), retained, or null.
-	// Inside an ask (beginAsk), which the close waits out, so the process's task outlives the
-	// lookup; null, `*asked` false, where the context is not open or its close has begun.
-	OSObject *lookupSurfaceOfProcess(uint32_t surfaceId, bool *asked);
 
 	// Dispatch our selectors (the doorbell).
 	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *arguments,
 	                        IOExternalMethodDispatch *dispatch, OSObject *target,
 	                        void *reference) override;
-
-	// RGFX DIAG (Wall-2 trace; remove before merge): log the legacy dispatch paths.
-	IOExternalMethod *getTargetAndMethodForIndex(IOService **targetP, UInt32 index) override;
-	IOExternalTrap *getTargetAndTrapForIndex(IOService **targetP, UInt32 index) override;
 
 private:
 	static IOReturn doorbellMethod(OSObject *target, void *reference,
@@ -166,8 +146,6 @@ private:
 	void openDoorbellPage();
 	void closeDoorbellPage();
 	IOReturn deviceInfoMethod(IOExternalMethodArguments *arguments);
-	// Every CPU's PAT (kRgfxAccelMethodCpuPats), on x86-64.
-	IOReturn cpuPatsMethod(IOExternalMethodArguments *arguments);
 	// The Shared pool's blocks (kRgfxAccelMethodPoolTake, kRgfxAccelMethodPoolGive,
 	// RgfxPoolBlocks.hpp): a take maps a block into the process and lists it, a give takes it off
 	// the list and out of the process and gives it back; closePoolBlocks takes every one out of
@@ -214,7 +192,7 @@ private:
 	// them, never wait behind another thread's wait for the device.
 	//
 	// The asks a close must not overtake (a surface's block, a pages block, a block, a chunk of
-	// resource ids, a queue, the scanout's grant) are counted under listLock (`asks`,
+	// resource ids, a queue) are counted under listLock (`asks`,
 	// RgfxAskGate.hpp) and run beside each other, under no lock of the client's but a queue's
 	// create, which takes queueLock among the queue creates and destroys for the queue list. The
 	// close waits for those in flight before it takes queueLock, and none begins after.

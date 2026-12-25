@@ -1,9 +1,9 @@
 //! The control commands (`wire`'s `RGFX_CMD_*`), as the control thread takes them: each checked,
 //! done, and answered with a `COMPLETE` carrying its `seqno` and a status, or with `DISPLAYS`
-//! for `GET_DISPLAYS`; `MOVE_CURSOR`, `DISPLAY_BOUNDS`, `CURSOR_COLOR` and `SCROLL_DEVICES` are
-//! not answered. A command that is refused changes nothing. A message of a type the device has no command for is
-//! answered [`RGFX_STATUS_UNKNOWN_COMMAND`], and one shorter than its command
-//! [`RGFX_STATUS_INVALID_ARGUMENT`]. A display command naming a display the guest does not see
+//! for `GET_DISPLAYS`; `MOVE_CURSOR`, `DISPLAY_BOUNDS`, `CURSOR_COLOR`, `SCROLL_DEVICES`,
+//! `HIDDEN_PLACES` and `DISPLAY_COLOR` are not answered. A command that is refused changes nothing.
+//! A message of a type the device has no command for is answered [`RGFX_STATUS_UNKNOWN_COMMAND`],
+//! and one shorter than its command [`RGFX_STATUS_INVALID_ARGUMENT`]. A display command naming a display the guest does not see
 //! (`Shared::seen_display`: past the device's count, or past display 0 where the guest did not
 //! take [`RGFX_FEATURE_MULTI_DISPLAY`]) is refused [`RGFX_STATUS_NO_DISPLAY`].
 
@@ -15,19 +15,80 @@ use crate::display::{CursorImage, Scanout, straight_rgba};
 use crate::ring::{Message, set_size, sized};
 use crate::wire::*;
 
+/// A display command: what the kext posts on ring 0 of the displays, their cursors and the pointer.
+/// [`answer`] carries one out by its name here, so a new one has to be named, and
+/// [`backlog`](crate::device)'s index of ring 0 says of each name which command buffers wait for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DisplayCommand {
+    /// [`RGFX_CMD_GET_DISPLAYS`].
+    GetDisplays,
+    /// [`RGFX_CMD_SET_SCANOUT`].
+    SetScanout,
+    /// [`RGFX_CMD_SET_CURSOR`].
+    SetCursor,
+    /// [`RGFX_CMD_MOVE_CURSOR`].
+    MoveCursor,
+    /// [`RGFX_CMD_SET_VBLANK`].
+    SetVblank,
+    /// [`RGFX_CMD_PRESENT_SURFACE`].
+    PresentSurface,
+    /// [`RGFX_CMD_DISPLAY_COLOR`].
+    DisplayColor,
+    /// [`RGFX_CMD_SET_DISPLAY_POWER`].
+    SetDisplayPower,
+    /// [`RGFX_CMD_DISPLAY_BOUNDS`].
+    DisplayBounds,
+    /// [`RGFX_CMD_CURSOR_COLOR`].
+    CursorColor,
+    /// [`RGFX_CMD_SCROLL_DEVICES`].
+    ScrollDevices,
+    /// [`RGFX_CMD_HIDDEN_PLACES`].
+    HiddenPlaces,
+    /// [`RGFX_CMD_SET_DISPLAY_RATE`].
+    SetDisplayRate,
+}
+
+impl DisplayCommand {
+    /// The display command of message type `type`; `None` for any other message's.
+    pub(crate) fn of(r#type: u32) -> Option<DisplayCommand> {
+        Some(match r#type {
+            RGFX_CMD_GET_DISPLAYS => DisplayCommand::GetDisplays,
+            RGFX_CMD_SET_SCANOUT => DisplayCommand::SetScanout,
+            RGFX_CMD_SET_CURSOR => DisplayCommand::SetCursor,
+            RGFX_CMD_MOVE_CURSOR => DisplayCommand::MoveCursor,
+            RGFX_CMD_SET_VBLANK => DisplayCommand::SetVblank,
+            RGFX_CMD_PRESENT_SURFACE => DisplayCommand::PresentSurface,
+            RGFX_CMD_DISPLAY_COLOR => DisplayCommand::DisplayColor,
+            RGFX_CMD_SET_DISPLAY_POWER => DisplayCommand::SetDisplayPower,
+            RGFX_CMD_DISPLAY_BOUNDS => DisplayCommand::DisplayBounds,
+            RGFX_CMD_CURSOR_COLOR => DisplayCommand::CursorColor,
+            RGFX_CMD_SCROLL_DEVICES => DisplayCommand::ScrollDevices,
+            RGFX_CMD_HIDDEN_PLACES => DisplayCommand::HiddenPlaces,
+            RGFX_CMD_SET_DISPLAY_RATE => DisplayCommand::SetDisplayRate,
+            _ => return None,
+        })
+    }
+}
+
 /// What answers `message`, a command carried out with the ring held (any but those [`is_unheld`]
 /// names): the bytes of its answer, or `None` for a command that has none.
 pub(crate) fn answer(shared: &Shared, message: &Message) -> Option<Vec<u8>> {
     let seqno = message.header.seqno;
-    let status = match message.header.r#type {
-        RGFX_CMD_GET_DISPLAYS => return Some(displays(shared, seqno)),
-        RGFX_CMD_SET_SCANOUT => read(message).map_or(RGFX_STATUS_INVALID_ARGUMENT, |command| {
-            set_scanout(shared, &command)
-        }),
-        RGFX_CMD_SET_CURSOR => read(message).map_or(RGFX_STATUS_INVALID_ARGUMENT, |command| {
-            set_cursor(shared, &command)
-        }),
-        RGFX_CMD_MOVE_CURSOR => {
+    let Some(command) = DisplayCommand::of(message.header.r#type) else {
+        // A command buffer rides a command queue's own ring, never the control ring.
+        return Some(complete(seqno, RGFX_STATUS_UNKNOWN_COMMAND));
+    };
+    let status = match command {
+        DisplayCommand::GetDisplays => return Some(displays(shared, seqno)),
+        DisplayCommand::SetScanout => read(message)
+            .map_or(RGFX_STATUS_INVALID_ARGUMENT, |command| {
+                set_scanout(shared, &command)
+            }),
+        DisplayCommand::SetCursor => read(message)
+            .map_or(RGFX_STATUS_INVALID_ARGUMENT, |command| {
+                set_cursor(shared, &command)
+            }),
+        DisplayCommand::MoveCursor => {
             if let Some(command) = read::<RgfxMoveCursor>(message)
                 && let Some(display) = shared.seen_display(command.display)
             {
@@ -44,50 +105,53 @@ pub(crate) fn answer(shared: &Shared, message: &Message) -> Option<Vec<u8>> {
             }
             return None;
         }
-        RGFX_CMD_DISPLAY_BOUNDS => {
+        DisplayCommand::DisplayBounds => {
             if let Some(command) = read::<RgfxDisplayBounds>(message) {
                 shared.display_bounds(&command);
             }
             return None;
         }
-        RGFX_CMD_CURSOR_COLOR => {
+        DisplayCommand::CursorColor => {
             cursor_color(shared, message);
             return None;
         }
-        RGFX_CMD_SCROLL_DEVICES => {
+        DisplayCommand::ScrollDevices => {
             if let Some(command) = read::<RgfxScrollDevices>(message) {
                 shared.scroll_devices(command.devices);
             }
             return None;
         }
-        RGFX_CMD_HIDDEN_PLACES => {
+        DisplayCommand::HiddenPlaces => {
             if let Some(command) = read::<RgfxHiddenPlaces>(message) {
                 shared.hidden_places(command.reports != 0);
             }
             return None;
         }
-        RGFX_CMD_SET_VBLANK => read(message).map_or(RGFX_STATUS_INVALID_ARGUMENT, |command| {
-            set_vblank(shared, &command)
-        }),
-        RGFX_CMD_SET_DISPLAY_POWER => read(message)
+        DisplayCommand::SetVblank => read(message)
+            .map_or(RGFX_STATUS_INVALID_ARGUMENT, |command| {
+                set_vblank(shared, &command)
+            }),
+        DisplayCommand::SetDisplayPower => read(message)
             .map_or(RGFX_STATUS_INVALID_ARGUMENT, |command| {
                 set_display_power(shared, &command)
             }),
-        RGFX_CMD_SET_DISPLAY_RATE => read(message)
+        DisplayCommand::SetDisplayRate => read(message)
             .map_or(RGFX_STATUS_INVALID_ARGUMENT, |command| {
                 set_display_rate(shared, &command)
             }),
-        // A command buffer rides a command queue's own ring, never the control ring.
-        _ => RGFX_STATUS_UNKNOWN_COMMAND,
+        // Carried out with no ring held ([`unheld`]).
+        DisplayCommand::PresentSurface | DisplayCommand::DisplayColor => {
+            RGFX_STATUS_UNKNOWN_COMMAND
+        }
     };
     Some(complete(seqno, status))
 }
 
 /// Whether `message` is carried out with no ring held ([`unheld`]): the object lifecycle the
-/// accelerator kext posts on ring 0 (every stage-3 type from `QUEUE_CREATE` below
+/// accelerator kext posts on ring 0 (every Metal type from `QUEUE_CREATE` below
 /// `COMMAND_BUFFER`), and `PRESENT_SURFACE`, which the host may answer at once, raising the
 /// interrupt, or carry out under locks of its own, with the `DISPLAY_COLOR`s that stage its
-/// colour, which ride the presents' lane with it.
+/// colour, which ride its display's presents' lane with it.
 pub(crate) fn is_unheld(message: &Message) -> bool {
     (RGFX_CMD_QUEUE_CREATE..RGFX_CMD_COMMAND_BUFFER).contains(&message.header.r#type)
         || message.header.r#type == RGFX_CMD_PRESENT_SURFACE
@@ -143,7 +207,7 @@ fn lifecycle(shared: &Shared, message: &Message, epoch: u64) -> Option<Vec<u8>> 
             if !queue {
                 shared
                     .host
-                    .stage3_message(&shared.control_poster(epoch), &message.bytes);
+                    .metal_message(&shared.control_poster(epoch), &message.bytes);
             }
             None
         }
@@ -170,18 +234,13 @@ fn lifecycle(shared: &Shared, message: &Message, epoch: u64) -> Option<Vec<u8>> 
         RGFX_CMD_SURFACE_PAGES => {
             let flags = read_at::<RgfxSurfacePagesCache>(message, RGFX_SURFACE_PAGES_CACHE_OFFSET)
                 .map_or(0, |c| c.flags);
-            // A block that asks whether it needs a device cache carries its surface's layout; a
-            // cached one may, a message long enough for it.
+            // A cached block may carry its surface's layout, a message long enough for it.
             let layout =
-                read_at::<RgfxSurfacePagesLayout>(message, RGFX_SURFACE_PAGES_LAYOUT_OFFSET);
-            let ask = flags & RGFX_SURFACE_PAGES_ASK_CACHE != 0;
-            let cached = flags & RGFX_SURFACE_PAGES_CACHED != 0;
-            let status = match (read::<RgfxSurfacePages>(message), ask, layout) {
-                (None, _, _) | (_, true, None) => Some(RGFX_STATUS_INVALID_ARGUMENT),
-                (Some(pages), ask, layout) => {
-                    let layout = layout.filter(|_| ask || cached);
-                    shared.surface_pages(&pages, flags, layout, seqno, epoch)
-                }
+                read_at::<RgfxSurfacePagesLayout>(message, RGFX_SURFACE_PAGES_LAYOUT_OFFSET)
+                    .filter(|_| flags & RGFX_SURFACE_PAGES_CACHED != 0);
+            let status = match read::<RgfxSurfacePages>(message) {
+                None => Some(RGFX_STATUS_INVALID_ARGUMENT),
+                Some(pages) => shared.surface_pages(&pages, flags, layout, seqno, epoch),
             };
             // A pages block's answer carries its address where the guest took them, a refusal's
             // too, so every answer to such a block reads alike.
@@ -250,27 +309,23 @@ fn lifecycle(shared: &Shared, message: &Message, epoch: u64) -> Option<Vec<u8>> 
                 None => Some(complete(seqno, RGFX_STATUS_INVALID_ARGUMENT)),
             }
         }
-        RGFX_CMD_PRIVATE_TAKE if shared.driver_took(RGFX_FEATURE_PRIVATE_BLOCKS) => {
-            match read::<RgfxPrivateTake>(message) {
-                Some(take) => {
-                    shared
-                        .host
-                        .private_take(&take, shared.private_answer(seqno, epoch));
-                    None
-                }
-                None => Some(private_block(seqno, RGFX_STATUS_INVALID_ARGUMENT, 0, 0)),
+        RGFX_CMD_PRIVATE_TAKE => match read::<RgfxPrivateTake>(message) {
+            Some(take) => {
+                shared
+                    .host
+                    .private_take(&take, shared.private_answer(seqno, epoch));
+                None
             }
-        }
-        RGFX_CMD_PRIVATE_GIVE if shared.driver_took(RGFX_FEATURE_PRIVATE_BLOCKS) => {
-            match read::<RgfxPrivateGive>(message) {
-                Some(give) => {
-                    let answer = shared.complete_answer(seqno, epoch, RGFX_CMD_PRIVATE_GIVE);
-                    shared.host.private_give(&give, answer);
-                    None
-                }
-                None => Some(complete(seqno, RGFX_STATUS_INVALID_ARGUMENT)),
+            None => Some(private_block(seqno, RGFX_STATUS_INVALID_ARGUMENT, 0, 0)),
+        },
+        RGFX_CMD_PRIVATE_GIVE => match read::<RgfxPrivateGive>(message) {
+            Some(give) => {
+                let answer = shared.complete_answer(seqno, epoch, RGFX_CMD_PRIVATE_GIVE);
+                shared.host.private_give(&give, answer);
+                None
             }
-        }
+            None => Some(complete(seqno, RGFX_STATUS_INVALID_ARGUMENT)),
+        },
         RGFX_CMD_BLOCK_RELEASE => match read::<RgfxBlockRelease>(message) {
             // Whatever the answer, the block is no longer its process's to name.
             Some(release) => {
@@ -285,11 +340,11 @@ fn lifecycle(shared: &Shared, message: &Message, epoch: u64) -> Option<Vec<u8>> 
                     // holders' lanes, so with it none is left here but the releasing context.
                     for context in holders.into_iter().filter(|&c| c != release.context) {
                         shared.host.block_unshared(&RgfxBlockGrant {
-                            header: RgfxMsgHeader {
-                                r#type: RGFX_CMD_BLOCK_UNSHARE,
-                                size: size_of::<RgfxBlockGrant>() as u32,
-                                seqno: 0,
-                            },
+                            header: RgfxMsgHeader::of(
+                                RGFX_CMD_BLOCK_UNSHARE,
+                                size_of::<RgfxBlockGrant>(),
+                                0,
+                            ),
                             context,
                             offset: release.offset,
                             size: release.size,
@@ -306,7 +361,7 @@ fn lifecycle(shared: &Shared, message: &Message, epoch: u64) -> Option<Vec<u8>> 
         _ => {
             shared
                 .host
-                .stage3_message(&shared.control_poster(epoch), &message.bytes);
+                .metal_message(&shared.control_poster(epoch), &message.bytes);
             None
         }
     }
@@ -333,11 +388,7 @@ pub(crate) fn pool_block(
     gpu_address: u64,
 ) -> Vec<u8> {
     sized(&RgfxPoolBlock {
-        header: RgfxMsgHeader {
-            r#type: RGFX_EVT_POOL_BLOCK,
-            size: 0,
-            seqno,
-        },
+        header: RgfxMsgHeader::of(RGFX_EVT_POOL_BLOCK, 0, seqno),
         status,
         reserved_14: 0,
         pool_offset,
@@ -349,11 +400,7 @@ pub(crate) fn pool_block(
 /// A `PRIVATE_BLOCK` for `PRIVATE_TAKE` `seqno`.
 pub(crate) fn private_block(seqno: u64, status: u32, gpu_address: u64, length: u64) -> Vec<u8> {
     sized(&RgfxPrivateBlock {
-        header: RgfxMsgHeader {
-            r#type: RGFX_EVT_PRIVATE_BLOCK,
-            size: 0,
-            seqno,
-        },
+        header: RgfxMsgHeader::of(RGFX_EVT_PRIVATE_BLOCK, 0, seqno),
         status,
         reserved_14: 0,
         gpu_address,
@@ -366,11 +413,7 @@ pub(crate) fn private_block(seqno: u64, status: u32, gpu_address: u64, length: u
 /// [`RGFX_STATUS_OK`] (0 otherwise).
 pub(crate) fn pages_answer(seqno: u64, status: u32, gpu_address: u64) -> Vec<u8> {
     sized(&RgfxPagesAnswer {
-        header: RgfxMsgHeader {
-            r#type: RGFX_EVT_COMPLETE,
-            size: 0,
-            seqno,
-        },
+        header: RgfxMsgHeader::of(RGFX_EVT_COMPLETE, 0, seqno),
         status,
         reserved_14: 0,
         gpu_address: if status == RGFX_STATUS_OK {
@@ -384,11 +427,7 @@ pub(crate) fn pages_answer(seqno: u64, status: u32, gpu_address: u64) -> Vec<u8>
 /// A `COMPLETE` for command `seqno`.
 pub(crate) fn complete(seqno: u64, status: u32) -> Vec<u8> {
     sized(&RgfxComplete {
-        header: RgfxMsgHeader {
-            r#type: RGFX_EVT_COMPLETE,
-            size: 0,
-            seqno,
-        },
+        header: RgfxMsgHeader::of(RGFX_EVT_COMPLETE, 0, seqno),
         status,
         reserved_14: 0,
     })
@@ -405,13 +444,9 @@ pub(crate) fn complete(seqno: u64, status: u32) -> Vec<u8> {
 /// from now on (`device`'s refresh).
 fn displays(shared: &Shared, seqno: u64) -> Vec<u8> {
     let seen = shared.displays_seen();
-    let mut bytes = RgfxMsgHeader {
-        r#type: RGFX_EVT_DISPLAYS,
-        size: 0,
-        seqno,
-    }
-    .as_bytes()
-    .to_vec();
+    let mut bytes = RgfxMsgHeader::of(RGFX_EVT_DISPLAYS, 0, seqno)
+        .as_bytes()
+        .to_vec();
     bytes.extend_from_slice(&seen.to_le_bytes());
     for (id, display) in (0..seen).zip(shared.displays.iter()) {
         let modes = shared.offered_modes(display);
@@ -539,7 +574,7 @@ fn set_cursor(shared: &Shared, command: &RgfxSetCursor) -> u32 {
 }
 
 /// `image` as the screen shows it: converted through `color` where the cursor has a chain.
-fn converted(image: &CursorImage, color: Option<&CursorColor>) -> CursorImage {
+pub(crate) fn converted(image: &CursorImage, color: Option<&CursorColor>) -> CursorImage {
     let mut shown = image.clone();
     if let Some(color) = color {
         color.convert(&mut shown.rgba);
@@ -554,22 +589,15 @@ fn converted(image: &CursorImage, color: Option<&CursorColor>) -> CursorImage {
 /// chain (logged once a kind).
 fn cursor_color(shared: &Shared, message: &Message) {
     let Some(command) = read::<RgfxCursorColor>(message) else {
-        log::warn!(
-            target: "reims_vgpu_graphics",
-            "a CURSOR_COLOR shorter than its fields was dropped"
-        );
+        log::warn!("a CURSOR_COLOR shorter than its fields was dropped");
         return;
     };
     if !shared.driver_took(RGFX_FEATURE_CURSOR_COLOR) {
-        log::warn!(
-            target: "reims_vgpu_graphics",
-            "a CURSOR_COLOR from a guest that did not take CURSOR_COLOR was dropped"
-        );
+        log::warn!("a CURSOR_COLOR from a guest that did not take CURSOR_COLOR was dropped");
         return;
     }
     let Some(display) = shared.seen_display(command.display) else {
         log::warn!(
-            target: "reims_vgpu_graphics",
             "a CURSOR_COLOR of display {} was dropped: there is no such display",
             command.display
         );
@@ -579,7 +607,7 @@ fn cursor_color(shared: &Shared, message: &Message) {
         Ok(color) => color,
         Err(dropped) => {
             log::warn!(
-                target: "reims_vgpu_graphics", kind:? = dropped;
+                kind:? = dropped;
                 "a CURSOR_COLOR of display {} was dropped ({dropped:?}): the cursor keeps its \
                  colour",
                 command.display
@@ -604,13 +632,11 @@ fn cursor_color(shared: &Shared, message: &Message) {
     // profile: what the chain does to sRGB's primaries and to white, the boots' read-back.
     match probe {
         Some([red, green, blue, white]) => log::info!(
-            target: "reims_vgpu_graphics",
             "display {}'s cursor converts its colours through the guest's chain: red (255, 0, 0) \
              shows as {red:?}, green as {green:?}, blue as {blue:?}, white as {white:?}",
             command.display
         ),
         None => log::info!(
-            target: "reims_vgpu_graphics",
             "display {}'s cursor shows its colours as they are",
             command.display
         ),
@@ -635,7 +661,6 @@ fn present(shared: &Shared, message: &Message, epoch: u64) -> Option<Vec<u8>> {
         Some(command) if shared.seen_display(command.display).is_some() => {
             if command.flags & RGFX_PRESENT_KEEP != 0 {
                 log::trace!(
-                    target: "reims_vgpu_graphics",
                     "PRESENT_SURFACE of transaction {}: display {} keeps what it shows",
                     command.transaction_id,
                     command.display
@@ -656,16 +681,13 @@ fn present(shared: &Shared, message: &Message, epoch: u64) -> Option<Vec<u8>> {
     Some(complete(seqno, status))
 }
 
-/// `DISPLAY_COLOR`, on the presents' lane: its fields and entries to the host, which stages them
-/// (`Host::display_color`). Not answered: one for a display the guest does not see, or shorter
-/// than the entries it names, or naming more than [`RGFX_COLOR_PART_ENTRIES`], is logged and
-/// dropped.
+/// `DISPLAY_COLOR`, on its display's presents' lane: its fields and entries to the host, which
+/// stages them (`Host::display_color`). Not answered: one for a display the guest does not see, or
+/// shorter than the entries it names, or naming more than [`RGFX_COLOR_PART_ENTRIES`], is logged
+/// and dropped.
 fn display_color(shared: &Shared, message: &Message) {
     let Some(color) = read::<RgfxDisplayColor>(message) else {
-        log::warn!(
-            target: "reims_vgpu_graphics",
-            "a DISPLAY_COLOR shorter than its fields was dropped"
-        );
+        log::warn!("a DISPLAY_COLOR shorter than its fields was dropped");
         return;
     };
     let fields = size_of::<RgfxDisplayColor>();
@@ -686,13 +708,11 @@ fn display_color(shared: &Shared, message: &Message) {
             shared.host.display_color(&color, &entries);
         }
         Some(_) => log::warn!(
-            target: "reims_vgpu_graphics",
             "a DISPLAY_COLOR of display {} (transaction {}) was dropped: there is no such display",
             color.display,
             color.transaction_id
         ),
         None => log::warn!(
-            target: "reims_vgpu_graphics",
             "a DISPLAY_COLOR of transaction {} naming {} entries was dropped: the message does \
              not carry them, or they are past {RGFX_COLOR_PART_ENTRIES}",
             color.transaction_id,
@@ -711,7 +731,6 @@ fn present_surface(
     epoch: u64,
 ) {
     log::trace!(
-        target: "reims_vgpu_graphics",
         "PRESENT_SURFACE of transaction {}: IOSurface {} on display {}",
         command.transaction_id,
         command.iosurface_id,
@@ -761,14 +780,12 @@ fn set_display_power(shared: &Shared, command: &RgfxSetDisplayPower) -> u32 {
     if changed {
         if command.display == 0 {
             log::info!(
-                target: "reims_vgpu_graphics",
                 "the display's panel is {}: the guest's display {}",
                 if asleep { "off" } else { "on" },
                 if asleep { "sleeps" } else { "woke" }
             );
         } else {
             log::info!(
-                target: "reims_vgpu_graphics",
                 "display {}'s panel is {}: the guest's display {}",
                 command.display,
                 if asleep { "off" } else { "on" },

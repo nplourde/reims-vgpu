@@ -1,6 +1,5 @@
 //! Descriptors as values: plain Rust data that the platform turns into a Metal descriptor inside
-//! the creator that takes it, and the `*Set` values that set a made descriptor's properties in
-//! one call.
+//! the creator that takes it.
 //!
 //! A value holds no Metal object of its own and takes no retain: an object it names is a
 //! borrowed `&P::X`. The platform sends a value's setters in the order its type states, which is
@@ -10,7 +9,7 @@
 use std::fmt;
 
 use super::host_range::HostRange;
-use super::types::{ClearColor, MtlSize, Swizzle};
+use super::types::{ClearColor, MtlSamplePosition, MtlSize, Swizzle};
 use super::{Handle, ObjId, Platform};
 use crate::core::host::HostPtr;
 
@@ -80,34 +79,6 @@ impl PagesAccess {
     pub fn read_only(self) -> bool {
         self != PagesAccess::Writable
     }
-}
-
-thread_local! {
-    /// The guest's why for the pages of the import made on the thread ([`pages_why_as`]).
-    static PAGES_WHY: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
-}
-
-/// Runs `import` with `why` as the guest's why the pages it imports are not unchanging, as a
-/// read-only pages block's `SURFACE_PAGES` gives it (`RGFX_SURFACE_PAGES_WHY_SHIFT`): a
-/// diagnostic, which a platform's import of such memory made on the thread counts its copies by
-/// ([`pages_why`]), and does nothing else with.
-pub fn pages_why_as<T>(why: u8, import: impl FnOnce() -> T) -> T {
-    /// Puts back the why that was set before, however `import` returns.
-    struct Restore(u8);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            PAGES_WHY.with(|w| w.set(self.0));
-        }
-    }
-    let _restore = Restore(PAGES_WHY.with(|w| w.replace(why)));
-    import()
-}
-
-/// The guest's why for the pages of the import made on this thread ([`pages_why_as`]); 0, the
-/// guest's "unsaid", where none is set.
-#[must_use]
-pub fn pages_why() -> u8 {
-    PAGES_WHY.with(std::cell::Cell::get)
 }
 
 /// The block Metal calls once, with the contents and the length, when a buffer made from a
@@ -186,12 +157,10 @@ pub struct HeapDesc {
     pub pin_block: Option<u64>,
 }
 
-/// What `GpuDevice::new_heap` answers: the heap, and its descriptor's options.
+/// What `GpuDevice::new_heap` answers: the heap, or what a nil one was for.
 pub struct HeapMade<P: Platform> {
     /// The heap; `None` for nil.
     pub heap: Option<P::Heap>,
-    /// The descriptor's `resourceOptions` as Metal reports them after the value was applied.
-    pub descriptor_resource_options: u64,
     /// What a nil heap was for ([`NilCause`]); [`NilCause::Other`] where the heap was made.
     pub nil: NilCause,
 }
@@ -212,8 +181,8 @@ pub enum NilCause {
 
 /// `MTLSamplerDescriptor`, as a value: each field is sent when set. Order: min filter, mag filter,
 /// LOD average, compare function, S, T and R address modes, mip filter, max anisotropy,
-/// normalized coordinates, argument buffer support, reduction mode, LOD min and max clamps, LOD
-/// bias, border colour, resource index.
+/// normalized coordinates, reduction mode, LOD min and max clamps, LOD bias, border colour,
+/// resource index.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 #[allow(missing_docs)] // each field is its setter's argument, named after it
 pub struct SamplerDesc {
@@ -227,7 +196,6 @@ pub struct SamplerDesc {
     pub mip_filter: Option<u64>,
     pub max_anisotropy: Option<u64>,
     pub normalized_coordinates: Option<bool>,
-    pub support_argument_buffers: Option<bool>,
     pub reduction_mode: Option<u64>,
     pub lod_min_clamp: Option<f32>,
     pub lod_max_clamp: Option<f32>,
@@ -271,8 +239,8 @@ pub struct ComputePassDesc {
     pub dispatch_type: Option<u64>,
 }
 
-/// `MTLIndirectCommandBufferDescriptor`, as a value: every field is sent but the resource index,
-/// which is sent when set. Order: field order, the resource index last.
+/// `MTLIndirectCommandBufferDescriptor`, as a value, of the fields the platform makes a buffer
+/// from: every one is sent but the resource index, which is sent when set. Order: field order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[allow(missing_docs)] // each field is its setter's argument, named after it
 pub struct IcbDesc {
@@ -280,36 +248,9 @@ pub struct IcbDesc {
     pub max_vertex_buffer_bind_count: u64,
     pub max_fragment_buffer_bind_count: u64,
     pub max_kernel_buffer_bind_count: u64,
-    pub max_object_buffer_bind_count: u64,
-    pub max_mesh_buffer_bind_count: u64,
-    pub max_kernel_threadgroup_memory_bind_count: u64,
-    pub max_object_threadgroup_memory_bind_count: u64,
     pub inherit_pipeline_state: bool,
     pub inherit_buffers: bool,
-    pub support_ray_tracing: bool,
     pub support_dynamic_attribute_stride: bool,
-    /// `setMaxScissorRectCount:` (SPI).
-    pub max_scissor_rect_count: u64,
-    /// `setMaxViewportCount:` (SPI).
-    pub max_viewport_count: u64,
-    /// `setInheritStencilReferenceValues:` (SPI).
-    pub inherit_stencil_reference_values: bool,
-    /// `setInheritDepthTestBounds:` (SPI).
-    pub inherit_depth_test_bounds: bool,
-    /// `setInheritScissorRects:` (SPI).
-    pub inherit_scissor_rects: bool,
-    /// `setInheritViewports:` (SPI).
-    pub inherit_viewports: bool,
-    /// `setInheritBlendColor:` (SPI).
-    pub inherit_blend_color: bool,
-    /// `setAllowOverrideRenderStates:` (SPI; `NSInteger` in the runtime).
-    pub allow_override_render_states: i64,
-    pub inherit_depth_stencil_state: bool,
-    pub inherit_depth_bias: bool,
-    pub inherit_depth_clip_mode: bool,
-    pub inherit_cull_mode: bool,
-    pub inherit_front_facing_winding: bool,
-    pub inherit_triangle_fill_mode: bool,
     /// `setResourceIndex:` (SPI), when set.
     pub resource_index: Option<u64>,
 }
@@ -519,14 +460,15 @@ impl<P: Platform> fmt::Debug for DynamicLibrariesDesc<P> {
     }
 }
 
+/// Adds each field named of a value to a struct's print, under its own name.
+macro_rules! print_fields {
+    ($s:ident, $of:expr, $($name:ident),+ $(,)?) => {
+        $($s.field(stringify!($name), &$of.$name);)+
+    };
+}
+
 /// A whole `MTLRenderPipelineDescriptor`, as a value: what the graphics lane carries of a guest's
-/// descriptor. The display's own pipelines take [`RenderPipelineDesc`]. Each enum is its Metal raw
-/// value. Order: label, the vertex and fragment functions, the vertex descriptor, the colour
-/// attachments at their indices, the depth and stencil formats, the raster sample count,
-/// alpha-to-coverage, alpha-to-one, rasterization, the input primitive topology, the maximum
-/// vertex amplification count, indirect command buffer support, the vertex and fragment stages'
-/// linked functions where they link any, the private state where the guest gave it, then the
-/// tessellation state and the vertex and fragment call stack depths.
+/// descriptor. The display's own pipelines take [`RenderPipelineDesc`].
 pub struct FullRenderPipelineDesc<'a, P: Platform> {
     /// `setLabel:`, when set.
     pub label: Option<&'a str>,
@@ -534,6 +476,18 @@ pub struct FullRenderPipelineDesc<'a, P: Platform> {
     pub vertex: &'a P::Function,
     /// `setFragmentFunction:`; `None` leaves it nil (a pipeline that does not rasterize).
     pub fragment: Option<&'a P::Function>,
+    /// `setVertexLinkedFunctions:`, where the stage links any.
+    pub vertex_linked: LinkedFunctionsDesc<P>,
+    /// `setFragmentLinkedFunctions:`, where the stage links any.
+    pub fragment_linked: LinkedFunctionsDesc<P>,
+    /// The descriptor past its functions and label.
+    pub fields: RenderFields,
+}
+
+/// An `MTLRenderPipelineDescriptor`'s fields past its functions and label, each enum its Metal raw
+/// value. [`Default`] gives Metal's defaults.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RenderFields {
     /// `setVertexDescriptor:`; `None` leaves it nil.
     pub vertex_descriptor: Option<VertexDesc>,
     /// The colour attachments set, each at its index (0 to 7).
@@ -556,10 +510,6 @@ pub struct FullRenderPipelineDesc<'a, P: Platform> {
     pub max_vertex_amplification_count: u64,
     /// `setSupportIndirectCommandBuffers:`.
     pub support_indirect_command_buffers: bool,
-    /// `setVertexLinkedFunctions:`, where the stage links any.
-    pub vertex_linked: LinkedFunctionsDesc<P>,
-    /// `setFragmentLinkedFunctions:`, where the stage links any.
-    pub fragment_linked: LinkedFunctionsDesc<P>,
     /// The private state Apple's OpenGL renderer sets, where the guest gave it; `None` leaves
     /// Metal's. Only a device that answers [`takes_private_render_state`] is given it.
     ///
@@ -571,6 +521,28 @@ pub struct FullRenderPipelineDesc<'a, P: Platform> {
     pub max_vertex_call_stack_depth: u64,
     /// `setMaxFragmentCallStackDepth:`.
     pub max_fragment_call_stack_depth: u64,
+}
+
+impl Default for RenderFields {
+    fn default() -> Self {
+        RenderFields {
+            vertex_descriptor: None,
+            colors: Vec::new(),
+            depth_pixel_format: 0,
+            stencil_pixel_format: 0,
+            raster_sample_count: 1,
+            alpha_to_coverage: false,
+            alpha_to_one: false,
+            rasterization_enabled: true,
+            input_primitive_topology: 0,
+            max_vertex_amplification_count: 1,
+            support_indirect_command_buffers: false,
+            private_state: None,
+            tessellation: TessellationDesc::default(),
+            max_vertex_call_stack_depth: 1,
+            max_fragment_call_stack_depth: 1,
+        }
+    }
 }
 
 /// The tessellation state of an `MTLRenderPipelineDescriptor`, as a value: each field its
@@ -640,83 +612,58 @@ impl Default for PrivateRenderDesc {
 }
 
 impl<'a, P: Platform> FullRenderPipelineDesc<'a, P> {
-    /// The value of `vertex` and `fragment` with Metal's defaults elsewhere: no label, no vertex
-    /// descriptor, no colour attachment, no depth or stencil format, one sample, rasterization
-    /// on, an unspecified topology class, an amplification count of one, no indirect command
-    /// buffer support, no linked functions, Metal's private state, Metal's tessellation state and
-    /// call stack depths of one.
+    /// The value of `vertex` and `fragment` with Metal's defaults elsewhere: no label, no linked
+    /// functions and [`RenderFields`]' own.
     pub fn new(vertex: &'a P::Function, fragment: Option<&'a P::Function>) -> Self {
         FullRenderPipelineDesc {
             label: None,
             vertex,
             fragment,
-            vertex_descriptor: None,
-            colors: Vec::new(),
-            depth_pixel_format: 0,
-            stencil_pixel_format: 0,
-            raster_sample_count: 1,
-            alpha_to_coverage: false,
-            alpha_to_one: false,
-            rasterization_enabled: true,
-            input_primitive_topology: 0,
-            max_vertex_amplification_count: 1,
-            support_indirect_command_buffers: false,
             vertex_linked: LinkedFunctionsDesc::default(),
             fragment_linked: LinkedFunctionsDesc::default(),
-            private_state: None,
-            tessellation: TessellationDesc::default(),
-            max_vertex_call_stack_depth: 1,
-            max_fragment_call_stack_depth: 1,
+            fields: RenderFields::default(),
         }
     }
 }
 
+/// The replay stream's record of the descriptor is read from this print: its keys are flat, in the
+/// order the format gives them.
 impl<P: Platform> fmt::Debug for FullRenderPipelineDesc<'_, P> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("FullRenderPipelineDesc")
-            .field("label", &self.label)
+        let mut s = f.debug_struct("FullRenderPipelineDesc");
+        s.field("label", &self.label)
             .field("vertex", &self.vertex.id())
-            .field("fragment", &self.fragment.map(|f| f.id()))
-            .field("vertex_descriptor", &self.vertex_descriptor)
-            .field("colors", &self.colors)
-            .field("depth_pixel_format", &self.depth_pixel_format)
-            .field("stencil_pixel_format", &self.stencil_pixel_format)
-            .field("raster_sample_count", &self.raster_sample_count)
-            .field("alpha_to_coverage", &self.alpha_to_coverage)
-            .field("alpha_to_one", &self.alpha_to_one)
-            .field("rasterization_enabled", &self.rasterization_enabled)
-            .field("input_primitive_topology", &self.input_primitive_topology)
-            .field(
-                "max_vertex_amplification_count",
-                &self.max_vertex_amplification_count,
-            )
-            .field(
-                "support_indirect_command_buffers",
-                &self.support_indirect_command_buffers,
-            )
-            .field("vertex_linked", &self.vertex_linked)
-            .field("fragment_linked", &self.fragment_linked)
-            .field("private_state", &self.private_state)
-            .field("tessellation", &self.tessellation)
-            .field(
-                "max_vertex_call_stack_depth",
-                &self.max_vertex_call_stack_depth,
-            )
-            .field(
-                "max_fragment_call_stack_depth",
-                &self.max_fragment_call_stack_depth,
-            )
-            .finish()
+            .field("fragment", &self.fragment.map(|f| f.id()));
+        print_fields!(
+            s,
+            self.fields,
+            vertex_descriptor,
+            colors,
+            depth_pixel_format,
+            stencil_pixel_format,
+            raster_sample_count,
+            alpha_to_coverage,
+            alpha_to_one,
+            rasterization_enabled,
+            input_primitive_topology,
+            max_vertex_amplification_count,
+            support_indirect_command_buffers,
+        );
+        print_fields!(s, self, vertex_linked, fragment_linked);
+        print_fields!(
+            s,
+            self.fields,
+            private_state,
+            tessellation,
+            max_vertex_call_stack_depth,
+            max_fragment_call_stack_depth,
+        );
+        s.finish()
     }
 }
 
 /// A whole `MTLMeshRenderPipelineDescriptor`, as a value: what the graphics lane carries of a
-/// guest's descriptor. Each enum is its Metal raw value. Order: label, the object, mesh and
-/// fragment functions, the colour attachments at their indices, the depth and stencil formats,
-/// the raster sample count, alpha-to-coverage, alpha-to-one, rasterization, the stages'
-/// maxima and their execution-width promises, the payload length, the maximum vertex
-/// amplification count, the required threadgroup sizes, indirect command buffer support, then
-/// the object, mesh and fragment stages' linked functions where they link any.
+/// guest's descriptor.
 pub struct FullMeshRenderPipelineDesc<'a, P: Platform> {
     /// `setLabel:`, when set.
     pub label: Option<&'a str>,
@@ -726,6 +673,20 @@ pub struct FullMeshRenderPipelineDesc<'a, P: Platform> {
     pub mesh: &'a P::Function,
     /// `setFragmentFunction:`; `None` leaves it nil (a pipeline that does not rasterize).
     pub fragment: Option<&'a P::Function>,
+    /// `setObjectLinkedFunctions:`, where the stage links any.
+    pub object_linked: LinkedFunctionsDesc<P>,
+    /// `setMeshLinkedFunctions:`, where the stage links any.
+    pub mesh_linked: LinkedFunctionsDesc<P>,
+    /// `setFragmentLinkedFunctions:`, where the stage links any.
+    pub fragment_linked: LinkedFunctionsDesc<P>,
+    /// The descriptor past its functions and label.
+    pub fields: MeshFields,
+}
+
+/// An `MTLMeshRenderPipelineDescriptor`'s fields past its functions and label, each enum its Metal
+/// raw value. [`Default`] gives Metal's defaults.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeshFields {
     /// The colour attachments set, each at its index (0 to 7).
     pub colors: Vec<(u64, ColorAttachmentDesc)>,
     /// `setDepthAttachmentPixelFormat:` (`MTLPixelFormat`; 0 for none).
@@ -760,82 +721,102 @@ pub struct FullMeshRenderPipelineDesc<'a, P: Platform> {
     pub required_threads_per_mesh_threadgroup: MtlSize,
     /// `setSupportIndirectCommandBuffers:`.
     pub support_indirect_command_buffers: bool,
-    /// `setObjectLinkedFunctions:`, where the stage links any.
-    pub object_linked: LinkedFunctionsDesc<P>,
-    /// `setMeshLinkedFunctions:`, where the stage links any.
-    pub mesh_linked: LinkedFunctionsDesc<P>,
-    /// `setFragmentLinkedFunctions:`, where the stage links any.
-    pub fragment_linked: LinkedFunctionsDesc<P>,
 }
 
+impl Default for MeshFields {
+    fn default() -> Self {
+        MeshFields {
+            colors: Vec::new(),
+            depth_pixel_format: 0,
+            stencil_pixel_format: 0,
+            raster_sample_count: 1,
+            alpha_to_coverage: false,
+            alpha_to_one: false,
+            rasterization_enabled: true,
+            max_total_threads_per_object_threadgroup: 0,
+            max_total_threads_per_mesh_threadgroup: 0,
+            max_total_threadgroups_per_mesh_grid: 0,
+            object_threadgroup_size_is_multiple_of_execution_width: false,
+            mesh_threadgroup_size_is_multiple_of_execution_width: false,
+            payload_memory_length: 0,
+            max_vertex_amplification_count: 1,
+            required_threads_per_object_threadgroup: MtlSize::new(0, 0, 0),
+            required_threads_per_mesh_threadgroup: MtlSize::new(0, 0, 0),
+            support_indirect_command_buffers: false,
+        }
+    }
+}
+
+impl<'a, P: Platform> FullMeshRenderPipelineDesc<'a, P> {
+    /// The value of `mesh` with Metal's defaults elsewhere: no label, no object or fragment
+    /// function, no linked functions and [`MeshFields`]' own.
+    pub fn new(mesh: &'a P::Function) -> Self {
+        FullMeshRenderPipelineDesc {
+            label: None,
+            object: None,
+            mesh,
+            fragment: None,
+            object_linked: LinkedFunctionsDesc::default(),
+            mesh_linked: LinkedFunctionsDesc::default(),
+            fragment_linked: LinkedFunctionsDesc::default(),
+            fields: MeshFields::default(),
+        }
+    }
+}
+
+/// Flat, as [`FullRenderPipelineDesc`]'s.
 impl<P: Platform> fmt::Debug for FullMeshRenderPipelineDesc<'_, P> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("FullMeshRenderPipelineDesc")
-            .field("label", &self.label)
+        let mut s = f.debug_struct("FullMeshRenderPipelineDesc");
+        s.field("label", &self.label)
             .field("object", &self.object.map(|f| f.id()))
             .field("mesh", &self.mesh.id())
-            .field("fragment", &self.fragment.map(|f| f.id()))
-            .field("colors", &self.colors)
-            .field("depth_pixel_format", &self.depth_pixel_format)
-            .field("stencil_pixel_format", &self.stencil_pixel_format)
-            .field("raster_sample_count", &self.raster_sample_count)
-            .field("alpha_to_coverage", &self.alpha_to_coverage)
-            .field("alpha_to_one", &self.alpha_to_one)
-            .field("rasterization_enabled", &self.rasterization_enabled)
-            .field(
-                "max_total_threads_per_object_threadgroup",
-                &self.max_total_threads_per_object_threadgroup,
-            )
-            .field(
-                "max_total_threads_per_mesh_threadgroup",
-                &self.max_total_threads_per_mesh_threadgroup,
-            )
-            .field(
-                "max_total_threadgroups_per_mesh_grid",
-                &self.max_total_threadgroups_per_mesh_grid,
-            )
-            .field(
-                "object_threadgroup_size_is_multiple_of_execution_width",
-                &self.object_threadgroup_size_is_multiple_of_execution_width,
-            )
-            .field(
-                "mesh_threadgroup_size_is_multiple_of_execution_width",
-                &self.mesh_threadgroup_size_is_multiple_of_execution_width,
-            )
-            .field("payload_memory_length", &self.payload_memory_length)
-            .field(
-                "max_vertex_amplification_count",
-                &self.max_vertex_amplification_count,
-            )
-            .field(
-                "required_threads_per_object_threadgroup",
-                &self.required_threads_per_object_threadgroup,
-            )
-            .field(
-                "required_threads_per_mesh_threadgroup",
-                &self.required_threads_per_mesh_threadgroup,
-            )
-            .field(
-                "support_indirect_command_buffers",
-                &self.support_indirect_command_buffers,
-            )
-            .field("object_linked", &self.object_linked)
-            .field("mesh_linked", &self.mesh_linked)
-            .field("fragment_linked", &self.fragment_linked)
-            .finish()
+            .field("fragment", &self.fragment.map(|f| f.id()));
+        print_fields!(
+            s,
+            self.fields,
+            colors,
+            depth_pixel_format,
+            stencil_pixel_format,
+            raster_sample_count,
+            alpha_to_coverage,
+            alpha_to_one,
+            rasterization_enabled,
+            max_total_threads_per_object_threadgroup,
+            max_total_threads_per_mesh_threadgroup,
+            max_total_threadgroups_per_mesh_grid,
+            object_threadgroup_size_is_multiple_of_execution_width,
+            mesh_threadgroup_size_is_multiple_of_execution_width,
+            payload_memory_length,
+            max_vertex_amplification_count,
+            required_threads_per_object_threadgroup,
+            required_threads_per_mesh_threadgroup,
+            support_indirect_command_buffers,
+        );
+        print_fields!(s, self, object_linked, mesh_linked, fragment_linked);
+        s.finish()
     }
 }
 
 /// A whole `MTLComputePipelineDescriptor`, as a value: what the graphics lane carries of a guest's
-/// descriptor. Order: label, the compute function, whether the threadgroup size is a multiple of
-/// the execution width, the maximum threads per threadgroup where set, the maximum call stack
-/// depth, indirect command buffer support, the stage-input descriptor where set, then the linked
-/// functions where it links any.
+/// descriptor.
 pub struct FullComputePipelineDesc<'a, P: Platform> {
     /// `setLabel:`, when set.
     pub label: Option<&'a str>,
     /// `setComputeFunction:`.
     pub function: &'a P::Function,
+    /// `setLinkedFunctions:`, where the kernel links any.
+    pub linked: LinkedFunctionsDesc<P>,
+    /// The dynamic libraries the kernel links, where it links any.
+    pub libraries: DynamicLibrariesDesc<P>,
+    /// The descriptor past its function and label.
+    pub fields: ComputeFields,
+}
+
+/// An `MTLComputePipelineDescriptor`'s fields past its function and label. [`Default`] gives
+/// Metal's defaults.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComputeFields {
     /// `setThreadGroupSizeIsMultipleOfThreadExecutionWidth:`.
     pub threadgroup_size_is_multiple_of_execution_width: bool,
     /// `setMaxTotalThreadsPerThreadgroup:`, when set (0 leaves Metal's).
@@ -846,10 +827,6 @@ pub struct FullComputePipelineDesc<'a, P: Platform> {
     pub support_indirect_command_buffers: bool,
     /// `setStageInputDescriptor:`, when set.
     pub stage_input: Option<StageInputDesc>,
-    /// `setLinkedFunctions:`, where the kernel links any.
-    pub linked: LinkedFunctionsDesc<P>,
-    /// The dynamic libraries the kernel links, where it links any.
-    pub libraries: DynamicLibrariesDesc<P>,
     /// OpenCL mode: the function made of its plugin data first
     /// (`newFunctionWithPluginData:bitcodeType:`, SPI), then `setOpenCLModeEnabled:` (SPI), which
     /// links the kernel behind three buffers of its own and its arguments at their indices plus
@@ -859,60 +836,60 @@ pub struct FullComputePipelineDesc<'a, P: Platform> {
     pub open_cl_mode: bool,
 }
 
-impl<'a, P: Platform> FullComputePipelineDesc<'a, P> {
-    /// The value of `function` with Metal's defaults elsewhere: no label, no execution-width
-    /// promise, Metal's maximum threads per threadgroup, a call stack depth of one, no indirect
-    /// command buffer support, no stage-input descriptor, no linked functions or dynamic
-    /// libraries and no OpenCL mode.
-    pub fn new(function: &'a P::Function) -> Self {
-        FullComputePipelineDesc {
-            label: None,
-            function,
+impl Default for ComputeFields {
+    fn default() -> Self {
+        ComputeFields {
             threadgroup_size_is_multiple_of_execution_width: false,
             max_total_threads_per_threadgroup: 0,
             max_call_stack_depth: 1,
             support_indirect_command_buffers: false,
             stage_input: None,
-            linked: LinkedFunctionsDesc::default(),
-            libraries: DynamicLibrariesDesc::default(),
             open_cl_mode: false,
         }
     }
 }
 
+impl<'a, P: Platform> FullComputePipelineDesc<'a, P> {
+    /// The value of `function` with Metal's defaults elsewhere: no label, no linked functions or
+    /// dynamic libraries and [`ComputeFields`]' own.
+    pub fn new(function: &'a P::Function) -> Self {
+        FullComputePipelineDesc {
+            label: None,
+            function,
+            linked: LinkedFunctionsDesc::default(),
+            libraries: DynamicLibrariesDesc::default(),
+            fields: ComputeFields::default(),
+        }
+    }
+}
+
+/// Flat, as [`FullRenderPipelineDesc`]'s.
 impl<P: Platform> fmt::Debug for FullComputePipelineDesc<'_, P> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("FullComputePipelineDesc")
-            .field("label", &self.label)
-            .field("function", &self.function.id())
-            .field(
-                "threadgroup_size_is_multiple_of_execution_width",
-                &self.threadgroup_size_is_multiple_of_execution_width,
-            )
-            .field(
-                "max_total_threads_per_threadgroup",
-                &self.max_total_threads_per_threadgroup,
-            )
-            .field("max_call_stack_depth", &self.max_call_stack_depth)
-            .field(
-                "support_indirect_command_buffers",
-                &self.support_indirect_command_buffers,
-            )
-            .field("stage_input", &self.stage_input)
-            .field("linked", &self.linked)
-            .field("libraries", &self.libraries)
-            .field("open_cl_mode", &self.open_cl_mode)
-            .finish()
+        let mut s = f.debug_struct("FullComputePipelineDesc");
+        s.field("label", &self.label)
+            .field("function", &self.function.id());
+        print_fields!(
+            s,
+            self.fields,
+            threadgroup_size_is_multiple_of_execution_width,
+            max_total_threads_per_threadgroup,
+            max_call_stack_depth,
+            support_indirect_command_buffers,
+            stage_input,
+        );
+        print_fields!(s, self, linked, libraries);
+        print_fields!(s, self.fields, open_cl_mode);
+        s.finish()
     }
 }
 
 /// `MTLTextureDescriptor`, as a value, from which the platform makes the descriptor.
 ///
 /// The first nine fields are always sent; [`Default`] gives Metal's own defaults for them. The
-/// others are sent when set. Order: texture type, framebuffer-only, drawable, GPU-optimized
-/// contents, width, height, depth, mipmap level count, sample count, array length, usage, pixel
-/// format, resource options, protection options, write swizzle, swizzle, resource index and its
-/// force flag, then rotation.
+/// others are sent when set. Order: texture type, width, height, depth, mipmap level count, sample
+/// count, array length, usage, pixel format, resource options, swizzle, resource index and its force
+/// flag, then rotation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[allow(missing_docs)] // each field is its setter's argument, named after it
 pub struct TextureDesc {
@@ -929,15 +906,6 @@ pub struct TextureDesc {
     pub swizzle: Option<Swizzle>,
     /// `setResourceIndex:` then `setForceResourceIndex:` (SPI).
     pub resource_index: Option<(u64, bool)>,
-    /// `setProtectionOptions:` (SPI).
-    pub protection_options: Option<u64>,
-    /// `setFramebufferOnly:` (SPI).
-    pub framebuffer_only: Option<bool>,
-    /// `setIsDrawable:` (SPI).
-    pub is_drawable: Option<bool>,
-    /// `setWriteSwizzleEnabled:` (SPI).
-    pub write_swizzle_enabled: Option<bool>,
-    pub allow_gpu_optimized_contents: Option<bool>,
     /// `setRotation:` (SPI).
     pub rotation: Option<u64>,
 }
@@ -966,11 +934,6 @@ impl Default for TextureDesc {
             resource_options: None,
             swizzle: None,
             resource_index: None,
-            protection_options: None,
-            framebuffer_only: None,
-            is_drawable: None,
-            write_swizzle_enabled: None,
-            allow_gpu_optimized_contents: None,
             rotation: None,
         }
     }
@@ -1025,9 +988,8 @@ pub struct SurfaceFacts {
     pub ycbcr_matrix: Option<SurfaceMatrix>,
 }
 
-/// One plane of an IOSurface as its pages hold it, for
-/// [`crate::core::platform::device::GpuDevice::surface_pages_in_place`]: where its rows of elements lie
-/// from the surface's first byte.
+/// One plane of an IOSurface as its pages hold it: where its rows of elements lie from the
+/// surface's first byte.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct PagesPlane {
     /// The plane's first byte, from the surface's.
@@ -1046,22 +1008,6 @@ impl PagesPlane {
         let last = self.rows.checked_sub(1)?.checked_mul(self.bytes_per_row)?;
         self.offset.checked_add(last)?.checked_add(self.row_bytes)
     }
-}
-
-/// What a device answers of textures over an IOSurface's own pages
-/// ([`crate::core::platform::device::GpuDevice::surface_pages_in_place`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PagesInPlace {
-    /// Every texture over them, for any access, lies in place in the pages, or would be the
-    /// platform's copy over a device cache too.
-    Yes,
-    /// The device's verdict for an access over such pages is not known yet: a texture made now
-    /// waits for nothing, is the platform's copy meanwhile, and lies in place once the verdict
-    /// passes (staying the copy where it does not).
-    Pending,
-    /// A texture over them would not lie in place for some access, where one over a device cache
-    /// would: why, in words.
-    No(String),
 }
 
 /// An IOSurface's `kIOSurfaceYCbCrMatrix` value: one of the strings CoreVideo names
@@ -1085,163 +1031,210 @@ pub enum SurfaceMatrix {
 }
 
 /// `MTLRasterizationRateMapDescriptor`, as a value, from which the platform makes the descriptor;
-/// its layers are set on the made descriptor. Order: screen size, mutability, min factor.
+/// its layers are set on the made descriptor. Order: screen size, mutability.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct RateMapDesc {
     /// `setScreenSize:`.
     pub screen_size: MtlSize,
     /// `setMutability:`, when set.
     pub mutability: Option<u64>,
-    /// `setMinFactor:` (SPI), when set.
-    pub min_factor: Option<f32>,
 }
 
-/// What core reads back from a render pass attachment: Metal's own reading of what was set.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct AttachmentState {
-    /// `loadAction`.
-    pub load_action: u64,
-    /// `storeAction`.
-    pub store_action: u64,
+/// How many colour attachments a render pass has.
+pub const COLOR_ATTACHMENTS: usize = 8;
+
+/// `MTLRenderPassDescriptor` (with its private properties), as a value: the platform reads it as
+/// it makes the pass's encoder, and nothing keeps it. Each property not given is Metal's default:
+/// no attachment, no buffer, no rate map, 0 and `MTLVisibilityResultTypeReset`.
+#[allow(missing_docs)] // each field is the property it is named after
+pub struct RenderPassDesc<'a, P: Platform> {
+    /// Each names a texture; an attachment of none is none.
+    pub colors: [Option<AttachmentDesc<'a, P, ClearColor>>; COLOR_ATTACHMENTS],
+    pub depth: Option<AttachmentDesc<'a, P, f64>>,
+    pub stencil: Option<AttachmentDesc<'a, P, u32>>,
+    /// `setSamplePositions:count:`; none are the device's own.
+    pub sample_positions: Vec<MtlSamplePosition>,
+    pub render_target_width: u32,
+    pub render_target_height: u32,
+    pub render_target_array_length: u32,
+    pub default_raster_sample_count: u32,
+    pub visibility_result_buffer: Option<&'a P::Buffer>,
+    /// `MTLVisibilityResultType` (macOS 26): 0 `Reset`, 1 `Accumulate`.
+    pub visibility_result_type: u32,
+    pub rasterization_rate_map: Option<&'a P::RateMap>,
 }
 
-/// Implements `Default` and a `Debug` that shows objects by identity, for a `*Set` of `Option`
-/// fields.
-macro_rules! set_struct_impls {
-    ($name:ident { $($obj:ident),* } { $($val:ident),* }) => {
-        impl<P: Platform> Default for $name<'_, P> {
-            fn default() -> Self {
-                $name { $($obj: None,)* $($val: None,)* }
-            }
+impl<P: Platform> Default for RenderPassDesc<'_, P> {
+    fn default() -> Self {
+        RenderPassDesc {
+            colors: [const { None }; COLOR_ATTACHMENTS],
+            depth: None,
+            stencil: None,
+            sample_positions: Vec::new(),
+            render_target_width: 0,
+            render_target_height: 0,
+            render_target_array_length: 0,
+            default_raster_sample_count: 0,
+            visibility_result_buffer: None,
+            visibility_result_type: 0,
+            rasterization_rate_map: None,
         }
+    }
+}
 
-        impl<P: Platform> fmt::Debug for $name<'_, P> {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.debug_struct(stringify!($name))
-                    $(.field(stringify!($obj), &self.$obj.map(id_of)))*
-                    $(.field(stringify!($val), &self.$val))*
-                    .finish()
-            }
+impl<'a, P: Platform> RenderPassDesc<'a, P> {
+    /// A pass of the one colour attachment `color`.
+    pub fn of_color(color: AttachmentDesc<'a, P, ClearColor>) -> Self {
+        let mut pass = RenderPassDesc::default();
+        pass.colors[0] = Some(color);
+        pass
+    }
+}
+
+/// Its objects by identity.
+impl<P: Platform> fmt::Debug for RenderPassDesc<'_, P> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RenderPassDesc")
+            .field("colors", &self.colors)
+            .field("depth", &self.depth)
+            .field("stencil", &self.stencil)
+            .field("sample_positions", &self.sample_positions)
+            .field("render_target_width", &self.render_target_width)
+            .field("render_target_height", &self.render_target_height)
+            .field(
+                "render_target_array_length",
+                &self.render_target_array_length,
+            )
+            .field(
+                "default_raster_sample_count",
+                &self.default_raster_sample_count,
+            )
+            .field(
+                "visibility_result_buffer",
+                &id_of(self.visibility_result_buffer),
+            )
+            .field("visibility_result_type", &self.visibility_result_type)
+            .field(
+                "rasterization_rate_map",
+                &id_of(self.rasterization_rate_map),
+            )
+            .finish()
+    }
+}
+
+/// An attachment of a render pass that a load action of `MTLLoadActionClear` clears to `clear`: a
+/// colour attachment's colour, the depth attachment's depth or the stencil attachment's value
+/// ([`AttachmentDesc::color`], [`AttachmentDesc::depth`], [`AttachmentDesc::stencil`], each of
+/// Metal's defaults). Actions and filters are Metal's raw values.
+#[allow(missing_docs)] // each field is the property it is named after
+pub struct AttachmentDesc<'a, P: Platform, C> {
+    pub texture: &'a P::Texture,
+    pub level: u32,
+    pub slice: u32,
+    pub depth_plane: u32,
+    pub load_action: u32,
+    pub store_action: u32,
+    pub store_action_options: u32,
+    pub clear: C,
+    /// Its resolve texture and the place in it.
+    pub resolve: Option<ResolveDesc<'a, P>>,
+    /// The depth attachment's `depthResolveFilter` or the stencil attachment's
+    /// `stencilResolveFilter`; a colour attachment has none.
+    pub resolve_filter: u32,
+}
+
+/// What an attachment resolves into: `resolveTexture`, `resolveLevel`, `resolveSlice` and
+/// `resolveDepthPlane`.
+#[allow(missing_docs)] // each field is the property it is named after
+pub struct ResolveDesc<'a, P: Platform> {
+    pub texture: &'a P::Texture,
+    pub level: u32,
+    pub slice: u32,
+    pub depth_plane: u32,
+}
+
+impl<'a, P: Platform> AttachmentDesc<'a, P, ClearColor> {
+    /// A colour attachment of `texture`: a `DontCare` load, a `Store` store, clearing to opaque
+    /// black.
+    pub fn color(texture: &'a P::Texture) -> Self {
+        let black = ClearColor {
+            alpha: 1.0,
+            ..ClearColor::default()
+        };
+        AttachmentDesc::of(texture, (0, 1), black)
+    }
+}
+
+impl<'a, P: Platform> AttachmentDesc<'a, P, f64> {
+    /// The depth attachment of `texture`: a `Clear` load to 1, a `DontCare` store.
+    pub fn depth(texture: &'a P::Texture) -> Self {
+        AttachmentDesc::of(texture, (2, 0), 1.0)
+    }
+}
+
+impl<'a, P: Platform> AttachmentDesc<'a, P, u32> {
+    /// The stencil attachment of `texture`: a `Clear` load to 0, a `DontCare` store.
+    pub fn stencil(texture: &'a P::Texture) -> Self {
+        AttachmentDesc::of(texture, (2, 0), 0)
+    }
+}
+
+impl<'a, P: Platform, C> AttachmentDesc<'a, P, C> {
+    /// One of `texture` at level, slice and plane 0, with no resolve.
+    fn of(texture: &'a P::Texture, (load_action, store_action): (u32, u32), clear: C) -> Self {
+        AttachmentDesc {
+            texture,
+            level: 0,
+            slice: 0,
+            depth_plane: 0,
+            load_action,
+            store_action,
+            store_action_options: 0,
+            clear,
+            resolve: None,
+            resolve_filter: 0,
         }
-    };
+    }
 }
 
-/// The render pass descriptor's own properties, each sent when set (`Some(None)` sends nil).
-/// Order: visibility result buffer and type, render target array length, width and height,
-/// default raster and colour sample counts, rasterization rate map, imageblock sample length,
-/// threadgroup memory length, tile width and height.
-#[allow(missing_docs)] // each field is its setter's argument, named after it
-pub struct PassSet<'a, P: Platform> {
-    pub visibility_result_buffer: Option<Option<&'a P::Buffer>>,
-    /// `setVisibilityResultType:` (macOS 26): `MTLVisibilityResultType`, 0 `Reset`, 1
-    /// `Accumulate`.
-    pub visibility_result_type: Option<u64>,
-    pub render_target_array_length: Option<u64>,
-    pub render_target_width: Option<u64>,
-    pub render_target_height: Option<u64>,
-    pub default_raster_sample_count: Option<u64>,
-    /// `setDefaultColorSampleCount:` (SPI).
-    pub default_color_sample_count: Option<u64>,
-    pub rasterization_rate_map: Option<Option<&'a P::RateMap>>,
-    pub imageblock_sample_length: Option<u64>,
-    pub threadgroup_memory_length: Option<u64>,
-    pub tile_width: Option<u64>,
-    pub tile_height: Option<u64>,
+impl<P: Platform, C: fmt::Debug> fmt::Debug for AttachmentDesc<'_, P, C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AttachmentDesc")
+            .field("texture", &self.texture.id())
+            .field("level", &self.level)
+            .field("slice", &self.slice)
+            .field("depth_plane", &self.depth_plane)
+            .field("load_action", &self.load_action)
+            .field("store_action", &self.store_action)
+            .field("store_action_options", &self.store_action_options)
+            .field("clear", &self.clear)
+            .field("resolve", &self.resolve)
+            .field("resolve_filter", &self.resolve_filter)
+            .finish()
+    }
 }
 
-set_struct_impls!(PassSet { visibility_result_buffer, rasterization_rate_map } {
-    visibility_result_type, render_target_array_length, render_target_width, render_target_height,
-    default_raster_sample_count, default_color_sample_count, imageblock_sample_length,
-    threadgroup_memory_length, tile_width, tile_height
-});
-
-/// A colour attachment's properties, each sent when set (`Some(None)` sends nil). Order:
-/// texture, resolve texture, level, slice, depth plane, resolve level, slice and depth
-/// plane, load and store actions, store action options, then the clear colour.
-#[allow(missing_docs)] // each field is its setter's argument, named after it
-pub struct ColorAttachmentSet<'a, P: Platform> {
-    pub texture: Option<Option<&'a P::Texture>>,
-    pub resolve_texture: Option<Option<&'a P::Texture>>,
-    pub level: Option<u64>,
-    pub slice: Option<u64>,
-    pub depth_plane: Option<u64>,
-    pub resolve_level: Option<u64>,
-    pub resolve_slice: Option<u64>,
-    pub resolve_depth_plane: Option<u64>,
-    pub load_action: Option<u64>,
-    pub store_action: Option<u64>,
-    pub store_action_options: Option<u64>,
-    pub clear_color: Option<ClearColor>,
+impl<P: Platform> fmt::Debug for ResolveDesc<'_, P> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResolveDesc")
+            .field("texture", &self.texture.id())
+            .field("level", &self.level)
+            .field("slice", &self.slice)
+            .field("depth_plane", &self.depth_plane)
+            .finish()
+    }
 }
-
-set_struct_impls!(ColorAttachmentSet { texture, resolve_texture } {
-    level, slice, depth_plane, resolve_level, resolve_slice, resolve_depth_plane, load_action,
-    store_action, store_action_options, clear_color
-});
-
-/// The depth attachment's properties, each sent when set (`Some(None)` sends nil). Order:
-/// texture, resolve texture, level, slice, depth plane, resolve level, slice and depth plane,
-/// load and store actions, store action options, then the clear depth, then the resolve
-/// filter.
-#[allow(missing_docs)] // each field is its setter's argument, named after it
-pub struct DepthAttachmentSet<'a, P: Platform> {
-    pub texture: Option<Option<&'a P::Texture>>,
-    pub resolve_texture: Option<Option<&'a P::Texture>>,
-    pub level: Option<u64>,
-    pub slice: Option<u64>,
-    pub depth_plane: Option<u64>,
-    pub resolve_level: Option<u64>,
-    pub resolve_slice: Option<u64>,
-    pub resolve_depth_plane: Option<u64>,
-    pub load_action: Option<u64>,
-    pub store_action: Option<u64>,
-    pub store_action_options: Option<u64>,
-    pub clear_depth: Option<f64>,
-    pub depth_resolve_filter: Option<u64>,
-}
-
-set_struct_impls!(DepthAttachmentSet { texture, resolve_texture } {
-    level, slice, depth_plane, resolve_level, resolve_slice, resolve_depth_plane, load_action,
-    store_action, store_action_options, clear_depth, depth_resolve_filter
-});
-
-/// The stencil attachment's properties, each sent when set (`Some(None)` sends nil). Order:
-/// texture, resolve texture, level, slice, depth plane, resolve level, slice and depth plane,
-/// load and store actions, store action options, then the clear stencil, then the resolve
-/// filter.
-#[allow(missing_docs)] // each field is its setter's argument, named after it
-pub struct StencilAttachmentSet<'a, P: Platform> {
-    pub texture: Option<Option<&'a P::Texture>>,
-    pub resolve_texture: Option<Option<&'a P::Texture>>,
-    pub level: Option<u64>,
-    pub slice: Option<u64>,
-    pub depth_plane: Option<u64>,
-    pub resolve_level: Option<u64>,
-    pub resolve_slice: Option<u64>,
-    pub resolve_depth_plane: Option<u64>,
-    pub load_action: Option<u64>,
-    pub store_action: Option<u64>,
-    pub store_action_options: Option<u64>,
-    pub clear_stencil: Option<u32>,
-    pub stencil_resolve_filter: Option<u64>,
-}
-
-set_struct_impls!(StencilAttachmentSet { texture, resolve_texture } {
-    level, slice, depth_plane, resolve_level, resolve_slice, resolve_depth_plane, load_action,
-    store_action, store_action_options, clear_stencil, stencil_resolve_filter
-});
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::core::platform::command::{CommandBuffer, CommandQueue};
-    use crate::core::platform::descriptor::{RenderPassDescriptor, TextureDescriptor};
+    use crate::core::platform::descriptor::TextureDescriptor;
     use crate::core::platform::device::GpuDevice;
     use crate::core::platform::rate_map::RateMapDescriptor;
     use crate::core::platform::resource::{
         Buffer, GpuResource, Heap, Library, RenderPipeline, SamplerState,
     };
-    use crate::core::raise::OnFault;
 
     use crate::core::testkit::calllog::Arg;
     use crate::core::testkit::{FakePlatform, Step};
@@ -1249,16 +1242,6 @@ mod tests {
     /// The selectors sent since `m`.
     fn sels(p: &FakePlatform, m: u64) -> Vec<&'static str> {
         p.call_log().sels_since(m)
-    }
-
-    /// An import's why is set for the call alone, an inner call's for its own, and put back as
-    /// each returns; with none set it is 0, the guest's "unsaid".
-    #[test]
-    fn a_pages_why_holds_for_its_call_alone() {
-        assert_eq!(pages_why(), 0);
-        let inner = pages_why_as(5, || (pages_why(), pages_why_as(4, pages_why), pages_why()));
-        assert_eq!(inner, (5, 4, 5));
-        assert_eq!(pages_why(), 0);
     }
 
     /// A texture value's ordered setters (the pixel format, which Metal checks, and the resource
@@ -1273,21 +1256,14 @@ mod tests {
             resource_options: Some(0x20),
             resource_index: Some((5, true)),
             rotation: Some(1),
-            is_drawable: Some(false),
             ..TextureDesc::default()
         });
         assert_eq!(sels(&p, m), ["setPixelFormat:", "setResourceOptions:"]);
         assert_eq!(d.pixel_format(), 80);
         assert_eq!(d.texture_type(), 2);
         assert_eq!(d.storage_mode(), 2);
-        assert_eq!(d.rotation(), 1);
-        let m = p.call_log().mark();
-        d.set_resource_options(0);
-        d.set_rotation(2);
-        d.set_usage(3);
-        assert_eq!(sels(&p, m), ["setResourceOptions:"]);
-        assert_eq!((d.rotation(), d.storage_mode()), (2, 0));
-        let t = p.device().new_texture(OnFault::Die, &d).unwrap().unwrap();
+        assert_eq!(d.desc().rotation, 1);
+        let t = p.device().new_texture(&d).unwrap();
         assert_eq!(
             crate::core::platform::resource::Texture::resource_index(&t),
             5
@@ -1303,84 +1279,14 @@ mod tests {
         let d = p.rate_map_descriptor(&RateMapDesc {
             screen_size: MtlSize::new(4, 4, 0),
             mutability: Some(1),
-            min_factor: Some(0.5),
         });
         assert!(sels(&p, m).is_empty(), "no ordered call");
         assert_eq!(d.layer_count(), 0);
-        let layer = p
-            .new_rate_map_layer(OnFault::Die, MtlSize::new(1, 1, 0))
-            .unwrap()
-            .unwrap();
-        d.set_layer(OnFault::Die, &layer, 0).unwrap();
+        let layer = p.new_rate_map_layer(MtlSize::new(1, 1, 0)).unwrap();
+        d.set_layer(&layer, 0);
         assert_eq!(d.layer_count(), 1);
-        assert_eq!(
-            d.layer(OnFault::Die, 0).unwrap().map(|l| l.id()),
-            Some(layer.id())
-        );
-        assert!(d.layer(OnFault::Die, 1).unwrap().is_none());
-    }
-
-    /// The render pass's typed sets reach the pass and its attachments, with no ordered call
-    #[test]
-    fn render_pass_sets() {
-        let p = FakePlatform::new();
-        let pass = p.new_render_pass_descriptor();
-        let t = p
-            .device()
-            .new_texture(OnFault::Die, &p.texture_descriptor(&TextureDesc::default()))
-            .unwrap()
-            .unwrap();
-        let m = p.call_log().mark();
-        pass.set_pass(&PassSet {
-            render_target_width: Some(4),
-            tile_height: Some(8),
-            visibility_result_buffer: Some(None),
-            ..PassSet::default()
-        });
-        assert_eq!(
-            pass.pass(|p| (p.render_target_width, p.tile_height)),
-            (Some(4), Some(8))
-        );
-        pass.set_color_attachment(
-            OnFault::Die,
-            2,
-            &ColorAttachmentSet {
-                texture: Some(Some(&t)),
-                load_action: Some(2),
-                store_action: Some(1),
-                clear_color: Some(ClearColor::default()),
-                ..ColorAttachmentSet::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            pass.color(
-                2,
-                crate::core::testkit::impls::descriptor::AttachmentModel::texture_id
-            ),
-            Some(t.id())
-        );
-        assert_eq!(
-            pass.color_attachment_state(2).unwrap(),
-            AttachmentState {
-                load_action: 2,
-                store_action: 1
-            }
-        );
-        pass.set_depth_attachment(&DepthAttachmentSet {
-            clear_depth: Some(1.0),
-            store_action: Some(3),
-            ..DepthAttachmentSet::default()
-        });
-        pass.set_stencil_attachment(&StencilAttachmentSet {
-            load_action: Some(1),
-            clear_stencil: Some(7),
-            ..StencilAttachmentSet::default()
-        });
-        assert_eq!(pass.depth_attachment_state().store_action, 3);
-        assert_eq!(pass.stencil_attachment_state().load_action, 1);
-        assert!(sels(&p, m).is_empty(), "no ordered call");
-        assert!(format!("{:?}", PassSet::<FakePlatform>::default()).starts_with("PassSet {"));
+        assert_eq!(d.layer(0).map(|l| l.id()), Some(layer.id()));
+        assert!(d.layer(1).is_none());
     }
 
     /// The fake's creators from values log the creator with the value, and model what Metal's
@@ -1406,7 +1312,6 @@ mod tests {
                 deallocator: None,
                 zero_from: None,
             })
-            .unwrap()
             .unwrap();
         assert_eq!(sels(&p, m), ["newBufferWithDescriptor:"]);
         assert!(matches!(
@@ -1419,16 +1324,13 @@ mod tests {
         );
         assert_eq!(b.contents(), HostRange::of_slice(&bytes).ptr());
 
-        let made = d
-            .new_heap(&HeapDesc {
-                size: 0x4000,
-                heap_type: 1,
-                options: vec![OptionSet::StorageMode(2), OptionSet::HazardTrackingMode(2)],
-                pinned_gpu_address: None,
-                pin_block: None,
-            })
-            .unwrap();
-        assert_eq!(made.descriptor_resource_options, 0x20);
+        let made = d.new_heap(&HeapDesc {
+            size: 0x4000,
+            heap_type: 1,
+            options: vec![OptionSet::StorageMode(2), OptionSet::HazardTrackingMode(2)],
+            pinned_gpu_address: None,
+            pin_block: None,
+        });
         assert_eq!(made.heap.map(|h| h.resource_options()), Some(0x20));
 
         let s = d
@@ -1436,12 +1338,10 @@ mod tests {
                 resource_index: Some(6),
                 ..SamplerDesc::default()
             })
-            .unwrap()
             .unwrap();
         assert_eq!(s.resource_index(), 6);
         assert!(
             d.new_depth_stencil_state(&DepthStencilDesc::default())
-                .unwrap()
                 .is_some()
         );
         // A resource index, which the Vulkan platform refuses: made as the script answers.
@@ -1458,7 +1358,6 @@ mod tests {
                 16,
                 0,
             )
-            .unwrap()
             .unwrap();
         assert_eq!(
             crate::core::platform::icb::IndirectCommandBuffer::resource_index(&icb),
@@ -1468,8 +1367,8 @@ mod tests {
         p.world()
             .set_library_functions(vec!["v".to_owned(), "f".to_owned()]);
         let lib = d.new_shader_library().unwrap().unwrap();
-        let v = lib.new_function(OnFault::Die, "v").unwrap().unwrap();
-        let f = lib.new_function(OnFault::Die, "f").unwrap().unwrap();
+        let v = lib.new_function("v").unwrap();
+        let f = lib.new_function("f").unwrap();
         let rp = d
             .new_render_pipeline_state(&RenderPipelineDesc::<FakePlatform> {
                 label: Some("x"),
@@ -1483,13 +1382,12 @@ mod tests {
         assert_eq!(rp.resource_index(), 12);
 
         let q = d.new_command_queue().unwrap();
-        let cb = q.command_buffer(OnFault::Die).unwrap().unwrap();
+        let cb = q.command_buffer().unwrap();
         let m = p.call_log().mark();
         assert!(
             cb.compute_encoder_for_pass(&ComputePassDesc {
                 dispatch_type: Some(1)
             })
-            .unwrap()
             .is_some()
         );
         assert_eq!(
@@ -1500,10 +1398,54 @@ mod tests {
         );
         // Scripts keyed by the creator's selector apply.
         p.script().push("newSamplerStateWithDescriptor:", Step::Nil);
-        assert!(
-            d.new_sampler_state(&SamplerDesc::default())
-                .unwrap()
-                .is_none()
-        );
+        assert!(d.new_sampler_state(&SamplerDesc::default()).is_none());
+    }
+
+    /// The replay stream's record of a pipeline's descriptor is read from its print, whose keys
+    /// the format gives flat and in this order: a player finds none that is a level down.
+    #[test]
+    fn a_pipeline_descriptor_prints_its_fields_flat_in_the_replay_format_s_order() {
+        use crate::recorder::{debug_value, format::Value};
+        let p = FakePlatform::new();
+        p.world().set_library_functions(vec!["f".to_owned()]);
+        let library = p.device().new_shader_library().unwrap().unwrap();
+        let f = library.new_function("f").unwrap();
+        let render = FullRenderPipelineDesc::<FakePlatform>::new(&f, Some(&f));
+        let mesh = FullMeshRenderPipelineDesc::<FakePlatform>::new(&f);
+        let compute = FullComputePipelineDesc::<FakePlatform>::new(&f);
+        for (print, keys) in [
+            (
+                format!("{render:?}"),
+                "label vertex fragment vertexDescriptor colors depthPixelFormat \
+                 stencilPixelFormat rasterSampleCount alphaToCoverage alphaToOne \
+                 rasterizationEnabled inputPrimitiveTopology maxVertexAmplificationCount \
+                 supportIndirectCommandBuffers vertexLinked fragmentLinked privateState \
+                 tessellation maxVertexCallStackDepth maxFragmentCallStackDepth",
+            ),
+            (
+                format!("{mesh:?}"),
+                "label object mesh fragment colors depthPixelFormat stencilPixelFormat \
+                 rasterSampleCount alphaToCoverage alphaToOne rasterizationEnabled \
+                 maxTotalThreadsPerObjectThreadgroup maxTotalThreadsPerMeshThreadgroup \
+                 maxTotalThreadgroupsPerMeshGrid \
+                 objectThreadgroupSizeIsMultipleOfExecutionWidth \
+                 meshThreadgroupSizeIsMultipleOfExecutionWidth payloadMemoryLength \
+                 maxVertexAmplificationCount requiredThreadsPerObjectThreadgroup \
+                 requiredThreadsPerMeshThreadgroup supportIndirectCommandBuffers objectLinked \
+                 meshLinked fragmentLinked",
+            ),
+            (
+                format!("{compute:?}"),
+                "label function threadgroupSizeIsMultipleOfExecutionWidth \
+                 maxTotalThreadsPerThreadgroup maxCallStackDepth supportIndirectCommandBuffers \
+                 stageInput linked libraries openClMode",
+            ),
+        ] {
+            let (Value::Map(fields), _) = debug_value::parse(&print, &|_| None) else {
+                panic!("a map: {print}");
+            };
+            let found: Vec<&str> = fields.iter().map(|(key, _)| key.as_str()).collect();
+            assert_eq!(found, keys.split(' ').collect::<Vec<_>>());
+        }
     }
 }

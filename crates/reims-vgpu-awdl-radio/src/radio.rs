@@ -1,0 +1,496 @@
+//! The radio while a guest has it, or while a card is tried: the two interfaces beside the host's
+//! connection, and the nodes the card knows for them.
+
+use std::io;
+
+use reims_vgpu_awdl::Address;
+
+use crate::card::{Card, Interface, STATION, keeps};
+use crate::flights::{Flight, Flights};
+use crate::gate::{self, Often};
+use crate::kernel::{self, Wifi};
+use crate::near::Near;
+use crate::pace::{Frame, Pace};
+use crate::packet::Packets;
+use crate::radiotap::Got;
+use crate::stamp::Stamp;
+
+/// The most nodes the card knows for the guest at once, the most a guest's end keeps.
+const MOST_KNOWN: usize = 16;
+/// How many frames in a row a node may leave without an acknowledgement before it counts as not
+/// there, as the card sends each of them many times over.
+const MISSES: u8 = 6;
+/// The most frames the card has for a node at once, where their outcomes come soon, and where they
+/// come late: a card may keep what it has for seconds, and goes on with it although the guest has
+/// long given it up.
+const MANY: usize = 8;
+const FEW: usize = 2;
+/// How long an outcome may take, in microseconds, before it is late. They come within a few
+/// thousand from a card that sends at once.
+const LATE: u64 = 100_000;
+/// How often such a node gets a frame still, in microseconds.
+const ASKS: u64 = 200_000;
+/// How often the card is told of a new node, in microseconds, and of how many at once: each has it
+/// do something, and a guest could name another with each frame.
+const NEW: u64 = 50_000;
+const NEW_AT_ONCE: u64 = 16;
+/// How long the host's connection may be away, in microseconds, before the card is asked whether
+/// it still works. One that moves to another access point is back before.
+const AWAY: u64 = 5_000_000;
+
+/// How soon after the interfaces were made, in microseconds, a connection that goes away went
+/// because of them.
+const EARLY: u64 = 20_000_000;
+
+/// A node the card knows for the guest.
+struct Known {
+    address: Address,
+    place: u16,
+    used: u64,
+    /// How many frames in a row it didn't acknowledge.
+    misses: u8,
+    /// Whether the last outcome of a frame for it came late, or none has come yet.
+    late: bool,
+    /// When it last got one although it didn't.
+    asked: u64,
+}
+
+impl Known {
+    /// One the card is just told of. Until it acknowledges a frame it counts as nearly not there:
+    /// anyone near can say that there are many.
+    fn new(address: Address, place: u16, now: u64) -> Known {
+        Known {
+            address,
+            place,
+            used: now,
+            misses: MISSES.saturating_sub(1),
+            late: true,
+            asked: now,
+        }
+    }
+
+    /// Whether it is to get a frame at `now`.
+    fn answers(&mut self, now: u64) -> bool {
+        if self.misses < MISSES {
+            return true;
+        }
+        let asks = now.saturating_sub(self.asked) >= ASKS;
+        if asks {
+            self.asked = now;
+        }
+        asks
+    }
+
+    /// It acknowledged a frame, or didn't.
+    fn outcome(&mut self, heard: bool) {
+        self.misses = if heard {
+            0
+        } else {
+            self.misses.saturating_add(1)
+        };
+    }
+
+    /// It was heard: it is there, and gets one more frame at least.
+    fn heard(&mut self) {
+        self.misses = self.misses.min(MISSES.saturating_sub(1));
+    }
+}
+
+/// Whether the card may have one more frame for `to`.
+fn takes(flights: &Flights, known: &[Known], to: Address) -> bool {
+    let late = known.iter().any(|k| k.address == to && k.late);
+    flights.room() && flights.of(to) < if late { FEW } else { MANY }
+}
+
+/// Why a radio doesn't stand any more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fell {
+    /// The kernel doesn't say how its Wi-Fi is.
+    Unknown,
+    /// The card, or someone, stopped it.
+    Stopped,
+    /// The host's own connection needs its channel.
+    Channel,
+    /// The host's own connection is gone.
+    Connection,
+}
+
+impl std::fmt::Display for Fell {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Fell::Unknown => "the kernel doesn't say how its Wi-Fi is",
+            Fell::Stopped => "the card stopped it",
+            Fell::Channel => "the host's own connection needs its channel",
+            Fell::Connection => "the host's own connection is gone",
+        })
+    }
+}
+
+/// A place for the link on a card, as its connection is now.
+pub struct Place {
+    /// The socket that the interfaces will belong to.
+    pub wifi: Wifi,
+    /// The card.
+    pub card: Card,
+    /// What it has.
+    pub there: Vec<Interface>,
+    /// The channel's number.
+    pub channel: u8,
+    /// Its frequency.
+    pub mhz: u32,
+}
+
+/// The radio. The two interfaces go with `wifi`, which made them.
+pub struct Radio {
+    wifi: Wifi,
+    card: Card,
+    mhz: u32,
+    owner: u32,
+    listener: u32,
+    /// The guest's address, which both have.
+    pub address: Address,
+    known: Vec<Known>,
+    new: Often,
+    /// The addresses that are no node's of the link's: the host's own, and those of the access
+    /// points in reach, the one it is connected to among them.
+    others: Vec<Address>,
+    /// The nodes heard of late.
+    pub near: Near,
+    /// The frames the card has.
+    pub flights: Flights,
+    /// When its frames go.
+    pub pace: Pace,
+    /// The card's clock against the service's.
+    pub stamp: Stamp,
+    /// When it was made.
+    since: u64,
+    /// When it was last looked after.
+    pub looked: u64,
+    /// Whether the host had a connection on the card.
+    connected: bool,
+    /// Since when that is gone.
+    away: Option<u64>,
+}
+
+impl Radio {
+    /// Makes the two interfaces at `address` in the place given.
+    ///
+    /// # Errors
+    /// The kernel's. Nothing is left then.
+    pub fn make(place: Place, address: Address, packets: &Packets, now: u64) -> io::Result<Radio> {
+        let Place {
+            mut wifi,
+            card,
+            there,
+            channel,
+            mhz,
+        } = place;
+        // On an error `wifi` goes, and what it made with it.
+        let owner = wifi.group_owner(card.number, address, channel, mhz)?;
+        let listener = wifi.listener(card.number, address)?;
+        packets.bind(listener)?;
+        Ok(Radio {
+            connected: connected(&card, &there),
+            wifi,
+            card,
+            mhz,
+            owner,
+            listener,
+            address,
+            known: Vec::new(),
+            new: Often::new(NEW, NEW_AT_ONCE),
+            others: Vec::new(),
+            near: Near::default(),
+            flights: Flights::default(),
+            pace: Pace::default(),
+            stamp: Stamp::default(),
+            since: now,
+            looked: now,
+            away: None,
+        })
+    }
+
+    /// Has the card know the node at `to`, the one not used for the longest making room where the
+    /// guest or the card has no more.
+    ///
+    /// # Errors
+    /// The kernel's.
+    pub fn know(&mut self, to: Address, now: u64) -> io::Result<()> {
+        if let Some(known) = self.known.iter_mut().find(|k| k.address == to) {
+            known.used = now;
+            return Ok(());
+        }
+        if !self.new.may(now) {
+            return Err(io::Error::other("they are too many in too short a time"));
+        }
+        if self.known.len() >= MOST_KNOWN {
+            self.forget_one()?;
+        }
+        let mut place = self.free();
+        // Each driver has its own error for a card that knows as many as it can.
+        if let Err(e) = self.wifi.know(self.owner, to, place) {
+            if !self.forget_one()? {
+                return Err(e);
+            }
+            place = self.free();
+            self.wifi.know(self.owner, to, place)?;
+        }
+        self.known.push(Known::new(to, place, now));
+        Ok(())
+    }
+
+    /// Whether a frame for the node at `to` may go at `now`: not where it left the last ones
+    /// without an acknowledgement, but for one now and then.
+    pub fn answers(&mut self, to: Address, now: u64) -> bool {
+        let mut known = self.known.iter_mut();
+        let known = known.find(|k| k.address == to);
+        known.is_none_or(|k| k.answers(now))
+    }
+
+    /// A frame of the link's came from the node at `from`.
+    pub fn heard(&mut self, from: Address) {
+        let known = self.known.iter_mut().find(|k| k.address == from);
+        known.into_iter().for_each(Known::heard);
+    }
+
+    /// The frame that came back with the outcome `got`, which is paid for as it was sent.
+    pub fn outcome(&mut self, got: &Got<'_>, now: u64) -> Option<Flight> {
+        let flight = self.flights.back(got.frame)?;
+        self.settle(&flight, Some(got), now);
+        Some(flight)
+    }
+
+    /// Whether the card may have one more frame for the node at `to`.
+    pub fn takes(&self, to: Address) -> bool {
+        takes(&self.flights, &self.known, to)
+    }
+
+    /// The next of the guest's frames that waited, where its turn is now, and whether it may still
+    /// go.
+    pub fn next(&mut self, now: u64) -> Option<(Frame, bool)> {
+        let (flights, known) = (&self.flights, &self.known);
+        self.pace.next(|f| takes(flights, known, f.to()), now)
+    }
+
+    /// How long until that, in microseconds.
+    pub fn wait(&self, now: u64) -> Option<u64> {
+        self.pace.wait(|f| self.takes(f.to()), now)
+    }
+
+    /// Lets go of the frames the card never said anything of. They are paid for as ones no node
+    /// heard, and the card forgets their nodes, and with them what the kernel still keeps for one
+    /// that is said to sleep.
+    pub fn count_the_lost(&mut self, now: u64) {
+        while let Some(flight) = self.flights.lost(now) {
+            self.settle(&flight, None, now);
+            let to = flight.to();
+            if let Some(at) = self.known.iter().position(|k| k.address == to) {
+                self.known.swap_remove(at);
+                if let Err(e) = self.wifi.forget(self.owner, to) {
+                    log::warn!("a node is not forgotten: {e}");
+                }
+            }
+        }
+    }
+
+    fn settle(&mut self, flight: &Flight, got: Option<&Got<'_>>, now: u64) {
+        let (len, to) = (flight.frame.len(), flight.to());
+        let heard = got.and_then(|g| g.sent) == Some(true);
+        let (rate, retries) = got.map_or((None, None), |g| (g.rate, g.retries));
+        let kept = gate::kept(len, rate, retries, heard);
+        self.pace.share.settle(gate::airtime(len), kept, now);
+        let known = self.known.iter_mut().find(|k| k.address == to);
+        known.into_iter().for_each(|k| {
+            k.outcome(heard);
+            k.late = now.saturating_sub(flight.since) >= LATE;
+        });
+    }
+
+    /// Finds out whose addresses are no node's.
+    pub fn look_around(&mut self) {
+        match self.wifi.networks() {
+            Ok(networks) => self.others = [networks, kernel::addresses(false)].concat(),
+            Err(e) => log::warn!("the networks in reach are not known: {e}"),
+        }
+    }
+
+    /// Whether an address may be a node's of the link's.
+    pub fn is_node(&self, address: Address) -> bool {
+        !self.others.contains(&address)
+    }
+
+    /// The first number no node has.
+    fn free(&self) -> u16 {
+        let free = (1..).find(|place| self.known.iter().all(|k| k.place != *place));
+        free.unwrap_or(1)
+    }
+
+    /// Has the card forget the node not used for the longest, and says whether there was one.
+    fn forget_one(&mut self) -> io::Result<bool> {
+        let nodes = self.known.iter().enumerate();
+        let Some((n, _)) = nodes.min_by_key(|(_, k)| k.used) else {
+            return Ok(false);
+        };
+        let oldest = self.known.swap_remove(n);
+        self.wifi.forget(self.owner, oldest.address)?;
+        Ok(true)
+    }
+
+    /// Whether both interfaces are there and the group owner is on its channel, which the host's
+    /// connection leaves it.
+    ///
+    /// # Errors
+    /// What is not so.
+    pub fn stands(&mut self, now: u64) -> Result<(), Fell> {
+        let Ok(there) = self.wifi.interfaces() else {
+            return Err(Fell::Unknown);
+        };
+        let is = |index: u32| there.iter().find(|i| i.index == Some(index));
+        if is(self.listener).is_none() || is(self.owner).is_none_or(|i| !i.on.contains(&self.mhz)) {
+            return Err(Fell::Stopped);
+        }
+        if !keeps(&self.card, &there, self.mhz) {
+            return Err(Fell::Channel);
+        }
+        if connected(&self.card, &there) {
+            (self.connected, self.away) = (true, None);
+        } else if self.connected && now.saturating_sub(*self.away.get_or_insert(now)) >= AWAY {
+            return Err(Fell::Connection);
+        }
+        Ok(())
+    }
+
+    /// Whether the host's connection went away because of the interfaces, None where none went and
+    /// it is too soon to say.
+    pub fn cost_the_connection(&self, now: u64) -> Option<bool> {
+        match self.away {
+            Some(away) => Some(away.saturating_sub(self.since) < EARLY),
+            None => (now.saturating_sub(self.since) >= EARLY).then_some(false),
+        }
+    }
+
+    /// Deletes both interfaces, the listener first. The kernel does so too as `wifi` goes. The card
+    /// is to forget the nodes before that: with a node goes what still waits for it, which a card
+    /// else goes on sending for seconds.
+    pub fn end(mut self) {
+        while let Ok(true) = self.forget_one() {}
+        for index in [self.listener, self.owner] {
+            if let Err(e) = self.wifi.delete(index)
+                && e.raw_os_error() != Some(libc::ENODEV)
+            {
+                log::warn!("an interface is left to the kernel to delete: {e}");
+            }
+        }
+    }
+}
+
+/// An address of no device's.
+///
+/// # Errors
+/// The kernel's.
+pub fn random() -> io::Result<Address> {
+    let mut b = [0_u8; 6];
+    // SAFETY: the buffer is live and of the length given.
+    let got = unsafe { libc::getrandom(b.as_mut_ptr().cast(), b.len(), 0) };
+    if usize::try_from(got) != Ok(b.len()) {
+        return Err(io::Error::last_os_error());
+    }
+    let [first, ..] = &mut b;
+    *first = *first & 0xfc | 2;
+    Ok(Address(b))
+}
+
+/// Whether the host has a connection on `card`.
+pub fn connected(card: &Card, there: &[Interface]) -> bool {
+    (there.iter()).any(|i| i.card == card.number && i.kind == STATION && !i.on.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_card_has_few_frames_for_a_node_and_fewer_for_a_slow_one() {
+        let (one, two) = (Address([2, 0, 0, 0, 0, 1]), Address([2, 0, 0, 0, 0, 2]));
+        let mut known = vec![Known {
+            address: one,
+            place: 1,
+            used: 0,
+            misses: 0,
+            late: false,
+            asked: 0,
+        }];
+        let mut flights = Flights::default();
+        let frame = |to: Address| [&[0x08, 0, 0, 0][..], &to.0, &[0; 30]].concat();
+        for n in 0..MANY {
+            assert!(takes(&flights, &known, one), "{n}");
+            flights.add(None, frame(one), 0);
+        }
+        assert!(!takes(&flights, &known, one));
+        assert!(takes(&flights, &known, two));
+        for _ in 0..MANY - FEW {
+            flights.back(&frame(one));
+        }
+        assert!(takes(&flights, &known, one));
+        known[0].late = true;
+        assert!(!takes(&flights, &known, one));
+        flights.back(&frame(one));
+        assert!(takes(&flights, &known, one));
+    }
+
+    #[test]
+    fn a_new_node_gets_one_frame_and_then_few_until_it_acknowledges_one() {
+        let (address, now) = (Address([2, 0, 0, 0, 0, 1]), 5_000_000);
+        let mut node = Known::new(address, 1, now);
+        let mut flights = Flights::default();
+        let frame = [&[0x08, 0, 0, 0][..], &address.0, &[0; 30]].concat();
+        for _ in 0..FEW {
+            assert!(takes(&flights, std::slice::from_ref(&node), address));
+            flights.add(None, frame.clone(), now);
+        }
+        assert!(!takes(&flights, std::slice::from_ref(&node), address));
+        assert!(node.answers(now));
+        node.outcome(false);
+        assert!(!node.answers(now + ASKS - 1));
+        assert!(node.answers(now + ASKS) && !node.answers(now + ASKS + 1));
+        node.outcome(true);
+        assert!((0..100).all(|n| node.answers(now + ASKS + n)));
+    }
+
+    #[test]
+    fn a_node_that_is_not_there_gets_few_frames() {
+        let mut node = Known {
+            address: Address([0; 6]),
+            place: 1,
+            used: 0,
+            misses: 0,
+            late: false,
+            asked: 0,
+        };
+        let mut go = |from: u64, heard: bool| {
+            let mut sent = 0;
+            for now in (from..from + 10_000_000).step_by(1_000) {
+                if node.answers(now) {
+                    sent += 1;
+                    node.outcome(heard);
+                }
+            }
+            sent
+        };
+        assert_eq!(go(1_000_000, false), u32::from(MISSES) + 50);
+        // The next that is due finds it, and all go from then on.
+        assert!(go(11_000_000, true) > 9_700);
+        assert_eq!(go(21_000_000, false), u32::from(MISSES) + 50);
+        node.heard();
+        assert!(node.answers(31_000_000), "one for each that is heard of it");
+        node.outcome(false);
+        assert!(!node.answers(31_000_001));
+    }
+
+    #[test]
+    fn a_made_up_address_is_one_a_guest_may_have() {
+        let (a, b) = (random().unwrap(), random().unwrap());
+        assert_ne!(a, b);
+        assert!(crate::gate::is_guests(a, &[]) && crate::gate::is_guests(b, &[]));
+    }
+}

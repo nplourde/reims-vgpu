@@ -2,100 +2,22 @@
 //! in place, each picture written by the GPU into memory registered with
 //! CUDA, as it reads back.
 
-use std::alloc::Layout;
-use std::ptr::NonNull;
 use std::sync::Arc;
 
+use crate::codec::encode::Profile;
 use crate::core::device_memory::{DeviceMemory, HostView, MemoryIdentity, MemoryLife};
 use crate::core::runtime::Runtime;
 use crate::core::surfaces::SurfaceError;
+use crate::core::test_memory::{PAGE, Pages, PagesMemory};
 
 use super::*;
 use crate::nvidia::cuda::GpuSelector;
 use crate::nvidia::nvenc::encoder::tests::{noise, params};
-use crate::nvidia::nvenc::encoder::{EncodeParams, EncodeProfile, NvencEncoder, RawFrame};
+use crate::nvidia::nvenc::encoder::{EncodeParams, NvencEncoder, RawFrame};
 use crate::vaapi::gated::GatedRuntime;
-
-/// The alignment of the test's memory: whole pages on every host's page size.
-const PAGE: usize = 64 << 10;
 
 /// What the GPU's writes must leave as it was: the bytes past each row.
 const UNTOUCHED: u8 = 0xee;
-
-/// Whole pages of host memory, as a device's view of a surface's pages.
-struct Pages {
-    first: NonNull<u8>,
-    len: usize,
-}
-
-// SAFETY: the memory is the test's own allocation, which any thread may
-// reach; the test reads it only once the GPU's writes into it are done.
-unsafe impl Send for Pages {}
-// SAFETY: as above.
-unsafe impl Sync for Pages {}
-
-impl Pages {
-    fn layout(len: usize) -> Layout {
-        Layout::from_size_align(len, PAGE).expect("a layout")
-    }
-
-    fn new(len: usize) -> Arc<Self> {
-        // SAFETY: the layout's size is not zero.
-        let at = unsafe { std::alloc::alloc(Self::layout(len)) };
-        Arc::new(Self {
-            first: NonNull::new(at).expect("the test's memory"),
-            len,
-        })
-    }
-
-    /// Sets every byte to `byte`, with no write of the GPU's in flight.
-    fn fill(&self, byte: u8) {
-        // SAFETY: `len` bytes allocated from `first`, which nothing borrows
-        // and the GPU does not write meanwhile.
-        unsafe { std::ptr::write_bytes(self.first.as_ptr(), byte, self.len) };
-    }
-
-    /// Its bytes, which nothing writes while they are borrowed: the GPU's
-    /// writes are done when `write_into` returns.
-    fn bytes(&self) -> &[u8] {
-        // SAFETY: `len` bytes allocated from `first`, initialised by `fill`
-        // first, with no write in flight while borrowed.
-        unsafe { std::slice::from_raw_parts(self.first.as_ptr(), self.len) }
-    }
-}
-
-impl Drop for Pages {
-    fn drop(&mut self) {
-        // SAFETY: allocated by `new` with this layout, freed once, after
-        // the registration that held the view went.
-        unsafe { std::alloc::dealloc(self.first.as_ptr(), Self::layout(self.len)) };
-    }
-}
-
-/// The pages as a device takes them: their identity lives as long as this.
-struct PagesMemory {
-    life: MemoryLife,
-    pages: Arc<Pages>,
-}
-
-impl DeviceMemory for PagesMemory {
-    fn identity(&self) -> MemoryIdentity {
-        self.life.identity()
-    }
-
-    fn length(&self) -> usize {
-        self.pages.len
-    }
-
-    fn host_view(&self) -> Result<HostView, SurfaceError> {
-        Ok(HostView {
-            first: self.pages.first,
-            size: self.pages.len,
-            offset: 0,
-            hold: Box::new(Arc::clone(&self.pages)),
-        })
-    }
-}
 
 /// A mapping of the pages, `len` bytes from their first, under an identity
 /// the test chooses: two of one identity and two lengths are a region's
@@ -140,13 +62,12 @@ fn access_units_decode_in_place_and_land_by_the_gpu_as_they_read_back() {
     let chroma_at = pitch * rows;
     let len = (chroma_at + pitch * rows / 2).next_multiple_of(PAGE);
     for (profile, codec) in [
-        (EncodeProfile::H264High, AnnexBCodec::H264),
-        (EncodeProfile::HevcMain, AnnexBCodec::Hevc),
+        (Profile::H264High, AnnexBCodec::H264),
+        (Profile::HevcMain, AnnexBCodec::Hevc),
     ] {
         let params = EncodeParams {
             width,
             height,
-            b_frames: 0,
             coding_order: false,
             ..params(profile)
         };
@@ -159,59 +80,54 @@ fn access_units_decode_in_place_and_land_by_the_gpu_as_they_read_back() {
             life: MemoryLife::new(),
             pages: Pages::new(len),
         };
-        let mut pictures = 0;
         for n in 0..8 {
             let (luma, chroma, row) = noise(&params, n);
-            let packets = encoder
+            let packet = encoder
                 .encode(&RawFrame {
                     luma: (&luma, row),
                     chroma: (&chroma, row),
                     index: n,
                     force_idr: n == 0,
                 })
-                .expect("a frame NVENC takes");
-            for packet in packets {
-                let packet = packet.expect("a packet");
-                let picture = (decoder.decode(&packet.data))
-                    .expect("a decode")
-                    .expect("a picture");
-                memory.pages.fill(UNTOUCHED);
-                let plane = |offset, rows| MemoryPlane {
-                    memory: &memory,
-                    offset,
-                    bytes_per_row: pitch,
-                    row_bytes: 1920,
-                    rows,
-                };
-                // SAFETY: the planes lie apart in the test's memory, which
-                // nothing else writes until the call returns.
-                let written = unsafe {
-                    picture.write_into(
-                        (width, height),
-                        plane(0, height),
-                        plane(chroma_at, height / 2),
-                        Box::new(()),
-                    )
-                };
-                written.expect("the decode").expect("the GPU's write");
-                let read = picture.read_back((width, height)).expect("a read back");
-                let bytes = memory.pages.bytes();
-                for (read, at) in read.planes().iter().zip([0, chroma_at]) {
-                    assert_eq!(read.bytes_per_row, 1920);
-                    for row in 0..usize::try_from(read.rows).expect("rows") {
-                        let written = &bytes[at + row * pitch..][..pitch];
-                        assert_eq!(
-                            &written[..1920],
-                            &read.bytes[row * 1920..][..1920],
-                            "{codec:?} picture {n}, row {row} of the plane at {at}"
-                        );
-                        assert!(written[1920..].iter().all(|&b| b == UNTOUCHED));
-                    }
+                .expect("a frame NVENC takes")
+                .expect("a packet");
+            let picture = (decoder.decode(&packet.data))
+                .expect("a decode")
+                .expect("a picture");
+            memory.pages.fill(UNTOUCHED);
+            let plane = |offset, rows| MemoryPlane {
+                memory: &memory,
+                offset,
+                bytes_per_row: pitch,
+                row_bytes: 1920,
+                rows,
+            };
+            // SAFETY: the planes lie apart in the test's memory, which
+            // nothing else writes until the call returns.
+            let written = unsafe {
+                picture.write_into(
+                    (width, height),
+                    plane(0, height),
+                    plane(chroma_at, height / 2),
+                    Box::new(()),
+                )
+            };
+            written.expect("the decode").expect("the GPU's write");
+            let read = picture.read_back((width, height)).expect("a read back");
+            let bytes = memory.pages.bytes();
+            for (read, at) in read.planes().iter().zip([0, chroma_at]) {
+                assert_eq!(read.bytes_per_row, 1920);
+                for row in 0..usize::try_from(read.rows).expect("rows") {
+                    let written = &bytes[at + row * pitch..][..pitch];
+                    assert_eq!(
+                        &written[..1920],
+                        &read.bytes[row * 1920..][..1920],
+                        "{codec:?} picture {n}, row {row} of the plane at {at}"
+                    );
+                    assert!(written[1920..].iter().all(|&b| b == UNTOUCHED));
                 }
-                pictures += 1;
             }
         }
-        assert_eq!(pictures, 8);
         assert_eq!(
             decoder.bitstreams(),
             Bitstreams {
@@ -240,9 +156,8 @@ fn a_plane_past_its_registration_is_never_copied() {
     let params = EncodeParams {
         width,
         height,
-        b_frames: 0,
         coding_order: false,
-        ..params(EncodeProfile::H264High)
+        ..params(Profile::H264High)
     };
     let mut encoder = NvencEncoder::new(Arc::clone(&gpu), &params).expect("an NVENC session");
     let mut decoder = AnnexBDecoder::new(&gpu, AnnexBCodec::H264, &runtime);
@@ -261,47 +176,42 @@ fn a_plane_past_its_registration_is_never_copied() {
     let kept = crate::nvidia::zero_copy::registered(&gpu, &first);
     assert_eq!(kept.expect("a registration").pinned(), chroma_at);
     let (luma, chroma, row) = noise(&params, 0);
-    let packets = encoder
+    let packet = encoder
         .encode(&RawFrame {
             luma: (&luma, row),
             chroma: (&chroma, row),
             index: 0,
             force_idr: true,
         })
-        .expect("a frame NVENC takes");
-    let mut pictures = 0;
-    for packet in packets {
-        let packet = packet.expect("a packet");
-        let picture = (decoder.decode(&packet.data))
-            .expect("a decode")
-            .expect("a picture");
-        pages.fill(UNTOUCHED);
-        let plane = |offset, rows| MemoryPlane {
-            memory: &grown,
-            offset,
-            bytes_per_row: pitch,
-            row_bytes: 1920,
-            rows,
-        };
-        // SAFETY: the planes lie apart in the test's memory, which nothing
-        // else writes until the call returns.
-        let written = unsafe {
-            picture.write_into(
-                (width, height),
-                plane(0, height),
-                plane(chroma_at, height / 2),
-                Box::new(()),
-            )
-        };
-        let unwritten = written.expect("the decode").expect_err("a refusal");
-        assert!(unwritten.past_registration, "{unwritten}");
-        assert!(
-            pages.bytes().iter().all(|&b| b == UNTOUCHED),
-            "every byte as it was"
-        );
-        pictures += 1;
-    }
-    assert_eq!(pictures, 1);
+        .expect("a frame NVENC takes")
+        .expect("a packet");
+    let picture = (decoder.decode(&packet.data))
+        .expect("a decode")
+        .expect("a picture");
+    pages.fill(UNTOUCHED);
+    let plane = |offset, rows| MemoryPlane {
+        memory: &grown,
+        offset,
+        bytes_per_row: pitch,
+        row_bytes: 1920,
+        rows,
+    };
+    // SAFETY: the planes lie apart in the test's memory, which nothing
+    // else writes until the call returns.
+    let written = unsafe {
+        picture.write_into(
+            (width, height),
+            plane(0, height),
+            plane(chroma_at, height / 2),
+            Box::new(()),
+        )
+    };
+    let unwritten = written.expect("the decode").expect_err("a refusal");
+    assert!(unwritten.past_registration, "{unwritten}");
+    assert!(
+        pages.bytes().iter().all(|&b| b == UNTOUCHED),
+        "every byte as it was"
+    );
 }
 
 /// An H.264 and an HEVC stream of NVENC's started at a P picture, as a session started or a seek
@@ -314,13 +224,12 @@ fn a_stream_started_at_a_p_picture_answers_picture_errors_until_its_idr_picture(
     let gpu = Arc::new(Gpu::open(&GpuSelector::First).expect("an NVIDIA GPU"));
     let runtime: Arc<dyn Runtime> = Arc::new(GatedRuntime);
     for (profile, codec) in [
-        (EncodeProfile::H264High, AnnexBCodec::H264),
-        (EncodeProfile::HevcMain, AnnexBCodec::Hevc),
+        (Profile::H264High, AnnexBCodec::H264),
+        (Profile::HevcMain, AnnexBCodec::Hevc),
     ] {
         let params = EncodeParams {
             width: 1920,
             height: 1080,
-            b_frames: 0,
             coding_order: false,
             ..params(profile)
         };
@@ -328,17 +237,16 @@ fn a_stream_started_at_a_p_picture_answers_picture_errors_until_its_idr_picture(
         let mut units = Vec::new();
         for n in 0..8 {
             let (luma, chroma, row) = noise(&params, n);
-            let packets = encoder
+            let packet = encoder
                 .encode(&RawFrame {
                     luma: (&luma, row),
                     chroma: (&chroma, row),
                     index: n,
                     force_idr: n == 0 || n == 5,
                 })
-                .expect("a frame NVENC takes");
-            for packet in packets {
-                units.push(packet.expect("a packet").data);
-            }
+                .expect("a frame NVENC takes")
+                .expect("a packet");
+            units.push(packet.data);
         }
         assert_eq!(units.len(), 8, "{codec:?}");
         let mut decoder = AnnexBDecoder::new(&gpu, codec, &runtime);
@@ -378,13 +286,12 @@ fn a_failed_picture_is_copied_and_decoded_on_from_or_refused() {
     let gpu = Arc::new(Gpu::open(&GpuSelector::First).expect("an NVIDIA GPU"));
     let runtime: Arc<dyn Runtime> = Arc::new(GatedRuntime);
     for (profile, codec) in [
-        (EncodeProfile::H264High, AnnexBCodec::H264),
-        (EncodeProfile::HevcMain, AnnexBCodec::Hevc),
+        (Profile::H264High, AnnexBCodec::H264),
+        (Profile::HevcMain, AnnexBCodec::Hevc),
     ] {
         let params = EncodeParams {
             width: 1920,
             height: 1080,
-            b_frames: 0,
             coding_order: false,
             ..params(profile)
         };
@@ -392,17 +299,16 @@ fn a_failed_picture_is_copied_and_decoded_on_from_or_refused() {
         let mut units = Vec::new();
         for n in 0..8 {
             let (luma, chroma, row) = noise(&params, n);
-            let packets = encoder
+            let packet = encoder
                 .encode(&RawFrame {
                     luma: (&luma, row),
                     chroma: (&chroma, row),
                     index: n,
                     force_idr: n == 0,
                 })
-                .expect("a frame NVENC takes");
-            for packet in packets {
-                units.push(packet.expect("a packet").data);
-            }
+                .expect("a frame NVENC takes")
+                .expect("a packet");
+            units.push(packet.data);
         }
         assert_eq!(units.len(), 8, "{codec:?}");
         // The fourth picture, a P picture, its slice cut to half.
@@ -461,7 +367,7 @@ fn a_failed_picture_is_copied_and_decoded_on_from_or_refused() {
 /// set) is one picture's error, and each picture after it comes out and reads back whole, decoded
 /// on from the last reference's surface standing in for the lost frame (the codec module's
 /// `Accelerator::conceal`), as a Mac's hardware decoder answers the pictures after a damaged one
-/// with no error and an image (held85's damage run, potluck job m3-max-60715). As reims-vgpu's
+/// with no error and an image (held85's damage run, potluck job 60715). As reims-vgpu's
 /// arm makes it, the decoder copies failed pictures.
 #[test]
 #[ignore = "needs an NVIDIA GPU: run on the NVIDIA host"]
@@ -471,25 +377,23 @@ fn the_pictures_after_one_that_does_not_decode_come_out() {
     let params = EncodeParams {
         width: 1920,
         height: 1080,
-        b_frames: 0,
         coding_order: false,
-        ..params(EncodeProfile::H264High)
+        ..params(Profile::H264High)
     };
     let mut encoder = NvencEncoder::new(Arc::clone(&gpu), &params).expect("an NVENC session");
     let mut units = Vec::new();
     for n in 0..8 {
         let (luma, chroma, row) = noise(&params, n);
-        let packets = encoder
+        let packet = encoder
             .encode(&RawFrame {
                 luma: (&luma, row),
                 chroma: (&chroma, row),
                 index: n,
                 force_idr: n == 0,
             })
-            .expect("a frame NVENC takes");
-        for packet in packets {
-            units.push(packet.expect("a packet").data);
-        }
+            .expect("a frame NVENC takes")
+            .expect("a packet");
+        units.push(packet.data);
     }
     assert_eq!(units.len(), 8);
     // The fourth picture, a P picture: its first NAL unit's header, past its start code.
@@ -527,19 +431,16 @@ fn encoded(gpu: &Arc<Gpu>, params: &EncodeParams, frames: u64) -> (Vec<u8>, Vec<
     let mut units = Vec::new();
     for n in 0..frames {
         let (luma, chroma, row) = noise(params, n);
-        let packets = encoder
+        let packet = encoder
             .encode(&RawFrame {
                 luma: (&luma, row),
                 chroma: (&chroma, row),
                 index: n,
                 force_idr: n == 0,
             })
-            .expect("a frame NVENC takes");
-        units.extend(
-            packets
-                .into_iter()
-                .map(|packet| packet.expect("a packet").data),
-        );
+            .expect("a frame NVENC takes")
+            .expect("a packet");
+        units.push(packet.data);
     }
     (encoder.sequence_parameters().to_vec(), units)
 }
@@ -584,18 +485,13 @@ fn a_smaller_stream_on_a_kept_larger_decoder_decodes_as_on_its_own() {
     let gpu = Arc::new(Gpu::open(&GpuSelector::First).expect("an NVIDIA GPU"));
     let runtime: Arc<dyn Runtime> = Arc::new(GatedRuntime);
     for (profile, codec, nvdec) in [
-        (EncodeProfile::H264High, AnnexBCodec::H264, NvdecCodec::H264),
-        (EncodeProfile::HevcMain, AnnexBCodec::Hevc, NvdecCodec::Hevc),
-        (
-            EncodeProfile::HevcMain10,
-            AnnexBCodec::Hevc,
-            NvdecCodec::Hevc,
-        ),
+        (Profile::H264High, AnnexBCodec::H264, NvdecCodec::H264),
+        (Profile::HevcMain, AnnexBCodec::Hevc, NvdecCodec::Hevc),
+        (Profile::HevcMain10, AnnexBCodec::Hevc, NvdecCodec::Hevc),
     ] {
         let sized = |width, height| EncodeParams {
             width,
             height,
-            b_frames: 0,
             coding_order: false,
             ..params(profile)
         };
@@ -609,7 +505,7 @@ fn a_smaller_stream_on_a_kept_larger_decoder_decodes_as_on_its_own() {
         let kept = DecoderSpec {
             codec: nvdec,
             chroma: ChromaFormat::Yuv420,
-            bit_depth: profile.bit_depth(),
+            bit_depth: u32::from(profile.bit_depth()),
             width: 1920,
             height: 1088,
             surfaces: MAX_SURFACES,
@@ -776,18 +672,13 @@ fn a_kept_decoder_short_of_surfaces_is_given_more_and_decodes_as_one_made() {
     let gpu = Arc::new(Gpu::open(&GpuSelector::First).expect("an NVIDIA GPU"));
     let runtime: Arc<dyn Runtime> = Arc::new(GatedRuntime);
     for (profile, codec, nvdec) in [
-        (EncodeProfile::H264High, AnnexBCodec::H264, NvdecCodec::H264),
-        (EncodeProfile::HevcMain, AnnexBCodec::Hevc, NvdecCodec::Hevc),
-        (
-            EncodeProfile::HevcMain10,
-            AnnexBCodec::Hevc,
-            NvdecCodec::Hevc,
-        ),
+        (Profile::H264High, AnnexBCodec::H264, NvdecCodec::H264),
+        (Profile::HevcMain, AnnexBCodec::Hevc, NvdecCodec::Hevc),
+        (Profile::HevcMain10, AnnexBCodec::Hevc, NvdecCodec::Hevc),
     ] {
         let params = EncodeParams {
             width: 400,
             height: 258,
-            b_frames: 0,
             coding_order: false,
             ..params(profile)
         };
@@ -797,7 +688,7 @@ fn a_kept_decoder_short_of_surfaces_is_given_more_and_decodes_as_one_made() {
             decoder.parameter_sets(&sets).expect("the parameter sets");
             held_md5s(&mut decoder, &units)
         };
-        let bit_depth = profile.bit_depth();
+        let bit_depth = u32::from(profile.bit_depth());
         let what = format!("{profile:?}");
         let pictures = held_on_a_kept_decoder_of_2_surfaces(&gpu, nvdec, bit_depth, &held, &what);
         assert!(pictures > 2, "{what}: {pictures} pictures held");
@@ -847,9 +738,8 @@ fn a_decode_reaches_nvdec_while_the_picture_before_it_is_copied() {
     let params = EncodeParams {
         width: 1920,
         height: 1080,
-        b_frames: 0,
         coding_order: false,
-        ..params(EncodeProfile::H264High)
+        ..params(Profile::H264High)
     };
     let (sets, units) = encoded(&gpu, &params, 2);
     let mut decoder = AnnexBDecoder::new(&gpu, AnnexBCodec::H264, &runtime);
@@ -920,9 +810,8 @@ fn a_decoder_maps_one_picture_at_a_time() {
     let params = EncodeParams {
         width: 1920,
         height: 1080,
-        b_frames: 0,
         coding_order: false,
-        ..params(EncodeProfile::H264High)
+        ..params(Profile::H264High)
     };
     let (sets, units) = encoded(&gpu, &params, 2);
     let mut decoder = AnnexBDecoder::new(&gpu, AnnexBCodec::H264, &runtime);

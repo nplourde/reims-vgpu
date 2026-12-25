@@ -9,7 +9,6 @@
 //!   PROFILE        h264-baseline h264-main h264-high hevc-main hevc-main10
 //!   --gpu SEL      a CUDA ordinal, a PCI bus ID, or a DRM node (renderD128)
 //!   --fps N/D      frames a second (30/1)
-//!   --bframes N    B pictures between references (0)
 //!   --gop N        frames from one IDR picture to the next (none: only the
 //!                  first, and those --idr asks for)
 //!   --rc MODE      cqp:I,P,B | cbr:BPS | vbr:AVG,PEAK[,QUALITY] (cqp:24,26,28)
@@ -29,9 +28,9 @@ mod linux {
     use std::process::ExitCode;
     use std::sync::Arc;
 
+    use reims_vgpu_video::codec::encode::{FrameRate, Profile, RateControl};
     use reims_vgpu_video::nvidia::{
-        Bitstream, EncodeParams, EncodeProfile, EncodeRateControl, Gpu, GpuSelector, NvencEncoder,
-        RawFrame, Tuning,
+        EncodeParams, Gpu, GpuSelector, NvencEncoder, Packet, RawFrame, Tuning,
     };
 
     type Failure = Box<dyn std::error::Error>;
@@ -43,7 +42,7 @@ mod linux {
         output: String,
         idr: Vec<u64>,
         frames: Option<u64>,
-        rc_at: Option<(u64, EncodeRateControl)>,
+        rc_at: Option<(u64, RateControl)>,
         sequence_parameters: Option<String>,
     }
 
@@ -60,30 +59,29 @@ mod linux {
         }
     }
 
-    fn parse_rate_control(text: &str) -> Result<EncodeRateControl, Failure> {
+    fn parse_rate_control(text: &str) -> Result<RateControl, Failure> {
         let (mode, values) = text.split_once(':').ok_or("--rc wants MODE:VALUES")?;
         let values: Vec<u32> = values
             .split(',')
             .map(str::parse)
             .collect::<Result<_, _>>()?;
         Ok(match (mode, values.as_slice()) {
-            ("cqp", [intra, predicted, bidirectional]) => EncodeRateControl::ConstantQp {
-                intra: *intra,
-                predicted: *predicted,
-                bidirectional: *bidirectional,
+            ("cqp", [intra, predicted, bidirectional]) => RateControl::ConstantQp {
+                intra: u8::try_from(*intra)?,
+                predicted: u8::try_from(*predicted)?,
+                bidirectional: u8::try_from(*bidirectional)?,
             },
-            ("cbr", [bits]) => EncodeRateControl::ConstantBitRate {
+            ("cbr", [bits]) => RateControl::ConstantBitRate {
                 bits_per_second: *bits,
             },
-            ("vbr", [average, peak]) => EncodeRateControl::VariableBitRate {
+            ("vbr", [average, peak]) => RateControl::VariableBitRate {
                 average_bits_per_second: *average,
                 peak_bits_per_second: *peak,
-                target_quality: None,
             },
-            ("vbr", [average, peak, quality]) => EncodeRateControl::VariableBitRate {
+            ("vbr", [average, peak, quality]) => RateControl::QualityVariableBitRate {
                 average_bits_per_second: *average,
                 peak_bits_per_second: *peak,
-                target_quality: Some(u8::try_from(*quality)?),
+                quality: u8::try_from(*quality)?,
             },
             _ => return Err(format!("no rate control {text}").into()),
         })
@@ -93,11 +91,11 @@ mod linux {
         let mut args = std::env::args().skip(1);
         let mut next = |what: &str| args.next().ok_or_else(|| format!("missing {what}"));
         let profile = match next("PROFILE")?.as_str() {
-            "h264-baseline" => EncodeProfile::H264Baseline,
-            "h264-main" => EncodeProfile::H264Main,
-            "h264-high" => EncodeProfile::H264High,
-            "hevc-main" => EncodeProfile::HevcMain,
-            "hevc-main10" => EncodeProfile::HevcMain10,
+            "h264-baseline" => Profile::H264ConstrainedBaseline,
+            "h264-main" => Profile::H264Main,
+            "h264-high" => Profile::H264High,
+            "hevc-main" => Profile::HevcMain,
+            "hevc-main10" => Profile::HevcMain10,
             other => return Err(format!("no profile {other}").into()),
         };
         let width = next("WIDTH")?.parse()?;
@@ -110,15 +108,14 @@ mod linux {
                 profile,
                 width,
                 height,
-                frame_rate: (30, 1),
-                rate_control: EncodeRateControl::ConstantQp {
+                frame_rate: FrameRate::new(30, 1),
+                rate_control: RateControl::ConstantQp {
                     intra: 24,
                     predicted: 26,
                     bidirectional: 28,
                 },
                 buffer_milliseconds: 1000,
                 gop_length: None,
-                b_frames: 0,
                 coding_order: false,
                 level: None,
                 cabac: None,
@@ -141,9 +138,8 @@ mod linux {
                 "--fps" => {
                     let text = next("--fps")?;
                     let (n, d) = text.split_once('/').ok_or("--fps wants N/D")?;
-                    options.params.frame_rate = (n.parse()?, d.parse()?);
+                    options.params.frame_rate = FrameRate::new(n.parse()?, d.parse()?);
                 }
-                "--bframes" => options.params.b_frames = next("--bframes")?.parse()?,
                 "--gop" => options.params.gop_length = Some(next("--gop")?.parse()?),
                 "--rc" => options.params.rate_control = parse_rate_control(&next("--rc")?)?,
                 "--idr" => {
@@ -174,25 +170,16 @@ mod linux {
         Ok(options)
     }
 
-    /// Writes each packet; the first bitstream that does not read fails the
-    /// run.
-    fn write_packets(
-        out: &mut impl Write,
-        bitstreams: Vec<Bitstream>,
-        written: &mut u64,
-    ) -> Result<(), Failure> {
-        for packet in bitstreams {
-            let packet = packet?;
-            out.write_all(&packet.data)?;
-            println!(
-                "packet frame={} type={:?} bytes={} qp={}",
-                packet.index,
-                packet.picture_type,
-                packet.data.len(),
-                packet.average_qp
-            );
-            *written += 1;
-        }
+    /// Writes `packet`, and prints its line.
+    fn write_packet(out: &mut impl Write, packet: &Packet) -> Result<(), Failure> {
+        out.write_all(&packet.data)?;
+        println!(
+            "packet frame={} type={:?} bytes={} qp={}",
+            packet.index,
+            packet.picture_type,
+            packet.data.len(),
+            packet.average_qp
+        );
         Ok(())
     }
 
@@ -225,7 +212,7 @@ mod linux {
         let mut input = File::open(&options.input)?;
         let mut out = BufWriter::new(File::create(&options.output)?);
         let mut frame = vec![0u8; luma_bytes + chroma_bytes];
-        let (mut index, mut written) = (0u64, 0u64);
+        let mut index = 0u64;
         while options.frames.is_none_or(|limit| index < limit) {
             match input.read_exact(&mut frame) {
                 Ok(()) => {}
@@ -245,17 +232,11 @@ mod linux {
                 index,
                 force_idr: index == 0 || options.idr.contains(&index),
             };
-            let packets = encoder.encode(&raw)?;
-            write_packets(&mut out, packets, &mut written)?;
+            write_packet(&mut out, &encoder.encode(&raw)??)?;
             index += 1;
         }
-        let packets = encoder.flush()?;
-        write_packets(&mut out, packets, &mut written)?;
         out.flush()?;
-        eprintln!("{index} frames in, {written} packets out");
-        if written != index {
-            return Err(format!("{index} frames gave {written} packets").into());
-        }
+        eprintln!("{index} frames encoded");
         Ok(())
     }
 }

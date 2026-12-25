@@ -14,55 +14,48 @@
 //! it changes nothing. The mark changes nothing the guest observes. It is counted, by the act
 //! that noted it ([`ESCAPED_BY`]), with the escaped buffers made over a copy of their pages
 //! ([`ESCAPED_COPIES`]) and the no-copy buffers made, which the escapes are a share of
-//! ([`NO_COPY_BUFFERS`]), in the degradation counts' line (docs/conventions.md), and each act's
+//! ([`NO_COPY_BUFFERS`]), on the counts line (docs/conventions.md), and each act's
 //! first escape is logged at info. A note for an object that is no such buffer is a bad
 //! reference, and one for an object whose create the host refused is dropped, as any naming of
 //! one is ([`super::refused`]).
 //!
-//! Where the process records its platform's calls (`REIMS_VGPU_RECORD`), the first note is also
-//! a record on the buffer, `m2v.bufferEscaped` `[act]`, queued at the note
-//! ([`recorder::buffer_escaped`]): the stream holds it after the memory writes of each command
-//! buffer committed before it and before those of each committed after. A replay player stops
-//! there, typed, where a later write holds an address in the buffer. A later note, a note for a
-//! refused create and a bad reference write none. The rt platform's buffers, whose `gpuAddress`
-//! rt answers at their make, take their record at their make, of act 0, a read of the address
-//! (the recorder's `MADE_ESCAPE_KIND`), so a note of one writes none.
+//! A note writes nothing into a recording (`REIMS_VGPU_RECORD`). rt answers each buffer's
+//! `gpuAddress` at its make, so the recorder puts the buffer's one escape record there,
+//! `m2v.bufferEscaped` `[0]`, a read of the address (its `MADE_ESCAPE_KIND`): a replay player
+//! stops, typed, where a later write holds an address in the buffer.
 //!
 //! An escaped buffer over a copy of its pages is one the GPU may read through memory, with no
-//! binding naming it, after the guest's CPU changed its pages. Metal requires a function's reach
-//! of a buffer through memory to be made resident by its encoder (`useResource:usage:`), which
-//! names it as a use, and the Vulkan platform's runtime brings every copy a command buffer's uses
-//! name up to date at its commit, and every copy where its work may reach memory no use names
-//! (metal2vulkan's `command_buffer/mod.rs`, "Every byte the CPU changed in the pages of a copied
-//! host buffer"). A platform that keeps copies of its own and syncs a copy only for the command
-//! buffers that use it (the rt platform's `copied`) answers each object's copy
-//! (`Buffer::escaped_copy`): the first note puts the buffer's copy on its context's escaped
-//! copies ([`Context::escapes`]), and a heap over a copy, whose address is the guest's own pick
-//! and which no note names, is put on at its make; each takes its copy off at its drop
-//! ([`Listed`]). Each command buffer of the context is handed them at its begin, before any
-//! encoder (`CommandBuffer::reaches_escaped`), and each of its commits, and of its parts, brings
-//! up to date every copy they hold then, as for a use: so a command buffer that reaches an escaped
-//! copy through its address alone reads the CPU's writes made before its commit, and its writes
-//! there reach the pages at its completion. The decoder also keeps each process's count of its
-//! live escaped buffers over a copy of their read-only pages ([`Context::escaped_copies`]), and
-//! counts each command buffer begun of a process that holds one ([`ESCAPED_COPY_COMMITS`]), the
-//! first logged at info. The tests pin the copy in of such a copy.
+//! binding naming it, after the guest's CPU changed its pages. Metal requires a function's reach of
+//! a buffer through memory to be made resident by its encoder (`useResource:usage:`), which names
+//! it as a use. A platform that keeps copies of its own and syncs a copy only for the command
+//! buffers that use it (the rt platform's `copied`) answers each buffer's copy
+//! (`Buffer::escaped_copy`): the first note puts the buffer's copy on its context's escaped copies
+//! ([`Context::escapes`]), and the buffer's drop takes it off ([`Listed`]). Each command buffer of
+//! the context is handed them at its begin, before any encoder (`CommandBuffer::reaches_escaped`),
+//! and each of its commits, and of its parts, brings up to date every copy they hold then, as for a
+//! use: so a command buffer that reaches an escaped copy through its address alone reads the CPU's
+//! writes made before its commit, and its writes there reach the pages at its completion. The
+//! decoder also keeps each process's count of its live escaped buffers over a copy of their
+//! read-only pages ([`Context::escaped_copies`]), and counts each command buffer begun of a process
+//! that holds one ([`ESCAPED_COPY_COMMITS`]), the first logged at info. The tests pin the copy in
+//! of such a copy.
 //!
 //! [`Context::escaped_copies`]: super::tables::Context::escaped_copies
 //! [`Context::escapes`]: super::tables::Context::escapes
 
-use std::any::Any;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use reims_vgpu_graphics::wire::RgfxBufferEscaped;
-use reims_vgpu_vulkan::answer::{Counter, count_kind};
-use reims_vgpu_vulkan::core::num::ToU64 as _;
+use reims_vgpu_vulkan::answer::{Counter, count_measure};
 use reims_vgpu_vulkan::core::platform::Platform;
 use reims_vgpu_vulkan::core::platform::command::{EscapedCopies, EscapedCopy};
 use reims_vgpu_vulkan::core::platform::resource::Buffer as _;
-use reims_vgpu_vulkan::recorder;
+use reims_vgpu_vulkan::core::sync::Mutex;
+use reims_vgpu_vulkan::first_time;
 
+use super::refused::Stage;
 use super::tables::Entry;
 use super::{DecodeError, GraphicsDecoder, ObjHandle, context_of, read};
 
@@ -95,10 +88,6 @@ pub(crate) const ESCAPED_COPY_COMMITS: &str = "escaped-copy-commits";
 /// (`reims_vgpu_vulkan::answer::Counter`).
 static ESCAPED_COPY_COMMITS_COUNTER: Counter = Counter::new(ESCAPED_COPY_COMMITS);
 
-/// Whether this process logged a command buffer of [`ESCAPED_COPY_COMMITS`]: the first is
-/// logged, the rest counted.
-static COMMIT_LOGGED: AtomicBool = AtomicBool::new(false);
-
 /// Whether this process logged an escape by each act of [`ESCAPED_BY`], at its index: the first
 /// is logged, the rest counted.
 static LOGGED: [AtomicBool; ESCAPED_BY.len()] =
@@ -116,11 +105,194 @@ pub(crate) enum NoCopy {
     ReadOnlyPages,
 }
 
+/// What a no-copy buffer's address was handed to with no note of the guest's ([`Escape::hand`]):
+/// each a bit of [`Escape::handed`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum HandedTo {
+    /// A kernel that may keep the address of what it is bound.
+    Kernel = 1,
+    /// A draw whose functions may keep the address of what they are bound.
+    Draw = 2,
+    /// A command of an indirect command buffer, whose memory holds the address.
+    Icb = 4,
+    /// The guest itself: it placed the buffer at the address, or asked for a pages buffer's, which it
+    /// keeps.
+    Guest = 8,
+}
+
+/// The most pipelines whose answers a buffer waits to ask for ([`Handed::bound`]): one past them
+/// asks the oldest's.
+const MOST_ASKED: usize = 256;
+
+/// What a no-copy buffer's address was ever handed to. A handle: its clones are the same buffer's.
+///
+/// A shader handed the address of a buffer it is bound holds it past its run only where it keeps
+/// it, which its code tells (`kept_addresses`, the platform's pipelines'). The answer takes a look
+/// at the code, and only a save needs it: a bind notes the pipeline and the slot, and the pipelines
+/// are asked as a save looks at the buffer ([`Handed::ask`]). The buffer holds each such pipeline
+/// until then, as the guest may let go of it.
+#[derive(Clone, Default)]
+pub(crate) struct Handed(Arc<Kept>);
+
+#[derive(Default)]
+struct Kept {
+    /// What the address was handed to for good, as [`HandedTo`]'s bits.
+    to: AtomicU8,
+    /// The first slot whose function may have kept it.
+    at: OnceLock<KeptAt>,
+    /// The pipelines the buffer was bound with and that are not asked yet, by their numbers, which
+    /// no two of the VM's have, and the function's stage.
+    bound: Mutex<BTreeMap<(u64, Stage), Bound>>,
+}
+
+/// The slots of a pipeline's function a buffer was bound at: a bit each below 32, and the first of
+/// 32 or more, which has no bit.
+struct Bound {
+    pipeline: u64,
+    slots: u32,
+    past: Option<u64>,
+    keeper: Arc<dyn Keeper>,
+}
+
+/// A pipeline whose functions a buffer's address was handed to.
+pub(crate) trait Keeper: Send + Sync {
+    /// The buffer slots, a bit each, whose buffer's address the function of `stage` may keep. It
+    /// may keep one of slot 32 or more only where every bit is set.
+    fn kept_addresses(&self, stage: Stage) -> u32;
+    /// Its functions' names, for a refused save's line.
+    fn functions(&self) -> Vec<String>;
+}
+
+/// The slot whose function may have kept a buffer's address: of `stage`, at `index`, in the
+/// pipeline `pipeline` of the functions `functions`; 0 where a command of an indirect command
+/// buffer may have had it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct KeptAt {
+    pub(crate) stage: Stage,
+    pub(crate) index: u64,
+    pub(crate) pipeline: u64,
+    pub(crate) functions: Vec<String>,
+}
+
+impl Handed {
+    /// The buffer's address was handed to `to`, which holds it.
+    fn hand(&self, to: HandedTo) {
+        let bit = to as u8;
+        if self.0.to.load(Ordering::Relaxed) & bit == 0 {
+            self.0.to.fetch_or(bit, Ordering::Relaxed);
+        }
+    }
+
+    /// The function at `at` may have kept the buffer's address: handed to a kernel or a draw, by
+    /// the stage, whose other pipelines need no asking then, and the first such slot kept, for a
+    /// refused save's line.
+    pub(crate) fn kept(&self, at: KeptAt) {
+        let to = handed_to(at.stage);
+        self.hand(to);
+        let _ = self.0.at.set(at);
+        let asked = {
+            let mut bound = self.0.bound.lock();
+            let all = std::mem::take(&mut *bound);
+            let (asked, rest): (BTreeMap<_, _>, BTreeMap<_, _>) =
+                (all.into_iter()).partition(|((_, stage), _)| handed_to(*stage) == to);
+            *bound = rest;
+            asked
+        };
+        drop(asked);
+    }
+
+    /// The buffer is bound at slot `index` of `stage` with the pipeline `pipeline`, of the VM's
+    /// number `number` for it: noted, for [`Self::ask`], with what `keeper` makes where it is the
+    /// first such bind.
+    pub(crate) fn bound(
+        &self,
+        (stage, index): (Stage, u64),
+        (pipeline, number): (u64, u64),
+        keeper: impl FnOnce() -> Arc<dyn Keeper>,
+    ) {
+        let slot = u32::try_from(index).ok().and_then(|i| 1u32.checked_shl(i));
+        let past = slot.is_none().then_some(index);
+        let slots = slot.unwrap_or(0);
+        let oldest = {
+            let mut bound = self.0.bound.lock();
+            if let Some(noted) = bound.get_mut(&(number, stage)) {
+                noted.slots |= slots;
+                noted.past = noted.past.or(past);
+                return;
+            }
+            let oldest = (bound.len() >= MOST_ASKED)
+                .then(|| bound.pop_first())
+                .flatten();
+            let noted = Bound {
+                pipeline,
+                slots,
+                past,
+                keeper: keeper(),
+            };
+            bound.insert((number, stage), noted);
+            oldest
+        };
+        if let Some(((_, stage), bound)) = oldest {
+            self.ask_one(stage, &bound);
+        }
+    }
+
+    /// Asks each pipeline the buffer was bound with, and not asked since, whether its function may
+    /// have kept the buffer's address ([`Self::kept`]), and lets go of it.
+    fn ask(&self) {
+        let all = std::mem::take(&mut *self.0.bound.lock());
+        for ((_, stage), bound) in &all {
+            self.ask_one(*stage, bound);
+        }
+    }
+
+    /// [`Self::ask`] of the pipeline of `bound`, bound for its function of `stage`.
+    fn ask_one(&self, stage: Stage, bound: &Bound) {
+        if self.to(handed_to(stage)) {
+            return;
+        }
+        let may_keep = bound.keeper.kept_addresses(stage);
+        let kept = bound.slots & may_keep;
+        let index = if kept != 0 {
+            Some(kept.trailing_zeros().into())
+        } else {
+            bound.past.filter(|_| may_keep == u32::MAX)
+        };
+        if let Some(index) = index {
+            self.kept(KeptAt {
+                stage,
+                index,
+                pipeline: bound.pipeline,
+                functions: bound.keeper.functions(),
+            });
+        }
+    }
+
+    /// Whether the buffer's address was ever handed to `to` for good, the pipelines not asked yet
+    /// aside.
+    fn to(&self, to: HandedTo) -> bool {
+        self.0.to.load(Ordering::Relaxed) & to as u8 != 0
+    }
+}
+
+/// What a buffer slot of `stage` hands an address to.
+pub(crate) fn handed_to(stage: Stage) -> HandedTo {
+    if stage == Stage::Kernel {
+        HandedTo::Kernel
+    } else {
+        HandedTo::Draw
+    }
+}
+
 /// A no-copy buffer's escape: what it lies over, and whether the guest noted that its identity
 /// escaped. Set once, never cleared.
 pub(crate) struct Escape {
     over: NoCopy,
     escaped: AtomicBool,
+    /// What it was ever handed to ([`Escape::hand`]): a shader may have stored the address it was
+    /// given, and an indirect command buffer holds it, which no note tells.
+    handed: Handed,
     /// Where it lies over a copy of its pages and escaped, its context's count of such buffers
     /// ([`super::tables::Context::escaped_copies`]), which it added itself to at its first note
     /// and leaves at its drop.
@@ -131,15 +303,15 @@ pub(crate) struct Escape {
 }
 
 /// A copy the platform keeps on its process's escaped copies ([`EscapedCopies`]) for the life of
-/// an object over it that escaped: put on at the escape, taken off at the drop.
-pub(crate) struct Listed {
+/// a buffer over it that escaped: put on at the escape, taken off at the drop.
+struct Listed {
     escapes: EscapedCopies,
     copy: EscapedCopy,
 }
 
 impl Listed {
-    /// `copy` put on `escapes` for an object over it that escaped.
-    pub(crate) fn new(escapes: &EscapedCopies, copy: EscapedCopy) -> Self {
+    /// `copy` put on `escapes` for a buffer over it that escaped.
+    fn new(escapes: &EscapedCopies, copy: EscapedCopy) -> Self {
         escapes.add(&copy);
         Listed {
             escapes: escapes.clone(),
@@ -149,7 +321,7 @@ impl Listed {
 }
 
 impl Drop for Listed {
-    /// The object gone: its copy off its process's escaped copies.
+    /// The buffer gone: its copy off its process's escaped copies.
     fn drop(&mut self) {
         self.escapes.remove(&self.copy);
     }
@@ -159,10 +331,11 @@ impl Escape {
     /// A no-copy buffer made over `over`, whose identity has not escaped, counted among those
     /// made ([`NO_COPY_BUFFERS`]).
     pub(crate) fn made(over: NoCopy) -> Self {
-        count_kind(NO_COPY_BUFFERS);
+        count_measure(NO_COPY_BUFFERS);
         Escape {
             over,
             escaped: AtomicBool::new(false),
+            handed: Handed::default(),
             copies: OnceLock::new(),
             listed: OnceLock::new(),
         }
@@ -173,24 +346,56 @@ impl Escape {
         self.over
     }
 
+    /// The buffer's address was handed to `to`.
+    pub(crate) fn hand(&self, to: HandedTo) {
+        self.handed.hand(to);
+    }
+
+    /// The buffer's record of what its address was handed to, for a slot of `stage` it is bound
+    /// at; `None` where such a slot's function kept the address for good before, as another adds
+    /// nothing.
+    pub(crate) fn handed_at(&self, stage: Stage) -> Option<Handed> {
+        (!self.handed.to(handed_to(stage))).then(|| self.handed.clone())
+    }
+
+    /// The first slot whose function may have kept the buffer's address, of those the pipelines it
+    /// was bound with answered.
+    pub(crate) fn kept_at(&self) -> Option<&KeptAt> {
+        self.handed.ask();
+        self.handed.0.at.get()
+    }
+
+    /// Whether nothing holds the buffer's address: no note of the guest's says that it escaped, and
+    /// it was handed to nothing that may have kept it, as the pipelines it was bound with answer
+    /// now. A resumed VM's buffer may lie at another then.
+    pub(crate) fn unheld(&self) -> bool {
+        if self.escaped() {
+            return false;
+        }
+        self.handed.ask();
+        self.handed.0.to.load(Ordering::Relaxed) == 0
+    }
+
+    /// Whether the buffer's address was ever handed to `to`, where it may have been kept.
+    pub(crate) fn handed(&self, to: HandedTo) -> bool {
+        self.handed.ask();
+        self.handed.to(to)
+    }
+
     /// Whether the guest noted that the buffer's identity escaped.
-    #[cfg(test)]
     pub(crate) fn escaped(&self) -> bool {
         self.escaped.load(Ordering::Relaxed)
     }
 
     /// The guest's note that buffer `obj_id`'s identity escaped by the act at `act` of
     /// [`ESCAPED_BY`]: the first marks it, puts the platform's copy under it on its context's
-    /// escaped copies where `listed` names both ([`Listed`]), records it where the process
-    /// records, on `buffer`, the platform's (`m2v.bufferEscaped`, [`recorder::buffer_escaped`]),
-    /// and counts it, a buffer over a copy of its read-only pages added to `copies`, its context's
-    /// count of those, and the first of its act in this process is logged; a later one changes
-    /// nothing.
+    /// escaped copies where `listed` names both ([`Listed`]), and counts it, a buffer over a copy
+    /// of its read-only pages added to `copies`, its context's count of those, and the first of its
+    /// act in this process is logged; a later one changes nothing.
     fn note(
         &self,
         act: usize,
         obj_id: u64,
-        buffer: &dyn Any,
         copies: Option<Arc<AtomicUsize>>,
         listed: Option<(EscapedCopies, EscapedCopy)>,
     ) {
@@ -200,10 +405,9 @@ impl Escape {
         if let Some((escapes, copy)) = listed {
             let _ = self.listed.set(Listed::new(&escapes, copy));
         }
-        recorder::buffer_escaped(buffer, act.to_u64());
-        count_kind(ESCAPED_BY[act]);
+        count_measure(ESCAPED_BY[act]);
         if self.over == NoCopy::ReadOnlyPages {
-            count_kind(ESCAPED_COPIES);
+            count_measure(ESCAPED_COPIES);
             if let Some(copies) = copies {
                 copies.fetch_add(1, Ordering::Relaxed);
                 let _ = self.copies.set(copies);
@@ -211,7 +415,6 @@ impl Escape {
         }
         if !LOGGED[act].swap(true, Ordering::Relaxed) {
             log::info!(
-                target: "reims_vgpu::graphics",
                 "the identity of no-copy buffer {obj_id:#x}, over {:?}, left the guest's Metal \
                  with no message naming the buffer ({}): the host takes it as reachable through \
                  memory for its life (logged once per act, counted as {})",
@@ -258,14 +461,21 @@ impl<P: Platform> GraphicsDecoder<P> {
             Some(Entry {
                 handle: ObjHandle::Buffer(buffer),
                 escape: Some(escape),
+                record,
                 ..
             }) => {
+                // The object made again after a load is as escaped as this one (`super::record`).
+                if let Some(record) = record
+                    && !escape.escaped()
+                {
+                    record.change(message);
+                }
                 let copies = self.escaped_copies(context_of(m.obj_id), Arc::clone);
                 let listed = buffer.escaped_copy().and_then(|copy| {
                     let context = self.context_state(context_of(m.obj_id))?;
                     Some((context.escapes.clone(), copy))
                 });
-                escape.note(act, m.obj_id, buffer, copies, listed);
+                escape.note(act, m.obj_id, copies, listed);
                 Ok(())
             }
             _ => Err(DecodeError::BadReference),
@@ -296,9 +506,8 @@ impl<P: Platform> GraphicsDecoder<P> {
             return;
         };
         ESCAPED_COPY_COMMITS_COUNTER.count();
-        if !COMMIT_LOGGED.swap(true, Ordering::Relaxed) {
+        if first_time!() {
             log::info!(
-                target: "reims_vgpu::graphics",
                 "a command buffer of context {context}, which holds {held} escaped no-copy \
                  buffers over a copy of their pages, begun: its commits bring the copies up to \
                  date (logged once, counted as {})",
@@ -332,14 +541,10 @@ mod tests {
     use super::super::surface_pages::READ_ONLY_OPTION;
     use super::super::surface_pages::tests::{BLOCK, Rig, rig};
     use super::*;
-    use crate::platform::ApiPlatform;
+    use crate::platform::{ApiPlatform, counted};
 
     fn header(r#type: u32) -> RgfxMsgHeader {
-        RgfxMsgHeader {
-            r#type,
-            size: 0,
-            seqno: 0,
-        }
+        RgfxMsgHeader::of(r#type, 0, 0)
     }
 
     /// A `BUFFER_ESCAPED` of `obj_id` by the act `kind`, carried out.
@@ -364,14 +569,6 @@ mod tests {
             ..RgfxBufferOverHostMemory::default()
         };
         r.dec.decode(&r.device, m.as_bytes()).unwrap()
-    }
-
-    /// This process's count of the kind `code`, which another test in it may have counted
-    /// before.
-    fn counted(code: &str) -> u64 {
-        (reims_vgpu_vulkan::answer::degradation_counts().into_iter())
-            .find(|(c, _)| c == code)
-            .map_or(0, |(_, n)| n)
     }
 
     /// The counts of every kind this module counts: [`ESCAPED_BY`]'s, then [`ESCAPED_COPIES`]'s
@@ -448,6 +645,174 @@ mod tests {
             }
         }
         assert_eq!(counts(), noted);
+    }
+
+    /// A refused snapshot's census counts the no-copy buffers, those that escaped, those bound at
+    /// a buffer slot by the encoders that bound them, and those an indirect command buffer's
+    /// commands name, each once however often it was; one handed to nothing is counted as a
+    /// no-copy buffer alone
+    #[test]
+    fn the_census_counts_no_copy_buffers_by_what_was_handed_them() {
+        use super::super::refused::Stage;
+
+        let mut r = rig(16);
+        let page = r.page;
+        assert_eq!(
+            r.pages_flagged(BLOCK, 0, &[(0, 4)], 4 * page, RGFX_SURFACE_PAGES_PRIVATE),
+            RGFX_STATUS_OK
+        );
+        for (obj_id, at) in [(10, 0), (11, page), (12, 2 * page), (13, 3 * page)] {
+            assert_eq!(r.pages_buffer_of(obj_id, 0, BLOCK, at, page, 0), Ok(()));
+        }
+        assert_eq!(note(&mut r, 10, RGFX_BUFFER_ESCAPED_GPU_ADDRESS), Ok(()));
+        for (stage, obj_id) in [
+            (Stage::Kernel, 10),
+            (Stage::Kernel, 10),
+            (Stage::Vertex, 11),
+            (Stage::Kernel, 12),
+            (Stage::Fragment, 12),
+        ] {
+            assert!(r.dec.slot_buffer((stage, 0), obj_id).unwrap().is_some());
+        }
+        for obj_id in [12, 13, 13] {
+            assert!(r.dec.icb_buffer(obj_id).unwrap().is_some());
+        }
+        let (census, _) = r.dec.held_for_snapshot();
+        assert_eq!(census.objects(), 4);
+        let said = census.to_string();
+        assert!(
+            said.ends_with(
+                "1 escaped no-copy buffer, 4 no-copy buffer, \
+                 1 no-copy buffer a draw alone was bound, \
+                 1 no-copy buffer a kernel alone was bound, \
+                 1 no-copy buffer a kernel and a draw were bound, \
+                 2 no-copy buffer an indirect command buffer names"
+            ),
+            "{said}"
+        );
+    }
+
+    /// A pipeline that answers `.0`, and counts how often it was asked at `.1`.
+    struct Answers(u32, Arc<AtomicUsize>);
+
+    impl Keeper for Answers {
+        fn kept_addresses(&self, _stage: Stage) -> u32 {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            self.0
+        }
+
+        fn functions(&self) -> Vec<String> {
+            vec!["f".to_owned()]
+        }
+    }
+
+    /// An address a function of one stage may have kept is held for its kind of encoder, whose
+    /// other pipelines are not asked; the first slot kept is told of. A slot past the answer's
+    /// bits is held where the answer has every bit set, and by no other answer
+    #[test]
+    fn an_address_is_held_by_the_first_function_that_may_keep_it() {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let keeper = |kept| {
+            let answers = Answers(kept, Arc::clone(&asked));
+            move || Arc::new(answers) as Arc<dyn Keeper>
+        };
+        let escape = Escape::made(NoCopy::Pages);
+        let handed = escape.handed_at(Stage::Vertex).unwrap();
+        handed.bound((Stage::Vertex, 3), (7, 1), keeper(1 << 4));
+        handed.bound((Stage::Fragment, 1), (8, 2), keeper(0b110));
+        handed.bound((Stage::Fragment, 2), (8, 2), || {
+            unreachable!("noted before")
+        });
+        handed.bound((Stage::Vertex, 0), (9, 3), keeper(1));
+        handed.bound((Stage::Kernel, 0), (10, 4), keeper(0));
+        assert_eq!(asked.load(Ordering::Relaxed), 0);
+        assert!(!escape.unheld());
+        assert_eq!(asked.load(Ordering::Relaxed), 3, "not the third draw's");
+        let at = KeptAt {
+            stage: Stage::Fragment,
+            index: 1,
+            pipeline: 8,
+            functions: vec!["f".to_owned()],
+        };
+        assert_eq!(escape.kept_at(), Some(&at));
+        assert!(escape.handed(HandedTo::Draw) && !escape.handed(HandedTo::Kernel));
+        assert!(escape.handed_at(Stage::Vertex).is_none());
+        assert!(escape.handed_at(Stage::Kernel).is_some());
+
+        for (kept, at) in [(u32::MAX, Some(40)), (u32::MAX - 1, None)] {
+            let escape = Escape::made(NoCopy::Pages);
+            let handed = escape.handed_at(Stage::Kernel).unwrap();
+            handed.bound((Stage::Kernel, 40), (7, 1), keeper(kept));
+            handed.bound((Stage::Kernel, 32), (7, 1), || unreachable!("noted before"));
+            assert_eq!(escape.unheld(), at.is_none());
+            assert_eq!(escape.kept_at().map(|at| at.index), at);
+        }
+    }
+
+    /// A buffer bound with more pipelines than it waits to ask asks the oldest made as each comes,
+    /// and holds no more of them
+    #[test]
+    fn a_buffer_bound_with_many_pipelines_asks_the_oldest() {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let escape = Escape::made(NoCopy::Pages);
+        let handed = escape.handed_at(Stage::Vertex).unwrap();
+        let most = MOST_ASKED as u64;
+        for number in 0..most + 3 {
+            handed.bound((Stage::Vertex, 0), (number, number), || {
+                Arc::new(Answers(0, Arc::clone(&asked)))
+            });
+        }
+        assert_eq!(asked.load(Ordering::Relaxed), 3);
+        assert_eq!(Arc::strong_count(&asked), MOST_ASKED + 1);
+        assert!(escape.unheld());
+        assert_eq!(asked.load(Ordering::Relaxed), MOST_ASKED + 3);
+        assert_eq!(Arc::strong_count(&asked), 1, "each let go of");
+    }
+
+    /// A draw the walk sends together with those beside it hands its vertex buffer to a draw, as
+    /// the draw's `SET_VERTEX_BUFFER` alone does
+    #[test]
+    fn a_draw_sent_together_hands_its_buffer_to_a_draw() {
+        use reims_vgpu_graphics::ops::RgfxOpHeader;
+        use reims_vgpu_graphics::ops::render::{
+            RGFX_OP_RENDER_DRAW_PRIMITIVES, RGFX_OP_RENDER_SET_VERTEX_BUFFER, RgfxOpDrawPrimitives,
+            RgfxOpSetBuffer,
+        };
+
+        let mut r = rig(16);
+        let page = r.page;
+        assert_eq!(
+            r.pages_flagged(BLOCK, 0, &[(0, 4)], 4 * page, RGFX_SURFACE_PAGES_PRIVATE),
+            RGFX_STATUS_OK
+        );
+        assert_eq!(r.pages_buffer_of(10, 0, BLOCK, 0, page, 0), Ok(()));
+        let op = |tag, body: &[u8]| {
+            let header = RgfxOpHeader {
+                tag,
+                flags: 0,
+                len: 8 + body.len() as u32,
+            };
+            [header.as_bytes(), body].concat()
+        };
+        let bind = RgfxOpSetBuffer {
+            buffer_obj_id: 10,
+            offset: 0,
+            index: 0,
+        };
+        let draw = RgfxOpDrawPrimitives {
+            primitive_type: 3,
+            vertex_start: 0,
+            vertex_count: 3,
+        };
+        let ops = [
+            op(RGFX_OP_RENDER_SET_VERTEX_BUFFER, bind.as_bytes()),
+            op(RGFX_OP_RENDER_DRAW_PRIMITIVES, draw.as_bytes()),
+        ]
+        .concat();
+        assert!(r.dec.vertex_draw(&ops).is_some());
+        let handed = |to| r.dec.escape_of(10).is_some_and(|e| e.handed(to));
+        assert!(handed(HandedTo::Draw));
+        assert!(!handed(HandedTo::Kernel));
     }
 
     /// A note for an id the sender holds no object under, or for an object that is no no-copy
@@ -538,11 +903,11 @@ mod tests {
     /// An empty `COMMAND_BUFFER` `cb_obj_id` of queue 1, carried out.
     fn commit(r: &mut Rig, cb_obj_id: u64) {
         let m = RgfxCommandBuffer {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_COMMAND_BUFFER,
-                size: RGFX_COMMAND_BUFFER_OPS_OFFSET,
-                seqno: cb_obj_id,
-            },
+            header: RgfxMsgHeader::of(
+                RGFX_CMD_COMMAND_BUFFER,
+                RGFX_COMMAND_BUFFER_OPS_OFFSET as usize,
+                cb_obj_id,
+            ),
             queue_obj_id: 1,
             cb_obj_id,
             op_bytes: 0,
@@ -596,43 +961,25 @@ mod tests {
         assert_eq!(two(&mut r, 26), before + 2, "the copy destroyed");
     }
 
-    /// The Vulkan crate's metallib of the kernel that reaches a buffer through an address it
-    /// loads from another (its `reach.metal`), which a host without Metal takes as a Mac does.
-    const REACH: &[u8] = include_bytes!("../../../../reims-vgpu-vulkan/metallibs/reach.metallib");
-
-    /// On `P`, a buffer over a copy of its read-only pages whose identity escaped (an argument
-    /// encoder's write of its address). Where the platform keeps copies of its own
-    /// (`keeps_copies`, the rt platform's), the note puts the copy on its context's escaped
-    /// copies, which the decoder's begin hands each command buffer of the context
-    /// (`CommandBuffer::reaches_escaped`), and the copy comes off at the buffer's destroy. No
-    /// kernel reads the copy there: rt reaches no copy a command buffer leaves undeclared (its
-    /// translator lowers no address a function loads, and a texture over the copy is an image of
-    /// its own that rt fills only before the submissions that use it), and the rt platform's
+    /// On `P`, whose platform keeps copies of its own (the rt platform's), a buffer over a copy of
+    /// its read-only pages whose identity escaped (an argument encoder's write of its address): the
+    /// note puts the copy on its context's escaped copies, which the decoder's begin hands each
+    /// command buffer of the context (`CommandBuffer::reaches_escaped`), and the copy comes off at
+    /// the buffer's destroy. No kernel reads the copy here: rt reaches no copy a command buffer
+    /// leaves undeclared (its translator lowers no address a function loads, and a texture over the
+    /// copy is an image of its own that rt fills only before the submissions that use it), and the
+    /// rt platform's
     /// `an_escaped_copy_no_encoder_names_is_synced_at_its_process_s_commits_on_vulkan` holds the
-    /// sync. Otherwise the decoder lists nothing, and a kernel that reaches the buffer only through
-    /// that address, which the encoder makes resident (`useResource:usage:`) as Metal requires of
-    /// a buffer a function reaches through memory, reads the pages' old bytes before the guest's
-    /// CPU writes them, and after, their new ones: this holds the Vulkan platform's runtime's own
-    /// copy in, at a commit, of each copy its encoders' uses name (metal2vulkan's
-    /// `command_buffer/mod.rs`, "Every byte the CPU changed in the pages of a copied host
-    /// buffer"), where a reach of a buffer no encoder made resident, undefined in Metal, reads
-    /// zero (its `residency.rs`).
-    fn an_escaped_copy_over_read_only_pages<P: ApiPlatform>(keeps_copies: bool) {
+    /// sync.
+    fn an_escaped_copy_over_read_only_pages<P: ApiPlatform>() {
         use reims_vgpu_graphics::wire::{
             RGFX_CMD_SURFACE_PAGES, RGFX_CURSOR_SPAN, RgfxPageRun, RgfxSurfacePages,
         };
         use reims_vgpu_vulkan::core::memory::map::MemoryMap as CoreMemoryMap;
-        use reims_vgpu_vulkan::core::platform::blit::ResourceRef;
-        use reims_vgpu_vulkan::core::platform::command::{CommandBuffer as _, CommandQueue as _};
-        use reims_vgpu_vulkan::core::platform::compute::{ComputeCmd, ComputeEncoder as _};
-        use reims_vgpu_vulkan::core::platform::device::GpuDevice as _;
-        use reims_vgpu_vulkan::core::platform::resource::{Buffer as _, Library as _};
-        use reims_vgpu_vulkan::core::platform::types::{MtlSize, NsRange};
-        use reims_vgpu_vulkan::core::raise::OnFault;
 
-        use super::super::surface_pages::costs::{RAM, guest_ram};
+        use super::super::surface_pages::guest_ram::{RAM, guest_ram};
 
-        let _pool = reims_vgpu_vulkan::core::rt::Pool::here();
+        let _pool = reims_vgpu_vulkan::core::work::Pool::here();
         let platform = P::process();
         let device = platform.metal_device(None).unwrap();
         let page = platform.vm().page_size().max(4096);
@@ -650,19 +997,6 @@ mod tests {
             dec.surface_pages_available(),
             "no views of guest RAM on a host page of {page:#x}"
         );
-        // The buffer's first two words, three pages into the RAM.
-        // SAFETY: three pages into the RAM's `16 * page` bytes, which `ram` keeps mapped.
-        let words = unsafe { ram.at.add((3 * page) as usize).cast::<u32>() };
-        let write = |at: usize, value: u32| {
-            // SAFETY: a word of the buffer's pages, written while no command runs.
-            unsafe { words.add(at).write_volatile(value) }
-        };
-        const OLD: u32 = 0x1111_1111;
-        const NEW: u32 = 0x2222_2222;
-        // The kernel writes the word after the one it reads with what it read there: no change.
-        const AFTER: u32 = 0x5a5a_5a5a;
-        write(0, OLD);
-        write(1, AFTER);
 
         let blocks = RgfxSurfacePages {
             header: header(RGFX_CMD_SURFACE_PAGES),
@@ -704,81 +1038,7 @@ mod tests {
             Some((NoCopy::ReadOnlyPages, true))
         );
         let listed = |dec: &GraphicsDecoder<P>| dec.escapes(0).map(|escapes| escapes.len());
-        assert_eq!(
-            listed(&dec),
-            Some(usize::from(keeps_copies)),
-            "the copy listed"
-        );
-        let Some(ObjHandle::Buffer(copy)) = dec.object(10) else {
-            panic!("no buffer 10");
-        };
-        if !keeps_copies {
-            let library = device.new_library(REACH).unwrap().unwrap().unwrap();
-            let f = library
-                .new_function(OnFault::Die, "reach")
-                .unwrap()
-                .unwrap();
-            let state = device
-                .new_compute_pipeline_state_for_function(Some(&f))
-                .unwrap()
-                .unwrap();
-            let shared = |length: u64| {
-                device
-                    .new_buffer_of_length(OnFault::Die, length, 0)
-                    .unwrap()
-                    .unwrap()
-            };
-            // The address the argument encoder wrote, and the kernel's two words.
-            let (addresses, out) = (shared(8), shared(8));
-            // SAFETY: Shared buffers of 8 bytes, which no command uses yet.
-            unsafe {
-                addresses
-                    .contents()
-                    .as_ptr::<u64>()
-                    .write(copy.gpu_address());
-                out.contents().as_ptr::<u32>().add(1).write(AFTER);
-            }
-            let queue = device.new_command_queue().unwrap();
-            // What the kernel reads through the address alone.
-            let reach = || {
-                let cb = queue.command_buffer(OnFault::Die).unwrap().unwrap();
-                let e = cb.compute_encoder(OnFault::Die).unwrap().unwrap();
-                let one = MtlSize::new(1, 1, 1);
-                let resources = [Some(ResourceRef::Buffer(copy))];
-                let buffers = [Some(&addresses), Some(&out)];
-                let cmds = [
-                    ComputeCmd::SetComputePipelineState {
-                        state: Some(&state),
-                    },
-                    ComputeCmd::SetBuffers {
-                        buffers: &buffers,
-                        offsets: &[0, 0],
-                        range: NsRange::new(0, 2),
-                    },
-                    // MTLResourceUsageRead.
-                    ComputeCmd::UseResources {
-                        resources: &resources,
-                        usage: 1,
-                    },
-                    ComputeCmd::DispatchThreads {
-                        threads_per_grid: one,
-                        threads_per_threadgroup: one,
-                    },
-                    ComputeCmd::EndEncoding,
-                ];
-                for cmd in cmds {
-                    e.encode(OnFault::Die, cmd).unwrap().go_on();
-                }
-                cb.commit(OnFault::Die).unwrap();
-                cb.wait_until_completed(OnFault::Die).unwrap();
-                assert!(cb.error().is_none(), "{:?}", cb.error());
-                // SAFETY: a Shared buffer's first word, read after the command buffer completed.
-                unsafe { out.contents().as_ptr::<u32>().read() }
-            };
-            assert_eq!(reach(), OLD, "before the CPU's write");
-            write(0, NEW);
-            assert_eq!(reach(), NEW, "after the CPU's write");
-        }
+        assert_eq!(listed(&dec), Some(1), "the copy listed");
         let destroy = RgfxObjectDestroy {
             header: header(RGFX_CMD_OBJECT_DESTROY),
             obj_id: 10,
@@ -793,46 +1053,40 @@ mod tests {
     #[test]
     fn on_vulkan_rt_lists_an_escaped_copy_until_its_destroy() {
         use reims_vgpu_vulkan::RtPlatform;
-        an_escaped_copy_over_read_only_pages::<RtPlatform>(true);
+        an_escaped_copy_over_read_only_pages::<RtPlatform>();
     }
 
     /// The pages blocks [`no_copy_memory_over_pages_lies_over_the_guests_bytes`] makes its no-copy
     /// memory over.
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     enum Runs {
-        /// Blocks of one run: a buffer's (`BUFFER_OVER_PAGES`, an app's
-        /// `newBufferWithBytesNoCopy`), in the block's view, and a heap's (`HEAP_OVER_PAGES`), in
-        /// the guest's RAM itself.
+        /// A buffer's (`BUFFER_OVER_PAGES`, an app's `newBufferWithBytesNoCopy`), of one run.
         One,
-        /// Blocks of two runs, in their views: a heap's, and an indirect command buffer's slots
+        /// Blocks of two runs, in their views: a buffer's, and an indirect command buffer's slots
         /// (`ICB_SLOTS_IN_PAGES`).
         Two,
     }
 
     /// On `P`, under the lease of the guest's RAM the platform gives a graphics device
-    /// (`ApiPlatform::guest_memory`), the no-copy memory an app makes over its own pages, which
-    /// its process maps writable, in pages blocks of `runs` ([`Runs`]), is made and lies over the
-    /// guest's pages in place, as on a Mac, where it is the app's own memory. For each buffer (a
-    /// buffer over a block, a buffer in a heap over one), a blit out of it reads what the guest's
-    /// CPU wrote there, before and after a later CPU write, and the guest's CPU reads what a blit
-    /// wrote into it. An indirect command buffer's slots lie in their block's view, over the
-    /// guest's pages, both ways.
+    /// (`ApiPlatform::guest_memory`), the no-copy memory an app makes over its own pages, which its
+    /// process maps writable, in pages blocks of `runs` ([`Runs`]), is made and lies over the
+    /// guest's pages in place, as on a Mac, where it is the app's own memory. A blit out of the
+    /// buffer over a block reads what the guest's CPU wrote there, before and after a later CPU
+    /// write, and the guest's CPU reads what a blit wrote into it. An indirect command buffer's
+    /// slots lie in their block's view, over the guest's pages, both ways.
     fn no_copy_memory_over_pages_lies_over_the_guests_bytes<P: ApiPlatform>(runs: Runs) {
         use reims_vgpu_graphics::wire::{
-            RGFX_CMD_BUFFER_AT_OFFSET, RGFX_CMD_HEAP_OVER_PAGES, RGFX_CMD_SURFACE_PAGES,
-            RGFX_CURSOR_SPAN, RgfxBufferAtOffset, RgfxHeapOverPages, RgfxPageRun, RgfxSurfacePages,
+            RGFX_CMD_SURFACE_PAGES, RGFX_CURSOR_SPAN, RgfxPageRun, RgfxSurfacePages,
         };
         use reims_vgpu_vulkan::core::memory::map::MemoryMap as CoreMemoryMap;
         use reims_vgpu_vulkan::core::platform::blit::{BlitCmd, BlitEncoder as _};
         use reims_vgpu_vulkan::core::platform::command::{CommandBuffer as _, CommandQueue as _};
         use reims_vgpu_vulkan::core::platform::device::GpuDevice as _;
         use reims_vgpu_vulkan::core::platform::resource::Buffer as _;
-        use reims_vgpu_vulkan::core::raise::OnFault;
 
-        use super::super::HEAP_PAGE;
-        use super::super::surface_pages::costs::{RAM, guest_ram};
+        use super::super::surface_pages::guest_ram::{RAM, guest_ram};
 
-        let _pool = reims_vgpu_vulkan::core::rt::Pool::here();
+        let _pool = reims_vgpu_vulkan::core::work::Pool::here();
         let platform = P::process();
         let device = platform.metal_device(None).unwrap();
         let page = platform.vm().page_size().max(4096);
@@ -851,7 +1105,7 @@ mod tests {
             "no views of guest RAM on a host page of {page:#x}"
         );
         // The pages block at `block` of `runs`, given as (page, pages) of the RAM.
-        let pages = |block: u64, runs: &[(u64, u64)]| {
+        let pages = |dec: &GraphicsDecoder<P>, block: u64, runs: &[(u64, u64)]| {
             let runs: Vec<RgfxPageRun> = (runs.iter())
                 .map(|&(first, count)| RgfxPageRun {
                     address: RAM + first * page,
@@ -873,77 +1127,37 @@ mod tests {
                 RGFX_STATUS_OK
             );
         };
-        // A heap's 16 KiB page, in host pages.
-        let heap_pages = (HEAP_PAGE / page).max(1);
-        let (over, one_run, two_runs) = (BLOCK, BLOCK + 0x2000, BLOCK + 0x4000);
-        // An indirect command buffer's slots.
-        let slots = BLOCK + 0x6000;
-        // Each heap, and its block.
-        let heaps = match runs {
-            Runs::One => {
-                pages(over, &[(3, 1)]);
-                pages(one_run, &[(8, heap_pages)]);
-                [(20, one_run)]
-            }
-            Runs::Two => {
-                pages(two_runs, &[(16, heap_pages), (24, heap_pages)]);
-                pages(slots, &[(32, 1), (40, 1)]);
-                [(30, two_runs)]
-            }
+        // The buffer's block, and an indirect command buffer's slots'.
+        let (over, slots) = (BLOCK, BLOCK + 0x2000);
+        // The page of the RAM the buffer's bytes begin at, and its runs.
+        let (first, runs_of) = match runs {
+            Runs::One => (3, vec![(3, 1)]),
+            Runs::Two => (16, vec![(16, 1), (24, 1)]),
         };
-
-        if runs == Runs::One {
-            let buffer_over = RgfxBufferOverPages {
-                header: header(RGFX_CMD_BUFFER_OVER_PAGES),
-                obj_id: 10,
-                block_offset: over,
-                block_size: 0x2000,
-                length: page,
-                ..RgfxBufferOverPages::default()
-            };
-            assert_eq!(
-                dec.decode(&device, buffer_over.as_bytes()).unwrap(),
-                Ok(()),
-                "the no-copy buffer over the guest's pages is made"
-            );
-            assert_eq!(
-                dec.escape_of(10).map(|e| e.over()),
-                Some(NoCopy::Pages),
-                "in place"
-            );
-        }
-        for (heap, block) in heaps {
-            let heap_over = RgfxHeapOverPages {
-                header: header(RGFX_CMD_HEAP_OVER_PAGES),
-                obj_id: heap,
-                gpu_address: 0,
-                block_offset: block,
-                block_size: 0x2000,
-                size_bytes: HEAP_PAGE,
-                options: 0,
-                // MTLHeapTypePlacement.
-                heap_type: 1,
-            };
-            assert_eq!(
-                dec.decode(&device, heap_over.as_bytes()).unwrap(),
-                Ok(()),
-                "the heap {heap} over the guest's pages is made"
-            );
-            let at = RgfxBufferAtOffset {
-                header: header(RGFX_CMD_BUFFER_AT_OFFSET),
-                obj_id: heap + 1,
-                heap_obj_id: heap,
-                offset: 0,
-                length: 0x100,
-                options: 0,
-                reserved_34: 0,
-            };
-            assert_eq!(dec.decode(&device, at.as_bytes()).unwrap(), Ok(()));
-        }
+        pages(&dec, over, &runs_of);
+        let buffer_over = RgfxBufferOverPages {
+            header: header(RGFX_CMD_BUFFER_OVER_PAGES),
+            obj_id: 10,
+            block_offset: over,
+            block_size: 0x2000,
+            length: runs_of.len() as u64 * page,
+            ..RgfxBufferOverPages::default()
+        };
+        assert_eq!(
+            dec.decode(&device, buffer_over.as_bytes()).unwrap(),
+            Ok(()),
+            "the no-copy buffer over the guest's pages is made"
+        );
+        assert_eq!(
+            dec.escape_of(10).map(|e| e.over()),
+            Some(NoCopy::Pages),
+            "in place"
+        );
         if runs == Runs::Two {
+            pages(&dec, slots, &[(32, 1), (40, 1)]);
             // The indirect command buffer's slots in their pages block of two runs, which the
             // host reads and writes in place (`ICB_SLOTS_IN_PAGES`), in the block's view.
-            let own = (dec.own_pages(&device, slots, 0x2000).unwrap()).expect("the slots' pages");
+            let own = (dec.own_pages(&device, slots, 0x2000)).expect("the slots' pages");
             let view = own.at().as_ptr::<u32>();
             // SAFETY: the first words of pages 32 and 40 of the RAM's 64, which `ram` keeps
             // mapped, and of the view's two pages, which `own` keeps mapped, used while no command
@@ -968,17 +1182,12 @@ mod tests {
             }
         }
 
-        let shared = |length: u64| {
-            device
-                .new_buffer_of_length(OnFault::Die, length, 0)
-                .unwrap()
-                .unwrap()
-        };
+        let shared = |length: u64| device.new_buffer_of_length(length, 0).unwrap();
         let queue = device.new_command_queue().unwrap();
         // A blit of `size` bytes from `from` at `from_at` into `to` at `to_at`, waited for.
         let copy = |from: &P::Buffer, from_at: u64, to: &P::Buffer, to_at: u64, size: u64| {
-            let cb = queue.command_buffer(OnFault::Die).unwrap().unwrap();
-            let blit = cb.blit_encoder(OnFault::Die).unwrap().unwrap();
+            let cb = queue.command_buffer().unwrap();
+            let blit = cb.blit_encoder().unwrap();
             let cmd = BlitCmd::CopyBufferToBuffer {
                 source_buffer: Some(from),
                 source_offset: from_at,
@@ -986,12 +1195,10 @@ mod tests {
                 destination_offset: to_at,
                 size,
             };
-            blit.encode(OnFault::Die, cmd).unwrap().go_on();
-            blit.encode(OnFault::Die, BlitCmd::EndEncoding)
-                .unwrap()
-                .go_on();
-            cb.commit(OnFault::Die).unwrap();
-            cb.wait_until_completed(OnFault::Die).unwrap();
+            blit.encode(cmd).go_on();
+            blit.encode(BlitCmd::EndEncoding).go_on();
+            cb.commit().unwrap();
+            cb.wait_until_completed();
             assert!(cb.error().is_none(), "{:?}", cb.error());
         };
         let (out, input) = (shared(4), shared(4));
@@ -1000,48 +1207,36 @@ mod tests {
         const GPU: u32 = 0x3333_3333;
         // SAFETY: a Shared buffer of 4 bytes, which no command uses yet.
         unsafe { input.contents().as_ptr::<u32>().write(GPU) };
-        // Each buffer, and the page of the RAM its bytes begin at.
-        let buffers: &[(u64, u64)] = match runs {
-            Runs::One => &[(10, 3), (21, 8)],
-            Runs::Two => &[(31, 16)],
+        let Some(ObjHandle::Buffer(buffer)) = dec.object(10) else {
+            panic!("no buffer 10");
         };
-        for &(obj_id, first) in buffers {
-            let Some(ObjHandle::Buffer(buffer)) = dec.object(obj_id) else {
-                panic!("no buffer {obj_id}");
-            };
-            // SAFETY: `first` pages into the RAM's `64 * page` bytes, which `ram` keeps mapped.
-            let words = unsafe { ram.at.add((first * page) as usize).cast::<u32>() };
-            let write = |at: usize, value: u32| {
-                // SAFETY: a word of the buffer's pages, written while no command runs.
-                unsafe { words.add(at).write_volatile(value) }
-            };
-            // SAFETY: a word of the buffer's pages, read while no command runs.
-            let read = |at: usize| unsafe { words.add(at).read_volatile() };
-            write(0, OLD);
-            write(2, 0);
-            // The buffer's first word, as a blit out of it reads it.
-            let gpu_read = || {
-                copy(buffer, 0, &out, 0, 4);
-                // SAFETY: a Shared buffer's first word, read after the blit completed.
-                unsafe { out.contents().as_ptr::<u32>().read() }
-            };
-            assert_eq!(gpu_read(), OLD, "buffer {obj_id}: before the CPU's write");
-            write(0, NEW);
-            assert_eq!(gpu_read(), NEW, "buffer {obj_id}: after the CPU's write");
-            copy(&input, 0, buffer, 8, 4);
-            assert_eq!(
-                read(2),
-                GPU,
-                "buffer {obj_id}: the GPU's write, in the guest's pages"
-            );
-        }
+        // SAFETY: `first` pages into the RAM's `64 * page` bytes, which `ram` keeps mapped.
+        let words = unsafe { ram.at.add((first * page) as usize).cast::<u32>() };
+        let write = |at: usize, value: u32| {
+            // SAFETY: a word of the buffer's pages, written while no command runs.
+            unsafe { words.add(at).write_volatile(value) }
+        };
+        // SAFETY: a word of the buffer's pages, read while no command runs.
+        let read = |at: usize| unsafe { words.add(at).read_volatile() };
+        write(0, OLD);
+        write(2, 0);
+        // The buffer's first word, as a blit out of it reads it.
+        let gpu_read = || {
+            copy(buffer, 0, &out, 0, 4);
+            // SAFETY: a Shared buffer's first word, read after the blit completed.
+            unsafe { out.contents().as_ptr::<u32>().read() }
+        };
+        assert_eq!(gpu_read(), OLD, "before the CPU's write");
+        write(0, NEW);
+        assert_eq!(gpu_read(), NEW, "after the CPU's write");
+        copy(&input, 0, buffer, 8, 4);
+        assert_eq!(read(2), GPU, "the GPU's write, in the guest's pages");
     }
 
     /// [`no_copy_memory_over_pages_lies_over_the_guests_bytes`] on the rt platform, in blocks of
     /// one run. Its views of the guest's pages, and its imports of them where the GPU takes no
-    /// pointer to them, need the lease of its RAM: without it the
-    /// buffers and heaps are refused, and an app's CPU-drawn content in its own memory (images,
-    /// glyphs) never reaches the GPU.
+    /// pointer to them, need the lease of its RAM: without it the buffer is refused, and an app's
+    /// CPU-drawn content in its own memory (images, glyphs) never reaches the GPU.
     #[test]
     fn on_vulkan_rt_s_no_copy_memory_over_one_run_lies_over_the_guests_bytes() {
         use reims_vgpu_vulkan::RtPlatform;

@@ -23,6 +23,7 @@
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <mutex>
@@ -41,6 +42,8 @@
 #include "RgfxIcbSlotTable.hpp"
 #include "RgfxLibraryKey.hpp"
 #include "RgfxMemoryShadow.hpp"
+#include "RgfxGLCaller.hpp"
+#include "RgfxMpsCaller.hpp"
 #include "RgfxObjectModel.hpp"
 #include <chrono>
 #include <thread>
@@ -51,13 +54,24 @@
 #include "RgfxSerializer.hpp"
 #include "reims_graphics_wire.h"
 #include "rgfx_argument_reply.hpp"
+#include "rgfx_long_wait_writer.hpp"
 #include "rgfx_test_ring.hpp" // CHECK, g_checks, TestRing, expectMessage
 
 void rgfxSlabTests();
 void rgfxLibraryStreamTests();
+void rgfxPipelineAwaitsTests();
 void rgfxFunctionConstantsTests();
 
 namespace {
+
+/// A fill, the smallest op a test can tell by its buffer.
+void putFill(RgfxEncoder &enc, RgfxObjId buffer, uint64_t at, uint64_t length, uint8_t value)
+{
+	enc.put(RGFX_OP_BLIT_FILL_BUFFER, RgfxBlitOpFillBuffer{.buffer_obj_id = buffer,
+	                                                       .range_location = at,
+	                                                       .range_length = length,
+	                                                       .value = value});
+}
 
 void test_id_space()
 {
@@ -254,7 +268,9 @@ void test_private_address_picks()
 	ids.setBases(uint64_t{4} << RGFX_CONTEXT_OBJ_ID_SHIFT, base, RGFX_CONTEXT_VA_UNIT);
 	ids.setPrivateBlockSource(&fakePrivateTake, &fakePrivateGive, &f);
 	CHECK(ids.privateBlocks());
-	const uint64_t a = ids.allocPrivateAddress(1u << 20, 256);
+	bool elsewhere = false;
+	const uint64_t a = ids.allocPrivateAddress(1u << 20, 256, 0, &elsewhere);
+	CHECK(!elsewhere); // the host makes the object at the pick
 	CHECK(f.taken.size() == 1 && f.taken[0].second == blockBytes + f.extra);
 	const uint64_t first = f.taken[0].first;
 	CHECK(a == first);
@@ -333,15 +349,16 @@ void test_private_address_picks()
 		CHECK(g.given.size() == 1);
 	}
 
-	// Refused: the context's range, and no block held.
+	// Refused: the context's range, where the host makes nothing at the pick, and no block held.
 	{
 		FakePrivate r;
 		r.refuse = true;
 		RgfxIdSpace refused;
 		refused.setBases(uint64_t{6} << RGFX_CONTEXT_OBJ_ID_SHIFT, base, RGFX_CONTEXT_VA_UNIT);
 		refused.setPrivateBlockSource(&fakePrivateTake, &fakePrivateGive, &r);
-		const uint64_t at = refused.allocPrivateAddress(0x4000, 1);
-		CHECK(at == base && refused.privateBlocksHeld() == 0);
+		bool own = false;
+		const uint64_t at = refused.allocPrivateAddress(0x4000, 1, 0, &own);
+		CHECK(at == base && own && refused.privateBlocksHeld() == 0);
 		const uint64_t next = refused.allocPrivateAddress(0x4000, 1);
 		CHECK(next == base + RgfxIdSpace::addressSpan(0x4000));
 		refused.freeAddress(at);
@@ -455,171 +472,33 @@ void test_private_heaps_align_from_their_block()
 	      ownHeap.gpu_address);
 }
 
-// A chunk source standing in for the kext: it hands each first id of `firsts` in turn, with
-// the grant's size from `sizes` where it holds one for it (else none, the space's own size),
-// then answers none left, and counts its calls (the user-client calls a create would make).
+// A chunk source standing in for the kext: it hands each first id of `firsts` in turn, then
+// answers none left, and counts its calls (the user-client calls a create would make).
 struct FakeChunks {
 	std::vector<uint64_t> firsts;
-	std::vector<uint64_t> sizes;
 	size_t next = 0;
 	int calls = 0;
 };
 
-bool fakeChunk(void *context, uint64_t *first_id, uint64_t *ids)
+bool fakeChunk(void *context, uint64_t *first_id)
 {
 	FakeChunks *f = static_cast<FakeChunks *>(context);
 	f->calls++;
 	if (f->next == f->firsts.size())
 		return false;
-	if (f->next < f->sizes.size())
-		*ids = f->sizes[f->next];
 	*first_id = f->firsts[f->next++];
 	return true;
 }
 
-// The kext's grant says how many ids its chunk holds, and the space takes that many, whatever
-// size it was set up for: a process whose features query a sandbox refused set chunks of 64
-// up, while the kext granted 16 (Safari's WebContent on macOS 12.7.6), and named ids past its
-// chunk that the device refused.
-void test_resource_id_chunk_size_is_the_grant_s()
-{
-	const uint64_t small = RGFX_RESOURCE_ID_SMALL_CHUNK;
-	const uint64_t chunk = RGFX_RESOURCE_ID_CHUNK;
-
-	// Set up for chunks of 64; the kext grants small chunk 29 (ids 465 to 480), then small
-	// chunk 3 (ids 49 to 64): 16 ids each, and the 17th id takes the next grant.
-	FakeChunks f;
-	f.firsts = {1 + 29 * small, 1 + 3 * small};
-	f.sizes = {small, small};
-	RgfxIdSpace ids;
-	ids.setResourceIdSource(&fakeChunk, &f, chunk);
-	for (uint64_t id = 465; id <= 480; id++)
-		CHECK(ids.allocResourceId() == id);
-	CHECK(f.calls == 1);
-	CHECK(ids.allocResourceId() == 49);
-	CHECK(f.calls == 2);
-	for (uint64_t id = 50; id <= 64; id++)
-		CHECK(ids.allocResourceId() == id);
-	CHECK(ids.allocResourceId() == 0);
-	CHECK(f.calls == 3);
-	// Ids next to the grants, which a chunk of 64 would have held, are no chunk's.
-	ids.freeResourceId(481);
-	ids.freeResourceId(65);
-	CHECK(ids.allocResourceId() == 0);
-
-	// Set up for small chunks; the kext grants a chunk of 64 (ids 129 to 192): all 64 are the
-	// process's.
-	FakeChunks big;
-	big.firsts = {1 + 2 * chunk};
-	big.sizes = {chunk};
-	RgfxIdSpace bigIds;
-	bigIds.setResourceIdSource(&fakeChunk, &big, small);
-	for (uint64_t id = 129; id <= 192; id++)
-		CHECK(bigIds.allocResourceId() == id);
-	CHECK(big.calls == 1);
-
-	// A grant of a size that is not whole small chunks, or more than a chunk, is no chunk; one
-	// whose first id is not a multiple of its own size past 1 is none either; one of 32 at a
-	// multiple of 32 is two small chunks.
-	FakeChunks bad;
-	bad.firsts = {1 + 2 * small, 1 + 2 * chunk, 1 + small, 1 + 2 * small};
-	bad.sizes = {small + 1, 2 * chunk, 2 * small, 2 * small};
-	RgfxIdSpace badIds;
-	badIds.setResourceIdSource(&fakeChunk, &bad, chunk);
-	CHECK(badIds.allocResourceId() == 0);
-	CHECK(badIds.allocResourceId() == 0);
-	CHECK(badIds.allocResourceId() == 0);
-	for (uint64_t id = 33; id <= 64; id++)
-		CHECK(badIds.allocResourceId() == id);
-	CHECK(badIds.allocResourceId() == 0);
-	CHECK(bad.calls == 5);
-}
-
-// The kext's small chunks (RGFX_FEATURE_SMALL_ID_CHUNKS): 16 ids each, from the same pool as
-// the chunks of 64, a chunk of 64 being four small ones, so a process takes no more ids than
-// its textures need, 16 at a time.
-void test_small_resource_id_chunks()
-{
-	const uint64_t small = RGFX_RESOURCE_ID_SMALL_CHUNK;
-	CHECK(small == 16 && RGFX_RESOURCE_ID_SMALL_CHUNKS * small ==
-	                         RGFX_RESOURCE_ID_CHUNKS * RGFX_RESOURCE_ID_CHUNK);
-
-	// Small chunks 29 (ids 465 to 480), then 3 (ids 49 to 64), then none.
-	FakeChunks f;
-	f.firsts = {1 + 29 * small, 1 + 3 * small};
-	RgfxIdSpace ids;
-	ids.setResourceIdSource(&fakeChunk, &f, small);
-	for (uint64_t id = 465; id <= 480; id++)
-		CHECK(ids.allocResourceId() == id);
-	CHECK(f.calls == 1);
-	ids.freeResourceId(470);
-	CHECK(ids.allocResourceId() == 470);
-	CHECK(f.calls == 1);
-	CHECK(ids.allocResourceId() == 49);
-	CHECK(f.calls == 2);
-	for (uint64_t id = 50; id <= 64; id++)
-		CHECK(ids.allocResourceId() == id);
-	CHECK(ids.allocResourceId() == 0);
-	CHECK(f.calls == 3);
-	// An id next to a held small chunk, in no chunk the process holds, is ignored.
-	ids.freeResourceId(481);
-	ids.freeResourceId(48);
-	CHECK(ids.allocResourceId() == 0);
-	ids.freeResourceId(64);
-	CHECK(ids.allocResourceId() == 64);
-
-	// A small chunk that is not one (not a small chunk's first id, past the pool), or one
-	// held already, gives no id; the pool's last is one.
-	FakeChunks bad;
-	const uint64_t last = 1 + (RGFX_RESOURCE_ID_SMALL_CHUNKS - 1) * small;
-	bad.firsts = {2 + 4 * small, last + small, last, last};
-	RgfxIdSpace badIds;
-	badIds.setResourceIdSource(&fakeChunk, &bad, small);
-	CHECK(badIds.allocResourceId() == 0);
-	CHECK(badIds.allocResourceId() == 0);
-	CHECK(badIds.allocResourceId() == last);
-	for (uint64_t i = 1; i < small; i++)
-		CHECK(badIds.allocResourceId() == last + i);
-	CHECK(badIds.allocResourceId() == 0);
-	CHECK(last + small - 1 == RGFX_RESOURCE_ID_CHUNKS * RGFX_RESOURCE_ID_CHUNK);
-
-	// Chunks of 64 are four small chunks each: a source of 64 whose first id is a small
-	// chunk's but not a chunk's is no chunk, and a chunk of 64 over a small chunk held
-	// already is none.
-	FakeChunks smallFirst;
-	smallFirst.firsts = {1 + 5 * small};
-	FakeChunks mixed;
-	mixed.firsts = {1 + 5 * small, 1 + 64, 1 + 2 * 64};
-	RgfxIdSpace mixedIds;
-	mixedIds.setResourceIdSource(&fakeChunk, &smallFirst, small);
-	for (uint64_t id = 81; id <= 96; id++)
-		CHECK(mixedIds.allocResourceId() == id);
-	mixedIds.setResourceIdSource(&fakeChunk, &mixed);
-	CHECK(mixedIds.allocResourceId() == 0);
-	CHECK(mixedIds.allocResourceId() == 0);
-	CHECK(mixedIds.allocResourceId() == 129);
-	for (uint64_t id = 130; id <= 192; id++)
-		CHECK(mixedIds.allocResourceId() == id);
-	CHECK(mixed.calls == 3);
-
-	// With no source, chunks of 16 hand out the whole pool in order, as chunks of 64 do.
-	RgfxIdSpace local;
-	local.setResourceIdSource(nullptr, nullptr, small);
-	const uint64_t poolIds = RGFX_RESOURCE_ID_SMALL_CHUNKS * small;
-	for (uint64_t id = 1; id <= poolIds; id++)
-		CHECK(local.allocResourceId() == id);
-	CHECK(local.allocResourceId() == 0);
-}
-
 void test_resource_id_chunks()
 {
-	const uint64_t chunk = RGFX_RESOURCE_ID_CHUNK;
+	const uint64_t chunk = RGFX_RESOURCE_ID_SMALL_CHUNK;
 
 	// With no source, the ids are the whole pool's, in order, to its last whole chunk below
 	// the limit; then none, until one is given back.
 	{
 		RgfxIdSpace ids;
-		const uint64_t last = RGFX_RESOURCE_ID_CHUNKS * chunk;
+		const uint64_t last = RGFX_RESOURCE_ID_SMALL_CHUNKS * chunk;
 		CHECK(last < RGFX_RESOURCE_ID_LIMIT);
 		for (uint64_t id = 1; id <= last; id++)
 			CHECK(ids.allocResourceId() == id);
@@ -629,24 +508,24 @@ void test_resource_id_chunks()
 		CHECK(ids.allocResourceId() == 0);
 	}
 
-	// From the kext's chunks: 7 (ids 449 to 512), then 3 (ids 193 to 256), then none.
+	// From the kext's chunks: 28 (ids 449 to 464), then 12 (ids 193 to 208), then none.
 	FakeChunks f;
-	f.firsts = {1 + 7 * chunk, 1 + 3 * chunk};
+	f.firsts = {1 + 28 * chunk, 1 + 12 * chunk};
 	RgfxIdSpace ids;
 	ids.setResourceIdSource(&fakeChunk, &f);
 
-	// Take: the first id takes a chunk; its other 63 take no other.
+	// Take: the first id takes a chunk; its other 15 take no other.
 	CHECK(ids.allocResourceId() == 449);
 	CHECK(f.calls == 1);
-	for (uint64_t id = 450; id <= 512; id++)
+	for (uint64_t id = 450; id <= 464; id++)
 		CHECK(ids.allocResourceId() == id);
 	CHECK(f.calls == 1);
 
 	// Free and reuse: the lowest id given back comes first, and no chunk is taken.
-	ids.freeResourceId(460);
+	ids.freeResourceId(462);
 	ids.freeResourceId(455);
 	CHECK(ids.allocResourceId() == 455);
-	CHECK(ids.allocResourceId() == 460);
+	CHECK(ids.allocResourceId() == 462);
 	CHECK(f.calls == 1);
 
 	// Refill: with the chunk full, the next id is a new chunk's first.
@@ -654,19 +533,21 @@ void test_resource_id_chunks()
 	CHECK(f.calls == 2);
 	// The chunks are tried in the order taken, so an id given back to the first comes before
 	// the second's next.
-	ids.freeResourceId(500);
-	CHECK(ids.allocResourceId() == 500);
+	ids.freeResourceId(463);
+	CHECK(ids.allocResourceId() == 463);
 	CHECK(ids.allocResourceId() == 194);
 
 	// 0, an id of a chunk the process does not hold, and ids past the pool are ignored.
 	ids.freeResourceId(0);
 	ids.freeResourceId(1);
+	ids.freeResourceId(465);
+	ids.freeResourceId(192);
 	ids.freeResourceId(RGFX_RESOURCE_ID_LIMIT - 1);
 	ids.freeResourceId(RGFX_RESOURCE_ID_LIMIT);
 	ids.freeResourceId(~0ull);
 
 	// Exhaustion: once both chunks are full and the source has none, no id, each time asked.
-	for (uint64_t id = 195; id <= 256; id++)
+	for (uint64_t id = 195; id <= 208; id++)
 		CHECK(ids.allocResourceId() == id);
 	CHECK(ids.allocResourceId() == 0);
 	CHECK(f.calls == 3);
@@ -680,7 +561,7 @@ void test_resource_id_chunks()
 	// A chunk that is not one of the pool's (not a chunk's first id, past the pool, 0), or
 	// one held already, gives no id.
 	FakeChunks bad;
-	bad.firsts = {2, 1 + RGFX_RESOURCE_ID_CHUNKS * chunk, 0, 1 + 5 * chunk, 1 + 5 * chunk};
+	bad.firsts = {2, 1 + RGFX_RESOURCE_ID_SMALL_CHUNKS * chunk, 0, 1 + 5 * chunk, 1 + 5 * chunk};
 	RgfxIdSpace badIds;
 	badIds.setResourceIdSource(&fakeChunk, &bad);
 	CHECK(badIds.allocResourceId() == 0);
@@ -744,7 +625,6 @@ static_assert(sizeof(RgfxOpHeader) + sizeof(RgfxOpQueueBarrier) == 24, "QUEUE_BA
 static_assert(RGFX_SAMPLER_CREATE_EXT_OFFSET == sizeof(RgfxSamplerCreate) &&
                   sizeof(RgfxSamplerCreateExt) == 8,
               "SAMPLER_CREATE's tail");
-static_assert(sizeof(RgfxCommandBufferPart) == 56, "COMMAND_BUFFER_PART");
 static_assert(sizeof(RgfxBufferOverPages) == 72, "BUFFER_OVER_PAGES");
 static_assert(offsetof(RgfxDeviceInfo, features_lo) == 0x451 &&
                   offsetof(RgfxDeviceInfo, sampler_reduction_support) == 0x452 &&
@@ -760,7 +640,7 @@ void test_caps_features()
 {
 	RgfxCaps caps;
 	CHECK(caps.features() == 0 && caps.kextFeatures() == 0); // nothing before the call
-	const uint64_t word = RGFX_FEATURE_CB_SUBMITTED | RGFX_FEATURE_CB_PARTS | (1ull << 40);
+	const uint64_t word = RGFX_FEATURE_CB_SUBMITTED | RGFX_FEATURE_PAGES_BUFFERS | (1ull << 40);
 	const uint64_t ours[3] = {word, 1ull << 4, kRgfxSelectorMap};
 	CHECK(caps.takeFeatures(KERN_SUCCESS, 3, ours));
 	CHECK(caps.features() == word && caps.kextFeatures() == 1ull << 4);
@@ -925,8 +805,6 @@ void test_caps()
 	CHECK(!caps.supportsSampleCount(3)); // not a power the blob holds
 	CHECK(caps.supportsPrimitiveType(3));
 	CHECK(!caps.supportsPrimitiveType(0));
-	CHECK(caps.supportsWriteRoundingMode(2));
-	CHECK(!caps.supportsWriteRoundingMode(1));
 	CHECK(caps.limit(kRgfxLimitDeviceLinearTextureAlignmentBytes) == 64);
 	// The IOSurface alignments the device answers, at their places between the linear ones.
 	CHECK(caps.limit(kRgfxLimitIOSurfaceReadOnlyTextureAlignmentBytes) == 32);
@@ -1137,6 +1015,64 @@ void test_metal_names()
 	CHECK(!refused.load(info) && !refused.hostIntegrated());
 }
 
+// The name MPS's code gets, and the images that are MPS's: the framework, its nested ones wherever
+// they nest, and MPSGraph's; not an app's copy, nor a framework whose name begins the same.
+void test_mps_names()
+{
+	const struct { const char *host, *mps; } names[] = {
+	    {"AMD Radeon 780M Graphics (RADV PHOENIX)", "Radeon 780M Graphics (RADV PHOENIX)"},
+	    {"AMD Radeon RX 7900 XTX (RADV NAVI31)", "Radeon RX 7900 XTX (RADV NAVI31)"},
+	    {"Radeon RX 580 Series", "Radeon RX 580 Series"},
+	    {"NVIDIA GeForce RTX 3090", "GeForce RTX 3090"},
+	    {"Intel(R) Iris(R) Xe Graphics (RPL-P)", "Iris(R) Xe Graphics (RPL-P)"},
+	    {"Intel(R) UHD Graphics 630", "UHD Graphics 630"},
+	    {"Radeon (AMD) Graphics", "Radeon () Graphics"},
+	    {"AMDGPU X", "GPU X"},
+	    {"aNVIDIAmd(R) X", "X"},
+	    {"llvmpipe (LLVM 20.1.8, 256 bits)", "llvmpipe (LLVM 20.1.8, 256 bits)"},
+	    {"Apple M3 Max", "Apple M3 Max"},
+	    {"AMD", "reims-graphics"},
+	    {"Intel(R) ", "reims-graphics"},
+	    {"  ", "reims-graphics"},
+	    {"", "reims-graphics"},
+	};
+	for (const auto &c : names)
+		CHECK(rgfxMpsNameOf(c.host) == c.mps);
+	const std::string full(RGFX_DEVICE_NAME_LEN, 'G');
+	CHECK(rgfxMpsNameOf(full.c_str()) == full);
+	for (const auto &c : kMetalNameCases) {
+		std::string lower = rgfxMpsNameOf(c.host);
+		for (char &l : lower)
+			l = (l >= 'A' && l <= 'Z') ? static_cast<char>(l - 'A' + 'a') : l;
+		for (const char *word : {"amd", "intel", "nvidia"})
+			CHECK(lower.find(word) == std::string::npos);
+	}
+	const std::string system = "/System/Library/Frameworks/", mps = system + "MetalPerformanceShaders.framework/";
+	CHECK(rgfxIsMpsImage((mps + "Versions/A/MetalPerformanceShaders").c_str()));
+	CHECK(rgfxIsMpsImage((mps + "Versions/A/Frameworks/MPSCore.framework/Versions/A/MPSCore").c_str()));
+	CHECK(rgfxIsMpsImage((mps + "Frameworks/MPSNDArray.framework/MPSNDArray").c_str()));
+	CHECK(rgfxIsMpsImage((system + "MetalPerformanceShadersGraph.framework/Versions/A/MetalPerformanceShadersGraph").c_str()));
+	CHECK(!rgfxIsMpsImage((system + "MetalPerformanceShadersX.framework/X").c_str()));
+	CHECK(!rgfxIsMpsImage((system + "Metal.framework/Versions/A/Metal").c_str()));
+	CHECK(!rgfxIsMpsImage((system + "CoreML.framework/Versions/A/CoreML").c_str()));
+	CHECK(!rgfxIsMpsImage(("/Applications/A.app/Contents" + mps + "MetalPerformanceShaders").c_str()));
+	CHECK(!rgfxIsMpsImage(""));
+	CHECK(!rgfxIsMpsImage(nullptr));
+	CHECK(!rgfxMpsNameOnRelease(0) && !rgfxMpsNameOnRelease(20)); // not read, and macOS 11
+	CHECK(rgfxMpsNameOnRelease(24) && rgfxMpsNameOnRelease(25));  // macOS 15 and 26
+	CHECK(!rgfxCalledByMps(nullptr));
+	CHECK(!rgfxCalledByMps(reinterpret_cast<const void *>(&test_metal_names)));
+	const std::string gl = "/System/Library/Extensions/AppleMetalOpenGLRenderer.bundle/";
+	CHECK(rgfxIsGLRendererImage((gl + "Contents/MacOS/AppleMetalOpenGLRenderer").c_str()));
+	CHECK(!rgfxIsGLRendererImage(("/Applications/A.app/Contents" + gl + "Contents/MacOS/AppleMetalOpenGLRenderer").c_str()));
+	CHECK(!rgfxIsGLRendererImage("/System/Library/Extensions/AppleMetalOpenGLRenderer.bundleX/A"));
+	CHECK(!rgfxIsGLRendererImage((system + "OpenGL.framework/Versions/A/OpenGL").c_str()));
+	CHECK(!rgfxIsGLRendererImage(""));
+	CHECK(!rgfxIsGLRendererImage(nullptr));
+	CHECK(!rgfxCalledByGLRenderer(nullptr));
+	CHECK(!rgfxCalledByGLRenderer(reinterpret_cast<const void *>(&test_metal_names)));
+}
+
 // No answer of an x86-64 guest's device, its name or its vendor, holds "intel" or "nvidia" in any
 // case, for any host name of the name and vendor tables: WindowServer's compositor sends a
 // full-screen video to Intel's video pixel processor on a name holding "Intel", which asserts
@@ -1307,6 +1243,113 @@ void test_buffer_over_pages_at_the_host_s_address_later()
 	CHECK(!ring.next(&h, &bytes));
 }
 
+// A buffer over a pages block asks whether the host made it (PAGES_BUFFER_ADDRESS) where the
+// device tells less memory left than its length (setMemoryRoom), as the host may have to copy the
+// pages: refused, it is no buffer, destroyed on the host. None asks where the device has the room
+// or tells nothing, and one the host made is as any other.
+void test_a_buffer_over_pages_asks_whether_it_was_made_where_a_copy_would_not_fit()
+{
+	TestRing ring(0x8000);
+	ring.setConsumerIdle(1);
+	RgfxRingWriter writer(ring.base(), ring.dataSize, RGFX_CONTROL_RING_ID, TestRing::doorbell,
+	                      nullptr);
+	RgfxIdSpace ids;
+	RgfxSerializer ser(writer, ids);
+	PagesAddressAsker asker;
+	ser.setAsker(&PagesAddressAsker::ask, &asker);
+	const uint64_t mib = 1u << 20;
+	RgfxObjId made = 0;
+	auto make = [&](uint64_t length) {
+		const RgfxCreated b = ser.createBufferOverPagesLater(length, 0, 0x60000, length, 0);
+		made = expectMessage<RgfxBufferOverPages>(ring, RGFX_CMD_BUFFER_OVER_PAGES).obj_id;
+		return b;
+	};
+	CHECK(make(64 * 1024 * mib).posted && asker.asked.empty());
+	ser.setMemoryRoom(4);
+	CHECK(make(3 * mib).posted && asker.asked.empty());
+	const RgfxCreated kept = make(3 * mib + 1);
+	CHECK(kept.posted && kept.obj_id == made && kept.gpu_address == 0);
+	CHECK(asker.asked.size() == 1 && asker.asked[0].obj_id == made);
+	asker.status = RGFX_STATUS_REFUSED;
+	const RgfxCreated none = make(3 * mib + 1);
+	CHECK(!none.posted && none.obj_id == 0 && asker.asked.size() == 2);
+	CHECK(expectMessage<RgfxObjectDestroy>(ring, RGFX_CMD_OBJECT_DESTROY).obj_id == made);
+}
+
+// Where the device tells how much memory it has left (setMemoryRoom), a texture's create asks
+// whether the host made it (PAGES_BUFFER_ADDRESS) once the textures since the last ask come to
+// more than half of that, and at each where less than a MiB is left. One the host refused is no
+// texture: destroyed on the host, its address and resource id given back. One it made is as any
+// other, as one is where no answer comes; and none asks where the device tells nothing, or is
+// placed in a heap, whose memory it takes.
+void test_textures_ask_whether_they_were_made_where_little_memory_is_left()
+{
+	TestRing ring(0x8000);
+	ring.setConsumerIdle(1);
+	RgfxRingWriter writer(ring.base(), ring.dataSize, RGFX_CONTROL_RING_ID, TestRing::doorbell,
+	                      nullptr);
+	RgfxIdSpace ids;
+	RgfxSerializer ser(writer, ids);
+	PagesAddressAsker asker;
+	ser.setAsker(&PagesAddressAsker::ask, &asker);
+	RgfxTextureDescriptor desc = {};
+	desc.pixel_format = 80;
+	desc.texture_type = 2;
+	desc.width = desc.height = desc.depth = 1;
+	desc.mipmap_level_count = desc.array_length = desc.sample_count = 1;
+	const uint64_t mib = 1u << 20;
+	auto make = [&](uint64_t span, RgfxObjId heap = RGFX_OBJ_NONE) {
+		const RgfxCreated t = ser.createTexture(desc, heap, 0, 256, span);
+		(void)expectMessage<RgfxTextureCreate>(ring, RGFX_CMD_TEXTURE_CREATE);
+		return t;
+	};
+	// Nothing told: none asks, however large.
+	CHECK(make(64 * 1024 * mib).posted && asker.asked.empty());
+	// Asked for once, for all before it; then 100 MiB left, 50 of them unasked.
+	ser.setMemoryRoom(101);
+	const RgfxCreated first = make(mib);
+	CHECK(first.posted && first.obj_id != 0 && asker.asked.size() == 1 &&
+	      asker.asked[0].obj_id == first.obj_id);
+	CHECK(make(30 * mib).posted && make(20 * mib).posted && asker.asked.size() == 1);
+	CHECK(make(64 * mib, 0x77).posted && asker.asked.size() == 1);
+	// No answer: as made.
+	asker.answers = false;
+	CHECK(make(1).posted && asker.asked.size() == 2);
+	asker.answers = true;
+	// Refused, with nothing left: no texture, and its ids are free again.
+	ser.setMemoryRoom(1);
+	asker.status = RGFX_STATUS_REFUSED;
+	uint64_t resource = 0;
+	for (int i = 0; i < 3; i++) {
+		const RgfxCreated none =
+		    i == 0   ? ser.createTexture(desc, RGFX_OBJ_NONE, 0, 256, mib)
+		    : i == 1 ? ser.createManagedTexture(desc, 9, 4, 1, 1, 0, 256, mib)
+		             : ser.createSharedTexture(desc, mib);
+		CHECK(!none.posted && none.obj_id == 0 && none.gpu_address == 0 && none.resource_id == 0);
+		RgfxObjId obj = 0;
+		uint64_t id = 0;
+		if (i == 0) {
+			const auto m = expectMessage<RgfxTextureCreate>(ring, RGFX_CMD_TEXTURE_CREATE);
+			obj = m.obj_id, id = m.resource_id;
+		} else if (i == 1) {
+			const auto m =
+			    expectMessage<RgfxManagedTextureCreate>(ring, RGFX_CMD_MANAGED_TEXTURE_CREATE);
+			obj = m.obj_id, id = m.resource_id;
+		} else {
+			const auto m =
+			    expectMessage<RgfxSharedTextureCreate>(ring, RGFX_CMD_SHARED_TEXTURE_CREATE);
+			obj = m.obj_id, id = m.resource_id;
+		}
+		CHECK(asker.asked.back().obj_id == obj && asker.asked.size() == 3u + i);
+		CHECK(expectMessage<RgfxObjectDestroy>(ring, RGFX_CMD_OBJECT_DESTROY).obj_id == obj);
+		CHECK(resource == 0 || resource == id);
+		resource = id;
+	}
+	// Made: a texture, its resource id the one the refused ones gave back.
+	asker.status = RGFX_STATUS_OK;
+	CHECK(make(1).resource_id == resource && asker.asked.size() == 6);
+}
+
 // Where the host makes Managed buffers at their copies (MANAGED_AT_COPY), a Managed buffer's
 // create posts its CPU copy's address, with no pick of the process's: the answer's address less
 // the offset its caller gives, so the buffer's is still the answer's plus the offset, and it
@@ -1391,7 +1434,6 @@ void test_creates_with_no_address_post_nothing()
 	RgfxCreated mp = ser.createManagedBuffer(1, past, 0x10, 0);
 	RgfxCreated mwraps = ser.createManagedBuffer(1, UINT64_MAX - 0x100, 0x10, 0,
 	                                             RgfxSerializer::kDefaultAddressAlign, 0x123);
-	RgfxCreated hp = ser.createHeapOverPages(past, 0, 1, 0x60000, 0x4000);
 	RgfxTextureDescriptor desc = {};
 	desc.pixel_format = 80;
 	desc.texture_type = 2;
@@ -1399,7 +1441,7 @@ void test_creates_with_no_address_post_nothing()
 	desc.mipmap_level_count = desc.array_length = desc.sample_count = 1;
 	RgfxCreated t = ser.createTexture(desc, RGFX_OBJ_NONE, 0, 256, past);
 	RgfxCreated tm = ser.createManagedTexture(desc, 9, 4, 1, 1, 0, 256, past);
-	for (const RgfxCreated &c : {h, hh, b, bh, bp, wraps, mp, mwraps, hp, t, tm})
+	for (const RgfxCreated &c : {h, hh, b, bh, bp, wraps, mp, mwraps, t, tm})
 		CHECK(!c.posted && c.obj_id == 0 && c.gpu_address == 0 && c.resource_id == 0);
 	RgfxMsgHeader header = {};
 	std::vector<uint8_t> bytes;
@@ -1420,7 +1462,7 @@ void test_creates_with_no_address_post_nothing()
 // kext did not take TEXTURE_CREATOR: so a host that offers no such bit (one built before it)
 // reads every such message the bundle sends as it always did, the texture's id after the header,
 // and the cause the caller gives goes nowhere. Where the kext took it, the cause follows at byte
-// 24 (RgfxModifiedTextureMessage). Where the host does not carry the message, nothing is posted.
+// 24 (RgfxModifiedTextureMessage).
 void test_texture_did_modify_data_names_its_cause_only_where_taken()
 {
 	TestRing ring(0x8000);
@@ -1434,10 +1476,6 @@ void test_texture_did_modify_data_names_its_cause_only_where_taken()
 	RgfxMsgHeader h = {};
 	std::vector<uint8_t> bytes;
 
-	CHECK(!ser.textureDidModifyData(0x41, cause));
-	CHECK(!ring.next(&h, &bytes));
-
-	ser.setCarriesTextureDidModifyData(true);
 	CHECK(ser.textureDidModifyData(0x41, cause));
 	auto plain = expectMessage<RgfxTextureDidModifyData>(ring, RGFX_CMD_TEXTURE_DID_MODIFY_DATA);
 	CHECK(plain.header.size == RGFX_TEXTURE_DID_MODIFY_DATA_CAUSE_OFFSET && plain.obj_id == 0x41);
@@ -1471,7 +1509,7 @@ void test_lifecycle_messages()
 	RgfxSerializer ser(writer, ids);
 
 	// Queue.
-	RgfxCreated q = ser.createQueue(0x20000, 0x30000, 0x1000, 0x1000, 2, 1, 64);
+	RgfxCreated q = ser.createQueue(0x20000, 0x30000, 0x1000, 0x1000, 64);
 	CHECK(q.posted);
 	CHECK(q.obj_id == 1);
 	CHECK(q.seqno == 1); // the first message on the ring
@@ -1480,7 +1518,7 @@ void test_lifecycle_messages()
 	CHECK(qm.obj_id == 1);
 	CHECK(qm.submit_offset == 0x20000 && qm.complete_offset == 0x30000);
 	CHECK(qm.submit_data_size == 0x1000 && qm.complete_data_size == 0x1000);
-	CHECK(qm.priority == 2 && qm.vector == 1);
+	CHECK(qm.priority == 0 && qm.vector == 0);
 
 	// Heap (device) and heap over host memory.
 	RgfxCreated h = ser.createHeap(0x10000, 0, 1 /*Placement*/, 4096);
@@ -1544,17 +1582,6 @@ void test_lifecycle_messages()
 		CHECK(zm.create.obj_id == z.obj_id && zm.create.length == 0x1000);
 		CHECK(zm.zero.zero_from == zero[1]);
 	}
-
-	// A slab's heap over a pages block's guest RAM, at an address of its size.
-	RgfxCreated slab = ser.createHeapOverPages(0x200000, 0x200, 1, 0x60000, 0x4000);
-	CHECK(slab.posted && slab.gpu_address % RgfxIdSpace::kAddressGranule == 0);
-	auto slabm = expectMessage<RgfxHeapOverPages>(ring, RGFX_CMD_HEAP_OVER_PAGES);
-	CHECK(slabm.obj_id == slab.obj_id && slabm.gpu_address == slab.gpu_address);
-	CHECK(slabm.block_offset == 0x60000 && slabm.block_size == 0x4000 && slabm.options == 0x200);
-	CHECK(slabm.size_bytes == 0x200000 && slabm.heap_type == 1);
-	RgfxCreated after = ser.createBuffer(0x1000, 0);
-	CHECK(after.gpu_address >= slab.gpu_address + RgfxIdSpace::addressSpan(0x200000));
-	(void)expectMessage<RgfxBufferCreate>(ring, RGFX_CMD_BUFFER_CREATE);
 
 	RgfxCreated bo = ser.createBufferAtOffset(h.obj_id, 0x100, 0x200, 0);
 	CHECK(bo.posted && bo.gpu_address == 0); // derived host-side from the heap
@@ -1745,14 +1772,14 @@ void test_pipeline_messages()
 	rp.fragment.library = 10;
 	rp.fragment.entry_point = "frag_main";
 	rp.label = "pipe";
-	rp.raster_sample_count = 1;
-	rp.color_attachment_count = 1;
-	rp.colors[0].pixel_format = 80; // BGRA8Unorm
-	rp.colors[0].blending_enabled = 1;
-	rp.colors[0].source_rgb_blend_factor = 1;      // One
-	rp.colors[0].destination_rgb_blend_factor = 5; // OneMinusSourceAlpha
-	rp.colors[0].write_mask = 0xf;
-	rp.depth_pixel_format = 252; // Depth32Float
+	rp.msg.raster_sample_count = 1;
+	rp.msg.color_attachment_count = 1;
+	rp.msg.colors[0].pixel_format = 80; // BGRA8Unorm
+	rp.msg.colors[0].blending_enabled = 1;
+	rp.msg.colors[0].source_rgb_blend_factor = 1;      // One
+	rp.msg.colors[0].destination_rgb_blend_factor = 5; // OneMinusSourceAlpha
+	rp.msg.colors[0].write_mask = 0xf;
+	rp.msg.depth_pixel_format = 252; // Depth32Float
 	RgfxVertexBufferLayout layout = {};
 	layout.buffer_index = 0;
 	layout.stride = 32;
@@ -1763,18 +1790,18 @@ void test_pipeline_messages()
 	attr.format = 29; // Float4
 	rp.vertex_attributes = &attr;
 	rp.vertex_attribute_count = 1;
-	rp.flags = RGFX_RENDER_PIPELINE_RASTERIZATION_ENABLED |
+	rp.msg.flags = RGFX_RENDER_PIPELINE_RASTERIZATION_ENABLED |
 	           RGFX_RENDER_PIPELINE_TESSELLATION_FACTOR_SCALE;
 	// A tessellation state of no default but the factor format's (Half, Metal's only), and call
 	// stack depths of their own.
-	rp.tessellation_partition_mode = 3;           // FractionalEven
-	rp.max_tessellation_factor = 32;
-	rp.tessellation_factor_format = 0;            // Half
-	rp.tessellation_control_point_index_type = 2; // UInt32
-	rp.tessellation_factor_step_function = 1;     // PerPatch
-	rp.tessellation_output_winding_order = 1;     // CounterClockwise
-	rp.max_vertex_call_stack_depth = 2;
-	rp.max_fragment_call_stack_depth = 3;
+	rp.msg.tessellation_partition_mode = 3;           // FractionalEven
+	rp.msg.max_tessellation_factor = 32;
+	rp.msg.tessellation_factor_format = 0;            // Half
+	rp.msg.tessellation_control_point_index_type = 2; // UInt32
+	rp.msg.tessellation_factor_step_function = 1;     // PerPatch
+	rp.msg.tessellation_output_winding_order = 1;     // CounterClockwise
+	rp.msg.max_vertex_call_stack_depth = 2;
+	rp.msg.max_fragment_call_stack_depth = 3;
 
 	RgfxCreated r = ser.createRenderPipeline(rp);
 	CHECK(r.posted);
@@ -1822,8 +1849,8 @@ void test_pipeline_messages()
 	cp.function.entry_point = "cmain";
 	cp.function.constants = &k;
 	cp.function.constant_count = 1;
-	cp.max_total_threads_per_threadgroup = 256;
-	cp.flags = RGFX_COMPUTE_PIPELINE_SUPPORT_ICB;
+	cp.msg.max_total_threads_per_threadgroup = 256;
+	cp.msg.flags = RGFX_COMPUTE_PIPELINE_SUPPORT_ICB;
 
 	RgfxCreated c = ser.createComputePipeline(cp);
 	CHECK(c.posted);
@@ -1885,20 +1912,20 @@ void test_mesh_pipeline_messages()
 	mp.fragment.library = 12;
 	mp.fragment.entry_point = "fmain";
 	mp.label = "meshes";
-	mp.raster_sample_count = 4;
-	mp.color_attachment_count = 2;
-	mp.colors[1].pixel_format = 80;
-	mp.colors[1].write_mask = 0xf;
-	mp.depth_pixel_format = 252;
-	mp.flags = RGFX_RENDER_PIPELINE_RASTERIZATION_ENABLED |
+	mp.msg.raster_sample_count = 4;
+	mp.msg.color_attachment_count = 2;
+	mp.msg.colors[1].pixel_format = 80;
+	mp.msg.colors[1].write_mask = 0xf;
+	mp.msg.depth_pixel_format = 252;
+	mp.msg.flags = RGFX_RENDER_PIPELINE_RASTERIZATION_ENABLED |
 	           RGFX_MESH_PIPELINE_MESH_TG_MULTIPLE_OF_EXEC_WIDTH;
-	mp.max_total_threads_per_object_threadgroup = 64;
-	mp.max_total_threads_per_mesh_threadgroup = 32;
-	mp.max_total_threadgroups_per_mesh_grid = 8;
-	mp.payload_memory_length = 256;
-	mp.required_threads_per_object_threadgroup[0] = 2;
-	mp.required_threads_per_mesh_threadgroup[0] = 4;
-	mp.required_threads_per_mesh_threadgroup[2] = 1;
+	mp.msg.max_total_threads_per_object_threadgroup = 64;
+	mp.msg.max_total_threads_per_mesh_threadgroup = 32;
+	mp.msg.max_total_threadgroups_per_mesh_grid = 8;
+	mp.msg.payload_memory_length = 256;
+	mp.msg.required_threads_per_object_threadgroup[0] = 2;
+	mp.msg.required_threads_per_mesh_threadgroup[0] = 4;
+	mp.msg.required_threads_per_mesh_threadgroup[2] = 1;
 
 	RgfxCreated r = ser.createMeshRenderPipeline(mp);
 	CHECK(r.posted);
@@ -2088,23 +2115,25 @@ void test_mesh_ops()
 	RgfxBufferBinding b = {};
 	b.buffer_obj_id = 9;
 	b.offset = 16;
-	enc.renderSetObjectBuffers(2, &b, 1);
-	enc.renderSetMeshBuffers(3, &b, 1);
-	enc.renderSetObjectBufferOffset(32, 2);
-	enc.renderSetMeshBufferOffset(48, 3);
+	enc.setBindings(RGFX_OP_RENDER_SET_OBJECT_BUFFERS, 2, &b, 1);
+	enc.setBindings(RGFX_OP_RENDER_SET_MESH_BUFFERS, 3, &b, 1);
+	enc.put(RGFX_OP_RENDER_SET_OBJECT_BUFFER_OFFSET,
+	        RgfxOpSetBufferOffset{.offset = 32, .index = 2});
+	enc.put(RGFX_OP_RENDER_SET_MESH_BUFFER_OFFSET, RgfxOpSetBufferOffset{.offset = 48, .index = 3});
 	RgfxTextureBinding t = {};
 	t.texture_obj_id = 5;
-	enc.renderSetObjectTextures(1, &t, 1);
-	enc.renderSetMeshTextures(0, &t, 1);
+	enc.setBindings(RGFX_OP_RENDER_SET_OBJECT_TEXTURES, 1, &t, 1);
+	enc.setBindings(RGFX_OP_RENDER_SET_MESH_TEXTURES, 0, &t, 1);
 	RgfxSamplerBinding sb = {};
 	sb.sampler_obj_id = 6;
-	enc.renderSetObjectSamplerStates(0, &sb, 1);
-	enc.renderSetMeshSamplerStates(1, &sb, 1);
+	enc.setBindings(RGFX_OP_RENDER_SET_OBJECT_SAMPLER_STATES, 0, &sb, 1);
+	enc.setBindings(RGFX_OP_RENDER_SET_MESH_SAMPLER_STATES, 1, &sb, 1);
 	RgfxSamplerLodBinding lb = {};
 	lb.sampler_obj_id = 7;
-	enc.renderSetObjectSamplerStatesLodClamps(2, &lb, 1);
-	enc.renderSetMeshSamplerStatesLodClamps(3, &lb, 1);
-	enc.renderSetObjectThreadgroupMemoryLength(256, 0);
+	enc.setBindings(RGFX_OP_RENDER_SET_OBJECT_SAMPLER_STATES_LOD_CLAMPS, 2, &lb, 1);
+	enc.setBindings(RGFX_OP_RENDER_SET_MESH_SAMPLER_STATES_LOD_CLAMPS, 3, &lb, 1);
+	enc.put(RGFX_OP_RENDER_SET_OBJECT_THREADGROUP_MEMORY_LENGTH,
+	        RgfxOpSetThreadgroupLength{.length = 256, .index = 0});
 	const uint64_t grid[3] = {4, 2, 1};
 	const uint64_t object[3] = {32, 1, 1};
 	const uint64_t mesh[3] = {64, 1, 1};
@@ -2140,10 +2169,10 @@ void test_mesh_ops()
 	};
 	for (const Ranged &want : ranged) {
 		CHECK(walk.next(&tag, &flags, &len, &body, &body_len) && tag == want.tag);
-		RgfxOpSetObjectBuffers head = {};
+		RgfxOpBindRange head = {};
 		CHECK(body_len == sizeof(head) + want.entry);
 		std::memcpy(&head, body, sizeof(head));
-		CHECK(head.range_location == want.location && head.range_length == 1);
+		CHECK(head.location == want.location && head.length == 1);
 		CHECK(std::memcmp(body + sizeof(head), want.first, want.entry) == 0);
 	}
 	const uint16_t offsets[] = {RGFX_OP_RENDER_SET_OBJECT_BUFFER_OFFSET,
@@ -2151,7 +2180,7 @@ void test_mesh_ops()
 	const uint64_t offsetValues[][2] = {{32, 2}, {48, 3}};
 	for (int i = 0; i < 2; i++) {
 		CHECK(walk.next(&tag, &flags, &len, &body, &body_len) && tag == offsets[i]);
-		RgfxOpSetMeshBufferOffset o = {};
+		RgfxOpSetBufferOffset o = {};
 		CHECK(body_len == sizeof(o));
 		std::memcpy(&o, body, sizeof(o));
 		CHECK(o.offset == offsetValues[i][0] && o.index == offsetValues[i][1]);
@@ -2174,7 +2203,7 @@ void test_mesh_ops()
 	}
 	CHECK(walk.next(&tag, &flags, &len, &body, &body_len) &&
 	      tag == RGFX_OP_RENDER_SET_OBJECT_THREADGROUP_MEMORY_LENGTH);
-	RgfxOpSetObjectThreadgroupMemoryLength tml = {};
+	RgfxOpSetThreadgroupLength tml = {};
 	CHECK(body_len == sizeof(tml));
 	std::memcpy(&tml, body, sizeof(tml));
 	CHECK(tml.length == 256 && tml.index == 0);
@@ -2321,22 +2350,18 @@ void test_ring_post_waits_for_room()
 
 // With room events (SUBMIT_ROOM), a post that finds the ring full stores 1 in the ring's
 // producer_waiting and waits for the host's room record, not a sleep's end: room the host takes
-// with no record leaves it waiting (its backstop is 20 ms), and the record, which the queue's
-// reader hands over as it reads RGFX_EVT_SUBMIT_ROOM, ends the wait at once. A post that finds
-// room touches no flag.
+// with no record leaves it waiting, and the record, which the queue's reader hands over as it
+// reads RGFX_EVT_SUBMIT_ROOM, ends the wait at once. A post that finds room touches no flag.
 //
-// The backstop also ends the wait, 20 ms after it began, wherever a busy host keeps this test's
-// threads off a CPU that long. So a run counts only where it ends inside the backstop from
-// before its post began: its post can then have been ended by the record alone, and was still
-// waiting when looked at. Runs repeat until one counts.
+// The writer asks for a wait of 20 ms at most, its backstop (kRoomBackstopUs), which is checked
+// here. The test's room events wait 10 s for it (rgfx_long_wait_writer.hpp), so on a host that
+// keeps these threads off a CPU for tens of milliseconds the record alone still ends the wait.
 void test_ring_post_waits_for_the_room_record()
 {
-	// RgfxRingWriter.cpp's kRoomBackstopUs.
-	constexpr auto kBackstop = std::chrono::milliseconds(20);
 	constexpr uint32_t kData = 0x1000;
 	TestRing ring(kData);
-	RgfxRingWriter writer(ring.base(), kData, 1, TestRing::doorbell, nullptr);
-	auto room = std::make_shared<RgfxRingRoomEvents>();
+	longwait::RgfxRingWriter writer(ring.base(), kData, 1, TestRing::doorbell, nullptr);
+	auto room = std::make_shared<longwait::RgfxRingRoomEvents>();
 	writer.setRoomEvents(room);
 	auto *waitingFlag = reinterpret_cast<uint32_t *>(
 	    ring.mem.data() + __builtin_offsetof(RgfxRingHeader, producer_waiting));
@@ -2346,41 +2371,33 @@ void test_ring_post_waits_for_the_room_record()
 	CHECK(waiting() == 0);
 	while (writer.tryPost(RGFX_CMD_COMMAND_BUFFER, msg, sizeof(msg), nullptr)) {
 	}
-	// Each run starts with the ring full: it takes one message and its post puts one back.
-	bool counted = false;
-	for (int run = 0; run < 50 && !counted; run++) {
-		// The host clears the flag as it posts its record.
-		__atomic_store_n(waitingFlag, 0u, __ATOMIC_SEQ_CST);
-		const int rung = TestRing::doorbells.load();
-		std::atomic<bool> posted{false};
-		bool postedOK = false;
-		const auto began = std::chrono::steady_clock::now();
-		std::thread poster([&] {
-			postedOK = writer.post(RGFX_CMD_COMMAND_BUFFER, msg, sizeof(msg), nullptr);
-			posted = true;
-		});
-		// The post rings the doorbell once its look after storing the flag found no room: from
-		// then on only the record or the backstop ends its wait.
-		for (int i = 0; i < 5000 && TestRing::doorbells.load() == rung; i++)
-			std::this_thread::sleep_for(std::chrono::milliseconds(1));
-		CHECK(TestRing::doorbells.load() > rung);
-		CHECK(waiting() == 1);
-		// The host takes one message and posts no record: the post still waits.
-		RgfxMsgHeader h = {};
-		std::vector<uint8_t> bytes;
-		CHECK(ring.next(&h, &bytes));
-		std::this_thread::sleep_for(std::chrono::milliseconds(3));
-		const bool postedBeforeRecord = posted;
-		// Its record: the post looks again, and finds the room.
-		room->arrived();
-		poster.join();
-		CHECK(posted && postedOK);
-		if (std::chrono::steady_clock::now() - began < kBackstop) {
-			CHECK(!postedBeforeRecord);
-			counted = true;
-		}
-	}
-	CHECK(counted);
+	CHECK(room->asked().count() == 0);
+	const int rung = TestRing::doorbells.load();
+	std::atomic<bool> posted{false};
+	bool postedOK = false;
+	const auto began = std::chrono::steady_clock::now();
+	std::thread poster([&] {
+		postedOK = writer.post(RGFX_CMD_COMMAND_BUFFER, msg, sizeof(msg), nullptr);
+		posted = true;
+	});
+	// The post waits once its look after storing the flag found no room: from then on only the
+	// record or the wait's end lets it look again.
+	for (int i = 0; i < 5000 && room->asked().count() == 0; i++)
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	CHECK(room->asked() == std::chrono::milliseconds(20));
+	CHECK(TestRing::doorbells.load() == rung + 1);
+	CHECK(waiting() == 1);
+	// The host takes one message and posts no record: the post still waits.
+	RgfxMsgHeader h = {};
+	std::vector<uint8_t> bytes;
+	CHECK(ring.next(&h, &bytes));
+	std::this_thread::sleep_for(std::chrono::milliseconds(3));
+	CHECK(!posted);
+	// Its record: the post looks again, and finds the room.
+	room->arrived();
+	poster.join();
+	CHECK(posted && postedOK);
+	CHECK(std::chrono::steady_clock::now() - began < longwait::RgfxRingRoomEvents::kMost);
 
 	// A queue's reader hands each RGFX_EVT_SUBMIT_ROOM on its completion ring to the room.
 	TestRing completion(kData);
@@ -2395,40 +2412,37 @@ void test_ring_post_waits_for_the_room_record()
 
 // The device's stop ends a post's wait for room on a full ring: the queue's reader stops its room
 // events (RgfxReplyReader::stop), and the post answers false, having written nothing; a post after
-// the stop answers false at once, ringing no doorbell. So for a ring whose host posts room records
-// (SUBMIT_ROOM) and for one whose posts sleep between looks. (The wait went on for good: no room
-// comes once the device stopped, and the ring may be gone from the process.)
+// the stop answers false at once, ringing no doorbell. (The wait went on for good: no room comes
+// once the device stopped, and the ring may be gone from the process.)
 void test_ring_post_ends_at_the_stop()
 {
 	constexpr uint32_t kData = 0x1000;
-	for (bool records : {true, false}) {
-		TestRing ring(kData);
-		RgfxRingWriter writer(ring.base(), kData, 1, TestRing::doorbell, nullptr);
-		TestRing completion(kData);
-		RgfxReplyReader reader(completion.base(), kData);
-		auto room = std::make_shared<RgfxRingRoomEvents>();
-		writer.setRoomEvents(room, records);
-		reader.setRoomEvents(room);
-		uint8_t msg[256] = {};
-		while (writer.tryPost(RGFX_CMD_COMMAND_BUFFER, msg, sizeof(msg), nullptr)) {
-		}
-		const uint64_t full = ring.producer();
-		std::atomic<int> answer{-1};
-		std::thread poster([&] {
-			answer = writer.post(RGFX_CMD_COMMAND_BUFFER, msg, sizeof(msg), nullptr) ? 1 : 0;
-		});
-		std::this_thread::sleep_for(std::chrono::milliseconds(30));
-		CHECK(answer.load() == -1); // waiting for room
-		reader.stop();
-		for (int i = 0; i < 5000 && answer.load() == -1; i++)
-			std::this_thread::sleep_for(std::chrono::milliseconds(1));
-		CHECK(answer.load() == 0);
-		poster.join();
-		CHECK(ring.producer() == full);
-		const int rung = TestRing::doorbells.load();
-		CHECK(!writer.post(RGFX_CMD_COMMAND_BUFFER, msg, sizeof(msg), nullptr));
-		CHECK(TestRing::doorbells.load() == rung && ring.producer() == full);
+	TestRing ring(kData);
+	RgfxRingWriter writer(ring.base(), kData, 1, TestRing::doorbell, nullptr);
+	TestRing completion(kData);
+	RgfxReplyReader reader(completion.base(), kData);
+	auto room = std::make_shared<RgfxRingRoomEvents>();
+	writer.setRoomEvents(room);
+	reader.setRoomEvents(room);
+	uint8_t msg[256] = {};
+	while (writer.tryPost(RGFX_CMD_COMMAND_BUFFER, msg, sizeof(msg), nullptr)) {
 	}
+	const uint64_t full = ring.producer();
+	std::atomic<int> answer{-1};
+	std::thread poster([&] {
+		answer = writer.post(RGFX_CMD_COMMAND_BUFFER, msg, sizeof(msg), nullptr) ? 1 : 0;
+	});
+	std::this_thread::sleep_for(std::chrono::milliseconds(30));
+	CHECK(answer.load() == -1); // waiting for room
+	reader.stop();
+	for (int i = 0; i < 5000 && answer.load() == -1; i++)
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	CHECK(answer.load() == 0);
+	poster.join();
+	CHECK(ring.producer() == full);
+	const int rung = TestRing::doorbells.load();
+	CHECK(!writer.post(RGFX_CMD_COMMAND_BUFFER, msg, sizeof(msg), nullptr));
+	CHECK(TestRing::doorbells.load() == rung && ring.producer() == full);
 }
 
 // A writer's room line counts each sleep for room, those a room record ended apart, and their
@@ -2460,14 +2474,15 @@ struct TestBlocks final : RgfxMessageBlocks {
 	uint64_t next = 0;
 	std::vector<RgfxMessageBlock> taken, given;
 	bool refuse = false;
-	bool take(uint64_t size, RgfxMessageBlock *block) override
+	bool refuseOnlyWritten = false; // no block but write-back ones
+	bool take(uint64_t size, bool writeBack, RgfxMessageBlock *block) override
 	{
 		uint64_t bytes = 0x10000;
 		while (bytes < size)
 			bytes <<= 1;
-		if (refuse || next + bytes > mem.size())
+		if (refuse || (refuseOnlyWritten && !writeBack) || next + bytes > mem.size())
 			return false;
-		*block = {next, mem.data() + next, bytes};
+		*block = {next, mem.data() + next, bytes, writeBack};
 		next += bytes;
 		taken.push_back(*block);
 		return true;
@@ -2476,11 +2491,14 @@ struct TestBlocks final : RgfxMessageBlocks {
 };
 
 // A command buffer's message is built in the builder's own buffer and posted from it on the ring
-// while it fits half of it, else copied at the commit into one block, from its start, which the
-// COMMAND_BUFFER_IN_REGION names, the whole COMMAND_BUFFER in it; the block goes to whoever holds
-// the posted message. The buffer grows to the queue's guess as the message outgrows the ring.
-// The surface uses a commit puts first lead the op stream, in the order put, before every op,
-// however many.
+// while it fits half of it. Past that the buffer grows to the queue's guess at once, and is copied
+// whole at the commit into one block, from its start. Past 512 KiB the message goes to a block as it
+// grows, and to a larger one as it outgrows that, the one before given back, a piece at a time
+// (test_command_buffer_pieces). The COMMAND_BUFFER_IN_REGION names the message where it lies in the
+// block, the whole COMMAND_BUFFER. The block goes to whoever holds the posted message, and back to
+// the pool with a builder that never posts it. Where no block is to be had, the message is built in the
+// builder's buffer, and copied into one at the commit where there is one by then. The surface uses
+// a commit puts first lead the op stream, in the order put, before every op, however many.
 void test_command_buffer_storage()
 {
 	TestRing ring(0x1000); // up to 2 KiB a message on the ring
@@ -2517,7 +2535,7 @@ void test_command_buffer_storage()
 		RgfxEncoder enc(writer, 1, 2);
 		enc.setMessageBlocks(blocks, 0);
 		enc.beginBlitPass();
-		enc.blitFillBuffer(9, 0, 4, 1);
+		putFill(enc, 9, 0, 4, 1);
 		enc.endEncoder();
 		std::vector<RgfxOpSurfaceUse> u = uses(3, 100);
 		enc.prependSurfaceUses(u.data(), 2);
@@ -2543,34 +2561,21 @@ void test_command_buffer_storage()
 	}
 
 	// Past the ring: built in the builder's buffer, which grows to the guess at the op that
-	// outgrows the ring and doubles past it, with no block taken; more uses than the room before
-	// the header move the ops; the commit copies the message into one block, from its start.
+	// outgrows the ring, with no block taken, and copied into one at the commit, from its start.
 	{
 		RgfxEncoder enc(writer, 1, 3, 0x100);
 		enc.setMessageBlocks(blocks, 0x10000);
 		enc.beginBlitPass();
 		int fills = 0;
-		auto fill = [&enc, &fills] {
-			enc.blitFillBuffer(static_cast<RgfxObjId>(fills), 0, 4, 1);
-			fills++;
-		};
-		while (enc.fitsRing())
-			fill();
-		CHECK(fills > 2048 / 48 && fills < 4096 / 32);
-		// Its first growth past the ring takes the guess at once.
-		const size_t fitted = enc.capacity();
-		while (enc.capacity() == fitted)
-			fill();
-		CHECK(fitted < 0x10000 && enc.capacity() >= 0x10000);
+		while (enc.capacity() < 0x10000)
+			putFill(enc, static_cast<RgfxObjId>(fills++), 0, 4, 1);
+		CHECK(fills > 2048 / 48 && fills < 4096 / 32 && !enc.fitsRing());
 		while (fills < 5000) // 5000 fills of 40 bytes: 200 KB, past the 64 KiB guess
-			fill();
+			putFill(enc, static_cast<RgfxObjId>(fills++), 0, 4, 1);
 		enc.endEncoder();
 		CHECK(blocks->taken.empty() && !enc.inBlock());
-		std::vector<RgfxOpSurfaceUse> u = uses(100, 1000);
-		enc.prependSurfaceUses(u.data(), u.size());
-		uint64_t seqno = 0;
 		RgfxMessageBlock held = {};
-		CHECK(enc.finish(&seqno, {}, {}, &held));
+		CHECK(enc.finish(nullptr, {}, {}, &held));
 		CHECK(blocks->taken.size() == 1 && held.ptr == blocks->taken.back().ptr &&
 		      blocks->given.empty() && !enc.inBlock());
 		RgfxMsgHeader h = {};
@@ -2579,7 +2584,59 @@ void test_command_buffer_storage()
 		RgfxCommandBufferInRegion ref = {};
 		std::memcpy(&ref, bytes.data(), sizeof(ref));
 		CHECK(ref.region_offset == held.offset && ref.byte_length <= held.size);
+		blocks->taken.clear();
+		blocks->next = 0;
+	}
+
+	// Past 512 KiB: it goes to a block that holds it, and to one twice as large past that; more
+	// uses than the room before the header move the ops; the commit names it where it lies.
+	{
+		RgfxEncoder enc(writer, 1, 3, 0x100);
+		enc.setMessageBlocks(blocks, 0x10000);
+		enc.beginBlitPass();
+		int fills = 0;
+		auto fill = [&enc, &fills] {
+			putFill(enc, static_cast<RgfxObjId>(fills), 0, 4, 1);
+			fills++;
+		};
+		while (enc.fitsRing())
+			fill();
+		CHECK(fills > 2048 / 48 && fills < 4096 / 32);
+		// Its first growth past the ring takes a block of the guess at once.
+		const size_t fitted = enc.capacity();
+		CHECK(blocks->taken.empty() && !enc.inBlock());
+		while (enc.capacity() == fitted)
+			fill();
+		CHECK(fitted < 0x10000 && enc.capacity() >= 0x10000);
+		while (!enc.inBlock())
+			fill();
+		CHECK(enc.messageSize() > 512 * 1024 && enc.messageSize() <= 512 * 1024 + 40);
+		CHECK(blocks->taken.size() == 1 && blocks->given.empty());
+		while (fills < 30000) // of 40 bytes: 1.2 MB, past the first block
+			fill();
+		enc.endEncoder();
+		std::vector<RgfxOpSurfaceUse> u = uses(100, 1000);
+		enc.prependSurfaceUses(u.data(), u.size());
+		const size_t took = blocks->taken.size();
+		CHECK(took > 1 && enc.inBlock());
+		const uint8_t *built = enc.ops();
+		uint64_t seqno = 0;
+		RgfxMessageBlock held = {};
+		CHECK(enc.finish(&seqno, {}, {}, &held));
+		CHECK(blocks->taken.size() == took && held.ptr == blocks->taken.back().ptr && !enc.inBlock());
+		// Each block before the last went back as the message left it, and none else.
+		CHECK(blocks->given.size() == took - 1);
+		for (size_t i = 0; i < blocks->given.size(); i++)
+			CHECK(blocks->given[i].ptr == blocks->taken[i].ptr);
+		RgfxMsgHeader h = {};
+		std::vector<uint8_t> bytes;
+		CHECK(ring.next(&h, &bytes) && h.type == RGFX_CMD_COMMAND_BUFFER_IN_REGION);
+		RgfxCommandBufferInRegion ref = {};
+		std::memcpy(&ref, bytes.data(), sizeof(ref));
+		CHECK(ref.region_offset >= held.offset && ref.region_offset % 8 == 0 &&
+		      ref.region_offset + ref.byte_length <= held.offset + held.size);
 		const uint8_t *message = blocks->mem.data() + ref.region_offset;
+		CHECK(message + RGFX_COMMAND_BUFFER_OPS_OFFSET == built); // where its pieces went
 		RgfxCommandBuffer cb = {};
 		std::memcpy(&cb, message, sizeof(cb));
 		CHECK(cb.header.type == RGFX_CMD_COMMAND_BUFFER && cb.header.size == ref.byte_length &&
@@ -2588,12 +2645,12 @@ void test_command_buffer_storage()
 		std::vector<uint16_t> tags;
 		std::vector<uint64_t> words;
 		CHECK(walkOps(message + RGFX_COMMAND_BUFFER_OPS_OFFSET, cb.op_bytes, &tags, &words));
-		CHECK(tags.size() == 100 + 5002);
+		CHECK(tags.size() == 100 + 30002);
 		bool inOrder = true;
 		for (size_t i = 0; i < 100; i++)
 			inOrder = inOrder && tags[i] == RGFX_OP_SURFACE_USE && words[i] == 1000 + i;
 		CHECK(inOrder && tags[100] == RGFX_OP_ENCODER_BEGIN_BLIT && tags.back() == RGFX_OP_ENCODER_END);
-		for (size_t i = 0; i < 5000; i++)
+		for (size_t i = 0; i < 30000; i++)
 			inOrder = inOrder && tags[101 + i] == RGFX_OP_BLIT_FILL_BUFFER && words[101 + i] == i;
 		CHECK(inOrder);
 	}
@@ -2605,7 +2662,7 @@ void test_command_buffer_storage()
 		enc.setMessageBlocks(blocks, 0);
 		enc.beginBlitPass();
 		for (int i = 0; i < 200; i++)
-			enc.blitFillBuffer(9, 0, 4, 1);
+			putFill(enc, 9, 0, 4, 1);
 		enc.endEncoder();
 		CHECK(!enc.fitsRing() && enc.messageSize() > 2048);
 		RgfxMessageBlock held = {};
@@ -2614,6 +2671,473 @@ void test_command_buffer_storage()
 		std::vector<uint8_t> bytes;
 		CHECK(!ring.next(&h, &bytes));
 		blocks->refuse = false;
+	}
+
+	// Refused as it outgrows its block: built on in a buffer of its own, the block given back,
+	// and copied at the commit into a block had by then, from its start. And none to be had at
+	// all but at the commit.
+	for (const bool atFirst : {false, true}) {
+		blocks->taken.clear();
+		blocks->given.clear();
+		blocks->next = 0;
+		blocks->refuse = atFirst;
+		RgfxEncoder enc(writer, 1, 5);
+		enc.setMessageBlocks(blocks, 0);
+		enc.beginBlitPass();
+		int fills = 0;
+		while (fills < 100 || (!atFirst && !enc.inBlock()))
+			putFill(enc, static_cast<RgfxObjId>(fills++), 0, 4, 1);
+		CHECK(enc.inBlock() == !atFirst);
+		blocks->refuse = true;
+		while (fills < 30000)
+			putFill(enc, static_cast<RgfxObjId>(fills++), 0, 4, 1);
+		enc.endEncoder();
+		const size_t took = atFirst ? 0 : 1;
+		CHECK(!enc.inBlock() && blocks->taken.size() == took && blocks->given.size() == took);
+		blocks->refuse = false;
+		RgfxMessageBlock held = {};
+		CHECK(enc.finish(nullptr, {}, {}, &held));
+		CHECK(blocks->taken.size() == took + 1 && blocks->given.size() == took);
+		RgfxMsgHeader h = {};
+		std::vector<uint8_t> bytes;
+		CHECK(ring.next(&h, &bytes) && h.type == RGFX_CMD_COMMAND_BUFFER_IN_REGION);
+		RgfxCommandBufferInRegion ref = {};
+		std::memcpy(&ref, bytes.data(), sizeof(ref));
+		CHECK(ref.region_offset == held.offset);
+		std::vector<uint16_t> tags;
+		std::vector<uint64_t> words;
+		CHECK(walkOps(blocks->mem.data() + ref.region_offset + RGFX_COMMAND_BUFFER_OPS_OFFSET,
+		              ref.byte_length - RGFX_COMMAND_BUFFER_OPS_OFFSET, &tags, &words));
+		CHECK(tags.size() == 30002);
+		bool inOrder = tags.size() == 30002;
+		for (size_t i = 0; inOrder && i < 30000; i++)
+			inOrder = tags[1 + i] == RGFX_OP_BLIT_FILL_BUFFER && words[1 + i] == i;
+		CHECK(inOrder);
+	}
+
+	// A builder that never posts its message gives its block back as it goes.
+	{
+		blocks->taken.clear();
+		blocks->given.clear();
+		blocks->next = 0;
+		{
+			RgfxEncoder enc(writer, 1, 6);
+			enc.setMessageBlocks(blocks, 0);
+			enc.beginBlitPass();
+			while (!enc.inBlock())
+				putFill(enc, 9, 0, 4, 1);
+			CHECK(blocks->given.empty());
+		}
+		CHECK(blocks->taken.size() == 1 && blocks->given.size() == 1 &&
+		      blocks->given[0].ptr == blocks->taken[0].ptr);
+	}
+}
+
+// A queue's builders are given the buffers its last ones were built in (RgfxMessageStores): what each
+// posts is byte for byte what it posts from a buffer of its own, on the ring and in its block, after
+// a longer message, a shorter one, one of pieces and one that did not go; the second of a queue's
+// large buffers does not grow; at most kKept buffers are held, the largest, the one given back last
+// taken first; and a builder that posts nothing keeps its message for leaveEvents.
+void test_command_buffer_stores()
+{
+	// The bytes one builder posts: its fills, the uses put first, and the buffer in what order.
+	struct Case {
+		size_t fills;
+		size_t uses;
+	};
+	const Case cases[] = {{1, 0},     {40, 3},  {5000, 100}, {2, 1},   {30000, 70}, {40, 100},
+	                      {13100, 0}, {300, 2}, {30000, 0},  {5000, 0}, {1, 0}};
+	std::vector<std::vector<uint8_t>> posted[2];
+	std::vector<size_t> startedAt[2];
+	for (int withStores = 0; withStores < 2; withStores++) {
+		TestRing ring(0x1000); // up to 2 KiB a message on the ring
+		ring.setConsumerIdle(1);
+		RgfxRingWriter writer(ring.base(), ring.dataSize, 1, TestRing::doorbell, nullptr);
+		auto stores = withStores ? std::make_shared<RgfxMessageStores>() : nullptr;
+		for (const Case &c : cases) {
+			auto blocks = std::make_shared<TestBlocks>();
+			RgfxEncoder enc(writer, 1, 7, 0x100, stores);
+			enc.setMessageBlocks(blocks, 0x3000);
+			startedAt[withStores].push_back(enc.capacity());
+			enc.beginBlitPass();
+			for (size_t i = 0; i < c.fills; i++)
+				putFill(enc, static_cast<RgfxObjId>(i), i, 4, 1);
+			enc.endEncoder();
+			std::vector<RgfxOpSurfaceUse> uses(c.uses);
+			for (size_t i = 0; i < c.uses; i++)
+				uses[i].block_offset = 1000 + i;
+			enc.prependSurfaceUses(uses.data(), uses.size());
+			const uint64_t size = enc.messageSize();
+			RgfxMessageBlock held = {};
+			CHECK(enc.finish(nullptr, {}, {}, &held));
+			RgfxMsgHeader h = {};
+			std::vector<uint8_t> bytes;
+			CHECK(ring.next(&h, &bytes));
+			if (h.type == RGFX_CMD_COMMAND_BUFFER_IN_REGION) {
+				RgfxCommandBufferInRegion ref = {};
+				std::memcpy(&ref, bytes.data(), sizeof(ref));
+				const uint8_t *at = blocks->mem.data() + ref.region_offset;
+				bytes.assign(at, at + ref.byte_length);
+			} else {
+				CHECK(h.type == RGFX_CMD_COMMAND_BUFFER);
+			}
+			CHECK(bytes.size() == size);
+			posted[withStores].push_back(std::move(bytes));
+		}
+	}
+	for (size_t i = 0; i < std::size(cases); i++)
+		CHECK(posted[0][i] == posted[1][i]);
+	// The sixth, after two of 1.2 MB and 200 KB, starts in a buffer grown already, where one of its
+	// own starts at the reserve; so does the last, a one-op buffer.
+	CHECK(startedAt[0][5] < 2048 && startedAt[0].back() < 2048);
+	CHECK(startedAt[1][0] == startedAt[0][0]);
+	CHECK(startedAt[1][5] > 200 * 1024 && startedAt[1].back() > 200 * 1024);
+
+	// At most kKept, the largest; the one given back last first, of those with the room asked.
+	{
+		static_assert(RgfxMessageStores::kKept == 2);
+		RgfxMessageStores stores;
+		size_t size = 0;
+		CHECK(stores.take(1, &size) == nullptr);
+		uint8_t *a = static_cast<uint8_t *>(std::malloc(100));
+		uint8_t *b = static_cast<uint8_t *>(std::malloc(300));
+		uint8_t *c = static_cast<uint8_t *>(std::malloc(200));
+		stores.giveBack(a, 100);
+		stores.giveBack(b, 300);
+		stores.giveBack(c, 200); // the first goes
+		stores.giveBack(static_cast<uint8_t *>(std::malloc(50)), 50); // and this one is not kept
+		CHECK(stores.take(301, &size) == nullptr);
+		CHECK(stores.take(201, &size) == b && size == 300);
+		CHECK(stores.take(1, &size) == c && size == 200);
+		CHECK(stores.take(1, &size) == nullptr);
+		stores.giveBack(b, 300);
+		stores.giveBack(c, 200);
+		CHECK(stores.take(1, &size) == c && size == 200);
+		std::free(c);
+	}
+
+	// Not posted, for want of a block: its message stays, its events go in its place, and only then
+	// is its buffer the next one's.
+	{
+		TestRing ring(0x1000);
+		ring.setConsumerIdle(1);
+		RgfxRingWriter writer(ring.base(), ring.dataSize, 1, TestRing::doorbell, nullptr);
+		auto stores = std::make_shared<RgfxMessageStores>();
+		auto none = std::make_shared<TestBlocks>();
+		none->refuse = true;
+		RgfxEncoder enc(writer, 1, 8, 0x100, stores);
+		enc.setMessageBlocks(none, 0);
+		enc.beginBlitPass();
+		for (int i = 0; i < 200; i++)
+			putFill(enc, 9, 0, 4, 1);
+		enc.endEncoder();
+		enc.put(RGFX_OP_SIGNAL_EVENT, RgfxOpEvent{.event_obj_id = 77, .value = 5});
+		RgfxMessageBlock held = {};
+		CHECK(!enc.finish(nullptr, {}, {}, &held));
+		size_t size = 0;
+		CHECK(stores->take(1, &size) == nullptr);
+		CHECK(enc.leaveEvents() && enc.finish());
+		RgfxMsgHeader h = {};
+		std::vector<uint8_t> bytes;
+		CHECK(ring.next(&h, &bytes) && h.type == RGFX_CMD_COMMAND_BUFFER);
+		OpWalk walk(bytes.data() + RGFX_COMMAND_BUFFER_OPS_OFFSET,
+		            bytes.size() - RGFX_COMMAND_BUFFER_OPS_OFFSET);
+		uint16_t tag = 0, flags = 0;
+		uint32_t len = 0;
+		const uint8_t *body = nullptr;
+		size_t body_len = 0;
+		CHECK(walk.next(&tag, &flags, &len, &body, &body_len) && tag == RGFX_OP_SIGNAL_EVENT &&
+		      walk.done());
+		uint8_t *store = stores->take(1, &size);
+		CHECK(store != nullptr && size > 200 * 40);
+		std::free(store);
+	}
+}
+
+// Past 512 KiB, a command buffer's ops are built a piece at a time in the builder's own buffer: a
+// full piece goes to its place in the block as the next op comes, whether the op before ended at the
+// piece's end or the next would cross it, and the commit adds the last piece, the header and the ops
+// put first. An op, or a parallel pass's segment, longer than a piece goes there whole. As the
+// message outgrows its block, as it is encoded or at the commit, by its ops or by those put first,
+// it goes to a larger one as it is; where none is to be had, back to the builder's buffer. The host
+// reads the same bytes in each case as of a message built in one buffer.
+void test_command_buffer_pieces()
+{
+	constexpr size_t kPiece = 16 * 1024;
+	constexpr size_t kFill = 40;     // a BLIT_FILL_BUFFER, whole
+	constexpr size_t kBelow = 13106; // the fills of a blit pass a message of 512 KiB holds
+	TestRing ring(0x1000);       // up to 2 KiB a message on the ring
+	ring.setConsumerIdle(1);
+	RgfxRingWriter writer(ring.base(), ring.dataSize, 1, TestRing::doorbell, nullptr);
+	auto none = std::make_shared<TestBlocks>();
+	none->refuse = true;
+
+	struct Case {
+		const char *what;
+		size_t before;  // fills
+		size_t markers; // 8-byte ops, after them
+		size_t large;   // the bytes at the tail of one op, after those
+		size_t segment; // the fills of a segment joined then
+		size_t after;   // fills
+		size_t uses;    // the surface uses put first
+		bool refused;   // no block but the first to be had as it is encoded and at the commit
+	};
+	const Case cases[] = {
+		{"no pieces", 60, 0, 0, 0, 0, 3, false},
+		{"no pieces, more uses than the room", 3000, 0, 0, 0, 0, 1000, false},
+		{"the last op before the pieces", kBelow - 1, 0, 0, 0, 0, 0, false},
+		{"the pieces' first op", kBelow, 0, 0, 0, 0, 0, false},
+		{"one past it", kBelow + 1, 0, 0, 0, 0, 3, false},
+		{"uses that start the pieces", 12500, 0, 0, 0, 0, 1000, false},
+		{"a piece's end", kBelow + 409, 3, 0, 0, 0, 0, false},
+		{"across a piece's end", kBelow + 409, 2, 0, 0, 1, 0, false},
+		{"an op longer than a piece", kBelow + 100, 0, 3 * kPiece + 8, 0, 100, 3, false},
+		{"an op of a piece", kBelow + 100, 0, kPiece, 0, 0, 0, false},
+		{"an op that starts the pieces", 100, 0, 40 * kPiece, 0, 500, 3, false},
+		{"a segment of pieces", 100, 1, 0, 20000, 100, 3, false},
+		{"three blocks", 60000, 0, 0, 0, 0, 3, false},
+		{"more uses than the room", 14000, 0, 0, 0, 0, 1000, false},
+		{"uses past the block", 26000, 0, 0, 0, 0, 1000, false},
+		{"no larger block", 30000, 1, 0, 0, 0, 3, true},
+		{"no block for the uses", 13000, 0, 0, 0, 0, 1000, true},
+	};
+	std::vector<uint8_t> tail(48 * kPiece);
+	for (size_t i = 0; i < tail.size(); i++)
+		tail[i] = static_cast<uint8_t>(i * 7 + 1);
+	auto build = [&tail](RgfxEncoder &enc, const Case &c) {
+		RgfxObjId next = 1;
+		enc.beginBlitPass();
+		for (size_t i = 0; i < c.before; i++)
+			putFill(enc, next++, 0, 4, 1);
+		for (size_t i = 0; i < c.markers; i++)
+			enc.appendSubmitted();
+		if (c.large != 0)
+			enc.videoDecodeH264({}, tail.data(), static_cast<uint32_t>(c.large));
+		if (c.segment != 0) {
+			RgfxEncoder segment(RgfxEncoder::SegmentOf{enc});
+			for (size_t i = 0; i < c.segment; i++)
+				putFill(segment, next++, 0, 4, 1);
+			enc.appendSegment(segment, 0, {});
+		}
+		for (size_t i = 0; i < c.after; i++)
+			putFill(enc, next++, 0, 4, 1);
+		enc.endEncoder();
+	};
+	for (const Case &c : cases) {
+		std::vector<RgfxOpSurfaceUse> uses(c.uses);
+		for (size_t i = 0; i < c.uses; i++)
+			uses[i].block_offset = 5000 + i;
+		// In one buffer, no block to be had: what the host is to read.
+		RgfxEncoder whole(writer, 1, 7);
+		whole.setMessageBlocks(none, 0);
+		build(whole, c);
+		whole.prependSurfaceUses(uses.data(), uses.size());
+		CHECK(!whole.inBlock());
+
+		auto blocks = std::make_shared<TestBlocks>();
+		RgfxEncoder enc(writer, 1, 7);
+		enc.setMessageBlocks(blocks, 0);
+		if (c.refused) {
+			// The first block taken, and no other.
+			enc.beginBlitPass();
+			enc.endEncoder();
+		}
+		if (c.refused) {
+			while (!enc.inBlock())
+				enc.appendSubmitted();
+			blocks->refuse = true;
+		}
+		const uint64_t skipped = enc.opBytes(); // what took the first block
+		build(enc, c);
+		enc.prependSurfaceUses(uses.data(), uses.size());
+		CHECK(enc.opBytes() - skipped == whole.opBytes());
+		blocks->refuse = false;
+		RgfxMessageBlock held = {};
+		CHECK(enc.finish(nullptr, {}, {}, &held) && held.ptr != nullptr && !enc.inBlock());
+		CHECK(blocks->given.size() + 1 == blocks->taken.size());
+		RgfxMsgHeader h = {};
+		std::vector<uint8_t> bytes;
+		CHECK(ring.next(&h, &bytes) && h.type == RGFX_CMD_COMMAND_BUFFER_IN_REGION);
+		RgfxCommandBufferInRegion ref = {};
+		std::memcpy(&ref, bytes.data(), sizeof(ref));
+		CHECK(ref.region_offset >= held.offset &&
+		      ref.region_offset + ref.byte_length <= held.offset + held.size);
+		const uint8_t *message = blocks->mem.data() + ref.region_offset;
+		RgfxCommandBuffer cb = {};
+		std::memcpy(&cb, message, sizeof(cb));
+		CHECK(cb.header.type == RGFX_CMD_COMMAND_BUFFER && cb.header.size == ref.byte_length &&
+		      cb.cb_obj_id == 7 && cb.op_bytes == skipped + whole.opBytes());
+		const uint8_t *ops = message + RGFX_COMMAND_BUFFER_OPS_OFFSET;
+		const size_t first = c.uses * (RGFX_OP_BODY_OFFSET + sizeof(RgfxOpSurfaceUse));
+		const size_t rest = static_cast<size_t>(whole.opBytes()) - first;
+		const bool same = std::memcmp(ops, whole.ops(), first) == 0 &&
+		                  std::memcmp(ops + first + skipped, whole.ops() + first, rest) == 0;
+		if (!same)
+			std::fprintf(stderr, "pieces: %s: not the bytes of one buffer\n", c.what);
+		CHECK(same);
+	}
+
+	// When a piece goes: an op that ends at its end leaves it, and the next op sends it.
+	{
+		auto blocks = std::make_shared<TestBlocks>();
+		RgfxEncoder enc(writer, 1, 8);
+		enc.setMessageBlocks(blocks, 0);
+		enc.beginBlitPass();
+		while (!enc.inBlock())
+			putFill(enc, 9, 0, 4, 1);
+		// The op that took the block is the piece's first.
+		const size_t piece = static_cast<size_t>(enc.opBytes()) - kFill;
+		while (enc.opBytes() + kFill <= piece + kPiece)
+			putFill(enc, 9, 0, 4, 1);
+		while (enc.opBytes() < piece + kPiece)
+			enc.appendSubmitted();
+		CHECK(enc.opBytes() == piece + kPiece);
+		const uint8_t *there = enc.ops() + piece;
+		RgfxOpHeader start = {}, last = {};
+		std::memcpy(&start, there, sizeof(start));
+		CHECK(start.len == 0);
+		enc.appendSubmitted();
+		std::memcpy(&start, there, sizeof(start));
+		std::memcpy(&last, there + kPiece - sizeof(last), sizeof(last));
+		CHECK(start.tag == RGFX_OP_BLIT_FILL_BUFFER && start.len == kFill);
+		CHECK(last.tag == RGFX_OP_SUBMITTED && last.len == sizeof(last));
+		std::memcpy(&last, there + kPiece, sizeof(last));
+		CHECK(last.len == 0); // the op after it, which the commit sends
+		// The header and the ops put first are written at the commit.
+		RgfxCommandBuffer cb = {};
+		std::memcpy(&cb, enc.ops() - RGFX_COMMAND_BUFFER_OPS_OFFSET, sizeof(cb));
+		CHECK(cb.header.size == 0);
+		RgfxOpSurfaceUse use = {};
+		use.block_offset = 77;
+		enc.prependSurfaceUses(&use, 1);
+		RgfxMessageBlock held = {};
+		CHECK(enc.finish(nullptr, {}, {}, &held));
+		std::memcpy(&last, there + kPiece, sizeof(last));
+		CHECK(last.tag == RGFX_OP_SUBMITTED && last.len == sizeof(last));
+		const uint8_t *message = there - piece - RGFX_OP_BODY_OFFSET - sizeof(use) -
+		                         RGFX_COMMAND_BUFFER_OPS_OFFSET;
+		std::memcpy(&cb, message, sizeof(cb));
+		CHECK(cb.header.type == RGFX_CMD_COMMAND_BUFFER && cb.cb_obj_id == 8);
+		std::memcpy(&start, message + RGFX_COMMAND_BUFFER_OPS_OFFSET, sizeof(start));
+		CHECK(start.tag == RGFX_OP_SURFACE_USE);
+		CHECK(blocks->taken.size() == 1 && blocks->given.empty());
+	}
+}
+
+// Which kind of block a message takes (RgfxMessageBlock): up to 512 KiB one that is only written, at
+// the commit, whatever the queue's guess; past that write-back ones, as it grows, the larger one it
+// outgrows its first into among them, since it is read back out of them. A message built whole in
+// the builder's buffer takes one only written, however large, and a write-back one where there is no
+// other. The kind says how the bytes are copied there (test_copy_to_block).
+void test_command_buffer_block_kinds()
+{
+	constexpr size_t kLimit = 512 * 1024;
+	TestRing ring(0x1000); // up to 2 KiB a message on the ring
+	ring.setConsumerIdle(1);
+	RgfxRingWriter writer(ring.base(), ring.dataSize, 1, TestRing::doorbell, nullptr);
+	auto fillTo = [](RgfxEncoder &enc, size_t bytes) {
+		enc.beginBlitPass();
+		while (enc.messageSize() + 40 <= bytes)
+			putFill(enc, 9, 0, 4, 1);
+		while (enc.messageSize() < bytes)
+			enc.appendSubmitted(); // 8 bytes
+	};
+	auto kinds = [](const TestBlocks &blocks) {
+		std::vector<bool> k;
+		for (const RgfxMessageBlock &b : blocks.taken)
+			k.push_back(b.writeBack);
+		return k;
+	};
+	struct Case {
+		const char *what;
+		size_t bytes;     // the message's, before the commit
+		uint64_t hint;    // the queue's guess
+		size_t encoding;  // the blocks taken before the commit
+		std::vector<bool> writeBack; // of each block taken by the commit's end
+	};
+	const Case cases[] = {
+		{"just past the ring", 2056, 0, 0, {false}},
+		{"a small one of a queue of large ones", 4096, 4 * kLimit, 0, {false}},
+		{"at the limit", kLimit, 0, 0, {false}},
+		{"past the limit", kLimit + 8, 0, 1, {true}},
+		{"past it, the guess holding it", 2 * kLimit, 4 * kLimit, 1, {true}},
+		{"past its first block", 3 * kLimit, 0, 2, {true, true}},
+	};
+	for (const Case &c : cases) {
+		auto blocks = std::make_shared<TestBlocks>();
+		RgfxEncoder enc(writer, 1, 9);
+		enc.setMessageBlocks(blocks, c.hint);
+		fillTo(enc, c.bytes);
+		const bool sized = enc.messageSize() == c.bytes && blocks->taken.size() == c.encoding;
+		RgfxMessageBlock held = {};
+		CHECK(enc.finish(nullptr, {}, {}, &held));
+		const bool as = sized && kinds(*blocks) == c.writeBack && !blocks->taken.empty() &&
+		                held.ptr == blocks->taken.back().ptr &&
+		                held.writeBack == c.writeBack.back();
+		if (!as)
+			std::fprintf(stderr, "block kinds: %s: not the blocks it takes\n", c.what);
+		CHECK(as);
+		// Each block it left went back as the kind it was.
+		CHECK(blocks->given.size() + 1 == blocks->taken.size());
+		for (size_t i = 0; i < blocks->given.size(); i++)
+			CHECK(blocks->given[i].ptr == blocks->taken[i].ptr &&
+			      blocks->given[i].writeBack == blocks->taken[i].writeBack);
+		RgfxMsgHeader h = {};
+		std::vector<uint8_t> bytes;
+		CHECK(ring.next(&h, &bytes) && h.type == RGFX_CMD_COMMAND_BUFFER_IN_REGION);
+	}
+	// None to be had as it grows past the limit: one only written, at the commit. And none of those
+	// to be had there: a write-back one.
+	for (const bool onlyWriteBack : {false, true}) {
+		auto blocks = std::make_shared<TestBlocks>();
+		RgfxEncoder enc(writer, 1, 9);
+		enc.setMessageBlocks(blocks, 0);
+		blocks->refuse = true;
+		fillTo(enc, onlyWriteBack ? 4096 : 2 * kLimit);
+		CHECK(!enc.inBlock() && blocks->taken.empty());
+		blocks->refuse = false;
+		blocks->refuseOnlyWritten = onlyWriteBack;
+		RgfxMessageBlock held = {};
+		CHECK(enc.finish(nullptr, {}, {}, &held) && held.writeBack == onlyWriteBack);
+		CHECK(kinds(*blocks) == std::vector<bool>{onlyWriteBack});
+		RgfxMsgHeader h = {};
+		std::vector<uint8_t> bytes;
+		CHECK(ring.next(&h, &bytes) && h.type == RGFX_CMD_COMMAND_BUFFER_IN_REGION);
+	}
+}
+
+// Bytes go into a write-back block with streaming stores on x86-64, and into any other with a plain
+// copy, on every host: the same bytes at their place either way, from wherever they start, and none
+// beside them.
+void test_copy_to_block()
+{
+#if defined(__x86_64__)
+	constexpr bool kStreams = true;
+#else
+	constexpr bool kStreams = false;
+#endif
+	std::vector<uint8_t> from(1024);
+	for (size_t i = 0; i < from.size(); i++)
+		from[i] = static_cast<uint8_t>(i * 7 + 1);
+	std::vector<uint8_t> mem(1024 + 64);
+	uint8_t *base = mem.data() + (64 - reinterpret_cast<uintptr_t>(mem.data()) % 64) % 64;
+	for (const bool writeBack : {false, true}) {
+		const RgfxMessageBlock block = {0, base, 1024, writeBack};
+		bool kind = true, same = true;
+		for (size_t at = 0; at < 128; at += 8) {
+			for (size_t skip = 0; skip < 16; skip += 4) {
+				for (const size_t n : {size_t{0}, size_t{8}, size_t{56}, size_t{64}, size_t{72},
+				                       size_t{200}, size_t{516}, size_t{808}}) {
+					std::fill(mem.begin(), mem.end(), 0xee);
+					kind = kind && rgfxCopyToBlock(block, at, from.data() + skip, n) ==
+					                   (writeBack && kStreams);
+					same = same && std::memcmp(base + at, from.data() + skip, n) == 0;
+					for (size_t i = 0; i < 1024; i++)
+						same = same && ((i >= at && i < at + n) || base[i] == 0xee);
+				}
+			}
+		}
+		CHECK(kind && same);
 	}
 }
 
@@ -2672,7 +3196,7 @@ void test_guest_times_go_first()
 		enc.setMessageBlocks(blocks, 0);
 		enc.beginBlitPass();
 		for (int i = 0; i < fills; i++)
-			enc.blitFillBuffer(9, 0, 4, 1);
+			putFill(enc, 9, 0, 4, 1);
 		enc.endEncoder();
 		RgfxOpSurfaceUse use = {};
 		use.block_offset = 77;
@@ -2756,7 +3280,8 @@ void test_guest_times_go_first()
 		CHECK(ring.next(&h, &bytes) && h.type == RGFX_CMD_COMMAND_BUFFER_IN_REGION);
 		RgfxCommandBufferInRegion ref = {};
 		std::memcpy(&ref, bytes.data(), sizeof(ref));
-		CHECK(ref.byte_length == size && ref.region_offset == held.offset);
+		CHECK(ref.byte_length == size && ref.region_offset >= held.offset &&
+		      ref.region_offset + size <= held.offset + held.size);
 		const uint8_t *message = blocks->mem.data() + ref.region_offset;
 		RgfxCommandBuffer cb = {};
 		std::memcpy(&cb, message, sizeof(cb));
@@ -2771,8 +3296,7 @@ void test_guest_times_go_first()
 }
 
 // A pass's sample positions follow its colour records, and its flag says so; a pass without
-// them carries none, whatever flag its description held. The depth store action options are
-// one op.
+// them carries none, whatever flag its description held.
 void test_render_pass_sample_positions()
 {
 	TestRing ring(0x8000);
@@ -2792,7 +3316,6 @@ void test_render_pass_sample_positions()
 	std::memcpy(&positions.position_bits[1][0], &xy[2], 4);
 	std::memcpy(&positions.position_bits[1][1], &xy[3], 4);
 	enc.beginRenderPass(pass, colors, 2, &positions);
-	enc.renderSetDepthStoreActionOptions(1);
 	enc.endEncoder();
 	pass.flags = RGFX_PASS_FLAG_SAMPLE_POSITIONS | RGFX_PASS_FLAG_RT_SIZE;
 	enc.beginRenderPass(pass, colors, 1);
@@ -2823,12 +3346,7 @@ void test_render_pass_sample_positions()
 	CHECK(std::memcmp(&gotPositions, &positions, sizeof(positions)) == 0);
 
 	CHECK(walk.next(&tag, &flags, &len, &body, &body_len));
-	CHECK(tag == RGFX_OP_RENDER_SET_DEPTH_STORE_ACTION_OPTIONS);
-	CHECK(body_len == sizeof(RgfxOpSetDepthStoreActionOptions));
-	RgfxOpSetDepthStoreActionOptions options = {};
-	std::memcpy(&options, body, sizeof(options));
-	CHECK(options.store_action_options == 1);
-	CHECK(walk.next(&tag, &flags, &len, &body, &body_len) && tag == RGFX_OP_ENCODER_END);
+	CHECK(tag == RGFX_OP_ENCODER_END);
 
 	CHECK(walk.next(&tag, &flags, &len, &body, &body_len));
 	CHECK(tag == RGFX_OP_ENCODER_BEGIN_RENDER);
@@ -2859,7 +3377,8 @@ void test_render_pass_visibility()
 	visibility.buffer_obj_id = 0x77;
 	visibility.result_type = 1;
 	enc.beginRenderPass(pass, colors, 2, nullptr, &visibility);
-	enc.renderSetVisibilityResultMode(2, 8);
+	enc.put(RGFX_OP_RENDER_SET_VISIBILITY_RESULT_MODE,
+	        RgfxOpSetVisibilityResultMode{.mode = 2, .offset = 8});
 	enc.endEncoder();
 	enc.beginRenderPass(pass, colors, 1, &positions, &visibility);
 	enc.endEncoder();
@@ -2932,7 +3451,7 @@ void test_command_buffer_encoder()
 	RgfxEncoder enc(writer, /*queue*/ 1, /*cb*/ 100);
 
 	// Render encoder: a pass with one colour attachment, then a scalar op, an
-	// array-tailed op (setVertexBuffers), a no-arg op (setDepthCleared) and a draw.
+	// array-tailed op (setVertexBuffers) and a draw.
 	RgfxRenderPassDesc pass = {};
 	pass.flags = RGFX_PASS_FLAG_RT_SIZE;
 	pass.render_target_width = 1920;
@@ -2944,39 +3463,44 @@ void test_command_buffer_encoder()
 	double one = 1.0;
 	std::memcpy(&color.clear_color_bits[3], &one, 8);
 	enc.beginRenderPass(pass, &color, 1);
-	enc.renderSetRenderPipelineState(7);
-	enc.renderSetVertexBuffer(2, 0, 0);
+	enc.put(RGFX_OP_RENDER_SET_RENDER_PIPELINE_STATE, RgfxOpSetPipelineState{.pipeline_obj_id = 7});
+	enc.put(RGFX_OP_RENDER_SET_VERTEX_BUFFER,
+	        RgfxOpSetBuffer{.buffer_obj_id = 2, .offset = 0, .index = 0});
 	enc.renderSetViewport(0.0, 0.0, 1920.0, 1080.0, 0.0, 1.0);
 	RgfxBufferBinding vbs[2] = {};
 	vbs[0].buffer_obj_id = 2;
 	vbs[0].offset = 0;
 	vbs[1].buffer_obj_id = 3;
 	vbs[1].offset = 256;
-	enc.renderSetVertexBuffers(0, vbs, 2);
-	enc.renderSetDepthCleared();
-	enc.renderDrawPrimitives(3, 0, 3);
+	enc.setBindings(RGFX_OP_RENDER_SET_VERTEX_BUFFERS, 0, vbs, 2);
+	enc.put(RGFX_OP_RENDER_DRAW_PRIMITIVES,
+	        RgfxOpDrawPrimitives{.primitive_type = 3, .vertex_start = 0, .vertex_count = 3});
 	enc.endEncoder();
 
-	// Compute encoder: default pass, a scalar, a dispatch, an array-tailed op and a
-	// no-body op.
+	// Compute encoder: a default pass (an op with no body, as every end is), a scalar, a
+	// dispatch and an array-tailed op.
 	enc.beginComputePass();
-	enc.computeSetComputePipelineState(8);
-	enc.computeDispatchThreadgroups(16, 8, 1, 32, 1, 1);
-	RgfxComputeBufferBinding cbs[2] = {};
+	enc.put(RGFX_OP_COMPUTE_SET_COMPUTE_PIPELINE_STATE,
+	        RgfxOpSetPipelineState{.pipeline_obj_id = 8});
+	enc.put(RGFX_OP_COMPUTE_DISPATCH_THREADGROUPS,
+	        RgfxComputeOpDispatchThreadgroups{.threadgroups_width = 16, .threadgroups_height = 8,
+	                                          .threadgroups_depth = 1, .threads_width = 32,
+	                                          .threads_height = 1, .threads_depth = 1});
+	RgfxBufferBinding cbs[2] = {};
 	cbs[0].buffer_obj_id = 2;
 	cbs[0].offset = 0;
 	cbs[1].buffer_obj_id = 3;
 	cbs[1].offset = 512;
-	enc.computeSetBuffers(0, cbs, 2);
-	enc.computeEncodeStartElse();
+	enc.setBindings(RGFX_OP_COMPUTE_SET_BUFFERS, 0, cbs, 2);
 	enc.endEncoder();
 
-	// Blit encoder: a copy, a fill-texture (trailing bytes), and a fence wait.
+	// Blit encoder: a copy and a fence wait.
 	enc.beginBlitPass();
-	enc.blitCopyBufferToBuffer(2, 3, 16, 32, 4096);
-	const uint8_t fill[5] = { 0xde, 0xad, 0xbe, 0xef, 0x01 };
-	enc.blitFillTexture(4, 0, 0, 0, 0, 0, 32, 32, 1, fill, sizeof(fill));
-	enc.blitWaitForFence(9);
+	enc.put(RGFX_OP_BLIT_COPY_BUFFER_TO_BUFFER,
+	        RgfxBlitOpCopyBufferToBuffer{.source_buffer_obj_id = 2, .destination_buffer_obj_id = 3,
+	                                     .source_offset = 16, .destination_offset = 32,
+	                                     .size = 4096});
+	enc.put(RGFX_OP_BLIT_WAIT_FOR_FENCE, RgfxOpFence{.fence_obj_id = 9});
 	enc.endEncoder();
 
 	uint64_t seqno = 0;
@@ -3009,18 +3533,15 @@ void test_command_buffer_encoder()
 	    RGFX_OP_RENDER_SET_VERTEX_BUFFER,
 	    RGFX_OP_RENDER_SET_VIEWPORT,
 	    RGFX_OP_RENDER_SET_VERTEX_BUFFERS,
-	    RGFX_OP_RENDER_SET_DEPTH_CLEARED,
 	    RGFX_OP_RENDER_DRAW_PRIMITIVES,
 	    RGFX_OP_ENCODER_END,
 	    RGFX_OP_ENCODER_BEGIN_COMPUTE,
 	    RGFX_OP_COMPUTE_SET_COMPUTE_PIPELINE_STATE,
 	    RGFX_OP_COMPUTE_DISPATCH_THREADGROUPS,
 	    RGFX_OP_COMPUTE_SET_BUFFERS,
-	    RGFX_OP_COMPUTE_ENCODE_START_ELSE,
 	    RGFX_OP_ENCODER_END,
 	    RGFX_OP_ENCODER_BEGIN_BLIT,
 	    RGFX_OP_BLIT_COPY_BUFFER_TO_BUFFER,
-	    RGFX_OP_BLIT_FILL_TEXTURE,
 	    RGFX_OP_BLIT_WAIT_FOR_FENCE,
 	    RGFX_OP_ENCODER_END,
 	};
@@ -3079,22 +3600,20 @@ void test_command_buffer_encoder()
 			std::memcpy(&a, &gotColor.clear_color_bits[3], 8);
 			CHECK(a == 1.0);
 		} else if (tag == RGFX_OP_RENDER_SET_VERTEX_BUFFER) {
-			RgfxOpSetVertexBuffer b;
+			RgfxOpSetBuffer b;
 			std::memcpy(&b, body, sizeof(b));
 			CHECK(b.buffer_obj_id == 2 && b.offset == 0 && b.index == 0);
 		} else if (tag == RGFX_OP_RENDER_SET_VERTEX_BUFFERS) {
 			// Array-tailed: head's range then two RgfxBufferBinding records.
-			CHECK(len == 8 + sizeof(RgfxOpSetVertexBuffers) + 2 * sizeof(RgfxBufferBinding));
-			RgfxOpSetVertexBuffers head;
+			CHECK(len == 8 + sizeof(RgfxOpBindRange) + 2 * sizeof(RgfxBufferBinding));
+			RgfxOpBindRange head;
 			std::memcpy(&head, body, sizeof(head));
-			CHECK(head.range_location == 0 && head.range_length == 2);
+			CHECK(head.location == 0 && head.length == 2);
 			RgfxBufferBinding e0, e1;
 			std::memcpy(&e0, body + sizeof(head), sizeof(e0));
 			std::memcpy(&e1, body + sizeof(head) + sizeof(e0), sizeof(e1));
 			CHECK(e0.buffer_obj_id == 2 && e0.offset == 0);
 			CHECK(e1.buffer_obj_id == 3 && e1.offset == 256);
-		} else if (tag == RGFX_OP_RENDER_SET_DEPTH_CLEARED) {
-			CHECK(len == 8 && body_len == 0); // no-arg render op: header only
 		} else if (tag == RGFX_OP_RENDER_DRAW_PRIMITIVES) {
 			RgfxOpDrawPrimitives b;
 			std::memcpy(&b, body, sizeof(b));
@@ -3107,32 +3626,21 @@ void test_command_buffer_encoder()
 			CHECK(b.threadgroups_width == 16 && b.threadgroups_height == 8);
 			CHECK(b.threads_width == 32 && b.threads_height == 1 && b.threads_depth == 1);
 		} else if (tag == RGFX_OP_COMPUTE_SET_BUFFERS) {
-			CHECK(len == 8 + sizeof(RgfxComputeOpSetBuffers) +
-			                 2 * sizeof(RgfxComputeBufferBinding));
-			RgfxComputeOpSetBuffers head;
+			CHECK(len == 8 + sizeof(RgfxOpBindRange) +
+			                 2 * sizeof(RgfxBufferBinding));
+			RgfxOpBindRange head;
 			std::memcpy(&head, body, sizeof(head));
 			CHECK(head.location == 0 && head.length == 2);
-			RgfxComputeBufferBinding e1;
+			RgfxBufferBinding e1;
 			std::memcpy(&e1, body + sizeof(head) + sizeof(e1), sizeof(e1));
 			CHECK(e1.buffer_obj_id == 3 && e1.offset == 512);
-		} else if (tag == RGFX_OP_COMPUTE_ENCODE_START_ELSE) {
-			CHECK(len == 8 && body_len == 0); // no-body compute op
 		} else if (tag == RGFX_OP_BLIT_COPY_BUFFER_TO_BUFFER) {
 			RgfxBlitOpCopyBufferToBuffer b;
 			std::memcpy(&b, body, sizeof(b));
 			CHECK(b.source_buffer_obj_id == 2 && b.destination_buffer_obj_id == 3);
 			CHECK(b.source_offset == 16 && b.destination_offset == 32 && b.size == 4096);
-		} else if (tag == RGFX_OP_BLIT_FILL_TEXTURE) {
-			// Head then `length` fill bytes at offset 80, padded to a multiple of 8.
-			CHECK(len == 8 + 88); // 80-byte head + 5 fill bytes padded to 88
-			RgfxBlitOpFillTexture head;
-			std::memcpy(&head, body, sizeof(head));
-			CHECK(head.texture_obj_id == 4 && head.length == 5);
-			CHECK(head.region_size_width == 32 && head.region_size_height == 32);
-			const uint8_t expect[5] = { 0xde, 0xad, 0xbe, 0xef, 0x01 };
-			CHECK(std::memcmp(body + RGFX_OP_BLIT_FILL_TEXTURE_BYTES_OFFSET, expect, 5) == 0);
 		} else if (tag == RGFX_OP_BLIT_WAIT_FOR_FENCE) {
-			RgfxBlitOpWaitForFence b;
+			RgfxOpFence b;
 			std::memcpy(&b, body, sizeof(b));
 			CHECK(b.fence_obj_id == 9);
 		}
@@ -3186,7 +3694,7 @@ void test_video_command_buffer()
 	                      nullptr);
 	RgfxEncoder enc(writer, /*queue*/ 1, /*cb*/ 200);
 	enc.beginVideoPass(77);
-	RgfxVideoOpDecodeH264 d = {};
+	RgfxVideoOpDecode d = {};
 	d.bitstream_buffer_obj_id = 5;
 	d.bitstream_offset = 0x100;
 	d.bitstream_size = 4321;
@@ -3196,7 +3704,7 @@ void test_video_command_buffer()
 	const uint8_t sets[11] = {0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x68};
 	enc.videoDecodeH264(d, sets, sizeof(sets));
 	enc.videoDecodeH264(d, nullptr, 0);
-	RgfxVideoOpDecodeH265 e = {};
+	RgfxVideoOpDecode e = {};
 	e.bitstream_buffer_obj_id = 8;
 	e.bitstream_size = 512;
 	e.luma_texture_obj_id = 9;
@@ -3229,7 +3737,7 @@ void test_video_command_buffer()
 	std::memcpy(&oh, op, sizeof(oh));
 	CHECK(oh.tag == RGFX_OP_VIDEO_DECODE_H264);
 	CHECK(oh.len == RGFX_OP_BODY_OFFSET + RGFX_VIDEO_DECODE_H264_PARAMETER_SETS_OFFSET + 16);
-	RgfxVideoOpDecodeH264 got = {};
+	RgfxVideoOpDecode got = {};
 	std::memcpy(&got, op + RGFX_OP_BODY_OFFSET, sizeof(got));
 	CHECK(got.bitstream_buffer_obj_id == 5 && got.bitstream_offset == 0x100 &&
 	      got.bitstream_size == 4321 && got.luma_texture_obj_id == 6 &&
@@ -3252,7 +3760,7 @@ void test_video_command_buffer()
 	std::memcpy(&oh, op, sizeof(oh));
 	CHECK(oh.tag == RGFX_OP_VIDEO_DECODE_H265);
 	CHECK(oh.len == RGFX_OP_BODY_OFFSET + RGFX_VIDEO_DECODE_H265_PARAMETER_SETS_OFFSET + 24);
-	RgfxVideoOpDecodeH265 hevc = {};
+	RgfxVideoOpDecode hevc = {};
 	std::memcpy(&hevc, op + RGFX_OP_BODY_OFFSET, sizeof(hevc));
 	CHECK(hevc.bitstream_buffer_obj_id == 8 && hevc.bitstream_offset == 0 &&
 	      hevc.bitstream_size == 512 && hevc.luma_texture_obj_id == 9 &&
@@ -3387,6 +3895,35 @@ uint32_t kextSubmitBatch(void *context, const void *messages, uint32_t bytes)
 	if (taken != 0)
 		log->calls.push_back(call);
 	return taken;
+}
+
+// The memory left (setMemoryRoom) comes with each batch, so a texture of 16 MiB or more sends its
+// own at once and goes by what that brought, not by what an earlier one did: before a resume, or
+// before other processes took the memory. A smaller one stays held.
+void test_a_large_texture_goes_by_the_memory_left_as_it_is_made()
+{
+	KextLog log;
+	RgfxRingWriter writer(&kextSubmit, &log, 4096);
+	writer.setBatch(&kextSubmitBatch, 4096, 600ull * 1000000000);
+	RgfxIdSpace ids;
+	RgfxSerializer ser(writer, ids);
+	PagesAddressAsker asker;
+	asker.status = RGFX_STATUS_REFUSED;
+	ser.setAsker(&PagesAddressAsker::ask, &asker);
+	RgfxTextureDescriptor desc = {};
+	desc.pixel_format = 80;
+	desc.texture_type = 2;
+	desc.width = desc.height = desc.depth = 1;
+	desc.mipmap_level_count = desc.array_length = desc.sample_count = 1;
+	ser.setMemoryRoom(0x100000);
+	log.once = [&ser] { ser.setMemoryRoom(1); };
+	CHECK(ser.createTexture(desc, RGFX_OBJ_NONE, 0, 256, (16u << 20) - 1).posted);
+	CHECK(log.calls.empty() && asker.asked.empty());
+	const RgfxCreated none = ser.createTexture(desc, RGFX_OBJ_NONE, 0, 256, 16u << 20);
+	CHECK(log.calls.size() == 1 && log.calls[0].batch && log.calls[0].objs.size() == 2);
+	CHECK(asker.asked.size() == 1 && asker.asked[0].obj_id == log.calls[0].objs[1]);
+	CHECK(!none.posted && none.obj_id == 0 && none.resource_id == 0);
+	CHECK(writer.flushLater());
 }
 
 // Destroys held to go together (RgfxRingWriter::postLater): each `after` runs at the destroy, as
@@ -3567,7 +4104,6 @@ void test_give_backs_wait_for_the_buffers_committed_before()
 	CHECK(ran == std::vector<int>({1, 2, 3}) && ser.heldGiveBacks() == 1);
 	ser.commandBufferDone(c);
 	CHECK(ran == std::vector<int>({1, 2, 3, 4}) && ser.heldGiveBacks() == 0);
-	CHECK(ser.heldGiveBacksPeak() == 2);
 	// A buffer done twice changes nothing, and with none in flight a give-back runs at once.
 	ser.commandBufferDone(c);
 	CHECK(ser.destroy(0x105, [&ran] { ran.push_back(5); }));
@@ -3698,6 +4234,88 @@ void test_held_buffers()
 	CHECK(pser.postHeldCreates());
 }
 
+// Whether the host laid a Managed texture over its CPU copy (managedTexturePlace,
+// MANAGED_TEXTURE_PLACE naming the texture): over it where the answer is OK, two copies at any other
+// status, and not answered, which is no answer to keep, where there is no asker, no answer, a short
+// one or another event. What the control ring holds goes before the ask, the texture's create among
+// it; where it does not, nothing is asked.
+void test_managed_texture_place()
+{
+	KextLog log;
+	RgfxRingWriter writer(&kextSubmit, &log, 4096);
+	writer.setBatch(&kextSubmitBatch, 4096, 600ull * 1000000000);
+	RgfxIdSpace ids;
+	RgfxSerializer ser(writer, ids);
+	CHECK(!ser.asksManagedPlace());
+	ser.setAsksManagedPlace(true);
+	CHECK(ser.asksManagedPlace());
+	RgfxTextureDescriptor desc = {};
+	desc.texture_type = 2;
+	desc.pixel_format = 70;
+	desc.width = desc.height = 4;
+	desc.depth = desc.mipmap_level_count = desc.sample_count = desc.array_length = 1;
+	const RgfxObjId made = ser.createManagedTexture(desc, 0x78, 4, 1, 1, 0, 256, 1024).obj_id;
+	CHECK(made != 0 && log.calls.empty()); // held
+
+	struct Asker {
+		KextLog *log = nullptr;
+		uint32_t status = RGFX_STATUS_OK;
+		bool answers = true;
+		uint32_t short_by = 0;
+		uint32_t type = RGFX_EVT_COMPLETE;
+		std::vector<RgfxObjId> asked;
+		size_t posted = 0; // the calls the kext had taken at the last ask
+		static bool ask(void *context, const void *message, uint32_t size, void *reply,
+		                uint32_t capacity, uint32_t *reply_size)
+		{
+			auto *self = static_cast<Asker *>(context);
+			RgfxManagedTexturePlace m = {};
+			CHECK(size == sizeof(m));
+			std::memcpy(&m, message, sizeof(m));
+			CHECK(m.header.type == RGFX_CMD_MANAGED_TEXTURE_PLACE && m.header.size == sizeof(m));
+			self->asked.push_back(m.obj_id);
+			self->posted = self->log->calls.size();
+			if (!self->answers)
+				return false;
+			RgfxComplete answer = {};
+			answer.header = {self->type, sizeof(answer), 9};
+			answer.status = self->status;
+			CHECK(capacity >= sizeof(answer));
+			std::memcpy(reply, &answer, sizeof(answer));
+			*reply_size = sizeof(answer) - self->short_by;
+			return true;
+		}
+	};
+	Asker asker;
+	asker.log = &log;
+	bool over = true;
+	CHECK(!ser.managedTexturePlace(made, &over) && !over); // no asker
+	ser.setAsker(&Asker::ask, &asker);
+	log.batchTakes = 0; // the kext takes nothing held: the host has no such texture yet
+	over = true;
+	CHECK(!ser.managedTexturePlace(made, &over) && !over && asker.asked.empty());
+	log.batchTakes = UINT32_MAX;
+	CHECK(ser.managedTexturePlace(made, &over) && over);
+	CHECK(asker.asked == std::vector<RgfxObjId>({made}) && asker.posted == 1);
+	CHECK(log.ring() == std::vector<RgfxObjId>({made}));
+	for (uint32_t status : {RGFX_STATUS_NOT_FOUND, RGFX_STATUS_INVALID_ARGUMENT, RGFX_STATUS_REFUSED}) {
+		asker.status = status;
+		over = true;
+		CHECK(ser.managedTexturePlace(made, &over) && !over);
+	}
+	asker.status = RGFX_STATUS_OK;
+	asker.short_by = 4;
+	over = true;
+	CHECK(!ser.managedTexturePlace(made, &over) && !over);
+	asker.short_by = 0;
+	asker.type = RGFX_EVT_SIZE_AND_ALIGN;
+	CHECK(!ser.managedTexturePlace(made, &over) && !over);
+	asker.type = RGFX_EVT_COMPLETE;
+	asker.answers = false;
+	CHECK(!ser.managedTexturePlace(made, &over) && !over && asker.asked.size() == 7);
+	CHECK(log.calls.size() == 1); // the asks go by the kext's own call
+}
+
 // The other creates no one waits for that name no block (a device buffer, a texture, a view, a
 // Managed texture and buffer), a Managed buffer's modified range, and a no-copy buffer's escape
 // note (posted only where the device takes it), held as a heap-placed buffer is
@@ -3774,10 +4392,6 @@ void test_held_creates()
 		return RgfxObjId{0x7a};
 	});
 	log.calls.clear();
-	CHECK(!ser.carriesBufferEscaped() &&
-	      !ser.bufferEscaped(0x7c, RGFX_BUFFER_ESCAPED_GPU_ADDRESS));
-	CHECK(log.calls.empty() && ser.postHeldCreates() && log.calls.empty());
-	ser.setCarriesBufferEscaped(true);
 	heldAlone("escape note", RGFX_CMD_BUFFER_ESCAPED, [&] {
 		CHECK(ser.bufferEscaped(0x7c, RGFX_BUFFER_ESCAPED_RESIDENCY_SET));
 		return RgfxObjId{0x7c};
@@ -3826,7 +4440,6 @@ void test_held_creates()
 	RgfxCreated pv = pser.createTextureView(view);
 	CHECK(pt.posted && pt.seqno != 0 && pv.posted && pv.seqno != 0);
 	CHECK(pser.bufferDidModifyRange(0x7a, 0, 16));
-	pser.setCarriesBufferEscaped(true);
 	CHECK(pser.bufferEscaped(0x7c, RGFX_BUFFER_ESCAPED_GPU_ADDRESS));
 	CHECK(plain.calls.size() == 4 && !plain.calls[0].batch && !plain.calls[1].batch &&
 	      !plain.calls[2].batch && !plain.calls[3].batch);
@@ -4139,8 +4752,7 @@ void test_keyed_library_messages()
 	CHECK(std::memcmp(chunk.key, key, 32) == 0);
 }
 
-// Dynamic libraries: none is asked for until the host takes RGFX_FEATURE_DYNAMIC_LIBRARIES;
-// then DYNAMIC_LIBRARY_CREATE names the library and hands back the host's answer, and a compute
+// Dynamic libraries: DYNAMIC_LIBRARY_CREATE names the library and hands back the host's answer, and a compute
 // create that links dynamic libraries ends with their run, each loaded one's install name in the
 // tail before it.
 void test_dynamic_library_messages()
@@ -4150,10 +4762,6 @@ void test_dynamic_library_messages()
 	RgfxIdSpace ids;
 	RgfxSerializer ser(writer, ids);
 	log.answer = RGFX_STATUS_OK;
-	RgfxCreated none = ser.createDynamicLibrary(0x21);
-	CHECK(!none.posted && none.status == kRgfxNoAnswer && log.messages.empty());
-
-	ser.setCarriesDynamicLibraries(true);
 	RgfxCreated made = ser.createDynamicLibrary(0x21);
 	CHECK(made.posted && made.status == RGFX_STATUS_OK && made.obj_id != 0);
 	CHECK(log.messages.size() == 1);
@@ -4620,14 +5228,8 @@ void test_function_pointer_messages()
 	fn.specialized_name = "add1_7";
 	RgfxFunctionPointerState state = {};
 	const RgfxObjId handles[3] = {0x31, 0, 0x32};
-	CHECK(ser.createFunctionHandle(0x44, fn, &state).status == kRgfxNoAnswer);
-	CHECK(ser.createFunctionTable(0x44, 3, &state).status == kRgfxNoAnswer);
-	CHECK(!ser.setFunctionTable(0x66, 0, handles, 3) && asker.calls == 0);
 	RgfxMsgHeader h = {};
 	std::vector<uint8_t> bytes;
-	CHECK(!ring.next(&h, &bytes));
-
-	ser.setCarriesFunctionPointers(true);
 	RgfxCreated handle = ser.createFunctionHandle(0x44, fn, &state);
 	CHECK(handle.posted && handle.status == RGFX_STATUS_OK && asker.calls == 1);
 	CHECK(handle.obj_id >> RGFX_CONTEXT_OBJ_ID_SHIFT == 3 && handle.seqno == 12);
@@ -4738,6 +5340,25 @@ void test_memory_shadow()
 		CHECK(block == app);
 	}
 	CHECK(!RgfxMemoryShadow::anyLive());
+
+	// Unaligned copies, the last byte of a vector and a chunk, and short tails.
+	// A single high bit anywhere must suffice to trigger the byte merge. The
+	// opposite side's write one byte away must still be there after the merge.
+	for (size_t length : {255u, 256u, 257u, 4095u, 4096u, 4097u, 4353u}) {
+		std::vector<uint8_t> cpu(length + 2, 0), gpu(length + 4, 0);
+		RgfxMemoryShadow s(cpu.data() + 1, gpu.data() + 3, length, true);
+		for (size_t k = 0; k < 256; ++k) {
+			const size_t i = length - 1 - k % length;
+			const size_t j = i == 0 ? 1 : i - 1;
+			cpu[1 + i] ^= 0x80;
+			gpu[3 + j] ^= 0x01;
+			s.syncIn();
+			CHECK(gpu[3 + i] == cpu[1 + i] && gpu[3 + j] != cpu[1 + j]);
+			s.writeBack();
+			CHECK(gpu[3 + j] == cpu[1 + j]);
+		}
+		CHECK(cpu.front() == 0 && cpu.back() == 0 && gpu[2] == 0 && gpu.back() == 0);
+	}
 
 	// Read-only memory: written whole at each sync in, never written back.
 	std::vector<uint8_t> ro(64, 3), roBlock(64, 0);
@@ -4905,7 +5526,7 @@ void test_argument_layout_parse()
 	auto layout = RgfxArgLayout::parse(probe.data(), probe.size());
 	CHECK(layout != nullptr);
 	CHECK(layout->encodedLength == 64 && layout->alignment == 16);
-	CHECK(layout->members.size() == 5 && layout->idSpan() == 5);
+	CHECK(layout->members.size() == 5);
 	RgfxArgPlace at = {};
 	CHECK(layout->place(0, &at) && at.kind == RGFX_ARGUMENT_TEXTURE && at.offset == 0);
 	CHECK(layout->place(1, &at) && at.kind == RGFX_ARGUMENT_BUFFER && at.offset == 8);
@@ -4929,7 +5550,7 @@ void test_argument_layout_parse()
 	    .member(2, RGFX_ARGUMENT_TEXTURE, 8, 8);
 	auto b = r.bytes();
 	layout = RgfxArgLayout::parse(b.data(), b.size());
-	CHECK(layout != nullptr && layout->idSpan() == 16);
+	CHECK(layout != nullptr);
 	CHECK(layout->place(1, &at) && at.kind == RGFX_ARGUMENT_BUFFER && at.offset == 8);
 	CHECK(layout->place(2, &at) && at.kind == RGFX_ARGUMENT_TEXTURE && at.offset == 40);
 	CHECK(layout->place(3, &at) && at.kind == RGFX_ARGUMENT_BUFFER && at.offset == 24);
@@ -5490,7 +6111,7 @@ void test_file_pages_classify()
 // own object, the GPU's pages the copy's bytes, and is read-only, why not a file, where the
 // process holds it alone, until the kext takes a sole holder's memory (setSoleHolderPages): then it
 // is named unchanging and a sole holder's, the GPU's pages its bytes, and asked again read-only,
-// why refused, where the kext refuses that. Each classification is counted.
+// why refused, where the kext refuses that.
 void test_region_unchanging_file_pages()
 {
 	const uint64_t page = vm_page_size;
@@ -5558,7 +6179,6 @@ void test_region_unchanging_file_pages()
 	region.setPagesBlockSource(&Source::block, &src);
 	region.setUnchangingPages(true);
 	CHECK(region.unchangingPages());
-	const RgfxFilePagesCounts before = rgfxFilePagesCounts();
 	const uint32_t join = 2;
 	const uint32_t shift = RgfxRegion::kPagesWhyShift;
 	auto privateOf = [&](bool lowerMax) {
@@ -5622,30 +6242,11 @@ void test_region_unchanging_file_pages()
 	      src.asked[4].address == shared + into && src.asked[5].address == shared + into);
 	src.refuseUnchanging = false;
 
-	// Writable memory is never classified, and is asked writable.
+	// Writable memory is asked writable.
 	std::vector<uint8_t> heap(4 * page, 0x33);
 	RgfxRegion::Block f = region.acquirePages(heap.data(), heap.size(), true, RgfxRegion::kPagesOwn);
 	CHECK(f.ok && src.asked.size() == 7 && src.asked[6].how == RgfxRegion::kPagesWritable &&
 	      src.asked[6].address == heap.data());
-
-	const RgfxFilePagesCounts after = rgfxFilePagesCounts();
-	auto grew = [&](const uint64_t (&now)[kRgfxFileClauses], const uint64_t (&was)[kRgfxFileClauses],
-	                RgfxFileClause clause) { return now[clause] - was[clause]; };
-	CHECK(after.classified - before.classified == 5);
-	CHECK(grew(after.count, before.count, kRgfxFileMaxNoWrite) == 2 &&
-	      grew(after.bytes, before.bytes, kRgfxFileMaxNoWrite) == 2 * length);
-	CHECK(grew(after.count, before.count, kRgfxFileCopyOnWrite) == 1 &&
-	      grew(after.bytes, before.bytes, kRgfxFileCopyOnWrite) == length);
-	CHECK(grew(after.count, before.count, kRgfxFileNeither) == 2);
-	for (RgfxFileNeither why : {kRgfxNeitherWritableMaxProtection, kRgfxNeitherShadowed})
-		CHECK(after.neitherCount[why] - before.neitherCount[why] == 1 &&
-		      after.neitherBytes[why] - before.neitherBytes[why] == length);
-	CHECK(after.kextRefused - before.kextRefused == 1 &&
-	      after.kextRefusedBytes - before.kextRefusedBytes == length);
-	uint64_t timed = 0;
-	for (unsigned i = 0; i < RgfxFilePagesCounts::kBuckets; i++)
-		timed += after.buckets[i] - before.buckets[i];
-	CHECK(timed == 5 && after.ns > before.ns);
 
 	// Without setUnchangingPages nothing is classified, and read-only memory is asked as it is.
 	RgfxRegion plain(mem.data(), mem.size());
@@ -5654,12 +6255,11 @@ void test_region_unchanging_file_pages()
 	RgfxRegion::Block g = plain.acquirePages(shared + into, length, false, RgfxRegion::kPagesOwn);
 	CHECK(g.ok && src.asked.size() == 8 && src.asked[7].how == 0 &&
 	      src.asked[7].address == shared + into);
-	CHECK(rgfxFilePagesCounts().classified == after.classified);
 
 	// Anonymous memory with a copy pending on its own object, vm_copy's destination, whose maximum
 	// protection has no write: named unchanging and copy-on-write, the GPU's pages the copy's
 	// bytes, which the source's write after leaves as they are. Anonymous memory the process holds
-	// alone (SM_PRIVATE) is read-only, why not a file. Each counted by its clause.
+	// alone (SM_PRIVATE) is read-only, why not a file.
 	const size_t large = 64 * page;
 	mach_vm_address_t from = 0, to = 0, alone = 0;
 	for (mach_vm_address_t *a : {&from, &to})
@@ -5683,15 +6283,10 @@ void test_region_unchanging_file_pages()
 	CHECK(k.ok && src.asked.size() == 10 &&
 	      src.asked[9].how == (RGFX_PAGES_WHY_NOT_A_FILE << shift) &&
 	      src.asked[9].address == own + into);
-	const RgfxFilePagesCounts last = rgfxFilePagesCounts();
-	CHECK(last.classified - after.classified == 2 &&
-	      grew(last.count, after.count, kRgfxAnonymousCopyOnWrite) == 1 &&
-	      grew(last.bytes, after.bytes, kRgfxAnonymousCopyOnWrite) == length &&
-	      last.neitherCount[kRgfxNeitherNotAFile] - after.neitherCount[kRgfxNeitherNotAFile] == 1);
 
 	// Where the kext takes a sole holder's memory, anonymous memory the process's mapping alone
 	// holds is named unchanging and a sole holder's, the GPU's pages its bytes; refused, it is
-	// asked again read-only, why refused. Each counted by its clause.
+	// asked again read-only, why refused.
 	CHECK(!region.soleHolderPages());
 	region.setSoleHolderPages(true);
 	CHECK(region.soleHolderPages());
@@ -5716,11 +6311,6 @@ void test_region_unchanging_file_pages()
 	      src.asked[12].how == (RGFX_PAGES_WHY_REFUSED << shift) &&
 	      src.asked[12].address == refusedBytes + into);
 	src.refuseUnchanging = false;
-	const RgfxFilePagesCounts soleCounts = rgfxFilePagesCounts();
-	CHECK(soleCounts.classified - last.classified == 2 &&
-	      grew(soleCounts.count, last.count, kRgfxAnonymousPrivate) == 2 &&
-	      grew(soleCounts.bytes, last.bytes, kRgfxAnonymousPrivate) == 2 * length &&
-	      soleCounts.kextRefused - last.kextRefused == 1);
 
 	for (const Source::Ask &ask : src.asked)
 		mach_port_deallocate(mach_task_self(), ask.held);
@@ -5732,19 +6322,6 @@ void test_region_unchanging_file_pages()
 	munmap(cow, mapped);
 	munmap(priv, mapped);
 	munmap(shared, mapped);
-}
-
-// The bucket of a classification's time (RgfxFilePagesCounts::buckets): four an octave, each
-// from its least time to the next one's.
-void test_file_pages_buckets()
-{
-	CHECK(rgfxFilePagesBucketNs(0) == 0 && rgfxFilePagesBucketNs(3) == 3);
-	CHECK(rgfxFilePagesBucketNs(8) == 4 && rgfxFilePagesBucketNs(11) == 7);
-	CHECK(rgfxFilePagesBucketNs(12) == 8 && rgfxFilePagesBucketNs(13) == 10);
-	CHECK(rgfxFilePagesBucketNs(4 * 10) == 1024 && rgfxFilePagesBucketNs(4 * 10 + 1) == 1280);
-	CHECK(rgfxFilePagesBucketNs(255) == 7ull << 61);
-	for (unsigned i = 8; i + 1 < RgfxFilePagesCounts::kBuckets; i++)
-		CHECK(rgfxFilePagesBucketNs(i) < rgfxFilePagesBucketNs(i + 1));
 }
 
 // Where the kext maps parts of blocks write-combined, a block asked with a write-combined part
@@ -5890,7 +6467,6 @@ void test_refused_writes_wait_in_order()
 	RgfxRingWriter writer(&WriteRoute::forward, &route, 0x4000);
 	RgfxIdSpace ids;
 	RgfxSerializer ser(writer, ids);
-	ser.setCarriesFunctionPointers(true);
 	route.setRefuse(true);
 	CHECK(!ser.setSharedEventValue(0x51, 5));
 	CHECK(!ser.setSharedEventValue(0x51, 3));
@@ -6016,7 +6592,6 @@ void test_waiting_writes_past_the_caps_are_lost()
 		RgfxRingWriter writer(&WriteRoute::forward, &route, 0x4000);
 		RgfxIdSpace ids;
 		RgfxSerializer ser(writer, ids);
-		ser.setCarriesFunctionPointers(true);
 		route.setRefuse(true);
 		const uint64_t count = RgfxSerializer::kMaxWaitingWriteBytes / sizeof(RgfxObjId) + 4096;
 		std::vector<RgfxObjId> handles(count, 0x55);
@@ -6073,23 +6648,25 @@ int main(int argc, char **argv)
 	test_region_pages_join_over_remapped_memory();
 	test_file_pages_classify();
 	test_region_unchanging_file_pages();
-	test_file_pages_buckets();
 	test_region_write_combined_parts();
 	test_address_picks();
 	test_resource_id_chunks();
-	test_small_resource_id_chunks();
-	test_resource_id_chunk_size_is_the_grant_s();
 	test_caps();
 	test_iosurface_alignments_divide_other_codes_surface_rows();
 	test_spi_features();
 	test_family_names();
 	test_vendor_names();
 	test_metal_names();
+	test_mps_names();
 	test_metal_answers_hold_no_vendor_word();
 	test_concurrent_compilation_task_count();
 	test_host_resource_options();
 	test_buffer_over_pages_at_the_host_s_address();
 	test_buffer_over_pages_at_the_host_s_address_later();
+	test_a_buffer_over_pages_asks_whether_it_was_made_where_a_copy_would_not_fit();
+	test_textures_ask_whether_they_were_made_where_little_memory_is_left();
+	test_a_large_texture_goes_by_the_memory_left_as_it_is_made();
+	test_managed_texture_place();
 	test_caps_features();
 	test_feature_profile_for_guest();
 	test_archive_file();
@@ -6115,6 +6692,10 @@ int main(int argc, char **argv)
 	test_ring_room_sleeps_count_for_the_line();
 	test_command_buffer_encoder();
 	test_command_buffer_storage();
+	test_command_buffer_stores();
+	test_command_buffer_pieces();
+	test_command_buffer_block_kinds();
+	test_copy_to_block();
 	test_ring_stamps_the_posted_time_before_the_publish();
 	test_guest_times_go_first();
 	test_video_command_buffer();
@@ -6142,6 +6723,7 @@ int main(int argc, char **argv)
 	test_argument_layout_parse();
 	rgfxSlabTests();
 	rgfxLibraryStreamTests();
+	rgfxPipelineAwaitsTests();
 	rgfxFunctionConstantsTests();
 	std::printf("serializer_tests: OK (%d checks)\n", g_checks.load());
 	return 0;

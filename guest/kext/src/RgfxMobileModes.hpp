@@ -15,6 +15,7 @@
 #include <stdint.h>
 
 #include "RgfxDisplayModes.hpp"
+#include "RgfxModeTiming.hpp"
 
 // IOAVFamily's IOAVVideoTimingData, the 0x50 bytes IOAVVideoTimingElement's withData copies into the
 // element it makes. Each field is named by the key IOAVVideoTimingElement's copyProperties, or
@@ -88,16 +89,18 @@ struct RgfxMobileTiming {
 // The display's timings, into `out` (room for `n`): one for each of the device's modes
 // `modes[0..n)`, its preferred one (`preferredId`) first and then the others in the device's order,
 // each scored kRgfxTimingTopScore less its place, as the paravirtual display scores its own in its
-// host's order.
+// host's order. The timing `withheld` is left out (rgfxMobileWithheldTiming; 0: none is).
 // Returns their count.
 inline uint32_t rgfxMobileTimings(const RgfxMode *modes, uint32_t n, int32_t preferredId,
-                                  RgfxMobileTiming *out)
+                                  uint32_t withheld, RgfxMobileTiming *out)
 {
 	uint32_t count = 0;
 	for (int pass = 0; pass < 2; pass++) {
 		for (uint32_t i = 0; i < n; i++) {
 			const RgfxMode &m = modes[i];
 			if ((m.id == preferredId) != (pass == 0) || m.id <= 0)
+				continue;
+			if (withheld && kRgfxTimingIdBase + static_cast<uint32_t>(m.id) == withheld)
 				continue;
 			out[count] = RgfxMobileTiming{m, kRgfxTimingIdBase + static_cast<uint32_t>(m.id),
 			                              kRgfxTimingTopScore - count};
@@ -124,6 +127,33 @@ inline uint32_t rgfxMobileStartTimingId(const RgfxMode *modes, uint32_t n, int32
 	return first;
 }
 
+// Whether a change of a display's modes is told with the display plugged in throughout, and not
+// unplugged and plugged in again. WindowServer gives a display that goes away's windows to another
+// one, and puts one that comes back at a new size on the right of those left: so where display 0
+// was unplugged for each new size of its window, a display on its right was on its left from then
+// on (measured on macOS 27.3). A display plugged in throughout keeps its place. A device's only
+// display has none to keep, and a change of the scale is told by the unplug, as WindowServer keeps
+// a display it knows at the scale it has (measured on macOS 27.3).
+constexpr bool rgfxMobileChangesLive(uint32_t displays, bool plugged, bool rescaled)
+{
+	return displays > 1 && plugged && !rescaled;
+}
+
+// The timing left out of the list that tells such a change, 0 for none: the one shown,
+// `shownTiming`, where it is not the start timing of the new modes. WindowServer keeps the mode of
+// a display plugged in throughout while the display lists it, so at a new size that lists the old
+// one as a smaller mode the display would stay at it, drawn scaled up (measured on macOS 27.3).
+// Without it WindowServer sets another, and the whole list is published then.
+constexpr uint32_t rgfxMobileWithheldTiming(uint32_t shownTiming, uint32_t startTiming)
+{
+	return shownTiming == startTiming ? 0 : shownTiming;
+}
+// How long after WindowServer's last set of a mode, in milliseconds. It sets several for one change:
+// QuartzCore the start timing's as it reads the list, and SkyLight its own pick some milliseconds
+// later, the mode the display showed among them where the list has it again by then (measured on
+// macOS 27.3: a display went back to the withheld mode and stayed at it).
+constexpr uint32_t kRgfxMobileWholeListMs = 1000;
+
 // The mode of the colour and timing IDs set_digital_out_mode takes, in that order: the mode in
 // `modes[0..n)` whose timing has `timingId`, with the display's one colour mode. False for any other
 // pair, which the paravirtual display leaves to its parent class to answer.
@@ -142,15 +172,14 @@ inline bool rgfxMobileModeFor(uint32_t colorId, uint32_t timingId, const RgfxMod
 	return false;
 }
 
-// A mode's IOAVVideoTimingData, from its timing `t` (ReimsGraphics' Timing: the reduced blanking
+// A mode's IOAVVideoTimingData, from its timing `t` (RgfxModeTiming: the reduced blanking
 // the x86-64 framebuffer's detailed timing gives the same mode, its pixel clock in hertz) and the
 // device's rate, `refreshMhz` thousandths of a hertz. The vertical rate is the device's own; the
 // horizontal one is the line rate the pixel clock gives, as IOAVVideoTimingUpdateSyncRates rounds
 // it. A pixel clock past 32 bits is left 0, from which IOAVFamily works it out of the vertical rate
 // and the totals. The sync polarities, aspect ratio and scan information are 0, as the paravirtual
 // display leaves them.
-template <typename Timing>
-inline RgfxIOAVTimingData rgfxIOAVTimingData(const Timing &t, uint32_t refreshMhz)
+inline RgfxIOAVTimingData rgfxIOAVTimingData(const RgfxModeTiming &t, uint32_t refreshMhz)
 {
 	RgfxIOAVTimingData d = {};
 	const uint32_t hTotal = t.hActive + t.hBlank;

@@ -15,7 +15,6 @@
 //!   Windows this crate's own.
 //! - **A display window's swapchain**: what the rt platform's swapchain
 //!   (`rt_platform::swapchain`) takes of the window system's rules (`swapchain`).
-//! - **metal2vulkan-runtime's seam** ([`seam`]): our side of rt's contract.
 //! - **The device's choice** ([`device_choice`]), the recorder ([`recorder`]) and the process's
 //!   exit gate ([`exit_gate`]).
 //! - **The host GPU's render node** (`host_gpus`, on Linux), which the device's VA-API video
@@ -24,6 +23,8 @@
 // The proof that the platform's types are `Send` and `Sync` nests deeper than rustc's default
 // limit of 128 (E0275), as in the crates that build core over this platform.
 #![recursion_limit = "256"]
+// Tests start threads of their own (`clippy.toml`).
+#![cfg_attr(test, allow(clippy::disallowed_types))]
 
 pub mod answer;
 pub mod core;
@@ -36,7 +37,6 @@ pub mod os;
 pub mod pacing;
 pub mod recorder;
 pub mod rt_platform;
-pub mod seam;
 pub mod stamp;
 pub mod swapchain;
 

@@ -9,7 +9,7 @@
 use crate::core::fourcc::FourCc;
 use crate::paravirt::WireError;
 use crate::paravirt::atom::{AtomWriter, read_u32, read_u64};
-use crate::paravirt::plist;
+use crate::paravirt::{names, plist};
 
 /// The header atom's type.
 pub const MESSAGE_ATOM: FourCc = FourCc::new(*b"vtpv");
@@ -414,6 +414,24 @@ impl<'a> Message<'a> {
             .and_then(|(_, atom)| atom.get(PARAMETER_HEADER_SIZE..)))
     }
 
+    /// A `=pls` parameter's property list: none where it is absent or empty
+    /// (NULL).
+    pub fn property_list(&self, key: FourCc) -> Result<Option<plist::Value>, WireError> {
+        match self.property_list_bytes(key)? {
+            Some(bytes) if !bytes.is_empty() => Ok(Some(plist::decode(bytes)?)),
+            _ => Ok(None),
+        }
+    }
+
+    /// Its `,key`, which must be a string.
+    pub fn property_key(&self) -> Result<String, WireError> {
+        match self.property_list(names::PROPERTY_KEY)? {
+            Some(plist::Value::String(key)) => Ok(key),
+            Some(_) => Err(WireError::Malformed("a property key that is no string")),
+            None => Err(WireError::Malformed("no property key")),
+        }
+    }
+
     /// A `=fds` parameter's ImageDescription bytes, at least the 86-byte
     /// header.
     pub fn image_description(&self, key: FourCc) -> Result<Option<&'a [u8]>, WireError> {
@@ -645,10 +663,10 @@ impl MessageWriter {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    const KEY: FourCc = FourCc::new(*b",key");
+    pub(crate) const KEY: FourCc = FourCc::new(*b",key");
 
     /// A message written by hand: `+dec`, flags 1, UUID 0x11.., reply 7,
     /// then `,cod` as `=s32` 'avc1' and `,ver` as `=u32` 6.
@@ -852,7 +870,7 @@ mod tests {
     /// first message carries `,frm` and then as much as fits, each full one
     /// is re-flagged "more fragments" with "expects reply" cleared, and the
     /// last keeps "expects reply".
-    fn fragment(serialization: &[u8], limit: usize) -> Vec<u8> {
+    pub(crate) fn fragment(serialization: &[u8], limit: usize) -> Vec<u8> {
         let header = || {
             MessageWriter::new(
                 FourCc::new(*b"dfrm"),

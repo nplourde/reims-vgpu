@@ -4,14 +4,15 @@
 //! backend gives the decoder ([`HostDecoder`]) and the way each of its pictures is written
 //! ([`HostPicture`]); the rest, here, is the same for every backend:
 //!
-//! - **A decode** ([`GraphicsVideoSession::decode`]) hands the decoder the op's parameter sets,
-//!   then its access unit, one call each, on the thread that takes the command buffer. The
-//!   decoder starts the hardware's work and returns. A refusal of either faults the command
-//!   buffer and spends no value of the event. The access unit is read in place, in the host bytes
-//!   of the guest's bitstream buffer. The decode holds that buffer, and the output's, until its
-//!   value is signalled, and the guest writes neither again before the command buffer that waits
-//!   for the value completes. So a decoder may hand the hardware the access unit's bytes in
-//!   place, to be read after the call returns.
+//! - **A decode** ([`GraphicsVideoSession::decode`]) hands the decoder its access unit, after the
+//!   op's parameter sets ([`GraphicsVideoSession::parameter_sets`]), one call each, on the thread
+//!   that takes the command buffer. The sets are handed over whatever becomes of the picture they
+//!   came with, as the guest sends each once. The decoder starts the hardware's work and returns.
+//!   A refusal of either faults the command buffer and spends no value of the event. The access
+//!   unit is read in place, in the host bytes of the guest's bitstream buffer. The decode holds
+//!   that buffer, and the output's, until its value is signalled, and the guest writes neither
+//!   again before the command buffer that waits for the value completes. So a decoder may hand
+//!   the hardware the access unit's bytes in place, to be read after the call returns.
 //! - **Landing.** The picture the decoder answers goes to the session's landing thread
 //!   (`reims-vgpu.graphics-video-land`). It lands the pictures in decode order, each in its own
 //!   decode's output, and signals each decode's value once its picture is there. A decode that
@@ -94,12 +95,20 @@
 //!   decode ran for (the decode answered no picture), the output holding its earlier bytes (a
 //!   new output's zeros). Each is counted per session, on its end line, and per process
 //!   ([`HANDED_LANDED_CODE`], [`HANDED_FAILED_CODE`], [`HANDED_UNDECODED_CODE`]), in the
-//!   degradation counts a report at the default level holds.
+//!   counts a report at the default level holds.
 //! - **The event** is a shared event, as the host signals it: the runtime holds a command
 //!   buffer's wait for it on the host until the value is reached.
 //! - **An end** ([`Drop`]) closes the landing thread's queue and waits up to [`TEARDOWN_WAIT`]
 //!   for the last value: the thread lands every picture it was given first. A picture keeps
 //!   alive what it lands from, so a decoder may go before its last pictures land.
+//! - **A session saved** ([`GraphicsVideoSession::saved`]), of a VM that is suspended, is the part
+//!   of its stream its decoder's state follows from, not the hardware's pictures: from the last
+//!   picture nothing after predicts past on, with the parameter sets in force
+//!   ([`KeptStream`]). A session of a VM that can be suspended keeps a copy of it as it decodes
+//!   ([`KEPT_MOST`] at most, past which the save is refused until the stream's next such picture),
+//!   where its decoder can decode a picture that lands nowhere ([`HostDecoder::passes`]). A session
+//!   made again hands its decoder those units at its next decode, before that decode's own, and
+//!   none where that one starts afresh, as after a seek: a video left paused costs a load nothing.
 //!
 //! The session logs at `info` ("hardware video: ...") its start, with its codec; its first
 //! decode, with its output's size, the picture its access unit started
@@ -112,19 +121,26 @@
 
 #![allow(dead_code, reason = "each of the host's video arms uses a part of it")]
 
-use std::collections::HashMap;
-use std::sync::{Arc, mpsc};
+use std::any::Any;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, LazyLock, Weak, mpsc};
 use std::time::Duration;
 
-use reims_vgpu_graphics::wire::{RGFX_VIDEO_CODEC_H264, RGFX_VIDEO_CODEC_HEVC};
-use reims_vgpu_video::codec::PictureStart;
+use reims_vgpu_graphics::wire::{
+    RGFX_VIDEO_CODEC_H264, RGFX_VIDEO_CODEC_HEVC, RGFX_VIDEO_FORMAT_NV12, RGFX_VIDEO_FORMAT_P010,
+    RGFX_VIDEO_H264_BASELINE, RGFX_VIDEO_H264_HIGH, RGFX_VIDEO_H264_MAIN, RGFX_VIDEO_HEVC_MAIN,
+    RGFX_VIDEO_HEVC_MAIN_10, RGFX_VIDEO_VP9_PROFILE_0, RGFX_VIDEO_VP9_PROFILE_2,
+    RgfxVideoCodecCaps,
+};
+use reims_vgpu_video::codec::kept::{KeptCodec, KeptStream, KeptUnit};
+use reims_vgpu_video::codec::{PictureStart, vp9};
 use reims_vgpu_video::core::device_memory::MemoryIdentity;
 use reims_vgpu_video::core::device_wait::{KeptMark, Lingering, poll_until};
 use reims_vgpu_video::core::runtime::{MonoTime, Runtime};
 use reims_vgpu_vulkan::core::host::HostPtr;
 use reims_vgpu_vulkan::core::platform::Handle as _;
 use reims_vgpu_vulkan::core::platform::Platform;
-use reims_vgpu_vulkan::core::platform::blit::{BlitCmd, BlitEncoder as _};
+use reims_vgpu_vulkan::core::platform::blit::BlitCmd;
 use reims_vgpu_vulkan::core::platform::command::{CommandBuffer as _, CommandQueue as _};
 use reims_vgpu_vulkan::core::platform::device::GpuDevice as _;
 use reims_vgpu_vulkan::core::platform::event::{EventRef, SharedEvent as _};
@@ -133,7 +149,7 @@ use reims_vgpu_vulkan::core::platform::resource::ExportedMemory;
 use reims_vgpu_vulkan::core::platform::resource::{Buffer as _, Texture as _};
 use reims_vgpu_vulkan::core::platform::types::CommandBufferStatus;
 use reims_vgpu_vulkan::core::platform::types::{MtlOrigin, MtlSize, NsRange};
-use reims_vgpu_vulkan::core::raise::{OnFault, Raise, RaiseResult};
+use reims_vgpu_vulkan::core::raise::{Raise, RaiseResult};
 use reims_vgpu_vulkan::core::sync::Mutex;
 
 use super::decode::SurfaceTarget;
@@ -142,6 +158,7 @@ use super::decode::{
 };
 #[cfg(windows)]
 use super::drawn::DrawnTarget;
+use super::video_blit::{Blits, Unblitted, encode_blits, finish};
 
 /// How long a session's end waits for its last picture to land: 15 s, the hardware's own
 /// deadline (`reims_vgpu_video::core::device_wait::DEVICE_WAIT`, 5 s) and [`STALL_HOLD`] after
@@ -161,12 +178,11 @@ pub(crate) const TEARDOWN_WAIT: Duration = Duration::from_secs(15);
 /// work has 15 s from its first wait to finish. Ours. Past it, the process dies.
 pub(crate) const STALL_HOLD: Duration = Duration::from_secs(10);
 
-/// The code of a host video session whose staging ended (`Stage::copy_with_caches`): a second
-/// copy into or out of its device caches whose wait failed (none on the rt platform:
-/// [`OutOfUse`]), after which each later picture or frame that stages a plane fails. A failure
-/// path: counted, its first logged (docs/conventions.md, "Each degradation is logged once per
-/// boot, then counted").
-pub(crate) const STAGING_ENDED_CODE: &str = "video-staging-ended";
+/// H.264's top level, 6.2 (`level_idc`), which the arms' entries give.
+pub(crate) const H264_TOP_LEVEL: u32 = 62;
+
+/// HEVC's top level, 6.2 (`general_level_idc`, 30 times the level).
+pub(crate) const HEVC_TOP_LEVEL: u32 = 186;
 
 /// `MTLResourceStorageModeShared`: the staging buffers' storage, host bytes the GPU reads.
 const STORAGE_SHARED: u64 = 0;
@@ -220,6 +236,12 @@ pub(crate) const QUALITY_ADJUSTED_CODE: &str = "video-encode-quality-level-adjus
 /// ([`OutputPlane::image`]), rather than its cache's buffer: by NVENC's filler's copy, VA-API's
 /// fill kernel or a staging copy for an upload, one count a frame, per process.
 pub(crate) const ENCODE_FILLS_FROM_PLANE_CODE: &str = "video-encode-fills-from-plane";
+
+/// The code of an encode's frame read from its source's pages, as the CPU wrote them last, rather
+/// than its cache: each plane whose cache's fill the command buffer's begin left owed copied by
+/// the host's CPU into a Shared buffer the encoder reads (the decoder's `surface_cache` module
+/// doc, "Encodes from the pages"), one count a frame, per process.
+pub(crate) const ENCODE_FILLS_FROM_PAGES_CODE: &str = "video-encode-fills-from-pages";
 
 /// The bytes of one texel of a plane image of a video cache's surface, by its pixel format
 /// (`MTLPixelFormatR8Unorm`, `RG8Unorm`, `R16Unorm` and `RG16Unorm`, and their `Uint` twins);
@@ -278,6 +300,19 @@ pub(crate) trait HostDecoder<P: Platform>: Send + 'static {
         output: &DecodeOutput<P>,
     ) -> Result<Option<Box<dyn HostPicture<P>>>, BackendError>;
 
+    /// Whether it takes access units whose pictures land nowhere ([`Self::pass`]): false, the
+    /// default, where its session goes on in no later process.
+    fn passes(&self) -> bool {
+        false
+    }
+
+    /// Starts the decode of the access unit `au` as [`Self::decode`] does, for the pictures after
+    /// it alone: its own lands nowhere. Answers what tells it done, up to which `au` stays as it
+    /// is, or `None` for a picture the stream's random access skips.
+    fn pass(&mut self, _au: &[u8]) -> Result<Option<Box<dyn PassedPicture>>, BackendError> {
+        Err("the decoder lands every picture".into())
+    }
+
     /// The most pictures it lets its session hold unlanded, queued for the landing thread or
     /// landing, beside its references and the picture being decoded: a picture holds the
     /// hardware's surface until it has landed, and the decoder has this many to spare. A decode
@@ -291,6 +326,12 @@ pub(crate) trait HostDecoder<P: Platform>: Send + 'static {
     fn last_picture(&self) -> Option<PictureStart> {
         None
     }
+}
+
+/// A picture of [`HostDecoder::pass`]'s, which lands nowhere.
+pub(crate) trait PassedPicture: Send {
+    /// Returns once its decode is done.
+    fn wait(self: Box<Self>) -> Result<(), BackendError>;
 }
 
 /// A decoded picture, which the session's landing thread lands in its decode's output.
@@ -428,6 +469,20 @@ pub(crate) struct SourcePlane {
     pub(crate) row_bytes: usize,
     /// Its rows.
     pub(crate) rows: usize,
+}
+
+impl SourcePlane {
+    /// The plane's rows, from its first row's first byte to its last row's last.
+    pub(crate) fn bytes(&self) -> Result<&[u8], BackendError> {
+        let len = (self.rows.checked_sub(1))
+            .and_then(|rows| rows.checked_mul(self.bytes_per_row))
+            .and_then(|before| before.checked_add(self.row_bytes))
+            .ok_or("an empty source plane")?;
+        // SAFETY: the plane's rows lie in host bytes the session holds until the frame's signal,
+        // which nothing writes before it (`video_host::encode`'s module doc), for as long as
+        // `self`, the encode thread's, lives.
+        Ok(unsafe { std::slice::from_raw_parts(self.at, len) })
+    }
 }
 
 /// What a picture's write covers of one plane, from its first byte ([`Landing::writes_only`]):
@@ -805,67 +860,182 @@ fn staged_len<P: Platform>(p: &OutputPlane<P>) -> u64 {
     plane_end(0, p.bytes_per_row, p.rows_held, p.row_bytes).unwrap_or(0)
 }
 
-/// What a route of GPU work keeps out of use of work that may run still: the buffer of a pass or
-/// copy whose wait failed once it was committed, or returned before it finished, which the GPU may
-/// read or write still, so that nothing else writes or reads it meanwhile. A wait fails where the
-/// platform answers it with an error, as the tests' stand-in device does when told to. The rt
-/// platform's wait never fails: rt's returns once the command buffer finished, and a lost device
-/// ends its command buffers in an error, which the wait returns on, so a lost device's pass or copy
-/// is one that ended in an error (below). Where rt refuses the wait, on rt's completion thread or
-/// in a scheduled handler, the platform counts the refusal and returns at once, the command buffer
-/// perhaps unfinished, its status neither completed nor an error: that pass or copy is kept out of
-/// use as one whose wait failed. On rt the bound is a guard, which no run of the video's paths
-/// reaches. It keeps one such buffer at most, while the route's owner lives; at a second, the route
-/// ends instead ([`Self::park`]), the second buffer left where the route holds it and used no more.
-/// A GPU that keeps failing so holds two such buffers, not one more a picture. A pass or copy whose
-/// wait returned and which ended in an error is done: its buffer is used again, and nothing is
-/// kept. The staging buffers of the host's video sessions ([`Stage`]), the 4:4:4 gatherer's
-/// arguments (`super::gather`), the decoders' 4:4:4 scratches (`super::nvidia`, `super::vaapi`'s
-/// `xyuv`), and the scratches and arguments of the VA-API decode sessions' GPU copies
-/// (`super::vaapi`'s `gpu_copy`) are kept so.
-pub(crate) struct OutOfUse<T> {
-    /// The buffer kept out of use.
-    kept: Option<T>,
-    /// Why the route ended, after which it takes no work.
-    ended: Option<String>,
+/// The queue in `slot`, a video's or a session's for its GPU work, made on `device` at its first
+/// use and labelled `label`. `Err` where the device makes none.
+pub(crate) fn queue_in<'a, P: Platform>(
+    slot: &'a mut Option<P::CommandQueue>,
+    device: &P::Device,
+    label: &str,
+) -> Result<&'a P::CommandQueue, String> {
+    if slot.is_none() {
+        let queue = device.new_command_queue().ok_or("no command queue")?;
+        queue.set_label(label);
+        *slot = Some(queue);
+    }
+    (slot.as_ref()).ok_or_else(|| "no command queue".to_owned())
 }
 
-impl<T> OutOfUse<T> {
-    /// Nothing kept, the route going on.
-    pub(crate) const fn new() -> Self {
+/// A command buffer of `queue`'s; `Err` says why there is none.
+pub(crate) fn begin<P: Platform>(queue: &P::CommandQueue) -> Result<P::CommandBuffer, String> {
+    match queue.command_buffer() {
+        Some(cb) => Ok(cb),
+        None => Err("no command buffer".to_owned()),
+    }
+}
+
+/// Waits for `cb`, committed, `what` of the GPU's; `Err` says how it failed. Either way the GPU is
+/// done with it, and what it read or wrote is the caller's again: the rt platform's wait returns
+/// once the command buffer completed or ended in an error, a lost device's in one, on every thread
+/// but rt's own that run its handlers, where none of the video's work runs.
+pub(crate) fn ended<P: Platform>(cb: &P::CommandBuffer, what: &str) -> Result<(), String> {
+    cb.wait_until_completed();
+    if cb.status() == CommandBufferStatus::COMPLETED {
+        return Ok(());
+    }
+    let error = cb.error().map(|e| format!("{e:?}")).unwrap_or_default();
+    Err(format!("{what} failed {error}"))
+}
+
+/// How many pictures or frames a session's GPU copies wrote and how long each took, on
+/// `runtime`'s clock (the video's runtime's), which the session says at its end.
+pub(crate) struct Timed {
+    runtime: Arc<dyn Runtime>,
+    count: u64,
+    pub(crate) total: Duration,
+    longest: Duration,
+}
+
+impl Timed {
+    pub(crate) fn on(runtime: Arc<dyn Runtime>) -> Self {
         Self {
-            kept: None,
-            ended: None,
+            runtime,
+            count: 0,
+            total: Duration::ZERO,
+            longest: Duration::ZERO,
         }
     }
 
-    /// Takes `slot`'s buffer out of use for `why`, its work perhaps running still: kept, where
-    /// none is kept yet; else the route ends for `why` ([`Self::end`]), the buffer left in `slot`,
-    /// which the route uses no more, and `Err` says why the route ended.
-    pub(crate) fn park(&mut self, slot: &mut Option<T>, why: &str) -> Result<(), String> {
-        if self.kept.is_none() && self.ended.is_none() {
-            self.kept = slot.take();
-            return Ok(());
-        }
-        Err(self.end(why.to_owned()).to_owned())
+    /// The time now, for a copy's [`Self::done`].
+    pub(crate) fn now(&self) -> MonoTime {
+        self.runtime.now()
     }
 
-    /// Ends the route for `why`, where it has not ended (the first reason stays); answers why it
-    /// ended. What it keeps, and what its owner holds, stay while the owner lives.
-    pub(crate) fn end(&mut self, why: String) -> &str {
-        self.ended.get_or_insert(why)
+    /// Counts a copy that began at `start` and has just ended.
+    pub(crate) fn done(&mut self, start: MonoTime) {
+        let took = self.runtime.elapsed_since(start);
+        self.count += 1;
+        self.total += took;
+        self.longest = self.longest.max(took);
     }
 
-    /// Why the route ended, if it did.
-    pub(crate) fn ended(&self) -> Option<&str> {
-        self.ended.as_deref()
+    pub(crate) fn count(&self) -> u64 {
+        self.count
     }
 
-    /// Whether a buffer is kept out of use.
-    #[cfg(test)]
-    pub(crate) fn keeps(&self) -> bool {
-        self.kept.is_some()
+    /// The count, and the mean and the longest time, which `from_to` says the ends of.
+    pub(crate) fn says(&self, from_to: &str) -> String {
+        let ms = |d: Duration| d.as_secs_f64() * 1e3;
+        let mean = self.total / u32::try_from(self.count.max(1)).unwrap_or(u32::MAX);
+        format!(
+            "{}, {:.3} ms each {from_to}, {:.3} ms at most",
+            self.count,
+            ms(mean),
+            ms(self.longest)
+        )
     }
+}
+
+/// The video `T` that the sessions of the platform device of registry ID `id` share: the one made
+/// for it before, while it lives, else the one `make` makes, where it makes one.
+pub(crate) fn once_a_device<T: Any + Send + Sync>(
+    id: u64,
+    make: impl FnOnce() -> Option<T>,
+) -> Option<Arc<T>> {
+    /// Each video made, whatever arm's and platform's, by its device's registry ID.
+    type Made = Vec<(u64, Weak<dyn Any + Send + Sync>)>;
+    static MADE: LazyLock<Mutex<Made>> = LazyLock::new(|| Mutex::new(Vec::new()));
+    let mut made = MADE.lock();
+    made.retain(|(_, video)| video.strong_count() > 0);
+    let kept = (made.iter())
+        .filter(|(of, _)| *of == id)
+        .find_map(|(_, video)| video.upgrade()?.downcast::<T>().ok());
+    if kept.is_some() {
+        return kept;
+    }
+    let video = Arc::new(make()?);
+    let any: Arc<dyn Any + Send + Sync> = Arc::<T>::clone(&video);
+    made.push((id, Arc::downgrade(&any)));
+    Some(video)
+}
+
+/// `entry`, H.264's decode by an arm's hardware into NV12: Baseline, and Main (`main`) and High
+/// (`high`) where it decodes them, at the codec's top level. A picture references the 16 frames
+/// H.264's lists name at most, which with the picture itself the DPB holds.
+pub(crate) fn h264_entry(
+    mut entry: RgfxVideoCodecCaps,
+    main: bool,
+    high: bool,
+) -> RgfxVideoCodecCaps {
+    entry.profiles |= RGFX_VIDEO_H264_BASELINE;
+    if main {
+        entry.profiles |= RGFX_VIDEO_H264_MAIN;
+    }
+    if high {
+        entry.profiles |= RGFX_VIDEO_H264_HIGH;
+    }
+    entry.formats = RGFX_VIDEO_FORMAT_NV12;
+    entry.max_level = H264_TOP_LEVEL;
+    entry.max_dpb_pictures = 17;
+    entry.max_references = 16;
+    entry
+}
+
+/// `entry`, HEVC's decode by an arm's hardware, with Main into NV12 where the hardware decodes it
+/// at 8 bits (`eight`), and Main 10 into P010 where it does at 10 (`ten`), at the codec's top
+/// level. A picture references the 8 its current reference sets hold together at most: one of more
+/// is refused, and radeonsi decodes one wrongly.
+pub(crate) fn hevc_entry(
+    mut entry: RgfxVideoCodecCaps,
+    eight: bool,
+    ten: bool,
+) -> RgfxVideoCodecCaps {
+    if eight {
+        entry.profiles |= RGFX_VIDEO_HEVC_MAIN;
+        entry.formats |= RGFX_VIDEO_FORMAT_NV12;
+    }
+    if ten {
+        entry.profiles |= RGFX_VIDEO_HEVC_MAIN_10;
+        entry.formats |= RGFX_VIDEO_FORMAT_P010;
+    }
+    entry.max_level = HEVC_TOP_LEVEL;
+    entry.max_dpb_pictures = 16;
+    entry.max_references = 8;
+    entry
+}
+
+/// `entry`, VP9's decode by an arm's hardware, for VideoToolbox's paravirtual decoders alone, with
+/// profile 0 into NV12 where the hardware decodes it at 8 bits (`eight`), and profile 2 into P010
+/// where it does at 10 (`ten`): up to the codec crate's bound of a side (`vp9::MAX_SIDE`) and, as
+/// no driver answers a level, VP9's top one. A frame references three of the eight slots, which
+/// with the frame itself the DPB holds.
+pub(crate) fn vp9_entry(
+    mut entry: RgfxVideoCodecCaps,
+    eight: bool,
+    ten: bool,
+) -> RgfxVideoCodecCaps {
+    if eight {
+        entry.profiles |= RGFX_VIDEO_VP9_PROFILE_0;
+        entry.formats |= RGFX_VIDEO_FORMAT_NV12;
+    }
+    if ten {
+        entry.profiles |= RGFX_VIDEO_VP9_PROFILE_2;
+        entry.formats |= RGFX_VIDEO_FORMAT_P010;
+    }
+    entry.max_size = entry.max_size.map(|side| side.min(vp9::MAX_SIDE));
+    entry.max_level = vp9::TOP_LEVEL;
+    entry.max_dpb_pictures = 9;
+    entry.max_references = 3;
+    entry
 }
 
 /// What the landing thread keeps from one picture to the next: the staging buffer and the queue
@@ -874,10 +1044,6 @@ struct Stage<P: Platform> {
     device: P::Device,
     queue: Option<P::CommandQueue>,
     buffer: Option<P::Buffer>,
-    /// The staging buffer of a copy whose wait failed once committed, which the GPU may read or
-    /// write still, and whether the session's staging ended at a second
-    /// ([`Self::copy_with_caches`]).
-    out_of_use: OutOfUse<P::Buffer>,
     /// A copy of a picture into its output's caches was not made since the landing last took it
     /// ([`Self::take_unmade`]): the platform made no blit encoder for it, or refused a staging
     /// copy ([`Self::copy_with_caches`]).
@@ -892,13 +1058,9 @@ impl<P: Platform> Stage<P> {
     }
 
     /// The session's queue for its GPU work into device caches, made at its first.
-    fn queue(&mut self) -> Result<&P::CommandQueue, &'static str> {
-        if self.queue.is_none() {
-            let queue = (self.device.new_command_queue()).ok_or("no command queue")?;
-            queue.set_label("reims-vgpu.graphics-video-copy");
-            self.queue = Some(queue);
-        }
-        self.queue.as_ref().ok_or("no command queue")
+    fn queue(&mut self) -> Result<&P::CommandQueue, String> {
+        let label = "reims-vgpu.graphics-video-copy";
+        queue_in::<P>(&mut self.queue, &self.device, label)
     }
 
     /// Clears each of `planes`, each in a device cache, to zeros whole, its crop's rows, on the
@@ -908,26 +1070,17 @@ impl<P: Platform> Stage<P> {
     /// row's last. A plane drawn over Direct3D 11 textures takes no clear here: its draw clears
     /// the textures where the picture is short (`super::drawn`).
     fn clear_planes(&mut self, planes: &[&OutputPlane<P>]) -> Result<(), BackendError> {
-        let fault = |what: &str, raise: Raise| format!("a plane's clear: {what}: {raise}");
-        let queue = (self.queue())
-            .map_err(|why| format!("a plane's clear: {why}"))?
-            .clone_ref();
-        let cb = (queue.command_buffer(OnFault::Return))
-            .map_err(|r| fault("its command buffer", r))?
-            .ok_or("a plane's clear: no command buffer")?;
+        const WHAT: &str = "a plane's clear";
+        let cb = (self.queue())
+            .and_then(begin::<P>)
+            .map_err(|why| format!("{WHAT}: {why}"))?;
         let mut fills = Vec::new();
         for plane in planes {
             if let Some(target) = &plane.surface {
-                let clear = target
-                    .clear
-                    .as_ref()
-                    .ok_or("a plane's clear: no clear pass")?;
-                let encoder = (cb.render_encoder(OnFault::Return, clear))
-                    .map_err(|r| fault("its render encoder", r))?
+                let encoder = cb
+                    .render_encoder(&target.clear())
                     .ok_or("a plane's clear: no render encoder")?;
-                (encoder.encode(OnFault::Return, RenderCmd::EndEncoding))
-                    .map_err(|r| fault("its end", r))?
-                    .go_on();
+                encoder.encode(RenderCmd::EndEncoding).go_on();
                 continue;
             }
             #[cfg(windows)]
@@ -939,51 +1092,29 @@ impl<P: Platform> Stage<P> {
             }
         }
         if !fills.is_empty() {
-            let blit = (cb.blit_encoder(OnFault::Return))
-                .map_err(|r| fault("its blit encoder", r))?
-                .ok_or("a plane's clear: no blit encoder")?;
-            for (buffer, range) in fills {
-                let fill = BlitCmd::FillBuffer {
-                    buffer,
-                    range,
-                    value: 0,
-                };
-                let filled = (blit.encode(OnFault::Return, fill))
-                    .map_err(|r| fault("a fill", r))?
-                    .recorded();
-                if !filled {
-                    (blit.encode(OnFault::Return, BlitCmd::EndEncoding))
-                        .map_err(|r| fault("its end", r))?
-                        .go_on();
-                    return Err("a plane's clear: the platform refused its fill".into());
+            encode_blits::<P>(&cb, WHAT, |blits| {
+                for (buffer, range) in fills {
+                    let fill = BlitCmd::FillBuffer {
+                        buffer,
+                        range,
+                        value: 0,
+                    };
+                    blits.one("a fill", fill)?;
                 }
-            }
-            (blit.encode(OnFault::Return, BlitCmd::EndEncoding))
-                .map_err(|r| fault("its end", r))?
-                .go_on();
+                Ok(())
+            })?;
         }
-        cb.commit(OnFault::Return)
-            .map_err(|r| fault("its commit", r))?;
-        (cb.wait_until_completed(OnFault::Return)).map_err(|r| fault("its wait", r))?;
-        if cb.status() != CommandBufferStatus::COMPLETED {
-            let error = cb.error().map(|e| format!("{e:?}")).unwrap_or_default();
-            return Err(format!("a plane's clear failed {error}").into());
-        }
-        Ok(())
+        Ok(finish::<P>(&cb, WHAT)?)
     }
 
     /// The staging buffer, of at least `len` bytes: the last one where it is that long, else a
-    /// new one; none once the session's staging ended ([`Self::copy_with_caches`]).
+    /// new one.
     fn buffer_of(&mut self, len: u64) -> Result<&P::Buffer, BackendError> {
-        if let Some(why) = self.out_of_use.ended() {
-            return Err(format!("no staging buffer: the session's staging ended: {why}").into());
-        }
         let kept = self.buffer.take().filter(|b| b.length() >= len);
         let buffer = match kept {
             Some(buffer) => buffer,
             None => (self.device)
-                .new_buffer_of_length(OnFault::Return, len, STORAGE_SHARED)
-                .map_err(|raise| format!("no staging buffer of {len} bytes: {raise}"))?
+                .new_buffer_of_length(len, STORAGE_SHARED)
                 .filter(|b| !b.contents().is_null())
                 .ok_or_else(|| format!("no staging buffer of {len} bytes"))?,
         };
@@ -1021,16 +1152,8 @@ impl<P: Platform> Stage<P> {
     /// the command buffer is not committed, and the picture fails to land, or the frame fails.
     /// The process's first refused copy into the caches is logged at warn, as a staging copy's.
     ///
-    /// **A copy that fails once committed** answers an error too. Where its wait returned and it
-    /// ended in an error, the GPU is done with it, and the next copy stages in the same buffer.
-    /// Where its wait failed, or returned with the copy unfinished ([`OutOfUse`]), the GPU may run
-    /// the copy still, reading the staging buffer into the caches or writing it out of them, so no
-    /// later picture or frame stages its bytes there: the buffer is kept out of use while the
-    /// session lives, the next copy staging in a new one. At a second such copy the session's
-    /// staging ends: its buffer is kept where it lies, no new one is made, and each later picture
-    /// or frame that stages a plane fails ([`Self::buffer_of`]), a picture counted as a failure to
-    /// land; the ending is counted ([`STAGING_ENDED_CODE`]). On a live device the wait returns once
-    /// the copy is done, and a guest sees none of this.
+    /// **A copy that fails once committed** answers an error too: the GPU is done with it, and the
+    /// next copy stages in the same buffer.
     fn copy_with_caches(
         &mut self,
         luma: &OutputPlane<P>,
@@ -1038,180 +1161,139 @@ impl<P: Platform> Stage<P> {
         staged: Staged,
         into: bool,
     ) -> Result<(), BackendError> {
-        let way = if into { "into" } else { "out of" };
-        if let Some(why) = self.out_of_use.ended() {
-            return Err(format!("the copy {way} a device cache: the staging ended: {why}").into());
-        }
-        let fault =
-            |what: &str, raise: Raise| format!("the copy {way} a device cache: {what}: {raise}");
-        let queue = (self.queue())
-            .map_err(|why| format!("the copy {way} a device cache: {why}"))?
-            .clone_ref();
+        let what = match into {
+            true => "the copy into a device cache",
+            false => "the copy out of a device cache",
+        };
+        let cb = (self.queue())
+            .and_then(begin::<P>)
+            .map_err(|why| format!("{what}: {why}"))?;
         let Some(buffer) = self.buffer.as_ref() else {
-            return Err(format!("the copy {way} a device cache: no staging buffer").into());
+            return Err(format!("{what}: no staging buffer").into());
         };
-        let cb = (queue.command_buffer(OnFault::Return))
-            .map_err(|r| fault("its command buffer", r))?
-            .ok_or_else(|| format!("the copy {way} a device cache: no command buffer"))?;
-        let Some(blit) =
-            (cb.blit_encoder(OnFault::Return)).map_err(|r| fault("its blit encoder", r))?
-        else {
-            if into {
-                self.unmade = true;
-                log::warn!(
-                    "hardware video: the platform made no blit encoder for a picture's copy into \
-                     its device caches: the picture does not land"
-                );
+        let copied = encode_blits::<P>(&cb, what, |blits| {
+            for (plane, at, rows) in [
+                (luma, staged.luma, staged.rows[0]),
+                (chroma, staged.chroma, staged.rows[1]),
+            ] {
+                let Some(at) = at else { continue };
+                stage_plane(blits, buffer, plane, (at, rows), into)?;
             }
-            return Err(format!("the copy {way} a device cache: no blit encoder").into());
-        };
-        // A copy the platform refused, which recorded nothing: the encoder ends, the command
-        // buffer goes uncommitted, and the copy answers an error, named as the staging copy's
-        // so that its line tells it from a guest blit's refusal (the platform's own line, which
-        // names the call alone).
-        let refused = |blit: &P::BlitEncoder| -> Result<(), BackendError> {
-            (blit.encode(OnFault::Return, BlitCmd::EndEncoding))
-                .map_err(|r| fault("its end", r))?
-                .go_on();
-            if into {
-                log::warn!(
-                    "hardware video: the platform refused a staging copy of a picture into its \
-                     device caches (its own line names the refusal): the picture does not land"
-                );
-            }
-            Err(
-                format!("the copy {way} a device cache: the platform refused a staging copy")
-                    .into(),
-            )
-        };
-        for (plane, at, rows) in [
-            (luma, staged.luma, staged.rows[0]),
-            (chroma, staged.chroma, staged.rows[1]),
-        ] {
-            let Some(at) = at else { continue };
-            // A plane that lands in its cache's surface is copied into its image, staged at the
-            // surface's pitch (or for a drawn surface on Windows, at the plane's own).
-            let image = plane.surface.as_ref().map(|target| &target.texture);
-            #[cfg(windows)]
-            let image = image.or_else(|| plane.drawn.as_ref().map(|target| &target.texture));
-            if let Some(texture) = image.filter(|_| into) {
-                let copy = BlitCmd::CopyBufferToTexture {
-                    source_buffer: buffer,
-                    source_offset: at,
-                    source_bytes_per_row: plane.bytes_per_row,
-                    source_bytes_per_image: plane.bytes_per_row.saturating_mul(plane.height),
-                    source_size: MtlSize::new(plane.width, plane.height, 1),
-                    destination_texture: texture,
-                    destination_slice: 0,
-                    destination_level: 0,
-                    destination_origin: MtlOrigin::default(),
-                };
-                let copied = (blit.encode(OnFault::Return, copy))
-                    .map_err(|r| fault("a copy into a surface's plane", r))?
-                    .recorded();
-                if !copied {
-                    self.unmade = into;
-                    return refused(&blit);
+            Ok(())
+        })
+        .and_then(|()| finish::<P>(&cb, what));
+        if into {
+            match &copied {
+                Err(Unblitted::NoEncoder(_)) => {
+                    self.unmade = true;
+                    log::warn!(
+                        "hardware video: the platform made no blit encoder for a picture's copy \
+                         into its device caches: the picture does not land"
+                    );
                 }
-                continue;
-            }
-            // Out of its cache, an encode's source read from its plane image is copied from the
-            // image, staged at the plane's own pitch: its cache's buffer lacks the guest's writes
-            // (`surface_cache::exported`'s "Encodes").
-            if let Some(texture) = plane.image.as_ref().filter(|_| !into) {
-                let texel = plane_texel_bytes(texture.pixel_format())
-                    .filter(|&t| plane.row_bytes.is_multiple_of(t))
-                    .ok_or_else(|| {
-                        format!(
-                            "the copy {way} a device cache: a plane image of format {}",
-                            texture.pixel_format()
-                        )
-                    })?;
-                let copy = BlitCmd::CopyTextureToBuffer {
-                    source_texture: texture,
-                    source_slice: 0,
-                    source_level: 0,
-                    source_origin: MtlOrigin::default(),
-                    source_size: MtlSize::new(plane.row_bytes / texel, plane.height, 1),
-                    destination_buffer: buffer,
-                    destination_offset: at,
-                    destination_bytes_per_row: plane.bytes_per_row,
-                    destination_bytes_per_image: plane.bytes_per_row.saturating_mul(plane.height),
-                };
-                let copied = (blit.encode(OnFault::Return, copy))
-                    .map_err(|r| fault("a copy out of a surface's plane", r))?
-                    .recorded();
-                if !copied {
-                    return refused(&blit);
+                // Named as the staging copy's, so that its line tells it from a guest blit's
+                // refusal (the platform's own line, which names the call alone).
+                Err(Unblitted::Refused(_)) => {
+                    self.unmade = true;
+                    log::warn!(
+                        "hardware video: the platform refused a staging copy of a picture into \
+                         its device caches (its own line names the refusal): the picture does \
+                         not land"
+                    );
                 }
-                continue;
-            }
-            // Into its cache, a plane takes the rows below its crop the CPU wrote too; out of it,
-            // an encode's source, its crop's alone.
-            let rows = match into {
-                true => rows.min(plane.rows_held).max(plane.height),
-                false => plane.height,
-            };
-            for (staged_at, cache_at, size) in plane_copies(at, plane, rows) {
-                let copy = if into {
-                    BlitCmd::CopyBufferToBuffer {
-                        source_buffer: Some(buffer),
-                        source_offset: staged_at,
-                        destination_buffer: Some(&plane.buffer),
-                        destination_offset: cache_at,
-                        size,
-                    }
-                } else {
-                    BlitCmd::CopyBufferToBuffer {
-                        source_buffer: Some(&plane.buffer),
-                        source_offset: cache_at,
-                        destination_buffer: Some(buffer),
-                        destination_offset: staged_at,
-                        size,
-                    }
-                };
-                let copied = (blit.encode(OnFault::Return, copy))
-                    .map_err(|r| fault("a copy", r))?
-                    .recorded();
-                if !copied {
-                    self.unmade = into;
-                    return refused(&blit);
-                }
+                _ => {}
             }
         }
-        (blit.encode(OnFault::Return, BlitCmd::EndEncoding))
-            .map_err(|r| fault("its end", r))?
-            .go_on();
-        cb.commit(OnFault::Return)
-            .map_err(|r| fault("its commit", r))?;
-        let waited = match cb.wait_until_completed(OnFault::Return) {
-            Err(raise) => Err(fault("its wait", raise)),
-            // The wait returned before the copy finished (`OutOfUse`): the GPU may run it still,
-            // as where the wait failed.
-            Ok(()) => match cb.status() {
-                CommandBufferStatus::COMPLETED | CommandBufferStatus::ERROR => Ok(()),
-                status => Err(format!(
-                    "the copy {way} a device cache: its wait returned with the copy unfinished, \
-                     at status {}",
-                    status.raw()
-                )),
-            },
-        };
-        if let Err(failed) = waited {
-            if let Err(why) = self.out_of_use.park(&mut self.buffer, &failed) {
-                staging_ended(way, &why);
-            }
-            return Err(failed.into());
-        }
-        if cb.status() != CommandBufferStatus::COMPLETED {
-            let error = cb.error().map(|e| format!("{e:?}")).unwrap_or_default();
-            return Err(format!("the copy {way} a device cache failed {error}").into());
-        }
-        Ok(())
+        Ok(copied?)
     }
 }
 
-/// The copies of `rows` rows of a plane staged at `at` into its buffer, each (staged offset,
+/// Records the copy of `plane` between the staging buffer, `buffer`, where `rows` of it are staged
+/// from its byte `at`, and its device cache: into the cache where `into`, else out of it
+/// ([`Stage::copy_with_caches`]).
+fn stage_plane<P: Platform>(
+    blits: &Blits<'_, P>,
+    buffer: &P::Buffer,
+    plane: &OutputPlane<P>,
+    (at, rows): (u64, u64),
+    into: bool,
+) -> Result<(), Unblitted> {
+    // A plane that lands in its cache's surface is copied into its image, staged at the surface's
+    // pitch (or for a drawn surface on Windows, at the plane's own).
+    let image = plane.surface.as_ref().map(|target| &target.texture);
+    #[cfg(windows)]
+    let image = image.or_else(|| plane.drawn.as_ref().map(|target| &target.texture));
+    if let Some(texture) = image.filter(|_| into) {
+        let copy = BlitCmd::CopyBufferToTexture {
+            source_buffer: Some(buffer),
+            source_offset: at,
+            source_bytes_per_row: plane.bytes_per_row,
+            source_bytes_per_image: plane.bytes_per_row.saturating_mul(plane.height),
+            source_size: MtlSize::new(plane.width, plane.height, 1),
+            destination_texture: Some(texture),
+            destination_slice: 0,
+            destination_level: 0,
+            destination_origin: MtlOrigin::default(),
+            options: None,
+        };
+        return blits.one("a copy into a surface's plane", copy);
+    }
+    // Out of its cache, an encode's source read from its plane image is copied from the image,
+    // staged at the plane's own pitch: its cache's buffer lacks the guest's writes
+    // (`surface_cache::exported`'s "Encodes").
+    if let Some(texture) = plane.image.as_ref().filter(|_| !into) {
+        let format = texture.pixel_format();
+        let texel = plane_texel_bytes(format)
+            .filter(|&t| plane.row_bytes.is_multiple_of(t))
+            .ok_or_else(|| blits.declined(&format!("a plane image of format {format}")))?;
+        let copy = BlitCmd::CopyTextureToBuffer {
+            source_texture: Some(texture),
+            source_slice: 0,
+            source_level: 0,
+            source_origin: MtlOrigin::default(),
+            source_size: MtlSize::new(plane.row_bytes / texel, plane.height, 1),
+            destination_buffer: Some(buffer),
+            destination_offset: at,
+            destination_bytes_per_row: plane.bytes_per_row,
+            destination_bytes_per_image: plane.bytes_per_row.saturating_mul(plane.height),
+            options: None,
+        };
+        return blits.one("a copy out of a surface's plane", copy);
+    }
+    // Into its cache, a plane takes the rows below its crop the CPU wrote too; out of it, an
+    // encode's source, its crop's alone, by one copy from its first row to its last: the bytes
+    // between its rows land in the staging buffer, where nothing reads them, and a copy a row, of
+    // a plane whose rows do not fill their pitch, takes the GPU milliseconds.
+    let copies = if into {
+        let rows = rows.min(plane.rows_held).max(plane.height);
+        plane_copies(at, plane, rows)
+    } else {
+        let end = plane_end(0, plane.bytes_per_row, plane.height, plane.row_bytes);
+        end.map(|size| (at, plane.offset, size))
+            .into_iter()
+            .collect()
+    };
+    for (staged_at, cache_at, size) in copies {
+        let staged = (buffer, staged_at);
+        let cached = (&plane.buffer, cache_at);
+        let (from, to) = if into {
+            (staged, cached)
+        } else {
+            (cached, staged)
+        };
+        let copy = BlitCmd::CopyBufferToBuffer {
+            source_buffer: Some(from.0),
+            source_offset: from.1,
+            destination_buffer: Some(to.0),
+            destination_offset: to.1,
+            size,
+        };
+        blits.one("a copy", copy)?;
+    }
+    Ok(())
+}
+
+/// The copies of `rows` rows of a plane staged at `at` into its cache's buffer, each (staged offset,
 /// buffer offset, size): one of its rows from first to last where its rows fill its pitch, else
 /// one a row, so the bytes past each row (another texture's, inside a larger plane) stay.
 fn plane_copies<P: Platform>(at: u64, plane: &OutputPlane<P>, rows: u64) -> Vec<(u64, u64, u64)> {
@@ -1254,16 +1336,14 @@ impl<P: Platform> DecodeOutput<P> {
     }
 }
 
-/// The output plane of the op's `plane`, holding `rows` rows where they lie in its buffer, and
-/// in the rows the buffer holds for the plane where the host laid it out
-/// ([`VideoPlane::rows_room`]), as many of them as do there ([`OutputPlane::rows_held`]).
+/// The output plane of the op's `plane`, holding `rows` rows where they lie in its buffer
+/// ([`OutputPlane::rows_held`]).
 fn output_plane<P: Platform>(plane: &VideoPlane<'_, P>, rows: u64) -> RaiseResult<OutputPlane<P>> {
     let length = plane.buffer.length();
     let end = |rows| plane_end(plane.offset, plane.bytes_per_row, rows, plane.row_bytes);
     if !end(plane.height).is_some_and(|end| end <= length) {
         return Err(decode_fault("an output plane past its buffer"));
     }
-    let rows = rows.min(plane.rows_room.unwrap_or(u64::MAX));
     let rows_held = if rows > plane.height && end(rows).is_some_and(|end| end <= length) {
         rows
     } else {
@@ -1593,6 +1673,82 @@ struct State<P: Platform> {
     outputs: Outputs,
     /// Whether its first decode was logged.
     first_said: bool,
+    /// The part of its stream that a save writes, where one can (the module docs, "A session
+    /// saved").
+    kept: Option<KeptStream>,
+    /// Its decoder was handed none of `kept` yet, which a save in another process wrote.
+    behind: bool,
+}
+
+impl<P: Platform> State<P> {
+    /// Hands the decoder, which was handed nothing yet, what `kept` holds, before the access unit
+    /// `au`: the parameter sets alone where `au` needs nothing else, and else every unit, each
+    /// picture landing nowhere. What does not decode did not in the session that kept it either,
+    /// or is a failure whose pictures `au`'s decode answers for, so either is logged alone.
+    fn catch_up(&mut self, au: &[u8], name: &str, clock: &dyn Runtime) {
+        let Some(kept) = &self.kept else {
+            return;
+        };
+        let began = clock.now();
+        let decoder = &mut self.decoder;
+        let mut failed = 0u64;
+        let mut first = None;
+        let mut note = |done: Result<(), BackendError>| {
+            if let Err(error) = done {
+                failed += 1;
+                first.get_or_insert_with(|| error.to_string());
+            }
+        };
+        let alone = kept.starts_alone(au);
+        let sets = if alone {
+            kept.sets_in_force()
+        } else {
+            kept.sets()
+        };
+        if !sets.is_empty() {
+            note(decoder.parameter_sets(&sets));
+        }
+        let most = decoder.most_unlanded().max(1);
+        let mut passed: VecDeque<Box<dyn PassedPicture>> = VecDeque::new();
+        let mut pictures = 0u64;
+        for unit in kept.units().take_while(|_| !alone) {
+            match unit {
+                KeptUnit::Sets(sets) => note(decoder.parameter_sets(sets)),
+                KeptUnit::Picture(unit) => {
+                    if passed.len() == most
+                        && let Some(oldest) = passed.pop_front()
+                    {
+                        note(oldest.wait());
+                    }
+                    pictures += 1;
+                    match decoder.pass(unit) {
+                        Ok(picture) => passed.extend(picture),
+                        Err(error) => note(Err(error)),
+                    }
+                }
+            }
+        }
+        passed.into_iter().for_each(|picture| note(picture.wait()));
+        let ms = clock.now().saturating_duration_since(began).as_secs_f64() * 1e3;
+        let first = first.map_or_else(String::new, |why| format!(", the first: {why}"));
+        log::info!(
+            "hardware video: {name}: a session goes on where a suspended VM's was: {pictures} \
+             pictures decoded again in {ms:.1} ms, {failed} units failed{first}"
+        );
+    }
+}
+
+/// The most bytes of a session's stream kept for a save: two groups of pictures of 5 s each at
+/// 50 Mbit/s, past what a 4K stream of a site or a phone's camera takes.
+const KEPT_MOST: usize = 64 << 20;
+
+/// The codec `codec` (`RGFX_VIDEO_CODEC_*`) of the streams kept, where they are.
+fn kept_codec(codec: u32) -> Option<KeptCodec> {
+    match codec {
+        RGFX_VIDEO_CODEC_H264 => Some(KeptCodec::H264),
+        RGFX_VIDEO_CODEC_HEVC => Some(KeptCodec::Hevc),
+        _ => None,
+    }
 }
 
 impl<P: Platform> HostVideoSession<P> {
@@ -1617,20 +1773,14 @@ impl<P: Platform> HostVideoSession<P> {
             device: device.clone_ref(),
             queue: None,
             buffer: None,
-            out_of_use: OutOfUse::new(),
             unmade: false,
         };
         let landing = {
             let (event, counts, clock) =
                 (event.clone_ref(), Arc::clone(&counts), Arc::clone(&clock));
-            std::thread::Builder::new()
-                .name("reims-vgpu.graphics-video-land".into())
-                .spawn(move || {
-                    reims_vgpu_vulkan::pacing::name_this_thread();
-                    // Off the guest's wake path, maybe started from a thread on it.
-                    reims_vgpu_vulkan::os::keep_kernel_slice();
-                    land_pictures(&taken, stage, &*clock, &event, &counts, name)
-                })
+            crate::singleton::spawn_off_wake_path("reims-vgpu.graphics-video-land", move || {
+                land_pictures(&taken, stage, &*clock, &event, &counts, name)
+            })
         };
         let landing = match landing {
             Ok(landing) => landing,
@@ -1652,6 +1802,8 @@ impl<P: Platform> HostVideoSession<P> {
                 value: 0,
                 outputs: Outputs::default(),
                 first_said: false,
+                kept: None,
+                behind: false,
             }),
             event,
             counts,
@@ -1692,31 +1844,82 @@ impl<P: Platform> GraphicsVideoSession<P> for HostVideoSession<P> {
         self.codec
     }
 
+    /// The op's parameter sets, handed the decoder at once, or, where it was handed nothing yet of
+    /// what a save kept ([`State::behind`]), after it, at the session's next decode
+    /// ([`State::catch_up`]). Sets the decoder refuses are its picture's refusal, counted as one.
+    fn parameter_sets(&self, sets: &[u8]) -> RaiseResult<()> {
+        let mut state = self.state.lock();
+        if !state.behind
+            && let Err(error) = state.decoder.parameter_sets(sets)
+        {
+            self.refused();
+            return Err(decode_fault(format_args!("its parameter sets: {error}")));
+        }
+        if let Some(kept) = &mut state.kept {
+            kept.took_sets(sets);
+        }
+        Ok(())
+    }
+
     /// The decode (the module docs, "A decode"); one refused at its take, faulting its command
     /// buffer, is counted as a picture handed the guest that failed ("What each decode hands the
     /// guest").
     fn decode(&self, decode: &VideoDecode<'_, P>) -> RaiseResult<Decoded> {
         let decoded = self.take(decode);
         if decoded.is_err() {
-            self.counts.lock().refused += 1;
-            reims_vgpu_vulkan::answer::count_kind(HANDED_FAILED_CODE);
+            self.refused();
         }
         decoded
+    }
+
+    fn keep_for_save(&self) {
+        let mut state = self.state.lock();
+        if state.decoder.passes() && state.kept.is_none() {
+            state.kept = kept_codec(self.codec).map(|codec| KeptStream::new(codec, KEPT_MOST));
+        }
+    }
+
+    fn is_savable(&self) -> bool {
+        (self.state.lock().kept.as_ref()).is_some_and(KeptStream::is_whole)
+    }
+
+    fn saved(&self) -> Option<Vec<u8>> {
+        self.state.lock().kept.as_ref()?.write()
+    }
+
+    fn restore(&self, saved: &[u8]) -> bool {
+        let read =
+            kept_codec(self.codec).and_then(|codec| KeptStream::read(codec, KEPT_MOST, saved));
+        let mut state = self.state.lock();
+        if !state.decoder.passes() || read.is_none() {
+            return false;
+        }
+        state.kept = read;
+        state.behind = true;
+        true
     }
 }
 
 impl<P: Platform> HostVideoSession<P> {
+    /// Counts a decode refused at its take, or its parameter sets.
+    fn refused(&self) {
+        self.counts.lock().refused += 1;
+        reims_vgpu_vulkan::answer::count_kind(HANDED_FAILED_CODE);
+    }
+
     /// A decode's take: its picture decoded and sent to the landing thread, or none, as
     /// [`GraphicsVideoSession::decode`] answers it.
     fn take(&self, decode: &VideoDecode<'_, P>) -> RaiseResult<Decoded> {
         let output = DecodeOutput::of(decode)?;
         let au = access_unit(decode)?;
         let mut state = self.state.lock();
-        if !decode.parameter_sets.is_empty() {
-            (state.decoder.parameter_sets(decode.parameter_sets))
-                .map_err(|error| decode_fault(format_args!("its parameter sets: {error}")))?;
+        if std::mem::take(&mut state.behind) {
+            state.catch_up(au, self.name, &*self.clock);
         }
         let answer = state.decoder.decode(au, &output);
+        if let Some(kept) = &mut state.kept {
+            kept.took(au);
+        }
         if !state.first_said {
             state.first_said = true;
             let decoded = match &answer {
@@ -1891,7 +2094,7 @@ fn land_pictures<P: Platform>(
                 reims_vgpu_vulkan::answer::count_kind(HANDED_UNDECODED_CODE);
             }
             Some(Ok((way, hardware_failed, cpu))) => {
-                reims_vgpu_vulkan::answer::count_kind(HANDED_LANDED_CODE);
+                reims_vgpu_vulkan::answer::count_measure(HANDED_LANDED_CODE);
                 let mut counts = counts.lock();
                 if let Some(took) = cpu {
                     counts.cpu_copies += 1;
@@ -1952,12 +2155,7 @@ fn land_pictures<P: Platform>(
         }
         // The output's holds go, and its bracket ends, before the guest may read it.
         drop((output, _bitstream));
-        if let Err(raise) = event.set_signaled_value(value) {
-            log::error!(
-                kind:% = raise;
-                "hardware video: {name}: the session's signal of {value}: {raise}"
-            );
-        }
+        event.set_signaled_value(value);
         let took = clock.now().saturating_duration_since(taken);
         let mut counts = counts.lock();
         counts.to_land += took;
@@ -1966,11 +2164,10 @@ fn land_pictures<P: Platform>(
     }
     // The session ended with a failure no decode took: its command buffer completed as landed.
     if carried {
-        reims_vgpu_vulkan::answer::count_kind(UNTOLD_CODE);
-        log::warn!(
+        reims_vgpu_vulkan::counted_warn!(
+            UNTOLD_CODE,
             "hardware video: {name}: a session ended after a picture that did not land, whose \
-             command buffer completed at its decode as landed: the guest was never told \
-             ({UNTOLD_CODE})"
+             command buffer completed at its decode as landed: the guest was never told",
         );
     }
 }
@@ -2097,37 +2294,23 @@ pub(crate) const CACHE_ACQUIRE_REFUSED: &str = "video-cache-acquire-refused";
 /// refused for `why` ([`CACHE_ACQUIRE_REFUSED`]), and logs it once a boot for each kind of
 /// reason.
 fn cache_acquire_refused(error: &BackendError, why: &str) {
-    reims_vgpu_vulkan::answer::count_kind(CACHE_ACQUIRE_REFUSED);
-    log::warn!(
-        kind:% = why;
+    reims_vgpu_vulkan::counted_warn!(
+        CACHE_ACQUIRE_REFUSED, kind: why,
         "hardware video: a picture that failed to land in its device cache, {error}: the cache's \
-         acquire was refused: {why} ({CACHE_ACQUIRE_REFUSED}; the rest are counted)"
+         acquire was refused: {why}"
     );
 }
 
 /// The landing [`Landing::failed_in_caches`] holds, as its death names it.
 const IN_CACHES: &str = "a picture's landing in its device caches";
 
-/// Counts a session's staging ended for `why`, a second copy `way` a device cache whose wait
-/// failed ([`STAGING_ENDED_CODE`]): the first of each kind of `why` logged, the rest at debug
-/// (docs/conventions.md).
-fn staging_ended(way: &str, why: &str) {
-    reims_vgpu_vulkan::answer::count_kind(STAGING_ENDED_CODE);
-    log::warn!(
-        kind:% = why;
-        "hardware video: a second copy {way} a device cache whose wait failed: the session stages \
-         no more pictures or frames ({STAGING_ENDED_CODE}; the rest are counted): {why}"
-    );
-}
-
 /// The landing [`hold_stalled_landing`] holds, as its death names it.
 const IN_PAGES: &str = "a picture's landing in its output";
 
 /// A picture's failed landing, `error`, held while work the landing thread kept since `since`,
 /// which may still write the output's pages, is held, its device not done with it
-/// ([`kept_since`]): NVDEC's copies into the output's registered pages, VA-API's video
-/// processing into their import, and the VA-API arm's GPU copy into the output's planes
-/// (`super::vaapi`'s `gpu_copy`). Work kept that writes nothing the landing lent
+/// ([`kept_since`]): NVDEC's copies into the output's registered pages, and VA-API's video
+/// processing into their import. Work kept that writes nothing the landing lent
 /// (`Unfinished::writes_lent`) holds nothing: NVDEC's decode past its deadline before its
 /// copies, a read back's copies into the backend's own staging, a stalled VA-API pool's own
 /// surfaces; the picture fails at once. Counted ([`STALL_HELD_CODE`]) and logged once a boot
@@ -2141,13 +2324,12 @@ fn hold_stalled_landing(clock: &dyn Runtime, since: KeptMark, error: &BackendErr
     if !kept_since(since) {
         return;
     }
-    reims_vgpu_vulkan::answer::count_kind(STALL_HELD_CODE);
-    log::warn!(
-        kind:% = error;
+    reims_vgpu_vulkan::counted_warn!(
+        STALL_HELD_CODE, kind: error,
         "hardware video: {name}: a picture failed to land ({error}) while the hardware's work, \
-         which may still write its output, ran past its deadline: its failure, and the signal \
-         its command buffer waits for, wait until the device is done, up to {STALL_HOLD:?}, and \
-         the process dies past it ({STALL_HELD_CODE})"
+         which may still write its output, ran past its deadline: its failure, and the signal its \
+         command buffer waits for, wait until the device is done, up to {STALL_HOLD:?}, and the \
+         process dies past it"
     );
     hold_while_kept(clock, since, STALL_HOLD, IN_PAGES, error);
 }
@@ -2187,8 +2369,9 @@ mod encode;
 // The arms' side of an encode session, which the VA-API and NVENC arms drive.
 #[cfg(any(target_os = "linux", windows))]
 pub(crate) use encode::{
-    EncodeFrame, EncodeSource, Encoded, FrameSource, HostEncodeSession, HostEncodedFrame,
-    HostEncoder,
+    EncodeChecks, EncodeFrame, EncodeSource, Encoded, FrameSource, HostEncodeSession, HostEncoder,
+    Limits, MadeEncoder, encode_entry, encode_profile, frame_rate_of, rate_of, source_format,
+    wire_profile,
 };
 
 #[cfg(test)]

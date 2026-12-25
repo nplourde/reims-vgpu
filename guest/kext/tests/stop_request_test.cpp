@@ -4,9 +4,9 @@
 // header names, which RgfxGate's job matches (its own test holds the job to the header); and no
 // class of the kext is named as a type of the wire header.
 #include "RgfxStopRequest.hpp"
+#include "check.hpp"
 
 #include <cstdio>
-#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -17,14 +17,6 @@
 #endif
 
 namespace {
-void check(bool ok, const char *what)
-{
-	if (!ok) {
-		std::fprintf(stderr, "stop_request_test: FAILED: %s\n", what);
-		std::exit(1);
-	}
-}
-
 std::string source(const char *file)
 {
 	std::ifstream in(std::string(RGFX_KEXT_SRC) + "/" + file);
@@ -36,8 +28,6 @@ std::string source(const char *file)
 
 int main()
 {
-	// Taken by the x86-64 kext alone.
-	check(kRgfxStopRequestTaken == RGFX_FEATURE_EXT_STOP_REQUEST, "the x86-64 kext takes bit 5");
 	// Published where taken, once a boot.
 	check(rgfxStopRequestPublishes(RGFX_FEATURE_EXT_STOP_REQUEST, false), "the first request");
 	check(!rgfxStopRequestPublishes(RGFX_FEATURE_EXT_STOP_REQUEST, true), "once a boot");

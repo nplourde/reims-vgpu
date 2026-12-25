@@ -4,22 +4,21 @@
 //!
 //! # Growth
 //!
-//! An ask for more pool ([`Pool::grow`]: the host's `rvg_graphics_device_pool_grow`, and the
-//! headroom rule below) wakes the pool's taker, `reims-vgpu.graphics-pool-ahead`, which takes a
-//! Shared block from the source ([`BlockSource::take_block`], which waits only when no block is
-//! ready) for each such ask in turn, oldest first. A take that fits no piece takes a block of its
-//! own length on its context's worker (`takes`), so only that take waits for the source's
-//! allocation. The pool's thread, `reims-vgpu.graphics-pool`, places each block taken, the takes'
-//! before the taker's, at the lowest free address of the range that holds it, 2 MiB aligned, so
-//! pieces go out in ascending addresses, each its block's length, the source's rounding of the
-//! length asked, which need not be whole 2 MiB ([`PIECE_ALIGN`]), carves a take's block for it at
-//! its piece's first byte, and asks the host to map it there ([`PoolHost::add`]) with no lock of
-//! the pool's held: it waits for no source, so neither another context's take nor the headroom
-//! waits behind a take's allocation, nor a take behind the headroom's. The host maps it (QEMU: a
-//! RAM region of its own over the block, added on its main loop) and says so ([`Pool::added`], the
-//! C API's "range added"); only then does [`Pool::find`] find it. A block the source hands out
-//! again after the pool gave it back is placed and mapped anew, as any block is: its piece went
-//! before it went back.
+//! An ask for more pool (the headroom rule's, below) wakes the pool's taker,
+//! `reims-vgpu.graphics-pool-ahead`, which takes a Shared block from the source
+//! ([`BlockSource::take_block`], which waits only when no block is ready) for each such ask in
+//! turn, oldest first. A take that fits no piece takes a block of its own length on its context's
+//! worker (`takes`), so only that take waits for the source's allocation. The pool's thread,
+//! `reims-vgpu.graphics-pool`, places each block taken, the takes' before the taker's, at the
+//! lowest free address of the range that holds it, 2 MiB aligned, so pieces go out in ascending
+//! addresses, each its block's length, the source's rounding of the length asked, which need not be
+//! whole 2 MiB ([`PIECE_ALIGN`]), carves a take's block for it at its piece's first byte, and asks
+//! the host to map it there ([`PoolHost::add`]) with no lock of the pool's held: it waits for no
+//! source, so neither another context's take nor the headroom waits behind a take's allocation, nor
+//! a take behind the headroom's. The host maps it (QEMU: a RAM region of its own over the block,
+//! added on its main loop) and says so ([`Pool::added`], the C API's "range added"); only then may
+//! the guest use it. A block the source hands out again after the pool gave it back is placed and
+//! mapped anew, as any block is: its piece went before it went back.
 //!
 //! Before the pool's taker or a take's worker asks the source for a block, it looks for the
 //! range's room with the pool's lock held, as the pool's thread does to place a block
@@ -43,8 +42,10 @@
 //! bytes ([`State::empties`]). An empty piece above them that stays empty for [`RELEASE_DELAY`]
 //! goes back to the source ([`BlockSource::release_block`]), as the release below says, and the
 //! source keeps the block ready or frees it. The delay rides out churn, where a guest empties and
-//! fills a piece again within seconds. Where the trace is on, each piece that goes back is an
-//! event of it, `poolback`, with its length and how long it stood empty.
+//! fills a piece again within seconds. None goes back while the device is quiesced for a save or a
+//! load of the VM, which may take longer than the delay ([`Pool::quiesce`]). Where the trace is on,
+//! each piece that goes back is an event of it, `poolback`, with its length and how long it stood
+//! empty.
 //!
 //! # Release
 //!
@@ -79,9 +80,9 @@
 //! [`BlockSource`] is metal2vulkan-runtime's block calls as its API names them
 //! (`Device::take_block`, `release_block`, [`BlockInfo`]). On the rt platform the source is the
 //! runtime's blocks ([`rt_blocks::RtBlocks`], the platform's `ApiPlatform::block_source`), each
-//! known to its device while handed out. A platform that gives none (the testkit's) takes
-//! [`HostBlocks`], blocks of the process's own memory, which hands blocks out, keeps them ready and
-//! frees them as the runtime does.
+//! known to its device while handed out. The testkit's platform gives `HostBlocks`, blocks of the
+//! process's own memory, which hands blocks out, keeps them ready and frees them as the runtime
+//! does.
 //!
 //! The host maps a block into the guest whole host pages at a time: a block whose mapping does
 //! not start at a host page, or whose length is no whole number of them, goes back to the source
@@ -91,10 +92,14 @@
 #![cfg_attr(not(test), deny(clippy::arithmetic_side_effects))]
 
 mod addresses;
+#[cfg(any(test, feature = "testkit"))]
 mod host_blocks;
 #[cfg(target_os = "linux")]
 mod host_memory_blocks;
+mod object_blocks;
 mod private_blocks;
+mod replay_identity;
+pub(crate) use object_blocks::{ObjectBlock, ObjectBlocks, SavedObjectBlock};
 pub(crate) use private_blocks::{PrivateBlockSnapshot, PrivateBlocksSnapshot};
 mod rt_blocks;
 mod takes;
@@ -102,7 +107,8 @@ mod takes;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ptr::NonNull;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
+use std::sync::atomic::Ordering;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -112,26 +118,33 @@ use reims_vgpu_vulkan::core::num::ToU64 as _;
 use reims_vgpu_vulkan::core::platform::os::clock::MonoTime;
 use reims_vgpu_vulkan::core::platform::os::vm::HostVm as _;
 use reims_vgpu_vulkan::core::trace;
+use reims_vgpu_vulkan::first_time;
 use reims_vgpu_vulkan::os::OsVm;
 
 pub(crate) use addresses::HostAddresses;
 #[cfg(test)]
-pub(crate) use addresses::{
-    HOST_BASE, HOST_END, IMPORT_BASE, IMPORT_END, PRIVATE_BASE, PRIVATE_END,
-};
+pub(crate) use addresses::{IMPORT_BASE, IMPORT_END, PRIVATE_BASE, PRIVATE_END};
+#[cfg(test)]
+pub(crate) use host_blocks::ADDRESSES as HOST_BLOCK_ADDRESSES;
+#[cfg(any(test, feature = "testkit"))]
 pub(crate) use host_blocks::HostBlocks;
 #[cfg(target_os = "linux")]
 pub(crate) use host_memory_blocks::HostMemoryBlocks;
+/// A block's storage mode as the guest's buffers in it see it, and what taking a block again at its
+/// GPU address needs, whose `imported` is false for each block a source hands out.
+pub use metal2vulkan_runtime::{BlockCaptureInfo as BlockCapture, MemoryClass};
 pub(crate) use private_blocks::{
     PrivateBlocks, PrivateGive, TakeAnswer as PrivateTakeAnswer, TakeError as PrivateTakeError,
 };
+pub use replay_identity::ReplayIdentity;
 pub(crate) use rt_blocks::RtBlocks;
 pub(crate) use takes::{Give, PoolLedger, TAKE_MAX};
 #[cfg(test)]
 use takes::{TAKE_ALIGN, TakeAnswer, Taken};
 
-use crate::Error;
-use crate::trail;
+use crate::refused::Refused;
+use crate::snapshot_bytes::{Reader, Writer};
+use crate::{Error, trail};
 
 /// The code of a block the source handed out whose mapping is not whole host pages from a host
 /// page, which goes back unmapped (the module doc's "The block source").
@@ -229,7 +242,7 @@ pub const TAKE_WAIT_CODES: [(&str, &str); 5] = [
 ];
 
 /// The length of each piece the pool asks for as headroom (the module doc's "Headroom and giving
-/// blocks back"), and of every block [`HostBlocks`] hands out for an ask no longer:
+/// blocks back"), and of every block the testkit's source hands out for an ask no longer:
 /// metal2vulkan-runtime's unit, the length of the Shared allocations its block maker makes ahead of
 /// need ([`MemoryClass::block_len`], 16 MiB), read from rt.
 ///
@@ -263,28 +276,13 @@ pub const HEADROOM: u64 = 64 << 20;
 /// The alignment of a piece's guest physical address and of a pool's range: 2 MiB, a large page of
 /// the guest's and of the hypervisors' second-level tables. A piece's length need not be a multiple
 /// of it: it is its block's, the length asked rounded up to the source's granule (rt's 64 KiB, or
-/// the GPU's `bufferImageGranularity` where that is larger; [`HostBlocks`]' unit, or 2 MiB past
-/// one), and the next piece starts at the first multiple of it past the piece ([`first_fit`]).
+/// the GPU's `bufferImageGranularity` where that is larger), and the next piece starts at the first
+/// multiple of it past the piece ([`first_fit`]).
 pub const PIECE_ALIGN: u64 = 2 << 20;
 
 /// How long a piece stays empty, with a lower piece empty too, before its block goes back to the
 /// source (the module doc's "Headroom and giving blocks back").
 pub const RELEASE_DELAY: Duration = Duration::from_secs(5);
-
-/// A block's storage mode as the guest's buffers in it see it (metal2vulkan-runtime's
-/// `MemoryClass`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[allow(
-    dead_code,
-    reason = "metal2vulkan-runtime's shape, kept whole so only the source changes when it lands"
-)]
-pub enum MemoryClass {
-    /// Device-local, never mapped, no host pointer.
-    Private,
-    /// Host-visible and host-cached, host-coherent where the device has such a type: the only
-    /// class mapped into the guest.
-    Shared,
-}
 
 /// A block's number, never reused while its source lives (metal2vulkan-runtime's `BlockId`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -292,10 +290,6 @@ pub struct BlockId(pub u64);
 
 impl BlockId {
     /// The number.
-    #[allow(
-        dead_code,
-        reason = "metal2vulkan-runtime's shape, kept whole so only the source changes when it lands"
-    )]
     pub fn get(self) -> u64 {
         self.0
     }
@@ -305,16 +299,18 @@ impl BlockId {
 #[derive(Clone, Copy, Debug)]
 #[allow(
     dead_code,
-    reason = "metal2vulkan-runtime's shape, kept whole so only the source changes when it lands"
+    reason = "metal2vulkan-runtime's shape, kept whole: the tests alone read a block's class"
 )]
 pub struct BlockInfo {
     /// Its number.
     pub id: BlockId,
     /// Its class.
     pub class: MemoryClass,
-    /// Its length: at least the length asked ([`HostBlocks`]' [`BLOCK_LEN`] for a shorter ask).
+    /// Its length: at least the length asked.
     pub len: u64,
-    /// The GPU address of its first byte; 0 from a source with no GPU ([`HostBlocks`]).
+    /// The GPU address of its first byte, the runtime's: a guest reads its carves' addresses from
+    /// it, and no source gives a block without one (`RtBlocks`' and `HostMemoryBlocks`' takes
+    /// refuse it; each source's test on Vulkan holds that its blocks' are not 0).
     pub gpu_address: u64,
     /// Its host mapping, for a Shared block; `None` for a Private one.
     pub contents: Option<NonNull<u8>>,
@@ -334,18 +330,9 @@ pub enum BlockError {
     OutOfMemory,
     /// A block the caller does not hold.
     NotHeld,
-}
-
-/// Capture/replay address metadata for a pool or private block.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BlockCapture {
-    pub class: MemoryClass,
-    pub alloc_len: u64,
-    pub offset: u64,
-    pub len: u64,
-    pub gpu_address: u64,
-    pub opaque_buffer_address: u64,
-    pub opaque_memory_address: u64,
+    /// The device cannot give a captured block again at its GPU address
+    /// ([`BlockSource::take_block_replayed`]).
+    Replay,
 }
 
 /// Snapshot of a single live Shared Pool piece mapped into Guest GPA.
@@ -355,7 +342,6 @@ pub struct PoolPieceSnapshot {
     pub len: u64,
     pub gpu_address: u64,
     pub capture: Option<BlockCapture>,
-    pub bytes: Vec<u8>,
 }
 
 /// Snapshot of a context's carved sub-block inside a Shared Pool piece.
@@ -366,7 +352,6 @@ pub struct PoolCarveSnapshot {
     pub len: u64,
     pub serial: u64,
     pub gpu_address: u64,
-    pub picked_address: bool,
 }
 
 /// Complete snapshot of the Shared Pool.
@@ -375,6 +360,59 @@ pub struct PoolSnapshot {
     pub serial: u64,
     pub pieces: Vec<PoolPieceSnapshot>,
     pub carves: Vec<PoolCarveSnapshot>,
+}
+
+/// The blocks a snapshot's load took again so far: given back to their source where it goes before
+/// [`Self::keep`], a load that failed part way.
+struct Replayed<'a> {
+    source: Arc<dyn BlockSource>,
+    /// The saving source's ([`ReplayIdentity::bytes`]).
+    identity: &'a [u8],
+    blocks: Vec<BlockId>,
+}
+
+impl<'a> Replayed<'a> {
+    /// None taken, from `source`, of captures the source of `identity` gave.
+    fn new(source: Arc<dyn BlockSource>, identity: &'a [u8]) -> Self {
+        Replayed {
+            source,
+            identity,
+            blocks: Vec::new(),
+        }
+    }
+
+    /// The block of `capture`, taken again at its GPU address.
+    fn take(&mut self, capture: BlockCapture) -> Result<BlockInfo, Refused> {
+        let block = (self.source.take_block_replayed(capture, self.identity)).map_err(|e| {
+            if e == BlockError::OutOfMemory {
+                return Refused::no_memory();
+            }
+            Refused::load(
+                Error::HostResources,
+                format!(
+                    "the block at GPU address {:#x} was not taken again: {e:?}",
+                    capture.gpu_address
+                ),
+            )
+        })?;
+        self.blocks.push(block.id);
+        Ok(block)
+    }
+
+    /// Every block is the load's now.
+    fn keep(mut self) {
+        self.blocks.clear();
+    }
+}
+
+impl Drop for Replayed<'_> {
+    fn drop(&mut self) {
+        for block in self.blocks.drain(..) {
+            if let Err(e) = self.source.release_block(block) {
+                log::warn!("snapshot load: the source refused a block back: {e:?}");
+            }
+        }
+    }
 }
 
 /// Where the pool's blocks come from (metal2vulkan-runtime's `Device::take_block` and
@@ -388,25 +426,63 @@ pub trait BlockSource: Send + Sync {
     /// freed.
     fn release_block(&self, block: BlockId) -> Result<(), BlockError>;
 
+    /// What this source's captures ([`Self::capture_block`]) mean something to, the GPU, its
+    /// driver and this build: a source whose [`ReplayIdentity::bytes`] are the same can take a
+    /// captured block again at its GPU address. Err: why, for a user, where this source takes no
+    /// block again (the GPU's driver cannot, or is not trusted to), whose captures are all `None`.
+    fn replay_identity(&self) -> Result<ReplayIdentity, String> {
+        Err(replay_identity::no_replay(""))
+    }
+
     /// Returns capture/replay metadata for a live block, if supported.
     fn capture_block(&self, _block: BlockId) -> Option<BlockCapture> {
         None
     }
 
-    /// Replays a previously captured block at its exact Vulkan device address.
-    fn take_block_replayed(&self, _cap: BlockCapture) -> Result<BlockInfo, BlockError> {
+    /// Replays a block captured by a source of `identity` ([`ReplayIdentity::bytes`]) at its exact
+    /// Vulkan device address, its bytes undefined.
+    fn take_block_replayed(
+        &self,
+        _cap: BlockCapture,
+        _identity: &[u8],
+    ) -> Result<BlockInfo, BlockError> {
         Err(BlockError::OutOfMemory)
     }
 
-    /// Reads back raw VRAM bytes of a Private block (via GPU staging blit).
-    /// Returns `Ok(None)` when the source has no GPU-backed VRAM (unit-test fakes).
-    fn read_private_block(&self, _block: BlockId) -> Result<Option<Vec<u8>>, BlockError> {
+    /// What takes the platform's own zeros again, which the commands of its indirect command
+    /// buffers name by their GPU address for a slot no encode bound: `None` where it has none.
+    /// Err: why it can't be taken.
+    fn command_zeros(&self) -> Result<Option<BlockCapture>, String> {
         Ok(None)
     }
 
-    /// Uploads raw VRAM bytes into a Private block (via GPU staging blit).
-    fn write_private_block(&self, _block: BlockId, _data: &[u8]) -> Result<(), BlockError> {
-        Ok(())
+    /// Takes the zeros [`Self::command_zeros`] answered on a source of `identity`
+    /// ([`ReplayIdentity::bytes`]) again at their address, ahead of the first indirect command
+    /// buffer.
+    fn replay_command_zeros(&self, _cap: BlockCapture, _identity: &[u8]) -> Result<(), BlockError> {
+        Err(BlockError::Replay)
+    }
+
+    /// Gives `to` the bytes of a block of either class from its first to its last, a piece at a time, each
+    /// but the last a multiple of [`crate::snapshot_bytes::CHUNK`] long, waiting for the GPU's copy
+    /// of each. Refused where a copy is, or as `to` refuses.
+    fn read_private_block(
+        &self,
+        _block: BlockId,
+        _to: &mut dyn FnMut(&[u8]) -> Result<(), Refused>,
+    ) -> Result<(), Refused> {
+        Err(Error::HostResources.into())
+    }
+
+    /// Writes a block of either class from its first byte to its last with what `from` fills, a piece at a
+    /// time, of the lengths [`Self::read_private_block`] gives, waiting for the GPU's copy of
+    /// each. Refused where a copy is, or as `from` refuses.
+    fn write_private_block(
+        &self,
+        _block: BlockId,
+        _from: &mut dyn FnMut(&mut [u8]) -> Result<(), Refused>,
+    ) -> Result<(), Refused> {
+        Err(Error::HostResources.into())
     }
 }
 
@@ -536,8 +612,9 @@ struct Piece {
     /// The bytes of it that read zero, as the zeroer zeroed them ahead of their takes, by offset
     /// in the block; none of them is carved (`takes`, "Zeros ahead").
     zeros: takes::Ranges,
-    /// Whether some of its bytes may be neither carved nor in `zeros`: set at its place and at
-    /// each carve's free, and cleared once the zeroer finds none (`takes`, "Zeros ahead").
+    /// Whether some of its bytes may be neither carved nor in `zeros`: set at its place, once a
+    /// load read its bytes ([`Pool::read_bytes`]) and at each carve's free, and cleared once the
+    /// zeroer finds none (`takes`, "Zeros ahead").
     zero_pending: bool,
     /// Since when it is on its way back to the source, where it is: only a piece the pool gives
     /// back, never one the host removed of its own.
@@ -668,8 +745,6 @@ struct State {
     carves: BTreeMap<u64, takes::Carve>,
     /// The contexts with a take in flight or a worker, by context (`takes`).
     takers: HashMap<u32, takes::Taker>,
-    /// The GPU addresses given to the carves of pieces whose blocks have none (`addresses`).
-    addresses: addresses::HostAddresses,
     /// The last number a carve, a context's takes or an ask took.
     serial: u64,
     /// The take workers running, and the zeroer (`takes`).
@@ -696,6 +771,9 @@ struct State {
     /// The source, handed over by the device's release while a ledger lived: the last ledger's
     /// drop gives every block back to it ([`Pool::close`]).
     left: Option<Arc<dyn BlockSource>>,
+    /// The device is quiesced ([`Pool::quiesce`]): no piece goes back until [`Pool::go_on`], as a
+    /// save or a load names each it holds, however long its bytes take.
+    still: bool,
     /// The device was released: the host removed every piece it added.
     closed: bool,
     /// A take the range held no room for was logged, the pool's first: the rest are counted
@@ -963,10 +1041,6 @@ impl Drop for Live {
 }
 
 /// A hold on a live piece: while it lives, its block does not go back.
-#[allow(
-    dead_code,
-    reason = "the guest's side of the pool (its ring messages) calls it once it lands"
-)]
 pub struct PieceHold {
     shared: Arc<Shared>,
     physical_address: u64,
@@ -1063,12 +1137,11 @@ impl Pool {
         let spawn = |name: &str, f: fn(&Arc<Shared>, &dyn BlockSource)| {
             let shared = Arc::clone(&shared);
             let source = Arc::clone(&source);
-            (std::thread::Builder::new().name(name.into()))
-                .spawn(move || {
-                    reims_vgpu_vulkan::pacing::name_this_thread();
-                    f(&shared, source.as_ref())
-                })
-                .ok()
+            reims_vgpu_vulkan::core::work::spawn_driver(name, move || {
+                reims_vgpu_vulkan::pacing::name_this_thread();
+                f(&shared, source.as_ref())
+            })
+            .ok()
         };
         let thread = spawn("reims-vgpu.graphics-pool", Shared::serve);
         let ahead = spawn("reims-vgpu.graphics-pool-ahead", Shared::take_ahead);
@@ -1091,8 +1164,10 @@ impl Pool {
         self.shared.range
     }
 
-    /// Asks for at least `length` more bytes of pool: the pool's taker takes a block, where the
-    /// range holds room for it, and the pool's thread has the host map it. Waits for nothing.
+    /// Tests: asks for at least `length` more bytes of pool, as the headroom rule does: the pool's
+    /// taker takes a block, where the range holds room for it, and the pool's thread has the host
+    /// map it. Waits for nothing.
+    #[cfg(any(test, feature = "testkit"))]
     pub fn grow(&self, length: u64) {
         let ask = Ask { length };
         self.shared.state.lock().asks.push_back(ask);
@@ -1187,11 +1262,9 @@ impl Pool {
     }
 
     /// The live piece the guest may use that holds `length` bytes from `physical_address`, held
-    /// until the answer drops; `None` where none holds all of them.
-    #[allow(
-        dead_code,
-        reason = "the guest's side of the pool (its ring messages) calls it once it lands"
-    )]
+    /// until the answer drops; `None` where none holds all of them. For the tests, which read and
+    /// write a take's bytes through it.
+    #[cfg(test)]
     pub fn find(&self, physical_address: u64, length: u64) -> Option<PieceHold> {
         let mut st = self.shared.state.lock();
         let (&start, p) = st.pieces.range_mut(..=physical_address).next_back()?;
@@ -1228,25 +1301,40 @@ impl Pool {
             .collect()
     }
 
-    /// Waits until in-flight pool take workers and zeroer are idle. Still busy after 5 s, it
-    /// fails (HostResources), with an error line, so no snapshot reads a pool its workers still
-    /// change.
-    pub(crate) fn quiesce(&self) -> Result<(), Error> {
+    /// Whether the pool is quiesced ([`Self::quiesce`]).
+    #[cfg(test)]
+    pub(crate) fn is_still(&self) -> bool {
+        self.shared.state.lock().still
+    }
+
+    /// Waits until no take is under way, no bytes wait for the zeroer ([`State::takes_busy`]) and
+    /// no block is asked of the source ahead of the takes; from then until [`Self::go_on`] no empty
+    /// piece goes back to the source. Still busy after 5 s, it is refused, with an error line, so
+    /// no snapshot reads a pool its workers still change.
+    pub(crate) fn quiesce(&self) -> Result<(), Refused> {
         let deadline = (self.shared.now)().saturating_add(Duration::from_secs(5));
         loop {
-            let busy = {
-                let st = self.shared.state.lock();
-                st.workers > 0 || st.zeroer || st.serving > 0 || !st.asks.is_empty()
-            };
-            if !busy {
-                return Ok(());
+            {
+                let mut st = self.shared.state.lock();
+                if !(st.takes_busy() || st.serving > 0 || !st.asks.is_empty()) {
+                    st.still = true;
+                    return Ok(());
+                }
             }
             if (self.shared.now)() >= deadline {
-                log::error!("pool: snapshot refused: the pool's takes were still busy after 5 s");
-                return Err(Error::HostResources);
+                return Err(Refused::save(
+                    Error::HostResources,
+                    "the pool's takes were still busy after 5 s".to_owned(),
+                ));
             }
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    /// Ends [`Self::quiesce`]: the pieces that have been empty for the delay go back.
+    pub(crate) fn go_on(&self) {
+        self.shared.state.lock().still = false;
+        self.shared.wake();
     }
 
     /// The capture of the block of `piece`, the live piece at `gpa`, which a load takes it again
@@ -1257,23 +1345,25 @@ impl Pool {
         source: Option<&Arc<dyn BlockSource>>,
         gpa: u64,
         piece: &Piece,
-    ) -> Result<BlockCapture, Error> {
+    ) -> Result<BlockCapture, Refused> {
         source
             .and_then(|s| s.capture_block(piece.block.id))
             .ok_or_else(|| {
-                log::error!(
-                    "pool: snapshot refused: the piece at {gpa:#x} has no capture of its block, \
-                     so no load could take it again at its GPU address {:#x}",
-                    piece.block.gpu_address
-                );
-                Error::HostResources
+                Refused::save(
+                    Error::HostResources,
+                    format!(
+                        "the pool's piece at {gpa:#x} has no capture of its block, so no load \
+                         could take it again at its GPU address {:#x}",
+                        piece.block.gpu_address
+                    ),
+                )
             })
     }
 
     /// Whether the pool's pieces as they are now pass a snapshot's refusal of a live piece whose
     /// block has no capture ([`Self::export_snapshot`]): refused, with its error line, at the
     /// first. Waits for the pool's state lock alone.
-    pub(crate) fn snapshot_check(&self) -> Result<(), Error> {
+    pub(crate) fn snapshot_check(&self) -> Result<(), Refused> {
         let st = self.shared.state.lock();
         for (&gpa, p) in &st.pieces {
             if matches!(p.mapped, Mapped::Live | Mapped::Adding) {
@@ -1283,8 +1373,9 @@ impl Pool {
         Ok(())
     }
 
-    /// Exports all live Shared Pool pieces (with raw bytes & BDA capture metadata) and carves.
-    pub(crate) fn export_snapshot(&self) -> Result<PoolSnapshot, Error> {
+    /// The live pieces, with their captures, and the carves in them; [`Self::write_bytes`] writes
+    /// the pieces' bytes. The pool is quiesced from here on ([`Self::quiesce`]).
+    pub(crate) fn export_snapshot(&self) -> Result<PoolSnapshot, Refused> {
         self.quiesce()?;
         let st = self.shared.state.lock();
         let source = st.source.clone();
@@ -1294,15 +1385,11 @@ impl Pool {
                 continue;
             }
             let cap = Self::piece_capture(source.as_ref(), gpa, p)?;
-            let ptr = p.block.contents.ok_or(Error::HostResources)?;
-            let bytes =
-                unsafe { std::slice::from_raw_parts(ptr.as_ptr(), p.block.len as usize).to_vec() };
             pieces.push(PoolPieceSnapshot {
                 gpa,
                 len: p.block.len,
                 gpu_address: p.block.gpu_address,
                 capture: Some(cap),
-                bytes,
             });
         }
         let carves = takes::export_carves(&st.carves);
@@ -1313,8 +1400,30 @@ impl Pool {
         })
     }
 
-    /// Restores Shared Pool pieces at their exact GPAs and Vulkan BDAs, and asks host to map them.
-    pub(crate) fn import_snapshot(&self, snap: &PoolSnapshot) -> Result<(), Error> {
+    /// The GPU range of each piece's block: its first address and its length.
+    pub(crate) fn gpu_ranges(&self) -> Vec<(u64, u64)> {
+        let st = self.shared.state.lock();
+        (st.pieces.values())
+            .filter(|p| matches!(p.mapped, Mapped::Live | Mapped::Adding))
+            .map(|p| (p.block.gpu_address, p.block.len))
+            .collect()
+    }
+
+    /// Whether it holds any of its source's blocks: a piece's, or one taken and not yet placed.
+    pub(crate) fn holds_blocks(&self) -> bool {
+        let st = self.shared.state.lock();
+        !(st.pieces.is_empty() && st.ahead.is_empty() && st.own.is_empty())
+    }
+
+    /// Restores Shared Pool pieces at their exact GPAs and Vulkan BDAs, and asks host to map them;
+    /// [`Self::read_bytes`] gives them their bytes. The pool is quiesced from here on
+    /// ([`Self::quiesce`]).
+    /// `identity` is the saving source's ([`ReplayIdentity::bytes`]).
+    pub(crate) fn import_snapshot(
+        &self,
+        snap: &PoolSnapshot,
+        identity: &[u8],
+    ) -> Result<(), Refused> {
         self.quiesce()?;
         let source = {
             let st = self.shared.state.lock();
@@ -1324,38 +1433,35 @@ impl Pool {
             return if snap.pieces.is_empty() {
                 Ok(())
             } else {
-                Err(Error::HostResources)
+                Err(Refused::load(
+                    Error::HostResources,
+                    "the pool has no source of blocks for its pieces".to_owned(),
+                ))
             };
         };
         // A piece with no capture would come back in another block, at GPU addresses other than
         // those the guest holds: refused before any block is taken.
         if let Some(ps) = snap.pieces.iter().find(|ps| ps.capture.is_none()) {
-            log::error!(
-                "pool: snapshot load refused: the piece at {:#x} has no capture of its block, so \
-                 it cannot be taken again at its GPU address {:#x}",
-                ps.gpa,
-                ps.gpu_address
-            );
-            return Err(Error::InvalidArgument);
+            return Err(Refused::load(
+                Error::InvalidArgument,
+                format!(
+                    "the pool's piece at {:#x} has no capture of its block, so it cannot be \
+                     taken again at its GPU address {:#x}",
+                    ps.gpa, ps.gpu_address
+                ),
+            ));
         }
-        // First release any pre-existing empty pieces if any (fresh device has none).
+        let mut taken = Replayed::new(source, identity);
         let mut restored_pieces: Vec<(u64, BlockInfo)> = Vec::with_capacity(snap.pieces.len());
         for ps in &snap.pieces {
-            let Some(cap) = ps.capture else {
-                return Err(Error::InvalidArgument);
-            };
-            let blk = source
-                .take_block_replayed(cap)
-                .map_err(|_| Error::HostResources)?;
-            let ptr = blk.contents.ok_or(Error::HostResources)?;
-            if ps.bytes.len() as u64 != blk.len {
-                return Err(Error::InvalidArgument);
-            }
-            unsafe {
-                std::ptr::copy_nonoverlapping(ps.bytes.as_ptr(), ptr.as_ptr(), ps.bytes.len());
+            let cap = ps.capture.ok_or(Error::InvalidArgument)?;
+            let blk = taken.take(cap)?;
+            if blk.contents.is_none() || blk.len != ps.len {
+                return Err(Error::InvalidArgument.into());
             }
             restored_pieces.push((ps.gpa, blk));
         }
+        taken.keep();
         {
             let mut st = self.shared.state.lock();
             st.serial = st.serial.max(snap.serial);
@@ -1389,8 +1495,7 @@ impl Pool {
                     },
                 );
             }
-            let state = &mut *st;
-            takes::import_carves(&mut state.carves, &mut state.addresses, &snap.carves);
+            takes::import_carves(&mut st.carves, &snap.carves);
         }
         for (gpa, blk) in &restored_pieces {
             if let Some(ptr) = blk.contents {
@@ -1401,19 +1506,85 @@ impl Pool {
         Ok(())
     }
 
-    /// Re-copies snapshotted Shared Pool piece bytes after the load's object replay (so any
-    /// `new_buffer` zero-initialization during replay cannot clobber saved guest/GPU contents).
-    pub(crate) fn restore_bytes(&self, snap: &PoolSnapshot) -> Result<(), Error> {
-        let st = self.shared.state.lock();
+    /// The bytes of the piece `ps` names, held while the answer lives: the pool's thread gives the
+    /// piece back no sooner, however long its bytes take. Refused, by `refused`
+    /// ([`Refused::save`] or [`Refused::load`]), where the piece is not there.
+    fn piece_bytes(
+        &self,
+        ps: &PoolPieceSnapshot,
+        refused: fn(Error, String) -> Refused,
+    ) -> Result<(PieceHold, usize), Refused> {
+        let mut st = self.shared.state.lock();
+        let held = (st.pieces.get_mut(&ps.gpa))
+            .filter(|piece| piece.usable() && piece.block.len == ps.len)
+            .and_then(|piece| {
+                let host = piece.block.contents?;
+                piece.holds = piece.holds.checked_add(1)?;
+                Some((piece.block.id, host))
+            });
+        drop(st);
+        let gone = || {
+            refused(
+                Error::HostResources,
+                format!(
+                    "the pool's piece at {:#x}, of {:#x} bytes, is not there for its bytes",
+                    ps.gpa, ps.len
+                ),
+            )
+        };
+        let (block, host) = held.ok_or_else(gone)?;
+        let hold = PieceHold {
+            shared: Arc::clone(&self.shared),
+            physical_address: ps.gpa,
+            block,
+            offset: 0,
+            host,
+        };
+        let len = usize::try_from(ps.len).map_err(|_| gone())?;
+        Ok((hold, len))
+    }
+
+    /// Writes the bytes of `snap`'s pieces ([`Self::export_snapshot`]), in its order, holding no
+    /// lock of the pool's over a write. The guest and the GPU write none of them meanwhile.
+    pub(crate) fn write_bytes(
+        &self,
+        snap: &PoolSnapshot,
+        to: &mut Writer<'_>,
+    ) -> Result<(), Refused> {
         for ps in &snap.pieces {
-            let piece = st.pieces.get(&ps.gpa).ok_or(Error::HostResources)?;
-            let ptr = piece.block.contents.ok_or(Error::HostResources)?;
-            if ps.bytes.len() as u64 != piece.block.len {
-                return Err(Error::InvalidArgument);
+            let (hold, len) = self.piece_bytes(ps, Refused::save)?;
+            // SAFETY: the held piece's mapping is `len` bytes long and lives as long as the hold;
+            // the device is quiesced and the guest stopped, so nothing writes it.
+            to.memory(unsafe { std::slice::from_raw_parts(hold.host.as_ptr(), len) })?;
+        }
+        Ok(())
+    }
+
+    /// Reads the bytes [`Self::write_bytes`] wrote into `snap`'s pieces
+    /// ([`Self::import_snapshot`]): after the load's object replay, whose new buffers may zero
+    /// theirs. The bytes of theirs no carve holds then wait for the zeroer, as a piece's do at
+    /// its place, and not before, as a read over bytes it zeroed would leave its record wrong.
+    pub(crate) fn read_bytes(
+        &self,
+        snap: &PoolSnapshot,
+        from: &mut Reader<'_>,
+    ) -> Result<(), Refused> {
+        for ps in &snap.pieces {
+            let (hold, len) = self.piece_bytes(ps, Refused::load)?;
+            // SAFETY: as in `write_bytes`; the guest has not run yet, and nothing reads it.
+            from.memory(unsafe { std::slice::from_raw_parts_mut(hold.host.as_ptr(), len) })?;
+        }
+        let mut st = self.shared.state.lock();
+        for ps in &snap.pieces {
+            if let Some(piece) = st.pieces.get_mut(&ps.gpa) {
+                piece.zero_pending = true;
             }
-            unsafe {
-                std::ptr::copy_nonoverlapping(ps.bytes.as_ptr(), ptr.as_ptr(), ps.bytes.len());
-            }
+        }
+        let start = st.start_zeroer();
+        drop(st);
+        self.shared.wake();
+        if start {
+            takes::spawn_zeroer(&self.shared);
         }
         Ok(())
     }
@@ -1594,8 +1765,11 @@ impl Shared {
 
     /// The piece whose block goes back now, if any, and how long until the next may: of the
     /// empty pieces the guest may use, every one above the headroom ([`State::empties`]), once
-    /// empty for the delay.
+    /// empty for the delay; none while the device is quiesced ([`State::still`]).
     fn due(&self, st: &State, now: MonoTime) -> (Option<u64>, Option<Duration>) {
+        if st.still {
+            return (None, None);
+        }
         let empty = (st.empties()).filter_map(|(at, p, headroom)| {
             let since = p.empty_since.filter(|_| !headroom)?;
             Some((at, since.saturating_add(self.release_delay)))
@@ -1676,8 +1850,7 @@ impl Shared {
         let at = contents.as_ptr().addr();
         if !(at.to_u64().is_multiple_of(page) && block.len.is_multiple_of(page)) {
             // The process's first with a line, each counted.
-            static LOGGED: AtomicBool = AtomicBool::new(false);
-            if !LOGGED.swap(true, Ordering::Relaxed) {
+            if first_time!() {
                 log::warn!(
                     "pool: block {} of {:#x} bytes at host address {at:#x} is not whole host \
                      pages of {page:#x} bytes: it goes back unmapped ({UNALIGNED_CODE})",

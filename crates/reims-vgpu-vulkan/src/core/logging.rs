@@ -146,6 +146,12 @@ pub fn names(target: &str, level: Level) -> bool {
         .is_some_and(|filter| filter.names(target, level))
 }
 
+/// Whether a diagnostic of `target` is asked for: `REIMS_VGPU_LOG` names it at debug ([`names`])
+/// and its lines are written.
+pub fn asked(target: &str) -> bool {
+    names(target, Level::Debug) && log::log_enabled!(target: target, Level::Debug)
+}
+
 /// Whether the filter's `prefix` covers `target`: it is `target`, or `target`'s path above a `::`.
 fn covers(prefix: &str, target: &str) -> bool {
     target
@@ -409,8 +415,7 @@ struct Logger {
     hook: Mutex<Option<HookEntry>>,
     /// The hook's level ([`hook_code`]), written under `hook`'s lock as the hook is set or
     /// cleared ([`Self::keep`]): what [`Log::enabled`] and `log`'s filter read, so neither takes
-    /// the lock for a line that is not written. Every encoder call of the Vulkan platform asks
-    /// whether its debug line is on, from as many walk threads as run at once.
+    /// the lock for a line that is not written, from as many threads as log at once.
     hook_level: AtomicUsize,
     /// The kinds of warn and error lines taken (the module docs).
     kinds: Mutex<Kinds>,
@@ -1052,8 +1057,7 @@ mod tests {
 
     /// A line not written takes no lock: `enabled`, and `log` of a line the filter drops, return
     /// while another thread holds the hook's lock, under the hook's level and under the
-    /// variable's filter alike. Every encoder call of the Vulkan platform asks `enabled` for its
-    /// debug line, from every walk thread at once.
+    /// variable's filter alike.
     #[test]
     fn a_line_not_written_takes_no_lock() {
         for env in [None, Some("info,reims_vgpu_graphics=trace")] {

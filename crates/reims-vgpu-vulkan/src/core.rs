@@ -16,13 +16,13 @@
     clippy::expect_used,
     clippy::panic,
     clippy::unreachable,
-    clippy::disallowed_types,
     clippy::disallowed_methods,
     clippy::mod_module_files
 )]
 #![cfg_attr(
     not(test),
     deny(
+        clippy::disallowed_types,
         clippy::as_conversions,
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
@@ -33,17 +33,17 @@
 )]
 
 pub mod collections;
-pub mod display;
 pub mod host;
 pub mod logging;
 pub mod long_waits;
 pub mod memory;
 pub mod num;
 pub mod platform;
+pub mod present_call;
 pub mod raise;
-pub mod rt;
 pub mod sync;
 #[cfg(any(test, feature = "testkit"))]
 pub mod testkit;
 pub mod trace;
 pub mod trip;
+pub mod work;

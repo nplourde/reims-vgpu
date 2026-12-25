@@ -6,7 +6,9 @@
 //!   ours, a local event monitor stands in for our `sendEvent:` (below);
 //! - otherwise [`ReimsApplication`] becomes the shared application, with our delegate, and
 //!   `[NSApp run]` runs, for good: it never returns, and the run loop the host parked the main
-//!   thread in runs inside it. Once it has launched, the application:
+//!   thread in runs inside it. AppKit keeps no windows of it from one run to the next, and asks
+//!   nothing about them after a VM ended in a crash ([`ignore_saved_windows`]). Once it has
+//!   launched, the application:
 //!   - takes reims-vgpu's icon (`crate::icon`), which the Dock and ⌘Tab show, where a process
 //!     with no bundle would show the generic one;
 //!   - becomes a regular one, with a Dock icon and a ⌘Tab entry (a process with no bundle starts
@@ -22,11 +24,9 @@
 //! **Events.** The application's `sendEvent:` gives each event to the key window's input first
 //! ([`super::input::InputState::app_send_event`]), before AppKit dispatches it: so the input sees
 //! key-ups under ⌘ and ⌘ shortcuts, which AppKit sends to no view, and ⌘Q reaches the guest
-//! rather than the menu. In a host's application the monitor does the same for
-//! key events. SDL3's windows (`REIMS_VGPU_WINDOW_IMPL=sdl`) take every event of theirs there,
-//! their mouse and scroll events too, as SDL's view gives them no input of its own
-//! (`native/macos/sdl/input.rs`); SDL's video starts as the application launches, before the
-//! windows open.
+//! rather than the menu; ⌃⌘F alone goes on to the menu's Enter Full Screen
+//! ([`super::input::toggles_full_screen`]). In a host's application the monitor does the same for
+//! key events.
 //!
 //! **The end.** Quit (the menu's, or the Dock's) lets every window's input go and asks the
 //! person once whether to turn the VM off (`crate::close`), in a sheet on the key window or else
@@ -47,10 +47,10 @@ use objc2_app_kit::{
     NSEventModifierFlags, NSMenu, NSMenuItem, NSResponder,
 };
 use objc2_foundation::{
-    NSActivityOptions, NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol,
-    NSProcessInfo, NSString, ns_string,
+    NSActivityOptions, NSDictionary, NSNotification, NSNotificationCenter, NSNumber, NSObject,
+    NSObjectProtocol, NSProcessInfo, NSString, NSUserDefaults, ns_string,
 };
-use reims_vgpu_vulkan::core::rt::BlockEnv;
+use reims_vgpu_vulkan::core::work::enter_ours;
 use reims_vgpu_vulkan::os::msg;
 
 use super::main_thread::{self, MainOnly, ns_text, responds, shared_app};
@@ -71,7 +71,7 @@ struct AppState {
     #[expect(dead_code, reason = "held for the process's life, never read")]
     delegate: Retained<AppDelegate>,
     /// The user-initiated activity that keeps App Nap away.
-    activity: Option<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
+    activity: Option<Activity>,
     /// The local event monitor, in a host's application.
     monitor: Option<Retained<AnyObject>>,
 }
@@ -92,7 +92,7 @@ define_class!(
     impl ReimsApplication {
         #[unsafe(method(sendEvent:))]
         fn send_event(&self, event: &NSEvent) {
-            let _env = BlockEnv::foreign();
+            let _env = enter_ours();
             if native::input_takes(event, self.mtm()) {
                 return;
             }
@@ -117,7 +117,7 @@ define_class!(
         /// The screens were added, removed, moved or resized.
         #[unsafe(method(screensChanged:))]
         fn screens_changed(&self, _notification: &NSNotification) {
-            let _env = BlockEnv::foreign();
+            let _env = enter_ours();
             native::screens_changed(self.mtm());
         }
     }
@@ -127,14 +127,14 @@ define_class!(
     unsafe impl NSApplicationDelegate for AppDelegate {
         #[unsafe(method(applicationDidFinishLaunching:))]
         fn did_finish_launching(&self, _notification: &NSNotification) {
-            let _env = BlockEnv::foreign();
+            let _env = enter_ours();
             launched(self.mtm());
         }
 
         /// Quit asks the person, and cancels AppKit's own termination (module doc).
         #[unsafe(method(applicationShouldTerminate:))]
         fn should_terminate(&self, _sender: &NSApplication) -> NSApplicationTerminateReply {
-            let _env = BlockEnv::foreign();
+            let _env = enter_ours();
             native::quit_requested(self.mtm());
             NSApplicationTerminateReply::TerminateCancel
         }
@@ -172,10 +172,10 @@ fn launch(mtm: MainThreadMarker) -> Option<Retained<NSApplication>> {
         }) {
             install_monitor(mtm);
         }
-        native::launched(mtm);
         main_thread::drain(mtm);
         return None;
     }
+    ignore_saved_windows();
     // SAFETY: `sharedApplication` makes the receiving class's instance the shared application
     // and returns it; no application exists yet.
     let app: Retained<NSApplication> = msg::get("sharedApplication", || unsafe {
@@ -186,6 +186,28 @@ fn launch(mtm: MainThreadMarker) -> Option<Retained<NSApplication>> {
     });
     log::info!("the windows' application runs on the main thread");
     Some(app)
+}
+
+/// The user default that keeps AppKit from restoring an application's windows. Apple does not
+/// document it.
+fn saved_windows_ignored() -> &'static NSString {
+    ns_string!("ApplePersistenceIgnoreState")
+}
+
+/// Tells AppKit to restore no windows of the application's last run, before the application is
+/// made. QEMU's binary has a bundle identifier, and for a program with one AppKit remembers
+/// the windows, and after a crash its next start can wait on an alert that asks whether to open
+/// them again: a VM's windows are its displays, which each start opens itself. The default is
+/// registered for this process alone, and writes nothing to the person's preferences.
+fn ignore_saved_windows() {
+    let yes = NSNumber::numberWithBool(true);
+    let yes: &AnyObject = &yes;
+    let defaults: Retained<NSDictionary<NSString, AnyObject>> =
+        NSDictionary::from_slices(&[saved_windows_ignored()], &[yes]);
+    // SAFETY: the dictionary's one value, a number, is a property list object, as a default is.
+    msg::get("registerDefaults:", || unsafe {
+        NSUserDefaults::standardUserDefaults().registerDefaults(&defaults);
+    });
 }
 
 /// The shared application, when one exists already.
@@ -214,7 +236,6 @@ fn launched(mtm: MainThreadMarker) {
     if let Some(state) = APP.get(mtm).borrow_mut().as_mut() {
         state.activity = Some(activity);
     }
-    native::launched(mtm);
     main_thread::drain(mtm);
     activate(&app);
 }
@@ -247,17 +268,43 @@ pub(crate) fn activate(app: &NSApplication) {
     }
 }
 
+/// An activity of the process's, as `NSProcessInfo` gives it.
+type Activity = Retained<ProtocolObject<dyn NSObjectProtocol>>;
+
 /// A user-initiated activity, which keeps App Nap from slowing the process. It still lets the
 /// host sleep when idle, as the host's own settings say.
-fn hold_activity() -> Retained<ProtocolObject<dyn NSObjectProtocol>> {
+fn hold_activity() -> Activity {
+    begin_activity(
+        NSActivityOptions::UserInitiatedAllowingIdleSystemSleep,
+        ns_string!("reims-vgpu: a virtual machine's display"),
+    )
+}
+
+/// Begins an activity with `options`, for `reason`, which `pmset -g assertions` shows for one that
+/// keeps the screen on.
+fn begin_activity(options: NSActivityOptions, reason: &NSString) -> Activity {
     let info = msg::get("processInfo", NSProcessInfo::processInfo);
-    let reason = ns_string!("reims-vgpu: a virtual machine's display");
     msg::get("beginActivityWithOptions:reason:", || {
-        info.beginActivityWithOptions_reason(
-            NSActivityOptions::UserInitiatedAllowingIdleSystemSleep,
-            reason,
-        )
+        info.beginActivityWithOptions_reason(options, reason)
     })
+}
+
+/// Keeps the host's screen on, with no screen saver, while the guest plays a video (`keep`), or
+/// lets it go: an activity that disables the display's idle sleep, held between the two
+/// (`crate::awake`).
+pub(crate) fn keep_screen_on(keep: bool, mtm: MainThreadMarker) {
+    static HELD: MainOnly<RefCell<Option<Activity>>> = MainOnly::new(RefCell::new(None));
+    let activity = keep.then(|| {
+        begin_activity(
+            NSActivityOptions::IdleDisplaySleepDisabled,
+            ns_string!("a video plays in a virtual machine"),
+        )
+    });
+    if let Some(ended) = HELD.get(mtm).replace(activity) {
+        let info = msg::get("processInfo", NSProcessInfo::processInfo);
+        // SAFETY: the activity is one `beginActivityWithOptions:reason:` gave, ended once.
+        msg::get("endActivity:", || unsafe { info.endActivity(&ended) });
+    }
 }
 
 /// The main menu and its Window menu (module doc), their items sent to the first responder.
@@ -385,12 +432,11 @@ fn observe_screens(delegate: &AppDelegate) {
     });
 }
 
-/// In a host's application, a local monitor gives the key window's input the key events first
-/// (and SDL3's windows their mouse and scroll events), as [`ReimsApplication`]'s `sendEvent:`
-/// would.
+/// In a host's application, a local monitor gives the key window's input the key events first,
+/// as [`ReimsApplication`]'s `sendEvent:` would.
 fn install_monitor(mtm: MainThreadMarker) {
     let block = RcBlock::new(|event: NonNull<NSEvent>| -> *mut NSEvent {
-        let _env = BlockEnv::foreign();
+        let _env = enter_ours();
         let Some(mtm) = MainThreadMarker::new() else {
             return event.as_ptr();
         };
@@ -409,5 +455,21 @@ fn install_monitor(mtm: MainThreadMarker) {
     });
     if let Some(state) = APP.get(mtm).borrow_mut().as_mut() {
         state.monitor = monitor;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// AppKit restores no windows, and the person's preferences hold nothing of it.
+    #[test]
+    fn a_start_restores_no_windows_of_the_last_run() {
+        ignore_saved_windows();
+        let defaults = NSUserDefaults::standardUserDefaults();
+        assert!(defaults.boolForKey(saved_windows_ignored()));
+        let name = NSProcessInfo::processInfo().processName();
+        let kept = defaults.persistentDomainForName(&name);
+        assert!(kept.is_none_or(|kept| kept.objectForKey(saved_windows_ignored()).is_none()));
     }
 }

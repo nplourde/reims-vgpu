@@ -24,21 +24,23 @@
 #      three tries; on a Mac, Homebrew's, and Xcode's command line tools are
 #      needed), and rustup through rustup.rs, beside any other cargo, whose
 #      installer asks its own questions;
-#   2. fetches vendor/qemu, QEMU's source, where it is empty or with --update,
-#      without QEMU's own submodules (its build fetches what it needs), and says
-#      where vendor/qemu has another commit checked out than the one this
-#      checkout names, as a git pull by hand leaves it, which QEMU then builds
-#      from; cargo fetches metal2vulkan itself, at the commit the library's
-#      Cargo.toml names;
+#   2. fetches vendor/qemu, QEMU's source, where it is empty or a fetch of it
+#      was interrupted, or with --update, without QEMU's own submodules (its
+#      build fetches what it needs), and says where vendor/qemu has another
+#      commit checked out than the one this checkout names, as a git pull by
+#      hand leaves it, which QEMU then builds from; cargo fetches metal2vulkan
+#      itself, at the commit the library's Cargo.toml names;
 #   3. builds the library (cargo xtask dist) on Vulkan and QEMU on it, in
-#      ~/.cache/reims-ctl, and installs QEMU, with the library's stage helper
-#      beside its binaries, into
-#      ~/.local/share/reims-ctl/qemu/<build>, linking qemu/current to it. A
-#      build never replaces another: a running VM keeps the binary it started
-#      with;
+#      ~/.cache/reims-ctl, and installs QEMU, with the library's stage helper,
+#      and on Linux the Bluetooth sharing service's program, which only
+#      reims-ctl bluetooth-sharing install sets up, beside its binaries, into
+#      ~/.local/share/reims-ctl/qemu/<build>. A build never replaces another: a
+#      running VM keeps the binary it started with;
 #   4. installs reims-ctl with cargo install (into ~/.cargo/bin, or
-#      CARGO_INSTALL_ROOT's bin), and where arm64 VMs run reims-restore beside
-#      it, the restore's own command line; beside them both, on Linux,
+#      CARGO_INSTALL_ROOT's bin), which links qemu/current to the QEMU just
+#      built, which matches it, and removes old builds that nothing runs
+#      (__record-install); where arm64 VMs run, reims-restore beside it, the
+#      restore's own command line; beside them both, on Linux,
 #      reims-wifi-radio, the host's Wi-Fi radio given to a VM
 #      (crates/reims-ctl/src/wifi.rs), with the file capabilities it needs;
 #   5. installs reims-util beside it, which makes a new x86-64 VM's OpenCore
@@ -48,11 +50,14 @@
 #      (crates/reims-ctl/src/reims_util.rs), replacing one from another commit
 #      and leaving one at that commit as it is, and Ambrosia's release
 #      (crates/reims-ctl/src/ambrosia.rs);
-#   6. on Linux, writes reims-vgpu.desktop into ~/.local/share/applications
-#      (XDG_DATA_HOME's applications), a hidden app entry for the VMs'
-#      windows, whose app ID it names, so GNOME keeps the answer to its
-#      question whether a window may take the shell's shortcuts; an entry
-#      there an install did not write is left as it is.
+#   6. puts reims-ctl's desktop interface, reims-ctl-gui, which cargo installs
+#      beside reims-ctl, among the system's apps: on Linux in the desktop's
+#      menu, by reims-ctl-gui.desktop in ~/.local/share/applications
+#      (XDG_DATA_HOME's applications), beside reims-vgpu.desktop, by which GNOME
+#      knows the VMs' windows; on macOS as reims-ctl.app in ~/Applications; on
+#      Windows by a shortcut in the Start menu. reims-ctl does this too
+#      (crates/reims-ctl/src/app_entry.rs), and on Linux and macOS leaves one
+#      there that it did not write as it is.
 #
 # --yes       install what is missing without asking (rustup with -y too)
 # --update    pull this checkout first (fast-forward only), putting back the
@@ -78,17 +83,22 @@
 #
 # REIMS_INSTALL_SKIP_HOST_CHECKS=1 skips the checks of this host for the VMs
 # it runs, with the changes they offer to make through sudo, and says once that
-# it skipped them: on Linux, KVM, /dev/udmabuf and its group, vm.max_map_count,
-# MGLRU's min_ttl_ms, the udev rule for USB passthrough, the kvm group and
-# an earlier reims-ctl's Bluetooth broker service, to remove; on Windows, the
-# Windows Hypervisor Platform. A Mac has none to skip: its one
-# check for VMs, of its macOS release, decides whether mesa, a dependency, is
-# installed. It never skips what the build needs or refuses: the host's OS and
-# architecture, the CLANG64 shell, a path with a space, the dependencies and
+# it skipped them: on Linux, the kernel's version, KVM, /dev/udmabuf and its
+# group, vm.max_map_count, MGLRU's min_ttl_ms, the udev rule for USB
+# passthrough, the kvm group and an earlier reims-ctl's Bluetooth broker
+# service, to remove; on Windows, the Windows Hypervisor Platform. A
+# Mac has none to skip: its one check for VMs, of its macOS release, decides
+# whether mesa, a dependency, is installed. It never skips what the build needs
+# or refuses: the host's OS and architecture, the CLANG64 shell, a path with a
+# space, an apostrophe or a letter the build cannot read, the dependencies and
 # their installs, rustup, vendor/qemu, and --skip-qemu's need of an installed
 # QEMU. reims-ctl doctor checks the host whenever you run it.
 set -euo pipefail
 
+# A Windows program started in an MSYS2 or Git Bash shell, as PowerShell with install.ps1 can be,
+# hands PWD on in Windows' form (P:/reims-vgpu), and a bash it starts keeps that form: with its
+# colon the checkout below would be refused.
+[[ $PWD != ?:* ]] || cd "$(cygpath -u "$PWD")"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # The PATH this ran with, which the user's shell has; the build's own puts rustup's first.
 START_PATH="$PATH"
@@ -264,13 +274,24 @@ fi
 # libjpeg, whose library there, libjpeg.so.62, Ubuntu's main archive and Arch
 # do not have (theirs is libjpeg.so.8), so a release archive built on Debian
 # with it would not load on them. reims-ctl starts no VNC server.
+# QEMU's curses display is disabled there too: Debian's ncurses gives its
+# symbols versions that openSUSE's has not, so an archive built on Debian with
+# it does not start on openSUSE, and on Fedora each start warns of them.
+# reims-ctl never asks QEMU for that display. And QEMU's limits on glib's
+# functions (include/glib-compat.h's GLIB_VERSION_MAX_ALLOWED, and its
+# GLIB_VERSION_MIN_REQUIRED, which glib refuses above it) are given for every
+# file: the D-Bus code that gdbus-codegen writes includes no header of QEMU's,
+# and calls a function of glib 2.84 where the build's glib has it, which keeps
+# the archive's QEMU from starting on Ubuntu 24.04.
+GLIB_LIMIT="--extra-cflags=-DGLIB_VERSION_MIN_REQUIRED=GLIB_VERSION_2_66"
+GLIB_LIMIT+=" -DGLIB_VERSION_MAX_ALLOWED=GLIB_VERSION_2_66"
 case "$OS/$ARCH" in
   Linux/x86_64)
     PLATFORM=linux-x86_64
     QEMU_TARGETS=(x86_64-softmmu aarch64-softmmu)
     QEMU_CONFIGURE=(--enable-kvm --disable-sdl --enable-gtk
       --enable-slirp --enable-libusb --enable-spice --enable-gnutls
-      --enable-zstd --disable-vnc-jpeg)
+      --enable-zstd --disable-vnc-jpeg --disable-curses "$GLIB_LIMIT")
     ;;
   MINGW*/x86_64 | MSYS*/x86_64)
     [[ ${MSYSTEM:-} == CLANG64 ]] || die "on Windows, run this in MSYS2's CLANG64 shell (\"MSYS2 CLANG64\" in the Start menu), whose clang builds the library and QEMU; this is its ${MSYSTEM:-MSYS} shell"
@@ -329,7 +350,8 @@ case "$OS/$ARCH" in
     PLATFORM=linux-arm64
     QEMU_TARGETS=(aarch64-softmmu)
     QEMU_CONFIGURE=(--enable-kvm --disable-sdl --disable-gtk --enable-slirp
-      --enable-libusb --enable-gnutls --enable-zstd --disable-vnc-jpeg)
+      --enable-libusb --enable-gnutls --enable-zstd --disable-vnc-jpeg
+      --disable-curses "$GLIB_LIMIT")
     ;;
   *) die "reims-ctl runs x86-64 VMs on Linux and Windows x86-64 hosts, and arm64 VMs on arm64 Macs, arm64 Linux, and Linux and Windows on x86-64; this is $OS on $ARCH" ;;
 esac
@@ -479,17 +501,63 @@ fi
 # ("main directory cannot contain spaces nor colons"), and sdl3-sys, which
 # builds SDL3 under cargo's target directory and then reads SDL3's pkg-config
 # file, finds no library where a space splits that file's -L path ("could not
-# find native static library SDL3"). A Windows user's folder can hold a space
-# (C:\Users\First Last): the checkout and the target directory must be outside
-# one, and QEMU builds beside the library in the target directory where the
-# cache directory is in one (QEMU_BUILDS below). Measured on Windows 11 with a
-# profile named "Test User", 2026-11-16: QEMU's configure stopped on the cache,
-# and SDL3 on a checkout in the profile.
-if [[ $WINDOWS == 1 && $SKIP_QEMU == 0 ]]; then
-  [[ $ROOT != *[[:space:]]* ]] ||
-    die "the checkout's path, $(shown "$ROOT"), has a space, which QEMU's build and SDL3's refuse: clone the repository into a folder without spaces (install.ps1 -Checkout C:\\reims-vgpu), and run it there"
+# find native static library SDL3"). A user's folder can hold a space (on
+# Windows C:\Users\First Last): the checkout and the target directory must be
+# outside one, and QEMU builds beside the library in the target directory where
+# the cache directory is in one (QEMU_BUILDS below). Measured on Windows 11 with
+# a profile named "Test User", 2026-11-16: QEMU's configure stopped on the
+# cache, and SDL3 on a checkout in the profile.
+#
+# On Windows a user's folder can also have a letter that Windows' code page
+# lacks (the Ł of C:\Users\José-Łukasz where the page is 1252), and some
+# programs of the build read their arguments in that page: gdbus-codegen.exe
+# looked for the file it writes in QEMU's build in "José-Lukasz" (measured on
+# Windows 11, 2026-12-23). So everything builds outside such a folder too, in
+# the target directory (BUILDS below), and only the install is in it.
+# letters_fit PATH: whether Windows' code page has PATH's letters, which then
+# come back from it as they were; off Windows it does. PowerShell answers, for
+# MSYS2 has no iconv of its own.
+letters_fit() {
+  [[ $WINDOWS == 0 || $1 != *[![:ascii:]]* ]] || FOLDER="$1" powershell.exe -NoProfile -Command '
+    $page = [Text.Encoding]::GetEncoding([int](Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\Nls\CodePage").ACP)
+    exit [int]($page.GetString($page.GetBytes($env:FOLDER)) -cne $env:FOLDER)' </dev/null
+}
+# checkout_refused: why nothing builds in the checkout's path; none where it can.
+checkout_refused() {
+  local without="a folder without spaces or colons"
+  if ! letters_fit "$ROOT"; then
+    echo "the checkout's path, $(shown "$ROOT"), has a letter that Windows' code page lacks, which QEMU's build cannot read: clone the repository into another folder (install.ps1 -Checkout C:\\reims-vgpu), and run it there"
+    return 0
+  fi
+  [[ $ROOT == *[[:space:]:]* ]] || return 0
+  [[ $WINDOWS == 0 ]] || without="a folder without spaces (install.ps1 -Checkout C:\\reims-vgpu)"
+  echo "the checkout's path, $(shown "$ROOT"), has a space or a colon, which QEMU's build and SDL3's refuse: clone the repository into $without, and run it there"
+}
+# On Windows no Rust program links with an apostrophe in a path of its build, as
+# all have for a user's folder such as C:\Users\O'Brien: rustc gives clang the
+# linker's arguments in a file there and escapes no apostrophe in it, so clang
+# reads two paths as one. Rust's own libraries, in RUSTUP_HOME, are among them.
+# apostrophe_refused: why nothing builds, naming the first such folder; none
+# where it can.
+apostrophe_refused() {
+  local dir
+  [[ $WINDOWS == 1 ]] || return 0
+  for dir in "${RUSTUP_HOME:-$USER_HOME/.rustup}" "${CARGO_HOME:-$USER_HOME/.cargo}" "$CACHE" \
+    "${CARGO_TARGET_DIR:-}" "$ROOT"; do
+    [[ $dir == *\'* ]] || continue
+    echo "$(shown "$dir") has an apostrophe in its path, and Rust can't build there on Windows: use a prebuilt archive, which needs no build (https://github.com/steelbrain/reims-vgpu/releases), or run this as a Windows user whose folder has no apostrophe"
+    return 0
+  done
+}
+refused="$(apostrophe_refused)"
+[[ -z $refused ]] || die "$refused"
+if [[ $SKIP_QEMU == 0 ]]; then
+  refused="$(checkout_refused)"
+  [[ -z $refused ]] || die "$refused"
   [[ ${CARGO_TARGET_DIR:-} != *[[:space:]]* ]] ||
     die "CARGO_TARGET_DIR, $(shown "$CARGO_TARGET_DIR"), has a space, which SDL3's build refuses: give it a folder without spaces, or unset it"
+  letters_fit "${CARGO_TARGET_DIR:-}" ||
+    die "CARGO_TARGET_DIR, $(shown "$CARGO_TARGET_DIR"), has a letter that Windows' code page lacks, which the build cannot read: give it another folder, or unset it"
 fi
 
 # ------------------------------------------------------------------ dependencies
@@ -497,12 +565,11 @@ fi
 missing=()
 
 # A Mac's C compiler and linker, which Rust's builds use, and Homebrew's
-# packages: QEMU's build tools and the libraries it links, CMake for SDL3,
-# which the library builds from source, the Vulkan loader, and mesa, whose
-# KosmicKrisp is the Vulkan driver the library runs on (mac_vulkan_links,
-# below). Homebrew's mesa builds KosmicKrisp on macOS 26 and later only (its
-# formula's vulkan-drivers are "kosmickrisp,swrast" from Tahoe on, "swrast"
-# before), so on an older macOS mesa is left out, and the install goes on
+# packages: QEMU's build tools and the libraries it links, the Vulkan loader,
+# and mesa, whose KosmicKrisp is the Vulkan driver the library runs on
+# (mac_vulkan_links, below). Homebrew's mesa builds KosmicKrisp on macOS 26
+# and later only (its formula's vulkan-drivers are "kosmickrisp,swrast" from
+# Tahoe on, "swrast" before), so on an older macOS mesa is left out, and the install goes on
 # saying that VMs there do not start: with no GPU device the library can use,
 # QEMU's reims-graphics-pci refuses its realize (mac_gpu_note). Nothing of
 # ours loads MoltenVK: rt's floor refuses it
@@ -519,7 +586,7 @@ if [[ $OS == Darwin ]]; then
   command -v brew >/dev/null 2>&1 || die "Homebrew is missing (https://brew.sh): install it, then run this again"
   mac_major="$(sw_vers -productVersion 2>/dev/null || true)"
   mac_major="${mac_major%%.*}"
-  brews=(ninja pkgconf cmake glib pixman libslirp gnutls vulkan-loader)
+  brews=(ninja pkgconf glib pixman libslirp gnutls vulkan-loader)
   if [[ $mac_major =~ ^[0-9]+$ ]] && ((mac_major < 26)); then
     MAC_GPU=0
   else
@@ -544,8 +611,8 @@ if [[ $OS == Linux && -r /etc/os-release ]]; then
   distro_like="$(. /etc/os-release && echo "${ID_LIKE:-}")"
 fi
 # The library (cargo xtask dist: binutils's ld, nm, objcopy and ar for the
-# archive it installs; CMake and the X11, Wayland, xkbcommon and EGL headers
-# for SDL3's video, which it builds from source), and QEMU (glib, pixman, libslirp; GTK 3 for
+# archive it installs; CMake and the X11, Wayland, libdecor, xkbcommon and EGL
+# headers for SDL3's video, which it builds from source), and QEMU (glib, pixman, libslirp; GTK 3 for
 # its own window, which a VM on VMware SVGA shows its display in; pipewire,
 # pulse and ALSA for its audio backends; libusb for USB passthrough; the
 # SPICE server for -spice; gnutls for the arm64 VMs' AES; zstd for qcow2's
@@ -583,49 +650,50 @@ dnf_pkgs=(gcc gcc-c++ make git curl ca-certificates pkgconf-pkg-config python3 n
 # decodes the reims-graphics device's video.
 msys2_pkgs=(git curl diffutils make
   mingw-w64-clang-x86_64-{clang,lld,pkgconf,meson,ninja,cmake,python,glib2,pixman,libslirp,gtk3,libusb,usbredir,gnutls,dtc,spice-protocol,spice,zstd,libva,mesa})
+# not_installed NAME...: those of the packages NAME that pacman finds installed neither by name nor
+# as what an installed package provides, one a line. One pacman answers for all of them: on
+# Windows each start of a program is slow, and one pacman a package took 68 s with nothing said.
+# Where pacman fails and names none, they are all given.
+not_installed() {
+  local errors names
+  errors="$(LC_ALL=C pacman -Qq "$@" 2>&1 >/dev/null)" && return 0
+  names="$(sed -n "s/^error: package '\(.*\)' was not found\$/\1/p" <<<"$errors")"
+  if [[ -n $names ]]; then printf '%s\n' "$names"; else printf '%s\n' "$@"; fi
+}
+# offer_missing MANAGER INSTALL COMMAND...: where `missing` names packages, asks to install them
+# with MANAGER and runs COMMAND with them; INSTALL is what a refusal says to run.
+offer_missing() {
+  ((${#missing[@]})) || return 0
+  say "Missing packages: ${missing[*]}"
+  ask "Install them with $1?" || die "install them ($2 ${missing[*]}), then run this again"
+  "${@:3}" "${missing[@]}"
+}
 case "$OS $distro_id $distro_like " in
   Darwin*) ;;
   MINGW* | MSYS*)
-    for p in "${msys2_pkgs[@]}"; do
-      pacman -Qq "$p" >/dev/null 2>&1 || missing+=("$p")
-    done
-    if ((${#missing[@]})); then
-      say "Missing packages: ${missing[*]}"
-      ask "Install them with pacman?" || die "install them (pacman -S --needed ${missing[*]}), then run this again"
-      pacman_tries -S --needed --noconfirm "${missing[@]}"
-    fi
+    while read -r p; do missing+=("$p"); done < <(not_installed "${msys2_pkgs[@]}")
+    offer_missing pacman "pacman -S --needed" pacman_tries -S --needed --noconfirm
     ;;
   *" debian "* | *" ubuntu "*)
     for p in "${apt_pkgs[@]}"; do
       dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q 'install ok installed' || missing+=("$p")
     done
-    if ((${#missing[@]})); then
-      say "Missing packages: ${missing[*]}"
-      ask "Install them with sudo apt-get?" || die "install them (sudo apt-get install ${missing[*]}), then run this again"
-      sudo apt-get update
-      sudo apt-get install -y "${missing[@]}"
-    fi
+    offer_missing "sudo apt-get" "sudo apt-get install" \
+      sudo sh -c 'apt-get update && apt-get install -y "$@"' sh
     ;;
   *" fedora "*)
     # --whatprovides: some are another package's (zlib-devel is zlib-ng-compat-devel's).
     for p in "${dnf_pkgs[@]}"; do
       rpm -q --whatprovides "$p" >/dev/null 2>&1 || missing+=("$p")
     done
-    if ((${#missing[@]})); then
-      say "Missing packages: ${missing[*]}"
-      ask "Install them with sudo dnf?" || die "install them (sudo dnf install ${missing[*]}), then run this again"
-      sudo dnf install -y "${missing[@]}"
-    fi
+    offer_missing "sudo dnf" "sudo dnf install" sudo dnf install -y
     ;;
   *" arch "* | *" cachyos "*)
-    for p in "${pacman_pkgs[@]}"; do
-      pacman -Qq "$p" >/dev/null 2>&1 || pacman -Qqg "$p" >/dev/null 2>&1 || missing+=("$p")
-    done
-    if ((${#missing[@]})); then
-      say "Missing packages: ${missing[*]}"
-      ask "Install them with sudo pacman?" || die "install them (sudo pacman -S --needed ${missing[*]}), then run this again"
-      sudo pacman -S --needed --noconfirm "${missing[@]}"
-    fi
+    # -Qqg: base-devel was a group of packages before it was a package.
+    while read -r p; do
+      pacman -Qqg "$p" >/dev/null 2>&1 || missing+=("$p")
+    done < <(not_installed "${pacman_pkgs[@]}")
+    offer_missing "sudo pacman" "sudo pacman -S --needed" sudo pacman -S --needed --noconfirm
     ;;
   *)
     warn "$distro_id is neither Debian/Ubuntu, Fedora nor Arch/CachyOS: install the equivalents of these Ubuntu packages yourself if the build stops: ${apt_pkgs[*]}"
@@ -637,7 +705,7 @@ if [[ $SKIP_HOST_CHECKS == 1 ]]; then
   if [[ $WINDOWS == 1 ]]; then
     say "REIMS_INSTALL_SKIP_HOST_CHECKS=1: skipping this host's check for VMs, of the Windows Hypervisor Platform; reims-ctl doctor checks the host"
   elif [[ $OS == Linux ]]; then
-    say "REIMS_INSTALL_SKIP_HOST_CHECKS=1: skipping this host's checks for VMs (KVM, /dev/udmabuf and its group, vm.max_map_count, MGLRU's min_ttl_ms, the USB udev rule, the kvm group and an earlier Bluetooth broker service); reims-ctl doctor checks the host"
+    say "REIMS_INSTALL_SKIP_HOST_CHECKS=1: skipping this host's checks for VMs (the kernel's version, KVM, /dev/udmabuf and its group, vm.max_map_count, MGLRU's min_ttl_ms, the USB udev rule, the kvm group and an earlier Bluetooth broker service); reims-ctl doctor checks the host"
   fi
 fi
 # On Windows, VMs run on the Windows Hypervisor Platform, an optional feature of
@@ -646,10 +714,39 @@ if [[ $WINDOWS == 1 && $SKIP_HOST_CHECKS == 0 ]]; then
   whp="$(powershell -NoProfile -Command "(Get-CimInstance Win32_OptionalFeature -Filter \"Name='HypervisorPlatform'\").InstallState" 2>/dev/null | tr -d '\r')"
   [[ $whp == 1 ]] || warn "the Windows Hypervisor Platform is off, and VMs run on it: turn it on in Windows Features (run optionalfeatures, tick Windows Hypervisor Platform), then restart Windows"
 fi
-# Linux's checks are for the VMs it runs: KVM, the library's GPU access to the
+# old_kernel_note RELEASE: where the running kernel, RELEASE as uname -r names it, is older than
+# the 7.2 a VM on reims-vgpu's GPU needs (reims-ctl's runtime::MIN_LINUX), what that means, before
+# a build that takes many minutes.
+old_kernel_note() {
+  if [[ $1 =~ ^([0-9]+)\.([0-9]+) ]] &&
+    ((BASH_REMATCH[1] < 7 || (BASH_REMATCH[1] == 7 && BASH_REMATCH[2] < 2))); then
+    echo "VMs on this host will not start: it runs Linux ${BASH_REMATCH[1]}.${BASH_REMATCH[2]}, and VMs on reims-vgpu's GPU need Linux 7.2 or later. Install a newer kernel before you start one; reims-ctl and QEMU install anyway."
+  fi
+}
+# newer_kernel FILE: how the distribution FILE names, an /etc/os-release, gives a kernel of 7.2 or
+# later, for one whose release has none by an ordinary update (reims-ctl's runtime::newer_kernel).
+newer_kernel() {
+  local id version arch=amd64
+  [[ -r $1 ]] || return 0
+  id="$(sed -n 's/^ID=//p' "$1" | tr -d "\"'")"
+  version="$(sed -n 's/^VERSION_ID=//p' "$1" | tr -d "\"'")"
+  [[ $(uname -m) != aarch64 && $(uname -m) != arm64 ]] || arch=arm64
+  case $id:$version in
+    debian:13) echo "Debian 13 has one in its backports: add trixie-backports to apt's sources (https://backports.debian.org/Instructions/), then sudo apt install -t trixie-backports linux-image-$arch, and restart" ;;
+    ubuntu:?*) echo "Ubuntu has one from 26.10 on: upgrade to that release (sudo do-release-upgrade; on an LTS, first set Prompt=normal in /etc/update-manager/release-upgrades)" ;;
+  esac
+}
+# Linux's checks are for the VMs it runs: the kernel, KVM, the library's GPU access to the
 # guest's memory, and USB passthrough. KVM runs x86-64 VMs on x86-64 and arm64
 # VMs on arm64; arm64 VMs on x86-64 are emulated by TCG.
 if [[ $OS == Linux && $SKIP_HOST_CHECKS == 0 ]]; then
+  # Said again as the last line, below: the build's own lines push it off the screen.
+  kernel_note="$(old_kernel_note "$(uname -r)")"
+  if [[ -n $kernel_note ]]; then
+    way="$(newer_kernel /etc/os-release)"
+    kernel_note="$kernel_note${way:+ $way.}"
+    warn "$kernel_note"
+  fi
   if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
     vms="VMs will not start"
     [[ $ARCH == x86_64 ]] && vms="x86-64 VMs will not start (arm64 VMs, which TCG emulates here, start without it)"
@@ -819,15 +916,32 @@ if [[ $WINDOWS == 1 ]]; then
   export CC=clang CXX=clang++ AR=llvm-ar CMAKE_GENERATOR="MSYS Makefiles"
   export CC_x86_64_pc_windows_gnullvm=clang CXX_x86_64_pc_windows_gnullvm=clang++ \
     AR_x86_64_pc_windows_gnullvm=llvm-ar CMAKE_GENERATOR_x86_64_pc_windows_gnullvm="MSYS Makefiles"
+  # Python, which QEMU's configure, meson and QEMU's own build scripts run in,
+  # writes to a pipe in Windows' code page, which the MSYS2 shell reads as
+  # UTF-8, and the environment's paths can have a letter that page lacks:
+  # configure stopped at one in the path of its venv ("'charmap' codec can't
+  # encode character '\u0141'"; measured on Windows 11, 2026-12-23). In UTF-8
+  # mode it writes, and reads, UTF-8.
+  export PYTHONUTF8=1
 fi
 
 # ------------------------------------------------------------------ sources
 
+# qemu_half_fetched: whether git was stopped, as by Ctrl-C, while it wrote
+# vendor/qemu's files: it writes their index last, so there is none yet.
+qemu_half_fetched() {
+  local qemu="$ROOT/vendor/qemu"
+  [[ -e "$qemu/.git" && ! -f "$(git -C "$qemu" rev-parse --absolute-git-dir)/index" ]]
+}
+
 # vendor/qemu at the commit this checkout names: shallow, else whole (a server
-# that refuses a shallow fetch of a commit by its hash).
+# that refuses a shallow fetch of a commit by its hash). Half fetched, git
+# writes over the files that are there, which it refuses without --force.
 fetch_qemu() {
-  git -C "$ROOT" submodule update --init --depth 1 vendor/qemu ||
-    git -C "$ROOT" submodule update --init vendor/qemu ||
+  local force=""
+  if qemu_half_fetched; then force=--force; fi
+  git -C "$ROOT" submodule update --init $force --depth 1 vendor/qemu ||
+    git -C "$ROOT" submodule update --init $force vendor/qemu ||
     die "could not fetch vendor/qemu's commit $(git -C "$ROOT" ls-tree HEAD vendor/qemu | awk '{print $3}') from $(git -C "$ROOT" config -f .gitmodules --get submodule.vendor/qemu.url): check that you can read that repository; a commit it does not have was not pushed to it"
 }
 
@@ -849,9 +963,9 @@ if [[ $SKIP_QEMU == 0 ]]; then
   # worktree (docs/lessons.md).
   gitdir="$(git -C "$ROOT" rev-parse --absolute-git-dir)"
   commondir="$(cd "$ROOT" && cd "$(git rev-parse --git-common-dir)" && pwd)"
-  if [[ ! -f "$ROOT/vendor/qemu/configure" ]]; then
+  if [[ ! -f "$ROOT/vendor/qemu/configure" ]] || qemu_half_fetched; then
     if [[ "$gitdir" != "$commondir" ]]; then
-      die "this is a git worktree, and vendor/qemu is empty: run $SELF in the main checkout, or clone vendor/qemu into this worktree yourself"
+      die "this is a git worktree, and vendor/qemu is empty or half fetched: run $SELF in the main checkout, or clone vendor/qemu into this worktree yourself"
     fi
     say "Fetching QEMU's source (vendor/qemu, without its own submodules)"
     fetch_qemu
@@ -863,49 +977,6 @@ if [[ $SKIP_QEMU == 0 ]]; then
 fi
 
 # ------------------------------------------------------------------ the library and QEMU
-
-# The files running processes execute, their links resolved, a line each:
-# every process's /proc/PID/exe; on a Mac the txt files lsof lists of the
-# processes whose name starts with qemu (QEMU, qemu-img). A QEMU's executable
-# names the build it started from, where its command line, and ps, show only
-# qemu/current, through which reims-ctl runs QEMU, and which a new build moves.
-qemu_executables() {
-  if [[ ${WINDOWS:-0} == 1 ]]; then
-    # Windows' own list, as MSYS2 paths: there is no /proc/PID/exe for a Windows program.
-    powershell -NoProfile -Command '(Get-CimInstance Win32_Process).ExecutablePath' 2>/dev/null |
-      tr -d '\r' | grep . | cygpath -u -f - 2>/dev/null || true
-    return 0
-  fi
-  if [[ ! -d /proc/self ]]; then
-    lsof -nP -a -c qemu -d txt -Fn 2>/dev/null | sed -n 's/^n//p' || true
-    return 0
-  fi
-  # One readlink a process: uutils' readlink, Ubuntu 26.04's, stops at the
-  # first operand it cannot read, /proc/1/exe for a user, and so named no
-  # running QEMU (the prune test on GitHub's ubuntu-26.04 runner, 2026-12-03);
-  # GNU's goes on to the next.
-  local exe
-  for exe in /proc/[0-9]*/exe; do
-    readlink "$exe" 2>/dev/null || true
-  done
-}
-
-# prune_qemu DIR: removes the QEMU builds in DIR but the three newest and those
-# a running process executes a file of.
-prune_qemu() {
-  local real in_use old
-  real="$(cd "$1" && pwd -P)"
-  in_use="$(qemu_executables)"
-  # Windows names a running QEMU's executable by the path it started from,
-  # qemu/current's, not the build behind it: while one runs from DIR, none goes.
-  if [[ ${WINDOWS:-0} == 1 ]] && grep -qiF "$real/" <<<"$in_use"; then
-    return 0
-  fi
-  ls -1d "$1/"[0-9]*/ 2>/dev/null | sort -r | tail -n +4 | while read -r old; do
-    old="${old%/}"
-    grep -qF "$real/${old##*/}/" <<<"$in_use" || rm -rf "$old"
-  done
-}
 
 # kept_qemu DIR: why the QEMU build DIR, which --skip-qemu keeps, is not the
 # one this checkout builds, a line each. DIR's name ends in the commit it was
@@ -948,6 +1019,16 @@ mac_vulkan_links() {
   fi
 }
 
+# drop_dead_build DIR: removes DIR, where QEMU builds, if a QEMU built in it no longer runs: a
+# system update took a library it loads. ninja would keep that QEMU, where the package's new
+# library is older than the build.
+drop_dead_build() {
+  local bin
+  for bin in "$1"/qemu-system-*; do
+    [[ ! -f $bin || ! -x $bin ]] || "$bin" --version >/dev/null 2>&1 || rm -rf "$1"
+  done
+}
+
 COMMIT="$(git -C "$ROOT" rev-parse --short HEAD)"
 TARGET="${CARGO_TARGET_DIR:-$ROOT/target}"
 DIST="$TARGET/dist-vulkan"
@@ -957,14 +1038,19 @@ DIST="$TARGET/dist-vulkan"
 # in its bin.
 HELPER=reims-vgpu-compile
 [[ $WINDOWS == 1 ]] && HELPER+=.exe
-# Where QEMU builds and is staged: the cache directory, else, where its path
-# holds a space (a Windows user's folder: "paths" above), the target directory.
-QEMU_BUILDS="$CACHE"
-[[ $WINDOWS == 1 && $CACHE == *[[:space:]]* ]] && QEMU_BUILDS="$TARGET"
+# Where reims-ctl and QEMU build: the cache directory, else, where its path has
+# a letter the build cannot read (a user's folder: "paths" above), the target
+# directory. QEMU builds and is staged there too where the cache's path holds a
+# space. The build's temporary files are in MSYS2's own /tmp, as its login shell,
+# which this runs in, has it.
+BUILDS="$CACHE"
+letters_fit "$CACHE" || BUILDS="$TARGET"
+QEMU_BUILDS="$BUILDS"
+[[ $CACHE == *[[:space:]:]* ]] && QEMU_BUILDS="$TARGET"
 
 if [[ $SKIP_QEMU == 0 ]]; then
-  say "Building the library (cargo xtask dist --platform vulkan)"
-  (cd "$ROOT" && CARGO_TARGET_DIR="$TARGET" cargo xtask dist --platform vulkan)
+  say "Building the library (cargo xtask dist)"
+  (cd "$ROOT" && CARGO_TARGET_DIR="$TARGET" cargo xtask dist)
   [[ -f "$DIST/lib/pkgconfig/reims-vgpu.pc" ]] || die "cargo xtask dist wrote no $(shown "$DIST/lib/pkgconfig/reims-vgpu.pc")"
   [[ -x "$DIST/bin/$HELPER" ]] || die "cargo xtask dist wrote no $(shown "$DIST/bin/$HELPER")"
 
@@ -982,6 +1068,7 @@ if [[ $SKIP_QEMU == 0 ]]; then
   # stopped on the missing header (docs/lessons.md).
   QEMU_SOURCE=$(git -C "$ROOT/vendor/qemu" rev-parse HEAD) || die "could not read vendor/qemu's commit"
   [[ "$(cat "$BUILD/qemu-source" 2>/dev/null)" == "$QEMU_SOURCE" ]] || rm -rf "$BUILD"
+  drop_dead_build "$BUILD"
   mkdir -p "$BUILD"
   # No docs and no test suite: users run QEMU, not its tests. No containers
   # either, which QEMU uses only to cross-build its TCG tests and, through
@@ -1045,6 +1132,9 @@ if [[ $SKIP_QEMU == 0 ]]; then
   else
     DESTDIR="$STAGE" ninja -C "$BUILD" install >/dev/null
     cp "$DIST/bin/$HELPER" "$STAGE$PREFIX/bin/"
+    # The Bluetooth sharing and AirDrop services' programs, which nothing runs from there:
+    # reims-ctl bluetooth-sharing install installs the services from them.
+    [[ $OS != Linux ]] || cp "$DIST/bin/reims-vgpu-bt-arbiter" "$DIST/bin/reims-vgpu-awdl-radio" "$STAGE$PREFIX/bin/"
   fi
   if [[ $OS == Darwin ]]; then
     mac_vulkan_links "$STAGE$PREFIX/lib"
@@ -1063,32 +1153,17 @@ if [[ $SKIP_QEMU == 0 ]]; then
     # Windows refuses to move a folder while a file in it is open, and just
     # after the stage was written something held one: the move failed with
     # "Permission denied", and the same move succeeded minutes later (measured
-    # on Windows 11, m3-max-36159 and m3-max-36188). Tried for a minute.
+    # on Windows 11, jobs 36159 and 36188). Tried for a minute.
     for _ in $(seq 60); do mv "$STAGE$PREFIX" "$DATA/qemu/$ID" 2>/dev/null && break; sleep 1; done
     [[ -d $DATA/qemu/$ID ]] || mv "$STAGE$PREFIX" "$DATA/qemu/$ID"
   else
     mv "$STAGE$PREFIX" "$DATA/qemu/$ID"
   fi
   rm -rf "$STAGE"
-  if [[ $WINDOWS == 1 ]]; then
-    # A junction, which needs no administrator, where MSYS2's ln -s copies.
-    current="$(cygpath -w "$DATA/qemu/current")"
-    [[ -e "$DATA/qemu/current" || -L "$DATA/qemu/current" ]] && cmd //c rmdir "$current"
-    cmd //c mklink //J "$current" "$(cygpath -w "$DATA/qemu/$ID")" >/dev/null
-  else
-    ln -sfn "$ID" "$DATA/qemu/current"
-  fi
-  prune_qemu "$DATA/qemu"
   QEMU_DIR="$DATA/qemu/$ID"
 else
   QEMU_DIR="$(cd "$DATA/qemu/current" && pwd -P)"
   kept_qemu "$QEMU_DIR" | while read -r why; do warn "$why"; done
-  # A QEMU installed before this host ran arm64 VMs has no qemu-system-aarch64.
-  for bin in "${QEMU_BINARIES[@]}"; do
-    [[ -x $QEMU_DIR/bin/$bin ]] || warn "the installed QEMU has no $bin, which $([[ $bin == qemu-system-aarch64* ]] && echo arm64 || echo x86-64) VMs run on: run this without --skip-qemu to build it"
-  done
-  # A QEMU installed before the library had a stage helper has none beside it.
-  [[ -x $QEMU_DIR/bin/$HELPER ]] || warn "the installed QEMU has no $HELPER beside it, so its VMs' heaviest GPU programs are refused: run this without --skip-qemu to build it"
 fi
 
 # ------------------------------------------------------------------ reims-ctl
@@ -1130,19 +1205,29 @@ put_back() {
   fi
 }
 
-say "Installing reims-ctl (cargo install)"
-BIN="${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}/bin/reims-ctl"
-OLD_BIN=""
-if [[ $WINDOWS == 1 ]]; then
-  BIN="$(cygpath -u "${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$USER_HOME/.cargo}}")/bin/reims-ctl.exe"
-  OLD_BIN=$(set_aside "$BIN") || die "could not rename $(shown "$BIN") aside for the install, as Windows needs for a program that may be running"
-fi
-(cd "$ROOT" && CARGO_TARGET_DIR="$CACHE/ctl-target" cargo install --locked --force --quiet --path crates/reims-ctl) || {
-  s=$?
-  [[ -z $OLD_BIN ]] || put_back "$BIN" "$OLD_BIN"
-  exit "$s"
+# replacing FILE COMMAND...: runs COMMAND, which installs a new FILE, on Windows with FILE set aside;
+# its status.
+replacing() {
+  local file=$1 old="" s=0
+  shift
+  if [[ $WINDOWS == 1 ]]; then
+    old=$(set_aside "$file") || die "could not rename $(shown "$file") aside for the install, as Windows needs for a program that may be running"
+  fi
+  "$@" || s=$?
+  [[ -z $old ]] || put_back "$file" "$old"
+  return "$s"
 }
-[[ -z $OLD_BIN ]] || put_back "$BIN" "$OLD_BIN"
+
+say "Installing reims-ctl and reims-ctl-gui, its desktop interface (cargo install)"
+BIN="${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}/bin/reims-ctl"
+[[ $WINDOWS == 0 ]] || BIN="$(cygpath -u "${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$USER_HOME/.cargo}}")/bin/reims-ctl.exe"
+install_ctl() { # its crate
+  (cd "$ROOT" && CARGO_TARGET_DIR="$BUILDS/ctl-target" cargo install --locked --force --quiet --path "crates/$1")
+}
+# The window is built first and replaced last: one that is open offers to start again once its file
+# is another (crates/reims-ctl/src/update.rs, binary_replaced), and is to find the new reims-ctl.
+(cd "$ROOT" && CARGO_TARGET_DIR="$BUILDS/ctl-target" cargo build --release --locked --quiet --manifest-path crates/reims-ctl-gui/Cargo.toml)
+replacing "$BIN" install_ctl reims-ctl
 [[ -x "$BIN" ]] || die "cargo install left no $(shown "$BIN")"
 # reims-restore beside it, where arm64 VMs run: the restore's own command line, which inspects
 # and downloads IPSWs and restores one by hand. A step of its own, as QEMU's aarch64-softmmu
@@ -1161,149 +1246,19 @@ fi
 }
 [[ -z $OLD_RESTORE ]] || put_back "$RESTORE_BIN" "$OLD_RESTORE"
 [[ -x "$RESTORE_BIN" ]] || die "cargo install left no $(shown "$RESTORE_BIN")"
-# reims-wifi-radio beside them, where x86-64 VMs run: the host's Wi-Fi radio given to a
-# VM (crates/reims-ctl/src/wifi.rs starts it per VM, and QEMU's reims-wlan-pci device
-# connects to the socket it binds). A Linux-only helper, so Windows gets none. It runs as
-# the user, but needs two file capabilities - CAP_NET_ADMIN for nl80211 and the
-# interface's state, CAP_NET_RAW to put 802.11 frames on the air - which only root may
-# set on a file: asked for once with sudo. Where they are not set the helper cannot touch
-# the radio, and a VM with --wifi ends its start with the helper's log (wifi.rs), not a
-# broken VM.
-if [[ $WINDOWS != 1 ]]; then
-  say "Building reims-wifi-radio"
-  WIFI_BIN="$(dirname "$BIN")/reims-wifi-radio"
-  WIFI_TARGET="$CACHE/wifi-target"
-  (cd "$ROOT/crates/reims-wifi-radio" && CARGO_TARGET_DIR="$WIFI_TARGET" cargo build --release --locked --quiet) ||
-    die "cargo build of reims-wifi-radio failed"
-  WIFI_BUILT="$WIFI_TARGET/release/reims-wifi-radio"
-  [[ -x "$WIFI_BUILT" ]] || die "cargo build left no $(shown "$WIFI_BUILT")"
-  # File capabilities live on the file and go with any rewrite of it, so an update whose
-  # helper did not change leaves the installed one - and its capabilities, and the sudo
-  # that set them - alone. A changed one goes in by rename, which a running helper
-  # survives on the old inode; owner-only (0700), since what it can do with its
-  # capabilities is the user's business, not every local account's.
-  if [[ -x "$WIFI_BIN" ]] && cmp -s "$WIFI_BUILT" "$WIFI_BIN"; then
-    say "reims-wifi-radio unchanged: kept, with its capabilities"
-    chmod 0700 "$WIFI_BIN"
-  else
-    say "Installing reims-wifi-radio"
-    cp "$WIFI_BUILT" "$WIFI_BIN.new" && chmod 0700 "$WIFI_BIN.new" && mv -f "$WIFI_BIN.new" "$WIFI_BIN" ||
-      die "could not install $(shown "$WIFI_BIN")"
-  fi
-  # Its capabilities, where none are usable yet. getcap cannot tell the difference
-  # between caps and caps the kernel ignores: a setcap run inside a container writes
-  # a v3 xattr naming the container's root id, which the host's init user namespace
-  # drops at exec - getcap still prints it as if it worked, and the helper then hits
-  # EPERM. So where a python3 can read the xattr, ask it instead: v2, or v3 rooted
-  # at 0, with CAP_NET_ADMIN (12) and CAP_NET_RAW (13) both permitted.
-  CAPS_PY='import os,struct,sys
-try:
-  v=os.getxattr(sys.argv[1],"security.capability")
-except OSError:
-  sys.exit(1)
-rev=v[3]
-ok=(rev==2 and len(v)==20) or (rev==3 and len(v)==24 and v[20:24]==bytes(4))
-perm=struct.unpack("<I",v[4:8])[0]
-sys.exit(0 if ok and (perm&0x3000)==0x3000 else 1)'
-  if on_host command -v python3 >/dev/null 2>&1; then
-    caps_missing() { ! on_host python3 -c "$CAPS_PY" "$WIFI_BIN"; }
-  else
-    caps_missing() { ! on_host getcap "$WIFI_BIN" 2>/dev/null | grep -q cap_net_admin; }
-  fi
-  if caps_missing; then
-    if command -v setcap >/dev/null; then
-      if ask "Give reims-wifi-radio its radio capabilities (CAP_NET_ADMIN, CAP_NET_RAW) with sudo setcap?"; then
-        on_host sudo setcap 'cap_net_admin,cap_net_raw+ep' "$WIFI_BIN" ||
-          warn "sudo didn't set them: until sudo setcap 'cap_net_admin,cap_net_raw+ep' $(shown "$WIFI_BIN") runs, a VM with --wifi cannot start its helper"
-        caps_missing &&
-          warn "the capabilities are set where the host cannot use them: setcap must run as the host's root, not a container's - run on the host sudo setcap 'cap_net_admin,cap_net_raw+ep' $(shown "$WIFI_BIN") (run0 or pkexec answer a prompt instead of a password in a terminal)"
-      else
-        warn "reims-wifi-radio stays without its capabilities: a VM with --wifi cannot start its helper until sudo setcap 'cap_net_admin,cap_net_raw+ep' $(shown "$WIFI_BIN") runs"
-      fi
-    else
-      warn "no setcap on this host (libcap2-bin, libcap or similar): reims-wifi-radio cannot get CAP_NET_ADMIN and CAP_NET_RAW, so a VM with --wifi cannot start its helper"
-    fi
-  fi
-fi
-if [[ $WINDOWS == 1 ]]; then
-  # reims-ctl, a Windows program, takes Windows paths; its update runs this
-  # script in this bash. It installs reims-util beside itself where its commit
-  # is not the one reims-ctl names, while another reims-ctl may be running one
-  # (making an OpenCore image, downloading an installer): set aside as reims-ctl
-  # was.
-  UTIL="$(dirname "$BIN")/reims-util.exe"
-  OLD_UTIL=$(set_aside "$UTIL") || die "could not rename $(shown "$UTIL") aside for the install, as Windows needs for a program that may be running"
-  "$BIN" __record-install --repo "$(cygpath -w "$ROOT")" ${QEMU_DIR:+--qemu "$(cygpath -w "$QEMU_DIR")"} \
-    --commit "$COMMIT" --shell "$(cygpath -w "$BASH")" || {
-    s=$?
-    [[ -z $OLD_UTIL ]] || put_back "$UTIL" "$OLD_UTIL"
-    exit "$s"
-  }
-  [[ -z $OLD_UTIL ]] || put_back "$UTIL" "$OLD_UTIL"
-else
-  "$BIN" __record-install --repo "$ROOT" ${QEMU_DIR:+--qemu "$QEMU_DIR"} --commit "$COMMIT"
-fi
-
-# ------------------------------------------------------------------ the windows' app entry
-
-# desktop_exec PATH: PATH as a desktop entry's Exec runs it: as it is where it holds none of the
-# characters the specification reserves, else in double quotes, a quote, backquote, dollar sign
-# or backslash escaped with a backslash and that backslash doubled for the file's own string
-# escapes, and a percent sign doubled, which would be a field code.
-desktop_exec() {
-  local p=$1
-  if [[ $p =~ ^[A-Za-z0-9/._+-]+$ ]]; then
-    printf '%s' "$p"
-    return
-  fi
-  p=${p//\\/\\\\\\\\}
-  p=${p//\"/\\\\\"}
-  p=${p//\`/\\\\\`}
-  p=${p//\$/\\\\\$}
-  p=${p//%/%%}
-  printf '"%s"' "$p"
-}
-
-# write_app_entry FILE BIN: FILE, the app entry GNOME finds reims-vgpu's windows by (their app ID,
-# reims-vgpu: SDL_APP_ID, crates/reims-vgpu-window's sdl_thread/ui.rs), written over one an
-# earlier install wrote, which its marker line tells apart; one without the line is someone
-# else's and is left. Hidden from the menus (NoDisplay), it runs BIN, reims-ctl, in a terminal.
-# GNOME keeps the person's answer to "Allow inhibiting shortcuts" for the app it names, where a
-# window that maps to no app is asked at every focus.
-APP_ENTRY_MARK="# Written by reims-ctl's install (scripts/install-ctl.sh), which rewrites it at each install and update."
-write_app_entry() {
-  local file=$1 bin=$2 tmp
-  if [[ -e $file ]] && ! grep -qxF "$APP_ENTRY_MARK" "$file" 2>/dev/null; then
-    warn "$file is not one reims-ctl's install wrote, so it is left as it is: GNOME takes it as the app of reims-vgpu's windows"
-    return 0
-  fi
-  # Not the install's end: reims-ctl is installed by now, and works without the entry.
-  if ! mkdir -p "$(dirname "$file")" || ! tmp="$(mktemp "$file.XXXXXX")"; then
-    warn "could not write $file, so GNOME asks at each focus of a VM's window whether it may take the shell's shortcuts"
-    return 0
-  fi
-  if ! cat > "$tmp" <<ENTRY || ! chmod 644 "$tmp" || ! mv -f "$tmp" "$file"; then
-$APP_ENTRY_MARK
-[Desktop Entry]
-Type=Application
-Name=reims-vgpu
-Comment=The windows of reims-ctl's VMs
-Exec=$(desktop_exec "$bin")
-Terminal=true
-NoDisplay=true
-StartupWMClass=reims-vgpu
-ENTRY
-    rm -f "$tmp"
-    warn "could not write $file, so GNOME asks at each focus of a VM's window whether it may take the shell's shortcuts"
-    return 0
-  fi
-  APP_ENTRY=$file
-}
-
-APP_ENTRY=""
-if [[ $OS == Linux ]]; then
-  write_app_entry "$(xdg XDG_DATA_HOME .local/share)/applications/reims-vgpu.desktop" "$BIN"
-fi
+GUI="$(dirname "$BIN")/reims-ctl-gui$EXE"
+replacing "$GUI" install_ctl reims-ctl-gui
+[[ -x "$GUI" ]] || die "cargo install left no $(shown "$GUI")"
+# The reims-ctl just installed links the QEMU built above, which it runs from now on (install.rs,
+# take_qemu). On Windows it is a Windows program and takes Windows paths; its update runs this
+# script in this bash. It installs reims-util beside itself where its commit is not the one
+# reims-ctl names, while another reims-ctl may be running one (making an OpenCore image,
+# downloading an installer).
+record=(--repo "$ROOT" --qemu "$QEMU_DIR")
+[[ $WINDOWS == 0 ]] || record=(--repo "$(cygpath -w "$ROOT")" --qemu "$(cygpath -w "$QEMU_DIR")" --shell "$(cygpath -w "$BASH")")
+# On Windows reims-ctl builds reims-util there, not in its cache.
+[[ $WINDOWS == 0 ]] || letters_fit "$CACHE" || export CARGO_TARGET_DIR="$(cygpath -w "$BUILDS")"
+replacing "$(dirname "$BIN")/reims-util$EXE" "$BIN" __record-install "${record[@]}" --commit "$COMMIT"
 
 # check_note BIN: how to check this host with BIN, the reims-ctl just installed, and where the
 # user's shell won't run BIN as reims-ctl, what puts its directory first on PATH. That directory
@@ -1344,10 +1299,11 @@ check_note() {
 
 echo
 printf '%sreims-ctl is installed.%s\n' "$green$bold" "$off"
-echo "  reims-ctl            the interactive interface: create, start and stop VMs"
+echo "  reims-ctl-gui        the desktop interface: create, start and stop VMs in a window"
+echo "  reims-ctl            the same in a terminal"
 echo "  reims-ctl help       the same from a shell"
-[[ -z $QEMU_DIR ]] || echo "  QEMU                 $(shown "$QEMU_DIR")"
-[[ -z $APP_ENTRY ]] || echo "  app entry            $APP_ENTRY, which GNOME knows the VMs' windows by"
+echo "  QEMU                 $(shown "$QEMU_DIR")"
 echo
 [[ $WINDOWS == 1 ]] || mac_gpu_note
 check_note "$BIN"
+[[ -z ${kernel_note:-} ]] || warn "$kernel_note"

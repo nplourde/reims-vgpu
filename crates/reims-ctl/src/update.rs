@@ -1,4 +1,9 @@
-//! Self-update: the checkout reims-ctl was installed from pulls, and scripts/install-ctl.sh
+//! `reims-ctl update`, which has as many ways as reims-ctl is installed ([`Source`]). Built from a
+//! checkout, it builds ([`from_checkout`], below). Unpacked from a release archive, or a package
+//! of a system that follows the releases, it takes the newest prebuilt release and never builds
+//! (release.rs, whose channels are the weekly releases and the nightly ones).
+//!
+//! From a checkout: the checkout pulls, and scripts/install-ctl.sh
 //! builds and installs the new reims-ctl and QEMU. The new QEMU goes beside the old one, so
 //! running VMs keep theirs; the new reims-ctl replaces this binary, so restart it afterwards.
 //!
@@ -13,46 +18,67 @@
 //! script that builds is that branch's own, and later updates stay on it.
 //!
 //! A reims-ctl that an operating system's package installed (`packaged.toml` beside its tree,
-//! [`crate::install::packaged`]) builds no update: the system's updates replace it, and `update`
-//! names the command that runs them ([`refuse_packaged`]).
+//! [`crate::install::packaged`]) with no program that follows the releases updates nothing: the
+//! system's updates replace it, and `update` names the command that runs them.
 
+use crate::ask::{LIMIT, LONG, ask_within};
+use crate::host::{Host, Os};
 use crate::install::Install;
+use crate::install::Packaged;
 use crate::paths;
+use crate::release::{self, Kind, Site, archive, system};
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 use std::time::SystemTime;
 
-/// The branches an update can follow.
+/// What an update can follow: a checkout one of two branches, another install the weekly or the
+/// nightly releases ([`Channel::releases`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum Channel {
-    /// The master branch
+    /// The weekly releases; for a reims-ctl built from a checkout, the master branch
     Stable,
-    /// The development branch, which gets changes before stable
+    /// The nightly releases
+    Nightly,
+    /// For a reims-ctl built from a checkout, the development branch, which gets changes before
+    /// stable; for any other, the same as nightly
     Development,
 }
 
 impl Channel {
-    pub const ALL: [Channel; 2] = [Channel::Stable, Channel::Development];
+    /// The channels a checkout follows, each a branch.
+    pub const BRANCHES: [Channel; 2] = [Channel::Stable, Channel::Development];
+
+    /// The releases an install that built nothing follows on this channel.
+    pub fn releases(self) -> Kind {
+        match self {
+            Channel::Stable => Kind::Weekly,
+            Channel::Nightly | Channel::Development => Kind::Nightly,
+        }
+    }
 
     pub fn name(self) -> &'static str {
         match self {
             Channel::Stable => "stable",
+            Channel::Nightly => "nightly",
             Channel::Development => "development",
         }
     }
 
-    pub fn branch(self) -> &'static str {
+    /// The branch a checkout follows on this channel; None for the nightly releases, which are
+    /// built from master and are no branch.
+    pub fn branch(self) -> Option<&'static str> {
         match self {
-            Channel::Stable => "master",
-            Channel::Development => "development",
+            Channel::Stable => Some("master"),
+            Channel::Nightly => None,
+            Channel::Development => Some("development"),
         }
     }
 
     /// The channel that follows `branch`, if one does.
     pub fn of(branch: &str) -> Option<Channel> {
-        Channel::ALL.into_iter().find(|c| c.branch() == branch)
+        (Channel::BRANCHES.into_iter()).find(|c| c.branch() == Some(branch))
     }
 }
 
@@ -76,19 +102,165 @@ pub fn following(repo: &Path) -> String {
 /// What an update did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
-    /// It built and installed the checkout's commit.
+    /// It installed another build.
     Updated,
-    /// The install was already the latest commit of the branch the checkout follows: it built
-    /// nothing ([`current`]).
+    /// The install was already the latest, and stays: the latest commit of the branch the checkout
+    /// follows ([`current`]), or as new as the newest release.
     Current,
+}
+
+/// How this reims-ctl was installed, which decides what an update of it is.
+#[derive(Clone, Debug)]
+pub enum Source {
+    /// Built from a checkout by scripts/install-ctl.sh; so is one that nothing says otherwise of.
+    Checkout,
+    /// Unpacked from a release archive.
+    Archive(archive::Tree),
+    /// A package of the operating system, which follows the releases by the program named.
+    System(Packaged, PathBuf),
+    /// A package of the operating system, whose updates alone replace it.
+    Package(Packaged),
+}
+
+impl Source {
+    /// How the running reims-ctl was installed. An error where a package's file can't be read.
+    pub fn here() -> Result<Source> {
+        match crate::install::this_exe() {
+            Some(exe) => Source::of(&exe),
+            None => Ok(Source::Checkout),
+        }
+    }
+
+    fn of(exe: &Path) -> Result<Source> {
+        Ok(match crate::install::packaged(exe)? {
+            Some(p) => match p.channels.clone() {
+                Some(program) => Source::System(p, program),
+                None => Source::Package(p),
+            },
+            None => match archive::Tree::of(exe, release::VERSION) {
+                Some(tree) => Source::Archive(tree),
+                None => Source::Checkout,
+            },
+        })
+    }
+
+    /// The releases this install follows; None for one that follows none. An error where it can't
+    /// tell which.
+    pub fn follows(&self) -> Result<Option<Kind>> {
+        match self {
+            Source::Archive(tree) => tree.follows().map(Some),
+            Source::System(_, program) => system::follows(program).map(Some),
+            Source::Checkout | Source::Package(_) => Ok(None),
+        }
+    }
+
+    /// What an update can lose, where VMs are suspended: one of the whole system can bring another
+    /// graphics driver, on which none of them comes back ([`crate::suspend::before_an_update`]).
+    /// None where it brings reims-ctl alone, and where the list of VMs can't be read, which holds
+    /// off no update.
+    pub fn loses_suspended(&self) -> Option<String> {
+        let Source::System(..) = self else {
+            return None;
+        };
+        let vms = crate::vm::Registry::load().ok()?.vms;
+        let names: Vec<_> = (vms.iter().filter(|e| crate::suspend::saved_in(&e.dir)))
+            .map(|e| e.name.as_str())
+            .collect();
+        (!names.is_empty()).then(|| {
+            format!(
+                "Suspended: {}. Start every suspended VM before this update: it can bring this \
+                 computer a new graphics driver, and then a suspended VM can't be brought back, \
+                 only booted fresh, and what was unsaved in its open apps is lost.",
+                names.join(", ")
+            )
+        })
+    }
+
+    /// Refuses an update that can lose what is unsaved in a suspended VM, unless `go_on` says to
+    /// go on.
+    fn keep_suspended(&self, go_on: impl FnOnce(&str) -> bool) -> Result<()> {
+        match self.loses_suspended() {
+            Some(what) if !go_on(&what) => bail!("nothing was updated"),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Updates this reims-ctl and its QEMU in the way it was installed ([`Source`]), first switching to
+/// `channel` where one is given. A package that follows no releases is refused, with the system's
+/// own update command: `reims-ctl update` exits with 1 on it, as on any error, so a script tells
+/// "nothing was updated" from an update. Where it can lose what is unsaved in a suspended VM
+/// ([`Source::loses_suspended`]), it stops unless `go_on`, told what it can lose, says to go on.
+pub fn update(channel: Option<Channel>, go_on: impl FnOnce(&str) -> bool) -> Result<Outcome> {
+    let kind = channel.map(Channel::releases);
+    let source = Source::here()?;
+    source.keep_suspended(go_on)?;
+    let _awake = crate::awake::hold();
+    // A checkout's install downloads the arm64 VMs' firmware itself (__record-install).
+    let prebuilt = !matches!(source, Source::Checkout);
+    let done = match source {
+        Source::Checkout => from_checkout(channel),
+        Source::Archive(tree) => {
+            let host = archive::Host {
+                free: &|p| reims_restore::pipeline::free_space(p),
+                runs: &archive::runs,
+            };
+            archive::update(&tree, &Site::new(), kind, &host)
+        }
+        Source::System(p, program) => {
+            let exe = restart_path(std::env::current_exe()?);
+            system::update(&p, &program, &exe, &Site::new(), kind)
+        }
+        Source::Package(p) => bail!("{}", p.note()),
+    }?;
+    if let Some(slower) = slower_start(Host::current()).filter(|_| done == Outcome::Updated) {
+        println!("{slower}");
+    }
+    if done == Outcome::Updated && prebuilt {
+        // The new reims-ctl's, whose Ambrosia and Bluetooth sharing service this one does not know;
+        // it says itself what failed, and that the service installed is older. A checkout's says
+        // that as it records its install.
+        let new = restart_path(std::env::current_exe()?);
+        let _ = run_on_console(Command::new(new).arg("__fetch-ambrosia"));
+    }
+    if done == Outcome::Current
+        && let Some(older) = older_service(crate::bluetooth_sharing::renewal)
+    {
+        println!("{older}");
+    }
+    if done == Outcome::Updated {
+        let vms = crate::vm::Registry::load().unwrap_or_default().vms;
+        let vms = vms.iter().filter_map(|e| crate::vm::Vm::load(&e.dir).ok());
+        for old in vms.filter_map(|vm| crate::suspend::left_by_an_update(&vm)) {
+            println!("{old}");
+        }
+    }
+    Ok(done)
+}
+
+/// What an update says at its end of a Bluetooth sharing or AirDrop service that is older than the
+/// reims-ctl there is then, with the command that renews it: the update leaves the services as they
+/// are, as an install of them takes sudo. `service` says it ([`crate::bluetooth_sharing::renewal`]),
+/// in the reims-ctl the update installed, which knows its own service's units.
+pub fn older_service(service: impl FnOnce() -> Option<String>) -> Option<String> {
+    service().map(|older| format!("warning: {older}"))
+}
+
+/// What the user of `host` is told of the VMs' next starts after an update. On a Mac a new build's
+/// shaders can differ, and its graphics driver then compiles them again: 69 to 297 s of compiling
+/// at the boot after such an update, against 0.3 to 28 s at another (measured on an arm64 macOS
+/// guest).
+pub fn slower_start(host: Host) -> Option<&'static str> {
+    (host.os == Os::Mac).then_some(
+        "The next start of each VM may be slower once, while this Mac compiles its graphics \
+         shaders again.",
+    )
 }
 
 /// Updates from the checkout, first switching it to `channel`'s branch where one is given. Where
 /// the install is already the latest commit of that branch ([`current`]), it says so and builds
-/// nothing; scripts/install-ctl.sh run by hand builds it again. A system's package is refused
-/// ([`refuse_packaged`]).
-pub fn update(channel: Option<Channel>) -> Result<Outcome> {
-    refuse_packaged(crate::install::packaged_here())?;
+/// nothing; scripts/install-ctl.sh run by hand builds it again.
+fn from_checkout(channel: Option<Channel>) -> Result<Outcome> {
     let i = Install::load()?.with_context(|| {
         format!(
             "no install record: run {} in your reims-vgpu checkout once, and reims-ctl update \
@@ -100,11 +272,7 @@ pub fn update(channel: Option<Channel>) -> Result<Outcome> {
         switch(&i.repo, c)?;
     }
     if let Some(commit) = current(&i) {
-        println!(
-            "reims-ctl is up to date: it and its QEMU were installed from {commit}, the latest \
-             commit of {}. Nothing to build.",
-            following(&i.repo)
-        );
+        println!("{}", nothing_to_build(&i, &commit));
         return Ok(Outcome::Current);
     }
     let script = i.repo.join("scripts").join("install-ctl.sh");
@@ -124,16 +292,16 @@ pub fn update(channel: Option<Channel>) -> Result<Outcome> {
     Ok(Outcome::Updated)
 }
 
-/// An error naming the system's own update command where `packaged`, [`crate::install::packaged`]
-/// of this reims-ctl, says an operating system's package installed it: that system's updates
-/// replace it, and a build of its own would put another reims-ctl and QEMU beside the package's,
-/// which the package's reims-ctl would not run. `reims-ctl update` exits with 1 on it, as on any
-/// error, so a script tells "nothing was built" from an update. An error reading it is passed on.
-pub fn refuse_packaged(packaged: Result<Option<crate::install::Packaged>>) -> Result<()> {
-    match packaged? {
-        Some(p) => bail!("{}", p.note()),
-        None => Ok(()),
-    }
+/// What an update says of the install `i`, already `commit`'s, the latest of the branch its
+/// checkout follows; and how to install it again all the same, as for a part a missing tool kept
+/// out of it, or a rule on the host the user said no to.
+fn nothing_to_build(i: &Install, commit: &str) -> String {
+    format!(
+        "reims-ctl is up to date: it and its QEMU were installed from {commit}, the latest commit \
+         of {}. Nothing to build. To install it again anyway, run {}",
+        following(&i.repo),
+        i.repo.join(crate::install::INSTALL_SCRIPT).display()
+    )
 }
 
 /// Runs `cmd`, which an update runs on the console (the install script's bash, git), to its end,
@@ -148,8 +316,9 @@ pub(crate) fn run_on_console(cmd: &mut Command) -> std::io::Result<std::process:
 
 /// The install's commit, as recorded, where an update would build it again and change nothing:
 /// the checkout's HEAD is the commit the install was built from, its QEMU build is that commit's
-/// (an install with --skip-qemu keeps an older one, named for the commit it was built at), and
-/// the remote branch the checkout's branch tracks is at HEAD now. The remote's branch is read
+/// (an install with --skip-qemu keeps an older one, named for the commit it was built at) and
+/// still runs, which one does not once an update of the system took a library it loads, and the
+/// remote branch the checkout's branch tracks is at HEAD now. The remote's branch is read
 /// with `git ls-remote`, which moves no ref, so the script's pull sees the remote-tracking ref as
 /// it was. None wherever one of those does not hold or cannot be read: a detached HEAD, a branch
 /// that tracks none, a remote that does not answer. The script then runs as before.
@@ -188,7 +357,14 @@ fn current(i: &Install) -> Option<String> {
             .find_map(|l| l.split_once('\t').filter(|(_, r)| *r == merge))
             .map(|(sha, _)| sha.to_string())?
     };
-    (latest == head).then(|| i.commit.clone())
+    if latest != head {
+        return None;
+    }
+    if let Err(why) = archive::qemus_run(&i.qemu) {
+        println!("The installed QEMU doesn't run any more: {why:#}\nBuilding it again.\n");
+        return None;
+    }
+    Some(i.commit.clone())
 }
 
 /// Checks out `c`'s branch in `repo`, fetched from the remote the current branch tracks (origin
@@ -198,7 +374,13 @@ fn current(i: &Install) -> Option<String> {
 /// added to them there. The committed Cargo.lock goes back first: the build writes it again, and
 /// git refuses to switch over a changed file the branches differ in.
 fn switch(repo: &Path, c: Channel) -> Result<()> {
-    let branch = c.branch();
+    let Some(branch) = c.branch() else {
+        bail!(
+            "this reims-ctl was built from {}, whose channels are its branches: stable (master) \
+             and development. The nightly releases are for one unpacked from a release",
+            paths::tilde(repo)
+        );
+    };
     if !repo.join(".git").exists() {
         bail!("{} is not a git checkout: was it moved?", repo.display());
     }
@@ -285,18 +467,25 @@ fn git(repo: &Path, args: &[&str]) -> Result<()> {
 
 /// `git args`' output, trimmed; None where it fails or prints nothing.
 fn git_output(repo: &Path, args: &[&str]) -> Option<String> {
-    let o = git_command(repo).args(args).output().ok()?;
+    let limit = if args[0] == "ls-remote" { LONG } else { LIMIT };
+    let o = ask_within(git_command(repo).args(args), limit).ok()?;
     let out = String::from_utf8_lossy(&o.stdout).trim().to_string();
     (o.status.success() && !out.is_empty()).then_some(out)
 }
 
 /// Removes the programs in `bin` that scripts/install-ctl.sh set aside on Windows before it
-/// installed new ones over them (its `set_aside`: reims-ctl's and reims-util's files, each
-/// renamed `NAME.old-N`). One a process still runs stays where Windows refuses to delete it (as
-/// NTFS does), for a later start. Other files stay.
+/// installed new ones over them (its `set_aside`: reims-ctl's, reims-ctl-gui's and reims-util's
+/// files, and those of reims-restore, which earlier installs had, each renamed `NAME.old-N`). One
+/// a process still runs stays where Windows refuses to delete it (as NTFS does), for a later
+/// start. Other files stay.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn remove_set_aside(bin: &Path) {
-    const PROGRAMS: [&str; 2] = ["reims-ctl.exe", "reims-util.exe"];
+    const PROGRAMS: [&str; 4] = [
+        "reims-ctl.exe",
+        "reims-ctl-gui.exe",
+        "reims-util.exe",
+        "reims-restore.exe",
+    ];
     let Ok(entries) = std::fs::read_dir(bin) else {
         return;
     };
@@ -411,18 +600,45 @@ pub fn restart_path(exe: PathBuf) -> PathBuf {
 mod tests {
     use super::*;
 
-    /// A reims-ctl that a system's package installed builds no update and names the system's
-    /// command, as an error, which reims-ctl exits with 1 for (main.rs), so a script tells it
-    /// from an update; one with no package's file goes on to its install's record.
+    /// The way of an update is told from what is beside reims-ctl's `bin`: a system's package, with
+    /// a program that follows the releases or without, whose note then names the system's own
+    /// command; an unpacked release archive; and else a checkout's install, as cargo's bin is.
+    /// packaged.toml wins over the archive's files, which the package has too, and one that can't
+    /// be read is an error.
     #[test]
-    fn a_packaged_reims_ctl_names_the_system_s_update_instead() {
-        let p = crate::install::Packaged {
-            update: "sudo pacman -Syu".into(),
+    fn an_update_follows_how_reims_ctl_was_installed() {
+        let env = crate::testenv::Env::new("update-source");
+        let root = env.root.join("reims");
+        let exe = root.join("bin").join("reims-ctl");
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::write(&exe, "").unwrap();
+        assert!(matches!(Source::of(&exe).unwrap(), Source::Checkout));
+        assert_eq!(Source::Checkout.follows().unwrap(), None);
+        std::fs::write(
+            root.join("VERSION"),
+            "reims-vgpu 2026-12-05.c5bc54c\ncommit c5bc54c0\nplatform linux-x86_64\n",
+        )
+        .unwrap();
+        // A checkout's own files are not an archive: it has no QEMU there.
+        assert!(matches!(Source::of(&exe).unwrap(), Source::Checkout));
+        std::fs::create_dir_all(root.join("qemu")).unwrap();
+        let archive = Source::of(&exe).unwrap();
+        assert!(matches!(&archive, Source::Archive(t) if t.platform == "linux-x86_64"));
+        assert_eq!(archive.follows().unwrap(), Some(Kind::Weekly));
+        let packaged = |text: &str| {
+            std::fs::write(root.join(crate::install::PACKAGED_FILE), text).unwrap();
+            Source::of(&exe)
         };
-        let e = refuse_packaged(Ok(Some(p))).unwrap_err();
-        assert!(format!("{e:#}").contains("run sudo pacman -Syu"), "{e:#}");
-        assert!(refuse_packaged(Ok(None)).is_ok());
-        assert!(refuse_packaged(Err(anyhow::anyhow!("parse packaged.toml"))).is_err());
+        let Source::Package(p) = packaged("update = \"sudo pacman -Syu\"\n").unwrap() else {
+            panic!("not a package");
+        };
+        assert!(p.note().contains("run sudo pacman -Syu"), "{}", p.note());
+        let follows = "update = \"sudo pacman -Syu\"\nchannels = \"/usr/lib/x/channel\"\n";
+        let Source::System(_, program) = packaged(follows).unwrap() else {
+            panic!("not a system that follows the releases");
+        };
+        assert_eq!(program, Path::new("/usr/lib/x/channel"));
+        assert!(packaged("update = 1\n").is_err());
     }
 
     /// A binary replaced since this process started is run from its path again, which holds the
@@ -530,8 +746,9 @@ mod tests {
         assert_eq!(refused, Err(replaced_note(&bin)));
     }
 
-    /// A start removes what the installer set aside, reims-ctl's and reims-util's `NAME.old-N`,
-    /// and leaves the programs themselves and every other file, a near name's among them.
+    /// A start removes what the installer set aside, the `NAME.old-N` of reims-ctl, reims-util and
+    /// reims-restore, and leaves the programs themselves and every other file, a near name's among
+    /// them.
     #[test]
     fn a_start_removes_the_programs_the_installer_set_aside() {
         let d = std::env::temp_dir().join(format!("reims-ctl-set-aside-{}", std::process::id()));
@@ -540,11 +757,14 @@ mod tests {
         let gone = [
             "reims-ctl.exe.old-0",
             "reims-ctl.exe.old-12",
+            "reims-ctl-gui.exe.old-0",
             "reims-util.exe.old-3",
+            "reims-restore.exe.old-0",
         ];
         let kept = [
             "reims-ctl.exe",
             "reims-util.exe",
+            "reims-restore.exe",
             "reims-ctl.exe.old-",
             "reims-ctl.exe.old-1x",
             "reims-ctl.old-0",
@@ -652,17 +872,88 @@ mod tests {
         }
     }
 
+    /// The update of a whole system, whose graphics driver comes with it, names the suspended VMs
+    /// and goes on only where the user says so. One of reims-ctl alone asks nothing, nor does one
+    /// where no VM is suspended.
+    #[test]
+    fn an_update_of_the_system_asks_first_where_a_vm_is_suspended() {
+        let env = crate::testenv::Env::new("update-suspended");
+        let package = Packaged {
+            update: "sudo pacman -Syu".into(),
+            channels: Some("/c".into()),
+        };
+        let system = Source::System(package, "/c".into());
+        let unasked = |s: &Source| s.keep_suspended(|what| panic!("asked: {what}"));
+        unasked(&system).unwrap();
+        let entry = |name: &str| crate::vm::Entry {
+            name: name.into(),
+            dir: env.root.join(name),
+        };
+        let vms = vec![entry("mac"), entry("off")];
+        crate::suspend::suspended_on(&vms[0].dir, &[]);
+        crate::vm::Registry { vms }.save().unwrap();
+
+        let mut said = String::new();
+        let asked = system.keep_suspended(|what| {
+            said = what.into();
+            false
+        });
+        assert_eq!(asked.unwrap_err().to_string(), "nothing was updated");
+        assert!(said.starts_with("Suspended: mac. Start every"), "{said}");
+        system.keep_suspended(|_| true).unwrap();
+        unasked(&Source::Checkout).unwrap();
+        let root = env.root.join("reims");
+        for d in ["bin", "qemu"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        let version = "reims-vgpu 2026-12-05.c5bc54c\ncommit c5bc54c0\nplatform linux-x86_64\n";
+        std::fs::write(root.join("VERSION"), version).unwrap();
+        let archive = Source::of(&root.join("bin").join("reims-ctl")).unwrap();
+        assert!(matches!(archive, Source::Archive(_)));
+        unasked(&archive).unwrap();
+    }
+
     #[test]
     fn channels_follow_their_branches() {
         assert_eq!(Channel::of("master"), Some(Channel::Stable));
         assert_eq!(Channel::of("development"), Some(Channel::Development));
         assert_eq!(Channel::of("steelbrain/feature"), None);
+        // The nightly releases are no branch, and a checkout says which channels it has.
+        assert_eq!(Channel::Nightly.branch(), None);
+        let e = switch(Path::new("/checkout"), Channel::Nightly).unwrap_err();
+        assert!(
+            e.to_string().contains("stable (master) and development"),
+            "{e}"
+        );
+    }
+
+    /// An update tells of a slower next start on a Mac alone.
+    #[test]
+    fn an_update_tells_of_a_slower_start_on_a_mac_alone() {
+        let on = |os| {
+            let arch = crate::host::Arch::Aarch64;
+            slower_start(Host { os, arch })
+        };
+        let said = on(Os::Mac).unwrap();
+        assert!(said.contains("next start of each VM may be slower once"));
+        for os in [Os::Linux, Os::Windows, Os::Other] {
+            assert_eq!(on(os), None);
+        }
+    }
+
+    /// Where nothing is built, development is the nightly releases, and stable the weekly.
+    #[test]
+    fn channels_follow_the_releases_where_nothing_is_built() {
+        let of = |c: Channel| c.releases();
+        assert_eq!(of(Channel::Stable), Kind::Weekly);
+        assert_eq!(of(Channel::Nightly), Kind::Nightly);
+        assert_eq!(of(Channel::Development), Kind::Nightly);
     }
 
     /// An update builds nothing only where the checkout's HEAD, the remote branch it tracks, the
     /// install's commit and its QEMU build's commit are one: a commit on the remote, a checkout
-    /// moved past the install, a QEMU kept from another commit (--skip-qemu) and a detached HEAD
-    /// each build.
+    /// moved past the install, a QEMU kept from another commit (--skip-qemu), one that no longer
+    /// runs and a detached HEAD each build.
     #[test]
     fn an_update_builds_nothing_where_the_install_is_the_remotes_latest_commit() {
         let d = std::env::temp_dir().join(format!("reims-ctl-current-{}", std::process::id()));
@@ -691,7 +982,7 @@ mod tests {
         // As install-ctl.sh names a QEMU build: its time, then the commit it was built at.
         let qemu_at = |c: &str| {
             let q = d.join(format!("qemu/20261116-010203-{c}"));
-            std::fs::create_dir_all(&q).unwrap();
+            std::fs::create_dir_all(q.join("bin")).unwrap();
             q
         };
         let install = |commit: &str, qemu: PathBuf| Install {
@@ -705,6 +996,15 @@ mod tests {
         assert_eq!(
             current(&install(&first, qemu_at(&first))),
             Some(first.clone())
+        );
+        assert_eq!(
+            nothing_to_build(&install(&first, qemu_at(&first)), &first),
+            format!(
+                "reims-ctl is up to date: it and its QEMU were installed from {first}, the latest \
+                 commit of the stable channel (master). Nothing to build. To install it again \
+                 anyway, run {}",
+                clone.join(crate::install::INSTALL_SCRIPT).display()
+            )
         );
         // A commit on the remote: the update builds it.
         commit_on(&origin, "two");
@@ -720,6 +1020,16 @@ mod tests {
             current(&install(&second, qemu_at(&second))),
             Some(second.clone())
         );
+        // A library its QEMU loads went with an update of the system.
+        #[cfg(unix)]
+        {
+            let qemu = qemu_at(&second).join("bin/qemu-system-x86_64");
+            crate::testenv::program(&qemu, "#!/bin/sh\necho 'QEMU emulator version 11.0'\n");
+            assert!(current(&install(&second, qemu_at(&second))).is_some());
+            crate::testenv::program(&qemu, "#!/bin/sh\necho 'no libfdt.so.1' >&2\nexit 127\n");
+            assert_eq!(current(&install(&second, qemu_at(&second))), None);
+            std::fs::remove_file(&qemu).unwrap();
+        }
         // No record of a commit, and a detached HEAD, which follows no remote branch.
         assert_eq!(current(&install("", qemu_at(&second))), None);
         run(&clone, &["switch", "-q", "--detach"]);

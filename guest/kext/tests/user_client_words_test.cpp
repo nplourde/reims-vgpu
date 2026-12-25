@@ -125,43 +125,41 @@ static void iogpu()
 struct Selector {
 	const char *name;
 	unsigned number;
-	bool port; // on a shared event's port ('RGSE'), else on the accelerator's 'RGFX' client
 };
 static const Selector kSelectors[] = {
-	{"kRgfxAccelMethodDoorbell", kRgfxAccelMethodDoorbell, false},
-	{"kRgfxAccelMethodFeatures", kRgfxAccelMethodFeatures, false},
-	{"kRgfxAccelMethodPagesBlock", kRgfxAccelMethodPagesBlock, false},
-	{"kRgfxAccelMethodSubmitBatch", kRgfxAccelMethodSubmitBatch, false},
-	{"kRgfxAccelMethodPagesChunked", kRgfxAccelMethodPagesChunked, false},
-	{"kRgfxAccelMethodSurfaceSeeds", kRgfxAccelMethodSurfaceSeeds, false},
-	{"kRgfxAccelMethodCpuPats", kRgfxAccelMethodCpuPats, false},
-	{"kRgfxAccelMethodPoolTake", kRgfxAccelMethodPoolTake, false},
-	{"kRgfxAccelMethodPoolGive", kRgfxAccelMethodPoolGive, false},
-	{"kRgfxAccelMethodPrivateTake", kRgfxAccelMethodPrivateTake, false},
-	{"kRgfxAccelMethodPrivateGive", kRgfxAccelMethodPrivateGive, false},
-	{"kRgfxAccelMethodTakeAnswers", kRgfxAccelMethodTakeAnswers, false},
-	{"kRgfxAccelMethodSurfaceBlockRelease", kRgfxAccelMethodSurfaceBlockRelease, false},
-	{"kRgfxAccelMethodSurfaceRetire", kRgfxAccelMethodSurfaceRetire, false},
-	{"kRgfxAccelMethodOpenContext", kRgfxAccelMethodOpenContext, false},
-	{"kRgfxAccelMethodAlloc", kRgfxAccelMethodAlloc, false},
-	{"kRgfxAccelMethodFree", kRgfxAccelMethodFree, false},
-	{"kRgfxAccelMethodQueueCreate", kRgfxAccelMethodQueueCreate, false},
-	{"kRgfxAccelMethodQueueDestroy", kRgfxAccelMethodQueueDestroy, false},
-	{"kRgfxAccelMethodSubmit", kRgfxAccelMethodSubmit, false},
-	{"kRgfxAccelMethodResourceIds", kRgfxAccelMethodResourceIds, false},
-	{"kRgfxAccelMethodWaitCompletions", kRgfxAccelMethodWaitCompletions, false},
-	{"kRgfxAccelMethodSurfaceScanout", kRgfxAccelMethodSurfaceScanout, false},
-	{"kRgfxAccelMethodSurfaceBlock", kRgfxAccelMethodSurfaceBlock, false},
-	{"kRgfxAccelMethodDeviceInfo", kRgfxAccelMethodDeviceInfo, false},
-	{"kRgfxAccelMethodSurfaceWrites", kRgfxAccelMethodSurfaceWrites, false},
-	{"kRgfxAccelMethodSharedTextureExport", kRgfxAccelMethodSharedTextureExport, false},
-	{"kRgfxAccelMethodSharedTextureImport", kRgfxAccelMethodSharedTextureImport, false},
-	{"kRgfxSharedEventMethodExport", kRgfxSharedEventMethodExport, true},
-	{"kRgfxSharedEventMethodImport", kRgfxSharedEventMethodImport, true},
+	{"kRgfxAccelMethodDoorbell", kRgfxAccelMethodDoorbell},
+	{"kRgfxAccelMethodFeatures", kRgfxAccelMethodFeatures},
+	{"kRgfxAccelMethodPagesBlock", kRgfxAccelMethodPagesBlock},
+	{"kRgfxAccelMethodSubmitBatch", kRgfxAccelMethodSubmitBatch},
+	{"kRgfxAccelMethodPagesChunked", kRgfxAccelMethodPagesChunked},
+	{"kRgfxAccelMethodSurfaceSeeds", kRgfxAccelMethodSurfaceSeeds},
+	{"kRgfxAccelMethodPoolTake", kRgfxAccelMethodPoolTake},
+	{"kRgfxAccelMethodPoolGive", kRgfxAccelMethodPoolGive},
+	{"kRgfxAccelMethodPrivateTake", kRgfxAccelMethodPrivateTake},
+	{"kRgfxAccelMethodPrivateGive", kRgfxAccelMethodPrivateGive},
+	{"kRgfxAccelMethodTakeAnswers", kRgfxAccelMethodTakeAnswers},
+	{"kRgfxAccelMethodSurfaceBlockRelease", kRgfxAccelMethodSurfaceBlockRelease},
+	{"kRgfxAccelMethodSurfaceRetire", kRgfxAccelMethodSurfaceRetire},
+	{"kRgfxAccelMethodOpenContext", kRgfxAccelMethodOpenContext},
+	{"kRgfxAccelMethodAlloc", kRgfxAccelMethodAlloc},
+	{"kRgfxAccelMethodFree", kRgfxAccelMethodFree},
+	{"kRgfxAccelMethodQueueCreate", kRgfxAccelMethodQueueCreate},
+	{"kRgfxAccelMethodQueueDestroy", kRgfxAccelMethodQueueDestroy},
+	{"kRgfxAccelMethodSubmit", kRgfxAccelMethodSubmit},
+	{"kRgfxAccelMethodResourceIds", kRgfxAccelMethodResourceIds},
+	{"kRgfxAccelMethodWaitCompletions", kRgfxAccelMethodWaitCompletions},
+	{"kRgfxAccelMethodSurfaceBlock", kRgfxAccelMethodSurfaceBlock},
+	{"kRgfxAccelMethodDeviceInfo", kRgfxAccelMethodDeviceInfo},
+	{"kRgfxAccelMethodSurfaceWrites", kRgfxAccelMethodSurfaceWrites},
+	{"kRgfxAccelMethodSharedTextureExport", kRgfxAccelMethodSharedTextureExport},
+	{"kRgfxAccelMethodSharedTextureImport", kRgfxAccelMethodSharedTextureImport},
+	{"kRgfxAccelMethodSharedEventTokenExport", kRgfxAccelMethodSharedEventTokenExport},
+	{"kRgfxAccelMethodSharedEventTokenImport", kRgfxAccelMethodSharedEventTokenImport},
 };
 static const unsigned kSelectorCount = sizeof(kSelectors) / sizeof(kSelectors[0]);
-// The numbers kept for calls not yet carried out: Consumed and WakeCompletions.
-static const unsigned kKept[] = {1, 6};
+// The numbers given to none: 1 and 6, of calls no kext ever answered, and 10, 11 and 15, of calls
+// that are gone.
+static const unsigned kKept[] = {1, 6, 10, 11, 15};
 
 // The external-method numbers every WebKit web-content sandbox lets its process call on an
 // IOAccelerator connection, on every release from macOS 11 to 26. WebKit's web-content profile
@@ -200,8 +198,7 @@ static void protocol()
 			std::fprintf(stderr, "%s, %u, is not a number the sandbox allows\n", s.name,
 			             s.number);
 		CHECK(sandboxAllows(s.number));
-		CHECK(rgfxAccelContextSelector(s.number) ==
-		      (!s.port && s.number != kRgfxAccelMethodDoorbell));
+		CHECK(rgfxAccelContextSelector(s.number) == (s.number != kRgfxAccelMethodDoorbell));
 		for (unsigned j = 0; j < i; j++)
 			CHECK(kSelectors[j].number != s.number);
 		for (unsigned k : kKept)
@@ -216,6 +213,7 @@ static void protocol()
 		CHECK(!rgfxAccelContextSelector(n));
 	CHECK(kRgfxSurfaceCpuGenOffset == 16);
 	CHECK(kRgfxSurfaceClientsOffset == 12);
+	CHECK(kRgfxSurfaceWritersOffset == 32);
 }
 
 // Every IOKit call the bundle's sources make names a selector of the table above, so that each
@@ -306,18 +304,18 @@ static void features()
 	const uint64_t bits[] = {
 		kRgfxKextFeaturePagesBlock,
 		kRgfxKextFeatureSubmitBatch,
-		kRgfxKextFeatureWakeCompletions,
-		kRgfxKextFeatureConsumedDoorbell,
+		uint64_t(1) << 2, // of a call no kext ever answered
+		uint64_t(1) << 3, // of another
 		kRgfxKextFeatureDeferredAnswers,
 		kRgfxKextFeatureContextSpan,
-		kRgfxKextFeatureSharedEvents,
+		uint64_t(1) << 6, // of calls that are gone
 		kRgfxKextFeatureWriteCombined,
 		kRgfxKextFeaturePagesChunked,
 		kRgfxKextFeatureSharedPipelines,
 		kRgfxKextFeatureSurfaceSeeds,
 		kRgfxKextFeatureQueuePublish,
 		kRgfxKextFeatureDoorbellPage,
-		kRgfxKextFeatureCpuPats,
+		uint64_t(1) << 13, // of a call that is gone
 		kRgfxKextFeatureZeroedBlocks,
 		kRgfxKextFeaturePool,
 		kRgfxKextFeaturePoolAddresses,
@@ -330,14 +328,23 @@ static void features()
 		kRgfxKextFeatureGpuTime,
 		kRgfxKextFeatureQueueCount,
 		kRgfxKextFeatureTextureCreator,
+		kRgfxKextFeatureSharedEventTokens,
+		uint64_t(1) << 27, // not used
+		kRgfxKextFeatureManagedPlace,
+		kRgfxKextFeaturePipelineAwait,
 	};
 	for (unsigned i = 0; i < sizeof(bits) / sizeof(bits[0]); i++)
 		CHECK(bits[i] == uint64_t(1) << i);
 	// SubmitBatch at the number design.md's registry kept for it, its struct in an inline one;
-	// TakeAnswers past it and the number WakeCompletions keeps, and Submit's flags: a shared
-	// create's key takes four scalars after them.
+	// TakeAnswers past it and 6, and Submit's flags: a shared create's key takes four scalars
+	// after them.
 	CHECK(kRgfxAccelMethodSubmitBatch == 5);
 	CHECK(kRgfxSubmitBatchBytes == 4096);
+	// Its count out, with the device's memory room above it.
+	CHECK(rgfxSubmitBatchOut(170, 0) == 170);
+	CHECK(rgfxSubmitBatchOut(3, 5121) == 0x140100000003);
+	CHECK(rgfxSubmitBatchPosted(rgfxSubmitBatchOut(3, UINT32_MAX)) == 3);
+	CHECK(rgfxSubmitBatchRoom(rgfxSubmitBatchOut(UINT32_MAX, 5121)) == 5121);
 	CHECK(kRgfxAccelMethodTakeAnswers == 7);
 	CHECK(kRgfxSubmitDeferred == 1);
 	CHECK(kRgfxSubmitShared == 2);
@@ -345,18 +352,11 @@ static void features()
 	CHECK(kRgfxSubmitKeyWords * sizeof(uint64_t) == 32);
 	CHECK(kRgfxAccelMethodSurfaceBlockRelease == 8);
 	CHECK(kRgfxAccelMethodSurfaceRetire == 9);
-	// A shared event's port: 'RGSE', its two selectors past the accelerator's low ones, so a call
-	// on a connection of another type finds no selector of the accelerator's of that number.
-	CHECK(kRgfxSharedEventUserClientType == 0x52475345);
-	CHECK(kRgfxSharedEventMethodExport == 10);
-	CHECK(kRgfxSharedEventMethodImport == 11);
-	// The chunked pages block past the port's numbers, its chunk 64 KiB.
+	// The chunked pages block, its chunk 64 KiB.
 	CHECK(kRgfxAccelMethodPagesChunked == 12);
 	CHECK(kRgfxPagesChunk == 0x10000 && kRgfxPagesChunkedMaxBytes % kRgfxPagesChunk == 0);
 	// A surface's seeds at the last of the low numbers.
 	CHECK(kRgfxAccelMethodSurfaceSeeds == 13);
-	// Every CPU's PAT at the next number the sandbox allows: 14 is not one.
-	CHECK(kRgfxAccelMethodCpuPats == 15);
 	CHECK(!sandboxAllows(14));
 	// The Shared pool's take and give at the next two the sandbox allows.
 	CHECK(kRgfxAccelMethodPoolTake == 16);
@@ -368,6 +368,95 @@ static void features()
 	// A shared texture's export and import at the next two the sandbox allows.
 	CHECK(kRgfxAccelMethodSharedTextureExport == 23);
 	CHECK(kRgfxAccelMethodSharedTextureImport == 24);
+	// A shared event's token export and import at the next two the sandbox allows: 25 to 27 are
+	// not.
+	CHECK(kRgfxAccelMethodSharedEventTokenExport == 28);
+	CHECK(kRgfxAccelMethodSharedEventTokenImport == 29);
+	CHECK(!sandboxAllows(25) && !sandboxAllows(26) && !sandboxAllows(27));
+}
+
+// The scalar counts of every call the kext's context methods take (rgfxAccelCallTakes): each the
+// bundle of the 2026-12-22 release makes, one line a call site's shape, {selector, in, out}. An
+// update puts the new kext beside that bundle where the guest's disk has no room for the new one,
+// and a call refused there leaves its processes without a texture, a queue or a device: a line goes
+// from here only with the last release that has it.
+struct Call {
+	unsigned selector, ins, outs;
+};
+static const Call kReleased[] = {
+	{kRgfxAccelMethodFeatures, 0, 3},
+	{kRgfxAccelMethodDeviceInfo, 0, 0},
+	{kRgfxAccelMethodOpenContext, 0, 5},
+	{kRgfxAccelMethodOpenContext, 0, 6},
+	{kRgfxAccelMethodOpenContext, 0, 7},
+	{kRgfxAccelMethodResourceIds, 0, 2},
+	{kRgfxAccelMethodAlloc, 2, 1},
+	{kRgfxAccelMethodAlloc, 3, 1},
+	{kRgfxAccelMethodFree, 1, 0},
+	{kRgfxAccelMethodQueueCreate, 6, 1},
+	{kRgfxAccelMethodQueueCreate, 7, 2},
+	{kRgfxAccelMethodQueueCreate, 8, 2},
+	{kRgfxAccelMethodQueueDestroy, 1, 0},
+	{kRgfxAccelMethodSubmit, 0, 1},
+	{kRgfxAccelMethodSubmit, 1, 1},
+	{kRgfxAccelMethodSubmit, 1 + kRgfxSubmitKeyWords, 2},
+	{kRgfxAccelMethodSubmitBatch, 0, 1},
+	{kRgfxAccelMethodSubmitBatch, 3, 2},
+	{kRgfxAccelMethodTakeAnswers, 1, 1},
+	{kRgfxAccelMethodWaitCompletions, 1, 1},
+	{kRgfxAccelMethodWaitCompletions, 2, 1},
+	{kRgfxAccelMethodSurfaceBlock, 3, 4},
+	{kRgfxAccelMethodSurfaceBlock, 6, 5},
+	{kRgfxAccelMethodSurfaceBlockRelease, 1, 0},
+	{kRgfxAccelMethodPagesBlock, 3, 2},
+	{kRgfxAccelMethodPagesBlock, 3, 3},
+	{kRgfxAccelMethodPagesChunked, 1, 3},
+	{kRgfxAccelMethodSurfaceWrites, 0, 0},
+	{kRgfxAccelMethodSurfaceRetire, 2, 0},
+	{kRgfxAccelMethodSurfaceSeeds, 1, 2},
+	{kRgfxAccelMethodPoolTake, 1, 3},
+	{kRgfxAccelMethodPoolTake, 1, 4},
+	{kRgfxAccelMethodPoolGive, 1, 0},
+	{kRgfxAccelMethodPrivateTake, 1, 2},
+	{kRgfxAccelMethodPrivateGive, 2, 0},
+	{kRgfxAccelMethodSharedTextureExport, 3, 1},
+	{kRgfxAccelMethodSharedTextureImport, 4, 1},
+	{kRgfxAccelMethodSharedEventTokenExport, 4, 1},
+	{kRgfxAccelMethodSharedEventTokenImport, 4, 2},
+};
+
+static void callCounts()
+{
+	for (const Call &c : kReleased) {
+		if (!rgfxAccelCallTakes(c.selector, c.ins, c.outs))
+			std::fprintf(stderr, "the last release's call of %u with %u in and %u out is refused\n",
+			             c.selector, c.ins, c.outs);
+		CHECK(rgfxAccelCallTakes(c.selector, c.ins, c.outs));
+	}
+	// Every selector routed to the context methods has its counts, and none takes one more input
+	// and output than its largest call.
+	for (const Selector &s : kSelectors) {
+		bool listed = false;
+		unsigned ins = 0, outs = 0;
+		for (const Call &c : kReleased) {
+			if (c.selector != s.number)
+				continue;
+			listed = true;
+			ins = c.ins > ins ? c.ins : ins;
+			outs = c.outs > outs ? c.outs : outs;
+		}
+		CHECK(listed == (rgfxAccelContextSelector(s.number) != 0));
+		CHECK(!rgfxAccelCallTakes(s.number, ins + 1, outs + 1));
+	}
+	// This bundle asks for a chunk's first id alone.
+	CHECK(rgfxAccelCallTakes(kRgfxAccelMethodResourceIds, 0, 1));
+	// The counts between: a queue's flags need their output, a shared create its key.
+	CHECK(!rgfxAccelCallTakes(kRgfxAccelMethodQueueCreate, 7, 1));
+	CHECK(!rgfxAccelCallTakes(kRgfxAccelMethodQueueCreate, 6, 2));
+	CHECK(!rgfxAccelCallTakes(kRgfxAccelMethodSubmit, 2, 1));
+	CHECK(!rgfxAccelCallTakes(kRgfxAccelMethodSurfaceBlock, 5, 4));
+	CHECK(!rgfxAccelCallTakes(kRgfxAccelMethodSharedEventTokenExport, 4, 2));
+	CHECK(!rgfxAccelCallTakes(kRgfxAccelMethodSharedEventTokenImport, 4, 1));
 }
 
 int main()
@@ -379,6 +468,7 @@ int main()
 	protocol();
 	bundleCalls();
 	features();
+	callCounts();
 	if (g_failed) {
 		std::fprintf(stderr, "user_client_words_test: %d of %d checks failed\n", g_failed,
 		             g_checks);

@@ -1,10 +1,10 @@
 //! The refusal scope, [`refusing`]: where a death on this thread refuses the op that met it, and
 //! the process goes on.
 //!
-//! The reims-graphics lane's host side runs each guest op inside a scope
+//! The device (reims-vgpu's `graphics`) runs each guest op inside a scope
 //! (docs/graphics-kext/design.md, "Guest input the host refuses"). There, a death that would end
 //! the process, a platform refusing a create or an encode among them, unwinds to the innermost
-//! scope instead, which answers [`Refusal`]. The lane then refuses the op to the guest. Outside a
+//! scope instead, which answers [`Refusal`]. The device then refuses the op to the guest. Outside a
 //! scope [`trap`] returns at once, and the death writes its line and ends the process.
 //!
 //! **Panics.** A panic is a bug (architecture 6.5), and one inside a scope is refused as a death
@@ -171,11 +171,6 @@ pub fn carry() -> Carried {
 }
 
 impl Carried {
-    /// Whether the work runs in a scope.
-    pub fn refuses(self) -> bool {
-        self.0
-    }
-
     /// Runs `f`: in a refusal scope where the registration was in one ([`refusing`]), so a death
     /// in it is its `Err`; else plainly, so a death in it ends the process, as outside every
     /// scope.
@@ -287,7 +282,6 @@ mod tests {
     #[test]
     fn a_carried_scope_refuses_on_the_thread_that_runs_it() {
         let carried = refusing(carry).unwrap();
-        assert!(carried.refuses());
         let refused = std::thread::spawn(move || {
             let r = carried.run(|| -> u32 { Raise::platform("addCompletedHandler:").fatal() });
             (r, is_refusing())
@@ -303,7 +297,6 @@ mod tests {
         assert_eq!(carried.run(|| 3), Ok(3));
 
         let plain = carry();
-        assert!(!plain.refuses());
         assert_eq!(plain.run(|| 4), Ok(4));
         let d = catch_death(|| plain.run(|| crate::fatal!(SITE)));
         assert_eq!(d.map(|_| ()), Err(SITE));
@@ -335,8 +328,8 @@ mod tests {
         assert!(!is_refusing());
     }
 
-    /// A panic in a scope is its refusal, a bug's, where scopes answer panics (the product, and the
-    /// subprocess harness with the capture off); under the capture it is a test's failure, and
+    /// A panic in a scope is its refusal, a bug's, where scopes answer panics (the product, and a
+    /// test's child with the capture off); under the capture it is a test's failure, and
     /// passes every scope by
     #[test]
     fn a_panic_in_a_scope_is_its_refusal() {

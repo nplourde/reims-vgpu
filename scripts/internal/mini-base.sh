@@ -47,7 +47,7 @@
 # it again without the seed, so a lane can tell a seed's fault from a compile error.
 set -u
 
-dir=${MINIBASE_DIR:-/p/rvg-minibase}
+dir=/p/rvg-minibase
 old=200001010000 # the mtime of what did not change, older than any build
 
 say() { echo "mini-base: $*"; }
@@ -62,10 +62,6 @@ wrapper() {
 # copy SRC DST: SRC's tree into DST, with its files' timestamps.
 copy() {
   mkdir -p "$2" || return 1
-  if [ "${MINIBASE_COPY:-robocopy}" = cp ]; then
-    cp -a "$1/." "$2/"
-    return
-  fi
   # robocopy's exit codes below 8 are successes. Its switches are its own, not paths.
   MSYS2_ARG_CONV_EXCL='*' robocopy "$(cygpath -w "$1")" "$(cygpath -w "$2")" \
     /E /COPY:DAT /DCOPY:T /XJ /MT:16 /R:2 /W:1 /NFL /NDL /NJH /NJS /NP > /dev/null

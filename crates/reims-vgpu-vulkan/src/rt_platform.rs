@@ -39,47 +39,49 @@
 //! rt's floor refuses MoltenVK (it lacks `nullDescriptor`): on a Mac the platform runs over Mesa's
 //! KosmicKrisp (`os/macos/rt_driver.rs`).
 
-pub mod answers;
-pub mod argument;
+mod again;
+pub(crate) mod answers;
+pub(crate) mod argument;
 pub mod blit;
 pub mod buffer;
 pub mod command;
-pub mod compute;
-pub mod copied;
+pub(crate) mod compute;
+pub(crate) mod copied;
 #[cfg(windows)]
-pub mod d3d11_surface;
-pub mod descriptor;
+pub(crate) mod d3d11_surface;
+pub(crate) mod descriptor;
 pub mod device;
 pub mod diag;
-pub mod event;
-pub mod export;
+pub(crate) mod event;
+pub(crate) mod export;
 pub mod fault;
-pub mod format;
-pub mod function_table;
-pub mod gauge_log;
-pub mod handler_times;
-pub mod heap;
-pub mod icb;
-pub mod library;
+pub(crate) mod format;
+pub(crate) mod function_table;
+pub(crate) mod gauge_log;
+pub(crate) mod handler_times;
+pub(crate) mod heap;
+pub(crate) mod icb;
+pub(crate) mod library;
 pub mod overlap;
-pub mod pipeline;
-pub mod precision;
-pub mod queue;
-pub mod render;
-pub mod render_pipeline;
+pub(crate) mod pipeline;
+pub(crate) mod precision;
+pub(crate) mod queue;
+pub(crate) mod render;
+pub(crate) mod render_pipeline;
 pub mod stage;
-pub mod state;
+pub(crate) mod state;
 pub mod summary;
-pub mod surface;
+pub(crate) mod surface;
 pub mod swapchain;
 pub mod texture;
 pub mod tiled;
 pub mod trip;
 pub mod unbuilt;
-pub mod unmade;
+pub(crate) mod unmade;
 pub mod window_times;
 
 use std::mem::ManuallyDrop;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -92,21 +94,23 @@ use crate::core::platform::os::vm::HostVm;
 use crate::core::platform::types::MtlSize;
 use crate::core::platform::values::{RateMapDesc, TextureDesc};
 use crate::core::platform::{Handle, ObjId, Platform};
-use crate::core::raise::{OnFault, RaiseResult};
 use crate::core::sync::Mutex;
 use crate::os::{OsClock, OsThreads, OsVm};
+use crate::recorder::recorded;
 
 pub use blit::RtBlitEncoder;
 #[cfg(target_os = "linux")]
 pub use buffer::import_host_block;
-pub use buffer::{KnownBlocks, RestoreFence, RtBuffer, import_known, pages_memory_kind};
+pub use buffer::{
+    KnownBlocks, RestoreFence, RtBuffer, holds_at_its_pitch, import_known, pages_memory_kind,
+};
 pub use command::RtCommandBuffer;
 pub use compute::RtComputeEncoder;
-pub use descriptor::{PassFields, RateMapFields, TextureFields};
+pub use descriptor::{RateMapFields, RecordedPassDescriptor, TextureFields};
 pub use device::RtDevice;
 pub use function_table::{RtFunctionHandle, RtFunctionTable};
 pub use heap::RtHeap;
-pub use icb::RtIcb;
+pub use icb::{RtIcb, RtIndirectRenderCommand};
 pub use library::{RtFunction, RtLibrary};
 pub use pipeline::RtComputePipeline;
 pub use queue::RtQueue;
@@ -117,7 +121,7 @@ pub use texture::RtTexture;
 pub use unbuilt::Unbuilt;
 pub use unmade::{Unmade, kinds};
 
-use unbuilt::{RtRefusal, refuse, refuse_create, refused_again};
+use unbuilt::{RtRefusal, count_refusal, refuse};
 
 /// A reference to an object the rt platform made itself: `clone_ref` takes another, and the last
 /// one's drop frees the object. Its identity is its allocation's address.
@@ -219,6 +223,26 @@ pub struct RtPlatform {
     /// ([`RtPlatform::let_go_of_device`]), for the exit's quiesce, which answers false while one
     /// lives.
     unended: Mutex<Vec<Unended>>,
+    /// The let-gos in progress that took the device ([`LettingGo`]): it is in neither
+    /// `device` nor `unended` until each returns, and lives meanwhile, for the exit's quiesce on
+    /// another thread, which answers false.
+    letting_go: AtomicUsize,
+}
+
+/// One of [`RtPlatform::letting_go`], from the let-go's take of the device to its return.
+struct LettingGo<'a>(&'a AtomicUsize);
+
+impl<'a> LettingGo<'a> {
+    fn new(count: &'a AtomicUsize) -> LettingGo<'a> {
+        count.fetch_add(1, Ordering::SeqCst);
+        LettingGo(count)
+    }
+}
+
+impl Drop for LettingGo<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// A device a let-go took and did not see torn down within its bound
@@ -301,14 +325,17 @@ impl RtPlatform {
             device: Mutex::new(None),
             host_memory_limit: Mutex::new(None),
             unended: Mutex::new(Vec::new()),
+            letting_go: AtomicUsize::new(0),
         }
     }
 
     /// The most bytes of the host's memory each device the platform makes from now on may hold
-    /// at once for the guest, `bytes` (`None`: no limit): the pool's Shared allocations and the
-    /// Private memory that spilled out of the GPU's Private memory type, which rt counts
-    /// (`Gauges::host_bytes`) and refuses an allocation past, before it calls the driver (rt's
-    /// `DeviceOptions::host_memory_limit`, `Limit::HostMemory`). A graphics device states the
+    /// at once for the guest, `bytes` (`None`: no limit): the pool's Shared allocations and, where
+    /// the GPU shares the host's memory, its Private memory and textures, else the Private memory
+    /// that spilled out of the GPU's Private memory type, which rt counts (`Gauges::host_bytes`)
+    /// and refuses an allocation past, before it calls the driver (rt's
+    /// `DeviceOptions::host_memory_limit`, `Limit::HostMemory`). A GPU that shares the host's
+    /// memory may be held to less (`device::open`). A graphics device states the
     /// guest's RAM before it asks for its device (reims-vgpu's `ApiPlatform::limit_host_memory`),
     /// and the device is made at the first ask ([`Self::system_default_device`]). Where a device
     /// is made already, it keeps the limit it was made with, and a line at debug says so: the
@@ -346,7 +373,7 @@ impl RtPlatform {
             Ok(device) => Some(device.clone_ref()),
             Err(kind) => {
                 if !made_now {
-                    refused_again(*kind);
+                    count_refusal(*kind);
                 }
                 None
             }
@@ -365,7 +392,7 @@ impl RtPlatform {
     ///   the counts line of an exit after a let-go is written after the teardown;
     /// - rt's `Device::quiesce`, so that the drop's wait for rt's threads and GPU work, which
     ///   has no deadline, finds them ended. Where it answers false, the device is kept to the
-    ///   exit, and `Err` says so;
+    ///   exit, and `Err` says so, with rt's gauges of it;
     /// - the drop of the platform's handle, on this thread, which tears the device down where it
     ///   was rt's last; then the wait for the teardown, rt's own
     ///   (`Instance::wait_until_devices_torn_down` of the instance the device was made on): its
@@ -375,7 +402,8 @@ impl RtPlatform {
     ///   (Teardown) puts after that wait. Where the teardown outlives the wait, `Err` gives rt's
     ///   gauges of the device, and the instance's handle is kept to the exit.
     ///
-    /// A device taken and not torn down makes the exit's quiesce answer false while it lives.
+    /// A device taken and not torn down makes the exit's quiesce answer false while it lives,
+    /// and one on another thread while this one is still at it.
     /// The next ask makes a new device, whose IDs start from new pools. `Ok`, with nothing let
     /// go of, where no device was made, where rt refused to make it (every ask still answers
     /// the refusal), and once the process's exit began (the exit gate closed): a thread the drop
@@ -385,7 +413,9 @@ impl RtPlatform {
             return Ok(());
         }
         let until = self.clock.now_mono().saturating_add(bound);
-        let device = loop {
+        // Counted under the slot's lock, and to the return, once the device is torn down or among
+        // the unended: the exit's quiesce finds the device in one of the three.
+        let (device, _letting_go) = loop {
             let mut slot = self.device.lock();
             let beyond = match slot.as_ref() {
                 Some(Ok(device)) => Arc::strong_count(&device.0).saturating_sub(1),
@@ -394,7 +424,7 @@ impl RtPlatform {
             if beyond == 0
                 && let Some(Ok(device)) = slot.take()
             {
-                break device;
+                break (device, LettingGo::new(&self.letting_go));
             }
             drop(slot);
             if self.clock.now_mono() >= until {
@@ -408,8 +438,7 @@ impl RtPlatform {
         let named = format!("{} (registry ID {:#x})", facts.name, facts.registry_id);
         let counters = device.rt().counters();
         // Its gauges to the counts line's highest while it lives: rt's teardown sets them to
-        // zero, and the exit's counts line comes after it (`device`'s docs, "Its memory at its
-        // highest").
+        // zero, and the exit's counts line comes after it.
         device::note_gauges(&counters.gauges());
         let left = until.saturating_duration_since(self.clock.now_mono());
         if !device.rt().quiesce(left) {
@@ -418,7 +447,9 @@ impl RtPlatform {
                 instance: None,
             });
             return Err(format!(
-                "rt's threads or GPU work on {named}, which its quiesce did not see end,"
+                "rt's threads or GPU work on {named}, which its quiesce did not see end (its \
+                 gauges {:?}),",
+                counters.gauges()
             ));
         }
         let instance = device.instance().clone();
@@ -459,7 +490,6 @@ impl Platform for RtPlatform {
     type Event = RtObj<metal2vulkan_runtime::Event>;
     type SharedEvent = RtObj<metal2vulkan_runtime::SharedEvent>;
     type SharedEventListener = RtObj<Listener>;
-    type SharedTextureHandle = Unmade<kinds::SharedTextureHandle>;
     type Library = RtObj<RtLibrary>;
     type Function = RtObj<RtFunction>;
     type ComputePipeline = RtObj<RtComputePipeline>;
@@ -469,115 +499,66 @@ impl Platform for RtPlatform {
     type RenderPipeline = RtObj<RtRenderPipeline>;
     type RateMap = Unmade<kinds::RateMap>;
     type Icb = RtObj<RtIcb>;
-    type IndirectRenderCommand<'a> = Unmade<kinds::IndirectRenderCommand>;
+    type IndirectRenderCommand<'a> = RtIndirectRenderCommand<'a>;
     type IndirectComputeCommand<'a> = Unmade<kinds::IndirectComputeCommand>;
     type TextureDescriptor = RtObj<TextureFields>;
-    type RenderPassDescriptor = RtObj<PassFields>;
     type RateMapDescriptor = RtObj<RateMapFields>;
     type RateMapLayerDescriptor = Unmade<kinds::RateMapLayerDescriptor>;
     type Clock = OsClock;
     type DispatchVariant = rt::DispatchVariant;
 
-    fn new_render_pass_descriptor(&self) -> RtObj<PassFields> {
-        let recorded_call = crate::recorder::rec_call!("MTLRenderPassDescriptor.new", self);
-        let recorded_answer =
-            crate::recorder::run(|| -> RtObj<PassFields> { RtObj::new(PassFields::default()) });
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
-    }
-
     fn new_shared_event_listener(&self) -> RtObj<Listener> {
         RtObj::new(Listener)
-    }
-
-    fn render_pass_descriptor(&self) -> RtObj<PassFields> {
-        let recorded_call =
-            crate::recorder::rec_call!("MTLRenderPassDescriptor.renderPassDescriptor", self);
-        let recorded_answer =
-            crate::recorder::run(|| -> RtObj<PassFields> { RtObj::new(PassFields::default()) });
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
-    }
-
-    fn texture_2d_descriptor(
-        &self,
-        on: OnFault,
-        pixel_format: u64,
-        width: u64,
-        height: u64,
-        mipmapped: bool,
-    ) -> RaiseResult<RtObj<TextureFields>> {
-        let recorded_call = crate::recorder::rec_call!(
-            "MTLTextureDescriptor.texture2DDescriptorWithPixelFormat:width:height:mipmapped:",
-            self,
-            pixel_format,
-            width,
-            height,
-            mipmapped
-        );
-        let recorded_answer = crate::recorder::run(|| -> RaiseResult<RtObj<TextureFields>> {
-            let _ = on;
-            let desc = descriptor::texture_2d_desc(pixel_format, width, height, mipmapped);
-            Ok(RtObj::new(TextureFields::new(desc)))
-        });
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
     }
 
     /// Unbuilt: nil ([`Unbuilt::RateMap`]), as Metal answers for a count it refuses.
     fn new_rate_map_layer(
         &self,
-        on: OnFault,
         sample_count: MtlSize,
-    ) -> RaiseResult<Option<Unmade<kinds::RateMapLayerDescriptor>>> {
-        let recorded_call = crate::recorder::rec_call!(
-            "MTLRasterizationRateLayerDescriptor.initWithSampleCount:",
-            self,
-            sample_count
-        );
-        let recorded_answer = crate::recorder::run(
-            || -> RaiseResult<Option<Unmade<kinds::RateMapLayerDescriptor>>> {
-                let _ = (on, sample_count);
-                refuse_create(Unbuilt::RateMap, "initWithSampleCount:");
-                Ok(None)
-            },
-        );
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
+    ) -> Option<Unmade<kinds::RateMapLayerDescriptor>> {
+        recorded!(
+            (
+                "MTLRasterizationRateLayerDescriptor.initWithSampleCount:",
+                self,
+                sample_count
+            ),
+            || -> Option<Unmade<kinds::RateMapLayerDescriptor>> {
+                let _ = sample_count;
+                refuse(Unbuilt::RateMap, "initWithSampleCount:");
+                None
+            }
+        )
     }
 
     fn texture_descriptor(&self, desc: &TextureDesc) -> RtObj<TextureFields> {
-        let recorded_call = crate::recorder::rec_call!("m2v.textureDescriptor", self, desc);
-        let recorded_answer = crate::recorder::run(|| -> RtObj<TextureFields> {
-            RtObj::new(TextureFields::new(*desc))
-        });
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
+        recorded!(
+            ("m2v.textureDescriptor", self, desc),
+            || -> RtObj<TextureFields> { RtObj::new(TextureFields::new(*desc)) }
+        )
     }
 
     /// Unbuilt ([`Unbuilt::RateMap`]): a descriptor that keeps nothing.
     fn rate_map_descriptor(&self, desc: &RateMapDesc) -> RtObj<RateMapFields> {
-        let recorded_call = crate::recorder::rec_call!("m2v.rateMapDescriptor", self, desc);
-        let recorded_answer = crate::recorder::run(|| -> RtObj<RateMapFields> {
-            let _ = desc;
-            refuse(Unbuilt::RateMap, "MTLRasterizationRateMapDescriptor");
-            RtObj::new(RateMapFields)
-        });
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
+        recorded!(
+            ("m2v.rateMapDescriptor", self, desc),
+            || -> RtObj<RateMapFields> {
+                let _ = desc;
+                refuse(Unbuilt::RateMap, "MTLRasterizationRateMapDescriptor");
+                RtObj::new(RateMapFields)
+            }
+        )
     }
 
     /// The process's one device ([`RtPlatform::system_default_device`]) where `registry_id` is
     /// its registry ID; `None` for any other, as Metal answers for an ID no device has.
     fn open_device(&self, registry_id: u64) -> Option<RtObj<RtDevice>> {
-        let recorded_call =
-            crate::recorder::rec_call!("MTLCreateSystemDefaultDevice", self, registry_id);
-        let recorded_answer = crate::recorder::run(|| -> Option<RtObj<RtDevice>> {
-            let device = self.device_at("MTLCopyAllDevices")?;
-            (device.facts().registry_id == registry_id).then_some(device)
-        });
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
+        recorded!(
+            ("MTLCreateSystemDefaultDevice", self, registry_id),
+            || -> Option<RtObj<RtDevice>> {
+                let device = self.device_at("MTLCopyAllDevices")?;
+                (device.facts().registry_id == registry_id).then_some(device)
+            }
+        )
     }
 
     fn vm(&self) -> &dyn HostVm {
@@ -603,7 +584,8 @@ impl Platform for RtPlatform {
     /// none was made, or the release of the last graphics device let go of it
     /// ([`RtPlatform::let_go_of_device`]). False where one lives, quiesced or not, since rt
     /// supports no `exit()` with a device live (metal2vulkan-runtime's README, "Quiesce and exit"),
-    /// and where a step outlasted the wait, which it warns of.
+    /// or where a let-go on another thread is still tearing one down, and where a step outlasted
+    /// the wait, which it warns of.
     fn quiesce(&self, bound: Duration) -> bool {
         let until = self.clock.now_mono().saturating_add(bound);
         // First, so that no step the close waits for waits out a stage's fill.
@@ -630,14 +612,25 @@ impl Platform for RtPlatform {
                  GPU's work"
             );
         }
-        let unended = (self.unended.lock().iter())
-            .filter(|unended| !unended.ended())
-            .count();
-        let live = usize::from(live.is_some()).saturating_add(unended);
+        // The let-gos in progress before the unended, which one adds its device to before it
+        // returns: read the other way, a device could go from one to the other unseen.
+        let letting_go = self.letting_go.load(Ordering::SeqCst);
+        let mut gauges: Vec<rt::Gauges> = (live.iter())
+            .map(|device| device.rt().counters().gauges())
+            .collect();
+        let made = gauges.len();
+        let mut unended = 0_usize;
+        for kept in (self.unended.lock().iter()).filter(|unended| !unended.ended()) {
+            unended = unended.saturating_add(1);
+            gauges.extend((kept.device.iter()).map(|device| device.rt().counters().gauges()));
+        }
+        let live = made.saturating_add(letting_go).saturating_add(unended);
         if live > 0 {
             log::debug!(
                 target: "reims_vgpu_vulkan::let_go",
-                "{live} GPU devices live at the exit: the process ends with _exit"
+                "{live} GPU devices live at the exit, {letting_go} of them in a let-go and \
+                 {unended} kept by one that ran out of its bound: the process ends with _exit; \
+                 rt's gauges {gauges:?}"
             );
         }
         parked && live == 0
@@ -647,6 +640,7 @@ impl Platform for RtPlatform {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::answer::counted;
     use crate::core::platform::descriptor::TextureDescriptor;
 
     /// The platform installs the trace's clock at its start, so a run with the trace's file
@@ -673,13 +667,6 @@ mod tests {
         assert_eq!(fields[3..], ["7"]);
     }
 
-    /// The count of `code` in the process's degradation counts.
-    fn counted(code: &str) -> u64 {
-        (crate::answer::degradation_counts().into_iter())
-            .find(|(c, _)| c == code)
-            .map_or(0, |(_, n)| n)
-    }
-
     /// A rate map's layer is refused as nil and counted; its descriptor keeps nothing and reads as
     /// one with no layers.
     #[test]
@@ -693,10 +680,7 @@ mod tests {
             height: 2,
             depth: 0,
         };
-        assert!(matches!(
-            platform.new_rate_map_layer(OnFault::Die, size),
-            Ok(None)
-        ));
+        assert!(platform.new_rate_map_layer(size).is_none());
         let descriptor = platform.rate_map_descriptor(&RateMapDesc::default());
         assert_eq!(RateMapDescriptor::<RtPlatform>::layer_count(&descriptor), 0);
         assert!(counted(code) >= before + 3, "{code}");
@@ -715,19 +699,14 @@ mod tests {
         let queue = device.new_command_queue().expect("a command queue");
         let ended = Arc::new(AtomicU32::new(0));
         for _ in 0..8 {
-            let buffer = (queue
-                .command_buffer(OnFault::Return)
-                .expect("never a raise"))
-            .expect("a command buffer");
+            let buffer = (queue.command_buffer()).expect("a command buffer");
             let ended = Arc::clone(&ended);
             let handler = Box::new(move |_: crate::core::platform::command::CompletedInfo| {
                 ended.fetch_add(1, Ordering::SeqCst);
             });
-            assert_eq!(
-                buffer.add_completed_handler(OnFault::Return, handler),
-                Ok(())
-            );
-            assert_eq!(buffer.commit(OnFault::Return), Ok(()));
+
+            buffer.add_completed_handler(handler);
+            assert_eq!(buffer.commit(), Ok(()));
         }
         (queue, ended)
     }
@@ -836,18 +815,18 @@ mod tests {
         let device = (platform.system_default_device()).expect("an rt device on the GPU");
         let counters = device.rt().counters();
         let before = counters.gauges();
-        let library = device.new_library(TGSTATIC).expect("never a raise");
+        let library = device.new_library(TGSTATIC);
         let library = library.expect("a metallib").expect("a library");
-        let made = library.new_function(OnFault::Return, "tg_static");
-        let kernel = made.expect("never a raise").expect("the kernel");
+        let made = library.new_function("tg_static");
+        let kernel = made.expect("the kernel");
         let made = device.new_compute_pipeline_state_for_function(Some(&kernel));
         let state = made.expect("a compute state").expect("a compute state");
         let kept = counters.gauges();
         assert_eq!(kept.kernels, before.kernels + 1);
         assert_eq!(kept.kernel_entries, before.kernel_entries + 1);
         device::fold_metrics();
-        assert!(counted(device::KERNELS_MOST_CODE) >= kept.kernels);
-        assert!(counted(device::KERNEL_ENTRIES_MOST_CODE) >= kept.kernel_entries);
+        assert!(counted("rt-kernels-most") >= kept.kernels);
+        assert!(counted("rt-kernel-entries-most") >= kept.kernel_entries);
 
         let (_queue, ended) = commit_work(&device);
         let clock = crate::os::OsClock::new();
@@ -902,9 +881,7 @@ mod tests {
         const TEST: &str = "rt_platform::tests::\
             on_vulkan_a_quiesce_with_the_device_live_stops_it_and_answers_false";
         unsafe extern "C" {
-            /// The C library's `_exit`, which ends the process with no exit handler run; `safe`,
-            /// as the testkit's death tests declare it on Linux and macOS, since a declaration of
-            /// another signature clashes with theirs.
+            /// The C library's `_exit`, which ends the process with no exit handler run.
             safe fn _exit(status: i32) -> !;
         }
         let say = |line: &str| eprintln!("{line}");
@@ -935,7 +912,7 @@ mod tests {
             say(&format!("gate closed {}", crate::exit_gate::closed()));
             let code = RtRefusal::Quiesced.code();
             let before = counted(code);
-            let refused = matches!(queue.command_buffer(OnFault::Return), Ok(None));
+            let refused = queue.command_buffer().is_none();
             say(&format!(
                 "a command buffer after it refused {refused}, counted {}",
                 counted(code).saturating_sub(before)
@@ -1069,7 +1046,7 @@ mod tests {
     /// exit's quiesce then answers false, as while any device lives, and the host ends with
     /// `_exit`, the device live. A host thread that asks after the release of the last graphics
     /// device let go of the device (reims-vgpu's display window at its next frame,
-    /// `ScanoutDraw::on_queue`, or a graphics device's start) leaves the process so. In a child
+    /// or a graphics device's start) leaves the process so. In a child
     /// process, on the GPU the test holds, since the quiesce closes the exit gate; it ends with
     /// `_exit`, with status 0.
     #[test]
@@ -1115,6 +1092,53 @@ mod tests {
         }
     }
 
+    /// An exit's quiesce beside a let-go on another thread, which took the device and still
+    /// waits for its teardown, answers false: the device lives, though the platform's slot no
+    /// longer has it, so the host ends with `_exit` rather than racing the teardown. In a child
+    /// process, on the GPU the test holds, since the quiesce closes the exit gate; a plain handle
+    /// of rt's device, which the platform does not count, keeps the let-go waiting.
+    #[test]
+    fn on_vulkan_the_exit_s_quiesce_answers_false_beside_a_let_go_in_progress() {
+        const TEST: &str = "rt_platform::tests::\
+            on_vulkan_the_exit_s_quiesce_answers_false_beside_a_let_go_in_progress";
+        unsafe extern "C" {
+            /// The C library's `_exit`, as the quiesce's test declares it.
+            safe fn _exit(status: i32) -> !;
+        }
+        let say = |line: &str| eprintln!("{line}");
+        if std::env::var("RVG_QUIESCE_CHILD").as_deref() == Ok(TEST) {
+            let platform = RtPlatform::new();
+            let device = (platform.system_default_device()).expect("an rt device on the GPU");
+            let plain = device.rt().clone();
+            drop(device);
+            std::thread::scope(|scope| {
+                let let_go = scope.spawn(|| platform.let_go_of_device(Duration::from_secs(60)));
+                while platform.device.lock().is_some() {
+                    std::thread::sleep(POLL);
+                }
+                let quiesced = platform.quiesce(Duration::from_secs(5));
+                say(&format!("the let-go in progress {}", !let_go.is_finished()));
+                say(&format!("the exit's quiesce answered {quiesced}"));
+                drop(plain);
+                let let_go = let_go.join().expect("the let-go's thread");
+                say(&format!("let-go answered {let_go:?}"));
+                let left = platform.letting_go.load(Ordering::SeqCst);
+                say(&format!("let-gos in progress after it {left}"));
+            });
+            _exit(0)
+        }
+        let (status, stderr) = run_child(TEST);
+        assert_eq!(status, Some(0), "{stderr}");
+        for line in [
+            "the let-go in progress true",
+            "the exit's quiesce answered false",
+            "let-go answered Ok(())",
+            "let-gos in progress after it 0",
+        ] {
+            assert!(stderr.contains(line), "no {line:?}: {stderr}");
+        }
+    }
+
     /// A platform dropped while a shared event's notification, running on rt's thread, still
     /// holds a handle of its device returns once rt tore the device down: rt's gauges of it read
     /// zero right after the drop. Without the let-go of the platform's drop, the notification's
@@ -1139,29 +1163,29 @@ mod tests {
             std::thread::sleep(Duration::from_millis(300));
             drop(held);
         });
-        assert_eq!(event.notify_listener(&listener, 1, notification), Ok(()));
-        assert_eq!(event.set_signaled_value(1), Ok(()));
+        event.notify_listener(&listener, 1, notification);
+        event.set_signaled_value(1);
         (runs.recv_timeout(Duration::from_secs(10))).expect("the notification runs");
         drop((event, listener, device));
         drop(platform);
         assert_eq!(counters.gauges(), rt::Gauges::default());
     }
 
-    /// A texture descriptor reads back what was set, as Metal's does; each made one is an object
+    /// A texture descriptor reads back what it was made of, as Metal's does; each made one is an object
     /// of its own.
     #[test]
-    fn a_texture_descriptor_reads_back_what_was_set() {
+    fn a_texture_descriptor_reads_back_its_values() {
         type D = RtObj<TextureFields>;
         let platform = RtPlatform::new();
-        let d: D = platform.texture_descriptor(&TextureDesc::default());
-        TextureDescriptor::<RtPlatform>::set_pixel_format(&d, 80);
-        TextureDescriptor::<RtPlatform>::set_texture_type(&d, 3);
-        TextureDescriptor::<RtPlatform>::set_resource_options(&d, 0x20);
-        TextureDescriptor::<RtPlatform>::set_rotation(&d, 2);
+        let d: D = platform.texture_descriptor(&TextureDesc {
+            pixel_format: 80,
+            texture_type: 3,
+            resource_options: Some(0x20),
+            ..TextureDesc::default()
+        });
         assert_eq!(TextureDescriptor::<RtPlatform>::pixel_format(&d), 80);
         assert_eq!(TextureDescriptor::<RtPlatform>::texture_type(&d), 3);
         assert_eq!(TextureDescriptor::<RtPlatform>::storage_mode(&d), 2);
-        assert_eq!(TextureDescriptor::<RtPlatform>::rotation(&d), 2);
         assert_eq!(d.clone_ref().id(), d.id());
         let other: D = platform.texture_descriptor(&TextureDesc::default());
         assert_ne!(other.id(), d.id());

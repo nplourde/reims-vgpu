@@ -2,8 +2,7 @@
  * RgfxResource: the base of every guest Metal object wrapper the reims-graphics
  * bundle vends (buffers, textures, samplers, heaps, queues, pipelines, events…).
  *
- * THE WRAPPER CONVENTION (established here; the resource/pipeline/command-buffer/
- * sync slices replicate it):
+ * THE WRAPPER CONVENTION:
  *  - A wrapper is an `NSObject` subclass that conforms to the matching Metal
  *    *protocol* (`RgfxBuffer : RgfxResource <MTLBuffer>`, and so on). It is NOT a
  *    subclass of any Apple-private class, so — unlike the device shell — it
@@ -70,6 +69,9 @@ NS_ASSUME_NONNULL_BEGIN
 	// and for a texture or view over one whose note is yet to go, cleared once the buffer's note
 	// is posted, and never set again. Read and written by atomic builtins.
 	uint8_t _rgfxEscape;
+	// The RGFX_RESOURCE_KIND_* of the object, plus one, kept at the first useResource: or barrier
+	// that names it (rgfxResourceKind); 0 before. Read and written by atomic builtins.
+	uint8_t _rgfxKind;
 	// The command buffers in flight that name the object's memory: submitted and not yet
 	// complete (RgfxInFlightBegin, RgfxInFlightEnd), counted where `_rgfxInFlightAt` points: at
 	// `_rgfxInFlight`, or at the count of the object whose memory it lies over (a view's texture,
@@ -220,6 +222,14 @@ inline void RgfxEscapes(__unsafe_unretained RgfxResource *_Nonnull r, uint32_t k
 		[r rgfxNoteEscape:kind];
 }
 
+/// The protection options `descriptor` (a texture's or a heap's) asks for: its
+/// `protectionOptions` where it answers one, else 0.
+uint64_t rgfxProtectionAskedOf(id _Nullable descriptor);
+
+/// Says in the log, once a process, that a make's descriptor asks for protection options, where
+/// it does. The device protects no content, and the make answers as it does without them.
+void rgfxNoteProtectionAsk(id _Nullable descriptor);
+
 /// Whether `a`'s memory meets `b`'s: both lie in one heap over byte ranges that meet.
 BOOL RgfxResourcesAlias(RgfxResource *a, id _Nullable b);
 
@@ -248,6 +258,25 @@ void RgfxResourceWaitUntilComplete(__unsafe_unretained RgfxResource *r);
 /// wait then returns at once, as it did before any wait was kept.
 void RgfxResourceWaitsStop(void);
 #endif
+
+/// The modes `resourceOptions` holds, of a class that answers those: in its @implementation.
+#define RGFX_RESOURCE_MODES                                                                        \
+	-(MTLStorageMode)storageMode                                                                   \
+	{                                                                                              \
+		return static_cast<MTLStorageMode>((self.resourceOptions & MTLResourceStorageModeMask) >>  \
+		                                   MTLResourceStorageModeShift);                           \
+	}                                                                                              \
+	-(MTLCPUCacheMode)cpuCacheMode                                                                 \
+	{                                                                                              \
+		return static_cast<MTLCPUCacheMode>(                                                       \
+		    (self.resourceOptions & MTLResourceCPUCacheModeMask) >> MTLResourceCPUCacheModeShift); \
+	}                                                                                              \
+	-(MTLHazardTrackingMode)hazardTrackingMode                                                     \
+	{                                                                                              \
+		return static_cast<MTLHazardTrackingMode>(                                                 \
+		    (self.resourceOptions & MTLResourceHazardTrackingModeMask) >>                          \
+		    MTLResourceHazardTrackingModeShift);                                                   \
+	}
 
 /// The resource SPI members (RgfxMetalPrivate.h) a buffer and a texture answer alike, as Metal's
 /// (measured on the M3 Max under macOS 27):
@@ -310,6 +339,19 @@ void RgfxResourceWaitsStop(void);
 	{                                                                                              \
 		return self.rgfxIsPurgeable;                                                               \
 	}
+
+/// What the descriptions of Metal's own resources (`formattedDescription:`, SPI) say of
+/// `resource`, one "name = value" each: its label, and its CPU cache, storage and hazard tracking
+/// modes and its options. The last two are worded by Metal's own MTLHazardTrackingModeString and
+/// MTLResourceOptionsString, where the guest's Metal has them, and are numbers where it does not.
+NSString *RgfxLabelText(id<MTLResource> resource);
+NSArray<NSString *> *RgfxResourceModeTexts(id<MTLResource> resource);
+/// Its purgeable state, "purgeableState = ...", which asking leaves as it is.
+NSString *RgfxPurgeableText(id<MTLResource> resource);
+
+/// A description of `object` as Metal's objects give theirs: its class and address, then each of
+/// `fields` on a line of its own, indented by `indent` + 4 spaces.
+NSString *RgfxDescriptionOf(id object, NSArray<NSString *> *fields, NSUInteger indent);
 
 /// The options Metal answers for an object made with `options`: a Default hazard tracking mode is
 /// `fallback`, as Metal resolves it as it makes the object (Untracked for a heap, Tracked for a

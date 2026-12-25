@@ -2,12 +2,11 @@
 // Makefile's rule for this test): a process's page is 16 KiB, so a window's span and a block are
 // whole 16 KiB pages, and no write-combined part is offered, so every span is mapped write-back.
 #include "RgfxBlockTable.hpp"
-#include "RgfxPat.hpp"
 #include "RgfxSurfaceBlocks.hpp"
 #include "RgfxWindowSpans.hpp"
+#include "check.hpp"
 
 #include <cstdio>
-#include <cstdlib>
 #include <fstream>
 #include <iterator>
 #include <string>
@@ -17,17 +16,6 @@
 #endif
 
 namespace {
-int checks = 0;
-
-void check(bool ok, const char *what)
-{
-	checks++;
-	if (!ok) {
-		std::fprintf(stderr, "arm64_region_test: FAILED: %s\n", what);
-		std::exit(1);
-	}
-}
-
 const char kA = 0, kB = 0;
 const void *const a = &kA;
 const void *const b = &kB;
@@ -44,8 +32,7 @@ std::string readFile(const char *path)
 // lengths that are whole window pages already, a block's as allocated (`bytes`, `bytes -
 // combined` and `combined`, split by rgfxWindowWriteBackPart), a new block's zeroed spans
 // (`spans[i].length`, rgfxBlockZeroSpans's split of its bytes by rgfxWindowWriteBackPart, and
-// `span.length`, rgfxSurfaceZeroSpan's rgfxWindowSpanLength; block_zero_test checks both), and a
-// grant's of the scanout (`scanout->length`, `g.length`), which currentScanout rounds.
+// `span.length`, rgfxSurfaceZeroSpan's rgfxWindowSpanLength; block_zero_test checks both).
 void spansRounded(const char *path)
 {
 	const std::string source = readFile(path);
@@ -53,9 +40,7 @@ void spansRounded(const char *path)
 	                             "bytes - combined",
 	                             "combined",
 	                             "spans[i].length, spans[i].writeCombined",
-	                             "span.length",
-	                             "scanout->length",
-	                             "g.length"};
+	                             "span.length"};
 	for (const char *call : {"mapSpan(", "unmapSpan("}) {
 		for (size_t at = source.find(call); at != std::string::npos;
 		     at = source.find(call, at + 1)) {
@@ -89,7 +74,6 @@ int main()
 	      "the window and the blocks are in the process's pages");
 	check(!kRgfxRegionWriteCombines && kRgfxKextFeatureRegionWriteCombined == 0,
 	      "no write-combined part is offered");
-	check(kRgfxKextFeatureCpuPatsRead == 0, "no PAT read is offered: an arm64 CPU has none");
 	check(RGFX_ALLOCATIONS_OFFSET % kRgfxProcessPage == 0 &&
 	          RGFX_CONTEXT_ALLOCATIONS_OFFSET % kRgfxProcessPage == 0,
 	      "the region's reserved head and the scanout end on a 16 KiB page");
@@ -119,7 +103,6 @@ int main()
 	check(rgfxWindowSpan(start + 0x1000000, second, t.blocks[1].size),
 	      "a block is a span a window maps");
 
-
 	// The spans of a surface's block, as the kext lays it out: its holders use `size` bytes, whole
 	// 4 KiB guest pages, and their windows map those bytes' 16 KiB pages, the runs past them. The
 	// sizes are two of the blocks a 27.0.1 guest's WindowServer asked for, which the windows
@@ -145,12 +128,6 @@ int main()
 		          rgfxSurfaceHoldFrom(size) + RGFX_SURFACE_HOLD_ROOM == rgfxSurfaceRunsFrom(size),
 		      "the hold page lies past the span, before the runs");
 	}
-	// The scanout's grant: its rows of a mode, whole 16 KiB pages from the region's head, inside
-	// the scanout's span.
-	const uint64_t scanout = rgfxWindowSpanLength(7680ull * 1080);
-	check(scanout == 0x7ec000 && rgfxWindowSpan(0x10000000, RGFX_ALLOCATIONS_OFFSET, scanout) &&
-	          rgfxWindowSpanLength(RGFX_SCANOUT_SPAN) == RGFX_SCANOUT_SPAN,
-	      "a 1920x1080 scanout's grant is a span, as is the largest");
 	// A block's write-combined split, offered on x86-64 alone, falls on a block page or leaves
 	// the block whole.
 	check(rgfxWindowWriteBackPart(0x5000, 0x8000, 0x6000) == 0x8000 &&
@@ -158,7 +135,6 @@ int main()
 	      "the write-back part of a block is a span");
 	// And every caller of mapSpan and unmapSpan passes a span's length.
 	spansRounded("src/RgfxAcceleratorContexts.cpp");
-	spansRounded("src/RgfxAcceleratorSurfaces.cpp");
 
 	std::printf("arm64_region_test: %d checks passed\n", checks);
 	return 0;

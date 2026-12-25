@@ -1,7 +1,14 @@
+use std::time::Duration;
+
 use reims_vgpu_video::vaapi::ImportWrite;
+use reims_vgpu_vulkan::core::platform::device::GpuDevice as _;
+use reims_vgpu_vulkan::core::sync::Mutex;
 use reims_vgpu_vulkan::core::testkit::impls::device::DMA_BUF_BUFFER;
 use reims_vgpu_vulkan::core::testkit::{FakePlatform, Step};
 
+use super::super::super::gather::gather_pipeline;
+use super::super::super::video_pass::STORAGE_PRIVATE;
+use super::super::{CacheMemory, CacheOf};
 use super::*;
 
 /// iHD's answer of NV12 (docs/video/bugs.md U26): rows of whole alignments of 64 bytes alone.
@@ -20,7 +27,7 @@ fn route_on(
     platform: &Arc<FakePlatform>,
     xyuv: Result<ImportWrite, String>,
 ) -> Result<XyuvGathers<FakePlatform>, String> {
-    let pipeline = Arc::new(GatherPipeline::<FakePlatform>::new(&platform.device()));
+    let pipeline = gather_pipeline::<FakePlatform>(&platform.device());
     route(
         &answers(xyuv),
         &pipeline,
@@ -46,7 +53,7 @@ fn the_route_is_the_import_check_s_xyuv_answer() {
         "the driver's video processing writes no XYUV import right: a wrong byte"
     );
     let unanswered = ImportWrites::of_answers(Ok(WHOLE_ROWS), Ok(WHOLE_ROWS));
-    let pipeline = Arc::new(GatherPipeline::<FakePlatform>::new(&platform.device()));
+    let pipeline = gather_pipeline::<FakePlatform>(&platform.device());
     let runtime = crate::video::runtime::PlatformRuntime::of(&platform);
     assert!(route(&unanswered, &pipeline, &runtime).is_err());
 }
@@ -55,7 +62,7 @@ fn the_route_is_the_import_check_s_xyuv_answer() {
 #[test]
 fn a_route_makes_nothing_before_its_first_picture() {
     let platform = Arc::new(FakePlatform::new());
-    let pipeline = Arc::new(GatherPipeline::<FakePlatform>::new(&platform.device()));
+    let pipeline = gather_pipeline::<FakePlatform>(&platform.device());
     let runtime = crate::video::runtime::PlatformRuntime::of(&platform);
     let mark = platform.call_log().mark();
     let gathers = route(&answers(Ok(WHOLE_ROWS)), &pipeline, &runtime).expect("a route");
@@ -105,11 +112,11 @@ fn a_scratch_the_device_refuses_ends_the_route() {
     platform.script().push(DMA_BUF_BUFFER, Step::Nil);
     let mut gathers = route_on(&platform, Ok(WHOLE_ROWS)).expect("a route");
     let why = gathers.scratch_for((640, 360)).expect_err("no scratch");
-    assert_eq!(why, "the device makes no scratch of a dma-buf");
+    assert_eq!(why, "the device makes no exportable buffer");
     assert!(gathers.scratch.is_none());
     assert_eq!(
         gathers.end(why),
-        Gathered::Ended("the device makes no scratch of a dma-buf".to_owned())
+        Gathered::Ended("the device makes no exportable buffer".to_owned())
     );
     assert!(!gathers.takes_pictures());
 }
@@ -170,14 +177,10 @@ fn a_4_4_4_picture_written_by_the_gpu_is_the_cpus_split() {
     use super::super::tests::{UNTOUCHED, each_picture, plane_rows, usize_of, va_streams};
 
     let most = std::env::var("RVG_XYUV_PICTURES").map_or(30, |n| n.parse().expect("a count"));
-    let counted = || {
-        (reims_vgpu_vulkan::answer::counted_kinds().into_iter())
-            .find(|&(code, _)| code == super::super::super::gather::GATHERED_CODE)
-            .map_or(0, |(_, n)| n)
-    };
+    let counted = || crate::platform::counted(super::super::super::gather::GATHERED_CODE);
     let streams = va_streams();
     let platform = crate::rt_test_end::platform();
-    crate::entry::run(|_| {
+    crate::entry::run(|| {
         let device = platform.system_default_device().expect("an rt device");
         crate::graphics::video_choice::tested_gpu::check_rt(
             &device,
@@ -195,7 +198,7 @@ fn a_4_4_4_picture_written_by_the_gpu_is_the_cpus_split() {
             checked.p010(),
             checked.xyuv()
         );
-        let pipeline = Arc::new(GatherPipeline::<RtPlatform>::new(&device));
+        let pipeline = gather_pipeline::<RtPlatform>(&device);
         let mut gathers = match route(&checked, &pipeline, &runtime) {
             Ok(gathers) => gathers,
             Err(why) => {
@@ -218,8 +221,8 @@ fn a_4_4_4_picture_written_by_the_gpu_is_the_cpus_split() {
             let luma_at = 32;
             let chroma_at = (luma_at + luma_pitch * height).next_multiple_of(64);
             let len = chroma_at + chroma_pitch * height;
-            let surface = (device.new_buffer_of_length(OnFault::Return, len, 0))
-                .expect("no raise")
+            let surface = device
+                .new_buffer_of_length(len, 0)
                 .expect("a Shared buffer for the surface");
             // SAFETY: the surface's `len` bytes, Shared, which nothing else writes before the
             // route's pass, and which the pass has finished writing when they are read.
@@ -322,8 +325,7 @@ fn a_4_4_4_picture_written_by_the_gpu_is_the_cpus_split() {
 /// buffer the device's, its memory's descriptor `/dev/null`'s.
 fn stand_in_scratch(platform: &FakePlatform) -> Scratch<FakePlatform> {
     let buffer = (platform.device())
-        .new_buffer_of_length(OnFault::Return, 256 * 2, STORAGE_PRIVATE)
-        .expect("no raise")
+        .new_buffer_of_length(256 * 2, STORAGE_PRIVATE)
         .expect("a buffer");
     let file = std::fs::File::open("/dev/null").expect("/dev/null");
     let life = MemoryLife::new();
@@ -346,93 +348,43 @@ fn stand_in_scratch(platform: &FakePlatform) -> Scratch<FakePlatform> {
     }
 }
 
-/// The pictures a process counted under the route's ending ([`ENDED_CODE`]), so far.
-fn ended_count() -> u64 {
-    (reims_vgpu_vulkan::answer::counted_kinds().into_iter())
-        .find(|&(code, _)| code == ENDED_CODE)
-        .map_or(0, |(_, n)| n)
-}
-
-/// The route keeps one scratch out of use at most (module doc): the first whose pass's wait
-/// failed or whose driver's write stalled is kept, the route going on with no scratch; at a
-/// second the route ends, the second scratch kept where it lies, the ending counted
-/// ([`ENDED_CODE`]), and the decoder takes no later 4:4:4 picture by the GPU, as where the
-/// device refused its scratch. Later failures end nothing more and keep nothing more. The
-/// gatherer's own end ends the route at once.
+/// The route's end, at its scratch's refusal or a driver's write that stalled, which may write the
+/// scratch still (module doc), takes no later picture and keeps the scratch where it lies.
 #[test]
-fn a_second_scratch_out_of_use_ends_the_route() {
+fn an_ended_route_takes_no_picture_and_keeps_its_scratch() {
     let platform = Arc::new(FakePlatform::new());
     let mut gathers = route_on(&platform, Ok(WHOLE_ROWS)).expect("a route");
-    let before = ended_count();
     gathers.scratch = Some(stand_in_scratch(&platform));
-    gathers.park("its wait: lost", false);
-    assert!(gathers.scratch.is_none(), "the scratch out of use");
-    assert!(gathers.out_of_use.keeps(), "kept while the decoder lives");
-    assert!(gathers.takes_pictures(), "the route goes on");
-    assert_eq!(ended_count(), before);
-
-    gathers.scratch = Some(stand_in_scratch(&platform));
-    gathers.park("its wait: lost again", false);
-    assert!(
-        gathers.scratch.is_some(),
-        "the second scratch where it lies"
+    assert!(gathers.takes_pictures());
+    assert_eq!(
+        gathers.end("a stalled write".to_owned()),
+        Gathered::Ended("a stalled write".to_owned())
     );
-    assert!(gathers.out_of_use.keeps(), "one kept");
     assert!(!gathers.takes_pictures(), "the route ended");
-    assert_eq!(gathers.out_of_use.ended(), Some("its wait: lost again"));
-    assert_eq!(ended_count(), before + 1, "the ending counted");
-
-    for _ in 0..3 {
-        gathers.park("its wait: lost later", false);
-        gathers.park("the GPU's passes ended", true);
-    }
-    assert!(gathers.scratch.is_some() && gathers.out_of_use.keeps());
-    assert_eq!(gathers.out_of_use.ended(), Some("its wait: lost again"));
-    assert_eq!(ended_count(), before + 1, "counted once");
-
-    let mut gathers = route_on(&platform, Ok(WHOLE_ROWS)).expect("a route");
-    gathers.scratch = Some(stand_in_scratch(&platform));
-    gathers.park("its wait: the gatherer's second", true);
     assert!(gathers.scratch.is_some(), "the scratch where it lies");
-    assert!(!gathers.out_of_use.keeps());
-    assert!(
-        !gathers.takes_pictures(),
-        "the gatherer's end ends the route"
-    );
-}
-
-/// How the GPU tests below fail a picture's pass: not, at its wait, once the pass is done, as a
-/// lost device's wait fails, the pass perhaps still running (`Gatherer::fail_next_wait`), or as
-/// a pass that ended in an error, its wait returning (`Gatherer::fail_next_pass`).
-#[derive(Clone, Copy, Debug)]
-enum Fail {
-    Not,
-    Wait,
-    Pass,
 }
 
 /// What a picture offered to the route came to, as the GPU tests below read it: its stream and
-/// access unit, its answer, the route's scratch after it (its memory's address), whether a
-/// scratch was kept out of use, and whether the route took pictures still.
+/// access unit, its answer, the route's scratch after it (its memory's address), and whether the
+/// route took pictures still.
 #[derive(Debug)]
 struct Offered {
     at: String,
     gathered: Gathered,
     scratch: Option<usize>,
-    keeps: bool,
     takes: bool,
 }
 
 /// Offers a route on the rt device's GPU the first `fails.len()` XYUV pictures of the HEVC 4:4:4
 /// streams in `RVG_VA_STREAMS`'s directories, each into a '444v' surface laid out as the test
-/// above lays it out, its pass failed as `fails` says; answers what each came to, and the
-/// route's endings counted ([`ENDED_CODE`]) meanwhile. A picture the route declines before any
+/// above lays it out, its pass failed once it is done where `fails` says
+/// (`Gatherer::fail_next_pass`); answers what each came to. A picture the route declines before any
 /// pass, for its layout (a declined answer other than the route's end: iHD's video processing
 /// writes whole rows of 64 bytes alone, so it declines a 1366-wide 4:4:4 picture's rows of 5464
 /// bytes), is said and left out, uncounted, and a failure armed for it waits for the next pass:
 /// a failure is armed only where none waits, as `Gatherer`'s are counted. `None` where the
 /// import check refused XYUV: no route, which it says.
-fn offer_4_4_4(fails: &[Fail]) -> Option<(Vec<Offered>, u64)> {
+fn offer_4_4_4(fails: &[bool]) -> Option<Vec<Offered>> {
     use reims_vgpu_video::vaapi::Display;
     use reims_vgpu_vulkan::RtPlatform;
 
@@ -440,7 +392,7 @@ fn offer_4_4_4(fails: &[Fail]) -> Option<(Vec<Offered>, u64)> {
 
     let streams = va_streams();
     let platform = crate::rt_test_end::platform();
-    crate::entry::run(|_| {
+    crate::entry::run(|| {
         let device = platform.system_default_device().expect("an rt device");
         crate::graphics::video_choice::tested_gpu::check_rt(
             &device,
@@ -451,7 +403,7 @@ fn offer_4_4_4(fails: &[Fail]) -> Option<(Vec<Offered>, u64)> {
         let node = node.expect("a render node");
         let runtime = crate::video::runtime::PlatformRuntime::of(&platform);
         let display = Display::open(&node, Arc::clone(&runtime)).expect("a VA display");
-        let pipeline = Arc::new(GatherPipeline::<RtPlatform>::new(&device));
+        let pipeline = gather_pipeline::<RtPlatform>(&device);
         let mut gathers = match route(&display.import_writes(), &pipeline, &runtime) {
             Ok(gathers) => gathers,
             Err(why) => {
@@ -460,7 +412,6 @@ fn offer_4_4_4(fails: &[Fail]) -> Option<(Vec<Offered>, u64)> {
             }
         };
         let writes = GuestWrites::new(&display);
-        let before = ended_count();
         let mut seen: Vec<Offered> = Vec::new();
         let mut armed = false;
         let mut each = |stream: &std::path::Path, id: u64, frame: &Frame| -> bool {
@@ -473,8 +424,8 @@ fn offer_4_4_4(fails: &[Fail]) -> Option<(Vec<Offered>, u64)> {
             let luma_at = 32;
             let chroma_at = (luma_at + luma_pitch * height).next_multiple_of(64);
             let len = chroma_at + chroma_pitch * height;
-            let surface = (device.new_buffer_of_length(OnFault::Return, len, 0))
-                .expect("no raise")
+            let surface = device
+                .new_buffer_of_length(len, 0)
                 .expect("a Shared buffer for the surface");
             // SAFETY: the surface's `len` bytes, Shared, which no GPU work reaches yet.
             unsafe {
@@ -492,10 +443,8 @@ fn offer_4_4_4(fails: &[Fail]) -> Option<(Vec<Offered>, u64)> {
                 plane(chroma_at, chroma_pitch, 2 * width),
             ];
             if !armed {
-                match fails[seen.len()] {
-                    Fail::Not => {}
-                    Fail::Wait => gathers.gatherer.fail_next_wait(),
-                    Fail::Pass => gathers.gatherer.fail_next_pass(),
+                if fails[seen.len()] {
+                    gathers.gatherer.fail_next_pass();
                 }
                 armed = true;
             }
@@ -513,7 +462,6 @@ fn offer_4_4_4(fails: &[Fail]) -> Option<(Vec<Offered>, u64)> {
                 at,
                 gathered,
                 scratch: (gathers.scratch.as_ref()).map(|s| Arc::as_ptr(&s.bytes.memory).addr()),
-                keeps: gathers.out_of_use.keeps(),
                 takes: gathers.takes_pictures(),
             });
             true
@@ -524,85 +472,19 @@ fn offer_4_4_4(fails: &[Fail]) -> Option<(Vec<Offered>, u64)> {
         }
         eprintln!("refused: {refused:?}");
         assert_eq!(seen.len(), fails.len(), "{} XYUV pictures", fails.len());
-        Some((seen, ended_count() - before))
+        Some(seen)
     })
 }
 
-/// A 4:4:4 picture whose pass into the surface fails once submitted, its wait failing (on the
-/// rt platform, a lost device; the test fails the wait once the pass is done, the pass perhaps
-/// still running), is answered failed, for the picture to fail with no split of the CPU's, and
-/// its scratch, which the pass read, is kept out of use: the next picture is written by the GPU
-/// through a new one. At a second such pass the route ends: that picture fails as the first did,
-/// the scratch kept out of use stays the one, the second stays where it lies, the ending is
-/// counted ([`ENDED_CODE`]), and the next picture is declined, for the CPU's split, saying why.
-/// Where the import check refused XYUV, the route is none and the test says so.
-#[test]
-#[ignore = "needs a VA-API GPU and HEVC 4:4:4 streams: run on the VA-API host"]
-fn a_picture_whose_wait_fails_fails_and_a_second_ends_the_route() {
-    use Fail::{Not, Wait};
-    let Some((seen, ended)) = offer_4_4_4(&[Not, Wait, Not, Wait, Not]) else {
-        return;
-    };
-    let failed =
-        |n: usize| matches!(&seen[n].gathered, Gathered::Failed(why) if why.contains("its wait"));
-    assert!(
-        matches!(&seen[0].gathered, Gathered::Written),
-        "{:?}",
-        seen[0]
-    );
-    assert!(
-        seen[0].scratch.is_some() && !seen[0].keeps && seen[0].takes,
-        "{:?}",
-        seen[0]
-    );
-    assert!(failed(1), "{:?}", seen[1]);
-    assert!(
-        seen[1].scratch.is_none() && seen[1].keeps && seen[1].takes,
-        "the scratch out of use, kept while the decoder lives: {:?}",
-        seen[1]
-    );
-    assert!(
-        matches!(&seen[2].gathered, Gathered::Written),
-        "{:?}",
-        seen[2]
-    );
-    assert!(
-        seen[2].scratch.is_some() && seen[2].keeps,
-        "a new scratch: {:?}",
-        seen[2]
-    );
-    assert_ne!(
-        seen[2].scratch, seen[0].scratch,
-        "a new scratch: {:?}",
-        seen[2]
-    );
-    assert!(failed(3), "{:?}", seen[3]);
-    assert!(
-        seen[3].scratch == seen[2].scratch && seen[3].keeps && !seen[3].takes,
-        "the route ended, its scratch where it lies, one kept: {:?}",
-        seen[3]
-    );
-    assert!(
-        matches!(&seen[4].gathered, Gathered::Declined(why)
-            if why == "the GPU's writes ended: its wait: a wait the test failed"),
-        "{:?}",
-        seen[4]
-    );
-    assert!(seen[4].scratch == seen[2].scratch && seen[4].keeps && !seen[4].takes);
-    assert_eq!(ended, 1, "the ending counted once");
-}
-
-/// A 4:4:4 picture whose pass into the surface ends in an error once submitted, its wait
-/// returning (the test fails the pass once it is done, as the GPU fails one it is done with), is
-/// answered failed, for the picture to fail with no split of the CPU's, and keeps nothing out of
-/// use: the GPU is done with the pass, and the next picture takes the same scratch. Failures so
-/// in a row keep nothing, and end nothing. Where the import check refused XYUV, the route is
-/// none and the test says so.
+/// A 4:4:4 picture whose pass into the surface ends in an error once submitted (the test fails
+/// the pass once it is done) is answered failed, for the picture to fail with no split of the
+/// CPU's: the GPU is done with the pass, and the next picture takes the same scratch. Failures so
+/// in a row end nothing. Where the import check refused XYUV, the route is none and the test says
+/// so.
 #[test]
 #[ignore = "needs a VA-API GPU and HEVC 4:4:4 streams: run on the VA-API host"]
 fn a_picture_whose_pass_ends_in_an_error_fails_and_its_scratch_is_taken_again() {
-    use Fail::{Not, Pass};
-    let Some((seen, ended)) = offer_4_4_4(&[Not, Pass, Pass, Not]) else {
+    let Some(seen) = offer_4_4_4(&[false, true, true, false]) else {
         return;
     };
     assert!(
@@ -619,8 +501,8 @@ fn a_picture_whose_pass_ends_in_an_error_fails_and_its_scratch_is_taken_again() 
             "{picture:?}"
         );
         assert!(
-            picture.scratch == scratch && !picture.keeps && picture.takes,
-            "the same scratch, nothing kept, the route going on: {picture:?}"
+            picture.scratch == scratch && picture.takes,
+            "the same scratch, the route going on: {picture:?}"
         );
     }
     assert!(
@@ -628,39 +510,5 @@ fn a_picture_whose_pass_ends_in_an_error_fails_and_its_scratch_is_taken_again() 
         "{:?}",
         seen[3]
     );
-    assert!(
-        seen[3].scratch == scratch && !seen[3].keeps && seen[3].takes,
-        "{:?}",
-        seen[3]
-    );
-    assert_eq!(ended, 0, "nothing ended");
-}
-
-/// Each decoder whose XYUV route ends is counted ([`ENDED_CODE`]), and the first of each kind of
-/// why is logged at WARN, the rest at debug (docs/conventions.md): two whys of two kinds twice
-/// each make two lines.
-#[test]
-fn each_end_of_the_route_is_counted_and_logged_once_a_kind() {
-    use reims_vgpu_vulkan::core::logging;
-    use reims_vgpu_vulkan::core::sync::Mutex;
-    use std::sync::Arc;
-
-    let lines = Arc::new(Mutex::new(Vec::new()));
-    let seen = Arc::clone(&lines);
-    assert!(logging::set_hook(
-        log::LevelFilter::Warn,
-        Box::new(move |_, _, message| seen.lock().push(message.to_owned())),
-    ));
-    let before = crate::platform::counted(ENDED_CODE);
-    for _ in 0..2 {
-        route_ended("its wait failed: the device was lost");
-        route_ended("the driver's write into the scratch stalled");
-    }
-    logging::clear_hook();
-    assert_eq!(crate::platform::counted(ENDED_CODE) - before, 4);
-    let lines = lines.lock().clone();
-    let said = (lines.iter())
-        .filter(|line| line.contains("a second 4:4:4 picture whose write may run still"))
-        .count();
-    assert_eq!(said, 2, "{lines:?}");
+    assert!(seen[3].scratch == scratch && seen[3].takes, "{:?}", seen[3]);
 }

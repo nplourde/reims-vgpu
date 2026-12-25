@@ -1,4 +1,4 @@
-//! The replay stream's bytes, format version 2 (metal2vulkan's `replay-v2-spec.md`): its header,
+//! The replay stream's bytes, format version 2: its header,
 //! its three record kinds (a name, a blob, a call) and the values a call carries, written by
 //! [`Stream`] and read back by [`read`].
 //!
@@ -34,12 +34,11 @@
 //! a blob where long, as a copied buffer's `contents` are.
 //!
 //! The commands the CPU encodes into an indirect command buffer are call records on the buffer,
-//! `indirectRenderCommandAtIndex:` or `indirectComputeCommandAtIndex:`, whose arguments are
-//! `[index, commands]` (the spec's section 8): the command's index, and a list of the commands
-//! sent to it, in order, each a map of one pair whose name is the command's selector
-//! (`MTLIndirectRenderCommand`'s or `MTLIndirectComputeCommand`'s) and whose value is the list of
-//! its arguments, as an encoder's command of that selector carries them: objects by their ids
-//! (nil for none), sizes and regions as maps, a command of no arguments an empty list.
+//! `indirectRenderCommandAtIndex:`, whose arguments are `[index, commands]` (the spec's section
+//! 8): the command's index, and a list of the commands sent to it, in order, each a map of one
+//! pair whose name is the command's selector (`MTLIndirectRenderCommand`'s) and whose value is
+//! the list of its arguments, as an encoder's command of that selector carries them: objects by
+//! their ids (nil for none), a command of no arguments an empty list.
 //!
 //! A texture of the recording platform's own (the window's cursor glyph), which takes no
 //! resource ID and no range of Metal's space, is a `newTextureWithDescriptor:` on the device as
@@ -280,11 +279,6 @@ impl Stream {
         payload.extend_from_slice(data);
         Self::record(&mut self.out, KIND_BLOB, &payload);
         true
-    }
-
-    /// Whether the stream wrote the blob of `hash` already.
-    pub fn holds_blob(&self, hash: &Hash) -> bool {
-        self.blobs.contains(hash)
     }
 
     /// Writes `call` as a call record, after the name records its names need; the record's

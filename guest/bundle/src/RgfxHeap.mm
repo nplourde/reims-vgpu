@@ -7,7 +7,6 @@
 #import "RgfxBuffer.h"
 #import "RgfxInterop.h"
 #import "RgfxMetalPrivate.h"
-#import "RgfxProtectionAsks.h"
 #import "RgfxTexture.h"
 #import "RgfxUnsupported.h"
 
@@ -71,7 +70,7 @@ MTLSizeAndAlign rgfxHeapTextureSizeAndAlign(RgfxSerializer *serializer,
 	MTLHeapType _type;
 	void (^_deallocator)(void); // gives a Shared heap's region or pool block back
 	uint64_t _gpuAddress;       // the GPU address its create picked, given back after its destroy
-	BOOL _hostAddress;          // its address is the host's for its pool block: none to give back
+	BOOL _hostAddress;          // its address is the host's, not a pick: none to give back
 	uint8_t *_contents;         // a Shared heap's bytes, its region or pool block's; null for any other
 	// An Automatic heap's placements, under _rangesLock; null for a heap of another type.
 	std::unique_ptr<RgfxHeapRanges> _ranges;
@@ -80,10 +79,7 @@ MTLSizeAndAlign rgfxHeapTextureSizeAndAlign(RgfxSerializer *serializer,
 }
 
 // Its trace id (RgfxInterop.h), taken as it was made.
-- (uint64_t)globalTraceObjectID
-{
-	return _traceId;
-}
+RGFX_ANSWERS(uint64_t, globalTraceObjectID, _traceId)
 
 // The host drops the heap as the app lets it go, after any command buffer that names it (each
 // keeps it while it runs), and only then is a Shared heap's block given back. The resources placed in the heap keep it alive
@@ -116,15 +112,17 @@ MTLSizeAndAlign rgfxHeapTextureSizeAndAlign(RgfxSerializer *serializer,
 	                           static_cast<uint32_t>(descriptor.resourceOptions),
 	                           static_cast<int32_t>(descriptor.type));
 	if (created.obj_id == 0) {
-		return nil; // no GPU address left for it
+		return nil; // no GPU address left for it, or the host has no memory for it
 	}
 	if (serializer->refused(created))
 		return nil; // the device never got it
 	RgfxHeap *heap = [[RgfxHeap alloc] initWithObjId:created.obj_id
 	                                          device:device
 	                                      serializer:serializer];
-	if (heap)
+	if (heap) {
 		heap->_traceId = RgfxNextTraceObjectId();
+		heap->_hostAddress = created.sharesAddress;
+	}
 	[heap rgfxTakeDescriptor:descriptor gpuAddress:created.gpu_address];
 	return heap;
 }
@@ -136,8 +134,7 @@ MTLSizeAndAlign rgfxHeapTextureSizeAndAlign(RgfxSerializer *serializer,
                                      device:(id<MTLDevice>)device
                                  serializer:(RgfxSerializer *)serializer
 {
-	// A diagnostic of an ask for protection options; the make answers as without them.
-	rgfxNoteProtectionAsk(RgfxProtectionMake::heap, descriptor);
+	rgfxNoteProtectionAsk(descriptor);
 	// The x86 Macs' heap descriptor validation ends the process at a Shared heap (oracle_bundle
 	// heapbuffers, AMD 5300M and Intel 630, macOS 26.7.1), sending nothing; an Apple GPU makes
 	// one (oracle_bundle Apple heap.shared, 11-13).
@@ -198,7 +195,7 @@ MTLSizeAndAlign rgfxHeapTextureSizeAndAlign(RgfxSerializer *serializer,
 	if (size > RgfxPoolSlabSource::kTakeMax)
 		return nil;
 	RgfxSlabSource::Memory memory;
-	if (!pool->take((size + unit - 1) & ~(unit - 1), true, &memory))
+	if (!pool->take((size + unit - 1) & ~(unit - 1), &memory))
 		return nil;
 	const uint32_t options = static_cast<uint32_t>(descriptor.resourceOptions);
 	const int32_t type = static_cast<int32_t>(descriptor.type);
@@ -276,36 +273,20 @@ MTLSizeAndAlign rgfxHeapTextureSizeAndAlign(RgfxSerializer *serializer,
 
 // --- MTLHeap shape (from the stored descriptor) ------------------------------
 
-- (NSUInteger)size
-{
-	return static_cast<NSUInteger>(_size);
-}
-
-- (MTLHeapType)type
-{
-	return _type;
-}
+RGFX_ANSWERS(NSUInteger, size, static_cast<NSUInteger>(_size))
+RGFX_ANSWERS(MTLHeapType, type, _type)
 
 // The heap's options, its hazard tracking resolved as Metal's are: a Default mode is Untracked, as
 // Metal documents and answers (measured on the M3 Max under macOS 27: 0x120 for a Private heap of
 // either type, 0x100 for a Shared one, 0x200 for a Shared one made Tracked). Its unfiltered options
 // are the same.
-- (MTLResourceOptions)resourceOptions
-{
-	return RgfxResolveHazardTracking(_options, MTLResourceHazardTrackingModeUntracked);
-}
-
-- (MTLResourceOptions)unfilteredResourceOptions
-{
-	return self.resourceOptions;
-}
+RGFX_ANSWERS(MTLResourceOptions, resourceOptions,
+             RgfxResolveHazardTracking(_options, MTLResourceHazardTrackingModeUntracked))
+RGFX_ANSWERS(MTLResourceOptions, unfilteredResourceOptions, self.resourceOptions)
 
 // The heap's base: a resource placed at offset 0 lies there, as in Metal's (measured on the M3 Max
 // under macOS 27, a Placement and an Automatic heap alike).
-- (uint64_t)gpuAddress
-{
-	return _gpuAddress;
-}
+RGFX_ANSWERS(uint64_t, gpuAddress, _gpuAddress)
 
 - (MTLStorageMode)storageMode
 {
@@ -338,15 +319,8 @@ MTLSizeAndAlign rgfxHeapTextureSizeAndAlign(RgfxSerializer *serializer,
 	return static_cast<NSUInteger>(_ranges->used());
 }
 
-- (void *)rgfxContents
-{
-	return _contents;
-}
-
-- (NSUInteger)currentAllocatedSize
-{
-	return static_cast<NSUInteger>(_size);
-}
+RGFX_ANSWERS(void *, rgfxContents, _contents)
+RGFX_ANSWERS(NSUInteger, currentAllocatedSize, static_cast<NSUInteger>(_size))
 
 - (NSUInteger)maxAvailableSizeWithAlignment:(NSUInteger)alignment
 {
@@ -391,6 +365,9 @@ MTLSizeAndAlign rgfxHeapTextureSizeAndAlign(RgfxSerializer *serializer,
 // takes none of the heap: it is made at any offset, past the heap's end too, and answers a
 // heapOffset of 0, as the M3 Max under macOS 27.0.1 answers (metal2vulkan's probe
 // memoryless_load_heap.m, heap-place); the host makes it at any offset.
+//
+// A buffer of no bytes is nil too, sending nothing, as an Automatic heap's and the device's are:
+// the host refuses it.
 
 // Whether `size` bytes at `offset` run past a heap of `heapSize` bytes, noted as a nil of
 // `creator`'s where they do.
@@ -412,6 +389,10 @@ static bool rgfxPlacedPastHeap(const char *creator, uint64_t offset, uint64_t si
                               offset:(NSUInteger)offset
 {
 	if (_type != MTLHeapTypePlacement) {
+		return nil;
+	}
+	if (length == 0) {
+		rgfxNoteNil("MTLHeap newBufferWithLength:options:offset:", "no bytes", "0 bytes");
 		return nil;
 	}
 	if (rgfxPlacedPastHeap("MTLHeap newBufferWithLength:options:offset:", offset, length, _size))
@@ -466,8 +447,7 @@ static bool rgfxPlacedPastHeap(const char *creator, uint64_t offset, uint64_t si
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
                                     offset:(NSUInteger)offset
 {
-	// A diagnostic of an ask for protection options; the make answers as without them.
-	rgfxNoteProtectionAsk(RgfxProtectionMake::texture, descriptor);
+	rgfxNoteProtectionAsk(descriptor);
 	if (_type != MTLHeapTypePlacement) {
 		return nil;
 	}
@@ -569,8 +549,7 @@ static bool rgfxPlacedPastHeap(const char *creator, uint64_t offset, uint64_t si
 
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
 {
-	// A diagnostic of an ask for protection options; the make answers as without them.
-	rgfxNoteProtectionAsk(RgfxProtectionMake::texture, descriptor);
+	rgfxNoteProtectionAsk(descriptor);
 	RgfxSerializer *ser = [self serializer];
 	if (ser == nullptr || descriptor == nil || _ranges == nullptr) {
 		return nil;
@@ -611,19 +590,13 @@ static bool rgfxPlacedPastHeap(const char *creator, uint64_t offset, uint64_t si
 // --- MTLAllocation -------------------------------------------------------------------
 
 // The bytes the heap takes: its size, all of it reserved at its create.
-- (NSUInteger)allocatedSize
-{
-	return static_cast<NSUInteger>(_size);
-}
+RGFX_ANSWERS(NSUInteger, allocatedSize, static_cast<NSUInteger>(_size))
 
 // --- MTLHeapSPI ----------------------------------------------------------------------
 
 // The heap's memory pool: 0, as Metal's base heap answers, which neither x86 Mac's heap overrides
 // (measured on the AMD 5300M and the Intel 630, %spi-answers).
-- (uint64_t)memoryPoolId
-{
-	return 0;
-}
+RGFX_ANSWERS(uint64_t, memoryPoolId, 0)
 
 // Metal's base heap raises an unrecognized selector here, sending itself
 // doesNotRecognizeSelector:, and neither x86 Mac's heap overrides it.

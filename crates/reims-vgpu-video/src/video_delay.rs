@@ -11,9 +11,8 @@
 //! alone.
 //!
 //! Only test builds and the `testkit` feature have them. Every other build gets [`at`] as an
-//! empty inline function whose [`Delay`] holds nothing: no lock, atomic or environment read, and
-//! no code of this module's own (`cargo xtask hooks` checks that a default build of the crate
-//! has none of its symbols).
+//! empty inline function whose [`Delay`] holds nothing: no lock, atomic or environment read. `cargo
+//! xtask check` holds the feature to dev-dependencies, so no product build has them.
 
 #[cfg(not(any(test, feature = "testkit")))]
 pub use off::{Delay, at};
@@ -41,6 +40,11 @@ pub enum Point {
     /// `Lingering` asks of the work kept past its deadline alike, as a device that is that slow
     /// answers.
     WriteWait,
+    /// The wait for the hardware's encode of a picture: NVENC's lock of its bitstream buffer, and
+    /// VA-API's sync of its coded buffer. The encode is answered done only once the delay has
+    /// passed since the wait began, by the arm's own wait and to the work kept past its deadline
+    /// alike.
+    EncodeWait,
     /// Before a decoder session emits a picture's answer (`Demt`, a tile's `TDem`): the session's
     /// thread waits the delay out, as a slow host thread would.
     Answer,
@@ -51,9 +55,10 @@ pub enum Point {
 
 impl Point {
     /// Every point, in their order.
-    pub const ALL: [Point; 4] = [
+    pub const ALL: [Point; 5] = [
         Point::DecodeWait,
         Point::WriteWait,
+        Point::EncodeWait,
         Point::Answer,
         Point::Rels,
     ];
@@ -63,6 +68,7 @@ impl Point {
         match self {
             Point::DecodeWait => "decode-wait",
             Point::WriteWait => "write-wait",
+            Point::EncodeWait => "encode-wait",
             Point::Answer => "answer",
             Point::Rels => "rels",
         }
@@ -77,6 +83,8 @@ mod off {
     /// No delay.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct Delay;
+
+    const _: () = assert!(size_of::<Delay>() == 0);
 
     impl Delay {
         /// No delay.

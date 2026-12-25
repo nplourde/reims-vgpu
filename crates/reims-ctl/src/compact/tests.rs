@@ -8,12 +8,23 @@ thread_local! {
     pub(super) static FAIL: Cell<Option<Step>> = const { Cell::new(None) };
     /// A stand-in for the file system's count of a file's unshared bytes ([`private_bytes`]).
     pub(super) static PRIVATE: Cell<Option<Unshared>> = const { Cell::new(None) };
+    /// The file system a test's disk is on ([`file_system_of`]): one that makes no clones, unless
+    /// the test names another.
+    pub(super) static FILE_SYSTEM: Cell<&'static str> = const { Cell::new("NTFS") };
     /// How many times [`PRIVATE`]'s stand-in was asked.
     static CALLS: Cell<usize> = const { Cell::new(0) };
 }
 
+/// The file system the test names ([`FILE_SYSTEM`]), whatever drive it runs on.
+pub(super) fn file_system_of(_dir: &Path) -> Option<String> {
+    Some(FILE_SYSTEM.with(|f| f.get()).into())
+}
+
 /// What tells a file's unshared bytes, as `crate::os::private_bytes` does.
 pub(super) type Unshared = fn(&Path) -> Option<u64>;
+
+/// What a compaction tells once qemu-img wrote the whole copy.
+const WHOLE: &str = "compacting its disk: 100% (Ctrl-C starts the VM now)";
 
 const MIB: usize = 1 << 20;
 const GIB: u64 = 1 << 30;
@@ -31,11 +42,14 @@ fn qi(img: &Path, line: &str, paths: &[&Path]) {
     run_qemu_img(img, &args);
 }
 
-/// Writes `fill` over the whole of the 8 MiB qcow2 disk `disk`, through qemu-img.
+/// Writes `fill` over the whole of the 8 MiB qcow2 disk `disk`, through qemu-img, which syncs it as
+/// a VM's QEMU does as it ends. `convert` does not unless told to, and ReFS then told fewer bytes on
+/// disk than the disk takes (measured).
 fn write(img: &Path, disk: &Path, fill: u8) {
     let src = disk.with_extension(format!("fill-{fill}"));
     std::fs::write(&src, vec![fill; 8 * MIB]).unwrap();
-    qi(img, "convert -n -f raw -O qcow2 @ @", &[&src, disk]);
+    let convert = "convert -n -t writeback -f raw -O qcow2 @ @";
+    qi(img, convert, &[&src, disk]);
     std::fs::remove_file(src).unwrap();
 }
 
@@ -81,11 +95,21 @@ fn vm_with_freed_clusters(env: &Env, img: &Path, compat: &str, keep: bool) -> Vm
     vm
 }
 
-/// [`compact`] of `vm`'s disk, not stopped, and what it told.
+/// What ends a test's own compaction, given up from the start on where `not_now`, and stopped
+/// where `stop`.
+pub(super) fn until(not_now: bool, stop: bool) -> Until {
+    let flag = |set| &*Box::leak(Box::new(AtomicBool::new(set)));
+    Until {
+        not_now: flag(not_now),
+        stop: flag(stop),
+    }
+}
+
+/// [`compact`] of `vm`'s disk, not ended early, and what it told.
 fn compacting(vm: &Vm) -> (Result<bool>, Vec<String>) {
     let mut said = Vec::new();
-    let go = AtomicBool::new(false);
-    let r = compact(vm, &mut |s| said.push(s.to_string()), &go);
+    let until = until(false, false);
+    let r = compact(vm, &mut |s| said.push(s.to_string()), &until);
     (r, said)
 }
 
@@ -365,15 +389,17 @@ fn a_compaction_gives_space_back_and_keeps_the_disk_as_it_reads() {
         let i = answer(&img, &["info", "--output=json"], &disk).unwrap();
         assert_eq!(i["format-specific"]["data"]["compat"], compat);
         assert_eq!(i["cluster-size"], 65536);
-        assert!(!copy_of(&disk).exists());
+        assert!(left_copies(&disk).is_empty());
         told(&said, "compacting its disk, which takes ");
-        // The start says it goes on once the copy is done.
+        // The start says it goes on once the copy is done, and how to have it at once, which each
+        // line that tells how far the copy is says too.
         let first = said
             .iter()
             .find(|s| s.starts_with("compacting its disk, which takes "));
-        let then = ", into a copy beside it; the VM starts once it is done";
+        let then = ", into a copy beside it; the VM starts once it is done. Ctrl-C starts the VM \
+                    now, on its disk as it is";
         assert!(first.is_some_and(|s| s.ends_with(then)), "{said:?}");
-        told(&said, "compacting its disk: ");
+        told(&said, WHOLE);
         told(&said, "compacted its disk in ");
         // Compacted, it is left alone, saying nothing.
         let (again, said) = compacting(&vm);
@@ -390,7 +416,7 @@ fn a_failed_compaction_leaves_the_disk_byte_identical_and_no_copy() {
     let Some(img) = qemu_img_for(&env, "a_failed_compaction_leaves") else {
         return;
     };
-    for step in [Step::Converted, Step::Synced, Step::Renaming] {
+    for step in [Step::Converted, Step::Renaming] {
         let vm = vm_with_freed_clusters(&env, &img, "1.1", false);
         let disk = vm.disk();
         let file = std::fs::read(&disk).unwrap();
@@ -400,7 +426,7 @@ fn a_failed_compaction_leaves_the_disk_byte_identical_and_no_copy() {
         assert!(!compacted.unwrap(), "{step:?}");
         let now = std::fs::read(&disk).unwrap();
         assert!(now == file, "{step:?}: the disk changed");
-        assert!(!copy_of(&disk).exists(), "{step:?}: a copy is left");
+        assert!(left_copies(&disk).is_empty(), "{step:?}: a copy is left");
         assert_eq!(
             said.last().unwrap(),
             "its disk was not compacted (failed here, as the test asked); it starts on its disk \
@@ -410,9 +436,51 @@ fn a_failed_compaction_leaves_the_disk_byte_identical_and_no_copy() {
     }
 }
 
-/// A compaction stopped (Ctrl-C, SIGTERM, the interface quitting), before qemu-img starts or
-/// once it has written the whole copy, leaves the disk's file byte for byte as it was and no copy
-/// beside it, and stops the start.
+/// A compaction given up (the first Ctrl-C), before qemu-img starts or once it has written the
+/// whole copy, leaves the disk's file byte for byte as it was and no copy beside it, says so, and
+/// the start goes on.
+#[test]
+fn a_compaction_given_up_starts_on_the_disk_as_it_was() {
+    let env = Env::new("compact-not-now");
+    let Some(img) = qemu_img_for(&env, "a_compaction_given_up") else {
+        return;
+    };
+    for at_once in [true, false] {
+        let vm = vm_with_freed_clusters(&env, &img, "1.1", false);
+        let disk = vm.disk();
+        let file = std::fs::read(&disk).unwrap();
+        let until = until(at_once, false);
+        let mut said = Vec::new();
+        let mut tell = |s: &str| {
+            if s == WHOLE {
+                // As the Ctrl-C itself does.
+                assert!(crate::os::take_first_interrupt());
+            }
+            said.push(s.to_string());
+        };
+        assert!(!compact(&vm, &mut tell, &until).unwrap());
+        if cfg!(windows) && at_once {
+            // So early a Ctrl-C ends the step before it there, which tells what it gave back
+            // itself (`holes::free`).
+            assert!(said.is_empty(), "{said:?}");
+        } else {
+            assert_eq!(
+                said.last().unwrap(),
+                "its disk was not compacted, as you chose; it starts on its disk as it was"
+            );
+        }
+        assert!(!until.stop.load(Ordering::SeqCst));
+        // Done with, it leaves the next Ctrl-C alone.
+        assert!(!crate::os::take_first_interrupt());
+        let now = std::fs::read(&disk).unwrap();
+        assert!(now == file, "{said:?}: the disk changed");
+        assert!(left_copies(&disk).is_empty(), "{said:?}: a copy is left");
+    }
+}
+
+/// A compaction stopped (a second Ctrl-C, SIGTERM, the interface quitting), before qemu-img starts
+/// or once it has written the whole copy, leaves the disk's file byte for byte as it was and no
+/// copy beside it, and stops the start.
 #[test]
 fn a_stopped_compaction_leaves_the_disk_byte_identical_and_no_copy() {
     let env = Env::new("compact-stops");
@@ -423,17 +491,17 @@ fn a_stopped_compaction_leaves_the_disk_byte_identical_and_no_copy() {
         let vm = vm_with_freed_clusters(&env, &img, "1.1", false);
         let disk = vm.disk();
         let file = std::fs::read(&disk).unwrap();
-        let cancel = AtomicBool::new(at_once);
+        let until = until(false, at_once);
         let mut said = Vec::new();
         let mut tell = |s: &str| {
             // Stopped as qemu-img tells it has written the whole copy.
-            if s == "compacting its disk: 100%" {
-                cancel.store(true, Ordering::SeqCst);
+            if s == WHOLE {
+                until.stop.store(true, Ordering::SeqCst);
             }
             said.push(s.to_string());
         };
         let stopped =
-            compact(&vm, &mut tell, &cancel).expect_err("a stopped compaction stops the start");
+            compact(&vm, &mut tell, &until).expect_err("a stopped compaction stops the start");
         let s = stopped.downcast_ref::<Stopped>();
         assert!(s.is_some_and(|s| !s.compacted), "{stopped:#}");
         assert_eq!(
@@ -442,8 +510,64 @@ fn a_stopped_compaction_leaves_the_disk_byte_identical_and_no_copy() {
         );
         let now = std::fs::read(&disk).unwrap();
         assert!(now == file, "{said:?}: the disk changed");
-        assert!(!copy_of(&disk).exists(), "{said:?}: a copy is left");
+        assert!(left_copies(&disk).is_empty(), "{said:?}: a copy is left");
     }
+}
+
+/// Two starts that compact one disk at once, as two can where the VM's file system takes no lock
+/// ([`crate::hold`]), leave it whole: the one that finds the disk replaced since it copied it
+/// leaves it as the other made it, and touches no copy but its own. On Unix alone, where a disk
+/// qemu-img still reads can be replaced
+#[cfg(unix)]
+#[test]
+fn a_disk_replaced_while_it_is_compacted_stays_as_it_was_put() {
+    let env = Env::new("compact-two");
+    let Some(img) = qemu_img_for(&env, "a_disk_replaced_while") else {
+        return;
+    };
+    let vm = vm_with_freed_clusters(&env, &img, "1.1", false);
+    let disk = vm.disk();
+    // The other's copy, under way beside it, and its finished one, of the disk's length and times:
+    // written, since a clone would share the disk's bytes, which then has none to give back.
+    let others = vm.dir.join("disk.qcow2.7.compacting");
+    let finished = vm.dir.join("finished");
+    std::fs::write(&finished, std::fs::read(&disk).unwrap()).unwrap();
+    let at = std::fs::metadata(&disk).unwrap().modified().unwrap();
+    let f = std::fs::File::options()
+        .write(true)
+        .open(&finished)
+        .unwrap();
+    f.set_modified(at).unwrap();
+    drop(f);
+    let file = crate::os::file_id(&finished, &std::fs::metadata(&finished).unwrap());
+    let mut said = Vec::new();
+    let (compacted, bytes) = {
+        let mut bytes = Vec::new();
+        let compacted = compact(
+            &vm,
+            &mut |s: &str| {
+                if s == WHOLE && bytes.is_empty() {
+                    std::fs::write(&others, b"half").unwrap();
+                    bytes = std::fs::read(&finished).unwrap();
+                    std::fs::rename(&finished, &disk).unwrap();
+                }
+                said.push(s.to_string());
+            },
+            &until(false, false),
+        );
+        (compacted.unwrap(), bytes)
+    };
+    assert!(!compacted, "{said:?}");
+    assert_eq!(
+        said.last().unwrap(),
+        "its disk was not compacted (the disk changed while it was copied); it starts on its disk \
+         as it was"
+    );
+    assert!(std::fs::read(&disk).unwrap() == bytes);
+    let now = crate::os::file_id(&disk, &std::fs::metadata(&disk).unwrap());
+    assert_eq!(now, file, "the other's disk");
+    assert_eq!(std::fs::read(&others).unwrap(), b"half");
+    assert_eq!(left_copies(&disk), [others]);
 }
 
 /// A copy an earlier start left, as a crash or a power cut leaves it, is removed at the next
@@ -463,12 +587,22 @@ fn a_start_removes_an_unfinished_compaction() {
     qi(&img, "create -q -f qcow2 @ 8M", &[&disk]);
     write(&img, &disk, b'a');
     let file = std::fs::read(&disk).unwrap();
-    std::fs::write(copy_of(&disk), vec![b'x'; MIB]).unwrap();
+    // One of a reims-ctl that gave each the same name, one of another process's; and two files
+    // of the user's, which stay.
+    for left in ["disk.qcow2.compacting", "disk.qcow2.7.compacting"] {
+        std::fs::write(vm.dir.join(left), vec![b'x'; MIB]).unwrap();
+    }
+    let mine = ["disk.qcow2.old.compacting", "other.qcow2.compacting"].map(|f| vm.dir.join(f));
+    for f in &mine {
+        std::fs::write(f, b"mine").unwrap();
+    }
     let (compacted, said) = compacting(&vm);
     assert!(!compacted.unwrap());
-    assert!(!copy_of(&disk).exists());
-    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(left_copies(&disk).is_empty());
+    assert!(mine.iter().all(|f| f.exists()));
+    assert_eq!(said.len(), 2, "{said:?}");
     told(&said, "removed disk.qcow2.compacting, an unfinished");
+    told(&said, "removed disk.qcow2.7.compacting, an unfinished");
     assert!(std::fs::read(&disk).unwrap() == file);
 }
 
@@ -490,5 +624,26 @@ fn a_disk_with_snapshots_is_left_as_it_is_saying_why() {
     let reason = ", but it has 2 snapshots, which a compacted copy would not keep";
     assert!(said[0].ends_with(reason), "{said:?}");
     assert!(std::fs::read(&disk).unwrap() == file);
-    assert!(!copy_of(&disk).exists());
+    assert!(left_copies(&disk).is_empty());
+}
+
+/// A disk the rule picks on ReFS, whose clones share bytes that Windows tells of no file, is left
+/// byte for byte as it was, saying why.
+#[test]
+fn a_disk_on_refs_is_left_as_it_is_saying_why() {
+    let env = Env::new("compact-refs");
+    let Some(img) = qemu_img_for(&env, "a_disk_on_refs_is_left") else {
+        return;
+    };
+    let vm = vm_with_freed_clusters(&env, &img, "1.1", false);
+    let disk = vm.disk();
+    let file = std::fs::read(&disk).unwrap();
+    FILE_SYSTEM.with(|f| f.set("ReFS"));
+    let ((compacted, said), _) = faking(|_| None, || compacting(&vm));
+    assert!(!compacted.unwrap());
+    assert_eq!(said.len(), 1, "{said:?}");
+    told(&said, "its disk takes ");
+    assert!(said[0].contains(", but it is on ReFS, where "), "{said:?}");
+    assert!(std::fs::read(&disk).unwrap() == file);
+    assert!(left_copies(&disk).is_empty());
 }

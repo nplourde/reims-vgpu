@@ -9,8 +9,8 @@ use reims_vgpu_video_conformance::md5::Md5;
 
 use super::*;
 use crate::codec::vp9::tests::{
-    FORMAT_STREAMS, PROFILE_0_IVF, PROFILE_0_MD5, PROFILE_2_IVF, PROFILE_2_MD5, RESIZE_IVF,
-    RESIZE_MD5, ivf_frames, resize_size,
+    FORMAT_STREAMS, LAYERS_IVF, LAYERS_MD5, PROFILE_0_IVF, PROFILE_0_MD5, PROFILE_2_IVF,
+    PROFILE_2_MD5, RESIZE_IVF, RESIZE_MD5, ivf_frames, resize_size,
 };
 use crate::core::runtime::Runtime;
 use crate::nvidia::cuda::GpuSelector;
@@ -29,6 +29,7 @@ fn decoded_md5s(
 ) -> (Vec<String>, Bitstreams) {
     let runtime: Arc<dyn Runtime> = Arc::new(GatedRuntime);
     let mut decoder = AnnexBDecoder::new(gpu, AnnexBCodec::Vp9, &runtime);
+    decoder.make_room_for(size(0));
     let mut hashes = Vec::new();
     for (n, sample) in ivf_frames(file).into_iter().enumerate() {
         let picture = (decoder.decode(sample))
@@ -159,7 +160,7 @@ fn libvpx_streams_on_a_kept_larger_decoder_decode_to_libvpx_frames() {
 /// at 10 bits, and each frame, every one held until no surface is free, more of
 /// them than 2, is libvpx's. The streams' second samples, superframes of two
 /// frames, are the ones that kept decoder, reconfigured to the streams' 11
-/// surfaces, did not decode (m3-max-83719).
+/// surfaces, did not decode (job 83719).
 #[test]
 #[ignore = "needs an NVIDIA GPU that decodes VP9 profiles 0 and 2: run on the NVIDIA host"]
 fn libvpx_streams_take_no_kept_decoder_short_of_surfaces() {
@@ -201,6 +202,24 @@ fn a_stream_whose_inter_frames_change_size_decodes_to_libvpx_frames() {
         assert_eq!(got, want, "frame {frame}, {:?}", resize_size(frame));
     }
     assert_eq!(bitstreams.gathered, 0, "every frame sent in place");
+}
+
+/// Each picture of the stream of spatial layers is libvpx's: its largest layer,
+/// which predicts from the smaller ones before it, in the one decoder made for
+/// it at the first and smallest frame, and whose segment maps each start from an
+/// empty one, never from another layer's. All three frames of each sample are sent
+/// in place.
+#[test]
+#[ignore = "needs an NVIDIA GPU that decodes VP9 profile 0: run on the NVIDIA host"]
+fn a_stream_of_spatial_layers_decodes_to_libvpx_frames() {
+    let (got, bitstreams) = decoded_md5s(&gpu(), LAYERS_IVF, |_| (640, 360));
+    let want: Vec<&str> = LAYERS_MD5.lines().collect();
+    assert_eq!(got.len(), want.len(), "frames");
+    for (frame, (got, want)) in got.iter().zip(&want).enumerate() {
+        assert_eq!(got, want, "frame {frame}");
+    }
+    let (in_place, gathered) = (3 * want.len() as u64, 0);
+    assert_eq!(bitstreams, Bitstreams { in_place, gathered });
 }
 
 /// A stream that starts after its key frame misses its references, as a

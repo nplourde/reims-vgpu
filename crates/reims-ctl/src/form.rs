@@ -9,6 +9,7 @@
 //! Ctrl-S submits from anywhere; Esc cancels. While the work a submit started runs (`busy`), the
 //! form shows its step and takes only Esc, which closes it.
 
+use crate::cells;
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -17,6 +18,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 use std::path::{Path, PathBuf};
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Value {
     Text {
         text: String,
@@ -31,15 +33,34 @@ pub enum Value {
     Toggle(bool),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Field {
     pub key: &'static str,
     pub label: String,
     pub help: String,
     pub value: Value,
     pub show_if: Option<(&'static str, Vec<&'static str>)>,
+    /// The number past which a text field says more, and what ([`Field::note`]).
+    pub over: Option<(u32, String)>,
 }
 
 impl Field {
+    /// Whether `o` is this field with the same thing filled in or picked, whatever else it offers.
+    pub fn same(&self, o: &Field) -> bool {
+        self.key == o.key
+            && match (&self.value, &o.value) {
+                (Value::Text { text: a, .. }, Value::Text { text: b, .. }) => a.trim() == b.trim(),
+                (
+                    Value::Choice { options, index },
+                    Value::Choice {
+                        options: o,
+                        index: i,
+                    },
+                ) => options.get(*index).map(|o| &o.0) == o.get(*i).map(|o| &o.0),
+                (a, b) => a == b,
+            }
+    }
+
     pub fn text(key: &'static str, label: &str, value: &str, help: &str) -> Field {
         Field {
             key,
@@ -52,6 +73,7 @@ impl Field {
                 path: false,
             },
             show_if: None,
+            over: None,
         }
     }
 
@@ -80,6 +102,7 @@ impl Field {
             help: help.into(),
             value: Value::Choice { options, index },
             show_if: None,
+            over: None,
         }
     }
 
@@ -90,6 +113,7 @@ impl Field {
             help: help.into(),
             value: Value::Toggle(on),
             show_if: None,
+            over: None,
         }
     }
 
@@ -98,6 +122,21 @@ impl Field {
             *placeholder = p.into();
         }
         self
+    }
+
+    /// Has the field say what `over` holds while its number is above the one there.
+    pub fn over(mut self, over: Option<(u32, String)>) -> Field {
+        self.over = over;
+        self
+    }
+
+    /// What to say of the number that is filled in, which is taken all the same.
+    pub fn note(&self) -> Option<&str> {
+        let Value::Text { text, .. } = &self.value else {
+            return None;
+        };
+        let (most, said) = self.over.as_ref()?;
+        (text.trim().parse::<u32>().ok()? > *most).then_some(said)
     }
 
     /// Shows the field while the field `key` shows with one of `values`, and always in a form
@@ -114,7 +153,10 @@ pub fn opts(list: &[(&str, &str)]) -> Vec<(String, String)> {
         .collect()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Form {
+    /// Another for each form made, by which one is told from the next.
+    pub id: u64,
     pub title: String,
     pub fields: Vec<Field>,
     pub focus: usize,
@@ -135,7 +177,9 @@ pub enum Event {
 
 impl Form {
     pub fn new(title: &str, submit: &str, fields: Vec<Field>) -> Form {
+        static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Form {
+            id: MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             title: title.into(),
             fields,
             focus: 0,
@@ -183,12 +227,16 @@ impl Form {
         self.fields.iter().find(|f| f.key == key)
     }
 
-    /// A text field's value, trimmed; empty when hidden.
+    /// A text field's value, trimmed, and a path field's as `dropped` reads it; empty when
+    /// hidden.
     pub fn text(&self, key: &str) -> String {
         if !self.is_shown(key) {
             return String::new();
         }
         match self.field(key).map(|f| &f.value) {
+            Some(Value::Text {
+                text, path: true, ..
+            }) => dropped(text.trim()),
             Some(Value::Text { text, .. }) => text.trim().to_string(),
             _ => String::new(),
         }
@@ -220,6 +268,46 @@ impl Form {
                 None => 0,
             };
             *options = new;
+        }
+    }
+
+    /// Fills in the text of the field `key`.
+    pub fn set_text(&mut self, key: &str, new: &str) {
+        if let Some(f) = self.fields.iter_mut().find(|f| f.key == key)
+            && let Value::Text { text, cursor, .. } = &mut f.value
+        {
+            *text = new.into();
+            *cursor = new.chars().count();
+        }
+    }
+
+    /// Picks the option `id` of the choice `key`, where it has it, or turns the toggle `key` on
+    /// ("yes") or off.
+    pub fn choose(&mut self, key: &str, id: &str) {
+        match self
+            .fields
+            .iter_mut()
+            .find(|f| f.key == key)
+            .map(|f| &mut f.value)
+        {
+            Some(Value::Choice { options, index }) => {
+                *index = options.iter().position(|o| o.0 == id).unwrap_or(*index);
+            }
+            Some(Value::Toggle(on)) => *on = id == "yes",
+            _ => {}
+        }
+    }
+
+    /// Takes the choices of `new`, this form as it is by now elsewhere, keeping what is picked and
+    /// filled in here, and the helps with them, which can say that a list is still being read.
+    pub fn renew_choices(&mut self, new: &Form) {
+        for f in &new.fields {
+            if let Value::Choice { options, .. } = &f.value {
+                self.set_options(f.key, options.clone());
+            }
+            if let Some(own) = self.fields.iter_mut().find(|o| o.key == f.key) {
+                own.help.clone_from(&f.help);
+            }
         }
     }
 
@@ -357,7 +445,11 @@ impl Form {
     pub fn render(&self, f: &mut Frame, area: Rect) {
         let visible = self.visible();
         let width = area.width.saturating_sub(4).clamp(area.width.min(40), 110);
-        let help = &self.fields[self.focus].help;
+        let focused = &self.fields[self.focus];
+        let help = &match focused.note() {
+            Some(note) => format!("{} {note}", focused.help),
+            None => focused.help.clone(),
+        };
         let help_lines = wrap_count(help, width.saturating_sub(4)) as u16;
         // The running work's step, the error, or what Tab found, above the help, and a blank
         // line.
@@ -437,10 +529,16 @@ impl Form {
                     placeholder,
                     ..
                 } => {
-                    let chars: Vec<char> = text.chars().collect();
                     let w = vw.saturating_sub(1) as usize;
-                    let off = (*cursor).saturating_sub(w);
-                    let shown: String = chars.iter().skip(off).take(w).collect();
+                    let at = text
+                        .char_indices()
+                        .nth(*cursor)
+                        .map_or(text.len(), |(i, _)| i);
+                    // From the first letter that leaves the cursor in the field.
+                    let from = (text.char_indices().map(|(i, _)| i))
+                        .find(|&i| cells::width(&text[i..at]) <= w)
+                        .unwrap_or(at);
+                    let shown = cells::start(&text[from..], w).to_string();
                     let line = if text.is_empty() {
                         Line::from(Span::styled(
                             placeholder.clone(),
@@ -456,7 +554,7 @@ impl Form {
                     };
                     f.render_widget(Paragraph::new(line).style(style), value_area);
                     if focused {
-                        f.set_cursor_position((vx + (*cursor - off) as u16, y));
+                        f.set_cursor_position((vx + cells::width(&text[from..at]) as u16, y));
                     }
                 }
                 Value::Choice { options, index } => {
@@ -497,9 +595,29 @@ impl Form {
 fn wrap_count(s: &str, width: u16) -> usize {
     let w = width.max(10) as usize;
     s.lines()
-        .map(|l| l.chars().count().div_ceil(w).max(1))
+        .map(|l| cells::width(l).div_ceil(w).max(1))
         .sum::<usize>()
         .max(1)
+}
+
+/// The path `typed` names. A terminal types a file dropped on it as a shell is to read it: in
+/// quotes, or on Linux and a Mac with a backslash before a space. So where nothing has the name
+/// typed, it is the one a shell reads there, if that is a file's.
+fn dropped(typed: &str) -> String {
+    let there = |path: &str| crate::paths::expand(path).exists();
+    let read = || -> Option<String> {
+        if cfg!(windows) {
+            return Some(typed.strip_prefix('"')?.strip_suffix('"')?.to_string());
+        }
+        let mut words = shlex::split(typed)?;
+        words.pop().filter(|_| words.is_empty())
+    };
+    if there(typed) {
+        return typed.into();
+    }
+    read()
+        .filter(|path| there(path))
+        .unwrap_or_else(|| typed.into())
 }
 
 /// What Tab finds for a path field's text ([`complete`]).
@@ -843,6 +961,47 @@ mod tests {
             Value::Choice { options, .. } => assert_eq!(options.len(), 2),
             _ => unreachable!(),
         }
+    }
+
+    /// A file dropped on a path field, which a terminal types for a shell, is found; a name that
+    /// has quotes of its own stays as typed, and so does a path to nothing.
+    #[test]
+    fn a_dropped_file_s_path_is_read_as_a_shell_reads_it() {
+        let d = std::env::temp_dir().join(format!("reims-ctl-dropped-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("a b.img"), b"").unwrap();
+        let file = d.join("a b.img").display().to_string();
+        let text = |typed: &str| {
+            Form::new("t", "save", vec![Field::path("iso", "Image", typed, "")]).text("iso")
+        };
+        assert_eq!(text(&file), file);
+        assert_eq!(text(&format!("\"{file}\" ")), file);
+        assert_eq!(text("'/nowhere/a b'"), "'/nowhere/a b'");
+        #[cfg(unix)]
+        {
+            assert_eq!(text(&format!("'{file}'")), file);
+            assert_eq!(text(&file.replace(' ', "\\ ")), file);
+            std::fs::write(d.join("'c'"), b"").unwrap();
+            let quoted = d.join("'c'").display().to_string();
+            assert_eq!(text(&quoted), quoted);
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A text of wide letters shows its end where the cursor is, and the cursor right after it.
+    #[test]
+    fn a_field_shows_the_end_of_wide_letters() {
+        let mut form = Form::new("t", "save", vec![Field::path("iso", "Image", "", "")]);
+        for c in "仮想マシンの複製とその他の画像一覧末".chars() {
+            form.handle_key(KeyCode::Char(c).into());
+        }
+        let backend = ratatui::backend::TestBackend::new(40, 12);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| form.render(f, f.area())).unwrap();
+        let at = terminal.get_cursor_position().unwrap();
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(at.x - 2, at.y)].symbol(), "末");
+        assert_eq!(buffer[(at.x, at.y)].symbol(), " ");
     }
 
     #[test]

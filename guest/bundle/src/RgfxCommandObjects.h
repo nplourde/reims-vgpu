@@ -1,7 +1,7 @@
 /*
  * RgfxCommandObjects: the reims-graphics bundle's command-submission object graph —
  * the command queue, the command buffer, and the render/compute/blit (and parallel
- * render) command encoders — slice 3 of the Metal shell.
+ * render) command encoders.
  *
  * THE OBJECT GRAPH (Metal app -> op stream):
  *   RgfxCommandQueue        vends command buffers; its create routes an
@@ -68,11 +68,13 @@ class RgfxEncoder;
 class RgfxReplyReader;
 class RgfxRegion;
 class RgfxSlabs;
+class RgfxTextureUploads;
 #endif
 
 NS_ASSUME_NONNULL_BEGIN
 
 @class RgfxCmdBuffer;
+@class RgfxEncoderInfo;
 
 // --- the command queue -------------------------------------------------------
 
@@ -125,30 +127,11 @@ NS_ASSUME_NONNULL_BEGIN
 /// Null in a unit test without them: the chunks are then blocks of the region.
 @property(nonatomic, nullable) RgfxSlabs *slabs;
 
-/// Whether the queue's upload chunks are Managed buffers, whose bytes each commit tells the host
-/// (RgfxUploads.h): where the device keeps a GPU copy of a Managed buffer, which it answers
-/// hasUnifiedMemory NO for. Set before the queue's first command buffer; NO by default, Shared
-/// chunks.
+/// Whether the queue's upload chunks are Managed buffers, whose bytes each command buffer names in
+/// its own stream (RGFX_OP_UPLOADS_WRITTEN, RgfxUploads.h): where the device keeps a GPU copy of a
+/// Managed buffer, which it answers hasUnifiedMemory NO for. Set before the queue's first command
+/// buffer; NO by default, Shared chunks.
 @property(nonatomic) BOOL uploadsManaged;
-
-/// Whether its command buffers name the bytes their encoders wrote in its Managed upload chunks
-/// in their own streams (RGFX_OP_UPLOADS_WRITTEN), which the host carries out as it begins each,
-/// where the device's word holds RGFX_FEATURE_UPLOADS_WRITTEN; else each commit tells them with a
-/// didModifyRange: of each chunk, a range message on the control ring (RgfxUploads.h). Meaningful
-/// only with uploadsManaged; NO by default.
-@property(nonatomic) BOOL uploadsWritten;
-
-/// Whether a command buffer of it that commitAndWaitUntilSubmitted commits, or that it commits
-/// once one of its buffers has presented a drawable, asks the host for its submission
-/// (RGFX_OP_SUBMITTED), where the device has RGFX_FEATURE_CB_SUBMITTED: the call then returns at
-/// the host's RGFX_EVT_CB_SUBMITTED, else at the buffer's CB_SCHEDULED. NO by default.
-@property(nonatomic) BOOL asksSubmitted;
-
-/// Whether a thread that waits for a command buffer of it to be scheduled (waitUntilScheduled) asks
-/// the host for the buffer's CB_SCHEDULED (RGFX_CMD_SCHEDULED_ASK on the queue's ring), where the
-/// device's word holds RGFX_FEATURE_SCHEDULED_ASK: the host then posts it at once where the
-/// buffer waits for nothing, not at its platform's submission. NO by default.
-@property(nonatomic) BOOL asksScheduled;
 
 /// Whether the kext granted it RGFX_QUEUE_QUIET_SCHEDULED at its create: a CB_SCHEDULED of its
 /// raises the queue's vector only where its buffer asks for it (RGFX_OP_SCHEDULED_WANTED, written
@@ -202,6 +185,10 @@ NS_ASSUME_NONNULL_BEGIN
 /// each other queue in `order` put on its ring since, and the queue's slot goes as it does.
 /// Once, before its first commit.
 - (void)rgfxJoinCommitOrder:(std::shared_ptr<class RgfxCommitOrder>)order;
+
+/// The queue's buffers run after the process's texture uploads in `uploads`, null for none
+/// (RgfxTextureUploads.hpp). Once, before its first commit.
+- (void)rgfxSetTextureUploads:(std::shared_ptr<RgfxTextureUploads>)uploads;
 #endif
 
 @end
@@ -237,6 +224,23 @@ NS_ASSUME_NONNULL_BEGIN
 - (instancetype)initWithObjId:(uint64_t)objId
                        device:(nullable id<MTLDevice>)device
                    serializer:(nullable RgfxSerializer *)serializer NS_UNAVAILABLE;
+
+#ifdef __cplusplus
+/// Room for `length` bytes in the buffer's own upload chunks, which go back as it completes: the
+/// bytes to write, with the buffer and the offset they lie at. Null where no chunk is had, and
+/// the buffer is then of no more use.
+- (nullable uint8_t *)rgfxStageUpload:(uint64_t)length
+                               buffer:(id<MTLBuffer> _Nullable __strong *_Nonnull)buffer
+                               offset:(uint64_t *_Nonnull)offset;
+
+/// Commits the buffer as an upload into a texture that no call waits for, counted in `uploads`:
+/// its op stream has it signal its end, and the buffers posted from here on name it.
+- (void)rgfxCommitUpload:(RgfxTextureUploads &)uploads;
+#endif
+
+/// Says, before the commit, that the buffer is the copy a getBytes: makes, which writes no
+/// texture: the rows read ahead outlive it (RgfxReadAhead.hpp).
+- (void)rgfxNoteCpuRead;
 
 /// The error options the buffer's descriptor asked for (errorOptions answers them).
 - (void)rgfxSetErrorOptions:(MTLCommandBufferErrorOption)options;
@@ -281,18 +285,46 @@ NS_ASSUME_NONNULL_BEGIN
 - (BOOL)rgfxMakesMeshPipelines;
 @end
 
-/// A device that says whether the kext took RGFX_FEATURE_QUEUE_BARRIER, so that the host carries
-/// out an encoder's barrierAfterQueueStages:beforeStages: as RGFX_OP_QUEUE_BARRIER, and its queues
-/// keep no barrier fences (QUEUE BARRIERS, RgfxCommandObjects.mm).
-@protocol RgfxQueueBarrierDevice
-- (BOOL)rgfxTakesQueueBarriers;
+/// A device that says whether its host draws OpenGL's modes (kRgfxFlagSupportsGLRasterModes), a
+/// strip that never restarts among them.
+@protocol RgfxGLRasterModeDevice
+- (BOOL)rgfxDrawsGLRasterModes;
+@end
+
+/// What the four command encoders share: the stream they write, the command buffer that made them,
+/// and the members every encoder of Metal's has (MTLCommandEncoder and its SPI).
+@interface RgfxCommandEncoder : NSObject {
+@protected
+	RgfxEncoder *_enc; // borrowed: the command buffer's encoder, or a sub-encoder's segment
+	__weak id<MTLDevice> _device;
+	// Its command buffer, held from the encoder's making until its endEncoding, as Metal's encoders
+	// hold theirs (measured on the M3 Max, an AMD 5300M and an Intel 630): `_enc` is the buffer's.
+	// `_commandBuffer` answers commandBuffer, nil from the encoder's end.
+	__weak id<MTLCommandBuffer> _commandBuffer;
+	id<MTLCommandBuffer> _Nullable _commandBufferHold;
+	uint64_t _traceId;
+	NSString *_Nullable _encLabel;
+	// Nil unless its command buffer was asked for its encoders' status.
+	RgfxEncoderInfo *_Nullable _info;
+}
+/// `enc` is the command buffer's RgfxEncoder (borrowed).
+- (instancetype)initWithEncoder:(RgfxEncoder *)enc
+                         device:(nullable id<MTLDevice>)device NS_DESIGNATED_INITIALIZER;
+- (instancetype)init NS_UNAVAILABLE;
+@property(nonatomic, readonly, nullable) id<MTLDevice> device;
+@property(nonatomic, copy, nullable) NSString *label;
+- (void)insertDebugSignpost:(NSString *)string;
+- (void)pushDebugGroup:(NSString *)string;
+- (void)popDebugGroup;
+- (void)barrierAfterQueueStages:(MTLStages)afterQueueStages beforeStages:(MTLStages)beforeStages;
+- (void)endEncoding;
 @end
 
 /// A render command encoder: each selector forwards to the matching RgfxEncoder
 /// render op. The pass framing (RGFX_OP_ENCODER_BEGIN_RENDER) is written by the
 /// command buffer when it vends the encoder; `endEncoding` writes RGFX_OP_ENCODER_END
 /// — unless this encoder belongs to a parallel render encoder, which owns the framing.
-@interface RgfxRenderCommandEncoder : NSObject <MTLRenderCommandEncoder>
+@interface RgfxRenderCommandEncoder : RgfxCommandEncoder <MTLRenderCommandEncoder>
 /// The render encoder SPI the system's GL renderer sends after it clears the depth or the stencil
 /// attachment with a draw, which Metal's x86 encoders answer (measured: macOS 26.7.1, an AMD 5300M
 /// and an Intel 630, with no change to the pass): marks for the driver's own clear state, which the
@@ -306,7 +338,8 @@ NS_ASSUME_NONNULL_BEGIN
 - (instancetype)initWithEncoder:(RgfxEncoder *)enc
                         emitEnd:(BOOL)emitEnd
                          device:(nullable id<MTLDevice>)device NS_DESIGNATED_INITIALIZER;
-- (instancetype)init NS_UNAVAILABLE;
+- (instancetype)initWithEncoder:(RgfxEncoder *)enc
+                         device:(nullable id<MTLDevice>)device NS_UNAVAILABLE;
 /// Whether the object and mesh stages' commands are sent, as the device answers at the encoder's
 /// making (a unit test's encoder has no device).
 - (void)rgfxSetMeshPipelines:(BOOL)meshes;
@@ -314,27 +347,18 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// A compute command encoder: each selector forwards to the matching RgfxEncoder
 /// compute op.
-@interface RgfxComputeCommandEncoder : NSObject <MTLComputeCommandEncoder>
-- (instancetype)initWithEncoder:(RgfxEncoder *)enc
-                         device:(nullable id<MTLDevice>)device NS_DESIGNATED_INITIALIZER;
-- (instancetype)init NS_UNAVAILABLE;
+@interface RgfxComputeCommandEncoder : RgfxCommandEncoder <MTLComputeCommandEncoder>
 @end
 
 /// A blit command encoder: each selector forwards to the matching RgfxEncoder blit op.
-@interface RgfxBlitCommandEncoder : NSObject <MTLBlitCommandEncoder>
-- (instancetype)initWithEncoder:(RgfxEncoder *)enc
-                         device:(nullable id<MTLDevice>)device NS_DESIGNATED_INITIALIZER;
-- (instancetype)init NS_UNAVAILABLE;
+@interface RgfxBlitCommandEncoder : RgfxCommandEncoder <MTLBlitCommandEncoder>
 @end
 
 /// A parallel render command encoder: one render pass whose sub-encoders encode into
 /// the same RgfxEncoder. It writes the pass framing; each `renderCommandEncoder` it
 /// vends forwards ops to the shared RgfxEncoder without its own begin/end, and this
 /// encoder's `endEncoding` writes the single RGFX_OP_ENCODER_END.
-@interface RgfxParallelRenderCommandEncoder : NSObject <MTLParallelRenderCommandEncoder>
-- (instancetype)initWithEncoder:(RgfxEncoder *)enc
-                         device:(nullable id<MTLDevice>)device NS_DESIGNATED_INITIALIZER;
-- (instancetype)init NS_UNAVAILABLE;
+@interface RgfxParallelRenderCommandEncoder : RgfxCommandEncoder <MTLParallelRenderCommandEncoder>
 @end
 
 NS_ASSUME_NONNULL_END

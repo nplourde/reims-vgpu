@@ -4,6 +4,7 @@ use super::*;
 use crate::codec::encode::{ColourDescription, EncoderSettings, Entropy};
 use crate::codec::h264::avcc;
 use crate::codec::h264::nal::LengthPrefixed;
+use crate::codec::h264::sps::Sps;
 use crate::codec::hevc::hvcc;
 use crate::core::runtime::StdRuntime;
 use crate::paravirt::encoder::TICKS_PER_SECOND;
@@ -124,6 +125,20 @@ fn a_level_an_entropy_coder_and_colour_are_named_as_the_guest_names_them() {
     );
 }
 
+/// A pixel aspect ratio the guest set is given as its two spacings, and none where it set none.
+#[test]
+fn a_pixel_aspect_ratio_is_given_as_its_spacings() {
+    let mut config = config(Profile::H264Main, 1920, 1080);
+    let given = |config: &EncoderConfig| {
+        (properties_of(config).into_iter())
+            .find(|(key, _)| *key == Key::PixelAspectRatio)
+            .map(|(_, value)| value)
+    };
+    assert_eq!(given(&config), None);
+    config.settings.sample_aspect_ratio = Some((4, 3));
+    assert_eq!(given(&config), Some(Value::Spacings(4, 3)));
+}
+
 /// HEVC's sessions are given no entropy coder, which only H.264 has, and an HEVC level is left
 /// to the encoder (`AutoLevel`), as the guest's `ProfileLevel` names none.
 #[test]
@@ -237,7 +252,7 @@ impl Frame {
     }
 
     /// Writes it into `buffer`'s surface by the CPU, as the arm's CPU fallback writes a guest's.
-    fn write(&self, buffer: &FrameBuffer) {
+    fn write(&self, buffer: &PixelBuffer) {
         let surface = buffer.surface().expect("an IOSurface");
         let planes = surface.planes().expect("its planes");
         let _lock = surface.lock_write().expect("a write lock");
@@ -261,7 +276,7 @@ impl Frame {
 
 /// The samples of each plane of `picture`, a decoded picture of `like`'s format and size, on an
 /// 8-bit scale: 10-bit samples' top eight bits and their fraction.
-fn picture_samples(picture: &crate::videotoolbox::Picture, like: &Frame) -> [Vec<f64>; 2] {
+fn picture_samples(picture: &PixelBuffer, like: &Frame) -> [Vec<f64>; 2] {
     let surface = picture.surface().expect("an IOSurface");
     let planes = surface.planes().expect("its planes");
     let _lock = surface.lock_read().expect("a read lock");
@@ -369,7 +384,13 @@ fn is_parameter_set(codec: EncodeCodec, unit: &[u8]) -> bool {
 /// `frames` encoded by a new session of `config`, each a pool buffer the CPU wrote, and every
 /// output, in order.
 fn encode_all(config: &EncoderConfig, frames: &[Frame]) -> Vec<Output> {
+    encode_from(config, frames, || ())
+}
+
+/// As [`encode_all`], with `made` called once the session is made, before its first frame.
+fn encode_from(config: &EncoderConfig, frames: &[Frame], made: impl FnOnce()) -> Vec<Output> {
     let mut encoder = Encoder::new(config, StdRuntime::shared()).expect("a hardware session");
+    made();
     let mut outputs = Vec::new();
     let frame_ticks = i64::from(TICKS_PER_SECOND / 30);
     for (n, frame) in frames.iter().enumerate() {
@@ -386,6 +407,93 @@ fn encode_all(config: &EncoderConfig, frames: &[Frame]) -> Vec<Output> {
     outputs
 }
 
+/// The output callback puts each output in its place with its own status, whoever hears of it, and
+/// takes no hold of the encoder's state that lasts.
+#[test]
+fn the_callback_gives_each_output_its_own_status() {
+    let shared = Arc::<Shared>::default();
+    let refcon = Arc::into_raw(Arc::clone(&shared));
+    for (tag, status) in [(1, 0), (2, -12912), (3, 0)] {
+        // SAFETY: a hold of `shared`, let go of below, and no sample.
+        unsafe {
+            output(
+                refcon.cast_mut().cast(),
+                ptr::without_provenance_mut(tag),
+                status,
+                0,
+                ptr::null(),
+            );
+        }
+    }
+    // SAFETY: the hold made above, let go of once.
+    unsafe { Arc::decrement_strong_count(refcon) };
+    let came: Vec<_> = (shared.outputs.lock().iter())
+        .map(|raw| (raw.tag, raw.status))
+        .collect();
+    assert_eq!(came, [(1, 0), (2, -12912), (3, 0)]);
+    assert_eq!(Arc::strong_count(&shared), 1);
+}
+
+/// On the hardware encoder at 3840x2160: with nothing set, no more than [`UNDER_WAY`] frames are
+/// out as an encode returns, and every frame comes out in order; with `MaxFrameDelayCount` 0,
+/// none is out as an encode returns, set before the first frame or between two; and an encoder
+/// that ends with frames out ends once each is out, and lets go of what its callback writes.
+#[test]
+#[ignore = "needs VideoToolbox's hardware encoder: run on a Mac host"]
+fn frames_are_under_way_as_the_guest_lets_them_be_and_an_end_waits_for_them() {
+    let runtime = StdRuntime::shared();
+    for profile in [Profile::H264High, Profile::HevcMain] {
+        let free = config(profile, 3840, 2160);
+        let mut at_once = free.clone();
+        at_once.settings.max_frame_delay = Some(0);
+        let source = Frame::new(profile.input_format(), 3840, 2160, 0);
+        let give = |encoder: &mut Encoder, n: u64| {
+            let buffer = encoder.frame_buffer().expect("a pool buffer");
+            source.write(&buffer);
+            let encoded = (encoder.encode(&buffer, n as i64 * 1500, 1500, false, n)).expect("one");
+            assert_eq!(encoded.late, 0, "{profile:?} frame {n}");
+            encoded.outputs
+        };
+        let tags = |outputs: &[Output]| -> Vec<u64> {
+            (outputs.iter())
+                .map(|output| {
+                    let sample = output.result.as_ref().expect("an encode");
+                    assert!(sample.is_some(), "{profile:?} frame {}", output.tag);
+                    output.tag
+                })
+                .collect()
+        };
+
+        let mut encoder = Encoder::new(&free, Arc::clone(&runtime)).expect("a session");
+        let (mut came, mut most) = (Vec::new(), 0);
+        for n in 0..12 {
+            came.extend(give(&mut encoder, n));
+            most = most.max(encoder.pending);
+        }
+        assert!(most <= UNDER_WAY, "{profile:?}: {most} out at once");
+        eprintln!("{profile:?}: at most {most} frames out as an encode returned");
+        encoder.retune(&at_once).expect("a delay of 0");
+        came.extend(give(&mut encoder, 12));
+        assert_eq!(encoder.pending, 0, "{profile:?}: past the set, none is out");
+        assert_eq!(tags(&came), (0..13).collect::<Vec<_>>(), "{profile:?}");
+
+        let mut encoder = Encoder::new(&at_once, Arc::clone(&runtime)).expect("a session");
+        for n in 0..3 {
+            assert_eq!(tags(&give(&mut encoder, n)), [n], "{profile:?}: its own");
+        }
+
+        let mut encoder = Encoder::new(&free, Arc::clone(&runtime)).expect("a session");
+        for n in 0..3 {
+            give(&mut encoder, n);
+        }
+        let out = encoder.pending;
+        let shared = Arc::downgrade(&encoder.shared);
+        drop(encoder);
+        assert!(shared.upgrade().is_none(), "{profile:?}: with {out} out");
+        eprintln!("{profile:?}: ended with {out} frames out");
+    }
+}
+
 /// The profiles the round trip runs, where the host's hardware encodes them.
 const ROUND_TRIP: [Profile; 5] = [
     Profile::H264Main,
@@ -395,13 +503,103 @@ const ROUND_TRIP: [Profile; 5] = [
     Profile::HevcMain42210,
 ];
 
+/// Judges `outputs`, a session of `profile`'s of the encoded `frames`, on values, decoding them on
+/// the hardware decoder: one sample a frame, in order, at its frame's times; the first a sync
+/// sample with the configuration record; no sample with a parameter set in it; each decoded
+/// picture within a set distance of its frame in every plane (no bias, few samples far off, and a
+/// PSNR floor), with the moving square where its frame put it. Gives the samples' sizes and the
+/// worst PSNR.
+fn judge(profile: Profile, frames: &[Frame], outputs: &[Output]) -> (Vec<usize>, f64) {
+    assert_eq!(
+        outputs.len(),
+        frames.len(),
+        "{profile:?}: one output a frame"
+    );
+    let samples: Vec<Sample> = (outputs.iter().enumerate())
+        .map(|(n, output)| {
+            assert_eq!(output.tag, n as u64, "{profile:?}: outputs in order");
+            match &output.result {
+                Ok(Some(sample)) => sample.clone(),
+                other => panic!("{profile:?} frame {n}: {other:?}"),
+            }
+        })
+        .collect();
+    let frame_ticks = i64::from(TICKS_PER_SECOND / 30);
+    for (n, sample) in samples.iter().enumerate() {
+        let n = i64::try_from(n).expect("a frame number");
+        assert_eq!(sample.pts, n * frame_ticks, "{profile:?}: its frame's time");
+        assert!(
+            sample.dts.is_none_or(|dts| dts == sample.pts),
+            "{profile:?}: no reordering"
+        );
+    }
+    assert!(samples[0].sync, "{profile:?}: the first sample is sync");
+    let record = samples[0]
+        .configuration
+        .clone()
+        .expect("the first sample's record");
+    assert!(
+        samples[1..].iter().all(|s| s.configuration.is_none()),
+        "{profile:?}: one record"
+    );
+    let (sets, length_size) = record_sets(profile, &record);
+    let set_refs: Vec<&[u8]> = sets.iter().map(Vec::as_slice).collect();
+    let destination = Destination {
+        pixel_format: source_format(frames[0].format),
+        width: 0,
+        height: 0,
+        bytes_per_row_alignment: 64,
+        plane_alignment: 256,
+    };
+    let mut decoder = Decoder::new(codec_of(profile), &set_refs, &destination, true)
+        .expect("a hardware decoder of the stream");
+    let mut worst_psnr = f64::INFINITY;
+    for (n, (sample, frame)) in samples.iter().zip(frames).enumerate() {
+        let units: Vec<&[u8]> = (LengthPrefixed::new(&sample.data, length_size))
+            .map(|unit| unit.expect("a length-prefixed unit"))
+            .collect();
+        assert!(
+            !units.iter().any(|u| is_parameter_set(profile.codec(), u)),
+            "{profile:?} frame {n}: a parameter set in a sample"
+        );
+        let picture = (decoder.decode(&units))
+            .expect("a decode")
+            .expect("a picture a frame");
+        let decoded = picture_samples(&picture, frame);
+        for (plane, (d, s)) in decoded.iter().zip(&frame.planes).enumerate() {
+            let source = eight_bit(s, frame.format);
+            let diff = difference(d, &source);
+            worst_psnr = worst_psnr.min(diff.psnr);
+            assert!(
+                diff.mean.abs() <= 0.5
+                    && diff.mean_abs <= 1.5
+                    && diff.far <= 0.01
+                    && diff.psnr >= 38.0,
+                "{profile:?} frame {n} plane {plane}: {diff:?}"
+            );
+        }
+        let want = (
+            frame.square.0 as f64 + (SQUARE as f64 - 1.0) / 2.0,
+            frame.square.1 as f64 + (SQUARE as f64 - 1.0) / 2.0,
+        );
+        let got = bright_centre(&decoded[0], frame.width);
+        assert!(
+            (got.0 - want.0).abs() <= 1.0 && (got.1 - want.1).abs() <= 1.0,
+            "{profile:?} frame {n}: the square at {got:?}, not {want:?}"
+        );
+    }
+    (samples.iter().map(|s| s.data.len()).collect(), worst_psnr)
+}
+
 /// Each profile the host's hardware encodes of [`ROUND_TRIP`], 30 frames at 1280x720, encoded on
-/// the hardware encoder and decoded back on the hardware decoder, judged on values: one sample a
-/// frame, in order, at its frame's times; the first a sync sample with the configuration record;
-/// no sample with a parameter set in it; each decoded picture within a set distance of its frame
-/// in every plane (no bias, few samples far off, and a PSNR floor), with the moving square where
-/// its frame put it; and a second session of the same frames giving samples of the same sizes,
-/// those past the first byte for byte (where the first differs is printed).
+/// the hardware encoder and decoded back on the hardware decoder ([`judge`]): by one session, then
+/// by two at once, as two programs of a guest encode, each of frames of its own, whose squares are
+/// elsewhere, so that a frame of the other's is seen.
+///
+/// The samples' bytes and sizes are not held to, as VideoToolbox promises no two sessions the same
+/// samples. An M3 Max with nothing else encoding gives them again but for one byte of the first
+/// (job 85262); beside another session the same frames come out at other sizes, in H.264 and in
+/// HEVC, with every picture as right as alone (job 113075).
 #[test]
 #[ignore = "needs VideoToolbox's hardware encoder and decoder: run on a Mac host"]
 fn a_round_trip_decodes_back_to_the_frames_encoded() {
@@ -413,116 +611,31 @@ fn a_round_trip_decodes_back_to_the_frames_encoded() {
         ran += 1;
         let config = config(profile, u32::try_from(width).unwrap_or(0), 720);
         let format = profile.input_format();
-        let frames: Vec<Frame> = (0..30)
-            .map(|n| Frame::new(format, width, height, n))
-            .collect();
-        let outputs = encode_all(&config, &frames);
-        assert_eq!(
-            outputs.len(),
-            frames.len(),
-            "{profile:?}: one output a frame"
-        );
-        let samples: Vec<Sample> = (outputs.iter().enumerate())
-            .map(|(n, output)| {
-                assert_eq!(output.tag, n as u64, "{profile:?}: outputs in order");
-                match &output.result {
-                    Ok(Some(sample)) => sample.clone(),
-                    other => panic!("{profile:?} frame {n}: {other:?}"),
-                }
-            })
-            .collect();
-        let frame_ticks = i64::from(TICKS_PER_SECOND / 30);
-        for (n, sample) in samples.iter().enumerate() {
-            let n = i64::try_from(n).expect("a frame number");
-            assert_eq!(sample.pts, n * frame_ticks, "{profile:?}: its frame's time");
-            assert!(
-                sample.dts.is_none_or(|dts| dts == sample.pts),
-                "{profile:?}: no reordering"
-            );
-        }
-        assert!(samples[0].sync, "{profile:?}: the first sample is sync");
-        let record = samples[0]
-            .configuration
-            .clone()
-            .expect("the first sample's record");
-        assert!(
-            samples[1..].iter().all(|s| s.configuration.is_none()),
-            "{profile:?}: one record"
-        );
-        let (sets, length_size) = record_sets(profile, &record);
-        let set_refs: Vec<&[u8]> = sets.iter().map(Vec::as_slice).collect();
-        let destination = Destination {
-            pixel_format: source_format(format),
-            width: 0,
-            height: 0,
-            bytes_per_row_alignment: 64,
-            plane_alignment: 256,
+        let stream = |from: usize| -> Vec<Frame> {
+            (from..from + 30)
+                .map(|n| Frame::new(format, width, height, n))
+                .collect()
         };
-        let mut decoder = Decoder::new(codec_of(profile), &set_refs, &destination, true)
-            .expect("a hardware decoder of the stream");
-        let mut worst_psnr = f64::INFINITY;
-        for (n, (sample, frame)) in samples.iter().zip(&frames).enumerate() {
-            let units: Vec<&[u8]> = (LengthPrefixed::new(&sample.data, length_size))
-                .map(|unit| unit.expect("a length-prefixed unit"))
-                .collect();
-            assert!(
-                !units.iter().any(|u| is_parameter_set(profile.codec(), u)),
-                "{profile:?} frame {n}: a parameter set in a sample"
-            );
-            let picture = (decoder.decode(&units))
-                .expect("a decode")
-                .expect("a picture a frame");
-            let decoded = picture_samples(&picture, frame);
-            for (plane, (d, s)) in decoded.iter().zip(&frame.planes).enumerate() {
-                let source = eight_bit(s, format);
-                let diff = difference(d, &source);
-                worst_psnr = worst_psnr.min(diff.psnr);
-                assert!(
-                    diff.mean.abs() <= 0.5
-                        && diff.mean_abs <= 1.5
-                        && diff.far <= 0.01
-                        && diff.psnr >= 38.0,
-                    "{profile:?} frame {n} plane {plane}: {diff:?}"
-                );
-            }
-            let want = (
-                frame.square.0 as f64 + (SQUARE as f64 - 1.0) / 2.0,
-                frame.square.1 as f64 + (SQUARE as f64 - 1.0) / 2.0,
-            );
-            let got = bright_centre(&decoded[0], width);
-            assert!(
-                (got.0 - want.0).abs() <= 1.0 && (got.1 - want.1).abs() <= 1.0,
-                "{profile:?} frame {n}: the square at {got:?}, not {want:?}"
-            );
+        let (frames, others) = (stream(0), stream(40));
+        let (sizes, psnr) = judge(profile, &frames, &encode_all(&config, &frames));
+        eprintln!("{profile:?}: 30 frames, worst PSNR {psnr:.1} dB, sizes {sizes:?}");
+        // Both sessions are made before either encodes.
+        let made = std::sync::Barrier::new(2);
+        let at_once = std::thread::scope(|scope| {
+            let session = |frames| {
+                let (config, made) = (&config, &made);
+                scope.spawn(move || {
+                    encode_from(config, frames, || {
+                        made.wait();
+                    })
+                })
+            };
+            [session(&frames), session(&others)].map(|t| t.join().expect("a session's thread"))
+        });
+        for (frames, outputs) in [&frames, &others].into_iter().zip(&at_once) {
+            let (sizes, psnr) = judge(profile, frames, outputs);
+            eprintln!("{profile:?}: beside another, worst PSNR {psnr:.1} dB, sizes {sizes:?}");
         }
-        let again = encode_all(&config, &frames);
-        let again: Vec<Option<Vec<u8>>> = (again.into_iter())
-            .map(|o| o.result.ok().flatten().map(|s| s.data))
-            .collect();
-        let first: Vec<Option<Vec<u8>>> = samples.iter().map(|s| Some(s.data.clone())).collect();
-        let sizes = |all: &[Option<Vec<u8>>]| -> Vec<usize> {
-            all.iter().map(|s| s.as_ref().map_or(0, Vec::len)).collect()
-        };
-        eprintln!(
-            "{profile:?}: 30 frames, worst PSNR {worst_psnr:.1} dB, sizes {:?}",
-            sizes(&first)
-        );
-        assert_eq!(
-            sizes(&again),
-            sizes(&first),
-            "{profile:?}: the same sizes again"
-        );
-        // VideoToolbox's hardware encoder gives every sample again byte for byte but the first,
-        // which differs in one byte (its byte 50 in an H.264 stream, 51 in an HEVC one: measured,
-        // potluck job m3-max-85262).
-        eprintln!(
-            "{profile:?}: the same samples again: {}",
-            differences(&first, &again)
-        );
-        assert!(
-            again[1..] == first[1..],
-            "{profile:?}: the samples past the first again, byte for byte"
-        );
     }
     assert!(
         ran >= 2,
@@ -530,24 +643,27 @@ fn a_round_trip_decodes_back_to_the_frames_encoded() {
     );
 }
 
-/// Where two runs' samples differ: how many samples do, and the first one's first differing byte
-/// and how many of its bytes differ.
-fn differences(first: &[Option<Vec<u8>>], again: &[Option<Vec<u8>>]) -> String {
-    let differ: Vec<(usize, usize, usize)> = (first.iter().zip(again).enumerate())
-        .filter_map(|(n, (a, b))| {
-            let (a, b) = (a.as_deref()?, b.as_deref()?);
-            let at = a.iter().zip(b).position(|(x, y)| x != y)?;
-            let bytes = a.iter().zip(b).filter(|(x, y)| x != y).count();
-            Some((n, at, bytes))
-        })
-        .collect();
-    match differ.first() {
-        None => "byte for byte".to_owned(),
-        Some((n, at, bytes)) => format!(
-            "{} of {} samples differ; the first, sample {n}, from byte {at}, in {bytes} bytes",
-            differ.len(),
-            first.len()
-        ),
+/// A hardware session takes a pixel aspect ratio, and H.264's SPS says no other. An M3 Max's SPS
+/// has no VUI and so says none (macOS 27.0, potluck job 114224); the samples' format description
+/// carries the ratio on every host, as `paravirt::encoder`'s tests hold.
+#[test]
+#[ignore = "needs VideoToolbox's hardware encoder: run on a Mac host"]
+fn a_hardware_session_takes_a_pixel_aspect_ratio() {
+    for profile in [Profile::H264High, Profile::HevcMain] {
+        let mut config = config(profile, 1280, 720);
+        config.settings.sample_aspect_ratio = Some((4, 3));
+        let frame = Frame::new(profile.input_format(), 1280, 720, 0);
+        let outputs = encode_all(&config, &[frame]);
+        let record = (outputs.iter())
+            .find_map(|o| o.result.as_ref().ok()?.as_ref()?.configuration.clone())
+            .expect("a configuration record");
+        let (sets, _) = record_sets(profile, &record);
+        if profile.codec() == EncodeCodec::H264 {
+            let vui = Sps::parse(&sets[0]).expect("an SPS").vui;
+            let ratio = vui.and_then(|vui| vui.sample_aspect_ratio);
+            eprintln!("{profile:?}: the SPS says {ratio:?}");
+            assert!(ratio.is_none_or(|ratio| ratio == (4, 3)), "{ratio:?}");
+        }
     }
 }
 
@@ -624,9 +740,11 @@ fn the_hosts_encoders_are_measured() {
     for profile in [Profile::H264High, Profile::HevcMain] {
         let format = profile.input_format();
         let frames: Vec<Frame> = (0..30).map(|n| Frame::new(format, 1920, 1080, n)).collect();
-        // The arm's way: each encode() waits for its frame's output, up to OUTPUT_WAIT.
-        let mut encoder =
-            Encoder::new(&config(profile, 1920, 1080), Arc::clone(&runtime)).expect("a session");
+        // One frame at a time, as the arm encodes for a guest that set MaxFrameDelayCount 0:
+        // each encode() waits for its frame's output, up to OUTPUT_WAIT.
+        let mut one = config(profile, 1920, 1080);
+        one.settings.max_frame_delay = Some(0);
+        let mut encoder = Encoder::new(&one, Arc::clone(&runtime)).expect("a session");
         let delays: Vec<String> = [0, 1, 2, 3, -1]
             .into_iter()
             .map(|count| {
@@ -731,7 +849,7 @@ fn the_hosts_encoders_are_measured() {
         );
         // H.264's alone: an HEVC session that may reorder, flushed after eight frames, waited
         // minutes in VTCompressionSessionCompleteFrames and failed -17691 (potluck job
-        // m3-max-85234), and the arm never lets a session reorder.
+        // 85234), and the arm never lets a session reorder.
         if profile.codec() == EncodeCodec::H264 {
             let mut reordering = Encoder::new(&config(profile, 1920, 1080), Arc::clone(&runtime))
                 .expect("a session");
@@ -800,7 +918,7 @@ fn the_hosts_encoders_are_measured() {
             &raw mut buffer,
         )
     };
-    let planar = Cf::created(buffer).map(FrameBuffer);
+    let planar = Cf::created(buffer).map(PixelBuffer);
     eprintln!(
         "MEASURE planar bytes: made {status}, an IOSurface {:?}",
         planar.as_ref().map(|b| b.surface().is_some())

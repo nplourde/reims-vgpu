@@ -12,9 +12,12 @@
 //! the controller at its boot. QEMU gives the adapter back to btusb when the device goes or QEMU
 //! exits cleanly; a QEMU that was killed could not, which leaves the adapter with no driver and
 //! no `hciN`: `give_back_orphans`, which a start, a status and a doctor call, gives every such
-//! adapter back, and [`unbound_adapters_in`] is how it finds them.
+//! adapter back, and `unbound_adapters_in` is how it finds them.
 
-use anyhow::{Context, Result, bail};
+#[cfg(target_os = "linux")] // only the Linux paths bail and build QMP arguments
+use anyhow::bail;
+use anyhow::{Context, Result};
+#[cfg(target_os = "linux")] // the QMP arguments of the device Linux starts
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
@@ -22,7 +25,9 @@ use std::path::{Path, PathBuf};
 pub const ONLY: &str = "a host Bluetooth controller is for x86-64 VMs on Linux hosts";
 
 /// The QEMU id of the device, and the name its adapter's file has in QMP's `getfd`.
+#[cfg(target_os = "linux")] // the device Linux starts
 pub const QEMU_ID: &str = "bt0";
+#[cfg(target_os = "linux")] // the device Linux starts
 const FD_NAME: &str = "bt0-usb";
 
 /// `--bluetooth`'s value: `host` (hci0), `host:hciN` or `host:N`, for the controller; `off`
@@ -54,6 +59,7 @@ pub fn usb_dir_in(sys: &Path, hci: u16) -> Option<PathBuf> {
 }
 
 /// The usbfs file of the USB device at the sysfs `dir`.
+#[cfg(target_os = "linux")] // the Linux sysfs scan
 pub fn usb_file_in(dir: &Path) -> Option<PathBuf> {
     let num = |f: &str| -> Option<u32> {
         std::fs::read_to_string(dir.join(f))
@@ -72,6 +78,7 @@ pub fn usb_file_in(dir: &Path) -> Option<PathBuf> {
 /// The USB Bluetooth adapters under the sysfs `sys` whose HCI interface (class e0, 01, 01) no
 /// driver has: one a killed QEMU took and could not give back, as one a QEMU runs has the
 /// usbfs driver.
+#[cfg(target_os = "linux")] // the Linux sysfs scan, and the tests that fake it
 pub fn unbound_adapters_in(sys: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(sys.join("bus/usb/devices")) else {
         return Vec::new();
@@ -111,6 +118,7 @@ pub fn usb_ids(hci: u16) -> Option<(u16, u16)> {
 
 /// Refuses a VM that is given its host controller's own USB device too (`reims-ctl usb`): the
 /// passthrough would take the controller from the host's driver, under the channel.
+#[cfg(target_os = "linux")] // asked only by the Linux start
 pub fn refuse_passthrough(c: &crate::vm::VmConfig, hci: u16) -> Result<()> {
     let Some((v, p)) = usb_ids(hci) else {
         return Ok(());
@@ -128,10 +136,12 @@ pub fn refuse_passthrough(c: &crate::vm::VmConfig, hci: u16) -> Result<()> {
     Ok(())
 }
 
-/// The USB devices a start of the VM `c` puts on its controllers: the host's it is given, and
-/// the Bluetooth device, after them, where it has one.
+/// The USB devices a start of the VM `c` puts on its controllers: the host's it is given, its
+/// webcam where it asks for one, and the Bluetooth device, after them, where it has one. A
+/// webcam asked for and not found is counted still: it leaves the Bluetooth device a port
+/// further along, never one it shares.
 pub fn usb_devices(c: &crate::vm::VmConfig) -> usize {
-    c.usb.len() + usize::from(c.bluetooth.is_some())
+    c.usb.len() + usize::from(!c.webcam.is_off()) + usize::from(c.bluetooth.is_some())
 }
 
 /// The vendor ID of the MediaTek combo cards this works with: macOS drives their Bluetooth with
@@ -174,6 +184,7 @@ pub fn usb_path(hci: u16) -> Option<crate::vm::UsbPath> {
 }
 
 /// The index of the controller whose HCI interface sits on the USB device `dev`.
+#[cfg(target_os = "linux")] // the Linux sysfs scan
 fn hci_of_in(sys: &Path, dev: &Path) -> Option<u16> {
     let want = std::fs::canonicalize(dev).ok()?;
     hci_numbers_in(sys).into_iter().find(|n| {
@@ -184,6 +195,7 @@ fn hci_of_in(sys: &Path, dev: &Path) -> Option<u16> {
 }
 
 /// Every `N` with a class/bluetooth/hciN under the sysfs `sys`.
+#[cfg(target_os = "linux")] // the Linux sysfs scan
 fn hci_numbers_in(sys: &Path) -> Vec<u16> {
     let Ok(entries) = std::fs::read_dir(sys.join("class/bluetooth")) else {
         return Vec::new();
@@ -204,6 +216,7 @@ fn hci_numbers_in(sys: &Path) -> Vec<u16> {
 /// The controller of the stable identity `want` under the sysfs `sys`: the one on that port
 /// wearing those IDs, or, where the controller was moved, any one wearing them. None where the
 /// device is not there at all, which is how a start tells a moved index from a missing adapter.
+#[cfg(target_os = "linux")] // the Linux sysfs scan
 pub fn hci_at_in(sys: &Path, want: &crate::vm::UsbPath) -> Option<u16> {
     let dev = sys.join("bus/usb/devices").join(&want.port);
     if ids_in(&dev) == Some((want.vendor, want.product))
@@ -217,6 +230,7 @@ pub fn hci_at_in(sys: &Path, want: &crate::vm::UsbPath) -> Option<u16> {
 }
 
 /// [`hci_at_in`] on the host's sysfs.
+#[cfg(target_os = "linux")] // asked only by usb_path, which is Linux-only
 pub fn hci_at(want: &crate::vm::UsbPath) -> Option<u16> {
     hci_at_in(Path::new("/sys"), want)
 }
@@ -224,6 +238,7 @@ pub fn hci_at(want: &crate::vm::UsbPath) -> Option<u16> {
 /// The controller a start opens: what the saved identity points at now, since Linux numbers
 /// `hciN` in probe order and a controller a killed QEMU let go of comes back as the next
 /// number, not its old one; the saved index where there is no identity or it finds nothing.
+#[cfg(target_os = "linux")] // the Linux adapter file
 pub fn open_hci(b: &crate::vm::HostBluetooth) -> u16 {
     b.usb.as_ref().and_then(hci_at).unwrap_or(b.hci)
 }
@@ -232,6 +247,7 @@ pub fn open_hci(b: &crate::vm::HostBluetooth) -> u16 {
 /// which is what to give back: a running QEMU's adapter is unbound in just the same way, and
 /// reconnecting it under QEMU's feet is not a give-back. What the tests see; [`give_back`] acts
 /// on it.
+#[cfg(target_os = "linux")] // the Linux unbind, and the tests that fake it
 pub fn to_give_back_in(sys: &Path, held: &[PathBuf]) -> Vec<PathBuf> {
     unbound_adapters_in(sys)
         .into_iter()
@@ -242,7 +258,7 @@ pub fn to_give_back_in(sys: &Path, held: &[PathBuf]) -> Vec<PathBuf> {
 /// The sysfs directories of the USB devices the running VMs hold as their adapters, from the
 /// registry: their saved port path, the index as it still resolves where an older setting has
 /// none, each as [`adapter_dir_in`] resolves it, so they compare with what
-/// [`unbound_adapters_in`] finds. None where the registry or a VM in it cannot be read: what
+/// `unbound_adapters_in` finds. None where the registry or a VM in it cannot be read: what
 /// such a VM holds is unknown, and an adapter it may be running on is not to be given back.
 pub fn held_adapters() -> Option<Vec<PathBuf>> {
     let sys = Path::new("/sys");
@@ -271,7 +287,7 @@ pub fn give_back_orphans() -> usize {
 
 /// The adapter of the VM's setting `b`, as sysfs knows it now: its saved port, the index as it
 /// still resolves where the setting is an older one. None where the device is gone. The path is
-/// the device's own, under the `/sys/bus/usb/devices` link, as [`unbound_adapters_in`] gives
+/// the device's own, under the `/sys/bus/usb/devices` link, as `unbound_adapters_in` gives
 /// it: the two are compared.
 pub fn adapter_dir_in(sys: &Path, b: &crate::vm::HostBluetooth) -> Option<PathBuf> {
     b.usb
@@ -284,6 +300,7 @@ pub fn adapter_dir_in(sys: &Path, b: &crate::vm::HostBluetooth) -> Option<PathBu
 /// it ended — an adapter with no driver is one the host cannot see and the next start cannot
 /// open. Whether it is an orphan needs no running-VM check: this VM's stop just ended its hold,
 /// and two VMs on one adapter is a setting error the next [`give_back_orphans`] sorts out.
+#[cfg(target_os = "linux")] // the Linux unbind at a stop
 pub fn give_back_vm(b: &crate::vm::HostBluetooth) -> usize {
     let sys = Path::new("/sys");
     adapter_dir_in(sys, b)
@@ -300,19 +317,16 @@ pub fn give_back(_sys: &Path, _held: &[PathBuf]) -> usize {
     0
 }
 
-#[cfg(not(target_os = "linux"))]
-pub fn give_back_exact(_dirs: &[PathBuf]) -> usize {
-    0
-}
-
 /// The bus the Bluetooth device goes on at a start: the one after the host's USB devices'
 /// ([`crate::usb::start_buses`]).
+#[cfg(target_os = "linux")] // the device Linux starts, and the tests that check its args
 pub fn bus(c: &crate::vm::VmConfig) -> Option<String> {
     c.bluetooth.as_ref()?;
     crate::usb::start_buses(c.profile, usb_devices(c)).pop()
 }
 
 /// The QMP `device_add` arguments of the device on `bus`, on the adapter's file `getfd` named.
+#[cfg(target_os = "linux")] // the device Linux starts, and the tests that check its args
 pub fn device_add(bus: &str) -> serde_json::Value {
     json!({ "driver": "usb-bt-hci", "id": QEMU_ID, "bus": bus, "usbfs": FD_NAME })
 }
@@ -455,6 +469,7 @@ mod tests {
     /// directory, and what `devices/` lists — `1-1` and its HCI interface `1-1:1.0` — are links
     /// into it, so canonicalizing an interface finds the device under it. The interface wears
     /// nothing when `usb_bound` is false, which is how a killed QEMU leaves an adapter.
+    #[cfg(target_os = "linux")] // Linux's sysfs layout, made with symlinks
     fn fake_sys(usb_bound: bool) -> PathBuf {
         static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let root = std::env::temp_dir().join(format!(
@@ -490,6 +505,7 @@ mod tests {
         root
     }
 
+    #[cfg(target_os = "linux")] // its /sys stand-in is Linux's layout
     #[test]
     fn finds_the_unbound_adapter_and_leaves_a_running_vm_s_alone() {
         let free = fake_sys(false);
@@ -507,6 +523,7 @@ mod tests {
         assert!(unbound_adapters_in(&fake_sys(true)).is_empty());
     }
 
+    #[cfg(target_os = "linux")] // its fake_sys tree is Linux's layout
     #[test]
     fn a_saved_port_names_the_same_directory_the_unbound_scan_finds() {
         // The saved port is a name under the /sys/bus/usb/devices link; the scan gives the
@@ -529,6 +546,7 @@ mod tests {
         assert_eq!(adapter_dir_in(&sys, &by_index), adapter_dir_in(&sys, &b));
     }
 
+    #[cfg(target_os = "linux")] // its fake_sys tree is Linux's layout
     #[test]
     fn names_the_adapter_by_what_it_is_not_by_which_number_it_wore() {
         let sys = fake_sys(false);
@@ -554,6 +572,7 @@ mod tests {
         assert_eq!(hci_at_in(&sys, &moved), Some(0));
     }
 
+    #[cfg(target_os = "linux")] // device_add is the QMP arguments Linux starts with
     #[test]
     fn adds_the_device_on_the_file_getfd_named() {
         assert_eq!(
@@ -564,6 +583,7 @@ mod tests {
 
     /// The device takes a port after the host's USB devices: on the first controller while it
     /// has room, else on the next, which the start then has.
+    #[cfg(target_os = "linux")] // bus is the bus Linux starts the device on
     #[test]
     fn goes_on_a_port_after_the_hosts_usb_devices() {
         let mut c = crate::vm::tests::x86_64_config();

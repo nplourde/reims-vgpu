@@ -1,22 +1,24 @@
 //! A fuzz of ring 0's lanes: random interleavings of several processes' messages, each carried out
 //! by a host that takes a random while over some of them, checked against an order worked out
 //! here from the messages alone, in ring order (`device::lanes`' module doc):
-//! - each context's messages are carried out in their ring order, and the presents in theirs;
+//! - each context's messages are carried out in their ring order, and each display's presents in
+//!   theirs;
 //! - a present of a surface comes after every message published before it that changes the live
 //!   textures over the surface's plane 0: one that makes one, destroys one, or closes a context
 //!   that holds one;
 //! - a shared block's release comes after every message published before it of each other context
-//!   that shared the block since its last release;
+//!   that shared the block since its last release, but their own shared blocks' releases, and
+//!   after its own context's messages before it; of that context's later messages only its close,
+//!   and those of a buffer over the block, come after such a release;
 //! - a resource id chunk or small chunk of ids another context held comes after that context's
-//!   close published before it, and a new context's first message on its lane after every close
-//!   published before it;
+//!   close published before it;
 //! - a block's `SURFACE_PAGES` and `SURFACE_DOWNLOAD`s are carried out in their ring order; a
 //!   context's message on its lane after the context's `SURFACE_PAGES` published before it; a
-//!   buffer or heap over a block's pages, a buffer over a surface's pages and a block's release
-//!   after every `SURFACE_PAGES` and `SURFACE_DOWNLOAD` of the block published before it; and a
-//!   `SURFACE_PAGES` after its context's messages of those kinds published before it that name
-//!   its block. The host takes longer over the blocks' messages than the rest, so the other kinds
-//!   come while a block's lane is held;
+//!   buffer over a block's pages, a buffer over a surface's pages and a block's release after every
+//!   `SURFACE_PAGES` and `SURFACE_DOWNLOAD` of the block published before it; and a `SURFACE_PAGES`
+//!   after its context's messages of those kinds published before it that name its block. The host
+//!   takes longer over the blocks' messages than the rest, so the other kinds come while a block's
+//!   lane is held;
 //! - every message is carried out, once, and every answered message is answered once.
 //!
 //! A run is reproducible from its seed: case `i` is made from a mix of the run's seed and `i`, and
@@ -137,7 +139,7 @@ impl Host for FuzzHost {
         let seen = self.seen.lock();
         (seen.named.get(&iosurface_id)).map_or_else(Vec::new, |t| t.iter().copied().collect())
     }
-    fn stage3_message(&self, completion: &CompletionPoster, message: &[u8]) {
+    fn metal_message(&self, completion: &CompletionPoster, message: &[u8]) {
         let (header, _) = RgfxMsgHeader::read_from_prefix(message).unwrap();
         self.carry_out(header.seqno, |seen| match header.r#type {
             RGFX_CMD_TEXTURE_FROM_IOSURFACE => {
@@ -159,11 +161,11 @@ impl Host for FuzzHost {
         });
         if header.r#type == RGFX_CMD_RENDER_PIPELINE_CREATE {
             let mut reflection = RgfxPipelineReflection::new_zeroed();
-            reflection.header = RgfxMsgHeader {
-                r#type: RGFX_EVT_PIPELINE_REFLECTION,
-                size: size_of::<RgfxPipelineReflection>() as u32,
-                seqno: header.seqno,
-            };
+            reflection.header = RgfxMsgHeader::of(
+                RGFX_EVT_PIPELINE_REFLECTION,
+                size_of::<RgfxPipelineReflection>(),
+                header.seqno,
+            );
             completion.post(reflection.as_bytes());
         }
     }
@@ -173,14 +175,13 @@ impl Host for FuzzHost {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Lane {
     Context(u32),
-    Presents,
+    Presents(u32),
     Block(u64),
 }
 
 /// The kinds on a context's lane that read what a block's lane makes of their block.
-const OVER_BLOCK: [u32; 4] = [
+const OVER_BLOCK: [u32; 3] = [
     RGFX_CMD_BUFFER_OVER_PAGES,
-    RGFX_CMD_HEAP_OVER_PAGES,
     RGFX_CMD_BUFFER_OVER_SURFACE_PAGES,
     RGFX_CMD_BLOCK_RELEASE,
 ];
@@ -196,13 +197,16 @@ struct Sent {
     what: u64,
     /// The block it names by offset, for the kinds a block's lane orders; 0 for none.
     block: u64,
-    /// A texture's plane.
+    /// A texture's plane, or a present's display.
     plane: u32,
     /// Whether the host carries it out where it records it.
     recorded: bool,
     /// Whether ring 0's completion ring gets its answer.
     answered: bool,
 }
+
+/// The displays the presents show on.
+const DISPLAYS: usize = 2;
 
 /// The blocks the messages share and release.
 const BLOCKS: [u64; 2] = [
@@ -294,31 +298,23 @@ fn case(rng: &mut Rng) -> Vec<Sent> {
             },
             52..66 => {
                 let surface = rng.below(3);
-                message(
-                    present(surface as u32),
-                    RGFX_CMD_PRESENT_SURFACE,
-                    0,
-                    surface,
-                    true,
-                    true,
-                )
+                let display = rng.below(DISPLAYS as u64) as u32;
+                Sent {
+                    plane: display,
+                    ..message(
+                        super::present_surface(display, surface as u32),
+                        RGFX_CMD_PRESENT_SURFACE,
+                        0,
+                        surface,
+                        true,
+                        true,
+                    )
+                }
             }
-            66..70 => {
-                let chunk = 1 + rng.below(3);
+            66..74 => {
+                let chunk = 1 + rng.below(6);
                 message(
                     id_chunk(context, chunk as u32),
-                    RGFX_CMD_RESOURCE_ID_CHUNK,
-                    context,
-                    chunk,
-                    true,
-                    false,
-                )
-            }
-            // Small chunks 4 to 15: those of chunks 1 to 3.
-            70..74 => {
-                let chunk = 4 + rng.below(12);
-                message(
-                    id_grant(RGFX_CMD_RESOURCE_ID_SMALL_CHUNK, context, chunk as u32),
                     RGFX_CMD_RESOURCE_ID_SMALL_CHUNK,
                     context,
                     chunk,
@@ -382,7 +378,7 @@ fn case(rng: &mut Rng) -> Vec<Sent> {
             116..124 => {
                 let id = obj(next_obj);
                 next_obj += 1;
-                let r#type = OVER_BLOCK[rng.below(3) as usize];
+                let r#type = OVER_BLOCK[rng.below(2) as usize];
                 Sent {
                     block,
                     ..message(
@@ -433,10 +429,11 @@ fn case(rng: &mut Rng) -> Vec<Sent> {
 /// only once the earlier one is (the module doc), worked out from the messages alone.
 fn order(sent: &[Sent]) -> Vec<(usize, usize)> {
     let mut pairs = Vec::new();
-    let mut first_of: HashMap<u32, usize> = HashMap::new();
     let mut holders: HashMap<u64, HashSet<u32>> = HashMap::new();
     // By small chunk: chunk `k` of 64 ids is small chunks `4k` to `4k + 3`.
     let mut chunk_holder: HashMap<u64, u32> = HashMap::new();
+    // The releases of blocks other contexts held too: each may wait on its block's lane.
+    let mut shared: HashSet<usize> = HashSet::new();
     // The live textures over each surface's plane 0, and the messages that changed them: a make,
     // a destroy of one, and the close of a context that held one.
     let mut over: HashMap<u64, HashSet<u64>> = HashMap::new();
@@ -444,7 +441,10 @@ fn order(sent: &[Sent]) -> Vec<(usize, usize)> {
     for (i, later) in sent.iter().enumerate() {
         let lane = later.lane();
         for (j, earlier) in sent[..i].iter().enumerate() {
-            let same_lane = earlier.lane() == lane;
+            let same_lane = earlier.lane() == lane
+                && (!shared.contains(&j)
+                    || later.r#type == RGFX_CMD_CONTEXT_CLOSE
+                    || (OVER_BLOCK.contains(&later.r#type) && later.block == earlier.block));
             // A context's message on its lane, after the context's pages on a block's.
             let after_pages = lane == Lane::Context(later.context)
                 && earlier.r#type == RGFX_CMD_SURFACE_PAGES
@@ -459,14 +459,6 @@ fn order(sent: &[Sent]) -> Vec<(usize, usize)> {
                 && earlier.block == later.block;
             if same_lane || after_pages || reads_block || made_over {
                 pairs.push((j, i));
-            }
-        }
-        if matches!(lane, Lane::Context(_)) && !first_of.contains_key(&later.context) {
-            first_of.insert(later.context, i);
-            for (j, earlier) in sent[..i].iter().enumerate() {
-                if earlier.r#type == RGFX_CMD_CONTEXT_CLOSE {
-                    pairs.push((j, i));
-                }
             }
         }
         match later.r#type {
@@ -500,28 +492,25 @@ fn order(sent: &[Sent]) -> Vec<(usize, usize)> {
             }
             RGFX_CMD_BLOCK_RELEASE => {
                 let held = holders.remove(&later.what).unwrap_or_default();
+                if held.iter().any(|&h| h != later.context) {
+                    shared.insert(i);
+                }
                 for (j, earlier) in sent[..i].iter().enumerate() {
                     if earlier.context != later.context
                         && held.contains(&earlier.context)
                         && earlier.lane() == Lane::Context(earlier.context)
+                        && !shared.contains(&j)
                     {
                         pairs.push((j, i));
                     }
                 }
             }
-            RGFX_CMD_RESOURCE_ID_CHUNK | RGFX_CMD_RESOURCE_ID_SMALL_CHUNK => {
-                let small = if later.r#type == RGFX_CMD_RESOURCE_ID_CHUNK {
-                    later.what * 4..later.what * 4 + 4
-                } else {
-                    later.what..later.what + 1
-                };
-                let mut held = HashSet::new();
-                for unit in small {
-                    let last = chunk_holder.insert(unit, later.context);
-                    held.extend(last.filter(|&h| h != later.context));
-                }
+            RGFX_CMD_RESOURCE_ID_SMALL_CHUNK => {
+                let held = chunk_holder
+                    .insert(later.what, later.context)
+                    .filter(|&h| h != later.context);
                 for (j, earlier) in sent[..i].iter().enumerate() {
-                    if earlier.r#type == RGFX_CMD_CONTEXT_CLOSE && held.contains(&earlier.context) {
+                    if earlier.r#type == RGFX_CMD_CONTEXT_CLOSE && held == Some(earlier.context) {
                         pairs.push((j, i));
                     }
                 }
@@ -536,7 +525,7 @@ impl Sent {
     /// The lane it is carried out on.
     fn lane(&self) -> Lane {
         match self.r#type {
-            RGFX_CMD_PRESENT_SURFACE => Lane::Presents,
+            RGFX_CMD_PRESENT_SURFACE => Lane::Presents(self.plane),
             RGFX_CMD_SURFACE_PAGES | RGFX_CMD_SURFACE_DOWNLOAD => Lane::Block(self.block),
             _ => Lane::Context(self.context),
         }
@@ -596,7 +585,11 @@ fn run_case(seed: u64, index: u64) -> Result<(), String> {
         seen: Arc::clone(&seen),
         slow: Arc::new(slow),
     };
-    let mut rig = Rig::with_host(Box::new(host));
+    let mut rig = Rig::with_displays(Box::new(host), Lanes::default(), DISPLAYS);
+    rig.device.mmio_write(
+        RGFX_REG_DRIVER_FEATURES_HI.into(),
+        (RGFX_FEATURE_MULTI_DISPLAY >> 32) as u32,
+    );
     rig.start();
     let mut events = Vec::new();
     for message in &sent {

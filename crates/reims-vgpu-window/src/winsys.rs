@@ -29,16 +29,16 @@
 //! | no compositor | no X server | none: no window opens ([`Choice::NoWindowSystem`]) |
 //!
 //! With neither a Wayland compositor nor an X server, SDL's own pick is a driver of no window
-//! system: SDL 3.4.18 built where pkg-config finds `libdrm`, `gbm` and EGL has its KMS/DRM driver,
+//! system: SDL 3.4.22 built where pkg-config finds `libdrm`, `gbm` and EGL has its KMS/DRM driver,
 //! `kmsdrm` (its `cmake/sdlchecks.cmake`), which opens a window there. That window stays empty, as the runtime's Vulkan
 //! instance has no `VK_KHR_display` to make its surface with, and while it is open SDL looks for
 //! events every millisecond: `SDL_WaitEventTimeout` waits in the driver only where the driver has
-//! a `WaitEventTimeout` (in 3.4.18, Wayland's, X11's, Cocoa's and Windows'; not `kmsdrm`'s) and a
+//! a `WaitEventTimeout` (in 3.4.22, Wayland's, X11's, Cocoa's and Windows'; not `kmsdrm`'s) and a
 //! window is open, and otherwise pumps the events and sleeps 1 ms in turn
 //! (`src/events/SDL_events.c`, `SDL_WaitEventTimeoutNS` and `EVENT_POLL_INTERVAL_NS`). Measured on
 //! a host with no session, under `-display none` and no `REIMS_VGPU_WINDOW`: SDL took `kmsdrm`, the
 //! window stayed empty, and the UI thread woke about 990 times a second for the VM's life
-//! (potluck job m3-max-99750). So no window opens there, and SDL's video does not start.
+//! (potluck job 99750). So no window opens there, and SDL's video does not start.
 //!
 //! Where the GPU presents to the compositor, nothing is named and SDL picks as it does on its own:
 //! Wayland, or XWayland where the compositor has no fifo-v1 (`native/sdl_thread/sdl.rs`'s module

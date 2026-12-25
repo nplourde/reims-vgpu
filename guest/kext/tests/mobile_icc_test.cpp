@@ -4,27 +4,16 @@
 // takes, over the bursts a 27.0.1 login and its profile switches send, in WindowServer's order; and
 // the override's source.
 #include "RgfxMobileICC.hpp"
+#include "check.hpp"
 
 #include <cmath>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iterator>
 #include <string>
 
 namespace {
-
-int checks = 0;
-
-void check(bool ok, const char *what, const char *about)
-{
-	checks++;
-	if (!ok) {
-		std::fprintf(stderr, "mobile_icc_test: FAILED (%s): %s\n", about, what);
-		std::exit(1);
-	}
-}
 
 double real(int64_t q)
 {
@@ -616,7 +605,7 @@ void others()
 }
 
 // The burst of a 15.6.1 or 26.6.2 login, replayed in WindowServer's order under the release's
-// numbering (measured, jobs m3-max-36411 and m3-max-36238, the same blocks in the same order): the
+// numbering (measured, jobs 36411 and 36238, the same blocks in the same order): the
 // display's half in Display P3, the tone map's defaults for layers 1, 2 and 0, each after a block
 // 0x6b, layer 0's half, and the cursor's half at its first image, about 57 s later. The answers are
 // 27.0.1's: only the cursor's matrix is refused.
@@ -650,7 +639,7 @@ void burstsOf(int major, const char *about)
 }
 
 // The burst of a 14.6.1 login, replayed in WindowServer's order under 14.6.1's numbering
-// (measured, job m3-max-36326): the tone map's defaults for layers 1, 2 and 0, each after a 0x48-byte
+// (measured, job 36326): the tone map's defaults for layers 1, 2 and 0, each after a 0x48-byte
 // block 0x6b; layer 0's half and the display's in Display P3; then the display's own colour space,
 // standard sRGB, whose layers' XYZ2Blend comes a swap before layer 0's Src2XYZ (so layer 0's is
 // refused, as the profile switch's on 27.0.1 and 27.2.1 is); user gamma; and the identity black
@@ -757,13 +746,13 @@ void releases()
 	    {&r14, 18, -1},                       {&r26, 11, 11},
 	    {&r26, 12, kRgfxICCCurveBlend2XYZ},   {&r26, 13, -1},
 	    {&r26, 14, kRgfxICCCurveSystemGamma}, {&r26, 15, kRgfxICCCurveXYZ2Device},
-	    {&r26, 16, -1},                       {&r26, 17, -1},
+	    {&r26, 17, -1},                       {&r26, 16, kRgfxICCCurveUserGammaAdjustment},
 	    {&r26, 18, -1},                       {&r26, 2, -1},
 	    {&r27, 2, 2},                         {&r27, 13, kRgfxICCCurveDstMid},
 	    {&r27, 18, kRgfxICCCurveDICOM},       {&r27, 19, -1},
 	    {&r27, 64, -1},                       {&r15, 11, 11},
 	    {&r15, 12, kRgfxICCCurveBlend2XYZ},   {&r15, 13, -1},
-	    {&r15, 16, -1},
+	    {&r15, 16, kRgfxICCCurveUserGammaAdjustment},
 	};
 	for (const Expect &e : expects) {
 		uint32_t canonical = 0;
@@ -1009,6 +998,190 @@ void source()
 	      "it posts the chain without waiting, and records it once it went out", "source");
 }
 
+// ---- The user's curve ----
+
+// The user's curve the host is sent now, where one is due: how many entries, into `*count`, and
+// each into `entries`.
+bool userPost(uint32_t *count, RgfxColorEntry entries[kRgfxICCUserEntries])
+{
+	if (!rgfxICCUserColor(&state, entries, count))
+		return false;
+	RgfxColorEntry again[kRgfxICCUserEntries];
+	uint32_t more = 0;
+	check(!rgfxICCUserColor(&state, again, &more), "once sent, nothing is due", "user post");
+	return true;
+}
+
+// Whether each channel's entries are `want(ch, input)`, held to [0, 1], to within a 16-bit step's
+// half.
+template <typename Want>
+bool userIs(const RgfxColorEntry entries[kRgfxICCUserEntries], Want want)
+{
+	for (uint32_t k = 0; k < kRgfxICCUserEntries; k++) {
+		const uint32_t bits[3] = {entries[k].x, entries[k].y, entries[k].z};
+		for (int ch = 0; ch < 3; ch++) {
+			float v = 0;
+			std::memcpy(&v, &bits[ch], sizeof(v));
+			const double w = want(ch, k / (kRgfxICCUserEntries - 1.0));
+			if (std::fabs(static_cast<double>(v) - std::fmin(std::fmax(w, 0), 1)) > 0.5 / 65535)
+				return false;
+		}
+	}
+	return true;
+}
+
+// The table block of `entries` floats at `address` for the channels of `mask`, and whether the
+// display would read it from the caller.
+bool userTable(uint32_t mask, uint32_t entries, uint64_t address, float most = 1)
+{
+	uint8_t data[kCurveBytes];
+	curveBlock(data, kRgfxICCCurveTable, kZeros);
+	putFloat(data, 0x28, most);
+	put32(data, 0x2c, entries);
+	put32(data, 0x30, static_cast<uint32_t>(address));
+	put32(data, 0x34, static_cast<uint32_t>(address >> 32));
+	put32(data, 0x38, entries * 4);
+	const uint64_t scalars[4] = {swapId, kRgfxICCCurveUserGammaAdjustment, mask, 0};
+	uint64_t at = 0;
+	uint32_t n = 0, channels = 0;
+	if (!rgfxICCUserTable(&state, state.release.curveBlock, 0, scalars, 4, data,
+	                      state.release.curveBlockSize, &at, &n, &channels))
+		return false;
+	check(at == address && n == entries && channels == mask,
+	      "a table's address, entries and channels", "user table");
+	return true;
+}
+
+// The curve an app sets over the display (CGSetDisplayTransferByFormula and ByTable), as
+// WindowServer sends it, a block a channel (measured on 27.0.1), goes to the host as its last
+// colour stage. A display with no curve set sends the host nothing, so it shows what it showed.
+void userCurve()
+{
+	uint32_t m = 0;
+	RgfxColorEntry e[kRgfxICCUserEntries];
+	const auto user = [](uint32_t mask, uint32_t type, const float p[7]) {
+		return curve(kRgfxICCCurveUserGammaAdjustment, mask, 0, type, p);
+	};
+	fresh(27, "user");
+	state.user.host = true;
+	// A login: the straight line on each channel.
+	const float one[7] = {1, 1, 0, 0, 0, 0, 0};
+	for (uint32_t mask : {1u, 2u, 4u}) {
+		check(user(mask, kRgfxICCCurveType2, one), "the straight line is taken", "user none");
+		check(!userPost(&m, e), "nothing is sent to the host with no curve set", "user none");
+	}
+	check(user(7, kRgfxICCCurveBypass, kZeros) && !userPost(&m, e), "nor for Bypass", "user none");
+
+	// The formula 0.1, 0.9, 1.5 on red, as WindowServer sends it: g 1.5, a 0.8^1.5, c 0.1. Half of
+	// green, and blue as it is. The host is sent them together, once the third came.
+	const float red[7] = {1.5f, 0.715542f, 0, 0.1f, 0, 0, 0};
+	const float half[7] = {1, 0.5f, 0, 0, 0, 0, 0};
+	check(user(1, kRgfxICCCurveType2, red) && !userPost(&m, e) &&
+	          user(2, kRgfxICCCurveType2, half) && !userPost(&m, e) &&
+	          user(4, kRgfxICCCurveType2, one),
+	      "a formula's curves are taken, and none is sent alone", "user formula");
+	check(userPost(&m, e) && m == kRgfxICCUserEntries, "they are sent with the last",
+	      "user formula");
+	check(userIs(e, [](int ch, double x) {
+		      return ch == 0 ? 0.8 * std::pow(x, 1.5) + 0.1 : ch == 1 ? x / 2 : x;
+	      }),
+	      "each channel shows min + (max - min) x^gamma", "user formula");
+	// 0, 0.5, 2.2, and a gamma below one.
+	const float dark[7] = {2.2f, 0.217638f, 0, 0, 0, 0, 0};
+	const float lifted[7] = {0.5f, 0.83666f, 0, 0.3f, 0, 0, 0};
+	check(user(1, kRgfxICCCurveType2, dark) && user(6, kRgfxICCCurveType2, lifted) &&
+	          userPost(&m, e) && userIs(e, [](int ch, double x) {
+		          return ch == 0 ? 0.5 * std::pow(x, 2.2) : 0.7 * std::sqrt(x) + 0.3;
+	          }),
+	      "other gammas too", "user formula");
+	const float steep[7] = {1e-4f, 1, 0, 0, 0, 0, 0}, far[7] = {1, 1e9f, 0, 2e9f, 0, 0, 0};
+	check(user(3, kRgfxICCCurveType2, steep) && user(4, kRgfxICCCurveType2, far) &&
+	          userPost(&m, e) &&
+	          userIs(e, [](int ch, double x) { return ch == 2 ? 1 : std::pow(x, 1e-4); }),
+	      "a gamma near 0 and values far past 1 are held to [0, 1]", "user formula");
+
+	// A table, of 1024 entries and of as many as the host takes: straight between its entries.
+	for (uint32_t n : {1024u, 256u, 2u}) {
+		float table[1024];
+		for (uint32_t i = 0; i < n; i++)
+			table[i] = 0.9f * static_cast<float>(i) / static_cast<float>(n - 1) + 0.05f;
+		uint32_t bits[1024];
+		std::memcpy(bits, table, n * sizeof(float));
+		check(userTable(7, n, 0x16fdfe000ull) && rgfxICCUserTableTake(&state, 7, bits, n),
+		      "a table is taken", "user table");
+		check(userPost(&m, e) && userIs(e, [](int, double x) { return 0.9 * x + 0.05; }),
+		      "its values are the host's", "user table");
+	}
+	float dim[1024];
+	for (int i = 0; i < 1024; i++)
+		dim[i] = 0.3f * static_cast<float>(std::pow(i / 1023.0, 1.2));
+	uint32_t bits[1024];
+	std::memcpy(bits, dim, sizeof(dim));
+	check(rgfxICCUserTableTake(&state, 7, bits, 1024) && userPost(&m, e) &&
+	          userIs(e, [](int, double x) { return 0.3 * std::pow(x, 1.2); }),
+	      "a table of 1024 entries keeps its curve", "user table");
+
+	const float over[7] = {1, 1.5f, 0, -0.1f, 0, 0, 0};
+	check(user(7, kRgfxICCCurveType2, over) && userPost(&m, e) &&
+	          userIs(e, [](int, double x) { return 1.5 * x - 0.1; }),
+	      "a curve past [0, 1] is held to it", "user over");
+	check(rgfxICCUserTableTake(&state, 7, bits, 1024) && userPost(&m, e), "and the table again",
+	      "user over");
+
+	// A block the display cannot read: refused, and its channels show their values as they are.
+	const uint32_t nan = 0x7fc00000u;
+	const uint32_t was = bits[7];
+	bits[7] = nan;
+	check(!rgfxICCUserTableTake(&state, 7, bits, 1024), "a table with a NaN is refused",
+	      "user refused");
+	bits[7] = was;
+	check(!userTable(7, 1, 0x1000) && !userTable(7, 1u << 20, 0x1000) && !userTable(7, 1024, 0) &&
+	          !userTable(7, 1024, 0x1000, 2) && !userTable(8, 1024, 0x1000),
+	      "nor is one of one entry, too many, no address, another range or channel read",
+	      "user refused");
+	check(!user(1, kRgfxICCCurveTable, kZeros) && rgfxICCUserTableTake(&state, 6, bits, 1024) &&
+	          userPost(&m, e) && userIs(e, [](int ch, double x) {
+		          return ch == 0 ? x : 0.3 * std::pow(x, 1.2);
+	          }),
+	      "a refused block drops its channel's curve alone", "user refused");
+
+	// The restore: the straight line again, and the host's stage off.
+	for (uint32_t mask : {1u, 2u, 4u})
+		check(user(mask, kRgfxICCCurveType2, one), "the line is taken", "user restored");
+	check(userPost(&m, e) && m == 0, "the host's stage goes off", "user restored");
+	check(!userPost(&m, e), "and nothing more is sent", "user restored");
+
+	// Black over the whole range, as a fade ends.
+	const uint32_t black[2] = {0, 0};
+	check(rgfxICCUserTableTake(&state, 7, black, 2) && userPost(&m, e) &&
+	          userIs(e, [](int, double) { return 0.0; }),
+	      "a curve to black is black", "user black");
+
+	// 15.6.1 and 26.6.2 send it at 27's location.
+	for (int major : {24, 25}) {
+		fresh(major, "user 15 and 26");
+		state.user.host = true;
+		check(user(7, kRgfxICCCurveType2, half) && userPost(&m, e) &&
+		          userIs(e, [](int, double x) { return x / 2; }),
+		      "15.6.1's and 26.6.2's curve is taken", "user 15 and 26");
+	}
+	// 15.6.1's black point, at 17, was not measured, and a location that was not keeps the refusal;
+	// so does a host that took no colour.
+	fresh(24, "user 15 unmeasured");
+	state.user.host = true;
+	check(!curve(17, 7, 0, kRgfxICCCurveType2, half) && !userPost(&m, e),
+	      "a location not measured on the release is refused", "user 15 unmeasured");
+	fresh(27, "user no colour");
+	check(!user(7, kRgfxICCCurveType2, half) && !userTable(7, 1024, 0x1000) && !userPost(&m, e),
+	      "a host without the colour stages is sent nothing", "user no colour");
+	// 14.6.1's own number for it.
+	fresh(23, "user 14");
+	state.user.host = true;
+	check(curve(15, 7, 0, kRgfxICCCurveType2, half) && userPost(&m, e) &&
+	          userIs(e, [](int, double x) { return x / 2; }),
+	      "14.6.1's curve (15) is taken", "user 14");
+}
+
 } // namespace
 
 int main()
@@ -1025,6 +1198,7 @@ int main()
 	pairs();
 	others();
 	cursorChain();
+	userCurve();
 	source();
 	std::printf("mobile_icc_test: %d checks passed\n", checks);
 	return 0;

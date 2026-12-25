@@ -233,7 +233,9 @@ class RadioPrebuiltTests(unittest.TestCase):
         invocation = 'python3 -I -B "$ROOT/guest/tools/radio_prebuilt.py"'
         self.assertEqual(source.count(invocation), 1)
         self.assertLess(source.index(invocation),
-                        source.index('say "Installing reims-ctl (cargo install)"'))
+                        source.index('say "Installing reims-ctl and '
+                                     'reims-ctl-gui, its desktop interface '
+                                     '(cargo install)"'))
         # Run the actual preflight stanza, not the installer or its host changes.
         start = source.index('say "Checking the guest radio sets"')
         stop = source.index("\n\n", start)

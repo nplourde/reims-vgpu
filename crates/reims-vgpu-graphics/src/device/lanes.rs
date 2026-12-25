@@ -6,13 +6,15 @@
 //! `SURFACE_PAGES` and `SURFACE_DOWNLOAD` to the lane of the block it names, each other
 //! object-lifecycle message of a context's ([`backlog`](super::backlog)'s `Whose::Context`) to
 //! the context's lane, and each `PRESENT_SURFACE`, with the `DISPLAY_COLOR`s that stage its
-//! colour, to the presents' lane. A lane carries its jobs out one at a time, in the order they
-//! were handed, on one of ring 0's threads (below). The control thread carries the rest out
-//! itself: the display commands, and a message no lane is for, which the host refuses. It first
-//! offers the host a `SURFACE_DOWNLOAD` of a block whose lane has nothing left to carry out, which
-//! the host carries out there where it need wait for nothing (`Host::try_surface_download`): the
-//! download keeps its place behind the block's earlier messages, all carried out, and no thread is
-//! woken for it. One the host leaves goes to the block's lane.
+//! colour, to the lane of its display's presents: one display's present that waits, for a context
+//! behind a pipeline's compile say, holds up that display's later presents and no other's. A lane
+//! carries its jobs out one at a time, in the order they were handed, on one of ring 0's threads
+//! (below). The control thread carries the rest out itself: the display commands, and a message no
+//! lane is for, which the host refuses. It first offers the host a `SURFACE_DOWNLOAD` of a block
+//! whose lane has nothing left to carry out, which the host carries out there where it need wait
+//! for nothing (`Host::try_surface_download`): the download keeps its place behind the block's
+//! earlier messages, all carried out, and no thread is woken for it. One the host leaves goes to
+//! the block's lane.
 //!
 //! A block's lane keeps the messages that make and copy what the host holds of the block's pages
 //! (its view and device cache) in ring order, whichever process posted them and for whichever
@@ -32,35 +34,38 @@
 //!   the surface's plane 0, or refuses the present where it holds none;
 //! - a `BLOCK_RELEASE` of a block shared with other contexts, for the lanes of each context that
 //!   held it: the host refuses the release while an object of any context lies in the block,
-//!   and an earlier holder's destroys and `BLOCK_UNSHARE` are answered by no one;
-//! - a `BLOCK_GRANT` in the scanout's span, for every lane: a grant takes the span from whoever
-//!   held it, and WindowServer's contexts are granted it in turn;
-//! - a `RESOURCE_ID_CHUNK` or `RESOURCE_ID_SMALL_CHUNK` of ids another context held, for that
-//!   context's `CONTEXT_CLOSE`, and a context's first message, for every `CONTEXT_CLOSE` not yet
-//!   carried out (whatever its number: the kext numbers contexts at their opens, which come in
-//!   another order than their first messages): the kext frees a closed context's chunks and its
-//!   slot of GPU addresses once the close is answered, so a close not yet carried out may still
-//!   hold textures at the chunk's ids and buffers in the slot;
+//!   and an earlier holder's destroys and `BLOCK_UNSHARE` are answered by no one. Where one of
+//!   those lanes has a job, the release goes to the block's lane, behind its own context's
+//!   messages before it, and its context's later messages wait for none of it, but its
+//!   `CONTEXT_CLOSE` ([`State::lane_for`]): an earlier holder's lane may wait for a pipeline's
+//!   compile, and the last holder of an app's surface is often WindowServer, whose every later
+//!   message, and with it the display, would wait for that compile;
+//! - a `BLOCK_GRANT` in the scanout's span, for the lane of each context granted what it takes: a
+//!   grant takes the span from whoever held it, and WindowServer's contexts are granted it in
+//!   turn. It waits for no other context's lane, which may wait for a pipeline's compile;
+//! - a `RESOURCE_ID_SMALL_CHUNK` of ids another context held, for that context's
+//!   `CONTEXT_CLOSE`: until it is carried out, the host may still hold textures at the chunk's
+//!   ids. The kext grants a closed context's chunk again only once the close is answered;
 //! - a message of context `c`'s on `c`'s lane, for each block's lane through its last
 //!   `SURFACE_PAGES` for `c` handed before it: `c`'s later messages see the block as its pages
 //!   left it, as when they shared one lane;
-//! - a `BUFFER_OVER_PAGES`, `HEAP_OVER_PAGES`, `BUFFER_OVER_SURFACE_PAGES` or `BLOCK_RELEASE`
-//!   of a block, for the block's lane: each reads the block's view or device cache, which the
-//!   block's lane makes and copies (below);
+//! - a `BUFFER_OVER_PAGES`, `BUFFER_OVER_SURFACE_PAGES` or `BLOCK_RELEASE` of a block, for the
+//!   block's lane: each reads the block's view or device cache, which the block's lane makes and
+//!   copies (below);
 //! - a `SURFACE_PAGES` of a block for context `c`, for `c`'s lane through its last message of
-//!   those four kinds that names the block: a block described again is described after what was
+//!   those three kinds that names the block: a block described again is described after what was
 //!   made over it before;
-//! - a `SURFACE_PAGES` that lists runs, for each context's lane through its last `BLOCK_RELEASE`
-//!   not yet carried out of a block described cached ([`RGFX_SURFACE_PAGES_CACHED`]) whose runs
-//!   share a page with its own: the release copies that block's device cache into the pages,
-//!   and the host's `SURFACE_PAGES` waits for that copy only once the release has asked for it.
-//!   The kext makes a surface's new block over the same pages once it has waited 10 s for the
-//!   release's answer (its `kRgfxWriteBackWaitMs`), and a release behind a slow message on its
-//!   context's lane is not carried out by then. The lanes keep each block's last `SURFACE_PAGES`
-//!   marked cached, where its runs lie, until a `SURFACE_PAGES` of a block over its span (the
-//!   kext gives a block's span out again only once its release is answered OK), and read both
-//!   blocks' runs out of the region as the new one is handed: a block's runs stay in the block
-//!   until then.
+//! - a `SURFACE_PAGES` that lists runs, for each lane through its last `BLOCK_RELEASE` not yet
+//!   carried out of a block described cached ([`RGFX_SURFACE_PAGES_CACHED`]) whose runs share a
+//!   page with its own: the release copies that block's device cache into the pages, and the
+//!   host's `SURFACE_PAGES` waits for that copy only once the release has asked for it. The kext
+//!   makes a surface's new block over the same pages once the release is answered, however long
+//!   that takes; but where the thread that asks for it is killed meanwhile, at once, and a release
+//!   behind a slow message on its context's lane may still come after it. The lanes keep each
+//!   block's last `SURFACE_PAGES` marked cached, where its runs lie, until a `SURFACE_PAGES` of a
+//!   block over its span (the kext gives a block's span out again only once its release is answered
+//!   OK), and read both blocks' runs out of the region as the new one is handed: a block's runs
+//!   stay in the block until then.
 //!
 //! **What names a block.** Every message that names a region block, or the pages it describes, by
 //! its offset, and what orders it against the block's lane:
@@ -68,8 +73,8 @@
 //!   lane, in ring order. A download waits for no other lane, as on the control thread before: it
 //!   reads the device cache and writes the pages, which no lane's message writes (command buffers
 //!   write the cache, and the host orders the copy after those that used it).
-//! - `BUFFER_OVER_PAGES`, `HEAP_OVER_PAGES`, `BUFFER_OVER_SURFACE_PAGES` and `BLOCK_RELEASE`: the
-//!   block's lane through their position (above).
+//! - `BUFFER_OVER_PAGES`, `BUFFER_OVER_SURFACE_PAGES` and `BLOCK_RELEASE`: the block's lane through
+//!   their position (above).
 //! - `BLOCK_GRANT`, `BLOCK_SHARE` and `BLOCK_UNSHARE`: no edge. They change only the region's
 //!   grants and holds, the holders the lanes keep at the hand-over, and, at an unshare, the host's
 //!   count of the holder's command buffers the block's release waits for, which the release reads
@@ -81,8 +86,8 @@
 //!   block's lane; a `SURFACE_PAGES` its own context posted before it comes first by the edge
 //!   above. What it reads of the block (whether it has a device cache) the block's first
 //!   `SURFACE_PAGES` decides, which is answered before any process learns of the block.
-//! - `QUEUE_CREATE` (its rings), `COMMAND_BUFFER_IN_REGION` and `COMMAND_BUFFER_PART` (their
-//!   bytes), `BUFFER_AT_OFFSET`, `BUFFER_OVER_HOST_MEMORY`, `HEAP_OVER_HOST_MEMORY`,
+//! - `QUEUE_CREATE` (its rings), `COMMAND_BUFFER_IN_REGION` (its bytes),
+//!   `BUFFER_AT_OFFSET`, `BUFFER_OVER_HOST_MEMORY`, `HEAP_OVER_HOST_MEMORY`,
 //!   `LIBRARY_FROM_REGION`, `ARGUMENT_LAYOUT` and `ICB_SLOTS` (their spans): spans of the
 //!   process's own blocks, checked against the region's grants and holds, which no block lane's
 //!   job changes; the host waits for no block's pages for them.
@@ -103,6 +108,13 @@
 //!   races a CPU lock's download in the guest races it here too, as before.
 //! - `SET_SCANOUT` and `SET_CURSOR` name the scanout's and the cursor's spans, which hold no
 //!   process's block.
+//!
+//! **What waits for no lane.** A context's first message waits for no `CONTEXT_CLOSE`. The kext
+//! gives a closed context's number, GPU addresses, blocks and resource ids to no one before the
+//! close is answered (`guest/kext/src/RgfxCloseTable.hpp`), and the host answers it after it has
+//! carried it out, so a close not yet carried out holds nothing a new context names. A close waits
+//! behind its own context's messages, one that waits for a pipeline's compile among them, and
+//! would hold up every process started meanwhile.
 //!
 //! Each wait is for a job handed before the waiter, and each lane with a job has a thread, so the
 //! oldest job not yet carried out is never waiting: the waits end, by induction on the ring
@@ -134,6 +146,7 @@
 //! control thread tells the host of the reset only once it has ended ([`Lanes::wait_begun`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -145,7 +158,8 @@ use crate::clock::now_ns;
 #[cfg(doc)]
 use crate::keep::KEEP;
 use crate::keep::Keep;
-use crate::region::Region;
+use crate::open_wait::OpenWait;
+use crate::region::{Region, RegionBlockSnapshot};
 use crate::ring::Message;
 use crate::wire::*;
 
@@ -159,22 +173,35 @@ pub(super) fn thread_name(index: usize) -> String {
 pub(super) enum Key {
     /// A context's: its object-lifecycle messages but those of a block's lane.
     Context(u32),
-    /// The presents': every `PRESENT_SURFACE`, and every `DISPLAY_COLOR`, which stages the
-    /// colour of the present after it, in ring order.
-    Presents,
+    /// The presents' of this display ([`display_of`]): each of its `PRESENT_SURFACE`s, and of its
+    /// `DISPLAY_COLOR`s, which stage the colour of its present after them, in ring order.
+    Presents(u32),
     /// The block's at this region offset: every `SURFACE_PAGES` and `SURFACE_DOWNLOAD` of it, in
-    /// ring order.
+    /// ring order, and its `BLOCK_RELEASE` where that waits for another context's lane
+    /// ([`State::lane_for`]).
     Block(u64),
+}
+
+impl std::fmt::Display for Key {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Key::Context(context) => write!(f, "context {context}'s lane"),
+            Key::Presents(display) => write!(f, "display {display}'s presents' lane"),
+            Key::Block(block) => write!(f, "block {block:#x}'s lane"),
+        }
+    }
 }
 
 impl Key {
     /// The lane `message` is handed to, where one is: a block's for a `SURFACE_PAGES` or a
     /// `SURFACE_DOWNLOAD` long enough to name it, a context's for its other object-lifecycle
-    /// messages, the presents' for a `PRESENT_SURFACE` or a `DISPLAY_COLOR`; `None` for what the
-    /// control thread carries out itself.
+    /// messages, its display's presents' for a `PRESENT_SURFACE` or a `DISPLAY_COLOR`; `None` for
+    /// what the control thread carries out itself.
     pub(super) fn of(message: &Message) -> Option<Key> {
         match message.header.r#type {
-            RGFX_CMD_PRESENT_SURFACE | RGFX_CMD_DISPLAY_COLOR => return Some(Key::Presents),
+            RGFX_CMD_PRESENT_SURFACE | RGFX_CMD_DISPLAY_COLOR => {
+                return Some(Key::Presents(display_of(message)));
+            }
             RGFX_CMD_SURFACE_PAGES | RGFX_CMD_SURFACE_DOWNLOAD => {
                 if let Some(block) = block_of(message) {
                     return Some(Key::Block(block));
@@ -298,14 +325,12 @@ struct State {
     /// `SURFACE_PAGES` leaves them: one the kext posts for a block it has handed out, from a CPU
     /// lock or before the block's release, finds the block held.
     holders: HashMap<u64, HashSet<u32>>,
-    /// The context each small chunk of the texture resource ids ([`RGFX_RESOURCE_ID_SMALL_CHUNK`]
-    /// ids) was last granted to, by a `RESOURCE_ID_SMALL_CHUNK` or its chunk's
-    /// `RESOURCE_ID_CHUNK`.
+    /// The contexts granted the scanout's span and what of it each was, until another grant takes
+    /// it.
+    scanout: Vec<(u32, Range<u64>)>,
+    /// The context each chunk of the texture resource ids was last granted to, by a
+    /// `RESOURCE_ID_SMALL_CHUNK`.
     chunks: HashMap<u32, u32>,
-    /// The contexts a message was handed for since the device was made or reset. The kext numbers
-    /// contexts once each, at their opens, but a context may post its first message after one
-    /// opened later posts its own.
-    seen: HashSet<u32>,
     /// The jobs on the blocks' lanes not yet carried out that a context's command buffers wait
     /// for (its `SURFACE_PAGES`), by context, then ring 0's count through each, then block.
     pending: BTreeSet<(u32, u64, u64)>,
@@ -366,6 +391,38 @@ impl State {
             && helps(&job.message)
     }
 
+    /// The lane `key` and the command it carries out now, for the log.
+    fn carries_out(&self, key: Key) -> String {
+        match self.lanes.get(&key).and_then(|lane| lane.running.as_ref()) {
+            Some(runs) => format!(
+                "{key}, which carries out a command of type {:#x}",
+                runs.r#type
+            ),
+            None => format!("{key}, which carries out none now"),
+        }
+    }
+
+    /// What the lane `key`'s front job waits for, for the log ([`OpenWait`]): the lanes not yet
+    /// through its edges, each with the command it carries out now.
+    fn standing(&self, key: Key) -> String {
+        let front = self.lanes.get(&key).and_then(|lane| lane.jobs.front());
+        let Some((job, note)) = front else {
+            return format!("{key}'s next command");
+        };
+        let waits_for: Vec<String> = (job.after.iter())
+            .filter(|&&(k, t)| !self.through(k, t))
+            .map(|&(k, _)| self.carries_out(k))
+            .collect();
+        let waits_for = match waits_for.as_slice() {
+            [] => "the command a queue's thread carries out for it".to_owned(),
+            _ => waits_for.join("; "),
+        };
+        format!(
+            "{key}, at a command of type {:#x}, waits for {waits_for}",
+            note.r#type
+        )
+    }
+
     /// Every lane's wake.
     fn wakes(&self) -> Vec<Arc<Condvar>> {
         (self.lanes.values())
@@ -421,18 +478,43 @@ impl State {
             .collect()
     }
 
-    /// Every context's lane but `own` with a job not yet carried out, through its last job
-    /// handed.
-    fn every_lane_but(&self, own: Key) -> Vec<(Key, u64)> {
-        let epoch = self.epoch;
-        self.lanes
-            .iter()
-            .filter(|(key, lane)| {
-                matches!(key, Key::Context(_))
-                    && **key != own
-                    && lane.unfinished(epoch).next().is_some()
+    /// Context `context` is granted `span` of the scanout's: the lanes of the contexts it takes
+    /// some of it from with a job not yet carried out, each through its last job handed.
+    fn take_scanout(&mut self, context: u32, span: Range<u64>) -> Vec<(Key, u64)> {
+        let lanes: Vec<Key> = (self.scanout)
+            .extract_if(.., |(_, held)| {
+                held.start < span.end && span.start < held.end
             })
-            .map(|(key, lane)| (*key, lane.handed))
+            .map(|(holder, _)| Key::Context(holder))
+            .collect();
+        self.scanout.push((context, span));
+        (lanes.into_iter())
+            .filter_map(|lane| Some((lane, self.busy_through(lane)?)))
+            .collect()
+    }
+
+    /// The lane the job `note` for the lane `key` goes to: `key`, but the block's for a
+    /// `BLOCK_RELEASE` that waits for the lane of another context that held the block (the module
+    /// doc). The block's lane has no job after it: the kext gives the block's span out again only
+    /// once the release is answered.
+    fn lane_for(&self, key: Key, note: &Note) -> Key {
+        match (key, note.r#type, note.block) {
+            (Key::Context(context), RGFX_CMD_BLOCK_RELEASE, Some(block))
+                if !self.other_holders(block, context).is_empty() =>
+            {
+                Key::Block(block)
+            }
+            _ => key,
+        }
+    }
+
+    /// The lanes of the contexts but `context` that held the shared block at `block` with a job
+    /// not yet carried out, each through its last job handed.
+    fn other_holders(&self, block: u64, context: u32) -> Vec<(Key, u64)> {
+        (self.holders.get(&block).into_iter().flatten())
+            .filter(|&&holder| holder != context)
+            .map(|&holder| Key::Context(holder))
+            .filter_map(|lane| Some((lane, self.busy_through(lane)?)))
             .collect()
     }
 
@@ -449,13 +531,10 @@ impl State {
     ) -> Vec<(Key, u64)> {
         let context = match key {
             Key::Context(context) => context,
-            Key::Presents => return self.present_edges(message, surface_textures),
+            Key::Presents(_) => return self.present_edges(message, surface_textures),
             Key::Block(block) => return self.block_edges(block, message, note, region),
         };
         let mut edges = Vec::new();
-        if self.seen.insert(context) {
-            edges.extend(self.last_matching(|n| n.r#type == RGFX_CMD_CONTEXT_CLOSE));
-        }
         match note.r#type {
             RGFX_CMD_BLOCK_SHARE => {
                 if let Some(share) = read::<RgfxBlockGrant>(message) {
@@ -469,43 +548,31 @@ impl State {
                 if let Some(grant) = read::<RgfxBlockGrant>(message) {
                     self.holders.remove(&grant.offset);
                     if grant.offset < RGFX_CONTEXT_ALLOCATIONS_OFFSET {
-                        edges.extend(self.every_lane_but(key));
+                        let end = grant.offset.saturating_add(grant.size);
+                        edges.extend(self.take_scanout(context, grant.offset..end));
                     }
                 }
             }
+            // One no other holder's lane holds up (`lane_for`).
             RGFX_CMD_BLOCK_RELEASE => {
                 if let Some(release) = read::<RgfxBlockRelease>(message) {
-                    let held = self.holders.remove(&release.offset).unwrap_or_default();
-                    for holder in held.into_iter().filter(|&h| h != context) {
-                        let lane = Key::Context(holder);
-                        if let Some(handed) = (self.lanes.get(&lane))
-                            .filter(|l| l.unfinished(self.epoch).next().is_some())
-                            .map(|l| l.handed)
-                        {
-                            edges.push((lane, handed));
-                        }
-                    }
+                    self.holders.remove(&release.offset);
                 }
             }
-            RGFX_CMD_RESOURCE_ID_CHUNK | RGFX_CMD_RESOURCE_ID_SMALL_CHUNK => {
+            // After the releases it posted that went to their blocks' lanes.
+            RGFX_CMD_CONTEXT_CLOSE => {
+                let epoch = self.epoch;
+                let releases =
+                    |n: &&Note| n.r#type == RGFX_CMD_BLOCK_RELEASE && n.context == Some(context);
+                edges.extend(self.lanes.iter().filter_map(|(lane, jobs)| {
+                    let last = jobs.unfinished(epoch).filter(releases).last()?;
+                    matches!(lane, Key::Block(_)).then_some((*lane, last.through))
+                }));
+            }
+            RGFX_CMD_RESOURCE_ID_SMALL_CHUNK => {
                 if let Some(chunk) = read::<RgfxResourceIdChunk>(message) {
-                    // By small chunk: a chunk of 64 ids is four.
-                    let per = if note.r#type == RGFX_CMD_RESOURCE_ID_SMALL_CHUNK {
-                        1
-                    } else {
-                        (RGFX_RESOURCE_ID_CHUNK / RGFX_RESOURCE_ID_SMALL_CHUNK) as u32
-                    };
-                    let first = chunk.chunk.saturating_mul(per);
-                    let mut holders = Vec::new();
-                    for small in first..first.saturating_add(per) {
-                        let last = self.chunks.insert(small, context);
-                        if let Some(holder) = last.filter(|&h| h != context)
-                            && !holders.contains(&holder)
-                        {
-                            holders.push(holder);
-                        }
-                    }
-                    for holder in holders {
+                    let last = self.chunks.insert(chunk.chunk, context);
+                    if let Some(holder) = last.filter(|&h| h != context) {
                         edges.extend(self.last_matching(|n| {
                             n.r#type == RGFX_CMD_CONTEXT_CLOSE && n.field as u32 == holder
                         }));
@@ -520,7 +587,14 @@ impl State {
         {
             edges.push((Key::Block(block), handed));
         }
-        // The blocks' lanes, through the context's last `SURFACE_PAGES` on each.
+        edges.extend(self.pages_of(context));
+        edges.retain(|(lane, _)| *lane != key);
+        edges
+    }
+
+    /// The blocks' lanes, each through context `context`'s last `SURFACE_PAGES` on it not yet
+    /// carried out.
+    fn pages_of(&self, context: u32) -> Vec<(Key, u64)> {
         let mut last: HashMap<u64, u64> = HashMap::new();
         for &(_, through, block) in
             (self.pending).range((context, 0, 0)..=(context, u64::MAX, u64::MAX))
@@ -528,16 +602,17 @@ impl State {
             let at = last.entry(block).or_default();
             *at = (*at).max(through);
         }
-        edges.extend(last.into_iter().map(|(block, t)| (Key::Block(block), t)));
-        edges.retain(|(lane, _)| *lane != key);
-        edges
+        (last.into_iter())
+            .map(|(block, t)| (Key::Block(block), t))
+            .collect()
     }
 
-    /// The edges of a job `note`, `message`, of block `block`'s lane (the module doc): a
-    /// `SURFACE_PAGES` for context `c` waits for `c`'s lane through its last message not yet
-    /// carried out that names the block, and for each lane through its last release not yet
-    /// carried out of a cached block over the same pages ([`Self::releases_over`]); a
-    /// `SURFACE_DOWNLOAD` waits for no other lane.
+    /// The edges of a job `note`, `message`, of block `block`'s lane (the module doc): its
+    /// `BLOCK_RELEASE` waits for what its context posted before it, as on its context's lane, and
+    /// for the block's other holders' lanes ([`Self::lane_for`]); a `SURFACE_PAGES` for context
+    /// `c` waits for `c`'s lane through its last message not yet carried out that names the block,
+    /// and for each lane through its last release not yet carried out of a cached block over the
+    /// same pages ([`Self::releases_over`]); a `SURFACE_DOWNLOAD` waits for no other lane.
     fn block_edges(
         &mut self,
         block: u64,
@@ -545,6 +620,15 @@ impl State {
         note: &Note,
         region: &Region,
     ) -> Vec<(Key, u64)> {
+        if let (RGFX_CMD_BLOCK_RELEASE, Some(context)) = (note.r#type, note.context) {
+            let own = Key::Context(context);
+            let mut edges = self.other_holders(block, context);
+            edges.extend(self.busy_through(own).map(|handed| (own, handed)));
+            edges.extend(self.pages_of(context));
+            edges.retain(|(lane, _)| *lane != Key::Block(block));
+            self.holders.remove(&block);
+            return edges;
+        }
         let (RGFX_CMD_SURFACE_PAGES, Some(context)) = (note.r#type, note.context) else {
             return Vec::new();
         };
@@ -567,13 +651,11 @@ impl State {
         edges
     }
 
-    /// Each context's lane through its last `BLOCK_RELEASE` not yet carried out of a block
-    /// described cached whose runs share a page with those `pages` lists, read out of `region`
-    /// (the module doc).
+    /// Each lane through its last `BLOCK_RELEASE` not yet carried out of a block described cached
+    /// whose runs share a page with those `pages` lists, read out of `region` (the module doc).
     fn releases_over(&self, pages: &RgfxSurfacePages, region: &Region) -> Vec<(Key, u64)> {
         let epoch = self.epoch;
         let releases: Vec<(Key, u64, RgfxSurfacePages)> = (self.lanes.iter())
-            .filter(|(key, _)| matches!(key, Key::Context(_)))
             .flat_map(|(key, lane)| {
                 (lane.unfinished(epoch))
                     .filter(|n| n.r#type == RGFX_CMD_BLOCK_RELEASE)
@@ -628,7 +710,7 @@ impl State {
         message: &Message,
         surface_textures: impl FnOnce(u32) -> Vec<u64>,
     ) -> Vec<(Key, u64)> {
-        // A `DISPLAY_COLOR` waits for nothing but the presents' lane's order.
+        // A `DISPLAY_COLOR` waits for nothing but its display's presents' order.
         if message.header.r#type != RGFX_CMD_PRESENT_SURFACE {
             return Vec::new();
         }
@@ -682,9 +764,9 @@ pub(super) struct Lanes {
 pub(super) enum Hand {
     /// Nothing: the lane has a thread, or was given one that waited for a lane.
     Served,
-    /// To start ring 0's thread `index` ([`thread_name`]), to serve the lane first
+    /// To start ring 0's thread of this index ([`thread_name`]), to serve this lane first
     /// ([`Lanes::unstarted`] where it cannot).
-    Start(usize),
+    Start(usize, Key),
 }
 
 impl Lanes {
@@ -698,10 +780,10 @@ impl Lanes {
     }
 
     /// Hands `message`, ring 0's count through it `through`, taken at reset count `epoch`, to the
-    /// lane `key`, with the edges it waits for; `surface_textures` answers the objects the host
-    /// names an IOSurface by, for a present's, and a `SURFACE_PAGES`'s runs are read out of
-    /// `region`. Where the lane has no thread, it is given the thread that went idle last, or the
-    /// caller starts one for it.
+    /// lane `key`, or the one [`State::lane_for`] answers, with the edges it waits for;
+    /// `surface_textures` answers the objects the host names an IOSurface by, for a present's, and
+    /// a `SURFACE_PAGES`'s runs are read out of `region`. Where the lane has no thread, it is given
+    /// the thread that went idle last, or the caller starts one for it.
     pub(super) fn hand(
         &self,
         key: Key,
@@ -723,8 +805,13 @@ impl Lanes {
             after: Vec::new(),
         };
         let note = Note::of(&job);
+        let key = state.lane_for(key, &note);
         job.after = state.edges(key, &job.message, &note, region, surface_textures);
-        if let (Key::Block(block), Some(context)) = (key, note.context) {
+        // Its context's command buffers and later messages wait for its `SURFACE_PAGES` there, and
+        // for no release.
+        if let (Key::Block(block), Some(context), RGFX_CMD_SURFACE_PAGES) =
+            (key, note.context, note.r#type)
+        {
             state.pending.insert((context, through, block));
         }
         let lane = state.lanes.entry(key).or_default();
@@ -760,7 +847,7 @@ impl Lanes {
         {
             state.made += 1;
         }
-        Hand::Start(index)
+        Hand::Start(index, key)
     }
 
     /// Whether the lane `key` has no job of the current reset count not yet carried out: none
@@ -798,6 +885,7 @@ impl Lanes {
     /// ([`Self::park`]), from here, so a job handed to the lane meanwhile is given to it. A job
     /// taken before a reset is dropped.
     pub(super) fn next(&self, key: Key, spare: Option<usize>) -> Option<Job> {
+        let mut open = OpenWait::new("ring-0 lane");
         let mut state = self.state.lock();
         loop {
             if state.ended {
@@ -830,7 +918,7 @@ impl Lanes {
             };
             if !ready {
                 state.blocked.insert(key);
-                wake.wait(&mut state);
+                open.wait(&wake, &mut state, |state| state.standing(key));
                 state.blocked.remove(&key);
                 continue;
             }
@@ -855,7 +943,7 @@ impl Lanes {
             let ran = (state.lanes.get_mut(&key)).and_then(|lane| lane.running.take());
             let context = match key {
                 Key::Context(context) => Some(context),
-                Key::Presents => None,
+                Key::Presents(_) => None,
                 Key::Block(block) => ran
                     .filter(|note| note.epoch == epoch)
                     .and_then(|note| note.context.map(|c| (c, note.through)))
@@ -990,6 +1078,11 @@ impl Lanes {
         }
     }
 
+    /// Context `context`'s lane and the command it carries out now, for the log ([`OpenWait`]).
+    pub(super) fn carries_out(&self, context: u32) -> String {
+        self.state.lock().carries_out(Key::Context(context))
+    }
+
     /// Whether every message of context `context`'s handed through ring 0's count `through` is
     /// carried out: a command buffer of the context waits for it, once the control thread has
     /// handed out every message it waits for.
@@ -1004,8 +1097,8 @@ impl Lanes {
     }
 
     /// The device's reset, to reset count `epoch`: every job not yet begun is dropped, and what
-    /// the lanes keep of the guest's contexts, blocks, their pages and chunks is forgotten. A job begun goes
-    /// on ([`Self::wait_begun`]).
+    /// the lanes keep of the guest's contexts, blocks, their pages and chunks is forgotten. A job
+    /// begun goes on ([`Self::wait_begun`]).
     pub(super) fn reset(&self, epoch: u64) {
         let mut state = self.state.lock();
         state.epoch = epoch;
@@ -1014,8 +1107,8 @@ impl Lanes {
             lane.handed = 0;
         }
         state.holders.clear();
+        state.scanout.clear();
         state.chunks.clear();
-        state.seen.clear();
         state.pending.clear();
         state.cached.clear();
         let wakes = state.wakes();
@@ -1024,6 +1117,26 @@ impl Lanes {
             wake.notify_one();
         }
         self.moved.notify_all();
+    }
+
+    /// A load's: the shared blocks among `blocks` have their holders again, as their
+    /// `BLOCK_SHARE`s before the save left them, and the scanout's span its holder, so a block's
+    /// release and the span's next grant wait for the messages those post from here on.
+    pub(super) fn loaded(&self, blocks: &[RegionBlockSnapshot]) {
+        let mut state = self.state.lock();
+        state.holders = (blocks.iter().filter(|block| block.shared))
+            .map(|block| (block.offset, block.holders.iter().copied().collect()))
+            .collect();
+        state.scanout = (blocks.iter())
+            .filter(|block| block.offset < RGFX_CONTEXT_ALLOCATIONS_OFFSET)
+            .flat_map(|block| {
+                let span = block.offset..block.offset.saturating_add(block.size);
+                block
+                    .holders
+                    .iter()
+                    .map(move |&holder| (holder, span.clone()))
+            })
+            .collect();
     }
 
     /// Waits until no lane carries out a job taken before reset count `epoch`, or the device ends,
@@ -1162,15 +1275,25 @@ fn field(message: &Message) -> Option<u64> {
         .map(u64::from_le_bytes)
 }
 
+/// The display a `PRESENT_SURFACE` or a `DISPLAY_COLOR` names, which both hold first after their
+/// header; [`RGFX_DISPLAYS_MAX`] for one past every device's, or too short to name one, each of
+/// which is refused, so the guest makes no more presents' lanes than that and one.
+fn display_of(message: &Message) -> u32 {
+    (message.bytes.get(size_of::<RgfxMsgHeader>()..))
+        .and_then(|bytes| u32::read_from_prefix(bytes).ok())
+        .map_or(RGFX_DISPLAYS_MAX, |(display, _)| {
+            display.min(RGFX_DISPLAYS_MAX)
+        })
+}
+
 /// The block `message` names by offset, for the kinds a block's lane orders (the module doc):
-/// `SURFACE_PAGES`, `SURFACE_DOWNLOAD`, `BUFFER_OVER_PAGES`, `HEAP_OVER_PAGES`,
-/// `BUFFER_OVER_SURFACE_PAGES` and `BLOCK_RELEASE`, where it is long enough to.
+/// `SURFACE_PAGES`, `SURFACE_DOWNLOAD`, `BUFFER_OVER_PAGES`, `BUFFER_OVER_SURFACE_PAGES` and
+/// `BLOCK_RELEASE`, where it is long enough to.
 fn block_of(message: &Message) -> Option<u64> {
     match message.header.r#type {
         RGFX_CMD_SURFACE_PAGES => read::<RgfxSurfacePages>(message).map(|m| m.block_offset),
         RGFX_CMD_SURFACE_DOWNLOAD => read::<RgfxSurfaceDownload>(message).map(|m| m.block_offset),
         RGFX_CMD_BUFFER_OVER_PAGES => read::<RgfxBufferOverPages>(message).map(|m| m.block_offset),
-        RGFX_CMD_HEAP_OVER_PAGES => read::<RgfxHeapOverPages>(message).map(|m| m.block_offset),
         RGFX_CMD_BUFFER_OVER_SURFACE_PAGES => {
             read::<RgfxBufferOverSurfacePages>(message).map(|m| m.block_offset)
         }

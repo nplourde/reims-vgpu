@@ -1,0 +1,48 @@
+{
+    "layer": "bottom",
+    "position": "top",
+    "spacing": 0,
+    "modules-left": ["sway/workspaces", "custom/reims-ctl", "custom/terminal", "sway/mode", "custom/keys"],
+    "modules-right": ["network", "pulseaudio", "battery", "clock"],
+    "custom/reims-ctl": {
+        "format": "reims-ctl",
+        "tooltip": false,
+        "on-click": "swaymsg '[app_id=\"reims-ctl-gui\"] focus' || exec reims-ctl-gui"
+    },
+    "custom/terminal": {
+        "format": ">_ Terminal",
+        "tooltip": false,
+        "on-click": "foot"
+    },
+    "custom/keys": {
+        "format": "Windows+D: open an app    Windows+Shift+Q: close window    Windows+Shift+E: log out, shut down    Windows+Enter: terminal",
+        "max-length": 200,
+        "tooltip": false
+    },
+    "network": {
+        "format-wifi": "{essid} {signalStrength}%",
+        "format-ethernet": "Wired network",
+        "format-linked": "No address",
+        "format-disconnected": "No network",
+        "format-disabled": "No network",
+        "max-length": 24,
+        "tooltip-format": "{ifname} {ipaddr}",
+        "tooltip-format-disconnected": "Click to choose a network",
+        "on-click": "foot --title Network nmtui connect"
+    },
+    "pulseaudio": {
+        "format": "Sound {volume}%",
+        "format-muted": "Sound off",
+        "tooltip": false,
+        "on-click": "pavucontrol"
+    },
+    "battery": {
+        "format": "Battery {capacity}%",
+        "format-charging": "Battery {capacity}%, charging",
+        "states": {"low": 15}
+    },
+    "clock": {
+        "format": "{:%Y-%m-%d %H:%M}",
+        "tooltip": false
+    }
+}

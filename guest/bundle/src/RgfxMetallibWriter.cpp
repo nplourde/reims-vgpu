@@ -6,6 +6,7 @@
 #include <CommonCrypto/CommonDigest.h>
 
 #include <cstring>
+#include <utility>
 
 namespace {
 
@@ -142,7 +143,8 @@ std::vector<uint8_t> RgfxWriteMetallib(const RgfxMetallibFunction &f)
 	return RgfxWriteMetallib(std::vector<RgfxMetallibFunction>{f});
 }
 
-bool RgfxMetallibOfClLibrary(const uint8_t *bytes, size_t length, std::vector<uint8_t> &out)
+bool RgfxMetallibOfClLibrary(const uint8_t *bytes, size_t length, std::vector<uint8_t> &out,
+                             std::vector<std::string> *leftOut)
 {
 	constexpr size_t kPairsAt = 0x10, kPairs = 10, kEntryWords = 7;
 	if (bytes == nullptr || length < kPairsAt + 8 * kPairs || le32(bytes) != 1 || le32(bytes + 4) != 0)
@@ -165,21 +167,16 @@ bool RgfxMetallibOfClLibrary(const uint8_t *bytes, size_t length, std::vector<ui
 	size_t tableSize = 0, modulesSize = 0;
 	if (!section(0, &table, &tableSize) || !section(3, &modules, &modulesSize) || tableSize < 12)
 		return false;
-	// The table's first u16 differs by release (3, 8, then 9) and is not read; the next three are
-	// 2, 1 and 1, or 2, 3 and 2 in macOS 11's container.
-	const auto headIs = [&](const uint16_t (&head)[3]) {
-		for (int i = 0; i < 3; i++)
-			if ((table[2 + 2 * i] | table[3 + 2 * i] << 8) != head[i])
-				return false;
-		return true;
-	};
-	static const uint16_t kHead[3] = {2, 1, 1}, kHeadMacOS11[3] = {2, 3, 2};
-	if (!headIs(kHead) && !headIs(kHeadMacOS11))
+	// The AIR version, then the language version: whichever the source was compiled for, as every
+	// version's modules are taken alike. There is no major version 0.
+	const uint32_t air = le32(table), language = le32(table + 4);
+	if (air >> 16 == 0 || language >> 16 == 0)
 		return false;
 	const uint32_t count = le32(table + 8);
 	if (count == 0)
 		return false;
 	std::vector<RgfxMetallibFunction> functions;
+	std::vector<std::string> left;
 	size_t at = 12;
 	for (uint32_t i = 0; i < count; i++) {
 		if (tableSize - at < 4 * kEntryWords + 1)
@@ -191,8 +188,9 @@ bool RgfxMetallibOfClLibrary(const uint8_t *bytes, size_t length, std::vector<ui
 			return false;
 		at += 4 * kEntryWords + nameLength + 1;
 		const uint32_t stage = le32(entry), module = le32(entry + 16);
-		if (stage > static_cast<uint32_t>(RgfxMetallibStage::Kernel) || module > modulesSize ||
-		    modulesSize - module < 4)
+		static const RgfxMetallibStage kStages[] = {RgfxMetallibStage::Vertex, RgfxMetallibStage::Fragment,
+		                                            RgfxMetallibStage::Kernel, RgfxMetallibStage::Visible};
+		if (module > modulesSize || modulesSize - module < 4)
 			return false;
 		const uint32_t moduleSize = le32(modules + module);
 		if (moduleSize > modulesSize - module - 4)
@@ -202,14 +200,26 @@ bool RgfxMetallibOfClLibrary(const uint8_t *bytes, size_t length, std::vector<ui
 		const uint8_t *bitcode = RgfxUnwrapBitcode(wrapped, &bitcodeLength);
 		if (bitcode == wrapped)
 			return false;
+		if (stage >= sizeof(kStages) / sizeof(*kStages)) {
+			left.emplace_back(reinterpret_cast<const char *>(name), nameLength);
+			continue;
+		}
 		RgfxMetallibFunction f;
 		f.name.assign(reinterpret_cast<const char *>(name), nameLength);
-		f.stage = static_cast<RgfxMetallibStage>(stage);
+		f.stage = kStages[stage];
+		f.airMajor = static_cast<uint16_t>(air >> 16);
+		f.airMinor = static_cast<uint16_t>(air);
+		f.languageMajor = static_cast<uint16_t>(language >> 16);
+		f.languageMinor = static_cast<uint16_t>(language);
 		f.bitcode = bitcode;
 		f.bitcodeLength = bitcodeLength;
 		functions.push_back(f);
 	}
+	if (functions.empty())
+		return false;
 	out = RgfxWriteMetallib(functions);
+	if (leftOut != nullptr)
+		*leftOut = std::move(left);
 	return true;
 }
 

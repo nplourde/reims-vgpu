@@ -1,10 +1,10 @@
 # Conventions
 
 The conventions the code follows. [AGENTS.md](../AGENTS.md) holds the rules
-of work around them, and [architecture.md](architecture.md) section 17
-repeats the ones code cites.
+of work around them, and [architecture.md](architecture.md) section 17 says
+where core may use `unsafe` and which lints it denies.
 
-- **Names say what things mean**: `Raise`, `Held`, `SerialQueue`,
+- **Names say what things mean**: `Raise`, `Pool`, `SerialQueue`,
   `HostRange`.
   - No `PG` prefixes, no Objective-C class names, no
     `dealloc`/`init_with_*` names, and no selector-keyword method names.
@@ -14,9 +14,9 @@ repeats the ones code cites.
     `reims-vgpu.display-present`).
     They are diagnostics: no host or guest reads them.
 - **Modules** are named by responsibility (`graphics/decode/cmdbuf.rs`,
-  `memory/mapping.rs`, `display/pipeline.rs`), never after `-init` or an
-  Objective-C class. One module style: `foo.rs` beside `foo/`
-  ([architecture.md](architecture.md), D44).
+  `memory/mapping.rs`), never after `-init` or an Objective-C class. One
+  module style: `foo.rs` beside `foo/` ([architecture.md](architecture.md),
+  D44).
 - **Code for one OS** goes in files of its own (the window crate's
   `native/macos/`, `native/linux/` and `native/windows.rs`, the Vulkan
   crate's `os/macos.rs`, `os/linux.rs` and `os/windows.rs`, the graphics
@@ -45,20 +45,15 @@ repeats the ones code cites.
     block maps, is rt's import of its pages, by their pointer or as a
     dma-buf of their files, and only where rt takes neither a copy synced
     at the commits that use it (`rt_platform::copied`). One exception: where
-    the host says its hypervisor takes no cacheable mapping of the GPU's own
-    memory as guest memory (QEMU under Linux's KVM on arm64 without
-    `KVM_CAP_ARM_CACHEABLE_PFNMAP_SUPPORTED`; the C API's
-    `pool_host_memory`), the pool's blocks are memfds of the library's
-    own that rt imports as dma-bufs (`pool::HostMemoryBlocks`), rt's existing
-    import with no new form of its own; the guest's Private blocks stay rt's.
-    Its known gap: it is built and unit-tested here, and run only by its
-    contributor, on an M1 Pro under Fedora Asahi Remix; no lab host is of
-    that kind, and its speed is not measured by us. One VkDevice per
-    process serves everything, the window's presents included, and no path
-    shares objects across devices. The guest's processes are therefore not
-    isolated from each other on the device: every byte on it is
-    guest-writable, and the host never parses or trusts host data it keeps
-    there.
+    the host asks for it (the C API's `pool_host_memory`;
+    [qemu.md](qemu.md), "arm64 guests"), the pool's blocks are memfds of the
+    library's own that rt imports as dma-bufs (`pool::HostMemoryBlocks`),
+    rt's existing import with no new form of its own; the guest's Private
+    blocks stay rt's. One VkDevice per process serves everything, the
+    window's presents included, and no path shares objects across devices.
+    The guest's processes are therefore not isolated from each other on the
+    device: every byte on it is guest-writable, and the host never parses or
+    trusts host data it keeps there.
   - **Stalls are fixed on the Vulkan side**: in this crate (caches, their
     keys, when states are made) and in the runtime (translation speed,
     sharing, making ahead), never by making core or the device's lanes
@@ -86,17 +81,15 @@ repeats the ones code cites.
   - **Speed comes from what every run gets**: fewer and smaller pipelines,
     sharing, concurrency inside a wait. Nothing is loaded or ordered by what
     an earlier run drew, and no measurement starts from a cache seeded for
-    it. Three stores stand in for Metal's own caches across runs, as a Mac
+    it. Two stores stand in for Metal's own caches across runs, as a Mac
     keeps its compiled pipelines on disk: rt's shader and pipeline caches,
     in `reims-vgpu-rt` under the user's cache directory
     (`crates/reims-vgpu-vulkan/src/rt_platform/device.rs`, `CACHE`), across
-    a host's processes; the device's kept pipeline answers
-    (`crates/reims-vgpu/src/graphics/answers.rs`), across boots; and, in
-    the guest, the GL shader variants the bundle lowered, in each app's own
+    a host's processes; and, in the guest, the GL shader variants the bundle lowered, in each app's own
     cache directory beside Metal's (`guest/bundle/src/RgfxGLStore.hpp`),
     across the app's runs, as Metal's compiler service keeps what it
-    compiled. Each holds only what the platform, the device or the
-    generator gave before, under the identity of what decides it, so it
+    compiled. Each holds only what the platform or the generator
+    gave before, under the identity of what decides it, so it
     changes no value the guest reads, only how soon the guest has it; none
     is ever seeded for a measurement.
   - **A workaround for the OS or a driver** lives in the runtime's code that
@@ -131,11 +124,17 @@ repeats the ones code cites.
   it attaches the wrong meaning to the right bytes, and nothing flags it.
 - **An odd behaviour** the guest or host can see carries a doc comment at
   the code that says what it is, and a test named for the behaviour
-  (`denormal_depths_store_and_compare_as_metals`). It is kept as it is:
-  changing it is a deliberate change of behaviour ([AGENTS.md](../AGENTS.md),
-  "Behaviour changes are deliberate").
+  (`on_vulkan_rt_s_compressed_tiled_texture_is_refused_as_metal_s`). It is
+  kept as it is: changing it is a deliberate change of behaviour
+  ([AGENTS.md](../AGENTS.md), "Behaviour changes are deliberate").
 - **Comments** say why, in terms of what the guest or host observes ("the
   stamp is in guest memory before its interrupt"), and may name a test.
+- **A page in `docs/` says what is so**, with the last figure measured, its
+  date and the kind of host. How it came to be (the runs before, the causes
+  ruled out, the jobs' numbers) is in the commit that changes the page. What
+  reims-ctl does is told in its module's comment; [qemu.md](qemu.md) tells
+  what QEMU, the host's kernel or the guest does, and why the command is as
+  it is. An entry of [lessons.md](lessons.md) is at most 700 characters.
 - **Each degradation is logged once per boot, then counted.** A
   degradation, fallback, refusal or unsupported case writes its first line
   of each kind, and counts the rest:
@@ -151,6 +150,9 @@ repeats the ones code cites.
     class, `; ` and its text (`classed`). A site with one cause names
     none. The logger tells apart the first 256 kinds; a line of a kind
     past them is written at debug and counted with the others past them.
+    `reims_vgpu_vulkan::counted_warn!(CODE, target: "…", kind: error,
+    "…: {error}")` counts a degradation and logs it so in one call, the
+    line ending with its code.
   - What the platform has not built and what rt refuses are answered as
     Metal's call answers where it fails, each kind's first on a line of
     stderr naming the call, and counted: `rt-unbuilt-<piece>` and
@@ -167,23 +169,34 @@ repeats the ones code cites.
   - At each reset of the device, at the process's exit and when the host
     asks for them (`rvg_write_counts`, which QEMU's device calls when its
     `x-write-counts` property is set, as `reims-ctl report` does on a
-    running VM), two lines give the counts. `reims-vgpu: degradation counts: <code> <n>, <code> <n>, …`,
-    on stderr, sorted by code, is every kind relayed or counted since the
-    process began, rt's precision notes (`metal2vulkan-degrade-<note>`)
-    among them. Every code the library counts, each with the doc comment
-    where it is declared, which says what it counts, is
-    [degradation-codes.md](degradation-codes.md): `cargo xtask codes`
-    writes it from the sources, and `cargo xtask check` fails where it
-    differs from them. A boot's degradations are read from its last such
-    line. `reims-vgpu INFO reims_vgpu_vulkan::core::logging: lines
-    repeated since the last count: <n> more of <file>:<line>[ [<kind>]]
+    running VM), three lines give the counts, on stderr.
+    `reims-vgpu: degradation counts: <code> <n>, <code> <n>, …`, sorted by
+    code, is every degradation relayed or counted since the process began,
+    rt's precision notes (`metal2vulkan-degrade-<note>`) among them, or
+    `none`. `reims-vgpu: counts: <code> <n>, …` after it is every measure
+    of the work done: how many of something a healthy boot makes too, and
+    each amount in bytes or nanoseconds. Which of the two a code is, its
+    caller says where it counts it (`answer::count_kind`,
+    `answer::count_measure`; `counted!` counts a degradation and logs the
+    process's first): a new measure is no degradation to look at,
+    and a fallback, refusal or failure is never counted as a measure
+    alone. What a code counts is said in the doc comment where it is
+    declared, which `git grep '"<code>"' crates` finds; where that is a row
+    beside a field of metal2vulkan-runtime's (`rt_platform/device.rs`), in
+    the field's doc in the runtime's `counters.rs`. A code whose last
+    part the library fills in as it counts
+    (`destroys-at-rt-address-in-flight-<kind>`) is found by the part
+    before it, and a precision note's in metal2vulkan's sources. A boot's
+    degradations are read from its last `degradation counts` line.
+    `reims-vgpu INFO reims_vgpu_vulkan::core::logging: lines repeated
+    since the last count: <n> more of <file>:<line>[ [<kind>]]
     (<target>: <the first line's message>); …` is how many lines of each
-    kind the logger wrote at debug since its last such line. Besides, every
-    minute where the counts changed since the library last wrote them
-    (`answer::COUNTS_REWRITE`, on a thread the process's first device
-    starts), the counts line alone is written again, so a process killed or
-    crashed, which writes nothing at its end, leaves counts at most a minute
-    old in its log.
+    kind the logger wrote at debug since its last such line. Besides,
+    the two counts lines are written again as the counts change, for a
+    process killed or crashed, which writes nothing at its end. A thread the
+    process's first device starts looks every minute
+    (`answer::COUNTS_REWRITE`): lines with a kind the last ones lacked are
+    written then, ones whose counts alone grew ten minutes after the last.
   - **The pacing line.** At a host's ask for the counts, after them, the
     library writes its build, `reims-vgpu: build <commit> on metal2vulkan
     <commit>`, and, where the ask before it was 2 to 60 s earlier
@@ -212,10 +225,17 @@ repeats the ones code cites.
   - No line at info or above fires per present, frame, draw, command
     buffer, ring message, interrupt or other per-event path: such a line is
     debug or trace, under a target of its own where a tool counts it
-    (`reims_vgpu::graphics::shown`, `::library` and `::queues`, which the
-    lane gate's boots log at debug). Info keeps state changes (modes, the
+    (`reims_vgpu::graphics::shown`, `::library` and `::queues`, which a
+    test boot logs at debug). Info keeps state changes (modes, the
     display between the scanout and a surface, starts and stops, a new kind
     of degradation) and summaries, at most once a minute.
+  - A wait that a guest may stand on is said at info while it stands: one
+    open for 2 s writes `a wait is open for ...` with whose it is and what
+    it waits for, and one line at its end (`OpenWait`,
+    `crates/reims-vgpu-graphics/src/open_wait.rs`), each kind of wait at
+    most once a minute. So the log of a VM ended by force says what it stood
+    on. New code that waits with no bound for another thread's work waits
+    through it.
   - QEMU's `reims-graphics-pci` says a failure the guest can repeat with
     `error_report_once`.
   - The guest's kexts log a failure a caller can repeat once a boot per
@@ -245,13 +265,8 @@ repeats the ones code cites.
   reinterpretation (`wrapping_add`, `overflowing_mul`, `u64::from`,
   `cast_signed`). `core::num` holds the rest: `div0`/`rem0` for a divisor
   the guest or host can make zero, `Truncate::low_u32/u16/u8`,
-  `ToUsize`/`ToU64` (lossless on the 64-bit target), `const_u64` for layout
-  constants, `align_up_wrapping`, `add_u64_into_u32` and `refresh_16_16`.
-  An integer result the guest sees goes through the rule of `num` that
-  names it: a mask bit through `bit32`, `bit64` or `bit64_set` (the shift
-  mod the width), a narrow field's widening through `zero_extend_16`,
-  `sign_extend_16` or `sign_extend_32`, and a copy between aliased mappings
-  through `forward_copy`.
+  `ToUsize`/`ToU64` (lossless on the 64-bit target), `align_up_wrapping`
+  and `bit32`, a mask bit whose shift is taken mod 32.
   Division by a constant takes a `NonZero` divisor built in a const block,
   `x / const { NonZeroU64::new(8).unwrap() }`, which
   `integer_division_remainder_used` accepts. A float conversion is an `as`

@@ -57,7 +57,10 @@ enum RgfxLimit {
 	kRgfxLimitCount
 };
 
-/// The 25 BOOL properties, in the host `Flags` field order.
+/// The 25 BOOL answers of RgfxDeviceInfo::flags, by position: each a property of the device, but
+/// kRgfxFlagSupportsGLRasterModes, whether the host draws under setProvokingVertexMode: 1,
+/// setTriangleFillMode: 2 and any index of setPrimitiveRestartEnabled:index:, on which the device's
+/// className for the OpenGL renderer hangs (RgfxGLCaller.hpp).
 enum RgfxFlag {
 	kRgfxFlagAreRasterOrderGroupsSupported = 0,
 	kRgfxFlagIsDepth24Stencil8PixelFormatSupported,
@@ -66,7 +69,7 @@ enum RgfxFlag {
 	kRgfxFlagIsRGB10A2GammaSupported,
 	kRgfxFlagSupportsBufferWithAddressRanges,
 	kRgfxFlagSupportsBufferWithIOSurface,
-	kRgfxFlagSupportsCommandBufferJump,
+	kRgfxFlagSupportsGLRasterModes,
 	kRgfxFlagSupportsComputeCompressedTextureWrite,
 	kRgfxFlagSupportsConditionalLoadStore,
 	kRgfxFlagSupportsDynamicAttributeStride,
@@ -225,10 +228,17 @@ std::string rgfxVendorNameOf(const char *name);
 /// Apps' rules for a GPU's vendor read the name: a 3D modelling app's (read from its source)
 /// looks for "Intel", then "AMD", then "Apple" anywhere in it, and with none of them found takes
 /// the GPU as unknown. Under the host's own name, an RTX 3090 host's guest passed that app's
-/// minimum requirements and still listed only the CPU (walk m3-max-61607). The prefix gives every
+/// minimum requirements and still listed only the CPU (walk 61607). The prefix gives every
 /// GPU the vendor of the x86 Macs' discrete GPUs, AMD's. Why no vendor word stays in the name
 /// (WindowServer's compositor and Intel's video pixel processor) is in RgfxDeviceName.hpp.
 std::string rgfxMetalNameOf(const char *hostName);
+
+/// The `name` the device answers code of Metal Performance Shaders (rgfxCalledByMps,
+/// RgfxMpsCaller.hpp, which says why), on either guest: `hostName` without the words "AMD",
+/// "Intel" and "NVIDIA", taken out as rgfxMetalNameOf takes out the last two, so no letters of
+/// theirs stay in it in any case: "GeForce RTX 3090", "Radeon 780M Graphics (RADV PHOENIX)",
+/// "Iris(R) Xe Graphics (RPL-P)". "reims-graphics" where that leaves nothing but spaces.
+std::string rgfxMpsNameOf(const char *hostName);
 
 /// The MTLDeviceSPI `vendorName` an x86-64 guest's Metal device answers where the host names its
 /// GPU `hostName`: the vendor of the name it answers (rgfxVendorNameOf of rgfxMetalNameOf), "AMD"
@@ -240,8 +250,8 @@ std::string rgfxMetalVendorNameOf(const char *hostName);
 /// arm64 guest alike. A Mac answers by its own processors, so nothing of the host's (its cores,
 /// its compile threads, the blob's kRgfxSizeMaximumConcurrentCompilationTaskCount) reaches it.
 /// With `shouldMaximizeConcurrentCompilation` YES, both Macs measured answer their
-/// `hw.logicalcpu`: the M3 Max 16 (macOS 27.0.1, m3-max-64461), the 2019 MacBook Pro 12 on its AMD
-/// Radeon Pro 5300M and on its Intel UHD 630 (macOS 26.7.1, m3-max-64462). At NO, the one state
+/// `hw.logicalcpu`: the M3 Max 16 (macOS 27.0.1, job 64461), the 2019 MacBook Pro 12 on its AMD
+/// Radeon Pro 5300M and on its Intel UHD 630 (macOS 26.7.1, job 64462). At NO, the one state
 /// where the two differ, the M3 Max answers its 16 and the MacBook Pro's GPUs answer 2. Nothing
 /// documented promises a smaller count at NO, so the device answers the wider count at both. Apps
 /// size their compile threads by it: a 3D modelling app's renderer starts max(2, count - 1)
@@ -315,8 +325,6 @@ public:
 	bool supportsSampleCount(uint32_t count) const;
 	/// `supportsPrimitiveType:` of the raw `MTLPrimitiveType` `type` (0..9).
 	bool supportsPrimitiveType(uint32_t type) const;
-	/// `supportsTextureWriteRoundingMode:` of `mode` (1 or 2; any other is no).
-	bool supportsWriteRoundingMode(uint32_t mode) const;
 	/// One of the 27 NSUInteger limits.
 	uint64_t limit(RgfxLimit which) const;
 	/// One of the 25 BOOL properties.
@@ -327,8 +335,6 @@ public:
 
 	/// `registryID`.
 	uint64_t registryId() const { return m_info.registry_id; }
-	/// FEATURES_LO's low byte (RGFX_FEATURE_*), as the host wrote it; 0 from an older host.
-	uint8_t featuresLo() const { return m_valid ? m_info.features_lo : 0; }
 	/// Whether the host's GPU is an integrated one (the device info's `integrated`: its Vulkan
 	/// driver reports the device type INTEGRATED_GPU), as the host wrote it; no from an older
 	/// host, which wrote it as zero, and with no caps. Nothing in the bundle reads it: the Metal

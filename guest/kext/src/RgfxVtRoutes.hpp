@@ -30,11 +30,16 @@ constexpr uint32_t kRgfxVtUuidBytes = 16;
 constexpr uint32_t kRgfxVtHeaderBytes = 48;
 // The capacity of a client's host-message queue, an IOSharedDataQueue: Apple's kext's.
 constexpr uint32_t kRgfxVtQueueBytes = 0x8014;
-// The (UUID, client) pairs the service routes at once, the host messages a client keeps while
-// its queue is full, and the surfaces the service holds lent: ours, past anything a process's
-// sessions hold (a decoder holds a frame's buffer, lent, until the host emits it).
+// The host messages a client keeps while its queue is full. An encoded frame comes as fragments
+// of RGFX_VT_HOST_MESSAGE_MAX bytes, all sent before the host waits, so this holds the longest
+// frame the host sends in one, 64 MiB (ENCODED_FRAME_MAX, crates/reims-vgpu-video's
+// paravirt/encoder.rs, whose test reads this number), and 200 messages beside it. Each is only
+// allocated while it waits.
+constexpr uint32_t kRgfxVtPendingMax = 4352;
+// The (UUID, client) pairs the service routes at once, and the surfaces the service holds lent:
+// ours, past anything a process's sessions hold (a decoder holds a frame's buffer, lent, until
+// the host emits it).
 constexpr uint32_t kRgfxVtRoutesMax = 256;
-constexpr uint32_t kRgfxVtPendingMax = 256;
 constexpr uint32_t kRgfxVtLendsMax = 64;
 
 // Where a `vtpv` header keeps its message type and its UUID.
@@ -192,10 +197,12 @@ struct RgfxVtRoutes {
 	uint32_t count;
 
 	// Registers `uuid` for `client`, again where it holds it already, as Apple's kext does; false
-	// where the table is full.
-	bool add(const uint8_t uuid[kRgfxVtUuidBytes], const void *client)
+	// where the table is full, or where the client let go of its routes (`gone`, closeClient's):
+	// a registration made on one thread as another closes the connection, or over a right to a
+	// connection closed already, would leave a route no close takes out, to a client freed since.
+	bool add(const uint8_t uuid[kRgfxVtUuidBytes], const void *client, const bool &gone)
 	{
-		if (count == kRgfxVtRoutesMax)
+		if (gone || count == kRgfxVtRoutesMax)
 			return false;
 		memcpy(routes[count].uuid, uuid, kRgfxVtUuidBytes);
 		routes[count].client = client;
@@ -238,6 +245,16 @@ struct RgfxVtRoutes {
 		}
 		count = kept;
 		return written;
+	}
+
+	// `client` lets go of its routes for good: `gone`, its own word, set, which refuses each `add`
+	// after it, and its routes taken out as removeClient does. Called and read under the lock the
+	// table is under, so no registration comes between the two.
+	uint32_t closeClient(const void *client, bool &gone, uint8_t (*out)[kRgfxVtUuidBytes],
+	                     uint32_t max)
+	{
+		gone = true;
+		return removeClient(client, out, max);
 	}
 
 	// The clients that registered `uuid`, each once, into `out`, at most `max`: how many.

@@ -31,12 +31,9 @@ constexpr UInt32 kScalerSize = 24;
 // Inside a notification registration: its kind.
 constexpr UInt32 kNotifyKind = 0x10;
 
-// Inside a transaction: its dirty mask, the time it asks to be shown at (where the mask has
-// kDirtyTimestamp; read only for the log), its id and options, plane 0 (0x40 bytes), and the
-// cookie its completion carries back.
+// Inside a transaction: its dirty mask, its id and options, plane 0 (0x40 bytes), and the cookie
+// its completion carries back.
 constexpr UInt32 kTxnDirty = 0x0;
-constexpr UInt32 kTxnTimestamp = 0x8;
-constexpr UInt64 kDirtyTimestamp = 0x100;
 constexpr UInt32 kTxnId = 0x10;
 constexpr UInt32 kTxnOptions = 0x14;
 constexpr UInt32 kTxnPlane0 = 0x18;
@@ -58,9 +55,8 @@ const char *const kEntitlement = "com.apple.private.hid.client.event-monitor";
 // The accelerator id the association returns: our one accelerator.
 constexpr UInt64 kAcceleratorId = 1;
 
-// The calls logged in full (sizes, the registrations' and transactions' fields), the first a boot:
-// a transaction comes at every frame, so none after them is logged (docs/conventions.md).
-constexpr UInt32 kLogFirst = 48;
+// The transactions whose surface the host did not show logged, per client.
+constexpr UInt32 kLogNotShown = 48;
 // The transactions with no cookie logged, per client.
 constexpr UInt32 kLogUnnotified = 8;
 // The colour calls logged in full (header fields, first and last entries), per client.
@@ -116,7 +112,7 @@ bool RgfxDisplayPipeUserClient::initWithTask(task_t owningTask, void *securityID
 	begun = 0;
 	completed = 0;
 	completionWords = 0;
-	logged = 0;
+	notShownLogged = 0;
 	unnotifiedLogged = 0;
 	transactions = Transactions();
 	displayColor = false;
@@ -211,15 +207,6 @@ IOReturn RgfxDisplayPipeUserClient::externalMethod(uint32_t selector,
 		/* 8 */ { &RgfxDisplayPipeUserClient::sSubmit, 0, kIOUCVariableStructureSize, 0, 0 },
 		/* 9 */ { &RgfxDisplayPipeUserClient::sWait, 0, kWaitSize, 0, 0 },
 	};
-	if (logged < kLogFirst) {
-		logged++;
-		IOLog("RGFX pipe: selector %u scalarIn %u structIn %u scalarOut %u structOut %u "
-		      "outDesc %u async %u\n",
-		      selector, arguments->scalarInputCount, arguments->structureInputSize,
-		      arguments->scalarOutputCount, arguments->structureOutputSize,
-		      arguments->structureOutputDescriptor ? arguments->structureOutputDescriptorSize : 0,
-		      arguments->asyncWakePort != MACH_PORT_NULL ? 1u : 0u);
-	}
 	// The gamma selectors, where the host shows the display's colour (RgfxPipeColor.hpp).
 	static const IOExternalMethodDispatch gamma = {
 		&RgfxDisplayPipeUserClient::sGamma, 0, kIOUCVariableStructureSize, 0, 0
@@ -376,17 +363,8 @@ IOReturn RgfxDisplayPipeUserClient::sRequestNotify(OSObject *target, void *,
 		r.refcon = rd64(in, kNotifyRefcon);
 		self->framebuffer->setPipeVblankEnabled(self, true);
 		IOLockUnlock(self->lock);
-		if (self->logged < kLogFirst) {
-			self->logged++;
-			IOLog("RGFX pipe: VBL request: callback %016llx refcon %016llx\n", r.callback,
-			      r.refcon);
-		}
 		return kIOReturnSuccess;
 	}
-	static char notifySite;
-	if (rgfxFirstCalls(&notifySite, kind, 1))
-		IOLog("RGFX pipe: notify kind %u: %016llx %016llx %016llx\n", kind, rd64(in, 0),
-		      rd64(in, 8), rd64(in, 16));
 	IOLockLock(self->lock);
 	if (self->registered) {
 		IOLockUnlock(self->lock);
@@ -432,8 +410,10 @@ IOReturn RgfxDisplayPipeUserClient::sSeven(OSObject *target, void *, IOExternalM
 }
 
 // Selectors 5 to 7, where the host took the feature: the gamma table, decoded as macOS's kernel
-// decodes it, staged for the begun transaction (RgfxPipeColor.hpp). The structure comes inline
-// or as a descriptor, which is mapped read-only (kIOReturnVMError where it cannot be).
+// decodes it, staged for the begun transaction (RgfxPipeColor.hpp). The structure comes in a
+// descriptor of the caller's memory, prepared for the read and completed after it
+// (kIOReturnVMError where it cannot be read), or inline (rgfxGammaSource). Its header and then
+// its entries are read once each, into the kext's own memory.
 IOReturn RgfxDisplayPipeUserClient::sGamma(OSObject *target, void *, IOExternalMethodArguments *a)
 {
 	RgfxDisplayPipeUserClient *self = OSDynamicCast(RgfxDisplayPipeUserClient, target);
@@ -442,41 +422,54 @@ IOReturn RgfxDisplayPipeUserClient::sGamma(OSObject *target, void *, IOExternalM
 	const int slot = rgfxGammaSlot(a->selector);
 	if (slot < 0)
 		return kIOReturnBadArgument;
-	IOMemoryMap *map = nullptr;
-	const UInt8 *in = nullptr;
-	UInt64 size = 0;
-	if (a->structureInput) {
-		in = static_cast<const UInt8 *>(a->structureInput);
-		size = a->structureInputSize;
-	} else if (a->structureInputDescriptor) {
-		map = a->structureInputDescriptor->map(kIOMapReadOnly);
-		if (!map)
-			return kIOReturnVMError;
-		in = reinterpret_cast<const UInt8 *>(map->getVirtualAddress());
-		size = map->getLength();
-	}
+	IOMemoryDescriptor *const desc = a->structureInputDescriptor;
+	const RgfxGammaSource source =
+	    rgfxGammaSource(a->structureInput, a->structureInputSize, desc != nullptr,
+	                    desc ? desc->getLength() : 0);
+	if (source.descriptor && desc->prepare(kIODirectionOut) != kIOReturnSuccess)
+		return kIOReturnVMError;
+	auto read = [&](IOByteCount at, void *to, IOByteCount bytes) {
+		if (source.descriptor)
+			return desc->readBytes(at, to, bytes) == bytes;
+		memcpy(to, static_cast<const UInt8 *>(a->structureInput) + at, bytes);
+		return true;
+	};
+	UInt8 header[kRgfxGammaHeaderSize] = {};
 	RgfxGammaArgs args = {};
-	if (!rgfxGammaDecode(in, size, &args)) {
-		OSSafeReleaseNULL(map);
+	UInt8 *entries = nullptr;
+	vm_size_t bytes = 0;
+	IOReturn r = kIOReturnSuccess;
+	if (source.size >= sizeof(header) && !read(0, header, sizeof(header)))
+		r = kIOReturnVMError;
+	else if (!rgfxGammaDecode(header, source.size, &args))
+		r = kIOReturnBadArgument;
+	// Copied before the lock: up to 2 MiB, which the work loop never waits behind.
+	if (r == kIOReturnSuccess && args.count) {
+		bytes = static_cast<vm_size_t>(args.count) * kRgfxGammaEntrySize;
+		entries = static_cast<UInt8 *>(IOMalloc(bytes));
+		if (!entries)
+			r = kIOReturnNoMemory;
+		else if (!read(sizeof(header), entries, bytes))
+			r = kIOReturnVMError;
+	}
+	if (source.descriptor)
+		desc->complete(kIODirectionOut);
+	if (r != kIOReturnSuccess) {
+		if (entries)
+			IOFree(entries, bytes);
 		if (self->colorLogged < kLogColor) {
 			self->colorLogged++;
-			IOLog("RGFX pipe: gamma selector %u: %llu bytes, refused\n", a->selector, size);
+			IOLog("RGFX pipe: gamma selector %u: %llu bytes %s, refused (0x%x)\n", a->selector,
+			      source.size, source.descriptor ? "in a descriptor" : "inline", r);
 		}
-		return kIOReturnBadArgument;
+		return r;
 	}
-	// Copied before the lock: up to 2 MiB, which the work loop never waits behind.
-	const UInt8 *from = in + kRgfxGammaHeaderSize;
-	const vm_size_t bytes = static_cast<vm_size_t>(args.count) * kRgfxGammaEntrySize;
-	UInt8 *entries = nullptr;
-	if (args.count) {
-		entries = static_cast<UInt8 *>(IOMalloc(bytes));
-		if (!entries) {
-			OSSafeReleaseNULL(map);
-			return kIOReturnNoMemory;
-		}
-		memcpy(entries, from, bytes);
+	// The first and the last entry's red, green and blue, for the log: the stage takes `entries`.
+	UInt32 first[3] = {}, last[3] = {};
+	for (UInt32 i = 0; i < 3 && args.count; i++) {
+		first[i] = rgfxColorRead32(entries, 4 * i);
+		last[i] = rgfxColorRead32(entries, static_cast<UInt32>(bytes) - kRgfxGammaEntrySize + 4 * i);
 	}
-	OSSafeReleaseNULL(map);
 
 	IOLockLock(self->lock);
 	const UInt32 begun = self->begun;
@@ -494,18 +487,16 @@ IOReturn RgfxDisplayPipeUserClient::sGamma(OSObject *target, void *, IOExternalM
 		self->colorLogged++;
 	IOLockUnlock(self->lock);
 	if (log) {
-		const UInt8 *last = args.count ? from + bytes - kRgfxGammaEntrySize : from;
-		IOLog("RGFX pipe: gamma selector %u transaction %u (begun %u) plane %u entries %u "
-		      "field_0c %x field_10 %08x field_14 %08x: %s; first %08x %08x %08x last %08x %08x "
-		      "%08x\n",
-		      a->selector, args.transaction, begun, args.plane, args.count, args.field_0c,
+		IOLog("RGFX pipe: gamma selector %u transaction %u (begun %u) plane %u, %llu bytes %s, "
+		      "entries %u field_0c %x field_10 %08x field_14 %08x: %s; first %08x %08x %08x last "
+		      "%08x %08x %08x\n",
+		      a->selector, args.transaction, begun, args.plane, source.size,
+		      source.descriptor ? "in a descriptor" : "inline", args.count, args.field_0c,
 		      args.field_10, args.field_14,
 		      action == RgfxGammaAction::Stage    ? "staged"
 		      : action == RgfxGammaAction::Ignore ? "not shown"
 		                                          : "refused",
-		      args.count ? rgfxColorRead32(from, 0) : 0, args.count ? rgfxColorRead32(from, 4) : 0,
-		      args.count ? rgfxColorRead32(from, 8) : 0, args.count ? rgfxColorRead32(last, 0) : 0,
-		      args.count ? rgfxColorRead32(last, 4) : 0, args.count ? rgfxColorRead32(last, 8) : 0);
+		      first[0], first[1], first[2], last[0], last[1], last[2]);
 	}
 	if (entries)
 		IOFree(entries, bytes);
@@ -549,19 +540,6 @@ IOReturn RgfxDisplayPipeUserClient::sSubmit(OSObject *target, void *, IOExternal
 	UInt32 planeType = rd32(t, kTxnPlane0 + kPlaneType);
 	UInt32 surface = rd32(t, kTxnPlane0 + kPlaneSurface);
 	UInt64 cookie = rd64(t, kTxnCookie);
-	bool log = id <= kLogFirst / 4;
-	if (log) {
-		UInt64 dirty = rd64(t, kTxnDirty);
-		// The time asked for, in microseconds from now (0 where it asks for none).
-		long long at = (dirty & kDirtyTimestamp)
-		                   ? (static_cast<long long>(rd64(t, kTxnTimestamp)) -
-		                      static_cast<long long>(mach_absolute_time())) / 1000
-		                   : 0;
-		IOLog("RGFX pipe: transaction %u (begun %u): dirty %llx at %lld us options %x plane0 "
-		      "type %u ids %u %u cookie %llx\n",
-		      id, self->begun, dirty, at, rd32(t, kTxnOptions), planeType, surface,
-		      rd32(t, kTxnPlane0 + kPlaneSurface + 4), cookie);
-	}
 	// One submit at a time, in their order, under a lock the work loop never takes.
 	IOLockLock(self->submitLock);
 	IOReturn r = self->submit(t, id, planeType, surface, cookie);
@@ -659,14 +637,18 @@ IOReturn RgfxDisplayPipeUserClient::post(const UInt8 *t, UInt32 id, UInt32 plane
 		r = framebuffer->postPresent(present, id, flags, &seqno);
 		if (r != kIOReturnNoSpace)
 			break;
-		if (framebuffer->askForRoom() &&
-		    (r = framebuffer->postPresent(present, id, flags, &seqno)) != kIOReturnNoSpace)
+		framebuffer->askForRoom();
+		r = framebuffer->postPresent(present, id, flags, &seqno);
+		if (r != kIOReturnNoSpace)
 			break;
 		IOLockUnlock(lock);
 		const bool more = framebuffer->waitForRoom(mark, ringDeadline);
 		IOLockLock(lock);
 		if (!more) {
-			r = kIOReturnTimeout;
+			// Room may have come by the deadline, as in ReimsGraphics::post.
+			r = framebuffer->postPresent(present, id, flags, &seqno);
+			if (r == kIOReturnNoSpace)
+				r = kIOReturnTimeout;
 			break;
 		}
 	}
@@ -799,8 +781,8 @@ void RgfxDisplayPipeUserClient::presented(UInt64 seqno, UInt32 status, UInt64 ti
 		IOLockUnlock(lock);
 		return;
 	}
-	if (status != 0 && logged < kLogFirst) {
-		logged++;
+	if (status != 0 && notShownLogged < kLogNotShown) {
+		notShownLogged++;
 		IOLog("RGFX pipe: transaction %u: the host did not show its IOSurface (status %u)\n",
 		      done[n - 1].id, status);
 	}

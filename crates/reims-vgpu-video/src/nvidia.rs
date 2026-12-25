@@ -40,18 +40,18 @@ mod probe;
 mod wait;
 mod zero_copy;
 
+pub use crate::dl::LoadError;
 pub use annex_b::{
     AnnexBCodec, AnnexBDecoder, AnnexBPicture, Bitstreams, DevicePlane, MemoryPlane, ReadBack,
     ReadPlane, Unwritten,
 };
 pub use cuda::{DeviceInfo, Gpu, GpuSelector};
-pub use dl::LoadError;
 pub use error::Error;
 pub use external::ImportedBuffer;
 pub use nvdec::{ChromaFormat, DecodeCapabilities, NvdecCodec, SurfaceFormat, decode_capabilities};
 pub use nvenc::encoder::{
-    Bitstream, DeviceFrame, EncodeParams, EncodeProfile, EncodeProfileSupport, EncodeRateControl,
-    NvencEncoder, Packet, PictureType, RawFrame, Tuning, codes_in_place, encode_profiles,
+    Bitstream, DeviceFrame, EncodeParams, EncodeProfileSupport, NvencEncoder, Packet, PictureType,
+    RawFrame, Tuning, codes_in_place, encode_profiles,
 };
 pub use nvenc::max_api_version;
 pub use probe::{EncodeCodecReport, EncoderReport, encoder_report};

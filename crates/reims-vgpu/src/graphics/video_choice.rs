@@ -1,21 +1,24 @@
 //! Which of the host's video arms the reims-graphics device's video runs on
-//! ([`rt_graphics_video`]): the first that takes the platform device, in this order. Each that declines says why in one line at info, and costs no
-//! more than asking: a GPU that is not NVIDIA's loads no CUDA.
+//! ([`rt_graphics_video`]): the first that takes the platform device, in this order. Each that
+//! declines says why in one line at info, and costs no more than asking: a GPU that is not
+//! NVIDIA's loads no CUDA.
 //!
 //! 1. NVDEC, where the device is an NVIDIA GPU that CUDA opens (Linux and Windows:
 //!    `super::nvidia`).
 //! 2. VA-API, on the device's render node, whatever its vendor (Linux: `super::vaapi`), or on
 //!    Windows on its DXGI adapter, over Mesa's VA-on-D3D12 driver (`super::vaapi::open_on_rt`),
-//!    by the LUID Vulkan answers for the device, where each picture lands by the CPU's copy.
+//!    by the LUID Vulkan answers for the device, each picture drawn into its cache's surface
+//!    (`super::drawn`).
 //! 3. On macOS, the host's own VideoToolbox (`super::videotoolbox`), for an arm64 guest's
 //!    paravirtual decoders alone, each picture landing by the GPU's copy.
 //!
 //! On Linux, VA-API decodes and encodes: its encoders' inputs are written by the GPU, else
-//! uploaded by the CPU (`super::vaapi::open_on_rt`, `PlatformRules::encodes`). On Windows it
-//! decodes alone: rt imports no shared Direct3D 12 texture, which an encoder's input would be
-//! written through. On both it decodes a reference picture into a surface of its own, not into
-//! its output's cache (`super::vaapi::CachedReferences`). NVENC's input is released to CUDA after
-//! each frame's copy (`super::nvidia::encode::fill`).
+//! uploaded by the CPU (`super::vaapi::open_on_rt`). On Windows it decodes alone: rt imports no
+//! shared Direct3D 12 texture, which an encoder's input would be written through; the arm encodes
+//! H.264 there on the driver's encoder through Media Foundation (`super::media_foundation`). On both it
+//! decodes a reference picture into a surface of its own, not into its output's cache
+//! (`super::vaapi`'s module doc). NVENC's input is released to CUDA after each frame's copy
+//! (`super::nvidia::encode::fill`).
 
 use std::sync::Arc;
 

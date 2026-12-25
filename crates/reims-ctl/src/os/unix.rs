@@ -6,7 +6,6 @@ use std::path::Path;
 use std::process::{Command, ExitStatus};
 
 pub use std::os::unix::fs::FileExt;
-#[cfg(test)]
 pub use std::os::unix::net::UnixListener;
 pub use std::os::unix::net::UnixStream;
 
@@ -102,6 +101,43 @@ pub fn recv_with_fd(
     Ok((n, fd))
 }
 
+/// A connection to the Unix socket at `path`, made within `timeout`, which its writes keep as well:
+/// where the queue of who listens there is full, Linux has a connect wait for room, for good but
+/// for the socket's own timeout for sending, and then says EAGAIN.
+#[cfg(target_os = "linux")]
+pub fn connect_within(path: &Path, timeout: std::time::Duration) -> io::Result<UnixStream> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    // SAFETY: a sockaddr_un is integers alone, which may all be 0.
+    let mut to: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    to.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    let name = path.as_os_str().as_bytes();
+    if name.len() >= to.sun_path.len() {
+        let why = "the path is too long for a Unix socket's";
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, why));
+    }
+    for (to, from) in to.sun_path.iter_mut().zip(name) {
+        *to = *from as libc::c_char;
+    }
+    // SAFETY: socket gives a descriptor of its own, which `s` then owns, or -1.
+    let s = unsafe {
+        match libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) {
+            -1 => return Err(io::Error::last_os_error()),
+            s => UnixStream::from(OwnedFd::from_raw_fd(s)),
+        }
+    };
+    s.set_write_timeout(Some(timeout))?;
+    // SAFETY: `to` is a sockaddr_un of the size given, its path ended by a 0, alive for the call.
+    let made = unsafe {
+        let size = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
+        libc::connect(s.as_raw_fd(), (&raw const to).cast(), size)
+    };
+    match made {
+        0 => Ok(s),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
 /// What a write to a closed pipe fails with: EPIPE.
 pub const CLOSED_PIPE: i32 = libc::EPIPE;
 
@@ -117,6 +153,18 @@ pub fn make_writable(p: &Path) -> io::Result<()> {
     let mut perm = std::fs::metadata(p)?.permissions();
     perm.set_mode(perm.mode() | 0o600);
     std::fs::set_permissions(p, perm)
+}
+
+/// Whether `dir`'s file system holds no Unix socket, as the bind of one there says, which goes at
+/// once: exFAT's and FAT32's do not (measured on macOS), nor do some network shares'. False where
+/// `dir` is not there, which says nothing.
+pub fn refuses_sockets(dir: &Path) -> bool {
+    // No longer than the VM's own, whose length is judged apart.
+    let tried = dir.join("qmp.try");
+    let bound = std::os::unix::net::UnixListener::bind(&tried);
+    let _ = std::fs::remove_file(&tried);
+    use io::ErrorKind::{AddrInUse, NotFound};
+    bound.is_err_and(|e| !matches!(e.kind(), AddrInUse | NotFound))
 }
 
 /// The local time now, as strftime(3) writes it in `fmt`.
@@ -206,15 +254,17 @@ pub fn memory_mib() -> Option<u64> {
         .map(|kib| kib / 1024)
 }
 
-/// The host's hybrid cores, where Linux's sysfs lists efficiency cores
-/// ([`crate::create::HybridCores::of_sysfs`]); None on a CPU of one kind, where sysfs cannot be
-/// read, and on a Mac.
+/// The host's cores, as Linux's sysfs states them ([`crate::create::HostCores::of_sysfs`]); None
+/// where it cannot be read, and on arm64, whose sysfs has no list of a CPU's smaller cores.
 #[cfg(target_os = "linux")]
-pub fn hybrid_cores() -> Option<crate::create::HybridCores> {
+pub fn host_cores() -> Option<crate::create::HostCores> {
+    if cfg!(target_arch = "aarch64") {
+        return None;
+    }
     let read = |p: &str| std::fs::read_to_string(p).ok();
     let online = read("/sys/devices/system/cpu/online")?;
     let atom = read("/sys/devices/cpu_atom/cpus");
-    crate::create::HybridCores::of_sysfs(&online, atom.as_deref(), |cpu| {
+    crate::create::HostCores::of_sysfs(&online, atom.as_deref(), |cpu| {
         let dir = format!("/sys/devices/system/cpu/cpu{cpu}/topology");
         Some((
             read(&format!("{dir}/physical_package_id"))?,
@@ -223,11 +273,28 @@ pub fn hybrid_cores() -> Option<crate::create::HybridCores> {
     })
 }
 
-/// The host's hybrid cores: a Mac's are not read, so its VMs take the default of a CPU of one
-/// kind.
+/// The host's cores: a Mac's are not read.
 #[cfg(not(target_os = "linux"))]
-pub fn hybrid_cores() -> Option<crate::create::HybridCores> {
+pub fn host_cores() -> Option<crate::create::HostCores> {
     None
+}
+
+/// The Mac's cores, of every kind, each once.
+#[cfg(target_os = "macos")]
+pub fn physical_cores() -> Option<u32> {
+    let mut n: libc::c_int = 0;
+    let mut size = std::mem::size_of::<libc::c_int>();
+    // SAFETY: hw.physicalcpu is an int.
+    let read = unsafe {
+        libc::sysctlbyname(
+            c"hw.physicalcpu".as_ptr(),
+            (&mut n as *mut libc::c_int).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    u32::try_from(n).ok().filter(|n| read == 0 && *n > 0)
 }
 
 /// The logical CPUs this process may run on, where std's count misses a limit
@@ -237,10 +304,85 @@ pub fn affinity_cpus() -> Option<u32> {
     None
 }
 
+/// Whether the computer has no network at all: no interface but the loopback's holds an address
+/// and has its link, a cable in it or a Wi-Fi network joined ([`is_network`]). A computer with
+/// only a VPN's interface, or only link-local addresses, has a network by this, whatever its
+/// routes lead to.
+#[cfg(target_os = "linux")]
+pub fn no_network() -> bool {
+    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: getifaddrs writes a list it allocates to `list`, or fails and writes none.
+    if unsafe { libc::getifaddrs(&mut list) } != 0 {
+        return false;
+    }
+    let (mut at, mut network) = (list, false);
+    // SAFETY: every entry of the list, and the address it points to where it has one, stays
+    // valid until freeifaddrs, which is called once and after the last read.
+    unsafe {
+        while let Some(i) = at.as_ref() {
+            let family = i.ifa_addr.as_ref().map(|a| libc::c_int::from(a.sa_family));
+            network |= is_network(i.ifa_flags, family);
+            at = i.ifa_next;
+        }
+        libc::freeifaddrs(list);
+    }
+    !network
+}
+
+/// Whether an interface with `flags` and an address of `family` is a network: up, not the
+/// loopback, its link there (`IFF_RUNNING`, which a bridge of Docker's or libvirt's with nothing
+/// on it lacks), and the address IPv4's or IPv6's (Linux lists each interface's hardware address
+/// too).
+#[cfg(target_os = "linux")]
+fn is_network(flags: libc::c_uint, family: Option<libc::c_int>) -> bool {
+    let has = |flag: libc::c_int| flags & flag as libc::c_uint != 0;
+    has(libc::IFF_UP)
+        && has(libc::IFF_RUNNING)
+        && !has(libc::IFF_LOOPBACK)
+        && matches!(family, Some(libc::AF_INET | libc::AF_INET6))
+}
+
+/// Whether the computer has no network at all: not asked on a Mac, whose own interfaces to
+/// nearby devices are up with no network too.
+#[cfg(not(target_os = "linux"))]
+pub fn no_network() -> bool {
+    false
+}
+
 /// The memory a new process can take now, in MiB, where the host says: `MemAvailable` in Linux's
 /// `/proc/meminfo`. A Mac says nothing.
 pub fn memory_room_mib() -> Option<u64> {
     mem_available_mib(Path::new("/proc/meminfo"))
+}
+
+/// The memory the host can give now without swapping, in MiB, where it says: Linux's
+/// `MemAvailable`.
+#[cfg(not(target_os = "macos"))]
+pub fn memory_free_mib() -> Option<u64> {
+    memory_room_mib()
+}
+
+/// The memory the host can give now without swapping, in MiB, where it says: the share of the
+/// Mac's RAM its kernel counts as available (`kern.memorystatus_level`, a percentage, which
+/// `memory_pressure` prints as the free percentage).
+#[cfg(target_os = "macos")]
+pub fn memory_free_mib() -> Option<u64> {
+    let mut level: libc::c_int = 0;
+    let mut size = std::mem::size_of::<libc::c_int>();
+    // SAFETY: kern.memorystatus_level is an int.
+    let read = unsafe {
+        libc::sysctlbyname(
+            c"kern.memorystatus_level".as_ptr(),
+            (&mut level as *mut libc::c_int).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    let level = u64::try_from(level)
+        .ok()
+        .filter(|l| read == 0 && *l <= 100)?;
+    Some(memory_mib()? * level / 100)
 }
 
 /// `MemAvailable` in `file`, as `/proc/meminfo` gives it, in MiB; None where it isn't there.
@@ -259,11 +401,38 @@ pub fn uid() -> u32 {
     unsafe { libc::getuid() }
 }
 
+/// Whether the file at `p` is there and another user's.
+pub fn is_anothers(p: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(p).is_ok_and(|m| m.uid() != uid())
+}
+
 /// What tells the file `m` describes, at `_path`, from another put there since: its device and
 /// inode, which a new file has its own of.
 pub fn file_id(_path: &Path, m: &std::fs::Metadata) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     Some((m.dev(), m.ino()))
+}
+
+/// Whether a QEMU has the disk image at `disk` open to write: whether the lock it then holds on the
+/// file, on byte 101 (block/file-posix.c, RAW_LOCK_PERM_BASE and BLK_PERM_WRITE), keeps another's
+/// off it, which is asked as QEMU asks (util/osdep.c, qemu_lock_fd_test) and takes none. It says so
+/// of an image of any format, where `qemu-img info` meets no lock on a raw one. False where the
+/// file doesn't open or its file system has no such locks.
+pub fn qemu_writes(disk: &Path) -> bool {
+    use std::os::fd::AsRawFd;
+    let Ok(f) = std::fs::File::open(disk) else {
+        return false;
+    };
+    // SAFETY: a flock of zeroes is one, and its fields are set below.
+    let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+    let unlocked: libc::c_short = libc::F_UNLCK as _;
+    lock.l_type = libc::F_WRLCK as _;
+    lock.l_whence = libc::SEEK_SET as _;
+    (lock.l_start, lock.l_len) = (101, 1);
+    // SAFETY: an open file's descriptor and a flock that outlives the call.
+    let asked = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_OFD_GETLK, &mut lock) };
+    asked == 0 && lock.l_type != unlocked
 }
 
 /// The group that owns the file `m` describes.
@@ -307,6 +476,22 @@ pub fn private_dir(d: &Path) -> Result<()> {
 pub fn create_private_dir(d: &Path) -> io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     std::fs::DirBuilder::new().mode(0o700).create(d)
+}
+
+/// Has the kernel begin to write the `len` bytes at `at` of `f` to the disk, and waits for none of
+/// it: a hint, whose failure changes nothing. macOS has no such call.
+pub fn begin_write_back(f: &std::fs::File, at: u64, len: u64) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let (Ok(at), Ok(len)) = (i64::try_from(at), i64::try_from(len)) else {
+            return;
+        };
+        // SAFETY: a call on an open file, which it neither closes nor changes.
+        unsafe { libc::sync_file_range(f.as_raw_fd(), at, len, libc::SYNC_FILE_RANGE_WRITE) };
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (f, at, len);
 }
 
 /// Whether the file `m` describes is this user's.
@@ -387,11 +572,6 @@ pub fn cmdline(pid: i32) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub fn cmdline(_pid: i32) -> Option<Vec<u8>> {
-    None
-}
-
 /// The file process `pid` holds open as its descriptor `fd`: on Linux, `/proc/PID/fd/FD`'s device
 /// and inode and the path the kernel names for it; None where it can't be read, and off Linux.
 #[cfg(target_os = "linux")]
@@ -421,6 +601,50 @@ pub fn exe(pid: i32) -> Option<std::path::PathBuf> {
 #[cfg(not(target_os = "linux"))]
 pub fn exe(_pid: i32) -> Option<std::path::PathBuf> {
     None
+}
+
+/// Whether a process runs one of `programs`. One this can't tell of counts as run.
+///
+/// Linux refuses to open the file of a running program for writing (ETXTBSY), whoever runs it,
+/// and the open changes nothing. /proc names the programs of this user's processes, and those
+/// whose files were renamed since.
+#[cfg(target_os = "linux")]
+pub fn any_running(programs: &[std::path::PathBuf]) -> bool {
+    let busy = |p: &std::path::PathBuf| match std::fs::OpenOptions::new().write(true).open(p) {
+        Ok(_) => false,
+        Err(e) => e.kind() != io::ErrorKind::NotFound,
+    };
+    let pids = std::fs::read_dir("/proc").into_iter().flatten().flatten();
+    let run: Vec<_> = pids
+        .filter_map(|e| exe(e.file_name().to_str()?.parse().ok()?))
+        .collect();
+    programs
+        .iter()
+        .any(|p| run.contains(&crate::paths::real(p)) || busy(p))
+}
+
+/// Whether a process runs one of `programs`, by the path macOS gives for each process, of any
+/// user. Where it lists none, one counts as run.
+#[cfg(target_os = "macos")]
+pub fn any_running(programs: &[std::path::PathBuf]) -> bool {
+    use std::os::unix::ffi::OsStringExt;
+    let mut pids = vec![0i32; 1 << 16];
+    let bytes = std::mem::size_of_val(&pids[..]) as libc::c_int;
+    // SAFETY: the buffer is `bytes` long.
+    let n = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+    if n <= 0 {
+        return true;
+    }
+    pids.truncate(n as usize);
+    let programs: Vec<_> = programs.iter().map(|p| crate::paths::real(p)).collect();
+    let mut path = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    pids.into_iter().any(|pid| {
+        // SAFETY: the buffer is as long as it says.
+        let n = unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
+        let n = usize::try_from(n).unwrap_or(0);
+        let run = std::path::PathBuf::from(std::ffi::OsString::from_vec(path[..n].to_vec()));
+        n > 0 && programs.contains(&run)
+    })
 }
 
 /// When process `pid` started: on Linux, `/proc/PID/stat`'s start time, in clock ticks after the
@@ -521,10 +745,20 @@ impl Detached {
     ///
     /// A pid that the process's new parent has collected, and that the system has given to
     /// another process since, reads as not ended: a start then waits for QEMU's pid file as long
-    /// as it did before it watched the process (`PID_FILE_WAIT`, in `crate::runtime`), and never
-    /// takes a QEMU that runs for one that exited.
+    /// as for one that runs (`START_WAIT`, in `crate::runtime`), and never takes a QEMU that runs
+    /// for one that exited.
     pub fn ended(&self) -> bool {
         self.pid.is_some_and(|p| gone(p) || zombie(p))
+    }
+
+    /// Whether [`Self::ended`] can tell: its pid came.
+    pub fn watched(&self) -> bool {
+        self.pid.is_some()
+    }
+
+    /// Whether `pid` may be its pid: it is, or its own did not come.
+    pub fn may_be(&self, pid: i32) -> bool {
+        self.pid.is_none_or(|p| p == pid)
     }
 }
 
@@ -608,8 +842,8 @@ pub fn install_script(_shell: &Path, script: &Path) -> Result<Command> {
     Ok(c)
 }
 
-/// Both: the backend [`crate::qemu::sound_routing`] routes by the host's devices, DirectSound, is
-/// Windows's.
+/// Both: the one backend a VM's sound differs on by the host's devices, DirectSound, is Windows'
+/// ([`crate::qemu::input_apart`]).
 pub fn sound_devices() -> super::SoundDevices {
     super::SoundDevices {
         output: true,
@@ -715,10 +949,20 @@ pub fn bytes_on_disk(p: &Path) -> io::Result<u64> {
     std::fs::metadata(p).map(|m| allocated(&m))
 }
 
+/// Makes `link` lead to the directory `to`, beside it, in place of what it led to: at no moment is
+/// there none.
+pub fn link_dir(to: &Path, link: &Path) -> io::Result<()> {
+    let new = crate::record::beside(link);
+    std::os::unix::fs::symlink(to.file_name().unwrap_or(to.as_os_str()), &new)?;
+    std::fs::rename(&new, link).inspect_err(|_| {
+        let _ = std::fs::remove_file(&new);
+    })
+}
+
 /// Writes the directory `d`'s entries to its disk (`fsync` of the directory), so a rename in it
 /// lasts past a crash.
 pub fn sync_dir(d: &Path) -> io::Result<()> {
-    std::fs::File::open(d)?.sync_all()
+    reims_restore::sys::synced(&std::fs::File::open(d)?)
 }
 
 /// The bytes of the file at `p` that no other file shares, as the file system counts its
@@ -836,33 +1080,164 @@ pub fn held_against_delete(_p: &Path) -> bool {
     false
 }
 
+/// Marks the file `p` as in use while the file returned lives, for [`marked_in_use`] in another
+/// reims-ctl or this one: a shared lock (flock), which stops nothing else done with the file, and
+/// which the OS lets go of however its holder ends. `None` where the file doesn't open, or its
+/// file system takes no lock.
+pub fn mark_in_use(p: &Path) -> Option<std::fs::File> {
+    let f = std::fs::File::open(p).ok()?;
+    f.try_lock_shared().ok()?;
+    Some(f)
+}
+
+/// Whether a reims-ctl has the file `p` marked as in use ([`mark_in_use`]).
+pub fn marked_in_use(p: &Path) -> bool {
+    let held = |f| matches!(reims_restore::download::try_lock_let_go(&f), Ok(false));
+    std::fs::File::open(p).is_ok_and(held)
+}
+
 /// The flag [`set_at_interrupt`] gave, for its signal handler.
 static INTERRUPT_FLAG: std::sync::atomic::AtomicPtr<std::sync::atomic::AtomicBool> =
     std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 
-/// From now, Ctrl-C (SIGINT) and SIGTERM set `flag`, and end the process no more.
+/// From now, Ctrl-C (SIGINT), SIGTERM and the terminal's close (SIGHUP, but where it is ignored,
+/// as under nohup) set `flag`, and end the process no more. What it says from then on goes through
+/// [`super::say`], as `println!` ends the process once the terminal is gone.
 pub fn set_at_interrupt(flag: &'static std::sync::atomic::AtomicBool) {
+    INTERRUPT_FLAG.store(
+        std::ptr::from_ref(flag).cast_mut(),
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    // SAFETY: stop does only what a signal handler may.
+    unsafe {
+        libc::signal(libc::SIGINT, handler());
+        libc::signal(libc::SIGTERM, handler());
+    }
+    at_hangup(handler());
+}
+
+/// The signal handler of [`set_at_interrupt`] and [`at_close_while`]. It loads, stores and swaps
+/// atomics and calls dup2, all of which a signal handler may do.
+extern "C" fn stop(signal: libc::c_int) {
     use std::sync::atomic::Ordering;
-    extern "C" fn stop(_: libc::c_int) {
-        // An atomic load and store are all a signal handler may do here.
-        let flag = INTERRUPT_FLAG.load(Ordering::SeqCst);
-        // SAFETY: a null pointer, or the &'static flag set_at_interrupt stored.
-        if let Some(flag) = unsafe { flag.as_ref() } {
-            flag.store(true, Ordering::SeqCst);
+    if signal == libc::SIGINT && super::take_first_interrupt() {
+        return;
+    }
+    let flag = INTERRUPT_FLAG.load(Ordering::SeqCst);
+    // SAFETY: a null pointer, or the &'static flag set_at_interrupt stored.
+    if let Some(flag) = unsafe { flag.as_ref() } {
+        flag.store(true, Ordering::SeqCst);
+    }
+    if signal == libc::SIGINT || !CLOSE_WATCHED.load(Ordering::SeqCst) {
+        return;
+    }
+    if signal == libc::SIGHUP {
+        for (fd, stand_in) in (0..).zip(&STAND_INS) {
+            let stand_in = stand_in.load(Ordering::SeqCst);
+            if stand_in >= 0 {
+                // SAFETY: at_close_while opened stand_in, for the process's life.
+                unsafe { libc::dup2(stand_in, fd) };
+            }
         }
     }
-    INTERRUPT_FLAG.store(std::ptr::from_ref(flag).cast_mut(), Ordering::SeqCst);
-    let handler = stop as extern "C" fn(libc::c_int) as libc::sighandler_t;
-    // SAFETY: the handler only loads and stores atomics.
-    unsafe {
-        libc::signal(libc::SIGINT, handler);
-        libc::signal(libc::SIGTERM, handler);
+    CLOSED.store(true, Ordering::SeqCst);
+}
+
+/// [`stop`], as signal(2) takes it.
+fn handler() -> libc::sighandler_t {
+    stop as extern "C" fn(libc::c_int) as libc::sighandler_t
+}
+
+/// Whether an [`at_close_while`] guard lives.
+static CLOSE_WATCHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What [`closed`] gives.
+static CLOSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What [`stop`] puts in the place of stdin, stdout and stderr as the terminal closes; -1 for one
+/// that is no terminal, which stays.
+static STAND_INS: [std::sync::atomic::AtomicI32; 3] =
+    [const { std::sync::atomic::AtomicI32::new(-1) }; 3];
+
+/// While the guard lives, the terminal's close (SIGHUP, but where it is ignored, as under nohup)
+/// and SIGTERM have [`closed`] say so in place of ending the process, which then ends what it does
+/// as it would at its own quit. A closed terminal's stdin, stdout and stderr are replaced: stdin by
+/// a pipe nothing is written to, as crossterm reads a stdin that has ended again and again and
+/// never returns, and the other two by /dev/null, as `println!` and `eprintln!` end the process
+/// where they can't write. Ctrl-C does what it did.
+pub fn at_close_while() -> io::Result<AtClose> {
+    use std::io::IsTerminal;
+    use std::os::fd::{AsRawFd, IntoRawFd};
+    use std::sync::atomic::Ordering;
+    let null = std::fs::OpenOptions::new().write(true).open("/dev/null")?;
+    let (empty, never_written) = io::pipe()?;
+    // SAFETY: sets a flag of the pipe just made.
+    if unsafe { libc::fcntl(empty.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // All three stay open for the process's life, as the handler may run while the guard drops.
+    let _ = never_written.into_raw_fd();
+    let (empty, null) = (empty.into_raw_fd(), null.into_raw_fd());
+    let terminals = [
+        (io::stdin().is_terminal(), empty),
+        (io::stdout().is_terminal(), null),
+        (io::stderr().is_terminal(), null),
+    ];
+    for (stand_in, (terminal, fd)) in STAND_INS.iter().zip(terminals) {
+        stand_in.store(if terminal { fd } else { -1 }, Ordering::SeqCst);
+    }
+    CLOSED.store(false, Ordering::SeqCst);
+    CLOSE_WATCHED.store(true, Ordering::SeqCst);
+    // SAFETY: stop does only what a signal handler may.
+    unsafe { libc::signal(libc::SIGTERM, handler()) };
+    at_hangup(handler());
+    Ok(AtClose(()))
+}
+
+/// Whether the terminal closed, or SIGTERM came, while an [`at_close_while`] guard lived.
+pub fn closed() -> bool {
+    CLOSED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// What [`at_close_while`] gives, which ends it as it drops.
+pub struct AtClose(());
+
+impl Drop for AtClose {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        CLOSE_WATCHED.store(false, Ordering::SeqCst);
+        if INTERRUPT_FLAG.load(Ordering::SeqCst).is_null() {
+            // SAFETY: SIG_DFL is always a valid disposition.
+            unsafe { libc::signal(libc::SIGTERM, libc::SIG_DFL) };
+            at_hangup(libc::SIG_DFL);
+        }
     }
 }
 
-/// Ctrl-C (SIGINT) and SIGTERM set `flag` while the guard lives ([`set_at_interrupt`]), and
-/// then do what they did before: set the flag an earlier [`set_at_interrupt`] gave, or end the
-/// process.
+/// Has the terminal's close (SIGHUP) do `action`, but where it is ignored.
+fn at_hangup(action: libc::sighandler_t) {
+    // SAFETY: action is SIG_DFL or stop, which does only what a signal handler may.
+    unsafe {
+        if libc::signal(libc::SIGHUP, action) == libc::SIG_IGN {
+            libc::signal(libc::SIGHUP, libc::SIG_IGN);
+        }
+    }
+}
+
+/// From now, the terminal's close (SIGHUP) and SIGTERM, as when the person logs out, end this
+/// process no more: it finishes what it does first.
+pub fn outlive_the_session() {
+    // SAFETY: SIG_IGN is always a valid disposition.
+    unsafe {
+        libc::signal(libc::SIGHUP, libc::SIG_IGN);
+        libc::signal(libc::SIGTERM, libc::SIG_IGN);
+    }
+}
+
+/// Ctrl-C (SIGINT), SIGTERM and the terminal's close set `flag` while the guard lives
+/// ([`set_at_interrupt`]), and then do what they did before: set the flag an earlier
+/// [`set_at_interrupt`] gave, or end the process; under [`at_close_while`], SIGTERM and the
+/// terminal's close do that too, throughout.
 pub fn at_interrupt_while(flag: &'static std::sync::atomic::AtomicBool) -> AtInterrupt {
     let before = INTERRUPT_FLAG.load(std::sync::atomic::Ordering::SeqCst);
     set_at_interrupt(flag);
@@ -878,18 +1253,222 @@ impl Drop for AtInterrupt {
     fn drop(&mut self) {
         INTERRUPT_FLAG.store(self.before, std::sync::atomic::Ordering::SeqCst);
         if self.before.is_null() {
-            // SAFETY: SIG_DFL is always a valid disposition.
+            let at_close = if CLOSE_WATCHED.load(std::sync::atomic::Ordering::SeqCst) {
+                handler()
+            } else {
+                libc::SIG_DFL
+            };
+            // SAFETY: SIG_DFL is always a valid disposition, and stop does only what a signal
+            // handler may.
             unsafe {
                 libc::signal(libc::SIGINT, libc::SIG_DFL);
-                libc::signal(libc::SIGTERM, libc::SIG_DFL);
+                libc::signal(libc::SIGTERM, at_close);
             }
+            at_hangup(at_close);
         }
     }
+}
+
+/// The version of glibc this system has; None on a system without one.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub fn glibc() -> Option<(u32, u32)> {
+    // SAFETY: takes nothing, and gives a NUL-terminated string that lives as long as glibc.
+    let version = unsafe { std::ffi::CStr::from_ptr(libc::gnu_get_libc_version()) };
+    crate::install::version(version.to_str().ok()?)
+}
+
+/// The version of glibc this system has: it has none.
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+pub fn glibc() -> Option<(u32, u32)> {
+    None
+}
+
+/// The Windows Hypervisor Platform's answer: none, as no other OS has it.
+pub fn whpx_present() -> Option<bool> {
+    None
+}
+
+/// The Wi-Fi adapters Windows' Wi-Fi service lists: none, as no other OS has it.
+pub fn wifi_adapters() -> Result<u32, u32> {
+    Ok(0)
+}
+
+/// How each of them stands: none, as no other OS has it.
+pub fn wifi_states() -> Result<Vec<i32>, u32> {
+    Ok(Vec::new())
+}
+
+/// Whether Windows' location is on, without which it shows programs no Wi-Fi networks: no other OS
+/// asks for it.
+pub fn wifi_location() -> Option<bool> {
+    None
+}
+
+/// The number of Windows' build: none, as this is another OS.
+pub fn windows_build() -> Option<u32> {
+    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The first Ctrl-C under [`super::super::first_interrupt_while`] sets its flag alone; the
+    /// next one sets the other, as SIGTERM does at once and a Ctrl-C does without that guard.
+    #[test]
+    fn the_first_ctrl_c_gives_up_one_step_and_the_next_the_rest() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static FIRST: AtomicBool = AtomicBool::new(false);
+        static REST: AtomicBool = AtomicBool::new(false);
+        // Held against the other tests that take the signals.
+        let _env = crate::testenv::Env::new("first-interrupt");
+        let _rest = at_interrupt_while(&REST);
+        // SAFETY: the handler above takes both signals.
+        let raise = |signal| unsafe { libc::raise(signal) };
+        let set = || [&FIRST, &REST].map(|f| f.swap(false, Ordering::SeqCst));
+        let first = crate::os::first_interrupt_while(&FIRST);
+        raise(libc::SIGINT);
+        assert!(FIRST.load(Ordering::SeqCst) && !REST.load(Ordering::SeqCst));
+        raise(libc::SIGINT);
+        assert_eq!(set(), [true, true]);
+        raise(libc::SIGTERM);
+        assert_eq!(set(), [false, true]);
+        drop(first);
+        raise(libc::SIGINT);
+        assert_eq!(set(), [false, true]);
+    }
+
+    /// The terminal's close sets the flag while the guard lives and ends the process again after
+    /// it; where it was ignored before, as under nohup, it stays ignored throughout.
+    #[test]
+    fn a_closed_terminal_interrupts_but_where_it_is_ignored() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static FLAG: AtomicBool = AtomicBool::new(false);
+        // Held against the other tests that take the signals.
+        let _env = crate::testenv::Env::new("hangup");
+        let hangup = || {
+            // SAFETY: a null action only reads the signal's, into a structure of its own.
+            unsafe {
+                let mut now: libc::sigaction = std::mem::zeroed();
+                assert_eq!(libc::sigaction(libc::SIGHUP, std::ptr::null(), &mut now), 0);
+                now.sa_sigaction
+            }
+        };
+        // SAFETY: SIG_DFL is always a valid disposition.
+        let before = unsafe { libc::signal(libc::SIGHUP, libc::SIG_DFL) };
+        let guard = at_interrupt_while(&FLAG);
+        assert!(![libc::SIG_DFL, libc::SIG_IGN].contains(&hangup()));
+        // SAFETY: the handler above takes it.
+        unsafe { libc::raise(libc::SIGHUP) };
+        assert!(FLAG.load(Ordering::SeqCst));
+        drop(guard);
+        assert_eq!(hangup(), libc::SIG_DFL);
+        // SAFETY: SIG_IGN is always a valid disposition.
+        unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
+        let guard = at_interrupt_while(&FLAG);
+        assert_eq!(hangup(), libc::SIG_IGN);
+        drop(guard);
+        assert_eq!(hangup(), libc::SIG_IGN);
+        // SAFETY: the disposition the test found.
+        unsafe { libc::signal(libc::SIGHUP, before) };
+    }
+
+    /// Under [`at_close_while`], SIGTERM says the interface is closed, during a start's compaction
+    /// too, which it stops, and after one; without either it ends the process again.
+    #[test]
+    fn a_compactions_interrupts_leave_the_interfaces_close_watched() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static FLAG: AtomicBool = AtomicBool::new(false);
+        // Held against the other tests that take the signals.
+        let _env = crate::testenv::Env::new("closed");
+        let does = |signal| {
+            // SAFETY: a null action only reads the signal's, into a structure of its own.
+            unsafe {
+                let mut now: libc::sigaction = std::mem::zeroed();
+                assert_eq!(libc::sigaction(signal, std::ptr::null(), &mut now), 0);
+                now.sa_sigaction
+            }
+        };
+        // SAFETY: SIG_DFL is always a valid disposition.
+        let before = unsafe { libc::signal(libc::SIGHUP, libc::SIG_DFL) };
+        // SAFETY: the handler takes it; its default would end the test, which then failed.
+        let terminate = || unsafe { libc::raise(libc::SIGTERM) };
+        let at_close = at_close_while().unwrap();
+        assert!(!closed());
+        let compaction = at_interrupt_while(&FLAG);
+        terminate();
+        assert!(closed() && FLAG.swap(false, Ordering::SeqCst));
+        drop(compaction);
+        CLOSED.store(false, Ordering::SeqCst);
+        terminate();
+        assert!(closed() && !FLAG.load(Ordering::SeqCst));
+        assert_eq!(does(libc::SIGHUP), handler());
+        assert_eq!(does(libc::SIGINT), libc::SIG_DFL);
+        drop(at_close);
+        CLOSED.store(false, Ordering::SeqCst);
+        assert_eq!(
+            [libc::SIGTERM, libc::SIGHUP].map(does),
+            [libc::SIG_DFL, libc::SIG_DFL]
+        );
+        // SAFETY: the disposition the test found.
+        unsafe { libc::signal(libc::SIGHUP, before) };
+    }
+
+    /// A VPN alone and link-local addresses alone are networks; the loopback, an interface with no
+    /// link and one with no address are not.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_vpn_or_a_link_local_address_alone_is_a_network() {
+        use libc::{AF_INET, AF_INET6, AF_PACKET};
+        use libc::{IFF_BROADCAST, IFF_LOOPBACK, IFF_NOARP, IFF_POINTOPOINT, IFF_RUNNING, IFF_UP};
+        let on = IFF_UP | IFF_RUNNING;
+        for (flags, family, network, what) in [
+            (
+                on | IFF_BROADCAST,
+                Some(AF_INET),
+                true,
+                "Ethernet, or an address of 169.254/16",
+            ),
+            (
+                on | IFF_BROADCAST,
+                Some(AF_INET6),
+                true,
+                "IPv6, or an address of fe80::/10",
+            ),
+            (
+                on | IFF_POINTOPOINT | IFF_NOARP,
+                Some(AF_INET),
+                true,
+                "a VPN's tunnel",
+            ),
+            (on | IFF_LOOPBACK, Some(AF_INET), false, "the loopback"),
+            (
+                IFF_UP | IFF_BROADCAST,
+                Some(AF_INET),
+                false,
+                "a bridge with nothing on it",
+            ),
+            (
+                IFF_BROADCAST,
+                Some(AF_INET),
+                false,
+                "an interface that is down",
+            ),
+            (
+                on | IFF_BROADCAST,
+                Some(AF_PACKET),
+                false,
+                "a hardware address",
+            ),
+            (on | IFF_POINTOPOINT, None, false, "no address"),
+        ] {
+            assert_eq!(
+                super::is_network(flags as libc::c_uint, family),
+                network,
+                "{what}"
+            );
+        }
+    }
 
     /// The memory a Linux host has available is read from `MemAvailable` as the kernel writes it.
     #[test]

@@ -30,14 +30,13 @@
 #ifndef RGFX_SUBMIT_GATE_HPP_
 #define RGFX_SUBMIT_GATE_HPP_
 
+#include "RgfxUserClientABI.hpp"
 #include "reims_graphics_wire.h"
 
 // Whether submitMethod accepts a message of `type`: an object create or destroy, strictly between
 // QUEUE_CREATE and CONTEXT_CLOSE, but a shared event's or a shared texture's name, import and
-// unname, which are the kext's alone: an event's name is a port's
-// (RgfxSharedEventUserClient.hpp), a texture's a token's (RgfxSharedTextureNames.hpp), and a
-// process that posted one could open another process's object without holding its port or its
-// token. (The caller also checks the obj_id lies in the sender's context.)
+// unname, which are the kext's alone: a name is a token's (RgfxSharedTextureNames.hpp), and a
+// process that posted one could open another process's object without holding its token. (The caller also checks the obj_id lies in the sender's context.)
 inline bool rgfxSubmitAdmitted(uint32_t type)
 {
 	switch (type) {
@@ -103,17 +102,35 @@ inline uint32_t rgfxSubmitBatchSize(uint32_t type)
 }
 
 // Whether an accepted `type` is a pipeline create: a render, mesh render or compute pipeline's,
-// which the device answers with a PIPELINE_REFLECTION, and which alone a client may post
-// deferred (kRgfxSubmitDeferred).
+// which the device answers with a PIPELINE_REFLECTION, and which alone a client may post shared
+// (kRgfxSubmitShared).
 inline bool rgfxSubmitIsPipelineCreate(uint32_t type)
 {
 	return type == RGFX_CMD_RENDER_PIPELINE_CREATE || type == RGFX_CMD_MESH_RENDER_PIPELINE_CREATE ||
 	       type == RGFX_CMD_COMPUTE_PIPELINE_CREATE;
 }
 
+// The event that answers a message of an accepted `type` a client may post deferred
+// (kRgfxSubmitDeferred): a pipeline create's PIPELINE_REFLECTION, and a PIPELINE_AWAIT's COMPLETE;
+// 0 for a type no client may post so.
+inline uint32_t rgfxSubmitDeferredReply(uint32_t type)
+{
+	return rgfxSubmitIsPipelineCreate(type) ? RGFX_EVT_PIPELINE_REFLECTION
+	       : type == RGFX_CMD_PIPELINE_AWAIT ? RGFX_EVT_COMPLETE
+	                                         : 0;
+}
+
+// Whether a message of an accepted `type` goes deferred or not at all: a PIPELINE_AWAIT, whose
+// answer may be a minute away. Waited for, it would hold one of the create waiters the whole guest
+// shares (RgfxAnswerWait.hpp), and an app's many would leave other processes' creates none.
+inline bool rgfxSubmitOnlyDeferred(uint32_t type)
+{
+	return type == RGFX_CMD_PIPELINE_AWAIT;
+}
+
 // Whether a message of an accepted `type` makes a host object under its obj_id, which an
 // OBJECT_DESTROY of that id drops. The destroy, the queries (a heap texture's size, an argument
-// layout) and the writes into an object already made (a Managed range or region, a texture's
+// layout, a pipeline's await) and the writes into an object already made (a Managed range or region, a texture's
 // didModifyData, a shared event's value, an indirect command buffer's commands, a visible
 // function table's entries, a buffer's escape note) make none. A
 // type the wire does not name makes none: the device refuses it.
@@ -125,8 +142,6 @@ inline bool rgfxSubmitMakes(uint32_t type)
 	case RGFX_CMD_BUFFER_CREATE:
 	case RGFX_CMD_BUFFER_OVER_HOST_MEMORY:
 	case RGFX_CMD_BUFFER_AT_OFFSET:
-	case RGFX_CMD_BUFFER_MANAGED_AT_OFFSET:
-	case RGFX_CMD_HEAP_OVER_PAGES:
 	case RGFX_CMD_HEAP_OVER_POOL:
 	case RGFX_CMD_TEXTURE_CREATE:
 	case RGFX_CMD_TEXTURE_FROM_BUFFER:
@@ -175,6 +190,39 @@ inline bool rgfxSubmitMakes(uint32_t type)
 inline bool rgfxSubmitDestroysBehind(uint32_t type, bool posted, bool unanswered, bool closedSince)
 {
 	return posted && rgfxSubmitMakes(type) && (unanswered || closedSince);
+}
+
+// What a client's kRgfxAccelMethodTakeAnswers call asks for.
+enum RgfxTakeAsk : uint32_t {
+	// The client's context is closed: kIOReturnNotOpen.
+	kRgfxTakeClosed = 0,
+	// The answers the kext keeps, with no struct out to take them: kIOReturnBadArgument.
+	kRgfxTakeRefused,
+	// To wait for any answer (kRgfxTakeAnyAnswer), which takes none and so has no struct out.
+	kRgfxTakeWaitsForAny,
+	// The answers, after waiting for one.
+	kRgfxTakeAnswers,
+};
+
+// What the call asks for whose scalar in is `waitFor`, with a struct out where `structOut`. The
+// ask for any answer comes before the struct out is looked at: refused there, it would have the
+// bundle call each asynchronous create's handler at once, as on a host without PIPELINE_AWAIT.
+inline RgfxTakeAsk rgfxTakeAskOf(bool open, uint64_t waitFor, bool structOut)
+{
+	return !open                             ? kRgfxTakeClosed
+	       : waitFor == kRgfxTakeAnyAnswer ? kRgfxTakeWaitsForAny
+	       : structOut                       ? kRgfxTakeAnswers
+	                                         : kRgfxTakeRefused;
+}
+
+// The kext's word the Features call answers (`kext`) with kRgfxKextFeaturePipelineAwait where the
+// device offers PIPELINE_AWAIT in FEATURES_EXT (`featuresExt`): on a host built before it, the
+// bundle asks nothing and calls an asynchronous create's handler once the create returns.
+inline uint64_t rgfxAwaitKextWord(uint64_t kext, uint32_t featuresExt)
+{
+	return (featuresExt & RGFX_FEATURE_EXT_PIPELINE_AWAIT) != 0
+	           ? kext | kRgfxKextFeaturePipelineAwait
+	           : kext & ~static_cast<uint64_t>(kRgfxKextFeaturePipelineAwait);
 }
 
 #endif // RGFX_SUBMIT_GATE_HPP_

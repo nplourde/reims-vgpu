@@ -5,7 +5,8 @@
 //! Data volume by EACS, which deletes the LocalPolicy the VM boots with and NVRAM's policy nonces,
 //! and resets the VM; booted again as it is, the VM stops in Ambrosia (`can't read the boot
 //! objects`). reims-restore's finish ([`finish_eacs`]) puts back what EACS deleted, or, where the
-//! boot failed or was cut short, puts the VM back as the restore left it for one more first boot.
+//! boot failed or was cut short, puts the VM back as the restore left it for one more first boot
+//! where the restore kept a clone of its disk, and gives up where it kept none.
 //! The restore's copies in the VM's directory, `isc.pre-eacs` and `aux.pre-eacs`, mark a VM whose
 //! first boot is left ([`left`]); the finish removes them once the VM is ready.
 //!
@@ -20,6 +21,14 @@
 //! terminal), nothing waits, and the VM's next start finishes what the boot did. A VM that resets
 //! [`EARLY_MAX`] times in a row before EACS began is not started again.
 //!
+//! macOS's eraser, which runs EACS, can crash at such a boot, before it erased anything, and macOS
+//! neither runs it again nor resets the VM: the screen keeps the logo and an empty bar for good.
+//! It crashes on a volume its disk service has not named yet, a race it loses where QEMU emulates
+//! the CPU (reims-restore's design.md has the measurements). There the waiter also reads the
+//! console of the guest's kernel from a buffer in QEMU's memory ([`CONSOLE`]), and where the
+//! kernel says the eraser crashed, it powers QEMU off and starts the first boot again, one of the
+//! tries a boot whose EACS failed is given too, counted and said as those are.
+//!
 //! [`finish_eacs`]: reims_restore::pipeline::finish_eacs
 
 use crate::host::Host;
@@ -27,8 +36,11 @@ use crate::paths;
 use crate::qmp;
 use crate::runtime::{self, StartExtras, Started};
 use crate::vm::Vm;
-use anyhow::{Result, bail};
-use reims_restore::pipeline::{Finish, GiveUp};
+use anyhow::{Result, anyhow, bail};
+use base64::Engine;
+use base64::prelude::BASE64_STANDARD;
+use reims_restore::pipeline::{Finish, GiveUp, eraser_crashed};
+use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -54,9 +66,30 @@ pub fn waited_on(vm: &Vm) -> bool {
     std::fs::symlink_metadata(socket(vm)).is_ok()
 }
 
+/// Whether QEMU emulates `vm`'s first boot now with nothing waiting on it, as after the command or
+/// the interface that started it ended: QEMU answers on [`socket`], which it does for one client
+/// at a time. A start then waits on that boot itself, and reads what [`CONSOLE`] kept meanwhile.
+pub fn unwaited(vm: &Vm, host: Host) -> bool {
+    let free = || qmp::Qmp::connect(&socket(vm), Duration::from_secs(2)).is_ok();
+    emulated(vm, host) && left(vm) && free()
+}
+
 /// What a start says where the finish made the VM ready.
 pub const FINISHED: &str =
     "macOS's first boot made its Data volume: the VM is finished, and starts again on its own";
+
+/// Whether QEMU emulates `vm`'s CPU on `host` (TCG), as it does an arm64 VM's on an x86-64 host
+/// ([`crate::host::Profile::accel`]).
+pub fn emulated(vm: &Vm, host: Host) -> bool {
+    vm.config.profile.accel(host) == "tcg"
+}
+
+/// What a start says once the VM is finished, as macOS is about to ask whether it may update
+/// itself: macOS can't bring a VM restored from an IPSW to a newer one, and `reims-ctl upgrade`
+/// does (docs/known-issues.md, "An Apple silicon VM can't update macOS from inside").
+pub const NO_UPDATES: &str = "turn off automatic updates in this macOS (System Settings, General, \
+                              Software Update): macOS can't update itself inside an Apple silicon \
+                              VM. For a newer macOS, shut the VM down and run reims-ctl upgrade";
 
 /// What hears the finish's outcome before QEMU starts, with the start's `progress`: its error
 /// ends the start there.
@@ -71,28 +104,54 @@ pub fn finish(vm: &Vm, go: &mut Go, progress: &mut dyn FnMut(&str)) -> Result<()
     }
     let done = match reims_restore::pipeline::finish_eacs(&vm.dir) {
         Ok(done) => done,
-        Err(e) if e.downcast_ref::<GiveUp>().is_some() => {
-            let name = vm.name();
-            bail!("{e} (reims-ctl delete {name}, then reims-ctl create {name} --ipsw)")
-        }
-        Err(e) => return Err(e.context(format!("finish {}'s first boot", vm.name()))),
+        Err(e) => return Err(unfinished(vm, e)),
     };
     match &done {
-        Finish::Ready => progress(FINISHED),
+        Finish::Ready => {
+            progress(FINISHED);
+            progress(NO_UPDATES);
+        }
         Finish::FirstBootLeft => {}
         Finish::BootAgain(why) => progress(why),
     }
     go(&done, progress)
 }
 
+/// `e`, an error of reims-restore's on `vm`'s first boot, with how to restore the VM again where it
+/// gives up.
+fn unfinished(vm: &Vm, e: anyhow::Error) -> anyhow::Error {
+    let name = vm.name();
+    if e.downcast_ref::<GiveUp>().is_some() {
+        anyhow!("{e} (reims-ctl delete {name}, then reims-ctl create {name} --ipsw)")
+    } else {
+        e.context(format!("finish {name}'s first boot"))
+    }
+}
+
 /// How many boots in a row may end with the guest's reset before EACS began (the finish found
 /// the first boot still to run) before [`wait`] stops starting the VM again.
 pub const EARLY_MAX: u32 = 3;
 
+/// The chardev of an emulated first boot's serial port ([`emulated`]): a buffer of
+/// [`CONSOLE_SIZE`] bytes in QEMU's memory, which keeps the newest, and which QMP's
+/// `ringbuf-read` reads from where the last read ended ([`text`]).
+pub const CONSOLE: &str = "console";
+
+/// [`CONSOLE`]'s bytes, a power of two, as QEMU asks: more than the kernel writes between two
+/// reads ([`CONSOLE_EVERY`]).
+pub const CONSOLE_SIZE: usize = 1 << 20;
+
+/// How often [`Qemu`] reads [`CONSOLE`].
+const CONSOLE_EVERY: Duration = Duration::from_secs(2);
+
+/// What [`Boots::end`] gives where the eraser crashed and QEMU was powered off for it, beside
+/// QEMU's own reasons.
+const CRASHED: &str = "eraser-crash";
+
 /// What [`wait`] needs of the VM's QEMU, apart so its tests run without one.
 pub trait Boots {
-    /// Waits for the running first boot's end: QEMU's SHUTDOWN reason, or `None` where QEMU
-    /// ended without one.
+    /// Waits for the running first boot's end: QEMU's SHUTDOWN reason, [`CRASHED`], or `None`
+    /// where QEMU ended without either.
     fn end(&mut self, vm: &Vm) -> Result<Option<String>>;
     /// Waits for the QEMU whose boot ended to exit.
     fn gone(&mut self, vm: &Vm) -> Result<()>;
@@ -102,10 +161,13 @@ pub trait Boots {
 
 /// Waits on `vm`'s first boot, which a start just started with `headless` and `extras`, and
 /// starts the VM again each time such a boot ends with the guest's reset, until a start runs it
-/// finished: that start, or `None` where a boot ended otherwise. Each wait says, in one line,
-/// what the boot does and that `reims-ctl start` finishes the VM where the wait ends first; a
+/// finished: that start, or `None` where a boot ended otherwise. The first wait says, in one
+/// line, what the boot does and that `reims-ctl start` finishes the VM where the wait ends
+/// first; a later one, of which there can be many ([`EACS_MAX_TRIES`]), says the second alone. A
 /// boot that the guest's reset or panic ended says so, with the reason QEMU gave, before the
 /// finish.
+///
+/// [`EACS_MAX_TRIES`]: reims_restore::pipeline::EACS_MAX_TRIES
 pub fn wait(
     vm: &Vm,
     host: Host,
@@ -129,8 +191,8 @@ pub fn wait_on(
 ) -> Result<Option<Started>> {
     let name = vm.name();
     let mut early = 0;
+    progress(&waiting(name));
     loop {
-        progress(&waiting(name));
         let end = match boots.end(vm) {
             Ok(end) => end,
             Err(e) => bail!(
@@ -139,6 +201,7 @@ pub fn wait_on(
             ),
         };
         match end.as_deref() {
+            Some(CRASHED) => {}
             Some(reason @ ("guest-reset" | "guest-panic")) => progress(&ended_with(reason)),
             Some(reason) => {
                 progress(&format!(
@@ -155,11 +218,17 @@ pub fn wait_on(
             ),
         }
         boots.gone(vm)?;
+        let crash = end.as_deref() == Some(CRASHED);
         let started = boots.start(
             vm,
             &mut |done, progress| {
                 if !matches!(done, Finish::FirstBootLeft) {
                     early = 0;
+                    return Ok(());
+                }
+                if crash {
+                    early = 0;
+                    progress(&eraser_crashed(&vm.dir).map_err(|e| unfinished(vm, e))?);
                     return Ok(());
                 }
                 early += 1;
@@ -184,7 +253,7 @@ pub fn wait_on(
         if !started.first_boot {
             return Ok(Some(started));
         }
-        progress(&format!("started again (pid {})", started.pid));
+        progress(&started_again(name, started.pid));
     }
 }
 
@@ -196,6 +265,15 @@ fn waiting(name: &str) -> String {
          after which this command finishes the VM and starts it again; emulated, as on an x86-64 \
          host, that boot takes far longer. If this command ends first, reims-ctl start {name} \
          finishes the VM"
+    )
+}
+
+/// The one line said once a first boot of the VM `name` was started again, as process `pid`, and
+/// is waited on.
+fn started_again(name: &str, pid: i32) -> String {
+    format!(
+        "started again (pid {pid}). If this command ends first, reims-ctl start {name} finishes \
+         the VM"
     )
 }
 
@@ -234,7 +312,12 @@ struct Qemu<'a> {
 
 impl Boots for Qemu<'_> {
     fn end(&mut self, vm: &Vm) -> Result<Option<String>> {
-        qmp::Qmp::connect(&socket(vm), CONNECT_WAIT)?.shutdown_reason()
+        let mut qmp = qmp::Qmp::connect(&socket(vm), CONNECT_WAIT)?;
+        if emulated(vm, self.host) {
+            end_or_crash(&mut qmp, CONSOLE_EVERY)
+        } else {
+            qmp.shutdown_reason()
+        }
     }
 
     fn gone(&mut self, vm: &Vm) -> Result<()> {
@@ -255,6 +338,61 @@ impl Boots for Qemu<'_> {
 
     fn start(&mut self, vm: &Vm, go: &mut Go, progress: &mut dyn FnMut(&str)) -> Result<Started> {
         runtime::start_after(vm, self.host, self.headless, self.extras, go, progress)
+    }
+}
+
+/// The end of the first boot of the QEMU `qmp` is connected to: its SHUTDOWN reason, or
+/// [`CRASHED`] once its [`CONSOLE`], read at each `every`, tells of the eraser's crash, for which
+/// this powers QEMU off. A QEMU with no such buffer gives its SHUTDOWN reason alone.
+fn end_or_crash(qmp: &mut qmp::Qmp, every: Duration) -> Result<Option<String>> {
+    let mut console = Console::default();
+    loop {
+        std::thread::sleep(every);
+        let read = json!({ "device": CONSOLE, "size": CONSOLE_SIZE, "format": "base64" });
+        let read = qmp.execute("ringbuf-read", Some(read));
+        if let Some(reason) = qmp.shut_down() {
+            return Ok(Some(reason));
+        }
+        match read {
+            Ok(piece) if console.crash(&text(&piece)) => {
+                // A QEMU that ends before it answers was told all the same.
+                let _ = qmp.execute("quit", None);
+                return Ok(Some(CRASHED.into()));
+            }
+            Ok(_) => {}
+            Err(e) if e.is::<qmp::Unanswered>() => {}
+            Err(_) => return qmp.shutdown_reason(),
+        }
+    }
+}
+
+/// What a read of the console in base64 holds, as text. QEMU's plain answer is a C string and ends
+/// at the first zero byte, the rest of what was read lost; macOS writes such bytes there, "Progress
+/// app is loading" ending in one, within seconds of the eraser's crash.
+fn text(piece: &Value) -> String {
+    let bytes = BASE64_STANDARD.decode(piece.as_str().unwrap_or_default());
+    String::from_utf8_lossy(&bytes.unwrap_or_default()).into_owned()
+}
+
+/// The guest's console as [`end_or_crash`] reads it, a piece at a time.
+#[derive(Default)]
+struct Console {
+    /// The line whose end has not come.
+    line: String,
+}
+
+impl Console {
+    /// Whether a line that `text` ends or begins says that the kernel denied the eraser a core
+    /// dump, as it does when one of macOS's own programs crashes: it names the program by the
+    /// first 16 characters of its name, in brackets.
+    fn crash(&mut self, text: &str) -> bool {
+        self.line.push_str(text);
+        let crash = |l: &str| l.contains("core dump") && l.contains("(mobile_obliterat");
+        let found = self.line.lines().any(crash);
+        if let Some(end) = self.line.rfind('\n') {
+            self.line.drain(..=end);
+        }
+        found
     }
 }
 
@@ -294,7 +432,8 @@ mod tests {
             self.started.push(pid);
             Ok(Started {
                 pid,
-                note: None,
+                launch_note: None,
+                notes: Vec::new(),
                 window: StartWindow::Headless,
                 first_boot: !matches!(done, Finish::Ready),
             })
@@ -311,6 +450,25 @@ mod tests {
         }
     }
 
+    /// QEMU emulates an arm64 VM's CPU on x86-64 Linux and Windows, and no VM's on any other host.
+    #[test]
+    fn an_arm64_vm_is_emulated_on_x86_64_alone() {
+        use crate::host::{Arch, Os, Profile};
+        let on = |vm: &Vm| {
+            [
+                (Os::Linux, Arch::X86_64),
+                (Os::Windows, Arch::X86_64),
+                (Os::Linux, Arch::Aarch64),
+                (Os::Mac, Arch::Aarch64),
+            ]
+            .map(|(os, arch)| emulated(vm, Host { os, arch }))
+        };
+        let mut vm = vm();
+        assert_eq!(on(&vm), [true, true, false, false]);
+        vm.config.profile = Profile::Q35X86_64;
+        assert_eq!(on(&vm)[..2], [false, false]);
+    }
+
     fn run(fake: &mut Fake) -> (Result<Option<Started>, String>, Vec<String>) {
         let mut said = Vec::new();
         let r = wait_on(&vm(), fake, &mut |s| said.push(s.to_string()));
@@ -318,12 +476,12 @@ mod tests {
     }
 
     /// A first boot that resets the VM is started again, its finish first; once a finish readies
-    /// the VM, the wait ends with that start. Each wait says the one line that names
-    /// `reims-ctl start`, which the last thing said before the wait always is, and each boot's end
+    /// the VM, the wait ends with that start. The last thing said before each wait names
+    /// `reims-ctl start`, what the boot does is said once, and each boot's end
     /// by the guest is said with QEMU's reason before the finish.
     #[test]
     fn a_first_boot_that_resets_is_started_again_until_it_is_finished() {
-        let again = "macOS's first boot was cut short: one more first boot (try 1 of 3)";
+        let again = "macOS's first boot was cut short: one more first boot (try 2 of 20)";
         let mut fake = Fake {
             ends: vec![Some("guest-reset"), Some("guest-panic")],
             finishes: vec![Finish::BootAgain(again.into()), Finish::Ready],
@@ -340,12 +498,16 @@ mod tests {
                 waiting("t"),
                 ended_with("guest-reset"),
                 again.into(),
-                "started again (pid 100)".into(),
-                waiting("t"),
+                started_again("t", 100),
                 ended_with("guest-panic")
             ]
         );
-        assert!(waiting("t").ends_with("reims-ctl start t finishes the VM"));
+        for said in [waiting("t"), started_again("t", 100)] {
+            assert!(
+                said.ends_with("reims-ctl start t finishes the VM"),
+                "{said}"
+            );
+        }
         assert_eq!(
             ended_with("guest-reset"),
             "its first boot ended with the guest's reset (guest-reset): finishing the VM"
@@ -399,6 +561,161 @@ mod tests {
             "{e}"
         );
         assert!(e.ends_with("reims-ctl start t finishes the VM"), "{e}");
+    }
+
+    /// A first boot whose eraser crashed is started again, said and counted as one whose EACS
+    /// failed (reims-restore's `eacs-tries`), and not as a reset before EACS began, which its disk
+    /// looks like. After the last try the VM is not started, and the error says how to restore it.
+    #[test]
+    fn a_first_boot_whose_eraser_crashed_is_started_again() {
+        use reims_restore::pipeline::{EACS_MAX_TRIES, EACS_TRIES};
+        let dir = crate::testenv::SocketDir::new("crashed-first-boot");
+        let vm = Vm {
+            dir: dir.0.clone(),
+            ..vm()
+        };
+        let run = |ends: Vec<Option<&'static str>>, finishes| {
+            let mut fake = Fake {
+                ends,
+                finishes,
+                started: Vec::new(),
+            };
+            let mut said = Vec::new();
+            let r = wait_on(&vm, &mut fake, &mut |s| said.push(s.to_string()));
+            (r.map_err(|e| format!("{e:#}")), said, fake.started.len())
+        };
+        let crash = Some(CRASHED);
+        let (r, said, _) = run(
+            vec![crash, crash, crash, Some("guest-reset")],
+            [vec![Finish::FirstBootLeft; 3], vec![Finish::Ready]].concat(),
+        );
+        assert!(!r.unwrap().unwrap().first_boot);
+        let again = |n: u32| {
+            format!(
+                "macOS did not finish setting up its disk, as happens by chance: starting it \
+                 again (try {n} of {EACS_MAX_TRIES})"
+            )
+        };
+        assert_eq!(
+            said,
+            [
+                waiting("t"),
+                again(2),
+                started_again("t", 100),
+                again(3),
+                started_again("t", 101),
+                again(4),
+                started_again("t", 102),
+                ended_with("guest-reset"),
+            ]
+        );
+        std::fs::write(dir.0.join(EACS_TRIES), format!("{}\n", EACS_MAX_TRIES - 1)).unwrap();
+        let (r, _, started) = run(vec![crash], vec![Finish::FirstBootLeft]);
+        let e = r.unwrap_err();
+        assert!(e.contains("in 20 tries (the last crashed)"), "{e}");
+        assert!(e.contains("then reims-ctl create t --ipsw"), "{e}");
+        assert_eq!(started, 0);
+    }
+
+    /// A start waits on an emulated first boot that already runs where no other command does, and
+    /// on no other VM: not one past its first boot, nor one whose CPU the host runs, nor one with
+    /// no QEMU.
+    #[test]
+    fn a_start_waits_on_an_emulated_first_boot_that_nothing_waits_on() {
+        use crate::host::{Arch, Os};
+        use reims_restore::pipeline::{EACS_AUX, EACS_ISC};
+        let dir = crate::testenv::SocketDir::new("unwaited");
+        let vm = Vm {
+            dir: dir.0.clone(),
+            ..vm()
+        };
+        let on = |os, arch| Host { os, arch };
+        let (linux, mac) = (on(Os::Linux, Arch::X86_64), on(Os::Mac, Arch::Aarch64));
+        for f in [EACS_ISC, EACS_AUX] {
+            std::fs::write(vm.dir.join(f), "").unwrap();
+        }
+        assert!(!unwaited(&vm, linux), "no QEMU runs");
+        crate::testenv::one_client_qmp(&socket(&vm));
+        assert!(unwaited(&vm, linux));
+        assert!(!unwaited(&vm, mac));
+        let waiter = qmp::Qmp::connect(&socket(&vm), Duration::from_secs(5)).unwrap();
+        assert!(!unwaited(&vm, linux), "another command waits on it");
+        drop(waiter);
+        std::fs::remove_file(vm.dir.join(EACS_ISC)).unwrap();
+        assert!(!unwaited(&vm, linux), "its first boot is finished");
+    }
+
+    /// The wait on an emulated first boot reads the guest's console from QEMU's buffer at every
+    /// turn. Where the kernel says there that the eraser crashed, in two pieces or past a zero
+    /// byte here, it powers QEMU off; another program's crash is none; and it gives QEMU's own reason where the guest
+    /// resets, read while it waited for an answer, and where QEMU has no such buffer.
+    #[test]
+    fn the_wait_on_an_emulated_first_boot_notices_its_erasers_crash() {
+        use std::io::{BufRead, BufReader, Write};
+        const QUIET: &str = "no core dump for (diskmanagementd) here\n";
+        const CRASH: &str =
+            "Progress app is loadingb\0&\r\nno core dump for 9 (mobile_obliterat)\n";
+        // What each connection's QEMU answers to its reads of the console, in order.
+        let consoles: [&[&str]; 4] = [
+            &[
+                QUIET,
+                "made no core dump for pid 7 (mobile",
+                "_obliterator)\n",
+            ],
+            &[QUIET, CRASH],
+            &[QUIET, "RESET"],
+            &["ERROR"],
+        ];
+        let dir = crate::testenv::SocketDir::new("eraser-crash");
+        let sock = dir.0.join("fb.sock");
+        let listener = crate::os::UnixListener::bind(&sock).unwrap();
+        let (told, quits) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let reset = "{\"event\": \"SHUTDOWN\", \"data\": {\"reason\": \"guest-reset\"}}\n";
+            for (mut conn, texts) in listener.incoming().map_while(Result::ok).zip(consoles) {
+                let mut texts = texts.iter();
+                let _ = conn.write_all(b"{\"QMP\": {}}\n");
+                let lines = BufReader::new(conn.try_clone().unwrap()).lines();
+                for line in lines.map_while(Result::ok) {
+                    let asked: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    let mut answer = json!({ "return": {}, "id": asked["id"] });
+                    if asked["execute"] == "ringbuf-read" {
+                        assert_eq!(asked["arguments"]["device"], CONSOLE);
+                        match texts.next() {
+                            Some(&"RESET") => {
+                                let _ = conn.write_all(reset.as_bytes());
+                            }
+                            Some(&"ERROR") => {
+                                answer = json!({ "error": { "desc": "no" }, "id": asked["id"] });
+                            }
+                            // As QEMU answers: whole in base64, else up to a zero byte.
+                            text => {
+                                let text = text.copied().unwrap_or_default();
+                                answer["return"] = match asked["arguments"]["format"].as_str() {
+                                    Some("base64") => json!(BASE64_STANDARD.encode(text)),
+                                    _ => json!(text.split('\0').next()),
+                                };
+                            }
+                        }
+                    }
+                    told.send(asked["execute"] == "quit").unwrap();
+                    let _ = conn.write_all(format!("{answer}\n").as_bytes());
+                    if answer.get("error").is_some() {
+                        let _ = conn.write_all(reset.as_bytes());
+                    }
+                }
+            }
+        });
+        let end = || {
+            let mut q = qmp::Qmp::connect(&sock, Duration::from_secs(5)).unwrap();
+            let end = end_or_crash(&mut q, Duration::from_millis(1)).unwrap();
+            drop(q);
+            (end, quits.try_iter().any(|quit| quit))
+        };
+        assert_eq!(end(), (Some(CRASHED.into()), true));
+        assert_eq!(end(), (Some(CRASHED.into()), true), "past a zero byte");
+        assert_eq!(end(), (Some("guest-reset".into()), false));
+        assert_eq!(end(), (Some("guest-reset".into()), false));
     }
 
     /// Boots that reset before EACS began are started again up to [`EARLY_MAX`] in a row, each

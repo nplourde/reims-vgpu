@@ -1,22 +1,21 @@
 //! Platform traits for Metal resources and state objects: `GpuResource`, `Buffer`, `Texture`,
-//! `Heap`, `SamplerState` (architecture 4.1's `StateObject`), `DepthStencilState`,
-//! `ComputePipeline`, `RenderPipeline`, `Library`. The tables a compute pipeline state makes are
-//! `function_table`'s.
+//! `Heap`, `SamplerState` (architecture 4.1's `StateObject`), `ComputePipeline`, `RenderPipeline`,
+//! `Library`. The tables a compute pipeline state makes are `function_table`'s.
 //!
 //! Conventions (architecture 4.2): one method per selector core sends; each doc line is
 //! `sel: <selector> [SPI]`. Integer widths
 //! follow the runtime's encodings (D41), as `method_getTypeEncoding` reads them on the AGX
-//! classes (macOS 26.7), where a declaration in the headers differs. Methods with arguments,
-//! creators and actions return `RaiseResult<T>`; zero-argument property getters and descriptor
-//! property setters do not (a platform dies at their send on a raise). A handle argument core can
-//! pass as nil is `Option<&P::X>`; one it never passes as nil is `&P::X`.
+//! classes (macOS 26.7), where a declaration in the headers differs. A platform dies at a send Metal
+//! raises at. A handle argument core can pass as nil is `Option<&P::X>`; one it never passes as nil
+//! is `&P::X`.
 
 use super::host_range::HostRange;
+use super::made_again::ImportCapture;
+use super::texture_contents::{Contents, ContentsInfo};
 use super::types::{MtlRegion, MtlSize, NsRange, Swizzle};
 use super::values::SurfacePlane;
-use super::{Handle, Platform};
+use super::{Encoded, Handle, Platform};
 use crate::core::host::HostPtr;
-use crate::core::raise::{OnFault, RaiseResult};
 
 /// Architecture 4.1's name for the sampler state's bound (`type SamplerState: StateObject`).
 pub use self::SamplerState as StateObject;
@@ -28,11 +27,7 @@ pub trait GpuResource<P: Platform>: Handle {
     /// sel: resourceOptions
     fn resource_options(&self) -> u64;
     /// sel: setLabel:
-    fn set_label(&self, label: &str) -> RaiseResult<()>;
-    /// sel: setPurgeableState:
-    /// Returns the PREVIOUS state; a previous `Empty` on devolatilize means the contents were lost
-    /// (guest-visible).
-    fn set_purgeable_state(&self, state: u64) -> RaiseResult<u64>;
+    fn set_label(&self, label: &str);
     /// sel: storageMode
     fn storage_mode(&self) -> u64;
 }
@@ -43,29 +38,26 @@ pub trait Buffer<P: Platform>: GpuResource<P> {
     /// The buffer's CPU address; core reads and writes through it (never NULL-checked).
     fn contents(&self) -> HostPtr;
     /// sel: didModifyRange:
-    /// Reached both under a handler and with none: `on` says which this call is.
-    fn did_modify_range(&self, on: OnFault, range: NsRange) -> RaiseResult<()>;
+    fn did_modify_range(&self, range: NsRange);
+    /// No Metal counterpart: `didModifyRange:` of a buffer no other byte of which changed since
+    /// the last, which brings the range alone to its GPU copy. A `didModifyRange:` may bring more
+    /// of a buffer the GPU wrote nothing of, as an AMD Mac's does.
+    fn did_modify_range_only(&self, range: NsRange);
+    /// No Metal counterpart: whether a command may have written the GPU's own copy of a `Managed`
+    /// buffer, from which on a `didModifyRange:` brings the range alone. A buffer made again for a
+    /// VM that comes back is a new one, which a use for writing has it be so again.
+    fn gpu_wrote(&self) -> bool;
     /// sel: gpuAddress SPI
     fn gpu_address(&self) -> u64;
     /// sel: length
     fn length(&self) -> u64;
-    /// sel: newLinearTextureWithDescriptor:offset:bytesPerRow:bytesPerImage: SPI
-    fn new_linear_texture(
-        &self,
-        descriptor: &P::TextureDescriptor,
-        offset: u64,
-        bytes_per_row: u64,
-        bytes_per_image: u64,
-    ) -> RaiseResult<Option<P::Texture>>;
     /// sel: newTextureWithDescriptor:offset:bytesPerRow:
-    /// Reached both under a handler and with none: `on` says which this call is.
     fn new_texture(
         &self,
-        on: OnFault,
         descriptor: &P::TextureDescriptor,
         offset: u64,
         bytes_per_row: u64,
-    ) -> RaiseResult<Option<P::Texture>>;
+    ) -> Option<P::Texture>;
     /// sel: newTiledTextureWithDescriptor:offset:bytesPerRow: SPI
     /// A 2D texture of one level or more over the buffer's bytes from `offset`, rows
     /// `bytes_per_row` apart: a copy of them, its other levels made from them, taken at its first
@@ -75,7 +67,7 @@ pub trait Buffer<P: Platform>: GpuResource<P> {
         descriptor: &P::TextureDescriptor,
         offset: u64,
         bytes_per_row: u64,
-    ) -> RaiseResult<Option<P::Texture>>;
+    ) -> Option<P::Texture>;
     /// sel: newTextureWithDescriptor:iosurface:plane: over the buffer — Metal's IOSurface
     /// creator, where the buffer stands for the surface: its first byte is the surface's base
     /// address, `plane` says where the asked plane lies in it, and the facts, where given, what
@@ -83,13 +75,11 @@ pub trait Buffer<P: Platform>: GpuResource<P> {
     /// the surface's range and matrix). The texture lies over the buffer's bytes, as one of
     /// `newTextureWithDescriptor:offset:bytesPerRow:` does. A platform that makes no such
     /// texture over a buffer answers as that creator answers.
-    /// Reached both under a handler and with none: `on` says which this call is.
     fn new_texture_over_surface_plane(
         &self,
-        on: OnFault,
         descriptor: &P::TextureDescriptor,
         plane: SurfacePlane,
-    ) -> RaiseResult<Option<P::Texture>>;
+    ) -> Option<P::Texture>;
     /// No Metal counterpart: the buffer's memory as a new OS handle another API imports,
     /// with what the import names ([`ExportedMemory`]), where the buffer was made exportable
     /// ([`GpuDevice::new_exportable_buffer_of_length`](super::device::GpuDevice::new_exportable_buffer_of_length)).
@@ -99,7 +89,7 @@ pub trait Buffer<P: Platform>: GpuResource<P> {
     }
     /// No Metal counterpart: the buffer's memory as a new dma-buf of its allocation, with what an
     /// import names ([`ExportedMemory`], its `fd` a dma-buf), where the buffer was made so
-    /// ([`GpuDevice::new_dma_buf_buffer_of_length_padding_unobserved`](super::device::GpuDevice::new_dma_buf_buffer_of_length_padding_unobserved)).
+    /// ([`GpuDevice::new_exportable_buffer_of_length`](super::device::GpuDevice::new_exportable_buffer_of_length)).
     /// `Err` says why not: the default, and a buffer made as any other.
     fn export_dma_buf(&self) -> Result<ExportedMemory, String> {
         Err("the platform exports no buffer's memory as a dma-buf".to_owned())
@@ -138,12 +128,21 @@ pub trait Buffer<P: Platform>: GpuResource<P> {
     fn escaped_copy(&self) -> Option<super::command::EscapedCopy> {
         None
     }
+    /// No Metal counterpart: what takes the memory the platform made for host pages, in which the
+    /// buffer lies, at its GPU address again in another process
+    /// ([`made_again`](super::made_again)): its import of the pages or its copy of them. `None`
+    /// for a buffer that lies in no such memory, and where the platform or its driver gives none
+    /// back at its address, as by default.
+    fn import_capture(&self) -> Option<ImportCapture> {
+        None
+    }
     /// No Metal counterpart: whether a texture of `descriptor`, of one level, over the buffer's
     /// bytes from `offset`, rows `bytes_per_row` apart, as [`Buffer::new_texture`] makes one,
     /// lies in place over them, reading and writing them as they lie: `Some(false)` where the
     /// platform makes it an image of its own, which it copies the bytes into and back. It makes
     /// nothing. `None` where the platform cannot tell, as by default. Asked after such a make, for
-    /// the counts of textures over buffers (reims-vgpu's `graphics::decode::creator`).
+    /// the counts of textures over buffers (reims-vgpu's `graphics::decode::creator`), and before
+    /// one, for a `Managed` texture whose copies the host picks (`graphics::decode::managed`).
     fn texture_lies_in_place(
         &self,
         descriptor: &P::TextureDescriptor,
@@ -161,8 +160,6 @@ pub trait Buffer<P: Platform>: GpuResource<P> {
 pub enum MemoryFor {
     /// A write one shape of a surface took, reconciled into the others through the buffer.
     Reconcile,
-    /// An early copy of the buffer into a surface's pages, behind its writer.
-    EarlyCopy,
     /// A fill of the buffer from a surface's pages.
     Fill,
     /// A fill of a surface's shapes from the buffer.
@@ -349,6 +346,36 @@ pub struct ImportedSurface<P: Platform> {
 pub trait Texture<P: Platform>: GpuResource<P> {
     /// sel: arrayLength
     fn array_length(&self) -> u64;
+
+    /// Where the texture's contents are, for a save of the VM, as the work the GPU has done left
+    /// them. It submits nothing and waits for nothing. Err: why no save can take them.
+    fn contents(&self) -> Result<Contents, String> {
+        Err("the platform saves no texture's contents".to_owned())
+    }
+
+    /// Writes piece `piece` of the texture's own contents ([`Contents::Own`]) into the start of
+    /// `into`, and answers its length. Called with none of the GPU's work under way.
+    fn export_contents(&self, _piece: u32, _into: &mut [u8]) -> Result<u64, String> {
+        Err("the platform saves no texture's contents".to_owned())
+    }
+
+    /// Gives the texture piece `piece` of the contents `info`, whose bytes are `from`, of a
+    /// texture made as it was. Called with none of the GPU's work under way.
+    fn import_contents(
+        &self,
+        _info: &ContentsInfo,
+        _piece: u32,
+        _from: &[u8],
+    ) -> Result<(), String> {
+        Err("the platform gives no texture its contents back".to_owned())
+    }
+
+    /// Has the texture hold nothing, as one whose contents were [`Contents::Nothing`]. Called
+    /// with none of the GPU's work under way.
+    fn import_nothing(&self) -> Result<(), String> {
+        Err("the platform gives no texture its contents back".to_owned())
+    }
+
     /// sel: depth
     fn depth(&self) -> u64;
     /// sel: didModifyData SPI
@@ -360,37 +387,16 @@ pub trait Texture<P: Platform>: GpuResource<P> {
     fn gpu_resource_id(&self) -> u64;
     /// sel: height
     fn height(&self) -> u64;
-    /// sel: isShareable
-    fn is_shareable(&self) -> bool;
     /// sel: mipmapLevelCount
     fn mipmap_level_count(&self) -> u64;
-    /// sel: newSharedTextureHandle
-    fn new_shared_texture_handle(&self) -> RaiseResult<Option<P::SharedTextureHandle>>;
     /// sel: newTextureViewWithPixelFormat:
-    fn new_texture_view(&self, pixel_format: u64) -> RaiseResult<Option<P::Texture>>;
+    fn new_texture_view(&self, pixel_format: u64) -> Option<P::Texture>;
     /// sel: newTextureViewWithPixelFormat:resourceIndex: SPI
     fn new_texture_view_at_index(
         &self,
         pixel_format: u64,
         resource_index: u64,
-    ) -> RaiseResult<Option<P::Texture>>;
-    /// sel: newTextureViewWithPixelFormat:textureType:levels:slices:
-    fn new_texture_subview(
-        &self,
-        pixel_format: u64,
-        texture_type: u64,
-        level_range: NsRange,
-        slice_range: NsRange,
-    ) -> RaiseResult<Option<P::Texture>>;
-    /// sel: newTextureViewWithPixelFormat:textureType:levels:slices:swizzle:
-    fn new_swizzled_texture_subview(
-        &self,
-        pixel_format: u64,
-        texture_type: u64,
-        level_range: NsRange,
-        slice_range: NsRange,
-        swizzle: Swizzle,
-    ) -> RaiseResult<Option<P::Texture>>;
+    ) -> Option<P::Texture>;
     /// sel: newTextureViewWithPixelFormat:textureType:levels:slices:swizzle:resourceIndex: SPI
     fn new_swizzled_texture_subview_at_index(
         &self,
@@ -400,7 +406,7 @@ pub trait Texture<P: Platform>: GpuResource<P> {
         slices: NsRange,
         swizzle: Swizzle,
         resource_index: u64,
-    ) -> RaiseResult<Option<P::Texture>>;
+    ) -> Option<P::Texture>;
     /// sel: newTextureViewWithPixelFormat:textureType:levels:slices:resourceIndex: SPI
     fn new_texture_subview_at_index(
         &self,
@@ -409,16 +415,14 @@ pub trait Texture<P: Platform>: GpuResource<P> {
         levels: NsRange,
         slices: NsRange,
         resource_index: u64,
-    ) -> RaiseResult<Option<P::Texture>>;
+    ) -> Option<P::Texture>;
     /// sel: pixelFormat
     fn pixel_format(&self) -> u64;
-    /// sel: protectionOptions SPI
-    /// Nonzero means the texture is never paged.
-    fn protection_options(&self) -> u64;
     /// sel: replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:
     /// `pixel_bytes` covers the bytes Metal copies out of the region (`bytes_per_row` and
     /// `bytes_per_image` as the caller computed them); only its pointer is sent. Metal copies
-    /// synchronously and keeps no pointer.
+    /// synchronously and keeps no pointer. Whether the platform took the bytes: refused, the
+    /// texture holds what it held.
     fn replace_region(
         &self,
         region: MtlRegion,
@@ -427,7 +431,7 @@ pub trait Texture<P: Platform>: GpuResource<P> {
         pixel_bytes: HostRange<'_>,
         bytes_per_row: u64,
         bytes_per_image: u64,
-    ) -> RaiseResult<()>;
+    ) -> Encoded;
     /// sel: resourceIndex SPI
     fn resource_index(&self) -> u64;
     /// sel: sampleCount
@@ -459,28 +463,16 @@ pub trait Heap<P: Platform>: Handle {
     /// sel: gpuAddress SPI
     fn gpu_address(&self) -> u64;
     /// sel: newBufferWithLength:options:offset:
-    fn new_buffer_of_length(
-        &self,
-        length: u64,
-        options: u64,
-        offset: u64,
-    ) -> RaiseResult<Option<P::Buffer>>;
+    fn new_buffer_of_length(&self, length: u64, options: u64, offset: u64) -> Option<P::Buffer>;
     /// sel: newTextureWithDescriptor:offset:
-    fn new_texture(
-        &self,
-        descriptor: &P::TextureDescriptor,
-        offset: u64,
-    ) -> RaiseResult<Option<P::Texture>>;
+    fn new_texture(&self, descriptor: &P::TextureDescriptor, offset: u64) -> Option<P::Texture>;
     /// sel: resourceOptions
     fn resource_options(&self) -> u64;
-    /// sel: setPurgeableState:
-    fn set_purgeable_state(&self, state: u64) -> RaiseResult<u64>;
     /// sel: storageMode
     fn storage_mode(&self) -> u64;
-    /// No Metal counterpart: the copy of host pages the heap lies over, as
-    /// [`Buffer::escaped_copy`] answers a buffer's. `None` by default, where the platform keeps no
-    /// copy.
-    fn escaped_copy(&self) -> Option<super::command::EscapedCopy> {
+    /// No Metal counterpart: what [`Buffer::import_capture`] answers, for the memory the heap lies
+    /// in. `None` by default.
+    fn import_capture(&self) -> Option<ImportCapture> {
         None
     }
 }
@@ -494,20 +486,6 @@ pub trait SamplerState: Handle {
     fn resource_index(&self) -> u64;
 }
 
-/// `MTLDepthStencilState`.
-pub trait DepthStencilState: Handle {
-    /// sel: gpuResourceID
-    /// `MTLResourceID._impl` (runtime `{MTLResourceID=Q}`). `RaiseResult`, unlike the other
-    /// zero-argument getters (4.2 item 3): the host's AGX class implements it as a stub that raises
-    /// `NSInvalidArgumentException`, which reaches the info decoder's `@catch`.
-    fn gpu_resource_id(&self) -> RaiseResult<u64>;
-    /// sel: resourceIndex SPI
-    /// Undeclared in the headers: core sends it to an `id`, which clang binds to a `- (uint64_t)`
-    /// declaration of another protocol. The runtime encoding is `Q16@0:8` (measured on the AGX
-    /// class, macOS 26.7). `RaiseResult` as `gpu_resource_id`: the AGX stub raises.
-    fn resource_index(&self) -> RaiseResult<u64>;
-}
-
 /// `MTLComputePipelineState` (with `MTLComputePipelineStateSPI`).
 pub trait ComputePipeline<P: Platform>: Handle {
     /// sel: gpuResourceID
@@ -517,16 +495,18 @@ pub trait ComputePipeline<P: Platform>: Handle {
     /// The handle of `function` among the functions the state's kernel links
     /// (`linkedFunctions.functions` and `binaryFunctions`), or `None` where Metal answers nil: a
     /// function it does not link, a private one, the kernel itself.
-    fn function_handle(&self, function: &P::Function) -> RaiseResult<Option<P::FunctionHandle>>;
+    fn function_handle(&self, function: &P::Function) -> Option<P::FunctionHandle>;
     /// sel: newVisibleFunctionTableWithDescriptor:
     /// A table of `function_count` null entries (the descriptor's `functionCount`), which takes the
     /// state's handles; `None` where the platform makes none.
-    fn new_visible_function_table(
-        &self,
-        function_count: u64,
-    ) -> RaiseResult<Option<P::VisibleFunctionTable>>;
-    /// sel: imageblockMemoryLengthForDimensions:
-    fn imageblock_memory_length(&self, imageblock_dimensions: MtlSize) -> RaiseResult<u64>;
+    fn new_visible_function_table(&self, function_count: u64) -> Option<P::VisibleFunctionTable>;
+    /// No Metal counterpart: the bytes a table of `function_count` entries takes in a Shared block
+    /// of the host's, as
+    /// [`GpuDevice::indirect_command_buffer_length`](super::device::GpuDevice::indirect_command_buffer_length)
+    /// says of an indirect command buffer; `None` where the platform places none.
+    fn visible_function_table_length(&self, _function_count: u64) -> Option<u64> {
+        None
+    }
     /// sel: maxTotalThreadsPerThreadgroup
     fn max_total_threads_per_threadgroup(&self) -> u64;
     /// sel: resourceIndex SPI
@@ -539,12 +519,6 @@ pub trait ComputePipeline<P: Platform>: Handle {
     fn thread_execution_width(&self) -> u64;
     /// sel: uniqueIdentifier SPI
     fn unique_identifier(&self) -> u64;
-    /// sel: uniqueIdentifier SPI, as the guest reads it (info command 460). Core registers the
-    /// state under [`unique_identifier`](Self::unique_identifier) as it is made; a platform that
-    /// cannot answer Metal's identifier of a state dies here, where the guest reads it.
-    fn guest_unique_identifier(&self) -> u64 {
-        self.unique_identifier()
-    }
     /// No Metal counterpart: whether the kernel may write the texture bound at texture slot
     /// `index` (`setTexture:atIndex:`), from the access its compiled interface states for the
     /// slot (it writes it, or reads and writes it), not the argument's `access::` qualifier:
@@ -553,6 +527,16 @@ pub trait ComputePipeline<P: Platform>: Handle {
     /// by the texture's usage.
     fn texture_slot_writes(&self, _index: u64) -> Option<bool> {
         None
+    }
+    /// No Metal counterpart: the buffer slots (`setBuffer:offset:atIndex:`), a bit each, whose
+    /// buffer's address the kernel may keep past its dispatch: it makes a number of the pointer,
+    /// stores it, encodes it into a command, or hands it on where the platform does not follow it.
+    /// A slot's bit is clear only where every use of its pointer is known to be an access or an
+    /// address compare; a slot of 32 or more, which has no bit, is clear in every answer but the
+    /// one of every bit set. The default, which knows nothing, has every bit set. The answer may
+    /// take a look at the kernel's code, so it is asked where no guest's work waits for it.
+    fn kept_addresses(&self) -> u32 {
+        u32::MAX
     }
     /// No Metal counterpart: makes ahead, on the calling thread, what a dispatch of the state
     /// makes at its first use, so the dispatch finds it made: a platform whose pipeline depends
@@ -630,8 +614,6 @@ pub trait RenderPipeline: Handle {
     /// sel: gpuResourceID
     /// `MTLResourceID._impl` (runtime `{MTLResourceID=Q}`).
     fn gpu_resource_id(&self) -> u64;
-    /// sel: imageblockMemoryLengthForDimensions:
-    fn imageblock_memory_length(&self, imageblock_dimensions: MtlSize) -> RaiseResult<u64>;
     /// sel: imageblockSampleLength
     fn imageblock_sample_length(&self) -> u64;
     /// sel: maxTotalThreadsPerThreadgroup
@@ -655,12 +637,6 @@ pub trait RenderPipeline: Handle {
     fn threadgroup_size_matches_tile_size(&self) -> bool;
     /// sel: uniqueIdentifier SPI
     fn unique_identifier(&self) -> u64;
-    /// sel: uniqueIdentifier SPI, as the guest reads it (info command 460). Core registers the
-    /// state under [`unique_identifier`](Self::unique_identifier) as it is made; a platform that
-    /// cannot answer Metal's identifier of a state dies here, where the guest reads it.
-    fn guest_unique_identifier(&self) -> u64 {
-        self.unique_identifier()
-    }
     /// No Metal counterpart: whether `function`'s stage of the pipeline may write the texture
     /// bound at its texture slot `index`, as
     /// [`ComputePipeline::texture_slot_writes`] answers a kernel's: `Some(false)` where it only
@@ -669,14 +645,18 @@ pub trait RenderPipeline: Handle {
     fn texture_slot_writes(&self, _function: RenderFunction, _index: u64) -> Option<bool> {
         None
     }
+    /// No Metal counterpart: the buffer slots of `function`'s stage of the pipeline whose buffer's
+    /// address it may keep past its draw, as [`ComputePipeline::kept_addresses`] answers a
+    /// kernel's: every one where nothing is known, the default.
+    fn kept_addresses(&self, _function: RenderFunction) -> u32 {
+        u32::MAX
+    }
     /// No Metal counterpart: the second step of the state's make, as
     /// [`ComputePipeline::finish`] is a compute state's, run once on the thread that made it
     /// before the state is stored for the guest's draws, or kept for the display's
-    /// ([`DisplayPipelineCache`]): `Err` is the driver's failure, for the host's log, and a draw
+    /// (`reims-vgpu`'s `graphics::sink`): `Err` is the driver's failure, for the host's log, and a draw
     /// of the state then makes what is left again at its encode, failing as an encode the
     /// platform refuses fails. A second call does nothing.
-    ///
-    /// [`DisplayPipelineCache`]: crate::core::display::pipeline::DisplayPipelineCache
     fn finish(&self) -> Result<(), String>;
 }
 
@@ -791,21 +771,28 @@ impl ConstantLane {
 
 /// `MTLLibrary`.
 pub trait Library<P: Platform>: Handle {
-    /// sel: functionNames
-    fn function_names(&self) -> Vec<String>;
+    /// No Metal counterpart: the SHA-256 of [`bytes`](Self::bytes), which a platform knows without
+    /// putting them together; `None` where the platform keeps no bytes of its libraries.
+    fn content_hash(&self) -> Option<[u8; 32]> {
+        None
+    }
+    /// No Metal counterpart: the `.metallib` the library was made from, byte for byte, which
+    /// [`GpuDevice::new_library`](super::device::GpuDevice::new_library) makes the same library of
+    /// in another process; `None` where the platform keeps none.
+    fn bytes(&self) -> Option<Vec<u8>> {
+        None
+    }
     /// sel: newFunctionWithName:
-    /// Reached both under a handler and with none: `on` says which this call is.
-    fn new_function(&self, on: OnFault, function_name: &str) -> RaiseResult<Option<P::Function>>;
+    fn new_function(&self, function_name: &str) -> Option<P::Function>;
     /// sel: newFunctionWithName:constantValues:error:
     /// The function named `function_name`, specialised by `constants`, each keyed by its
     /// index. Nil for a name the library does not hold, or a specialisation the platform
     /// refuses. Reached with no handler.
     fn new_function_with_constants(
         &self,
-        on: OnFault,
         function_name: &str,
         constants: &[FunctionConstant],
-    ) -> RaiseResult<Option<P::Function>>;
+    ) -> Option<P::Function>;
     /// sel: newFunctionWithDescriptor:error:
     /// The function named `function_name` made with `options` (`MTLFunctionOptions`, as
     /// `MTLFunctionDescriptor.options`) and, where given, `specialized_name`
@@ -815,12 +802,11 @@ pub trait Library<P: Platform>: Handle {
     /// not hold, or a function the platform refuses. Reached with no handler.
     fn new_function_with_options(
         &self,
-        on: OnFault,
         function_name: &str,
         constants: &[FunctionConstant],
         options: u64,
         specialized_name: Option<&str>,
-    ) -> RaiseResult<Option<P::Function>>;
+    ) -> Option<P::Function>;
 }
 
 /// The chain of retargets ([`Texture::retarget_views`]) every platform keeps, run for a test of
@@ -838,8 +824,7 @@ pub(crate) fn retarget_chain<P: Platform>(
     let format = first.pixel_format();
     let view = || {
         let made = first.new_texture_view_at_index(format, 0);
-        made.expect("never a raise")
-            .expect("a view of the first image")
+        made.expect("a view of the first image")
     };
     let before = view();
     let moved = first.retarget_views(second);
@@ -868,7 +853,6 @@ mod tests {
         use crate::core::platform::Platform as _;
         use crate::core::platform::device::GpuDevice as _;
         use crate::core::platform::values::TextureDesc;
-        use crate::core::raise::OnFault;
         use crate::core::testkit::FakePlatform;
         let p = FakePlatform::new();
         let device = p.device();
@@ -879,8 +863,8 @@ mod tests {
             ..TextureDesc::default()
         };
         let image = || {
-            let made = device.new_texture(OnFault::Die, &p.texture_descriptor(&desc));
-            made.expect("never a raise").expect("a texture")
+            let made = device.new_texture(&p.texture_descriptor(&desc));
+            made.expect("a texture")
         };
         let (first, second, third) = (image(), image(), image());
         let (counts, _, _) = super::retarget_chain::<FakePlatform>(&first, &second, &third);

@@ -1,0 +1,4 @@
+#!/bin/sh
+# The bar at the top of Reims OS's session (/etc/sway/config.d/60-reimsos.conf), which sway starts
+# as its bar, with the bar's name: waybar, with our configuration and style beside this file.
+exec waybar --config /usr/lib/reimsos/waybar.json --style /usr/lib/reimsos/waybar.css "$@"

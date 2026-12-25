@@ -3,7 +3,7 @@
 //! free under the contract, and nothing the guest sees changes.
 //!
 //! A render, mesh render or compute pipeline create waits from the host's take of it from ring 0,
-//! on its context's lane (`GraphicsControl::handle_stage3`), to its reply's post: by the compile's
+//! on its context's lane (`GraphicsControl::handle_metal`), to its reply's post: by the compile's
 //! thread (`GraphicsControl::post_reply`), by ring 0's for a create refused as it is prepared, or
 //! by the thread that ends the fill a held create waits for. Its process waits for that reply
 //! (`compile`, "Order"). Render and compute creates are counted together. Each reply counts one
@@ -23,18 +23,25 @@
 //! reply the device's reset dropped (`CompletionPoster::post`) is counted as posted. A create
 //! still waiting is in none of the amounts until its wait ends.
 //!
+//! **The awaits.** Each `PIPELINE_AWAIT` (`compile`, "An await"), one for each of the guest's
+//! asynchronous creates that made a pipeline, counts one more of [`AWAITS_CODE`] as the host takes
+//! it, and one more of [`OWNER_AWAITS_CODE`] where its process owns the scanout, the window server
+//! once the desktop is up. As it is answered, its time from there to the end of the pipeline's
+//! compile counts in [`AWAIT_NS_CODE`], summed, with the longest in [`AWAIT_MAX_NS_CODE`]: how much
+//! later than the create's reply its handler was called.
+//!
 //! **Its cost.** Two reads of the platform's monotonic clock a create, at its take and at its
 //! post, each under the device's lock of its waits, with a push and a removal in the list of the
 //! creates waiting at once; and up to five counts a reply.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use reims_vgpu_graphics::SLOW_ANSWER_NS;
 use reims_vgpu_graphics::wire::{
     RGFX_CMD_COMPUTE_PIPELINE_CREATE, RGFX_CMD_MESH_RENDER_PIPELINE_CREATE,
     RGFX_CMD_RENDER_PIPELINE_CREATE,
 };
-use reims_vgpu_vulkan::answer::{count_kind, count_kind_by};
+use reims_vgpu_vulkan::answer::{Most, Timed, count_measure, count_measure_by};
 use reims_vgpu_vulkan::core::sync::Mutex;
 
 use crate::graphics::compile::Now;
@@ -58,11 +65,38 @@ pub(crate) const REPLIES_OVER_16MS_CODE: &str = "pipeline-create-replies-over-16
 /// degradation.
 pub(crate) const WAITING_NS_CODE: &str = "pipeline-create-waiting-ns";
 
-/// The longest wait so far, which [`REPLY_MAX_NS_CODE`] rises to.
-static REPLY_MOST: AtomicU64 = AtomicU64::new(0);
+/// The code of the `PIPELINE_AWAIT`s taken. No degradation.
+pub(crate) const AWAITS_CODE: &str = "pipeline-awaits";
 
-/// Whether a ring-0 message of type `r#type` is a pipeline create, whose wait is counted.
-pub(crate) fn is_create(r#type: u32) -> bool {
+/// The code of those the scanout's owner sent. No degradation.
+pub(crate) const OWNER_AWAITS_CODE: &str = "pipeline-awaits-of-scanout-owner";
+
+/// The code of the awaits' nanoseconds, from their take to their answer, summed. No degradation.
+pub(crate) const AWAIT_NS_CODE: &str = "pipeline-await-ns";
+
+/// The code of the longest of those, in nanoseconds, which its count rises to. No degradation.
+pub(crate) const AWAIT_MAX_NS_CODE: &str = "pipeline-await-max-ns";
+
+static AWAIT_LONGEST: Most = Most::new(AWAIT_MAX_NS_CODE);
+static REPLY: Timed = Timed::new(REPLIES_CODE, REPLY_NS_CODE, REPLY_MAX_NS_CODE);
+
+/// The host took a `PIPELINE_AWAIT`, of the scanout's owner where `owner`.
+pub(crate) fn await_asked(owner: bool) {
+    count_measure(AWAITS_CODE);
+    if owner {
+        count_measure(OWNER_AWAITS_CODE);
+    }
+}
+
+/// An await was answered `waited` after its take.
+pub(crate) fn await_answered(waited: Duration) {
+    let took = u64::try_from(waited.as_nanos()).unwrap_or(u64::MAX);
+    count_measure_by(AWAIT_NS_CODE, took);
+    AWAIT_LONGEST.told(took);
+}
+
+/// Whether a ring-0 message of type `r#type` is a pipeline create.
+pub(crate) fn is_pipeline_create(r#type: u32) -> bool {
     matches!(
         r#type,
         RGFX_CMD_RENDER_PIPELINE_CREATE
@@ -113,12 +147,9 @@ impl CreateWaits {
         let Some(took) = self.ended(obj_id, seqno) else {
             return;
         };
-        count_kind(REPLIES_CODE);
-        count_kind_by(REPLY_NS_CODE, took);
-        let was = REPLY_MOST.fetch_max(took, Ordering::Relaxed);
-        count_kind_by(REPLY_MAX_NS_CODE, took.saturating_sub(was));
+        REPLY.took(took);
         if took >= SLOW_ANSWER_NS {
-            count_kind(REPLIES_OVER_16MS_CODE);
+            count_measure(REPLIES_OVER_16MS_CODE);
         }
     }
 
@@ -137,7 +168,7 @@ impl CreateWaits {
         let found = (waiting.creates.iter()).position(|&(o, s, _)| (o, s) == (obj_id, seqno))?;
         let (_, _, taken) = waiting.creates.remove(found);
         if waiting.creates.is_empty() {
-            count_kind_by(WAITING_NS_CODE, at.saturating_sub(waiting.since));
+            count_measure_by(WAITING_NS_CODE, at.saturating_sub(waiting.since));
         }
         Some(at.saturating_sub(taken))
     }
@@ -146,6 +177,7 @@ impl CreateWaits {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     use reims_vgpu_vulkan::core::platform::os::clock::MonoTime;
 

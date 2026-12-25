@@ -167,9 +167,9 @@ fn multi_display_is_offered_only_by_a_device_of_two_displays_or_more() {
 #[test]
 fn a_device_has_one_to_four_displays() {
     let region = || Arc::new(Region::new(REGION_SIZE as usize).unwrap());
-    let screens = |n: usize| -> Vec<Box<dyn Screen>> {
+    let screens = |n: usize| -> Vec<Arc<dyn Screen>> {
         (0..n)
-            .map(|_| Box::new(crate::display::FixedScreen(MODE)) as Box<dyn Screen>)
+            .map(|_| Arc::new(crate::display::FixedScreen(MODE)) as Arc<dyn Screen>)
             .collect()
     };
     struct Quiet;
@@ -582,6 +582,48 @@ fn presents_and_colours_name_their_display_to_the_host() {
     );
 }
 
+/// A present of display 0 that waits for the context whose texture lies over its surface holds up
+/// display 0's presents after it, and none of display 1's: display 1's present and the colour
+/// before it are carried out while the context is behind a slow message.
+#[test]
+fn a_present_that_waits_holds_up_no_other_display() {
+    const A: u32 = 6;
+    let seen = OrderSeen::new();
+    let mut rig = seen.rig_of_displays(2);
+    take_multi_display(&rig);
+    rig.start();
+    seen.hold(&mut rig, A);
+    rig.send(texture_from_iosurface(
+        (u64::from(A) << RGFX_CONTEXT_OBJ_ID_SHIFT) | 1,
+        7,
+        0,
+    ));
+    let waits = rig.send(present_surface(0, 7));
+    let behind = rig.send(present_surface(0, 0));
+    rig.send(display_color(1, 2, 1, 0, 1));
+    let other = rig.send(present_surface(1, 0));
+    assert_eq!(rig.complete(), (other, RGFX_STATUS_OK));
+    settle();
+    assert_eq!(
+        seen.types(),
+        [RGFX_CMD_BUFFER_CREATE, RGFX_CMD_PRESENT_SURFACE],
+        "display 0's presents overtook the texture"
+    );
+    seen.release();
+    assert_eq!(rig.complete(), (waits, RGFX_STATUS_OK));
+    assert_eq!(rig.complete(), (behind, RGFX_STATUS_OK));
+    assert_eq!(
+        seen.types(),
+        [
+            RGFX_CMD_BUFFER_CREATE,
+            RGFX_CMD_PRESENT_SURFACE,
+            RGFX_CMD_TEXTURE_FROM_IOSURFACE,
+            RGFX_CMD_PRESENT_SURFACE,
+            RGFX_CMD_PRESENT_SURFACE,
+        ]
+    );
+}
+
 /// A reset lets go of the take, so the next driver sees display 0 alone unless it takes the bit
 /// again, and leaves each display as display 0 is left: its scanout kept, its cursor image gone,
 /// its panel on, and no `VBLANK`
@@ -687,7 +729,7 @@ fn the_pointer_over_another_display_tells_the_guest_once() {
 /// A crossing the guest did not carry out, its cursor left on display 0, is over once the host's
 /// pointer is over display 0 again: the pointer over display 1 next is told anew, and a crossing
 /// still owed then is not sent (on 15.6.1 under TCG a missed crossing kept left every later one
-/// onto its display untold, lane a64ptr, potluck job m3-max-36608)
+/// onto its display untold, lane a64ptr, potluck job 36608)
 #[test]
 fn a_missed_crossing_is_over_once_the_pointer_is_back_over_the_cursor() {
     let mut rig = Rig::of_displays(2);
@@ -728,10 +770,54 @@ fn a_missed_crossing_is_over_once_the_pointer_is_back_over_the_cursor() {
     assert!(rig.quiet_for(200), "the owed crossing was over: not sent");
 }
 
+/// A host that moves the guest's pointing device itself brings the guest's cursor onto a display:
+/// the guest is told a `POINTER_OVER` of the display's middle each time it is asked, as it may not
+/// have carried out the last, until its cursor shows there; then nothing is told. A display that
+/// shows nothing, or that the device lacks, is refused, and so is any before the driver starts
+#[test]
+fn the_host_brings_the_cursor_onto_a_display() {
+    let mut rig = Rig::of_displays(2);
+    take_pointer_over(&rig);
+    assert!(!rig.device.bring_cursor(0), "no driver yet");
+    rig.start();
+    assert!(!rig.device.bring_cursor(1), "display 1 shows nothing yet");
+    moved(&mut rig, move_on(0, 10, 20));
+    for display in 0..2 {
+        let at = RGFX_ALLOCATIONS_OFFSET + u64::from(display) * ROOM_OF_TWO;
+        let s = rig.send(scanout_on(display, 32, 16, 128, at));
+        assert_eq!(rig.complete(), (s, RGFX_STATUS_OK));
+    }
+    assert!(rig.device.bring_cursor(0), "the cursor is there");
+    assert!(rig.quiet_for(200), "nothing told");
+    for _ in 0..2 {
+        assert!(rig.device.bring_cursor(1));
+        assert_eq!(pointer_over(&mut rig), (1, 16, 8, 0));
+        assert_eq!(rig.device.cursor_display(), 0, "until the guest moves it");
+    }
+    moved(&mut rig, move_on(1, 16, 8));
+    assert_eq!(rig.device.cursor_display(), 1);
+    assert!(rig.device.bring_cursor(1), "it is there");
+    assert!(!rig.device.bring_cursor(2), "no such display");
+    assert!(rig.quiet_for(200), "nothing told");
+}
+
+/// A guest whose driver knows no `POINTER_OVER` can't be told to move its cursor
+#[test]
+fn no_cursor_is_brought_where_the_guest_takes_no_pointer_over() {
+    let mut rig = Rig::of_displays(2);
+    take_multi_display(&rig);
+    rig.start();
+    let at = RGFX_ALLOCATIONS_OFFSET + ROOM_OF_TWO;
+    let s = rig.send(scanout_on(1, 32, 16, 128, at));
+    assert_eq!(rig.complete(), (s, RGFX_STATUS_OK));
+    assert!(!rig.device.bring_cursor(1));
+    assert!(rig.quiet_for(200), "nothing told");
+}
+
 /// A cursor near the edge between two displays shows on both on an arm64 guest, each display
 /// given the part of its image on it, the one not holding the hot spot a part whose hot spot is
 /// held to the image's column at the display's edge (measured on arm64 macOS 27.0.1, potluck job
-/// m3-max-35746): that display's `MOVE_CURSOR` leaves the cursor on the display showing the hot
+/// 35746): that display's `MOVE_CURSOR` leaves the cursor on the display showing the hot
 /// spot, so the pointer over the other display is told the guest; where both show the image's
 /// edge (a hot spot exactly at it), a crossing's own display takes the cursor; and the part over
 /// the edge takes it once the display it was on hides it

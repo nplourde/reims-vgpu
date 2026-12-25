@@ -23,12 +23,13 @@
 //! - its command buffers' waits from their commit to their scheduling, their count and time in
 //!   all, and those of 32.8 ms or more by rt's stage bucket, `[i:n,...]` (bucket `i` from 2^i us to
 //!   under 2^(i+1) us, the last from 2^22 us; from bucket 15, 2^15 us, on), and the longest since
-//!   the device was made with how long before the line its command buffer was committed, on rt's
-//!   host clock (`Metrics::longest_unsubmitted_at`), where rt recorded one; then the segments its
+//!   the device was made with what it waited for (`Metrics::longest_unsubmitted_cause`) and how
+//!   long before the line its command buffer was committed, on rt's host clock
+//!   (`Metrics::longest_unsubmitted_at`), where rt recorded one; then the segments its
 //!   submit thread held for an event's value that neither the host had set nor a submitted signal
 //!   promised, their count, and those held 32.8 ms or more by bucket ([`long_waits`]);
-//! - rt's own command buffers (its uploads and Managed buffers' copy-ins) it submitted, and their
-//!   GPU time in all, from their own timestamp pairs;
+//! - rt's own command buffers (its uploads and Managed buffers' copy-ins) it submitted, which it
+//!   does not time;
 //! - the bytes rt copied for calls: in all, then by cause: staging (`replace_region` and
 //!   `get_bytes`), attachments' images into their shadows, the over-copies between a texture
 //!   over a buffer and its image of its own, by the cause rt gives each, those of none left out,
@@ -63,22 +64,24 @@
 //!   of the sparse ones among them and their count; and the bytes of the Private allocations that
 //!   hold taken blocks, of the taken blocks in them, and of the sparse allocations among them and
 //!   their count; and the surface planes imported (a dma-buf's on Unix, a Direct3D 11 texture's on
-//!   Windows, each a dedicated import) and their bytes.
+//!   Windows, each a dedicated import) and their bytes; and the bytes of the specialized entries
+//!   and module decodes the device keeps for its pipeline creations.
 //!
 //! A device made after the one before reads as counted from none again: each count is what it rose
 //! by, or what it is where it fell.
 //!
 //! The syncs of copied pages (`super::copied`) have a part of their own, `rt copied: ...`
 //! ([`copied_line`]), from the process's counts by code (`crate::answer::counted_kinds`), which
-//! the degradation counts line gives only at a device's make and reset, at a host's ask and at the
+//! the counts lines give only at a device's make and reset, at a host's ask and at the
 //! process's exit: what rose since the part before, for each kind of copy (writable, read-only,
-//! unchanging) its commits that synced one, the bytes the syncs went through and their time; then
-//! the read-only copies' commits and bytes by the guest's why, those that rose alone. Read at the
-//! part, from counts the syncs keep anyway: nothing more is done as pages are synced.
+//! unchanging) its commits that synced one, the bytes the syncs went through and their time. Read
+//! at the part, from counts the syncs keep anyway: nothing more is done as pages are synced.
 
 use std::time::Duration;
 
 use metal2vulkan_runtime as rt;
+
+use super::device::OVER_ROWS;
 
 /// The metrics a part read last, and the counts by code its copied pages' part read last, to tell
 /// what rose since.
@@ -117,7 +120,7 @@ impl Part {
 /// The copied pages' part (the module doc) of what rose from `before` to `now`, each the counts by
 /// code; a count that fell reads as it is.
 pub(crate) fn copied_line(before: &[(&str, u64)], now: &[(&str, u64)]) -> String {
-    use super::copied::{BYTES_CODES, COMMITS_CODES, NS_CODES, WHY_BYTES_CODES, WHY_COMMITS_CODES};
+    use super::copied::{BYTES_CODES, COMMITS_CODES, NS_CODES};
     let count = |counts: &[(&str, u64)], code: &str| -> u64 {
         (counts.iter())
             .filter(|&&(c, _)| c == code)
@@ -141,23 +144,7 @@ pub(crate) fn copied_line(before: &[(&str, u64)], now: &[(&str, u64)]) -> String
             )
         })
         .collect();
-    let whys: Vec<String> = (WHY_COMMITS_CODES.into_iter().zip(WHY_BYTES_CODES))
-        .enumerate()
-        .filter_map(|(why, (commits, bytes))| {
-            let (commits, bytes) = (rose(commits), rose(bytes));
-            (commits != 0 || bytes != 0)
-                .then(|| format!("why {why} commits {commits} bytes {bytes}"))
-        })
-        .collect();
-    format!(
-        "rt copied: {}; read-only by why: {}",
-        kinds.join(", "),
-        if whys.is_empty() {
-            "none".to_owned()
-        } else {
-            whys.join(", ")
-        }
-    )
+    format!("rt copied: {}", kinds.join(", "))
 }
 
 /// The live textures (each image and each view) and buffers of the process's latest device, as
@@ -188,29 +175,18 @@ pub(crate) fn line(
     let longest_at = match now.longest_unsubmitted_at {
         0 => String::new(),
         at => format!(
-            ", its commit {:.3} s before this line",
+            ", for {}, its commit {:.3} s before this line",
+            waited_for(now.longest_unsubmitted_cause),
             Duration::from_nanos(host_now.saturating_sub(at)).as_secs_f64()
         ),
     };
-    let causes = [
-        ("imported", rose!(over_copy_bytes_imported)),
-        ("host memory", rose!(over_copy_bytes_host_memory)),
-        ("dma-buf", rose!(over_copy_bytes_dma_buf)),
-        ("dma-bufs", rose!(over_copy_bytes_dma_bufs)),
-        ("dedicated", rose!(over_copy_bytes_dedicated)),
-        ("surface", rose!(over_copy_bytes_surface)),
-        ("spilled", rose!(over_copy_bytes_spilled)),
-        ("linear", rose!(over_copy_bytes_linear)),
-        ("linear features", rose!(over_copy_bytes_linear_features)),
-        ("pitch", rose!(over_copy_bytes_pitch)),
-        ("render reach", rose!(over_copy_bytes_render_reach)),
-        ("alignment", rose!(over_copy_bytes_alignment)),
-        ("image memory", rose!(over_copy_bytes_image_memory)),
-        ("view storage", rose!(over_copy_bytes_view_storage)),
-        ("plane layout", rose!(over_copy_bytes_plane_layout)),
-        ("allocations", rose!(over_copy_bytes_allocations)),
-    ];
-    let by_cause: Vec<String> = (causes.iter())
+    let over_bytes = |cause| {
+        let (before, now) = (before.over(cause).bytes, now.over(cause).bytes);
+        now.checked_sub(before).unwrap_or(now)
+    };
+    let by_cause: Vec<String> = [("imported", rose!(over_copy_bytes_imported))]
+        .into_iter()
+        .chain((OVER_ROWS.iter()).map(|row| (row.said, over_bytes(row.cause))))
         .filter(|(_, bytes)| *bytes > 0)
         .map(|(cause, bytes)| format!("{cause} {bytes}"))
         .collect();
@@ -283,6 +259,7 @@ pub(crate) fn line(
         private_take_sparse_allocations,
         surface_imports,
         surface_import_bytes,
+        stage_entry_bytes,
     );
     format!(
         "rt: pipelines made {}, finished {} in {:.1} ms; first-use waits {} in {:.1} ms (variants \
@@ -293,9 +270,9 @@ pub(crate) fn line(
          the device was made {:.1} ms; queue-lock waits {:.1} ms, the longest since the device \
          was made {:.1} ms; commit to scheduled {waits} in {:.1} ms, past 32.8 ms {waits_past}, \
          the longest since the device was made {:.1} ms{longest_at}; event holds {holds}, past \
-         32.8 ms {holds_past}; own command buffers {} in {:.1} ms on the GPU; bytes copied \
-         {copied}: staging {staging}, attachment reads {attachments}, over-copies {over}{}, \
-         resolve copies {resolve}; counted {}; gauges {}",
+         32.8 ms {holds_past}; own command buffers {}; bytes copied {copied}: staging {staging}, \
+         attachment reads {attachments}, over-copies {over}{}, resolve copies {resolve}; \
+         counted {}; gauges {}",
         rose!(pipelines_created),
         rose!(finished_pipelines),
         ms(rose!(finished_pipeline_nanos)),
@@ -324,7 +301,6 @@ pub(crate) fn line(
         ms(rose!(commit_to_scheduled_nanos)),
         ms(now.longest_unsubmitted_nanos),
         rose!(runtime_command_buffers),
-        ms(rose!(runtime_command_buffer_gpu_nanos)),
         if by_cause.is_empty() {
             String::new()
         } else {
@@ -333,6 +309,19 @@ pub(crate) fn line(
         by_name(&counted),
         by_name(&gauged),
     )
+}
+
+/// What the command buffer that waited longest for its scheduling waited for, in the line's words.
+fn waited_for(cause: rt::UnsubmittedCause) -> &'static str {
+    match cause {
+        rt::UnsubmittedCause::EventUncommitted => "an event nothing committed signals",
+        rt::UnsubmittedCause::EventHeld => "an event whose signaller waited too",
+        rt::UnsubmittedCause::Uncommitted => "the commit of one enqueued before it",
+        rt::UnsubmittedCause::Handler => "other scheduled handlers",
+        rt::UnsubmittedCause::Submission => "earlier submissions",
+        rt::UnsubmittedCause::Memory => "memory",
+        _ => "no one cause",
+    }
 }
 
 /// What rt's stage histogram rose by from `before` to `now`, each bucket where it fell what it
@@ -428,17 +417,16 @@ mod tests {
         before.longest_unsubmitted_at = 500_000_000;
         now.longest_unsubmitted_nanos = 65_000_000;
         now.longest_unsubmitted_at = 1_000_000_000;
+        now.longest_unsubmitted_cause = rt::UnsubmittedCause::Uncommitted;
         before.runtime_command_buffers = 30;
-        before.runtime_command_buffer_gpu_nanos = 4_000_000;
         now.runtime_command_buffers = 30 + 12;
-        now.runtime_command_buffer_gpu_nanos = 4_000_000 + 1_700_000;
         now.bytes_copied = 1_000 + 4_096 + 512 + 2_048 + 64;
         now.resolve_copies = 1;
         now.resolve_copy_bytes = 2_048;
         now.attachment_read_copy_bytes = 512;
         now.over_copy_bytes = 4_096;
-        now.over_copy_bytes_dma_buf = 4_000;
-        now.over_copy_bytes_pitch = 96;
+        now.over_by_cause[rt::OverCause::DmaBuf.index()].bytes = 4_000;
+        now.over_by_cause[rt::OverCause::Pitch.index()].bytes = 96;
         before.texture_clears = 5;
         before.texture_clear_bytes = 1_000_000;
         before.barriers = 40;
@@ -494,6 +482,7 @@ mod tests {
         gauges.private_take_sparse_allocations = 1;
         gauges.surface_imports = 2;
         gauges.surface_import_bytes = 12_441_600;
+        gauges.stage_entry_bytes = 41_943_040;
         gauges.chroma_textures = 1;
         assert_eq!(
             line(&before, &now, &gauges, 13_345_000_000),
@@ -506,8 +495,9 @@ mod tests {
              was made 140.0 ms; \
              queue-lock waits 2.3 ms, the longest since the device was made 0.9 ms; commit to \
              scheduled 43 in 250.0 ms, past 32.8 ms [15:2,16:1], the longest since the device was \
-             made 65.0 ms, its commit 12.345 s before this line; event holds 4, past 32.8 ms \
-             [16:1]; own command buffers 12 in 1.7 ms on the GPU; bytes copied 6720: staging 64, \
+             made 65.0 ms, for the commit of one enqueued before it, its commit 12.345 s before \
+             this line; event holds 4, past 32.8 ms [16:1]; own command buffers 12; \
+             bytes copied 6720: staging 64, \
              attachment reads 512, over-copies 4096 (dma-buf 4000, pitch 96), resolve copies \
              2048; counted texture_clears 2, \
              texture_clear_bytes 524288, texture_clear_barriers 1, heap_moves 5, \
@@ -523,7 +513,8 @@ mod tests {
              texture_block_held_bytes 50331648, texture_block_sparse_bytes \
              16777216, texture_block_sparse_blocks 1, private_take_held_bytes 33554432, \
              private_take_bytes 18874368, private_take_sparse_bytes 16777216, \
-             private_take_sparse_allocations 1, surface_imports 2, surface_import_bytes 12441600"
+             private_take_sparse_allocations 1, surface_imports 2, surface_import_bytes 12441600, \
+             stage_entry_bytes 41943040"
         );
         let mut fresh = rt::Metrics::default();
         fresh.pipelines_created = 2;
@@ -554,7 +545,7 @@ mod tests {
                  resolve_image_bytes 0, texture_block_held_bytes 0, texture_block_sparse_bytes 0, \
                  texture_block_sparse_blocks 0, private_take_held_bytes 0, private_take_bytes 0, \
                  private_take_sparse_bytes 0, private_take_sparse_allocations 0, \
-                 surface_imports 0, surface_import_bytes 0"
+                 surface_imports 0, surface_import_bytes 0, stage_entry_bytes 0"
             ),
             "{part}"
         );
@@ -605,19 +596,14 @@ mod tests {
         );
     }
 
-    /// The copied pages' part says what rose for each kind, a kind with none as 0, and the
-    /// read-only copies by the guest's why, the whys that rose alone; a count that fell, or one
-    /// counted first since the part before, reads as it is.
+    /// The copied pages' part says what rose for each kind, a kind with none as 0; a count that
+    /// fell, or one counted first since the part before, reads as it is.
     #[test]
-    fn a_copied_part_says_what_rose_by_kind_and_why() {
+    fn a_copied_part_says_what_rose_by_kind() {
         let before = [
             ("rt-copied-writable-commits", 10),
             ("rt-copied-writable-compared-bytes", 40_960),
             ("rt-copied-writable-sync-ns", 1_000_000),
-            ("rt-copied-read-only-why-3-commits", 2),
-            ("rt-copied-read-only-why-3-bytes", 8_192),
-            ("rt-copied-read-only-why-5-commits", 1),
-            ("rt-copied-read-only-why-5-bytes", 4_096),
             ("rt-copied-unchanging-commits", 9),
             ("other-kind", 7),
         ];
@@ -625,28 +611,21 @@ mod tests {
             ("rt-copied-writable-commits", 14),
             ("rt-copied-writable-compared-bytes", 40_960 + 16_384),
             ("rt-copied-writable-sync-ns", 1_000_000 + 2_500_000),
-            ("rt-copied-read-only-why-3-commits", 2 + 3),
-            ("rt-copied-read-only-why-3-bytes", 8_192 + 12_288),
-            ("rt-copied-read-only-why-5-commits", 1),
-            ("rt-copied-read-only-why-5-bytes", 4_096),
             ("rt-copied-read-only-commits", 3),
             ("rt-copied-read-only-copied-bytes", 12_288),
             ("rt-copied-read-only-sync-ns", 125_000),
-            ("rt-copied-read-only-why-12-commits", 1),
-            ("rt-copied-read-only-why-12-bytes", 65_536),
             ("rt-copied-unchanging-commits", 4),
             ("other-kind", 9),
         ];
         assert_eq!(
             copied_line(&before, &now),
             "rt copied: writable commits 4 bytes 16384 sync 2.500 ms, read-only commits 3 bytes \
-             12288 sync 0.125 ms, unchanging commits 4 bytes 0 sync 0.000 ms; read-only by why: \
-             why 3 commits 3 bytes 12288, why 12 commits 1 bytes 65536"
+             12288 sync 0.125 ms, unchanging commits 4 bytes 0 sync 0.000 ms"
         );
         assert_eq!(
             copied_line(&now, &now),
             "rt copied: writable commits 0 bytes 0 sync 0.000 ms, read-only commits 0 bytes 0 sync \
-             0.000 ms, unchanging commits 0 bytes 0 sync 0.000 ms; read-only by why: none"
+             0.000 ms, unchanging commits 0 bytes 0 sync 0.000 ms"
         );
     }
 }

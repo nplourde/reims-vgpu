@@ -14,7 +14,11 @@ use crate::paravirt::image_description::tests::hand_written;
 use crate::paravirt::message::read_header;
 use crate::paravirt::sample_buffer::tests::one_sample;
 use crate::paravirt::session::surface_release;
-use crate::paravirt::{Answer, Host, plist};
+use crate::paravirt::{Answer, Host, MESSAGE_UNREAD, plist};
+
+/// How long a test waits for what the host is to do: a guard against a hang alone, which a machine
+/// busy with a whole check does not reach.
+const NO_HANG: Duration = Duration::from_secs(60);
 
 /// A 64x48 baseline SPS (`profile_idc` 66, level 3.0): `frame_mbs_only_flag` 1, no VUI.
 const SPS: [u8; 7] = [0x67, 66, 0, 30, 0xf4, 0x23, 0xc8];
@@ -441,7 +445,7 @@ impl Guest {
     /// The next message the host sent.
     fn next(&self) -> Vec<u8> {
         self.sent
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(NO_HANG)
             .expect("a message from the host")
     }
 
@@ -989,7 +993,7 @@ fn a_frame_whose_reference_is_missing_is_emitted_dropped_with_that_status() {
     );
     drop(calls);
     guest.host.end_sessions();
-    assert_eq!(guest.host.sessions_left(Duration::from_secs(5)), 0);
+    assert_eq!(guest.host.sessions_left(NO_HANG), 0);
     let line = shared.end_line().expect("its end line");
     let says = "ended after 4 frames: landed 2 (2 by the hardware); 2 dropped with no picture \
                 decoded (2 with a status: -17694 x2); 0 failed; ";
@@ -1143,7 +1147,7 @@ fn a_session_s_end_line_counts_each_frame_as_the_guest_was_told() {
     assert_eq!(status_of(&reply), Some(NO_DECODER));
 
     guest.host.end_sessions();
-    assert_eq!(guest.host.sessions_left(Duration::from_secs(5)), 0);
+    assert_eq!(guest.host.sessions_left(NO_HANG), 0);
     let line = shared.end_line().expect("its end line");
     let says = "hardware video: a VideoToolbox decoder session of H.264 ended after 9 frames: \
                 landed 3 (1 by the hardware, 1 by the device's GPU, 1 copied by the CPU); \
@@ -1653,14 +1657,15 @@ fn hvcc_of(sps: &[u8]) -> Vec<u8> {
 /// Starts a decoder session and a tile session of `codec` on `record`, and checks that each
 /// names `format` for its buffers, or, where it is `None`, that each is refused at its start:
 /// the decoder session `kVTVideoDecoderUnsupportedDataFormatErr` without `Dpba`, the tile
-/// session `kVTUnimplementedErr` without `TDrs`, and neither decodes after.
+/// session `kVTUnimplementedErr` without `TDrs`, and neither decodes after. The two sessions'
+/// guests, live, for [`all_quiet`].
 fn starts_in(
     codec: Codec,
     record: &[u8],
     range_extensions: bool,
     format: Option<&[u8; 4]>,
     what: &str,
-) {
+) -> [Guest; 2] {
     let named =
         format.map(|f| Value::Array(vec![Value::Integer(i64::from(u32::from_be_bytes(*f)))]));
     let guest = Guest::on(
@@ -1687,21 +1692,20 @@ fn starts_in(
         let (_, frame) = guest.next_of(b"dfrm");
         assert_eq!(status_of(&frame), Some(NO_DECODER), "{what}");
     }
-    assert!(guest.quiet(), "{what}");
 
-    let guest = Guest::on(
+    let tiles = Guest::on(
         codec,
         Ok(Decoded::Landed(LandedBy::Hardware)),
         Some(TILES),
         range_extensions,
     );
-    guest.start_tiles(record);
+    tiles.start_tiles(record);
     if let Some(named) = &named {
-        let (_, tdrs) = guest.next_of(b"TDrs");
+        let (_, tdrs) = tiles.next_of(b"TDrs");
         let attributes = plist_of(&tdrs, names::TILE_BUFFER_ATTRIBUTES);
         assert_eq!(attributes.get("PixelFormatType"), Some(named), "{what}");
     }
-    let (_, reply) = guest.next_of(b"dsts");
+    let (_, reply) = tiles.next_of(b"dsts");
     let refused = status::UNIMPLEMENTED;
     assert_eq!(
         status_of(&reply),
@@ -1710,21 +1714,34 @@ fn starts_in(
     );
     if named.is_none() {
         let buffer = GuestUuid([0xc1; 16]);
-        guest.tile(
+        tiles.tile(
             0,
             ((0, 0), (64, 48), (0, 0)),
             buffer,
             31,
             &one_sample(&SAMPLE, None, false),
         );
-        guest.tile_emitted(0, NO_DECODER, buffer, 31);
-        assert!(guest.calls.lock().is_empty(), "{what}");
+        tiles.tile_emitted(0, NO_DECODER, buffer, 31);
+        assert!(tiles.calls.lock().is_empty(), "{what}");
     }
-    assert!(guest.quiet(), "{what}");
+    [guest, tiles]
+}
+
+/// Checks that the host sent none of `started`, each stream's guests of [`starts_in`], anything
+/// more: one short wait for them all, their sessions live through it, so each has as long as
+/// [`Guest::quiet`] gives one.
+fn all_quiet(started: &[(String, [Guest; 2])]) {
+    std::thread::sleep(Duration::from_millis(200));
+    for (what, guests) in started {
+        for guest in guests {
+            assert!(guest.sent.try_recv().is_err(), "{what}");
+        }
+    }
 }
 
 #[test]
 fn each_hevc_stream_lands_in_its_format_or_is_refused_at_its_start() {
+    let mut started = Vec::new();
     // general_profile_idc, chroma_format_idc, the depths past 8, the range extensions, the
     // VUI's range, and the format the pictures land in, on an arm of Main and Main 10 alone and
     // on one of the range extensions too: the format the guest's own software decoder lands each
@@ -1764,10 +1781,13 @@ fn each_hevc_stream_lands_in_its_format_or_is_refused_at_its_start() {
         let sps =
             crate::codec::hevc::tests::sps_of(profile, chroma, deeper, range_extension, full_range);
         let what = format!("profile {profile}, chroma {chroma}, 8+{deeper} bits, {full_range:?}");
-        starts_in(Codec::Hevc, &hvcc_of(&sps), false, format, &what);
-        let what = format!("{what}, on an arm of the range extensions");
-        starts_in(Codec::Hevc, &hvcc_of(&sps), true, with_rext, &what);
+        let guests = starts_in(Codec::Hevc, &hvcc_of(&sps), false, format, &what);
+        let with = format!("{what}, on an arm of the range extensions");
+        started.push((what, guests));
+        let guests = starts_in(Codec::Hevc, &hvcc_of(&sps), true, with_rext, &with);
+        started.push((with, guests));
     }
+    all_quiet(&started);
 }
 
 /// What a session on `backend` refuses of a record's stream, the codec's refusal or the arm's:
@@ -1885,6 +1905,7 @@ fn each_kind_of_refused_stream_has_a_kind_of_its_own_whatever_its_size() {
 
 #[test]
 fn each_h264_stream_lands_in_its_4_2_0_format_or_is_refused_at_its_start() {
+    let mut started = Vec::new();
     // profile_idc, chroma_format_idc, the depths past 8, and the format the pictures land in:
     // 8-bit 4:2:0 alone decodes here.
     for (profile, chroma, deeper, format) in [
@@ -1898,14 +1919,11 @@ fn each_h264_stream_lands_in_its_4_2_0_format_or_is_refused_at_its_start() {
     ] {
         let what = format!("profile {profile}, chroma {chroma}, 8+{deeper} bits");
         // On an arm of the range extensions too: the codec refuses H.264's.
-        starts_in(
-            Codec::H264,
-            &avcc(&high_sps(profile, chroma, deeper), 4),
-            true,
-            format,
-            &what,
-        );
+        let record = avcc(&high_sps(profile, chroma, deeper), 4);
+        let guests = starts_in(Codec::H264, &record, true, format, &what);
+        started.push((what, guests));
     }
+    all_quiet(&started);
 }
 
 #[test]
@@ -2102,6 +2120,69 @@ fn a_hosts_teardown_closes_each_session() {
     );
 }
 
+/// A reset waits for the message in hand of a session the guest closed just before it, as an app
+/// killed at the guest's shutdown leaves one: the decode in hand may still write the surface the
+/// session was lent, whose pages the rebooted guest may use. The surface's `rels`, once the write
+/// is done, is not sent, as the rebooted guest's kext may have given its number to another lend.
+#[test]
+fn a_reset_waits_for_a_session_the_guest_closed_before_it() {
+    let (guest, held) = Guest::gated(Some(TILES));
+    guest.start_tiles(&avcc(&SPS, 4));
+    guest.next_of(b"TDrs");
+    guest.next_of(b"dsts");
+    let sample = one_sample(&SAMPLE, None, false);
+    let whole = ((0, 0), (64, 48), (0, 0));
+    guest.tile(0, whole, GuestUuid([0xc1; 16]), 40, &sample);
+    held.entered
+        .recv_timeout(NO_HANG)
+        .expect("the tile's decode holds");
+    let answer = guest.send(b"-uui", MessageFlags::NONE, 0, Vec::new(), |_| {});
+    assert_eq!(answer.status, 0, "the close is taken");
+
+    guest.host.end_sessions();
+    assert_eq!(
+        guest.host.sessions_left(Duration::from_millis(200)),
+        1,
+        "the closed session's decode in hand may still write"
+    );
+    held.release.send(()).unwrap();
+    assert_eq!(guest.host.sessions_left(NO_HANG), 0);
+    assert!(guest.quiet(), "nothing of the session past the reset");
+}
+
+/// The surfaces a session was lent go back though the guest closes it (`-uui`, which the kext
+/// sends for a client that died): the one a tile decodes into, once that decode is done, and that
+/// of the tile behind it, which is never decoded. Nothing else of the session reaches the guest.
+/// The kext holds a lend until its `rels`, 64 at most: lends kept back at each close left later
+/// sessions none, and the guest's hardware video failed until its reboot.
+#[test]
+fn a_session_the_guest_closes_gives_back_the_surfaces_it_was_lent() {
+    let (guest, held) = Guest::gated(Some(TILES));
+    guest.start_tiles(&avcc(&SPS, 4));
+    guest.next_of(b"TDrs");
+    guest.next_of(b"dsts");
+    let sample = one_sample(&SAMPLE, None, false);
+    let whole = ((0, 0), (64, 48), (0, 0));
+    guest.tile(0, whole, GuestUuid([0xc1; 16]), 40, &sample);
+    held.entered
+        .recv_timeout(NO_HANG)
+        .expect("the first tile's decode holds");
+    guest.tile(1, whole, GuestUuid([0xc2; 16]), 41, &sample);
+
+    let answer = guest.send(b"-uui", MessageFlags::NONE, 0, Vec::new(), |_| {});
+    assert_eq!(answer.status, 0, "the close is taken");
+    assert!(guest.quiet(), "a decode in hand may still write");
+    // Two releases: a second decode, were it to come, would not hold the session's thread.
+    for _ in 0..2 {
+        held.release.send(()).unwrap();
+    }
+    assert_eq!(guest.next(), surface_release(&[40]), "the tile in hand's");
+    assert_eq!(guest.next(), surface_release(&[41]), "the one behind it");
+    assert!(guest.quiet(), "nothing else of the closed session");
+    let written: Vec<u64> = guest.calls.lock().iter().map(|c| c.2).collect();
+    assert_eq!(written, [40], "no tile decoded past the close");
+}
+
 /// The device's reset ends a session whose tile is decoding ([`Host::end_sessions`]): the
 /// reset's wait ([`Host::sessions_left`]) does not end while that decode may still write the
 /// guest's surface, and ends once it has. Past the wait nothing of the session writes the guest's
@@ -2117,7 +2198,7 @@ fn a_reset_waits_for_the_write_in_hand_and_no_session_writes_past_it() {
     let whole = ((0, 0), (64, 48), (0, 0));
     guest.tile(0, whole, GuestUuid([0xc1; 16]), 40, &sample);
     held.entered
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(NO_HANG)
         .expect("the first tile's decode holds");
     guest.tile(1, whole, GuestUuid([0xc2; 16]), 41, &sample);
 
@@ -2132,7 +2213,7 @@ fn a_reset_waits_for_the_write_in_hand_and_no_session_writes_past_it() {
     for _ in 0..2 {
         held.release.send(()).unwrap();
     }
-    assert_eq!(guest.host.sessions_left(Duration::from_secs(5)), 0);
+    assert_eq!(guest.host.sessions_left(NO_HANG), 0);
     let written = |guest: &Guest| -> Vec<u64> { guest.calls.lock().iter().map(|c| c.2).collect() };
     assert_eq!(
         written(&guest),
@@ -2281,6 +2362,7 @@ fn vpcc(profile: u8, bit_depth: u8, chroma: u8, full_range: bool) -> Vec<u8> {
 
 #[test]
 fn each_vp9_stream_lands_in_its_format_or_is_refused_at_its_start() {
+    let mut started = Vec::new();
     // profile, bit depth, chroma subsampling, range, and the format its frames land in, on an arm
     // that lands 4:2:2 and 4:4:4 pictures too.
     for (profile, depth, chroma, full_range, format) in [
@@ -2302,11 +2384,15 @@ fn each_vp9_stream_lands_in_its_format_or_is_refused_at_its_start() {
     ] {
         let what = format!("profile {profile}, {depth} bits, chroma {chroma}, {full_range}");
         let record = vpcc(profile, depth, chroma, full_range);
-        starts_in(Codec::Vp9, &record, true, format, &what);
+        let guests = starts_in(Codec::Vp9, &record, true, format, &what);
+        started.push((what, guests));
     }
     // An arm that lands 4:2:0 pictures alone refuses the rest at their start.
     let p1 = vpcc(1, 8, 3, false);
-    starts_in(Codec::Vp9, &p1, false, None, "profile 1 on a 4:2:0 arm");
+    let what = "profile 1 on a 4:2:0 arm".to_owned();
+    let guests = starts_in(Codec::Vp9, &p1, false, None, &what);
+    started.push((what, guests));
+    all_quiet(&started);
     // A record that does not read, or is not there, or is of version 0, refuses the session.
     let mut version_0 = vpcc(0, 8, 1, false);
     version_0[0] = 0;

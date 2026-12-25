@@ -46,17 +46,34 @@ BOOL RgfxCallCreationHandlerWithReflection(id _Nullable handler, id _Nullable ob
 /// descriptor), and the handler, which may be a block on the caller's stack.
 void RgfxRunCreation(dispatch_block_t creation);
 
+/// Runs `creation` so, and calls `handler`, where there is one, with what it answers and its error.
+/// It copies the handler; the creator copies what else its caller may change.
+void RgfxCreateLater(void (^_Nullable handler)(id _Nullable object, NSError *_Nullable error),
+                     id _Nullable (^creation)(NSError *_Nullable __autoreleasing *_Nonnull error));
+
 /// `object`'s copy where it can be copied (it answers `copyWithZone:`), else `object` itself:
 /// a creator's descriptor of a type no header names, for RgfxRunCreation.
 id _Nullable RgfxCopyOf(id _Nullable object);
 
-/// Waits until every creation RgfxRunCreation started has ended and its block is released, or
-/// `timeout` passes: for the tests, whose objects must outlive the creations that use them. YES
-/// once none runs.
+/// Waits until every creation RgfxRunCreation started has ended and its block is released, and
+/// every handler RgfxOnceCompiled holds has been called, or `timeout` passes: for the tests, whose
+/// objects must outlive the creations that use them. YES once none runs.
 BOOL RgfxWaitForCreations(dispatch_time_t timeout);
 
 #ifdef __cplusplus
 }
+#endif
+
+#ifdef __cplusplus
+class RgfxPipelineAwaits;
+
+/// Runs `call`, an asynchronous pipeline create's call of its completion handler, once the device
+/// has compiled pipeline `obj_id`, as Metal calls it: at `awaits`' answer (RgfxPipelineAwaits.hpp),
+/// where RgfxRunCreation runs a creation, and holding no thread until then. `device`, which owns
+/// `awaits`, lives until it has run. Where `awaits` is null (a kext or a host without
+/// PIPELINE_AWAIT) or `obj_id` is 0 (no pipeline was made), it runs here, before this returns.
+void RgfxOnceCompiled(RgfxPipelineAwaits *_Nullable awaits, id _Nullable device, uint64_t obj_id,
+                      dispatch_block_t call);
 #endif
 
 NS_ASSUME_NONNULL_END

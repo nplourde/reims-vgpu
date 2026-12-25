@@ -114,6 +114,15 @@ std::string RgfxGLStageInKey(const std::string &variantKey, const std::string &s
 	return key;
 }
 
+std::string RgfxGLLinkKey(const std::string &variantKey, const std::string &linkKey)
+{
+	std::string key(kKeyMagic, sizeof kKeyMagic);
+	append(key, 'L', nullptr, 0);
+	append(key, 'K', variantKey.data(), variantKey.size());
+	append(key, 'D', linkKey.data(), linkKey.size());
+	return key;
+}
+
 std::vector<uint8_t> RgfxGLEncodeLowered(const RgfxGLLowered &lowered)
 {
 	std::vector<uint8_t> out(kValueMagic, kValueMagic + sizeof kValueMagic);
@@ -330,9 +339,13 @@ bool RgfxGLStore::put(const std::string &key, const std::vector<uint8_t> &value)
 		refuse(describe("could not write", path, error));
 		return false;
 	}
-	std::lock_guard<std::mutex> hold(lock_);
-	bytes_ += data.size();
-	if (!counted_ || bytes_ > cap_)
+	bool full = false;
+	{
+		std::lock_guard<std::mutex> hold(lock_);
+		bytes_ += data.size();
+		full = !counted_ || bytes_ > cap_;
+	}
+	if (full)
 		trim();
 	return true;
 }
@@ -341,8 +354,7 @@ void RgfxGLStore::trim()
 {
 	std::vector<RgfxDirectoryFile> files;
 	if (const int error = RgfxListFiles(directory_, files)) {
-		if (failure_.empty())
-			failure_ = describe("could not list", directory_, error);
+		fail(describe("could not list", directory_, error));
 		return;
 	}
 	std::vector<std::tuple<double, uint64_t, std::string>> entries;
@@ -358,20 +370,21 @@ void RgfxGLStore::trim()
 		entries.emplace_back(f.modified, f.size, path);
 		total += f.size;
 	}
+	if (total > cap_) {
+		std::sort(entries.begin(), entries.end(),
+		          [](const auto &a, const auto &b) { return std::get<0>(a) < std::get<0>(b); });
+		const uint64_t keep = cap_ / 4 * 3;
+		for (const auto &e : entries) {
+			if (total <= keep)
+				break;
+			const int gone = RgfxRemoveFile(std::get<2>(e));
+			if (gone == 0 || isMissing(gone))
+				total -= std::get<1>(e);
+		}
+	}
+	std::lock_guard<std::mutex> hold(lock_);
 	counted_ = true;
 	bytes_ = total;
-	if (total <= cap_)
-		return;
-	std::sort(entries.begin(), entries.end(),
-	          [](const auto &a, const auto &b) { return std::get<0>(a) < std::get<0>(b); });
-	const uint64_t keep = cap_ / 4 * 3;
-	for (const auto &e : entries) {
-		if (bytes_ <= keep)
-			break;
-		const int gone = RgfxRemoveFile(std::get<2>(e));
-		if (gone == 0 || isMissing(gone))
-			bytes_ -= std::get<1>(e);
-	}
 }
 
 namespace {

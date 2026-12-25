@@ -5,7 +5,7 @@
 //! the host observes.
 //!
 //! - **The take**: `command buffer taken: context C queue Q seqno S at T us`, as the host takes a
-//!   queue's `COMMAND_BUFFER` off its ring ([`super::GraphicsControl`]'s `handle_stage3`), before
+//!   queue's `COMMAND_BUFFER` off its ring ([`super::GraphicsControl`]'s `handle_metal`), before
 //!   it waits for anything (a no-copy buffer of its context being made on the surface worker, a
 //!   pipeline still compiling).
 //! - **The answer**: `command buffer answered: context C queue Q seqno S at T us`, once its
@@ -45,9 +45,7 @@ static CLOCK: OnceLock<Box<dyn Fn() -> u64 + Send + Sync>> = OnceLock::new();
 pub(crate) fn start<P: Platform>(platform: &Arc<P>) {
     static STARTED: OnceLock<()> = OnceLock::new();
     STARTED.get_or_init(|| {
-        if !(reims_vgpu_vulkan::core::logging::names(TARGET, log::Level::Debug)
-            && log::log_enabled!(target: TARGET, log::Level::Debug))
-        {
+        if !reims_vgpu_vulkan::core::logging::asked(TARGET) {
             return;
         }
         let platform = Arc::clone(platform);
@@ -67,22 +65,14 @@ pub(crate) fn on() -> bool {
 /// The line of the host's take of the `COMMAND_BUFFER` of seqno `seqno` off the ring of queue
 /// `queue`, where the stamps are on.
 pub(crate) fn taken(queue: Option<u64>, seqno: u64) {
-    stamp("taken", queue, seqno);
+    stamp("taken", queue, seqno, (0, 0));
 }
 
 /// The line of the answer of the command buffer of seqno `seqno` on queue `queue`, its
 /// `CB_COMPLETE` written with the GPU's run `gpu` (its `gpu_start_ns` and `gpu_end_ns`; 0 and 0
 /// for none), where the stamps are on.
 pub(crate) fn answered(queue: Option<u64>, seqno: u64, gpu: (u64, u64)) {
-    if !on() {
-        return;
-    }
-    let (Some(queue), Some(clock)) = (queue, CLOCK.get()) else {
-        return;
-    };
-    let mut text = line("answered", queue, seqno, clock());
-    text.push_str(&ran(gpu));
-    log::debug!(target: TARGET, "{text}");
+    stamp("answered", queue, seqno, gpu);
 }
 
 /// The GPU's run `gpu` (start and end, in nanoseconds of the clock the completion's times are
@@ -99,15 +89,16 @@ fn ran((start, end): (u64, u64)) -> String {
 }
 
 /// The line `command buffer <what>: ...` of the buffer of seqno `seqno` on queue `queue`, stamped
-/// now, where the stamps are on and the buffer is a queue's.
-fn stamp(what: &str, queue: Option<u64>, seqno: u64) {
+/// now, where the stamps are on and the buffer is a queue's, with the GPU's run `gpu` ([`ran`]).
+fn stamp(what: &str, queue: Option<u64>, seqno: u64, gpu: (u64, u64)) {
     if !on() {
         return;
     }
     let (Some(queue), Some(clock)) = (queue, CLOCK.get()) else {
         return;
     };
-    log::debug!(target: TARGET, "{}", line(what, queue, seqno, clock()));
+    let line = line(what, queue, seqno, clock());
+    log::debug!(target: TARGET, "{line}{}", ran(gpu));
 }
 
 /// The line of the buffer of seqno `seqno` on queue `queue` that `what` names, at `ns`

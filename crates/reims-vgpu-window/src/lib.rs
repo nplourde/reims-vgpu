@@ -1,8 +1,6 @@
 //! A guest display's own window: on macOS an AppKit window per display, whose `CAMetalLayer`
 //! the display's current frame is drawn into in one GPU pass, and whose keyboard, pointer and
-//! scroll input goes to the host through [`WindowCallbacks`] (or, built with the `macos-sdl`
-//! feature and run with `REIMS_VGPU_WINDOW_IMPL=sdl`, SDL3's window over Cocoa, drawn and taking
-//! input the same way);
+//! scroll input goes to the host through [`WindowCallbacks`];
 //! on Linux and Windows an SDL3 window per display, on Wayland or X11, or Win32, whose Vulkan
 //! swapchain the frame is drawn into the same way, on the runtime's own device. On macOS's Vulkan platform the frame goes
 //! into a Vulkan swapchain over the window's `CAMetalLayer` likewise, through the same presenter
@@ -47,10 +45,12 @@
 //!   draws through a presenter the display's sink makes over the window's swapchain (`present`,
 //!   which macOS's render thread draws through too on the Vulkan platform), with the window's
 //!   shell and cursor SDL's shared ones (`sdl`), and what each OS adds in its own file
-//!   (`native/linux.rs`, `native/windows.rs`). SDL's window on macOS shares `sdl`'s shell and
-//!   cursor, and AppKit's application, render thread and input, with its own side in
-//!   `native/macos/sdl.rs`.
+//!   (`native/linux.rs`, `native/windows.rs`).
 
+// Tests start threads of their own (`clippy.toml`).
+#![cfg_attr(test, allow(clippy::disallowed_types))]
+
+pub mod awake;
 pub mod beyond;
 mod close;
 pub mod config;
@@ -61,15 +61,15 @@ pub mod game;
 pub mod geometry;
 pub mod grab;
 pub mod handle;
-// Its post is made by the SDL shell alone: on a build without SDL (macOS
-// without `macos-sdl`) only the endpoint parsing stays reachable, through
-// `env`, and the rest is dead by design rather than by mistake.
-#[cfg_attr(
-    not(any(target_os = "linux", target_os = "windows", feature = "macos-sdl")),
-    allow(dead_code)
-)]
+// Its post is made by the SDL shell alone: on macOS, whose window is AppKit's, only the endpoint
+// parsing stays reachable, through `env`, and the rest is dead by design rather than by mistake.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) mod host_drop;
+// A Windows host's alone, whose OLE drag it hands files to; its decisions are tested on every host.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) mod drag_out;
 mod icon;
+mod input;
 pub mod keymap;
 pub mod keys;
 mod native;
@@ -77,12 +77,16 @@ mod pace;
 mod present;
 pub mod screens;
 pub mod scroll;
+mod surface;
+#[cfg_attr(
+    target_os = "macos",
+    allow(dead_code, reason = "SDL's windows alone tell most of these lines")
+)]
 mod told;
 pub mod winsys;
 
-// The SDL3 window: Linux's and Windows's (`native/sdl_thread.rs`), and macOS's with the
-// `macos-sdl` feature, behind `REIMS_VGPU_WINDOW_IMPL`.
-#[cfg(any(target_os = "linux", target_os = "windows", feature = "macos-sdl"))]
+// The SDL3 window, Linux's and Windows's (`native/sdl_thread.rs`).
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 mod sdl;
 
 /// Checks of a window that keeps a shape that need the process's main thread, which AppKit runs
@@ -94,12 +98,14 @@ pub mod shape_checks {
     pub use crate::native::shape_checks::*;
 }
 
+pub use close::{title_note, vm_disk_full, vm_failed, vm_resetting, vm_saving};
 pub use config::{
-    BUTTON_EXTRA, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, BUTTON_SIDE, CloseFn, KeyFn, Landed,
-    MomentumPhase, PointerBeyond, PointerFn, PointerMotion, ScrollEvent, ScrollFn, ScrollPhase,
-    WheelFn, WindowCallbacks, WindowConfig,
+    BUTTON_EXTRA, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, BUTTON_SIDE, CloseFn, GuestScroll,
+    KeyFn, Landed, MomentumPhase, PointerBeyond, PointerFn, PointerMotion, ResumeFn, ScrollEvent,
+    ScrollFn, ScrollPhase, WindowCallbacks, WindowConfig,
 };
-pub use handle::{DrawnCursor, DrawnOverlay, FrameSink, Glyph, PixelRect, Window};
+pub use handle::{DrawnCursor, DrawnOverlay, FrameSink, Glyph, ImagePlace, PixelRect, Window};
+pub use keys::{guest_resumed, guest_started};
 pub use present::{Drawn, Look, Presenter, VulkanTarget, WindowSystem};
 pub use screens::HostScreen;
 

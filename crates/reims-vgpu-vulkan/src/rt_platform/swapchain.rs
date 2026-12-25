@@ -6,14 +6,14 @@
 //! copied.
 //!
 //! **What it shares with the Vulkan platform's swapchain** (`crate::swapchain`, whose module doc
-//! has the reasons and the measurements): the surface's checks (`B8G8R8A8_UNORM` in
-//! `SRGB_NONLINEAR`), the present mode (MAILBOX where offered, else FIFO) and the images asked
-//! for, their usage ([`image_usage`]), the size ([`extent_for`]), the take of an image in calls of
-//! 1 ms for up to 33 ms ([`take_image`]), the wait for its fence, the remake that hands the old
-//! swapchain over as `oldSwapchain` ([`remake`]), the retired swapchains destroyed once their
-//! presents are known complete, from present fences or Vulkan's rules ([`Presents`], [`Fences`]),
-//! and the one lock every call into the window system runs under ([`WSI`]), which the two
-//! platforms' windows share.
+//! has the reasons and the measurements): the surface's checks and its images' format
+//! ([`format_of`]), the present mode (MAILBOX where offered, else FIFO) and the images asked for
+//! ([`images_for`]), their usage ([`image_usage`]), the size ([`extent_for`]), the take of an
+//! image in calls of 1 ms for up to 33 ms ([`take_image`]), the wait for its fence, the remake that
+//! hands the old swapchain over as `oldSwapchain` ([`remake`]), the retired swapchains destroyed
+//! once their presents are known complete, from present fences or Vulkan's rules ([`Presents`],
+//! [`Fences`]), and the one lock every call into the window system runs under ([`WSI`]), which the
+//! two platforms' windows share.
 //!
 //! **Which window systems the device presents to** is asked before a display's window opens, of a
 //! window the asker makes for the question and never shows ([`RtSwapchain::presents_to`]): a
@@ -27,16 +27,51 @@
 //! last line's. Which mode a window presents with depends on what its surface offers, and no
 //! other line says it.
 //!
-//! **Each frame, in rt's order.** The take of an image with a fence, the fence waited for; then
-//! `drawable_acquired`, rt's part of `nextDrawable`, which moves the image to its home layout in
-//! the upload of rt's next submission; the display's encoders into the image's texture;
+//! **Each frame, in rt's order.** With FIFO, the draw's turn ([`RtSwapchain::wait_turn`];
+//! `crate::swapchain`'s module doc, "The queue in FIFO"). The take of an image with a fence
+//! ([`RtSwapchain::acquire_deferred`], or with its wait in [`RtSwapchain::acquire`]); the fence
+//! waited for and `drawable_acquired`, rt's part of `nextDrawable`, which moves the image to its
+//! home layout in the upload of rt's next submission ([`RtSwapchain::wait_ready`]); the display's
+//! encoders into the image's texture, which a draw may record before that wait too (below);
 //! `present_drawable` with the image's binary semaphore ([`RtSwapchain::encode_ready`]), before
 //! the commit; the commit; `wait_until_scheduled`; and, where the command buffer did not end
 //! without running, `vkQueuePresentKHR` on rt's presenting queue (`Device::with_present_queue`),
 //! waiting on the semaphore ([`RtSwapchain::present`]). A command buffer that ends without running
 //! signals nothing: nothing is presented, and the swapchain is made again (rt's guide, "Known gaps
-//! of presenting"). An image taken for a frame that then encodes nothing stays taken, its
-//! `drawable_acquired` made, for the next draw.
+//! of presenting"). An image taken for a frame that then encodes nothing, or whose fence did not
+//! signal in time, stays taken (pending its fence, or held with its `drawable_acquired` made) for
+//! the next draw, which waits for a pending one's fence before it encodes: while the compositor
+//! holds an image, one frame is encoded and dropped, not one a draw.
+//!
+//! **Recording before the image is there.** rt lets commands be recorded into a drawable's
+//! texture before its `drawable_acquired`, but every command buffer that uses the texture must be
+//! committed after that call, the presenting one or not, and the CPU's copies into and out of the
+//! texture follow it too. rt does not refuse one committed before it, which could run while the
+//! compositor still reads the image. So the two are two types: a take without its wait gives an
+//! [`Early`] frame, whose texture ([`RtSwapchain::early_texture`]) is for recording alone, and
+//! [`RtSwapchain::wait_ready`] alone makes a [`Frame`] of it, once `drawable_acquired` is made.
+//! A present asks for the [`Frame`], and what records into an early one's texture keeps its
+//! command buffer to itself until it is shown the [`Frame`] (`reims-vgpu`'s `graphics/sink.rs`,
+//! `ScanoutDraw::still_shown`). A command buffer of other work may be committed at any time.
+//!
+//! **Behind the screen.** A window that draws faster than the screen shows is made to wait by the
+//! window system: for an image in `vkAcquireNextImageKHR` (KWin, 6 ms of a refresh on an RTX 5080
+//! Laptop GPU, 15 ms on an Iris Xe) or for its turn in `vkQueuePresentKHR` (sway, 15 ms on a Radeon
+//! 780M), where a window that does not is held for under 0.7 ms in both (**measured** in FIFO on a
+//! 60 Hz output, 2026-12-22, jobs 111358, 111442 and 111443). So the time
+//! spent in the last present's call and in this take's says which it is ([`RtSwapchain::behind`]).
+//!
+//! What such a window lacks is time between its image's fence and the screen's latch of the frame
+//! drawn into it. A phone's screen gives an image back as it latches the next frame, and the fence
+//! signals only as that frame is shown, up to a refresh later. With N images the frame's own latch
+//! is N - 1 refreshes after that take, so N - 1 refreshes less the fence's delay must hold all that
+//! comes after the fence: 8.7 ms at 120 Hz with three images and a fence 8 ms late. Where the wait
+//! comes first, that is the encode, the submission and the frame's GPU work, and a frame that takes
+//! a little longer is latched a refresh late. So a draw behind the screen encodes in the wait
+//! instead, which leaves the submission and the GPU work: it waits in steps of [`TAKE_NS`]
+//! ([`RtSwapchain::there_soon`]) and encodes between them each frame the display shows anew
+//! (`reims-vgpu`'s `graphics/sink.rs`, "A frame encoded ahead"). A window held for as long as an
+//! encode takes, or longer, has that time to spare, and waits, then encodes.
 //!
 //! **The presenting queue** is the one queue rt submits all its work on, on every device, under
 //! the lock every submission of rt's takes: a present holds rt's submissions while it runs, and
@@ -52,8 +87,8 @@
 //! `vkCreateSwapchainKHR` call.
 //!
 //! **Destroying a swapchain** (rt's guide, "Destroying a swapchain"). Every command buffer that
-//! drew into or presented one of its images has completed, waited for as it retires, and so has
-//! each of its presents (above). An image taken and not presented since, its `drawable_acquired`
+//! drew into or presented one of its images has completed, and so has each of its presents (above):
+//! until then it is kept, looked at as each image is taken. An image taken and not presented since, its `drawable_acquired`
 //! made (a frame that encoded nothing), has had a command buffer with commands committed after
 //! that call complete, which carried its move home: the retire commits a clear of the image on an
 //! rt command queue of the swapchain's own, whose work rt submits on its one queue as it does all
@@ -99,12 +134,13 @@ use metal2vulkan_runtime as rt;
 use crate::core::long_waits;
 use crate::core::platform::Handle as _;
 use crate::core::platform::os::Clock as _;
+use crate::core::present_call;
 use crate::core::sync::MutexGuard;
 use crate::core::trace;
 use crate::swapchain::{
-    Acquired, COLOR_SPACE, END_WAIT_NS, FIFO_IMAGES, FORMAT, Fences, Frame, MAILBOX_IMAGES,
-    Presents, RETIRED, Refused, Remaking, Unmade, WAIT_NS, WSI, WindowSystem, extent_for,
-    image_usage, present_mode, refused, remake, take_image,
+    Acquired, COLOR_SPACE, END_WAIT_NS, Early, Fences, Frame, Present, Presents, RETIRED, Refused,
+    Refusing, Remaking, TAKE_NS, Turn, Unmade, WAIT_NS, WSI, WindowSystem, extent_for, format_of,
+    image_usage, images_for, present_mode, refused, remake, take_image, takes_turns,
 };
 
 use super::RtObj;
@@ -147,7 +183,7 @@ fn retire_clear(texture: &RtObj<RtTexture>) -> Flight {
 /// Whether queue family `family` of `physical` presents to `surface` as a swapchain over it asks
 /// ([`RtSwapchain::new`], and [`RtSwapchain::presents_to`] before any window opens): the surface
 /// supports presenting from the family (`vkGetPhysicalDeviceSurfaceSupportKHR`), and offers
-/// `B8G8R8A8_UNORM` in `SRGB_NONLINEAR`; why not where it does not.
+/// a format the display draws into ([`format_of`]), which is the answer; why not where it does not.
 ///
 /// # Safety
 ///
@@ -157,7 +193,7 @@ unsafe fn presents(
     physical: vk::PhysicalDevice,
     family: u32,
     surface: vk::SurfaceKHR,
-) -> Result<(), Refused> {
+) -> Result<vk::Format, Refused> {
     // SAFETY: the caller's.
     let presents = unsafe { api.get_physical_device_surface_support(physical, family, surface) }
         .map_err(|e| refused("vkGetPhysicalDeviceSurfaceSupportKHR", e))?;
@@ -169,15 +205,13 @@ unsafe fn presents(
     // SAFETY: as above.
     let formats = unsafe { api.get_physical_device_surface_formats(physical, surface) }
         .map_err(|e| refused("vkGetPhysicalDeviceSurfaceFormatsKHR", e))?;
-    if !formats
-        .iter()
-        .any(|f| f.format == FORMAT && f.color_space == COLOR_SPACE)
-    {
-        return Err(Refused(
-            "the window's surface offers no B8G8R8A8_UNORM in SRGB_NONLINEAR".to_owned(),
-        ));
-    }
-    Ok(())
+    format_of(&formats).ok_or_else(|| {
+        let offered: Vec<i32> = formats.iter().map(|f| f.format.as_raw()).collect();
+        Refused(format!(
+            "the window's surface offers no format the display draws into in SRGB_NONLINEAR, of \
+             its VkFormats {offered:?}"
+        ))
+    })
 }
 
 /// [`RtSwapchain::presents_to`]'s question, on the instance whose commands `entry` and `instance`
@@ -222,7 +256,30 @@ unsafe fn presents_to_window(
     let answer = unsafe { presents(&api, physical, family, surface) };
     // SAFETY: the surface is this call's, and nothing was made of it.
     unsafe { api.destroy_surface(surface, None) };
-    answer
+    answer.map(|_| ())
+}
+
+/// A wait for an image's fence, from its first call on.
+struct Waiting {
+    /// When it began.
+    began: u64,
+    /// Its count among the long waits.
+    long: long_waits::Began,
+}
+
+impl Waiting {
+    /// A wait that begins now.
+    fn begin() -> Waiting {
+        Waiting {
+            began: trace::now(),
+            long: long_waits::begin(),
+        }
+    }
+
+    /// What is left of [`WAIT_NS`], in nanoseconds.
+    fn left(&self) -> u64 {
+        WAIT_NS.saturating_sub(trace::now().saturating_sub(self.began))
+    }
 }
 
 /// One image of the swapchain.
@@ -254,6 +311,21 @@ struct Chain {
 }
 
 impl Chain {
+    /// Whether each of its frames has completed. One that failed has: what failed it is the
+    /// display's.
+    fn frames_ended(&self) -> bool {
+        use rt::CommandBufferStatus::{Completed, Error};
+        (self.images.iter().filter_map(|i| i.last.as_ref()))
+            .all(|last| matches!(last.status(), Completed | Error))
+    }
+
+    /// Waits for each of its frames to complete ([`Chain::frames_ended`]).
+    fn wait_frames(&self) {
+        for last in self.images.iter().filter_map(|i| i.last.as_ref()) {
+            let _ = last.wait_until_completed();
+        }
+    }
+
     /// The number of its last present, 0 where none was made.
     fn last_present(&self) -> u64 {
         self.images.iter().map(|i| i.presented).max().unwrap_or(0)
@@ -275,6 +347,8 @@ pub struct RtSwapchain {
     swapchain_api: khr::swapchain::Device,
     /// The surface, owned.
     surface: vk::SurfaceKHR,
+    /// Its images' format, the first of the display's that the surface offers ([`format_of`]).
+    format: vk::Format,
     /// The present mode.
     mode: vk::PresentModeKHR,
     /// The fence each image is taken with.
@@ -287,16 +361,35 @@ pub struct RtSwapchain {
     presents: Presents,
     /// The presents' fences, where the device has present fences.
     fences: Option<Fences>,
+    /// `VK_KHR_present_wait`'s commands, where the window's draws wait for their turn
+    /// ([`takes_turns`]): each present then carries its number.
+    present_wait: Option<khr::present_wait::Device>,
+    /// When a draw may take its image, where it waits for that.
+    turn: Turn,
+    /// A refresh of the window's screen, in nanoseconds; 0 where it is not known
+    /// ([`RtSwapchain::set_refresh`]).
+    refresh: u64,
     /// The swapchain is out of date, or suboptimal: the next draw makes it again.
     stale: bool,
     /// An image taken whose fence has not signalled yet.
     pending: Option<u32>,
     /// An image taken and ready, its `drawable_acquired` made, kept for the next draw.
     held: Option<u32>,
-    /// The surface is lost: no swapchain will be made of it.
+    /// How long the window system held the render thread since the last frame, in nanoseconds: in
+    /// its present's call and in each take since (the module doc, "Behind the screen").
+    blocked: u64,
+    /// The wait for the pending image, where a draw waited for it in steps
+    /// ([`RtSwapchain::there_soon`]).
+    waiting: Option<Waiting>,
+    /// The surface is lost, by the answer of any call that says so: no swapchain will be made of it,
+    /// and every draw answers [`Acquired::Failed`], for a new surface.
     lost: bool,
     /// The last making of the swapchain was refused, which was logged: the next refusal is not.
     refusing: bool,
+    /// Since when it has been refused with the surface having pixels.
+    refused: Refusing,
+    /// The surface had pixels when a swapchain was last asked for.
+    pixels: bool,
     /// The image counts the last line of its present mode gave: the images asked for and those
     /// made ([`RtSwapchain::make`]).
     told: Option<(u32, usize)>,
@@ -362,7 +455,7 @@ impl Remaking for Remake<'_> {
 impl RtSwapchain {
     /// A swapchain over `surface`, presented on `device`'s presenting queue, made at the first
     /// draw. Refused, with the surface destroyed, where the device's queue family does not
-    /// present to the surface, or it offers no `B8G8R8A8_UNORM` in `SRGB_NONLINEAR`.
+    /// present to the surface, or it offers no format the display draws into ([`format_of`]).
     ///
     /// # Safety
     ///
@@ -387,7 +480,8 @@ impl RtSwapchain {
             reason
         };
         // SAFETY: `surface` and `physical` are live, of one instance.
-        unsafe { presents(&surface_api, physical, family, surface) }.map_err(destroy)?;
+        let format =
+            unsafe { presents(&surface_api, physical, family, surface) }.map_err(destroy)?;
         // SAFETY: as above.
         let modes =
             unsafe { surface_api.get_physical_device_surface_present_modes(physical, surface) }
@@ -398,6 +492,11 @@ impl RtSwapchain {
             .map_err(|e| destroy(refused("vkCreateFence", e)))?;
         drop(wsi);
         let fences = device.has_present_fences().then(Fences::default);
+        let waits = takes_turns(mode, device.has_present_wait());
+        let present_wait = waits.then(|| {
+            let raw = device.rt().raw();
+            khr::present_wait::Device::new(raw.instance, raw.device)
+        });
         Ok(RtSwapchain {
             device: device.clone_ref(),
             vk,
@@ -405,17 +504,25 @@ impl RtSwapchain {
             surface_api,
             swapchain_api,
             surface,
+            format,
             mode,
             fence,
             chain: None,
             retired: Vec::new(),
             presents: Presents::default(),
             fences,
+            present_wait,
+            turn: Turn::default(),
+            refresh: 0,
             stale: false,
             pending: None,
             held: None,
+            blocked: 0,
+            waiting: None,
             lost: false,
             refusing: false,
+            refused: Refusing::default(),
+            pixels: true,
             told: None,
             settling: None,
             drained: None,
@@ -504,6 +611,12 @@ impl RtSwapchain {
         self.chain.as_ref().map(|c| c.extent)
     }
 
+    /// The window's screen refreshes every `refresh` nanoseconds, which tells a frame shown late
+    /// from one shown in time where draws wait for their turn ([`Turn`]).
+    pub fn set_refresh(&mut self, refresh: u64) {
+        self.refresh = refresh;
+    }
+
     /// The next image to draw a frame of `size` pixels into: the one kept from the last draw,
     /// else the next the compositor gives, waited for up to [`WAIT_NS`] ([`take_image`]), its
     /// fence waited for up to [`WAIT_NS`] and its `drawable_acquired` made, else a retry (the
@@ -511,8 +624,29 @@ impl RtSwapchain {
     /// its size is another. [`Acquired::Lost`], with no call made, once rt's device is known lost
     /// (the module doc, "A lost device").
     pub fn acquire(&mut self, size: (u64, u64)) -> Acquired {
+        match self.acquire_deferred(size) {
+            Acquired::Image(early) => self.wait_ready(early),
+            Acquired::Retry => Acquired::Retry,
+            Acquired::Refused => Acquired::Refused,
+            Acquired::Failed => Acquired::Failed,
+            Acquired::Lost => Acquired::Lost,
+        }
+    }
+
+    /// Takes the next image for a frame of `size` pixels without waiting on its acquire fence yet,
+    /// so the caller can encode into [`RtSwapchain::early_texture`] while the compositor finishes
+    /// with the image, where that wins time ([`RtSwapchain::behind`]), then call
+    /// [`RtSwapchain::wait_ready`] before [`RtSwapchain::encode_ready`] and commit (the module
+    /// doc). An image held from an earlier draw is taken as it is, and one an earlier draw left
+    /// pending its fence has it waited for here, up to [`WAIT_NS`], as in
+    /// [`RtSwapchain::wait_ready`]. Remakes the swapchain first where there is none, where it is
+    /// stale, or where its size changed.
+    pub fn acquire_deferred(&mut self, size: (u64, u64)) -> Acquired<Early> {
         if self.device_lost() {
             return self.lost_device();
+        }
+        if self.lost {
+            return Acquired::Failed;
         }
         if size.0 == 0 || size.1 == 0 {
             return Acquired::Retry;
@@ -520,7 +654,10 @@ impl RtSwapchain {
         let current = self.chain.as_ref().map(|c| c.size);
         if self.stale || current != Some(size) {
             match self.remake(size) {
-                Ok(()) => self.refusing = false,
+                Ok(()) => {
+                    self.refusing = false;
+                    self.refused.made();
+                }
                 Err(_) if self.device_lost() => return self.lost_device(),
                 Err(e) if self.lost => {
                     log::warn!(
@@ -537,15 +674,31 @@ impl RtSwapchain {
                         );
                     }
                     self.refusing = true;
+                    let now = crate::os::OsClock::new().now_mono();
+                    if self.refused.refused(self.pixels, now) {
+                        return Acquired::Refused;
+                    }
                     return Acquired::Retry;
                 }
             }
         }
         if let Some(index) = self.held {
-            return Acquired::Image(Frame::at(index));
+            return Acquired::Image(Early::at(index));
         }
         if let Some(index) = self.pending {
-            return self.wait_for(index);
+            return match self.wait_for(index) {
+                Acquired::Image(frame) => Acquired::Image(Early::at(frame.index())),
+                Acquired::Retry => Acquired::Retry,
+                Acquired::Refused => Acquired::Refused,
+                Acquired::Failed => Acquired::Failed,
+                Acquired::Lost => Acquired::Lost,
+            };
+        }
+        if !self.wait_turn() {
+            return match self.device_lost() {
+                true => self.lost_device(),
+                false => Acquired::Retry,
+            };
         }
         let Some(chain) = &self.chain else {
             return Acquired::Failed;
@@ -592,10 +745,12 @@ impl RtSwapchain {
             elapsed,
         );
         long.end("window-take");
+        self.blocked = self.blocked.saturating_add(elapsed());
         match taken {
             Ok((index, suboptimal)) => {
                 self.stale |= suboptimal;
-                self.wait_for(index)
+                self.pending = Some(index);
+                Acquired::Image(Early::at(index))
             }
             Err(vk::Result::TIMEOUT | vk::Result::NOT_READY) => Acquired::Retry,
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
@@ -609,11 +764,102 @@ impl RtSwapchain {
             Err(e) => {
                 log::warn!(
                     target: TARGET, kind:? = e;
-                    "vkAcquireNextImageKHR: {e}: the window stops presenting"
+                    "vkAcquireNextImageKHR: {e}: the window's swapchain ends"
                 );
                 Acquired::Failed
             }
         }
+    }
+
+    /// Waits for the draw's turn ([`Turn`]), where the window's draws do ([`takes_turns`]), in the
+    /// window system in calls of at most [`TAKE_NS`], as [`take_image`]: whether it came, and the
+    /// device is not lost. The wait counts as the window system's ([`RtSwapchain::behind`]).
+    fn wait_turn(&mut self) -> bool {
+        let (Some(api), Some(chain)) = (&self.present_wait, &self.chain) else {
+            return true;
+        };
+        let clock = crate::os::OsClock::new();
+        let now = || clock.now_mono().as_nanos();
+        let (began, long) = (now(), long_waits::begin());
+        let mut failed = None;
+        let shows = |number, timeout| {
+            let wsi = WSI.lock();
+            // SAFETY: the swapchain is live, and used by this thread alone.
+            let waited = unsafe { api.wait_for_present(chain.raw, number, timeout) };
+            MutexGuard::unlock_fair(wsi);
+            match waited {
+                Ok(()) | Err(vk::Result::SUBOPTIMAL_KHR) => Ok(true),
+                Err(vk::Result::TIMEOUT | vk::Result::NOT_READY) => Ok(false),
+                Err(e) => {
+                    failed = Some(e);
+                    Err(e)
+                }
+            }
+        };
+        let told = self.turn.tells();
+        let came = (self.turn).wait(self.presents.made, self.refresh, now, shows);
+        if self.turn.tells() && !told {
+            log::info!(
+                target: TARGET,
+                "the driver tells when a frame is shown: the window's draws wait for that"
+            );
+        }
+        long.end("window-turn");
+        self.blocked = self.blocked.saturating_add(now().saturating_sub(began));
+        if let Some(e) = failed {
+            // The take answers what else it says of the swapchain.
+            self.note("vkWaitForPresentKHR", e);
+        }
+        came && !self.device_lost()
+    }
+
+    /// Waits up to [`WAIT_NS`] for `early`'s acquire fence and calls rt's `drawable_acquired`
+    /// where [`RtSwapchain::acquire_deferred`] left it pending; returns immediately where it is
+    /// already held. The [`Frame`] it answers is what [`RtSwapchain::encode_ready`] and the commit
+    /// of what was recorded into the image ask for (the module doc, "Recording before the image is
+    /// there").
+    pub fn wait_ready(&mut self, early: Early) -> Acquired {
+        if self.device_lost() {
+            return self.lost_device();
+        }
+        let index = early.index();
+        if self.held == Some(index) {
+            return Acquired::Image(Frame::at(index));
+        }
+        if self.pending == Some(index) {
+            return self.wait_for(index);
+        }
+        Acquired::Failed
+    }
+
+    /// Whether an encode of `encode` nanoseconds, begun now rather than after the wait for
+    /// `early`'s image, ends the frame sooner: the window is behind the screen, and the compositor
+    /// still holds the image (the module doc, "Behind the screen"). An error of the fence's is the
+    /// wait's to answer.
+    pub fn behind(&self, early: &Early, encode: u64) -> bool {
+        // SAFETY: the fence is live.
+        let signalled = || unsafe { self.vk.get_fence_status(self.fence) };
+        self.blocked < encode
+            && self.pending == Some(early.index())
+            && !self.device_lost()
+            && signalled() == Ok(false)
+    }
+
+    /// Waits for `early`'s image for up to [`TAKE_NS`], for a draw that looks between such waits
+    /// for something new to encode: whether the wait is over, the image there, [`WAIT_NS`] gone
+    /// since the first such wait or the wait's answer another, which [`RtSwapchain::wait_ready`]
+    /// gives.
+    pub fn there_soon(&mut self, early: &Early) -> bool {
+        if self.pending != Some(early.index()) || self.device_lost() {
+            return true;
+        }
+        let left = self.waiting.get_or_insert_with(Waiting::begin).left();
+        // SAFETY: the fence is live, and the image's acquire signals it.
+        let waited = unsafe {
+            self.vk
+                .wait_for_fences(&[self.fence], true, left.min(TAKE_NS))
+        };
+        waited != Err(vk::Result::TIMEOUT) || left <= TAKE_NS
     }
 
     /// Whether rt's device is lost (the module doc, "A lost device"): the swapchain makes no
@@ -623,7 +869,7 @@ impl RtSwapchain {
     }
 
     /// The answer of a draw once rt's device is known lost: [`Acquired::Lost`], logged.
-    fn lost_device(&self) -> Acquired {
+    fn lost_device<T>(&self) -> Acquired<T> {
         log::warn!(
             target: TARGET,
             "rt's device is lost, which nothing makes again: the window stops presenting and keeps \
@@ -639,18 +885,17 @@ impl RtSwapchain {
         answer_seen(&self.device, call, result);
     }
 
-    /// Waits up to [`WAIT_NS`] for image `index`'s fence: the image, its `drawable_acquired`
+    /// Waits for image `index`'s fence, up to [`WAIT_NS`] since the wait for it began: the image, its `drawable_acquired`
     /// made, or a retry with it pending.
     fn wait_for(&mut self, index: u32) -> Acquired {
-        let began = trace::on().then(trace::now);
-        let long = long_waits::begin();
+        let began = self.waiting.take().unwrap_or_else(Waiting::begin);
         // SAFETY: the fence is live, and image `index`'s acquire signals it.
-        let waited = unsafe { self.vk.wait_for_fences(&[self.fence], true, WAIT_NS) };
-        long.end("window-fence");
-        if let Some(began) = began {
+        let waited = unsafe { self.vk.wait_for_fences(&[self.fence], true, began.left()) };
+        began.long.end("window-fence");
+        if trace::on() {
             // winfence (timed at the wait's return): when the wait for a taken image's fence
             // began, and 1 where the fence signalled, else 0
-            trace::event("winfence", &[began, u64::from(waited.is_ok())]);
+            trace::event("winfence", &[began.began, u64::from(waited.is_ok())]);
         }
         match waited {
             Ok(()) => {
@@ -702,7 +947,7 @@ impl RtSwapchain {
                 rt_refused(NEXT_DRAWABLE, &e);
                 log::warn!(
                     target: TARGET, kind:% = class(&e);
-                    "rt refused a window image's acquire ({e}): the window stops presenting"
+                    "rt refused a window image's acquire ({e}): the window's swapchain ends"
                 );
                 Acquired::Failed
             }
@@ -713,7 +958,19 @@ impl RtSwapchain {
     /// makes it before its first use, as the Vulkan platform's swapchain's
     /// (`crate::recorder::adopt_rt_texture`).
     pub fn texture(&self, frame: Frame) -> Option<&RtObj<RtTexture>> {
-        let texture = self.image(frame.index()).map(|i| &i.texture);
+        self.adopted_texture(frame.index())
+    }
+
+    /// The texture over `early`'s image, to record commands into alone: what uses it is committed
+    /// only once [`RtSwapchain::wait_ready`] made a [`Frame`] of `early` (the module doc,
+    /// "Recording before the image is there").
+    pub fn early_texture(&self, early: &Early) -> Option<&RtObj<RtTexture>> {
+        self.adopted_texture(early.index())
+    }
+
+    /// The texture over image `index`, made in a recorded stream ([`RtSwapchain::texture`]).
+    fn adopted_texture(&self, index: u32) -> Option<&RtObj<RtTexture>> {
+        let texture = self.image(index).map(|i| &i.texture);
         if let Some(t) = texture {
             crate::recorder::adopt_rt_texture(t);
         }
@@ -749,11 +1006,12 @@ impl RtSwapchain {
     /// [`RtSwapchain::encode_ready`]: once rt has scheduled it, on rt's presenting queue, with a
     /// fence of its own where the device has present fences. A swapchain the compositor reports
     /// out of date or suboptimal, or whose frame ended without running, is made again at the next
-    /// draw. Waits for the scheduling alone. False where nothing was presented: the commit was
-    /// refused (counted, `RtCommandBuffer`'s commit), and the image is kept for the next draw, the
-    /// frame ended without running, or rt's device is lost, as it is before any frame ends with
-    /// rt's error naming a lost device (the module doc, "A lost device").
-    pub fn present(&mut self, frame: Frame, command_buffer: &RtCommandBuffer) -> bool {
+    /// draw. Waits for the scheduling alone. Whether the frame showed ([`Present`]): not where the
+    /// compositor did not take it or the frame ended without running, which a draw more may show,
+    /// and nothing was presented where the commit was refused (counted, `RtCommandBuffer`'s
+    /// commit), the image kept for the next draw, or where rt's device is lost, as it is before
+    /// any frame ends with rt's error naming a lost device (the module doc, "A lost device").
+    pub fn present(&mut self, frame: Frame, command_buffer: &RtCommandBuffer) -> Present {
         let raw = command_buffer.rt().clone();
         if matches!(
             raw.status(),
@@ -761,18 +1019,18 @@ impl RtSwapchain {
         ) {
             // Not committed: its present goes with it, and the image stays taken for the next
             // draw (rt's guide, "Presenting").
-            return false;
+            return Present::Nothing;
         }
         self.held = None;
         let index = frame.index();
         let Some(chain) = self.chain.as_mut() else {
-            return false;
+            return Present::Nothing;
         };
         let Some(image) = usize::try_from(index)
             .ok()
             .and_then(|i| chain.images.get_mut(i))
         else {
-            return false;
+            return Present::Nothing;
         };
         // The image's frame is waited for before its swapchain goes, presented or not.
         image.last = Some(raw.clone());
@@ -785,7 +1043,7 @@ impl RtSwapchain {
             if self.device.is_lost() {
                 // rt's loss, set before the frame ended with it: nothing is presented or made
                 // again (the module doc, "A lost device").
-                return false;
+                return Present::Nothing;
             }
             // It signals nothing, and the image stays taken, its move home perhaps not run: the
             // swapchain is made again, its retire settling the image (the module doc).
@@ -799,11 +1057,11 @@ impl RtSwapchain {
             );
             image.acquired = true;
             self.stale = true;
-            return false;
+            return Present::Unshown;
         }
         if self.device.is_lost() {
             // Lost since the take: nothing is presented (the module doc, "A lost device").
-            return false;
+            return Present::Nothing;
         }
         let waits = [image.ready];
         let chains = [chain.raw];
@@ -811,30 +1069,38 @@ impl RtSwapchain {
         let fence = self.fences.as_mut().and_then(|f| f.take(&self.vk));
         let fences = [fence.unwrap_or_default()];
         let mut fenced = vk::SwapchainPresentFenceInfoEXT::default().fences(&fences);
+        // Numbered whatever the compositor answers: a present it rejects still waits on its
+        // semaphore.
+        image.presented = self.presents.make();
+        let ids = [image.presented];
+        let mut numbered = vk::PresentIdKHR::default().present_ids(&ids);
         let mut info = vk::PresentInfoKHR::default()
             .wait_semaphores(&waits)
             .swapchains(&chains)
             .image_indices(&indices);
+        if self.present_wait.is_some() {
+            info = info.push_next(&mut numbered);
+        }
         if fence.is_some() {
             info = info.push_next(&mut fenced);
         }
         let api = &self.swapchain_api;
         let counted = window_times::on();
-        let timed = scheduling.is_some() || counted;
+        let mailbox = self.mode == vk::PresentModeKHR::MAILBOX;
         let mut called = 0;
         let mut call_returned = 0;
+        let mut held = None;
         let present = |queue: vk::Queue| {
-            if timed {
-                called = trace::now();
-            }
+            called = trace::now();
+            let call = present_call::begin(mailbox);
             // SAFETY: the present is the only call on rt's presenting queue, inside its lock; the
             // image was taken from this swapchain and its semaphore's signal is submitted, as its
             // command buffer is scheduled. A fence is chained only where the device enabled
-            // `swapchainMaintenance1`, and is unsignalled with nothing pending on it.
+            // `swapchainMaintenance1`, and is unsignalled with nothing pending on it; a number,
+            // above every one before it, only where the device enabled `presentId`.
             let presented = unsafe { api.queue_present(queue, &info) };
-            if counted {
-                call_returned = trace::now();
-            }
+            call_returned = trace::now();
+            held = call.end();
             presented
         };
         let asked = scheduling.map(|_| trace::now());
@@ -844,7 +1110,9 @@ impl RtSwapchain {
         let presented = self.device.rt().with_present_queue(present);
         let returned = scheduling.map(|_| trace::now());
         drop(wsi);
+        present_call::say_returned(held);
         began.end("window-present");
+        self.blocked = call_returned.saturating_sub(called);
         if let Some(locking) = locking {
             // From the window system's lock taken to the call's start, rt's lock of its
             // presenting queue; then the call.
@@ -861,22 +1129,23 @@ impl RtSwapchain {
             let ok = u64::from(presented.is_ok());
             trace::event_at(returned, "winpresent", &[scheduling, asked, called, ok]);
         }
-        // Numbered whatever the compositor answers: a present it rejects still waits on its
-        // semaphore.
-        image.presented = self.presents.make();
         if let (Some(fences), Some(fence)) = (self.fences.as_mut(), fence) {
             fences.presented(image.presented, fence, presented);
         }
         match presented {
-            Ok(suboptimal) => self.stale |= suboptimal,
-            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => self.stale = true,
+            Ok(suboptimal) => {
+                self.stale |= suboptimal;
+                return Present::Taken;
+            }
+            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {}
             Err(e) => {
+                self.lost |= e == vk::Result::ERROR_SURFACE_LOST_KHR;
                 self.note("vkQueuePresentKHR", e);
                 log::warn!(target: TARGET, kind:? = e; "vkQueuePresentKHR: {e}");
-                self.stale = true;
             }
         }
-        true
+        self.stale = true;
+        Present::Unshown
     }
 
     /// Image `index` of the current swapchain.
@@ -899,8 +1168,9 @@ impl RtSwapchain {
         })
     }
 
-    /// Destroys every retired swapchain once its presents are known complete, waiting for their
-    /// fences, or where they do not tell it, for the presenting queue to idle (the module doc);
+    /// Destroys every retired swapchain once its presents and its frames are known complete,
+    /// waiting for the frames, and for the presents' fences, or where they do not tell it, for the
+    /// presenting queue to idle (the module doc);
     /// `why` is logged where it waits for the queue. With rt's device known lost, it waits for
     /// nothing (the module doc, "A lost device").
     fn end_retired(&mut self, why: &str) {
@@ -912,20 +1182,19 @@ impl RtSwapchain {
             self.wait_idle(why);
         }
         for chain in std::mem::take(&mut self.retired) {
+            chain.wait_frames();
             self.destroy(chain);
         }
     }
 
-    /// Takes the swapchain out once its frames have completed and every image taken has its move
-    /// home run ([`RtSwapchain::settle_acquired`]), waiting on nothing else; its images' textures
-    /// and semaphores stay until [`RtSwapchain::destroy`].
+    /// Takes the swapchain out, its frames perhaps still running, but on macOS completed
+    /// (`crate::os`'s `SHORT_WAITS`), once every image taken has its move home run
+    /// ([`RtSwapchain::settle_acquired`]), waiting on nothing else; its images' textures and
+    /// semaphores stay until [`RtSwapchain::destroy`].
     fn retire(&mut self) -> Option<Chain> {
         let mut chain = self.chain.take()?;
-        for image in &mut chain.images {
-            if let Some(last) = image.last.take() {
-                // A frame that failed has completed too; what failed it is the display's.
-                let _ = last.wait_until_completed();
-            }
+        if !crate::os::SHORT_WAITS {
+            chain.wait_frames();
         }
         self.settle_acquired(&mut chain);
         if let Some(index) = self.settle_fence()
@@ -1002,9 +1271,10 @@ impl RtSwapchain {
         }
     }
 
-    /// Destroys the retired swapchains whose last present is known complete; past [`RETIRED`]
-    /// kept, waits first for the oldest one's presents' fences, or where they do not tell it, for
-    /// the presenting queue to idle (the module doc). With rt's device known lost, it does
+    /// Destroys the retired swapchains whose frames have completed and whose last present is known
+    /// complete; past [`RETIRED`] kept, waits first for the oldest one's frames, and for its
+    /// presents' fences, or where they do not tell it, for the presenting queue to idle (the module
+    /// doc). With rt's device known lost, it does
     /// nothing: the end destroys them (the module doc, "A lost device").
     fn collect(&mut self) {
         if self.device_lost() {
@@ -1016,10 +1286,13 @@ impl RtSwapchain {
             if !self.wait_fences(oldest) {
                 self.wait_idle("more retired swapchains than are kept");
             }
+            if let Some(oldest) = self.retired.first() {
+                oldest.wait_frames();
+            }
         }
         let (done, kept): (Vec<Chain>, Vec<Chain>) = std::mem::take(&mut self.retired)
             .into_iter()
-            .partition(|c| self.presents.done(c.last_present()));
+            .partition(|c| self.presents.done(c.last_present()) && c.frames_ended());
         self.retired = kept;
         if !done.is_empty() {
             log::trace!(
@@ -1191,9 +1464,9 @@ impl RtSwapchain {
         let Chain { raw, images, .. } = chain;
         let semaphores: Vec<vk::Semaphore> = images.iter().map(|i| i.ready).collect();
         drop(images);
-        // SAFETY: every frame of the swapchain has completed and every image taken has its move
-        // home run ([`RtSwapchain::retire`]), its last present is complete, its semaphore's wait
-        // included ([`RtSwapchain::collect`]), or the device is lost, where nothing runs; and its
+        // SAFETY: every frame of the swapchain has completed ([`Chain::frames_ended`]), every image
+        // taken has its move home run ([`RtSwapchain::retire`]), and its last present is complete,
+        // its semaphore's wait included ([`RtSwapchain::collect`]), or the device is lost, where nothing runs; and its
         // textures are gone: nothing uses its semaphores or images any more.
         unsafe {
             for semaphore in semaphores {
@@ -1215,20 +1488,14 @@ impl RtSwapchain {
         .map_err(|e| {
             Unmade::Unasked(self.refused_by("vkGetPhysicalDeviceSurfaceCapabilitiesKHR", e))
         })?;
-        let extent = extent_for(size, &caps).ok_or_else(|| {
+        let extent = extent_for(size, &caps);
+        self.pixels = extent.is_some();
+        let extent = extent.ok_or_else(|| {
             Unmade::Unasked(Refused(
                 "the window's surface has no pixels for now".to_owned(),
             ))
         })?;
-        let wanted = if self.is_mailbox() {
-            MAILBOX_IMAGES
-        } else {
-            FIFO_IMAGES
-        };
-        let mut count = caps.min_image_count.saturating_add(1).max(wanted);
-        if caps.max_image_count != 0 {
-            count = count.min(caps.max_image_count);
-        }
+        let count = images_for(&caps, self.is_mailbox(), cfg!(windows));
         let usage = image_usage(&caps);
         let alpha = if (caps.supported_composite_alpha).contains(vk::CompositeAlphaFlagsKHR::OPAQUE)
         {
@@ -1239,7 +1506,7 @@ impl RtSwapchain {
         let info = vk::SwapchainCreateInfoKHR::default()
             .surface(self.surface)
             .min_image_count(count)
-            .image_format(FORMAT)
+            .image_format(self.format)
             .image_color_space(COLOR_SPACE)
             .image_extent(extent)
             .image_array_layers(1)
@@ -1275,6 +1542,7 @@ impl RtSwapchain {
                 images.len()
             );
         }
+        self.turn.begin(self.presents.made);
         Ok(Chain {
             raw,
             size,
@@ -1305,7 +1573,8 @@ impl RtSwapchain {
                 refused("vkGetSwapchainImagesKHR", e)
             })?;
         let extent = info.image_extent;
-        let descriptor = texture::drawable_descriptor(extent.width, extent.height);
+        let descriptor =
+            texture::drawable_descriptor(info.image_format, extent.width, extent.height);
         let reached = texture::reaches(descriptor.usage, descriptor.pixel_format);
         let mut images: Vec<Image> = Vec::with_capacity(raw_images.len());
         let undo = |images: Vec<Image>, e: Refused| {
@@ -1425,19 +1694,14 @@ mod tests {
     use crate::core::platform::device::GpuDevice as _;
     use crate::core::platform::resource::Buffer as _;
     use crate::core::platform::types::CommandBufferStatus;
-    use crate::core::raise::OnFault;
     use crate::rt_platform::RtPlatform;
     use crate::rt_platform::unbuilt::RtRefusal;
 
     /// Every refusal of rt's counted so far, by kind.
     fn refusals() -> Vec<u64> {
-        let counts = crate::answer::degradation_counts();
-        let counted = |code: &str| {
-            (counts.iter())
-                .find(|(c, _)| c == code)
-                .map_or(0, |(_, n)| *n)
-        };
-        RtRefusal::ALL.iter().map(|k| counted(k.code())).collect()
+        (RtRefusal::ALL.iter())
+            .map(|k| crate::answer::counted(k.code()))
+            .collect()
     }
 
     /// The next image of `swapchain` for a window of `size` pixels, taken again while the
@@ -1492,7 +1756,8 @@ mod tests {
     /// clear; the swapchain is made again at a new size; an image taken for a frame that encodes
     /// nothing is the next draw's, and the swapchain ends with it taken, its move home settled.
     /// rt refuses nothing on the way. The present mode is logged once, at the first make: the
-    /// remake at the new size makes as many images.
+    /// remake at the new size makes as many images. The call of each present is marked while it
+    /// runs, for the line of one the window system holds ([`present_call`]).
     #[test]
     fn a_window_presents_rt_drawables_on_vulkan() {
         let platform = RtPlatform::new();
@@ -1505,7 +1770,6 @@ mod tests {
         // SAFETY: the surface is live, of the device's instance, and the swapchain's alone.
         let made = unsafe { RtSwapchain::new(&device, surface) };
         let mut swapchain = made.expect("a swapchain over the headless surface");
-        let on = OnFault::Return;
         let queue = device.new_command_queue().expect("a command queue");
         let sizes = [(64, 48), (64, 48), (64, 48), (80, 40), (80, 40)];
         for (n, (width, height)) in sizes.into_iter().enumerate() {
@@ -1514,9 +1778,9 @@ mod tests {
             assert_eq!(swapchain.extent(), Some(size), "frame {n}");
             let texture = swapchain.texture(frame).expect("the frame's drawable");
             let length = size.0 * size.1 * 4;
-            let buffer = device.new_buffer_of_length(on, length, 0);
-            let buffer = buffer.expect("never a raise").expect("a Shared buffer");
-            let made = queue.command_buffer(on).expect("never a raise");
+            let buffer = device.new_buffer_of_length(length, 0);
+            let buffer = buffer.expect("a Shared buffer");
+            let made = queue.command_buffer();
             let made = made.expect("a command buffer");
             let mut pass = rt::RenderPassDescriptor::default();
             let attachment = &mut pass.color_attachments[0];
@@ -1547,9 +1811,11 @@ mod tests {
             copied.expect("a copy out of the drawable");
             blit.end_encoding();
             assert!(swapchain.encode_ready(frame, &made), "frame {n}");
-            assert_eq!(made.commit(on), Ok(()));
-            assert!(swapchain.present(frame, &made), "frame {n}");
-            assert_eq!(made.wait_until_completed(on), Ok(()));
+            assert_eq!(made.commit(), Ok(()));
+            assert_eq!(present_call::made_and_returned(), n > 0, "frame {n}");
+            assert_eq!(swapchain.present(frame, &made), Present::Taken, "frame {n}");
+            assert!(present_call::made_and_returned(), "frame {n}");
+            made.wait_until_completed();
             assert_eq!(made.status(), CommandBufferStatus::COMPLETED, "frame {n}");
             let at: HostPtr = buffer.contents();
             let length = usize::try_from(length).expect("a small frame");
@@ -1580,6 +1846,71 @@ mod tests {
         assert_eq!(refusals(), before);
     }
 
+    /// rt takes a swapchain's image of each format the display draws into as a drawable, those of
+    /// 10 bits a channel among them, which an X11 window's of a screen of 30 bits has: the
+    /// descriptor [`texture::drawable_descriptor`] makes names the pixel format rt holds in that
+    /// format, or rt refuses it. The images are the test's own, made as a swapchain's would be, so
+    /// that every device tests each format, whatever its surfaces offer; nothing draws into them.
+    #[test]
+    fn rt_takes_a_drawable_of_each_format_a_window_has_on_vulkan() {
+        let platform = RtPlatform::new();
+        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        let raw = device.rt().raw();
+        let extent = vk::Extent2D {
+            width: 64,
+            height: 48,
+        };
+        let usage = crate::swapchain::USAGE;
+        for format in crate::swapchain::FORMATS {
+            let image = vk::ImageCreateInfo::default()
+                .image_type(vk::ImageType::TYPE_2D)
+                .format(format)
+                .extent(extent.into())
+                .mip_levels(1)
+                .array_layers(1)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .usage(usage);
+            // SAFETY: a valid create info, on rt's live device.
+            let image = unsafe { raw.device.create_image(&image, None) }.expect("an image");
+            // SAFETY: the image is live.
+            let needs = unsafe { raw.device.get_image_memory_requirements(image) };
+            let memory = vk::MemoryAllocateInfo::default()
+                .allocation_size(needs.size)
+                .memory_type_index(needs.memory_type_bits.trailing_zeros());
+            // SAFETY: a valid allocation of a type the image takes, and the image is not bound.
+            let memory = unsafe {
+                let memory = raw.device.allocate_memory(&memory, None).expect("memory");
+                (raw.device.bind_image_memory(image, memory, 0)).expect("the image bound");
+                memory
+            };
+            let info = vk::SwapchainCreateInfoKHR::default()
+                .image_format(format)
+                .image_color_space(COLOR_SPACE)
+                .image_extent(extent)
+                .image_array_layers(1)
+                .image_usage(usage);
+            let descriptor = texture::drawable_descriptor(format, extent.width, extent.height);
+            let reached = texture::reaches(descriptor.usage, descriptor.pixel_format);
+            let index = device.index_for(NEXT_DRAWABLE, reached, 0);
+            let (index, own) = index.expect("an index for the drawable");
+            // SAFETY: the image is the device's, of `info`'s format, size and usage, in the
+            // undefined layout, with no other texture over it, and no command uses it.
+            let made =
+                unsafe { (device.rt()).new_drawable_texture(&descriptor, index, image, &info) };
+            let refused = made.map(drop).err();
+            if let Some(own) = own {
+                device.indices().give_back(own);
+            }
+            // SAFETY: nothing used the image, and its texture is gone.
+            unsafe {
+                raw.device.destroy_image(image, None);
+                raw.device.free_memory(memory, None);
+            }
+            let format = format.as_raw();
+            assert!(refused.is_none(), "VkFormat {format}: {refused:?}");
+        }
+    }
+
     /// A traced frame of a window's swapchain over a headless surface, on the GPU the test holds:
     /// each take of its image writes `winacquire`, the wait for the image's fence `winfence`, and
     /// its present `winpresent`, all on the thread that draws, on the trace's clock (`cbdone`'s):
@@ -1599,11 +1930,10 @@ mod tests {
         // SAFETY: the surface is live, of the device's instance, and the swapchain's alone.
         let made = unsafe { RtSwapchain::new(&device, surface) };
         let mut swapchain = made.expect("a swapchain over the headless surface");
-        let on = OnFault::Return;
         let queue = device.new_command_queue().expect("a command queue");
         let frame = take(&mut swapchain, (64, 48));
         let texture = swapchain.texture(frame).expect("the frame's drawable");
-        let made = queue.command_buffer(on).expect("never a raise");
+        let made = queue.command_buffer();
         let made = made.expect("a command buffer");
         let mut pass = rt::RenderPassDescriptor::default();
         let attachment = &mut pass.color_attachments[0];
@@ -1612,9 +1942,9 @@ mod tests {
         let clear = made.rt().render_command_encoder(&pass);
         clear.expect("a clear of the drawable").end_encoding();
         assert!(swapchain.encode_ready(frame, &made));
-        assert_eq!(made.commit(on), Ok(()));
-        assert!(swapchain.present(frame, &made));
-        assert_eq!(made.wait_until_completed(on), Ok(()));
+        assert_eq!(made.commit(), Ok(()));
+        assert_eq!(swapchain.present(frame, &made), Present::Taken);
+        made.wait_until_completed();
         drop(swapchain);
         trace::flush_before_death();
         let text = std::fs::read_to_string(&path).unwrap();
@@ -1669,13 +1999,12 @@ mod tests {
         // SAFETY: the surface is live, of the device's instance, and the swapchain's alone.
         let made = unsafe { RtSwapchain::new(&device, surface) };
         let mut swapchain = made.expect("a swapchain over the headless surface");
-        let on = OnFault::Return;
         let queue = device.new_command_queue().expect("a command queue");
         window_times::count();
         let _ = window_times::take();
         let frame = take(&mut swapchain, (64, 48));
         let texture = swapchain.texture(frame).expect("the frame's drawable");
-        let made = queue.command_buffer(on).expect("never a raise");
+        let made = queue.command_buffer();
         let made = made.expect("a command buffer");
         let mut pass = rt::RenderPassDescriptor::default();
         let attachment = &mut pass.color_attachments[0];
@@ -1689,10 +2018,10 @@ mod tests {
             window_times::frame_ran(info.gpu_times_ns);
             let _ = ran.send(());
         });
-        assert_eq!(made.add_completed_handler(on, handler), Ok(()));
-        assert_eq!(made.commit(on), Ok(()));
-        assert!(swapchain.present(frame, &made));
-        assert_eq!(made.wait_until_completed(on), Ok(()));
+        made.add_completed_handler(handler);
+        assert_eq!(made.commit(), Ok(()));
+        assert_eq!(swapchain.present(frame, &made), Present::Taken);
+        made.wait_until_completed();
         let waited = done.recv_timeout(std::time::Duration::from_secs(10));
         waited.expect("the frame's completed handler ran");
         drop(swapchain);
@@ -1737,13 +2066,12 @@ mod tests {
         // SAFETY: the surface is live, of the device's instance, and the swapchain's alone.
         let made = unsafe { RtSwapchain::new(&device, surface) };
         let mut swapchain = made.expect("a swapchain over the headless surface");
-        let on = OnFault::Return;
         let queue = device.new_command_queue().expect("a command queue");
-        let buffer = device.new_buffer_of_length(on, FILL, PRIVATE);
-        let buffer = buffer.expect("never a raise").expect("a Private buffer");
+        let buffer = device.new_buffer_of_length(FILL, PRIVATE);
+        let buffer = buffer.expect("a Private buffer");
         // `count` fills of the buffer in a command buffer, committed.
         let fills = |count: u64| {
-            let work = queue.command_buffer(on).expect("never a raise");
+            let work = queue.command_buffer();
             let work = work.expect("a command buffer");
             let mut blit = work.rt().blit_command_encoder().expect("a blit encoder");
             for n in 0..count {
@@ -1752,19 +2080,20 @@ mod tests {
                     .expect("a fill");
             }
             blit.end_encoding();
-            assert_eq!(work.commit(on), Ok(()));
+            assert_eq!(work.commit(), Ok(()));
             work
         };
-        // Work for about 200 ms on the GPU at hand, sized from 16 fills timed first.
-        let t0 = std::time::Instant::now();
+        // Work for about 200 ms on the GPU at hand, sized from the time 16 fills ran there first:
+        // the test's own wait for them also counts what a busy host adds.
         let timed = fills(16);
-        assert_eq!(timed.wait_until_completed(on), Ok(()));
-        let per_fill = t0.elapsed().as_secs_f64() / 16.0;
-        let count = (0.2 / per_fill.max(1e-6)).clamp(64.0, 16384.0) as u64;
+        timed.wait_until_completed();
+        let (start, end) = (timed.rt().gpu_start_time(), timed.rt().gpu_end_time());
+        let sixteen = end.saturating_sub(start).max(1);
+        let count = (16 * 200_000_000 / sixteen).clamp(64, 16384);
         let submissions = || device.rt().counters().metrics().submissions;
         let before = submissions();
         let work = fills(count);
-        assert_eq!(work.wait_until_scheduled(), Ok(()));
+        work.rt().wait_until_scheduled().expect("scheduled");
         // Scheduled, the fills may still wait for rt's `vkQueueSubmit2`; once rt has counted it,
         // inside the queue's lock, the wait's fence goes behind them.
         let t0 = std::time::Instant::now();
@@ -1794,7 +2123,7 @@ mod tests {
             (idle, probe.join().expect("the probe ended"))
         });
         drop(swapchain);
-        assert_eq!(work.wait_until_completed(on), Ok(()));
+        work.wait_until_completed();
         assert_eq!(work.status(), CommandBufferStatus::COMPLETED);
         assert!(
             idle >= std::time::Duration::from_millis(40),
@@ -1814,10 +2143,9 @@ mod tests {
         swapchain: &RtSwapchain,
         frame: Frame,
     ) -> RtObj<RtCommandBuffer> {
-        let on = OnFault::Return;
         let queue = device.new_command_queue().expect("a command queue");
         let texture = swapchain.texture(frame).expect("the frame's drawable");
-        let made = queue.command_buffer(on).expect("never a raise");
+        let made = queue.command_buffer();
         let made = made.expect("a command buffer");
         let mut pass = rt::RenderPassDescriptor::default();
         pass.color_attachments[0].texture = Some(texture.rt().clone());
@@ -1825,8 +2153,8 @@ mod tests {
         let clear = made.rt().render_command_encoder(&pass);
         clear.expect("a clear of the drawable").end_encoding();
         assert!(swapchain.encode_ready(frame, &made));
-        assert_eq!(made.commit(on), Ok(()));
-        assert_eq!(made.wait_until_completed(on), Ok(()));
+        assert_eq!(made.commit(), Ok(()));
+        made.wait_until_completed();
         made
     }
 
@@ -1852,8 +2180,9 @@ mod tests {
         let size = (64, 48);
         let frame = take(&mut swapchain, size);
         let shown = clear_and_commit(&device, &swapchain, frame);
-        assert!(
+        assert_eq!(
             swapchain.present(frame, &shown),
+            Present::Taken,
             "the frame before the loss"
         );
         let kept = take(&mut swapchain, size);
@@ -1865,7 +2194,11 @@ mod tests {
         assert_eq!(device.rt().loss(), Some(loss), "rt's loss");
         window_times::count();
         let _ = window_times::take();
-        assert!(!swapchain.present(kept, &unshown), "nothing is presented");
+        assert_eq!(
+            swapchain.present(kept, &unshown),
+            Present::Nothing,
+            "nothing is presented"
+        );
         for size in [size, (80, 40), size] {
             assert!(
                 matches!(swapchain.acquire(size), Acquired::Lost),
@@ -1890,12 +2223,11 @@ mod tests {
             "{counted:?}"
         );
         // rt ends the device's work.
-        let on = OnFault::Return;
         let queue = device.new_command_queue().expect("a command queue");
-        let late = queue.command_buffer(on).expect("never a raise");
+        let late = queue.command_buffer();
         let late = late.expect("a command buffer");
-        assert_eq!(late.commit(on), Ok(()));
-        assert_eq!(late.wait_until_completed(on), Ok(()));
+        assert_eq!(late.commit(), Ok(()));
+        late.wait_until_completed();
         assert_eq!(
             late.rt().error(),
             Some(rt::CommandBufferError::DeviceLost { in_flight: false }),
@@ -1913,6 +2245,500 @@ mod tests {
             .collect();
         assert!(!lost.is_empty(), "the loss is logged");
         assert_eq!(refusals(), before);
+    }
+
+    /// rt's platform, its device on the GPU the test holds and a swapchain on it over a headless
+    /// surface; `None` where [`headless_surface`] is.
+    fn over_headless() -> Option<(RtPlatform, RtObj<RtDevice>, RtSwapchain)> {
+        let platform = RtPlatform::new();
+        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        let surface = headless_surface(&device)?;
+        // SAFETY: the surface is live, of the device's instance, and the swapchain's alone.
+        let made = unsafe { RtSwapchain::new(&device, surface) };
+        let made = made.expect("a swapchain over the headless surface");
+        Some((platform, device, made))
+    }
+
+    /// An image of `swapchain`'s as a take leaves it that the compositor still holds: its fence
+    /// not signalled, no `drawable_acquired` made. The image is there, taken with a fence of the
+    /// test's own, and the swapchain's fence signals at [`signal`] or never.
+    fn awaited(swapchain: &mut RtSwapchain, size: (u64, u64)) -> Early {
+        if swapchain.chain.is_none() {
+            swapchain.remake(size).expect("a swapchain");
+        }
+        let raw = swapchain.chain.as_ref().expect("made above").raw;
+        let vk = swapchain.vk.clone();
+        // SAFETY: a fence of the test's, waited for before its destroy, on the live swapchain.
+        let index = unsafe {
+            let there = vk.create_fence(&vk::FenceCreateInfo::default(), None);
+            let there = there.expect("a fence");
+            let api = &swapchain.swapchain_api;
+            let taken = api.acquire_next_image(raw, END_WAIT_NS, vk::Semaphore::null(), there);
+            let (index, _) = taken.expect("an image");
+            assert_eq!(vk.wait_for_fences(&[there], true, END_WAIT_NS), Ok(()));
+            vk.destroy_fence(there, None);
+            index
+        };
+        swapchain.pending = Some(index);
+        Early::at(index)
+    }
+
+    /// The fence of `swapchain`'s image signals, as the compositor would signal it.
+    fn signal(swapchain: &RtSwapchain) {
+        let (vk, fence) = (&swapchain.vk, swapchain.fence);
+        // SAFETY: no batch, and the fence unsignalled with nothing pending on it.
+        let submit = |queue: vk::Queue| unsafe { vk.queue_submit(queue, &[], fence) };
+        let submitted = swapchain.device.rt().with_present_queue(submit);
+        assert_eq!(submitted, Ok(()));
+        // SAFETY: the submission above signals it.
+        let signalled = unsafe { vk.wait_for_fences(&[fence], true, END_WAIT_NS) };
+        assert_eq!(signalled, Ok(()));
+    }
+
+    /// A clear of `early`'s image, recorded and not committed.
+    fn cleared(
+        device: &RtObj<RtDevice>,
+        swapchain: &RtSwapchain,
+        early: &Early,
+    ) -> RtObj<RtCommandBuffer> {
+        let texture = (swapchain.early_texture(early)).expect("the frame's drawable");
+        let queue = device.new_command_queue().expect("a command queue");
+        let made = queue.command_buffer();
+        let made = made.expect("a command buffer");
+        let mut pass = rt::RenderPassDescriptor::default();
+        let attachment = &mut pass.color_attachments[0];
+        attachment.texture = Some(texture.rt().clone());
+        attachment.load_action = rt::LoadAction::Clear;
+        let clear = made.rt().render_command_encoder(&pass);
+        clear.expect("recorded before the wait").end_encoding();
+        made
+    }
+
+    /// A frame recorded into an image the compositor still holds is presented once its fence has
+    /// signalled. One dropped before that leaves the image to the next draw, which waits for the
+    /// fence before it records. An image left pending at the swapchain's end is settled there
+    #[test]
+    fn a_frame_encoded_before_its_image_is_there_is_presented_on_vulkan() {
+        let before = refusals();
+        let Some((_platform, device, mut swapchain)) = over_headless() else {
+            return;
+        };
+        let size = (64, 48);
+        let present = |swapchain: &mut RtSwapchain, early, made: &RtObj<RtCommandBuffer>| {
+            let frame = match swapchain.wait_ready(early) {
+                Acquired::Image(frame) => frame,
+                other => panic!("no frame: {other:?}"),
+            };
+            assert_eq!(swapchain.pending, None);
+            assert_eq!(swapchain.held, Some(frame.index()));
+            assert!(swapchain.encode_ready(frame, made));
+            assert_eq!(made.commit(), Ok(()));
+            assert_eq!(swapchain.present(frame, made), Present::Taken);
+            made.wait_until_completed();
+        };
+        let early = awaited(&mut swapchain, size);
+        let made = cleared(&device, &swapchain, &early);
+        signal(&swapchain);
+        present(&mut swapchain, early, &made);
+
+        let dropped = awaited(&mut swapchain, size);
+        drop(cleared(&device, &swapchain, &dropped));
+        assert!(matches!(swapchain.wait_ready(dropped), Acquired::Retry));
+        let index = swapchain.pending.expect("the image is kept");
+        assert!(matches!(swapchain.acquire_deferred(size), Acquired::Retry));
+        signal(&swapchain);
+        let Acquired::Image(early) = swapchain.acquire_deferred(size) else {
+            panic!("the image left pending");
+        };
+        assert_eq!((early.index(), swapchain.held), (index, Some(index)));
+        let made = cleared(&device, &swapchain, &early);
+        present(&mut swapchain, early, &made);
+
+        let last = (0..100).find_map(|_| match swapchain.acquire_deferred(size) {
+            Acquired::Image(early) => Some(early),
+            _ => None,
+        });
+        assert_eq!(swapchain.pending, last.map(|early| early.index()));
+        assert!(swapchain.pending.is_some(), "a take leaves its wait");
+        drop(swapchain);
+        assert_eq!(refusals(), before);
+    }
+
+    /// An encode beside the wait for an image is asked for only while the compositor holds the
+    /// image, and only of a window the window system held for less time than the encode takes, in
+    /// its last present and its takes since
+    #[test]
+    fn a_window_is_behind_only_where_the_window_system_did_not_hold_it_on_vulkan() {
+        let Some((_platform, device, mut swapchain)) = over_headless() else {
+            return;
+        };
+        let size = (64, 48);
+        let early = awaited(&mut swapchain, size);
+        swapchain.blocked = 1_000;
+        assert!(swapchain.behind(&early, 1_001));
+        assert!(!swapchain.behind(&early, 1_000), "held for as long");
+        assert!(!swapchain.behind(&early, 0), "no encode timed yet");
+        signal(&swapchain);
+        assert!(!swapchain.behind(&early, u64::MAX), "the image is there");
+        let frame = match swapchain.wait_ready(early) {
+            Acquired::Image(frame) => frame,
+            other => panic!("no frame: {other:?}"),
+        };
+        assert!(!swapchain.behind(&Early::at(frame.index()), u64::MAX));
+
+        // A present counts its own call alone, and each take after it adds its wait.
+        swapchain.blocked = u64::MAX;
+        let made = clear_and_commit(&device, &swapchain, frame);
+        assert_eq!(swapchain.present(frame, &made), Present::Taken);
+        let present = swapchain.blocked;
+        assert!(present < END_WAIT_NS, "{present}");
+        let _ = take(&mut swapchain, size);
+        assert!(swapchain.blocked > present);
+    }
+
+    /// A swapchain that presents with FIFO on a device that waits for a present to show numbers its
+    /// presents and has each draw wait for its turn, a remake's first draw for no present of the
+    /// swapchain before; one that presents with MAILBOX does neither, nor does one on macOS, where
+    /// the test has it wait all the same
+    #[test]
+    fn a_fifo_window_waits_for_its_last_frame_to_show_on_vulkan() {
+        let before = refusals();
+        let Some((_platform, device, mut swapchain)) = over_headless() else {
+            return;
+        };
+        let fifo = !swapchain.is_mailbox();
+        assert_eq!(
+            swapchain.present_wait.is_some(),
+            fifo && device.has_present_wait() && crate::os::SHORT_WAITS
+        );
+        if !device.has_present_wait() {
+            eprintln!("skipped: the device waits for no present to show");
+            return;
+        }
+        swapchain.mode = vk::PresentModeKHR::FIFO;
+        let raw = device.rt().raw();
+        swapchain.present_wait = Some(khr::present_wait::Device::new(raw.instance, raw.device));
+        swapchain.set_refresh(8_333_333);
+        for n in 0..6 {
+            let size = [(64, 48), (80, 40)][n / 3];
+            let frame = take(&mut swapchain, size);
+            let made = clear_and_commit(&device, &swapchain, frame);
+            assert_eq!(swapchain.present(frame, &made), Present::Taken, "frame {n}");
+        }
+        let (Some(api), Some(chain)) = (&swapchain.present_wait, &swapchain.chain) else {
+            panic!("made above");
+        };
+        // SAFETY: the swapchain is live, and this thread's.
+        let last = unsafe { api.wait_for_present(chain.raw, 6, END_WAIT_NS) };
+        assert_eq!(last, Ok(()), "the last present carried its number");
+        assert!(swapchain.wait_turn());
+        assert_eq!(swapchain.presents.made, 6);
+        assert!(swapchain.turn.shown() >= 5, "{:?}", swapchain.turn);
+        drop(swapchain);
+        assert_eq!(refusals(), before);
+    }
+
+    /// A window of a new size takes its next image while a frame of the old size still runs: the
+    /// old swapchain is kept until that frame has completed, its presents complete before it
+    #[test]
+    fn a_resize_waits_for_no_frame_of_the_old_size_on_vulkan() {
+        if !crate::os::SHORT_WAITS {
+            eprintln!("skipped: a window of a new size waits for its old frames on this OS");
+            return;
+        }
+        let before = refusals();
+        let Some((_platform, device, mut swapchain)) = over_headless() else {
+            return;
+        };
+        let frame = take(&mut swapchain, (64, 48));
+        let made = clear_and_commit(&device, &swapchain, frame);
+        assert_eq!(swapchain.present(frame, &made), Present::Taken);
+        // The image's last frame, as one that runs until the event is signalled.
+        let event = device.rt().new_event().expect("an event");
+        let queue = device.rt().new_command_queue(1).expect("a command queue");
+        let running = queue.command_buffer().expect("a command buffer");
+        (running.encode_wait_for_event(&event, 1)).expect("a wait for the event");
+        running.commit().expect("committed");
+        let image = swapchain.image_mut(frame.index()).expect("the image taken");
+        image.last = Some(running.clone());
+        // Signalled in the end whatever the swapchain waits for, so that a wait fails the test.
+        let (end, ended) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let _ = ended.recv_timeout(std::time::Duration::from_secs(5));
+                event.restore_signaled_value(1);
+            });
+
+            let frame = take(&mut swapchain, (80, 40));
+            assert_ne!(running.status(), rt::CommandBufferStatus::Completed);
+            let made = clear_and_commit(&device, &swapchain, frame);
+            assert_eq!(swapchain.present(frame, &made), Present::Taken);
+            if !swapchain.wait_fences(1) {
+                swapchain.wait_idle("the test's");
+            }
+            swapchain.collect();
+            assert!(swapchain.presents.done(1));
+            assert_eq!(swapchain.retired.len(), 1, "its frame runs");
+            end.send(()).expect("the thread waits");
+        });
+        assert!(running.wait_until_completed().is_ok());
+        swapchain.collect();
+        assert!(swapchain.retired.is_empty());
+        drop(swapchain);
+        assert_eq!(refusals(), before);
+    }
+
+    /// What stands for a display's window in a test that resizes it, and its surface: on Windows a
+    /// window that is never shown, whose surface has its size.
+    #[cfg(windows)]
+    struct Stage(crate::os::HiddenWindow);
+
+    #[cfg(windows)]
+    impl Stage {
+        fn new(device: &RtDevice, size: (i32, i32)) -> Option<(Stage, vk::SurfaceKHR)> {
+            let window = crate::os::HiddenWindow::new(size);
+            let (entry, instance) = device.instance().raw();
+            let made = khr::win32_surface::Instance::new(entry, instance);
+            // SAFETY: a live window, on rt's live instance, which enabled the extension.
+            let surface = unsafe { made.create_win32_surface(&window.surface_info(), None) };
+            let surface = surface.expect("a surface over the hidden window");
+            let surfaces = khr::surface::Instance::new(entry, instance);
+            let raw = device.rt().raw();
+            let (physical, family) = (raw.physical_device, raw.queue_family_index);
+            // SAFETY: the surface and the physical device are live, of one instance.
+            let presents =
+                unsafe { surfaces.get_physical_device_surface_support(physical, family, surface) };
+            assert_eq!(presents, Ok(true));
+            Some((Stage(window), surface))
+        }
+
+        fn fit(&self, size: (i32, i32)) {
+            self.0.fit(size);
+        }
+    }
+
+    /// What stands for a display's window in a test that resizes it, and its surface: a headless
+    /// surface, which takes any size; `None` where [`headless_surface`] is.
+    #[cfg(not(windows))]
+    struct Stage;
+
+    #[cfg(not(windows))]
+    impl Stage {
+        fn new(device: &RtDevice, _size: (i32, i32)) -> Option<(Stage, vk::SurfaceKHR)> {
+            headless_surface(device).map(|surface| (Stage, surface))
+        }
+
+        fn fit(&self, _size: (i32, i32)) {}
+    }
+
+    /// A window resized at each frame, while the frame before it still renders on the GPU: the new
+    /// size's image is there before that frame has ended, and every frame holds its clear once it
+    /// has. Each frame clears its drawable behind fills of a buffer that take about 50 ms, and is
+    /// presented before they end. On macOS a new size waits for the old frames. On Windows a driver
+    /// may wait for them itself (`crate::swapchain`'s module doc, "Size"), so there the test asks
+    /// for every frame, no refusal and a live device, and only says how often the image was there.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // a measurement of the GPU's work
+    fn a_resize_takes_its_next_image_while_the_old_frame_renders_on_vulkan() {
+        const PRIVATE: u64 = 2 << 4;
+        const FILL: u64 = 64 << 20;
+        const FRAMES: usize = 12;
+        if !crate::os::SHORT_WAITS {
+            eprintln!("skipped: a window of a new size waits for its old frames on this OS");
+            return;
+        }
+        let before = refusals();
+        let platform = RtPlatform::new();
+        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        let sizes = [(64, 48), (80, 40)];
+        let Some((stage, surface)) = Stage::new(&device, sizes[0]) else {
+            return;
+        };
+        // SAFETY: the surface is live, of the device's instance, and the swapchain's alone.
+        let made = unsafe { RtSwapchain::new(&device, surface) };
+        let mut swapchain = made.expect("a swapchain over the surface");
+        let queue = device.new_command_queue().expect("a command queue");
+        let filled = device.new_buffer_of_length(FILL, PRIVATE);
+        let filled = filled.expect("a Private buffer");
+        let fills = |to: &RtObj<RtCommandBuffer>, count: u64| {
+            let mut blit = to.rt().blit_command_encoder().expect("a blit encoder");
+            for n in 0..count {
+                let value = u8::try_from(n % 251).unwrap();
+                (blit.fill_buffer(filled.rt(), 0..FILL, value)).expect("a fill");
+            }
+            blit.end_encoding();
+        };
+        let t0 = std::time::Instant::now();
+        let timed = queue.command_buffer().expect("a command buffer");
+        fills(&timed, 16);
+        assert_eq!(timed.commit(), Ok(()));
+        timed.wait_until_completed();
+        let per_fill = t0.elapsed().as_secs_f64() / 16.0;
+        let count = (0.05 / per_fill.max(1e-6)).clamp(2.0, 4096.0) as u64;
+
+        let mut frames: Vec<(RtObj<RtCommandBuffer>, _, u64)> = Vec::new();
+        let mut behind = 0;
+        for n in 0..FRAMES {
+            let (width, height) = sizes[n % 2];
+            stage.fit((width, height));
+            let (width, height) = (width.unsigned_abs(), height.unsigned_abs());
+            let size = (u64::from(width), u64::from(height));
+            let frame = take(&mut swapchain, size);
+            assert_eq!(swapchain.extent(), Some(size), "frame {n}");
+            if let Some((last, ..)) = frames.last() {
+                behind += usize::from(last.status() != CommandBufferStatus::COMPLETED);
+            }
+            let texture = swapchain.texture(frame).expect("the frame's drawable");
+            let length = size.0 * size.1 * 4;
+            let read = device.new_buffer_of_length(length, 0);
+            let read = read.expect("a Shared buffer");
+            let made = queue.command_buffer().expect("a command buffer");
+            fills(&made, count);
+            let mut pass = rt::RenderPassDescriptor::default();
+            let attachment = &mut pass.color_attachments[0];
+            attachment.texture = Some(texture.rt().clone());
+            attachment.load_action = rt::LoadAction::Clear;
+            attachment.clear_color = rt::ClearColor {
+                red: 1.0,
+                green: 0.0,
+                blue: 0.0,
+                alpha: 1.0,
+            };
+            let clear = made.rt().render_command_encoder(&pass);
+            clear.expect("a clear of the drawable").end_encoding();
+            let mut blit = made.rt().blit_command_encoder().expect("a blit encoder");
+            let copied = blit.copy_from_texture_to_buffer(
+                texture.rt(),
+                rt::TexturePlace::default(),
+                [width, height, 1],
+                read.rt(),
+                rt::BufferLayout {
+                    offset: 0,
+                    bytes_per_row: size.0 * 4,
+                    bytes_per_image: length,
+                },
+            );
+            copied.expect("a copy out of the drawable");
+            blit.end_encoding();
+            assert!(swapchain.encode_ready(frame, &made), "frame {n}");
+            assert_eq!(made.commit(), Ok(()));
+            assert_eq!(swapchain.present(frame, &made), Present::Taken, "frame {n}");
+            frames.push((made, read, length));
+        }
+        for (n, (made, read, length)) in frames.iter().enumerate() {
+            made.wait_until_completed();
+            assert_eq!(made.status(), CommandBufferStatus::COMPLETED, "frame {n}");
+            let at: HostPtr = read.contents();
+            let length = usize::try_from(*length).expect("a small frame");
+            // SAFETY: a live Shared buffer's contents, `length` bytes long.
+            let bytes = unsafe { std::slice::from_raw_parts(at.as_ptr::<u8>(), length) };
+            // `BGRA8Unorm`: opaque red.
+            assert!(bytes.chunks(4).all(|p| p == [0, 0, 255, 255]), "frame {n}");
+        }
+        let images = swapchain.chain.as_ref().map(|c| c.images.len());
+        let fifo = swapchain.mode == vk::PresentModeKHR::FIFO;
+        println!(
+            "resized with the frame before running: {behind} of {} times, {count} fills a frame, \
+             FIFO {fifo}, {images:?} images, present fences {}, a present wait {}",
+            FRAMES - 1,
+            swapchain.has_present_fences(),
+            device.has_present_wait()
+        );
+        // Past `RETIRED` old swapchains a take waits for the oldest's frames, or without present
+        // fences for the queue to idle.
+        let enough = cfg!(windows) || behind >= RETIRED;
+        assert!(enough, "{behind} of {} times", FRAMES - 1);
+        drop(swapchain);
+        assert!(!device.is_lost());
+        assert_eq!(refusals(), before);
+    }
+
+    /// An image whose fence does not signal in time is a retry and stays taken: each draw waits for
+    /// its fence again, the first after it signals presents it, a draw at another size makes the
+    /// swapchain again with the fence settled, and so does the swapchain's end
+    #[test]
+    fn an_image_the_compositor_still_holds_is_kept_for_the_next_draw_on_vulkan() {
+        let before = refusals();
+        let Some((_platform, device, mut swapchain)) = over_headless() else {
+            return;
+        };
+        let size = (64, 48);
+        let index = awaited(&mut swapchain, size).index();
+        for _ in 0..2 {
+            assert!(matches!(swapchain.acquire(size), Acquired::Retry));
+            assert_eq!((swapchain.pending, swapchain.held), (Some(index), None));
+        }
+        signal(&swapchain);
+        let Acquired::Image(frame) = swapchain.acquire(size) else {
+            panic!("the image kept");
+        };
+        assert_eq!((frame.index(), swapchain.pending), (index, None));
+        let made = clear_and_commit(&device, &swapchain, frame);
+        assert_eq!(swapchain.present(frame, &made), Present::Taken);
+
+        let _ = awaited(&mut swapchain, size);
+        signal(&swapchain);
+        let fence = swapchain.fence;
+        let frame = take(&mut swapchain, (80, 40));
+        assert_eq!((swapchain.fence, swapchain.pending), (fence, None));
+        let made = clear_and_commit(&device, &swapchain, frame);
+        assert_eq!(swapchain.present(frame, &made), Present::Taken);
+
+        let _ = awaited(&mut swapchain, (80, 40));
+        signal(&swapchain);
+        drop(swapchain);
+        assert_eq!(refusals(), before);
+    }
+
+    /// A draw's wait for its image in steps goes on while the compositor holds the image, for
+    /// [`WAIT_NS`] in all and no longer with the wait after it, and is over once its fence has
+    /// signalled. Where there is no wait it is over at once
+    #[test]
+    fn a_wait_in_steps_ends_as_the_image_is_there_on_vulkan() {
+        let Some((_platform, device, mut swapchain)) = over_headless() else {
+            return;
+        };
+        let size = (64, 48);
+        let early = awaited(&mut swapchain, size);
+        let index = early.index();
+        assert!(!swapchain.there_soon(&early), "held");
+        signal(&swapchain);
+        assert!(swapchain.there_soon(&early));
+        let Acquired::Image(frame) = swapchain.wait_ready(early) else {
+            panic!("the image waited for");
+        };
+        assert!(swapchain.waiting.is_none());
+        assert!(
+            swapchain.there_soon(&Early::at(index)),
+            "nothing to wait for"
+        );
+        let made = clear_and_commit(&device, &swapchain, frame);
+        assert_eq!(swapchain.present(frame, &made), Present::Taken);
+
+        let early = awaited(&mut swapchain, size);
+        let mut steps = 1;
+        while !swapchain.there_soon(&early) {
+            steps += 1;
+        }
+        assert!((2..=WAIT_NS / TAKE_NS + 1).contains(&steps), "{steps}");
+        let left = swapchain.waiting.as_ref().map(Waiting::left);
+        assert!(left.is_some_and(|left| left <= TAKE_NS), "{left:?}");
+        assert!(matches!(swapchain.wait_ready(early), Acquired::Retry));
+        assert!(swapchain.waiting.is_none(), "the next draw waits anew");
+        signal(&swapchain);
+    }
+
+    /// A swapchain whose surface a call of its answered lost, a present's included, makes no other
+    /// over it: its draws end, for a new surface, though the driver would still make one.
+    #[test]
+    fn a_lost_surface_s_swapchain_ends_its_draws_on_vulkan() {
+        let Some((_platform, _device, mut swapchain)) = over_headless() else {
+            return;
+        };
+        let _ = take(&mut swapchain, (64, 48));
+        let _ = swapchain.refused_by("vkQueuePresentKHR", vk::Result::ERROR_SURFACE_LOST_KHR);
+        let after = swapchain.acquire_deferred((64, 48));
+        assert!(matches!(after, Acquired::Failed), "{after:?}");
     }
 
     /// A Vulkan call of a window's swapchain that answers `VK_ERROR_DEVICE_LOST` (here its
@@ -1959,13 +2785,19 @@ mod tests {
     /// The fake driver's Xlib surface, which its queue family 0 presents to.
     const FAKE_XLIB: u64 = 0x5801;
 
+    /// Its Xlib surface of [`DEEP_WINDOW`], which that family presents to as well.
+    const FAKE_DEEP: u64 = 0x5802;
+
+    /// The X window of a screen of 30 bits, whose surface offers `A2R10G10B10_UNORM_PACK32` alone.
+    const DEEP_WINDOW: std::ffi::c_ulong = 0x40_0030;
+
     /// A driver answering as the user's report's did (an RTX 4060 Laptop GPU beside the Intel GPU
     /// KWin composites on, NVIDIA 620.73.04): yes to Vulkan's per-platform questions, of Wayland
     /// and of Xlib, which name no window; no for a Wayland window's surface and yes for an X11
     /// window's (`vkGetPhysicalDeviceSurfaceSupportKHR`, as vulkaninfo's per-surface lists showed),
-    /// each surface offering `B8G8R8A8_UNORM` in `SRGB_NONLINEAR`. Its `vkGetInstanceProcAddr`,
-    /// answering those commands and no others; it counts the surfaces made and destroyed
-    /// ([`FAKE_SURFACES`]).
+    /// each surface offering `B8G8R8A8_UNORM` in `SRGB_NONLINEAR`, but [`DEEP_WINDOW`]'s, which
+    /// offers what Mesa's of a screen of 30 bits does. Its `vkGetInstanceProcAddr`, answering those
+    /// commands and no others; it counts the surfaces made and destroyed ([`FAKE_SURFACES`]).
     unsafe extern "system" fn refusing_driver(
         _instance: vk::Instance,
         name: *const std::ffi::c_char,
@@ -2007,12 +2839,14 @@ mod tests {
         }
         unsafe extern "system" fn create_xlib(
             _: vk::Instance,
-            _: *const vk::XlibSurfaceCreateInfoKHR<'_>,
+            info: *const vk::XlibSurfaceCreateInfoKHR<'_>,
             _: *const vk::AllocationCallbacks<'_>,
             surface: *mut vk::SurfaceKHR,
         ) -> vk::Result {
+            // SAFETY: the command's create info.
+            let deep = unsafe { (*info).window } == DEEP_WINDOW;
             // SAFETY: the command's out pointer.
-            unsafe { create(FAKE_XLIB, surface) }
+            unsafe { create(if deep { FAKE_DEEP } else { FAKE_XLIB }, surface) }
         }
         unsafe extern "system" fn support(
             _: vk::PhysicalDevice,
@@ -2021,17 +2855,20 @@ mod tests {
             supported: *mut vk::Bool32,
         ) -> vk::Result {
             // SAFETY: the command's out pointer.
-            unsafe { supported.write(vk::Bool32::from(surface.as_raw() == FAKE_XLIB)) };
+            unsafe { supported.write(vk::Bool32::from(surface.as_raw() != FAKE_WAYLAND)) };
             vk::Result::SUCCESS
         }
         unsafe extern "system" fn formats(
             _: vk::PhysicalDevice,
-            _: vk::SurfaceKHR,
+            surface: vk::SurfaceKHR,
             count: *mut u32,
             formats: *mut vk::SurfaceFormatKHR,
         ) -> vk::Result {
             let format = vk::SurfaceFormatKHR {
-                format: FORMAT,
+                format: match surface.as_raw() {
+                    FAKE_DEEP => vk::Format::A2R10G10B10_UNORM_PACK32,
+                    _ => vk::Format::B8G8R8A8_UNORM,
+                },
                 color_space: COLOR_SPACE,
             };
             // SAFETY: the command's out pointers, `formats` of `*count` entries where given.
@@ -2071,8 +2908,9 @@ mod tests {
     /// laptop's NVIDIA GPU under KWin, whose window opened through Wayland on that yes and stayed
     /// empty, its swapchain refused ([`refusing_driver`]). Asked of a window before any display's
     /// window opens, it presents to no Wayland window, saying why as the swapchain does, and to
-    /// X11 windows, so the windows open through X11; each surface the question made is destroyed,
-    /// the refused one too. Fake commands: no GPU
+    /// X11 windows, so the windows open through X11, those of a screen of 30 bits too, whose
+    /// surface offers 10 bits a channel alone; each surface the question made is destroyed, the
+    /// refused one too. Fake commands: no GPU
     #[test]
     fn a_device_whose_queue_family_a_wayland_surface_refuses_presents_to_x11_windows_alone() {
         use ash::vk::Handle as _;
@@ -2102,9 +2940,11 @@ mod tests {
             ))
         );
         assert_eq!(asked(x11), Ok(()));
+        let window = DEEP_WINDOW;
+        assert_eq!(asked(WindowSystem::Xlib { display, window }), Ok(()));
         let counted = FAKE_SURFACES
             .each_ref()
             .map(|n| n.load(std::sync::atomic::Ordering::Relaxed));
-        assert_eq!(counted, [2, 2], "surfaces made, destroyed");
+        assert_eq!(counted, [3, 3], "surfaces made, destroyed");
     }
 }

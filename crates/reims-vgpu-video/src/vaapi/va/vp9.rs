@@ -10,17 +10,25 @@
 //! pool take a stream's frames of one format at every size up to their own,
 //! each frame decoded at its own size into a surface of the pool, so a frame
 //! that changes the stream's size and predicts from frames of the size
-//! before, scaled (8.5.2.3), finds them among the context's surfaces. A frame
+//! before, scaled (8.5.2.3), finds them among the context's surfaces. The
+//! first context is as large as the caller says the stream's frames come
+//! ([`Vp9Decoder::make_room_for`]), so that the larger spatial layers of a
+//! video call's stream find the smallest, its first frame, there too. A frame
 //! larger than the context makes a new one, as large as both on each side,
-//! and a frame of another format one of its own size; the slots keep the
+//! and a frame of another format one of its own; the slots keep the
 //! surfaces of the frames before it.
+//!
+//! On Windows, where VA-API is Mesa's over Direct3D 12, a sample of spatial
+//! layers is refused: that driver leaves an inter frame smaller than the one
+//! before it undecoded and answers success (`docs/video/bugs.md`, U39), and
+//! each such sample but the first starts with one.
 //!
 //! A stream's surfaces must be among those the driver lists for its profile's
 //! decoder (`vaQuerySurfaceAttributes`), or the decoder refuses it. What iHD
 //! 26.3.5 on the Iris Xe of an i9-13900H lists and decodes (**measured**,
-//! potluck job m3-max-77586, 2026-11-27: `vaapi-probe`, and libvpx's streams
+//! potluck job 77586, 2026-11-27: `vaapi-probe`, and libvpx's streams
 //! of each format decoded into each surface of its chroma format, each frame
-//! against vpxdec's; profiles 0 and 2 at 10 bits, m3-max-77387):
+//! against vpxdec's; profiles 0 and 2 at 10 bits, job 77387):
 //!
 //! | profile, chroma, bits | listed surfaces | equal to vpxdec | the driver fails |
 //! |---|---|---|---|
@@ -39,10 +47,10 @@
 //! make 4:2:2 render targets: a 4:2:2 stream's YUY2, Y210 or Y212 surfaces are
 //! not listed, and it is refused. radeonsi (Mesa 26.2.6) on the RX 7900 XTX
 //! lists NV12 and P010 surfaces for profiles 0 and 2, YUV420 and YUV420_10
-//! render targets, and no profile 1 or 3 decoder (potluck job m3-max-77604).
+//! render targets, and no profile 1 or 3 decoder (potluck job 77604).
 
 use super::buffer::{Buffer, render_decode};
-use super::caps::{Context, Entrypoint, Fourcc, Profile};
+use super::caps::{Entrypoint, Fourcc, Profile};
 use super::display::{Display, Error};
 use super::ffi;
 use super::ffi::vp9::{
@@ -50,7 +58,8 @@ use super::ffi::vp9::{
     vp9_pic_fields as pf, vp9_segment_flags as sf,
 };
 use super::frame::Frame;
-use super::surface::{Rect, Surface, SurfaceFormat, SurfacePool, end_context};
+use super::session::{Largest, Session, renew};
+use super::surface::{Rect, Surface, SurfaceFormat};
 use super::wait::{self, Deadline};
 use crate::codec::vp9::header::{FrameHeader, MAX_SEGMENTS};
 use crate::codec::vp9::quant::SegmentParams;
@@ -66,27 +75,23 @@ const SEG_LVL_SKIP: usize = 3;
 ///
 /// Samples are a container's: a frame, or a superframe of frames, whole.
 /// Frames come out as the stream shows them, which is decode order, at most
-/// one a sample a container holds.
+/// one a sample.
 pub struct Vp9Decoder {
     inner: Decoder<VaVp9>,
 }
 
 impl Vp9Decoder {
-    /// The frames a caller is to hold at once, beyond those the decoder's
-    /// eight slots hold: the decoder's pool makes a surface for a frame as it
-    /// needs one, up to a bound past which a decode finds no free surface
-    /// (`Error::OutOfSurfaces`).
-    pub const SPARE_FRAMES: usize = 2;
-
     /// A decoder on `display`. Each frame's profile, bit depth and size are
     /// checked against what the driver decodes as it comes.
     pub fn new(display: &Display) -> Self {
-        Self {
-            inner: Decoder::new(VaVp9 {
-                display: display.clone_ref(),
-                session: None,
-            }),
+        let mut inner = Decoder::new(VaVp9 {
+            display: display.clone_ref(),
+            session: None,
+        });
+        if cfg!(windows) {
+            inner.refuse_layers();
         }
+        Self { inner }
     }
 
     /// Why the driver decodes none of a stream of VP9 `profile` at
@@ -105,13 +110,21 @@ impl Vp9Decoder {
             chroma,
             width,
             height,
+            room: (width, height),
         };
         select_profile(display, &format).map(|_| ())
     }
 
-    /// Decodes one sample, tagged `id`, and returns the frames it shows. The
-    /// decode may still be running on the GPU: a frame's readback waits for
-    /// it.
+    /// Has its context made for frames of `size`, the size the stream's
+    /// session gives it, where a first frame is smaller
+    /// ([`Decoder::make_room_for`]).
+    pub fn make_room_for(&mut self, size: (u32, u32)) {
+        self.inner.make_room_for(size);
+    }
+
+    /// Decodes one sample, tagged `id`, and returns the last frame it
+    /// shows, if any: of a sample of spatial layers, the largest. The decode
+    /// may still be running on the GPU: a frame's readback waits for it.
     pub fn decode(&mut self, sample: &[u8], id: u64) -> Result<Vec<Frame>, Error> {
         // One deadline for the call's driver calls and its frames' read
         // backs (`super::wait`).
@@ -121,12 +134,6 @@ impl Vp9Decoder {
             .into_iter()
             .map(|output| frame_from_output(output, &deadline))
             .collect())
-    }
-
-    /// Forgets every slot, as for a seek: the next frame decodes only if it
-    /// is a key frame.
-    pub fn reset(&mut self) {
-        self.inner.reset();
     }
 
     /// The VA profile the decoder runs, once it has decoded a frame.
@@ -168,27 +175,6 @@ fn frame_from_output(output: Output<Surface>, deadline: &Deadline) -> Frame {
 struct VaVp9 {
     display: Display,
     session: Option<Session>,
-}
-
-/// What one format's frames are decoded with.
-struct Session {
-    profile: Profile,
-    /// The surfaces' format, and the size the context and its surfaces were
-    /// made at, the largest frame it takes.
-    surfaces: SurfaceFormat,
-    size: (u32, u32),
-    /// Destroyed first, before the surfaces it renders into: it holds its
-    /// config.
-    context: Option<Context>,
-    pool: SurfacePool,
-}
-
-impl Drop for Session {
-    fn drop(&mut self) {
-        // The context goes first. The pool may outlive it: the slots and
-        // the frames the caller holds keep their surfaces.
-        end_context(self.context.take(), [&self.pool]);
-    }
 }
 
 impl VaVp9 {
@@ -250,26 +236,7 @@ pub fn vp9_decoder(profile: u8, chroma: Chroma, bits: u8) -> Option<(Profile, u3
 fn select_profile(display: &Display, format: &Format) -> Result<Profile, Error> {
     let (profile, surfaces) = profile_for(format)?;
     let name = profile.name().unwrap_or("VP9");
-    if !display.supports(profile, Entrypoint::VLD) {
-        return Err(Error::Unsupported(format!(
-            "{name}: the driver has no decoder"
-        )));
-    }
-    let limits = display.config_attributes(
-        profile,
-        Entrypoint::VLD,
-        &[
-            ffi::VAConfigAttribRTFormat,
-            ffi::VAConfigAttribMaxPictureWidth,
-            ffi::VAConfigAttribMaxPictureHeight,
-        ],
-    )?;
-    if limits[0].is_some_and(|f| f & surfaces.rt_format() == 0) {
-        return Err(Error::Unsupported(format!(
-            "{name}: no {} render targets",
-            surfaces.name()
-        )));
-    }
+    let largest = Largest::of(display, profile, name, surfaces)?;
     // iHD's profile 1 and 3 decoders make 4:2:2 render targets, but list no 4:2:2 surfaces,
     // and fail a 4:2:2 frame's decode into any surface (module doc).
     let listed = display.surface_capabilities(profile, Entrypoint::VLD)?;
@@ -279,14 +246,7 @@ fn select_profile(display: &Display, format: &Format) -> Result<Profile, Error> 
             surfaces.name()
         )));
     }
-    let (width, height) = (format.width, format.height);
-    if limits[1].is_some_and(|max| width > max) || limits[2].is_some_and(|max| height > max) {
-        return Err(Error::Unsupported(format!(
-            "{name} at {width}x{height}: the driver's maximum is {}x{}",
-            limits[1].unwrap_or(0),
-            limits[2].unwrap_or(0)
-        )));
-    }
+    largest.takes(name, (format.width, format.height))?;
     Ok(profile)
 }
 
@@ -307,7 +267,7 @@ impl Accelerator for VaVp9 {
     type Error = Error;
 
     /// The context there is takes the format where it is of its profile and
-    /// surfaces and as large on each side ([`next_size`]).
+    /// surfaces and as large on each side as its room ([`next_size`]).
     fn configure(&mut self, format: &Format) -> Result<(), Error> {
         let chosen = select_profile(&self.display, format)
             .and_then(|profile| Ok((profile, profile_for(format)?.1)));
@@ -319,34 +279,26 @@ impl Accelerator for VaVp9 {
             }
         };
         let made = (self.session.as_ref())
-            .filter(|s| (s.profile, s.surfaces) == (profile, surfaces))
+            .filter(|s| (s.profile, s.format) == (profile, surfaces))
             .map(|s| s.size);
-        let Some(size) = next_size(made, (format.width, format.height)) else {
+        let Some(size) = next_size(made, format.room) else {
             return Ok(());
         };
         self.session = None;
-        let mut attribs = [ffi::VAConfigAttrib {
-            type_: ffi::VAConfigAttribRTFormat,
-            value: surfaces.rt_format(),
-        }];
         // Eight slots and the frame being decoded.
         let references = 8;
-        let (context, pool) = Context::new_decoder(
+        self.session = Some(Session::new(
             &self.display,
             profile,
-            &mut attribs,
             (surfaces, surfaces.bit_depth()),
             size,
             references,
-        )?;
-        self.session = Some(Session {
-            profile,
-            surfaces,
-            size,
-            context: Some(context),
-            pool,
-        });
+        )?);
         Ok(())
+    }
+
+    fn renew(&mut self) -> bool {
+        renew(&mut self.session)
     }
 
     fn new_picture(&mut self) -> Result<Surface, Error> {
@@ -359,10 +311,7 @@ impl Accelerator for VaVp9 {
         params: &FrameParams<'_, Surface>,
     ) -> Result<(), Error> {
         let session = self.session()?;
-        let decoding = session
-            .context
-            .as_ref()
-            .ok_or_else(|| Error::Unsupported("decoding without a context".into()))?;
+        let decoding = session.context()?;
         let context = decoding.id;
         let display = &self.display;
         let picture_parameters = picture_parameters(params)?;

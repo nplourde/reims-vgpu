@@ -21,6 +21,7 @@
 #include <stdint.h>
 
 #include "RgfxRegionMapping.hpp"
+#include "RgfxReleaseTable.hpp"
 
 // The most blocks the kext's table hands out at once.
 constexpr uint32_t kRgfxMaxBlocks = 16384;
@@ -30,8 +31,8 @@ constexpr uint32_t kRgfxMaxBlocks = 16384;
 // five apps opened, so the bytes hold a WindowServer started again with a fifth to spare. Its
 // blocks came to 110 to 366 there, and to 1358 with some 70 processes open; the entries hold
 // three times that. Its blocks then held 169.7 MiB, most of it its no-copy buffers' copies and its
-// Managed textures' CPU copies, which lie in its own pages now (the bundle's RgfxSlabs.hpp), as
-// its Managed buffers' do.
+// Managed textures' CPU copies, which lie in the Shared pool now (the bundle's RgfxSlabs.hpp),
+// as its Managed buffers' do.
 constexpr uint64_t kRgfxWindowServerReserveBytes = 160ull << 20;
 constexpr uint32_t kRgfxWindowServerReserveEntries = 4096;
 
@@ -411,16 +412,26 @@ inline RgfxBlockResult rgfxBlockFree(RgfxBlockTable &t, const void *owner, uint6
 	return kRgfxBlockOk;
 }
 
-// The first freed block with no BLOCK_UNSHARE still to post, now releasing: its release is the
-// caller's to post. False where none is.
-inline bool rgfxBlockNextRelease(RgfxBlockTable &t, RgfxBlock *block)
+// The first freed block with no BLOCK_UNSHARE still to post, and, where `shares` is given, of a
+// context that may take one more of the releases in flight (rgfxReleaseMayTake), now releasing:
+// its release is the caller's to post. False where none is. `shares` has no default: the kext's
+// worker without them would let one process's releases fill the table and hold every other's.
+inline bool rgfxBlockNextRelease(RgfxBlockTable &t, RgfxBlock *block,
+                                 const RgfxReleaseShares *shares)
 {
+	// The block passed over last, whose context's next blocks are passed over uncounted.
+	const RgfxBlock *over = nullptr;
 	for (uint32_t i = 0; i < t.count; i++) {
-		if (t.blocks[i].state == kRgfxBlockFreed && !t.blocks[i].unshares) {
-			t.blocks[i].state = kRgfxBlockReleasing;
-			*block = t.blocks[i];
-			return true;
+		RgfxBlock &b = t.blocks[i];
+		if (b.state != kRgfxBlockFreed || b.unshares || (over && over->context == b.context))
+			continue;
+		if (shares && !rgfxReleaseMayTake(*shares, b.context)) {
+			over = &b;
+			continue;
 		}
+		b.state = kRgfxBlockReleasing;
+		*block = b;
+		return true;
 	}
 	return false;
 }

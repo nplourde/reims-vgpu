@@ -4,6 +4,7 @@
 // thread on the bundle path. Everything else calls the original unchanged.
 
 #include <libkern/libkern.h>
+#include <libkern/version.h>
 #include <sys/vnode.h>
 
 #include "RgfxGate.hpp"
@@ -48,10 +49,6 @@ static const char kGpuBundlesDir[] = "/Library/GPUBundles";
 // take both.
 static const char kPlaceDir[] =
     "/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/ai.aneesiqbal.reims-graphics";
-// The place earlier builds put the tree in. The pass moves a tree placed there back and removes the
-// directory (RgfxGateInstall.cpp, leaveOldPlace); both take it too, so those writes are admitted and
-// a tree that could not move back still loads there.
-static const char kOldPlaceDir[] = "/System/Library/Caches/ai.aneesiqbal.reims-graphics";
 #if defined(__arm64e__)
 // The same directory as a vnode's path names it in arm64's BaseSystem, where /Library is a
 // symbolic link to the temporary Data volume's Library, not a firmlink (rgfx_pass.h).
@@ -72,9 +69,9 @@ extern "C" int vn_getpath(struct vnode *vp, char *pathbuf, int *len);
 
 // True when vp's path is under /Library/GPUBundles (on arm64 also under its
 // BaseSystem's form of that path, kGpuBundlesDataDir) or under the bundle's
-// place, this build's or the earlier one's. Used to pin both the install writes
-// and the signature-trust exemption to the installed bundle's own directories,
-// so neither is granted anywhere else on the system.
+// place. Used to pin both the install writes and the signature-trust exemption
+// to the installed bundle's own directories, so neither is granted anywhere
+// else on the system.
 static bool vnodeUnderBundles(vnode_t vp) {
 	if (vp == nullptr)
 		return false;
@@ -82,7 +79,7 @@ static bool vnodeUnderBundles(vnode_t vp) {
 	int len = (int)sizeof(path);
 	if (vn_getpath(vp, path, &len) != 0)
 		return false;
-	if (rgfx_path_under(path, kPlaceDir) || rgfx_path_under(path, kOldPlaceDir))
+	if (rgfx_path_under(path, kPlaceDir))
 		return true;
 #if defined(__arm64e__)
 	return rgfx_path_under(path, kGpuBundlesDir) || rgfx_path_under(path, kGpuBundlesDataDir);
@@ -216,10 +213,12 @@ static int wrapVSig(vnode_t vp, void *label, cpu_type_t cpu_type, void *cs_blob,
 	int r = reinterpret_cast<MpoVnodeCheckSignature *>(orgVSig)(
 	    vp, label, cpu_type, cs_blob, cs_flags, signer_type, flags, platform, fatal_failure_desc,
 	    fatal_failure_desc_len);
-	if (r == 0)
+	const bool asks = rgfx_dyld_asks_platform(version_major, version_minor);
+	if (r == 0 && !asks)
 		return 0; // already trusted; leave everything to the real policies
 	const uint8_t *cd = (gCsblobGetCdhash && cs_blob) ? gCsblobGetCdhash(cs_blob) : nullptr;
-	// Our bundle's own ad-hoc signature is trusted, nothing more. arm64's BaseSystem allows
+	// Our bundle's own ad-hoc signature is trusted, and before macOS 14.4 marked a
+	// platform binary's, for dyld (rgfx_vsig_flags); nothing more. arm64's BaseSystem allows
 	// only platform binaries and makes its refusal fatal; admitting our bundle there drops the
 	// fatal description, whose buffer (1024 bytes on 26.6.2) is left allocated, not freed: the
 	// heap it comes from is AMFI's choice, which no header states, and a free into the wrong
@@ -232,6 +231,8 @@ static int wrapVSig(vnode_t vp, void *label, cpu_type_t cpu_type, void *cs_blob,
 	if (dropped)
 		graft_client_log(kClientID, "the bundle admitted past a fatal signature refusal "
 		                            "(the BaseSystem's platform-binary rule)");
+	if (cs_flags != nullptr)
+		*cs_flags = rgfx_vsig_flags(*cs_flags, r, ours, asks);
 	return r;
 }
 

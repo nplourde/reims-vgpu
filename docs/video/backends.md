@@ -3,11 +3,12 @@
 The reims-graphics device's video runs on one of the host's arms: NVDEC or VA-API on Linux and
 Windows, and VideoToolbox's hardware decoders and encoders on a Mac host
 ([devices.md](devices.md), "Which hardware"). This file is how they are put together: the
-crate, the traits between them, and how each is tested.
+crate, the traits between them, and how each is tested. Every point where one API writes a picture
+and another reads it is in [hand-overs.md](hand-overs.md).
 
 ## The crate
 
-`crates/reims-vgpu-video` holds the video code, in six modules:
+`crates/reims-vgpu-video` holds the video code, in seven modules:
 
 | module | what it is |
 |---|---|
@@ -15,7 +16,8 @@ crate, the traits between them, and how each is tested.
 | `codec` (`src/codec.rs`) | The codecs above the hardware, in plain Rust: H.264's and HEVC's syntax, order counts and DPB over an `Accelerator` that decodes the slice data, AV1's OBUs, headers, tile groups and reference slots over one that decodes the tile data, VP9's superframes, frame headers and reference slots over one that decodes a frame's compressed header and tiles, and the encoders' portable half: settings, GOP, parameter sets, slice headers and configuration records |
 | `vaapi` (`src/vaapi.rs`, Linux and Windows) | VA-API through libva, loaded at run time: the decoders and encoders on the codec module, the import check and zero copy ([vaapi.md](vaapi.md)) |
 | `nvidia` (`src/nvidia.rs`, Linux and Windows) | NVDEC and NVENC over the CUDA driver API, loaded at run time: the decoder of whole access units and the encoder ([nvidia.md](nvidia.md)) |
-| `videotoolbox` (`src/videotoolbox.rs`, macOS) | VideoToolbox's hardware decoders and encoders on a Mac host, through hand-written bindings of VideoToolbox's, CoreMedia's, CoreVideo's, IOSurface's and CoreFoundation's C API: a session of an H.264 or HEVC stream that lands its pictures in IOSurfaces of VideoToolbox's pool laid out as the guest's buffer attributes ask, and the probe of what the host's hardware decodes (`hardware_offers`); a compression session of an H.264 or HEVC stream made with the properties the guest set, fed pixel buffers of its own pool, and the probe of what the host's hardware encodes (`encoder_offers`) |
+| `mediafoundation` (`src/mediafoundation.rs`, Windows) | The H.264 encoder a GPU's driver gives Windows through Media Foundation, loaded at run time, and the trial that finds whether it does what a guest asks ([devices.md](devices.md), "H.264 through Media Foundation") |
+| `videotoolbox` (`src/videotoolbox.rs`, macOS) | VideoToolbox's hardware decoders and encoders on a Mac host, through hand-written bindings of VideoToolbox's, CoreMedia's, CoreVideo's, IOSurface's and CoreFoundation's C API: a session of an H.264, HEVC, VP9 or AV1 stream that lands its pictures in IOSurfaces of VideoToolbox's pool laid out as the guest's buffer attributes ask, and the probe of what the host's hardware decodes (`hardware_offers`); a compression session of an H.264 or HEVC stream made with the properties the guest set, fed pixel buffers of its own pool, and the probe of what the host's hardware encodes (`encoder_offers`) |
 | `paravirt` (`src/paravirt.rs`) | VideoToolbox's paravirtual protocol, the host's side: the `vtpv` messages an arm64 guest's VideoToolbox sends through the device's `VT_MESSAGE` (the host lists an x86-64 guest no decoder or encoder: [devices.md](devices.md), "VideoToolbox's paravirtual path on x86-64 guests"), the decoder list and capabilities answered from the arm's decoders, the decoder sessions, each on a thread of its own over a backend that lands its pictures in the buffers the guest lends, and the encoder sessions, over a backend that encodes the source frames the guest lends (on VA-API, written by the GPU from a buffer over their pages into an input of the encoder's, memory of the runtime device's that the encoder's display imports, on NVENC into memory CUDA imported, which NVENC registers as input, on a Mac host into a pixel buffer of VideoToolbox's pool, else read through the host's view of the pages and uploaded or copied), whose samples the session emits ([design.md](../graphics-kext/design.md), "Decided", 17) |
 
 Its subcrate `crates/reims-vgpu-video/conformance` (`reims-vgpu-video-conformance`) is the test
@@ -29,13 +31,14 @@ reims-vgpu's `graphics` module holds the arms themselves: `graphics/nvidia.rs`,
 ## The traits
 
 - **`GraphicsVideo`** (`graphics/decode/video.rs`) is an arm as the device sees it: its caps,
-  the layout each entry lands in place at, its sessions, and whether it lands pictures in
-  device caches by importing their memory (`lands_in_device_caches`, `imports_device_caches`).
-- **`GraphicsVideoSession`** is one session: its shared event, its codec, and a decode
-  (`VideoDecode`: the op's access unit and parameter sets, and the output's two planes, each in
-  pages or in a device cache) or an encode (`VideoEncode`: the op's settings, the source's two
-  planes, and the buffers its access unit and result go in), each of which answers the event's
-  value it signals.
+  its sessions, and how its pictures reach the device's caches: by its own GPU work through an
+  import of their memory (`imports_device_caches`), or by its hardware through a dma-buf
+  (`writes_into_device_caches`).
+- **`GraphicsVideoSession`** is one session: its shared event, its codec, a decode op's
+  parameter sets, an encode op's settings, and a decode (`VideoDecode`: the op's access unit, and
+  the output's two planes, each in pages or in a device cache) or an encode (`VideoEncode`: the
+  source's two planes, and the buffers its access unit and result go in), each of which answers the
+  event's value it signals.
 - **`HostVideoSession`** (`graphics/video_host.rs`) is both arms' session, as no runtime queue
   carries their work. The arm gives a `HostDecoder`, which starts the
   hardware's work, and a `HostPicture` for each picture, which writes it into its output. The
@@ -44,19 +47,46 @@ reims-vgpu's `graphics` module holds the arms themselves: `graphics/nvidia.rs`,
   device cache on a runtime queue, and signals each decode's value once its picture is there. It holds no
   more pictures unlanded than the decoder spares (`HostDecoder::most_unlanded`).
 - **`HostEncodeSession`** (`graphics/video_host/encode.rs`) is both arms' encode session. The
-  arm gives a `HostEncoder`, which checks the settings and takes each frame, and a
-  `HostEncodedFrame` for each, which encodes it from the source's host bytes into the
-  bitstream buffer. The session finishes the frames in order on a thread of its own
-  (`reims-vgpu.graphics-video-encode`), stages a source plane in a device cache in host bytes
-  first, writes each frame's result, and signals its encode's value.
+  arm gives a `HostEncoder`, which encodes a frame from the source's planes into the bitstream
+  buffer, and its `EncodeChecks`, which the thread that takes the command buffer asks what the
+  hardware takes of an encode's settings. A thread of the session's own
+  (`reims-vgpu.graphics-video-encode`) has the encoder and encodes the frames in order. It
+  stages a source plane in a device cache in host bytes where the encoder asks for them, writes
+  each frame's result, and signals its encode's value.
 
 ## Picking an arm
 
 `graphics_video` (`graphics/video_choice.rs`) asks each arm in turn for the runtime device:
 NVIDIA's (NVDEC and NVENC), then VA-API. Each that declines says why in one line at info, and costs no more than
-asking: a GPU that is not NVIDIA's loads no CUDA. Both are built on Linux and Windows. On macOS
+asking: a GPU that is not NVIDIA's loads no CUDA. Both are built on Linux and Windows. On Windows
+the VA-API arm holds Media Foundation's encoder too (`graphics/media_foundation.rs`). On macOS
 the one arm is VideoToolbox's, which declines where the host's hardware decodes none of the
 streams it would list; its encoders are those its hardware encodes a profile of.
+
+## Vulkan Video's encoders on Windows
+
+No arm encodes through Vulkan Video. A contributor wrote an encoder of H.264 High and HEVC Main on
+it and ran it on a Radeon 780M under Windows (driver 0x80018b, Vulkan 1.4.349). What follows is
+**measured** by them there, December 2026, and not repeated here, where no AMD GPU runs Windows. It is
+kept for whichever encoder of HEVC Windows gets next.
+
+- **The driver lists HEVC Main and refuses Main 10**, where Mesa's driver lists both on the same
+  GPU on Linux ([vaapi.md](vaapi.md), "The AMD drivers").
+- **A picture is coded in slice segments, and each needs its own entry**
+  (`VkVideoEncodeH265NaluSliceSegmentInfoKHR`), `maxSliceSegmentCount` of them over blocks of 64x64.
+  Given one entry, the driver writes the first segment's blocks alone, and a decoder conceals the
+  rest with no error.
+- **The SPS has to set `sample_adaptive_offset_enabled_flag`**: the driver's slice headers carry
+  the two SAO flags that it makes room for. Without it a decoder reads every field after them
+  shifted.
+- **`max_transform_hierarchy_depth_inter` and `_intra` have to be 1**: the driver codes a residual
+  quadtree. At 0 a decoder reads a flat grey picture, with no error.
+- **The parameter sets are the caller's to write**, a VPS before the SPS and PPS:
+  `vkGetEncodedVideoSessionParametersKHR` answered zero bytes. A session takes its own codec's
+  `pStdHeaderVersion`.
+- With these, one 1920x1080 picture decoded to its source at a mean error of 0.20 and 2 at most.
+- **Two slots of the decoded picture buffer** ended the process, so every picture was an IDR
+  picture ([bugs.md](bugs.md), U42).
 
 ## Tests
 
@@ -66,9 +96,7 @@ streams it would list; its encoders are those its hardware encodes a profile of.
   `cargo nextest run -p reims-vgpu-video --run-ignored only -E 'test(/^vaapi::/)'` (a VA-API
   host) and `cargo nextest run -p reims-vgpu-video --run-ignored only -E 'test(/^nvidia::/)'`
   (an NVIDIA host) run them: the bindings' layouts against the installed headers, and the
-  hardware's own answers. The probes, which print what they measure over inputs a checkout
-  does not hold and check nothing else, are ignored tests outside both sets (`src/probes.rs`),
-  run by hand.
+  hardware's own answers.
 - **AV1's streams are committed.** `src/codec/av1/tests/streams` holds eleven small streams of
   ours (128 KiB with their references: aomenc 3.15.3, SVT-AV1 4.2.0 and rav1e 0.8.1 from ffmpeg's synthetic sources;
   tiles in several tile groups, film grain, superres, screen content, an odd size with frame ids,
@@ -117,15 +145,15 @@ ignored hardware tests ([nvidia.md](nvidia.md)).
 
 `crates/reims-vgpu-video/tools/vt-check.sh [--make] [stream name]...`, on a Mac: the streams of
 h264-check.sh and hevc-check.sh of each profile, chroma format and depth the VideoToolbox arm
-offers, written with their encoder options, each decoded by a session that requires the hardware
-decoder (`videotoolbox::decoder`'s ignored test) into the format the guest's decoder asks for
-it, against ffmpeg's MD5s, or x265's reconstruction where ffmpeg's decode differs, as a set of
+offers, written with their encoder options, and VP9 streams of ffmpeg's libvpx, each decoded by a
+session that requires the hardware decoder (`videotoolbox::decoder`'s ignored test) into the
+format the guest's decoder asks for it, against ffmpeg's MD5s, or x265's reconstruction where ffmpeg's decode differs, as a set of
 frames, the session landing them in decode order. `--make` writes the streams and their
 references alone, in a job that holds no GPU; the decodes run in a job holding it. On the M3
-Max all 24 streams matched (potluck jobs m3-max-80026 and m3-max-80028). reims-vgpu's
+Max all 28 streams matched (potluck job 116622). reims-vgpu's
 `graphics::videotoolbox` ignored test then lands a stream's pictures through the arm into a lent
 surface's pages, against VideoToolbox's own read back of each picture
-(m3-max-80012).
+(job 80012).
 
 `crates/reims-vgpu-video/tools/selfcheck.sh`: the self-checking stream, for a decode or a screen
 recording that no reference decode can be laid beside. Each picture carries its own frame number,
@@ -138,7 +166,7 @@ host's ffmpeg: H.264 High, HEVC Main and Main 10, VP9 and AV1, each whose encode
 1920x1080, 30 fps and 40 s by default, each tagged BT.709 at limited range. `selfcheck.sh judge` decodes a file with ffmpeg in
 software and judges each frame from its pixels: repeated, out of order, torn (its bands
 disagree), wrong (its cells are not its number's picture's: a stale reference, swapped chroma),
-green or partly green (a picture of zeros, as `rec-judge.py` measures it), unreadable, and the
+green or partly green (a picture of zeros), unreadable, and the
 runs of numbers no frame showed (dropped). A decode is judged as a file, every frame once in
 order; a recording with `--recording`, the picture in its `--crop` region, where a picture held
 over several frames, and the frames before and after the stream, are no fault. `selfcheck.sh
@@ -156,7 +184,7 @@ on a second session's samples, of the same sizes and, past the first, the same b
 `graphics::videotoolbox`'s ignored
 `frames_in_the_lent_pages_encode_as_written_and_decode_back` does the same through the arm, from
 a lent surface's pages by the GPU's copy at two pitches and by the CPU's. Each runs on a Mac,
-holding its GPU (m3-max-85262).
+holding its GPU (job 85262).
 
 x264, x265, kvazaar and ffmpeg are test oracles alone: they write the test streams and the
 reference MD5s under `build/`, and nothing they write is committed. VP9 has no such suite: the
@@ -164,7 +192,8 @@ codec module's VP9 tests carry streams of their own, committed (`src/codec/vp9/t
 ffmpeg's `testsrc2` encoded by libvpx at 640x360, profile 0 and profile 2, 60 and 56 KB; and at
 352x288, 20 frames in two passes, each with two superframes, profile 2 at 12 bits, profile 1 at
 4:2:2 and 4:4:4, and profile 3 at 4:2:2 and 4:4:4 at 10 and 12 bits, 385 KB in all; and at
-352x288, 30 frames in one pass whose inter frames change the stream's size four times, 44 KB), with
+352x288, 30 frames in one pass whose inter frames change the stream's size four times, 44 KB; and
+at 640x360, 20 samples of three spatial layers each, 56 KB), with
 vpxdec's MD5 of each frame, which ffmpeg's own VP9 decoder matched frame for frame; each arm's
 ignored VP9 tests decode them against those MD5s ([vaapi.md](vaapi.md), "The VP9 decoder";
 [nvidia.md](nvidia.md), "Tests"). Each script runs in a potluck

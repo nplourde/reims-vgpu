@@ -13,22 +13,25 @@
 use crate::os::FileExt;
 use crate::paths;
 use crate::reims_util::size;
+use crate::work::Paced;
 use anyhow::{Context, Result};
+use reims_restore::sys::{APART, UNSUPPORTED, clone, create, synced};
 use std::fs::File;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
-use unix::{APART, UNSUPPORTED, clone, create, data_ranges, file_system};
+use unix::{data_ranges, file_system};
 
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-use windows::{APART, UNSUPPORTED, clone, create, data_ranges, file_system};
+pub use reims_restore::sys::{open_to_punch, plain_beside_holes, punch};
+#[cfg(windows)]
+use windows::{data_ranges, file_system};
 
 /// A full copy of more data than this says so first, and then how far it is: at an NVMe drive's
 /// 2 GB/s, a gigabyte takes half a second. An OpenCore image or OVMF, a few megabytes, copies
@@ -44,53 +47,112 @@ pub fn file_system_of(dir: &Path) -> Option<String> {
 
 /// Copies `src` to `dst`, a file that does not exist yet, with `src`'s permissions: a reflink or
 /// clone where the file system makes one, else a full copy, which `progress` hears of first where
-/// it is long, with its size and why it is no reflink, and then how far it is.
+/// it is long, with its size and why it is no reflink, and then how far it is. A full copy is
+/// refused before it writes anything where `dst`'s file system has less room than `src` has data,
+/// and one that fails leaves no `dst`. Either is on the disk once made: a record written after it
+/// and synced is not kept by a power cut that loses the copy's bytes, which ext4 and XFS else
+/// write up to half a minute later.
 pub fn file(src: &Path, dst: &Path, progress: &mut dyn FnMut(&str)) -> Result<()> {
-    copy(src, dst, LONG, progress)
+    image(src, dst, progress, &AtomicBool::new(false))
 }
 
-/// [`file()`], where a full copy of more than `long` bytes of data is told.
-fn copy(src: &Path, dst: &Path, long: u64, progress: &mut dyn FnMut(&str)) -> Result<()> {
-    copy_with(src, dst, long, &clone, progress)
+/// [`file()`], for a disk's image, whose full copy can take minutes: it stops once `cancel` is
+/// set, and leaves no `dst` then.
+pub fn image(
+    src: &Path,
+    dst: &Path,
+    progress: &mut dyn FnMut(&str),
+    cancel: &AtomicBool,
+) -> Result<()> {
+    copy(src, dst, LONG, progress, cancel)
 }
 
-/// [`copy`], making the reflink or clone with `clone`. Any refusal of it falls back to the full
-/// copy, whatever its error: the error only says why in what the copy tells.
+/// What a full copy of a file named `name`, with `bytes` of data, says before it starts: `why` it
+/// is no reflink.
+pub fn in_full(name: &str, bytes: u64, why: &str) -> String {
+    format!(
+        "copying {name} in full, {} of data, not as a reflink: {why}",
+        size(bytes)
+    )
+}
+
+/// [`image`], where a full copy of more than `long` bytes of data is told.
+fn copy(
+    src: &Path,
+    dst: &Path,
+    long: u64,
+    progress: &mut dyn FnMut(&str),
+    cancel: &AtomicBool,
+) -> Result<()> {
+    #[cfg(test)]
+    let clone = |src: &Path, dst: &Path| {
+        if IN_FULL.with(std::cell::Cell::get) {
+            return Err(io::Error::from_raw_os_error(UNSUPPORTED[0]));
+        }
+        clone(src, dst)
+    };
+    let free = &reims_restore::pipeline::free_space;
+    copy_with(src, dst, long, &clone, free, progress, cancel)
+}
+
+/// [`copy`], making the reflink or clone with `clone` and reading the free space with `free`. Any
+/// refusal of a reflink falls back to the full copy, whatever its error: the error only says why
+/// in what the copy tells.
 fn copy_with(
     src: &Path,
     dst: &Path,
     long: u64,
     clone: &dyn Fn(&Path, &Path) -> io::Result<()>,
+    free: &dyn Fn(&Path) -> Result<u64>,
     progress: &mut dyn FnMut(&str),
+    cancel: &AtomicBool,
 ) -> Result<()> {
-    let fail = || format!("could not copy {} to {}", src.display(), dst.display());
     let refused = match clone(src, dst) {
         Ok(()) => return Ok(()),
         Err(e) => e,
     };
-    let from = File::open(src).with_context(fail)?;
-    let len = from.metadata().with_context(fail)?.len();
-    let (to, sparse) = create(&from, dst).with_context(fail)?;
-    let ranges = data_ranges(&from, len);
-    let total: u64 = ranges.iter().map(|(a, b)| b - a).sum();
-    if total <= long {
-        return full(&from, &to, &ranges, len, &mut |_| {}, None).with_context(fail);
+    let _ = std::fs::remove_file(dst);
+    let dir = dst.parent().unwrap_or(dst);
+    let (need, free) = (data_bytes(src)?, free(dir)?);
+    if need > free {
+        anyhow::bail!(
+            "not enough space to copy {}: it holds {} of data, and {} has {} free",
+            paths::file_name(src),
+            size(need),
+            paths::tilde(dir),
+            size(free)
+        );
     }
     let why = Why::of(&refused, src, dst);
-    progress(&format!(
-        "copying {} in full, {}, not as a reflink: {}",
-        name_of(src),
-        size(total),
-        why.note(src, dst)
-    ));
-    if !sparse {
-        progress(&no_holes(dst, len));
+    if need <= long {
+        return full_copy(src, dst, &why.short(), &mut |_| {}, cancel);
     }
-    full_told(&from, &to, &ranges, len, &why.short(), src, progress, None).with_context(fail)
+    progress(&in_full(&paths::file_name(src), need, &why.note(src, dst)));
+    full_copy(src, dst, &why.short(), progress, cancel)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Whether [`without_reflinks`] runs on this thread.
+    static IN_FULL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with every [`file()`] on this thread a full copy, as on ext4: what it gives, and what
+/// it wrote to the disk ([`syncs::watch`]).
+///
+/// [`syncs::watch`]: reims_restore::sys::syncs::watch
+#[cfg(test)]
+pub(crate) fn without_reflinks<T>(
+    f: impl FnOnce() -> T,
+) -> (T, Vec<reims_restore::sys::syncs::Synced>) {
+    IN_FULL.with(|full| full.set(true));
+    let out = reims_restore::sys::syncs::watch(f);
+    IN_FULL.with(|full| full.set(false));
+    out
 }
 
 /// What a long full copy to `dst`, `len` bytes long, says where its file system keeps no sparse
-/// files ([`sparse_or_plain`]): the copy takes its whole length there.
+/// files ([`create`]): the copy takes its whole length there.
 fn no_holes(dst: &Path, len: u64) -> String {
     let dir = dst.parent().unwrap_or(dst);
     let fs = file_system(dir).unwrap_or_else(|| "its file system".into());
@@ -98,74 +160,6 @@ fn no_holes(dst: &Path, len: u64) -> String {
         "{fs}, which {} is on, keeps no sparse files: the copy takes its whole length there, {}",
         paths::tilde(dir),
         size(len)
-    )
-}
-
-/// Whether a new file asked to be sparse is, from the ask's answer, `asked`: yes where it took.
-/// Where it was refused, no where `keeps` says the file's volume keeps no sparse files, whose
-/// files are plain, as Windows' exFAT and FAT32 are: the copy goes on with a plain file, which
-/// takes its whole length. The refusal otherwise, and where `keeps` can't tell. Decided by the
-/// answers alone, never by the file system's name.
-#[cfg_attr(
-    all(not(windows), not(test)),
-    expect(dead_code, reason = "only Windows asks for a sparse file")
-)]
-fn sparse_or_plain(
-    asked: io::Result<()>,
-    keeps: impl FnOnce() -> io::Result<bool>,
-) -> io::Result<bool> {
-    match asked {
-        Ok(()) => Ok(true),
-        Err(e) => match keeps() {
-            Ok(false) => Ok(false),
-            _ => Err(e),
-        },
-    }
-}
-
-/// The file name of `p`, for what a copy says.
-fn name_of(p: &Path) -> String {
-    p.file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default()
-}
-
-/// [`full`], telling `progress` each whole percent of the data copied, at most once a second but
-/// for the first and the last, with `short`, why it is no reflink.
-#[allow(clippy::too_many_arguments)]
-fn full_told(
-    from: &File,
-    to: &File,
-    ranges: &[(u64, u64)],
-    len: u64,
-    short: &str,
-    src: &Path,
-    progress: &mut dyn FnMut(&str),
-    cancel: Option<&AtomicBool>,
-) -> io::Result<()> {
-    let total: u64 = ranges.iter().map(|(a, b)| b - a).sum();
-    let name = name_of(src);
-    let mut shown: Option<(u64, Instant)> = None;
-    full(
-        from,
-        to,
-        ranges,
-        len,
-        &mut |done| {
-            let pct = (done.min(total) * 100).checked_div(total).unwrap_or(100);
-            let due = match shown {
-                None => true,
-                Some((p, t)) => p != pct && (pct == 100 || t.elapsed() >= Duration::from_secs(1)),
-            };
-            if due {
-                shown = Some((pct, Instant::now()));
-                progress(&format!(
-                    "copying {name} in full ({short}): {pct}% of {}",
-                    size(total)
-                ));
-            }
-        },
-        cancel,
     )
 }
 
@@ -203,9 +197,9 @@ pub fn data_bytes(src: &Path) -> Result<u64> {
 
 /// A full copy of `src` to `dst`, a file that does not exist yet, where no reflink is made, `why`
 /// in a few words ([`reflink`]): only the parts of `src` that hold data are read and written, and
-/// its holes, and blocks of zeros, stay holes in `dst`. `progress` hears how far it is, as
-/// [`file()`]'s full copy tells it; it stops once `cancel` is set. A copy that fails or stops
-/// leaves no `dst`.
+/// its holes, and blocks of zeros, stay holes in `dst`. `progress` hears each whole percent of the
+/// data copied, at most once a second but for the first and the last, with `why`. It stops once
+/// `cancel` is set. A copy that fails or stops leaves no `dst`; one that is made is on the disk.
 pub fn full_copy(
     src: &Path,
     dst: &Path,
@@ -221,13 +215,24 @@ pub fn full_copy(
         progress(&no_holes(dst, len));
     }
     let ranges = data_ranges(&from, len);
-    let r = full_told(&from, &to, &ranges, len, why, src, progress, Some(cancel))
-        .and_then(|()| to.sync_all());
+    let total: u64 = ranges.iter().map(|(a, b)| b - a).sum();
+    let name = paths::file_name(src);
+    let mut shown = Paced::default();
+    let mut copied = |done: u64| {
+        let pct = (done.min(total) * 100).checked_div(total).unwrap_or(100);
+        if shown.due(pct, pct == 100) {
+            progress(&format!(
+                "copying {name} in full ({why}): {pct}% of {}",
+                size(total)
+            ));
+        }
+    };
+    let r = full(&from, &to, &ranges, len, &mut copied, cancel).and_then(|()| synced(&to));
     drop(to);
     if let Err(e) = r {
         let _ = std::fs::remove_file(dst);
         if e.kind() == io::ErrorKind::Interrupted {
-            anyhow::bail!("the copy of {} was stopped", name_of(src));
+            anyhow::bail!("the copy of {name} was stopped");
         }
         return Err(e).with_context(fail);
     }
@@ -243,7 +248,7 @@ fn full(
     ranges: &[(u64, u64)],
     len: u64,
     copied: &mut dyn FnMut(u64),
-    cancel: Option<&AtomicBool>,
+    cancel: &AtomicBool,
 ) -> io::Result<()> {
     const BLOCK: usize = 4096;
     let mut buf = vec![0u8; 1 << 20];
@@ -252,7 +257,7 @@ fn full(
     for &(start, end) in ranges {
         let mut at = start;
         while at < end {
-            if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            if cancel.load(Ordering::SeqCst) {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
             }
             let n = ((end - at) as usize).min(buf.len());
@@ -390,12 +395,30 @@ mod tests {
         d
     }
 
+    /// A copy is on the disk whole once made, a reflink where the file system makes one, and a
+    /// full copy: what names it after that names no empty file once the power was cut.
+    #[test]
+    fn a_copy_is_on_the_disk_once_made() {
+        use reims_restore::sys::syncs::{Holds, Synced, watch};
+        let d = dir(&std::env::temp_dir(), "synced");
+        let src = d.join("src");
+        std::fs::write(&src, b"a VM's file").unwrap();
+        let whole = |name: &str| Synced {
+            path: std::fs::canonicalize(&d).unwrap().join(name),
+            holds: Holds::Bytes(b"a VM's file".to_vec()),
+        };
+        let make = |name: &str| file(&src, &d.join(name), &mut |_| {}).unwrap();
+        assert_eq!(watch(|| make("made")).1, [whole("made")]);
+        assert_eq!(without_reflinks(|| make("full")).1, [whole("full")]);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     /// A file of `len` bytes: data at 0, a run of zeros, then a hole to the end.
     fn sparse_file(p: &Path, len: u64) -> Vec<u8> {
         let f = File::create(p).unwrap();
         // As QEMU's own images and reims-ctl's copies are there.
         #[cfg(windows)]
-        windows::set_sparse(&f).unwrap();
+        reims_restore::sys::set_sparse(&f).unwrap();
         let data: Vec<u8> = (0..300_000u32).map(|i| (i * 7 + 1) as u8).collect();
         f.write_all_at(&data, 0).unwrap();
         f.write_all_at(&[0u8; 65536], data.len() as u64).unwrap();
@@ -403,26 +426,6 @@ mod tests {
         f.set_len(len).unwrap();
         crate::os::set_mode(p, 0o640).unwrap();
         std::fs::read(p).unwrap()
-    }
-
-    /// A sparse file asked for is one where the ask took, whatever the volume says, which is
-    /// not asked. A refused ask goes on with a plain file where the volume keeps no sparse files,
-    /// as exFAT and FAT32 refuse FSCTL_SET_SPARSE, whatever the refusal's error; on a volume that
-    /// keeps them, or one that can't tell, the refusal is the copy's failure, with its own error.
-    #[test]
-    fn a_volume_keeping_no_sparse_files_takes_a_plain_file() {
-        // ERROR_INVALID_FUNCTION and ERROR_INVALID_PARAMETER on Windows; any two errors here.
-        let refusals = [1, 87];
-        let unasked = || -> io::Result<bool> { panic!("the volume is asked only after a refusal") };
-        assert!(sparse_or_plain(Ok(()), unasked).unwrap());
-        for code in refusals {
-            let refused = || Err(io::Error::from_raw_os_error(code));
-            assert!(!sparse_or_plain(refused(), || Ok(false)).unwrap(), "{code}");
-            let kept = sparse_or_plain(refused(), || Ok(true)).unwrap_err();
-            assert_eq!(kept.raw_os_error(), Some(code));
-            let untold = sparse_or_plain(refused(), || Err(io::Error::other("no flags")));
-            assert_eq!(untold.unwrap_err().raw_os_error(), Some(code));
-        }
     }
 
     /// A long full copy to a file system that keeps no sparse files says so once, after it says
@@ -512,16 +515,51 @@ mod tests {
                 Err(error())
             };
             let mut seen = Vec::new();
-            copy_with(&d.join("src"), &dst, 0, &refuse, &mut |s| {
-                seen.push(s.to_string())
-            })
-            .unwrap();
+            let mut say = |s: &str| seen.push(s.to_string());
+            let (room, go) = (|_: &Path| Ok(u64::MAX), AtomicBool::new(false));
+            copy_with(&d.join("src"), &dst, 0, &refuse, &room, &mut say, &go).unwrap();
             assert_eq!(std::fs::read(&dst).unwrap(), bytes, "{i}");
             let said = seen.first().map(String::as_str).unwrap_or("");
             assert!(said.starts_with("copying src in full, "), "{i}: {seen:?}");
             assert!(said.contains(says), "{i}: {said}");
             assert!(seen.last().unwrap().contains("100% of"), "{i}: {seen:?}");
         }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A full copy asks for the room its data takes first and, stopped (Ctrl-C), removes what it
+    /// wrote: either way nothing is left at the copy's path, nor where the source is gone. With
+    /// the room, it is the source's bytes.
+    #[test]
+    fn a_copy_leaves_nothing_where_it_is_refused_or_stopped() {
+        let d = dir(&std::env::temp_dir(), "image");
+        let bytes = sparse_file(&d.join("src"), 4 << 20);
+        let need = data_bytes(&d.join("src")).unwrap();
+        let dst = d.join("dst");
+        let copied = |room: u64, cancel: bool| {
+            // The refusal leaves its empty file behind, as Linux's does.
+            let refuse = |_: &Path, to: &Path| -> io::Result<()> {
+                std::fs::write(to, b"")?;
+                Err(io::Error::from_raw_os_error(UNSUPPORTED[0]))
+            };
+            let cancel = AtomicBool::new(cancel);
+            let room = |_: &Path| Ok(room);
+            let src = d.join("src");
+            copy_with(&src, &dst, LONG, &refuse, &room, &mut |_| {}, &cancel)
+        };
+        let e = copied(need - 1, false).unwrap_err().to_string();
+        assert!(
+            e.starts_with("not enough space to copy src: it holds "),
+            "{e}"
+        );
+        assert!(!dst.exists());
+        let e = copied(need, true).unwrap_err().to_string();
+        assert_eq!(e, "the copy of src was stopped");
+        assert!(!dst.exists());
+        file(&d.join("gone"), &dst, &mut |_| {}).unwrap_err();
+        assert!(!dst.exists());
+        copied(need, false).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), bytes);
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -557,7 +595,8 @@ mod tests {
         assert!(sparse);
         let ranges = data_ranges(&from, len);
         let mut seen = Vec::new();
-        full(&from, &to, &ranges, len, &mut |n| seen.push(n), None).unwrap();
+        let go = AtomicBool::new(false);
+        full(&from, &to, &ranges, len, &mut |n| seen.push(n), &go).unwrap();
         assert_eq!(std::fs::read(d.join("dst")).unwrap(), bytes);
         #[cfg(unix)]
         {
@@ -619,10 +658,9 @@ mod tests {
             for (j, to) in dirs.iter().enumerate() {
                 let dst = to.join(format!("copy-{i}-{j}"));
                 let mut seen = Vec::new();
-                copy(&from.join("src"), &dst, 0, &mut |s| {
-                    seen.push(s.to_string())
-                })
-                .unwrap();
+                let mut say = |s: &str| seen.push(s.to_string());
+                let go = AtomicBool::new(false);
+                copy(&from.join("src"), &dst, 0, &mut say, &go).unwrap();
                 assert_eq!(std::fs::read(&dst).unwrap(), bytes);
                 #[cfg(unix)]
                 {
@@ -648,7 +686,7 @@ mod tests {
                     assert!(said.ends_with("makes none"), "{seen:?}");
                     assert!(
                         said.starts_with(&format!(
-                            "copying src in full, {total}, not as a reflink"
+                            "copying src in full, {total} of data, not as a reflink"
                         )),
                         "{said}"
                     );

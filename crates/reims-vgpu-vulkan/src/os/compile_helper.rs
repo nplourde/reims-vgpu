@@ -24,7 +24,9 @@
 //! memory; with no helper running it always takes one, so one helper always runs, at a cap no
 //! larger than the room read then ([`seat_cap`]), and nothing waits on the room for it. A helper
 //! counts the seats held and takes one under one more lock file, the seats' guard, so no two
-//! processes count the same room at once.
+//! processes count the same room at once. Where their file system takes no lock, as an NFS home
+//! without its lock service, no process can count another's helpers: each process then runs one
+//! helper at a time, at a helper's cap alone ([`seat_without_locks`]).
 //!
 //! **In request order.** A process's helpers take seats in the order they were started
 //! ([`Helper::start`]), which is the order of the stages' requests: only the first of its helpers
@@ -42,9 +44,11 @@
 //!   (`prealloc=on`), all of it resident from the VM's start.
 //! - macOS: the free (less the speculative), file-backed and purgeable pages of
 //!   `host_statistics64`, less the guest's pages `mincore` finds not resident.
-//! - Windows: the smaller of the available physical memory and the physical memory no commit
-//!   charge has taken (`GlobalMemoryStatusEx`): the guest's pagefile-backed section is charged in
-//!   full at its creation, so nothing of the guest's is taken off again.
+//! - Windows: the available physical memory (`GlobalMemoryStatusEx`), less the guest's pages
+//!   `QueryWorkingSetEx` finds not resident; and no more than the commit charge the system still
+//!   grants, as a helper's footprint is its commit. What programs have committed and not touched
+//!   takes no physical memory, and is left out, as on the other hosts: a desktop's commit charge
+//!   is past its physical memory while gigabytes of that are available.
 //!
 //! Where the OS does not say, there is no room: one helper runs at a time, at the ceiling.
 //!
@@ -82,7 +86,12 @@
 //! ([`Footprints`]): the helper's cap, the largest footprint, and the largest growth from one read
 //! to the next, which bounds how far past the cap a helper can get before its kill.
 //!
-//! **The time cap** is wall time from the process's start, [`Limits::time`], on every OS.
+//! **The time cap** is the time the host was awake since the process's start, [`Limits::time`], on
+//! every OS. The clock of the library's deadlines counts the time the host sleeps, while the
+//! helper compiles nothing: a helper running as a laptop's lid closed would be past its cap at the
+//! wake, killed, and its stage refused from then on. So the helper's thread adds up the time from
+//! poll to poll instead, a gap longer than a poll takes on an awake host counting as [`GAP_MOST`]
+//! alone ([`Awake`]).
 //!
 //! **The library's end ends the helper**, by each OS's own means, so no helper outlives the
 //! process that started it, and nothing at that process's exit waits for one:
@@ -149,6 +158,7 @@ use std::time::Duration;
 
 use crate::core::num::ToU64 as _;
 use crate::core::platform::os::{Clock, Deadline, MonoTime};
+use crate::core::raise::refusals::refusing;
 use crate::core::sync::{Condvar, Mutex, MutexGuard};
 use crate::os::OsClock;
 
@@ -162,8 +172,12 @@ pub const TIME_MOST: Duration = Duration::from_secs(10 * 60);
 /// cancel. A cancel wakes it at once.
 pub(crate) const POLL: Duration = Duration::from_millis(100);
 
+/// The most the time from one poll to the next adds to a helper's time ([`Awake`]). A poll comes
+/// [`POLL`] after the last, later on a loaded host, and a gap past this is the host's sleep.
+const GAP_MOST: Duration = Duration::from_secs(1);
+
 /// How often the first helper that waits reads the host's room again while the room keeps it
-/// waiting: a read walks the guest's RAM's pages (`mincore`).
+/// waiting: a read walks the guest's RAM's pages (`mincore`, `QueryWorkingSetEx`).
 const ROOM_POLL: Duration = Duration::from_secs(1);
 
 /// The exit code of a helper that ends of its own accord having served no reply: the helper's
@@ -183,14 +197,19 @@ pub(crate) struct Limits {
     /// counts): a helper alone on the host's seats is held lower where the room at its seat is less
     /// ([`seat_cap`]).
     pub(crate) memory: u64,
-    /// The longest it may run, in wall time from its start.
+    /// The longest it may run, from its start, in time the host is awake ([`Awake`]).
     pub(crate) time: Duration,
+}
+
+/// The host's physical memory, in bytes; `None` where the OS does not say.
+pub(crate) fn host_memory() -> Option<u64> {
+    host::host_memory()
 }
 
 impl Limits {
     /// The caps on this host: the smaller of 3 GiB and half the host's memory, and 10 minutes.
     pub(crate) fn of_host() -> Limits {
-        Limits::for_host_memory(host::host_memory())
+        Limits::for_host_memory(host_memory())
     }
 
     /// The caps on a host with `total` bytes of memory; 3 GiB where the OS does not say, as a cap
@@ -341,8 +360,8 @@ impl Drop for GuestRamHeld {
 }
 
 /// The host's room beside the guest's RAM, in bytes (the module's doc): what the OS says it can
-/// give now, less what of the guest's RAM named to it is not resident; `None` where the OS does
-/// not say.
+/// give now, less what of the guest's RAM named to it is not resident, and no more than it lets
+/// processes commit; `None` where the OS does not say.
 pub(crate) fn room_of_host() -> Option<u64> {
     let free = host::free_memory()?;
     let mut ranges: Ranges = (GUEST_RAM.lock().iter())
@@ -351,7 +370,18 @@ pub(crate) fn room_of_host() -> Option<u64> {
     // Two devices over one guest's RAM name its ranges twice.
     ranges.sort_unstable();
     ranges.dedup();
-    Some(free.saturating_sub(host::unresident(&ranges)))
+    Some(room_of(
+        free,
+        host::unresident(&ranges),
+        host::committable()?,
+    ))
+}
+
+/// The room of a host with `free` bytes to give, `unresident` bytes of the guest's RAM still to
+/// come out of them, and `committable` more bytes to charge processes for, the guest's RAM being
+/// charged already.
+fn room_of(free: u64, unresident: u64, committable: u64) -> u64 {
+    free.saturating_sub(unresident).min(committable)
 }
 
 /// This process's helpers on one host's seats ([`Seats::guard`]): those that wait for a seat, in
@@ -419,10 +449,24 @@ impl Place {
 
     /// It took a seat.
     fn seated(&self) {
+        self.with(|line| self.seat_in(line));
+    }
+
+    /// It took a seat, if none of its process's helpers holds one on its guard: whether it did.
+    fn seated_alone(&self) -> bool {
         self.with(|line| {
-            line.waiting.retain(|&id| id != self.id);
-            line.running.push((self.id, 0));
-        });
+            let alone = line.running.is_empty();
+            if alone {
+                self.seat_in(line);
+            }
+            alone
+        })
+    }
+
+    /// Moves it, in its `line`, from those that wait to those that run.
+    fn seat_in(&self, line: &mut Line) {
+        line.waiting.retain(|&id| id != self.id);
+        line.running.push((self.id, 0));
     }
 
     /// Its process's footprint read `bytes`.
@@ -576,14 +620,12 @@ impl Helper {
         // Its place is taken here, on the caller's thread, so the helpers wait in the order they
         // were started, whatever order their threads run in.
         let place = Place::join(&run.seats.guard);
-        std::thread::Builder::new()
-            .name("reims-vgpu.compile-helper".to_owned())
-            .spawn(move || {
-                let (end, footprints, said) = watch(run, talk, place, &theirs);
-                theirs.state.lock().end = Some(end.clone());
-                theirs.changed.notify_all();
-                on_end(&end, footprints, said);
-            })?;
+        crate::core::work::spawn_driver("reims-vgpu.compile-helper", move || {
+            let (end, footprints, said) = watch(run, talk, place, &theirs);
+            theirs.state.lock().end = Some(end.clone());
+            theirs.changed.notify_all();
+            on_end(&end, footprints, said);
+        })?;
         Ok(Helper { shared })
     }
 
@@ -698,7 +740,7 @@ fn take_seat(
             let ceiling = run.limits.memory;
             let tried = MutexGuard::unlocked(&mut state, || {
                 try_seat(seats, ceiling, place, &guard, &files, may_read)
-            })?;
+            });
             match tried {
                 Tried::Seated(n, beside) => {
                     let cap = seat_cap(ceiling, beside);
@@ -774,8 +816,45 @@ fn open_lock(path: &Path) -> io::Result<File> {
 /// One try for a seat of `seats`, whose lock files are `files`, under their guard, `guard`: the
 /// seats held counted, and one taken where one is free and [`admits`] lets a helper whose cap is
 /// `cap` start beside them, the room read beside them only where `may_read` says so, and always
-/// where none is held, for the cap of a helper alone ([`seat_cap`]).
+/// where none is held, for the cap of a helper alone ([`seat_cap`]). Files that take no lock leave
+/// it to [`seat_without_locks`].
 fn try_seat(
+    seats: &Seats,
+    cap: u64,
+    place: &Place,
+    guard: &File,
+    files: &[File],
+    may_read: bool,
+) -> Tried {
+    try_locked_seat(seats, cap, place, guard, files, may_read)
+        .unwrap_or_else(|e| seat_without_locks(seats, place, &e))
+}
+
+/// Counts the helpers that took a seat without its lock ([`seat_without_locks`]).
+const NO_LOCKS: &str = "compile-helper-without-locks";
+
+/// A seat where the seats' files take no lock, as `e` says: the first one, for one helper of this
+/// process at a time, as other processes' are not known of.
+fn seat_without_locks(seats: &Seats, place: &Place, e: &io::Error) -> Tried {
+    if !place.seated_alone() {
+        return Tried::Full;
+    }
+    crate::counted_warn!(
+        NO_LOCKS,
+        "{} takes no lock ({e}): this VM's long pipeline compiles run one at a time, not knowing \
+         of other VMs'",
+        seats.guard.display()
+    );
+    let beside = Beside {
+        held: 0,
+        room: (seats.room)(),
+        ours: 0,
+    };
+    Tried::Seated(0, beside)
+}
+
+/// [`try_seat`], whose error is a lock's.
+fn try_locked_seat(
     seats: &Seats,
     cap: u64,
     place: &Place,
@@ -794,7 +873,7 @@ fn try_seat(
     tried
 }
 
-/// [`try_seat`]'s work under the guard.
+/// [`try_locked_seat`]'s work under the guard.
 fn count_and_take(
     seats: &Seats,
     cap: u64,
@@ -895,33 +974,33 @@ fn run_watched<T: Send + 'static>(
             return (HelperEnd::NotStarted(format!("its talk: {e}")), none, None);
         }
     };
-    let deadline = Deadline::Mono(started.saturating_add(run.limits.time));
     let caps = Caps {
         memory: cap,
         ceiling: run.limits.memory,
-        deadline,
+        time: run.limits.time,
     };
-    let (end, footprints) = poll(&mut child, &watched, caps, place, shared, clock);
+    let awake = Awake::since(started);
+    let (end, footprints) = poll(&mut child, &watched, caps, awake, place, shared, clock);
     // The talk ends once the process has: its pipes read their end, and its writes fail.
-    let said = talking.join().ok();
+    let said = talking.join().ok().flatten();
     // `watched` goes before `child`, whose process handle it reads on Windows.
     (end, footprints, said)
 }
 
-/// Runs `talk` with the process's pipes on a thread of its own.
+/// Runs `talk` with the process's pipes on a thread of its own: `None` where it panicked. A panic
+/// there is refused and does not end this process, since the compile the helper was started for
+/// is then made without it.
 fn start_talk<T: Send + 'static>(
     child: &mut Child,
     talk: impl FnOnce(ChildStdin, ChildStdout) -> T + Send + 'static,
-) -> io::Result<JoinHandle<T>> {
+) -> io::Result<JoinHandle<Option<T>>> {
     let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
         return Err(io::Error::other("the process has no pipes"));
     };
-    std::thread::Builder::new()
-        .name("reims-vgpu.compile-helper-talk".to_owned())
-        .spawn(move || {
-            host::mask_broken_pipes();
-            talk(stdin, stdout)
-        })
+    crate::core::work::spawn_driver("reims-vgpu.compile-helper-talk", move || {
+        host::mask_broken_pipes();
+        refusing(|| talk(stdin, stdout)).ok()
+    })
 }
 
 /// A running helper's caps.
@@ -931,8 +1010,36 @@ struct Caps {
     memory: u64,
     /// The ceiling, [`Limits::memory`]: a cap below it is the room's.
     ceiling: u64,
-    /// Its time cap.
-    deadline: Deadline,
+    /// Its time cap, [`Limits::time`].
+    time: Duration,
+}
+
+/// How long a helper has run while the host was awake, read once a poll: the time between the
+/// reads, each gap at [`GAP_MOST`] at most, so that a host's sleep adds that and no more.
+#[derive(Debug)]
+struct Awake {
+    /// The read before, or the helper's start.
+    last: MonoTime,
+    /// The time counted up to `last`.
+    run: Duration,
+}
+
+impl Awake {
+    /// Nothing counted yet of a helper that started at `start`.
+    fn since(start: MonoTime) -> Awake {
+        Awake {
+            last: start,
+            run: Duration::ZERO,
+        }
+    }
+
+    /// The time counted up to `now`.
+    fn read(&mut self, now: MonoTime) -> Duration {
+        let gap = now.saturating_duration_since(self.last);
+        self.last = now;
+        self.run = self.run.saturating_add(gap.min(GAP_MOST));
+        self.run
+    }
 }
 
 impl Caps {
@@ -957,6 +1064,7 @@ fn poll(
     child: &mut Child,
     watched: &host::Watched,
     caps: Caps,
+    mut awake: Awake,
     place: &Place,
     shared: &Shared,
     clock: &OsClock,
@@ -969,6 +1077,7 @@ fn poll(
         if let Some(end) = ended(child) {
             break end;
         }
+        let ran = awake.read(clock.now_mono());
         let killed = if shared.state.lock().cancelled {
             Some(HelperEnd::Cancelled)
         } else {
@@ -978,7 +1087,7 @@ fn poll(
             });
             match read {
                 Ok(bytes) if bytes > caps.memory => Some(caps.past_memory(bytes)),
-                Ok(_) => caps.deadline.reached(clock).then_some(HelperEnd::OverTime),
+                Ok(_) => (ran >= caps.time).then_some(HelperEnd::OverTime),
                 // A process that ended since the look above has no footprint to read.
                 Err(e) => match ended(child) {
                     Some(end) => break end,

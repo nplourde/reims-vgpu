@@ -1,4 +1,4 @@
-//! The stage-3 Metal-call decoder: it reads the guest bundle's serialised Metal
+//! The Metal-call decoder: it reads the guest bundle's serialised Metal
 //! calls off a command queue's ring and drives the library's `Platform`
 //! (docs/graphics-kext/design.md, "Stage 3 wire protocol"). It is generic over
 //! the platform: the Vulkan platform in the library, the testkit's fake one in tests.
@@ -30,8 +30,8 @@
 //! on ([`refused`]).
 //!
 //! [`super::GraphicsControl`] drives it from the device's threads: ring 0's messages on their
-//! context's lane (the presents on the presents' lane, a block's pages and downloads on the
-//! block's), each
+//! context's lane (the presents on their display's presents' lane, a block's pages and downloads on
+//! the block's), each
 //! queue's command buffers on the queue's service thread (or a doorbell's),
 //! and the compiles' ends on the compile pool. Each message is carried out through a
 //! [`GraphicsDecoder`] of its own, a handle on the state the decoder keeps for every context
@@ -100,34 +100,34 @@
 //! the caller to drop with no lock held ([`GraphicsDecoder::drain_context`]).
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
+use std::ops::ControlFlow;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
-use crate::pool::{BlockId, PoolLedger, PrivateBlocks};
+use crate::pool::{PoolLedger, PrivateBlocks};
 use reims_vgpu_graphics::region::Region;
 use reims_vgpu_graphics::wire::{
     RGFX_CMD_BUFFER_AT_OFFSET, RGFX_CMD_BUFFER_CREATE, RGFX_CMD_BUFFER_DID_MODIFY_RANGE,
-    RGFX_CMD_BUFFER_ESCAPED, RGFX_CMD_BUFFER_MANAGED_AT_OFFSET, RGFX_CMD_BUFFER_OVER_HOST_MEMORY,
-    RGFX_CMD_BUFFER_OVER_PAGES, RGFX_CMD_BUFFER_OVER_SURFACE_PAGES, RGFX_CMD_COMMAND_BUFFER,
-    RGFX_CMD_COMPUTE_PIPELINE_CREATE, RGFX_CMD_DEPTH_STENCIL_CREATE, RGFX_CMD_EVENT_CREATE,
-    RGFX_CMD_FENCE_CREATE, RGFX_CMD_FUNCTION_TABLE_SET, RGFX_CMD_HEAP_CREATE,
-    RGFX_CMD_HEAP_OVER_HOST_MEMORY, RGFX_CMD_HEAP_OVER_PAGES, RGFX_CMD_HEAP_OVER_POOL,
-    RGFX_CMD_ICB_CREATE, RGFX_CMD_ICB_SLOTS, RGFX_CMD_ICB_SLOTS_IN_PAGES, RGFX_CMD_ICB_WRITE,
-    RGFX_CMD_LIBRARY_CREATE, RGFX_CMD_LIBRARY_FROM_REGION, RGFX_CMD_LINEAR_TEXTURE_FROM_BUFFER,
-    RGFX_CMD_MANAGED_BUFFER_CREATE, RGFX_CMD_MANAGED_TEXTURE_CREATE,
-    RGFX_CMD_MESH_RENDER_PIPELINE_CREATE, RGFX_CMD_OBJECT_DESTROY, RGFX_CMD_QUEUE_CREATE,
-    RGFX_CMD_RENDER_PIPELINE_CREATE, RGFX_CMD_RESOURCE_ID_CHUNK, RGFX_CMD_RESOURCE_ID_SMALL_CHUNK,
+    RGFX_CMD_BUFFER_ESCAPED, RGFX_CMD_BUFFER_OVER_HOST_MEMORY, RGFX_CMD_BUFFER_OVER_PAGES,
+    RGFX_CMD_BUFFER_OVER_SURFACE_PAGES, RGFX_CMD_COMMAND_BUFFER, RGFX_CMD_COMPUTE_PIPELINE_CREATE,
+    RGFX_CMD_DEPTH_STENCIL_CREATE, RGFX_CMD_EVENT_CREATE, RGFX_CMD_FENCE_CREATE,
+    RGFX_CMD_FUNCTION_TABLE_SET, RGFX_CMD_HEAP_CREATE, RGFX_CMD_HEAP_OVER_HOST_MEMORY,
+    RGFX_CMD_HEAP_OVER_POOL, RGFX_CMD_ICB_CREATE, RGFX_CMD_ICB_SLOTS, RGFX_CMD_ICB_SLOTS_IN_PAGES,
+    RGFX_CMD_ICB_WRITE, RGFX_CMD_LIBRARY_CREATE, RGFX_CMD_LIBRARY_FROM_REGION,
+    RGFX_CMD_LINEAR_TEXTURE_FROM_BUFFER, RGFX_CMD_MANAGED_BUFFER_CREATE,
+    RGFX_CMD_MANAGED_TEXTURE_CREATE, RGFX_CMD_MESH_RENDER_PIPELINE_CREATE, RGFX_CMD_OBJECT_DESTROY,
+    RGFX_CMD_QUEUE_CREATE, RGFX_CMD_RENDER_PIPELINE_CREATE, RGFX_CMD_RESOURCE_ID_SMALL_CHUNK,
     RGFX_CMD_SAMPLER_CREATE, RGFX_CMD_SHARED_EVENT_CREATE, RGFX_CMD_SHARED_EVENT_SET_VALUE,
     RGFX_CMD_SHARED_TEXTURE_CREATE, RGFX_CMD_TEXTURE_CREATE, RGFX_CMD_TEXTURE_DID_MODIFY_DATA,
     RGFX_CMD_TEXTURE_FROM_BUFFER, RGFX_CMD_TEXTURE_FROM_IOSURFACE, RGFX_CMD_TEXTURE_REPLACE_REGION,
     RGFX_CMD_TEXTURE_VIEW, RGFX_CMD_VIDEO_SESSION_CREATE, RGFX_COMPUTE_PIPELINE_OPENCL_MODE,
     RGFX_COMPUTE_PIPELINE_SUPPORT_ICB, RGFX_COMPUTE_PIPELINE_TG_MULTIPLE_OF_EXEC_WIDTH,
     RGFX_CONTEXT_ALLOCATIONS_OFFSET, RGFX_CONTEXT_OBJ_ID_SHIFT, RGFX_CURSOR_SPAN,
-    RGFX_EVT_PIPELINE_REFLECTION, RGFX_EVT_SAMPLER_STATE, RGFX_EVT_SIZE_AND_ALIGN,
-    RGFX_LINKED_BINARY_FUNCTIONS, RGFX_LINKED_FUNCTIONS, RGFX_LINKED_GROUP,
-    RGFX_LINKED_PRIVATE_FUNCTIONS, RGFX_MESH_PIPELINE_MESH_TG_MULTIPLE_OF_EXEC_WIDTH,
+    RGFX_EVT_PIPELINE_REFLECTION, RGFX_EVT_SIZE_AND_ALIGN, RGFX_LINKED_BINARY_FUNCTIONS,
+    RGFX_LINKED_FUNCTIONS, RGFX_LINKED_GROUP, RGFX_LINKED_PRIVATE_FUNCTIONS,
+    RGFX_MESH_PIPELINE_MESH_TG_MULTIPLE_OF_EXEC_WIDTH,
     RGFX_MESH_PIPELINE_OBJECT_TG_MULTIPLE_OF_EXEC_WIDTH, RGFX_PAGE_RUN_ZEROS,
     RGFX_PIPELINE_KIND_COMPUTE, RGFX_PIPELINE_KIND_MESH, RGFX_PIPELINE_KIND_RENDER,
     RGFX_PIPELINE_OK, RGFX_PIPELINE_REFLECT_KEYED, RGFX_PIPELINE_REFLECT_SUPPORT_ICB,
@@ -137,30 +137,30 @@ use reims_vgpu_graphics::wire::{
     RGFX_RENDER_PIPELINE_ALPHA_TO_COVERAGE, RGFX_RENDER_PIPELINE_ALPHA_TO_ONE,
     RGFX_RENDER_PIPELINE_PRIVATE_STATE, RGFX_RENDER_PIPELINE_RASTERIZATION_ENABLED,
     RGFX_RENDER_PIPELINE_SUPPORT_ICB, RGFX_RENDER_PIPELINE_TESSELLATION_FACTOR_SCALE,
-    RGFX_RESOURCE_ID_CHUNK, RGFX_RESOURCE_ID_LIMIT, RGFX_RESOURCE_ID_SMALL_CHUNK,
-    RGFX_RESOURCE_ID_SMALL_CHUNKS, RGFX_SAMPLER_CREATE_EXT_OFFSET, RGFX_STATUS_CACHE,
-    RGFX_STATUS_INVALID_ARGUMENT, RGFX_STATUS_OK, RGFX_STATUS_REFUSED, RGFX_SURFACE_FACTS_OFFSET,
-    RGFX_SURFACE_NO_WRITERS, RGFX_SURFACE_PAGES_ASK_CACHE, RGFX_SURFACE_PAGES_ATTACH,
-    RGFX_SURFACE_PAGES_CACHED, RGFX_SURFACE_PAGES_COPY_ON_WRITE, RGFX_SURFACE_PAGES_DEFERRED,
-    RGFX_SURFACE_PAGES_PRIVATE, RGFX_SURFACE_PAGES_READ_ONLY, RGFX_SURFACE_PAGES_UNCHANGING,
-    RGFX_YCBCR_MATRIX_DCI_P3, RGFX_YCBCR_MATRIX_ITU_R_601_4, RGFX_YCBCR_MATRIX_ITU_R_709_2,
-    RGFX_YCBCR_MATRIX_ITU_R_2020, RGFX_YCBCR_MATRIX_NONE, RGFX_YCBCR_MATRIX_OTHER,
-    RGFX_YCBCR_MATRIX_P3_D65, RGFX_YCBCR_MATRIX_SMPTE_240M_1995, RgfxBufferAtOffset,
-    RgfxBufferCreate, RgfxBufferOverHostMemory, RgfxBufferOverPages, RgfxCbComplete,
-    RgfxCbScheduled, RgfxCbSubmitted, RgfxColorAttachmentDesc, RgfxComputePipelineCreate,
-    RgfxDepthStencilCreate, RgfxEventSignalled, RgfxFunctionConstant, RgfxHeapCreate,
-    RgfxHeapOverHostMemory, RgfxHeapOverPages, RgfxHeapTextureSizeAndAlign,
-    RgfxLinearTextureFromBuffer, RgfxLinkedFunction, RgfxMeshPipelineReflection,
-    RgfxMeshRenderPipelineCreate, RgfxMsgHeader, RgfxObjectCreate, RgfxObjectDestroy, RgfxPageRun,
-    RgfxPipelineReflection, RgfxQueueCreate, RgfxQueueCreateFlags, RgfxRenderPipelineCreate,
-    RgfxRenderPipelinePrivateState, RgfxResourceIdChunk, RgfxSamplerCreate, RgfxSamplerCreateExt,
-    RgfxSamplerState, RgfxSharedEventCreate, RgfxSharedEventSetValue, RgfxSizeAndAlign,
-    RgfxStencilDescriptor, RgfxSurfaceFacts, RgfxSurfacePages, RgfxSurfacePagesLayout,
-    RgfxSurfaceWriter, RgfxSurfaceWriters, RgfxTextureCreate, RgfxTextureDescriptor,
-    RgfxTextureDidModifyData, RgfxTextureFromBuffer, RgfxTextureFromIOSurface, RgfxVertexAttribute,
-    RgfxVertexBufferLayout, RgfxVideoSessionCreate,
+    RGFX_RESOURCE_ID_LIMIT, RGFX_RESOURCE_ID_SMALL_CHUNK, RGFX_RESOURCE_ID_SMALL_CHUNKS,
+    RGFX_SAMPLER_CREATE_EXT_OFFSET, RGFX_STATUS_INVALID_ARGUMENT, RGFX_STATUS_OK,
+    RGFX_STATUS_REFUSED, RGFX_SURFACE_FACTS_OFFSET, RGFX_SURFACE_NO_WRITERS,
+    RGFX_SURFACE_PAGES_ATTACH, RGFX_SURFACE_PAGES_CACHED, RGFX_SURFACE_PAGES_COPY_ON_WRITE,
+    RGFX_SURFACE_PAGES_DEFERRED, RGFX_SURFACE_PAGES_PRIVATE, RGFX_SURFACE_PAGES_READ_ONLY,
+    RGFX_SURFACE_PAGES_UNCHANGING, RGFX_SURFACE_PAGES_WHY_MASK, RGFX_YCBCR_MATRIX_DCI_P3,
+    RGFX_YCBCR_MATRIX_ITU_R_601_4, RGFX_YCBCR_MATRIX_ITU_R_709_2, RGFX_YCBCR_MATRIX_ITU_R_2020,
+    RGFX_YCBCR_MATRIX_NONE, RGFX_YCBCR_MATRIX_OTHER, RGFX_YCBCR_MATRIX_P3_D65,
+    RGFX_YCBCR_MATRIX_SMPTE_240M_1995, RgfxBufferAtOffset, RgfxBufferCreate,
+    RgfxBufferOverHostMemory, RgfxBufferOverPages, RgfxCbComplete, RgfxCbScheduled,
+    RgfxCbSubmitted, RgfxColorAttachmentDesc, RgfxComputePipelineCreate, RgfxDepthStencilCreate,
+    RgfxEventSignalled, RgfxFunctionConstant, RgfxHeapCreate, RgfxHeapOverHostMemory,
+    RgfxHeapTextureSizeAndAlign, RgfxLinearTextureFromBuffer, RgfxLinkedFunction,
+    RgfxMeshPipelineReflection, RgfxMeshRenderPipelineCreate, RgfxMsgHeader, RgfxObjectCreate,
+    RgfxObjectDestroy, RgfxPageRun, RgfxPipelineReflection, RgfxQueueCreate, RgfxQueueCreateFlags,
+    RgfxRenderPipelineCreate, RgfxRenderPipelinePrivateState, RgfxResourceIdChunk,
+    RgfxSamplerCreate, RgfxSamplerCreateExt, RgfxSamplerState, RgfxSharedEventCreate,
+    RgfxSharedEventSetValue, RgfxSizeAndAlign, RgfxStencilDescriptor, RgfxSurfaceFacts,
+    RgfxSurfacePages, RgfxSurfacePagesLayout, RgfxSurfaceWriter, RgfxSurfaceWriters,
+    RgfxTextureCreate, RgfxTextureDescriptor, RgfxTextureDidModifyData, RgfxTextureFromBuffer,
+    RgfxTextureFromIOSurface, RgfxVertexAttribute, RgfxVertexBufferLayout, RgfxVideoSessionCreate,
 };
 use reims_vgpu_video::core::device_memory::{DeviceMemory, MemoryLife};
+use reims_vgpu_vulkan::answer::{Most, Timed};
 use reims_vgpu_vulkan::core::host::HostPtr;
 use reims_vgpu_vulkan::core::memory::map::MemoryMap;
 use reims_vgpu_vulkan::core::platform::command::{
@@ -170,40 +170,49 @@ use reims_vgpu_vulkan::core::platform::device::{
     GpuDevice, METAL_MAX_COMMAND_BUFFER_COUNT, NoCopyDeallocator,
 };
 use reims_vgpu_vulkan::core::platform::event::{EventRef, SharedEvent};
-use reims_vgpu_vulkan::core::platform::os::clock::{Clock as _, MonoTime};
+use reims_vgpu_vulkan::core::platform::os::clock::{Clock as _, Deadline, MonoTime};
 use reims_vgpu_vulkan::core::platform::resource::{
     Buffer, ComputePipeline, ConstantLane, FunctionConstant, Heap, Library, RenderFunction,
     RenderPipeline, SamplerState, Texture as _,
 };
-use reims_vgpu_vulkan::core::platform::types::{MtlSize, Swizzle};
+use reims_vgpu_vulkan::core::platform::types::{MtlSize, NsErrorText};
 use reims_vgpu_vulkan::core::platform::values::{
-    AttributeDesc, BufferDesc, BufferLayoutDesc, ColorAttachmentDesc, DepthStencilDesc,
-    DynamicLibrariesDesc, FullComputePipelineDesc, FullMeshRenderPipelineDesc,
-    FullRenderPipelineDesc, HeapDesc, LinkedFunctionsDesc, NilCause, OptionSet, PagesAccess,
-    PagesInPlace, PagesPlane, PrivateRenderDesc, SamplerDesc, StageInputDesc, StencilDesc,
-    SurfaceFacts, SurfaceMatrix, SurfacePlane, TessellationDesc, TextureDesc, VertexDesc,
+    AttributeDesc, BufferDesc, BufferLayoutDesc, ColorAttachmentDesc, ComputeFields,
+    DepthStencilDesc, DynamicLibrariesDesc, FullComputePipelineDesc, FullMeshRenderPipelineDesc,
+    FullRenderPipelineDesc, HeapDesc, HeapMade, LinkedFunctionsDesc, MeshFields, NilCause,
+    OptionSet, PagesAccess, PagesPlane, PrivateRenderDesc, RenderFields, SamplerDesc,
+    StageInputDesc, StencilDesc, SurfaceFacts, SurfaceMatrix, SurfacePlane, TessellationDesc,
+    TextureDesc, VertexDesc,
 };
-use reims_vgpu_vulkan::core::platform::{Handle, HostRange, Platform};
-use reims_vgpu_vulkan::core::raise::{OnFault, Raise, RaiseResult, refusals};
+use reims_vgpu_vulkan::core::platform::{Encoded, Handle, HostRange, Platform};
+use reims_vgpu_vulkan::core::raise::{Raise, RaiseResult, refusals};
 use reims_vgpu_vulkan::core::sync::Mutex;
-use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
+use zerocopy::{FromBytes, IntoBytes};
 
 /// Metal's page on Apple silicon, to which a Shared heap's memory is rounded up: the guest's
 /// block holds it whole ([`RGFX_CMD_HEAP_OVER_HOST_MEMORY`]).
 const HEAP_PAGE: u64 = 0x4000;
+
+/// The flags of a `SURFACE_PAGES` that have a meaning: one with any other is refused.
+const SURFACE_PAGES_FLAGS: u32 = RGFX_SURFACE_PAGES_CACHED
+    | RGFX_SURFACE_PAGES_PRIVATE
+    | RGFX_SURFACE_PAGES_DEFERRED
+    | RGFX_SURFACE_PAGES_ATTACH
+    | RGFX_SURFACE_PAGES_READ_ONLY
+    | RGFX_SURFACE_PAGES_UNCHANGING
+    | RGFX_SURFACE_PAGES_COPY_ON_WRITE
+    | RGFX_SURFACE_PAGES_WHY_MASK;
 
 /// Where a heap over a block of the Shared pool lies, as its entry's span names it: this plus its
 /// offset in the pool ([`RGFX_CMD_HEAP_OVER_POOL`]). Past any offset in the region, so no region
 /// block's release finds it, and a `POOL_GIVE` finds it where it asks for the block's span.
 pub(crate) const POOL_SPANS: u64 = 1 << 62;
 
+mod age_timer;
+pub(crate) mod answers;
 mod argument;
 mod blit;
-#[cfg(test)]
-#[cfg(target_os = "macos")]
-mod churn;
-#[cfg(test)]
-mod close_cost;
+mod census;
 mod cmdbuf;
 mod commit_order;
 mod completions;
@@ -217,24 +226,28 @@ mod dispatch_cost;
 #[cfg(test)]
 pub(super) mod draw_cost;
 mod dynamic_library;
+mod early_copy;
 mod escape;
 mod function_table;
 #[cfg(test)]
 mod fuzz;
-#[cfg(test)]
-mod handler_cost;
 mod helpers;
 mod icb;
+mod imports;
 mod lane;
 mod library;
 mod managed;
+mod names;
+pub(crate) mod object_blocks;
+mod op_body;
 mod pipeline_key;
 pub(crate) mod prepass;
 mod rate_map;
+pub(crate) mod record;
 pub(crate) mod refused;
 mod render;
 mod sequencer;
-mod shared_textures;
+pub(crate) mod shared_textures;
 pub(crate) mod shares;
 mod split;
 mod surface_cache;
@@ -246,19 +259,23 @@ pub(crate) mod unkept;
 mod video;
 mod view;
 mod views_let_go;
-mod waits;
 mod work;
 pub(crate) mod worker;
 
+#[cfg(windows)]
+pub(crate) use video::LaterCodec;
 pub use video::SurfaceTarget;
-pub(crate) use video::rate_past_first_frame;
-#[cfg(any(target_os = "linux", windows))]
-pub(crate) use video::same_rate_mode;
+pub(crate) use video::running_takes;
 pub use video::{
     Decoded, GraphicsVideo, GraphicsVideoSession, GuestDecoder, GuestEncoder, GuestOutput,
     GuestSource, Landed, PlanePages, VideoDecode, VideoEncode, VideoPlane,
 };
+#[cfg(any(target_os = "linux", windows))]
+pub(crate) use video::{rate_past_first_frame, same_rate_mode};
 
+use age_timer::{AgeStop, AgeTimer};
+use answers::{answered, create_refused};
+pub(crate) use census::Census;
 pub(crate) use cmdbuf::Begun;
 pub(crate) use function_table::named_pipeline as function_table_pipeline;
 #[cfg(test)]
@@ -291,7 +308,7 @@ pub(crate) use surface_pages::count_create_answered;
 #[cfg(test)]
 pub(crate) use surface_pages::{CREATES_ANSWERED, CREATES_ANSWERED_REFUSED};
 pub(crate) use tables::TableCounts;
-use tables::{BytesKeep, Context, Entry, GuestBytes, LaidUse, QueueCounts, View};
+use tables::{Context, Entry, GuestBytes, QueueCounts, View};
 
 /// What follows a record handed to a [`CompletionSink`] or a [`SignalSink`], which the sink runs
 /// once the record is on the ring, or dropped, on the thread that posted it.
@@ -564,49 +581,16 @@ impl Runs {
     }
 }
 
-/// A `SAMPLER_CREATE`'s answer (`SAMPLER_STATE`): the sampler made, handed to `keep` with the
-/// message's id, and its `gpuResourceID`, the id the platform numbers it by, which the guest's
-/// sampler answers and its argument buffers hold; [`RGFX_STATUS_REFUSED`] with 0 where the
-/// platform makes none, and [`RGFX_STATUS_INVALID_ARGUMENT`] for a short create. `None` for a
-/// message too short to carry its seqno, which no one can be answered by.
-fn sampler_answer<P: Platform>(
-    device: &P::Device,
-    message: &[u8],
-    keep: impl FnOnce(u64, P::SamplerState),
-) -> RaiseResult<Option<RgfxSamplerState>> {
-    let Some(header) = read::<RgfxMsgHeader>(message) else {
-        return Ok(None);
-    };
-    let answer = |status, gpu_resource_id| RgfxSamplerState {
-        header: RgfxMsgHeader {
-            r#type: RGFX_EVT_SAMPLER_STATE,
-            size: size_of::<RgfxSamplerState>() as u32,
-            seqno: header.seqno,
-        },
-        status,
-        reserved_14: 0,
-        gpu_resource_id,
-    };
-    Ok(Some(match new_sampler::<P>(device, message)? {
-        Ok((obj_id, sampler)) => {
-            let id = sampler.gpu_resource_id();
-            keep(obj_id, sampler);
-            answer(RGFX_STATUS_OK, id)
-        }
-        Err(DecodeError::Malformed) => answer(RGFX_STATUS_INVALID_ARGUMENT, 0),
-        Err(_) => answer(RGFX_STATUS_REFUSED, 0),
-    }))
-}
-
 /// The sampler a `SAMPLER_CREATE` describes, made on `device`, with the id it is stored under.
 fn new_sampler<P: Platform>(
     device: &P::Device,
     message: &[u8],
-) -> RaiseResult<Result<(u64, P::SamplerState), DecodeError>> {
+) -> Result<(u64, P::SamplerState), DecodeError> {
     let Some(m) = read::<RgfxSamplerCreate>(message) else {
-        return Ok(Err(DecodeError::Malformed));
+        return Err(DecodeError::Malformed);
     };
-    // Our wire sends the whole descriptor, so every field is set; the LOD clamps and bias travel
+    // Our wire sends the whole descriptor, so every field is set (its argument buffer support,
+    // flag bit 2, has none here: every sampler state has an index); the LOD clamps and bias travel
     // as `f32` bits, and `flags` packs the booleans. The reduction mode and the bias are the
     // create's extension ([`RGFX_SAMPLER_CREATE_EXT_OFFSET`]); a create without one leaves both
     // unset, Metal's defaults.
@@ -627,15 +611,14 @@ fn new_sampler<P: Platform>(
         lod_max_clamp: Some(f32::from_bits(m.lod_max_clamp_bits)),
         normalized_coordinates: Some((m.flags & 1) != 0),
         lod_average: Some((m.flags & 2) != 0),
-        support_argument_buffers: Some((m.flags & 4) != 0),
         reduction_mode: ext.map(|e| e.reduction_mode.into()),
         lod_bias: ext.map(|e| f32::from_bits(e.lod_bias_bits)),
         resource_index: None,
     };
-    Ok(match device.new_sampler_state(&desc)? {
+    match device.new_sampler_state(&desc) {
         Some(sampler) => Ok((m.obj_id, sampler)),
         None => Err(DecodeError::Refused),
-    })
+    }
 }
 
 /// Live dynamic values captured from active GPU objects during a snapshot.
@@ -644,13 +627,13 @@ pub(crate) struct LiveValues {
     pub(crate) events: Vec<(u64, u64)>,
     pub(crate) shared_events: Vec<(u64, u64)>,
     pub(crate) buffers: Vec<(u64, Vec<u8>)>,
-    pub(crate) textures: Vec<(u64, Vec<u8>)>,
     pub(crate) surface_caches: Vec<(u64, Vec<u8>)>,
+    /// What each video session goes on from ([`GraphicsVideoSession::saved`]).
+    pub(crate) video_sessions: Vec<(u64, Vec<u8>)>,
 }
 
-/// A host handle for one guest object, by kind. Later increments read these to
-/// bind resources into command buffers; this slice only inserts them on a create
-/// and drops them on a destroy.
+/// A host handle for one guest object, by kind: kept from its create to its destroy, and bound by
+/// the ops that name it.
 enum ObjHandle<P: Platform> {
     Event(P::Event),
     Fence(P::Fence),
@@ -689,6 +672,44 @@ enum ObjHandle<P: Platform> {
     /// What an id stands for whose posted create the host refused ([`refused`]): what names it
     /// is dropped, not the command buffer that names it.
     Refused(refused::Refused),
+}
+
+/// A compute pipeline a no-copy buffer was bound with, and its record, which names its kernel
+/// ([`GraphicsDecoder::note_bound`]).
+struct KernelKeeper<P: Platform>(P::ComputePipeline, Arc<record::Record<P>>);
+
+impl<P: Platform> escape::Keeper for KernelKeeper<P> {
+    fn kept_addresses(&self, stage: refused::Stage) -> u32 {
+        match stage {
+            refused::Stage::Kernel => self.0.kept_addresses(),
+            _ => u32::MAX,
+        }
+    }
+
+    fn functions(&self) -> Vec<String> {
+        self.1.functions()
+    }
+}
+
+/// A render pipeline a no-copy buffer was bound with, as [`KernelKeeper`] is a compute one.
+struct DrawKeeper<P: Platform>(P::RenderPipeline, Arc<record::Record<P>>);
+
+impl<P: Platform> escape::Keeper for DrawKeeper<P> {
+    fn kept_addresses(&self, stage: refused::Stage) -> u32 {
+        use refused::Stage;
+        self.0.kept_addresses(match stage {
+            Stage::Vertex => RenderFunction::Vertex,
+            Stage::Fragment => RenderFunction::Fragment,
+            Stage::Tile => RenderFunction::Tile,
+            Stage::Object => RenderFunction::Object,
+            Stage::Mesh => RenderFunction::Mesh,
+            Stage::Kernel | Stage::Encoder => return u32::MAX,
+        })
+    }
+
+    fn functions(&self) -> Vec<String> {
+        self.1.functions()
+    }
 }
 
 impl<P: Platform> ObjHandle<P> {
@@ -735,9 +756,9 @@ pub enum DecodeError {
     /// The message named an object the host does not hold, or of the wrong kind.
     BadReference,
     /// A texture create's resource id lies in no chunk its context holds
-    /// (`RESOURCE_ID_CHUNK`, `RESOURCE_ID_SMALL_CHUNK`): 0, at or past
-    /// [`RGFX_RESOURCE_ID_LIMIT`], or another context's. The platform is not called, so no id the host's Metal ends the
-    /// process for reaches it.
+    /// (`RESOURCE_ID_SMALL_CHUNK`): 0, at or past [`RGFX_RESOURCE_ID_LIMIT`], or another
+    /// context's. The platform is not called, so no id the host's Metal ends the process for
+    /// reaches it.
     BadResourceId,
     /// A render pipeline create named no vertex function, or a compute pipeline create no
     /// kernel: library 0 and no name, which the bundle sends for a nil function, as a program
@@ -749,6 +770,51 @@ pub enum DecodeError {
     /// and nothing is owed, its queue having ended at the close.
     ContextClosed,
 }
+
+/// Why a message's work stopped before its end.
+#[derive(Debug)]
+pub(crate) enum Stop<E = DecodeError> {
+    /// The platform raised.
+    Raise(Raise),
+    /// The message is not carried out, for this.
+    Refused(E),
+}
+
+impl<E> From<Raise> for Stop<E> {
+    fn from(raise: Raise) -> Self {
+        Stop::Raise(raise)
+    }
+}
+
+impl From<DecodeError> for Stop {
+    fn from(error: DecodeError) -> Stop {
+        Stop::Refused(error)
+    }
+}
+
+impl From<u32> for Stop<u32> {
+    fn from(status: u32) -> Self {
+        Stop::Refused(status)
+    }
+}
+
+impl From<String> for Stop<String> {
+    fn from(reason: String) -> Self {
+        Stop::Refused(reason)
+    }
+}
+
+/// `done`, its raise and its refusal told apart.
+fn told_apart<T, E>(done: Result<T, Stop<E>>) -> RaiseResult<Result<T, E>> {
+    match done {
+        Ok(done) => Ok(Ok(done)),
+        Err(Stop::Refused(why)) => Ok(Err(why)),
+        Err(Stop::Raise(raise)) => Err(raise),
+    }
+}
+
+/// What a message's handler answers, so that `?` ends it at a raise and at an error alike.
+pub(crate) type Handled = Result<(), Stop>;
 
 /// The code of a message a raise kept from being carried out, in the degradation counts
 /// (docs/conventions.md), counted as [`DecodeError::code`]'s are.
@@ -790,9 +856,48 @@ impl DecodeError {
 /// each's begin on ring 0 to its answer in all, the longest, and how many took longer than each
 /// of [`SURFACE_PAGES_OVER`]'s bounds ([`GraphicsDecoder::surface_pages_answered`]): the
 /// guest's wait for its surface's pages, as a distribution.
-const SURFACE_PAGES_ANSWERS: &str = "rt-surface-pages-answers";
-const SURFACE_PAGES_ANSWER_NS: &str = "rt-surface-pages-answer-ns";
-const SURFACE_PAGES_ANSWER_MAX_NS: &str = "rt-surface-pages-answer-max-ns";
+static SURFACE_PAGES_ANSWERS: Timed = Timed::new(
+    "rt-surface-pages-answers",
+    "rt-surface-pages-answer-ns",
+    "rt-surface-pages-answer-max-ns",
+);
+
+/// The pages blocks' `SURFACE_PAGES` answered once the block's view and its import were made,
+/// where the platform imports the views and the guest did not take `IMPORT_ADDRESSES_LATER`, the
+/// nanoseconds their answers waited for both in all, and the longest
+/// ([`GraphicsDecoder::pages_address_told`]): what a guest's `newBufferWithBytesNoCopy:` takes
+/// longer so.
+const PAGES_IMPORT_WAITS: &str = "rt-pages-import-waits";
+const PAGES_IMPORT_WAIT_NS: &str = "rt-pages-import-wait-ns";
+static PAGES_IMPORT_LONGEST: Most = Most::new("rt-pages-import-wait-max-ns");
+
+/// How long a pages block's `SURFACE_PAGES` waits at most, where an import may write its pages, for
+/// the GPU work that may write them through an earlier import
+/// ([`surface_pages`], "An import over pages imported already").
+pub(crate) const IMPORT_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// The pages blocks' views imported though GPU work that may write their pages through an earlier
+/// import had not ended within the bound ([`IMPORT_WAIT`]), on a platform whose imports write
+/// their pages: a GPU write to the first byte of a page while the import was made is lost.
+const IMPORT_OVER_WORK: &str = "rt-pages-import-over-work";
+
+/// A pages block's view is about to be imported over GPU work that may write its pages, `work`
+/// ([`IMPORT_OVER_WORK`]).
+pub(crate) fn import_over_work(work: &str) {
+    reims_vgpu_vulkan::counted_warn!(
+        IMPORT_OVER_WORK,
+        "a no-copy buffer's pages are imported after {IMPORT_WAIT:?} though {work} may still write \
+         them; a GPU write to the first byte of a page meanwhile is lost"
+    );
+}
+
+/// A pages block's answer waited `took` nanoseconds for its view's import
+/// ([`PAGES_IMPORT_WAITS`]).
+fn pages_import_waited(took: u64) {
+    reims_vgpu_vulkan::answer::count_kind(PAGES_IMPORT_WAITS);
+    reims_vgpu_vulkan::answer::count_measure_by(PAGES_IMPORT_WAIT_NS, took);
+    PAGES_IMPORT_LONGEST.told(took);
+}
 
 /// A deferred block's `SURFACE_PAGES` that carried runs that are not whole guest pages summing
 /// to its surface's bytes in the guest's RAM the host maps, or that carry no page: answered
@@ -817,29 +922,20 @@ const SURFACE_PAGES_OVER: [(u64, &str); 9] = [
     (50_000, "rt-surface-pages-answers-over-50ms"),
 ];
 
-/// The longest `SURFACE_PAGES`' time to its answer so far, which
-/// [`SURFACE_PAGES_ANSWER_MAX_NS`]'s count rises to.
-static SURFACE_PAGES_ANSWER_MOST: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-
 /// One `SURFACE_PAGES` answered `took` nanoseconds after its begin ([`SURFACE_PAGES_ANSWERS`]).
 fn surface_pages_answer_took(took: u64) {
-    reims_vgpu_vulkan::answer::count_kind(SURFACE_PAGES_ANSWERS);
-    reims_vgpu_vulkan::answer::count_kind_by(SURFACE_PAGES_ANSWER_NS, took);
-    let was = SURFACE_PAGES_ANSWER_MOST.fetch_max(took, std::sync::atomic::Ordering::Relaxed);
-    reims_vgpu_vulkan::answer::count_kind_by(SURFACE_PAGES_ANSWER_MAX_NS, took.saturating_sub(was));
+    SURFACE_PAGES_ANSWERS.took(took);
     for (us, code) in SURFACE_PAGES_OVER {
         if took > us.saturating_mul(1_000) {
-            reims_vgpu_vulkan::answer::count_kind(code);
+            reims_vgpu_vulkan::answer::count_measure(code);
         }
     }
 }
 
-/// How long the logs of what the surface views did wait after the last: the first
-/// `SURFACE_PAGES` after it logs them ([`views_log_due`]). A summary at info comes at most once a
-/// minute, however many `SURFACE_PAGES` a desktop's churn sends (docs/conventions.md); a run
-/// that reads the counts reads lines up to a minute old. The kext logs its dormant blocks on the
-/// same interval.
+/// How long the log of what the surfaces' device caches did waits after the last: the first
+/// `SURFACE_PAGES` after it logs it ([`views_log_due`]). A summary at info comes at most once a
+/// minute, however many `SURFACE_PAGES` a desktop's churn sends (docs/conventions.md). The kext
+/// logs its dormant blocks on the same interval.
 const VIEWS_LOGGED_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// How long a `SURFACE_PAGES` waits for a copy of a device cache into its pages still in flight
@@ -899,28 +995,33 @@ fn slow_copy(split: &surface_cache::CopySplit) -> String {
 }
 
 /// What `layout`, the layout a cached or deferred block's `SURFACE_PAGES` carries, gives the
-/// block's device cache ([`surface_cache::CacheLayout::Carried`]): its surface's planes, which
-/// place the cache and cut its copies into the pages to the surface's texels. A layout that does
-/// not lie in the surface's `length` bytes ([`surface_pages::layout_planes`]) gives nothing
-/// ([`surface_cache::CacheLayout::Unknown`]), which is logged and changes nothing else: the
-/// message is answered as with no layout, the layout only making the cache.
+/// block's device cache ([`surface_cache::Caches::make`]): its surface's planes, which place the cache and cut its copies into the pages to the surface's texels. A layout that does
+/// not lie in the surface's `length` bytes ([`surface_pages::layout_planes`]) gives nothing,
+/// which is logged and changes nothing else: the message is answered as with no layout, the layout
+/// only making the cache.
 fn carried_layout(
     block: u64,
     layout: &RgfxSurfacePagesLayout,
     length: u64,
-) -> surface_cache::CacheLayout {
-    match surface_pages::layout_planes(layout, length) {
-        Some(planes) => surface_cache::CacheLayout::Carried(planes),
-        None => {
-            log::warn!(
-                target: "reims_vgpu::graphics",
-                "the IOSurface block at {block:#x}: named cached with a layout of {} planes that \
-                 does not lie in its {length:#x} bytes: its device cache is made as with none",
-                layout.plane_count
-            );
-            surface_cache::CacheLayout::Unknown
-        }
+) -> Option<Vec<PagesPlane>> {
+    let planes = surface_pages::layout_planes(layout, length);
+    if planes.is_none() {
+        log::warn!(
+            "the IOSurface block at {block:#x}: named cached with a layout of {} planes that \
+             does not lie in its {length:#x} bytes: its device cache is made as with none",
+            layout.plane_count
+        );
     }
+    planes
+}
+
+/// What a heap lies over, as the trace lines of what is placed in it say it: a block of the
+/// guest's Shared pool at `ram`'s address, or none.
+fn heap_memory(ram: Option<(HostPtr, u64)>) -> String {
+    ram.map_or_else(
+        || "no block of the pool".to_owned(),
+        |(first, _)| format!("the pool at {:#x}", first.addr()),
+    )
 }
 
 /// Whether a `SURFACE_PAGES` logs what the surface views did at `now`, the last log having been
@@ -954,8 +1055,7 @@ pub(crate) struct SurfacePresent<P: Platform> {
     /// command buffers), of a cache whose memory was not made for the host's video, which writes
     /// its pictures on GPU work of its own ([`surface_cache::SurfaceCaches::identity`]). Not one
     /// over a block that has no cache (the bundle's copy of the surface in the region, or its
-    /// pages), nor one over the block's view of its pages (a wide home there): the guest's CPU
-    /// writes those.
+    /// pages): the guest's CPU writes those.
     pub(crate) queued: bool,
 }
 
@@ -988,10 +1088,6 @@ pub(crate) struct TableWalk<P: Platform>(Weak<Shared<P>>);
 /// answer's read of what was in flight ([`InFlightRead::read`]).
 pub(crate) const TABLES_LET_GO: &str = "reims-vgpu.graphics-tables-let-go";
 
-/// That thread's stack: a std thread's, as the decoder's workers have, which let go of the same
-/// objects.
-const TABLES_LET_GO_STACK: usize = 2 << 20;
-
 /// Lets go of `shared`, a hold of the decoder's state upgraded from a weak one on a thread that
 /// may be rt's completion thread: where the decoder went meanwhile, so the hold is the last, the
 /// state is let go of on a thread of its own ([`TABLES_LET_GO`]), not on this one, as a drop
@@ -1000,12 +1096,11 @@ const TABLES_LET_GO_STACK: usize = 2 << 20;
 fn let_go_off_thread<P: Platform>(shared: Arc<Shared<P>>) {
     if let Some(last) = Arc::into_inner(shared) {
         let threads = last.platform.threads().handle();
-        reims_vgpu_vulkan::core::rt::spawn_named(
+        reims_vgpu_vulkan::core::work::spawn_named(
             &*threads,
             TABLES_LET_GO,
-            TABLES_LET_GO_STACK,
-            Box::new(last),
-            || {},
+            reims_vgpu_vulkan::core::work::DRIVER_STACK,
+            move || drop(last),
         );
     }
 }
@@ -1132,19 +1227,21 @@ pub(crate) struct Shared<P: Platform> {
     /// where its sender holds the block ([`GraphicsDecoder::pin_block`]); unset in the decoder's
     /// own tests, where every pin is the guest's own pick.
     private: OnceLock<PrivateBlocks>,
+    /// The blocks of the objects the guest picks no place for ([`object_blocks`]), where records
+    /// are kept.
+    object_blocks: OnceLock<crate::pool::ObjectBlocks>,
     /// The libraries' chunks, makes and cache (`library`).
     libraries: Mutex<Libraries<P>>,
-    /// The context holding each small chunk of the texture resource ids
-    /// ([`RGFX_RESOURCE_ID_SMALL_CHUNK`] ids), by small chunk, as `RESOURCE_ID_SMALL_CHUNK` gave
-    /// it, or `RESOURCE_ID_CHUNK` the four of its chunk, until its `CONTEXT_CLOSE`: every
-    /// process's textures share the one device's ids, so a texture create's id must lie in a
-    /// chunk of its own context ([`GraphicsDecoder::holds_resource_id`]).
+    /// Whether each object keeps what makes it again, and the creates' order ([`record`]).
+    records: record::Records,
+    /// The context holding each chunk of the texture resource ids
+    /// ([`RGFX_RESOURCE_ID_SMALL_CHUNK`] ids), by chunk, as `RESOURCE_ID_SMALL_CHUNK` gave it,
+    /// until its `CONTEXT_CLOSE`: every process's textures share the one device's ids, so a
+    /// texture create's id must lie in a chunk of its own context
+    /// ([`GraphicsDecoder::holds_resource_id`]).
     id_chunks: Mutex<Box<[Option<u32>]>>,
-    /// The watch over command buffers that wait on events, which logs the ones that wait long
-    /// (diagnostics only: [`waits`]).
-    waits: waits::WaitWatch<P>,
     /// The contexts closed since the device's reset, and the resets ([`ClosedContexts`]).
-    closed: ClosedContexts,
+    closed: Arc<ClosedContexts>,
     /// Whether the device's GPU shares the CPU's memory, where a `Managed` texture is one copy
     /// over its CPU copy ([`GraphicsDecoder::set_unified_memory`]).
     unified_memory: AtomicBool,
@@ -1171,16 +1268,18 @@ pub(crate) struct Shared<P: Platform> {
     /// `SURFACE_PAGES`' begin on ring 0 ([`GraphicsDecoder::begin_surface_pages`]).
     views_resets: Arc<AtomicU64>,
     /// The guest's memory map, which the views map their pages through too, set once at the
-    /// device's make ([`GraphicsDecoder::set_guest_memory`]): what ring 0 takes the host pages of
-    /// a `SURFACE_PAGES`' runs from before its begin, with no lock held
+    /// device's make ([`GraphicsDecoder::set_guest_memory`]): what a `SURFACE_PAGES` takes the
+    /// host pages of its runs from, on the surface worker, with no lock held
     /// ([`GraphicsDecoder::wait_copies_into`]).
     guest_memory: OnceLock<Arc<MemoryMap<P>>>,
     /// The timer of the views' cache's age, where it runs ([`GraphicsDecoder::start_views_age`]),
     /// stopped as the decoder goes.
-    views_age: OnceLock<surface_pages::age::AgeStop>,
+    views_age: OnceLock<AgeStop>,
     /// The life of each block of the region a video decode's output lay in, by its offset, as the
     /// host's video devices take its memory: made at the first such decode and ended at the
-    /// block's `BLOCK_RELEASE` or the device's reset ([`video`], [`GraphicsDecoder::reset`]).
+    /// block's `BLOCK_RELEASE`, at the close of the last context that held it
+    /// ([`GraphicsDecoder::close_tables`]) or at the device's reset ([`video`],
+    /// [`GraphicsDecoder::reset`]). Its lock is taken before the region's.
     block_lives: Mutex<HashMap<u64, MemoryLife>>,
     /// When what the surface views did was last logged, or the decoder made, in the platform
     /// clock's nanoseconds ([`views_log_due`]).
@@ -1228,15 +1327,16 @@ pub(crate) struct Shared<P: Platform> {
     /// buffer of another queue that uses one waits for ([`surface_order::CompletedAhead`]).
     completed_ahead: Arc<surface_order::CompletedAhead>,
     /// The device's resets, which end every wait for another queue's buffers
-    /// ([`commit_order`]), and a walk's end's wait for its pre-pass's makes ([`prepass`]).
-    commit_cancel: commit_order::Cancel,
+    /// ([`commit_order`]), and a walk's end's wait for its pre-pass's makes ([`prepass`]), and
+    /// leave the caches' staged copies out made before them out of the pages
+    /// ([`surface_cache`], "Staged copies").
+    commit_cancel: Arc<commit_order::Cancel>,
     /// The pre-passes whose close waits for makes still running, which a reset wakes as it begins
     /// ([`prepass::Closes`]).
     prepass_closes: prepass::Closes<P>,
     /// The decoder's own queue, which signals a gone context's plain events past every value
-    /// ([`GraphicsDecoder::release_events`]): made at the first such signal, unshared, so no
-    /// command buffer of the guest's, nor one waiting on another's GPU queue, holds it up; `None`
-    /// where the platform made none.
+    /// ([`GraphicsDecoder::release_events`]): made at the first such signal; `None` where the
+    /// platform made none.
     release_queue: OnceLock<Option<P::CommandQueue>>,
     /// The names of the shared events other processes made events of their own from, and their
     /// holders, which each holder's values go to ([`shares`]).
@@ -1431,6 +1531,40 @@ impl<P: Platform> Shared<P> {
             .get_or_init(|| self.platform.new_shared_event_listener())
     }
 
+    /// Whether GPU work may be writing the guest's pages `runs` lie in through a pages block's
+    /// import: a context that holds one with a page among them ([`SurfaceViews::importers`]) has a
+    /// command buffer committed and not completed on a queue of its own. What a buffer over the
+    /// block names in its shaders is not known, so any work of the context's counts. Each lock is
+    /// taken alone, and the runs are looked through only where such a context has work out.
+    ///
+    /// [`SurfaceViews::importers`]: surface_pages::SurfaceViews::importers
+    fn may_be_written(&self, runs: &[(u64, u64)]) -> bool {
+        let mut busy = self.surface_views.lock().importers(None);
+        busy.retain(|&context| self.has_work_out(context));
+        if busy.is_empty() {
+            return false;
+        }
+        let pages = surface_pages::PagesOf::runs(runs);
+        let over = self.surface_views.lock().importers(Some(&pages));
+        over.iter().any(|context| busy.contains(context))
+    }
+
+    /// Whether a live queue of context `context` has a command buffer committed and not completed
+    /// ([`tables::QueueCounts::out`]).
+    fn has_work_out(&self, context: u32) -> bool {
+        let queues = self.surface_order.lock().queues_of(context);
+        let state = self.contexts.lock().get(&context).cloned();
+        let Some(state) = state else {
+            return false;
+        };
+        queues.into_iter().any(|queue| {
+            let out = state.with_live(queue, |entry| {
+                (entry.queue.as_ref()).is_some_and(|q| q.out.load(Ordering::Acquire) > 0)
+            });
+            out == Some(true)
+        })
+    }
+
     /// What of the guest's work is in flight as context `context`'s release is answered
     /// ([`crate::trail::InFlight`]): the holds on every other context's current drain but its
     /// state's own (each command buffer begun since its last drain began, and its earlier drains,
@@ -1537,9 +1671,42 @@ struct SurfaceNames {
     /// process's, or an older one's) to name the surface. A present names its
     /// surface by that id and shows the latest.
     by_surface: HashMap<u32, Vec<u64>>,
+    /// The surface each of those textures names, by the texture's id: a texture's destroy, of
+    /// any texture, finds here whether it named one.
+    named: HashMap<u64, u32>,
     /// Where in the region each of those textures' copy keeps its
     /// [`RgfxSurfaceWriters`], by the texture's id, where its message gave one.
     writers: HashMap<u64, u64>,
+}
+
+impl SurfaceNames {
+    /// Texture `obj_id`, which names no surface ([`Self::forget`]), names IOSurface
+    /// `iosurface_id` from now, the latest of its textures, its copy's writers at `writers` in
+    /// the region where its message gave them.
+    fn name(&mut self, obj_id: u64, iosurface_id: u32, writers: Option<u64>) {
+        self.by_surface
+            .entry(iosurface_id)
+            .or_default()
+            .push(obj_id);
+        self.named.insert(obj_id, iosurface_id);
+        if let Some(at) = writers {
+            self.writers.insert(obj_id, at);
+        }
+    }
+
+    /// Texture `obj_id` names no surface from now.
+    fn forget(&mut self, obj_id: u64) {
+        let Some(surface) = self.named.remove(&obj_id) else {
+            return;
+        };
+        self.writers.remove(&obj_id);
+        if let Some(textures) = self.by_surface.get_mut(&surface) {
+            textures.retain(|t| *t != obj_id);
+            if textures.is_empty() {
+                self.by_surface.remove(&surface);
+            }
+        }
+    }
 }
 
 /// The views of guest RAM a decoder's shared state makes, as VideoToolbox's paravirtual decoders
@@ -1593,9 +1760,8 @@ impl<P: Platform> LentViews<P> {
             surface_pages::buffer_over(device, surface, 0, surface.length(), 0, None)
         });
         match made {
-            Ok(Ok(Some(buffer))) => Ok(buffer),
-            Ok(Ok(None)) => Err("the device makes no buffer over its pages".to_owned()),
-            Ok(Err(raise)) => Err(format!("the device's buffer over its pages: {raise:?}")),
+            Ok(Some(buffer)) => Ok(buffer),
+            Ok(None) => Err("the device makes no buffer over its pages".to_owned()),
             Err(refusal) => Err(format!("the device's buffer over its pages: {refusal}")),
         }
     }
@@ -1616,7 +1782,7 @@ impl LentView {
     }
 }
 
-/// The stage-3 decoder: a handle on the device's [`Shared`] state through which one message is
+/// The Metal decoder: a handle on the device's [`Shared`] state through which one message is
 /// carried out, with the message's sender and the sinks its records go to. It holds what the
 /// message named (its views of its contexts' tables, [`tables::View`]) until it drops, or until
 /// a new message begins on it ([`Self::decode`]) or it ends ([`Self::end_message`]), and a command
@@ -1634,6 +1800,9 @@ pub struct GraphicsDecoder<P: Platform> {
     /// The context (the process) of the message being carried out, whose objects alone it may
     /// name ([`Self::named`]); `None` names any (the decoder's own tests).
     context: Option<u32>,
+    /// Whether the message makes an object again as a snapshot loads
+    /// ([`Self::making_again`]).
+    making_again: bool,
     /// The message's views of the tables it named objects in, one a context.
     views: RefCell<Vec<View<P>>>,
     /// The commit order's mark at the command buffer's begin ([`Sequencer::mark`]).
@@ -1645,8 +1814,9 @@ pub struct GraphicsDecoder<P: Platform> {
     /// The command buffer's ticket in the commit order, where it was answered at its take; given
     /// back with the handle, after its commit or its stand-in's.
     ticket: RefCell<Option<Ticket>>,
-    /// The command buffer, where a thread that waits for it to be scheduled may ask for its
-    /// `CB_SCHEDULED` ([`cmdbuf::Askable`]), from its begin to its commit, or the handle's end.
+    /// The command buffer, where it owes its `CB_SCHEDULED`, which a thread that waits for it or
+    /// for one behind it to be scheduled may ask for ([`cmdbuf::Askable`]), from its begin to its
+    /// commit, or the handle's end.
     asked: RefCell<Option<Arc<cmdbuf::Askable>>>,
     /// The command buffer's turn in its queue's lane ([`lane`]), from its begin; it passes with
     /// the handle, once the buffer's commit, stand-in or failure is done.
@@ -1661,11 +1831,20 @@ pub struct GraphicsDecoder<P: Platform> {
     /// Whether the command buffer being begun or walked holds a video op, from its begin's parse;
     /// false between messages: what its queue's prepared mark takes ([`Self::note_prepared`]).
     walks_video: Cell<bool>,
+    /// Whether a command buffer it begins, or one behind it on its queue, that uses an IOSurface is
+    /// answered only once the pipelines of the begun one's dispatches are made ([`prepass`],
+    /// "Before the buffer is answered"): not where it is one of the process that draws the
+    /// display, nor where it waits for a pipeline it names, which holds those behind it already.
+    pub(crate) hold_for_makes: Cell<bool>,
     /// The uses of device caches counted when the command buffer being walked was begun
     /// ([`surface_cache::Begin::counted`]), from its walk's start; `u64::MAX` between messages:
     /// the host's video's waits on the CPU wait for no copy of a cache asked after it
     /// ([`Self::wait_for_cache`]).
     walk_counted: Cell<u64>,
+    /// The blocks whose pages the command buffer being walked reads in its encodes, their caches'
+    /// fills not made at its begin ([`surface_cache::Uses::pages_read`]), from its walk's start;
+    /// empty between messages ([`Self::plane_from_pages`]).
+    walk_pages: RefCell<Vec<u64>>,
     /// Its `CB_SCHEDULED` was posted there too.
     scheduled_at_doorbell: Cell<bool>,
     /// The drain of the message's context, taken at its command buffer's begin
@@ -1683,12 +1862,9 @@ pub struct GraphicsDecoder<P: Platform> {
     committed: RefCell<Option<(Arc<surface_order::Marks>, u64)>>,
     /// The entries the message found last ([`Recent`]).
     recent: Recent<P>,
-    /// The uses of textures over laid-out device caches or their wide homes by the encoder its
-    /// command buffer's walk is in ([`Self::note_laid`]), and the blocks the walk saw written so
-    /// far ([`Self::reconcile_laid`]).
-    laid_uses: RefCell<Vec<LaidUse>>,
-    laid_written: RefCell<Vec<u64>>,
-    /// In the per-shape form, the shapes the command buffer's walk saw written so far, each by
+    /// What the message leaves for the record of what it makes ([`record`]).
+    recording: record::Recording<P>,
+    /// The shapes the command buffer's walk saw written so far, each by
     /// its block and once, each held until the buffer's finish marks it dirty
     /// ([`Self::note_shape`]).
     shapes_written: RefCell<Vec<(u64, surface_cache::shapes::ShapeRef)>>,
@@ -1707,7 +1883,8 @@ pub struct GraphicsDecoder<P: Platform> {
     /// it dropped, as Metal's fails where a resource it uses could not be made resident; with
     /// `MTLCommandBufferErrorInternal` where it refused a command the host added for itself, a
     /// copy between the caches or a writers' fence update (the cache's module doc, "Refused
-    /// copies").
+    /// copies"), or dropped a blit or compute command of the guest's ([`Self::sent`]). For one not
+    /// carried out, how its stand-in fails it ([`Self::stand_in_or_wait`]).
     failed: Cell<Failure>,
     /// What the command buffer's walk so far named of objects whose posted create the host
     /// refused ([`refused`]): the cause its completion tells the guest
@@ -1715,24 +1892,27 @@ pub struct GraphicsDecoder<P: Platform> {
     /// fails nothing of the platform's: the buffer's work, signals and staged copies all run as
     /// they would, and only its completion's status and error change.
     told: Cell<Option<refused::Cause>>,
-    /// In the per-shape form, the shapes the encoder being walked may write, each by its block
+    /// The shapes the encoder being walked may write, each by its block
     /// and once, in the order the walk last noted them ([`Self::note_shape`]): at the encoder's
     /// end each other shape of their planes takes their write ([`Self::reconcile_shapes`]).
     encoder_shapes: RefCell<Vec<(u64, surface_cache::shapes::ShapeRef)>>,
-    /// In the per-shape form, the bytes of device caches' buffers, each by its block and once,
+    /// The bytes of device caches' buffers, each by its block and once,
     /// that the encoder being walked may write through textures over the buffers themselves
     /// ([`Self::note_unshaped`]): at the encoder's end the shapes over them take the write
     /// ([`Self::reconcile_shapes`]).
     encoder_unshaped: RefCell<Vec<(u64, std::ops::Range<u64>)>>,
-    /// In the per-shape form, the views of shapes' images bound at slots of the encoder being
+    /// The views of shapes' images bound at slots of the encoder being
     /// walked that their usage lets a shader write, each by its slot, while no pipeline bound
     /// with them may write the slot ([`Self::note_slot_shape`]); and the pipeline the encoder
     /// has bound, 0 for none ([`Self::pipeline_bound`]).
     slot_shapes: RefCell<Vec<(refused::Stage, u64, surface_cache::shapes::ShapeUse)>>,
     slot_pipeline: Cell<u64>,
+    /// The no-copy buffers bound at slots of the encoder being walked, each by its slot, whose
+    /// addresses no function kept for good ([`Self::note_slot_address`]).
+    slot_addresses: RefCell<Vec<(refused::Stage, u64, escape::Handed)>>,
     /// The encoder being walked is a blit encoder, which writes only the destinations its ops
     /// name ([`Self::texture_written`]), whatever its textures' usage.
-    laid_blit: Cell<bool>,
+    in_blit: Cell<bool>,
     /// The names of the work of the command buffer the message walks, from its begin, which a
     /// lost device gives where it loses it in flight ([`WorkNames`]); none on a twin, whose
     /// walk's chunks the message's walk notes in their order.
@@ -1787,8 +1967,9 @@ impl<P: Platform> Drop for GraphicsDecoder<P> {
     }
 }
 
-/// How many entries [`Recent`] keeps.
-const RECENT: usize = 8;
+/// How many entries [`Recent`] keeps. A draw of a game names up to nine objects, which would push
+/// each other out of eight slots.
+const RECENT: usize = 32;
 
 /// The entries a message found last, each by its id, at a slot its id picks: a lookup of an id
 /// the message found before finds its entry here, with no look into its view's map. A draw's
@@ -1843,6 +2024,13 @@ impl<P: Platform> Recent<P> {
 #[cfg(test)]
 pub(crate) type WalkHook = Arc<dyn Fn(usize) + Send + Sync>;
 
+/// `message`'s bytes: a message's, or an op's body as the op walk hands it to the decoder (the
+/// bytes after its header).
+#[cfg(test)]
+fn body_of<T: IntoBytes + zerocopy::Immutable>(message: &T) -> Vec<u8> {
+    message.as_bytes().to_vec()
+}
+
 impl<P: Platform> GraphicsDecoder<P> {
     /// The decoder's tables, held weakly, for the walk at its device's loss
     /// (`super::fault_walk`).
@@ -1885,18 +2073,21 @@ impl<P: Platform> GraphicsDecoder<P> {
         super::cb_times::start(&platform);
         super::copy_counts::start(&platform);
         let made_at = platform.clock().now_mono();
+        let commit_cancel = Arc::new(commit_order::Cancel::default());
         // The views' reset count, which ring 0 reads without the views' lock.
         let views_resets = Arc::new(AtomicU64::new(0));
         let views_now: surface_cache::Now = {
             let platform = Arc::clone(&platform);
             Arc::new(move || platform.clock().now_mono())
         };
-        let let_go_views =
-            views_let_go::ViewsLetGo::bounded(most_jobs, most_bytes, Arc::clone(&views_now));
+        let views_let_go = Arc::new(views_let_go::ViewsLetGo::bounded(
+            most_jobs,
+            most_bytes,
+            Arc::clone(&views_now),
+        ));
         let lanes = lane::Budget::of_host(platform.threads().handle());
         let helpers = helpers::Helpers::new(Some(platform.threads().handle()));
         let shared = Arc::new(Shared {
-            waits: waits::WaitWatch::new(Arc::clone(&platform)),
             platform,
             contexts: Mutex::new(HashMap::new()),
             closing: Mutex::default(),
@@ -1906,12 +2097,14 @@ impl<P: Platform> GraphicsDecoder<P> {
             video: OnceLock::new(),
             pool: OnceLock::new(),
             private: OnceLock::new(),
+            object_blocks: OnceLock::new(),
             listener: OnceLock::new(),
             libraries: Mutex::new(Libraries::new()),
+            records: record::Records::default(),
             id_chunks: Mutex::new(
                 vec![None; RGFX_RESOURCE_ID_SMALL_CHUNKS as usize].into_boxed_slice(),
             ),
-            closed: ClosedContexts::default(),
+            closed: Arc::default(),
             unified_memory: AtomicBool::new(false),
             max_buffer_length: AtomicU64::new(0),
             pins_in_blocks: AtomicBool::new(false),
@@ -1919,12 +2112,11 @@ impl<P: Platform> GraphicsDecoder<P> {
             managed_at_copy: AtomicBool::new(false),
             surface_views: surface_pages::ViewsLock::new(
                 surface_pages::SurfaceViews::new(
-                    None,
-                    None,
+                    Arc::clone(&views_let_go),
                     Arc::clone(&views_resets),
                     Arc::clone(&views_now),
                 ),
-                views_now,
+                Arc::clone(&views_now),
             ),
             views_resets,
             guest_memory: OnceLock::new(),
@@ -1940,15 +2132,18 @@ impl<P: Platform> GraphicsDecoder<P> {
                 VIEWS_WAITING,
             )),
             let_go_worker: Arc::new(worker::Worker::new("reims-vgpu.graphics-let-go")),
-            views_let_go: Arc::new(let_go_views),
+            views_let_go,
             close_worker: worker::Worker::new("reims-vgpu.graphics-closes"),
             video_worker: Arc::new(worker::Worker::new("reims-vgpu.graphics-video")),
-            surface_caches: Arc::new(Caches::new()),
+            surface_caches: Arc::new(Caches::new(
+                Arc::clone(&commit_cancel),
+                Arc::clone(&views_now),
+            )),
             sequencer: Arc::default(),
             split_gate: Arc::default(),
             surface_order: Mutex::new(surface_order::SurfaceOrder::new()),
             completed_ahead: Arc::default(),
-            commit_cancel: commit_order::Cancel::default(),
+            commit_cancel,
             prepass_closes: prepass::Closes::default(),
             release_queue: OnceLock::new(),
             shares: Arc::default(),
@@ -2007,6 +2202,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             shared,
             sinks,
             context,
+            making_again: false,
             views: RefCell::new(Vec::new()),
             mark: Cell::new(None),
             ranges: Cell::new(None),
@@ -2016,15 +2212,16 @@ impl<P: Platform> GraphicsDecoder<P> {
             posted_at_doorbell: Cell::new(false),
             walk_queue: Cell::new(0),
             walks_video: Cell::new(false),
+            hold_for_makes: Cell::new(false),
             walk_counted: Cell::new(u64::MAX),
+            walk_pages: RefCell::new(Vec::new()),
             scheduled_at_doorbell: Cell::new(false),
             drain: RefCell::new(None),
             order_waits: RefCell::new(Vec::new()),
             commit_after: RefCell::new(Vec::new()),
             committed: RefCell::new(None),
             recent: Recent::new(),
-            laid_uses: RefCell::new(Vec::new()),
-            laid_written: RefCell::new(Vec::new()),
+            recording: record::Recording::default(),
             shapes_written: RefCell::new(Vec::new()),
             shapes_named: RefCell::new(Vec::new()),
             over_caches: RefCell::new(Vec::new()),
@@ -2034,13 +2231,27 @@ impl<P: Platform> GraphicsDecoder<P> {
             encoder_unshaped: RefCell::new(Vec::new()),
             slot_shapes: RefCell::new(Vec::new()),
             slot_pipeline: Cell::new(0),
-            laid_blit: Cell::new(false),
+            slot_addresses: RefCell::new(Vec::new()),
+            in_blit: Cell::new(false),
             work_names: RefCell::new(None),
             firsts: Cell::new((0, 0)),
             untaken: RefCell::new(None),
             handed_off: RefCell::new(Vec::new()),
             events_walked: Cell::new(0),
         }
+    }
+
+    /// The handle, for the messages that made a guest's objects, carried out again as a snapshot
+    /// loads: the blocks one names were its process's as it first came, and the process may have
+    /// given them back since, with the object still in them.
+    pub(crate) fn making_again(mut self) -> Self {
+        self.making_again = true;
+        self
+    }
+
+    /// The process whose blocks alone the message may name; `None` for any's.
+    fn holder(&self) -> Option<u32> {
+        self.context.filter(|_| !self.making_again)
     }
 
     /// A handle on this decoder's state for chunks of its message's command buffer walked on
@@ -2069,6 +2280,7 @@ impl<P: Platform> GraphicsDecoder<P> {
     /// Ends the message carried out on this handle: what it named is let go of, and its place in
     /// the commit order given back.
     pub(crate) fn end_message(&mut self) {
+        self.recording.end();
         self.recent.clear();
         self.views.get_mut().clear();
         self.mark.set(None);
@@ -2084,6 +2296,7 @@ impl<P: Platform> GraphicsDecoder<P> {
         self.walk_queue.set(0);
         self.walks_video.set(false);
         self.walk_counted.set(u64::MAX);
+        self.walk_pages.get_mut().clear();
         self.scheduled_at_doorbell.set(false);
         self.drain.get_mut().take();
         self.order_waits.get_mut().clear();
@@ -2150,24 +2363,17 @@ impl<P: Platform> GraphicsDecoder<P> {
     /// `lease` is the platform's hold on the guest's RAM, which each view keeps, and each
     /// import of its bytes until the platform has run its deallocator. Set once, at the device's
     /// make, before any message: the map never changes after, and a second is ignored, logged, so
-    /// ring 0 reads the map it keeps with no lock held ([`Self::wait_copies_into`]).
+    /// a `SURFACE_PAGES` reads the map it keeps with no lock held ([`Self::wait_copies_into`]).
     pub(crate) fn set_guest_memory(
         &mut self,
         memory: Arc<MemoryMap<P>>,
         lease: Arc<dyn std::any::Any + Send + Sync>,
     ) {
         if self.shared.guest_memory.set(Arc::clone(&memory)).is_err() {
-            log::warn!(
-                target: "reims_vgpu::graphics",
-                "the guest's memory map was given again: the first is kept"
-            );
+            log::warn!("the guest's memory map was given again: the first is kept");
             return;
         }
-        let teardown = Some(Arc::clone(&self.shared.views_let_go));
-        let resets = Arc::clone(&self.shared.views_resets);
-        let now = self.shared.surface_views.clock();
-        *self.shared.surface_views.lock() =
-            surface_pages::SurfaceViews::new(Some((memory, lease)), teardown, resets, now);
+        self.shared.surface_views.lock().set_memory(memory, lease);
     }
 
     /// Runs the views' cache's age bound on a timer of its own from now on, the platform's clock
@@ -2175,33 +2381,26 @@ impl<P: Platform> GraphicsDecoder<P> {
     /// after [`Self::set_guest_memory`] and before any view is made; a second is ignored. Where
     /// the thread cannot be made the cache keeps its other bounds alone, logged.
     pub(crate) fn start_views_age(&self) {
-        use surface_pages::age::{AgeStop, VIEWS_AGE_THREAD, ViewsAge};
         let now: surface_cache::Now = {
             let platform = Arc::clone(&self.platform);
             Arc::new(move || platform.clock().now_mono())
         };
-        let timer = Arc::new(ViewsAge::new(now));
-        let stop = AgeStop(Arc::clone(&timer));
-        if self.shared.views_age.set(stop).is_err() {
+        let timer = Arc::new(AgeTimer::new(now, surface_pages::AGE_LOOK));
+        if (self.shared.views_age.set(AgeStop(Arc::clone(&timer)))).is_err() {
             return;
         }
-        let spawned = {
-            let shared = Arc::downgrade(&self.shared);
-            let platform = Arc::clone(&self.platform);
-            let timer = Arc::clone(&timer);
-            std::thread::Builder::new()
-                .name(VIEWS_AGE_THREAD.into())
-                .spawn(move || {
-                    timer.run(platform.as_ref(), |now| {
-                        let shared = shared.upgrade()?;
-                        let views = &shared.surface_views;
-                        Some(surface_pages::SurfaceViews::age(views, now))
-                    });
-                })
-        };
-        if let Err(error) = spawned {
+        let shared = Arc::downgrade(&self.shared);
+        let platform = Arc::clone(&self.platform);
+        let started = timer.start(surface_pages::VIEWS_AGE_THREAD, platform, move |now| {
+            let Some(shared) = shared.upgrade() else {
+                return ControlFlow::Break(());
+            };
+            let keeps = surface_pages::SurfaceViews::age(&shared.surface_views, now);
+            ControlFlow::Continue(keeps.then(|| now.saturating_add(surface_pages::AGE_LOOK)))
+        });
+        if let Err(error) = started {
             log::warn!(
-                target: "reims_vgpu::graphics", kind:% = "views-age";
+                kind:% = "views-age";
                 "the IOSurface views' cache has no timer for its age ({error}): it keeps its \
                  other bounds alone"
             );
@@ -2214,7 +2413,7 @@ impl<P: Platform> GraphicsDecoder<P> {
     /// ([`Self::start_views_age`]; for the tests).
     #[cfg(test)]
     pub(crate) fn views_age(&self) -> Option<(Option<u64>, u64)> {
-        Some(self.shared.views_age.get()?.0.due_and_looks())
+        Some(self.shared.views_age.get()?.0.due_and_passes())
     }
 
     /// Sets the bytes deferred blocks' device caches may hold at once ([`surface_cache`], the
@@ -2224,10 +2423,25 @@ impl<P: Platform> GraphicsDecoder<P> {
     }
 
     /// Sets the bytes every device cache may hold at once, deferred or not ([`surface_cache`],
-    /// "Within a budget"), on any GPU: set once, at the device's make; without it the caches hold
-    /// what the platform makes.
+    /// "Within a budget"), on any GPU: at the device's make; without it the caches hold what the
+    /// platform makes.
     pub(crate) fn set_cache_budget(&self, budget: u64) {
         self.surface_caches.set_cache_budget(budget);
+    }
+
+    /// Has that budget read again from `read` while the VM runs, on the platform's clock
+    /// ([`surface_cache::Caches::follow_cache_budget`]): set once, at the device's make.
+    pub(crate) fn follow_cache_budget(&self, read: impl Fn() -> u64 + Send + Sync + 'static) {
+        let platform = Arc::clone(&self.platform);
+        let now = Arc::new(move || platform.clock().now_mono());
+        self.surface_caches.follow_cache_budget(read, now);
+    }
+
+    /// Reads that budget again where it is due, as the shapes' age rule's timer does (for the
+    /// tests).
+    #[cfg(test)]
+    pub(crate) fn read_cache_budget_again(&self) {
+        self.surface_caches.read_cache_budget_again();
     }
 
     /// The ledger of the contexts' blocks of the guest's Shared pool, over which
@@ -2261,7 +2475,7 @@ impl<P: Platform> GraphicsDecoder<P> {
     /// x86-64 guest's: `device_info::makes_shared_heaps`): set once, at the device's make. From
     /// then a `HEAP_CREATE` of a Shared heap is refused, the platform not asked for it
     /// ([`Self::refuses_shared_heap`]). Heaps over the guest's own memory (`HEAP_OVER_POOL`,
-    /// `HEAP_OVER_HOST_MEMORY`, `HEAP_OVER_PAGES`) are not the guest's heaps and stay made.
+    /// `HEAP_OVER_HOST_MEMORY`) are not the guest's heaps and stay made.
     pub(crate) fn set_refuses_shared_heaps(&self) {
         (self.shared.refuses_shared_heaps).store(true, Ordering::Release);
     }
@@ -2329,18 +2543,11 @@ impl<P: Platform> GraphicsDecoder<P> {
         let past = most != 0 && length > most;
         if past {
             log::warn!(
-                target: "reims_vgpu::graphics",
                 "{name} of {length:#x} bytes: refused, longer than the device's maxBufferLength \
                  {most:#x}"
             );
         }
         past
-    }
-
-    /// Has a deferred block ask with its surface's layout from now on, as the device offers
-    /// `SURFACE_DEFERRED_ASK` ([`Self::deferred_surface_pages`]): set once, at the device's make.
-    pub(crate) fn set_deferred_asks(&self) {
-        self.surface_caches.set_deferred_asks();
     }
 
     /// Has a deferral carry its surface's resident pages where it has some from now on, as the
@@ -2350,38 +2557,23 @@ impl<P: Platform> GraphicsDecoder<P> {
         self.surface_caches.set_deferred_carries();
     }
 
-    /// Whether a cached block on `device` is named by its runs, with no view: the device copies
-    /// the guest's RAM by them (`surface_pages`, "By runs"), or the caches' copies are staged
-    /// ([`Self::set_staged_surface_copies`]).
-    fn copies_by_runs(&self, device: &P::Device) -> bool {
-        device.copies_guest_ram() || self.surface_caches.staged()
-    }
-
-    /// Stages the IOSurface device caches' copies from now on (`surface_cache`, "Staged
-    /// copies"): no surface's view takes an import of its pages, and every cache copies them
-    /// through the host's CPU, timed by the platform's clock. Set once, at the device's make,
+    /// Has the pieces the IOSurface device caches' staged copies keep made ahead of the copies, on
+    /// a thread of their own (`surface_cache`, "Staged copies"): set once, at the device's make,
     /// before any surface is named.
-    pub(crate) fn set_staged_surface_copies(&self) {
-        self.shared.surface_views.lock().set_staged();
-        let platform = Arc::clone(&self.platform);
-        let now = Arc::new(move || platform.clock().now_mono());
-        self.surface_caches.set_staged(now);
+    pub(crate) fn make_staging_pieces_ahead(&self) {
+        self.surface_caches.make_pieces_ahead();
     }
 
-    /// Where the caches' copies are staged, the platform's clock as a `SURFACE_PAGES` begins on
-    /// ring 0, which the time to its answer is counted from ([`Self::surface_pages_answered`]);
-    /// `None` elsewhere.
-    pub(crate) fn surface_pages_begun(&self) -> Option<MonoTime> {
-        (self.surface_caches.staged()).then(|| self.platform.clock().now_mono())
+    /// The platform's clock as a `SURFACE_PAGES` begins on ring 0, which the time to its answer
+    /// is counted from ([`Self::surface_pages_answered`]).
+    pub(crate) fn surface_pages_begun(&self) -> MonoTime {
+        self.platform.clock().now_mono()
     }
 
     /// The `SURFACE_PAGES` begun at `begun` ([`Self::surface_pages_begun`]) is answered now:
     /// the time from its begin on ring 0 to its answer, what the guest's thread that sent it
     /// waited, counted ([`SURFACE_PAGES_ANSWERS`]).
-    pub(crate) fn surface_pages_answered(&self, begun: Option<MonoTime>) {
-        let Some(begun) = begun else {
-            return;
-        };
+    pub(crate) fn surface_pages_answered(&self, begun: MonoTime) {
         let took = self
             .platform
             .clock()
@@ -2395,6 +2587,20 @@ impl<P: Platform> GraphicsDecoder<P> {
     /// [`RGFX_FEATURE_SURFACE_PAGES`]: reims_vgpu_graphics::wire::RGFX_FEATURE_SURFACE_PAGES
     pub(crate) fn surface_pages_available(&self) -> bool {
         self.shared.surface_views.lock().available(&self.platform)
+    }
+
+    /// Whether the block at `block` has a device cache, and where it has one, whether one of its
+    /// shapes lies in place over the surface's pages (`surface_cache`'s `shapes`, "In place"):
+    /// `None` for a block with no cache. A release of a block a display shows is counted by it
+    /// (`GraphicsControl::release_block`).
+    pub(crate) fn cache_in_place(&self, block: u64) -> Option<bool> {
+        self.surface_caches.in_place(block)
+    }
+
+    /// The hand-over of what a display held of a released block to the let-go worker
+    /// ([`LetGoAfter`]).
+    pub(crate) fn let_go_after(&self) -> LetGoAfter {
+        LetGoAfter(Arc::clone(&self.shared.let_go_worker))
     }
 
     /// Whether the guest's runs must be whole 16 KiB pages for `SURFACE_PAGES`
@@ -2420,8 +2626,7 @@ impl<P: Platform> GraphicsDecoder<P> {
         self.surface_pages_laid_out(device, pages, runs, flags, None)
     }
 
-    /// [`Self::surface_pages`] of a message that carries its surface's `layout` (an ask whether
-    /// its block needs a device cache, [`RGFX_SURFACE_PAGES_ASK_CACHE`]).
+    /// [`Self::surface_pages`] of a message that carries its surface's `layout`.
     #[cfg(test)]
     pub(crate) fn surface_pages_laid_out(
         &self,
@@ -2438,26 +2643,28 @@ impl<P: Platform> GraphicsDecoder<P> {
         status.unwrap_or(RGFX_STATUS_REFUSED)
     }
 
-    /// Waits, before the `SURFACE_PAGES` of the block at `block` over `runs` is begun, while a
-    /// make in place copies the block's pages as they were named out and back
-    /// ([`surface_cache::Caches::wait_unmade_block`]), then for every
-    /// copy of a device cache into those pages asked and not yet landed
-    /// ([`surface_cache::Caches::wait_copies_into`]), [`PAGES_COPY_WAIT`] at most: a released
-    /// block's, which the kext's new block over a surface's pages waits for, ending first only at
-    /// the asking thread's abort or the device's stop, where it makes the block all the same. The
-    /// new block's buffers lie over the pages, so the copy would land over what they write. One
-    /// still in flight past the wait is logged, and the block goes on.
+    /// Waits, before the `SURFACE_PAGES` of the block at `block` over `runs` is carried out (on
+    /// the surface worker, after its begin, so the messages that name the block wait for it too;
+    /// in the tests' `surface_pages`, before its begin), while a make in place copies the
+    /// block's pages as they were named out and back
+    /// ([`surface_cache::Caches::wait_unmade_block`]), then for every copy of a device cache into
+    /// those pages asked and not yet landed ([`surface_cache::Caches::wait_copies_into`]),
+    /// [`PAGES_COPY_WAIT`] at most for each: a released block's, which the kext's new block over a
+    /// surface's pages waits for, ending first only at the asking thread's abort or the device's
+    /// stop, where it makes the block all the same. The new block's buffers lie over the pages, so
+    /// the copy would land over what they write. One still in flight past the wait is logged, and
+    /// the block goes on.
     pub(crate) fn wait_copies_into(&self, block: u64, runs: &[RgfxPageRun]) {
         // A make in place over the block's pages as they were named ends first: the guest may
         // take them back once this is answered.
-        self.surface_caches.wait_unmade_block(block);
+        self.surface_caches
+            .wait_unmade_block(block, PAGES_COPY_WAIT);
         if runs.is_empty() {
             return;
         }
         let host = self.ring_host_runs(runs);
         if !self.surface_caches.wait_copies_into(&host, PAGES_COPY_WAIT) {
             log::warn!(
-                target: "reims_vgpu::graphics",
                 "the IOSurface block at {block:#x}: a copy of a device cache into its pages is \
                  still in flight after {} ms; its SURFACE_PAGES goes on, and the copy may land \
                  over what its buffers write",
@@ -2468,7 +2675,7 @@ impl<P: Platform> GraphicsDecoder<P> {
 
     /// The host's pages of `runs` in the guest's memory map, as runs
     /// ([`surface_pages::host_runs`]), from the map set once at the device's make, with no lock
-    /// held: what ring 0 waits for the copies into before a `SURFACE_PAGES`' begin.
+    /// held: the pages a `SURFACE_PAGES` waits for the copies into ([`Self::wait_copies_into`]).
     pub(crate) fn ring_host_runs(&self, runs: &[RgfxPageRun]) -> Vec<std::ops::Range<u64>> {
         surface_pages::host_runs(self.shared.guest_memory.get().map(|memory| &**memory), runs)
     }
@@ -2488,7 +2695,8 @@ impl<P: Platform> GraphicsDecoder<P> {
 
     /// Hands the `SURFACE_PAGES` of the block at `block` to the surface worker, behind the
     /// block's jobs handed to it before ([`worker::Worker`]), begun here
-    /// ([`Self::begin_surface_pages`]): `job` runs there, with its settle, and waits for nothing.
+    /// ([`Self::begin_surface_pages`]): `job` runs there, with its settle, and waits for no job:
+    /// only for the copies into its pages, each wait bounded ([`Self::wait_copies_into`]).
     /// It lets go of the settle once it has answered, or returns the block's view's make, which
     /// holds it, where the view is made after the answer (`IMPORT_ADDRESSES_LATER`): that runs on
     /// the views worker, under the block's key, so the surface worker's thread goes on to other
@@ -2531,6 +2739,39 @@ impl<P: Platform> GraphicsDecoder<P> {
         );
     }
 
+    /// The pages the `SURFACE_PAGES` `pages`, of `runs` and with `flags`, would have the platform
+    /// import anew by their pointer ([`surface_pages::SurfaceViews::imports_anew`]): `None` where
+    /// it would import none, a read-only block's among them, whose import is a copy.
+    pub(crate) fn imports_anew(
+        &self,
+        pages: &RgfxSurfacePages,
+        runs: &[RgfxPageRun],
+        flags: u32,
+    ) -> Option<surface_pages::PagesOf> {
+        let kind = flags & (RGFX_SURFACE_PAGES_PRIVATE | RGFX_SURFACE_PAGES_READ_ONLY);
+        if kind != RGFX_SURFACE_PAGES_PRIVATE {
+            return None;
+        }
+        let views = self.shared.surface_views.lock();
+        views.imports_anew(&self.platform, pages, runs)
+    }
+
+    /// The contexts whose GPU work may write `pages` through a pages block's import
+    /// ([`surface_pages::SurfaceViews::importers`]).
+    pub(crate) fn importers(&self, pages: &surface_pages::PagesOf) -> Vec<u32> {
+        self.shared.surface_views.lock().importers(Some(pages))
+    }
+
+    /// Waits for the GPU work that may write `pages` through a surface's image in place, and holds
+    /// it off until the hold drops ([`surface_cache::Caches::hold_writers`]).
+    pub(crate) fn hold_surface_writers(
+        &self,
+        pages: &surface_pages::PagesOf,
+    ) -> surface_cache::WritersHeld<P> {
+        let clock = self.platform.clock();
+        (self.surface_caches).hold_writers(pages, &|| clock.now_mono())
+    }
+
     /// The GPU address of the view of the pages block at `block`, for its `SURFACE_PAGES`
     /// answer where the guest took `IMPORT_ADDRESSES` ([`surface_pages::SurfaceViews::pages_address`]); 0 where
     /// it has none. Where the platform knows a view's import as a block
@@ -2540,23 +2781,35 @@ impl<P: Platform> GraphicsDecoder<P> {
     pub(crate) fn pages_address(&self, device: &P::Device, block: u64) -> u64 {
         let views = &self.shared.surface_views;
         let make = views.lock().imports_known();
-        if make
-            && let Err(raise) = surface_pages::SurfaceViews::private_view(
+        if make {
+            drop(surface_pages::SurfaceViews::private_view(
                 views,
                 &*self.platform,
                 device,
                 block,
                 0,
                 None,
-            )
-        {
-            log::warn!(
-                target: "reims_vgpu::graphics", kind:% = raise;
-                "the pages block at {block:#x}: the platform raised at its view's import \
-                 ({raise:?}); its view has no address"
-            );
+            ));
         }
         views.lock().pages_address(block)
+    }
+
+    /// [`Self::pages_address`], for an answer that tells the guest: a resumed VM's view has to lie
+    /// there again. Where the platform imports the view, its make, which the answer waits for, is
+    /// counted and timed ([`PAGES_IMPORT_WAITS`]).
+    pub(crate) fn pages_address_told(&self, device: &P::Device, block: u64) -> u64 {
+        let imports = self.shared.surface_views.lock().imports_known();
+        let clock = self.platform.clock();
+        let start = clock.now_mono();
+        let at = self.pages_address(device, block);
+        if imports {
+            let took = clock.now_mono().saturating_duration_since(start);
+            pages_import_waited(u64::try_from(took.as_nanos()).unwrap_or(u64::MAX));
+        }
+        if at != 0 {
+            self.shared.surface_views.lock().told(block);
+        }
+        at
     }
 
     /// The platform knows a pages block's view's import as a block, which `imports` makes
@@ -2564,13 +2817,6 @@ impl<P: Platform> GraphicsDecoder<P> {
     /// `SURFACE_PAGES` answer, and its address is its import's ([`Self::pages_address`]).
     pub(crate) fn set_view_imports(&self, imports: crate::platform::ViewImports<P>) {
         self.shared.surface_views.lock().set_view_imports(imports);
-    }
-
-    /// The platform keeps no view of an IOSurface's pages (`ApiPlatform::SURFACE_VIEWS`): an
-    /// IOSurface block's `SURFACE_PAGES`, and a deferred block's pages, make no view
-    /// ([`surface_pages::PagesRefusal::Unviewed`]).
-    pub(crate) fn set_surfaces_unviewed(&self) {
-        self.shared.surface_views.lock().set_surfaces_unviewed();
     }
 
     /// Carries out the `SURFACE_PAGES` `settle` began: the view of `runs` for the block `pages`
@@ -2589,9 +2835,9 @@ impl<P: Platform> GraphicsDecoder<P> {
     /// [`RGFX_STATUS_INVALID_ARGUMENT`]); else
     /// one marked [`RGFX_SURFACE_PAGES_CACHED`] may be given a device cache, and with it one
     /// marked [`RGFX_SURFACE_PAGES_DEFERRED`] or [`RGFX_SURFACE_PAGES_ATTACH`] is a deferred
-    /// block or its pages ([`Self::deferred_surface_pages`]); and one marked
-    /// [`RGFX_SURFACE_PAGES_ASK_CACHE`], with its surface's `layout`, asks whether it needs one
-    /// ([`Self::asks_cache`]). A summary of what the views did is logged at the first
+    /// block or its pages ([`Self::deferred_surface_pages`]); and one with a flag outside
+    /// [`SURFACE_PAGES_FLAGS`] is [`RGFX_STATUS_INVALID_ARGUMENT`], with nothing made. A summary of
+    /// what the views did is logged at the first
     /// [`VIEWS_LOGGED_AFTER`] after the last ([`views_log_due`]). It returns once the device
     /// caches' reads of the pages the block had are made, the guest taking them back at the
     /// answer ([`surface_cache::Caches::wait_reads`]).
@@ -2607,16 +2853,23 @@ impl<P: Platform> GraphicsDecoder<P> {
         let clock = self.platform.clock();
         let start = clock.now_mono();
         let private = flags & RGFX_SURFACE_PAGES_PRIVATE != 0;
-        let views = &self.shared.surface_views;
-        let status = if flags & (RGFX_SURFACE_PAGES_DEFERRED | RGFX_SURFACE_PAGES_ATTACH) != 0 {
+        let status = if flags & !SURFACE_PAGES_FLAGS != 0 {
+            log::warn!(
+                "the block at {:#x}: a SURFACE_PAGES with flags {flags:#x}, some of which mean \
+                 nothing: refused",
+                pages.block_offset
+            );
+            RGFX_STATUS_INVALID_ARGUMENT
+        } else if flags & (RGFX_SURFACE_PAGES_DEFERRED | RGFX_SURFACE_PAGES_ATTACH) != 0 {
             self.deferred_surface_pages(device, pages, runs, flags, layout.as_ref(), settle)?
         } else {
-            self.view_surface_pages(device, pages, runs, flags, layout.as_ref(), settle)?
+            self.name_surface_pages(device, pages, runs, flags, layout.as_ref(), settle)?
         };
         // A cached block's cache takes its hold word before the answer, so before any process
         // holds the block (`shapes`' "The hold").
         if flags & RGFX_SURFACE_PAGES_CACHED != 0 && status == RGFX_STATUS_OK {
             self.surface_caches.note_hold_word(pages);
+            self.record_surface(pages, runs);
         }
         // The pages the block had go back to the guest at the answer: after every staged copy's
         // read of them ([`surface_cache::Caches::wait_reads`]).
@@ -2636,8 +2889,6 @@ impl<P: Platform> GraphicsDecoder<P> {
                 ", a deferred block's pages"
             } else if flags & RGFX_SURFACE_PAGES_CACHED != 0 {
                 ", cached"
-            } else if flags & RGFX_SURFACE_PAGES_ASK_CACHE != 0 {
-                ", asking whether it needs a device cache"
             } else {
                 ""
             },
@@ -2659,217 +2910,93 @@ impl<P: Platform> GraphicsDecoder<P> {
                 .compare_exchange(last, now.as_nanos(), Ordering::Relaxed, Ordering::Relaxed)
                 .is_ok()
         {
-            let c = views.lock().counts();
             let d = self.surface_caches.lock().counts();
-            log::info!(
-                target: "reims_vgpu::graphics",
-                "IOSurface pages in place: {} views made, {} taken from the cache, {} let go of \
-                 from it unheld for their mappings, {} unheld past their age, {} past its bytes; \
-                 {} imports of unheld views dropped, {} made again at a take; {} pages blocks' \
-                 views made, {} taken from the cache; {} \
-                 named by their runs; refused: {} for bad runs, {} not mapped, {} kept unviewed \
-                 by the platform; asked whether they need a device cache: {} in place, {} in \
-                 place while the device's verdict was pending, {} answered a cache, {} of them \
-                 for want of room for their views",
-                c.made, c.reused, c.idle_returned, c.aged, c.past_bytes, c.imports_dropped,
-                c.imports_again, c.private, c.private_reused, c.by_runs, c.bad_runs, c.not_mapped,
-                c.unviewed, c.asked_in_place, c.asked_pending, c.asked_cache, c.asked_room
-            );
-            let whys = views.lock().read_only_whys();
-            if let Some(line) = surface_pages::whys::line(&whys) {
-                log::info!(target: "reims_vgpu::graphics", "{line}");
-            }
             if d.made != 0 {
                 log::info!(
-                    target: "reims_vgpu::graphics",
                     "IOSurface device caches: {} made; {} fills of {} MiB ({} first fills or as \
                      named again), {} first fills a decode wrote over instead, {} downloads of \
-                     {} MiB, {} asked of a cache nothing wrote; {} fills or \
-                     downloads the host's devices' writes changed; {} fills again at the same \
+                     {} MiB, {} asked of a cache nothing wrote; {} fills again at the same \
                      generation as the CPU's unlock came after it, {} kept as a command buffer \
                      wrote the cache; {} written caches copied at a release with no client \
                      left; {} released held by the kext alone, as the kext counts them: {} of \
                      them written since their last copy, dropped uncopied ({} MiB), {} copied \
                      as taken again; {} copies out not made, the CPU's generation past the \
                      cache's; {} \
-                     deferred ({} carrying pages), {} refused, {} refused as they might lie in \
-                     place, {} named their pages ({} copied), {} released unnamed; {} early copies of {} MiB ({} on the read-back queue), {} \
-                     downloads they answered, {} unread; {} copy by runs, {} copies by runs \
-                     refused; {} downloads or releases answered {} ms or more after they were \
+                     deferred ({} carrying pages), {} refused, {} named their pages, \
+                     {} released unnamed; {} downloads or releases answered {} ms or more after they were \
                      asked; {} fills made behind the command buffers they followed, {} waits on \
-                     the CPU for other command buffers' uses, {} fills behind a command buffer \
-                     ordered after the one whose begin asked them; {} waits of the host's video \
+                     the CPU for other command buffers' uses; {} waits of the host's video \
                      on the CPU for the ends of the buffers that used its cache before it, {} us \
                      at most, finding {} uses of other queues in flight; at a doorbell, {} \
                      buffers using a \
                      cache waited for no copy of it, {} for one; {} made exportable for the \
                      host's video, {} not; {} made a dma-buf for the host's video to decode \
                      into, {} not; {} made with their surface's first plane on 256 bytes of \
-                     their memory; {} laid out at the GPU's pitch; {} decodes whose coded \
+                     their memory; {} decodes whose coded \
                      rows below a plane's own the copies moved from then on; {} synchronizes \
                      whose write went into the pages in the guest's encoder; the GPU's time in the \
                      fills {} ms, in the copies out {} ms; {} MiB held at most ({} MiB of \
                      surfaces a texture's shape referenced, {} MiB of surfaces none did, {} MiB \
-                     for the host's video), the per-shape form's bound {} MiB at most (its \
+                     for the host's video), the shapes' bound {} MiB at most (its \
                      referenced shapes and 4 unreferenced a cache, the host's video's left out); \
-                     {} blocks of {} MiB in place past the caches' budget; {} releases' copies \
+                     {} releases' copies \
                      waited for their turns, {} ms in all, {} ms at most",
-                    d.made, d.fills, d.filled_bytes >> 20, d.made_fills, d.decode_firsts,
+                    d.made,
+                    d.fills,
+                    d.filled_bytes >> 20,
+                    d.made_fills,
+                    d.decode_firsts,
                     d.downloads,
-                    d.downloaded_bytes >> 20, d.clean, d.host_writes, d.refills, d.refills_kept,
+                    d.downloaded_bytes >> 20,
+                    d.clean,
+                    d.refills,
+                    d.refills_kept,
                     d.unread,
-                    d.unheld_released, d.unheld, d.unheld_bytes >> 20, d.retaken, d.behind,
-                    d.deferred, d.carried, d.deferred_refused, d.deferred_in_place, d.attached,
-                    d.attached_copied, d.unattached,
-                    d.early, d.early_bytes >> 20, d.early_aside, d.early_read, d.early_unread,
-                    d.by_runs, d.runs_refused,
-                    self.shared.slow_answers.load(Ordering::Relaxed), SLOW_ANSWER.as_millis(),
-                    d.fills_deferred, d.cpu_waits, d.behind_later, d.user_waits,
-                    d.user_wait_longest_us, d.user_waits_other_queues, d.doorbell_free,
+                    d.unheld_released,
+                    d.unheld,
+                    d.unheld_bytes >> 20,
+                    d.retaken,
+                    d.behind,
+                    d.deferred,
+                    d.carried,
+                    d.deferred_refused,
+                    d.attached,
+                    d.unattached,
+                    self.shared.slow_answers.load(Ordering::Relaxed),
+                    SLOW_ANSWER.as_millis(),
+                    d.fills_deferred,
+                    d.cpu_waits,
+                    d.user_waits,
+                    d.user_wait_longest_us,
+                    d.user_waits_other_queues,
+                    d.doorbell_free,
                     d.doorbell_waits,
-                    d.exportable, d.unexportable, d.dma_buf, d.no_dma_buf, d.aligned,
-                    d.repitched, d.coded_rows, d.synchronized, d.fill_gpu_ns / 1_000_000,
+                    d.exportable,
+                    d.unexportable,
+                    d.dma_buf,
+                    d.no_dma_buf,
+                    d.aligned,
+                    d.coded_rows,
+                    d.synchronized,
+                    d.fill_gpu_ns / 1_000_000,
                     d.out_gpu_ns / 1_000_000,
-                    d.held_most >> 20, d.held_referenced >> 20, d.held_kept >> 20,
-                    d.held_video >> 20, d.shape_bound_most >> 20, d.past_budget,
-                    d.past_budget_bytes >> 20, d.paced,
-                    d.paced_us / 1000, d.paced_most_us / 1000
-                );
-            }
-            let sh = d.shapes;
-            if sh != surface_cache::shapes::ShapeCounts::default() {
-                log::info!(
-                    target: "reims_vgpu::graphics",
-                    "IOSurface device caches' shapes: {} made of {} MiB, {} textures of a shape \
-                     held, {} made again after their drop ({} after their age); {} filled from \
-                     their buffers ({} MiB), in {} fills of the shapes alone ({} behind command \
-                     buffers); {} written back ({} MiB), {} copied straight into the pages ({} \
-                     MiB), {} kept dirty past the bound; {} took \
-                     another shape's write ({} MiB), {} texels in part, {} dropped at one; {} \
-                     encoders wrote two shapes of a plane; {} writes no shape's, {} taken as \
-                     their block's one storage shape's; {} owed a fill \
-                     after a video write; {} unreferenced dropped ({} MiB), {} of them unused \
-                     for {} s ({} MiB); {} binds written as their usage says, {} read as their \
-                     slots say; {} textures over the buffer instead ({} \
-                     images and {} views refused); {} shapes' writes copied into a buffer a \
-                     texture lies over, {} shapes that took a write made through one; {} caches \
-                     kept past the budget; {} blocks \
-                     refused uncached; {} made beside a shape of the other kind, {} copies \
-                     between the kinds ({} MiB); {} textures over a plain shape in another format \
-                     given the storage shape, {} over a plain shape asking PixelFormatView, {} \
-                     over a drawn plane in another format given the storage shape; {} blocks \
-                     with no view of their pages cached with them copied",
-                    sh.made, sh.made_bytes >> 20, sh.found, sh.again, sh.aged_again, sh.fills,
-                    sh.filled_bytes >> 20, sh.fills_made, sh.fills_deferred, sh.written_back,
-                    sh.written_back_bytes >> 20, sh.downloaded, sh.downloaded_bytes >> 20,
-                    sh.kept_dirty, sh.overlap_copies,
-                    sh.overlap_bytes >> 20, sh.straddled, sh.overlap_dropped, sh.unordered,
-                    sh.unseen, sh.unseen_taken, sh.video_owed, sh.dropped, sh.dropped_bytes >> 20, sh.aged,
-                    surface_cache::shapes::UNREFERENCED_FOR.as_secs(), sh.aged_bytes >> 20,
-                    sh.usage_writes, sh.slot_reads, sh.unshaped,
-                    sh.images_refused, sh.views_refused, sh.unshaped_out, sh.unshaped_in,
-                    sh.past_budget, sh.uncached_refused,
-                    sh.order_case, sh.order_copies, sh.order_bytes >> 20, sh.format_storage,
-                    sh.plain_format_views, sh.drawn_format_storage, sh.pages_copied
-                );
-            }
-            let promoted = sh.promotions + sh.promotions_owed + sh.promotions_refused;
-            if promoted + sh.promotions_unrecorded + sh.promoted_at_make > 0 {
-                log::info!(
-                    target: "reims_vgpu::graphics",
-                    "IOSurface device caches' shapes promoted: {} plain shapes into their storage \
-                     shapes ({} MiB copied), {} asked while their cache was in use, owed {} ms in \
-                     all and {} ms at the longest; {} begins waited for its users on the CPU ({} \
-                     us in all, {} us at the longest, {} past the wait), {} refused, {} not asked \
-                     while the process records; {} plain textures given a promoted extent's \
-                     storage shape at their make; {} plain images let go of once no texture made \
-                     over them before their promotion lived ({} MiB)",
-                    sh.promotions, sh.promotion_bytes >> 20, sh.promotions_owed,
-                    sh.promotion_owed_ns / 1_000_000, sh.promotion_owed_most_ns / 1_000_000,
-                    sh.promotion_waits, sh.promotion_wait_ns / 1_000,
-                    sh.promotion_wait_most_ns / 1_000, sh.promotion_waits_over,
-                    sh.promotions_refused, sh.promotions_unrecorded, sh.promoted_at_make,
-                    sh.promoted_let_go, sh.promoted_let_go_bytes >> 20
-                );
-            }
-            if let Some(line) = surface_cache::planes_line(&sh) {
-                log::info!(target: "reims_vgpu::graphics", "{line}");
-            }
-            if sh.placed + sh.unplaced_busy + sh.unplaced_unfilled + sh.unplaced_zeros > 0 {
-                log::info!(
-                    target: "reims_vgpu::graphics",
-                    "IOSurface device caches' shapes placed: {} images in blocks of their own \
-                     ({} MiB), filled at their make; {} made with the platform's own image as \
-                     their cache was in use, {} as their fill left them owing, {} as their \
-                     cache held zeros",
-                    sh.placed, sh.placed_bytes >> 20, sh.unplaced_busy, sh.unplaced_unfilled,
-                    sh.unplaced_zeros
-                );
-            }
-            if sh.in_place + sh.in_place_refused + sh.widened_unshaped > 0 {
-                log::info!(
-                    target: "reims_vgpu::graphics",
-                    "IOSurface device caches' shapes in place over their pages: {} made ({} MiB), \
-                     {} refused (rt-shape-in-place-refused-*), {} moved there after their make \
-                     ({} MiB), {} moves refused (rt-shape-moved-in-place-refused-*), {} moves \
-                     raced by a change of their cache, tried again, {} makes and moves refused \
-                     before an import as their descriptor was before \
-                     (rt-shape-in-place-known-refusals), the makes \
-                     {} us in all and {} us at the longest; {} writes the pages took with no \
-                     copy, {} kept dirty as their buffer held bytes the pages lacked; {} moved \
-                     to an image of their kind's usage for a texture theirs did not take, {} \
-                     such textures over the buffer instead",
-                    sh.in_place, sh.in_place_bytes >> 20, sh.in_place_refused, sh.moved_in_place,
-                    sh.moved_in_place_bytes >> 20, sh.moved_in_place_refused, sh.moved_in_place_raced,
-                    sh.in_place_known, sh.in_place_make_ns / 1_000, sh.in_place_make_most_ns / 1_000,
-                    sh.in_place_writes, sh.in_place_dirty, sh.moved_widened, sh.widened_unshaped
-                );
-            }
-            // The hold, where the guest's driver took it: every cached block's word, and none
-            // with no room for one (`shapes`' "The hold").
-            if self.surface_caches.hold_taken() {
-                log::info!(
-                    target: "reims_vgpu::graphics",
-                    "IOSurface holds: {} cached blocks named with a hold word, {} with no room \
-                     for one (rt-shape-hold-no-word, their makes that copy the pages out and \
-                     back declined no-lock-hold); {} spans, {} of them waited on by a CPU lock, \
-                     {} us at the longest; {} refused unsettled, {} busy",
-                    sh.hold_words, sh.hold_no_word, sh.hold_spans, sh.hold_waited,
-                    sh.hold_span_most_ns / 1_000, sh.hold_unsettled, sh.hold_busy
-                );
-            }
-            if sh.zero_taken + sh.zero_cleared + sh.video_zeroed > 0 {
-                log::info!(
-                    target: "reims_vgpu::graphics",
-                    "IOSurface device caches' shapes on zeros: {} took their fill as made ({} \
-                     MiB), their cache's buffer holding no memory and their image the \
-                     platform's cleared one; {} cleared to zeros instead of filled from a \
-                     buffer that held none ({} MiB); {} caches for the host's video zeroed \
-                     for it at their memory's make",
-                    sh.zero_taken, sh.zero_taken_bytes >> 20, sh.zero_cleared,
-                    sh.zero_cleared_bytes >> 20, sh.video_zeroed
-                );
-            }
-            if d.straight + d.buffer_refills + d.lacking_named > 0 {
-                log::info!(
-                    target: "reims_vgpu::graphics",
-                    "IOSurface device caches' straight fills: {} fills of a cache whose buffer \
-                     held no memory went straight from the pages into its shapes, none through \
-                     the buffer ({} shapes, {} MiB, in {} copies, {} rows split at a piece's \
-                     end); {} buffers took the pages after one, before a copy through them ({} \
-                     MiB), {} of them for a texture over the buffer or a video op; {} commands \
-                     named a buffer that lacked them, dropped",
-                    d.straight, sh.straight_fills, sh.straight_bytes >> 20, sh.straight_copies,
-                    sh.straight_split_rows, d.buffer_refills, d.buffer_refilled_bytes >> 20,
-                    d.buffer_refills_named, d.lacking_named
+                    d.held_most >> 20,
+                    d.held_referenced >> 20,
+                    d.held_kept >> 20,
+                    d.held_video >> 20,
+                    d.shape_bound_most >> 20,
+                    d.paced,
+                    d.paced_us / 1000,
+                    d.paced_most_us / 1000
                 );
             }
         }
         Some(status)
     }
 
-    /// [`Self::carry_out_surface_pages`] of a block with pages, which it maps.
-    fn view_surface_pages(
+    /// [`Self::carry_out_surface_pages`] of a block with pages: a pages block's, or those of a
+    /// surface's block, which takes its device cache.
+    fn name_surface_pages(
         &self,
         device: &P::Device,
         pages: &RgfxSurfacePages,
@@ -2884,7 +3011,6 @@ impl<P: Platform> GraphicsDecoder<P> {
         let read_only = flags & RGFX_SURFACE_PAGES_READ_ONLY != 0;
         if read_only && !private {
             log::warn!(
-                target: "reims_vgpu::graphics",
                 "the IOSurface block at {:#x}: marked read-only with flags {flags:#x}, which are \
                  no pages block's: refused",
                 pages.block_offset
@@ -2897,7 +3023,6 @@ impl<P: Platform> GraphicsDecoder<P> {
         let copy_on_write = flags & RGFX_SURFACE_PAGES_COPY_ON_WRITE != 0;
         if (unchanging && !read_only) || (copy_on_write && !unchanging) {
             log::warn!(
-                target: "reims_vgpu::graphics",
                 "the IOSurface block at {:#x}: marked unchanging or copy-on-write with flags \
                  {flags:#x}, which are no read-only or unchanging pages': refused",
                 pages.block_offset
@@ -2909,232 +3034,79 @@ impl<P: Platform> GraphicsDecoder<P> {
             (true, false) => PagesAccess::ReadOnly,
             (true, true) => PagesAccess::Unchanging { copy_on_write },
         };
-        // An ask whether the block needs a device cache is a block in place's, with a layout
-        // that lies in the surface's bytes.
-        let ask = flags & RGFX_SURFACE_PAGES_ASK_CACHE != 0;
-        let planes = match (ask, layout) {
-            (false, _) => None,
-            (true, Some(layout)) if !cached && !private => {
-                match surface_pages::layout_planes(layout, pages.length) {
-                    Some(planes) => Some(planes),
-                    None => {
-                        log::warn!(
-                            target: "reims_vgpu::graphics",
-                            "the IOSurface block at {:#x}: asked whether it needs a device cache \
-                             with a layout of {} planes that does not lie in its {:#x} bytes: \
-                             refused",
-                            pages.block_offset, layout.plane_count, pages.length
-                        );
-                        return Some(RGFX_STATUS_INVALID_ARGUMENT);
-                    }
-                }
+        // A cached block's own layout lays out its cache.
+        let carried = match layout {
+            Some(layout) if cached && !private => {
+                carried_layout(pages.block_offset, layout, pages.length)
             }
-            (true, _) => {
-                log::warn!(
-                    target: "reims_vgpu::graphics",
-                    "the IOSurface block at {:#x}: asked whether it needs a device cache with \
-                     flags {flags:#x}{}: refused",
-                    pages.block_offset,
-                    if layout.is_none() { " and no layout" } else { "" }
-                );
-                return Some(RGFX_STATUS_INVALID_ARGUMENT);
-            }
-        };
-        // A cached block's own layout, on a host that answers no asks, lays out its cache alone.
-        let carried = match (cached && !ask && !private, layout) {
-            (true, Some(layout)) => carried_layout(pages.block_offset, layout, pages.length),
-            _ => surface_cache::CacheLayout::Unknown,
+            _ => None,
         };
         let views = &self.shared.surface_views;
-        // In the per-shape form every surface takes a device cache (`surface_shapes`): an ask is
-        // answered so with no view made, and a block named uncached is refused, counted.
-        if self.surface_caches.shaped() && !private && !cached {
-            let block = pages.block_offset;
-            let asked = planes.as_deref().map(|planes| {
-                surface_pages::SurfaceViews::cache_unmade(
-                    views,
-                    &self.platform,
-                    pages,
-                    runs,
-                    planes,
-                    settle,
-                )
-            });
-            return match asked {
-                Some(None) => None,
-                Some(Some(true)) => Some(RGFX_STATUS_CACHE),
-                Some(Some(false)) | None => Some(self.refuse_uncached(device, block)),
-            };
+        let block = pages.block_offset;
+        // Every surface takes a device cache (`surface_shapes`): a block named uncached is
+        // refused, counted.
+        if !private && !cached {
+            return Some(self.refuse_uncached(device, block));
         }
-        // An ask whose textures would lie in place over no buffer of its pages the device makes
-        // is answered that it needs a device cache with no view made, which the answer would let
-        // go of unused; where its runs fail a view's checks, the view's path refuses them.
-        if let Some(planes) = &planes
-            && let Some(ram) =
-                surface_pages::SurfaceViews::ram_runs(views, &self.platform, pages, runs)
-            && let Some(why) = device.surface_pages_never_in_place(planes, &ram)
-        {
-            let block = pages.block_offset;
-            match surface_pages::SurfaceViews::cache_unmade(
-                views,
-                &self.platform,
-                pages,
-                runs,
-                planes,
-                settle,
-            ) {
-                None => return None,
-                Some(true) => {
-                    log::debug!(
-                        target: "reims_vgpu::graphics::surface_pages",
-                        "the IOSurface block at {block:#x} needs a device cache, with no view \
-                         made: {why}"
-                    );
-                    return Some(RGFX_STATUS_CACHE);
-                }
-                Some(false) => {}
-            }
-        }
-        let by_runs = cached && self.copies_by_runs(device);
         let made = if private {
-            Ok(surface_pages::SurfaceViews::private_pages(
+            surface_pages::SurfaceViews::private_pages(
                 views,
                 &self.platform,
                 pages,
                 runs,
                 (access, surface_pages::whys::of_flags(flags)),
                 settle,
-            ))
-        } else {
-            surface_pages::SurfaceViews::surface_pages(
-                views,
-                &self.platform,
-                device,
-                pages,
-                runs,
-                settle,
-                by_runs,
-                planes.is_some(),
             )
+        } else {
+            surface_pages::SurfaceViews::surface_pages(views, &self.platform, pages, runs, settle)
         };
-        let status = match made {
-            Ok(None) => return None,
-            Ok(Some(Ok(()))) if private => {
-                self.uncache_surface(device, pages.block_offset);
+        Some(match made? {
+            Ok(()) if private => {
+                self.record_pages(block);
+                self.uncache_surface(device, block);
                 RGFX_STATUS_OK
             }
-            Ok(Some(Err(surface_pages::PagesRefusal::NoRoom))) => {
-                let mut v = views.lock();
-                v.asked(surface_pages::Asked::Room);
-                // The cache the block's cached `SURFACE_PAGES` makes copies out the texels alone.
-                if let Some(planes) = planes {
-                    v.laid_out(pages.block_offset, planes);
-                }
-                drop(v);
-                log::debug!(
-                    target: "reims_vgpu::graphics::surface_pages",
-                    "the IOSurface block at {:#x} needs a device cache: no room for its view's \
-                     {} runs",
-                    pages.block_offset,
-                    runs.len()
-                );
-                RGFX_STATUS_CACHE
-            }
-            Ok(Some(Ok(()))) => match planes {
-                Some(planes) if !self.asks_cache(device, pages.block_offset, &planes) => {
-                    RGFX_STATUS_CACHE
-                }
-                _ => {
-                    self.cache_surface(device, pages.block_offset, runs, cached, carried);
-                    // In the per-shape form a block the platform made no cache for is refused,
-                    // as one named uncached is (`surface_shapes`).
-                    if self.surface_caches.shaped() && !self.surface_caches.has(pages.block_offset)
-                    {
-                        self.refuse_uncached(device, pages.block_offset)
-                    } else {
-                        RGFX_STATUS_OK
+            Ok(()) => {
+                self.cache_surface(device, block, runs, carried);
+                // A block the platform made no cache for is refused, as one named uncached is
+                // (`surface_shapes`).
+                match self.surface_caches.has(block) {
+                    true => RGFX_STATUS_OK,
+                    // The device was reset since the block's pages were named, which lets go of
+                    // them: nothing is owed.
+                    false if self.shared.views_resets.load(Ordering::Acquire) > settle.resets => {
+                        return None;
                     }
+                    false => self.refuse_uncached(device, block),
                 }
-            },
-            Ok(Some(Err(why))) => {
-                // In the per-shape form a block named cached takes its cache with its pages
-                // copied where the host has them mapped, rather than a copy block whose textures
-                // would be no shape's (`surface_shapes`); runs that are not the surface's bytes
-                // in whole guest pages, or with no guest RAM to map, are refused still.
-                let copyable = !matches!(
-                    why,
-                    surface_pages::PagesRefusal::NoMemoryMap
-                        | surface_pages::PagesRefusal::PageSize
-                        | surface_pages::PagesRefusal::Unaligned
-                        | surface_pages::PagesRefusal::Length
-                );
-                if self.surface_caches.shaped()
-                    && cached
-                    && !private
-                    && copyable
-                    && let Some(status) =
-                        self.cache_copied(device, pages, runs, carried, &format!("{why:?}"))
-                {
-                    return Some(status);
-                }
-                self.uncache_surface(device, pages.block_offset);
+            }
+            Err(why) => {
+                self.uncache_surface(device, block);
                 log::warn!(
-                    target: "reims_vgpu::graphics", kind:? = why;
-                    "the IOSurface block of {:#x} bytes at {:#x}: no view of its {:#x} bytes in \
-                     {} runs ({why:?}); the surface takes a copy block",
-                    pages.block_size, pages.block_offset, pages.length, runs.len()
+                    kind:? = why;
+                    "the IOSurface block of {:#x} bytes at {block:#x}: its {:#x} bytes not named \
+                     by its {} runs ({why:?}); the surface takes a copy block",
+                    pages.block_size, pages.length, runs.len()
                 );
                 RGFX_STATUS_REFUSED
             }
-            Err(raise) => {
-                if self.surface_caches.shaped()
-                    && cached
-                    && !private
-                    && let Some(status) = self.cache_copied(
-                        device,
-                        pages,
-                        runs,
-                        carried,
-                        &format!("the platform raised at the buffer over its view: {raise:?}"),
-                    )
-                {
-                    return Some(status);
-                }
-                self.uncache_surface(device, pages.block_offset);
-                log::warn!(
-                    target: "reims_vgpu::graphics", kind:% = raise;
-                    "the IOSurface block of {:#x} bytes at {:#x}: the platform raised at the \
-                     buffer over its view ({raise:?}); the surface takes a copy block",
-                    pages.block_size, pages.block_offset
-                );
-                RGFX_STATUS_REFUSED
-            }
-        };
-        Some(status)
+        })
     }
 
     /// [`Self::carry_out_surface_pages`] of a deferred block ([`RGFX_SURFACE_PAGES_DEFERRED`]) or
     /// of its pages ([`RGFX_SURFACE_PAGES_ATTACH`]), each marked [`RGFX_SURFACE_PAGES_CACHED`] too
     /// ([`surface_cache`]):
-    /// - a deferred block, with no runs, gets a device cache of zeros and no view, any view it had
+    /// - a deferred block, with no runs, gets a device cache of zeros and no pages, any it had
     ///   going, made and its surface's first plane placed as the `layout` the message carries
     ///   gives it ([`carried_layout`]): [`RGFX_STATUS_OK`], else [`RGFX_STATUS_REFUSED`] with no
-    ///   cache and no view, where the deferred caches' budget has no room or the platform made
-    ///   none, and the kext then names the block's pages as any block's. On a device that offers
-    ///   `SURFACE_DEFERRED_ASK` (its GPU shares the CPU's memory) the block asks
-    ///   ([`RGFX_SURFACE_PAGES_ASK_CACHE`]) with its surface's `layout`, and is deferred only
-    ///   where textures over the pages it comes to have would lie in place over none the device
-    ///   makes ([`GpuDevice::fresh_surface_never_in_place`]), so its pages, once named, would
-    ///   take a device cache all the same; any other is [`RGFX_STATUS_REFUSED`], counted, with
-    ///   nothing made, and the kext then names its pages asking, as any block's;
+    ///   cache and no pages, where the deferred caches' budget has no room or the platform made
+    ///   none, and the kext then names the block's pages as any block's;
     /// - its pages, found by the block whatever context sends them (the maker's may have closed),
-    ///   get a view, which the cache takes, keeping its bytes: [`RGFX_STATUS_OK`]. Where the host
-    ///   makes no view of them, or no buffer over it, the cache takes them copied, through the
-    ///   host's mapping of the guest's RAM ([`surface_cache`]'s module doc): [`RGFX_STATUS_OK`]
-    ///   too. [`RGFX_STATUS_REFUSED`], with the cache as it was and its pages not named, only
+    ///   are taken by the cache, which keeps its bytes: [`RGFX_STATUS_OK`].
+    ///   [`RGFX_STATUS_REFUSED`], with the cache as it was and its pages not named, only
     ///   where the runs are not the surface's bytes of guest RAM the host maps;
     ///   [`RGFX_STATUS_INVALID_ARGUMENT`] for a block with no deferred cache whose pages are not
-    ///   named, with no view made.
+    ///   named.
     ///
     /// A deferral may carry its surface's resident pages, where the device offers
     /// `SURFACE_DEFERRED_CARRY`: its runs are the surface's bytes in order, those of pages that
@@ -3144,12 +3116,8 @@ impl<P: Platform> GraphicsDecoder<P> {
     /// A message with both flags, or without `CACHED`, or a deferred block's with runs where the
     /// device offers no `SURFACE_DEFERRED_CARRY`, or with runs that are not whole guest pages
     /// summing to the surface, in the guest's RAM the host maps, or that carry none, is
-    /// [`RGFX_STATUS_INVALID_ARGUMENT`], and changes nothing; so is a deferred block's that asks
-    /// where the device offers no `SURFACE_DEFERRED_ASK`, or with a layout that does not lie in
-    /// its bytes, or that does not ask where the device offers it, and pages that ask. `None`,
-    /// with nothing made, where the device was reset since `settle` began it.
-    ///
-    /// [`GpuDevice::fresh_surface_never_in_place`]: reims_vgpu_vulkan::core::platform::device::GpuDevice::fresh_surface_never_in_place
+    /// [`RGFX_STATUS_INVALID_ARGUMENT`], and changes nothing. `None`, with nothing made, where the
+    /// device was reset since `settle` began it.
     fn deferred_surface_pages(
         &self,
         device: &P::Device,
@@ -3164,20 +3132,10 @@ impl<P: Platform> GraphicsDecoder<P> {
         let attach = flags & RGFX_SURFACE_PAGES_ATTACH != 0;
         let cached = flags & RGFX_SURFACE_PAGES_CACHED != 0;
         let private = flags & RGFX_SURFACE_PAGES_PRIVATE != 0;
-        let ask = flags & RGFX_SURFACE_PAGES_ASK_CACHE != 0;
-        let (asks, carries) = {
-            let caches = self.surface_caches.lock();
-            (caches.deferred_asks(), caches.deferred_carries())
-        };
-        if !cached
-            || private
-            || (deferred && attach)
-            || (deferred && !runs.is_empty() && !carries)
-            || (attach && ask)
-            || (deferred && ask != asks)
+        let carries = self.surface_caches.lock().deferred_carries();
+        if !cached || private || (deferred && attach) || (deferred && !runs.is_empty() && !carries)
         {
             log::warn!(
-                target: "reims_vgpu::graphics",
                 "the IOSurface block at {block:#x}: a SURFACE_PAGES of {} runs with flags \
                  {flags:#x}, not a deferred block's nor its pages': refused",
                 runs.len()
@@ -3186,49 +3144,14 @@ impl<P: Platform> GraphicsDecoder<P> {
         }
         let views = &self.shared.surface_views;
         if deferred {
-            // An ask's layout, which must lie in the surface's bytes; the block is deferred only
-            // where its textures would lie in place over none of the pages it may come to have.
-            let planes = match (ask, layout) {
-                (false, _) => None,
-                (true, layout) => {
-                    let Some(planes) =
-                        layout.and_then(|l| surface_pages::layout_planes(l, pages.length))
-                    else {
-                        log::warn!(
-                            target: "reims_vgpu::graphics",
-                            "the IOSurface block at {block:#x}: asked to be deferred with no \
-                             layout, or one that does not lie in its {:#x} bytes: refused",
-                            pages.length
-                        );
-                        return Some(RGFX_STATUS_INVALID_ARGUMENT);
-                    };
-                    let Some(why) = device.fresh_surface_never_in_place(&planes, pages.length)
-                    else {
-                        self.surface_caches.lock().deferred_in_place();
-                        log::debug!(
-                            target: "reims_vgpu::graphics::surface_pages",
-                            "the IOSurface block at {block:#x}: not deferred, as its textures \
-                             may lie in place over the pages it comes to have"
-                        );
-                        return Some(RGFX_STATUS_REFUSED);
-                    };
-                    log::debug!(
-                        target: "reims_vgpu::graphics::surface_pages",
-                        "the IOSurface block at {block:#x} is deferred, as it would need a \
-                         device cache: {why}"
-                    );
-                    Some(planes)
-                }
-            };
             // The pages it carries, where it carries some.
             let (carried, host_pages) = if runs.is_empty() {
                 (None, Vec::new())
             } else {
                 let Some((carried, host_pages)) = self.carried_pages(runs, pages.length) else {
                     reims_vgpu_vulkan::answer::count_kind(CARRY_REFUSED);
-                    reims_vgpu_vulkan::answer::count_kind_by(CARRY_REFUSED_BYTES, pages.length);
+                    reims_vgpu_vulkan::answer::count_measure_by(CARRY_REFUSED_BYTES, pages.length);
                     log::warn!(
-                        target: "reims_vgpu::graphics",
                         "the IOSurface block at {block:#x}: deferred carrying {} runs that are \
                          not whole guest pages summing to its {:#x} bytes in the guest's RAM, or \
                          carry none: refused ({CARRY_REFUSED})",
@@ -3242,12 +3165,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             if !surface_pages::SurfaceViews::deferred(views, block, settle) {
                 return None;
             }
-            // An ask's planes lay out its cache; else the layout the block carries places it.
-            let layout = match (planes, layout) {
-                (Some(planes), _) => surface_cache::CacheLayout::Asked(planes),
-                (None, Some(layout)) => carried_layout(block, layout, pages.length),
-                (None, None) => surface_cache::CacheLayout::Unknown,
-            };
+            let layout = layout.and_then(|layout| carried_layout(block, layout, pages.length));
             let made = self.surface_caches.make_deferred(
                 device,
                 block,
@@ -3262,7 +3180,7 @@ impl<P: Platform> GraphicsDecoder<P> {
                 Ok(false) => RGFX_STATUS_REFUSED,
                 Err(raise) => {
                     log::warn!(
-                        target: "reims_vgpu::graphics", kind:% = raise;
+                        kind:% = raise;
                         "the IOSurface block at {block:#x}: the platform raised at its \
                          deferred device cache ({raise:?}); its pages are named instead"
                     );
@@ -3272,85 +3190,33 @@ impl<P: Platform> GraphicsDecoder<P> {
         }
         if self.surface_caches.lock().unattached(block).is_none() {
             log::warn!(
-                target: "reims_vgpu::graphics",
                 "the IOSurface block at {block:#x}: its pages named as a deferred block's, and it \
                  has no deferred device cache without pages: refused"
             );
             return Some(RGFX_STATUS_INVALID_ARGUMENT);
         }
-        let made = surface_pages::SurfaceViews::surface_pages(
-            views,
-            &self.platform,
-            device,
-            pages,
-            runs,
-            settle,
-            self.copies_by_runs(device),
-            false,
-        );
-        // Runs that are not whole guest pages summing to the surface, or with no guest RAM to map,
-        // are refused; pages the host made no view of, or no buffer over, are copied instead.
-        let copyable = !matches!(
-            made,
-            Ok(Some(Err(surface_pages::PagesRefusal::NoMemoryMap
-                | surface_pages::PagesRefusal::PageSize
-                | surface_pages::PagesRefusal::Unaligned
-                | surface_pages::PagesRefusal::Length)))
-        );
-        let why = match made {
-            Ok(None) => return None,
-            Ok(Some(Ok(()))) => {
+        let made =
+            surface_pages::SurfaceViews::surface_pages(views, &self.platform, pages, runs, settle);
+        let why = match made? {
+            Ok(()) => {
                 let (named, host_pages) = {
                     let views = views.lock();
-                    let named = match (views.view(block), views.by_runs(block)) {
-                        (Some(view), _) => Some(surface_cache::Named::View(view)),
-                        (None, Some((runs, unmade))) => {
-                            Some(surface_cache::Named::Runs(runs, unmade))
-                        }
-                        (None, None) => None,
-                    };
-                    (named, views.host_runs(runs))
+                    (views.by_runs(block), views.host_runs(runs))
                 };
                 let attached = match named {
-                    Some(named) => self.surface_caches.attach(device, block, named, host_pages),
-                    None => Ok(Some(false)),
+                    Some(named) => self.surface_caches.attach(block, named, host_pages),
+                    None => Some(false),
                 };
                 match attached {
-                    Ok(Some(true)) => return Some(RGFX_STATUS_OK),
-                    Ok(Some(false)) => {
-                        "no buffer over its view, or a view shorter than the cache".into()
-                    }
-                    Ok(None) => return Some(RGFX_STATUS_INVALID_ARGUMENT),
-                    Err(raise) => {
-                        format!("the platform raised at the buffer over its view ({raise:?})")
-                    }
+                    Some(true) => return Some(RGFX_STATUS_OK),
+                    Some(false) => "pages fewer than the cache's bytes".into(),
+                    None => return Some(RGFX_STATUS_INVALID_ARGUMENT),
                 }
             }
-            Ok(Some(Err(why))) => format!("no view of its pages ({why:?})"),
-            Err(raise) => format!("the platform raised at its view ({raise:?})"),
+            Err(why) => format!("{why:?}"),
         };
-        if copyable {
-            let (copied, host_pages) = {
-                let views = views.lock();
-                (views.host_pages_in_order(runs), views.host_runs(runs))
-            };
-            let taken = copied.map(|c| self.surface_caches.attach_copied(block, &c, host_pages));
-            match taken {
-                Some(Some(true)) => {
-                    log::warn!(
-                        target: "reims_vgpu::graphics", kind:% = why;
-                        "the IOSurface block at {block:#x}: its deferred device cache took its {} \
-                         runs copied, the host's CPU moving its bytes: {why}",
-                        runs.len()
-                    );
-                    return Some(RGFX_STATUS_OK);
-                }
-                Some(None) => return Some(RGFX_STATUS_INVALID_ARGUMENT),
-                Some(Some(false)) | None => {}
-            }
-        }
         log::warn!(
-            target: "reims_vgpu::graphics", kind:% = why;
+            kind:% = why;
             "the IOSurface block at {block:#x}: its deferred device cache took none of its {} \
              runs: {why}; the cache keeps its bytes, its pages not named",
             runs.len()
@@ -3413,143 +3279,37 @@ impl<P: Platform> GraphicsDecoder<P> {
         ))
     }
 
-    /// Gives the block at `block`, whose view of `runs` was just made, or which is named by its
-    /// runs, a device cache where the kext marked it `cached` ([`surface_cache`]); else the block
-    /// keeps its view alone, and its buffers lie over the pages. A block named by its runs that gets no cache takes its view now.
-    /// The cache is laid out as the kext's ask gave its surface, where it asked; else as
-    /// `carried`, what its message's layout gave ([`carried_layout`],
-    /// [`surface_cache::CacheLayout`]).
+    /// Gives the block at `block`, just named by `runs`, its device cache ([`surface_cache`]), laid
+    /// out as `layout`, what its message's layout gave ([`carried_layout`]). One the platform
+    /// makes none for is left with none, for the caller's refusal.
     fn cache_surface(
         &self,
         device: &P::Device,
         block: u64,
         runs: &[RgfxPageRun],
-        cached: bool,
-        carried: surface_cache::CacheLayout,
+        layout: Option<Vec<PagesPlane>>,
     ) {
-        if !cached {
-            self.uncache_surface(device, block);
+        let (named, pages) = {
+            let views = self.shared.surface_views.lock();
+            (views.by_runs(block), views.host_runs(runs))
+        };
+        let Some(named) = named else {
             return;
-        }
-        let (view, by_runs, pages, layout) = {
-            let mut views = self.shared.surface_views.lock();
-            (
-                views.view(block),
-                views.by_runs(block),
-                views.host_runs(runs),
-                views.take_layout(block),
-            )
         };
-        let layout = match layout {
-            Some(planes) => surface_cache::CacheLayout::Asked(planes),
-            None => carried,
-        };
+        let length = named.1.length();
         // The CPU's generation the kext wrote into the block's header as it cached the block, or
         // since, which the cache's first fill is of.
         let generation = surface_cache::cpu_generation(&self.shared.region, block).unwrap_or(0);
-        let (made, length) = match (view, by_runs) {
-            (Some(view), _) => (
-                (self.surface_caches).make(device, block, &view, pages, generation, layout),
-                view.length(),
-            ),
-            (None, Some((runs, unmade))) => {
-                let length = unmade.length();
-                let made = self.surface_caches.make_by_runs(
-                    device,
-                    block,
-                    runs,
-                    Arc::clone(&unmade),
-                    pages,
-                    generation,
-                    layout,
-                );
-                if !matches!(made, Ok(true)) {
-                    self.view_by_runs(device, block, &unmade);
-                }
-                (made, length)
-            }
-            (None, None) => return,
-        };
-        match made {
+        match (self.surface_caches).make(device, block, named, pages, generation, layout) {
             Ok(true) => {}
             Ok(false) => log::warn!(
-                target: "reims_vgpu::graphics",
-                "the IOSurface block at {block:#x}: no device cache of its {length:#x} bytes \
-                 (none made, or past the caches' budget); its buffers lie over its pages"
+                "the IOSurface block at {block:#x}: the platform made no device cache of its \
+                 {length:#x} bytes"
             ),
             Err(raise) => log::warn!(
-                target: "reims_vgpu::graphics", kind:% = raise;
+                kind:% = raise;
                 "the IOSurface block at {block:#x}: the platform raised at its device cache \
-                 ({raise:?}); its buffers lie over its pages"
-            ),
-        }
-    }
-
-    /// Whether the block at `block`, just given its view in place, stays in place, its surface's
-    /// planes laid out as `planes` ([`RGFX_SURFACE_PAGES_ASK_CACHE`]): where the device answers
-    /// that a texture over the view would not lie in place for some access, where one over a
-    /// device cache would ([`GpuDevice::surface_pages_in_place`]), the block's view is taken
-    /// back, the cache of views keeping it for the block's cached `SURFACE_PAGES` to come, and
-    /// false is returned, for the answer [`RGFX_STATUS_CACHE`]; the device's verdict not known
-    /// yet keeps it in place, counted apart.
-    ///
-    /// [`GpuDevice::surface_pages_in_place`]: reims_vgpu_vulkan::core::platform::device::GpuDevice::surface_pages_in_place
-    fn asks_cache(&self, device: &P::Device, block: u64, planes: &[PagesPlane]) -> bool {
-        let views = &self.shared.surface_views;
-        let Some(import) = views.lock().import_of(block) else {
-            return true;
-        };
-        let answer = device.surface_pages_in_place(&import, planes);
-        drop(import);
-        let mut v = views.lock();
-        match answer {
-            PagesInPlace::Yes => {
-                v.asked(surface_pages::Asked::InPlace);
-                true
-            }
-            PagesInPlace::Pending => {
-                v.asked(surface_pages::Asked::Pending);
-                true
-            }
-            PagesInPlace::No(why) => {
-                v.asked(surface_pages::Asked::Cache);
-                let released = v.released(block);
-                // The cache the block's cached `SURFACE_PAGES` makes copies out the texels alone.
-                v.laid_out(block, planes.to_vec());
-                drop(v);
-                drop(released);
-                log::debug!(
-                    target: "reims_vgpu::graphics::surface_pages",
-                    "the IOSurface block at {block:#x} needs a device cache: {why}"
-                );
-                false
-            }
-        }
-    }
-
-    /// The block at `block`, named by its runs and given no device cache, takes the view
-    /// `unmade` makes, which its buffers then lie over; one not made leaves the block with
-    /// none, and its buffers are refused.
-    fn view_by_runs(&self, device: &P::Device, block: u64, unmade: &surface_pages::Unmade<P>) {
-        match unmade.make(device) {
-            Ok(Ok((view, import))) => {
-                self.shared.surface_views.lock().viewed(block, view);
-                // The view's buffers hold it; the import's buffer goes on the views' let-go
-                // worker, where it may be the last hold of the import (none where the caches'
-                // copies are staged).
-                if let Some(import) = import {
-                    (self.shared.views_let_go).drop_later_unbounded(block, block, import);
-                }
-            }
-            Ok(Err(why)) => log::warn!(
-                target: "reims_vgpu::graphics", kind:? = why;
-                "the IOSurface block at {block:#x}: no device cache, and no view of its pages \
-                 ({why:?}); its buffers are refused"
-            ),
-            Err(raise) => log::warn!(
-                target: "reims_vgpu::graphics", kind:% = raise;
-                "the IOSurface block at {block:#x}: no device cache, and the platform raised at \
-                 the buffer over its view ({raise:?}); its buffers are refused"
+                 ({raise:?})"
             ),
         }
     }
@@ -3561,11 +3321,12 @@ impl<P: Platform> GraphicsDecoder<P> {
         if !self.surface_caches.lock().has(block) {
             return;
         }
+        self.settle_decode(block);
         match self.surface_caches.released(device, block, Box::new(|| {})) {
             Ok(Some(cache)) => self.shared.let_go_worker.drop_later(block, block, cache),
             Ok(None) => {}
             Err(raise) => log::warn!(
-                target: "reims_vgpu::graphics", kind:% = raise;
+                kind:% = raise;
                 "the IOSurface block at {block:#x}: the platform raised at the copy of its device \
                  cache into its pages ({raise:?})"
             ),
@@ -3574,8 +3335,10 @@ impl<P: Platform> GraphicsDecoder<P> {
 
     /// `SURFACE_DOWNLOAD` of the block at `block`: its device cache written into the surface's
     /// pages, after every command buffer that used it ([`surface_cache`]), with no wait here for
-    /// one still walked; `done` once the pages hold it, at once where the block has no cache or
-    /// nothing wrote it since its last copy, or `failed` where the platform raised at the copy.
+    /// one still walked, but for a decode completed ahead of its end until its picture's planes
+    /// are said written ([`Self::settle_decode`]); `done` once the pages hold it, at once where
+    /// the block has no cache or nothing wrote it since its last copy, or `failed` where the
+    /// platform raised at the copy.
     pub(crate) fn surface_download(
         &self,
         device: &P::Device,
@@ -3586,14 +3349,16 @@ impl<P: Platform> GraphicsDecoder<P> {
         let asked = self.platform.clock().now_mono();
         self.settle_surface(block);
         let (ran, trace, done) = self.timed("SURFACE_DOWNLOAD", block, asked, done);
+        self.settle_decode(block);
         let region = Arc::clone(&self.shared.region);
         (self.surface_caches).download(device, block, region, ran, trace, done, failed);
     }
 
     /// [`Self::surface_download`] where it waits for nothing and commits no copy now
-    /// ([`surface_cache::Caches::try_download`]): the block's `SURFACE_PAGES` settled, and the
-    /// caches' lock free. Whether it was carried out; where not, `done` and `failed` are dropped
-    /// ungiven, for the download to be asked again on the block's lane.
+    /// ([`surface_cache::Caches::try_download`]): the block's `SURFACE_PAGES` settled, no decode
+    /// completed ahead of its end kept for it, and the caches' lock free. Whether it was carried
+    /// out; where not, `done` and `failed` are dropped ungiven, for the download to be asked again
+    /// on the block's lane.
     pub(crate) fn try_surface_download(
         &self,
         device: &P::Device,
@@ -3601,7 +3366,9 @@ impl<P: Platform> GraphicsDecoder<P> {
         done: Box<dyn FnOnce() + Send>,
         failed: Box<dyn FnOnce(Raise) + Send>,
     ) -> bool {
-        if self.shared.unsettled.any(std::iter::once(block)) {
+        if self.shared.unsettled.any(std::iter::once(block))
+            || (self.shared.completed_ahead).try_none_of(std::iter::once(block)) != Some(true)
+        {
             return false;
         }
         let asked = self.platform.clock().now_mono();
@@ -3657,7 +3424,7 @@ impl<P: Platform> GraphicsDecoder<P> {
                 let copy = answered.saturating_duration_since(ran);
                 let split = traced.split(copy);
                 log::warn!(
-                    target: "reims_vgpu::graphics", kind:% = what;
+                    kind:% = what;
                     "the IOSurface block at {block:#x}{}: a {what} answered {} ms after it was \
                      asked: {} ms for its SURFACE_PAGES, {} ms behind the command buffers that \
                      may write its device cache, then {} ms for its copy into the pages{}",
@@ -3708,7 +3475,8 @@ impl<P: Platform> GraphicsDecoder<P> {
     /// ([`RGFX_BLOCK_RELEASE_NO_CLIENT`](reims_vgpu_graphics::wire::RGFX_BLOCK_RELEASE_NO_CLIENT), which
     /// is only counted). Where nothing but the kext held the surface
     /// ([`RGFX_BLOCK_RELEASE_UNHELD`](reims_vgpu_graphics::wire::RGFX_BLOCK_RELEASE_UNHELD)) the cache
-    /// goes uncopied. There is no wait here for a buffer still walked; `done` then, or `failed`
+    /// goes uncopied. There is no wait here for a buffer still walked, but for a decode's as a
+    /// download waits ([`Self::settle_decode`]); `done` then, or `failed`
     /// where the platform raised at the copy ([`surface_cache`]). The block's hold of its view, and
     /// the views its release pushed out of the cache, are let go of on the views' let-go worker,
     /// where they may be the last of an import or a mapping, deferred there past its bound, this
@@ -3738,6 +3506,7 @@ impl<P: Platform> GraphicsDecoder<P> {
         self.settle_surface(offset);
         settled();
         let (ran, trace, done) = self.timed("BLOCK_RELEASE", offset, asked, done);
+        self.settle_decode(offset);
         let gone = (self.shared.surface_views.lock()).released(offset);
         match gone {
             // The view first, then what waits for it, out of the views above, under their lock,
@@ -3787,6 +3556,17 @@ impl<P: Platform> GraphicsDecoder<P> {
             }
             None => Ok(None),
         }
+    }
+
+    /// The CPU's generation of IOSurface `iosurface_id`, as the kext last wrote it in its cached
+    /// block's header: what a present of it now shows ([`Self::fill_presented`]).
+    pub(crate) fn surface_generation(&self, iosurface_id: u32) -> Option<u64> {
+        let obj_id = self.surface_textures(iosurface_id).last().copied()?;
+        let (block, _) = self
+            .context_state(context_of(obj_id))?
+            .with_live(obj_id, |e| e.span)
+            .flatten()?;
+        surface_cache::cpu_generation(&self.shared.region, block)
     }
 
     /// Has each fill of a device cache tell `hook` as it finishes: the host's presents that wait
@@ -3933,7 +3713,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             && let Err(raise) = refusing(|| release.signal(queue, &self.shared.commit_cancel))
         {
             log::warn!(
-                target: "reims_vgpu::graphics", kind:% = raise;
+                kind:% = raise;
                 "queue {queue_obj_id:#x}'s surface timeline was ended, and its last signal \
                  faulted: {raise}"
             );
@@ -3999,6 +3779,18 @@ impl<P: Platform> GraphicsDecoder<P> {
         })
     }
 
+    /// Whether the current context closed since the device's reset, this message's work begun or
+    /// not.
+    pub(crate) fn closed_since(&self) -> bool {
+        (self.context).is_some_and(|context| self.shared.closed.closed(context))
+    }
+
+    /// `context`'s close begins, its state still held: what of its work fails from here on is a
+    /// closed context's ([`Self::closed_since`]).
+    pub(crate) fn mark_closed(&self, context: u32) {
+        self.shared.closed.close(context);
+    }
+
     /// How many contexts the decoder holds a state of.
     #[cfg(test)]
     pub(crate) fn context_states(&self) -> usize {
@@ -4056,13 +3848,20 @@ impl<P: Platform> GraphicsDecoder<P> {
             .and_then(|e| e.queue.as_ref())
     }
 
+    /// Counts a command buffer of queue `queue`'s among those that wait for a pipeline's compile
+    /// until what it answers is dropped ([`QueueCounts::compiles`]); `None` for a queue the host
+    /// does not hold.
+    pub(crate) fn compiling(&self, queue: u64) -> Option<Arc<()>> {
+        (self.queue_counts(queue)).map(|counts| Arc::clone(&counts.compiling))
+    }
+
     /// Whether `len` bytes at region offset `offset` lie in one block the current context holds
-    /// (`BLOCK_GRANT`, [`Region::held_by`]). With no context set (the decoder's own tests), in the
-    /// processes' part of the region, where the kext places their blocks: past the control rings,
-    /// the device-info blob and the scanout ([`RGFX_CONTEXT_ALLOCATIONS_OFFSET`]), before the
-    /// cursor's span at the end.
+    /// (`BLOCK_GRANT`, [`Region::held_by`]). With no context set (the decoder's own tests), or as
+    /// an object is made again ([`Self::making_again`]), in the processes' part of the region,
+    /// where the kext places their blocks: past the control rings, the device-info blob and the
+    /// scanout ([`RGFX_CONTEXT_ALLOCATIONS_OFFSET`]), before the cursor's span at the end.
     fn in_own_block(&self, offset: u64, len: u64) -> bool {
-        match self.context {
+        match self.holder() {
             Some(context) => self.region.held_by(context, offset, len),
             None => {
                 let end = self.region.size().saturating_sub(RGFX_CURSOR_SPAN);
@@ -4079,17 +3878,20 @@ impl<P: Platform> GraphicsDecoder<P> {
     /// the platform makes as one, outside every block: another process's block is never named
     /// for it, whatever address its guest picked), or a block of the host's pick, which has no
     /// number (the testkit platform's, which keeps every pin). With no current context (the
-    /// decoder's own tests), a block any context holds.
+    /// decoder's own tests), or as an object is made again ([`Self::making_again`]), a block any
+    /// context holds.
     pub(super) fn pin_block(&self, pin: Option<u64>, length: u64) -> Option<u64> {
         let (ledger, pin) = (self.shared.private.get()?, pin?);
-        ledger.block_of(self.context, pin, length).map(BlockId::get)
+        let block = ledger.block_of(self.holder(), pin, length)?;
+        self.record_pin(pin, length);
+        Some(block.get())
     }
 
     /// The `count` records of `stride` bytes from region offset `offset`, where they lie in one
     /// block the current context holds ([`Self::in_own_block`]), each with its first `taken`
     /// words swapped for 0 as it is copied ([`Region::take_records`]).
     fn take_own(&self, offset: u64, stride: u64, count: u64, taken: usize) -> Option<Vec<u8>> {
-        match self.context {
+        match self.holder() {
             Some(context) => self
                 .region
                 .take_records_held(context, offset, stride, count, taken),
@@ -4102,21 +3904,58 @@ impl<P: Platform> GraphicsDecoder<P> {
         }
     }
 
-    /// Flushes all background decoder workers (surface, let-go, close, video) for quiesce.
+    /// Waits until the decoder's workers have no job left, for a quiesce whose rings have stopped
+    /// taking messages. Each worker is waited for before those its jobs hand work to, so none is
+    /// left a job by one waited for after it: the surface worker hands to the views' worker, the
+    /// let-go worker and the views' let-go; the views' worker to the two let-gos; the closes'
+    /// worker to the video sessions' and the two let-gos; the sessions' to the two let-gos; and
+    /// the let-go worker to the views' let-go, which hands to none but itself. The caches' own
+    /// threads are [`Self::buffers_in_flight`]'s, as command buffers' ends hand work to them.
     pub(crate) fn flush_workers(&self) {
         self.shared.surface_worker.flush();
-        self.shared.views_let_go.flush();
+        self.shared.view_worker.flush();
         self.shared.close_worker.flush();
-        self.shared.let_go_worker.flush();
         self.shared.video_worker.flush();
+        self.shared.let_go_worker.flush();
+        self.shared.views_let_go.flush();
     }
 
-    /// Synchronously downloads every live device-cached IOSurface back to Guest RAM.
-    pub(crate) fn flush_all_surface_caches(&self, device: &P::Device) {
+    /// How many command buffers of the guest's live queues have not completed, each until its
+    /// completion handler has run ([`tables::QueueCounts::in_flight`]). Where none is left, the
+    /// synchronized copies their handlers left to the caches' own threads have landed in the
+    /// guest's pages, and each buffer's `CB_COMPLETE` is posted
+    /// ([`surface_cache::SyncLanding::then`]).
+    pub(crate) fn buffers_in_flight(&self) -> usize {
+        let mut buffers = 0;
+        for context in self.contexts_in_order() {
+            context.for_each_live(|_, entry| {
+                let queue = entry.queue.as_ref();
+                buffers += queue.map_or(0, |q| q.in_flight.load(Ordering::Acquire));
+            });
+        }
+        if buffers == 0 {
+            let lands_out = self.surface_caches.lock().lands_out();
+            lands_out.flush();
+        }
+        buffers
+    }
+
+    /// Downloads every live device-cached IOSurface into the guest's memory, each ended before the
+    /// next. How many the platform refused, or the GPU had not ended
+    /// [`super::GPU_IDLE_WITHIN`] after it was asked, past which no more are asked: their pages may
+    /// lack what the GPU wrote last. The host's main loop waits meanwhile, so a GPU that hangs in
+    /// one refuses the save.
+    pub(crate) fn flush_all_surface_caches(&self, device: &P::Device) -> usize {
+        use std::sync::atomic::AtomicUsize;
+
         use reims_vgpu_vulkan::core::sync::Condvar;
+
         let blocks = self.surface_caches.attached_live_blocks();
-        for block in blocks {
+        let refused = Arc::new(AtomicUsize::new(0));
+        let clock = self.shared.platform.clock();
+        for (at, &block) in blocks.iter().enumerate() {
             let pair = Arc::new((Mutex::new(false), Condvar::new()));
+            let failed = Arc::clone(&refused);
             let p_done = Arc::clone(&pair);
             let p_fail = Arc::clone(&pair);
             self.surface_download(
@@ -4127,15 +3966,21 @@ impl<P: Platform> GraphicsDecoder<P> {
                     p_done.1.notify_all();
                 }),
                 Box::new(move |_| {
+                    failed.fetch_add(1, Ordering::Relaxed);
                     *p_fail.0.lock() = true;
                     p_fail.1.notify_all();
                 }),
             );
+            let until = clock.now_mono().saturating_add(super::GPU_IDLE_WITHIN);
             let mut done = pair.0.lock();
             while !*done {
-                pair.1.wait(&mut done);
+                let ended = clock.wait_until(&pair.1, &mut done, Deadline::Mono(until));
+                if ended.timed_out() && !*done {
+                    return refused.load(Ordering::Relaxed) + (blocks.len() - at);
+                }
             }
         }
+        refused.load(Ordering::Relaxed)
     }
 
     /// Exports the resource-ID small-chunk grant table (0 = ungranted, ctx + 1 = granted to ctx).
@@ -4182,10 +4027,9 @@ impl<P: Platform> GraphicsDecoder<P> {
         let status = self.carry_out_surface_pages(device, pages, runs, flags, layout, &settle);
         drop(settle);
         match status {
-            Some(RGFX_STATUS_OK | RGFX_STATUS_CACHE) => Ok(()),
+            Some(RGFX_STATUS_OK) => Ok(()),
             other => {
                 log::error!(
-                    target: "reims_vgpu::graphics",
                     "snapshot replay: SURFACE_PAGES block {:#x} failed with status={other:?}",
                     pages.block_offset
                 );
@@ -4194,22 +4038,22 @@ impl<P: Platform> GraphicsDecoder<P> {
         }
     }
 
-    /// What the guest holds here that no snapshot of this build carries: how many objects every
-    /// context's table holds (a refused create's stand-in among them), and whether any block's
-    /// IOSurface pages are registered. `GraphicsDevice::snapshot_save` refuses while it holds
-    /// either.
-    pub(crate) fn held_for_snapshot(&self) -> (usize, bool) {
+    /// What the guest holds here: the objects every context's table holds by kind ([`Census`]), and
+    /// whether any block's pages are registered. `GraphicsDevice::snapshot_load` refuses while it
+    /// holds either.
+    pub(crate) fn held_for_snapshot(&self) -> (Census, bool) {
         let contexts: Vec<Arc<Context<P>>> =
             self.shared.contexts.lock().values().cloned().collect();
-        let mut objects = 0;
+        let mut census = Census::default();
         for ctx in contexts {
-            ctx.for_each_live(|_, _| objects += 1);
+            ctx.for_each_live(|_, entry| census.add(entry));
         }
-        (objects, self.shared.surface_views.lock().any_registered())
+        (census, self.shared.surface_views.lock().any_registered())
     }
 
-    /// Exports live GPU values (Events, SharedEvents, standalone Buffers, and Textures over a block's
-    /// device cache) while quiesced.
+    /// Exports live GPU values while quiesced: events, shared events, standalone buffers, and the
+    /// bytes of the device caches of the blocks whose pages the kext has not named
+    /// ([`surface_cache::Caches::export_unattached`]).
     pub(crate) fn export_live_values(
         &self,
         device: &P::Device,
@@ -4244,46 +4088,26 @@ impl<P: Platform> GraphicsDecoder<P> {
                             values.shared_events.push((id, val));
                         }
                     }
-                    ObjHandle::Buffer(buf) => {
+                    ObjHandle::Buffer(buf)
                         if entry.span.is_none()
                             && entry.ram.is_none()
                             && !entry.over_cache
                             && !entry.over_view
-                            && !in_known(buf.gpu_address())
-                        {
-                            match device.read_standalone_buffer(buf) {
-                                Ok(Some(bytes)) => values.buffers.push((id, bytes)),
-                                Ok(None) => {}
-                                Err(e) => {
-                                    log::error!(
-                                        target: "reims_vgpu::graphics",
-                                        "snapshot_save: buffer {id:#x} readback failed: {e}"
-                                    );
-                                    first_err = Some(e);
-                                }
+                            && !in_known(buf.gpu_address()) =>
+                    {
+                        match device.read_standalone_buffer(buf) {
+                            Ok(Some(bytes)) => values.buffers.push((id, bytes)),
+                            Ok(None) => {}
+                            Err(e) => {
+                                log::error!("snapshot_save: buffer {id:#x} readback failed: {e}");
+                                first_err = Some(e);
                             }
                         }
                     }
-                    ObjHandle::Texture(tex) => {
-                        let is_deferred_cache = (entry.over_cache || entry.shape.is_some())
-                            && !entry.over_view
-                            && entry
-                                .span
-                                .is_some_and(|(at, _)| self.surface_caches.lock().has(at));
-                        if is_deferred_cache {
-                            match device.read_standalone_texture(tex) {
-                                Ok(Some(bytes)) => values.textures.push((id, bytes)),
-                                Ok(None) => {}
-                                Err(e) => {
-                                    log::error!(
-                                        target: "reims_vgpu::graphics",
-                                        "snapshot_save: texture {id:#x} readback failed: {e}"
-                                    );
-                                    first_err = Some(e);
-                                }
-                            }
-                        }
-                    }
+                    ObjHandle::VideoSession(hold) => match hold.session().saved() {
+                        Some(bytes) => values.video_sessions.push((id, bytes)),
+                        None => first_err = Some("a video session's stream is not whole"),
+                    },
                     _ => {}
                 }
             });
@@ -4304,7 +4128,7 @@ impl<P: Platform> GraphicsDecoder<P> {
         for &(id, val) in &values.events {
             let ctx = self
                 .context_state(context_of(id))
-                .ok_or("snapshot_load: missing context for event")?;
+                .ok_or("missing context for event")?;
             let ok = ctx
                 .with_live(id, |entry| match &entry.handle {
                     ObjHandle::Event(ev) => device.event_restore_signaled_value(ev, val),
@@ -4312,35 +4136,32 @@ impl<P: Platform> GraphicsDecoder<P> {
                 })
                 .unwrap_or(false);
             if !ok {
-                log::error!(
-                    target: "reims_vgpu::graphics",
-                    "snapshot_load: failed to restore event {id:#x} value={val}"
-                );
-                return Err("snapshot_load: event value restore failed");
+                log::error!("snapshot_load: failed to restore event {id:#x} value={val}");
+                return Err("event value restore failed");
             }
         }
         for &(id, val) in &values.shared_events {
             let ctx = self
                 .context_state(context_of(id))
-                .ok_or("snapshot_load: missing context for shared event")?;
+                .ok_or("missing context for shared event")?;
             let ok = ctx
                 .with_live(id, |entry| match &entry.handle {
-                    ObjHandle::SharedEvent(se) => se.set_signaled_value(val).is_ok(),
+                    ObjHandle::SharedEvent(se) => {
+                        se.set_signaled_value(val);
+                        true
+                    }
                     _ => false,
                 })
                 .unwrap_or(false);
             if !ok {
-                log::error!(
-                    target: "reims_vgpu::graphics",
-                    "snapshot_load: failed to restore shared event {id:#x} value={val}"
-                );
-                return Err("snapshot_load: shared event value restore failed");
+                log::error!("snapshot_load: failed to restore shared event {id:#x} value={val}");
+                return Err("shared event value restore failed");
             }
         }
         for (id, bytes) in &values.buffers {
             let ctx = self
                 .context_state(context_of(*id))
-                .ok_or("snapshot_load: missing context for buffer")?;
+                .ok_or("missing context for buffer")?;
             let ok = ctx
                 .with_live(*id, |entry| match &entry.handle {
                     ObjHandle::Buffer(buf) => device.write_standalone_buffer(buf, bytes),
@@ -4349,45 +4170,30 @@ impl<P: Platform> GraphicsDecoder<P> {
                 .unwrap_or(false);
             if !ok {
                 log::error!(
-                    target: "reims_vgpu::graphics",
                     "snapshot_load: failed to restore buffer {id:#x} ({} bytes)",
                     bytes.len()
                 );
-                return Err("snapshot_load: buffer upload failed");
+                return Err("buffer upload failed");
             }
         }
         self.surface_caches
             .import_unattached(device, &values.surface_caches)?;
-        for (id, bytes) in &values.textures {
+        for (id, bytes) in &values.video_sessions {
             let ctx = self
                 .context_state(context_of(*id))
-                .ok_or("snapshot_load: missing context for texture")?;
+                .ok_or("missing context for video session")?;
             let ok = ctx
                 .with_live(*id, |entry| match &entry.handle {
-                    ObjHandle::Texture(tex) => {
-                        if !device.write_standalone_texture(tex, bytes) {
-                            return false;
-                        }
-                        if let Some((block, _)) = entry.span
-                            && (entry.over_cache || entry.shape.is_some())
-                        {
-                            let shape_id = entry.shape.as_ref().map(|s| s.reference.id());
-                            self.surface_caches
-                                .lock()
-                                .mark_restored_texture(block, shape_id);
-                        }
-                        true
-                    }
+                    ObjHandle::VideoSession(hold) => hold.session().restore(bytes),
                     _ => false,
                 })
                 .unwrap_or(false);
             if !ok {
                 log::error!(
-                    target: "reims_vgpu::graphics",
-                    "snapshot_load: failed to restore texture {id:#x} ({} bytes)",
+                    "snapshot_load: failed to restore video session {id:#x} ({} bytes)",
                     bytes.len()
                 );
-                return Err("snapshot_load: texture upload failed");
+                return Err("video session restore failed");
             }
         }
         Ok(())
@@ -4490,29 +4296,14 @@ impl<P: Platform> GraphicsDecoder<P> {
         );
     }
 
-    /// Whether the `BUFFER_OVER_PAGES` or `HEAP_OVER_PAGES` `message` makes its pages block's view
-    /// (the block's first; a heap over a block of one run makes none, as it lies over the guest's
-    /// RAM), or follows its block's `SURFACE_PAGES` still being carried out on the surface worker:
-    /// what is carried out there ([`surface_pages`]).
+    /// Whether the `BUFFER_OVER_PAGES` `message` makes its pages block's view (the block's first),
+    /// or follows its block's `SURFACE_PAGES` still being carried out on the surface worker: what
+    /// is carried out there ([`surface_pages`]).
     pub(crate) fn over_pages_makes(&self, message: &[u8]) -> bool {
-        let block = match read::<RgfxMsgHeader>(message).map(|h| h.r#type) {
-            Some(RGFX_CMD_BUFFER_OVER_PAGES) => {
-                read::<RgfxBufferOverPages>(message).map(|m| (m.block_offset, m.block_size, false))
-            }
-            Some(RGFX_CMD_HEAP_OVER_PAGES) => {
-                read::<RgfxHeapOverPages>(message).map(|m| (m.block_offset, m.block_size, true))
-            }
-            _ => None,
-        };
-        let Some((block, block_size, heap)) = block else {
-            return false;
-        };
-        if self.shared.unsettled.any(std::iter::once(block)) {
-            return true;
-        }
-        let views = self.shared.surface_views.lock();
-        views.private_unmade(block)
-            && !(heap && views.private_ram(block, block_size, None).is_some())
+        read::<RgfxBufferOverPages>(message).is_some_and(|m| {
+            self.shared.unsettled.any(std::iter::once(m.block_offset))
+                || (self.shared.surface_views.lock()).private_unmade(m.block_offset)
+        })
     }
 
     /// Hands `job`, of the block at `block`, to the surface worker, behind the block's jobs handed
@@ -4670,6 +4461,29 @@ impl<P: Platform> GraphicsDecoder<P> {
             return bytes;
         }
         cmdbuf::DEAL_CHUNK_BYTES
+    }
+
+    /// The least op bytes of each chunk dealt to a thread after the first of a buffer of `bytes`
+    /// of ops: what a thread walks in [`split::SPLIT_AFTER`], at the rate `rate` of its queue's
+    /// last dealt buffer, but no more than makes [`cmdbuf::DEAL_LATER_PARTS`] chunks of what a
+    /// first chunk leaves, and [`Self::deal_chunk_bytes`] at the least ([`split`], "The chunks
+    /// after the first"). On a Mac there is no such most, and the least is a third of what the
+    /// first leaves, [`cmdbuf::DEAL_LATER_BYTES`] at the most, where that is more ("The chunks on a
+    /// Mac"). Where the tests set a chunk's bytes, those.
+    pub(crate) fn deal_later_bytes(&self, bytes: usize, rate: &split::QueueRate) -> usize {
+        let least = self.deal_chunk_bytes();
+        #[cfg(test)]
+        if self.shared.deal_chunk_bytes.lock().is_some() {
+            return least;
+        }
+        let left = bytes.saturating_sub(least);
+        let walked = rate.dealt_in(split::SPLIT_AFTER).unwrap_or(0);
+        if cfg!(target_os = "macos") {
+            let least = least.max((left / 3).min(cmdbuf::DEAL_LATER_BYTES));
+            walked.max(least)
+        } else {
+            walked.min(left / cmdbuf::DEAL_LATER_PARTS).max(least)
+        }
     }
 
     /// Has the walks cut and deal their buffers as though nothing their queue committed were
@@ -4854,12 +4668,7 @@ impl<P: Platform> GraphicsDecoder<P> {
 
     /// Forgets texture `obj_id` as a name of the surfaces it lies over.
     fn forget_surface_texture(&self, obj_id: u64) {
-        let mut names = self.shared.surfaces.lock();
-        names.by_surface.retain(|_, textures| {
-            textures.retain(|t| *t != obj_id);
-            !textures.is_empty()
-        });
-        names.writers.remove(&obj_id);
+        self.shared.surfaces.lock().forget(obj_id);
     }
 
     /// Forgets the surface names of context `context`'s textures: at its close, so a later object
@@ -4867,6 +4676,7 @@ impl<P: Platform> GraphicsDecoder<P> {
     fn forget_context_surfaces(&self, context: u32) {
         let ours = |t: &u64| context_of(*t) == context;
         let mut names = self.shared.surfaces.lock();
+        names.named.retain(|t, _| !ours(t));
         names.writers.retain(|t, _| !ours(t));
         names.by_surface.retain(|_, textures| {
             textures.retain(|t| !ours(t));
@@ -4886,8 +4696,10 @@ impl<P: Platform> GraphicsDecoder<P> {
     /// id lies in its range, `context << RGFX_CONTEXT_OBJ_ID_SHIFT` and up, below the next
     /// context's (its process closed the device or died), its chunks of the texture resource ids,
     /// its surfaces' names, its libraries and its pages blocks' views: its events set past every
-    /// value first ([`Self::release_events`]), and its queues ended. How many objects it held,
-    /// and what it took out, for the caller to let go of ([`Closed`]).
+    /// value first ([`Self::release_events`]), and its queues ended; and ends the life of each
+    /// block of the region no context holds any more ([`Shared::block_lives`]), its own having
+    /// left the region before. How many objects it held, and what it took out, for the caller to
+    /// let go of ([`Closed`]).
     pub(crate) fn close_tables(&self, device: &P::Device, context: u32) -> (usize, Closed<P>) {
         for holder in self.shared.id_chunks.lock().iter_mut() {
             if *holder == Some(context) {
@@ -4936,6 +4748,13 @@ impl<P: Platform> GraphicsDecoder<P> {
         // pages, which the platform may take long to let go of, and every context's surface
         // pages take the views' lock.
         let views = self.shared.surface_views.lock().context_closed(context);
+        // The kext grants the closed context's blocks to others with no BLOCK_RELEASE of them, of
+        // other sizes at the same offsets, as after a reset.
+        let lives: Vec<MemoryLife> = (self.shared.block_lives.lock())
+            .extract_if(|&at, _| self.region.block_of(at, 1).is_none())
+            .map(|(_, life)| life)
+            .collect();
+        drop(lives);
         let libraries = self.shared.libraries.lock().ids_of(context);
         for id in libraries {
             if let Err(refusal) = refusals::refusing(|| self.forget_library(id)) {
@@ -4975,9 +4794,12 @@ impl<P: Platform> GraphicsDecoder<P> {
         let read = state.for_each_live_within(within, |id, entry| match &entry.handle {
             ObjHandle::SharedEvent(_) if held_on.contains(&id) => {}
             ObjHandle::SharedEvent(event) => {
-                if let Err(raise) = refusing(|| event.set_signaled_value(u64::MAX)) {
+                if let Err(raise) = refusing(|| {
+                    event.set_signaled_value(u64::MAX);
+                    Ok(())
+                }) {
                     log::warn!(
-                        target: "reims_vgpu::graphics", kind:% = raise;
+                        kind:% = raise;
                         "context {context}'s shared event {id:#x} was not set past every value at \
                          its close: {raise}"
                     );
@@ -4994,38 +4816,39 @@ impl<P: Platform> GraphicsDecoder<P> {
         }
         let mut read = true;
         let signalled = refusing(|| {
-            let queue =
-                (self.shared.release_queue).get_or_init(|| device.new_command_queue_unshared());
+            let queue = (self.shared.release_queue).get_or_init(|| device.new_command_queue());
             let Some(cb) = (match queue {
-                Some(queue) => queue.command_buffer(OnFault::Return)?,
+                Some(queue) => queue.command_buffer(),
                 None => None,
             }) else {
                 return Ok(false);
             };
-            let mut encoded = Ok(());
             read = state.for_each_live_within(within, |_, entry| {
-                if let ObjHandle::Event(event) = &entry.handle
-                    && encoded.is_ok()
-                {
-                    encoded = cb.encode_signal(Some(EventRef::Event(event)), u64::MAX);
+                if let ObjHandle::Event(event) = &entry.handle {
+                    cb.encode_signal(Some(EventRef::Event(event)), u64::MAX);
                 }
             });
             if !read {
                 return Ok(true);
             }
-            encoded?;
-            cb.commit(OnFault::Return)?;
+            // Its signals are made where the platform refuses it too.
+            if let Some(raise) = cb.commit_or_end() {
+                log::warn!(
+                    kind:% = raise;
+                    "the platform refused the commit that signals context {context}'s events past \
+                     every value at its close, and signals them without it: {raise}"
+                );
+            }
             Ok(true)
         });
         match signalled {
             Ok(true) => {}
             Ok(false) => log::warn!(
-                target: "reims_vgpu::graphics",
                 "context {context}'s {plain} events were not signalled past every value at its \
                  close: the platform made no command buffer"
             ),
             Err(raise) => log::warn!(
-                target: "reims_vgpu::graphics", kind:% = raise;
+                kind:% = raise;
                 "context {context}'s {plain} events were not signalled past every value at its \
                  close: {raise}"
             ),
@@ -5099,14 +4922,22 @@ impl<P: Platform> GraphicsDecoder<P> {
             None => return Err("the surface order's lock"),
         };
         for timeline in timelines {
-            if let Err(raise) = refusing(|| timeline.set()) {
+            if let Err(raise) = refusing(|| timeline.signal(None, &self.shared.commit_cancel)) {
                 log::warn!(
-                    target: "reims_vgpu::graphics", kind:% = raise;
+                    kind:% = raise;
                     "a queue's surface timeline was not set at the device's reset: {raise}"
                 );
             }
         }
         Ok(())
+    }
+
+    /// Waits, on the thread that resets the device, for the staged copies out of the device caches
+    /// whose GPU work has completed to end, those the reset finds before their CPU's part leaving
+    /// the pages as they are ([`Caches::landed_within`]); false where `within`, the time left,
+    /// ran out first.
+    pub(crate) fn copies_landed_for_reset(&self, within: &dyn Fn() -> std::time::Duration) -> bool {
+        self.surface_caches.landed_within(within)
     }
 
     /// The device's reset (`reims_vgpu_graphics::Host::device_reset`): every context's objects dropped
@@ -5141,7 +4972,7 @@ impl<P: Platform> GraphicsDecoder<P> {
         let states = std::mem::take(&mut *shared.contexts.lock());
         if let Err(refusal) = refusals::refusing(move || drop(states)) {
             log::warn!(
-                target: "reims_vgpu::graphics", kind:% = refusal;
+                kind:% = refusal;
                 "the contexts' tables were let go of at the device's reset, and a release was \
                  refused: {refusal}"
             );
@@ -5150,7 +4981,7 @@ impl<P: Platform> GraphicsDecoder<P> {
         let cache = shared.libraries.lock().take_cache();
         if let Err(refusal) = refusals::refusing(move || drop(cache)) {
             log::warn!(
-                target: "reims_vgpu::graphics", kind:% = refusal;
+                kind:% = refusal;
                 "the library cache was let go of at the device's reset, and a release was \
                  refused: {refusal}"
             );
@@ -5185,37 +5016,40 @@ impl<P: Platform> GraphicsDecoder<P> {
             .is_some_and(|holder| u64::from(holder) == context)
     }
 
-    /// Gives context `context` chunk `chunk` of the texture resource ids, as a
-    /// `RESOURCE_ID_CHUNK` does.
+    /// Gives context `context` the 64 texture resource ids from `1 + 64 * n`, as four
+    /// `RESOURCE_ID_SMALL_CHUNK`s do.
     #[cfg(test)]
-    pub(crate) fn hold_resource_ids(&mut self, context: u32, chunk: u32) {
-        let small = small_chunks(RGFX_CMD_RESOURCE_ID_CHUNK, chunk).unwrap();
-        self.shared.id_chunks.lock()[small].fill(Some(context));
+    pub(crate) fn hold_resource_ids(&mut self, context: u32, n: usize) {
+        self.shared.id_chunks.lock()[4 * n..4 * n + 4].fill(Some(context));
     }
 
-    /// A `SAMPLER_CREATE`'s answer ([`sampler_answer`]), the sampler stored under the message's id
-    /// before it is answered, so a command buffer of its process, which names it only after the
-    /// answer, finds it. Its make holds no lock of the decoder's.
+    /// A `SAMPLER_CREATE`'s answer (`SAMPLER_STATE`), the sampler stored under the message's id
+    /// before it: its `gpuResourceID`, the id the platform numbers it by, which the guest's
+    /// sampler answers and its argument buffers hold; [`RGFX_STATUS_REFUSED`] with 0 where the
+    /// platform makes none, and [`RGFX_STATUS_INVALID_ARGUMENT`] for a short create. `None` for a
+    /// message too short to carry its seqno, which no one can be answered by.
     pub(crate) fn sampler_state(
         &self,
         device: &P::Device,
         message: &[u8],
     ) -> RaiseResult<Option<RgfxSamplerState>> {
-        sampler_answer::<P>(device, message, |obj_id, sampler| {
+        self.record_create(message);
+        answered(message, |ok| {
+            let made = new_sampler::<P>(device, message);
+            let (obj_id, sampler) = made.map_err(create_refused)?;
+            let gpu_resource_id = sampler.gpu_resource_id();
             self.store(obj_id, Entry::of(ObjHandle::Sampler(sampler)));
+            Ok(RgfxSamplerState {
+                gpu_resource_id,
+                ..ok
+            })
         })
     }
 
     /// The sampler of a `SAMPLER_CREATE`, stored under its id.
-    fn make_sampler(
-        &self,
-        device: &P::Device,
-        message: &[u8],
-    ) -> RaiseResult<Result<(), DecodeError>> {
-        match new_sampler::<P>(device, message)? {
-            Ok((obj_id, sampler)) => self.insert(obj_id, ObjHandle::Sampler(sampler)),
-            Err(e) => Ok(Err(e)),
-        }
+    fn make_sampler(&self, device: &P::Device, message: &[u8]) -> Handled {
+        let (obj_id, sampler) = new_sampler::<P>(device, message)?;
+        self.insert(obj_id, ObjHandle::Sampler(sampler))
     }
 
     /// A `HEAP_TEXTURE_SIZE_AND_ALIGN`'s answer: `device`'s size and alignment for a texture of
@@ -5230,11 +5064,11 @@ impl<P: Platform> GraphicsDecoder<P> {
     ) -> Option<RgfxSizeAndAlign> {
         let header = read::<RgfxMsgHeader>(message)?;
         let answer = |status, size, align| RgfxSizeAndAlign {
-            header: RgfxMsgHeader {
-                r#type: RGFX_EVT_SIZE_AND_ALIGN,
-                size: size_of::<RgfxSizeAndAlign>() as u32,
-                seqno: header.seqno,
-            },
+            header: RgfxMsgHeader::of(
+                RGFX_EVT_SIZE_AND_ALIGN,
+                size_of::<RgfxSizeAndAlign>(),
+                header.seqno,
+            ),
             status,
             reserved_14: 0,
             size,
@@ -5259,7 +5093,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             Ok(sa) => answer(RGFX_STATUS_OK, sa.size, sa.align),
             Err(raise) => {
                 log::warn!(
-                    target: "reims_vgpu::graphics", kind:% = raise;
+                    kind:% = raise;
                     "heap texture size of format {}, type {}, {}x{}x{} not answered: {raise}",
                     m.desc.pixel_format,
                     m.desc.texture_type,
@@ -5303,13 +5137,13 @@ impl<P: Platform> GraphicsDecoder<P> {
             return;
         }
         log::debug!(
-            target: "reims_vgpu::graphics",
             "object {obj_id:#x} stands refused (create type {kind:#x}): what names it is dropped"
         );
         // As a create made again names only its new texture's surface.
         if kind == RGFX_CMD_TEXTURE_FROM_IOSURFACE {
             self.forget_surface_texture(obj_id);
         }
+        self.record_nothing();
         self.store(
             obj_id,
             Entry::of(ObjHandle::Refused(refused::Refused::of(kind, cause))),
@@ -5325,18 +5159,22 @@ impl<P: Platform> GraphicsDecoder<P> {
         device: &P::Device,
         message: &[u8],
     ) -> RaiseResult<Result<(), DecodeError>> {
+        told_apart(self.handle(device, message))
+    }
+
+    /// [`Self::decode`]'s work, by the message's type.
+    fn handle(&mut self, device: &P::Device, message: &[u8]) -> Handled {
         // A new message: what the last named is let go of.
         self.end_message();
-        let Some(header) = read::<RgfxMsgHeader>(message) else {
-            return Ok(Err(DecodeError::Malformed));
-        };
+        let header = message_of::<RgfxMsgHeader>(message)?;
         // The rt platform's boot diagnostics name an import by the message it was made under.
         reims_vgpu_vulkan::rt_platform::diag::message(header.r#type);
+        if record::is_create(header.r#type) {
+            self.record_create(message);
+        }
         match header.r#type {
             RGFX_CMD_OBJECT_DESTROY => {
-                let Some(m) = read::<RgfxObjectDestroy>(message) else {
-                    return Ok(Err(DecodeError::Malformed));
-                };
+                let m = message_of::<RgfxObjectDestroy>(message)?;
                 // A missing id is not an error: the guest may destroy an object
                 // the host never made (a create that the platform refused). Each release is
                 // refused alone where the platform dies at it, so the destroy is carried out
@@ -5360,10 +5198,13 @@ impl<P: Platform> GraphicsDecoder<P> {
                 // buffer may still wait on it: set past every value, as its close would have
                 // ([`shares`]).
                 if let Some(event) = self.shared.shares.forget(m.obj_id)
-                    && let Err(raise) = refusing(|| event.set_signaled_value(u64::MAX))
+                    && let Err(raise) = refusing(|| {
+                        event.set_signaled_value(u64::MAX);
+                        Ok(())
+                    })
                 {
                     log::warn!(
-                        target: "reims_vgpu::graphics", kind:% = raise;
+                        kind:% = raise;
                         "shared event {:#x}, the last holder of a closed context's, was not set \
                          past every value at its destroy: {raise}",
                         m.obj_id
@@ -5372,55 +5213,42 @@ impl<P: Platform> GraphicsDecoder<P> {
                 // A shared texture's view: its hold of the storage goes ([`shared_textures`]).
                 self.shared.shared_textures.forget(m.obj_id);
                 self.remove(m.obj_id);
-                Ok(Ok(()))
+                Ok(())
             }
-            RGFX_CMD_RESOURCE_ID_CHUNK | RGFX_CMD_RESOURCE_ID_SMALL_CHUNK => {
-                let Some(m) = read::<RgfxResourceIdChunk>(message) else {
-                    return Ok(Err(DecodeError::Malformed));
-                };
-                // The kext's grant: the context holds the chunk's small chunks until its
-                // close. A chunk past the pool is not one.
-                let Some(small) = small_chunks(header.r#type, m.chunk) else {
-                    return Ok(Err(DecodeError::BadResourceId));
-                };
-                self.shared.id_chunks.lock()[small].fill(Some(m.context));
-                Ok(Ok(()))
+            RGFX_CMD_RESOURCE_ID_SMALL_CHUNK => {
+                let m = message_of::<RgfxResourceIdChunk>(message)?;
+                // The kext's grant: the context holds the chunk until its close. A chunk past the
+                // pool is not one.
+                let mut chunks = self.shared.id_chunks.lock();
+                let holder = chunks.get_mut(m.chunk as usize);
+                *holder.ok_or(DecodeError::BadResourceId)? = Some(m.context);
+                Ok(())
             }
             RGFX_CMD_EVENT_CREATE => {
-                let Some(m) = read::<RgfxObjectCreate>(message) else {
-                    return Ok(Err(DecodeError::Malformed));
-                };
-                match device.new_event(OnFault::Return)? {
+                let m = message_of::<RgfxObjectCreate>(message)?;
+                match device.new_event() {
                     Some(event) => self.insert(m.obj_id, ObjHandle::Event(event)),
-                    None => Ok(Err(DecodeError::Refused)),
+                    None => Err(DecodeError::Refused.into()),
                 }
             }
             RGFX_CMD_FENCE_CREATE => {
-                let Some(m) = read::<RgfxObjectCreate>(message) else {
-                    return Ok(Err(DecodeError::Malformed));
-                };
-                match device.new_fence()? {
+                let m = message_of::<RgfxObjectCreate>(message)?;
+                match device.new_fence() {
                     Some(fence) => self.insert(m.obj_id, ObjHandle::Fence(fence)),
-                    None => Ok(Err(DecodeError::Refused)),
+                    None => Err(DecodeError::Refused.into()),
                 }
             }
             RGFX_CMD_SHARED_EVENT_CREATE => {
-                let Some(m) = read::<RgfxSharedEventCreate>(message) else {
-                    return Ok(Err(DecodeError::Malformed));
-                };
+                let m = message_of::<RgfxSharedEventCreate>(message)?;
                 // A new shared event's value is 0: one made at another starts there.
-                let Some(event) = device.new_shared_event() else {
-                    return Ok(Err(DecodeError::Refused));
-                };
+                let event = device.new_shared_event().ok_or(DecodeError::Refused)?;
                 if m.initial_value != 0 {
-                    event.set_signaled_value(m.initial_value)?;
+                    event.set_signaled_value(m.initial_value);
                 }
                 self.insert(m.obj_id, ObjHandle::SharedEvent(event))
             }
             RGFX_CMD_SHARED_EVENT_SET_VALUE => {
-                let Some(m) = read::<RgfxSharedEventSetValue>(message) else {
-                    return Ok(Err(DecodeError::Malformed));
-                };
+                let m = message_of::<RgfxSharedEventSetValue>(message)?;
                 // `setSignaledValue:` from the guest's CPU; the platform's value only rises, as
                 // Metal's does.
                 let event = match self.named(m.obj_id) {
@@ -5429,50 +5257,30 @@ impl<P: Platform> GraphicsDecoder<P> {
                     // the guest keeps its value ([`refused`]).
                     Some(ObjHandle::Refused(r)) => {
                         r.used(m.obj_id);
-                        return Ok(Ok(()));
+                        return Ok(());
                     }
-                    _ => return Ok(Err(DecodeError::BadReference)),
+                    _ => return Err(DecodeError::BadReference.into()),
                 };
-                event.set_signaled_value(m.value)?;
+                event.set_signaled_value(m.value);
                 // The other processes that hold it learn of the value as the host carries the set
                 // out ([`shares`]).
                 self.shared.shares.set(m.obj_id, m.value);
-                Ok(Ok(()))
+                Ok(())
             }
             RGFX_CMD_QUEUE_CREATE => {
-                use reims_vgpu_graphics::wire::{
-                    RGFX_QUEUE_CREATE_FLAGS_OFFSET, RGFX_QUEUE_UNSHARED,
-                };
-                let Some(m) = read::<RgfxQueueCreate>(message) else {
-                    return Ok(Err(DecodeError::Malformed));
-                };
+                use reims_vgpu_graphics::wire::RGFX_QUEUE_CREATE_FLAGS_OFFSET;
+                let m = message_of::<RgfxQueueCreate>(message)?;
                 // The ring pair this message places (`submit_offset`, `complete_offset`, the data
                 // sizes and the vector) is the device's; here the queue handle is made so later
                 // command buffers can name it. A queue whose tail holds `RGFX_QUEUE_UNSHARED`
                 // (the device took it only where the driver took its feature, and the kext asks it
-                // for WindowServer's queues) is the platform's queue that shares its GPU queue
-                // with no other command queue.
+                // for WindowServer's queues) is made as any other, as the platform submits every
+                // queue's work to one GPU queue.
                 let tail = read_at::<RgfxQueueCreateFlags>(message, RGFX_QUEUE_CREATE_FLAGS_OFFSET)
                     .unwrap_or_default();
-                let unshared = tail.flags & RGFX_QUEUE_UNSHARED != 0;
-                let Some(count) = guest_queue_count(tail) else {
-                    return Ok(Err(DecodeError::Malformed));
-                };
+                let count = guest_queue_count(tail).ok_or(DecodeError::Malformed)?;
                 let held = host_queue_count(count);
-                let made = if unshared {
-                    device.new_command_queue_unshared_with_max_command_buffer_count(held)
-                } else {
-                    device.new_command_queue_with_max_command_buffer_count(held)
-                };
-                if unshared && made.is_some() {
-                    // A debug line of its own target, which a run that counts the guest's
-                    // unshared queues names (`reims_vgpu::graphics::queues=debug`).
-                    log::debug!(
-                        target: "reims_vgpu::graphics::queues",
-                        "queue {:#x}: made unshared (RGFX_QUEUE_UNSHARED)", m.obj_id
-                    );
-                }
-                match made {
+                match device.new_command_queue_with_max_command_buffer_count(held) {
                     Some(queue) => {
                         // Its surface timeline and its device caches' end event (and the caches'
                         // transfer queue, made with the first queue) are made here, on the queue's
@@ -5483,7 +5291,6 @@ impl<P: Platform> GraphicsDecoder<P> {
                         let timeline = device.new_shared_event();
                         if let Err(raise) = self.surface_caches.queue_made(device, m.obj_id) {
                             log::debug!(
-                                target: "reims_vgpu::graphics",
                                 "queue {:#x}: its end event was not made with it: {raise}",
                                 m.obj_id
                             );
@@ -5497,39 +5304,38 @@ impl<P: Platform> GraphicsDecoder<P> {
                         let lane = Lane::holding(m.obj_id, count, Arc::clone(&self.shared.lanes));
                         entry.queue = Some(QueueCounts::on(lane, order));
                         self.store(m.obj_id, entry);
-                        Ok(Ok(()))
+                        Ok(())
                     }
-                    None => Ok(Err(DecodeError::Refused)),
+                    None => Err(DecodeError::Refused.into()),
                 }
             }
             RGFX_CMD_LIBRARY_CREATE | RGFX_CMD_LIBRARY_FROM_REGION => {
                 self.decode_library(device, message)
             }
             RGFX_CMD_SAMPLER_CREATE => self.make_sampler(device, message),
-            RGFX_CMD_ICB_CREATE => Ok(self.new_icb(device, message, false)?.map(|_| ())),
+            RGFX_CMD_ICB_CREATE => {
+                self.new_icb(device, message, false)??;
+                Ok(())
+            }
             RGFX_CMD_ICB_WRITE => self.icb_write(message),
-            RGFX_CMD_FUNCTION_TABLE_SET => self.function_table_set(message),
+            RGFX_CMD_FUNCTION_TABLE_SET => Ok(self.function_table_set(message)?),
             RGFX_CMD_ICB_SLOTS => self.icb_slots(message),
             RGFX_CMD_ICB_SLOTS_IN_PAGES => self.icb_slots_in_pages(device, message),
             RGFX_CMD_DEPTH_STENCIL_CREATE => {
-                let Some(m) = read::<RgfxDepthStencilCreate>(message) else {
-                    return Ok(Err(DecodeError::Malformed));
-                };
+                let m = message_of::<RgfxDepthStencilCreate>(message)?;
                 let desc = DepthStencilDesc {
                     depth_compare_function: Some(m.depth_compare.into()),
                     depth_write_enabled: Some(m.depth_write_enabled != 0),
                     front: Some(stencil(&m.front)),
                     back: Some(stencil(&m.back)),
                 };
-                match device.new_depth_stencil_state(&desc)? {
+                match device.new_depth_stencil_state(&desc) {
                     Some(state) => self.insert(m.obj_id, ObjHandle::DepthStencil(state)),
-                    None => Ok(Err(DecodeError::Refused)),
+                    None => Err(DecodeError::Refused.into()),
                 }
             }
             RGFX_CMD_BUFFER_CREATE => {
-                let Some(m) = read::<RgfxBufferCreate>(message) else {
-                    return Ok(Err(DecodeError::Malformed));
-                };
+                let m = message_of::<RgfxBufferCreate>(message)?;
                 // A device-placed (Private/Shared-on-UMA) buffer. The guest picks
                 // the GPU address and the host pins it; a 0 address lets the host
                 // choose. `options` carries the whole MTLResourceOptions.
@@ -5545,26 +5351,24 @@ impl<P: Platform> GraphicsDecoder<P> {
                     zero_from: None,
                 };
                 let kind = unkept::Kind::of_buffer(m.options.into());
-                match kind.making(|| device.new_buffer_or_cause(desc))? {
+                match kind.making(|| device.new_buffer_or_cause(desc)) {
                     Ok(buffer) => {
                         let live = self.made_as(kind, pin, buffer.gpu_address());
                         self.store(m.obj_id, Entry::of(ObjHandle::Buffer(buffer)).counted(live));
-                        Ok(Ok(()))
+                        Ok(())
                     }
-                    Err(cause) => Ok(Err(DecodeError::refused_for(cause))),
+                    Err(cause) => Err(DecodeError::refused_for(cause).into()),
                 }
             }
             RGFX_CMD_BUFFER_OVER_HOST_MEMORY => {
-                let Some(m) = read::<RgfxBufferOverHostMemory>(message) else {
-                    return Ok(Err(DecodeError::Malformed));
-                };
+                let m = message_of::<RgfxBufferOverHostMemory>(message)?;
                 // A Shared buffer placed over the guest's own memory in the
                 // device's region, `length` bytes at `region_offset`: the same
                 // zero-copy import the scanout uses, so a blit reads and writes the
                 // guest's pages in place. A span in no block of the sender's
                 // (`in_own_block`) is a guest protocol error.
                 if !self.in_own_block(m.region_offset, m.length) {
-                    return Ok(Err(DecodeError::BadReference));
+                    return Err(DecodeError::BadReference.into());
                 }
                 // A `Managed` one's block is its CPU copy ([`managed`]).
                 if storage_mode(m.options.into()) == STORAGE_MODE_MANAGED {
@@ -5576,10 +5380,10 @@ impl<P: Platform> GraphicsDecoder<P> {
                 let made = unkept::Kind::Region.making(|| {
                     let options = m.options.into();
                     self.buffer_over_block(device, m.region_offset, m.length, options, pin)
-                })?;
+                });
                 let buffer = match made {
                     Ok(buffer) => buffer,
-                    Err(cause) => return Ok(Err(DecodeError::refused_for(cause))),
+                    Err(cause) => return Err(DecodeError::refused_for(cause).into()),
                 };
                 let live = self.made_as(unkept::Kind::Region, pin, buffer.gpu_address());
                 // Its contents are its block's bytes.
@@ -5589,17 +5393,19 @@ impl<P: Platform> GraphicsDecoder<P> {
                     length: m.length,
                 };
                 // A no-copy buffer, whose identity the guest notes as it escapes.
+                let escape = escape::Escape::made(escape::NoCopy::HostMemory);
+                if pin.is_some() {
+                    escape.hand(escape::HandedTo::Guest);
+                }
                 let entry = Entry::of(ObjHandle::Buffer(buffer))
                     .over(Some((m.region_offset, m.length)))
                     .with_bytes(Some(bytes))
-                    .escapes(escape::Escape::made(escape::NoCopy::HostMemory))
+                    .escapes(escape)
                     .counted(live);
                 self.store(m.obj_id, entry);
-                Ok(Ok(()))
+                Ok(())
             }
             RGFX_CMD_BUFFER_OVER_SURFACE_PAGES => self.buffer_over_surface_pages(device, message),
-            RGFX_CMD_BUFFER_MANAGED_AT_OFFSET => self.managed_buffer_at_offset(device, message),
-            RGFX_CMD_HEAP_OVER_PAGES => self.heap_over_pages(device, message),
             RGFX_CMD_BUFFER_OVER_PAGES => self.buffer_over_pages(device, message),
             RGFX_CMD_BUFFER_DID_MODIFY_RANGE => {
                 let drain = self.command_buffer_drain();
@@ -5617,63 +5423,39 @@ impl<P: Platform> GraphicsDecoder<P> {
                 let drain = self.command_buffer_drain();
                 self.texture_did_modify_data(message, drain)
             }
-            RGFX_CMD_BUFFER_ESCAPED => Ok(self.buffer_escaped(message)),
+            RGFX_CMD_BUFFER_ESCAPED => Ok(self.buffer_escaped(message)?),
             RGFX_CMD_HEAP_CREATE => {
-                let Some(m) = read::<RgfxHeapCreate>(message) else {
-                    return Ok(Err(DecodeError::Malformed));
-                };
+                let m = message_of::<RgfxHeapCreate>(message)?;
                 // A Shared heap where the device's Mac makes none (an x86-64 guest's): refused
                 // unmade, as the x86 Macs' Metal ends the process at its descriptor, and the
                 // guest's bundle there before sending it (`guest/bundle/src/RgfxHeap.mm`).
                 if self.refuses_shared_heap(m.options.into()) {
                     shared_heap_refused(m.obj_id, m.size_bytes, m.heap_type, m.options);
-                    return Ok(Err(DecodeError::Refused));
+                    return Err(DecodeError::Refused.into());
                 }
                 // A device-placed heap at a guest-picked GPU address (0 lets the
                 // host choose). Heaps over host memory land with that region's decode.
                 let pin = (m.gpu_address != 0).then_some(m.gpu_address);
                 let desc = HeapDesc {
-                    size: m.size_bytes,
-                    heap_type: host_heap_type(m.heap_type),
-                    options: vec![OptionSet::ResourceOptions(m.options.into())],
-                    pinned_gpu_address: pin,
                     pin_block: self.pin_block(pin, m.size_bytes),
+                    ..heap_desc(m.size_bytes, m.heap_type, m.options, pin)
                 };
                 let kind = unkept::Kind::of_heap(m.options.into());
-                let made = kind.making(|| device.new_heap(&desc))?;
-                match made.heap {
-                    Some(heap) => {
-                        let live = self.made_as(kind, pin, heap.gpu_address());
-                        self.store(m.obj_id, Entry::of(ObjHandle::Heap(heap)).counted(live));
-                        Ok(Ok(()))
-                    }
-                    None => {
-                        heap_refused(
-                            m.obj_id,
-                            m.size_bytes,
-                            m.heap_type,
-                            m.options,
-                            m.gpu_address,
-                        );
-                        Ok(Err(DecodeError::refused_for(made.nil)))
-                    }
-                }
+                let made = kind.making(|| device.new_heap(&desc));
+                self.heap_made(m.obj_id, &desc, kind, made, None, None)
             }
             RGFX_CMD_HEAP_OVER_HOST_MEMORY => {
-                let Some(m) = read::<RgfxHeapOverHostMemory>(message) else {
-                    return Ok(Err(DecodeError::Malformed));
-                };
+                let m = message_of::<RgfxHeapOverHostMemory>(message)?;
                 // A Shared heap over the guest's own memory in the device's region, in place:
                 // its memory is the `size_bytes` at `region_offset`, rounded up to Metal's 16 KiB
                 // page, so a resource the guest places in it lies in the guest's bytes at its
                 // offset, which the CPU and the GPU share, as Metal's heap does. A span in no
                 // block of the sender's is a guest protocol error. The heap's deallocator holds
                 // the region, so it stays mapped until the platform let go of its import of it.
-                let Some(length) = m.size_bytes.checked_next_multiple_of(HEAP_PAGE) else {
-                    return Ok(Err(DecodeError::BadReference));
-                };
+                let length = (m.size_bytes.checked_next_multiple_of(HEAP_PAGE))
+                    .ok_or(DecodeError::BadReference)?;
                 if !self.in_own_block(m.region_offset, length) {
-                    return Ok(Err(DecodeError::BadReference));
+                    return Err(DecodeError::BadReference.into());
                 }
                 // SAFETY: the block lies inside the region (checked above), which stays mapped
                 // until its last reference goes; the deallocator holds one until the platform
@@ -5684,44 +5466,11 @@ impl<P: Platform> GraphicsDecoder<P> {
                         length,
                     )
                 };
-                let region = Arc::clone(&self.region);
-                let pin = (m.gpu_address != 0).then_some(m.gpu_address);
-                let desc = HeapDesc {
-                    size: m.size_bytes,
-                    heap_type: host_heap_type(m.heap_type),
-                    options: vec![OptionSet::ResourceOptions(m.options.into())],
-                    pinned_gpu_address: pin,
-                    pin_block: None,
-                };
-                let made = unkept::Kind::Region.making(|| {
-                    let deallocator: NoCopyDeallocator = Box::new(move || drop(region));
-                    device.new_heap_over_host_memory(bytes, &desc, Some(deallocator))
-                })?;
-                match made.heap {
-                    Some(heap) => {
-                        let live = self.made_as(unkept::Kind::Region, pin, heap.gpu_address());
-                        let entry = Entry::of(ObjHandle::Heap(heap))
-                            .over(Some((m.region_offset, length)))
-                            .counted(live);
-                        self.store(m.obj_id, entry);
-                        Ok(Ok(()))
-                    }
-                    None => {
-                        heap_refused(
-                            m.obj_id,
-                            m.size_bytes,
-                            m.heap_type,
-                            m.options,
-                            m.gpu_address,
-                        );
-                        Ok(Err(DecodeError::refused_for(made.nil)))
-                    }
-                }
+                let (region, span) = (Arc::clone(&self.region), (m.region_offset, length));
+                self.heap_over(device, &m, unkept::Kind::Region, bytes, region, span, None)
             }
             RGFX_CMD_HEAP_OVER_POOL => {
-                let Some(m) = read::<RgfxHeapOverHostMemory>(message) else {
-                    return Ok(Err(DecodeError::Malformed));
-                };
+                let m = message_of::<RgfxHeapOverHostMemory>(message)?;
                 // A Shared heap over a block of the guest's Shared pool the sender's context
                 // holds, in place, as `HEAP_OVER_HOST_MEMORY` makes one over a region block: its
                 // memory is the `size_bytes` at pool offset `region_offset`, rounded up to Metal's
@@ -5731,24 +5480,14 @@ impl<P: Platform> GraphicsDecoder<P> {
                 // pool's piece, so its block does not go back to the source, which may free it,
                 // until the platform let go of its import of it ([`PieceKeep`]).
                 let (Some(ledger), Some(context)) = (self.shared.pool.get(), self.context) else {
-                    return Ok(Err(DecodeError::BadReference));
+                    return Err(DecodeError::BadReference.into());
                 };
-                let Some(length) = m.size_bytes.checked_next_multiple_of(HEAP_PAGE) else {
-                    return Ok(Err(DecodeError::BadReference));
-                };
-                let Some(span) = POOL_SPANS
+                let length = (m.size_bytes.checked_next_multiple_of(HEAP_PAGE))
+                    .ok_or(DecodeError::BadReference)?;
+                let span = POOL_SPANS
                     .checked_add(m.region_offset)
                     .filter(|&at| at.checked_add(length).is_some())
-                else {
-                    return Ok(Err(DecodeError::BadReference));
-                };
-                let desc = HeapDesc {
-                    size: m.size_bytes,
-                    heap_type: host_heap_type(m.heap_type),
-                    options: vec![OptionSet::ResourceOptions(m.options.into())],
-                    pinned_gpu_address: (m.gpu_address != 0).then_some(m.gpu_address),
-                    pin_block: None,
-                };
+                    .ok_or(DecodeError::BadReference)?;
                 let made = ledger.over_held(context, m.region_offset, length, |first, keep| {
                     let at = HostPtr::from_ptr(first.as_ptr());
                     // SAFETY: the bytes lie in one block the context holds (checked under the
@@ -5756,72 +5495,30 @@ impl<P: Platform> GraphicsDecoder<P> {
                     // source, which `keep`, which the deallocator holds until the platform runs
                     // it, holds off.
                     let bytes = unsafe { HostRange::new(at, length) };
-                    let kept: BytesKeep = Arc::new(keep);
-                    let held = Arc::clone(&kept);
-                    let made = unkept::Kind::Pool.making(|| {
-                        let deallocator: NoCopyDeallocator = Box::new(move || drop(held));
-                        device.new_heap_over_host_memory(bytes, &desc, Some(deallocator))
-                    })?;
-                    let nil = made.nil;
-                    Ok(made
-                        .heap
-                        .map(|heap| {
-                            let pin = desc.pinned_gpu_address;
-                            let live = self.made_as(unkept::Kind::Pool, pin, heap.gpu_address());
-                            let mut entry = Entry::of(ObjHandle::Heap(heap))
-                                .over(Some((span, length)))
-                                .counted(live);
-                            entry.ram = Some((at, length));
-                            entry.ram_kept = Some(kept);
-                            self.store(m.obj_id, entry);
-                        })
-                        .ok_or(nil))
+                    let (span, ram) = ((span, length), Some((at, length)));
+                    self.heap_over(device, &m, unkept::Kind::Pool, bytes, keep, span, ram)
                 });
-                match made {
-                    None => Ok(Err(DecodeError::BadReference)),
-                    Some(made) => match made? {
-                        Ok(()) => Ok(Ok(())),
-                        Err(nil) => {
-                            heap_refused(
-                                m.obj_id,
-                                m.size_bytes,
-                                m.heap_type,
-                                m.options,
-                                m.gpu_address,
-                            );
-                            Ok(Err(DecodeError::refused_for(nil)))
-                        }
-                    },
-                }
+                made.unwrap_or_else(|| Err(DecodeError::BadReference.into()))
             }
             RGFX_CMD_TEXTURE_CREATE => {
-                let Some(m) = read::<RgfxTextureCreate>(message) else {
-                    return Ok(Err(DecodeError::Malformed));
-                };
-                if !self.holds_resource_id(m.obj_id, m.resource_id) {
-                    return Ok(Err(DecodeError::BadResourceId));
-                }
-                if !described::<P>(device, m.desc.pixel_format.into()) {
-                    return Ok(Err(DecodeError::Refused));
-                }
-                // The guest picks the resource id, pinned as the texture's
-                // resource index so its argument buffers name the same texture
-                // the host made. `texture_descriptor` forwards the raw pixel
-                // format, one the device describes (checked above, as Metal
-                // asserts at any other): the guest bundle only ever sends one it
-                // read from a real descriptor.
-                let desc = texture_desc(&m.desc, m.resource_id);
+                let m = message_of::<RgfxTextureCreate>(message)?;
+                // The guest picks the resource id, pinned as the texture's resource index so its
+                // argument buffers name the same texture the host made. `texture_descriptor`
+                // forwards the raw pixel format, one the device describes
+                // ([`Self::texture_asked`]): the guest bundle only ever sends one it read from a
+                // real descriptor.
+                let desc = self.texture_asked(device, m.obj_id, m.resource_id, &m.desc)?;
                 let descriptor = self.platform.texture_descriptor(&desc);
                 let span = self.span_of(m.heap_obj_id);
                 let made = if m.heap_obj_id != 0 {
                     // Heap-placed at `heap_offset` in the named heap; a heap the
                     // host does not hold is a guest protocol error.
                     let Some(ObjHandle::Heap(heap)) = self.named(m.heap_obj_id) else {
-                        return Ok(Err(DecodeError::BadReference));
+                        return Err(DecodeError::BadReference.into());
                     };
                     // A heap's refusal of a texture's place is Metal's, of no memory: the heap's
                     // memory is made.
-                    let made = heap.new_texture(&descriptor, m.heap_offset)?;
+                    let made = heap.new_texture(&descriptor, m.heap_offset);
                     if made.is_some() {
                         self.log_placed_texture(device, &m, &descriptor);
                     }
@@ -5829,7 +5526,7 @@ impl<P: Platform> GraphicsDecoder<P> {
                 } else {
                     // Device-placed at the guest-picked GPU address, which the platform takes
                     // no pin of: the guest answers it.
-                    let made = device.new_texture_or_cause(OnFault::Return, &descriptor)?;
+                    let made = device.new_texture_or_cause(&descriptor);
                     if made.is_ok() {
                         self.count_texture_pick(m.gpu_address);
                     }
@@ -5837,40 +5534,34 @@ impl<P: Platform> GraphicsDecoder<P> {
                 };
                 match made {
                     Ok(texture) => self.insert_over(m.obj_id, ObjHandle::Texture(texture), span),
-                    Err(cause) => Ok(Err(DecodeError::refused_for(cause))),
+                    Err(cause) => Err(DecodeError::refused_for(cause).into()),
                 }
             }
             RGFX_CMD_BUFFER_AT_OFFSET => {
-                let Some(m) = read::<RgfxBufferAtOffset>(message) else {
-                    return Ok(Err(DecodeError::Malformed));
-                };
+                let m = message_of::<RgfxBufferAtOffset>(message)?;
                 // A buffer at an offset in an existing heap; a heap the host does
                 // not hold is a guest protocol error.
                 let made = {
                     let Some(ObjHandle::Heap(heap)) = self.named(m.heap_obj_id) else {
-                        return Ok(Err(DecodeError::BadReference));
+                        return Err(DecodeError::BadReference.into());
                     };
-                    heap.new_buffer_of_length(m.length, m.options.into(), m.offset)?
+                    heap.new_buffer_of_length(m.length, m.options.into(), m.offset)
                 };
-                let Some(buffer) = made else {
-                    return Ok(Err(DecodeError::Refused));
-                };
+                let buffer = made.ok_or(DecodeError::Refused)?;
                 // In a heap over the guest's memory, its contents are the heap's bytes at its
-                // offset: the guest's RAM where the heap lies over a pages block's, else the
-                // heap's block of the region. A heap of the GPU's own memory has neither.
+                // offset: the pool's where the heap lies over a block of it, else the heap's block
+                // of the region. A heap of the GPU's own memory has neither.
                 let (span, ram) = (self.span_of(m.heap_obj_id), self.ram_of(m.heap_obj_id));
-                if let Some((first, _)) = ram {
-                    log::trace!(
-                        target: "reims_vgpu::graphics::surface_pages",
-                        "BUFFER_AT_OFFSET in the heap {:#x} over pages at {:#x}: object {:#x}, \
-                         {:#x} bytes at {:#x}",
-                        m.heap_obj_id,
-                        first.addr(),
-                        m.obj_id,
-                        m.length,
-                        m.offset
-                    );
-                }
+                log::trace!(
+                    target: "reims_vgpu::graphics::surface_pages",
+                    "BUFFER_AT_OFFSET in the heap {:#x} over {}: object {:#x}, {:#x} bytes at \
+                     {:#x}",
+                    m.heap_obj_id,
+                    heap_memory(ram),
+                    m.obj_id,
+                    m.length,
+                    m.offset
+                );
                 let bytes = match (ram, span) {
                     (Some((first, _)), _) => Some(GuestBytes {
                         ram: Some(first),
@@ -5881,9 +5572,7 @@ impl<P: Platform> GraphicsDecoder<P> {
                     // refuses a buffer past its heap's end before here, and the decoder does not
                     // lean on that to keep the sum from overflowing.
                     (None, Some((at, _))) => {
-                        let Some(at) = at.checked_add(m.offset) else {
-                            return Ok(Err(DecodeError::Refused));
-                        };
+                        let at = at.checked_add(m.offset).ok_or(DecodeError::Refused)?;
                         Some(GuestBytes {
                             ram: None,
                             at,
@@ -5896,42 +5585,43 @@ impl<P: Platform> GraphicsDecoder<P> {
                     .over(span)
                     .with_bytes(bytes);
                 self.store(m.obj_id, entry);
-                Ok(Ok(()))
+                Ok(())
             }
-            RGFX_CMD_TEXTURE_FROM_BUFFER => {
-                let Some(m) = read::<RgfxTextureFromBuffer>(message) else {
-                    return Ok(Err(DecodeError::Malformed));
+            RGFX_CMD_TEXTURE_FROM_BUFFER | RGFX_CMD_LINEAR_TEXTURE_FROM_BUFFER => {
+                // The linear form gives the bytes between a 2D array's slices too, which nothing
+                // reads but the line of a refusal: the platform makes no array over a buffer, and
+                // is nil for one.
+                let (m, tiled, bytes_per_image) = match header.r#type {
+                    RGFX_CMD_TEXTURE_FROM_BUFFER => {
+                        let m = message_of::<RgfxTextureFromBuffer>(message)?;
+                        // The form the platform makes it by, which the creator picks where the
+                        // guest took `TEXTURE_CREATOR` (`creator`).
+                        let levels = m.desc.mipmap_level_count;
+                        let tiled = creator::tiled(&m.header, message, levels)?;
+                        (m, tiled, None)
+                    }
+                    _ => {
+                        let m = message_of::<RgfxLinearTextureFromBuffer>(message)?;
+                        let over = RgfxTextureFromBuffer {
+                            header: m.header,
+                            obj_id: m.obj_id,
+                            resource_id: m.resource_id,
+                            buffer_obj_id: m.buffer_obj_id,
+                            offset: m.offset,
+                            bytes_per_row: m.bytes_per_row,
+                            desc: m.desc,
+                        };
+                        (over, false, Some(m.bytes_per_image))
+                    }
                 };
-                // The creator, where the guest took `TEXTURE_CREATOR`: named in the line of what
-                // the texture asked, counted, and the form the platform makes it by (`creator`).
-                let levels = m.desc.mipmap_level_count;
-                let named = match creator::creator_record(&m.header, message, levels) {
-                    Ok(named) => named,
-                    Err(error) => return Ok(Err(error)),
-                };
-                if !self.holds_resource_id(m.obj_id, m.resource_id) {
-                    return Ok(Err(DecodeError::BadResourceId));
-                }
-                if !described::<P>(device, m.desc.pixel_format.into()) {
-                    return Ok(Err(DecodeError::Refused));
-                }
-                let desc = texture_desc(&m.desc, m.resource_id);
+                let desc = self.texture_asked(device, m.obj_id, m.resource_id, &m.desc)?;
                 let descriptor = self.platform.texture_descriptor(&desc);
-                let form = creator::Form::of(named.map(|n| n.creator));
-                let under = self.under_of(m.buffer_obj_id);
-                note_asked_pitch(
-                    form.name(),
-                    &m.desc,
-                    (m.offset, m.bytes_per_row),
-                    named,
-                    under,
-                );
                 self.texture_over_cache(device, m.buffer_obj_id)?;
                 // The texture reads the guest's named buffer; a buffer the host
                 // does not hold is a guest protocol error, not a refusal.
                 let made = {
                     let Some(ObjHandle::Buffer(buffer)) = self.named(m.buffer_obj_id) else {
-                        return Ok(Err(DecodeError::BadReference));
+                        return Err(DecodeError::BadReference.into());
                     };
                     // A tiled texture, of any level count, is made by the platform's tiled form,
                     // a copy of the buffer's rows taken at its first use and again after each
@@ -5939,83 +5629,10 @@ impl<P: Platform> GraphicsDecoder<P> {
                     // names (`newTiledTextureWithDescriptor:offset:bytesPerRow:`), or, with no
                     // record (a guest that did not take `TEXTURE_CREATOR`), one of more than one
                     // level, which the tiled creator alone makes. Any other by the public form.
-                    let tiled = form.tiled(levels);
                     let made = match tiled {
-                        true => buffer.new_tiled_texture(&descriptor, m.offset, m.bytes_per_row)?,
-                        false => buffer.new_texture(
-                            OnFault::Return,
-                            &descriptor,
-                            m.offset,
-                            m.bytes_per_row,
-                        )?,
+                        true => buffer.new_tiled_texture(&descriptor, m.offset, m.bytes_per_row),
+                        false => buffer.new_texture(&descriptor, m.offset, m.bytes_per_row),
                     };
-                    if made.is_some() {
-                        // Of the public form, its rows' bytes where the platform laid it in place
-                        // over them; a tiled texture is an image of its own, never in place.
-                        let in_place = !tiled
-                            && buffer.texture_lies_in_place(&descriptor, m.offset, m.bytes_per_row)
-                                == Some(true);
-                        let bytes = texture_bytes(&m.desc, m.bytes_per_row, None);
-                        creator::count_made(named, levels, in_place.then_some(bytes), under);
-                    } else {
-                        log_refused_texture(&TextureOverBuffer {
-                            obj_id: m.obj_id,
-                            buffer_obj_id: m.buffer_obj_id,
-                            buffer_length: buffer.length(),
-                            desc: &m.desc,
-                            offset: m.offset,
-                            bytes_per_row: m.bytes_per_row,
-                            bytes_per_image: None,
-                            surface: None,
-                        });
-                    }
-                    made
-                };
-                let span = self.span_of(m.buffer_obj_id);
-                // Over a cache's buffer, the texture writes the buffer itself.
-                let over_cache = self.over_cache_of(m.buffer_obj_id);
-                let len = texture_bytes(&m.desc, m.bytes_per_row, None);
-                if made.is_some() {
-                    self.note_read_only_texture(span, m.buffer_obj_id, (m.offset, len), &m.desc);
-                }
-                match made {
-                    Some(texture) => {
-                        let mut entry = Entry::of(ObjHandle::Texture(texture)).over(span);
-                        entry.unshaped =
-                            self.unshaped_hold(over_cache, span, &m.desc, m.offset, len);
-                        self.store(m.obj_id, entry.over_cache(over_cache));
-                        Ok(Ok(()))
-                    }
-                    None => Ok(Err(DecodeError::Refused)),
-                }
-            }
-            RGFX_CMD_LINEAR_TEXTURE_FROM_BUFFER => {
-                let Some(m) = read::<RgfxLinearTextureFromBuffer>(message) else {
-                    return Ok(Err(DecodeError::Malformed));
-                };
-                if !self.holds_resource_id(m.obj_id, m.resource_id) {
-                    return Ok(Err(DecodeError::BadResourceId));
-                }
-                if !described::<P>(device, m.desc.pixel_format.into()) {
-                    return Ok(Err(DecodeError::Refused));
-                }
-                let desc = texture_desc(&m.desc, m.resource_id);
-                let descriptor = self.platform.texture_descriptor(&desc);
-                // As TEXTURE_FROM_BUFFER's, by the platform's linear form, which takes a 2D
-                // array and the bytes between its slices.
-                let under = self.under_of(m.buffer_obj_id);
-                note_asked_pitch("linear", &m.desc, (m.offset, m.bytes_per_row), None, under);
-                self.texture_over_cache(device, m.buffer_obj_id)?;
-                let made = {
-                    let Some(ObjHandle::Buffer(buffer)) = self.named(m.buffer_obj_id) else {
-                        return Ok(Err(DecodeError::BadReference));
-                    };
-                    let made = buffer.new_linear_texture(
-                        &descriptor,
-                        m.offset,
-                        m.bytes_per_row,
-                        m.bytes_per_image,
-                    )?;
                     if made.is_none() {
                         log_refused_texture(&TextureOverBuffer {
                             obj_id: m.obj_id,
@@ -6024,56 +5641,30 @@ impl<P: Platform> GraphicsDecoder<P> {
                             desc: &m.desc,
                             offset: m.offset,
                             bytes_per_row: m.bytes_per_row,
-                            bytes_per_image: Some(m.bytes_per_image),
+                            bytes_per_image,
                             surface: None,
                         });
                     }
                     made
                 };
-                let span = self.span_of(m.buffer_obj_id);
-                // Over a cache's buffer, the texture writes the buffer itself.
-                let over_cache = self.over_cache_of(m.buffer_obj_id);
-                let len = texture_bytes(&m.desc, m.bytes_per_row, Some(m.bytes_per_image));
-                if made.is_some() {
-                    self.note_read_only_texture(span, m.buffer_obj_id, (m.offset, len), &m.desc);
-                }
-                match made {
-                    Some(texture) => {
-                        let mut entry = Entry::of(ObjHandle::Texture(texture)).over(span);
-                        entry.unshaped =
-                            self.unshaped_hold(over_cache, span, &m.desc, m.offset, len);
-                        self.store(m.obj_id, entry.over_cache(over_cache));
-                        Ok(Ok(()))
-                    }
-                    None => Ok(Err(DecodeError::Refused)),
-                }
+                let bytes = texture_bytes(&m.desc, m.bytes_per_row, bytes_per_image);
+                let range = (m.offset, bytes);
+                Ok(self.store_over_buffer((m.obj_id, made), m.buffer_obj_id, &m.desc, range)?)
             }
             RGFX_CMD_TEXTURE_FROM_IOSURFACE => {
-                let Some(m) = read::<RgfxTextureFromIOSurface>(message) else {
-                    return Ok(Err(DecodeError::Malformed));
-                };
-                let facts = match surface_facts(&m, message) {
-                    Ok(facts) => facts,
-                    Err(e) => return Ok(Err(e)),
-                };
-                let plane = match surface_plane(&m, facts.as_ref()) {
-                    Ok(plane) => plane,
-                    Err(e) => return Ok(Err(e)),
-                };
-                if !self.holds_resource_id(m.obj_id, m.resource_id) {
-                    return Ok(Err(DecodeError::BadResourceId));
-                }
-                if !described::<P>(device, m.desc.pixel_format.into()) {
-                    return Ok(Err(DecodeError::Refused));
-                }
+                let m = message_of::<RgfxTextureFromIOSurface>(message)?;
+                let facts = surface_facts(&m, message)?;
+                let plane = surface_plane(&m, facts.as_ref())?;
                 // Made by Metal's IOSurface creator over the buffer the guest keeps its copy
                 // of the surface in, which stands for the surface: the plane lies in it as
                 // TEXTURE_FROM_BUFFER places a texture, and plane 1 where the facts say. A
                 // buffer the host does not hold is a guest protocol error.
-                let mut desc = texture_desc(&m.desc, m.resource_id);
-                if !matches!(self.named(m.buffer_obj_id), Some(ObjHandle::Buffer(_))) {
-                    return Ok(Err(DecodeError::BadReference));
-                }
+                let mut desc = self.texture_asked(device, m.obj_id, m.resource_id, &m.desc)?;
+                let Some(ObjHandle::Buffer(buffer)) = self.named(m.buffer_obj_id) else {
+                    return Err(DecodeError::BadReference.into());
+                };
+                let alpha =
+                    surface_shapes::xr10_alpha(&m, &plane).filter(|a| a.end <= buffer.length());
                 let span = self.span_of(m.buffer_obj_id);
                 if let Some((at, _)) = span {
                     self.settle_surface(at);
@@ -6102,89 +5693,28 @@ impl<P: Platform> GraphicsDecoder<P> {
                         {
                             Some(at + m.writers_offset)
                         }
-                        _ => return Ok(Err(DecodeError::Malformed)),
+                        _ => return Err(DecodeError::Malformed.into()),
                     }
                 };
                 let info = device.pixel_format_info(u64::from(m.desc.pixel_format));
                 let row_bytes = video::row_bytes(&info, m.desc.width, m.bytes_per_row);
-                // In the per-shape form a texture over a cache is a view of its shape's image
-                // (`surface_shapes`).
-                let shaped =
-                    self.shaped_surface_texture(device, &m, span.map(|(at, _)| at), &info)?;
-                // Over a device cache laid out at the GPU's pitch the texture lies at the same
-                // byte of the same row of its plane in the cache, its rows at the cache's pitch
-                // (`surface_cache::Repitched`); one past its plane's texels there lies over the
-                // block's wide home, at the surface's own place (`surface_cache`, "Wider than
-                // the plane").
-                let laid_out = self.entry(m.buffer_obj_id).and_then(|e| e.laid_out.clone());
-                let laid = laid_out.as_deref().map(|laid| {
-                    let rows = video::texel_rows(&info, m.desc.height);
-                    laid_plane(laid, plane, row_bytes, rows)
-                });
-                let wide = match (laid, span) {
-                    (Some(None), Some((block, _))) => {
-                        let Some(home) = self.surface_caches.wide_home(device, block)? else {
-                            log::warn!(
-                                target: "reims_vgpu::graphics",
-                                "the texture {:#x} over plane {} of the IOSurface {} passes its \
-                                 plane's texels in its device cache laid out at the GPU's pitch, \
-                                 and no wide home was made for it",
-                                m.obj_id, m.plane, m.iosurface_id
-                            );
-                            return Ok(Err(DecodeError::Refused));
-                        };
-                        Some(home)
-                    }
-                    _ => None,
-                };
-                let laid_use = match (laid, span) {
-                    (Some(_), Some((block, _))) => Some(LaidUse {
-                        block,
-                        wide: wide.is_some(),
-                        writes: m.desc.usage == 0
-                            || u64::from(m.desc.usage) & TEXTURE_USAGE_WRITES != 0,
-                    }),
-                    _ => None,
-                };
-                let plane = match laid {
-                    Some(Some(laid)) => laid,
-                    _ => plane,
-                };
-                // Over a home over the pages the texture is Shared, as the buffer over them is.
-                let descriptor = match &wide {
-                    Some((_, true)) => {
-                        desc.resource_options =
-                            Some(desc.resource_options.unwrap_or(0) & !surface_cache::STORAGE_MASK);
-                        self.platform.texture_descriptor(&desc)
-                    }
-                    _ => descriptor,
-                };
+                // A texture over a cache is a view of its shape's image (`surface_shapes`).
+                let shaped = self.shaped_surface_texture(
+                    device,
+                    &m,
+                    span.map(|(at, _)| at),
+                    &info,
+                    alpha.is_some(),
+                );
                 let at = (plane.offset, plane.bytes_per_row);
-                // The rt platform's boot diagnostics count the texture by how it is made.
-                let form = match (&shaped, span) {
-                    (Some(_), _) => "shape-view",
-                    (None, None) => "over-buffer: no region",
-                    (None, Some((block, _))) if !self.surface_caches.has(block) => {
-                        "over-buffer: no cache"
-                    }
-                    (None, Some(_)) if !self.surface_caches.shaped() => "over-buffer: default form",
-                    (None, Some(_)) => "over-buffer: unshaped",
-                };
                 let (made, shape) = match shaped {
                     Some((texture, shape)) => (Some(texture), Some(shape)),
                     None => {
-                        if wide.is_none() {
-                            self.texture_over_cache(device, m.buffer_obj_id)?;
-                        }
-                        let Some(ObjHandle::Buffer(cache)) = self.named(m.buffer_obj_id) else {
-                            return Ok(Err(DecodeError::BadReference));
+                        self.texture_over_cache(device, m.buffer_obj_id)?;
+                        let Some(ObjHandle::Buffer(buffer)) = self.named(m.buffer_obj_id) else {
+                            return Err(DecodeError::BadReference.into());
                         };
-                        let buffer = wide.as_ref().map_or(cache, |(home, _)| home);
-                        let made = buffer.new_texture_over_surface_plane(
-                            OnFault::Return,
-                            &descriptor,
-                            plane,
-                        )?;
+                        let made = buffer.new_texture_over_surface_plane(&descriptor, plane);
                         if made.is_none() {
                             log_refused_texture(&TextureOverBuffer {
                                 obj_id: m.obj_id,
@@ -6197,40 +5727,23 @@ impl<P: Platform> GraphicsDecoder<P> {
                                 surface: Some((m.iosurface_id, m.plane, facts)),
                             });
                         }
-                        // Over a cache in the default form, the shape the per-shape form would
-                        // make, for its counts alone (`surface_shapes`).
-                        let shadow = made.as_ref().and_then(|_| {
-                            self.shadow_surface_shape(&m, span.map(|(at, _)| at), &info)
-                        });
-                        (made, shadow)
+                        (made, None)
                     }
                 };
-                reims_vgpu_vulkan::rt_platform::diag::surface_texture(
-                    made.as_ref(),
-                    context_of(m.obj_id),
-                    (
-                        span.map_or(m.buffer_obj_id | (1 << 63), |(at, _)| at),
-                        m.plane,
-                    ),
-                    (
-                        u64::from(m.desc.usage),
-                        row_bytes.saturating_mul(u64::from(m.desc.height)),
-                    ),
-                    form,
-                );
                 match made {
                     Some(texture) => {
+                        // The rt platform names the surface plane two textures share, and counts
+                        // the copies of one over an imported block.
+                        let surface = span.map_or(m.buffer_obj_id | (1 << 63), |(at, _)| at);
+                        let on = (surface, m.plane);
+                        reims_vgpu_vulkan::rt_platform::diag::surface_texture(&texture, on);
                         // An id made again names only its new texture's surface.
                         self.forget_surface_texture(m.obj_id);
                         let mut entry = Entry::of(ObjHandle::Texture(texture)).over(span);
-                        // A texture over a wide home lies in no place of the buffer a video op
-                        // writes a picture through; one over the pages' view is let go of as a
-                        // buffer over it is, on the surface worker.
-                        entry.place = wide.is_none().then(|| video::PlanePlace {
+                        entry.place = Some(video::PlanePlace {
                             buffer_obj_id: m.buffer_obj_id,
                             offset: at.0,
                             bytes_per_row: at.1,
-                            in_surface: (m.offset, m.bytes_per_row),
                             row_bytes,
                             width: u64::from(m.desc.width),
                             height: u64::from(m.desc.height),
@@ -6241,8 +5754,7 @@ impl<P: Platform> GraphicsDecoder<P> {
                                 m.desc.height,
                             ),
                         });
-                        // One that is no view of a shape's image lies over the buffer, or the
-                        // wide home its writes are copied into the buffer from.
+                        // One that is no view of a shape's image lies over the buffer.
                         entry.over_cache = shape.is_none() && self.over_cache_of(m.buffer_obj_id);
                         entry.unshaped = self.unshaped_hold(
                             entry.over_cache,
@@ -6251,43 +5763,43 @@ impl<P: Platform> GraphicsDecoder<P> {
                             at.0,
                             at.1.saturating_mul(u64::from(m.desc.height)),
                         );
-                        entry.laid_use = laid_use;
+                        if let Some(over) = &mut entry.unshaped {
+                            over.alpha = alpha;
+                            if over.alpha.is_some() {
+                                reims_vgpu_vulkan::answer::count_measure(
+                                    surface_shapes::XR10_BOTH_PLANES,
+                                );
+                            }
+                        }
                         entry.shape = shape;
-                        entry.over_view = matches!(wide, Some((_, true)));
                         // A present shows the texture over plane 0: the display's view of it
                         // lives with its entry (`ShownView`).
                         entry.shown_view = (m.plane == 0).then(Arc::default);
                         self.store(m.obj_id, entry);
                         if m.plane == 0 {
-                            let mut names = self.shared.surfaces.lock();
-                            names
-                                .by_surface
-                                .entry(m.iosurface_id)
-                                .or_default()
-                                .push(m.obj_id);
-                            if let Some(at) = writers {
-                                names.writers.insert(m.obj_id, at);
-                            }
+                            (self.shared.surfaces.lock()).name(m.obj_id, m.iosurface_id, writers);
                         }
-                        Ok(Ok(()))
+                        Ok(())
                     }
-                    None => Ok(Err(DecodeError::Refused)),
+                    None => Err(DecodeError::Refused.into()),
                 }
             }
             RGFX_CMD_VIDEO_SESSION_CREATE => {
-                let Some(m) = read::<RgfxVideoSessionCreate>(message) else {
-                    return Ok(Err(DecodeError::Malformed));
-                };
+                let m = message_of::<RgfxVideoSessionCreate>(message)?;
                 let Some(session) =
                     (self.shared.video.get()).and_then(|video| video.session(m.codec, m.direction))
                 else {
                     log::warn!(
-                        target: "reims_vgpu::graphics",
                         "video session {:#x} not made: the host has no codec {} in direction {}",
-                        m.obj_id, m.codec, m.direction
+                        m.obj_id,
+                        m.codec,
+                        m.direction
                     );
-                    return Ok(Err(DecodeError::Refused));
+                    return Err(DecodeError::Refused.into());
                 };
+                if self.records() {
+                    session.keep_for_save();
+                }
                 let hold = video::SessionHold::new(m.obj_id, session, &self.shared.video_worker);
                 self.insert(m.obj_id, ObjHandle::VideoSession(hold))
             }
@@ -6297,11 +5809,11 @@ impl<P: Platform> GraphicsDecoder<P> {
             RGFX_CMD_COMMAND_BUFFER => {
                 let drain = self.command_buffer_drain();
                 if drain.is_none() && self.context_closed() {
-                    return Ok(Err(DecodeError::ContextClosed));
+                    return Err(DecodeError::ContextClosed.into());
                 }
-                self.decode_command_buffer(device, message, drain)
+                Ok(self.decode_command_buffer(device, message, drain)??)
             }
-            _ => Ok(Err(DecodeError::UnknownCommand)),
+            _ => Err(DecodeError::UnknownCommand.into()),
         }
     }
 
@@ -6338,12 +5850,15 @@ impl<P: Platform> GraphicsDecoder<P> {
         what: &'static str,
         obj_id: u64,
         drain: Option<Arc<Drain>>,
-        op: impl FnOnce() -> RaiseResult<()> + Send + 'static,
+        op: impl FnOnce() + Send + 'static,
     ) {
         let run = move || {
-            if let Err(raise) = refusing(op) {
+            if let Err(raise) = refusing(|| {
+                op();
+                Ok(())
+            }) {
                 log::warn!(
-                    target: "reims_vgpu::graphics", kind:% = raise;
+                    kind:% = raise;
                     "{what} of object {obj_id:#x} was not carried out: the platform raised \
                      ({raise:?})"
                 );
@@ -6369,54 +5884,129 @@ impl<P: Platform> GraphicsDecoder<P> {
     /// committed and before every command buffer of the context begun after it
     /// ([`Self::after_submitted`], which `drain` is held through), as a `Managed` range is
     /// carried out; a texture of the public form reads the bytes as they lie, and takes nothing.
-    /// Its cause, where the message carries one, is counted alone ([`creator`]). A bad reference
+    /// Its cause, where the message carries one, changes nothing ([`creator`]). A bad reference
     /// for an object that is no texture.
-    fn texture_did_modify_data(
-        &self,
-        message: &[u8],
-        drain: Option<Arc<Drain>>,
-    ) -> RaiseResult<Result<(), DecodeError>> {
-        let Some(m) = read::<RgfxTextureDidModifyData>(message) else {
-            return Ok(Err(DecodeError::Malformed));
-        };
-        // Its cause and the texture's creator, where the guest took `TEXTURE_CREATOR`: counted,
-        // the message carried out as it would be without them (`creator`).
-        let cause = match creator::modified_cause(&m.header, message) {
-            Ok(cause) => cause,
-            Err(error) => return Ok(Err(error)),
-        };
-        creator::count_modified(cause);
+    fn texture_did_modify_data(&self, message: &[u8], drain: Option<Arc<Drain>>) -> Handled {
+        let m = message_of::<RgfxTextureDidModifyData>(message)?;
+        // Its cause and the texture's creator, where the guest took `TEXTURE_CREATOR`: the message
+        // is carried out as it would be without them (`creator`).
+        creator::check_cause(&m.header, message)?;
         // One whose create the host refused holds no copy to take again ([`refused`]).
         if let Some(ObjHandle::Refused(r)) = self.named(m.obj_id) {
             r.used(m.obj_id);
-            return Ok(Ok(()));
+            return Ok(());
         }
         let Some(ObjHandle::Texture(texture)) = self.named(m.obj_id) else {
-            return Ok(Err(DecodeError::BadReference));
+            return Err(DecodeError::BadReference.into());
         };
         let texture = texture.clone_ref();
         self.after_submitted("TEXTURE_DID_MODIFY_DATA", m.obj_id, drain, move || {
             texture.did_modify_data();
-            Ok(())
         });
-        Ok(Ok(()))
+        Ok(())
+    }
+
+    /// The descriptor values of the texture `obj_id` a create of `desc` asks at `resource_id`:
+    /// refused where its context holds no such id, or the device describes no such pixel format
+    /// (Metal asserts at any other).
+    fn texture_asked(
+        &self,
+        device: &P::Device,
+        obj_id: u64,
+        resource_id: u64,
+        desc: &RgfxTextureDescriptor,
+    ) -> Result<TextureDesc, DecodeError> {
+        if !self.holds_resource_id(obj_id, resource_id) {
+            return Err(DecodeError::BadResourceId);
+        }
+        if !described::<P>(device, desc.pixel_format.into()) {
+            return Err(DecodeError::Refused);
+        }
+        Ok(texture_desc(desc, resource_id))
     }
 
     /// Inserts a new object's handle under its guest-picked id.
-    fn insert(&self, obj_id: u64, handle: ObjHandle<P>) -> RaiseResult<Result<(), DecodeError>> {
+    fn insert(&self, obj_id: u64, handle: ObjHandle<P>) -> Handled {
         self.insert_over(obj_id, handle, None)
     }
 
     /// Inserts a new object's handle under its guest-picked id, with the region span it lies over,
     /// where it lies over one.
-    fn insert_over(
+    fn insert_over(&self, obj_id: u64, handle: ObjHandle<P>, span: Option<(u64, u64)>) -> Handled {
+        self.store(obj_id, Entry::of(handle).over(span));
+        Ok(())
+    }
+
+    /// Stores under `obj_id` the texture `made`, which `desc` describes, over the `length` bytes
+    /// at `offset` of the buffer `buffer`: an answer refused where the platform refused it.
+    fn store_over_buffer(
+        &self,
+        (obj_id, made): (u64, Option<P::Texture>),
+        buffer: u64,
+        desc: &RgfxTextureDescriptor,
+        (offset, length): (u64, u64),
+    ) -> Result<(), DecodeError> {
+        let texture = made.ok_or(DecodeError::Refused)?;
+        let span = self.span_of(buffer);
+        // Over a cache's buffer, the texture writes the buffer itself.
+        let over_cache = self.over_cache_of(buffer);
+        self.note_read_only_texture(span, buffer, (offset, length), desc);
+        let mut entry = Entry::of(ObjHandle::Texture(texture)).over(span);
+        entry.unshaped = self.unshaped_hold(over_cache, span, desc, offset, length);
+        self.store(obj_id, entry.over_cache(over_cache));
+        Ok(())
+    }
+
+    /// Makes the heap `m` asks for over `bytes` of the guest's memory, of `kind`, and stores it over
+    /// the `span` they are, at `ram` where they are the guest's RAM ([`Self::heap_made`]). The
+    /// heap's deallocator holds `keep`, which keeps the bytes mapped, until the platform let go of
+    /// its import of them.
+    #[allow(clippy::too_many_arguments)] // the two creates' answers to where the bytes lie
+    fn heap_over(
+        &self,
+        device: &P::Device,
+        m: &RgfxHeapOverHostMemory,
+        kind: unkept::Kind,
+        bytes: HostRange,
+        keep: impl Send + 'static,
+        span: (u64, u64),
+        ram: Option<(HostPtr, u64)>,
+    ) -> Handled {
+        let pin = (m.gpu_address != 0).then_some(m.gpu_address);
+        let desc = heap_desc(m.size_bytes, m.heap_type, m.options, pin);
+        let made = kind.making(|| {
+            let deallocator: NoCopyDeallocator = Box::new(move || drop(keep));
+            device.new_heap_over_host_memory(bytes, &desc, Some(deallocator))
+        });
+        self.heap_made(m.obj_id, &desc, kind, made, Some(span), ram)
+    }
+
+    /// The end of a create of a heap of `kind` as `desc` asks: the heap the platform made is stored
+    /// under `obj_id`, over the `span` of the guest's memory where it lies over one, at `ram` where
+    /// that is the guest's RAM. For a nil answer (a size of 0, memory the device cannot allocate,
+    /// or an address its space cannot honour) the create is refused, and its line names what was
+    /// asked for, as the refusal's own names only its message.
+    fn heap_made(
         &self,
         obj_id: u64,
-        handle: ObjHandle<P>,
+        desc: &HeapDesc,
+        kind: unkept::Kind,
+        made: HeapMade<P>,
         span: Option<(u64, u64)>,
-    ) -> RaiseResult<Result<(), DecodeError>> {
-        self.store(obj_id, Entry::of(handle).over(span));
-        Ok(Ok(()))
+        ram: Option<(HostPtr, u64)>,
+    ) -> Handled {
+        let Some(heap) = made.heap else {
+            log::warn!(
+                "heap {obj_id:#x} not made: the platform answered nil for {desc:x?}, its numbers \
+                 in hex"
+            );
+            return Err(DecodeError::refused_for(made.nil).into());
+        };
+        let live = self.made_as(kind, desc.pinned_gpu_address, heap.gpu_address());
+        let mut entry = Entry::of(ObjHandle::Heap(heap)).over(span).counted(live);
+        entry.ram = ram;
+        self.store(obj_id, entry);
+        Ok(())
     }
 
     /// Stores `entry` under `obj_id`, in place of what the id named.
@@ -6428,12 +6018,26 @@ impl<P: Platform> GraphicsDecoder<P> {
     /// Stores `entry` under `obj_id` in its context's table, in place of what the id named, which
     /// is let go of where no view needs it; the message sees it from now on.
     fn put(&self, obj_id: u64, entry: Entry<P>) {
-        let context = self.context_made(context_of(obj_id));
-        let pending = self.uncommitted_over(&context, obj_id);
-        let (at, replaced) = context.insert_after(obj_id, entry, self.view_at(&context), pending);
-        self.saw(&context, obj_id, Some(at));
+        self.put_in(&self.context_made(context_of(obj_id)), obj_id, entry);
+    }
+
+    /// [`Self::put`] in `context`, whose object `obj_id` is.
+    fn put_in(&self, context: &Arc<Context<P>>, obj_id: u64, entry: Entry<P>) {
+        let entry = self.recorded(obj_id, entry);
+        let pending = self.uncommitted_over(context, obj_id);
+        let (at, replaced) = context.insert_after(obj_id, entry, self.view_at(context), pending);
+        self.saw(context, obj_id, Some(at));
         // As a store over a live id let go of what it named.
         drop(replaced.map(tables::Removed::into_entry));
+    }
+
+    /// `entry` with the record of the message that made it as `obj_id` ([`record`]), where it has
+    /// none yet and records are kept.
+    fn recorded(&self, obj_id: u64, mut entry: Entry<P>) -> Entry<P> {
+        if entry.record.is_none() {
+            entry.record = self.take_record(obj_id);
+        }
+        entry
     }
 
     /// [`Self::store`], where `live` answers, under the states' lock where the context has no
@@ -6451,6 +6055,7 @@ impl<P: Platform> GraphicsDecoder<P> {
         let Some(context) = self.context_made_if(context_of(obj_id), &live) else {
             return;
         };
+        let entry = self.recorded(obj_id, entry);
         let pending = self.uncommitted_over(&context, obj_id);
         let seen_from = [seen_from, self.view_at(&context)]
             .into_iter()
@@ -6473,10 +6078,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             return;
         };
         self.forget_library(obj_id);
-        let pending = self.uncommitted_over(&context, obj_id);
-        let (at, replaced) = context.insert_after(obj_id, entry, self.view_at(&context), pending);
-        self.saw(&context, obj_id, Some(at));
-        drop(replaced.map(tables::Removed::into_entry));
+        self.put_in(&context, obj_id, entry);
     }
 
     /// The clock of the message's view of `context`'s table, where it took one: a make of the
@@ -6551,7 +6153,7 @@ impl<P: Platform> GraphicsDecoder<P> {
         if let Some(code) = retired.in_flight
             && (posted || Arc::strong_count(&context.drain.lock()) > 1)
         {
-            reims_vgpu_vulkan::answer::count_kind(code);
+            reims_vgpu_vulkan::answer::count_measure(code);
         }
         if let Some(removed) = removed {
             let Entry {
@@ -6560,6 +6162,7 @@ impl<P: Platform> GraphicsDecoder<P> {
                 span,
                 over_view,
                 shown_view,
+                own_block,
                 ..
             } = removed.into_entry();
             // Nothing else: a texture's drop gives back the resource id the guest picked, and a
@@ -6582,17 +6185,17 @@ impl<P: Platform> GraphicsDecoder<P> {
                 drop_refused(obj_id, handle);
                 drop_refused(obj_id, shown_view);
             }
+            // After the object that lay in it.
+            drop(own_block);
         }
         if retired.texture {
             self.forget_surface_texture(obj_id);
         }
     }
 
-    /// The region span `obj_id`'s object lies over, where it is one the current context may name
-    /// and lies over one.
-    /// Logs, at trace, a texture `m` placed in a heap over pages (`HEAP_OVER_PAGES`): its
-    /// heap, offset and size there, so a run tells which of a heap's resources lie where in its
-    /// pages.
+    /// Logs, at trace, a texture `m` placed in a heap: its heap, what memory that lies over,
+    /// and the texture's offset and size there, so a run tells which of a heap's resources lie
+    /// where in it, and which share its bytes.
     fn log_placed_texture(
         &self,
         device: &P::Device,
@@ -6603,28 +6206,28 @@ impl<P: Platform> GraphicsDecoder<P> {
         if !log::log_enabled!(target: target, log::Level::Trace) {
             return;
         }
-        let Some((first, _)) = self.ram_of(m.heap_obj_id) else {
-            return;
-        };
         let size = device
             .heap_texture_size_and_align(descriptor)
             .map_or(0, |s| s.size);
         log::trace!(
             target: target,
-            "TEXTURE_CREATE in the heap {:#x} over pages at {:#x}: object {:#x}, {size:#x} bytes \
-             at {:#x}, {}x{}x{} format {} of {} levels",
+            "TEXTURE_CREATE in the heap {:#x} over {}: object {:#x}, {size:#x} bytes at {:#x}, \
+             {}x{}x{} format {} of {} levels and {} slices",
             m.heap_obj_id,
-            first.addr(),
+            heap_memory(self.ram_of(m.heap_obj_id)),
             m.obj_id,
             m.heap_offset,
             m.desc.width,
             m.desc.height,
             m.desc.depth,
             m.desc.pixel_format,
-            m.desc.mipmap_level_count
+            m.desc.mipmap_level_count,
+            m.desc.array_length
         );
     }
 
+    /// The region span `obj_id`'s object lies over, where it is one the current context may name
+    /// and lies over one.
     fn span_of(&self, obj_id: u64) -> Option<(u64, u64)> {
         self.entry(obj_id).and_then(|e| e.span)
     }
@@ -6635,10 +6238,10 @@ impl<P: Platform> GraphicsDecoder<P> {
         self.entry(obj_id).is_some_and(|e| e.over_cache)
     }
 
-    /// In the per-shape form, the hold on its cache of a texture `desc` describes made over a
+    /// The hold on its cache of a texture `desc` describes made over a
     /// device cache's buffer itself (`over_cache`, the buffer's `span`), covering the `length`
     /// bytes of the buffer at `offset` ([`surface_cache::Unshaped`]): while it lives, the buffer is
-    /// kept as current as the shapes. `None` for any other texture, and in the default form.
+    /// kept as current as the shapes. `None` for any other texture.
     fn unshaped_hold(
         &self,
         over_cache: bool,
@@ -6655,20 +6258,6 @@ impl<P: Platform> GraphicsDecoder<P> {
         self.surface_caches.unshaped(block, writes, bytes)
     }
 
-    /// What the bytes of the buffer `obj_id` names are ([`creator::Under`]), as its entry holds
-    /// them: the host's own for an object the current context may not name.
-    fn under_of(&self, obj_id: u64) -> creator::Under {
-        let Some(e) = self.entry(obj_id) else {
-            return creator::Under::Host;
-        };
-        let pages = e.bytes.is_some_and(|b| b.ram.is_some());
-        let region = match e.bytes {
-            Some(b) if b.ram.is_none() => Some((b.at, b.length)),
-            _ => e.span,
-        };
-        creator::Under::of(region, pages, e.over_view, e.over_cache)
-    }
-
     /// A texture is about to be made over the buffer `obj_id` names: where that is a device
     /// cache's buffer itself ([`Entry::over_cache`]) that lacks the pages its shapes took, the
     /// buffer takes them first, so the texture reads the surface, not the zeros of its memory's
@@ -6683,16 +6272,10 @@ impl<P: Platform> GraphicsDecoder<P> {
         }
     }
 
-    /// The host bytes of the heap over a pages block's guest RAM `obj_id` names
-    /// (`HEAP_OVER_PAGES`): its first byte and length.
+    /// The host bytes of the heap over the guest's Shared pool `obj_id` names (`HEAP_OVER_POOL`):
+    /// its first byte and length.
     fn ram_of(&self, obj_id: u64) -> Option<(HostPtr, u64)> {
         self.entry(obj_id).and_then(|e| e.ram)
-    }
-
-    /// What keeps the host bytes of the heap `obj_id` names mapped ([`Entry::ram_kept`]), where
-    /// the current context may name it and it lies over some.
-    fn ram_kept_of(&self, obj_id: u64) -> Option<BytesKeep> {
-        self.entry(obj_id).and_then(|e| e.ram_kept.clone())
     }
 
     /// Where the contents of the buffer over the guest's memory `obj_id` names lie, where the
@@ -6827,11 +6410,7 @@ impl<P: Platform> GraphicsDecoder<P> {
     /// reply goes to the reflection sink, and its make is finished ([`CompiledPipeline::finish`])
     /// and the pipeline stored ([`Self::finish_pipeline`]). The device's host runs the same steps
     /// with the compile and the finish on a thread of its own.
-    fn decode_pipeline(
-        &mut self,
-        device: &P::Device,
-        message: &[u8],
-    ) -> RaiseResult<Result<(), DecodeError>> {
+    fn decode_pipeline(&mut self, device: &P::Device, message: &[u8]) -> Handled {
         let job = match self.prepare_pipeline(message) {
             Ok(job) => job,
             Err(e) => {
@@ -6840,7 +6419,7 @@ impl<P: Platform> GraphicsDecoder<P> {
                 {
                     sink(PipelineReply::of(refused));
                 }
-                return Ok(Err(e));
+                return Err(e.into());
             }
         };
         let seqno = job.seqno;
@@ -6851,11 +6430,25 @@ impl<P: Platform> GraphicsDecoder<P> {
         }
         compiled.finish(seqno);
         self.finish_pipeline(compiled);
-        Ok(if refused {
-            Err(DecodeError::Refused)
-        } else {
-            Ok(())
-        })
+        if refused {
+            return Err(DecodeError::Refused.into());
+        }
+        Ok(())
+    }
+
+    /// The key of pipeline create `message` ([`pipeline_key::pipeline_key`]): of the libraries it
+    /// names, each by the content key the device holds it under, where it holds every one so.
+    fn pipeline_key(&self, message: &[u8]) -> Option<PipelineKey> {
+        let libraries = self.shared.libraries.lock();
+        pipeline_key::pipeline_key(message, |id| libraries.key_of(id))
+    }
+
+    /// The key of the function `name`, specialised by `constants`, of library `library`
+    /// ([`describe::function_key`]): by the content key the device holds the library under,
+    /// where it holds one.
+    fn function_key(&self, library: u64, name: &str, constants: &[FunctionConstant]) -> String {
+        let held = self.shared.libraries.lock().key_of(library);
+        describe::function_key(held, library, name, constants)
     }
 
     /// The first step of a pipeline create, with the table at hand: its libraries resolved from
@@ -6879,34 +6472,26 @@ impl<P: Platform> GraphicsDecoder<P> {
     /// maximum call stack depth, indirect command buffer support, stage-input descriptor, linked
     /// functions and OpenCL mode. Each function is specialised by the index-keyed constants the wire
     /// carries for it, and each linked function made with the options the guest made it with.
-    /// The key of pipeline create `message` ([`pipeline_key::pipeline_key`]): of the libraries it
-    /// names, each by the content key the device holds it under, where it holds every one so.
-    fn pipeline_key(&self, message: &[u8]) -> Option<PipelineKey> {
-        let libraries = self.shared.libraries.lock();
-        pipeline_key::pipeline_key(message, |id| libraries.key_of(id))
-    }
-
-    /// The key of the function `name`, specialised by `constants`, of library `library`
-    /// ([`describe::function_key`]): by the content key the device holds the library under,
-    /// where it holds one.
-    fn function_key(&self, library: u64, name: &str, constants: &[FunctionConstant]) -> String {
-        let held = self.shared.libraries.lock().key_of(library);
-        describe::function_key(held, library, name, constants)
-    }
-
     pub(crate) fn prepare_pipeline(&self, message: &[u8]) -> Result<PipelineJob<P>, DecodeError> {
-        let library = |obj_id: u64| self.library_ref(obj_id);
+        self.record_create(message);
+        let mut job = self.read_pipeline(message)?;
+        job.record = self.take_record(job.obj_id);
+        Ok(job)
+    }
+
+    /// [`Self::prepare_pipeline`], but for the pipeline's record.
+    fn read_pipeline(&self, message: &[u8]) -> Result<PipelineJob<P>, DecodeError> {
         let header = read::<RgfxMsgHeader>(message).ok_or(DecodeError::Malformed)?;
         if header.r#type == RGFX_CMD_COMPUTE_PIPELINE_CREATE {
             let m = read::<RgfxComputePipelineCreate>(message).ok_or(DecodeError::Malformed)?;
-            if m.function_library_obj_id == 0 && m.name_len == 0 {
-                return Err(DecodeError::NoFunction);
-            }
-            let library = library(m.function_library_obj_id)?;
-            let name =
-                str_tail(message, m.name_offset, m.name_len).ok_or(DecodeError::Malformed)?;
-            let constants = constants_tail(message, m.constants_offset, m.constant_count)
-                .ok_or(DecodeError::Malformed)?;
+            let (kernel, key) = self
+                .stage(
+                    message,
+                    m.function_library_obj_id,
+                    (m.name_offset, m.name_len),
+                    (m.constants_offset, m.constant_count),
+                )?
+                .ok_or(DecodeError::NoFunction)?;
             let linked = self.linked_tail(message, m.linked_offset, m.linked_count)?;
             let libraries = self.pipeline_libraries(message, &m)?;
             let stage_input = stage_input(message, &m)?;
@@ -6922,7 +6507,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             };
             let what = describe::compute(
                 &fields,
-                &self.function_key(m.function_library_obj_id, name, &constants),
+                &key,
                 linked.len(),
                 libraries
                     .preloaded
@@ -6935,10 +6520,9 @@ impl<P: Platform> GraphicsDecoder<P> {
                 seen_from: self.table_clock(m.obj_id),
                 key: self.pipeline_key(message),
                 what,
+                record: None,
                 shape: PipelineShape::Compute {
-                    library,
-                    name: name.to_owned(),
-                    constants,
+                    kernel,
                     linked,
                     libraries,
                     fields,
@@ -6949,41 +6533,23 @@ impl<P: Platform> GraphicsDecoder<P> {
             return self.prepare_mesh_pipeline(message);
         }
         let m = read::<RgfxRenderPipelineCreate>(message).ok_or(DecodeError::Malformed)?;
-        if m.vertex_library_obj_id == 0 && m.vertex_name_len == 0 {
-            return Err(DecodeError::NoFunction);
-        }
-        let vertex_library = library(m.vertex_library_obj_id)?;
-        let vertex_name = str_tail(message, m.vertex_name_offset, m.vertex_name_len)
-            .ok_or(DecodeError::Malformed)?;
-        let vertex_constants =
-            constants_tail(message, m.vertex_constants_offset, m.vertex_constant_count)
-                .ok_or(DecodeError::Malformed)?;
-        let fragment = if m.fragment_library_obj_id == 0 && m.fragment_name_len == 0 {
-            None
-        } else {
-            let name = str_tail(message, m.fragment_name_offset, m.fragment_name_len)
-                .ok_or(DecodeError::Malformed)?;
-            let constants = constants_tail(
+        let (vertex, vertex_key) = self
+            .stage(
                 message,
-                m.fragment_constants_offset,
-                m.fragment_constant_count,
-            )
-            .ok_or(DecodeError::Malformed)?;
-            Some((
-                library(m.fragment_library_obj_id)?,
-                name.to_owned(),
-                constants,
-            ))
-        };
-        let label = if m.label_len == 0 {
-            None
-        } else {
-            Some(
-                str_tail(message, m.label_offset, m.label_len)
-                    .ok_or(DecodeError::Malformed)?
-                    .to_owned(),
-            )
-        };
+                m.vertex_library_obj_id,
+                (m.vertex_name_offset, m.vertex_name_len),
+                (m.vertex_constants_offset, m.vertex_constant_count),
+            )?
+            .ok_or(DecodeError::NoFunction)?;
+        let (fragment, fragment_key) = self
+            .stage(
+                message,
+                m.fragment_library_obj_id,
+                (m.fragment_name_offset, m.fragment_name_len),
+                (m.fragment_constants_offset, m.fragment_constant_count),
+            )?
+            .unzip();
+        let label = set_str_tail(message, m.label_offset, m.label_len)?;
         let vertex_linked =
             self.linked_tail(message, m.vertex_linked_offset, m.vertex_linked_count)?;
         let fragment_linked =
@@ -6991,13 +6557,8 @@ impl<P: Platform> GraphicsDecoder<P> {
         let fields = render_fields(message, &m)?;
         let what = describe::render(
             &fields,
-            &self.function_key(m.vertex_library_obj_id, vertex_name, &vertex_constants),
-            fragment
-                .as_ref()
-                .map(|(_, name, constants)| {
-                    self.function_key(m.fragment_library_obj_id, name, constants)
-                })
-                .as_deref(),
+            &vertex_key,
+            fragment_key.as_deref(),
             (vertex_linked.len(), fragment_linked.len()),
         );
         Ok(PipelineJob {
@@ -7006,10 +6567,9 @@ impl<P: Platform> GraphicsDecoder<P> {
             seen_from: self.table_clock(m.obj_id),
             key: self.pipeline_key(message),
             what,
+            record: None,
             shape: PipelineShape::Render {
-                vertex_library,
-                vertex_name: vertex_name.to_owned(),
-                vertex_constants,
+                vertex,
                 fragment,
                 label,
                 vertex_linked,
@@ -7017,6 +6577,29 @@ impl<P: Platform> GraphicsDecoder<P> {
                 fields,
             },
         })
+    }
+
+    /// The function a create names for a stage, with its key ([`Self::function_key`]): the one
+    /// of library `library` whose name is at the `(offset, length)` span of `message` and whose
+    /// constants are at the `(offset, count)` span. `None` where it names library 0 and no name,
+    /// the bundle's nil function; a span the message does not cover or a name that is not UTF-8
+    /// is [`DecodeError::Malformed`], and a library that names none
+    /// [`DecodeError::BadReference`].
+    fn stage(
+        &self,
+        message: &[u8],
+        library: u64,
+        (name_offset, name_len): (u32, u32),
+        (constants_offset, constant_count): (u32, u32),
+    ) -> Result<Option<(StageRef<P>, String)>, DecodeError> {
+        if library == 0 && name_len == 0 {
+            return Ok(None);
+        }
+        let name = str_tail(message, name_offset, name_len)?;
+        let constants = constants_tail(message, constants_offset, constant_count)?;
+        let stage = (self.library_ref(library)?, name.to_owned(), constants);
+        let key = self.function_key(library, name, &stage.2);
+        Ok(Some((stage, key)))
     }
 
     /// [`Self::prepare_pipeline`] of a `MESH_RENDER_PIPELINE_CREATE`: its object, mesh and
@@ -7027,137 +6610,86 @@ impl<P: Platform> GraphicsDecoder<P> {
     /// the process at such a descriptor before posting it, as Metal does.
     fn prepare_mesh_pipeline(&self, message: &[u8]) -> Result<PipelineJob<P>, DecodeError> {
         let m = read::<RgfxMeshRenderPipelineCreate>(message).ok_or(DecodeError::Malformed)?;
-        let stage = |library: u64, (name_offset, name_len): (u32, u32), (at, count): (u32, u32)| {
-            if library == 0 && name_len == 0 {
-                return Ok(None);
-            }
-            let name = str_tail(message, name_offset, name_len).ok_or(DecodeError::Malformed)?;
-            let constants = constants_tail(message, at, count).ok_or(DecodeError::Malformed)?;
-            Ok(Some((
-                self.library_ref(library)?,
-                name.to_owned(),
-                constants,
-            )))
-        };
-        let object = stage(
-            m.object_library_obj_id,
-            (m.object_name_offset, m.object_name_len),
-            (m.object_constants_offset, m.object_constant_count),
-        )?;
-        let mesh = stage(
-            m.mesh_library_obj_id,
-            (m.mesh_name_offset, m.mesh_name_len),
-            (m.mesh_constants_offset, m.mesh_constant_count),
-        )?
-        .ok_or(DecodeError::Malformed)?;
-        let fragment = stage(
-            m.fragment_library_obj_id,
-            (m.fragment_name_offset, m.fragment_name_len),
-            (m.fragment_constants_offset, m.fragment_constant_count),
-        )?;
-        let label = if m.label_len == 0 {
-            None
-        } else {
-            Some(
-                str_tail(message, m.label_offset, m.label_len)
-                    .ok_or(DecodeError::Malformed)?
-                    .to_owned(),
-            )
-        };
-        let in_use = usize::try_from(m.color_attachment_count)
-            .ok()
-            .filter(|&n| n <= m.colors.len())
+        let (object, object_key) = self
+            .stage(
+                message,
+                m.object_library_obj_id,
+                (m.object_name_offset, m.object_name_len),
+                (m.object_constants_offset, m.object_constant_count),
+            )?
+            .unzip();
+        let (mesh, mesh_key) = self
+            .stage(
+                message,
+                m.mesh_library_obj_id,
+                (m.mesh_name_offset, m.mesh_name_len),
+                (m.mesh_constants_offset, m.mesh_constant_count),
+            )?
             .ok_or(DecodeError::Malformed)?;
-        let colors = m.colors[..in_use]
-            .iter()
-            .zip(0u64..)
-            .map(|(c, index)| (index, color_attachment(c)))
-            .collect();
+        let (fragment, fragment_key) = self
+            .stage(
+                message,
+                m.fragment_library_obj_id,
+                (m.fragment_name_offset, m.fragment_name_len),
+                (m.fragment_constants_offset, m.fragment_constant_count),
+            )?
+            .unzip();
+        let label = set_str_tail(message, m.label_offset, m.label_len)?;
         let size = |[width, height, depth]: [u32; 3]| {
             MtlSize::new(width.into(), height.into(), depth.into())
         };
-        let key = |library: u64, stage: &Option<StageRef<P>>| {
-            stage
-                .as_ref()
-                .map(|(_, name, constants)| self.function_key(library, name, constants))
+        let fields = MeshFields {
+            colors: colors_in_use(&m.colors, m.color_attachment_count)?,
+            depth_pixel_format: m.depth_pixel_format.into(),
+            stencil_pixel_format: m.stencil_pixel_format.into(),
+            raster_sample_count: m.raster_sample_count.into(),
+            alpha_to_coverage: m.flags & RGFX_RENDER_PIPELINE_ALPHA_TO_COVERAGE != 0,
+            alpha_to_one: m.flags & RGFX_RENDER_PIPELINE_ALPHA_TO_ONE != 0,
+            rasterization_enabled: m.flags & RGFX_RENDER_PIPELINE_RASTERIZATION_ENABLED != 0,
+            max_total_threads_per_object_threadgroup: m
+                .max_total_threads_per_object_threadgroup
+                .into(),
+            max_total_threads_per_mesh_threadgroup: m.max_total_threads_per_mesh_threadgroup.into(),
+            max_total_threadgroups_per_mesh_grid: m.max_total_threadgroups_per_mesh_grid.into(),
+            object_threadgroup_size_is_multiple_of_execution_width: m.flags
+                & RGFX_MESH_PIPELINE_OBJECT_TG_MULTIPLE_OF_EXEC_WIDTH
+                != 0,
+            mesh_threadgroup_size_is_multiple_of_execution_width: m.flags
+                & RGFX_MESH_PIPELINE_MESH_TG_MULTIPLE_OF_EXEC_WIDTH
+                != 0,
+            payload_memory_length: m.payload_memory_length.into(),
+            max_vertex_amplification_count: m.max_vertex_amplification_count.into(),
+            required_threads_per_object_threadgroup: size(
+                m.required_threads_per_object_threadgroup,
+            ),
+            required_threads_per_mesh_threadgroup: size(m.required_threads_per_mesh_threadgroup),
+            support_indirect_command_buffers: m.flags & RGFX_RENDER_PIPELINE_SUPPORT_ICB != 0,
         };
-        let (object_key, fragment_key) = (
-            key(m.object_library_obj_id, &object),
-            key(m.fragment_library_obj_id, &fragment),
+        let what = describe::mesh(
+            &fields,
+            object_key.as_deref(),
+            &mesh_key,
+            fragment_key.as_deref(),
         );
-        let mesh_key = self.function_key(m.mesh_library_obj_id, &mesh.1, &mesh.2);
-        let mut job = PipelineJob {
+        let linked = |offset, count| self.linked_tail(message, offset, count);
+        Ok(PipelineJob {
             obj_id: m.obj_id,
             seqno: m.header.seqno,
             seen_from: self.table_clock(m.obj_id),
             key: None,
-            what: String::new(),
+            what,
+            record: None,
             shape: PipelineShape::Mesh(Box::new(MeshShape {
                 object,
                 mesh,
                 fragment,
                 label,
-                object_linked: self.linked_tail(
-                    message,
-                    m.object_linked_offset,
-                    m.object_linked_count,
-                )?,
-                mesh_linked: self.linked_tail(
-                    message,
-                    m.mesh_linked_offset,
-                    m.mesh_linked_count,
-                )?,
-                fragment_linked: self.linked_tail(
-                    message,
-                    m.fragment_linked_offset,
-                    m.fragment_linked_count,
-                )?,
-                fields: MeshFields {
-                    colors,
-                    depth_pixel_format: m.depth_pixel_format.into(),
-                    stencil_pixel_format: m.stencil_pixel_format.into(),
-                    raster_sample_count: m.raster_sample_count.into(),
-                    alpha_to_coverage: m.flags & RGFX_RENDER_PIPELINE_ALPHA_TO_COVERAGE != 0,
-                    alpha_to_one: m.flags & RGFX_RENDER_PIPELINE_ALPHA_TO_ONE != 0,
-                    rasterization_enabled: m.flags & RGFX_RENDER_PIPELINE_RASTERIZATION_ENABLED
-                        != 0,
-                    max_total_threads_per_object_threadgroup: m
-                        .max_total_threads_per_object_threadgroup
-                        .into(),
-                    max_total_threads_per_mesh_threadgroup: m
-                        .max_total_threads_per_mesh_threadgroup
-                        .into(),
-                    max_total_threadgroups_per_mesh_grid: m
-                        .max_total_threadgroups_per_mesh_grid
-                        .into(),
-                    object_threadgroup_size_is_multiple_of_execution_width: m.flags
-                        & RGFX_MESH_PIPELINE_OBJECT_TG_MULTIPLE_OF_EXEC_WIDTH
-                        != 0,
-                    mesh_threadgroup_size_is_multiple_of_execution_width: m.flags
-                        & RGFX_MESH_PIPELINE_MESH_TG_MULTIPLE_OF_EXEC_WIDTH
-                        != 0,
-                    payload_memory_length: m.payload_memory_length.into(),
-                    max_vertex_amplification_count: m.max_vertex_amplification_count.into(),
-                    required_threads_per_object_threadgroup: size(
-                        m.required_threads_per_object_threadgroup,
-                    ),
-                    required_threads_per_mesh_threadgroup: size(
-                        m.required_threads_per_mesh_threadgroup,
-                    ),
-                    support_indirect_command_buffers: m.flags & RGFX_RENDER_PIPELINE_SUPPORT_ICB
-                        != 0,
-                },
+                object_linked: linked(m.object_linked_offset, m.object_linked_count)?,
+                mesh_linked: linked(m.mesh_linked_offset, m.mesh_linked_count)?,
+                fragment_linked: linked(m.fragment_linked_offset, m.fragment_linked_count)?,
+                fields,
             })),
-        };
-        if let PipelineShape::Mesh(shape) = &job.shape {
-            job.what = describe::mesh(
-                &shape.fields,
-                object_key.as_deref(),
-                &mesh_key,
-                fragment_key.as_deref(),
-            );
-        }
-        Ok(job)
+        })
     }
 
     /// The `count` linked functions at byte `offset` of `message`: each one's library resolved
@@ -7170,9 +6702,7 @@ impl<P: Platform> GraphicsDecoder<P> {
         offset: u32,
         count: u32,
     ) -> Result<Vec<LinkedRef<P>>, DecodeError> {
-        let records = records_tail::<RgfxLinkedFunction>(message, offset, count)
-            .ok_or(DecodeError::Malformed)?;
-        records
+        records_tail::<RgfxLinkedFunction>(message, offset, count)?
             .iter()
             .map(|r| {
                 let list = match r.list {
@@ -7180,29 +6710,20 @@ impl<P: Platform> GraphicsDecoder<P> {
                     RGFX_LINKED_BINARY_FUNCTIONS => LinkedList::Binary,
                     RGFX_LINKED_PRIVATE_FUNCTIONS => LinkedList::Private,
                     RGFX_LINKED_GROUP => LinkedList::Group(
-                        str_tail(message, r.group_offset, r.group_len)
-                            .ok_or(DecodeError::Malformed)?
-                            .to_owned(),
+                        str_tail(message, r.group_offset, r.group_len)?.to_owned(),
                     ),
                     _ => return Err(DecodeError::Malformed),
                 };
                 Ok(LinkedRef {
                     library: self.library_ref(r.library_obj_id)?,
-                    name: str_tail(message, r.name_offset, r.name_len)
-                        .ok_or(DecodeError::Malformed)?
-                        .to_owned(),
-                    constants: constants_tail(message, r.constants_offset, r.constant_count)
-                        .ok_or(DecodeError::Malformed)?,
+                    name: str_tail(message, r.name_offset, r.name_len)?.to_owned(),
+                    constants: constants_tail(message, r.constants_offset, r.constant_count)?,
                     options: r.options.into(),
-                    specialized_name: if r.specialized_name_len == 0 {
-                        None
-                    } else {
-                        Some(
-                            str_tail(message, r.specialized_name_offset, r.specialized_name_len)
-                                .ok_or(DecodeError::Malformed)?
-                                .to_owned(),
-                        )
-                    },
+                    specialized_name: set_str_tail(
+                        message,
+                        r.specialized_name_offset,
+                        r.specialized_name_len,
+                    )?,
                     list,
                 })
             })
@@ -7238,7 +6759,9 @@ impl<P: Platform> GraphicsDecoder<P> {
             // A pipeline's compile answers no memory of its own (`NsErrorText`).
             ObjHandle::Refused(refused::Refused::of(kind, refused::Cause::Other))
         });
-        self.store_if(compiled.obj_id, Entry::of(handle), seen_from, live);
+        let mut entry = Entry::of(handle);
+        entry.record = compiled.record;
+        self.store_if(compiled.obj_id, entry, seen_from, live);
     }
 }
 
@@ -7259,16 +6782,13 @@ pub(crate) struct PipelineJob<P: Platform> {
     /// What its compile is handed with ([`describe`]): its kind, formats, layout and functions'
     /// keys, never a name of the guest's.
     what: String,
+    /// The pipeline's record, where records are kept ([`record`]).
+    record: Option<Arc<record::Record<P>>>,
     /// The pipeline's functions and descriptor.
     shape: PipelineShape<P>,
 }
 
 impl<P: Platform> PipelineJob<P> {
-    /// The create's key, where it asked for one and could be keyed.
-    pub(crate) fn key(&self) -> Option<PipelineKey> {
-        self.key
-    }
-
     /// What its compile is handed with ([`describe`]), which the compile's begin line and its
     /// thread's record of it name (`crate::graphics::compile`, "The compile in flight").
     pub(crate) fn what(&self) -> &str {
@@ -7280,9 +6800,7 @@ impl<P: Platform> PipelineJob<P> {
     /// create, whose make no stage's fill holds.
     pub(crate) fn again(&self) -> Option<PipelineJob<P>> {
         let PipelineShape::Compute {
-            library,
-            name,
-            constants,
+            kernel: (library, name, constants),
             linked,
             libraries,
             fields,
@@ -7296,10 +6814,9 @@ impl<P: Platform> PipelineJob<P> {
             seen_from: self.seen_from,
             key: self.key,
             what: self.what.clone(),
+            record: self.record.clone(),
             shape: PipelineShape::Compute {
-                library: library.clone_ref(),
-                name: name.clone(),
-                constants: constants.clone(),
+                kernel: (library.clone_ref(), name.clone(), constants.clone()),
                 linked: linked.iter().map(LinkedRef::clone_ref).collect(),
                 libraries: DynamicLibrariesDesc {
                     preloaded: libraries.preloaded.iter().map(Handle::clone_ref).collect(),
@@ -7326,11 +6843,9 @@ impl<P: Platform> PipelineJob<P> {
 /// A prepared pipeline's functions and descriptor.
 enum PipelineShape<P: Platform> {
     Render {
-        vertex_library: LibraryRef<P>,
-        vertex_name: String,
-        vertex_constants: Vec<FunctionConstant>,
-        /// The fragment function's library, name and constants; `None` for none.
-        fragment: Option<(LibraryRef<P>, String, Vec<FunctionConstant>)>,
+        vertex: StageRef<P>,
+        /// The fragment function; `None` for none.
+        fragment: Option<StageRef<P>>,
         label: Option<String>,
         vertex_linked: Vec<LinkedRef<P>>,
         fragment_linked: Vec<LinkedRef<P>>,
@@ -7338,9 +6853,7 @@ enum PipelineShape<P: Platform> {
     },
     Mesh(Box<MeshShape<P>>),
     Compute {
-        library: LibraryRef<P>,
-        name: String,
-        constants: Vec<FunctionConstant>,
+        kernel: StageRef<P>,
         linked: Vec<LinkedRef<P>>,
         /// The dynamic libraries the kernel links.
         libraries: DynamicLibrariesDesc<P>,
@@ -7402,62 +6915,6 @@ enum LinkedList {
     Private,
 }
 
-/// A render pipeline create's descriptor past its functions and label, owned: the fields of
-/// [`FullRenderPipelineDesc`] the compile hands the platform with them.
-#[derive(Debug, Clone, PartialEq)]
-struct RenderFields {
-    vertex_descriptor: Option<VertexDesc>,
-    colors: Vec<(u64, ColorAttachmentDesc)>,
-    depth_pixel_format: u64,
-    stencil_pixel_format: u64,
-    raster_sample_count: u64,
-    alpha_to_coverage: bool,
-    alpha_to_one: bool,
-    rasterization_enabled: bool,
-    input_primitive_topology: u64,
-    max_vertex_amplification_count: u64,
-    support_indirect_command_buffers: bool,
-    private_state: Option<PrivateRenderDesc>,
-    tessellation: TessellationDesc,
-    max_vertex_call_stack_depth: u64,
-    max_fragment_call_stack_depth: u64,
-}
-
-/// A compute pipeline create's descriptor past its function and linked functions: the fields of
-/// [`FullComputePipelineDesc`] the compile hands the platform with them.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ComputeFields {
-    threadgroup_size_is_multiple_of_execution_width: bool,
-    max_total_threads_per_threadgroup: u64,
-    max_call_stack_depth: u64,
-    support_indirect_command_buffers: bool,
-    stage_input: Option<StageInputDesc>,
-    open_cl_mode: bool,
-}
-
-/// A mesh render pipeline create's descriptor past its functions, label and linked functions:
-/// the fields of [`FullMeshRenderPipelineDesc`] the compile hands the platform with them.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct MeshFields {
-    colors: Vec<(u64, ColorAttachmentDesc)>,
-    depth_pixel_format: u64,
-    stencil_pixel_format: u64,
-    raster_sample_count: u64,
-    alpha_to_coverage: bool,
-    alpha_to_one: bool,
-    rasterization_enabled: bool,
-    max_total_threads_per_object_threadgroup: u64,
-    max_total_threads_per_mesh_threadgroup: u64,
-    max_total_threadgroups_per_mesh_grid: u64,
-    object_threadgroup_size_is_multiple_of_execution_width: bool,
-    mesh_threadgroup_size_is_multiple_of_execution_width: bool,
-    payload_memory_length: u64,
-    max_vertex_amplification_count: u64,
-    required_threads_per_object_threadgroup: MtlSize,
-    required_threads_per_mesh_threadgroup: MtlSize,
-    support_indirect_command_buffers: bool,
-}
-
 /// The highest vertex buffer and attribute index Metal's arrays hold: a larger one raises there.
 const LAST_VERTEX_INDEX: u32 = 30;
 
@@ -7470,15 +6927,6 @@ fn render_fields(
     message: &[u8],
     m: &RgfxRenderPipelineCreate,
 ) -> Result<RenderFields, DecodeError> {
-    let in_use = usize::try_from(m.color_attachment_count)
-        .ok()
-        .filter(|&n| n <= m.colors.len())
-        .ok_or(DecodeError::Malformed)?;
-    let colors = m.colors[..in_use]
-        .iter()
-        .zip(0u64..)
-        .map(|(c, index)| (index, color_attachment(c)))
-        .collect();
     let (layouts, attributes) = layout_runs(
         message,
         (m.vertex_layouts_offset, m.vertex_layout_count),
@@ -7490,7 +6938,7 @@ fn render_fields(
     });
     Ok(RenderFields {
         vertex_descriptor,
-        colors,
+        colors: colors_in_use(&m.colors, m.color_attachment_count)?,
         depth_pixel_format: m.depth_pixel_format.into(),
         stencil_pixel_format: m.stencil_pixel_format.into(),
         raster_sample_count: m.raster_sample_count.into(),
@@ -7554,11 +7002,9 @@ fn layout_runs(
     (layouts_offset, layout_count): (u32, u32),
     (attributes_offset, attribute_count): (u32, u32),
 ) -> Result<(Vec<BufferLayoutDesc>, Vec<AttributeDesc>), DecodeError> {
-    let layouts = records_tail::<RgfxVertexBufferLayout>(message, layouts_offset, layout_count)
-        .ok_or(DecodeError::Malformed)?;
+    let layouts = records_tail::<RgfxVertexBufferLayout>(message, layouts_offset, layout_count)?;
     let attributes =
-        records_tail::<RgfxVertexAttribute>(message, attributes_offset, attribute_count)
-            .ok_or(DecodeError::Malformed)?;
+        records_tail::<RgfxVertexAttribute>(message, attributes_offset, attribute_count)?;
     let past_last = layouts.iter().any(|l| l.buffer_index > LAST_VERTEX_INDEX)
         || attributes
             .iter()
@@ -7639,6 +7085,16 @@ fn undescribed_attachment<P: Platform>(
     ))
 }
 
+/// The first `count` colour attachments of a create's `colors`, each with its index; more than
+/// the wire holds is [`DecodeError::Malformed`].
+fn colors_in_use(
+    colors: &[RgfxColorAttachmentDesc],
+    count: u32,
+) -> Result<Vec<(u64, ColorAttachmentDesc)>, DecodeError> {
+    let in_use = colors.get(..count as usize).ok_or(DecodeError::Malformed)?;
+    Ok((0u64..).zip(in_use.iter().map(color_attachment)).collect())
+}
+
 /// A colour attachment of the wire as the platform's value: each field its own.
 fn color_attachment(c: &RgfxColorAttachmentDesc) -> ColorAttachmentDesc {
     ColorAttachmentDesc {
@@ -7669,6 +7125,8 @@ pub(crate) struct CompiledPipeline<P: Platform> {
     key: Option<PipelineKey>,
     /// Why it was refused, for the host's log; `None` for a made pipeline.
     refusal: Option<String>,
+    /// A made pipeline's record, where records are kept ([`record`]).
+    record: Option<Arc<record::Record<P>>>,
 }
 
 impl<P: Platform> CompiledPipeline<P> {
@@ -7682,12 +7140,8 @@ impl<P: Platform> CompiledPipeline<P> {
             mesh: None,
             key: None,
             refusal: Some(reason.into()),
+            record: None,
         }
-    }
-
-    /// Whether compilation produced a live pipeline handle (not refused).
-    pub(crate) fn is_made(&self) -> bool {
-        self.handle.is_some()
     }
 
     /// A made pipeline and its reflection.
@@ -7699,6 +7153,7 @@ impl<P: Platform> CompiledPipeline<P> {
             mesh: None,
             key: None,
             refusal: None,
+            record: None,
         }
     }
 
@@ -7717,6 +7172,11 @@ impl<P: Platform> CompiledPipeline<P> {
         self.handle.is_none()
     }
 
+    /// Whether it is a compute pipeline, made.
+    pub(crate) fn is_compute(&self) -> bool {
+        matches!(self.handle, Some(ObjHandle::ComputePipeline(_)))
+    }
+
     /// Why the platform made no pipeline; `None` for a made one.
     pub(crate) fn refusal(&self) -> Option<&str> {
         self.refusal.as_deref()
@@ -7724,30 +7184,27 @@ impl<P: Platform> CompiledPipeline<P> {
 
     /// The second step of a made pipeline's make ([`ComputePipeline::finish`],
     /// [`RenderPipeline::finish`]), on the thread that made it, in the lane's refusal scope
-    /// ([`refusing`]): whether it succeeded, as a refused create, which has nothing to finish,
-    /// does. Its failure, the driver's or a death in the platform's scope, is the create's late
+    /// ([`refusing`]); a refused create has nothing to finish. Its failure, the driver's or a death in the platform's scope, is the create's late
     /// failure ([`FINISH_FAILED`]): counted, the first of the process logged at warn, it changes
     /// nothing the create answers, and the pipeline is stored as made, its draws and dispatches
     /// making what the finish left again at their encode and, where that make fails too, failing
     /// as an encode the platform refuses.
-    pub(crate) fn finish(&self, seqno: u64) -> bool {
+    pub(crate) fn finish(&self, seqno: u64) {
         let finished = match &self.handle {
             Some(ObjHandle::RenderPipeline(pipeline)) => refusing(|| Ok(pipeline.finish())),
             Some(ObjHandle::ComputePipeline(pipeline)) => refusing(|| Ok(pipeline.finish())),
-            _ => return true,
+            _ => return,
         };
         let Err(error) = finished.unwrap_or_else(|raise| Err(raise.to_string())) else {
-            return true;
+            return;
         };
-        reims_vgpu_vulkan::answer::count_kind(FINISH_FAILED);
-        log::warn!(
-            target: "reims_vgpu::graphics",
+        reims_vgpu_vulkan::counted_warn!(
+            FINISH_FAILED,
             "a pipeline create (seqno {seqno}, object {:#x}) was answered made, and its make's \
              finish failed: {error}; its draws and dispatches make what it left again at their \
              encode",
             self.obj_id
         );
-        false
     }
 }
 
@@ -7769,6 +7226,7 @@ pub(crate) fn compile_refusing<P: Platform>(
 ) -> CompiledPipeline<P> {
     let (obj_id, seqno, kind, key) = (job.obj_id, job.seqno, job.kind(), job.key);
     let functions = job.functions();
+    let record = job.record.clone();
     let mut compiled = match refusing(|| compile_pipeline::<P>(device, job)) {
         Ok(compiled) => compiled,
         Err(raise) => CompiledPipeline::refused(obj_id, seqno, kind, raise.to_string()),
@@ -7776,6 +7234,7 @@ pub(crate) fn compile_refusing<P: Platform>(
     // A made pipeline's reply carries its key; a refusal's never does.
     if !compiled.is_refused() {
         compiled.key = key;
+        compiled.record = record;
     }
     if let Some(reason) = compiled.refusal.as_mut() {
         reason.push_str(&format!("; its functions: {functions}"));
@@ -7892,13 +7351,13 @@ impl<P: Platform> PipelineJob<P> {
         let mut out = Vec::new();
         match &self.shape {
             PipelineShape::Render {
-                vertex_constants,
+                vertex: (_, _, vertex),
                 fragment,
                 vertex_linked,
                 fragment_linked,
                 ..
             } => {
-                out.push(("vertex", vertex_constants.clone()));
+                out.push(("vertex", vertex.clone()));
                 if let Some((_, _, constants)) = fragment {
                     out.push(("fragment", constants.clone()));
                 }
@@ -7927,7 +7386,7 @@ impl<P: Platform> PipelineJob<P> {
                 out.extend(linked("fragment-linked", fragment_linked));
             }
             PipelineShape::Compute {
-                constants,
+                kernel: (_, _, constants),
                 linked: refs,
                 ..
             } => {
@@ -7948,17 +7407,31 @@ pub(crate) fn compile_pipeline<P: Platform>(
     device: &P::Device,
     job: PipelineJob<P>,
 ) -> RaiseResult<CompiledPipeline<P>> {
-    let kind = job.kind();
-    let (obj_id, seqno) = (job.obj_id, job.seqno);
-    let refused = |reason: String| CompiledPipeline::refused(obj_id, seqno, kind, reason);
-    let no_library = |stage: &str| format!("its {stage} function's library was refused");
-    let no_function =
-        |stage: &str| format!("the library made no {stage} function of its constants");
-    match job.shape {
+    let (obj_id, seqno, kind) = (job.obj_id, job.seqno, job.kind());
+    let made = told_apart(pipeline_made(device, (obj_id, seqno), job.shape))?;
+    Ok(made.unwrap_or_else(|reason| CompiledPipeline::refused(obj_id, seqno, kind, reason)))
+}
+
+/// [`compile_pipeline`]'s pipeline of `shape`, for the create of `obj_id` and `seqno`, or why it is
+/// refused.
+fn pipeline_made<P: Platform>(
+    device: &P::Device,
+    (obj_id, seqno): (u64, u64),
+    shape: PipelineShape<P>,
+) -> Result<CompiledPipeline<P>, Stop<String>> {
+    // A stage's function: a library being made is waited for here, and one the platform refused,
+    // or an entry point it makes no function of, refuses the pipeline.
+    let function = |stage: &str,
+                    (library, name, constants): StageRef<P>|
+     -> Result<P::Function, Stop<String>> {
+        let library = (library.resolve())
+            .ok_or_else(|| format!("its {stage} function's library was refused"))?;
+        let made = stage_function::<P>(&library, &name, &constants);
+        Ok(made.ok_or_else(|| format!("the library made no {stage} function of its constants"))?)
+    };
+    match shape {
         PipelineShape::Render {
-            vertex_library,
-            vertex_name,
-            vertex_constants,
+            vertex,
             fragment,
             label,
             vertex_linked,
@@ -7972,70 +7445,24 @@ pub(crate) fn compile_pipeline<P: Platform>(
                 fields.depth_pixel_format,
                 fields.stencil_pixel_format,
             ) {
-                return Ok(refused(reason));
+                return Err(reason.into());
             }
-            // A library being made is waited for here; one the platform refused refuses the
-            // pipeline.
-            let Some(vertex_library) = vertex_library.resolve() else {
-                return Ok(refused(no_library("vertex")));
-            };
-            let Some(vertex) =
-                stage_function::<P>(&vertex_library, &vertex_name, &vertex_constants)?
-            else {
-                return Ok(refused(no_function("vertex")));
-            };
-            let fragment = match fragment {
-                None => None,
-                Some((library, name, constants)) => {
-                    let Some(library) = library.resolve() else {
-                        return Ok(refused(no_library("fragment")));
-                    };
-                    let Some(function) = stage_function::<P>(&library, &name, &constants)? else {
-                        return Ok(refused(no_function("fragment")));
-                    };
-                    Some(function)
-                }
-            };
-            let vertex_linked = match linked_functions::<P>(vertex_linked)? {
-                Ok(linked) => linked,
-                Err(reason) => return Ok(refused(reason)),
-            };
-            let fragment_linked = match linked_functions::<P>(fragment_linked)? {
-                Ok(linked) => linked,
-                Err(reason) => return Ok(refused(reason)),
-            };
+            let vertex = function("vertex", vertex)?;
+            let fragment = fragment.map(|f| function("fragment", f)).transpose()?;
+            let vertex_linked = linked_functions::<P>(vertex_linked)?;
+            let fragment_linked = linked_functions::<P>(fragment_linked)?;
             let desc = FullRenderPipelineDesc::<P> {
                 label: label.as_deref(),
                 vertex: &vertex,
                 fragment: fragment.as_ref(),
-                vertex_descriptor: fields.vertex_descriptor,
-                colors: fields.colors,
-                depth_pixel_format: fields.depth_pixel_format,
-                stencil_pixel_format: fields.stencil_pixel_format,
-                raster_sample_count: fields.raster_sample_count,
-                alpha_to_coverage: fields.alpha_to_coverage,
-                alpha_to_one: fields.alpha_to_one,
-                rasterization_enabled: fields.rasterization_enabled,
-                input_primitive_topology: fields.input_primitive_topology,
-                max_vertex_amplification_count: fields.max_vertex_amplification_count,
-                support_indirect_command_buffers: fields.support_indirect_command_buffers,
                 vertex_linked,
                 fragment_linked,
-                private_state: fields.private_state,
-                tessellation: fields.tessellation,
-                max_vertex_call_stack_depth: fields.max_vertex_call_stack_depth,
-                max_fragment_call_stack_depth: fields.max_fragment_call_stack_depth,
+                fields,
             };
-            // A nil state or an `NSError` refuses; a refusal Metal answers with none dies at the
-            // send, inside the caller's refusal scope.
-            Ok(match device.new_render_pipeline_state_full(&desc) {
-                Ok(Some(pipeline)) => {
-                    let reflection = render_reflection::<P>(&pipeline, seqno, obj_id);
-                    CompiledPipeline::made(obj_id, ObjHandle::RenderPipeline(pipeline), reflection)
-                }
-                Ok(None) => refused("the platform answered nil".to_owned()),
-                Err(e) => refused(format!("the platform answered an error: {}", e.description)),
-            })
+            let pipeline = state_made(device.new_render_pipeline_state_full(&desc))?;
+            let reflection = render_reflection::<P>(&pipeline, seqno, obj_id);
+            let handle = ObjHandle::RenderPipeline(pipeline);
+            Ok(CompiledPipeline::made(obj_id, handle, reflection))
         }
         PipelineShape::Mesh(shape) => {
             let MeshShape {
@@ -8056,151 +7483,64 @@ pub(crate) fn compile_pipeline<P: Platform>(
                 fields.depth_pixel_format,
                 fields.stencil_pixel_format,
             ) {
-                return Ok(refused(reason));
+                return Err(reason.into());
             }
-            // Each stage's function: a library being made is waited for here, and one the
-            // platform refused, or an entry point it makes no function of, refuses the pipeline.
-            let function = |stage: &str,
-                            (library, name, constants): StageRef<P>|
-             -> RaiseResult<Result<P::Function, String>> {
-                let Some(library) = library.resolve() else {
-                    return Ok(Err(no_library(stage)));
-                };
-                Ok(stage_function::<P>(&library, &name, &constants)?
-                    .ok_or_else(|| no_function(stage)))
-            };
-            let object = match object.map(|f| function("object", f)).transpose()? {
-                None => None,
-                Some(Ok(made)) => Some(made),
-                Some(Err(reason)) => return Ok(refused(reason)),
-            };
-            let mesh = match function("mesh", mesh)? {
-                Ok(made) => made,
-                Err(reason) => return Ok(refused(reason)),
-            };
-            let fragment = match fragment.map(|f| function("fragment", f)).transpose()? {
-                None => None,
-                Some(Ok(made)) => Some(made),
-                Some(Err(reason)) => return Ok(refused(reason)),
-            };
-            let object_linked = match linked_functions::<P>(object_linked)? {
-                Ok(linked) => linked,
-                Err(reason) => return Ok(refused(reason)),
-            };
-            let mesh_linked = match linked_functions::<P>(mesh_linked)? {
-                Ok(linked) => linked,
-                Err(reason) => return Ok(refused(reason)),
-            };
-            let fragment_linked = match linked_functions::<P>(fragment_linked)? {
-                Ok(linked) => linked,
-                Err(reason) => return Ok(refused(reason)),
-            };
+            let object = object.map(|f| function("object", f)).transpose()?;
+            let mesh = function("mesh", mesh)?;
+            let fragment = fragment.map(|f| function("fragment", f)).transpose()?;
+            let object_linked = linked_functions::<P>(object_linked)?;
+            let mesh_linked = linked_functions::<P>(mesh_linked)?;
+            let fragment_linked = linked_functions::<P>(fragment_linked)?;
             let desc = FullMeshRenderPipelineDesc::<P> {
                 label: label.as_deref(),
                 object: object.as_ref(),
                 mesh: &mesh,
                 fragment: fragment.as_ref(),
-                colors: fields.colors,
-                depth_pixel_format: fields.depth_pixel_format,
-                stencil_pixel_format: fields.stencil_pixel_format,
-                raster_sample_count: fields.raster_sample_count,
-                alpha_to_coverage: fields.alpha_to_coverage,
-                alpha_to_one: fields.alpha_to_one,
-                rasterization_enabled: fields.rasterization_enabled,
-                max_total_threads_per_object_threadgroup: fields
-                    .max_total_threads_per_object_threadgroup,
-                max_total_threads_per_mesh_threadgroup: fields
-                    .max_total_threads_per_mesh_threadgroup,
-                max_total_threadgroups_per_mesh_grid: fields.max_total_threadgroups_per_mesh_grid,
-                object_threadgroup_size_is_multiple_of_execution_width: fields
-                    .object_threadgroup_size_is_multiple_of_execution_width,
-                mesh_threadgroup_size_is_multiple_of_execution_width: fields
-                    .mesh_threadgroup_size_is_multiple_of_execution_width,
-                payload_memory_length: fields.payload_memory_length,
-                max_vertex_amplification_count: fields.max_vertex_amplification_count,
-                required_threads_per_object_threadgroup: fields
-                    .required_threads_per_object_threadgroup,
-                required_threads_per_mesh_threadgroup: fields.required_threads_per_mesh_threadgroup,
-                support_indirect_command_buffers: fields.support_indirect_command_buffers,
                 object_linked,
                 mesh_linked,
                 fragment_linked,
+                fields,
             };
-            // A nil state or an `NSError` refuses; a refusal Metal answers with none dies at the
-            // send, inside the caller's refusal scope.
-            Ok(match device.new_mesh_render_pipeline_state_full(&desc) {
-                Ok(Some(pipeline)) => {
-                    let mut reflection = render_reflection::<P>(&pipeline, seqno, obj_id);
-                    reflection.kind = RGFX_PIPELINE_KIND_MESH;
-                    let mesh = mesh_reflection::<P>(&pipeline);
-                    let mut made = CompiledPipeline::made(
-                        obj_id,
-                        ObjHandle::RenderPipeline(pipeline),
-                        reflection,
-                    );
-                    made.mesh = Some(mesh);
-                    made
-                }
-                Ok(None) => refused("the platform answered nil".to_owned()),
-                Err(e) => refused(format!("the platform answered an error: {}", e.description)),
-            })
+            let pipeline = state_made(device.new_mesh_render_pipeline_state_full(&desc))?;
+            let mut reflection = render_reflection::<P>(&pipeline, seqno, obj_id);
+            reflection.kind = RGFX_PIPELINE_KIND_MESH;
+            let mesh = mesh_reflection::<P>(&pipeline);
+            let handle = ObjHandle::RenderPipeline(pipeline);
+            let mut made = CompiledPipeline::made(obj_id, handle, reflection);
+            made.mesh = Some(mesh);
+            Ok(made)
         }
         PipelineShape::Compute {
-            library,
-            name,
-            constants,
+            kernel,
             linked,
             libraries,
             fields,
         } => {
-            let Some(library) = library.resolve() else {
-                return Ok(refused(no_library("kernel")));
-            };
-            let Some(function) = stage_function::<P>(&library, &name, &constants)? else {
-                return Ok(refused(no_function("kernel")));
-            };
-            let linked = match linked_functions::<P>(linked)? {
-                Ok(linked) => linked,
-                Err(reason) => return Ok(refused(reason)),
-            };
+            let function = function("kernel", kernel)?;
+            let linked = linked_functions::<P>(linked)?;
             let desc = FullComputePipelineDesc::<P> {
                 label: None,
                 function: &function,
-                threadgroup_size_is_multiple_of_execution_width: fields
-                    .threadgroup_size_is_multiple_of_execution_width,
-                max_total_threads_per_threadgroup: fields.max_total_threads_per_threadgroup,
-                max_call_stack_depth: fields.max_call_stack_depth,
-                support_indirect_command_buffers: fields.support_indirect_command_buffers,
-                stage_input: fields.stage_input,
                 linked,
                 libraries,
-                open_cl_mode: fields.open_cl_mode,
+                fields,
             };
-            Ok(match device.new_compute_pipeline_state_full(&desc) {
-                Ok(Some(pipeline)) => {
-                    let reflection = compute_reflection::<P>(&pipeline, seqno, obj_id);
-                    CompiledPipeline::made(obj_id, ObjHandle::ComputePipeline(pipeline), reflection)
-                }
-                Ok(None) => refused("the platform answered nil".to_owned()),
-                Err(e) => refused(format!("the platform answered an error: {}", e.description)),
-            })
+            let pipeline = state_made(device.new_compute_pipeline_state_full(&desc))?;
+            let reflection = compute_reflection::<P>(&pipeline, seqno, obj_id);
+            let handle = ObjHandle::ComputePipeline(pipeline);
+            Ok(CompiledPipeline::made(obj_id, handle, reflection))
         }
     }
 }
 
-/// The small chunks of the texture resource ids, by index, that a grant of type `type`
-/// (`RESOURCE_ID_CHUNK` or `RESOURCE_ID_SMALL_CHUNK`) of chunk `chunk` gives its context: chunk
-/// `k` of [`RGFX_RESOURCE_ID_CHUNK`] ids is small chunks `4k` to `4k + 3`, small chunk `k` is
-/// itself; `None` for a chunk past the pool.
-fn small_chunks(r#type: u32, chunk: u32) -> Option<std::ops::Range<usize>> {
-    let per = if r#type == RGFX_CMD_RESOURCE_ID_SMALL_CHUNK {
-        1
-    } else {
-        (RGFX_RESOURCE_ID_CHUNK / RGFX_RESOURCE_ID_SMALL_CHUNK) as usize
-    };
-    let first = (chunk as usize).checked_mul(per)?;
-    let end = first.checked_add(per)?;
-    (end <= RGFX_RESOURCE_ID_SMALL_CHUNKS as usize).then_some(first..end)
+/// The state a creator made, or why it made none: nil, or its `NSError`. A refusal Metal answers
+/// with neither dies at the send, inside the refusal scope of [`compile_pipeline`]'s caller.
+fn state_made<T>(made: Result<Option<T>, NsErrorText>) -> Result<T, String> {
+    match made {
+        Ok(Some(state)) => Ok(state),
+        Ok(None) => Err("the platform answered nil".to_owned()),
+        Err(e) => Err(format!("the platform answered an error: {}", e.description)),
+    }
 }
 
 /// The reply a pipeline create refused at its op owes: a refusal, keyed to the create by its
@@ -8230,39 +7570,35 @@ fn refused_reflection(obj_id: u64, seqno: u64, kind: u32) -> RgfxPipelineReflect
 
 /// A `PIPELINE_REFLECTION` message header for a create at `seqno`.
 fn reflection_header(seqno: u64) -> RgfxMsgHeader {
-    RgfxMsgHeader {
-        r#type: RGFX_EVT_PIPELINE_REFLECTION,
-        size: size_of::<RgfxPipelineReflection>() as u32,
+    RgfxMsgHeader::of(
+        RGFX_EVT_PIPELINE_REFLECTION,
+        size_of::<RgfxPipelineReflection>(),
         seqno,
-    }
+    )
 }
 
-/// A UTF-8 string at `[offset, offset + len)` of `message`, or `None` when the
-/// span lies outside the message or is not UTF-8.
-/// The `count` [`RgfxFunctionConstant`]s at byte `offset` of `message`, or `None`
-/// where the message does not cover them.
-fn constants_tail(message: &[u8], offset: u32, count: u32) -> Option<Vec<FunctionConstant>> {
-    let size = size_of::<RgfxFunctionConstant>();
-    let start = offset as usize;
-    let end = start.checked_add((count as usize).checked_mul(size)?)?;
-    let bytes = message.get(start..end)?;
-    Some(
-        bytes
-            .chunks_exact(size)
-            .filter_map(|b| RgfxFunctionConstant::read_from_bytes(b).ok())
-            .map(|c| FunctionConstant {
-                index: c.index,
-                data_type: c.data_type,
-                value: c.value,
-            })
-            .collect(),
-    )
+/// The `count` [`RgfxFunctionConstant`]s at byte `offset` of `message`, which it is to cover
+/// ([`records_tail`]).
+fn constants_tail(
+    message: &[u8],
+    offset: u32,
+    count: u32,
+) -> Result<Vec<FunctionConstant>, DecodeError> {
+    let constants = records_tail::<RgfxFunctionConstant>(message, offset, count)?;
+    Ok(constants
+        .into_iter()
+        .map(|c| FunctionConstant {
+            index: c.index,
+            data_type: c.data_type,
+            value: c.value,
+        })
+        .collect())
 }
 
 /// A pipeline stage's function `name` of `library`, or one it links, made with its constant values
 /// `constants`, none among them too, as the guest made it: the guest's bundle refuses a pipeline
 /// of a function made by name that declares constants, a stage's in Metal's words (`RgfxFunction`'s
-/// `rgfxUnspecialisedError`) and a linked one's in the same form, so each function it names was
+/// `rgfxUnspecialised`) and a linked one's in the same form, so each function it names was
 /// made with constant values or by a descriptor, or declares none. Made with none, a function that declares constants reads them
 /// as undefined, and one that declares none is the function its name makes, at the same cost:
 /// Metal's `newFunctionWithName:constantValues:error:` makes both with values that set nothing,
@@ -8273,8 +7609,8 @@ fn stage_function<P: Platform>(
     library: &P::Library,
     name: &str,
     constants: &[FunctionConstant],
-) -> RaiseResult<Option<P::Function>> {
-    library.new_function_with_constants(OnFault::Return, name, constants)
+) -> Option<P::Function> {
+    library.new_function_with_constants(name, constants)
 }
 
 /// The function `name` of `library`, specialised by `constants` when there are any.
@@ -8282,11 +7618,11 @@ fn specialised<P: Platform>(
     library: &P::Library,
     name: &str,
     constants: &[FunctionConstant],
-) -> RaiseResult<Option<P::Function>> {
+) -> Option<P::Function> {
     if constants.is_empty() {
-        library.new_function(OnFault::Return, name)
+        library.new_function(name)
     } else {
-        library.new_function_with_constants(OnFault::Return, name, constants)
+        library.new_function_with_constants(name, constants)
     }
 }
 
@@ -8297,27 +7633,26 @@ fn specialised<P: Platform>(
 /// by its place among the stage's, from 0, and not by its name, the guest's.
 fn linked_functions<P: Platform>(
     refs: Vec<LinkedRef<P>>,
-) -> RaiseResult<Result<LinkedFunctionsDesc<P>, String>> {
+) -> Result<LinkedFunctionsDesc<P>, String> {
     let mut out = LinkedFunctionsDesc::<P>::default();
     for (at, r) in refs.into_iter().enumerate() {
         let Some(library) = r.library.resolve() else {
-            return Ok(Err(format!("linked function {at}'s library was refused")));
+            return Err(format!("linked function {at}'s library was refused"));
         };
         let function = if r.options == 0 && r.specialized_name.is_none() {
-            stage_function::<P>(&library, &r.name, &r.constants)?
+            stage_function::<P>(&library, &r.name, &r.constants)
         } else {
             library.new_function_with_options(
-                OnFault::Return,
                 &r.name,
                 &r.constants,
                 r.options,
                 r.specialized_name.as_deref(),
-            )?
+            )
         };
         let Some(function) = function else {
-            return Ok(Err(format!(
+            return Err(format!(
                 "the library made no linked function {at} of its constants and options"
-            )));
+            ));
         };
         match r.list {
             LinkedList::Functions => out.functions.push(function),
@@ -8329,30 +7664,45 @@ fn linked_functions<P: Platform>(
             },
         }
     }
-    Ok(Ok(out))
+    Ok(out)
 }
 
-/// `count` wire records of `T` at `offset` from the message start: `None` where the message does
-/// not hold them all.
-fn records_tail<T: FromBytes + KnownLayout + Immutable>(
+/// The span of `message` of `count` records of `size` bytes at byte `offset`, or
+/// [`DecodeError::Malformed`] where it lies outside the message.
+fn tail(message: &[u8], offset: u32, count: u32, size: usize) -> Result<&[u8], DecodeError> {
+    let start = offset as usize;
+    (count as usize)
+        .checked_mul(size)
+        .and_then(|len| message.get(start..start.checked_add(len)?))
+        .ok_or(DecodeError::Malformed)
+}
+
+/// `count` wire records of `T` at `offset` from the message start: [`DecodeError::Malformed`]
+/// where the message does not hold them all.
+fn records_tail<T: FromBytes>(
     message: &[u8],
     offset: u32,
     count: u32,
-) -> Option<Vec<T>> {
+) -> Result<Vec<T>, DecodeError> {
     let size = size_of::<T>();
-    let start = offset as usize;
-    let end = start.checked_add((count as usize).checked_mul(size)?)?;
-    message
-        .get(start..end)?
+    tail(message, offset, count, size)?
         .chunks_exact(size)
-        .map(|b| T::read_from_bytes(b).ok())
+        .map(|b| T::read_from_bytes(b).map_err(|_| DecodeError::Malformed))
         .collect()
 }
 
-fn str_tail(message: &[u8], offset: u32, len: u32) -> Option<&str> {
-    let start = offset as usize;
-    let end = start.checked_add(len as usize)?;
-    std::str::from_utf8(message.get(start..end)?).ok()
+/// A UTF-8 string at `[offset, offset + len)` of `message`: [`DecodeError::Malformed`] where the
+/// span lies outside the message or is not UTF-8.
+fn str_tail(message: &[u8], offset: u32, len: u32) -> Result<&str, DecodeError> {
+    std::str::from_utf8(tail(message, offset, len, 1)?).map_err(|_| DecodeError::Malformed)
+}
+
+/// [`str_tail`]'s string, owned, or `None` for one of no length, which the guest did not set.
+fn set_str_tail(message: &[u8], offset: u32, len: u32) -> Result<Option<String>, DecodeError> {
+    if len == 0 {
+        return Ok(None);
+    }
+    Ok(Some(str_tail(message, offset, len)?.to_owned()))
 }
 
 /// The reflection reply for a made render pipeline: the state's own queries (the
@@ -8373,7 +7723,7 @@ fn render_reflection<P: Platform>(
         header: reflection_header(seqno),
         obj_id,
         gpu_resource_id: pipeline.gpu_resource_id(),
-        unique_identifier: pipeline.guest_unique_identifier(),
+        unique_identifier: pipeline.unique_identifier(),
         max_total_threads_per_threadgroup: pipeline.max_total_threads_per_threadgroup(),
         static_threadgroup_memory_length: 0,
         thread_execution_width: 0,
@@ -8420,7 +7770,7 @@ fn compute_reflection<P: Platform>(
         header: reflection_header(seqno),
         obj_id,
         gpu_resource_id: pipeline.gpu_resource_id(),
-        unique_identifier: pipeline.guest_unique_identifier(),
+        unique_identifier: pipeline.unique_identifier(),
         max_total_threads_per_threadgroup: pipeline.max_total_threads_per_threadgroup(),
         static_threadgroup_memory_length: pipeline.static_threadgroup_memory_length(),
         thread_execution_width: pipeline.thread_execution_width() as u32,
@@ -8483,10 +7833,12 @@ impl<P: Platform> Closed<P> {
                 managed,
                 handle,
                 shown_view,
+                own_block,
                 ..
             } = r.into_entry();
             drop_refused(id, handle);
             drop_refused(id, shown_view);
+            drop(own_block);
             if let Some(copy) = managed {
                 copies.push((id, copy));
             }
@@ -8498,7 +7850,7 @@ impl<P: Platform> Closed<P> {
             && let Err(refusal) = refusals::refusing(move || drop(views))
         {
             log::warn!(
-                target: "reims_vgpu::graphics", kind:% = refusal;
+                kind:% = refusal;
                 "context {context}'s pages blocks' views were let go of at its close, and a \
                  release was refused: {refusal}"
             );
@@ -8516,10 +7868,31 @@ pub(crate) fn drop_refused<T>(id: u64, value: T) {
     }
 }
 
+/// The hand-over of what a display held of a released block to the let-go worker
+/// ([`GraphicsDecoder::let_go_after`]): the display's texture over the block and its view of it,
+/// let go of in a refusal scope on the worker's thread for the block, behind the jobs handed over
+/// for the block before it, and then the answer of the release, which waits for them
+/// (`GraphicsControl::release_block`). The worker holds no bound: a hand-over waits for nothing,
+/// so a completed handler may make it.
+pub(crate) struct LetGoAfter(Arc<worker::Worker>);
+
+impl LetGoAfter {
+    /// Lets go of `value` under the key of the block at `block`, then runs `then`.
+    pub(crate) fn submit<T: Send + 'static>(&self, block: u64, value: T, then: DrainAnswer) {
+        self.0.submit(
+            block,
+            Box::new(move || {
+                drop_refused(block, value);
+                then();
+            }),
+        );
+    }
+}
+
 /// Logs the refused release of object `id` ([`drop_refused`]).
 fn refused_release(id: u64, refusal: &refusals::Refusal) {
     log::warn!(
-        target: "reims_vgpu::graphics", kind:% = refusal;
+        kind:% = refusal;
         "object {id:#x} was let go of, and its release was refused: {refusal}"
     );
 }
@@ -8557,27 +7930,29 @@ pub(crate) fn refused_raise(refusal: &refusals::Refusal) -> Raise {
 /// buffer takes no counted reference of its own ([`Handle::clone_ref`], an atomic
 /// add and its release) to name an object.
 macro_rules! resolvers {
-    ($( ($req:ident, $get:ident, $variant:ident, $assoc:ident, $what:literal) ),* $(,)?) => {
-        // The whole object-resolution API: some resolvers are for ops the first slice does not
-        // emit yet, so they are not reached but are kept whole (project rule "Unread is not dead").
-        #[allow(dead_code)]
+    (
+        require { $( ($req:ident, $req_kind:ident, $req_assoc:ident, $req_what:literal), )* }
+        get { $( ($get:ident, $get_kind:ident, $get_assoc:ident, $get_what:literal), )* }
+    ) => {
         impl<P: Platform> GraphicsDecoder<P> {
             $(
-                #[doc = concat!("The ", $what, " `id` names; an exec fault when `id` is 0 or names no ", $what, ".")]
-                pub(crate) fn $req(&self, id: u64) -> RaiseResult<&P::$assoc> {
+                #[doc = concat!("The ", $req_what, " `id` names; an exec fault when `id` is 0 or names no ", $req_what, ".")]
+                pub(crate) fn $req(&self, id: u64) -> RaiseResult<&P::$req_assoc> {
                     match self.named(id) {
-                        Some(ObjHandle::$variant(h)) => Ok(h),
+                        Some(ObjHandle::$req_kind(h)) => Ok(h),
                         Some(ObjHandle::Refused(r)) => Err(self.refused_named(r, id)),
                         _ => Err(bad_reference()),
                     }
                 }
-                #[doc = concat!("The ", $what, " `id` names, `None` for 0; an exec fault when a non-zero `id` names no ", $what, ".")]
-                pub(crate) fn $get(&self, id: u64) -> RaiseResult<Option<&P::$assoc>> {
+            )*
+            $(
+                #[doc = concat!("The ", $get_what, " `id` names, `None` for 0; an exec fault when a non-zero `id` names no ", $get_what, ".")]
+                pub(crate) fn $get(&self, id: u64) -> RaiseResult<Option<&P::$get_assoc>> {
                     if id == 0 {
                         return Ok(None);
                     }
                     match self.named(id) {
-                        Some(ObjHandle::$variant(h)) => Ok(Some(h)),
+                        Some(ObjHandle::$get_kind(h)) => Ok(Some(h)),
                         Some(ObjHandle::Refused(r)) => Err(self.refused_named(r, id)),
                         _ => Err(bad_reference()),
                     }
@@ -8588,29 +7963,30 @@ macro_rules! resolvers {
 }
 
 impl<P: Platform> GraphicsDecoder<P> {
-    /// The texture `id` names; an exec fault when `id` is 0 or names no texture. A texture over
-    /// a plane of a laid-out device cache, or over its wide home, is noted among the uses of the
-    /// encoder being walked ([`Self::note_laid`]), and a view of a shape's image that the use
-    /// may write among the shapes the walk saw written ([`Self::note_shape`]).
+    /// The texture `id` names; an exec fault when `id` is 0 or names no texture. A view
+    /// of a shape's image that the use may write is noted among the shapes the walk saw written
+    /// ([`Self::note_shape`]).
     pub(crate) fn require_texture(&self, id: u64) -> RaiseResult<&P::Texture> {
+        let (entry, texture) = self.texture_entry(id)?;
+        if let Some(used) = &entry.shape {
+            self.note_shape(used, false);
+        }
+        Ok(texture)
+    }
+
+    /// The entry of the texture `id` names, and the texture, noted as [`Self::require_texture`]
+    /// notes it but for its shape; an exec fault when `id` is 0 or names no texture.
+    fn texture_entry(&self, id: u64) -> RaiseResult<(&Entry<P>, &P::Texture)> {
         match self.entry(id) {
             Some(
                 entry @ Entry {
                     handle: ObjHandle::Texture(h),
-                    laid_use,
-                    shape,
                     ..
                 },
             ) => {
-                if let Some(used) = laid_use {
-                    self.note_laid(*used, false);
-                }
-                if let Some(used) = shape {
-                    self.note_shape(used, false);
-                }
                 self.note_over_cache(entry);
                 self.note_unshaped(entry, false);
-                Ok(h)
+                Ok((entry, h))
             }
             Some(Entry {
                 handle: ObjHandle::Refused(r),
@@ -8629,45 +8005,23 @@ impl<P: Platform> GraphicsDecoder<P> {
         self.require_texture(id).map(Some)
     }
 
-    /// The texture `id` names, `None` for 0, bound at slot `index` of `stage`'s textures in the
+    /// The texture `id` names, `None` for 0, bound at `slot`, a stage's texture slot, in the
     /// encoder being walked: noted as [`Self::require_texture`] notes it, but a view of a shape's
     /// image is noted written only once a pipeline whose function may write the slot is bound
     /// with it ([`Self::note_slot_shape`]).
     pub(crate) fn slot_texture(
         &self,
-        (stage, index): (refused::Stage, u64),
+        slot: (refused::Stage, u64),
         id: u64,
     ) -> RaiseResult<Option<&P::Texture>> {
         if id == 0 {
-            self.note_slot_shape((stage, index), None);
+            self.note_slot_shape(slot, None);
             return Ok(None);
         }
-        match self.entry(id) {
-            Some(
-                entry @ Entry {
-                    handle: ObjHandle::Texture(h),
-                    laid_use,
-                    shape,
-                    ..
-                },
-            ) => {
-                if let Some(used) = laid_use {
-                    self.note_laid(*used, false);
-                }
-                self.note_slot_shape((stage, index), shape.as_ref());
-                self.note_over_cache(entry);
-                self.note_unshaped(entry, false);
-                Ok(Some(h))
-            }
-            Some(Entry {
-                handle: ObjHandle::Refused(r),
-                ..
-            }) => {
-                self.note_slot_shape((stage, index), None);
-                Err(self.refused_named(r, id))
-            }
-            _ => Err(bad_reference()),
-        }
+        let named = self.texture_entry(id);
+        let shape = (named.as_ref().ok()).and_then(|(entry, _)| entry.shape.as_ref());
+        self.note_slot_shape(slot, shape);
+        named.map(|(_, texture)| Some(texture))
     }
 
     /// The compute encoder being walked, or the render encoder where `render`, set the pipeline
@@ -8682,10 +8036,16 @@ impl<P: Platform> GraphicsDecoder<P> {
     }
 
     /// The encoder being walked bound the pipeline `id` (0 for none, or one whose create the host
-    /// refused): each view of a shape's image bound at a slot that it may write is noted written
-    /// from now ([`Self::note_slot_shape`]).
+    /// refused): each no-copy buffer bound at a slot notes that it was bound with it
+    /// ([`Self::note_slot_address`]), and each view of a shape's image bound at a slot that it may
+    /// write is noted written from now ([`Self::note_slot_shape`]).
     pub(crate) fn pipeline_bound(&self, id: u64) {
         self.slot_pipeline.set(id);
+        if id != 0 {
+            for (stage, index, handed) in self.slot_addresses.borrow().iter() {
+                self.note_bound((*stage, *index), handed);
+            }
+        }
         if id == 0 || self.slot_shapes.borrow().is_empty() {
             return;
         }
@@ -8727,7 +8087,82 @@ impl<P: Platform> GraphicsDecoder<P> {
         Some(pipeline.texture_slot_writes(function, index))
     }
 
-    /// In the per-shape form, the use `used` of a view of a shape's image (`None` for any other
+    /// The no-copy buffer of `handed`, at slot `index` of `stage`'s buffers, was bound with the
+    /// pipeline the encoder being walked has bound, if one is: noted, for a save to ask whether
+    /// its function may have kept the address ([`escape::Handed::bound`]), and taken as kept where
+    /// the pipeline does not resolve.
+    fn note_bound(&self, (stage, index): (refused::Stage, u64), handed: &escape::Handed) {
+        let pipeline = self.slot_pipeline.get();
+        if pipeline == 0 {
+            return;
+        }
+        let entry = self.entry(pipeline);
+        let bound = entry.and_then(|entry| Some((&entry.handle, entry.record.as_ref()?)));
+        match bound {
+            Some((ObjHandle::ComputePipeline(state), record)) => {
+                handed.bound((stage, index), (pipeline, record.number()), || {
+                    Arc::new(KernelKeeper(state.clone_ref(), Arc::clone(record)))
+                });
+            }
+            Some((ObjHandle::RenderPipeline(state), record)) => {
+                handed.bound((stage, index), (pipeline, record.number()), || {
+                    Arc::new(DrawKeeper(state.clone_ref(), Arc::clone(record)))
+                });
+            }
+            _ => handed.kept(escape::KeptAt {
+                stage,
+                index,
+                pipeline,
+                functions: Vec::new(),
+            }),
+        }
+    }
+
+    /// `buffer`, of `escape` where it is a no-copy one (`None` for nil), is bound at slot `index` of
+    /// `stage`'s buffers in the encoder being walked, in place of what the slot held. Its address
+    /// is held from then on where a function that runs with it keeps it: the pipeline bound, and
+    /// each bound later while the slot has it, is noted ([`Self::note_bound`]), and a command of an
+    /// indirect command buffer that runs with the slots as they are is taken to keep it
+    /// ([`Self::slots_inherited`]). Where no save is asked for (no records are kept), or the
+    /// platform gives the buffer's memory back at its address, nothing asks: it is taken as held.
+    #[inline]
+    fn note_slot_address(
+        &self,
+        (stage, index): (refused::Stage, u64),
+        bound: Option<(&escape::Escape, &P::Buffer)>,
+    ) {
+        if !self.slot_addresses.borrow().is_empty() {
+            (self.slot_addresses.borrow_mut()).retain(|(s, i, _)| (*s, *i) != (stage, index));
+        }
+        let Some((escape, buffer)) = bound else {
+            return;
+        };
+        let Some(handed) = escape.handed_at(stage) else {
+            return;
+        };
+        if !self.records() || buffer.import_capture().is_some() {
+            escape.hand(escape::handed_to(stage));
+            return;
+        }
+        self.note_bound((stage, index), &handed);
+        (self.slot_addresses.borrow_mut()).push((stage, index, handed));
+    }
+
+    /// The encoder being walked runs commands of an indirect command buffer, which may take its
+    /// slots' buffers with pipelines of their own: each no-copy buffer bound is noted kept
+    /// ([`Self::note_slot_address`]).
+    pub(crate) fn slots_inherited(&self) {
+        for (stage, index, handed) in self.slot_addresses.borrow_mut().drain(..) {
+            handed.kept(escape::KeptAt {
+                stage,
+                index,
+                pipeline: 0,
+                functions: Vec::new(),
+            });
+        }
+    }
+
+    /// The use `used` of a view of a shape's image (`None` for any other
     /// texture, or nil) is bound at slot `index` of `stage`'s textures in the encoder being
     /// walked, in place of what the slot held. A shader writes a texture where the slot's access
     /// in its function's interface is write or read-write, not where it is read or sample, so
@@ -8760,9 +8195,6 @@ impl<P: Platform> GraphicsDecoder<P> {
         let Some(used) = used.filter(|u| u.writes) else {
             return;
         };
-        if !self.surface_caches.shaped() {
-            return;
-        }
         match self.slot_access((stage, index)) {
             Some(Some(false)) | None => {
                 (self.slot_shapes.borrow_mut()).push((stage, index, used.clone_ref()));
@@ -8777,6 +8209,7 @@ impl<P: Platform> GraphicsDecoder<P> {
     fn slots_end(&self) {
         use reims_vgpu_vulkan::core::num::ToU64 as _;
         self.slot_pipeline.set(0);
+        self.slot_addresses.borrow_mut().clear();
         let bound = std::mem::take(&mut *self.slot_shapes.borrow_mut());
         if !bound.is_empty() {
             let reads = bound.len().to_u64();
@@ -8785,28 +8218,16 @@ impl<P: Platform> GraphicsDecoder<P> {
     }
 
     /// The texture `id` names is a blit's destination or a render pass's attachment: noted as
-    /// written, whatever its usage ([`Self::note_laid`], [`Self::note_shape`]). Nothing for 0.
+    /// written, whatever its usage ([`Self::note_shape`]). Nothing for 0.
     pub(crate) fn texture_written(&self, id: u64) {
         let Some(entry) = self.entry(id) else {
             return;
         };
-        if let Some(used) = entry.laid_use {
-            self.note_laid(used, true);
-        }
         if let Some(used) = &entry.shape {
             self.note_shape(used, true);
         }
         self.note_over_cache(entry);
         self.note_unshaped(entry, true);
-    }
-
-    /// The video plane image the texture `id` names is a view of, where it is one (its shape a
-    /// plane shape of a video cache's surface, [`surface_cache::shapes::ShapeUse::video_plane`]):
-    /// the block of its cache and its plane, which the rt platform's boot diagnostics count the
-    /// render passes of. `None` for 0 and any other texture.
-    pub(crate) fn video_plane(&self, id: u64) -> Option<(u64, u64)> {
-        let used = self.entry(id)?.shape.as_ref()?;
-        Some((used.block, used.video_plane?))
     }
 
     /// The buffer `id` names; an exec fault when `id` is 0 or names no buffer. One over a device
@@ -8871,6 +8292,17 @@ impl<P: Platform> GraphicsDecoder<P> {
         self.failed.set(self.failed.get().max(failure));
     }
 
+    /// The platform's answer, `encoded`, to a blit or compute command of the guest's: its command
+    /// buffer fails with Metal's internal error where the platform dropped the command for a
+    /// reason of its own ([`Encoded::dropped`]), so an app that waits for the buffer does not take
+    /// what the command was to write for written. The ops after it run. The platform's own refusal
+    /// for want of memory stands over it.
+    pub(crate) fn sent(&self, encoded: Encoded) {
+        if encoded.dropped() {
+            self.fail(Failure::Internal);
+        }
+    }
+
     /// Notes that the command buffer being walked named an object whose posted create the host
     /// refused for `cause` ([`Self::told`]): its completion tells the guest so, with Metal's
     /// out-of-memory error where any such object's cause was memory, else with its
@@ -8900,6 +8332,40 @@ impl<P: Platform> GraphicsDecoder<P> {
         self.require_buffer(id).map(Some)
     }
 
+    /// The buffer `id` names, as [`Self::get_buffer`] answers it, bound at slot `index` of
+    /// `stage`'s buffers in the encoder being walked ([`Self::note_slot_address`]).
+    pub(crate) fn slot_buffer(
+        &self,
+        (stage, index): (refused::Stage, u64),
+        id: u64,
+    ) -> RaiseResult<Option<&P::Buffer>> {
+        if id == 0 {
+            self.note_slot_address((stage, index), None);
+            return Ok(None);
+        }
+        let (entry, buffer) = self.buffer_entry(id)?;
+        self.note_slot_address((stage, index), entry.escape.as_ref().map(|e| (e, buffer)));
+        self.note_over_cache(entry);
+        self.cache_memory(id, entry, buffer)?;
+        Ok(Some(buffer))
+    }
+
+    /// The buffer `id` names, as [`Self::get_buffer`] answers it, encoded into an indirect command
+    /// buffer, whose memory holds its address from then on: a no-copy buffer keeps that it was, for
+    /// a refused snapshot's census ([`escape::Escape::hand`]).
+    pub(crate) fn icb_buffer(&self, id: u64) -> RaiseResult<Option<&P::Buffer>> {
+        if id == 0 {
+            return Ok(None);
+        }
+        let (entry, buffer) = self.buffer_entry(id)?;
+        if let Some(escape) = &entry.escape {
+            escape.hand(escape::HandedTo::Icb);
+        }
+        self.note_over_cache(entry);
+        self.cache_memory(id, entry, buffer)?;
+        Ok(Some(buffer))
+    }
+
     /// An object the command buffer being walked names, `entry`, lies over a device cache's
     /// buffer itself ([`Entry::over_cache`]): its block is noted, once, and the buffer's finish
     /// makes the cache's record of its written bytes whole where the buffer may write the block
@@ -8915,28 +8381,22 @@ impl<P: Platform> GraphicsDecoder<P> {
         }
     }
 
-    /// In the per-shape form, notes the use `used` of a view of a shape's image by the encoder
+    /// Notes the use `used` of a view of a shape's image by the encoder
     /// being walked where it may write the shape: `written` (a blit's destination, a render
     /// pass's attachment, a slot a pipeline bound with it may write) or, outside a blit encoder,
     /// where the texture's usage lets a shader write it and nothing says more, counted
     /// ([`ShapeCounts::usage_writes`]). The shape is held, once, until the command buffer's
     /// finish marks it dirty ([`surface_cache::Caches::finish`]), and noted among the encoder's,
-    /// last ([`Self::reconcile_shapes`]). In the default form the use's shape is the shadow's,
-    /// which holds no image: nothing is noted.
+    /// last ([`Self::reconcile_shapes`]).
     ///
     /// [`ShapeCounts::usage_writes`]: surface_cache::shapes::ShapeCounts::usage_writes
     fn note_shape(&self, used: &surface_cache::shapes::ShapeUse, written: bool) {
         self.note_named(used);
-        if !(written || (used.writes && !self.laid_blit.get())) || !self.surface_caches.shaped() {
+        if !(written || (used.writes && !self.in_blit.get())) {
             return;
         }
         if !written {
             self.surface_caches.count_shapes(|c| c.usage_writes += 1);
-        }
-        // The rt platform's boot diagnostics count the write against the other formats live
-        // over the texture's plane.
-        if let Some(token) = &used.diag {
-            reims_vgpu_vulkan::rt_platform::diag::shape_written(token);
         }
         let id = used.reference.id();
         let mut noted = self.shapes_written.borrow_mut();
@@ -8955,7 +8415,7 @@ impl<P: Platform> GraphicsDecoder<P> {
         }
     }
 
-    /// In the per-shape form, notes the use of a texture over a device cache's buffer itself,
+    /// Notes the use of a texture over a device cache's buffer itself,
     /// `entry` ([`Entry::unshaped`]), by the encoder being walked where it may write the buffer:
     /// `written` (a blit's destination, a render pass's attachment) or, outside a blit encoder,
     /// where the texture's usage lets a shader write it. Its bytes are noted once, for the
@@ -8964,69 +8424,59 @@ impl<P: Platform> GraphicsDecoder<P> {
         let Some(u) = &entry.unshaped else {
             return;
         };
-        if !(written || (u.writes && !self.laid_blit.get())) {
+        if !(written || (u.writes && !self.in_blit.get())) {
             return;
         }
-        let noted = (u.block, u.span.clone());
+        // A blit into RGB10A8_2P_XR10 copies only the colour words. A render pass
+        // writes both planes (read from code, `surface_shapes`' module doc). Shapes
+        // between them must see no write.
+        let alpha = u.alpha.as_ref().filter(|_| !self.in_blit.get());
         let mut encoder = self.encoder_unshaped.borrow_mut();
-        if !encoder.contains(&noted) {
-            encoder.push(noted);
+        for span in std::iter::once(&u.span).chain(alpha) {
+            let noted = (u.block, span.clone());
+            if !encoder.contains(&noted) {
+                encoder.push(noted);
+            }
         }
     }
 
-    /// In the per-shape form, notes that the command buffer being walked named a view of the
+    /// Notes that the command buffer being walked named a view of the
     /// shape of `used`, once ([`Self::shapes_named`]).
     fn note_named(&self, used: &surface_cache::shapes::ShapeUse) {
-        if !self.surface_caches.shaped() {
-            return;
-        }
         let named = (used.block, used.reference.id());
         let mut noted = self.shapes_named.borrow_mut();
         if !noted.contains(&named) {
             noted.push(named);
         }
     }
-
-    /// Notes the use `used` of a texture over a plane of a laid-out device cache or its wide home
-    /// by the encoder being walked, written where `written` (a blit's destination, a render
-    /// pass's attachment) or, outside a blit encoder, where its usage lets a shader write it: at
-    /// the encoder's end the side written is copied into the other ([`Self::reconcile_laid`]). A
-    /// blit's source is no write: counted as one, its stale side was copied over the other's
-    /// write (oracle_surftex `alias.narrow-clear.wide.fence` on RADV, its surface left without
-    /// the clear).
-    fn note_laid(&self, mut used: LaidUse, written: bool) {
-        if !self.surface_caches.any_home() {
-            return;
-        }
-        used.writes = written || (used.writes && !self.laid_blit.get());
-        self.laid_uses.borrow_mut().push(used);
-    }
 }
 
 resolvers! {
-    (require_sampler, get_sampler, Sampler, SamplerState, "sampler"),
-    (require_depth_stencil, get_depth_stencil, DepthStencil, DepthStencilState, "depth/stencil state"),
-    (require_render_pipeline, get_render_pipeline, RenderPipeline, RenderPipeline, "render pipeline"),
-    (require_compute_pipeline, get_compute_pipeline, ComputePipeline, ComputePipeline, "compute pipeline"),
-    (require_fence, get_fence, Fence, Fence, "fence"),
-    (require_event, get_event, Event, Event, "event"),
-    (require_heap, get_heap, Heap, Heap, "heap"),
-    (require_library, get_library, Library, Library, "library"),
-    (require_indirect_command_buffer, get_indirect_command_buffer, Icb, Icb, "indirect command buffer"),
-    (require_rate_map, get_rate_map, RateMap, RateMap, "rasterization rate map"),
-    (require_function_table, get_function_table, FunctionTable, VisibleFunctionTable, "visible function table"),
-    (require_function_handle, get_function_handle, FunctionHandle, FunctionHandle, "function handle"),
+    require {
+        (require_fence, Fence, Fence, "fence"),
+        (require_indirect_command_buffer, Icb, Icb, "indirect command buffer"),
+        (require_rate_map, RateMap, RateMap, "rasterization rate map"),
+    }
+    get {
+        (get_sampler, Sampler, SamplerState, "sampler"),
+        (get_depth_stencil, DepthStencil, DepthStencilState, "depth/stencil state"),
+        (get_render_pipeline, RenderPipeline, RenderPipeline, "render pipeline"),
+        (get_compute_pipeline, ComputePipeline, ComputePipeline, "compute pipeline"),
+        (get_heap, Heap, Heap, "heap"),
+        (get_function_table, FunctionTable, VisibleFunctionTable, "visible function table"),
+    }
 }
 
-/// The line of a heap create the platform answered nil for (a size of 0, memory the device
-/// cannot allocate, or an address its space cannot honour), which names what the guest asked
-/// for, as the refusal's own line names only its message.
-fn heap_refused(obj_id: u64, size: u64, heap_type: i32, options: u32, gpu_address: u64) {
-    log::warn!(
-        target: "reims_vgpu::graphics",
-        "heap {obj_id:#x} not made: the platform answered nil for {size:#x} bytes of type \
-         {heap_type}, options {options:#x}, at GPU address {gpu_address:#x}"
-    );
+/// The descriptor of a heap of `size` bytes, `heap_type` ([`host_heap_type`]) and the guest's
+/// `options`, at `pin` where the guest picked its address.
+fn heap_desc(size: u64, heap_type: i32, options: u32, pin: Option<u64>) -> HeapDesc {
+    HeapDesc {
+        size,
+        heap_type: host_heap_type(heap_type),
+        options: vec![OptionSet::ResourceOptions(options.into())],
+        pinned_gpu_address: pin,
+        pin_block: None,
+    }
 }
 
 /// Logs a `HEAP_CREATE` of a Shared heap refused unmade, where the Mac the device imitates for
@@ -9035,7 +8485,6 @@ fn heap_refused(obj_id: u64, size: u64, heap_type: i32, options: u32, gpu_addres
 #[inline(never)]
 fn shared_heap_refused(obj_id: u64, size: u64, heap_type: i32, options: u32) {
     log::warn!(
-        target: "reims_vgpu::graphics",
         "heap {obj_id:#x} not made: a Shared heap ({size:#x} bytes of type {heap_type}, options \
          {options:#x}), which an x86-64 guest's Mac makes none of: its Metal ends the process at \
          the heap's descriptor (\"Shared storage mode disallowed\"), and the platform is not asked"
@@ -9064,6 +8513,11 @@ const HEAP_TYPE_PLACEMENT: i64 = 1;
 /// short.
 fn read<T: FromBytes>(message: &[u8]) -> Option<T> {
     T::read_from_prefix(message).ok().map(|(t, _)| t)
+}
+
+/// The message struct at the start of `message`; malformed where it is too short.
+fn message_of<T: FromBytes>(message: &[u8]) -> Result<T, DecodeError> {
+    read(message).ok_or(DecodeError::Malformed)
 }
 
 /// The count of command buffers made and not completed a guest's queue holds, its
@@ -9109,7 +8563,7 @@ const LAST_ASKED_PIXEL_FORMAT: u64 = 2047;
 /// value it does not take ("pixelFormat (2000) is not a valid MTLPixelFormat"), and every texture
 /// creator and the state's creation at one it takes but describes none for ("MTLTextureDescriptor
 /// has invalid pixelFormat (630)"; measured on the M3 Max, which the Vulkan platform imitates as
-/// deaths at the op, `reims_vgpu_vulkan`'s `gpu::desc` and `gpu::states`). A Metal
+/// deaths at the op). A Metal
 /// assertion is no death of the library's, so on a Mac host no refusal scope takes it: the lane
 /// refuses such an op itself, before any platform call (docs/graphics-kext/design.md, "Guest
 /// input the host refuses"). The guest's bundle sends only formats it read from a real
@@ -9134,7 +8588,7 @@ pub(crate) fn described<P: Platform>(device: &P::Device, raw: u64) -> bool {
 /// The core texture descriptor values from a wire texture descriptor, with the
 /// guest-picked resource id pinned as the texture's resource index (the SPI the
 /// guest's argument buffers name it by), which the caller checked lies in its
-/// context's chunks. A 0 swizzle leaves Metal's identity swizzle.
+/// context's chunks.
 fn texture_desc(d: &RgfxTextureDescriptor, resource_id: u64) -> TextureDesc {
     TextureDesc {
         texture_type: d.texture_type.into(),
@@ -9147,16 +8601,7 @@ fn texture_desc(d: &RgfxTextureDescriptor, resource_id: u64) -> TextureDesc {
         array_length: d.array_length.into(),
         usage: d.usage.into(),
         resource_options: Some(d.options.into()),
-        // Four `MTLTextureSwizzle` channels packed one byte each, red lowest.
-        swizzle: (d.swizzle != 0).then(|| {
-            let [red, green, blue, alpha] = d.swizzle.to_le_bytes();
-            Swizzle {
-                red,
-                green,
-                blue,
-                alpha,
-            }
-        }),
+        swizzle: view::own_swizzle(d.swizzle),
         resource_index: Some((resource_id, true)),
         ..TextureDesc::default()
     }
@@ -9194,116 +8639,6 @@ fn texture_bytes(
     image.saturating_mul(slices)
 }
 
-/// The target of the lines of what textures over a buffer asked ([`note_asked_pitch`]).
-const ASKED_PITCH_TARGET: &str = "reims_vgpu::graphics::asked_pitch";
-
-/// What a texture over a buffer asked ([`note_asked_pitch`]): its creator, its pixel format,
-/// width, height and levels, its usage, its bytes per row and its offset's remainder of 256,
-/// where its record says them, the storage mode its descriptor asked and whether its buffer is a
-/// heap's, and what its buffer's bytes are ([`creator::Under`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct AskedPitch {
-    /// The creator: a [`creator::Form`]'s name, or `linear` (`LINEAR_TEXTURE_FROM_BUFFER`).
-    creator: &'static str,
-    /// `MTLPixelFormat`.
-    format: u32,
-    /// Its width.
-    width: u32,
-    /// Its height.
-    height: u32,
-    /// Its levels.
-    levels: u32,
-    /// `MTLTextureUsage`.
-    usage: u32,
-    /// Its bytes per row.
-    bytes_per_row: u64,
-    /// Its offset's remainder of 256.
-    offset: u64,
-    /// The storage mode its descriptor asked, where its record says it.
-    asked: Option<creator::AskedStorage>,
-    /// Whether its buffer is a heap's, where its record says it.
-    in_heap: Option<bool>,
-    /// What its buffer's bytes are.
-    under: creator::Under,
-}
-
-/// Logs at debug, once a process for each [`AskedPitch`], what a texture over a buffer asked, so a
-/// walk names the creator and the pitch the guest asked of each such texture
-/// ([`asked_pitch_line`]): `public`, `tiled` or `surface` as a `TEXTURE_FROM_BUFFER`'s record names
-/// it ([`creator`]), `unnamed` for one of a guest that names none (whose `tiled` and `public`
-/// textures of one level are one message), and `linear` for a `LINEAR_TEXTURE_FROM_BUFFER`.
-///
-/// A diagnostic: its set is kept only while the line is on.
-fn note_asked_pitch(
-    creator: &'static str,
-    desc: &RgfxTextureDescriptor,
-    (offset, bytes_per_row): (u64, u64),
-    named: Option<creator::Named>,
-    under: creator::Under,
-) {
-    static ASKED: Mutex<BTreeSet<AskedPitch>> = Mutex::new(BTreeSet::new());
-    if !log::log_enabled!(target: ASKED_PITCH_TARGET, log::Level::Debug) {
-        return;
-    }
-    let asked = asked_pitch(creator, desc, (offset, bytes_per_row), named, under);
-    if ASKED.lock().insert(asked) {
-        log::debug!(target: ASKED_PITCH_TARGET, "{}", asked_pitch_line(asked));
-    }
-}
-
-/// The [`AskedPitch`] of a texture over a buffer of `creator` and shape `desc`, at `offset` with
-/// `bytes_per_row`, whose record says `named` where it carries one, over bytes `under`.
-fn asked_pitch(
-    creator: &'static str,
-    desc: &RgfxTextureDescriptor,
-    (offset, bytes_per_row): (u64, u64),
-    named: Option<creator::Named>,
-    under: creator::Under,
-) -> AskedPitch {
-    AskedPitch {
-        creator,
-        format: desc.pixel_format,
-        width: desc.width,
-        height: desc.height,
-        levels: desc.mipmap_level_count,
-        usage: desc.usage,
-        bytes_per_row,
-        offset: offset % 256,
-        asked: named.map(|n| n.asked),
-        in_heap: named.map(|n| n.in_heap),
-        under,
-    }
-}
-
-/// The line of what a texture over a buffer asked ([`note_asked_pitch`]).
-fn asked_pitch_line(a: AskedPitch) -> String {
-    let levels = match a.levels {
-        1 => "1 level".to_owned(),
-        n => format!("{n} levels"),
-    };
-    let asked = match a.asked {
-        Some(mode) => format!(", its descriptor {}", mode.name()),
-        None => String::new(),
-    };
-    let heap = match a.in_heap {
-        Some(true) => ", over a heap's buffer",
-        Some(false) | None => "",
-    };
-    format!(
-        "a texture over a buffer asked, the first of its kind: creator {}, pixel format {}, {} by \
-         {}, {levels}, usage {:#x}{asked}{heap}, its bytes {}, {} bytes a row, its offset {} past \
-         a multiple of 256",
-        a.creator,
-        a.format,
-        a.width,
-        a.height,
-        a.usage,
-        a.under.name(),
-        a.bytes_per_row,
-        a.offset
-    )
-}
-
 /// Logs a texture over a buffer the platform made none of: it names no reason (Metal answers nil
 /// with none), so the line holds every argument the create gave it, from which its rules decide
 /// the refusal.
@@ -9329,7 +8664,6 @@ fn log_refused_texture(t: &TextureOverBuffer<'_>) {
         format!(", IOSurface {id:#x} plane {plane}{facts}")
     });
     log::warn!(
-        target: "reims_vgpu::graphics",
         "a texture (object {:#x}) over buffer {:#x} of {} bytes was refused: pixel format {}, \
          type {}, {} x {} x {}, {} levels, array length {}, {} samples, usage {:#x}, resource \
          options {:#x}, swizzle {:#010x}, at offset {}, {} bytes a row{image}{surface}",
@@ -9424,46 +8758,6 @@ fn surface_plane(
 /// A render pass writes its attachments alone, which it names ([`GraphicsDecoder::texture_written`]).
 const TEXTURE_USAGE_WRITES: u64 = 0x2;
 
-/// The plane `plane` of the texture `m` makes over a buffer of a device cache laid out at the
-/// GPU's pitch, `laid`: its first byte, and its chroma plane's where its facts name a second
-/// plane, at the same byte of the same row of the same plane of the cache, its rows at the
-/// cache's pitch ([`surface_cache::Repitched::place`]). `None` where the texture does not lie
-/// in its plane's texels there: its first byte, or its chroma plane's, in no plane's texels, or
-/// its texels, `row_bytes` by `rows` from its first, past its plane's. Such a texture lies over the
-/// block's wide home at the surface's own place instead (`surface_cache`, "Wider than the
-/// plane"), as all three Macs make it: an RG8 texture of 128-byte rows over a 64-wide L008
-/// surface of 128-byte rows (oracle_surftex `l008.fmt.rg8`), or one 128 texels wide over a BGRA
-/// surface of 512-byte rows (`bgrapad.128x64`).
-fn laid_plane(
-    laid: &surface_cache::Repitched,
-    plane: SurfacePlane,
-    row_bytes: u64,
-    rows: u64,
-) -> Option<SurfacePlane> {
-    let chroma = match (plane.facts).filter(|f| f.plane_count >= 2) {
-        Some(f) => Some(laid.place(f.chroma_offset, f.chroma_bytes_per_row)?),
-        None => None,
-    };
-    let placed = laid.place(plane.offset, plane.bytes_per_row)?;
-    if row_bytes > placed.room.0 || rows > placed.room.1 {
-        return None;
-    }
-    let facts = plane.facts.map(|f| match chroma {
-        Some(c) => SurfaceFacts {
-            chroma_offset: c.offset,
-            chroma_bytes_per_row: c.bytes_per_row,
-            ..f
-        },
-        None => f,
-    });
-    Some(SurfacePlane {
-        offset: placed.offset,
-        bytes_per_row: placed.bytes_per_row,
-        facts,
-        ..plane
-    })
-}
-
 /// An OSType as its four characters, quoted, where each is printable ASCII; else its value in hex.
 fn four_characters(code: u32) -> String {
     let bytes = code.to_be_bytes();
@@ -9490,6 +8784,31 @@ fn stencil(s: &RgfxStencilDescriptor) -> StencilDesc {
 
 #[cfg(test)]
 mod tests {
+
+    /// A texture's destroy forgets its name of its surface and its copy's writers, and leaves the
+    /// surface's other textures, in the order made, and every other surface's; one that names no
+    /// surface changes nothing, and an id that names another surface now is that one's alone
+    #[test]
+    fn a_destroyed_texture_names_its_surface_no_longer() {
+        let mut names = super::SurfaceNames::default();
+        names.name(1, 0x40, Some(0x1000));
+        names.name(2, 0x40, None);
+        names.name(3, 0x40, None);
+        names.name(4, 0x41, Some(0x2000));
+        names.forget(9);
+        names.forget(2);
+        assert_eq!(names.by_surface[&0x40], [1, 3]);
+        assert_eq!(names.writers[&1], 0x1000);
+        names.forget(4);
+        assert!(!names.by_surface.contains_key(&0x41), "no texture left");
+        assert!(!names.writers.contains_key(&4));
+        names.forget(1);
+        names.name(1, 0x41, None);
+        assert_eq!(names.by_surface[&0x40], [3]);
+        names.forget(1);
+        names.forget(3);
+        assert!(names.by_surface.is_empty() && names.named.is_empty() && names.writers.is_empty());
+    }
 
     /// A pipeline's functions read each constant's value as its type's lanes read it,
     /// little-endian, before its bytes in order: a `uint` in hex, a `float` in decimal, a vector's
@@ -9596,7 +8915,7 @@ mod tests {
     use std::sync::Arc;
 
     use reims_vgpu_graphics::wire::{
-        RGFX_CMD_HEAP_TEXTURE_SIZE_AND_ALIGN, RGFX_LIBRARY_BYTES_OFFSET, RGFX_RESOURCE_ID_CHUNKS,
+        RGFX_CMD_HEAP_TEXTURE_SIZE_AND_ALIGN, RGFX_EVT_SAMPLER_STATE, RGFX_LIBRARY_BYTES_OFFSET,
         RGFX_TEXTURE_CREATOR_IN_HEAP, RGFX_TEXTURE_CREATOR_PUBLIC, RGFX_TEXTURE_CREATOR_TILED,
         RGFX_TEXTURE_MODIFIED_BY_DID_MODIFY_DATA, RGFX_TEXTURE_MODIFIED_BY_REPLACE_REGION,
         RgfxLibraryCreate, RgfxLibraryFromRegion, RgfxTextureDidModifyDataCause,
@@ -9606,6 +8925,7 @@ mod tests {
     use zerocopy::IntoBytes;
 
     use super::*;
+    use crate::platform::counted;
 
     /// A texture, a view of one, a heap's size for one, and a render pipeline state's attachment
     /// whose pixel format the device describes none for (past the values it is asked of, or one
@@ -9627,26 +8947,13 @@ mod tests {
             Arc::clone(&p),
             Arc::new(reims_vgpu_graphics::region::Region::new(0x10000).unwrap()),
         );
-        let grant = RgfxResourceIdChunk {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_RESOURCE_ID_CHUNK,
-                size: size_of::<RgfxResourceIdChunk>() as u32,
-                seqno: 0,
-            },
-            context: 0,
-            chunk: 1,
-        };
-        assert_eq!(dec.decode(&device, grant.as_bytes()).unwrap(), Ok(()));
+        dec.hold_resource_ids(0, 1);
         let invalid = PixelFormatInfo {
             name: Some("MTLPixelFormatInvalid".to_owned()),
             ..PixelFormatInfo::default()
         };
         let texture = |obj_id: u64, pixel_format: u32| RgfxTextureCreate {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_TEXTURE_CREATE,
-                size: size_of::<RgfxTextureCreate>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(RGFX_CMD_TEXTURE_CREATE, size_of::<RgfxTextureCreate>(), 0),
             obj_id,
             resource_id: 0x40 + obj_id,
             desc: RgfxTextureDescriptor {
@@ -9696,11 +9003,7 @@ mod tests {
 
         // A view of it in a format past the values asked.
         let view = RgfxTextureView {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_TEXTURE_VIEW,
-                size: size_of::<RgfxTextureView>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(RGFX_CMD_TEXTURE_VIEW, size_of::<RgfxTextureView>(), 0),
             obj_id: 4,
             parent_obj_id: 3,
             resource_id: 0x44,
@@ -9716,11 +9019,11 @@ mod tests {
 
         // A heap's size for one: answered refused.
         let asked = RgfxHeapTextureSizeAndAlign {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_HEAP_TEXTURE_SIZE_AND_ALIGN,
-                size: size_of::<RgfxHeapTextureSizeAndAlign>() as u32,
-                seqno: 9,
-            },
+            header: RgfxMsgHeader::of(
+                RGFX_CMD_HEAP_TEXTURE_SIZE_AND_ALIGN,
+                size_of::<RgfxHeapTextureSizeAndAlign>(),
+                9,
+            ),
             obj_id: 5,
             desc: texture(5, 4096).desc,
         };
@@ -9834,11 +9137,11 @@ mod tests {
         let msg =
             |obj_id: u64, region_offset: u64, len: u64, total: u64, at: u64, ack_value: u64| {
                 RgfxLibraryFromRegion {
-                    header: RgfxMsgHeader {
-                        r#type: RGFX_CMD_LIBRARY_FROM_REGION,
-                        size: size_of::<RgfxLibraryFromRegion>() as u32,
-                        seqno: 0,
-                    },
+                    header: RgfxMsgHeader::of(
+                        RGFX_CMD_LIBRARY_FROM_REGION,
+                        size_of::<RgfxLibraryFromRegion>(),
+                        0,
+                    ),
                     obj_id,
                     region_offset,
                     byte_length: len,
@@ -9908,11 +9211,11 @@ mod tests {
         let region = Arc::new(reims_vgpu_graphics::region::Region::new(size as usize).unwrap());
         let mut dec = GraphicsDecoder::<FakePlatform>::new(Arc::clone(&p), Arc::clone(&region));
         let buffer = |obj_id: u64, region_offset: u64, length: u64| RgfxBufferOverHostMemory {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_BUFFER_OVER_HOST_MEMORY,
-                size: size_of::<RgfxBufferOverHostMemory>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(
+                RGFX_CMD_BUFFER_OVER_HOST_MEMORY,
+                size_of::<RgfxBufferOverHostMemory>(),
+                0,
+            ),
             obj_id,
             gpu_address: 0x1_0000_0000,
             region_offset,
@@ -9921,11 +9224,11 @@ mod tests {
             reserved_34: 0,
         };
         let heap = |obj_id: u64, region_offset: u64, size_bytes: u64| RgfxHeapOverHostMemory {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_HEAP_OVER_HOST_MEMORY,
-                size: size_of::<RgfxHeapOverHostMemory>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(
+                RGFX_CMD_HEAP_OVER_HOST_MEMORY,
+                size_of::<RgfxHeapOverHostMemory>(),
+                0,
+            ),
             obj_id,
             gpu_address: 0x2_0000_0000,
             region_offset,
@@ -9988,11 +9291,11 @@ mod tests {
         // Process 2 names process 1's heap and buffer: refused, nothing made.
         dec.set_context(Some(2));
         let at_offset = RgfxBufferAtOffset {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_BUFFER_AT_OFFSET,
-                size: size_of::<RgfxBufferAtOffset>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(
+                RGFX_CMD_BUFFER_AT_OFFSET,
+                size_of::<RgfxBufferAtOffset>(),
+                0,
+            ),
             obj_id: two | 4,
             heap_obj_id: one | 2,
             length: 0x100,
@@ -10024,11 +9327,11 @@ mod tests {
         dec.set_context(Some(1));
         let one = 1u64 << RGFX_CONTEXT_OBJ_ID_SHIFT;
         let heap = |obj_id: u64, region_offset: u64, size_bytes: u64| RgfxHeapOverHostMemory {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_HEAP_OVER_HOST_MEMORY,
-                size: size_of::<RgfxHeapOverHostMemory>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(
+                RGFX_CMD_HEAP_OVER_HOST_MEMORY,
+                size_of::<RgfxHeapOverHostMemory>(),
+                0,
+            ),
             obj_id,
             gpu_address: 0x2_0000_8000,
             region_offset,
@@ -10052,7 +9355,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            dec.require_heap(one | 1).unwrap().gpu_address(),
+            dec.get_heap(one | 1).unwrap().unwrap().gpu_address(),
             0x2_0000_8000
         );
         // 0x4001 bytes at 0x1c000 into the block take 0x8000, past its end.
@@ -10062,11 +9365,11 @@ mod tests {
             Err(DecodeError::BadReference)
         );
         let buffer = RgfxBufferOverHostMemory {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_BUFFER_OVER_HOST_MEMORY,
-                size: size_of::<RgfxBufferOverHostMemory>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(
+                RGFX_CMD_BUFFER_OVER_HOST_MEMORY,
+                size_of::<RgfxBufferOverHostMemory>(),
+                0,
+            ),
             obj_id: one | 3,
             gpu_address: 0x3_0000_0000,
             region_offset: blocks + 0x1_8000,
@@ -10098,11 +9401,7 @@ mod tests {
         dec.set_context(Some(1));
         let one = 1u64 << RGFX_CONTEXT_OBJ_ID_SHIFT;
         let heap = |obj_id: u64, heap_type: i32| RgfxHeapCreate {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_HEAP_CREATE,
-                size: size_of::<RgfxHeapCreate>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(RGFX_CMD_HEAP_CREATE, size_of::<RgfxHeapCreate>(), 0),
             obj_id,
             gpu_address: 0x2_0000_0000 + (obj_id & 0xff) * 0x10_0000,
             size_bytes: 0x1_0000,
@@ -10110,11 +9409,11 @@ mod tests {
             heap_type,
         };
         let over = |obj_id: u64, heap_type: i32| RgfxHeapOverHostMemory {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_HEAP_OVER_HOST_MEMORY,
-                size: size_of::<RgfxHeapOverHostMemory>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(
+                RGFX_CMD_HEAP_OVER_HOST_MEMORY,
+                size_of::<RgfxHeapOverHostMemory>(),
+                0,
+            ),
             obj_id,
             gpu_address: 0x3_0000_0000 + (obj_id & 0xff) * 0x10_0000,
             region_offset: blocks + (obj_id & 0xff) * 0x1_0000 - 0x3_0000,
@@ -10142,11 +9441,7 @@ mod tests {
     /// whole.
     fn queue_create(obj_id: u64, tail: Option<RgfxQueueCreateFlags>) -> Vec<u8> {
         let mut bytes = RgfxQueueCreate {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_QUEUE_CREATE,
-                size: 0,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(RGFX_CMD_QUEUE_CREATE, 0, 0),
             obj_id,
             submit_offset: 0x2_0000,
             complete_offset: 0x3_0000,
@@ -10165,20 +9460,17 @@ mod tests {
         bytes
     }
 
-    /// A queue create whose tail holds `RGFX_QUEUE_UNSHARED` makes the platform's unshared queue,
-    /// and one without it (no tail, a tail of none, or of other flags) the plain one, each with a
-    /// count (`a_queue_create_makes_a_host_queue_of_the_guest_s_count_and_the_host_s_room`),
-    /// each stored under its id, and then its surface timeline and its device caches' end event,
-    /// the first queue's followed by the caches' transfer queue, unshared, and its event, their
-    /// read-back queue, plain, the queue of their long copies' later rounds, unshared, and the
-    /// read-back's end event, the host's own queues each of Metal's default count. A queue the
-    /// platform makes nothing of, either way, is refused, and stores and makes nothing more.
+    /// A queue create makes a queue of the platform's with a count
+    /// (`a_queue_create_makes_a_host_queue_of_the_guest_s_count_and_the_host_s_room`), whatever
+    /// its tail's flags, `RGFX_QUEUE_UNSHARED` among them, stored under its id, and then its
+    /// surface timeline and its device caches' end event, the first queue's followed by the
+    /// caches' transfer queue and its event and the queue of their long copies' later rounds, the
+    /// caches' queues each of a count no make reaches. A queue the platform makes nothing of is
+    /// refused, and stores and makes nothing more.
     #[test]
-    fn an_unshared_queue_create_makes_the_platforms_unshared_queue() {
+    fn a_queue_create_makes_its_queue_and_its_events() {
         use reims_vgpu_graphics::wire::{RGFX_QUEUE_QUIET_SCHEDULED, RGFX_QUEUE_UNSHARED};
-        use reims_vgpu_vulkan::core::testkit::impls::device::{
-            COUNTED_QUEUE, UNSHARED_QUEUE, UNSHARED_QUEUE_WITH_COUNT,
-        };
+        use reims_vgpu_vulkan::core::testkit::impls::device::COUNTED_QUEUE;
 
         let p = Arc::new(FakePlatform::new());
         let device = p.device();
@@ -10199,31 +9491,22 @@ mod tests {
             (outcome, calls)
         };
         // A made queue's calls: the queue, its surface timeline and its end event, both shared.
-        let made = |queue: &'static str| vec![queue, "newSharedEvent", "newSharedEvent"];
-        let plain = made(COUNTED_QUEUE);
-
-        let unshared = Some(RGFX_QUEUE_UNSHARED);
-        let mut first = made(UNSHARED_QUEUE_WITH_COUNT);
-        first.extend([
-            UNSHARED_QUEUE,
-            "newEvent",
-            "newCommandQueue",
-            UNSHARED_QUEUE,
-            "newSharedEvent",
-        ]);
-        assert_eq!(decode(&mut dec, &create(1, unshared)), (Ok(()), first));
-        let both = Some(RGFX_QUEUE_UNSHARED | RGFX_QUEUE_QUIET_SCHEDULED);
-        assert_eq!(
-            decode(&mut dec, &create(2, both)),
-            (Ok(()), made(UNSHARED_QUEUE_WITH_COUNT))
-        );
-        assert_eq!(decode(&mut dec, &create(3, None)), (Ok(()), plain.clone()));
-        assert_eq!(
-            decode(&mut dec, &create(4, Some(0))),
-            (Ok(()), plain.clone())
-        );
-        let quiet = Some(RGFX_QUEUE_QUIET_SCHEDULED);
-        assert_eq!(decode(&mut dec, &create(5, quiet)), (Ok(()), plain));
+        let made = vec![COUNTED_QUEUE, "newSharedEvent", "newSharedEvent"];
+        let mut first = made.clone();
+        first.extend([COUNTED_QUEUE, "newEvent", COUNTED_QUEUE]);
+        assert_eq!(decode(&mut dec, &create(1, None)), (Ok(()), first));
+        for (obj_id, flags) in [
+            (2, 0),
+            (3, RGFX_QUEUE_QUIET_SCHEDULED),
+            (4, RGFX_QUEUE_UNSHARED),
+            (5, RGFX_QUEUE_UNSHARED | RGFX_QUEUE_QUIET_SCHEDULED),
+        ] {
+            assert_eq!(
+                decode(&mut dec, &create(obj_id, Some(flags))),
+                (Ok(()), made.clone()),
+                "flags {flags:#x}"
+            );
+        }
         for obj_id in 1..=5 {
             assert!(
                 matches!(dec.named(obj_id), Some(ObjHandle::CommandQueue(_))),
@@ -10231,33 +9514,26 @@ mod tests {
             );
         }
 
-        // Each call's nil refuses its create, before any event is made.
-        p.script().push(UNSHARED_QUEUE_WITH_COUNT, Step::Nil);
-        assert_eq!(
-            decode(&mut dec, &create(6, unshared)),
-            (Err(DecodeError::Refused), vec![UNSHARED_QUEUE_WITH_COUNT])
-        );
+        // The call's nil refuses its create, before any event is made.
         p.script().push(COUNTED_QUEUE, Step::Nil);
         assert_eq!(
-            decode(&mut dec, &create(7, None)),
+            decode(&mut dec, &create(6, None)),
             (Err(DecodeError::Refused), vec![COUNTED_QUEUE])
         );
-        assert!(dec.named(6).is_none() && dec.named(7).is_none());
+        assert!(dec.named(6).is_none());
     }
 
     /// A queue create makes the host's queue of the count of command buffers the guest's queue
     /// holds and [`cmdbuf::TAKE_IN_FLIGHT_MAX`] more, for the parts the host cuts its buffers into
     /// (`host_queue_count`): 64 and 48 where its tail carries no count, no tail or one without
     /// `RGFX_QUEUE_COUNT`, as the guest's queue then holds Metal's default of 64; the count and 48
-    /// where it carries 8, 64 or 100, plain or unshared; the largest count of 32 bits where the two
-    /// pass it. A carried count of 0, which the device refuses before the host is handed it, is
-    /// malformed and makes nothing.
+    /// where it carries 8, 64 or 100, whatever its other flags; the largest count of 32 bits where
+    /// the two pass it. A carried count of 0, which the device refuses before the host is handed
+    /// it, is malformed and makes nothing.
     #[test]
     fn a_queue_create_makes_a_host_queue_of_the_guest_s_count_and_the_host_s_room() {
         use reims_vgpu_graphics::wire::RGFX_QUEUE_UNSHARED;
-        use reims_vgpu_vulkan::core::testkit::impls::device::{
-            COUNTED_QUEUE, UNSHARED_QUEUE_WITH_COUNT,
-        };
+        use reims_vgpu_vulkan::core::testkit::impls::device::COUNTED_QUEUE;
 
         let p = Arc::new(FakePlatform::new());
         let device = p.device();
@@ -10269,21 +9545,20 @@ mod tests {
                 max_command_buffer_count,
             })
         }
-        let (plain, apart) = (COUNTED_QUEUE, UNSHARED_QUEUE_WITH_COUNT);
         let (counted, unshared) = (RGFX_QUEUE_COUNT, RGFX_QUEUE_UNSHARED);
         let largest = u64::from(u32::MAX);
         let cases = [
-            (None, (plain, 112)),
-            (tail(0, 0), (plain, 112)),
-            (tail(unshared, 100), (apart, 112)),
-            (tail(counted, 8), (plain, 56)),
-            (tail(counted, 64), (plain, 112)),
-            (tail(counted, 100), (plain, 148)),
-            (tail(counted | unshared, 8), (apart, 56)),
-            (tail(counted, u32::MAX - 47), (plain, largest)),
-            (tail(counted, u32::MAX), (plain, largest)),
+            (None, 112),
+            (tail(0, 0), 112),
+            (tail(unshared, 100), 112),
+            (tail(counted, 8), 56),
+            (tail(counted, 64), 112),
+            (tail(counted, 100), 148),
+            (tail(counted | unshared, 8), 56),
+            (tail(counted, u32::MAX - 47), largest),
+            (tail(counted, u32::MAX), largest),
         ];
-        for (obj_id, (carried, queue)) in (1..).zip(cases) {
+        for (obj_id, (carried, holds)) in (1..).zip(cases) {
             let mark = p.call_log().mark();
             assert_eq!(
                 dec.decode(&device, &queue_create(obj_id, carried)).unwrap(),
@@ -10292,9 +9567,9 @@ mod tests {
             );
             let calls = p.call_log().since(mark);
             let made = (calls.iter())
-                .map(|c| (c.sel, c.args.first().and_then(Arg::as_u64).unwrap_or(0)))
-                .find(|&(sel, _)| sel == plain || sel == apart);
-            assert_eq!(made, Some(queue), "{carried:?}");
+                .find(|c| c.sel == COUNTED_QUEUE)
+                .and_then(|c| c.args[0].as_u64());
+            assert_eq!(made, Some(holds), "{carried:?}");
             assert!(
                 matches!(dec.named(obj_id), Some(ObjHandle::CommandQueue(_))),
                 "queue {obj_id}"
@@ -10322,11 +9597,11 @@ mod tests {
         let region = Arc::new(reims_vgpu_graphics::region::Region::new(0x1_0000).unwrap());
         let mut dec = GraphicsDecoder::<FakePlatform>::new(Arc::clone(&p), Arc::clone(&region));
         let create = |obj_id, seqno| RgfxSamplerCreate {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_SAMPLER_CREATE,
-                size: size_of::<RgfxSamplerCreate>() as u32,
+            header: RgfxMsgHeader::of(
+                RGFX_CMD_SAMPLER_CREATE,
+                size_of::<RgfxSamplerCreate>(),
                 seqno,
-            },
+            ),
             obj_id,
             max_anisotropy: 1,
             flags: 0b101,
@@ -10394,11 +9669,7 @@ mod tests {
         let region = Arc::new(reims_vgpu_graphics::region::Region::new(0x1_0000).unwrap());
         let mut dec = GraphicsDecoder::<FakePlatform>::new(Arc::clone(&p), Arc::clone(&region));
         let create = |obj_id, size: usize| RgfxSamplerCreate {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_SAMPLER_CREATE,
-                size: size as u32,
-                seqno: 3,
-            },
+            header: RgfxMsgHeader::of(RGFX_CMD_SAMPLER_CREATE, size, 3),
             obj_id,
             min_filter: 1,
             mag_filter: 1,
@@ -10443,7 +9714,6 @@ mod tests {
                 lod_max_clamp: Some(f32::MAX),
                 normalized_coordinates: Some(true),
                 lod_average: Some(false),
-                support_argument_buffers: Some(false),
                 reduction_mode,
                 lod_bias,
                 resource_index: None,
@@ -10459,7 +9729,7 @@ mod tests {
         };
 
         let mark = p.call_log().mark();
-        dec.make_sampler(&device, &whole(31)).unwrap().unwrap();
+        dec.make_sampler(&device, &whole(31)).unwrap();
         let posted = made(mark);
         assert_eq!(
             (posted.reduction_mode, posted.lod_bias),
@@ -10479,9 +9749,7 @@ mod tests {
         dec.end_message();
         let mark = p.call_log().mark();
         let plain = create(33, size_of::<RgfxSamplerCreate>());
-        dec.make_sampler(&device, plain.as_bytes())
-            .unwrap()
-            .unwrap();
+        dec.make_sampler(&device, plain.as_bytes()).unwrap();
         let bare = made(mark);
         assert_eq!((bare.reduction_mode, bare.lod_bias), (None, None));
     }
@@ -10496,11 +9764,11 @@ mod tests {
         let region = Arc::new(reims_vgpu_graphics::region::Region::new(0x1_0000).unwrap());
         let dec = GraphicsDecoder::<FakePlatform>::new(Arc::clone(&p), Arc::clone(&region));
         let query = RgfxHeapTextureSizeAndAlign {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_HEAP_TEXTURE_SIZE_AND_ALIGN,
-                size: size_of::<RgfxHeapTextureSizeAndAlign>() as u32,
-                seqno: 7,
-            },
+            header: RgfxMsgHeader::of(
+                RGFX_CMD_HEAP_TEXTURE_SIZE_AND_ALIGN,
+                size_of::<RgfxHeapTextureSizeAndAlign>(),
+                7,
+            ),
             obj_id: (1u64 << RGFX_CONTEXT_OBJ_ID_SHIFT) | 5,
             desc: RgfxTextureDescriptor {
                 pixel_format: 80,
@@ -10522,11 +9790,11 @@ mod tests {
         assert_eq!(
             answer,
             RgfxSizeAndAlign {
-                header: RgfxMsgHeader {
-                    r#type: RGFX_EVT_SIZE_AND_ALIGN,
-                    size: size_of::<RgfxSizeAndAlign>() as u32,
-                    seqno: 7,
-                },
+                header: RgfxMsgHeader::of(
+                    RGFX_EVT_SIZE_AND_ALIGN,
+                    size_of::<RgfxSizeAndAlign>(),
+                    7,
+                ),
                 status: RGFX_STATUS_OK,
                 reserved_14: 0,
                 size: 0xc000,
@@ -10584,26 +9852,26 @@ mod tests {
         let region = Arc::new(reims_vgpu_graphics::region::Region::new(0x10000).unwrap());
         let mut dec = GraphicsDecoder::<FakePlatform>::new(Arc::clone(&p), region);
         dec.set_context(Some(1));
-        let fence = || ObjHandle::Fence(device.new_fence().unwrap().unwrap());
-        let event = || ObjHandle::Event(device.new_event(OnFault::Return).unwrap().unwrap());
+        let fence = || ObjHandle::Fence(device.new_fence().unwrap());
+        let event = || ObjHandle::Event(device.new_event().unwrap());
         let is_fence = |h: Option<&ObjHandle<FakePlatform>>| matches!(h, Some(ObjHandle::Fence(_)));
         let is_event = |h: Option<&ObjHandle<FakePlatform>>| matches!(h, Some(ObjHandle::Event(_)));
         let a = (1 << RGFX_CONTEXT_OBJ_ID_SHIFT) | 5;
         let b = a + RECENT as u64;
 
         // Found, then found again (from the cache).
-        assert_eq!(dec.insert(a, fence()).unwrap(), Ok(()));
+        dec.insert(a, fence()).unwrap();
         assert!(is_fence(dec.named(a)));
         assert!(is_fence(dec.named(a)));
         // Its own destroy: named no more.
         dec.remove(a);
         assert!(dec.named(a).is_none());
         // Made again under the same id: the new object.
-        assert_eq!(dec.insert(a, event()).unwrap(), Ok(()));
+        dec.insert(a, event()).unwrap();
         assert!(is_event(dec.named(a)));
         // Another id at the same slot, before and after its make, and the first again.
         assert!(dec.named(b).is_none());
-        assert_eq!(dec.insert(b, fence()).unwrap(), Ok(()));
+        dec.insert(b, fence()).unwrap();
         assert!(is_fence(dec.named(b)));
         assert!(is_event(dec.named(a)));
         assert!(is_fence(dec.named(b)));
@@ -10627,15 +9895,14 @@ mod tests {
     }
 
     /// A context's close sets each of its shared events past every value on the CPU, and signals
-    /// its plain events past every value with one command buffer of the decoder's own unshared
-    /// queue, made at the first close that has plain events and kept: nothing is left to set or
-    /// signal them, so a command buffer of the context's waiting on one finishes and lets go of
-    /// what it holds. A context with no event calls nothing, and so does a reset after the close;
-    /// a reset sets those of the contexts it drops.
+    /// its plain events past every value with one command buffer of the decoder's own queue, made
+    /// at the first close that has plain events and kept: nothing is left to set or signal them, so
+    /// a command buffer of the context's waiting on one finishes and lets go of what it holds. A
+    /// context with no event calls nothing, and so does a reset after the close; a reset sets those
+    /// of the contexts it drops.
     #[test]
     fn a_gone_context_s_events_are_set_past_every_value() {
         use reims_vgpu_vulkan::core::testkit::Call;
-        use reims_vgpu_vulkan::core::testkit::impls::device::UNSHARED_QUEUE;
 
         let p = Arc::new(FakePlatform::new());
         let device = p.device();
@@ -10646,11 +9913,7 @@ mod tests {
         let obj = |context: u64, n: u64| context << RGFX_CONTEXT_OBJ_ID_SHIFT | n;
         let create = |ty: u32, obj_id: u64| {
             RgfxObjectCreate {
-                header: RgfxMsgHeader {
-                    r#type: ty,
-                    size: size_of::<RgfxObjectCreate>() as u32,
-                    seqno: 0,
-                },
+                header: RgfxMsgHeader::of(ty, size_of::<RgfxObjectCreate>(), 0),
                 obj_id,
             }
             .as_bytes()
@@ -10660,11 +9923,11 @@ mod tests {
         let fence = |obj_id| create(RGFX_CMD_FENCE_CREATE, obj_id);
         let shared = |obj_id: u64| {
             RgfxSharedEventCreate {
-                header: RgfxMsgHeader {
-                    r#type: RGFX_CMD_SHARED_EVENT_CREATE,
-                    size: size_of::<RgfxSharedEventCreate>() as u32,
-                    seqno: 0,
-                },
+                header: RgfxMsgHeader::of(
+                    RGFX_CMD_SHARED_EVENT_CREATE,
+                    size_of::<RgfxSharedEventCreate>(),
+                    0,
+                ),
                 obj_id,
                 initial_value: 3,
             }
@@ -10700,7 +9963,7 @@ mod tests {
         };
         let release = [
             "setSignaledValue:",
-            UNSHARED_QUEUE,
+            "newCommandQueue",
             "commandBuffer",
             "encodeSignalEvent:value:",
             "commit",
@@ -10746,7 +10009,7 @@ mod tests {
             releasing(&calls),
             [
                 "setSignaledValue:",
-                UNSHARED_QUEUE,
+                "newCommandQueue",
                 "commandBuffer",
                 "encodeSignalEvent:value:",
                 "encodeSignalEvent:value:",
@@ -10784,6 +10047,24 @@ mod tests {
         let calls = p.call_log().since(mark);
         assert_eq!(sets(&calls), [(s42, u64::MAX)]);
         assert_eq!(signals(&calls), [(e41, u64::MAX)]);
+
+        // Signalled too where the platform refuses the command buffer that is to.
+        made(&mut dec, 5, &[event(obj(5, 1))]);
+        let Some(ObjHandle::Event(gone)) = dec.named(obj(5, 1)) else {
+            panic!("an event");
+        };
+        let gone = gone.clone_ref();
+        p.script().push(
+            "commit",
+            reims_vgpu_vulkan::core::testkit::Step::RaiseMemory,
+        );
+        assert_eq!(dec.drop_context(&device, 5), 1);
+        p.world()
+            .complete_all(reims_vgpu_vulkan::core::testkit::objects::CompleteOn::Caller);
+        assert_eq!(
+            reims_vgpu_vulkan::core::testkit::objects::event_value(gone.obj()),
+            u64::MAX
+        );
     }
 
     /// A create of each state object calls the platform and holds its handle;
@@ -10799,11 +10080,7 @@ mod tests {
         );
 
         let obj = |ty: u32, obj_id: u64| RgfxObjectCreate {
-            header: RgfxMsgHeader {
-                r#type: ty,
-                size: size_of::<RgfxObjectCreate>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(ty, size_of::<RgfxObjectCreate>(), 0),
             obj_id,
         };
 
@@ -10819,11 +10096,11 @@ mod tests {
             Ok(())
         );
         let shared = RgfxSharedEventCreate {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_SHARED_EVENT_CREATE,
-                size: size_of::<RgfxSharedEventCreate>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(
+                RGFX_CMD_SHARED_EVENT_CREATE,
+                size_of::<RgfxSharedEventCreate>(),
+                0,
+            ),
             obj_id: 12,
             initial_value: 0,
         };
@@ -10831,11 +10108,7 @@ mod tests {
 
         // A command queue and its ring placement.
         let queue = RgfxQueueCreate {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_QUEUE_CREATE,
-                size: size_of::<RgfxQueueCreate>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(RGFX_CMD_QUEUE_CREATE, size_of::<RgfxQueueCreate>(), 0),
             obj_id: 13,
             submit_offset: 0x2_0000,
             complete_offset: 0x3_0000,
@@ -10849,11 +10122,11 @@ mod tests {
         // A library from its AIR bytes, which follow the header.
         let air = [1u8, 2, 3, 4, 5, 6];
         let mut lib_msg = RgfxLibraryCreate {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_LIBRARY_CREATE,
-                size: (RGFX_LIBRARY_BYTES_OFFSET as usize + air.len()).next_multiple_of(8) as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(
+                RGFX_CMD_LIBRARY_CREATE,
+                (RGFX_LIBRARY_BYTES_OFFSET as usize + air.len()).next_multiple_of(8),
+                0,
+            ),
             obj_id: 14,
             byte_length: air.len() as u64,
             ..RgfxLibraryCreate::default()
@@ -10865,11 +10138,7 @@ mod tests {
 
         // A sampler and a depth/stencil state, each from a full descriptor.
         let sampler = RgfxSamplerCreate {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_SAMPLER_CREATE,
-                size: size_of::<RgfxSamplerCreate>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(RGFX_CMD_SAMPLER_CREATE, size_of::<RgfxSamplerCreate>(), 0),
             obj_id: 15,
             max_anisotropy: 1,
             flags: 0b101,
@@ -10878,11 +10147,11 @@ mod tests {
         };
         assert_eq!(dec.decode(&device, sampler.as_bytes()).unwrap(), Ok(()));
         let ds = RgfxDepthStencilCreate {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_DEPTH_STENCIL_CREATE,
-                size: size_of::<RgfxDepthStencilCreate>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(
+                RGFX_CMD_DEPTH_STENCIL_CREATE,
+                size_of::<RgfxDepthStencilCreate>(),
+                0,
+            ),
             obj_id: 16,
             depth_compare: 1,
             depth_write_enabled: 1,
@@ -10897,11 +10166,7 @@ mod tests {
 
         // A device-placed buffer at a guest-picked GPU address.
         let buffer = RgfxBufferCreate {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_BUFFER_CREATE,
-                size: size_of::<RgfxBufferCreate>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(RGFX_CMD_BUFFER_CREATE, size_of::<RgfxBufferCreate>(), 0),
             obj_id: 17,
             gpu_address: 0x4_0000,
             length: 65536,
@@ -10911,25 +10176,12 @@ mod tests {
         assert_eq!(dec.decode(&device, buffer.as_bytes()).unwrap(), Ok(()));
 
         // The kext gives this context (0) the chunk of resource ids 65 to 128.
-        let grant = RgfxResourceIdChunk {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_RESOURCE_ID_CHUNK,
-                size: size_of::<RgfxResourceIdChunk>() as u32,
-                seqno: 0,
-            },
-            context: 0,
-            chunk: 1,
-        };
-        assert_eq!(dec.decode(&device, grant.as_bytes()).unwrap(), Ok(()));
+        dec.hold_resource_ids(0, 1);
 
         // A device-placed render-target texture of a non-default shape, with its
         // resource id pinned and the identity swizzle.
         let texture = RgfxTextureCreate {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_TEXTURE_CREATE,
-                size: size_of::<RgfxTextureCreate>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(RGFX_CMD_TEXTURE_CREATE, size_of::<RgfxTextureCreate>(), 0),
             obj_id: 18,
             gpu_address: 0x5_0000,
             resource_id: 0x42,
@@ -10946,7 +10198,7 @@ mod tests {
                 sample_count: 1,
                 usage: 4, // RenderTarget
                 options: 0,
-                swizzle: 0x0403_0201, // identity (red lowest)
+                swizzle: 0x0504_0302, // identity (red lowest)
                 reserved_2c: 0,
             },
         };
@@ -10954,11 +10206,11 @@ mod tests {
 
         // A texture over the buffer just made, read from an offset.
         let tex_from_buf = RgfxTextureFromBuffer {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_TEXTURE_FROM_BUFFER,
-                size: size_of::<RgfxTextureFromBuffer>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(
+                RGFX_CMD_TEXTURE_FROM_BUFFER,
+                size_of::<RgfxTextureFromBuffer>(),
+                0,
+            ),
             obj_id: 19,
             resource_id: 0x43,
             buffer_obj_id: 17,
@@ -10976,7 +10228,7 @@ mod tests {
                 sample_count: 1,
                 usage: 1, // ShaderRead
                 options: 0,
-                swizzle: 0,
+                swizzle: 0x0504_0302,
                 reserved_2c: 0,
             },
         };
@@ -10999,11 +10251,7 @@ mod tests {
 
         // A device-placed placement heap at a guest-picked address.
         let heap = RgfxHeapCreate {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_HEAP_CREATE,
-                size: size_of::<RgfxHeapCreate>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(RGFX_CMD_HEAP_CREATE, size_of::<RgfxHeapCreate>(), 0),
             obj_id: 21,
             gpu_address: 0x6_0000,
             size_bytes: 1 << 20,
@@ -11014,11 +10262,7 @@ mod tests {
 
         // A heap-placed texture at an offset in the heap just made.
         let heap_tex = RgfxTextureCreate {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_TEXTURE_CREATE,
-                size: size_of::<RgfxTextureCreate>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(RGFX_CMD_TEXTURE_CREATE, size_of::<RgfxTextureCreate>(), 0),
             obj_id: 22,
             gpu_address: 0,
             resource_id: 0x44,
@@ -11035,7 +10279,7 @@ mod tests {
                 sample_count: 1,
                 usage: 1,
                 options: 0,
-                swizzle: 0,
+                swizzle: 0x0504_0302,
                 reserved_2c: 0,
             },
         };
@@ -11043,11 +10287,11 @@ mod tests {
 
         // A buffer at an offset in the same heap.
         let heap_buf = RgfxBufferAtOffset {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_BUFFER_AT_OFFSET,
-                size: size_of::<RgfxBufferAtOffset>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(
+                RGFX_CMD_BUFFER_AT_OFFSET,
+                size_of::<RgfxBufferAtOffset>(),
+                0,
+            ),
             obj_id: 23,
             heap_obj_id: 21,
             offset: 0x1_0000,
@@ -11063,12 +10307,13 @@ mod tests {
         assert_eq!(log.calls_to("newEvent").len(), 2);
         assert_eq!(log.calls_to("newFence").len(), 1);
         // The guest's shared event, the queue's surface timeline, and its device caches' end
-        // event and their read-back queue's, made with the queue.
-        assert_eq!(log.calls_to("newSharedEvent").len(), 4);
-        // The guest's queue, of its count, and the caches' read-back queue, made with it.
+        // event, made with the queue.
+        assert_eq!(log.calls_to("newSharedEvent").len(), 3);
+        // The guest's queue, and the caches' transfer and rounds' queues, made with it, each of its
+        // count.
         let counted = reims_vgpu_vulkan::core::testkit::impls::device::COUNTED_QUEUE;
-        assert_eq!(log.calls_to(counted).len(), 1);
-        assert_eq!(log.calls_to("newCommandQueue").len(), 1);
+        assert_eq!(log.calls_to(counted).len(), 3);
+        assert_eq!(log.calls_to("newCommandQueue").len(), 0);
         assert_eq!(log.calls_to("newLibraryWithData:error:").len(), 1);
         assert_eq!(log.calls_to("newSamplerStateWithDescriptor:").len(), 1);
         assert_eq!(log.calls_to("newDepthStencilStateWithDescriptor:").len(), 1);
@@ -11085,11 +10330,7 @@ mod tests {
 
         // Destroying the event drops its handle; the others stay.
         let destroy = RgfxObjectDestroy {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_OBJECT_DESTROY,
-                size: size_of::<RgfxObjectDestroy>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(RGFX_CMD_OBJECT_DESTROY, size_of::<RgfxObjectDestroy>(), 0),
             obj_id: 10,
         };
         assert_eq!(dec.decode(&device, destroy.as_bytes()).unwrap(), Ok(()));
@@ -11098,11 +10339,7 @@ mod tests {
         assert_eq!(dec.decode(&device, destroy.as_bytes()).unwrap(), Ok(()));
 
         // An unknown command and a short message are reported.
-        let unknown = RgfxMsgHeader {
-            r#type: 0xffff,
-            size: 16,
-            seqno: 0,
-        };
+        let unknown = RgfxMsgHeader::of(0xffff, 16, 0);
         assert_eq!(
             dec.decode(&device, unknown.as_bytes()).unwrap(),
             Err(DecodeError::UnknownCommand)
@@ -11116,11 +10353,11 @@ mod tests {
         // the buffer above: the host names it by the surface's id until its
         // destroy. A later plane-1 texture of the surface leaves the name alone.
         let tex_from_surface = RgfxTextureFromIOSurface {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_TEXTURE_FROM_IOSURFACE,
-                size: size_of::<RgfxTextureFromIOSurface>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(
+                RGFX_CMD_TEXTURE_FROM_IOSURFACE,
+                size_of::<RgfxTextureFromIOSurface>(),
+                0,
+            ),
             obj_id: 30,
             resource_id: 0x45,
             buffer_obj_id: 17,
@@ -11149,11 +10386,7 @@ mod tests {
         };
         assert_eq!(dec.decode(&device, plane1.as_bytes()).unwrap(), Ok(()));
         let destroy_plane1 = RgfxObjectDestroy {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_OBJECT_DESTROY,
-                size: size_of::<RgfxObjectDestroy>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(RGFX_CMD_OBJECT_DESTROY, size_of::<RgfxObjectDestroy>(), 0),
             obj_id: 31,
         };
         assert_eq!(
@@ -11232,7 +10465,7 @@ mod tests {
     }
 
     /// A texture create is carried out only where its resource id lies in a chunk its own
-    /// context holds (`RESOURCE_ID_CHUNK`, until the context's close). An id of 0, one at or
+    /// context holds (`RESOURCE_ID_SMALL_CHUNK`, until the context's close). An id of 0, one at or
     /// past the limit, one in no context's chunk and one in another context's are refused
     /// before any platform call, so none reaches the platform's own limit, and the decoder goes
     /// on.
@@ -11246,11 +10479,11 @@ mod tests {
         );
         let obj = |context: u64, n: u64| (context << RGFX_CONTEXT_OBJ_ID_SHIFT) | n;
         let grant = |context: u32, chunk: u32| RgfxResourceIdChunk {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_RESOURCE_ID_CHUNK,
-                size: size_of::<RgfxResourceIdChunk>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(
+                RGFX_CMD_RESOURCE_ID_SMALL_CHUNK,
+                size_of::<RgfxResourceIdChunk>(),
+                0,
+            ),
             context,
             chunk,
         };
@@ -11267,11 +10500,7 @@ mod tests {
             ..RgfxTextureDescriptor::default()
         };
         let texture = |obj_id: u64, resource_id: u64| RgfxTextureCreate {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_TEXTURE_CREATE,
-                size: size_of::<RgfxTextureCreate>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(RGFX_CMD_TEXTURE_CREATE, size_of::<RgfxTextureCreate>(), 0),
             obj_id,
             resource_id,
             desc,
@@ -11282,32 +10511,35 @@ mod tests {
                 .unwrap()
         };
 
-        // Context 1 holds chunk 0 (ids 1 to 64), and context 2 the last chunk (ids 16257 to
+        // Context 1 holds chunk 0 (ids 1 to 16), and context 2 the last chunk (ids 16305 to
         // 16320). A chunk past the pool is no chunk.
         assert_eq!(dec.decode(&device, grant(1, 0).as_bytes()).unwrap(), Ok(()));
         assert_eq!(
-            dec.decode(&device, grant(2, RGFX_RESOURCE_ID_CHUNKS - 1).as_bytes())
-                .unwrap(),
+            dec.decode(
+                &device,
+                grant(2, RGFX_RESOURCE_ID_SMALL_CHUNKS - 1).as_bytes()
+            )
+            .unwrap(),
             Ok(())
         );
         assert_eq!(
-            dec.decode(&device, grant(1, RGFX_RESOURCE_ID_CHUNKS).as_bytes())
+            dec.decode(&device, grant(1, RGFX_RESOURCE_ID_SMALL_CHUNKS).as_bytes())
                 .unwrap(),
             Err(DecodeError::BadResourceId)
         );
 
         // Each context's ids, at both ends of its chunk.
         assert_eq!(made(&mut dec, obj(1, 1), 1), Ok(()));
-        assert_eq!(made(&mut dec, obj(1, 2), 64), Ok(()));
-        assert_eq!(made(&mut dec, obj(2, 1), 16257), Ok(()));
+        assert_eq!(made(&mut dec, obj(1, 2), 16), Ok(()));
+        assert_eq!(made(&mut dec, obj(2, 1), 16305), Ok(()));
         assert_eq!(made(&mut dec, obj(2, 2), 16320), Ok(()));
 
         // 0; the next chunk's first id, which no context holds; another context's ids; the ids
         // past the last chunk, below the limit; the limit; and far past it.
         for (obj_id, id) in [
             (obj(1, 3), 0),
-            (obj(1, 4), 65),
-            (obj(1, 5), 16257),
+            (obj(1, 4), 17),
+            (obj(1, 5), 16305),
             (obj(2, 3), 1),
             (obj(2, 4), 16321),
             (obj(2, 5), RGFX_RESOURCE_ID_LIMIT),
@@ -11324,22 +10556,18 @@ mod tests {
         // A texture over a buffer and one over an IOSurface are checked the same way, and a
         // refused surface texture leaves the surface unnamed.
         let buffer = RgfxBufferCreate {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_BUFFER_CREATE,
-                size: size_of::<RgfxBufferCreate>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(RGFX_CMD_BUFFER_CREATE, size_of::<RgfxBufferCreate>(), 0),
             obj_id: obj(1, 10),
             length: 65536,
             ..RgfxBufferCreate::default()
         };
         assert_eq!(dec.decode(&device, buffer.as_bytes()).unwrap(), Ok(()));
         let from_buffer = |obj_id: u64, resource_id: u64| RgfxTextureFromBuffer {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_TEXTURE_FROM_BUFFER,
-                size: size_of::<RgfxTextureFromBuffer>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(
+                RGFX_CMD_TEXTURE_FROM_BUFFER,
+                size_of::<RgfxTextureFromBuffer>(),
+                0,
+            ),
             obj_id,
             resource_id,
             buffer_obj_id: obj(1, 10),
@@ -11358,11 +10586,11 @@ mod tests {
             Ok(())
         );
         let from_surface = RgfxTextureFromIOSurface {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_TEXTURE_FROM_IOSURFACE,
-                size: size_of::<RgfxTextureFromIOSurface>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(
+                RGFX_CMD_TEXTURE_FROM_IOSURFACE,
+                size_of::<RgfxTextureFromIOSurface>(),
+                0,
+            ),
             obj_id: obj(1, 12),
             resource_id: 16300,
             buffer_obj_id: obj(1, 10),
@@ -11400,16 +10628,11 @@ mod tests {
         assert_eq!(made(&mut dec, obj(2, 7), 16319), Ok(()));
     }
 
-    /// A `RESOURCE_ID_SMALL_CHUNK` gives its context the 16 ids of its small chunk, from the
-    /// same pool as `RESOURCE_ID_CHUNK`'s 64: chunk `k` is small chunks `4k` to `4k + 3`, and a
-    /// grant of either kind gives the ids it names to its context, and no others. A small chunk
-    /// past the pool is none, and a context's small chunks go at its close as its chunks do. A
-    /// type past it is unknown, as `RESOURCE_ID_SMALL_CHUNK` is to a host from before
-    /// [`RGFX_FEATURE_SMALL_ID_CHUNKS`] (read from 8ecfc5abb's `decode`: no arm takes it), which
-    /// the kext posts it to only where the host offers the feature
-    /// (`guest/kext/tests/id_chunks_test.cpp`).
+    /// A `RESOURCE_ID_SMALL_CHUNK` gives its context the 16 ids of its chunk, and no others. A
+    /// chunk past the pool is none, and a context's chunks go at its close. A type past it is
+    /// unknown.
     #[test]
-    fn a_small_chunk_holds_sixteen_ids_of_the_one_pool() {
+    fn a_chunk_holds_sixteen_ids_of_the_one_pool() {
         let p = Arc::new(FakePlatform::new());
         let device = p.device();
         let mut dec = GraphicsDecoder::<FakePlatform>::new(
@@ -11418,22 +10641,14 @@ mod tests {
         );
         let obj = |context: u64, n: u64| (context << RGFX_CONTEXT_OBJ_ID_SHIFT) | n;
         let grant = |r#type: u32, context: u32, chunk: u32| RgfxResourceIdChunk {
-            header: RgfxMsgHeader {
-                r#type,
-                size: size_of::<RgfxResourceIdChunk>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(r#type, size_of::<RgfxResourceIdChunk>(), 0),
             context,
             chunk,
         };
         let small =
             |context: u32, chunk: u32| grant(RGFX_CMD_RESOURCE_ID_SMALL_CHUNK, context, chunk);
         let texture = |obj_id: u64, resource_id: u64| RgfxTextureCreate {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_TEXTURE_CREATE,
-                size: size_of::<RgfxTextureCreate>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(RGFX_CMD_TEXTURE_CREATE, size_of::<RgfxTextureCreate>(), 0),
             obj_id,
             resource_id,
             desc: RgfxTextureDescriptor {
@@ -11457,7 +10672,7 @@ mod tests {
                 .unwrap()
         };
 
-        // Context 1 holds small chunk 5, ids 81 to 96, and none either side.
+        // Context 1 holds chunk 5, ids 81 to 96, and none either side.
         assert_eq!(dec.decode(&device, small(1, 5).as_bytes()).unwrap(), Ok(()));
         assert_eq!(made(&mut dec, 1, 81), Ok(()));
         assert_eq!(made(&mut dec, 1, 96), Ok(()));
@@ -11468,14 +10683,18 @@ mod tests {
                 "id {id}"
             );
         }
-        // Context 2 holds chunk 2, ids 129 to 192: small chunks 8 to 11.
-        let chunk = grant(RGFX_CMD_RESOURCE_ID_CHUNK, 2, 2);
-        assert_eq!(dec.decode(&device, chunk.as_bytes()).unwrap(), Ok(()));
+        // Context 2 holds chunks 8 to 10, ids 129 to 176.
+        for chunk in 8..11 {
+            assert_eq!(
+                dec.decode(&device, small(2, chunk).as_bytes()).unwrap(),
+                Ok(())
+            );
+        }
         assert_eq!(made(&mut dec, 2, 129), Ok(()));
-        assert_eq!(made(&mut dec, 2, 192), Ok(()));
+        assert_eq!(made(&mut dec, 2, 176), Ok(()));
         assert_eq!(made(&mut dec, 1, 130), Err(DecodeError::BadResourceId));
         assert_eq!(made(&mut dec, 2, 96), Err(DecodeError::BadResourceId));
-        // Context 3 holds the last small chunk, ids 16305 to 16320; one past it is none.
+        // Context 3 holds the last chunk, ids 16305 to 16320; one past it is none.
         let last = RGFX_RESOURCE_ID_SMALL_CHUNKS - 1;
         assert_eq!(
             dec.decode(&device, small(3, last).as_bytes()).unwrap(),
@@ -11492,13 +10711,13 @@ mod tests {
             dec.decode(&device, small(3, u32::MAX).as_bytes()).unwrap(),
             Err(DecodeError::BadResourceId)
         );
-        // A small chunk of chunk 2's goes to context 4, as the kext gives it once context 2's
-        // close is answered; context 2 keeps the other three.
+        // A chunk of context 2's goes to context 4, as the kext gives it once context 2's close
+        // is answered; context 2 keeps the other two.
         assert_eq!(dec.decode(&device, small(4, 9).as_bytes()).unwrap(), Ok(()));
         assert_eq!(made(&mut dec, 4, 145), Ok(()));
         assert_eq!(made(&mut dec, 2, 160), Err(DecodeError::BadResourceId));
         assert_eq!(made(&mut dec, 2, 161), Ok(()));
-        // Context 1's small chunk goes at its close.
+        // Context 1's chunk goes at its close.
         dec.drop_context(&device, 1);
         assert_eq!(made(&mut dec, 5, 82), Err(DecodeError::BadResourceId));
         assert_eq!(dec.decode(&device, small(5, 5).as_bytes()).unwrap(), Ok(()));
@@ -11533,11 +10752,11 @@ mod tests {
             );
             for n in 1..=64 {
                 let buffer = RgfxBufferCreate {
-                    header: RgfxMsgHeader {
-                        r#type: RGFX_CMD_BUFFER_CREATE,
-                        size: size_of::<RgfxBufferCreate>() as u32,
-                        seqno: 0,
-                    },
+                    header: RgfxMsgHeader::of(
+                        RGFX_CMD_BUFFER_CREATE,
+                        size_of::<RgfxBufferCreate>(),
+                        0,
+                    ),
                     obj_id: (1 << RGFX_CONTEXT_OBJ_ID_SHIFT) | n,
                     length: 64,
                     ..RgfxBufferCreate::default()
@@ -11564,22 +10783,9 @@ mod tests {
             Arc::new(Region::new(0x10000).unwrap()),
         );
         let obj = |n: u64| (1 << RGFX_CONTEXT_OBJ_ID_SHIFT) | n;
-        let grant = RgfxResourceIdChunk {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_RESOURCE_ID_CHUNK,
-                size: size_of::<RgfxResourceIdChunk>() as u32,
-                seqno: 0,
-            },
-            context: 1,
-            chunk: 0,
-        };
-        assert_eq!(dec.decode(&device, grant.as_bytes()).unwrap(), Ok(()));
+        dec.hold_resource_ids(1, 0);
         let buffer = RgfxBufferCreate {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_BUFFER_CREATE,
-                size: size_of::<RgfxBufferCreate>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(RGFX_CMD_BUFFER_CREATE, size_of::<RgfxBufferCreate>(), 0),
             obj_id: obj(10),
             length: 65536,
             ..RgfxBufferCreate::default()
@@ -11600,11 +10806,11 @@ mod tests {
             ..RgfxTextureDescriptor::default()
         };
         let from_buffer = RgfxTextureFromBuffer {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_TEXTURE_FROM_BUFFER,
-                size: size_of::<RgfxTextureFromBuffer>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(
+                RGFX_CMD_TEXTURE_FROM_BUFFER,
+                size_of::<RgfxTextureFromBuffer>(),
+                0,
+            ),
             obj_id: obj(11),
             resource_id: 1,
             buffer_obj_id: obj(10),
@@ -11613,11 +10819,11 @@ mod tests {
             desc,
         };
         let linear = RgfxLinearTextureFromBuffer {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_LINEAR_TEXTURE_FROM_BUFFER,
-                size: size_of::<RgfxLinearTextureFromBuffer>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(
+                RGFX_CMD_LINEAR_TEXTURE_FROM_BUFFER,
+                size_of::<RgfxLinearTextureFromBuffer>(),
+                0,
+            ),
             obj_id: obj(12),
             resource_id: 2,
             buffer_obj_id: obj(10),
@@ -11627,11 +10833,11 @@ mod tests {
             desc,
         };
         let from_surface = RgfxTextureFromIOSurface {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_TEXTURE_FROM_IOSURFACE,
-                size: size_of::<RgfxTextureFromIOSurface>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(
+                RGFX_CMD_TEXTURE_FROM_IOSURFACE,
+                size_of::<RgfxTextureFromIOSurface>(),
+                0,
+            ),
             obj_id: obj(13),
             resource_id: 3,
             buffer_obj_id: obj(10),
@@ -11645,10 +10851,7 @@ mod tests {
         let logs = reims_vgpu_vulkan::core::testkit::logs::capture();
         let script = p.script();
         script.push("newTextureWithDescriptor:offset:bytesPerRow:", Step::Nil);
-        script.push(
-            "newLinearTextureWithDescriptor:offset:bytesPerRow:bytesPerImage:",
-            Step::Nil,
-        );
+        script.push("newTextureWithDescriptor:offset:bytesPerRow:", Step::Nil);
         script.push("newTextureWithDescriptor:iosurface:plane:", Step::Nil);
         for message in [
             from_buffer.as_bytes(),
@@ -11666,7 +10869,7 @@ mod tests {
         let warned = |object: u64, rest: &str| {
             (
                 log::Level::Warn,
-                "reims_vgpu::graphics".to_owned(),
+                "reims_vgpu::graphics::decode".to_owned(),
                 format!(
                     "a texture (object {:#x}) over buffer {:#x} of 65536 bytes was refused: \
                      {shape}, {rest}",
@@ -11728,22 +10931,9 @@ mod tests {
             Arc::new(Region::new(0x10000).unwrap()),
         );
         let obj = |n: u64| (1 << RGFX_CONTEXT_OBJ_ID_SHIFT) | n;
-        let grant = RgfxResourceIdChunk {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_RESOURCE_ID_CHUNK,
-                size: size_of::<RgfxResourceIdChunk>() as u32,
-                seqno: 0,
-            },
-            context: 1,
-            chunk: 0,
-        };
-        assert_eq!(dec.decode(&device, grant.as_bytes()).unwrap(), Ok(()));
+        dec.hold_resource_ids(1, 0);
         let buffer = RgfxBufferCreate {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_BUFFER_CREATE,
-                size: size_of::<RgfxBufferCreate>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(RGFX_CMD_BUFFER_CREATE, size_of::<RgfxBufferCreate>(), 0),
             obj_id: obj(10),
             length: 65536,
             ..RgfxBufferCreate::default()
@@ -11763,11 +10953,7 @@ mod tests {
         // facts, cut to `len` bytes.
         let message = |n: u64, size: usize, len: usize| {
             let m = RgfxTextureFromIOSurface {
-                header: RgfxMsgHeader {
-                    r#type: RGFX_CMD_TEXTURE_FROM_IOSURFACE,
-                    size: size as u32,
-                    seqno: 0,
-                },
+                header: RgfxMsgHeader::of(RGFX_CMD_TEXTURE_FROM_IOSURFACE, size, 0),
                 obj_id: obj(n),
                 resource_id: n,
                 buffer_obj_id: obj(10),
@@ -11866,22 +11052,9 @@ mod tests {
             Arc::new(Region::new(0x10000).unwrap()),
         );
         let obj = |n: u64| (1 << RGFX_CONTEXT_OBJ_ID_SHIFT) | n;
-        let grant = RgfxResourceIdChunk {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_RESOURCE_ID_CHUNK,
-                size: size_of::<RgfxResourceIdChunk>() as u32,
-                seqno: 0,
-            },
-            context: 1,
-            chunk: 0,
-        };
-        assert_eq!(dec.decode(&device, grant.as_bytes()).unwrap(), Ok(()));
+        dec.hold_resource_ids(1, 0);
         let buffer = RgfxBufferCreate {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_BUFFER_CREATE,
-                size: size_of::<RgfxBufferCreate>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(RGFX_CMD_BUFFER_CREATE, size_of::<RgfxBufferCreate>(), 0),
             obj_id: obj(10),
             length: 65536,
             ..RgfxBufferCreate::default()
@@ -11904,11 +11077,7 @@ mod tests {
             let size = RGFX_SURFACE_FACTS_OFFSET as usize
                 + facts.map_or(0, |_| size_of::<RgfxSurfaceFacts>());
             let m = RgfxTextureFromIOSurface {
-                header: RgfxMsgHeader {
-                    r#type: RGFX_CMD_TEXTURE_FROM_IOSURFACE,
-                    size: size as u32,
-                    seqno: 0,
-                },
+                header: RgfxMsgHeader::of(RGFX_CMD_TEXTURE_FROM_IOSURFACE, size, 0),
                 obj_id: obj(n),
                 resource_id: n,
                 buffer_obj_id: obj(10),
@@ -12067,11 +11236,11 @@ mod tests {
         }));
         let air = [1u8, 2, 3, 4];
         let mut lib_msg = RgfxLibraryCreate {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_LIBRARY_CREATE,
-                size: (RGFX_LIBRARY_BYTES_OFFSET as usize + air.len()).next_multiple_of(8) as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(
+                RGFX_CMD_LIBRARY_CREATE,
+                (RGFX_LIBRARY_BYTES_OFFSET as usize + air.len()).next_multiple_of(8),
+                0,
+            ),
             obj_id: 1,
             byte_length: air.len() as u64,
             ..RgfxLibraryCreate::default()
@@ -12163,11 +11332,7 @@ mod tests {
         let mut colors = [RgfxColorAttachmentDesc::default(); 8];
         colors[..3].copy_from_slice(&whole_render_colors());
         let m = RgfxRenderPipelineCreate {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_RENDER_PIPELINE_CREATE,
-                size: total as u32,
-                seqno: 9,
-            },
+            header: RgfxMsgHeader::of(RGFX_CMD_RENDER_PIPELINE_CREATE, total, 9),
             obj_id,
             vertex_library_obj_id: 1,
             fragment_library_obj_id: if fragment { 1 } else { 0 },
@@ -12328,11 +11493,7 @@ mod tests {
         let name_at = head + size_of_val(&state);
         let total = (name_at + name.len()).next_multiple_of(8);
         let m = RgfxRenderPipelineCreate {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_RENDER_PIPELINE_CREATE,
-                size: total as u32,
-                seqno: 9,
-            },
+            header: RgfxMsgHeader::of(RGFX_CMD_RENDER_PIPELINE_CREATE, total, 9),
             obj_id: 100,
             vertex_library_obj_id: 1,
             vertex_name_offset: name_at as u32,
@@ -12528,11 +11689,7 @@ mod tests {
         colors[0].pixel_format = 80;
         colors[0].write_mask = 0xf;
         let m = RgfxMeshRenderPipelineCreate {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_MESH_RENDER_PIPELINE_CREATE,
-                size: total as u32,
-                seqno: 4,
-            },
+            header: RgfxMsgHeader::of(RGFX_CMD_MESH_RENDER_PIPELINE_CREATE, total, 4),
             obj_id,
             object_library_obj_id: object_library,
             mesh_library_obj_id: mesh_library,
@@ -12827,11 +11984,7 @@ lacks {part}"
         let name = b"cmain".as_slice();
         let total = (head as usize + name.len()).next_multiple_of(8);
         let m = RgfxComputePipelineCreate {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_COMPUTE_PIPELINE_CREATE,
-                size: total as u32,
-                seqno: 3,
-            },
+            header: RgfxMsgHeader::of(RGFX_CMD_COMPUTE_PIPELINE_CREATE, total, 3),
             obj_id: 100,
             function_library_obj_id: 1,
             name_offset: head,
@@ -12917,7 +12070,7 @@ lacks {part}"
     }
 
     /// `message` with its fixed head of `T` edited by `f`.
-    pub(super) fn edit_head<T: FromBytes + IntoBytes + KnownLayout + Immutable>(
+    pub(super) fn edit_head<T: FromBytes + IntoBytes + zerocopy::Immutable>(
         message: &mut [u8],
         f: impl FnOnce(&mut T),
     ) {
@@ -12937,11 +12090,7 @@ lacks {part}"
         let name = name.as_bytes();
         let total = (head as usize + name.len()).next_multiple_of(8);
         let m = RgfxComputePipelineCreate {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_COMPUTE_PIPELINE_CREATE,
-                size: total as u32,
-                seqno: 4,
-            },
+            header: RgfxMsgHeader::of(RGFX_CMD_COMPUTE_PIPELINE_CREATE, total, 4),
             obj_id,
             function_library_obj_id: 1,
             name_offset: head,
@@ -13337,12 +12486,11 @@ lacks {part}"
             include_bytes!("../../../../reims-vgpu-vulkan/metallibs/linked_callee.metallib");
         for (obj_id, bytes) in [(1, caller.as_slice()), (2, callee.as_slice())] {
             let mut m = RgfxLibraryCreate {
-                header: RgfxMsgHeader {
-                    r#type: RGFX_CMD_LIBRARY_CREATE,
-                    size: (RGFX_LIBRARY_BYTES_OFFSET as usize + bytes.len()).next_multiple_of(8)
-                        as u32,
-                    seqno: obj_id,
-                },
+                header: RgfxMsgHeader::of(
+                    RGFX_CMD_LIBRARY_CREATE,
+                    (RGFX_LIBRARY_BYTES_OFFSET as usize + bytes.len()).next_multiple_of(8),
+                    obj_id,
+                ),
                 obj_id,
                 byte_length: bytes.len() as u64,
                 ..RgfxLibraryCreate::default()
@@ -13610,7 +12758,6 @@ lacks {part}"
         use reims_vgpu_vulkan::core::platform::resource::Buffer as _;
         use reims_vgpu_vulkan::core::platform::types::{MtlSize, NsRange};
         use reims_vgpu_vulkan::core::platform::values::ComputePassDesc;
-        use reims_vgpu_vulkan::core::raise::OnFault;
         let platform = P::process();
         let device = platform.metal_device(None).unwrap();
         let mut dec = GraphicsDecoder::<P>::new(
@@ -13626,12 +12773,11 @@ lacks {part}"
         }));
         for (obj_id, bytes) in [(1, caller), (2, stitched)] {
             let mut m = RgfxLibraryCreate {
-                header: RgfxMsgHeader {
-                    r#type: RGFX_CMD_LIBRARY_CREATE,
-                    size: (RGFX_LIBRARY_BYTES_OFFSET as usize + bytes.len()).next_multiple_of(8)
-                        as u32,
-                    seqno: obj_id,
-                },
+                header: RgfxMsgHeader::of(
+                    RGFX_CMD_LIBRARY_CREATE,
+                    (RGFX_LIBRARY_BYTES_OFFSET as usize + bytes.len()).next_multiple_of(8),
+                    obj_id,
+                ),
                 obj_id,
                 byte_length: bytes.len() as u64,
                 ..RgfxLibraryCreate::default()
@@ -13674,12 +12820,7 @@ lacks {part}"
                 continue;
             };
             assert_eq!(status, Some((true, RGFX_PIPELINE_OK)), "{list:?}");
-            let buffer = |len| {
-                device
-                    .new_buffer_of_length(OnFault::Return, len, 0)
-                    .unwrap()
-                    .unwrap()
-            };
+            let buffer = |len| device.new_buffer_of_length(len, 0).unwrap();
             let (output, inputs) = (buffer(4), buffer(12));
             // SAFETY: the buffer is Shared and holds 12 bytes; the GPU has not started.
             unsafe {
@@ -13690,10 +12831,9 @@ lacks {part}"
                 )
             };
             let queue = device.new_command_queue().unwrap();
-            let cb = queue.command_buffer(OnFault::Return).unwrap().unwrap();
+            let cb = queue.command_buffer().unwrap();
             let enc = cb
                 .compute_encoder_for_pass(&ComputePassDesc::default())
-                .unwrap()
                 .unwrap();
             let one = MtlSize::new(1, 1, 1);
             for cmd in [
@@ -13714,10 +12854,10 @@ lacks {part}"
                 },
                 ComputeCmd::EndEncoding,
             ] {
-                assert!(enc.encode(OnFault::Return, cmd).unwrap().recorded());
+                assert!(enc.encode(cmd).recorded());
             }
-            cb.commit(OnFault::Return).unwrap();
-            cb.wait_until_completed(OnFault::Return).unwrap();
+            cb.commit().unwrap();
+            cb.wait_until_completed();
             // SAFETY: the GPU wrote the buffer's 4 bytes, and is done.
             made.push(Some(unsafe { output.contents().as_ptr::<f32>().read() }));
         }
@@ -13909,7 +13049,6 @@ lacks {part}"
         use reims_vgpu_vulkan::core::platform::resource::Buffer as _;
         use reims_vgpu_vulkan::core::platform::types::{MtlSize, NsRange};
         use reims_vgpu_vulkan::core::platform::values::ComputePassDesc;
-        use reims_vgpu_vulkan::core::raise::OnFault;
         let platform = P::process();
         let device = platform.metal_device(None).unwrap();
         let mut dec = GraphicsDecoder::<P>::new(
@@ -13926,12 +13065,11 @@ lacks {part}"
         for (n, bytes) in libraries.iter().enumerate() {
             let obj_id = 1 + n as u64;
             let mut m = RgfxLibraryCreate {
-                header: RgfxMsgHeader {
-                    r#type: RGFX_CMD_LIBRARY_CREATE,
-                    size: (RGFX_LIBRARY_BYTES_OFFSET as usize + bytes.len()).next_multiple_of(8)
-                        as u32,
-                    seqno: obj_id,
-                },
+                header: RgfxMsgHeader::of(
+                    RGFX_CMD_LIBRARY_CREATE,
+                    (RGFX_LIBRARY_BYTES_OFFSET as usize + bytes.len()).next_multiple_of(8),
+                    obj_id,
+                ),
                 obj_id,
                 byte_length: bytes.len() as u64,
                 ..RgfxLibraryCreate::default()
@@ -13960,15 +13098,11 @@ lacks {part}"
                 continue;
             };
             assert_eq!(status, Some((true, RGFX_PIPELINE_OK)), "create {n}");
-            let output = device
-                .new_buffer_of_length(OnFault::Return, 4, 0)
-                .unwrap()
-                .unwrap();
+            let output = device.new_buffer_of_length(4, 0).unwrap();
             let queue = device.new_command_queue().unwrap();
-            let cb = queue.command_buffer(OnFault::Return).unwrap().unwrap();
+            let cb = queue.command_buffer().unwrap();
             let enc = cb
                 .compute_encoder_for_pass(&ComputePassDesc::default())
-                .unwrap()
                 .unwrap();
             let one = MtlSize::new(1, 1, 1);
             for cmd in [
@@ -13989,10 +13123,10 @@ lacks {part}"
                 },
                 ComputeCmd::EndEncoding,
             ] {
-                assert!(enc.encode(OnFault::Return, cmd).unwrap().recorded());
+                assert!(enc.encode(cmd).recorded());
             }
-            cb.commit(OnFault::Return).unwrap();
-            cb.wait_until_completed(OnFault::Return).unwrap();
+            cb.commit().unwrap();
+            cb.wait_until_completed();
             // SAFETY: the GPU wrote the buffer's 4 bytes, and is done.
             made.push(Some(unsafe { output.contents().as_ptr::<i32>().read() }));
         }
@@ -14061,19 +13195,14 @@ lacks {part}"
         use reims_vgpu_vulkan::core::platform::command::{CommandBuffer as _, CommandQueue as _};
         use reims_vgpu_vulkan::core::platform::compute::{ComputeCmd, ComputeEncoder as _};
         use reims_vgpu_vulkan::core::platform::types::{MtlSize, NsRange};
-        let _pool = reims_vgpu_vulkan::core::rt::Pool::here();
-        let library = device.new_library(PROBE_LIBRARY).unwrap().unwrap().unwrap();
-        let f = library.new_function(OnFault::Die, kernel).unwrap().unwrap();
+        let _pool = reims_vgpu_vulkan::core::work::Pool::here();
+        let library = device.new_library(PROBE_LIBRARY).unwrap().unwrap();
+        let f = library.new_function(kernel).unwrap();
         let state = device
             .new_compute_pipeline_state_for_function(Some(&f))
             .unwrap()
             .unwrap();
-        let shared = |length: u64| {
-            device
-                .new_buffer_of_length(OnFault::Die, length, 0)
-                .unwrap()
-                .unwrap()
-        };
+        let shared = |length: u64| device.new_buffer_of_length(length, 0).unwrap();
         let length = grid.0 * grid.1 * 16;
         let out = shared(length);
         let probe = probe.map(|bytes| {
@@ -14089,8 +13218,8 @@ lacks {part}"
             b
         });
         let queue = device.new_command_queue().unwrap();
-        let cb = queue.command_buffer(OnFault::Die).unwrap().unwrap();
-        let e = cb.compute_encoder(OnFault::Die).unwrap().unwrap();
+        let cb = queue.command_buffer().unwrap();
+        let e = cb.compute_encoder().unwrap();
         let buffers = [Some(&out), probe.as_ref()];
         let bound = if probe.is_some() { 2 } else { 1 };
         let samplers = [sampler];
@@ -14120,10 +13249,10 @@ lacks {part}"
         });
         cmds.push(ComputeCmd::EndEncoding);
         for cmd in cmds {
-            assert!(e.encode(OnFault::Die, cmd).unwrap().recorded());
+            assert!(e.encode(cmd).recorded());
         }
-        cb.commit(OnFault::Die).unwrap();
-        cb.wait_until_completed(OnFault::Die).unwrap();
+        cb.commit().unwrap();
+        cb.wait_until_completed();
         assert!(cb.error().is_none(), "{:?}", cb.error());
         // SAFETY: a Shared buffer's bytes, read after the command buffer completed.
         let bytes =
@@ -14143,21 +13272,12 @@ lacks {part}"
     fn surface_decoder<P: crate::platform::ApiPlatform>() -> (GraphicsDecoder<P>, P::Device) {
         let platform = P::process();
         let device = platform.metal_device(None).unwrap();
-        crate::graphics::reserve_guest_texture_ids(platform.as_ref(), &device);
+        crate::graphics::reserve_guest_texture_ids(platform.as_ref(), &device, true);
         let mut dec = GraphicsDecoder::<P>::new(
             Arc::clone(&platform),
             Arc::new(crate::platform::test_region(&*platform, 0x10000)),
         );
-        let grant = RgfxResourceIdChunk {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_RESOURCE_ID_CHUNK,
-                size: size_of::<RgfxResourceIdChunk>() as u32,
-                seqno: 0,
-            },
-            context: 1,
-            chunk: 0,
-        };
-        assert_eq!(dec.decode(&device, grant.as_bytes()).unwrap(), Ok(()));
+        dec.hold_resource_ids(1, 0);
         (dec, device)
     }
 
@@ -14174,11 +13294,7 @@ lacks {part}"
         bytes: &[u8],
     ) {
         let create = RgfxBufferCreate {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_BUFFER_CREATE,
-                size: size_of::<RgfxBufferCreate>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(RGFX_CMD_BUFFER_CREATE, size_of::<RgfxBufferCreate>(), 0),
             obj_id: context_obj(n),
             length: (bytes.len() as u64).next_multiple_of(0x4000),
             ..RgfxBufferCreate::default()
@@ -14220,11 +13336,11 @@ lacks {part}"
     ) -> Vec<u8> {
         use reims_vgpu_graphics::wire::{RGFX_SURFACE_FACTS_OFFSET, RgfxSurfaceFacts};
         let m = RgfxTextureFromIOSurface {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_TEXTURE_FROM_IOSURFACE,
-                size: (RGFX_SURFACE_FACTS_OFFSET as usize + size_of::<RgfxSurfaceFacts>()) as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(
+                RGFX_CMD_TEXTURE_FROM_IOSURFACE,
+                RGFX_SURFACE_FACTS_OFFSET as usize + size_of::<RgfxSurfaceFacts>(),
+                0,
+            ),
             obj_id: context_obj(n),
             resource_id: n,
             buffer_obj_id: context_obj(10),
@@ -14302,11 +13418,11 @@ lacks {part}"
         for (k, &(format, ostype, texel)) in PIN_CASES.iter().enumerate() {
             let (n, desc) = (11 + 2 * k as u64, surface_desc(format, PIN_SIZE));
             let from_buffer = RgfxTextureFromBuffer {
-                header: RgfxMsgHeader {
-                    r#type: RGFX_CMD_TEXTURE_FROM_BUFFER,
-                    size: size_of::<RgfxTextureFromBuffer>() as u32,
-                    seqno: 0,
-                },
+                header: RgfxMsgHeader::of(
+                    RGFX_CMD_TEXTURE_FROM_BUFFER,
+                    size_of::<RgfxTextureFromBuffer>(),
+                    0,
+                ),
                 obj_id: context_obj(n),
                 resource_id: n,
                 buffer_obj_id: context_obj(10),
@@ -14391,7 +13507,7 @@ lacks {part}"
             normalized_coordinates: Some(true),
             ..SamplerDesc::default()
         };
-        device.new_sampler_state(&desc).unwrap().unwrap()
+        device.new_sampler_state(&desc).unwrap()
     }
 
     /// What a texture of 505 over the bundle's copy of an 'x420' surface of BT.2020
@@ -14500,16 +13616,6 @@ lacks {part}"
     const SHARED_ROW: u64 = 256;
     const SHARED_BLOCK: u64 = 0x4000;
     const COMPOSITE_SIZE: u64 = 8;
-
-    /// Where the shared surface's bytes lie ([`shared_surface_composites`]): in a block of the
-    /// region both contexts hold, the bundle's copy of the surface; or in guest RAM, the surface's
-    /// own pages, which a block both hold names (`SURFACE_PAGES`) and each lies over
-    /// (`BUFFER_OVER_SURFACE_PAGES`).
-    #[derive(Clone, Copy, Debug)]
-    enum SharedPath {
-        Copy,
-        InPlace,
-    }
 
     /// Context `context`'s object `n`.
     const fn object_of(context: u64, n: u64) -> u64 {
@@ -14628,11 +13734,11 @@ lacks {part}"
     fn shared_command_buffer(context: u64, cb: u64, seqno: u64, ops: &[u8]) -> Vec<u8> {
         use reims_vgpu_graphics::ops::{RGFX_COMMAND_BUFFER_OPS_OFFSET, RgfxCommandBuffer};
         let m = RgfxCommandBuffer {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_COMMAND_BUFFER,
-                size: u32::try_from(RGFX_COMMAND_BUFFER_OPS_OFFSET as usize + ops.len()).unwrap(),
+            header: RgfxMsgHeader::of(
+                RGFX_CMD_COMMAND_BUFFER,
+                RGFX_COMMAND_BUFFER_OPS_OFFSET as usize + ops.len(),
                 seqno,
-            },
+            ),
             queue_obj_id: object_of(context, 1),
             cb_obj_id: object_of(context, cb),
             op_bytes: ops.len() as u64,
@@ -14658,9 +13764,8 @@ lacks {part}"
         use reims_vgpu_graphics::ops::render::{
             RGFX_OP_RENDER_DRAW_PRIMITIVES, RGFX_OP_RENDER_SET_FRAGMENT_SAMPLER_STATES,
             RGFX_OP_RENDER_SET_FRAGMENT_TEXTURE, RGFX_OP_RENDER_SET_RENDER_PIPELINE_STATE,
-            RGFX_OP_RENDER_SET_VERTEX_BUFFER, RgfxOpDrawPrimitives, RgfxOpSetFragmentSamplerStates,
-            RgfxOpSetFragmentTexture, RgfxOpSetRenderPipelineState, RgfxOpSetVertexBuffer,
-            RgfxSamplerBinding,
+            RGFX_OP_RENDER_SET_VERTEX_BUFFER, RgfxOpBindRange, RgfxOpDrawPrimitives,
+            RgfxOpSetBuffer, RgfxOpSetPipelineState, RgfxOpSetTexture, RgfxSamplerBinding,
         };
         use reims_vgpu_graphics::ops::{
             RGFX_OP_ENCODER_BEGIN_RENDER, RGFX_OP_ENCODER_END, RGFX_PASS_FLAG_RT_SIZE,
@@ -14684,7 +13789,7 @@ lacks {part}"
         let mut begin = desc.as_bytes().to_vec();
         begin.extend_from_slice(color.as_bytes());
         let mut ops = shared_op(RGFX_OP_ENCODER_BEGIN_RENDER, &begin);
-        let state = RgfxOpSetRenderPipelineState {
+        let state = RgfxOpSetPipelineState {
             pipeline_obj_id: pipeline,
         };
         ops.extend(shared_op(
@@ -14692,7 +13797,7 @@ lacks {part}"
             state.as_bytes(),
         ));
         if let Some((texture, sampler)) = sampled {
-            let texture = RgfxOpSetFragmentTexture {
+            let texture = RgfxOpSetTexture {
                 texture_obj_id: texture,
                 index: 0,
             };
@@ -14700,9 +13805,9 @@ lacks {part}"
                 RGFX_OP_RENDER_SET_FRAGMENT_TEXTURE,
                 texture.as_bytes(),
             ));
-            let mut samplers = RgfxOpSetFragmentSamplerStates {
-                range_location: 0,
-                range_length: 1,
+            let mut samplers = RgfxOpBindRange {
+                location: 0,
+                length: 1,
             }
             .as_bytes()
             .to_vec();
@@ -14719,7 +13824,7 @@ lacks {part}"
         }
         for &(quad, colour) in draws {
             for (buffer, offset, index) in [(positions, quad * 64, 0), (colours, colour * 16, 1)] {
-                let set = RgfxOpSetVertexBuffer {
+                let set = RgfxOpSetBuffer {
                     buffer_obj_id: buffer,
                     offset,
                     index,
@@ -14767,10 +13872,7 @@ lacks {part}"
     fn shared_buffer<P: Platform>(device: &P::Device, bytes: &[u8]) -> P::Buffer {
         use reims_vgpu_vulkan::core::platform::resource::Buffer as _;
         let length = (bytes.len() as u64).next_multiple_of(0x4000);
-        let buffer = device
-            .new_buffer_of_length(OnFault::Die, length, 0)
-            .unwrap()
-            .unwrap();
+        let buffer = device.new_buffer_of_length(length, 0).unwrap();
         // SAFETY: a Shared buffer of at least `bytes.len()` bytes, which no command uses yet.
         unsafe {
             std::ptr::copy_nonoverlapping(
@@ -14823,34 +13925,27 @@ lacks {part}"
 
     /// A surface drawn on one context's queue and composited on another's, as an app's layer or
     /// WindowServer's own capture is drawn and then read as a backdrop, through the decoder on
-    /// `P`, of `format` over a surface of `ostype`, its bytes where `path` lays them: each context
-    /// has its own buffer over them (`BUFFER_OVER_HOST_MEMORY` over the copy's block, or
-    /// `BUFFER_OVER_SURFACE_PAGES` over the block that names its pages) and its own texture over
-    /// the buffer (`TEXTURE_FROM_IOSURFACE`), the first's a render target. At each step the
+    /// `P`, of `format` over a surface of `ostype`, its bytes in a block of the region both
+    /// contexts hold, the bundle's copy of the surface: each context has its own buffer over them
+    /// (`BUFFER_OVER_HOST_MEMORY`) and its own texture over the buffer (`TEXTURE_FROM_IOSURFACE`),
+    /// the first's a render target. At each step the
     /// surface takes new contents (the guest's CPU writes its bytes, or the first context draws
     /// it and its command buffer completes), and then the second context's command buffer
     /// composites it: a linear, minified read of the whole surface, clamped at its edges, over a
     /// target cleared to another colour, the target's border left uncovered. The same composite
     /// of a texture over a block the CPU wrote with what the surface should hold, made fresh for
-    /// the step, is the reference. In place, the surface's pages are whole host pages, and the
-    /// bytes past its own must stay as they were. `Err` says the first difference.
+    /// the step, is the reference. `Err` says the first difference.
     fn shared_surface_composites<P: crate::platform::ApiPlatform>(
         format: u32,
         ostype: &[u8; 4],
-        path: SharedPath,
     ) -> Result<(), String> {
         use std::sync::mpsc;
         use std::time::Duration;
 
         use reims_vgpu_graphics::wire::{
-            RGFX_CMD_BUFFER_OVER_SURFACE_PAGES, RGFX_CMD_SURFACE_PAGES,
-            RGFX_CONTEXT_ALLOCATIONS_OFFSET, RGFX_CURSOR_SPAN, RGFX_STATUS_OK,
-            RgfxBufferOverSurfacePages, RgfxPageRun, RgfxSurfaceFacts, RgfxSurfacePages,
+            RGFX_CONTEXT_ALLOCATIONS_OFFSET, RGFX_CURSOR_SPAN, RgfxSurfaceFacts,
         };
-        use reims_vgpu_vulkan::core::memory::map::MemoryMap as CoreMemoryMap;
         use reims_vgpu_vulkan::core::platform::device::GpuDevice as _;
-
-        use super::surface_pages::costs::{RAM, guest_ram};
 
         const STEPS: usize = 4;
         let blocks = RGFX_CONTEXT_ALLOCATIONS_OFFSET;
@@ -14861,10 +13956,7 @@ lacks {part}"
         let platform = P::process();
         let region = Arc::new(crate::platform::test_region(&*platform, size as usize));
         let device = platform.metal_device(None).unwrap();
-        crate::graphics::reserve_guest_texture_ids(platform.as_ref(), &device);
-        // The guest's RAM, where the surface lies in place: mapped until it and the last lease on
-        // it, which the decoder, its views and the platform's imports hold, have gone.
-        let mut ram = None;
+        crate::graphics::reserve_guest_texture_ids(platform.as_ref(), &device, true);
         let mut dec = GraphicsDecoder::<P>::new(Arc::clone(&platform), Arc::clone(&region));
         let (tx, completed) = mpsc::channel();
         let tx = reims_vgpu_vulkan::core::sync::Mutex::new(tx);
@@ -14875,38 +13967,17 @@ lacks {part}"
         let (drawer, compositor) = (1u64, 2u64);
         dec.hold_resource_ids(drawer as u32, 0);
         dec.hold_resource_ids(compositor as u32, 1);
-        let id_base = |context: u64| (context - 1) * RGFX_RESOURCE_ID_CHUNK;
+        let id_base = |context: u64| (context - 1) * 64;
         for context in [drawer, compositor] {
             region.share(context as u32, block_at(0), SHARED_BLOCK);
         }
         for k in 0..STEPS as u64 {
             region.grant(compositor as u32, block_at(1 + k), SHARED_BLOCK);
         }
-        // Where the surface's bytes lie: in the shared block, a copy; or in guest RAM, which the
-        // shared block names, in place: three host pages into the RAM, the surface's whole pages,
-        // the bytes past its own a sentinel no step may change.
-        let page = platform.vm().page_size().max(4096);
-        let own = SHARED_ROW * SHARED_SIZE.1;
-        let length = own.next_multiple_of(page);
-        // Every byte of the RAM is this until written.
-        const SENTINEL: u8 = 0x5a;
-        let surface: *mut u8 = match path {
-            // SAFETY: the shared block's bytes, in the region, which outlives every use here.
-            SharedPath::Copy => unsafe { region.base().add(block_at(0) as usize) },
-            SharedPath::InPlace => {
-                let r = ram.insert(guest_ram(16 * page, true));
-                let lease = r.lease(platform.guest_memory(&r.map));
-                let core = CoreMemoryMap::new(Arc::clone(&platform), &r.map.to_core())
-                    .expect("a memory map");
-                dec.set_guest_memory(core, lease);
-                if !dec.surface_pages_available() {
-                    return Err(format!("no views of guest RAM on a host page of {page:#x}"));
-                }
-                // SAFETY: three pages into the RAM's `16 * page` bytes, which `ram` keeps mapped.
-                unsafe { r.at.add((3 * page) as usize) }
-            }
-        };
-        // SAFETY: `length` bytes at `surface`, which no command uses yet.
+        // The surface's bytes, in the shared block.
+        // SAFETY: the shared block's bytes, in the region, which outlives every use here.
+        let surface: *mut u8 = unsafe { region.base().add(block_at(0) as usize) };
+        // SAFETY: the surface's bytes at `surface`, which no command uses yet.
         let write_surface = |bytes: &[u8]| unsafe {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), surface, bytes.len())
         };
@@ -14914,32 +13985,6 @@ lacks {part}"
         let read_surface =
             |n: u64| unsafe { std::slice::from_raw_parts(surface, n as usize).to_vec() };
         write_surface(&shared_bytes(format, 0));
-        if let SharedPath::InPlace = path {
-            let blocks = RgfxSurfacePages {
-                header: RgfxMsgHeader {
-                    r#type: RGFX_CMD_SURFACE_PAGES,
-                    size: 0,
-                    seqno: 0,
-                },
-                context: compositor as u32,
-                run_count: 1,
-                block_offset: block_at(0),
-                block_size: SHARED_BLOCK,
-                runs_offset: block_at(0) + SHARED_BLOCK / 2,
-                length,
-            };
-            let runs = [RgfxPageRun {
-                address: RAM + 3 * page,
-                length,
-            }];
-            dec.set_context(None);
-            let answer = dec.surface_pages(&device, &blocks, &runs, 0);
-            if answer != RGFX_STATUS_OK {
-                return Err(format!(
-                    "the surface's pages in place were answered {answer}"
-                ));
-            }
-        }
 
         let decode = |dec: &mut GraphicsDecoder<P>, context: u64, message: &[u8]| {
             dec.set_context(Some(context as u32));
@@ -14953,14 +13998,14 @@ lacks {part}"
         };
         let insert = |dec: &mut GraphicsDecoder<P>, obj_id: u64, handle: ObjHandle<P>| {
             dec.set_context(Some((obj_id >> RGFX_CONTEXT_OBJ_ID_SHIFT) as u32));
-            assert_eq!(dec.insert(obj_id, handle).unwrap(), Ok(()));
+            dec.insert(obj_id, handle).unwrap();
         };
         let over_block = |obj_id: u64, region_offset: u64| RgfxBufferOverHostMemory {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_BUFFER_OVER_HOST_MEMORY,
-                size: size_of::<RgfxBufferOverHostMemory>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(
+                RGFX_CMD_BUFFER_OVER_HOST_MEMORY,
+                size_of::<RgfxBufferOverHostMemory>(),
+                0,
+            ),
             obj_id,
             region_offset,
             length: SHARED_BLOCK,
@@ -14977,12 +14022,11 @@ lacks {part}"
         let over_surface = |context: u64, n: u64, buffer: u64, surface: u32, usage: u32| {
             use reims_vgpu_graphics::wire::RGFX_SURFACE_FACTS_OFFSET;
             let m = RgfxTextureFromIOSurface {
-                header: RgfxMsgHeader {
-                    r#type: RGFX_CMD_TEXTURE_FROM_IOSURFACE,
-                    size: (RGFX_SURFACE_FACTS_OFFSET as usize + size_of::<RgfxSurfaceFacts>())
-                        as u32,
-                    seqno: 0,
-                },
+                header: RgfxMsgHeader::of(
+                    RGFX_CMD_TEXTURE_FROM_IOSURFACE,
+                    RGFX_SURFACE_FACTS_OFFSET as usize + size_of::<RgfxSurfaceFacts>(),
+                    0,
+                ),
                 obj_id: object_of(context, n),
                 resource_id: id_base(context) + n,
                 buffer_obj_id: object_of(context, buffer),
@@ -15009,36 +14053,13 @@ lacks {part}"
         // its surface.
         for context in [compositor, drawer] {
             let queue = RgfxQueueCreate {
-                header: RgfxMsgHeader {
-                    r#type: RGFX_CMD_QUEUE_CREATE,
-                    size: size_of::<RgfxQueueCreate>() as u32,
-                    seqno: 0,
-                },
+                header: RgfxMsgHeader::of(RGFX_CMD_QUEUE_CREATE, size_of::<RgfxQueueCreate>(), 0),
                 obj_id: object_of(context, 1),
                 ..RgfxQueueCreate::default()
             };
             decode(&mut dec, context, queue.as_bytes());
-            match path {
-                SharedPath::Copy => {
-                    let buffer = over_block(object_of(context, 10), block_at(0));
-                    decode(&mut dec, context, buffer.as_bytes());
-                }
-                SharedPath::InPlace => {
-                    let buffer = RgfxBufferOverSurfacePages {
-                        header: RgfxMsgHeader {
-                            r#type: RGFX_CMD_BUFFER_OVER_SURFACE_PAGES,
-                            size: size_of::<RgfxBufferOverSurfacePages>() as u32,
-                            seqno: 0,
-                        },
-                        obj_id: object_of(context, 10),
-                        block_offset: block_at(0),
-                        block_size: SHARED_BLOCK,
-                        length,
-                        ..RgfxBufferOverSurfacePages::default()
-                    };
-                    decode(&mut dec, context, buffer.as_bytes());
-                }
-            }
+            let buffer = over_block(object_of(context, 10), block_at(0));
+            decode(&mut dec, context, buffer.as_bytes());
             let usage = if context == drawer { target } else { sampled };
             decode(
                 &mut dec,
@@ -15054,7 +14075,10 @@ lacks {part}"
             let fragment = super::draw_cost::fixture::<P>(&device, fragment);
             device
                 .new_render_pipeline_state_full(&FullRenderPipelineDesc {
-                    colors: vec![(0, color)],
+                    fields: RenderFields {
+                        colors: vec![(0, color)],
+                        ..RenderFields::default()
+                    },
                     ..FullRenderPipelineDesc::new(&vertex, Some(&fragment))
                 })
                 .unwrap()
@@ -15127,7 +14151,7 @@ lacks {part}"
                 usage: u64::from(target),
                 ..TextureDesc::default()
             });
-            let texture = device.new_texture(OnFault::Die, &desc).unwrap().unwrap();
+            let texture = device.new_texture(&desc).unwrap();
             insert(
                 &mut dec,
                 object_of(compositor, n),
@@ -15264,32 +14288,7 @@ lacks {part}"
                 ));
             }
         }
-        // In place, nothing wrote past the surface's own bytes in its last page.
-        if ram.is_some() {
-            let tail = read_surface(length);
-            if let Some(at) = tail[own as usize..].iter().position(|&b| b != SENTINEL) {
-                return Err(format!(
-                    "the byte {:#x} past the surface's own {own:#x} in its page is {:#04x}",
-                    own as usize + at,
-                    tail[own as usize + at]
-                ));
-            }
-        }
         Ok(())
-    }
-
-    /// [`shared_surface_composites`] on the Vulkan platform by `path`, of BGRA8 and of RGBA16F:
-    /// every difference.
-    fn shared_cases(path: SharedPath) {
-        let mut failed = Vec::new();
-        for &(format, ostype, _) in &PIN_CASES {
-            let done =
-                shared_surface_composites::<reims_vgpu_vulkan::RtPlatform>(format, ostype, path);
-            if let Err(e) = done {
-                failed.push(format!("{path:?} {format}: {e}"));
-            }
-        }
-        assert!(failed.is_empty(), "{}", failed.join("\n"));
     }
 
     /// On the Vulkan platform, a surface's copy that one context draws and another composites
@@ -15298,16 +14297,14 @@ lacks {part}"
     /// another colour with its edge rows and columns clamped into the corners
     #[test]
     fn on_vulkan_another_context_composites_a_surface_copy_as_it_was_drawn() {
-        shared_cases(SharedPath::Copy);
-    }
-
-    /// On the Vulkan platform, a surface in place, its own pages of guest RAM, that one context
-    /// draws and another composites reads in the second as the first drew it, and as the guest's
-    /// CPU wrote its pages, as the copy does; and nothing lands past the surface's own bytes in its
-    /// last page
-    #[test]
-    fn on_vulkan_another_context_composites_a_surface_in_place_as_it_was_drawn() {
-        shared_cases(SharedPath::InPlace);
+        let mut failed = Vec::new();
+        for &(format, ostype, _) in &PIN_CASES {
+            let done = shared_surface_composites::<reims_vgpu_vulkan::RtPlatform>(format, ostype);
+            if let Err(e) = done {
+                failed.push(format!("{format}: {e}"));
+            }
+        }
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
     }
 
     /// WindowServer's mipmapped tiled texture under the x86 Macs' feature profile (macOS 26): 54
@@ -15367,11 +14364,11 @@ lacks {part}"
         let length = 0x4000u64;
         buffer_holding(&mut dec, &device, 10, &vec![TILED_PAD; length as usize]);
         let m = RgfxTextureFromBuffer {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_TEXTURE_FROM_BUFFER,
-                size: size_of::<RgfxTextureFromBuffer>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(
+                RGFX_CMD_TEXTURE_FROM_BUFFER,
+                size_of::<RgfxTextureFromBuffer>(),
+                0,
+            ),
             obj_id: context_obj(11),
             resource_id: 11,
             buffer_obj_id: context_obj(10),
@@ -15395,23 +14392,18 @@ lacks {part}"
             || unsafe { std::slice::from_raw_parts(contents, length as usize) }.to_vec();
         let queue = device.new_command_queue().unwrap();
         let run = |cmds: Vec<BlitCmd<'_, P>>| {
-            let cb = queue.command_buffer(OnFault::Return).unwrap().unwrap();
-            let e = cb.blit_encoder(OnFault::Return).unwrap().unwrap();
+            let cb = queue.command_buffer().unwrap();
+            let e = cb.blit_encoder().unwrap();
             for cmd in cmds {
-                e.encode(OnFault::Return, cmd).unwrap().go_on();
+                e.encode(cmd).go_on();
             }
-            e.encode(OnFault::Return, BlitCmd::EndEncoding)
-                .unwrap()
-                .go_on();
-            cb.commit(OnFault::Return).unwrap();
-            cb.wait_until_completed(OnFault::Return).unwrap();
+            e.encode(BlitCmd::EndEncoding).go_on();
+            cb.commit().unwrap();
+            cb.wait_until_completed();
             assert!(cb.error().is_none(), "{:?}", cb.error());
         };
         let shared = |bytes: &[u8]| {
-            let b = device
-                .new_buffer_of_length(OnFault::Return, bytes.len() as u64, 0)
-                .unwrap()
-                .unwrap();
+            let b = device.new_buffer_of_length(bytes.len() as u64, 0).unwrap();
             // SAFETY: a Shared buffer of `bytes.len()` bytes, which no command uses yet.
             unsafe {
                 std::ptr::copy_nonoverlapping(
@@ -15427,15 +14419,16 @@ lacks {part}"
             let s = side(level);
             let out = shared(&vec![0; (s * s * 4) as usize]);
             run(vec![BlitCmd::CopyTextureToBuffer {
-                source_texture: t,
+                source_texture: Some(t),
                 source_slice: 0,
                 source_level: level,
                 source_origin: MtlOrigin::new(0, 0, 0),
                 source_size: MtlSize::new(s, s, 1),
-                destination_buffer: &out,
+                destination_buffer: Some(&out),
                 destination_offset: 0,
                 destination_bytes_per_row: s * 4,
                 destination_bytes_per_image: s * s * 4,
+                options: None,
             }]);
             // SAFETY: a Shared buffer's bytes, read after the blit completed.
             unsafe {
@@ -15447,15 +14440,16 @@ lacks {part}"
             let s = side(level);
             let source = shared(texels);
             run(vec![BlitCmd::CopyBufferToTexture {
-                source_buffer: &source,
+                source_buffer: Some(&source),
                 source_offset: 0,
                 source_bytes_per_row: s * 4,
                 source_bytes_per_image: s * s * 4,
                 source_size: MtlSize::new(s, s, 1),
-                destination_texture: t,
+                destination_texture: Some(t),
                 destination_slice: 0,
                 destination_level: level,
                 destination_origin: MtlOrigin::new(0, 0, 0),
+                options: None,
             }]);
         };
         let pattern = |level: u64, seed: u8| {
@@ -15626,11 +14620,7 @@ lacks {part}"
         let size = size_of::<RgfxTextureFromBuffer>()
             + record.map_or(0, |_| size_of::<RgfxTextureFromBufferCreator>());
         let m = RgfxTextureFromBuffer {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_TEXTURE_FROM_BUFFER,
-                size: size as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(RGFX_CMD_TEXTURE_FROM_BUFFER, size, 0),
             obj_id: context_obj(n),
             resource_id: n,
             buffer_obj_id: context_obj(buffer),
@@ -15651,11 +14641,7 @@ lacks {part}"
         let size = size_of::<RgfxTextureDidModifyData>()
             + cause.map_or(0, |_| size_of::<RgfxTextureDidModifyDataCause>());
         let m = RgfxTextureDidModifyData {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_TEXTURE_DID_MODIFY_DATA,
-                size: size as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(RGFX_CMD_TEXTURE_DID_MODIFY_DATA, size, 0),
             obj_id: context_obj(n),
         };
         let mut message = m.as_bytes().to_vec();
@@ -15742,29 +14728,25 @@ lacks {part}"
         };
         levels.map(|level| {
             let s = (TILED_SIZE >> level).max(1);
-            let out = device
-                .new_buffer_of_length(OnFault::Return, s * s * 4, 0)
-                .unwrap()
-                .unwrap();
-            let cb = queue.command_buffer(OnFault::Return).unwrap().unwrap();
-            let e = cb.blit_encoder(OnFault::Return).unwrap().unwrap();
+            let out = device.new_buffer_of_length(s * s * 4, 0).unwrap();
+            let cb = queue.command_buffer().unwrap();
+            let e = cb.blit_encoder().unwrap();
             let copy = BlitCmd::CopyTextureToBuffer {
-                source_texture: t,
+                source_texture: Some(t),
                 source_slice: 0,
                 source_level: level,
                 source_origin: MtlOrigin::new(0, 0, 0),
                 source_size: MtlSize::new(s, s, 1),
-                destination_buffer: &out,
+                destination_buffer: Some(&out),
                 destination_offset: 0,
                 destination_bytes_per_row: s * 4,
                 destination_bytes_per_image: s * s * 4,
+                options: None,
             };
-            e.encode(OnFault::Return, copy).unwrap().go_on();
-            e.encode(OnFault::Return, BlitCmd::EndEncoding)
-                .unwrap()
-                .go_on();
-            cb.commit(OnFault::Return).unwrap();
-            cb.wait_until_completed(OnFault::Return).unwrap();
+            e.encode(copy).go_on();
+            e.encode(BlitCmd::EndEncoding).go_on();
+            cb.commit().unwrap();
+            cb.wait_until_completed();
             assert!(cb.error().is_none(), "{:?}", cb.error());
             // SAFETY: a Shared buffer's bytes, read after the blit completed.
             unsafe {
@@ -15804,11 +14786,11 @@ lacks {part}"
         write_rows(&dec, 0xa5);
         let unmarked = read(&dec);
         let modified = RgfxTextureDidModifyData {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_TEXTURE_DID_MODIFY_DATA,
-                size: size_of::<RgfxTextureDidModifyData>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(
+                RGFX_CMD_TEXTURE_DID_MODIFY_DATA,
+                size_of::<RgfxTextureDidModifyData>(),
+                0,
+            ),
             obj_id: context_obj(11),
         };
         assert_eq!(dec.decode(&device, modified.as_bytes()).unwrap(), Ok(()));
@@ -15984,10 +14966,7 @@ lacks {part}"
         let colour: Vec<u8> = (0..TILED_SIZE * TILED_SIZE)
             .flat_map(|_| TILED_COLOUR)
             .collect();
-        let source = device
-            .new_buffer_of_length(OnFault::Return, colour.len() as u64, 0)
-            .unwrap()
-            .unwrap();
+        let source = device.new_buffer_of_length(colour.len() as u64, 0).unwrap();
         // SAFETY: a Shared buffer of `colour.len()` bytes, which no command uses yet.
         unsafe {
             std::ptr::copy_nonoverlapping(
@@ -15996,25 +14975,24 @@ lacks {part}"
                 colour.len(),
             )
         };
-        let cb = queue.command_buffer(OnFault::Return).unwrap().unwrap();
-        let e = cb.blit_encoder(OnFault::Return).unwrap().unwrap();
+        let cb = queue.command_buffer().unwrap();
+        let e = cb.blit_encoder().unwrap();
         let write = BlitCmd::CopyBufferToTexture {
-            source_buffer: &source,
+            source_buffer: Some(&source),
             source_offset: 0,
             source_bytes_per_row: TILED_SIZE * 4,
             source_bytes_per_image: TILED_SIZE * TILED_SIZE * 4,
             source_size: MtlSize::new(TILED_SIZE, TILED_SIZE, 1),
-            destination_texture: t,
+            destination_texture: Some(t),
             destination_slice: 0,
             destination_level: 0,
             destination_origin: MtlOrigin::new(0, 0, 0),
+            options: None,
         };
-        e.encode(OnFault::Return, write).unwrap().go_on();
-        e.encode(OnFault::Return, BlitCmd::EndEncoding)
-            .unwrap()
-            .go_on();
-        cb.commit(OnFault::Return).unwrap();
-        cb.wait_until_completed(OnFault::Return).unwrap();
+        e.encode(write).go_on();
+        e.encode(BlitCmd::EndEncoding).go_on();
+        cb.commit().unwrap();
+        cb.wait_until_completed();
         assert!(cb.error().is_none(), "{:?}", cb.error());
         let [read] = tiled_read(&dec, &device, &queue, [0]);
         for (i, texel) in read.chunks(4).enumerate() {
@@ -16069,7 +15047,8 @@ lacks {part}"
             origin: MtlOrigin::new(ox, oy, 0),
             size: MtlSize::new(w, h, 1),
         };
-        (t.replace_region(region, 0, 0, HostRange::of_slice(&texels), w * 4, 0)).unwrap();
+        t.replace_region(region, 0, 0, HostRange::of_slice(&texels), w * 4, 0)
+            .go_on();
         let buffer = tiled_buffer_bytes(&dec);
         let replaced = tiled_read_two(&dec, &device, &queue);
         TiledReplaced {
@@ -16133,7 +15112,7 @@ lacks {part}"
     #[test]
     fn on_vulkan_rt_s_tiled_texture_over_rows_rt_refuses_is_refused_and_counted() {
         let refused = || {
-            (reims_vgpu_vulkan::answer::degradation_counts().into_iter())
+            (reims_vgpu_vulkan::answer::counts().into_iter())
                 .filter(|(code, _)| code.starts_with("rt-refused-"))
                 .map(|(_, n)| n)
                 .sum::<u64>()
@@ -16177,7 +15156,7 @@ lacks {part}"
     #[test]
     fn on_vulkan_rt_s_tiled_texture_over_a_managed_buffer_is_made_where_memory_is_unified() {
         let refused = || {
-            (reims_vgpu_vulkan::answer::degradation_counts().into_iter())
+            (reims_vgpu_vulkan::answer::counts().into_iter())
                 .filter(|(code, _)| code.starts_with("rt-refused-"))
                 .map(|(_, n)| n)
                 .sum::<u64>()
@@ -16200,11 +15179,7 @@ lacks {part}"
         let (mut dec, device) = surface_decoder::<P>();
         let unified = device.identity_caps().flags.has_unified_memory == Some(true);
         let create = RgfxBufferCreate {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_BUFFER_CREATE,
-                size: size_of::<RgfxBufferCreate>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(RGFX_CMD_BUFFER_CREATE, size_of::<RgfxBufferCreate>(), 0),
             obj_id: context_obj(10),
             length: 0x4000,
             options: MANAGED_OPTIONS,
@@ -16233,24 +15208,17 @@ lacks {part}"
         unified
     }
 
-    /// The count of `code` among the process's degradation counts; 0 before its first.
-    fn count_of(code: &str) -> u64 {
-        (reims_vgpu_vulkan::answer::degradation_counts().into_iter())
-            .find(|(c, _)| c == code)
-            .map_or(0, |(_, n)| n)
-    }
-
     /// On the rt platform, a blit's copy into a buffer from a level past the first of a tiled
     /// texture is counted (`rt-tiled-level-reads`), each copy once, as the guest's driver answers
     /// `getBytes:` of such a level by one; a copy from its first level is not
     #[test]
     fn on_vulkan_rt_s_copy_from_a_tiled_texture_s_later_level_is_counted() {
         use reims_vgpu_vulkan::rt_platform::blit::TILED_LEVEL_READS_CODE;
-        let before = count_of(TILED_LEVEL_READS_CODE);
+        let before = counted(TILED_LEVEL_READS_CODE);
         let levels = [0, 1, 3, 0];
         tiled_levels_copied::<reims_vgpu_vulkan::RtPlatform>(&levels);
         let later = levels.iter().filter(|&&level| level >= 1).count() as u64;
-        assert_eq!(count_of(TILED_LEVEL_READS_CODE) - before, later);
+        assert_eq!(counted(TILED_LEVEL_READS_CODE) - before, later);
     }
 
     /// On `P`, [`tiled_made`]'s texture of [`TILED_LEVELS`] levels, each of `levels` copied whole
@@ -16264,33 +15232,29 @@ lacks {part}"
         let Some(ObjHandle::Texture(t)) = dec.object(context_obj(11)) else {
             panic!("no texture");
         };
-        let out = (device
-            .new_buffer_of_length(OnFault::Return, 0x4000, 0)
-            .unwrap())
-        .unwrap();
+        let out = (device.new_buffer_of_length(0x4000, 0)).unwrap();
         let queue = device.new_command_queue().unwrap();
-        let cb = queue.command_buffer(OnFault::Return).unwrap().unwrap();
-        let e = cb.blit_encoder(OnFault::Return).unwrap().unwrap();
+        let cb = queue.command_buffer().unwrap();
+        let e = cb.blit_encoder().unwrap();
         for &level in levels {
             let side = (TILED_SIZE >> level).max(1);
             let copy = BlitCmd::CopyTextureToBuffer {
-                source_texture: t,
+                source_texture: Some(t),
                 source_slice: 0,
                 source_level: level,
                 source_origin: MtlOrigin::new(0, 0, 0),
                 source_size: MtlSize::new(side, side, 1),
-                destination_buffer: &out,
+                destination_buffer: Some(&out),
                 destination_offset: 0,
                 destination_bytes_per_row: side * 4,
                 destination_bytes_per_image: side * side * 4,
+                options: None,
             };
-            e.encode(OnFault::Return, copy).unwrap().go_on();
+            e.encode(copy).go_on();
         }
-        e.encode(OnFault::Return, BlitCmd::EndEncoding)
-            .unwrap()
-            .go_on();
-        cb.commit(OnFault::Return).unwrap();
-        cb.wait_until_completed(OnFault::Return).unwrap();
+        e.encode(BlitCmd::EndEncoding).go_on();
+        cb.commit().unwrap();
+        cb.wait_until_completed();
         assert!(cb.error().is_none(), "{:?}", cb.error());
     }
 
@@ -16338,24 +15302,26 @@ lacks {part}"
     /// (`RGBA8Uint`) or of `RGB9E5Float`, whose later levels rt makes as no answer of Metal's makes
     /// for every GPU, counts rt's note of them (`metal2vulkan-degrade-gpu-defined-tiled-levels`,
     /// rt's `Buffer::TILED_LEVELS_NOTE`), once a make; one of one level, one of a filterable format
-    /// (`BGRA8Unorm`) and the platform's own take (`BGR10_XR`) count none
+    /// (`BGRA8Unorm`, `BGR10_XR`) and the platform's own take (`BGR10_XR_sRGB`) count none
     #[test]
     fn on_vulkan_rt_s_tiled_texture_of_gpu_defined_levels_counts_rt_s_note() {
         const RGBA8_UINT: u32 = 73;
         const RGB9E5_FLOAT: u32 = 93;
         const BGRA8_UNORM: u32 = 80;
         const BGR10_XR: u32 = 554;
+        const BGR10_XR_SRGB: u32 = 555;
         let code = metal2vulkan_runtime::Buffer::TILED_LEVELS_NOTE.code();
-        let before = count_of(code);
+        let before = counted(code);
         let cases = [
             (RGBA8_UINT, TILED_LEVELS),
             (RGB9E5_FLOAT, TILED_LEVELS),
             (RGBA8_UINT, 1),
             (BGRA8_UNORM, TILED_LEVELS),
             (BGR10_XR, TILED_LEVELS),
+            (BGR10_XR_SRGB, TILED_LEVELS),
         ];
         tiled_made_all::<reims_vgpu_vulkan::RtPlatform>(&cases);
-        assert_eq!(count_of(code) - before, 2);
+        assert_eq!(counted(code) - before, 2);
     }
 
     /// On `P`, through the decoder, a texture of each `(format, levels)` of `cases` with
@@ -16378,7 +15344,7 @@ lacks {part}"
     fn tiled_gaps_and_takes() -> [u64; 2] {
         use reims_vgpu_vulkan::rt_platform::buffer::TILED_LEVELS_GAP_CODE;
         use reims_vgpu_vulkan::rt_platform::tiled::TAKES_CODE;
-        [count_of(TILED_LEVELS_GAP_CODE), count_of(TAKES_CODE)]
+        [counted(TILED_LEVELS_GAP_CODE), counted(TAKES_CODE)]
     }
 
     /// Level `level` of a texture of [`TILED_SIZE`] whose texel at (`x`, `y`) of that level is
@@ -16416,7 +15382,7 @@ lacks {part}"
         const BC1_RGBA: u32 = 130;
         let counts = || {
             let [gaps, takes] = tiled_gaps_and_takes();
-            [count_of("rt-refused-metal"), gaps, takes]
+            [counted("rt-refused-metal"), gaps, takes]
         };
         let before = counts();
         let cases = [(BC1_RGBA, TILED_LEVELS), (BC1_RGBA, 1)];
@@ -16445,7 +15411,7 @@ lacks {part}"
             TILED_REFUSED_DEPTH_CODE,
             TILED_REFUSED_STENCIL_CODE,
         ];
-        let counts = || codes.map(count_of);
+        let counts = || codes.map(counted);
         let before = counts();
         let cases = [
             (BC1_RGBA, TILED_LEVELS),
@@ -16478,8 +15444,8 @@ lacks {part}"
     }
 
     /// On the rt platform, a tiled texture of more than one level of a format rt makes no such
-    /// levels of (`BGR10_XR`, which every device holds through a conversion its blits do not
-    /// filter: `Gap::MipmapFilter`), whose create is not answered (the guest's driver took no
+    /// levels of (`BGR10_XR_sRGB`, whose sRGB transfer the device's blits would filter as it is
+    /// stored: `Gap::MipmapFilter`), whose create is not answered (the guest's driver took no
     /// `SURFACE_HOLD`, as on every host whose GPU's memory is its own), is made by the platform's
     /// own take, counted (`rt-tiled-levels-gap`): its level 0 reads the buffer's rows at its
     /// first use, a CPU write with no call reaches it not, and it reads them again at its first
@@ -16488,9 +15454,9 @@ lacks {part}"
     #[test]
     fn on_vulkan_rt_s_unanswered_tiled_texture_of_levels_rt_makes_none_of_reads_its_rows() {
         use reims_vgpu_vulkan::rt_platform::buffer::TILED_LEVELS_GAP_CODE;
-        let before = count_of(TILED_LEVELS_GAP_CODE);
+        let before = counted(TILED_LEVELS_GAP_CODE);
         let r = tiled_gap_level_0::<reims_vgpu_vulkan::RtPlatform>();
-        assert_eq!(count_of(TILED_LEVELS_GAP_CODE) - before, 1);
+        assert_eq!(counted(TILED_LEVELS_GAP_CODE) - before, 1);
         let rows = |seed: u8| -> Vec<u8> {
             (0..TILED_SIZE * TILED_SIZE)
                 .flat_map(|i| tiled_texel(i % TILED_SIZE, i / TILED_SIZE, seed))
@@ -16501,7 +15467,7 @@ lacks {part}"
         assert_eq!(r[2], rows(0x3c), "level 0 after the message");
     }
 
-    /// On `P`, through a decoder whose guest's driver took no `SURFACE_HOLD`, a `BGR10_XR`
+    /// On `P`, through a decoder whose guest's driver took no `SURFACE_HOLD`, a `BGR10_XR_sRGB`
     /// texture of [`TILED_LEVELS`] levels with [`TILED_RECORD`], object 11, over object 10, a
     /// Shared buffer, rows [`TILED_ROW`] apart, its create not answered; then, in order: the CPU
     /// writes the rows of [`tiled_texel`]'s seed 0x5a, and a blit reads level 0; the CPU writes
@@ -16509,12 +15475,12 @@ lacks {part}"
     /// `TEXTURE_DID_MODIFY_DATA` of the texture, the CPU writes the rows of seed 0x3c, and a blit
     /// reads it once more. Answers the three reads, packed rows.
     fn tiled_gap_level_0<P: crate::platform::ApiPlatform>() -> [Vec<u8>; 3] {
-        const BGR10_XR: u32 = 554;
+        const BGR10_XR_SRGB: u32 = 555;
         let (mut dec, device) = surface_decoder::<P>();
         buffer_holding(&mut dec, &device, 10, &vec![TILED_PAD; 0x4000]);
         let desc = RgfxTextureDescriptor {
             mipmap_level_count: TILED_LEVELS,
-            ..surface_desc(BGR10_XR, (TILED_SIZE, TILED_SIZE))
+            ..surface_desc(BGR10_XR_SRGB, (TILED_SIZE, TILED_SIZE))
         };
         let m = from_buffer_message(11, (10, 0, TILED_ROW), desc, Some(TILED_RECORD));
         assert!(!dec.surface_hold_taken(), "the hold is taken");
@@ -16543,13 +15509,13 @@ lacks {part}"
     #[test]
     fn on_vulkan_rt_s_copy_from_a_view_of_a_tiled_texture_s_later_level_is_counted() {
         use reims_vgpu_vulkan::rt_platform::blit::TILED_LEVEL_READS_CODE;
-        let before = count_of(TILED_LEVEL_READS_CODE);
+        let before = counted(TILED_LEVEL_READS_CODE);
         let copies = [(1, 0), (1, 2), (0, 0), (0, 1)];
         tiled_view_levels_copied::<reims_vgpu_vulkan::RtPlatform>(&copies);
         let later = (copies.iter())
             .filter(|&&(first, level)| first + level >= 1)
             .count() as u64;
-        assert_eq!(count_of(TILED_LEVEL_READS_CODE) - before, later);
+        assert_eq!(counted(TILED_LEVEL_READS_CODE) - before, later);
     }
 
     /// On `P`, [`tiled_made`]'s texture of [`TILED_LEVELS`] levels, and for each `(first, level)`
@@ -16575,127 +15541,33 @@ lacks {part}"
                     location: 0,
                     length: 1,
                 };
-                (t.new_texture_subview(80, 2, levels, slices).unwrap()).expect("no view")
+                (t.new_texture_subview_at_index(80, 2, levels, slices, 0)).expect("no view")
             })
             .collect();
-        let out = (device
-            .new_buffer_of_length(OnFault::Return, 0x4000, 0)
-            .unwrap())
-        .unwrap();
+        let out = (device.new_buffer_of_length(0x4000, 0)).unwrap();
         let queue = device.new_command_queue().unwrap();
-        let cb = queue.command_buffer(OnFault::Return).unwrap().unwrap();
-        let e = cb.blit_encoder(OnFault::Return).unwrap().unwrap();
+        let cb = queue.command_buffer().unwrap();
+        let e = cb.blit_encoder().unwrap();
         for (view, &(first, level)) in views.iter().zip(copies) {
             let side = (TILED_SIZE >> (first + level)).max(1);
             let copy = BlitCmd::CopyTextureToBuffer {
-                source_texture: view,
+                source_texture: Some(view),
                 source_slice: 0,
                 source_level: level,
                 source_origin: MtlOrigin::new(0, 0, 0),
                 source_size: MtlSize::new(side, side, 1),
-                destination_buffer: &out,
+                destination_buffer: Some(&out),
                 destination_offset: 0,
                 destination_bytes_per_row: side * 4,
                 destination_bytes_per_image: side * side * 4,
+                options: None,
             };
-            e.encode(OnFault::Return, copy).unwrap().go_on();
+            e.encode(copy).go_on();
         }
-        e.encode(OnFault::Return, BlitCmd::EndEncoding)
-            .unwrap()
-            .go_on();
-        cb.commit(OnFault::Return).unwrap();
-        cb.wait_until_completed(OnFault::Return).unwrap();
+        e.encode(BlitCmd::EndEncoding).go_on();
+        cb.commit().unwrap();
+        cb.wait_until_completed();
         assert!(cb.error().is_none(), "{:?}", cb.error());
-    }
-
-    /// What a `SAMPLER_CREATE` costs the host, through the decoder as the guest's waited create
-    /// reaches it ([`GraphicsDecoder::sampler_state`]), with 1, 64 and 1000 of the context's
-    /// samplers alive, and its `OBJECT_DESTROY` after it, so as many stay alive: each create a
-    /// descriptor of its own, as the bundle's state cache sends one only for a descriptor it has
-    /// not made. A measurement, run by hand (`--run-ignored only --no-capture`); it prints the
-    /// mean, median and 99th percentile of each. `RVG_SAMPLER_BENCH_LIVE` (comma-separated) sets
-    /// other live counts.
-    fn sampler_create_cost<P: crate::platform::ApiPlatform>() {
-        use reims_vgpu_vulkan::core::platform::os::Clock as _;
-        let (mut dec, device) = surface_decoder::<P>();
-        let platform = P::process();
-        let now = || platform.clock().now_mono();
-        let create = |obj_id, lod_max: f32| RgfxSamplerCreate {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_SAMPLER_CREATE,
-                size: size_of::<RgfxSamplerCreate>() as u32,
-                seqno: 1,
-            },
-            obj_id,
-            min_filter: 1,
-            mag_filter: 1,
-            max_anisotropy: 1,
-            flags: 0b001,
-            lod_max_clamp_bits: lod_max.to_bits(),
-            ..RgfxSamplerCreate::default()
-        };
-        let destroy = |obj_id| RgfxObjectDestroy {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_OBJECT_DESTROY,
-                size: size_of::<RgfxObjectDestroy>() as u32,
-                seqno: 0,
-            },
-            obj_id,
-        };
-        let stats = |mut us: Vec<f64>| {
-            us.sort_by(f64::total_cmp);
-            let mean = us.iter().sum::<f64>() / us.len() as f64;
-            (mean, us[us.len() / 2], us[us.len() * 99 / 100])
-        };
-        let mut lod = 1000.0f32;
-        let mut next = 1u64;
-        let mut alive = std::collections::VecDeque::new();
-        const ROUNDS: usize = 2000;
-        let counts: Vec<usize> = std::env::var("RVG_SAMPLER_BENCH_LIVE")
-            .map(|v| v.split(',').map(|n| n.trim().parse().unwrap()).collect())
-            .unwrap_or_else(|_| vec![1, 64, 1000]);
-        for live in counts {
-            while alive.len() < live {
-                lod -= 0.25;
-                let answer = dec.sampler_state(&device, create(context_obj(next), lod).as_bytes());
-                assert_eq!(answer.unwrap().unwrap().status, RGFX_STATUS_OK);
-                dec.end_message();
-                alive.push_back(next);
-                next += 1;
-            }
-            let (mut made, mut dropped) = (Vec::new(), Vec::new());
-            for _ in 0..ROUNDS {
-                lod -= 0.25;
-                let message = create(context_obj(next), lod);
-                let t0 = now();
-                let answer = dec.sampler_state(&device, message.as_bytes());
-                let t1 = now();
-                assert_eq!(answer.unwrap().unwrap().status, RGFX_STATUS_OK);
-                dec.end_message();
-                alive.push_back(next);
-                next += 1;
-                let gone = destroy(context_obj(alive.pop_front().unwrap()));
-                let t2 = now();
-                assert_eq!(dec.decode(&device, gone.as_bytes()).unwrap(), Ok(()));
-                let t3 = now();
-                dec.end_message();
-                made.push(t1.saturating_duration_since(t0).as_secs_f64() * 1e6);
-                dropped.push(t3.saturating_duration_since(t2).as_secs_f64() * 1e6);
-            }
-            let (m, p50, p99) = stats(made);
-            let (dm, dp50, dp99) = stats(dropped);
-            println!(
-                "sampler_create_cost: {live} alive: create {m:.2} us (p50 {p50:.2}, p99 {p99:.2}), \
-                 destroy {dm:.2} us (p50 {dp50:.2}, p99 {dp99:.2}), {ROUNDS} rounds"
-            );
-        }
-    }
-
-    /// [`sampler_create_cost`] on the Vulkan platform.
-    #[test]
-    #[ignore = "a measurement, run by hand"]
-    fn on_vulkan_sampler_create_cost_by_live_samplers() {
-        sampler_create_cost::<reims_vgpu_vulkan::RtPlatform>();
     }
 
     /// The bound of rt's `PlaneSampleConversion` note that metal2vulkan recorded for a linear
@@ -16784,11 +15656,11 @@ lacks {part}"
         // A library the pipelines draw their functions from.
         let air = [1u8, 2, 3, 4];
         let mut lib_msg = RgfxLibraryCreate {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_LIBRARY_CREATE,
-                size: (RGFX_LIBRARY_BYTES_OFFSET as usize + air.len()).next_multiple_of(8) as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(
+                RGFX_CMD_LIBRARY_CREATE,
+                (RGFX_LIBRARY_BYTES_OFFSET as usize + air.len()).next_multiple_of(8),
+                0,
+            ),
             obj_id: 1,
             byte_length: air.len() as u64,
             ..RgfxLibraryCreate::default()
@@ -16818,11 +15690,7 @@ lacks {part}"
             };
             let total = (head as usize + vn.len() + fnm.len()).next_multiple_of(8);
             let m = RgfxRenderPipelineCreate {
-                header: RgfxMsgHeader {
-                    r#type: RGFX_CMD_RENDER_PIPELINE_CREATE,
-                    size: total as u32,
-                    seqno,
-                },
+                header: RgfxMsgHeader::of(RGFX_CMD_RENDER_PIPELINE_CREATE, total, seqno),
                 obj_id,
                 vertex_library_obj_id: vlib,
                 fragment_library_obj_id: flib,
@@ -16871,11 +15739,7 @@ lacks {part}"
             let name = b"cmain".as_slice();
             let total = (head as usize + name.len()).next_multiple_of(8);
             let m = RgfxComputePipelineCreate {
-                header: RgfxMsgHeader {
-                    r#type: RGFX_CMD_COMPUTE_PIPELINE_CREATE,
-                    size: total as u32,
-                    seqno,
-                },
+                header: RgfxMsgHeader::of(RGFX_CMD_COMPUTE_PIPELINE_CREATE, total, seqno),
                 obj_id,
                 function_library_obj_id: lib,
                 name_offset: head,
@@ -16954,11 +15818,7 @@ lacks {part}"
             Arc::new(reims_vgpu_graphics::region::Region::new(0x10000).unwrap()),
         );
         let buffer = RgfxBufferCreate {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_BUFFER_CREATE,
-                size: size_of::<RgfxBufferCreate>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(RGFX_CMD_BUFFER_CREATE, size_of::<RgfxBufferCreate>(), 0),
             obj_id: 1,
             gpu_address: 0x4_0000,
             length: 65536,
@@ -17009,7 +15869,7 @@ lacks {part}"
             Arc::clone(&p),
             Arc::new(reims_vgpu_graphics::region::Region::new(0x10000).unwrap()),
         );
-        let buffer = || (device.new_buffer_of_length(OnFault::Return, 0x100, 0)).unwrap();
+        let buffer = || device.new_buffer_of_length(0x100, 0);
         let (cache, placed) = (buffer().unwrap(), buffer().unwrap());
         let (cache_at, placed_at) = (cache.gpu_address(), placed.gpu_address());
         dec.store(1, Entry::of(ObjHandle::Buffer(cache)).over_cache(true));
@@ -17036,7 +15896,7 @@ lacks {part}"
     /// pin, as the testkit's platform keeps every pin.
     #[test]
     fn a_pin_names_a_private_block_only_to_the_block_s_holder() {
-        use crate::pool::{BlockError, BlockInfo, BlockSource, MemoryClass};
+        use crate::pool::{BlockError, BlockId, BlockInfo, BlockSource, MemoryClass};
         use reims_vgpu_graphics::wire::{RGFX_CONTEXT_OBJ_ID_SHIFT, RgfxHeapCreate};
         use reims_vgpu_vulkan::core::platform::os::clock::MonoTime;
         /// One Private block of 128 KiB at 2^40, number 7.
@@ -17080,11 +15940,7 @@ lacks {part}"
         assert_eq!(taken, Ok((block, 0x2_0000)));
         let obj = |context: u64, n: u64| (context << RGFX_CONTEXT_OBJ_ID_SHIFT) | n;
         let buffer = |obj_id, gpu_address, length| RgfxBufferCreate {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_BUFFER_CREATE,
-                size: size_of::<RgfxBufferCreate>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(RGFX_CMD_BUFFER_CREATE, size_of::<RgfxBufferCreate>(), 0),
             obj_id,
             gpu_address,
             length,
@@ -17092,11 +15948,7 @@ lacks {part}"
             ..RgfxBufferCreate::default()
         };
         let heap = |obj_id, gpu_address| RgfxHeapCreate {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_HEAP_CREATE,
-                size: size_of::<RgfxHeapCreate>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(RGFX_CMD_HEAP_CREATE, size_of::<RgfxHeapCreate>(), 0),
             obj_id,
             gpu_address,
             size_bytes: 0x4000,
@@ -17165,77 +16017,6 @@ lacks {part}"
         ledger.close();
     }
 
-    /// What a texture over a buffer asked is one kind for each creator, pixel format, size,
-    /// levels, usage, bytes per row, offset's remainder of 256, storage mode and heap its record
-    /// says, and what its buffer's bytes are ([`asked_pitch`]), and its line names each
-    /// ([`asked_pitch_line`]).
-    #[test]
-    fn an_asked_pitch_names_its_creator_size_usage_row_and_offset_past_256() {
-        let desc = RgfxTextureDescriptor {
-            pixel_format: 80,
-            width: 1000,
-            height: 600,
-            mipmap_level_count: 1,
-            usage: 0x5,
-            ..Default::default()
-        };
-        let named = creator::Named {
-            creator: creator::Creator::Tiled,
-            asked: creator::AskedStorage::Managed,
-            in_heap: true,
-        };
-        let pages = creator::Under::Pages;
-        let asked = asked_pitch("tiled", &desc, (0x1_0040, 4096), Some(named), pages);
-        assert_eq!(
-            asked,
-            asked_pitch("tiled", &desc, (0x40, 4096), Some(named), pages)
-        );
-        for other in [
-            asked_pitch("public", &desc, (0x40, 4096), Some(named), pages),
-            asked_pitch("tiled", &desc, (0x40, 4000), Some(named), pages),
-            asked_pitch("tiled", &desc, (0x40, 4096), None, pages),
-            asked_pitch(
-                "tiled",
-                &RgfxTextureDescriptor { usage: 0x1, ..desc },
-                (0x40, 4096),
-                Some(named),
-                pages,
-            ),
-            asked_pitch(
-                "tiled",
-                &desc,
-                (0x40, 4096),
-                Some(named),
-                creator::Under::Scanout,
-            ),
-        ] {
-            assert_ne!(asked, other);
-        }
-        assert_eq!(
-            asked_pitch_line(asked),
-            "a texture over a buffer asked, the first of its kind: creator tiled, pixel format 80, \
-             1000 by 600, 1 level, usage 0x5, its descriptor Managed, over a heap's buffer, its \
-             bytes in the process's own pages, 4096 bytes a row, its offset 64 past a multiple of \
-             256"
-        );
-        let unnamed = RgfxTextureDescriptor {
-            mipmap_level_count: 6,
-            ..desc
-        };
-        assert_eq!(
-            asked_pitch_line(asked_pitch(
-                "unnamed",
-                &unnamed,
-                (0x40, 4096),
-                None,
-                creator::Under::Scanout
-            )),
-            "a texture over a buffer asked, the first of its kind: creator unnamed, pixel format \
-             80, 1000 by 600, 6 levels, usage 0x5, its bytes in a display's scanout, 4096 bytes a \
-             row, its offset 64 past a multiple of 256"
-        );
-    }
-
     /// A decoder on the fake platform with context 1's first chunk of resource ids and a 64 KiB
     /// buffer, context 1's object 10.
     fn creator_decoder() -> (
@@ -17249,22 +16030,9 @@ lacks {part}"
             Arc::clone(&p),
             Arc::new(Region::new(0x10000).unwrap()),
         );
-        let grant = RgfxResourceIdChunk {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_RESOURCE_ID_CHUNK,
-                size: size_of::<RgfxResourceIdChunk>() as u32,
-                seqno: 0,
-            },
-            context: 1,
-            chunk: 0,
-        };
-        assert_eq!(dec.decode(&device, grant.as_bytes()).unwrap(), Ok(()));
+        dec.hold_resource_ids(1, 0);
         let buffer = RgfxBufferCreate {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_BUFFER_CREATE,
-                size: size_of::<RgfxBufferCreate>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(RGFX_CMD_BUFFER_CREATE, size_of::<RgfxBufferCreate>(), 0),
             obj_id: context_obj(10),
             length: 0x10000,
             ..RgfxBufferCreate::default()
@@ -17278,15 +16046,10 @@ lacks {part}"
     /// form; one of its struct alone (104 bytes, a guest that did not take `TEXTURE_CREATOR`) by
     /// its levels: of one level by the public form, of more by the tiled form. One past its struct
     /// by less than the record (105 to 111 bytes), and a public texture of more than one level,
-    /// are malformed and make nothing. Each texture made counts under its creator: made,
-    /// mipmapped, its descriptor's storage mode and its buffer a heap's. The buffer, one the
-    /// device made, is the host's memory ([`creator::Under::Host`]), as is an object the context
-    /// does not hold.
+    /// are malformed and make nothing.
     #[test]
     fn a_texture_over_a_buffer_is_made_by_the_form_of_the_creator_it_names() {
         let (p, device, mut dec) = creator_decoder();
-        assert_eq!(dec.under_of(context_obj(10)), creator::Under::Host);
-        assert_eq!(dec.under_of(context_obj(99)), creator::Under::Host);
         let desc = |levels: u32| RgfxTextureDescriptor {
             mipmap_level_count: levels,
             ..surface_desc(80, (64, 64))
@@ -17300,17 +16063,6 @@ lacks {part}"
             flags: RGFX_TEXTURE_CREATOR_IN_HEAP,
             ..TILED_RECORD
         };
-        let codes = [
-            "texture-over-buffer-made-unnamed",
-            "texture-over-buffer-mipmapped-unnamed",
-            "texture-over-buffer-made-tiled",
-            "texture-over-buffer-mipmapped-tiled",
-            "texture-over-buffer-asked-managed-tiled",
-            "texture-over-buffer-in-heap-tiled",
-            "texture-over-buffer-made-public",
-            "texture-over-buffer-asked-shared-public",
-        ];
-        let before = codes.map(crate::platform::counted);
         let over = (10, 0, 64 * 4);
         let made = |dec: &mut GraphicsDecoder<FakePlatform>, message: &[u8]| {
             dec.decode(&device, message).unwrap()
@@ -17356,23 +16108,12 @@ lacks {part}"
         assert_eq!(log.calls_to(tiled).len(), 3);
         assert!(dec.object(context_obj(16)).is_none());
         assert!(dec.object(context_obj(17)).is_none());
-
-        // Each made counted under its creator: two unnamed, one of 3 levels; two tiled, one of 3
-        // levels, both of a Managed descriptor, one over a heap's buffer; one public, of a Shared
-        // descriptor.
-        let after = codes.map(crate::platform::counted);
-        for ((code, before), (after, want)) in
-            (codes.iter().zip(before)).zip(after.into_iter().zip([2, 1, 2, 1, 2, 1, 1, 1]))
-        {
-            assert!(after >= before + want, "{code}: {before} then {after}");
-        }
     }
 
     /// A `TEXTURE_DID_MODIFY_DATA` with a cause is carried out as one of its struct alone (24
     /// bytes, a guest that did not take `TEXTURE_CREATOR`): the platform's `didModifyData` of the
     /// texture, once each. One past its struct by less than the cause (25 to 31 bytes) is
-    /// malformed and calls nothing. Each counts by its cause and its texture's creator, or as
-    /// unnamed.
+    /// malformed and calls nothing.
     #[test]
     fn a_texture_s_modified_data_is_carried_out_alike_with_its_cause_or_none() {
         let (p, device, mut dec) = creator_decoder();
@@ -17383,12 +16124,6 @@ lacks {part}"
             cause: RGFX_TEXTURE_MODIFIED_BY_REPLACE_REGION,
             ..TILED_DID_MODIFY_DATA
         };
-        let codes = [
-            "texture-modified-unnamed",
-            "texture-modified-did-modify-data-tiled",
-            "texture-modified-replace-region-tiled",
-        ];
-        let before = codes.map(crate::platform::counted);
         for cause in [None, Some(TILED_DID_MODIFY_DATA), Some(replaced)] {
             let message = modified_message(11, cause);
             assert_eq!(dec.decode(&device, &message).unwrap(), Ok(()), "{cause:?}");
@@ -17406,9 +16141,5 @@ lacks {part}"
             );
         }
         assert_eq!(called(), 3);
-        let after = codes.map(crate::platform::counted);
-        for ((code, before), after) in codes.iter().zip(before).zip(after) {
-            assert!(after > before, "{code}: {before} then {after}");
-        }
     }
 }

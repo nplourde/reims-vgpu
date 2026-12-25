@@ -115,6 +115,7 @@ use crate::codec::vp9::{self, config::VpCodecConfiguration};
 use crate::core::backend::{Chroma, PixelFormat};
 use crate::core::fourcc::FourCc;
 use crate::core::runtime::Runtime;
+use crate::paravirt::WireError;
 use crate::paravirt::counts::{Statuses, Timing};
 use crate::paravirt::host::Codec;
 use crate::paravirt::image_description::{
@@ -126,9 +127,10 @@ use crate::paravirt::message::{
 use crate::paravirt::names;
 use crate::paravirt::plist::Value;
 use crate::paravirt::sample_buffer::{SampleBuffer, SerializedFormatDescription};
-use crate::paravirt::session::{GuestReply, Job, Late, LentSurface, Link, Session, Shared};
+use crate::paravirt::session::{
+    GuestReply, Handled, Job, Late, LentSurface, Link, Session, Shared, reply_to,
+};
 use crate::paravirt::status::{self, OsStatus};
-use crate::paravirt::{MESSAGE_UNREAD, WireError};
 use crate::video_delay::{self, Point};
 
 /// How long a `Dbuf` waits for the guest's buffer.
@@ -187,7 +189,7 @@ const TILE_ROW_ALIGNMENT: u32 = LEAST_ROW_ALIGNMENT;
 /// and a chroma plane whole rows after it (`docs/video/bugs.md`, U26), which the chroma plane, on
 /// the page after the luma's rows, is where those rows are whole pages. 512 does that for every
 /// height that is a multiple of 8; 4096, for every height.
-/// **Measured** in an arm64 macOS 26 guest (2026-12-03, m3-max-84840, a `CVPixelBufferPool` of
+/// **Measured** in an arm64 macOS 26 guest (2026-12-03, job 84840, a `CVPixelBufferPool` of
 /// these attributes, as the guest's VideoToolbox makes its output buffers from `Dpba`'s): at 512
 /// and a page, the luma plane at the buffer's second page and the chroma plane right after the
 /// luma's rows, rows of 2048, 4096 and 1536 bytes for `420v` at 1920x1080, 3840x2160 and
@@ -228,7 +230,7 @@ pub struct OutputAlignment {
 impl OutputAlignment {
     /// The rows and planes of 64 and 256 bytes, which put a picture's rows at its own bytes
     /// rounded to 64 and its luma plane 512 bytes into the buffer's first page (**measured**,
-    /// m3-max-84840, the module doc of [`output_row_alignment`]): for an arm that writes the lent
+    /// job 84840, the module doc of [`output_row_alignment`]): for an arm that writes the lent
     /// pages by a copy of its own at any pitch.
     pub const PICTURES_OWN: OutputAlignment = OutputAlignment {
         row: 64,
@@ -471,7 +473,6 @@ pub(crate) fn start(
     Session::start(uuid, THREAD_NAME, &*runtime, link, move |shared, jobs| {
         Worker {
             shared,
-            jobs,
             runtime: thread_runtime,
             backend,
             codec,
@@ -488,7 +489,7 @@ pub(crate) fn start(
             unmade: false,
             fragment_surfaces: Vec::new(),
         }
-        .run();
+        .run(&jobs);
     })
 }
 
@@ -516,12 +517,9 @@ struct GuestBuffer {
     surface: Arc<dyn LentSurface>,
 }
 
-type Handled = Result<(), WireError>;
-
 /// The session's thread and what only it touches.
 struct Worker {
     shared: Arc<Shared>,
-    jobs: Receiver<Job>,
     runtime: Arc<dyn Runtime>,
     backend: Arc<dyn Backend>,
     codec: Codec,
@@ -626,7 +624,7 @@ struct Counts {
     no_decoder: u64,
     /// `Demt`s and `TDem`s the guest did not answer within [`EMIT_REPLY_WAIT`].
     unanswered: u64,
-    /// Messages it could not read ([`MESSAGE_UNREAD`]).
+    /// Messages it could not read ([`crate::paravirt::MESSAGE_UNREAD`]).
     unread: u64,
     /// The status its `dsta` was refused with, where it was.
     start_refused: Option<OsStatus>,
@@ -738,28 +736,10 @@ impl Counts {
 }
 
 impl Worker {
-    fn run(mut self) {
-        while let Ok(job) = self.jobs.recv() {
-            let mut surfaces = job.surfaces;
-            // Past the device's reset, which closed the session, no message is carried out: none
-            // writes the guest's memory.
-            let handled = if self.shared.closed() {
-                Ok(())
-            } else {
-                self.handle(&job.bytes, &mut surfaces)
-            };
-            if let Err(error) = handled {
-                self.counts.unread += 1;
-                self.shared.count_on_link(MESSAGE_UNREAD);
-                log::warn!(
-                    kind:% = error;
-                    "hardware video: a VideoToolbox message the host cannot read: {error} \
-                     ({MESSAGE_UNREAD}; the rest are counted)"
-                );
-            }
-            // What a message lent and the session did not keep goes back.
-            self.shared.let_go(&surfaces);
-        }
+    fn run(mut self, jobs: &Receiver<Job>) {
+        let shared = Arc::clone(&self.shared);
+        // A decoder's backend answers each picture in its call, and has nothing ready later.
+        self.counts.unread = shared.serve(&mut self, jobs, Self::handle, |_| ());
         self.shared
             .let_go(&std::mem::take(&mut self.fragment_surfaces));
         if let Some(line) = self.counts.line(self.codec) {
@@ -767,26 +747,6 @@ impl Worker {
             #[cfg(test)]
             self.shared.said_at_end(line);
         }
-    }
-
-    fn send(&self, message: &[u8]) {
-        if !self.shared.send(message) {
-            log::warn!(
-                "hardware video: a {}-byte VideoToolbox message was not sent",
-                message.len()
-            );
-        }
-    }
-
-    fn reply(&self, message: &Message<'_>) -> MessageWriter {
-        MessageWriter::reply_to(&message.header(), MessageFlags::REPLY_TO_GUEST)
-    }
-
-    fn reply_status(&self, message: &Message<'_>, status: OsStatus) -> Handled {
-        let mut reply = self.reply(message);
-        reply.s32(names::ERROR, status);
-        self.send(&reply.finish());
-        Ok(())
     }
 
     fn handle(&mut self, bytes: &[u8], surfaces: &mut Vec<Arc<dyn LentSurface>>) -> Handled {
@@ -803,17 +763,17 @@ impl Worker {
             b"dinv" => {
                 self.decoder = None;
                 self.unmade = false;
-                self.reply_status(&message, status::NO_ERROR)
+                self.shared.reply_status(&message, status::NO_ERROR)
             }
             b"dsts" => self.start_tiles(&message),
             b"dtil" => self.decode_tile(bytes, message.header(), surfaces),
-            b"dtfi" => self.reply_status(&message, status::NO_ERROR),
+            b"dtfi" => self.shared.reply_status(&message, status::NO_ERROR),
             // Every frame sent before it is out (the module doc).
-            b"dfin" => self.reply_status(&message, status::NO_ERROR),
-            b"dsav" => self.reply_status(&message, status::UNIMPLEMENTED),
+            b"dfin" => self.shared.reply_status(&message, status::NO_ERROR),
+            b"dsav" => self.shared.reply_status(&message, status::UNIMPLEMENTED),
             _ => {
                 log::warn!("hardware video: an unknown decoder message {kind}");
-                self.reply_status(&message, status::UNIMPLEMENTED)
+                self.shared.reply_status(&message, status::UNIMPLEMENTED)
             }
         }
     }
@@ -827,7 +787,9 @@ impl Worker {
         let description = ImageDescription::parse(description)?;
         if self.started {
             log::warn!("hardware video: a second dsta, refused");
-            return self.reply_status(message, status::VIDEO_DECODER_BAD_DATA);
+            return self
+                .shared
+                .reply_status(message, status::VIDEO_DECODER_BAD_DATA);
         }
         self.started = true;
         let config = config_from_description(&description).filter(|c| c.codec == self.codec);
@@ -841,7 +803,7 @@ impl Worker {
         if status != NO_ERROR {
             self.counts.start_refused = Some(status);
         }
-        self.reply_status(message, status)
+        self.shared.reply_status(message, status)
     }
 
     /// Opens a decoder of `config`, sending `Dpba`, or the status it is refused with:
@@ -905,7 +867,7 @@ impl Worker {
             0,
         );
         message.property_list(names::PIXEL_BUFFER_ATTRIBUTES, Some(&attributes));
-        self.send(&message.finish());
+        self.shared.post(&message.finish());
     }
 
     /// `dfrm`: a fragment flagged with more to come is kept; the last one completes the message,
@@ -1010,7 +972,7 @@ impl Worker {
         if status != NO_ERROR {
             self.counts.start_refused = Some(status);
         }
-        self.reply_status(message, status)
+        self.shared.reply_status(message, status)
     }
 
     /// Opens a tile session's decoder of `config`, sending `TDrs`, or the status it is refused
@@ -1114,7 +1076,7 @@ impl Worker {
         );
         message.property_list(names::TILE_BUFFER_ATTRIBUTES, Some(&attributes));
         message.property_list(names::TILE_REQUIREMENTS, Some(&requirements));
-        self.send(&message.finish());
+        self.shared.post(&message.finish());
     }
 
     /// `dtil`: decodes one tile into the surface it lends, emits it, then replies (the module
@@ -1159,10 +1121,7 @@ impl Worker {
         };
         self.counts.note_tile(landed);
         self.emit_tile(tile, landed.err().unwrap_or(NO_ERROR), buffer);
-        let mut reply = MessageWriter::reply_to(&last, MessageFlags::REPLY_TO_GUEST);
-        reply.s32(names::ERROR, status::NO_ERROR);
-        reply.u32(names::INFO_FLAGS, 0);
-        self.send(&reply.finish());
+        self.shared.reply_frame(last, status::NO_ERROR);
         Ok(())
     }
 
@@ -1302,7 +1261,7 @@ impl Worker {
         let mut message = MessageWriter::reply_to(&reply.request, MessageFlags::REPLY_TO_GUEST);
         message.s32(names::ERROR, status);
         message.u32(names::INFO_FLAGS, reply.info);
-        self.send(&message.finish());
+        self.shared.post(&message.finish());
     }
 
     /// A host request of type `kind`, filled by `fill`, and the guest's reply, waited for `wait`;
@@ -1401,7 +1360,7 @@ impl Worker {
 
     /// `Dfub`: the buffer `uuid` was let go of unemitted.
     fn free_unused(&self, uuid: GuestUuid) {
-        self.send(&free_unused(self.shared.uuid, uuid));
+        self.shared.post(&free_unused(self.shared.uuid, uuid));
     }
 
     /// `dcan`: whether the decoder goes on with another format description: the same codec,
@@ -1427,9 +1386,9 @@ impl Worker {
             }
             _ => false,
         };
-        let mut reply = self.reply(message);
+        let mut reply = reply_to(&message.header());
         reply.s32(names::CAN_ACCEPT, i32::from(can));
-        self.send(&reply.finish());
+        self.shared.post(&reply.finish());
         Ok(())
     }
 
@@ -1439,19 +1398,12 @@ impl Worker {
             .iter()
             .map(|&key| (key.to_owned(), Value::Dictionary(Vec::new())))
             .collect();
-        let mut reply = self.reply(message);
-        reply.s32(names::ERROR, status::NO_ERROR);
-        reply.property_list(
-            names::SUPPORTED_PROPERTIES,
-            Some(&Value::Dictionary(supported)),
-        );
-        self.send(&reply.finish());
-        Ok(())
+        (self.shared).reply_supported(message, &Value::Dictionary(supported))
     }
 
     /// `dcop`: a property's value. The key must be a string, or there is no reply.
     fn copy_property(&self, message: &Message<'_>) -> Handled {
-        let key = property_key(message)?;
+        let key = message.property_key()?;
         let (status, value) = match key.as_str() {
             USING_HARDWARE => (status::NO_ERROR, Some(Value::Boolean(true))),
             REAL_TIME | MAXIMIZE_POWER_EFFICIENCY => (
@@ -1465,26 +1417,17 @@ impl Worker {
             ),
             _ => (status::PROPERTY_NOT_SUPPORTED, None),
         };
-        let mut reply = self.reply(message);
-        reply.s32(names::ERROR, status);
-        if let Some(value) = value {
-            reply.property_list(names::PROPERTY_VALUE, Some(&value));
-        }
-        self.send(&reply.finish());
-        Ok(())
+        self.shared.reply_property(message, status, value.as_ref())
     }
 
     /// `dset`: sets a property. The key must be a string and not `Paravirtualized`, or there is
     /// no reply.
     fn set_property(&mut self, message: &Message<'_>) -> Handled {
-        let key = property_key(message)?;
+        let key = message.property_key()?;
         if key == PARAVIRTUALIZED {
             return Err(WireError::Malformed("a property the guest keeps"));
         }
-        let value = match message.property_list_bytes(names::PROPERTY_VALUE)? {
-            Some(bytes) if !bytes.is_empty() => Some(crate::paravirt::plist::decode(bytes)?),
-            _ => None,
-        };
+        let value = message.property_list(names::PROPERTY_VALUE)?;
         let status = match key.as_str() {
             REAL_TIME | MAXIMIZE_POWER_EFFICIENCY => {
                 self.properties.retain(|(found, _)| *found != key);
@@ -1496,38 +1439,25 @@ impl Worker {
             USING_HARDWARE => status::PROPERTY_READ_ONLY,
             _ => status::PROPERTY_NOT_SUPPORTED,
         };
-        self.reply_status(message, status)
+        self.shared.reply_status(message, status)
     }
 
     /// `dmul`: `,pro` without `Paravirtualized` must not be empty, or there is no reply; the
     /// properties are not set together, and the guest then sets them one by one.
     fn set_properties(&self, message: &Message<'_>) -> Handled {
-        let properties = match message.property_list_bytes(names::PROPERTIES)? {
-            Some(bytes) if !bytes.is_empty() => crate::paravirt::plist::decode(bytes)?,
-            _ => Value::Dictionary(Vec::new()),
-        };
-        let Value::Dictionary(entries) = properties else {
-            return Err(WireError::Malformed("properties that are no dictionary"));
+        let entries = match message.property_list(names::PROPERTIES)? {
+            Some(Value::Dictionary(entries)) => entries,
+            Some(_) => return Err(WireError::Malformed("properties that are no dictionary")),
+            None => Vec::new(),
         };
         if !entries.iter().any(|(key, _)| key != PARAVIRTUALIZED) {
             return Err(WireError::Malformed("no properties for the decoder"));
         }
-        self.reply_status(message, status::UNIMPLEMENTED)
+        self.shared.reply_status(message, status::UNIMPLEMENTED)
     }
 }
 
 const NO_ERROR: OsStatus = status::NO_ERROR;
-
-/// A message's `,key`, which must be a string.
-fn property_key(message: &Message<'_>) -> Result<String, WireError> {
-    match message.property_list_bytes(names::PROPERTY_KEY)? {
-        Some(bytes) if !bytes.is_empty() => match crate::paravirt::plist::decode(bytes)? {
-            Value::String(key) => Ok(key),
-            _ => Err(WireError::Malformed("a property key that is no string")),
-        },
-        _ => Err(WireError::Malformed("no property key")),
-    }
-}
 
 /// The decoder configuration of a `=fds` format description: its codec, size and configuration
 /// record.

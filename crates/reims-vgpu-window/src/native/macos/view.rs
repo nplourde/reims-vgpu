@@ -49,7 +49,7 @@ use objc2_core_foundation::{CGFloat, CGPoint};
 use objc2_core_graphics::{CGDisplayBounds, CGMainDisplayID};
 use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize};
 use objc2_quartz_core::CAMetalLayer;
-use reims_vgpu_vulkan::core::rt::BlockEnv;
+use reims_vgpu_vulkan::core::work::enter_ours;
 use reims_vgpu_vulkan::os::msg;
 
 use super::cursor::CursorCache;
@@ -61,6 +61,7 @@ use crate::beyond;
 use crate::close::{self, Answer, Step};
 use crate::geometry::{self, Insets, Layout, Rect};
 use crate::handle::Window;
+use crate::input::At;
 
 /// A view's state.
 pub(crate) struct ViewIvars {
@@ -92,32 +93,32 @@ define_class!(
     impl DisplayView {
         #[unsafe(method(isFlipped))]
         fn is_flipped(&self) -> bool {
-            let _env = BlockEnv::foreign();
+            let _env = enter_ours();
             true
         }
 
         #[unsafe(method(isOpaque))]
         fn is_opaque(&self) -> bool {
-            let _env = BlockEnv::foreign();
+            let _env = enter_ours();
             true
         }
 
         #[unsafe(method(acceptsFirstResponder))]
         fn accepts_first_responder(&self) -> bool {
-            let _env = BlockEnv::foreign();
+            let _env = enter_ours();
             true
         }
 
         /// The click that brings the window forward is the guest's, as any other.
         #[unsafe(method(acceptsFirstMouse:))]
         fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
-            let _env = BlockEnv::foreign();
+            let _env = enter_ours();
             true
         }
 
         #[unsafe(method(setFrameSize:))]
         fn set_frame_size(&self, size: NSSize) {
-            let _env = BlockEnv::foreign();
+            let _env = enter_ours();
             // SAFETY: `setFrameSize:` takes an NSSize and returns nothing.
             msg::get("setFrameSize:", || unsafe {
                 let _: () = msg_send![super(self), setFrameSize: size];
@@ -127,7 +128,7 @@ define_class!(
 
         #[unsafe(method(viewDidChangeBackingProperties))]
         fn did_change_backing_properties(&self) {
-            let _env = BlockEnv::foreign();
+            let _env = enter_ours();
             // SAFETY: `viewDidChangeBackingProperties` takes nothing and returns nothing.
             msg::get("viewDidChangeBackingProperties", || unsafe {
                 let _: () = msg_send![super(self), viewDidChangeBackingProperties];
@@ -137,7 +138,7 @@ define_class!(
 
         #[unsafe(method(viewDidMoveToWindow))]
         fn did_move_to_window(&self) {
-            let _env = BlockEnv::foreign();
+            let _env = enter_ours();
             // SAFETY: `viewDidMoveToWindow` takes nothing and returns nothing.
             msg::get("viewDidMoveToWindow", || unsafe {
                 let _: () = msg_send![super(self), viewDidMoveToWindow];
@@ -147,91 +148,91 @@ define_class!(
 
         #[unsafe(method(resetCursorRects))]
         fn reset_cursor_rects(&self) {
-            let _env = BlockEnv::foreign();
+            let _env = enter_ours();
             self.add_cursor_rect();
         }
 
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
-            let _env = BlockEnv::foreign();
+            let _env = enter_ours();
             self.mouse(event, InputState::mouse_down);
         }
 
         #[unsafe(method(rightMouseDown:))]
         fn right_mouse_down(&self, event: &NSEvent) {
-            let _env = BlockEnv::foreign();
+            let _env = enter_ours();
             self.mouse(event, InputState::mouse_down);
         }
 
         #[unsafe(method(otherMouseDown:))]
         fn other_mouse_down(&self, event: &NSEvent) {
-            let _env = BlockEnv::foreign();
+            let _env = enter_ours();
             self.mouse(event, InputState::mouse_down);
         }
 
         #[unsafe(method(mouseUp:))]
         fn mouse_up(&self, event: &NSEvent) {
-            let _env = BlockEnv::foreign();
+            let _env = enter_ours();
             self.mouse(event, InputState::mouse_up);
         }
 
         #[unsafe(method(rightMouseUp:))]
         fn right_mouse_up(&self, event: &NSEvent) {
-            let _env = BlockEnv::foreign();
+            let _env = enter_ours();
             self.mouse(event, InputState::mouse_up);
         }
 
         #[unsafe(method(otherMouseUp:))]
         fn other_mouse_up(&self, event: &NSEvent) {
-            let _env = BlockEnv::foreign();
+            let _env = enter_ours();
             self.mouse(event, InputState::mouse_up);
         }
 
         #[unsafe(method(mouseMoved:))]
         fn mouse_moved(&self, event: &NSEvent) {
-            let _env = BlockEnv::foreign();
+            let _env = enter_ours();
             self.mouse(event, InputState::mouse_moved);
         }
 
         #[unsafe(method(mouseDragged:))]
         fn mouse_dragged(&self, event: &NSEvent) {
-            let _env = BlockEnv::foreign();
+            let _env = enter_ours();
             self.mouse(event, InputState::mouse_moved);
         }
 
         #[unsafe(method(rightMouseDragged:))]
         fn right_mouse_dragged(&self, event: &NSEvent) {
-            let _env = BlockEnv::foreign();
+            let _env = enter_ours();
             self.mouse(event, InputState::mouse_moved);
         }
 
         #[unsafe(method(otherMouseDragged:))]
         fn other_mouse_dragged(&self, event: &NSEvent) {
-            let _env = BlockEnv::foreign();
+            let _env = enter_ours();
             self.mouse(event, InputState::mouse_moved);
         }
 
         #[unsafe(method(scrollWheel:))]
         fn scroll_wheel(&self, event: &NSEvent) {
-            let _env = BlockEnv::foreign();
+            let _env = enter_ours();
             self.mouse(event, InputState::scroll_wheel);
         }
 
         #[unsafe(method(keyDown:))]
         fn key_down(&self, event: &NSEvent) {
-            let _env = BlockEnv::foreign();
+            let _env = enter_ours();
             self.key(event, InputState::key_down);
         }
 
         #[unsafe(method(keyUp:))]
         fn key_up(&self, event: &NSEvent) {
-            let _env = BlockEnv::foreign();
+            let _env = enter_ours();
             self.key(event, InputState::key_up);
         }
 
         #[unsafe(method(flagsChanged:))]
         fn flags_changed(&self, event: &NSEvent) {
-            let _env = BlockEnv::foreign();
+            let _env = enter_ours();
             self.key(event, InputState::flags_changed);
         }
     }
@@ -305,7 +306,7 @@ impl DisplayView {
     /// The render thread's surface's reference to the layer, taken back at the window's end to
     /// be released on the main thread.
     pub(crate) fn take_surface_layer(&self) -> Option<LayerRef> {
-        self.ivars().window.surface().take_layer()
+        self.ivars().window.surface().take_target()
     }
 
     /// The last layout ([`DisplayView::relayout`]).
@@ -349,22 +350,13 @@ impl DisplayView {
         ivars.window.surface().set_layout(layout);
     }
 
-    /// The guest's mode, once it has set one.
-    pub(crate) fn guest_mode(&self) -> Option<(u16, u16)> {
-        self.ivars().window.mode()
+    /// Whether any of the window is on screen, as last told.
+    pub(crate) fn is_visible(&self) -> bool {
+        self.ivars().window.surface().is_visible()
     }
 
-    /// Whether the window never resizes for the guest's mode (`Window::keeps_its_size`).
-    pub(crate) fn keeps_its_size(&self) -> bool {
-        self.ivars().window.keeps_its_size()
-    }
-
-    /// The window's title, without what the release chord adds.
-    pub(crate) fn title(&self) -> &str {
-        self.ivars().window.title()
-    }
-
-    /// Tells the render thread whether any of the window is on screen.
+    /// Tells the render thread whether any of the window is on screen; the host's screen, kept on
+    /// for a video the guest plays, follows (`crate::awake`).
     pub(crate) fn occlusion_changed(&self) {
         let visible = msg::get("window", || self.window()).is_some_and(|w| {
             msg::get("occlusionState", || w.occlusionState())
@@ -375,9 +367,11 @@ impl DisplayView {
             self.ivars().window.title()
         );
         self.ivars().window.surface().set_visible(visible);
+        crate::native::follow_video();
     }
 
-    /// The window's title: its `Window`'s, then the release chord while a game's lock holds
+    /// The window's title: its `Window`'s, then why the VM or its picture stands, where it does
+    /// (`Window::title_note`), then the release chord while a game's lock holds
     /// ([`InputState::title_suffix`]).
     pub(crate) fn refresh_title(&self) {
         let suffix = self
@@ -385,7 +379,12 @@ impl DisplayView {
             .input
             .try_borrow()
             .map_or("", |input| input.title_suffix());
-        let title = ns_text(&format!("{}{}", self.ivars().window.title(), suffix));
+        let window = &self.ivars().window;
+        let title = ns_text(&format!(
+            "{}{}{suffix}",
+            window.title(),
+            window.title_note()
+        ));
         if let Some(window) = msg::get("window", || self.window()) {
             msg::get("setTitle:", || window.setTitle(&title));
         }
@@ -475,22 +474,15 @@ impl DisplayView {
 
     /// What the view knows as `event` reaches it; the event's point when `located`.
     fn context(&self, event: &NSEvent, located: bool) -> ViewContext {
-        let point = located.then(|| {
+        let mut cx = self.context_now();
+        cx.at.point = located.then(|| {
             let location = msg::get("locationInWindow", || event.locationInWindow());
             let point = msg::get("convertPoint:fromView:", || {
                 self.convertPoint_fromView(location, None)
             });
             (point.x, point.y)
         });
-        let window_is_key = msg::get("window", || self.window())
-            .is_some_and(|w| msg::get("isKeyWindow", || w.isKeyWindow()));
-        ViewContext {
-            point,
-            image: self.ivars().layout.get().image,
-            guest: self.ivars().window.mode(),
-            window_is_key,
-            cursor: self.ivars().window.shown_cursor_at(),
-        }
+        cx
     }
 
     /// What the view knows with no event: no point.
@@ -498,11 +490,13 @@ impl DisplayView {
         let window_is_key = msg::get("window", || self.window())
             .is_some_and(|w| msg::get("isKeyWindow", || w.isKeyWindow()));
         ViewContext {
-            point: None,
-            image: self.ivars().layout.get().image,
-            guest: self.ivars().window.mode(),
+            at: At {
+                point: None,
+                image: self.ivars().layout.get().image,
+                guest: self.ivars().window.mode(),
+                cursor: self.ivars().window.shown_cursor_at(),
+            },
             window_is_key,
-            cursor: self.ivars().window.shown_cursor_at(),
         }
     }
 
@@ -561,6 +555,13 @@ impl DisplayView {
             })
     }
 
+    /// The window became key.
+    pub(crate) fn focus_gained(&self) {
+        if let Ok(mut input) = self.ivars().input.try_borrow_mut() {
+            input.focus_gained();
+        }
+    }
+
     /// The window stopped being key.
     pub(crate) fn focus_lost(&self) {
         if let Ok(mut input) = self.ivars().input.try_borrow_mut() {
@@ -599,10 +600,43 @@ impl DisplayView {
         );
         self.window_closing();
         match close::request(self.host_hears()) {
-            Step::Nothing => {}
+            Step::Nothing | Step::Resume => {}
             Step::Ask => self.ask(vec![self.ivars().window.id()]),
             Step::Tell => self.tell_host(),
         }
+    }
+
+    /// The GPU's device is lost and the picture stands still: the title says so, and the person is
+    /// told as a close asks (`crate::close`), the input let go first.
+    pub(crate) fn gpu_lost(&self) {
+        self.window_closing();
+        if close::gpu_lost(self.host_hears()) == Step::Ask {
+            self.ask(vec![self.ivars().window.id()]);
+        }
+        self.stood();
+    }
+
+    /// Why the VM stands changed: the title and the hold of the pointer follow ([`Self::stood`]), and
+    /// while the VM is stopped the person is told as a close asks (`crate::close`), the input let go
+    /// first.
+    pub(crate) fn standing_changed(&self) {
+        if close::stands() {
+            self.window_closing();
+            if close::standing_changed(self.host_hears()) == Step::Ask {
+                self.ask(vec![self.ivars().window.id()]);
+            }
+        }
+        self.stood();
+    }
+
+    /// Whether the VM or its picture stands may have changed: the window holds no pointer while one
+    /// does (`Window::stands`), and the title follows.
+    fn stood(&self) {
+        if let Ok(mut input) = self.ivars().input.try_borrow_mut() {
+            input.stands(self.ivars().window.stands());
+        }
+        self.apply_hold();
+        self.refresh_title();
     }
 
     /// Whether the host would hear of a close: the window lives, and the host gave a close
@@ -622,13 +656,21 @@ impl DisplayView {
         }
     }
 
+    /// Has the host run the VM again.
+    pub(crate) fn resume_vm(&self) {
+        let resume = self.ivars().window.callbacks().and_then(|c| c.resume);
+        if let Some(resume) = resume {
+            resume();
+        }
+    }
+
     /// Asks the person whether to turn the VM off, for windows `ids`, in a sheet on this view's
     /// window (`super::alert`); the answer goes to [`shell::answered`]. A view out of its window
     /// asks nothing.
     pub(crate) fn ask(&self, ids: Vec<u64>) {
         let mtm = self.mtm();
         match msg::get("window", || self.window()) {
-            Some(window) => alert::ask(&window, ids, shell::answered, mtm),
+            Some(window) => alert::ask(&window, ids, mtm),
             None => shell::answered(&ids, Answer::Cancel, mtm),
         }
     }

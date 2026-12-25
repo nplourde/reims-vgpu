@@ -10,6 +10,10 @@
 # - reimsos-migrate.service, which runs them at the start after an update, before any login,
 #   enabled by its link in /usr/lib/systemd/system/multi-user.target.wants, and the pacman hook
 #   that queues them;
+# - /usr/lib/reimsos/reimsos-channel, which has pacman take Reims OS's packages from reims-vgpu's
+#   releases, the weekly or the nightly ones: [reimsos] in /etc/pacman.conf, its servers in
+#   /etc/pacman.d/reimsos-mirrorlist, and the last of those servers, a repository of no packages
+#   in /var/lib/reimsos/no-repository, which it writes and no package owns;
 # - /usr/lib/reimsos/version, Reims OS's version, which reimsos-version prints;
 # - the system's name: /usr/lib/reimsos/os-release, Reims OS's os-release with that version, and
 #   the pacman hook that copies it to /etc/os-release and names Reims OS in /etc/lsb-release and
@@ -24,16 +28,27 @@
 #   guest's RAM stays out of swap (10-reimsos-swap.conf), and a stopped scope gives QEMU's exit
 #   the time it may take (10-reimsos-stop.conf).
 #   A file of the same name in /etc/systemd/user/reims-ctl-.scope.d takes the place of one.
+# - /usr/lib/systemd/system/ly@.service.d/10-reimsos-restart.conf, a drop-in for the login
+#   screen's unit, which starts ly again after a shutdown it asked for was refused.
 # - /etc/profile.d/reimsos-session.sh, which lets the sway session start where its renderer would
-#   run on the CPU (a GPU no driver here runs, a VM with no GPU), and keeps sway's bar against
-#   NVIDIA's driver from showing;
+#   run on the CPU (a GPU no driver here runs, a VM with no GPU), keeps sway's bar against
+#   NVIDIA's driver from showing, and gives sway the keyboard's layout as the installer set it;
 # - /usr/share/plymouth/themes/reimsos, the boot splash: reims-vgpu's mark from reims-vgpu.com's
 #   brand images (reims-vgpu-mark-512.png, as the site has it), on black, which the installer
 #   sets as plymouth's theme (plymouthcfg@reimsos), and the pacman hook that writes the
 #   initramfs again, which carries the theme, after an install or update of its files, where the
 #   splash is Reims OS's (reimsos-splash);
-# - /etc/sway/config.d/60-reimsos.conf, the sway session's background: that mark, centred on
-#   black, which sway draws through swaybg (the installer installs it with the session).
+# - /etc/sway/config.d/60-reimsos.conf, the sway session: its background, that mark, centred on
+#   black, which sway draws through swaybg (the installer installs it with the session); each
+#   window at the whole screen's size, with a tab for each; reims-ctl's window, reims-ctl-gui,
+#   which it starts with; the notice of a migration that failed, /usr/lib/reimsos/reimsos-notice;
+#   the bar, /usr/lib/reimsos/reimsos-bar with waybar.json and waybar.css, which has a button for
+#   that window and one for a terminal, and names the keys; the list of apps, in which
+#   /usr/share/applications/reims-ctl-gui.desktop puts reims-ctl; and
+#   /usr/lib/reimsos/reimsos-leave, the question that logs out, restarts or shuts down, and names
+#   the VMs macOS runs in.
+# - /usr/lib/reimsos/reimsos-no-password, which sets a system up to ask for no password. The
+#   installer runs it; nothing in this package does.
 # The record of the last migration run, /var/lib/reimsos/migration, is the runner's file, not
 # the package's: its install script writes it at a fresh install (reimsos-settings.install).
 #
@@ -65,6 +80,8 @@ package() {
     install -Dm644 "$here/reimsos-migrate.hook" "$pkgdir/usr/share/libalpm/hooks/reimsos-migrate.hook"
     install -dm755 "$pkgdir/var/lib/reimsos"
 
+    install -Dm755 "$here/reimsos-channel" "$lib/reimsos/reimsos-channel"
+
     printf '%s\n' "$REIMSOS_VERSION" > "$lib/reimsos/version"
     chmod 644 "$lib/reimsos/version"
     install -Dm755 "$here/reimsos-version" "$pkgdir/usr/bin/reimsos-version"
@@ -81,6 +98,8 @@ package() {
     for m in "$here"/reims-ctl-.scope.d/*.conf; do
         install -m644 "$m" "$lib/systemd/user/reims-ctl-.scope.d/"
     done
+    install -Dm644 "$here/ly@.service.d/10-reimsos-restart.conf" \
+        "$lib/systemd/system/ly@.service.d/10-reimsos-restart.conf"
     install -Dm644 "$here/reimsos-session.sh" "$pkgdir/etc/profile.d/reimsos-session.sh"
     install -dm755 "$pkgdir/usr/share/plymouth/themes/reimsos"
     for m in reimsos.plymouth reimsos.script reims-vgpu-mark-512.png; do
@@ -88,5 +107,11 @@ package() {
     done
     install -Dm755 "$here/reimsos-splash" "$lib/reimsos/reimsos-splash"
     install -Dm644 "$here/reimsos-splash.hook" "$pkgdir/usr/share/libalpm/hooks/reimsos-splash.hook"
+    install -Dm755 "$here/reimsos-bar" "$lib/reimsos/reimsos-bar"
+    install -m644 "$here/waybar.json" "$here/waybar.css" "$lib/reimsos/"
+    install -Dm755 "$here/reimsos-no-password" "$lib/reimsos/reimsos-no-password"
+    install -Dm755 "$here/reimsos-notice" "$lib/reimsos/reimsos-notice"
+    install -Dm755 "$here/reimsos-leave" "$lib/reimsos/reimsos-leave"
+    install -Dm644 "$here/reims-ctl-gui.desktop" "$pkgdir/usr/share/applications/reims-ctl-gui.desktop"
     install -Dm644 "$here/sway/60-reimsos.conf" "$pkgdir/etc/sway/config.d/60-reimsos.conf"
 }

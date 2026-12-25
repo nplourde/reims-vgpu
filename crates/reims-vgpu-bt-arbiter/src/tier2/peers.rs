@@ -4,6 +4,8 @@
 //!
 //! Every address here is made up for the run; none is a device's, and none is printed.
 
+use super::mouse;
+use crate::virt::bredr::Classic;
 use crate::virt::{Caps, Peer};
 
 /// R's public address: the radio's, which H also takes through the arbiter.
@@ -62,6 +64,15 @@ pub fn caps() -> Caps {
     }
 }
 
+/// The radio as a virtual machine's: as [`caps`], with eight buffers of LE's own, as today's
+/// adapters have them.
+pub fn machine_caps() -> Caps {
+    Caps {
+        le_buffers: (251, 8),
+        ..caps()
+    }
+}
+
 /// The peers on the radio's air at the start: the keyboard, the sink and the guest's peer, each
 /// advertising connectably under its public address.
 pub fn peers() -> Vec<Peer> {
@@ -69,6 +80,39 @@ pub fn peers() -> Vec<Peer> {
         .into_iter()
         .map(|a| Peer::connectable(0, a))
         .collect()
+}
+
+/// The name of [`named`]'s LE keyboard.
+pub const KEYBOARD_NAME: &[u8] = b"Scripted keyboard";
+
+/// The name of [`named`]'s classic headset.
+pub const HEADSET_NAME: &[u8] = b"Scripted headset";
+
+/// The address of [`named`]'s LE mouse, a static random one.
+pub const MOUSE: [u8; 6] = [0x21, 0x22, 0x23, 0x24, 0x25, 0xc6];
+
+/// What a virtual machine's scan finds on the air: an LE keyboard that advertises what one
+/// waiting to be paired does (general discoverable, its appearance, the HID service and its
+/// name) and does no more, the LE mouse, which pairs and moves ([`mouse`]), and a classic headset
+/// in its pairing mode, which answers inquiries with its name, pairs, and has a stream opened to
+/// it ([`super::headset`]).
+pub fn named() -> (Vec<Peer>, Vec<Classic>) {
+    let mut keyboard = Peer::connectable(0, KEYBOARD);
+    keyboard.data = vec![2, 0x01, 0x06, 3, 0x19, 0xc1, 0x03, 3, 0x03, 0x12, 0x18];
+    keyboard
+        .data
+        .push(u8::try_from(KEYBOARD_NAME.len().saturating_add(1)).unwrap_or(u8::MAX));
+    keyboard.data.push(0x09);
+    keyboard.data.extend_from_slice(KEYBOARD_NAME);
+    let mut moving = Peer::connectable(1, MOUSE);
+    let data = mouse::advertising();
+    let len = data.first().copied().unwrap_or(0);
+    moving.data = data.into_iter().skip(1).take(usize::from(len)).collect();
+    moving.keyed = true;
+    let mut headset = Classic::sink(SINK);
+    headset.name = HEADSET_NAME.to_vec();
+    headset.pairing_mode();
+    (vec![keyboard, moving], vec![headset])
 }
 
 /// An ATT PDU: `opcode`, `handle`, then the number `seq` and zeros to `len` bytes in all.

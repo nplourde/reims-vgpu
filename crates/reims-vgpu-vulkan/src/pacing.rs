@@ -21,14 +21,13 @@
 //!   between each of display 0's shows and the show before it, at the same percentiles) and as a
 //!   share of the span (`busy`). It counts every command buffer the platform commits on rt, the
 //!   guest's and the host's own (the window's draws, the surfaces' copies, tiled textures' takes, a
-//!   retired swapchain's clear). rt hands over no timestamps for its own command buffers (its
-//!   uploads, zero fills, staging copies and `Managed` copy-ins, whose GPU time it sums in its
-//!   metrics alone), nor for a command buffer that ended with an error or ran untimed (its GPU
-//!   start 0): those are not in it, and the line says how many command buffers had no times
-//!   (`<u> of <n> command buffers without GPU times`). Where none had times the GPU's part says so
-//!   and gives no time (`gpu: none of <n> command buffers had GPU times`); where none completed,
-//!   `gpu idle`. The host's video decodes and encodes run on the GPU's video engines, outside
-//!   any command buffer, and are not in it.
+//!   retired swapchain's clear). rt times none of its own command buffers (its uploads, zero fills,
+//!   staging copies and `Managed` copy-ins), nor a command buffer that ended with an error or ran
+//!   untimed (its GPU start 0): those are not in it, and the line says how many command buffers had
+//!   no times (`<u> of <n> command buffers without GPU times`). Where none had times the GPU's part
+//!   says so and gives no time (`gpu: none of <n> command buffers had GPU times`); where none
+//!   completed, `gpu idle`. The host's video decodes and encodes run on the GPU's video engines,
+//!   outside any command buffer, and are not in it.
 //! - **CPU**: each thread's CPU time in the span, as a share of one core, from the OS's own count
 //!   for each thread of the process, read only at the asks (`crate::os::thread_times`): on Linux
 //!   `/proc/self/task/<tid>/schedstat`'s time on the CPU (`stat`'s `utime` and `stime` where it
@@ -78,8 +77,8 @@ pub const SPAN_MOST: u64 = 60_000_000_000;
 
 /// The roles of our threads the line names, each by the prefixes of its threads' names: the
 /// decoder (the device's control thread, ring 0's lanes, a queue's service thread and lane, which
-/// carry out the guest's messages and command buffers), the completion of command buffers (rt's
-/// completion thread and the platform's queue of handlers handed on), the windows (their render
+/// carry out the guest's messages and command buffers), the completion of command buffers (rt's two
+/// completion threads and the platform's queue of handlers handed on), the windows (their render
 /// threads and, on Linux, the UI thread) and the device's video.
 pub const ROLES: [(&str, &[&str]); 4] = [
     (
@@ -94,7 +93,10 @@ pub const ROLES: [(&str, &[&str]); 4] = [
             "reims-vgpu.graphics-lane-",
         ],
     ),
-    ("completion", &["m2v-complete", "reims-vgpu.rt-handed-on"]),
+    (
+        "completion",
+        &["m2v-complete", "m2v-host", "reims-vgpu.rt-handed-on"],
+    ),
     ("window", &["reims-vgpu.window", "reims-vgpu.ui"]),
     (
         "video",
@@ -769,6 +771,7 @@ mod tests {
         assert_eq!(group("CPU /KVM"), Group::Rest);
         assert_eq!(group("reims-vgpu.graphics-ring0-2"), Group::Role(0));
         assert_eq!(group("m2v-complete"), Group::Role(1));
+        assert_eq!(group("m2v-host"), Group::Role(1));
         assert_eq!(group("reims-vgpu.wind"), Group::Role(2));
         assert_eq!(group("reims-vgpu.graphics-video-land"), Group::Role(3));
         assert_eq!(group("reims-vgpu-video.va-calls"), Group::Role(3));

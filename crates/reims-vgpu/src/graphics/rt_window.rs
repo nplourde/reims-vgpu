@@ -20,14 +20,53 @@
 //! **A lost device.** Once rt's device is known lost, which nothing makes again
 //! (`reims_vgpu_vulkan::rt_platform::swapchain`'s module doc, "A lost device"), a presenter's draw
 //! answers [`Drawn::Lost`] with no Vulkan call made: the window keeps it, and the frame it shows,
-//! to its end. The sink makes no presenter on a lost device, nor the window's surface: a window
-//! made after the loss stays empty.
+//! to its end. On a lost device the sink makes no surface of the window's, only a presenter that
+//! answers the loss ([`Lost`]): a window made after it stays empty, and one whose surface had gone
+//! as the device was lost tells the person as any other does.
 //!
 //! **The window's plane.** On Linux under Wayland, a presenter keeps the window's direct route
 //! (`super::direct`), over the plane its window gives it: each draw first has the route decide
 //! the frame (`ScanoutDraw::on_plane`), and a frame shown on the plane takes no image of the
 //! swapchain and draws nothing. The plane shows frames only once the swapchain has presented one
 //! of the drawable's size, so the window's own surface has a buffer of its size under the plane.
+//!
+//! **The wait for the image, then the encode**, so that a frame shows what the guest last presented
+//! once its image is there. Only where the window is behind the screen, held by the window system
+//! for less time than its last encode took (`reims_vgpu_vulkan::rt_platform::swapchain`'s module
+//! doc, "Behind the screen"), and the image is not there yet, a draw encodes during the wait what
+//! the display shows, and again what it shows anew, and commits the last of these once the image is
+//! there (`sink`'s module doc, "A frame encoded ahead").
+//!
+//! **Measured** 2026-12-22 on an Iris Xe (job 111618), over a MAILBOX swapchain with a
+//! phone's screen simulated in a test: 120 Hz, three images, each fence 8 ms after the latch, 1 ms
+//! of encode and 4 ms of GPU work added to each frame, and a guest that presents once a refresh.
+//! The wait first and the encode in the wait are medians of 4 runs, the encode before every wait is
+//! 1 run, in this order:
+//! - The guest presents 3.7 ms before the fence: 117.1, 119.5 and 119.4 frames a second, with 29, 5
+//!   and 6 gaps over a refresh in ten seconds. The frames shown are 20.8, 20.4 and 28.8 ms old.
+//! - It presents 0.6 ms before the fence: 116.7, 117.2 and 119.6 frames a second, 17.8, 17.7 and
+//!   25.7 ms old. The encode in the wait changes nothing beyond the runs' spread there: the newest
+//!   frame comes too late to be encoded in the wait, and only an older one would be in time.
+//!
+//! A Radeon 780M answers alike (job 111657). The simulation shows the kind of loss a phone's
+//! window has, not its size on any one phone.
+//!
+//! Keeping every frame has a cost where the guest presents as often as the screen shows: the window
+//! stays at one place in the guest's period, which can be the far one. On the 780M in FIFO at
+//! 120 Hz, each image held back for 7.6 ms after its take, 119.7 frames of 120 a second were shown
+//! rather than 115.9, and a guest's present waited 7.2 ms for the window's rather than 5.0, as each
+//! frame lost before had moved the window on (job 111739, medians of 4 runs). A guest that
+//! presents twice a refresh has nearly every frame encoded twice there: 806 us of the render
+//! thread's CPU time each 60th of a second rather than 634.
+//!
+//! An encode before every wait, committed as it is, shows older frames on desktop screens too: in
+//! FIFO at 60 Hz, with 120 presents a second, 79% of an RTX 5080 Laptop GPU's frames missed a
+//! present made during the wait (job 111310). Encoded again after the wait where there was
+//! one, 85% were encoded twice and 58.2 presents a second were shown rather than 60.0: a wait begun
+//! at the take nearly always ends 10.1 ms after it there, and one begun 0.15 to 0.25 ms later ends
+//! at once for one frame in five (job 111358). Encoding in the wait changes nothing there
+//! beyond the runs' spread, at 60 and at 120 Hz: 2% of the frames are encoded in it in FIFO at 60
+//! presents a second, and none in the other cases (job 111867).
 //!
 //! **A frame's GPU time** is counted for the host's summary where it counts the window's times
 //! (`reims_vgpu_vulkan::rt_platform::window_times`): a completed handler of the frame's command
@@ -39,16 +78,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use reims_vgpu_graphics::region::Region;
 use reims_vgpu_vulkan::RtPlatform;
+use reims_vgpu_vulkan::core::platform::Handle;
 use reims_vgpu_vulkan::core::platform::command::{CommandBuffer as _, CompletedInfo};
-use reims_vgpu_vulkan::core::raise::OnFault;
+use reims_vgpu_vulkan::core::trace;
 use reims_vgpu_vulkan::rt_platform::swapchain::RtSwapchain;
 use reims_vgpu_vulkan::rt_platform::window_times;
-use reims_vgpu_vulkan::swapchain::{Acquired, Refused};
+use reims_vgpu_vulkan::swapchain::{Acquired, Present, Refused};
 use reims_vgpu_window::{
-    Drawn, DrawnCursor, DrawnOverlay, FrameSink, PixelRect, Presenter, VulkanTarget, WindowSystem,
+    Drawn, DrawnCursor, DrawnOverlay, FrameSink, ImagePlace, Presenter, VulkanTarget, WindowSystem,
 };
 
-use super::sink::ScanoutDraw;
+use super::sink::{Ahead, ScanoutDraw, Showing};
 use super::{Presented, Shown};
 use crate::entry;
 use crate::entry::no_catch;
@@ -85,7 +125,6 @@ impl RtScanoutSink {
         }
         let Some(node) = target.compositor_device() else {
             log::info!(
-                target: "reims_vgpu::graphics",
                 "the window system names no GPU the window is composited on: the window presents \
                  from the runtime's GPU"
             );
@@ -94,19 +133,16 @@ impl RtScanoutSink {
         let (major, minor) = node;
         match self.draw.device.composited_here(node) {
             Some(true) => log::info!(
-                target: "reims_vgpu::graphics",
                 "the window is composited on DRM node {major}:{minor}, the runtime's GPU: the \
                  window presents from it"
             ),
             Some(false) => log::info!(
-                target: "reims_vgpu::graphics",
                 "the window is composited on DRM node {major}:{minor}, another GPU than the \
                  runtime's: the window presents from the runtime's GPU, each present crossing to \
                  the compositor's through the window system (the rt platform makes no window \
                  device there)"
             ),
             None => log::info!(
-                target: "reims_vgpu::graphics",
                 "the window is composited on DRM node {major}:{minor}, and the runtime's GPU names \
                  no DRM node: the window presents from the runtime's GPU"
             ),
@@ -116,22 +152,24 @@ impl RtScanoutSink {
 
 impl FrameSink for RtScanoutSink {
     /// The window's surface on rt's instance and a swapchain over it on rt's device; none where
-    /// either is refused, or rt's device is known lost (the module doc, "A lost device"), which is
-    /// logged.
+    /// either is refused, which is logged. Where rt's device is known lost, [`Lost`] (the module
+    /// doc, "A lost device").
     fn presenter(&self, target: &dyn VulkanTarget) -> Option<Box<dyn Presenter>> {
         if self.draw.device.is_lost() {
             log::warn!(
-                target: "reims_vgpu::graphics",
                 "no swapchain for the graphics display's window: rt's device is lost, which \
-                 nothing makes again, and the window stays empty"
+                 nothing makes again"
             );
-            return None;
+            return Some(Box::new(Lost));
         }
         self.log_route(target);
         match swapchain_over(&self.draw, target) {
             Ok(swapchain) => Some(Box::new(RtPresenter {
                 draw: Arc::clone(&self.draw),
                 swapchain,
+                last_present: None,
+                encode_time: 0,
+                showed: None,
                 #[cfg(target_os = "linux")]
                 direct: target.direct_plane().map(super::direct::DirectRoute::new),
                 #[cfg(target_os = "linux")]
@@ -139,8 +177,8 @@ impl FrameSink for RtScanoutSink {
             })),
             Err(refused) => {
                 log::warn!(
-                    target: "reims_vgpu::graphics", kind:% = refused;
-                    "no swapchain for the graphics display's window ({refused}): it stays empty"
+                    kind:% = refused;
+                    "no swapchain for the graphics display's window ({refused})"
                 );
                 None
             }
@@ -155,7 +193,7 @@ impl FrameSink for RtScanoutSink {
             return Some(Err("the GPU's device is lost".to_owned()));
         }
         // SAFETY: the window crate's connection and window, live and its own during the call.
-        let answer = entry::run(|_| unsafe { RtSwapchain::presents_to(&self.draw.device, system) });
+        let answer = entry::run(|| unsafe { RtSwapchain::presents_to(&self.draw.device, system) });
         Some(answer.map_err(|refused| refused.to_string()))
     }
 }
@@ -166,11 +204,28 @@ fn swapchain_over(
     target: &dyn VulkanTarget,
 ) -> Result<RtSwapchain, Refused> {
     // SAFETY: the target makes the surface on the instance it is given, and hands it over.
-    entry::run(|_| unsafe {
+    entry::run(|| unsafe {
         RtSwapchain::over(&draw.device, |get_instance_proc_addr, instance| {
             target.create_surface(get_instance_proc_addr, instance)
         })
     })
+}
+
+/// The presenter of a window asked for once rt's device is lost: it has no surface and draws
+/// nothing (the module doc, "A lost device").
+struct Lost;
+
+impl Presenter for Lost {
+    fn draw(
+        &mut self,
+        _drawable: (u64, u64),
+        _scale: f64,
+        _place: ImagePlace,
+        _cursor: Option<&DrawnCursor>,
+        _overlay: Option<&DrawnOverlay>,
+    ) -> Drawn {
+        Drawn::Lost
+    }
 }
 
 /// A graphics window's presenter on the rt platform: the scanout's draw and the window's
@@ -181,6 +236,13 @@ struct RtPresenter {
     draw: Arc<ScanoutDraw<RtPlatform>>,
     /// The swapchain.
     swapchain: RtSwapchain,
+    /// The latest guest `PRESENT_SURFACE` number shown by the window's previous swapchain present,
+    /// or `None` when the previous present showed a scanout or none has been presented yet.
+    last_present: Option<u64>,
+    /// How long the last frame's encode took, in nanoseconds; 0 before the first.
+    encode_time: u64,
+    /// What the display showed in the last frame presented.
+    showed: Option<Showing>,
     /// The window's direct route, over its plane, where the window system gives one: dropped
     /// with the presenter, before the window goes, as the swapchain is.
     #[cfg(target_os = "linux")]
@@ -200,25 +262,29 @@ impl Presenter for RtPresenter {
         if let Some(route) = self.direct.as_mut()
             && route.waits()
         {
-            return entry::run(|_| self.draw.look(route));
+            return entry::run(|| self.draw.look(route));
         }
         reims_vgpu_window::Look::default()
     }
 
-    /// The next image, the display drawn into it, with `cursor` drawn over it where the window
-    /// draws the guest's cursor (`sink`'s module doc, "The guest's cursor") and `overlay` over all
-    /// of it where the window shows one ("The window's overlay"), and its present once
-    /// rt has scheduled the draw; nothing, the image kept for the next draw, where the draw is
-    /// refused (`sink`'s module doc, "A refused draw"), or rt refuses its present or its commit.
+    /// The next image, the display drawn into it as it is once the image's fence has signalled (the
+    /// module doc, "The wait for the image, then the encode"), with `cursor` drawn over it where
+    /// the window draws the guest's cursor (`sink`'s module doc, "The guest's cursor") and
+    /// `overlay` over all of it where the window shows one ("The window's overlay"), and its
+    /// present once rt has scheduled the draw; nothing, the image kept for the next draw, where the
+    /// display has nothing to draw. [`Drawn::Undrawn`], the image kept too, where the draw is
+    /// refused (`sink`'s module doc, "A refused draw"), or rt refuses its present or its commit:
+    /// the window draws it again for a while. [`Drawn::Unshown`] where the window system did not take the frame, or it ended
+    /// without running: the window draws it again, over a swapchain made again.
     fn draw(
         &mut self,
         drawable: (u64, u64),
         scale: f64,
-        region: PixelRect,
+        place: ImagePlace,
         cursor: Option<&DrawnCursor>,
         overlay: Option<&DrawnOverlay>,
     ) -> Drawn {
-        entry::run(|_| {
+        entry::run(|| {
             self.draw.drawn(drawable, scale);
             #[cfg(target_os = "linux")]
             if let Some(route) = self.direct.as_mut() {
@@ -227,7 +293,7 @@ impl Presenter for RtPresenter {
                 let frame = super::sink::PlaneFrame {
                     drawable,
                     scale,
-                    region,
+                    region: place.region,
                     cursor: cursor.is_some(),
                     overlay: overlay.is_some(),
                     own_pass: self.presented_size != Some(drawable),
@@ -237,20 +303,55 @@ impl Presenter for RtPresenter {
                     return Drawn::Presented;
                 }
             }
-            let frame = match self.swapchain.acquire(drawable) {
-                Acquired::Image(frame) => frame,
+            self.swapchain.set_refresh(self.draw.refresh());
+            let early = match self.swapchain.acquire_deferred(drawable) {
+                Acquired::Image(early) => early,
                 Acquired::Retry => return Drawn::Retry,
+                Acquired::Refused => return Drawn::Refused,
                 // A take that ends answers Failed, or Lost where the device is lost.
                 Acquired::Failed => return Drawn::Ended,
                 Acquired::Lost => return Drawn::Lost,
             };
-            let Some(texture) = self.swapchain.texture(frame) else {
-                return Drawn::Nothing;
+            let mut ahead = None;
+            if self.swapchain.behind(&early, self.encode_time) {
+                let texture = self.swapchain.early_texture(&early).map(Handle::clone_ref);
+                ahead = texture.and_then(|texture| {
+                    let encode = || self.draw.encode_ahead(&texture, place, cursor, overlay);
+                    let there = || self.swapchain.there_soon(&early);
+                    self.draw.encode_until(self.showed, encode, there)
+                });
+                if let Some(ahead) = &ahead {
+                    self.encode_time = ahead.took();
+                }
+            }
+            let frame = match self.swapchain.wait_ready(early) {
+                Acquired::Image(frame) => frame,
+                Acquired::Retry => return Drawn::Retry,
+                Acquired::Refused => return Drawn::Refused,
+                Acquired::Failed => return Drawn::Ended,
+                Acquired::Lost => return Drawn::Lost,
             };
-            let swapchain = &self.swapchain;
+            // A frame encoded ahead and not drawn is dropped once the drawn one is presented: the
+            // drop takes time.
+            let mut unshown = None;
+            let mut showed = ahead.as_ref().map(Ahead::showed);
+            let (swapchain, encode_time) = (&self.swapchain, &mut self.encode_time);
             let committed = self.draw.scoped(|| {
-                let (command_buffer, presents) =
-                    self.draw.encode(texture, region, cursor, overlay)?;
+                let ahead = ahead.map(|ahead| self.draw.still_shown(ahead, frame));
+                let (command_buffer, presents) = match ahead {
+                    Some(Ok(drawn)) => drawn,
+                    // None encoded ahead, or the display shows something else since: its frame now.
+                    none => {
+                        unshown = none.and_then(Result::err);
+                        let began = trace::now();
+                        showed = Some(self.draw.showing());
+                        let texture = swapchain.texture(frame)?;
+                        let drawn = self.draw.encode(texture, place, cursor, overlay)?;
+                        *encode_time = trace::now().saturating_sub(began);
+                        drawn
+                    }
+                };
+                let latest = presents.latest().0;
                 // A draw dropped here answers its presents at the next refresh.
                 if !swapchain.encode_ready(frame, &command_buffer) {
                     return None;
@@ -261,16 +362,27 @@ impl Presenter for RtPresenter {
                     let ran = Box::new(|info: CompletedInfo| {
                         window_times::frame_ran(info.gpu_times_ns);
                     });
-                    no_catch(command_buffer.add_completed_handler(OnFault::Die, ran));
+                    command_buffer.add_completed_handler(ran);
                 }
-                no_catch(command_buffer.commit(OnFault::Die));
-                Some(command_buffer)
+                no_catch(command_buffer.commit());
+                Some((command_buffer, latest))
             });
-            let Some(command_buffer) = committed else {
-                return Drawn::Nothing;
+            let Some((command_buffer, latest)) = committed else {
+                return if overlay.is_some() || self.draw.shows_something() {
+                    Drawn::Undrawn
+                } else {
+                    Drawn::Nothing
+                };
             };
-            match self.swapchain.present(frame, &command_buffer) {
-                true => {
+            let presented = self.swapchain.present(frame, &command_buffer);
+            drop(unshown);
+            match presented {
+                Present::Taken => {
+                    self.showed = showed;
+                    if is_surface_redraw(self.last_present, latest) {
+                        window_times::redraw();
+                    }
+                    self.last_present = latest;
                     #[cfg(target_os = "linux")]
                     {
                         self.presented_size = Some(drawable);
@@ -280,10 +392,19 @@ impl Presenter for RtPresenter {
                     }
                     Drawn::Presented
                 }
-                false => Drawn::Nothing,
+                Present::Unshown => Drawn::Unshown,
+                // Its commit refused; on a lost device the next draw answers the loss.
+                Present::Nothing => Drawn::Undrawn,
             }
         })
     }
+}
+
+/// Whether a swapchain present showing guest surface `latest` redrew the same presented guest
+/// surface as the window's `previous` swapchain present: scanout draws (`None`) and new guest
+/// presents are not surface redraws.
+fn is_surface_redraw(previous: Option<u64>, latest: Option<u64>) -> bool {
+    latest.is_some() && latest == previous
 }
 
 #[cfg(test)]
@@ -295,6 +416,18 @@ mod tests {
     use reims_vgpu_window::{Window, WindowConfig};
 
     use super::*;
+
+    /// A swapchain present counts as a surface redraw only when it presents the same guest
+    /// `PRESENT_SURFACE` number as the window's previous swapchain present.
+    #[test]
+    fn surface_redraw_detects_repeated_guest_present_only() {
+        assert!(!is_surface_redraw(None, None));
+        assert!(!is_surface_redraw(None, Some(0)));
+        assert!(!is_surface_redraw(Some(0), Some(1)));
+        assert!(is_surface_redraw(Some(1), Some(1)));
+        assert!(!is_surface_redraw(Some(1), None));
+        assert!(!is_surface_redraw(Some(42), Some(0)));
+    }
 
     /// A window that makes no surface, counting the surfaces asked of it.
     #[derive(Default)]
@@ -312,13 +445,13 @@ mod tests {
     }
 
     /// On the host's GPU, once rt's device is lost (here a loss reported to rt as its own
-    /// `vkQueueSubmit2`'s, rt's `Device::report_loss`) the sink makes no presenter, and asks the
-    /// window for no surface: a window made after the loss stays empty (the module doc, "A lost
+    /// `vkQueueSubmit2`'s, rt's `Device::report_loss`) the sink asks the window for no surface, and
+    /// its presenter answers the loss: a window made after it stays empty (the module doc, "A lost
     /// device")
     #[test]
     fn on_vulkan_a_lost_device_s_sink_asks_for_no_surface() {
         let platform = crate::rt_test_end::platform();
-        entry::run(|_| {
+        entry::run(|| {
             let region = Arc::new(Region::new(reims_vgpu_graphics::REGION_SIZE as usize).unwrap());
             let shown = Arc::new(Shown::default());
             let presented = Arc::new(Presented::<RtPlatform>::default());
@@ -339,7 +472,13 @@ mod tests {
                 fault: None,
             };
             sink.draw.device.rt().report_loss(loss);
-            assert!(sink.presenter(&window).is_none());
+            let mut presenter = sink.presenter(&window).expect("one that answers the loss");
+            let place = ImagePlace {
+                region: reims_vgpu_window::PixelRect::default(),
+                cut: (0, 0),
+            };
+            let drawn = presenter.draw((4, 4), 1.0, place, None, None);
+            assert_eq!(drawn, Drawn::Lost);
             assert_eq!(window.0.load(Ordering::SeqCst), 1, "asked for none after");
         });
     }
@@ -377,7 +516,6 @@ mod tests {
         use std::sync::mpsc;
 
         let config = WindowConfig {
-            keeps_its_size: true,
             shape: Some(reims_vgpu_window::geometry::Shape::new(16, 9).expect("16:9")),
             ..WindowConfig::default()
         };
@@ -418,7 +556,7 @@ mod tests {
         let presented = Arc::new(Presented::<RtPlatform>::default());
         let window = Window::new(config, 0, reims_vgpu_window::handle::title(0));
         window.offered_mode(mode.0, mode.1);
-        let made = entry::run(|_| sink(Arc::clone(&platform), &region, &shown, &presented));
+        let made = entry::run(|| sink(Arc::clone(&platform), &region, &shown, &presented));
         window.attach(made.expect("a sink on rt's device"));
         for _ in 0..400 {
             if window.shown() {
@@ -431,7 +569,7 @@ mod tests {
         if showed {
             held(&window);
         }
-        entry::run(|_| window.close());
+        entry::run(|| window.close());
         showed
     }
 }

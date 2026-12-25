@@ -1,7 +1,8 @@
 //! The Bluetooth sharing arbiter: one host Bluetooth adapter shared between the host's own
 //! Bluetooth stack and a guest's, each seeing a controller of its own, so the host keeps every
 //! link it has (its keyboard and mouse among them) while a guest scans, advertises and connects
-//! over LE under an identity of its own.
+//! over LE under an identity of its own, and pairs and connects over BR/EDR at the adapter's
+//! address.
 //!
 //! The arbiter holds three ends, each an HCI packet stream in H4 framing (volume 4, part A):
 //! - R ([`End::Real`]), the real controller, whose every command and data packet goes through
@@ -17,7 +18,10 @@
 //! - every connection handle has one owner ([`owners`]): a stack's command or data naming
 //!   another stack's handle never reaches R, and R's events and data for a handle go to its
 //!   owner alone;
-//! - the host owns R's single-valued state and all of BR/EDR; the guest gets LE alone;
+//! - BR/EDR is shared too: each classic link is the stack's whose create or accept made it, an
+//!   inbound one going by who holds the peer's link key, and R's single-valued state (its scans,
+//!   name and class among it) is made from both stacks' writes, or is the host's
+//!   ([`arbiter`]);
 //! - each stack's Reset resets that stack's view alone, and R never sees one: the stack's links
 //!   end, and what else it has on R is undone, while the other stack's stays as it was; a
 //!   guest that goes has its view reset so, with no one to hear it, before the next attaches;
@@ -38,6 +42,11 @@
 //!   ([`classify`]): vendor commands (a patch download among them) and the writes of the
 //!   controller's stored link keys.
 //!
+//! A known limit: R's data for a link can come before the event that tells of the link, as a USB
+//! adapter sends the two over endpoints of their own. No stack owns the handle yet, so such a
+//! packet goes to the host's stack, which drops it, also where the link becomes the guest's.
+//! Linux drops it on an adapter of its own too.
+//!
 //! Every end is untrusted input: R's events and data as much as H's and G's commands. Nothing
 //! any end sends makes the arbiter panic, and every queue, table and map it keeps is bounded,
 //! each bound stated where it is kept with its source (a controller's answer or a size the
@@ -56,6 +65,8 @@
 //! scripted guest, with that virtual controller as the radio behind R (`tier2`): both modules
 //! are built only for tests and under the `testkit` feature, which no host's build turns on.
 
+// Tests start threads of their own (`clippy.toml`).
+#![cfg_attr(test, allow(clippy::disallowed_types))]
 #![cfg_attr(
     not(test),
     deny(
@@ -70,9 +81,11 @@ pub mod arbiter;
 mod bits;
 pub mod bounded;
 pub mod buffers;
+pub mod chosen;
 pub mod claims;
 pub mod classify;
 pub mod conn;
+pub mod connects;
 mod counts;
 pub mod drv;
 #[cfg(target_os = "linux")]
@@ -80,6 +93,7 @@ pub mod ends;
 pub mod hci;
 pub mod init;
 pub mod lists;
+pub mod mend;
 pub mod owners;
 pub mod records;
 #[cfg(test)]
@@ -90,6 +104,8 @@ pub mod scan;
 pub mod sco;
 #[cfg(unix)]
 pub mod service;
+#[cfg(unix)]
+pub mod switch;
 #[cfg(any(test, feature = "testkit"))]
 pub mod tier2;
 #[cfg(any(test, feature = "testkit"))]

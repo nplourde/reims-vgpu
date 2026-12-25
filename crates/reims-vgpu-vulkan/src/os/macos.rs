@@ -1,10 +1,9 @@
-//! The OS services on macOS: core's threads ([`threads`]) and the scheduling hint of the
-//! graphics device's walk threads ([`hints`]), clocks ([`clock`]), Mach VM ([`vm`]) and the
-//! Objective-C autorelease pool ([`autorelease`]); and the message layer the Objective-C sends go
-//! through ([`msg`]), which the window's AppKit side uses too; and the rt platform's instance on
-//! the Vulkan driver the platform runs on here ([`rt_driver`]).
+//! The OS services on macOS: core's threads ([`threads`]) and the scheduling hint of the graphics
+//! device's walk threads and of those on the guest's wake path ([`hints`]), clocks ([`clock`]),
+//! Mach VM ([`vm`]) and the Objective-C autorelease pool ([`pool_push`]); and the message layer
+//! the Objective-C sends go through ([`msg`]), which the window's AppKit side uses too; and the rt
+//! platform's instance on the Vulkan driver the platform runs on here ([`rt_driver`]).
 
-mod autorelease;
 mod clock;
 mod hints;
 pub mod msg;
@@ -13,7 +12,7 @@ mod thread_times;
 mod threads;
 mod vm;
 
-use std::ffi::CStr;
+use std::ffi::{CStr, c_void};
 
 use objc2::rc::Retained;
 use objc2::runtime::{NSObjectProtocol as _, ProtocolObject, Sel};
@@ -23,9 +22,11 @@ use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice};
 use crate::core::platform::os::vm::{HostAddr, HostVm as _, KernReturn};
 
 use self::clock::MacClock;
+pub(crate) use self::clock::thread_cpu_ns;
 use self::threads::MacThreads;
 use self::vm::MacVm;
 
+pub use hints::ask_wake_slice;
 pub(crate) use rt_driver::rt_instance;
 pub(crate) use thread_times::thread_times;
 
@@ -36,16 +37,32 @@ pub type OsThreads = MacThreads;
 /// Mach VM: [`vm`]'s.
 pub type OsVm = MacVm;
 
-/// Installs what the process's platform needs before it runs: the Objective-C autorelease pool
-/// core's pools push, which MoltenVK and Foundation autorelease into.
-pub fn install_process_services() {
-    autorelease::install();
+/// Installs what the process's platform needs before it runs, once: nothing on macOS.
+pub fn install_process_services() {}
+
+/// `objc_autoreleasePoolPush()`: a token for [`pool_pop`].
+pub(crate) fn pool_push() -> *mut c_void {
+    // SAFETY: no preconditions; the token is popped on this thread by `pool_pop`.
+    unsafe { objc2::ffi::objc_autoreleasePoolPush() }
+}
+
+/// `objc_autoreleasePoolPop(token)`: releases everything autoreleased since `token`'s push.
+pub(crate) fn pool_pop(token: *mut c_void) {
+    // SAFETY: `token` came from `pool_push` on this thread and has not been popped (core pops a
+    // token once, and never one an outer pop already took).
+    unsafe { objc2::ffi::objc_autoreleasePoolPop(token) }
 }
 
 /// The instance's surface extension a display's window presents over, besides `VK_KHR_surface`,
 /// asked for where the loader lists it (`crate::os`'s `wsi`): `VK_EXT_metal_surface`, over the
-/// window's `CAMetalLayer`, AppKit's view's or SDL's Metal view's alike.
+/// window's `CAMetalLayer`.
 pub(crate) const WINDOW_SURFACE_EXTENSIONS: [&CStr; 1] = [ash::ext::metal_surface::NAME];
+
+/// Whether a display's window waits no longer for its frames than it must: with FIFO its queue of
+/// frames is kept short (`crate::swapchain`'s module doc, "The queue in FIFO"), and a window of a
+/// new size waits for none of the old size's: not here, where neither
+/// has been seen on a screen.
+pub(crate) const SHORT_WAITS: bool = false;
 
 /// A compile-pool make ended after `took` of wall time: nothing on macOS. Handing back the heap a
 /// heavy make left free is glibc's on Linux (`os/linux/heap_trim.rs`); macOS's allocator differs,
@@ -54,9 +71,9 @@ pub fn make_ended(_took: std::time::Duration) {}
 
 /// `registryID` of the system default `MTLDevice` (`MTLCreateSystemDefaultDevice()`), asked
 /// of Metal once, on the first call that finds a device: `None` where Metal has none. It is
-/// the registry ID of the device MoltenVK runs the runtime's default device on where the Mac
-/// has one GPU, as Metal's default and the runtime's are then the same GPU. (MoltenVK names
-/// its `MTLDevice` only through `VK_EXT_metal_objects`, which the runtime asks no device of.)
+/// the registry ID of the device KosmicKrisp runs the runtime's default device on where the Mac
+/// has one GPU, as Metal's default and the runtime's are then the same GPU. (KosmicKrisp names
+/// no `MTLDevice`: it lists no `VK_EXT_metal_objects`.)
 pub fn default_registry_id() -> Option<u64> {
     static ID: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     if let Some(id) = ID.get() {
@@ -85,19 +102,16 @@ fn device_spi<R>(
     msg::get("respondsToSelector:", || d.respondsToSelector(getter)).then(|| msg::get(name, get))
 }
 
-/// `featureProfile`, `halfFPConfig`, `singleFPConfig` and `doubleFPConfig` of the system default
+/// `halfFPConfig`, `singleFPConfig` and `doubleFPConfig` of the system default
 /// `MTLDevice`, asked of Metal once: the answers of the GPU's own driver for the device
 /// [`default_registry_id`] names, which no Vulkan query reports. `None` for each where Metal has
 /// no device, or its device does not respond to it.
-pub fn default_driver_sizes() -> [Option<u64>; 4] {
-    static SIZES: std::sync::OnceLock<[Option<u64>; 4]> = std::sync::OnceLock::new();
+pub fn default_driver_sizes() -> [Option<u64>; 3] {
+    static SIZES: std::sync::OnceLock<[Option<u64>; 3]> = std::sync::OnceLock::new();
     *SIZES.get_or_init(|| {
-        default_device().map_or([None; 4], |d| {
+        default_device().map_or([None; 3], |d| {
             // SAFETY: each is a `Q@:` getter of `MTLDeviceSPI`, sent only where `d` responds.
             [
-                device_spi(&d, sel!(featureProfile), "featureProfile", || unsafe {
-                    msg_send![&*d, featureProfile]
-                }),
                 device_spi(&d, sel!(halfFPConfig), "halfFPConfig", || unsafe {
                     msg_send![&*d, halfFPConfig]
                 }),

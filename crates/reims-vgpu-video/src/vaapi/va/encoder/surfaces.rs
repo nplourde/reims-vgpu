@@ -24,15 +24,6 @@ pub(crate) fn va_format(format: InputFormat) -> (u32, u32) {
     }
 }
 
-/// The planes of an input surface of `format`: a luma plane and an interleaved chroma plane, or
-/// Y210's one.
-pub(crate) fn surface_planes(format: InputFormat) -> usize {
-    match format {
-        InputFormat::Nv12 | InputFormat::P010 => 2,
-        InputFormat::P210 => 1,
-    }
-}
-
 /// Surfaces of one size and format, made at once.
 pub(crate) struct Pool {
     display: Display,
@@ -129,8 +120,8 @@ impl Drop for Lent {
 }
 
 /// How frames reach their surfaces.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UploadMethod {
+#[derive(Clone, Copy)]
+enum UploadMethod {
     /// Mapping the surface itself (`vaDeriveImage`).
     Derive,
     /// Writing an image and copying it in (`vaPutImage`).
@@ -167,15 +158,6 @@ impl Uploader {
             method: None,
             image: None,
         }
-    }
-
-    pub(crate) fn method(&self) -> Option<UploadMethod> {
-        self.method
-    }
-
-    /// Uses `method` from now on.
-    pub(crate) fn force(&mut self, method: UploadMethod) {
-        self.method = Some(method);
     }
 
     /// Checks that the frame's planes hold the picture.

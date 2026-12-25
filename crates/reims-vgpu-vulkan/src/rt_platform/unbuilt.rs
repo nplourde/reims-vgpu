@@ -12,55 +12,52 @@
 //!
 //! A call of a built piece that rt refuses (its `Error`: a limit, a refusal of Metal's, a known
 //! gap, a failed Vulkan call) answers the same way, counted under the error's kind,
-//! `rt-refused-<kind>` ([`RtRefusal::code`]), its first line naming the call and rt's error as
-//! structure alone ([`said`]), as the `NSError` a creator answers names it, then the typed cause
-//! rt's text leaves out where it has one ([`told`]: an indirect command buffer's command types,
-//! the pixel format of the attachment a translator's refusal is tied to), which no `NSError`
-//! names. A refusal of rt's
-//! (`Error::Refused`) is counted by the basis rt declares for it (`Error::basis`, in
-//! metal2vulkan-runtime's `error/basis.rs`, [`RtRefusal::of_basis`]): Metal's own, documented or
-//! measured, under `rt-refused-metal`, and a rule of rt's own under `rt-refused-ours`, but for a
-//! heap texture's place that Metal's own rule refuses too, which is Metal's. The first of each of
-//! rt's kinds by its name in the boot diagnostics (`Draw-AttachmentRead-Written`, `TextureCopy`,
-//! `RenderPass`, `Limit-TextureSamples`, `Translation-Lowering`), whichever count it goes to,
-//! writes a line of its own too: rt's error as [`told`] gives it and, but for the translator's
-//! refusal, as it debugs, which carries the gap's fields, and what the call asked of rt where its
-//! site names it, as structure alone: a texture's descriptor, a view's and the texture it views, a
-//! copy's kind, textures, places, buffer layout and what its two textures share, a pass's
-//! attachments and store actions, a draw's primitive type and its pipeline state's rasterization
-//! fields, with the state's attachment formats and raster sample count beside the pass's
-//! attachments' formats and sample counts where rt refused the state's formats
-//! (`Draw-AttachmentFormats`), and a refused viewport's six values (`Draw-Viewport`)
-//! ([`refusal_detail`]). rt's error is in a line or an `NSError` of this module's as
-//! structure alone: no name of the guest's it carries (a function's, a symbol's, a library's) is in
-//! one, nor a label. Where a refused dispatch, a refused draw or a pipeline state's refused make
-//! names the functions it runs ([`naming_functions`]), the first line of each kind written there
-//! names them, each by its role, its library's file, its index and its name, as the boot
-//! diagnostics name a refused state's AIR, so the user's log says which of the guest's functions rt
-//! refused; no `NSError`, and no line past the first of its kind, names them. The boot
-//! diagnostics' refusal-keys line counts every refusal of rt's they count by the functions its
-//! site names, each by its role, its library's file and its index, with no name
-//! ([`named_keys`], `super::diag::RefusalKeys`), so the log names every function refused, not
-//! only the first of each kind. A texture rt makes none of for its pixel format
-//! (`Gap::TextureFormat`) is counted under its format's own code
-//! instead, `rt-refused-texture-format-<n>` ([`rt_refused_texture`]), so a boot's counts line gives
-//! each format number with its count. A pipeline state's imageblock length rt refuses
-//! (`Gap::ImageblockLength`) is counted apart from rt's other gaps too,
-//! `rt-refused-imageblock-length` ([`rt_refused_imageblock`]). So is a heap texture rt refuses on
-//! its place in its block where Metal places it in its heap, `rt-refused-heap-texture-place`
-//! ([`HEAP_TEXTURE_PLACE`]).
+//! `rt-refused-<kind>` ([`RtRefusal::code`]). A refusal of rt's (`Error::Refused`) is counted by
+//! the basis rt declares for it (`Error::basis`, in metal2vulkan-runtime's `error/basis.rs`,
+//! [`RtRefusal::of_basis`]): Metal's own, documented or measured, under `rt-refused-metal`, and a
+//! rule of rt's own under `rt-refused-ours`, but for a heap texture's place that Metal's own rule
+//! refuses too, which is Metal's. Four are counted under a code of their own instead, whichever
+//! call met them ([`counted_code`]): a texture rt makes none of for its pixel format
+//! (`Gap::TextureFormat`), `rt-refused-texture-format-<n>`, so a boot's counts line gives each
+//! format number with its count; a pipeline state's imageblock length rt refuses
+//! ([`IMAGEBLOCK_LENGTH`]); a heap texture rt refuses on its place in its block where Metal places
+//! it in its heap ([`HEAP_TEXTURE_PLACE`]); and a copy of whole slices and levels that pairs two
+//! levels of different sizes ([`COPY_LEVEL_SIZES`]).
 //!
-//! [`Unbuilt::ALL`] is the list of what is still unbuilt. A piece leaves it when it is built.
+//! The process's first refusal of each class of rt's error ([`class`]:
+//! `Draw-AttachmentRead-Written`, `TextureCopy`, `RenderPass`, `Limit-TextureSamples`,
+//! `Translation-Lowering`) under each code writes one line, naming the call, rt's error as
+//! structure alone ([`said`]), as the `NSError` a creator answers names it, then the typed cause
+//! rt's text leaves out where it has one ([`told`]: an indirect command buffer's command types, the
+//! pixel format of the attachment a translator's refusal is tied to), which no `NSError` names; but
+//! for the translator's refusal, the error as it debugs, which carries the gap's fields; and what
+//! the call asked of rt where its site names it, as structure alone: a texture's descriptor, a
+//! view's and the texture it views, a copy's kind, textures, places, buffer layout and what its two
+//! textures share, a pass's attachments and store actions, a draw's primitive type and its pipeline
+//! state's rasterization fields, with the state's attachment formats and raster sample count beside
+//! the pass's attachments' formats and sample counts where rt refused the state's formats
+//! (`Draw-AttachmentFormats`), and a refused viewport's six values (`Draw-Viewport`)
+//! ([`refusal_detail`]). rt's error is in a line or an `NSError` of this module's as structure
+//! alone: no name of the guest's it carries (a function's, a symbol's, a library's) is in one, nor
+//! a label. Where a refused dispatch, a refused draw or a pipeline state's refused make names the
+//! functions it runs ([`naming_functions`]), the lines written there name them, each by its role,
+//! its library's file, its index and its name, as the boot diagnostics name a refused state's AIR,
+//! so the user's log says which of the guest's functions rt refused; no `NSError` names them. The
+//! boot diagnostics' refusal-keys line counts every refusal of rt's they count by the functions its
+//! site names, each by its role, its library's file and its index, with no name ([`named_keys`],
+//! `super::diag::RefusalKeys`), so the log names every function refused, not only the first of each
+//! class.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use metal2vulkan_runtime as rt;
 
 use crate::core::platform::types::NsErrorText;
 use crate::core::platform::values::NilCause;
+use crate::core::raise::Raise;
 use crate::core::sync::Mutex;
 
 use super::diag::FunctionName;
@@ -69,64 +66,40 @@ use super::diag::FunctionName;
 /// ([`refused_error`]).
 pub const RT_DOMAIN: &str = "metal2vulkan-runtime";
 
-/// A piece of the rt platform not built yet, which the calls that reach it refuse ([`refuse`]).
+/// A piece of the rt platform not built yet, which the calls that reach it refuse ([`refuse`]). A
+/// piece leaves the list when it is built.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Unbuilt {
-    /// What of buffers is not built yet (`super::buffer`): a Private buffer of bytes
-    /// (`newBufferWithDescriptor:` with contents), which a copy on the GPU fills. It answers nil.
+    /// What of buffers is not built (`super::buffer`): a buffer of bytes the device copies
+    /// (`newBufferWithDescriptor:` with contents, not no-copy), which no caller asks for: the
+    /// guest's Metal bundle writes such bytes itself. It answers nil.
     Buffer,
     /// A texture over a plane of an IOSurface (`newTextureWithDescriptor:iosurface:plane:`) of a
     /// format that reads beside its plane (a two-plane YCbCr or XR10 format over a surface of two
-    /// planes or more), which rt makes none of yet, but for the four YCbCr formats rt holds as
+    /// planes or more), which rt makes none of yet, but for the five YCbCr formats rt holds as
     /// their planes, and `RGB10A8_2P_XR10`, over plane 0 (`super::buffer`'s `ycbcr_conversion`,
     /// which says where those stay unbuilt too, and why the XR10 format's sRGB twin does). Each
     /// answers nil.
     IosurfaceTexture,
-    /// Shared textures and their handles (`newSharedTextureWithDescriptor:`), which rt has none
-    /// of. Each answers nil.
-    SharedTexture,
     /// What of heaps is not built yet (`super::heap`): a sparse heap, whose ranges rt maps no
     /// tiles of. Each answers nil.
     Heap,
-    /// Mesh render pipeline states
-    /// (`newRenderPipelineStateWithMeshDescriptor:options:reflection:error:`): rt has none. Each
-    /// answers nil and an `NSError`.
-    MeshPipeline,
-    /// Render commands rt has no form of: mesh draws, tile dispatches, resolve textures, the
-    /// private settings of other than Metal's default rt has none of, and a line width other than
-    /// 1, at which rt draws no line (`super::render`). Each encodes nothing.
+    /// Render commands rt has no form of: tile dispatches, and the private settings of other than
+    /// Metal's default rt has none of (`super::render`). Each encodes nothing.
     RenderCommand,
-    /// Compute commands rt has no form of: an indirect `dispatchThreads`
-    /// (`dispatchThreadsWithIndirectBuffer:indirectBufferOffset:`). It encodes nothing.
-    ComputeCommand,
-    /// Command predication (`encodeStart*`, `encodeEnd*`): rt has none. A start encodes nothing,
-    /// and an end answers NO.
-    Predication,
-    /// Protection options other than 0 (`setProtectionOptions:`): rt protects no work. The
-    /// command buffer runs as one with none.
-    Protection,
-    /// `fillTexture:level:slice:region:bytes:length:`, which rt has no form of. It encodes
-    /// nothing.
-    FillTexture,
-    /// What of blits rt has no form of but [`Unbuilt::FillTexture`]: a fill of a texture's region
-    /// with a colour (`fillTexture:level:slice:region:color:pixelFormat:`), a fill of a buffer with
-    /// a 4-byte pattern of more than one byte value (`fillBuffer:range:pattern4:`), a copy between
-    /// textures with blit options, and a copy between a buffer and a texture with blit options
-    /// other than one plane of depth and stencil (`MTLBlitOption`: PVRTC rows, or more than one
-    /// option). Each encodes nothing.
+    /// A copy between a buffer and a texture with blit options other than one plane of depth and
+    /// stencil (`MTLBlitOption`: PVRTC rows, or more than one option), which rt has no form of. It
+    /// encodes nothing.
     Blit,
-    /// A render pass descriptor's properties rt's pass has no field of: imageblock and threadgroup
-    /// memory lengths, tile sizes and sample positions. A set of one other than Metal's default
-    /// (sample positions other than Metal's default positions of their count, `super::descriptor`)
-    /// keeps nothing, and the pass renders without it.
+    /// A render pass's sample positions, other than the default ones, where rt takes none of them:
+    /// in a pass with a depth attachment, on a device that has no programmable ones, or more of
+    /// them than the pass has samples (`super::descriptor`). The pass renders at the default ones.
     RenderPass,
     /// Rasterization rate maps, their descriptors and layers: rt has none. A layer's creation
     /// answers nil, and a descriptor keeps no layer.
     RateMap,
-    /// What of indirect command buffers rt does not build (`super::icb`): commands the CPU
-    /// encodes (`indirectRenderCommandAtIndex:`, `indirectComputeCommandAtIndex:`), which answer
-    /// nil; a CPU reset (`resetWithRange:`), which resets nothing; a blit's copy between buffers,
-    /// which encodes nothing; a buffer of a resource index, which answers nil; and the
+    /// What of indirect command buffers is not built here (`super::icb`): the private getters of a
+    /// command, which answer 0 or nil; a buffer of a resource index, which answers nil; and the
     /// reservation of their resource indices (type 5), which reserves nothing.
     Icb,
     /// Dynamic libraries (`newDynamicLibrary:error:`): rt has none. A creation answers nil.
@@ -134,91 +107,41 @@ pub enum Unbuilt {
     /// A reservation of resource indices of a type core never reserves (other than 0, 1 and 5).
     /// It reserves nothing.
     ResourceType,
-    /// A tessellation factor scale other than 1 (`setTessellationFactorScale:`), which rt has no
-    /// call of: its patch draws read the factors as the factor buffer holds them, unscaled.
-    TessellationFactorScale,
 }
 
 impl Unbuilt {
-    /// Every piece, once, in the order of their codes' places.
-    pub const ALL: [Unbuilt; 17] = [
-        Unbuilt::Buffer,
-        Unbuilt::IosurfaceTexture,
-        Unbuilt::SharedTexture,
-        Unbuilt::Heap,
-        Unbuilt::MeshPipeline,
-        Unbuilt::RenderCommand,
-        Unbuilt::ComputeCommand,
-        Unbuilt::Predication,
-        Unbuilt::Protection,
-        Unbuilt::FillTexture,
-        Unbuilt::Blit,
-        Unbuilt::RenderPass,
-        Unbuilt::RateMap,
-        Unbuilt::Icb,
-        Unbuilt::DynamicLibrary,
-        Unbuilt::ResourceType,
-        Unbuilt::TessellationFactorScale,
-    ];
-
     /// The piece's code in the degradation counts.
     pub const fn code(self) -> &'static str {
         match self {
             Unbuilt::Buffer => "rt-unbuilt-buffer",
             Unbuilt::IosurfaceTexture => "rt-unbuilt-iosurface-texture",
-            Unbuilt::SharedTexture => "rt-unbuilt-shared-texture",
             Unbuilt::Heap => "rt-unbuilt-heap",
-            Unbuilt::MeshPipeline => "rt-unbuilt-mesh-pipeline",
             Unbuilt::RenderCommand => "rt-unbuilt-render-command",
-            Unbuilt::ComputeCommand => "rt-unbuilt-compute-command",
-            Unbuilt::Predication => "rt-unbuilt-predication",
-            Unbuilt::Protection => "rt-unbuilt-protection",
-            Unbuilt::FillTexture => "rt-unbuilt-fill-texture",
             Unbuilt::Blit => "rt-unbuilt-blit",
             Unbuilt::RenderPass => "rt-unbuilt-render-pass",
             Unbuilt::RateMap => "rt-unbuilt-rate-map",
             Unbuilt::Icb => "rt-unbuilt-icb",
             Unbuilt::DynamicLibrary => "rt-unbuilt-dynamic-library",
             Unbuilt::ResourceType => "rt-unbuilt-resource-type",
-            Unbuilt::TessellationFactorScale => "rt-unbuilt-tessellation-factor-scale",
         }
     }
 
     /// What the piece is, for the first refusal's line.
     pub const fn what(self) -> &'static str {
         match self {
-            Unbuilt::Buffer => "a Private buffer of bytes",
+            Unbuilt::Buffer => "a buffer of bytes the device copies",
             Unbuilt::IosurfaceTexture => "a texture over an IOSurface's plane",
-            Unbuilt::SharedTexture => "a shared texture",
             Unbuilt::Heap => "a sparse heap",
-            Unbuilt::MeshPipeline => "a mesh render pipeline state",
-            Unbuilt::RenderCommand => "a mesh or tile draw, resolve or GL setting",
-            Unbuilt::ComputeCommand => "an indirect dispatchThreads",
-            Unbuilt::Predication => "command predication",
-            Unbuilt::Protection => "a command buffer's protection options",
-            Unbuilt::FillTexture => "a fill of a texture with bytes",
-            Unbuilt::Blit => "a colour fill, a pattern fill or a copy with blit options",
-            Unbuilt::RenderPass => "a render pass's memory lengths, tiles or samples",
+            Unbuilt::RenderCommand => "a tile dispatch or a private setting",
+            Unbuilt::Blit => "a copy with blit options",
+            Unbuilt::RenderPass => "a render pass at these sample positions",
             Unbuilt::RateMap => "a rasterization rate map",
-            Unbuilt::Icb => "an indirect command buffer's CPU encode, reset, copy or index",
+            Unbuilt::Icb => "an indirect command buffer's resource index",
             Unbuilt::DynamicLibrary => "a dynamic library",
             Unbuilt::ResourceType => "a reservation of resource indices of another type",
-            Unbuilt::TessellationFactorScale => "a tessellation factor scale other than 1",
         }
     }
-
-    /// The piece's place in [`Unbuilt::ALL`].
-    fn at(self) -> usize {
-        Unbuilt::ALL
-            .iter()
-            .position(|&piece| piece == self)
-            .unwrap_or(0)
-    }
 }
-
-/// Whether the process refused a call of each piece yet, in [`Unbuilt::ALL`]'s order.
-static SAID: [AtomicBool; Unbuilt::ALL.len()] =
-    [const { AtomicBool::new(false) }; Unbuilt::ALL.len()];
 
 /// Refuses the call `sel` for the unbuilt `piece`: counts it under the piece's code, and the
 /// process's first refusal of the piece writes its line on stderr. The caller answers as Metal's
@@ -238,25 +161,16 @@ pub fn refuse_with(piece: Unbuilt, sel: &'static str, what: &dyn std::fmt::Displ
 /// writes its line ([`refusal_line`]), naming `what` where the caller names it.
 fn refused_piece(piece: Unbuilt, sel: &'static str, what: Option<&dyn std::fmt::Display>) {
     crate::answer::count_kind(piece.code());
-    if first(&SAID, piece.at()) {
+    if first_of(piece.code().into()) {
         say(&refusal_line(piece, sel, what));
     }
 }
 
-/// Refuses the creator `sel` for the unbuilt `piece` ([`refuse`]), which answers nil or an
-/// `NSError` where Metal makes the object: noted for core on the creator's thread as a gap of the
-/// platform's own (`core::platform::device::note_relayed_gap`), so core faults the work that names
-/// the nil object where Metal would end the process at it.
-pub fn refuse_create(piece: Unbuilt, sel: &'static str) {
-    crate::core::platform::device::note_relayed_gap();
-    refuse(piece, sel);
-}
-
-/// Refuses the creator `sel` for the unbuilt `piece` ([`refuse_create`]) where it has an `error:`
+/// Refuses the creator `sel` for the unbuilt `piece` ([`refuse`]) where it has an `error:`
 /// out-parameter: the `NSError` it answers, in [`RT_DOMAIN`], code 0, naming the piece and its
 /// code.
 pub fn refused_error(piece: Unbuilt, sel: &'static str) -> NsErrorText {
-    refuse_create(piece, sel);
+    refuse(piece, sel);
     NsErrorText {
         domain: RT_DOMAIN.to_owned(),
         code: 0,
@@ -329,6 +243,7 @@ pub enum RtRefusal {
 
 impl RtRefusal {
     /// Every kind, once.
+    #[cfg(test)]
     pub const ALL: [RtRefusal; 13] = [
         RtRefusal::Loader,
         RtRefusal::BelowFloor,
@@ -395,94 +310,59 @@ impl RtRefusal {
             RtRefusal::Other => "rt-refused-other",
         }
     }
-
-    /// The kind's place in [`RtRefusal::ALL`].
-    fn at(self) -> usize {
-        RtRefusal::ALL
-            .iter()
-            .position(|&kind| kind == self)
-            .unwrap_or(0)
-    }
 }
 
-/// Whether the process refused a call of each kind yet, in [`RtRefusal::ALL`]'s order.
-static SAID_RT: [AtomicBool; RtRefusal::ALL.len()] =
-    [const { AtomicBool::new(false) }; RtRefusal::ALL.len()];
-
-/// Counts rt's refusal `error` of the call `sel` under its kind's code, and the process's first of
-/// the kind writes its line on stderr, naming the call and the error as [`told`] gives it. The
-/// caller answers as Metal's call answers where it fails. Returns the kind.
+/// Counts rt's refusal `error` of the call `sel` under its code ([`counted_code`]), and under the
+/// code of the make that runs on the thread where one names one (`crate::answer::refusing_as`),
+/// and in the boot diagnostics by its name (`super::diag::refusal`); the process's first of its
+/// class writes its line on stderr ([`refusal_detail`]). The caller answers as Metal's call
+/// answers where it fails. Returns the kind.
 pub fn rt_refused(sel: &'static str, error: &rt::Error) -> RtRefusal {
-    let kind = RtRefusal::of(error);
     super::diag::refusal(error);
-    refused_as(sel, kind, &told(error));
+    count_code(counted_code(error));
     refusal_detail(sel, error, None);
-    kind
+    RtRefusal::of(error)
 }
 
-/// Counts rt's refusal `error` of the call `sel` in the boot diagnostics by its name
-/// (`super::diag::refusal`), and the process's first of the name writes its line
-/// ([`refusal_detail`]), as [`rt_refused`] does: for the refusals counted under a code of their
-/// own (a pixel format's, an imageblock length's, a heap texture's place).
-fn diagnosed(sel: &'static str, error: &rt::Error) {
-    super::diag::refusal(error);
-    refusal_detail(sel, error, None);
-}
-
-/// Writes on stderr the process's first line of each kind of rt's refusals by its name in the
-/// boot diagnostics (`super::diag::refusal_name`: `Draw-AttachmentRead-Written`, `TextureCopy`,
-/// `RenderPass`, `Limit-TextureSamples`, `Translation-Lowering`), which the line of the first of
-/// its [`RtRefusal`] kind ([`refused_as`]) leaves out past that kind's first: [`detail_line`] of
-/// the call `sel`, rt's `error` and `what`, what the call asked of rt that rt's error does not
-/// name, as structure alone (a texture's descriptor; a view's and its texture's; a copy's kind,
-/// textures, places, buffer layout and what its textures share; a pass's attachments and store
-/// actions; a draw's primitive type and its pipeline state's rasterization fields, its formats and
-/// the pass's where rt refused them, and the viewports a command set). A caller that
-/// names `what` calls it before it counts the refusal, whose own call here ([`rt_refused`],
-/// [`diagnosed`]) then writes nothing. Every count of the diagnostics' calls here, so each name
-/// the counts give has its line. Counts nothing.
+/// Writes on stderr the process's first line of each class of rt's refusals ([`class`]) under each
+/// code ([`counted_code`]): [`detail_line`] of the call `sel`, rt's `error` and `what`, what the
+/// call asked of rt that rt's error does not name, as structure alone (a texture's descriptor; a
+/// view's and its texture's; a copy's kind, textures, places, buffer layout and what its textures
+/// share; a pass's attachments and store actions; a draw's primitive type and its pipeline state's
+/// rasterization fields, its formats and the pass's where rt refused them, and the viewports a
+/// command set). A caller that names `what` calls it before it counts the refusal, whose own call
+/// here ([`rt_refused`]) then writes nothing. Counts nothing.
 pub fn refusal_detail(sel: &'static str, error: &rt::Error, what: Option<&dyn std::fmt::Display>) {
-    let Some(name) = super::diag::refusal_name(error) else {
-        return;
-    };
-    if first_named(name.clone()) {
-        say(&detail_line(sel, error, &name, what));
+    if first_of(format!("{} {}", class(error), counted_code(error)).into()) {
+        say(&detail_line(sel, error, what));
     }
 }
 
-/// Whether this is the process's first ask of the refusal kind `name` ([`refusal_detail`]):
-/// notes it.
-fn first_named(name: String) -> bool {
-    static SAID: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
-    SAID.lock().insert(name)
+/// Whether this is the process's first refusal of the kind `kind`, a code, or a class of rt's error
+/// and the code it is counted under: notes it.
+fn first_of(kind: Cow<'static, str>) -> bool {
+    static SAID: Mutex<BTreeSet<Cow<'static, str>>> = Mutex::new(BTreeSet::new());
+    SAID.lock().insert(kind)
 }
 
-/// The line [`refusal_detail`] writes of rt's `error` of the call `sel`, of the kind `name`, and
-/// what the call asked of rt, `what`, where it names it: rt's error as [`told`] gives it and, but
-/// for the translator's refusal, whose fields can name the guest's functions and symbols, as it
-/// debugs (its variant's fields), the name, and the code of [`counted_code`]; then the functions
-/// its site names ([`named`]).
-fn detail_line(
-    sel: &str,
-    error: &rt::Error,
-    name: &str,
-    what: Option<&dyn std::fmt::Display>,
-) -> String {
-    let (code, said, named) = (counted_code(error), told(error), named());
+/// The line [`refusal_detail`] writes of rt's `error` of the call `sel`, and what the call asked of
+/// rt, `what`, where it names it: rt's error as [`told`] gives it and, but for the translator's
+/// refusal, whose fields can name the guest's functions and symbols, as it debugs (its variant's
+/// fields), its class ([`class`]), and its code ([`counted_code`]); then the functions its site
+/// names ([`named`]).
+fn detail_line(sel: &str, error: &rt::Error, what: Option<&dyn std::fmt::Display>) -> String {
+    let (class, code) = (class(error), counted_code(error));
     let fields = match error {
         rt::Error::Translation { .. } => String::new(),
         _ => format!("; {error:?}"),
     };
-    match what {
-        Some(what) => format!(
-            "reims-vgpu: {sel}: metal2vulkan-runtime refused it ({said}{fields}); the first of \
-             {name} ({code}): {what}{named}\n"
-        ),
-        None => format!(
-            "reims-vgpu: {sel}: metal2vulkan-runtime refused it ({said}{fields}); the first of \
-             {name} ({code}){named}\n"
-        ),
-    }
+    let asked = what.map_or_else(String::new, |what| format!(": {what}"));
+    format!(
+        "reims-vgpu: {sel}: metal2vulkan-runtime refused it ({}{fields}); the first of {class} \
+         ({code}){asked}{}\n",
+        told(error),
+        named()
+    )
 }
 
 /// rt's `error` as structure alone ([`Said`]), for a line or an `NSError` that names it, which
@@ -491,7 +371,7 @@ pub fn said(error: &rt::Error) -> Said<'_> {
     Said(error)
 }
 
-/// rt's `error` as a refusal's first lines name it ([`Told`]): as [`said`] gives it, then the
+/// rt's `error` as a refusal's first line names it ([`Told`]): as [`said`] gives it, then the
 /// typed cause rt's text leaves out where it has one (`super::diag::TypedCause`). An `NSError`
 /// names [`said`]'s alone.
 fn told(error: &rt::Error) -> Told<'_> {
@@ -631,28 +511,45 @@ fn translator_structure(error: &metal2vulkan::error::Error) -> String {
     said
 }
 
-/// The code [`detail_line`] names for rt's `error`: a pixel format's own for `Gap::TextureFormat`
-/// and [`IMAGEBLOCK_LENGTH`] for `Gap::ImageblockLength`, which [`rt_refused_texture`] and
-/// [`rt_refused_imageblock`] count them under, [`HEAP_TEXTURE_PLACE`] for a heap texture's place
-/// Metal places ([`metal_places`]), and its kind's code for any other.
-fn counted_code(error: &rt::Error) -> std::borrow::Cow<'static, str> {
+/// The code rt's `error` is counted under: a pixel format's own for `Gap::TextureFormat`
+/// ([`format_code`]), [`IMAGEBLOCK_LENGTH`] for `Gap::ImageblockLength`, [`HEAP_TEXTURE_PLACE`]
+/// for a heap texture's place Metal places ([`metal_places`]), [`COPY_LEVEL_SIZES`] for a copy's
+/// two level sizes, and its kind's code for any other.
+fn counted_code(error: &rt::Error) -> &'static str {
     match *error {
         rt::Error::Unsupported(rt::Gap::TextureFormat { pixel_format, .. }) => {
-            format!("rt-refused-texture-format-{}", pixel_format.as_raw()).into()
+            format_code(pixel_format.as_raw())
         }
-        rt::Error::Unsupported(rt::Gap::ImageblockLength) => IMAGEBLOCK_LENGTH.into(),
-        _ if metal_places(error) => HEAP_TEXTURE_PLACE.into(),
-        _ => RtRefusal::of(error).code().into(),
+        rt::Error::Unsupported(rt::Gap::ImageblockLength) => IMAGEBLOCK_LENGTH,
+        _ if metal_places(error) => HEAP_TEXTURE_PLACE,
+        rt::Error::Refused(rt::Refusal::TextureCopySize { .. }) => COPY_LEVEL_SIZES,
+        _ => RtRefusal::of(error).code(),
     }
 }
 
-/// Counts a refusal of the call `sel` of the kind `kind` under its code, and under the code of the
-/// make that runs on the thread where one names one (`crate::answer::refusing_as`), and the
-/// process's first of the kind writes its line on stderr ([`kind_line`]), naming the call and
-/// `why`.
+/// The code of a pipeline state's imageblock length rt refuses (`Gap::ImageblockLength`), apart
+/// from rt's other gaps.
+pub const IMAGEBLOCK_LENGTH: &str = "rt-refused-imageblock-length";
+
+/// The code of a heap texture rt refuses on its place in its block, where Metal places it in its
+/// heap ([`metal_places`]). rt binds the image at its offset in the heap's block, the heap's offset
+/// there added, and refuses one whose place there is off the image's alignment: a heap pinned in a
+/// block at an offset that is not a multiple of it. Its kind is rt's own rule's
+/// ([`RtRefusal::Ours`]).
+pub const HEAP_TEXTURE_PLACE: &str = "rt-refused-heap-texture-place";
+
+/// The code of a copy of whole slices and levels that pairs two levels of different sizes
+/// (`Refusal::TextureCopySize`): `MTLBlitCommandEncoder.h` asks for one size and says nothing of
+/// two, so nothing is copied. Apart from Metal's other refusals, so that a log tells an app that
+/// asks for it; its kind is Metal's ([`RtRefusal::Refused`]).
+pub const COPY_LEVEL_SIZES: &str = "rt-refused-copy-level-sizes";
+
+/// Refuses the call `sel` before rt as a refusal of the kind `kind`: counts it ([`count_refusal`]),
+/// and the process's first of the kind refused here writes its line on stderr ([`kind_line`]),
+/// naming the call and `why`.
 pub fn refused_as(sel: &'static str, kind: RtRefusal, why: &dyn std::fmt::Display) {
     count_refusal(kind);
-    if first(&SAID_RT, kind.at()) {
+    if first_of(kind.code().into()) {
         say(&kind_line(sel, kind, why));
     }
 }
@@ -758,34 +655,38 @@ pub(super) fn named_keys() -> Vec<super::diag::KeyFunction> {
     })
 }
 
-/// Counts a creator's refusal of the kind `kind` again, with no line: a call answered from a
-/// refusal the process met before (the device's, which is made once), noted for core as a gap
-/// of the platform's own as [`refuse_create`] does.
-pub fn refused_again(kind: RtRefusal) {
-    crate::core::platform::device::note_relayed_gap();
-    count_refusal(kind);
+/// Counts a refusal of the kind `kind` under its code, and under the code of the make that runs on
+/// the thread where one names one (`crate::answer::refusing_as`), with no line: alone, for a call
+/// answered from a refusal the process met before (the device's, which is made once).
+pub fn count_refusal(kind: RtRefusal) {
+    count_code(kind.code());
 }
 
-/// Counts a refusal of the kind `kind` under its code, and under the code of the make that runs on
-/// the thread where one names one (`crate::answer::refusing_as`).
-fn count_refusal(kind: RtRefusal) {
-    crate::answer::count_kind(kind.code());
+/// Counts a refusal under `code`, and under the code of the make that runs on the thread where one
+/// names one.
+fn count_code(code: &'static str) {
+    crate::answer::count_kind(code);
     if let Some(code) = crate::answer::refusing() {
         crate::answer::count_kind(code);
     }
 }
 
-/// [`rt_refused`] of a creator, which answers nil where Metal makes the object: noted for core as
-/// a gap of the platform's own, as [`refuse_create`] does.
-pub fn rt_refused_create(sel: &'static str, error: &rt::Error) -> RtRefusal {
-    crate::core::platform::device::note_relayed_gap();
-    rt_refused(sel, error)
+/// [`rt_refused`], answering what the nil was for ([`nil_cause`]).
+pub fn rt_refused_nil(sel: &'static str, error: &rt::Error) -> NilCause {
+    rt_refused(sel, error);
+    nil_cause(error)
 }
 
-/// [`rt_refused_create`], answering what the nil was for ([`nil_cause`]).
-pub fn rt_refused_nil(sel: &'static str, error: &rt::Error) -> NilCause {
-    rt_refused_create(sel, error);
-    nil_cause(error)
+/// [`rt_refused`] of a call whose loss would leave what waits for it waiting for good, which
+/// neither nil nor nothing tells core: the raise it answers with, the platform's at `sel`, of
+/// memory where rt refused for want of it ([`nil_cause`]).
+pub fn rt_raise(sel: &'static str, error: &rt::Error) -> Raise {
+    rt_refused(sel, error);
+    let raise = match nil_cause(error) {
+        NilCause::Memory => Raise::memory(sel),
+        NilCause::Other => Raise::platform(sel),
+    };
+    raise.with_detail(said(error))
 }
 
 /// What rt's refusal `error` of a create was for: memory where rt ran out of the device's or the
@@ -811,94 +712,9 @@ pub fn nil_cause(error: &rt::Error) -> NilCause {
     }
 }
 
-/// [`rt_refused`] of a call that makes or sizes a texture: a refusal of the texture for its pixel
-/// format (`Gap::TextureFormat`) is counted under its format's code ([`format_code`]), and the
-/// process's first of each format writes its line on stderr, naming the step that refused it (its
-/// `rt::TextureFormatCause`, which rt's text leaves out); a heap texture's place that Metal
-/// places under [`HEAP_TEXTURE_PLACE`]; any other under its kind's. Returns the kind
-/// ([`RtRefusal::Gap`] for a format).
-pub fn rt_refused_texture(sel: &'static str, error: &rt::Error) -> RtRefusal {
-    if let Some(kind) = heap_texture_place(sel, error) {
-        return kind;
-    }
-    let rt::Error::Unsupported(rt::Gap::TextureFormat {
-        pixel_format,
-        cause,
-        ..
-    }) = error
-    else {
-        return rt_refused(sel, error);
-    };
-    let (code, first) = format_code(pixel_format.as_raw());
-    crate::answer::count_kind(code);
-    diagnosed(sel, error);
-    if first {
-        say(&format!(
-            "reims-vgpu: {sel}: metal2vulkan-runtime refused it ({error}, cause {cause:?}); \
-             refused ({code}), the first of its format\n"
-        ));
-    }
-    RtRefusal::Gap
-}
-
-/// The code a pipeline state's imageblock length rt refuses is counted under
-/// ([`rt_refused_imageblock`]).
-pub const IMAGEBLOCK_LENGTH: &str = "rt-refused-imageblock-length";
-
-/// [`rt_refused`] of a pipeline state's imageblock length: rt's refusal of the length
-/// (`Gap::ImageblockLength`) is counted under [`IMAGEBLOCK_LENGTH`], apart from rt's other gaps,
-/// and the process's first writes its line on stderr; any other under its kind's.
-pub fn rt_refused_imageblock(sel: &'static str, error: &rt::Error) {
-    static SAID_IMAGEBLOCK: AtomicBool = AtomicBool::new(false);
-    if !matches!(error, rt::Error::Unsupported(rt::Gap::ImageblockLength)) {
-        rt_refused(sel, error);
-        return;
-    }
-    crate::answer::count_kind(IMAGEBLOCK_LENGTH);
-    diagnosed(sel, error);
-    if !SAID_IMAGEBLOCK.swap(true, Ordering::Relaxed) {
-        say(&format!(
-            "reims-vgpu: {sel}: metal2vulkan-runtime refused it ({error}); refused \
-             ({IMAGEBLOCK_LENGTH}), the first of its kind\n"
-        ));
-    }
-}
-
-/// The code a heap texture rt refuses on its place in its block, where Metal places it in its heap,
-/// is counted under ([`heap_texture_place`]).
-pub const HEAP_TEXTURE_PLACE: &str = "rt-refused-heap-texture-place";
-
-/// [`rt_refused_texture`] of rt's `HeapTexturePlace` where Metal's own rule places the texture:
-/// its offset a multiple of the alignment rt answers for it (as
-/// `heapTextureSizeAndAlignWithDescriptor:` answers it), and its bytes inside the heap. rt binds
-/// the image at its offset in the heap's block, the heap's offset there added, and refuses one
-/// whose place there is off the image's alignment: a heap pinned in a block at an offset that is
-/// not a multiple of it. Counted under
-/// [`HEAP_TEXTURE_PLACE`] and under the code of the make that runs on the thread where one names
-/// one, apart from Metal's refusals, and the process's first writes its line on stderr; its kind
-/// rt's own rule's, [`RtRefusal::Ours`]. `None` for any other error, which the caller counts.
-fn heap_texture_place(sel: &'static str, error: &rt::Error) -> Option<RtRefusal> {
-    static SAID_HEAP_PLACE: AtomicBool = AtomicBool::new(false);
-    if !metal_places(error) {
-        return None;
-    }
-    crate::answer::count_kind(HEAP_TEXTURE_PLACE);
-    diagnosed(sel, error);
-    if let Some(code) = crate::answer::refusing() {
-        crate::answer::count_kind(code);
-    }
-    if !SAID_HEAP_PLACE.swap(true, Ordering::Relaxed) {
-        say(&format!(
-            "reims-vgpu: {sel}: metal2vulkan-runtime refused it ({error}), where Metal places it; \
-             refused ({HEAP_TEXTURE_PLACE}), the first of its kind\n"
-        ));
-    }
-    Some(RtRefusal::Ours)
-}
-
-/// Whether `error` is rt's `HeapTexturePlace` of a place Metal's own rule places
-/// ([`heap_texture_place`]): its offset a multiple of the alignment, and its bytes inside the
-/// heap.
+/// Whether `error` is rt's `HeapTexturePlace` of a place Metal's own rule places: its offset a
+/// multiple of the alignment rt answers for the texture (as
+/// `heapTextureSizeAndAlignWithDescriptor:` answers it), and its bytes inside the heap.
 fn metal_places(error: &rt::Error) -> bool {
     let rt::Error::Refused(rt::Refusal::HeapTexturePlace {
         offset,
@@ -922,21 +738,20 @@ pub fn translation(error: metal2vulkan::error::Error) -> rt::Error {
     }
 }
 
-/// [`rt_refused_create`] of a creator with an `error:` out-parameter: the `NSError` it answers, in
+/// [`rt_refused`] of a creator with an `error:` out-parameter: the `NSError` it answers, in
 /// [`RT_DOMAIN`], code 0, naming rt's error as [`said`] gives it and its kind's code.
 pub fn rt_refused_error(sel: &'static str, error: &rt::Error) -> NsErrorText {
-    let kind = rt_refused_create(sel, error);
+    let kind = rt_refused(sel, error);
     rt_error(kind, &said(error))
 }
 
-/// [`refused_as`] of a creator with an `error:` out-parameter, noted for core as a gap of the
-/// platform's own as [`refuse_create`] does: the `NSError` it answers, as [`rt_refused_error`]'s.
+/// [`refused_as`] of a creator with an `error:` out-parameter: the `NSError` it answers, as
+/// [`rt_refused_error`]'s.
 pub fn refused_error_as(
     sel: &'static str,
     kind: RtRefusal,
     why: &dyn std::fmt::Display,
 ) -> NsErrorText {
-    crate::core::platform::device::note_relayed_gap();
     refused_as(sel, kind, why);
     rt_error(kind, why)
 }
@@ -950,32 +765,15 @@ fn rt_error(kind: RtRefusal, why: &dyn std::fmt::Display) -> NsErrorText {
     }
 }
 
-/// [`rt_refused_texture`] of a creator, which answers nil where Metal makes the texture: noted
-/// for core as a gap of the platform's own, as [`refuse_create`] does.
-pub fn rt_refused_texture_create(sel: &'static str, error: &rt::Error) -> RtRefusal {
-    crate::core::platform::device::note_relayed_gap();
-    rt_refused_texture(sel, error)
-}
-
 /// The code of a texture refused for its pixel format `raw`, `rt-refused-texture-format-<raw>`,
-/// and whether this is the process's first ask of it. Each format's code is made once and kept
-/// for the process (the counts keep codes as `&'static str`): at most one per pixel format rt
-/// names.
-fn format_code(raw: u32) -> (&'static str, bool) {
+/// made once a format and kept for the process (the counts keep codes as `&'static str`): at most
+/// one per pixel format rt names.
+fn format_code(raw: u32) -> &'static str {
     static CODES: Mutex<BTreeMap<u32, &'static str>> = Mutex::new(BTreeMap::new());
-    let mut codes = CODES.lock();
-    if let Some(&code) = codes.get(&raw) {
-        return (code, false);
-    }
-    let code: &'static str = Box::leak(format!("rt-refused-texture-format-{raw}").into_boxed_str());
-    codes.insert(raw, code);
-    (code, true)
-}
-
-/// Whether this is the first time `said[at]` is asked: sets it.
-fn first(said: &[AtomicBool], at: usize) -> bool {
-    said.get(at)
-        .is_some_and(|said| !said.swap(true, Ordering::Relaxed))
+    let made = || -> &'static str {
+        Box::leak(format!("rt-refused-texture-format-{raw}").into_boxed_str())
+    };
+    CODES.lock().entry(raw).or_insert_with(made)
 }
 
 /// Writes `line` on stderr after its time, in one write, so it never interleaves with another
@@ -987,20 +785,14 @@ pub(super) fn say(line: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::platform::device::relaying_gaps;
-
-    /// The count of `code` in the process's degradation counts.
-    fn counted(code: &str) -> u64 {
-        (crate::answer::degradation_counts().into_iter())
-            .find(|(c, _)| c == code)
-            .map_or(0, |(_, n)| n)
-    }
+    use crate::answer::counted;
 
     /// rt's refusals for the device's or the host's memory, an allocation past the device's
     /// count or past the host memory the device may hold, and an import of the host's memory are
-    /// memory's; any other is not.
+    /// memory's; any other is not. A raise of each says which.
     #[test]
     fn a_refusal_for_memory_is_memory_s() {
+        use crate::core::raise::RaiseId;
         use ash::vk::Result as Vk;
         let vulkan = |result| rt::Error::Vulkan {
             call: "vkAllocateMemory",
@@ -1019,6 +811,7 @@ mod tests {
             rt::Error::Limit(rt::Limit::NoImport { handle }),
         ] {
             assert_eq!(nil_cause(&memory), NilCause::Memory, "{memory:?}");
+            assert_eq!(rt_raise("commit", &memory).id(), RaiseId::Memory);
         }
         for other in [
             vulkan(Vk::ERROR_DEVICE_LOST),
@@ -1026,35 +819,39 @@ mod tests {
             rt::Error::Quiesced,
         ] {
             assert_eq!(nil_cause(&other), NilCause::Other, "{other:?}");
+            assert_eq!(rt_raise("commit", &other).id(), RaiseId::Platform);
         }
     }
 
-    /// Each piece is in the list once, at its place, with a code of its own that names it as
-    /// unbuilt on rt, and no digit, so the logger's class of it is the whole code; so is each
-    /// kind of rt's refusals.
+    /// Each piece not built has a code of its own that names it as unbuilt on rt, and no digit, so
+    /// the logger's class of it is the whole code; so has each kind of rt's refusals.
     #[test]
     fn every_unbuilt_piece_has_a_code_of_its_own() {
-        let mut codes: Vec<&str> = Unbuilt::ALL.iter().map(|p| p.code()).collect();
-        for (at, piece) in Unbuilt::ALL.iter().enumerate() {
-            assert_eq!(piece.at(), at, "{piece:?}");
-            let code = piece.code();
-            assert!(code.starts_with("rt-unbuilt-"), "{code}");
-            assert!(!code.chars().any(|c| c.is_ascii_digit()), "{code}");
+        let pieces = [
+            Unbuilt::Buffer,
+            Unbuilt::IosurfaceTexture,
+            Unbuilt::Heap,
+            Unbuilt::RenderCommand,
+            Unbuilt::Blit,
+            Unbuilt::RenderPass,
+            Unbuilt::RateMap,
+            Unbuilt::Icb,
+            Unbuilt::DynamicLibrary,
+            Unbuilt::ResourceType,
+        ]
+        .map(Unbuilt::code);
+        let kinds = RtRefusal::ALL.map(RtRefusal::code);
+        for (codes, start) in [(&pieces[..], "rt-unbuilt-"), (&kinds[..], "rt-refused-")] {
+            for code in codes {
+                assert!(code.starts_with(start), "{code}");
+                assert!(!code.chars().any(|c| c.is_ascii_digit()), "{code}");
+            }
         }
-        for (at, kind) in RtRefusal::ALL.iter().enumerate() {
-            assert_eq!(kind.at(), at, "{kind:?}");
-            let code = kind.code();
-            assert!(code.starts_with("rt-refused-"), "{code}");
-            assert!(!code.chars().any(|c| c.is_ascii_digit()), "{code}");
-            codes.push(code);
-        }
-        codes.sort_unstable();
-        codes.dedup();
-        assert_eq!(codes.len(), Unbuilt::ALL.len() + RtRefusal::ALL.len());
+        let all: BTreeSet<&str> = pieces.into_iter().chain(kinds).collect();
+        assert_eq!(all.len(), pieces.len() + kinds.len());
     }
 
-    /// A refusal is counted under its piece's code in the degradation counts, every time; a
-    /// creator's refusal is noted for core as a gap of the platform's.
+    /// A refusal is counted under its piece's code in the degradation counts, every time.
     #[test]
     fn a_refusal_is_counted_under_its_piece_s_code() {
         let code = Unbuilt::RateMap.code();
@@ -1062,28 +859,21 @@ mod tests {
         refuse(Unbuilt::RateMap, "test");
         refuse(Unbuilt::RateMap, "test");
         assert!(counted(code) >= before + 2, "{code}");
-        let ((), relayed) = relaying_gaps(|| refuse_create(Unbuilt::RateMap, "test"));
-        assert!(relayed);
-        let ((), relayed) = relaying_gaps(|| refuse(Unbuilt::RateMap, "test"));
-        assert!(!relayed);
     }
 
     /// rt's refusal is counted under its kind's code, and under the code of a make running on the
-    /// thread that names one; a creator's is noted for core as a gap.
+    /// thread that names one.
     #[test]
     fn rt_s_refusal_is_counted_under_its_kind() {
         let error = rt::Error::Quiesced;
         let code = RtRefusal::Quiesced.code();
         let before = counted(code);
         assert_eq!(rt_refused("test", &error), RtRefusal::Quiesced);
-        let (kind, relayed) = relaying_gaps(|| rt_refused_create("test", &error));
-        assert_eq!(kind, RtRefusal::Quiesced);
-        assert!(relayed);
-        assert!(counted(code) >= before + 2, "{code}");
+        assert!(counted(code) > before, "{code}");
         let making = "test-refused-making";
         let (made, ours) = (counted(code), counted(making));
         crate::answer::refusing_as(making, || rt_refused("test", &error));
-        crate::answer::refusing_as(making, || refused_again(RtRefusal::Quiesced));
+        crate::answer::refusing_as(making, || count_refusal(RtRefusal::Quiesced));
         assert_eq!(counted(making), ours + 2);
         assert!(counted(code) >= made + 2, "{code}");
     }
@@ -1133,56 +923,21 @@ mod tests {
         assert_eq!(class(&rt::Error::Quiesced), "Quiesced");
     }
 
-    /// rt's refusal of a texture for its format is counted under the format's own code, each
-    /// format its own; any other texture refusal under its kind's.
+    /// rt's refusal is counted under its own code where it has one, whichever call met it, and not
+    /// under its kind's: a texture's pixel format, each its own; an imageblock length; a heap
+    /// texture's place that Metal's own rule places (its offset a multiple of the image's
+    /// alignment, its bytes inside the heap), its kind rt's own rule's, where one off the alignment
+    /// or past the heap's end is Metal's refusal, though rt declares its own basis for every heap
+    /// texture's place; a copy's two level sizes. Any other goes under its kind's code. Each is
+    /// counted under the code of a make running on the thread too, and its first has its line.
     #[test]
-    fn a_texture_s_format_refusal_is_counted_by_format() {
-        let gap = rt::Error::Unsupported(rt::Gap::TextureFormat {
-            pixel_format: rt::PixelFormat::GBGR422,
-            cause: rt::TextureFormatCause::FormatQuery,
-        });
-        let code = "rt-refused-texture-format-240";
-        let (before, gaps) = (counted(code), counted(RtRefusal::Gap.code()));
-        assert_eq!(rt_refused_texture("test", &gap), RtRefusal::Gap);
-        let (kind, relayed) = relaying_gaps(|| rt_refused_texture_create("test", &gap));
-        assert_eq!(kind, RtRefusal::Gap);
-        assert!(relayed);
-        assert!(counted(code) >= before + 2, "{code}");
-        assert_eq!(format_code(240), (code, false));
-        assert_eq!(format_code(241).0, "rt-refused-texture-format-241");
-        assert_eq!(counted(RtRefusal::Gap.code()), gaps);
-        let code = RtRefusal::Quiesced.code();
-        let before = counted(code);
-        assert_eq!(
-            rt_refused_texture("test", &rt::Error::Quiesced),
-            RtRefusal::Quiesced
-        );
-        assert!(counted(code) > before, "{code}");
-    }
-
-    /// rt's refusal of an imageblock length is counted under its own code, not with rt's other
-    /// gaps; any other refusal of the length under its kind's.
-    #[test]
-    fn an_imageblock_length_refusal_is_counted_apart() {
-        let gap = rt::Error::Unsupported(rt::Gap::ImageblockLength);
-        let (before, gaps) = (counted(IMAGEBLOCK_LENGTH), counted(RtRefusal::Gap.code()));
-        rt_refused_imageblock("imageblockSampleLength", &gap);
-        rt_refused_imageblock("imageblockSampleLength", &gap);
-        assert_eq!(counted(IMAGEBLOCK_LENGTH), before + 2);
-        assert_eq!(counted(RtRefusal::Gap.code()), gaps);
-        let code = RtRefusal::Quiesced.code();
-        let before = counted(code);
-        rt_refused_imageblock("imageblockSampleLength", &rt::Error::Quiesced);
-        assert_eq!(counted(code), before + 1);
-    }
-
-    /// rt's refusal of a heap texture's place that Metal's own rule places (its offset a multiple
-    /// of the image's alignment, its bytes inside the heap) is counted under its own code, not as
-    /// Metal's refusal, and under the code of a make running on the thread, its kind rt's own
-    /// rule's; one off the alignment or past the heap's end is Metal's refusal, though rt
-    /// declares its own basis for every heap texture's place.
-    #[test]
-    fn a_heap_texture_s_place_is_counted_apart_where_metal_places_it() {
+    fn a_refusal_is_counted_under_its_own_code_or_its_kind_s() {
+        let format = |pixel_format| {
+            rt::Error::Unsupported(rt::Gap::TextureFormat {
+                pixel_format,
+                cause: rt::TextureFormatCause::FormatQuery,
+            })
+        };
         let place = |offset, size| {
             rt::Error::Refused(rt::Refusal::HeapTexturePlace {
                 offset,
@@ -1191,44 +946,57 @@ mod tests {
                 heap_len: 0x20_0000,
             })
         };
-        let metal = RtRefusal::Refused.code();
-        let (before, metals) = (counted(HEAP_TEXTURE_PLACE), counted(metal));
-        let sel = "newTextureWithDescriptor:offset:";
-        assert_eq!(
-            rt_refused_texture(sel, &place(0, 0xc_0000)),
-            RtRefusal::Ours
-        );
-        let (kind, relayed) =
-            relaying_gaps(|| rt_refused_texture_create(sel, &place(0x14_0000, 0xc_0000)));
-        assert_eq!(kind, RtRefusal::Ours);
-        assert!(relayed);
-        let making = "test-refused-heap-place";
-        let ours = counted(making);
-        crate::answer::refusing_as(making, || rt_refused_texture(sel, &place(0x10000, 0x1000)));
-        assert_eq!(counted(making), ours + 1);
-        assert_eq!(counted(HEAP_TEXTURE_PLACE), before + 3);
-        assert_eq!(counted(metal), metals);
-        // Metal's own refusals: off the alignment, past the heap's end.
-        assert_eq!(
-            rt_refused_texture(sel, &place(0x8000, 0x1000)),
-            RtRefusal::Refused
-        );
-        assert_eq!(
-            rt_refused_texture(sel, &place(0x18_0000, 0xc_0000)),
-            RtRefusal::Refused
-        );
-        assert_eq!(counted(HEAP_TEXTURE_PLACE), before + 3);
-        assert!(counted(metal) >= metals + 2, "{metal}");
-        // rt declares its own basis for each; the platform's kind tells Metal's own rule apart.
-        let placed = rt::Refusal::HeapTexturePlace {
-            offset: 0,
-            size: 0x1000,
-            align: 0x10000,
-            heap_len: 0x20_0000,
-        };
-        assert_eq!(placed.basis(), rt::RefusalBasis::Ours);
-        assert_eq!(RtRefusal::of(&place(0, 0x1000)), RtRefusal::Ours);
-        assert_eq!(RtRefusal::of(&place(0x8000, 0x1000)), RtRefusal::Refused);
+        let sizes = rt::Error::Refused(rt::Refusal::TextureCopySize {
+            source: [2, 2, 1],
+            destination: [4, 4, 1],
+        });
+        let block = rt::Error::Unsupported(rt::Gap::ImageblockLength);
+        let (gap, ours, metal) = (RtRefusal::Gap, RtRefusal::Ours, RtRefusal::Refused);
+        let rows = [
+            (
+                format(rt::PixelFormat::GBGR422),
+                "rt-refused-texture-format-240",
+                gap,
+            ),
+            (
+                format(rt::PixelFormat::BGRA8Unorm),
+                "rt-refused-texture-format-80",
+                gap,
+            ),
+            (block, "rt-refused-imageblock-length", gap),
+            (place(0, 0xc_0000), "rt-refused-heap-texture-place", ours),
+            (
+                place(0x10000, 0x1000),
+                "rt-refused-heap-texture-place",
+                ours,
+            ),
+            (place(0x8000, 0x1000), "rt-refused-metal", metal),
+            (place(0x18_0000, 0xc_0000), "rt-refused-metal", metal),
+            (sizes, "rt-refused-copy-level-sizes", metal),
+            (
+                rt::Error::Quiesced,
+                "rt-refused-quiesced",
+                RtRefusal::Quiesced,
+            ),
+        ];
+        assert_eq!(place(0, 0x1000).basis(), Some(rt::RefusalBasis::Ours));
+        let making = "test-refused-by-code";
+        let count = || (rows.each_ref()).map(|&(_, code, _)| counted(code));
+        for (error, code, kind) in &rows {
+            let (before, made) = (count(), counted(making));
+            assert_eq!(rt_refused("test", error), *kind, "{error:?}");
+            crate::answer::refusing_as(making, || rt_refused("test", error));
+            assert_eq!(counted(making), made + 1, "{error:?}");
+            for ((after, before), (_, other, _)) in count().into_iter().zip(before).zip(&rows) {
+                let rose = if other == code { 2 } else { 0 };
+                assert_eq!(after - before, rose, "{error:?}: {other}");
+            }
+            let line = format!("{} {code}", class(error));
+            assert!(!first_of(line.into()), "{error:?} wrote its line");
+        }
+        let unmet = "TextureFormat rt-refused-texture-format-241";
+        assert!(first_of(unmet.into()), "each format has its line");
+        assert_eq!(format_code(241), "rt-refused-texture-format-241");
     }
 
     /// rt's refusal is counted by the basis rt declares for it: a rule of rt's own under
@@ -1291,12 +1059,10 @@ mod tests {
     }
 
     /// A creator with an `error:` out-parameter answers an `NSError` naming the piece and its
-    /// code, counted and noted as a gap.
+    /// code, counted.
     #[test]
     fn a_refused_creator_answers_an_nserror() {
-        let (error, relayed) =
-            relaying_gaps(|| refused_error(Unbuilt::DynamicLibrary, "newDynamicLibrary:error:"));
-        assert!(relayed);
+        let error = refused_error(Unbuilt::DynamicLibrary, "newDynamicLibrary:error:");
         assert_eq!(
             (error.domain.as_str(), error.code),
             ("metal2vulkan-runtime", 0)
@@ -1305,41 +1071,48 @@ mod tests {
             error.description,
             "a dynamic library is not built on metal2vulkan-runtime (rt-unbuilt-dynamic-library)"
         );
-        let (error, relayed) = relaying_gaps(|| rt_refused_error("test", &rt::Error::Quiesced));
-        assert!(relayed);
+        let error = rt_refused_error("test", &rt::Error::Quiesced);
         assert_eq!(error.domain, RT_DOMAIN);
         assert!(
             error.description.ends_with("(rt-refused-quiesced)"),
             "{error}"
         );
-        let (error, relayed) =
-            relaying_gaps(|| refused_error_as("test", RtRefusal::Limit, &"full"));
-        assert!(relayed);
+        let error = refused_error_as("test", RtRefusal::Limit, &"full");
         assert_eq!(
             error.description,
             "metal2vulkan-runtime refused it: full (rt-refused-limit)"
         );
         let code = RtRefusal::NoDevice.code();
         let before = counted(code);
-        let ((), relayed) = relaying_gaps(|| refused_again(RtRefusal::NoDevice));
-        assert!(relayed);
+        count_refusal(RtRefusal::NoDevice);
         assert!(counted(code) > before, "{code}");
     }
 
-    /// The first refusal of each of rt's kinds by name has a line of its own, naming the call,
-    /// rt's error as it displays and as it debugs, the kind, its code and what the call asked of
-    /// rt where its site names it; the kind's next refusal writes none.
+    /// reims-ctl starts a VM's QEMU once more where its log says that the library opened no GPU,
+    /// by [`RtRefusal::NoDevice`]'s code: its constant is that code, so that neither is renamed
+    /// alone.
     #[test]
-    fn the_first_refusal_of_each_named_kind_has_its_own_line() {
+    fn reims_ctl_knows_the_no_device_refusal_by_its_code() {
+        let runtime = include_str!("../../../reims-ctl/src/runtime.rs");
+        let constant = format!(
+            "const NO_GPU_OPENED: &str = \"{}\";",
+            RtRefusal::NoDevice.code()
+        );
+        assert!(runtime.contains(&constant), "{constant}");
+    }
+
+    /// The first refusal of each class of rt's error has its line, naming the call, rt's error as
+    /// it displays and as it debugs, the class, its code and what the call asked of rt where its
+    /// site names it; the class's next refusal writes none.
+    #[test]
+    fn the_first_refusal_of_each_class_has_its_line() {
         let samples = rt::Error::Limit(rt::Limit::TextureSamples {
             sample_count: 4,
             counts: 0x1,
         });
-        let name = crate::rt_platform::diag::refusal_name(&samples).expect("a limit's name");
-        assert_eq!(name, "Limit-TextureSamples");
         let what = "a texture of format 70";
         assert_eq!(
-            detail_line("newTextureWithDescriptor:", &samples, &name, Some(&what)),
+            detail_line("newTextureWithDescriptor:", &samples, Some(&what)),
             format!(
                 "reims-vgpu: newTextureWithDescriptor:: metal2vulkan-runtime refused it \
                  ({samples}; {samples:?}); the first of Limit-TextureSamples (rt-refused-limit): a \
@@ -1350,32 +1123,43 @@ mod tests {
             format!("{samples:?}").contains("sample_count: 4"),
             "{samples:?}"
         );
-        let wide = rt::Error::Unsupported(rt::Gap::Draw {
-            kind: rt::DrawKind::LineWidth,
+        // A user's report of a mesh draw refused for its pass's layers tells how many they were.
+        let layers = rt::Error::Limit(rt::Limit::MeshOutputLayers { layers: 12, max: 8 });
+        let line = detail_line("drawMeshThreadgroups:", &layers, None);
+        assert!(line.contains("a pass of 12 layers"), "{line}");
+        assert!(line.contains("maxMeshOutputLayers of 8"), "{line}");
+        let edges = rt::Error::Unsupported(rt::Gap::Draw {
+            kind: rt::DrawKind::FillMode,
         });
         assert_eq!(
-            detail_line(
-                "drawPrimitives:vertexStart:vertexCount:",
-                &wide,
-                "Draw-LineWidth",
-                None
-            ),
-            "reims-vgpu: drawPrimitives:vertexStart:vertexCount:: metal2vulkan-runtime refused it \
-             (a draw with LineWidth is not built; Unsupported(Draw { kind: LineWidth \
-             })); the first of Draw-LineWidth (rt-refused-gap)\n"
+            detail_line("setTriangleFillMode:", &edges, None),
+            "reims-vgpu: setTriangleFillMode:: metal2vulkan-runtime refused it (a draw with \
+             FillMode is not built; Unsupported(Draw { kind: FillMode })); the first of \
+             Draw-FillMode (rt-refused-gap)\n"
         );
         let format = rt::Error::Unsupported(rt::Gap::TextureFormat {
             pixel_format: rt::PixelFormat::BGRA8Unorm,
             cause: rt::TextureFormatCause::FormatQuery,
         });
-        let line = detail_line("newTextureWithDescriptor:", &format, "TextureFormat", None);
+        let line = detail_line("newTextureWithDescriptor:", &format, None);
         assert!(
             line.ends_with("the first of TextureFormat (rt-refused-texture-format-80)\n"),
             "{line}"
         );
-        let kind = "test-first-named";
-        assert!(first_named(kind.to_owned()));
-        assert!(!first_named(kind.to_owned()));
+        let failed = rt::Error::Vulkan {
+            call: "vkAllocateMemory",
+            result: ash::vk::Result::ERROR_DEVICE_LOST,
+        };
+        let line = detail_line("commit", &failed, None);
+        assert!(
+            line.ends_with(
+                "the first of Vulkan-vkAllocateMemory-ERROR_DEVICE_LOST (rt-refused-vulkan)\n"
+            ),
+            "{line}"
+        );
+        let kind = "test-first-of";
+        assert!(first_of(kind.into()));
+        assert!(!first_of(kind.into()));
     }
 
     /// The first of each feature the translator refuses has its line, naming the feature and what
@@ -1395,11 +1179,9 @@ mod tests {
             error: Translator::Unsupported(refused),
             functions: Box::default(),
         };
-        let name = crate::rt_platform::diag::refusal_name(&error).expect("a translator's name");
-        assert_eq!(name, "Translation-Lowering");
         let sel = "newRenderPipelineStateWithDescriptor:error:";
         assert_eq!(
-            detail_line(sel, &error, &name, None),
+            detail_line(sel, &error, None),
             "reims-vgpu: newRenderPipelineStateWithDescriptor:error:: metal2vulkan-runtime refused \
              it (the translator refused the feature Lowering(Texture), needing NotImplemented, at \
              the color attachment 1); the first of Translation-Lowering (rt-refused-translation)\n"
@@ -1408,9 +1190,8 @@ mod tests {
             error: Translator::Cancelled,
             functions: Box::default(),
         };
-        let name = crate::rt_platform::diag::refusal_name(&cancelled).expect("a translator's name");
         assert_eq!(
-            detail_line(sel, &cancelled, &name, None),
+            detail_line(sel, &cancelled, None),
             "reims-vgpu: newRenderPipelineStateWithDescriptor:error:: metal2vulkan-runtime refused \
              it (the translator refused it: Cancelled); the first of Translation-Cancelled \
              (rt-refused-translation)\n"
@@ -1423,9 +1204,8 @@ mod tests {
             )),
             functions: Box::default(),
         };
-        let name = crate::rt_platform::diag::refusal_name(&invalid).expect("a translator's name");
         assert_eq!(
-            detail_line(sel, &invalid, &name, None),
+            detail_line(sel, &invalid, None),
             "reims-vgpu: newRenderPipelineStateWithDescriptor:error:: metal2vulkan-runtime refused \
              it (the translator refused it: InvalidInput(InputError { kind: Abi(UnknownKey), at: \
              Function { func: _, block: Some(3), inst: None }, saw: None })); the first of \
@@ -1466,12 +1246,12 @@ mod tests {
     /// No line the library writes of the translator's refusals, nor the `NSError` a creator
     /// answers of one, names what the guest named in the refusal: refusals whose display names a
     /// function, a symbol and an entry point (`secret_fn`, a name of our own) write the first line
-    /// of their kind, the first line of each name and an `NSError` each, which give the refusal as
+    /// of each class and an `NSError` each, which give the refusal as
     /// structure alone (in a child, whose stderr is its own). What a site names of the guest's is
     /// its functions alone, on its first lines (`a_site_s_functions_are_named_on_its_first_lines`).
     #[test]
     fn no_line_of_a_translator_refusal_names_the_guest_s_function() {
-        use crate::core::testkit::death::{Expect, Options, Outcome, run};
+        use crate::core::testkit::child::said_by_a_child;
         use metal2vulkan::error::{AbiError, DescriptorError, DiagName, Error as Translator};
         use metal2vulkan::error::{Feature, InputError, InputErrorKind, Location, LowerFamily};
         use metal2vulkan::error::{RuntimeInput, Unsupported};
@@ -1503,12 +1283,10 @@ mod tests {
         for error in refusals() {
             assert!(error.to_string().contains(SECRET), "{error}");
         }
-        run(
-            Expect::Any,
-            Options::default(),
+        let out = said_by_a_child(
             module_path!(),
             "no_line_of_a_translator_refusal_names_the_guest_s_function",
-            |_| {
+            || {
                 for error in refusals() {
                     rt_refused("newRenderPipelineStateWithDescriptor:error:", &error);
                     let sel = "newComputePipelineStateWithFunction:error:";
@@ -1516,79 +1294,42 @@ mod tests {
                     say(&format!("test: NSError: {}\n", answered.description));
                 }
             },
-            |r| {
-                assert_eq!(r.outcome(), &Outcome::Returned, "{}", r.stderr());
-                let out = r.stderr();
-                // A line ends with what was written: the child's first line starts with
-                // libtest's own "test NAME ... ".
-                let lines: Vec<&str> = out.lines().collect();
-                let first_of_kind = "reims-vgpu: newRenderPipelineStateWithDescriptor:error:: \
-                                     metal2vulkan-runtime refused it (the translator refused the \
-                                     feature Lowering(Texture), needing NotImplemented); refused \
-                                     (rt-refused-translation), the first of its kind";
-                assert!(lines.iter().any(|l| l.ends_with(first_of_kind)), "{out}");
-                for name in [
-                    "Lowering",
-                    "InvalidDescriptor",
-                    "NeedsInput",
-                    "InvalidInput",
-                ] {
-                    let first = format!("the first of Translation-{name} (rt-refused-translation)");
-                    assert!(lines.iter().any(|l| l.ends_with(&first)), "{first}: {out}");
-                }
-                let answered = |said: &str| {
-                    format!(
-                        "test: NSError: metal2vulkan-runtime refused it: {said} \
-                         (rt-refused-translation)"
-                    )
-                };
-                let lowering = "the translator refused the feature Lowering(Texture), needing \
-                                NotImplemented";
-                let answers = [
-                    lowering,
-                    "the translator refused it: InvalidDescriptor(EntryNotFound { requested: _, \
-                     available: 2 })",
-                    "the translator refused it: NeedsInput(LinkedFunction { symbol: _ })",
-                    "the translator refused it: InvalidInput(InputError { kind: \
-                     Abi(UnknownStageAttribute(_)), at: Function { func: _, block: Some(3), inst: \
-                     Some(9) }, saw: None })",
-                ]
-                .map(answered);
-                let said: Vec<&str> = (lines.iter())
-                    .filter_map(|l| l.find("test: NSError: ").map(|at| &l[at..]))
-                    .collect();
-                assert_eq!(said, answers, "{out}");
-                assert!(!out.contains(SECRET), "{out}");
-            },
         );
-    }
-
-    /// The refusals counted under a code of their own (a pixel format's, an imageblock length's, a
-    /// heap texture's place Metal places) write their name's line too, as every refusal the boot
-    /// diagnostics count by name does.
-    #[test]
-    fn a_refusal_of_a_code_of_its_own_writes_its_name_s_line() {
-        let format = rt::Error::Unsupported(rt::Gap::TextureFormat {
-            pixel_format: rt::PixelFormat::BGRA8Unorm,
-            cause: rt::TextureFormatCause::FormatQuery,
-        });
-        rt_refused_texture("newTextureWithDescriptor:", &format);
-        assert!(!first_named("TextureFormat".to_owned()));
-        rt_refused_imageblock(
-            "imageblockSampleLength",
-            &rt::Error::Unsupported(rt::Gap::ImageblockLength),
-        );
-        assert!(!first_named("ImageblockLength".to_owned()));
-        let place = rt::Error::Refused(rt::Refusal::HeapTexturePlace {
-            offset: 0,
-            size: 0x1000,
-            align: 0x1000,
-            heap_len: 0x2000,
-        });
-        assert!(metal_places(&place));
-        rt_refused_texture("newTextureWithDescriptor:offset:", &place);
-        assert!(!first_named("Refused-HeapTexturePlace".to_owned()));
-        assert_eq!(counted_code(&place), HEAP_TEXTURE_PLACE);
+        let Some(out) = out else { return };
+        // Each line starts with its time.
+        let lines: Vec<&str> = out.lines().collect();
+        let lowering = "reims-vgpu: newRenderPipelineStateWithDescriptor:error:: \
+                        metal2vulkan-runtime refused it (the translator refused the \
+                        feature Lowering(Texture), needing NotImplemented); the first of \
+                        Translation-Lowering (rt-refused-translation)";
+        assert!(lines.iter().any(|l| l.ends_with(lowering)), "{out}");
+        for name in ["InvalidDescriptor", "NeedsInput", "InvalidInput"] {
+            let first = format!("the first of Translation-{name} (rt-refused-translation)");
+            assert!(lines.iter().any(|l| l.ends_with(&first)), "{first}: {out}");
+        }
+        let answered = |said: &str| {
+            format!(
+                "test: NSError: metal2vulkan-runtime refused it: {said} \
+                 (rt-refused-translation)"
+            )
+        };
+        let lowering = "the translator refused the feature Lowering(Texture), needing \
+                        NotImplemented";
+        let answers = [
+            lowering,
+            "the translator refused it: InvalidDescriptor(EntryNotFound { requested: _, \
+             available: 2 })",
+            "the translator refused it: NeedsInput(LinkedFunction { symbol: _ })",
+            "the translator refused it: InvalidInput(InputError { kind: \
+             Abi(UnknownStageAttribute(_)), at: Function { func: _, block: Some(3), inst: \
+             Some(9) }, saw: None })",
+        ]
+        .map(answered);
+        let said: Vec<&str> = (lines.iter())
+            .filter_map(|l| l.find("test: NSError: ").map(|at| &l[at..]))
+            .collect();
+        assert_eq!(said, answers, "{out}");
+        assert!(!out.contains(SECRET), "{out}");
     }
 
     /// The first refusal's line names the call, the piece and its code, and what the call asked
@@ -1597,8 +1338,8 @@ mod tests {
     fn the_first_refusal_s_line_names_the_call_and_the_code() {
         assert_eq!(
             refusal_line(Unbuilt::Buffer, "newBufferWithDescriptor:", None),
-            "reims-vgpu: newBufferWithDescriptor:: a Private buffer of bytes is not built on \
-             metal2vulkan-runtime; refused (rt-unbuilt-buffer), the first of its kind\n"
+            "reims-vgpu: newBufferWithDescriptor:: a buffer of bytes the device copies is not \
+             built on metal2vulkan-runtime; refused (rt-unbuilt-buffer), the first of its kind\n"
         );
         assert_eq!(
             refusal_line(Unbuilt::RateMap, "test", Some(&"a map of 2 layers")),
@@ -1630,21 +1371,21 @@ mod tests {
         let (vertex, vertex_said) = function(SMALL, "render_small");
         let (fragment, fragment_said) = function(COLOR, "render_color");
         let sel = "dispatchThreads:threadsPerThreadgroup:";
-        let wide = rt::Error::Unsupported(rt::Gap::Draw {
-            kind: rt::DrawKind::LineWidth,
+        let edges = rt::Error::Unsupported(rt::Gap::Draw {
+            kind: rt::DrawKind::FillMode,
         });
         let lines = || {
             [
-                kind_line(sel, RtRefusal::Gap, &said(&wide)),
-                detail_line(sel, &wide, "Draw-LineWidth", Some(&"a draw")),
-                refusal_line(Unbuilt::ComputeCommand, sel, None),
+                kind_line(sel, RtRefusal::Gap, &said(&edges)),
+                detail_line(sel, &edges, Some(&"a draw")),
+                refusal_line(Unbuilt::RenderCommand, sel, None),
             ]
         };
         let plain = lines();
         assert_eq!(
             plain[0],
             "reims-vgpu: dispatchThreads:threadsPerThreadgroup:: metal2vulkan-runtime refused it \
-             (a draw with LineWidth is not built); refused (rt-refused-gap), the first of its \
+             (a draw with FillMode is not built); refused (rt-refused-gap), the first of its \
              kind\n"
         );
         let with = |tail: &str| {
@@ -1670,21 +1411,20 @@ mod tests {
         assert_eq!(around, with(&kernel_tail));
         assert_eq!(lines(), plain);
         let sel = "newComputePipelineStateWithFunction:error:";
-        let answered = naming_functions(vec![("kernel", kernel)], || rt_refused_error(sel, &wide));
+        let answered = naming_functions(vec![("kernel", kernel)], || rt_refused_error(sel, &edges));
         assert_eq!(
             answered.description,
-            "metal2vulkan-runtime refused it: a draw with LineWidth is not built \
+            "metal2vulkan-runtime refused it: a draw with FillMode is not built \
              (rt-refused-gap)"
         );
     }
 
-    /// A refusal's first lines, of its kind and of its name, name the typed cause rt's text
-    /// leaves out after that text: an indirect command buffer's command types rt does not build,
-    /// in hex, and the pixel format of the attachment a translator's refusal is tied to, by its
-    /// number; a refusal that names neither, nothing more. The `NSError` a creator answers names
-    /// rt's text alone.
+    /// A refusal's first line names the typed cause rt's text leaves out after that text: an
+    /// indirect command buffer's command types rt does not build, in hex, and the pixel format of
+    /// the attachment a translator's refusal is tied to, by its number; a refusal that names
+    /// neither, nothing more. The `NSError` a creator answers names rt's text alone.
     #[test]
-    fn a_refusal_s_first_lines_name_its_typed_cause() {
+    fn a_refusal_s_first_line_names_its_typed_cause() {
         use metal2vulkan::error::{
             Attachment, Error as Translator, Feature, Location, Unsupported,
         };
@@ -1706,13 +1446,7 @@ mod tests {
         let unnamed = refused_format(None);
         let icb = "newIndirectCommandBufferWithDescriptor:maxCommandCount:options:";
         assert_eq!(
-            kind_line(icb, RtRefusal::of(&mesh), &told(&mesh)),
-            "reims-vgpu: newIndirectCommandBufferWithDescriptor:maxCommandCount:options:: \
-             metal2vulkan-runtime refused it (indirect command buffers of CommandTypes are not \
-             built, command types 0x80); refused (rt-refused-gap), the first of its kind\n"
-        );
-        assert_eq!(
-            detail_line(icb, &mesh, "IndirectCommandBuffers-CommandTypes", None),
+            detail_line(icb, &mesh, None),
             "reims-vgpu: newIndirectCommandBufferWithDescriptor:maxCommandCount:options:: \
              metal2vulkan-runtime refused it (indirect command buffers of CommandTypes are not \
              built, command types 0x80; Unsupported(IndirectCommandBuffers { kind: CommandTypes \
@@ -1724,21 +1458,14 @@ mod tests {
                        metal2vulkan-runtime refused it (the translator refused the feature \
                        Format, needing NotImplemented, at the color attachment 0";
         assert_eq!(
-            kind_line(pipeline, RtRefusal::of(&named), &told(&named)),
-            format!(
-                "{refused}, attachment format 80); refused (rt-refused-translation), the first \
-                 of its kind\n"
-            )
-        );
-        assert_eq!(
-            detail_line(pipeline, &named, "Translation-Format", None),
+            detail_line(pipeline, &named, None),
             format!(
                 "{refused}, attachment format 80); the first of Translation-Format \
                  (rt-refused-translation)\n"
             )
         );
         assert_eq!(
-            detail_line(pipeline, &unnamed, "Translation-Format", None),
+            detail_line(pipeline, &unnamed, None),
             format!("{refused}); the first of Translation-Format (rt-refused-translation)\n")
         );
         let answered = rt_refused_error(pipeline, &named);

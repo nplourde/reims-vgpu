@@ -36,6 +36,7 @@
 #include "RgfxAirArguments.hpp"
 #include "RgfxFunctionConstants.hpp"
 #include "RgfxLibraryStream.hpp"
+#include "RgfxLittleEndian.hpp"
 #include "RgfxMetallibWriter.hpp"
 #include "RgfxRegion.hpp"
 #include "RgfxSerializer.hpp"
@@ -62,27 +63,6 @@ struct MetallibFunction {
 	bool exported = false; // a dynamic library's exported function: TYPE 3 (metallibStage)
 };
 
-uint16_t rd16(const uint8_t *p)
-{
-	uint16_t v;
-	std::memcpy(&v, p, sizeof(v));
-	return v;
-}
-
-uint32_t rd32(const uint8_t *p)
-{
-	uint32_t v;
-	std::memcpy(&v, p, sizeof(v));
-	return v;
-}
-
-uint64_t rd64(const uint8_t *p)
-{
-	uint64_t v;
-	std::memcpy(&v, p, sizeof(v));
-	return v;
-}
-
 // Reads the tags of a tag list from `q` up to ENDT or `end`, each to `tag`; false where one runs
 // past `end`.
 template <typename Tag>
@@ -91,7 +71,7 @@ static bool readTags(const uint8_t *p, uint64_t q, uint64_t end, Tag tag)
 	while (end - q >= 4 && std::memcmp(p + q, "ENDT", 4) != 0) {
 		if (end - q < 6)
 			return false;
-		const uint16_t size = rd16(p + q + 4);
+		const uint16_t size = rgfxRead16(p + q + 4);
 		if (size > end - q - 6)
 			return false;
 		tag(p + q, p + q + 6, size);
@@ -107,7 +87,7 @@ bool rgfxReadMetallibLinkage(const uint8_t *p, size_t n, RgfxMetallibLinkage &ou
 	out = {};
 	if (p == nullptr || n < 0x28 || std::memcmp(p, "MTLB", 4) != 0)
 		return false;
-	const uint64_t list = rd64(p + 0x18), listSize = rd64(p + 0x20);
+	const uint64_t list = rgfxRead64(p + 0x18), listSize = rgfxRead64(p + 0x20);
 	if (list > n || n - list < 4 || listSize > n - list - 4)
 		return false;
 	uint64_t region = 0, regionSize = 0;
@@ -115,8 +95,8 @@ bool rgfxReadMetallibLinkage(const uint8_t *p, size_t n, RgfxMetallibLinkage &ou
 	if (!readTags(p, list + 4 + listSize, n, [&](const uint8_t *name, const uint8_t *data,
 	                                               uint16_t size) {
 		    if (std::memcmp(name, "HDYN", 4) == 0 && size == 16) {
-			    region = rd64(data);
-			    regionSize = rd64(data + 8);
+			    region = rgfxRead64(data);
+			    regionSize = rgfxRead64(data + 8);
 			    haveRegion = true;
 		    }
 	    }))
@@ -197,15 +177,15 @@ bool readMetallibFunctions(const uint8_t *p, size_t n, std::vector<MetallibFunct
 	out.clear();
 	if (p == nullptr || n < 0x28 || std::memcmp(p, "MTLB", 4) != 0)
 		return false;
-	uint64_t q = rd64(p + 0x18);
+	uint64_t q = rgfxRead64(p + 0x18);
 	if (q > n || n - q < 4)
 		return false;
-	uint32_t count = rd32(p + q);
+	uint32_t count = rgfxRead32(p + q);
 	q += 4;
 	for (uint32_t i = 0; i < count; i++) {
 		if (n - q < 4)
 			return false;
-		uint32_t group = rd32(p + q);
+		uint32_t group = rgfxRead32(p + q);
 		if (group < 4 || group > n - q)
 			return false;
 		const uint64_t end = q + group;
@@ -217,7 +197,7 @@ bool readMetallibFunctions(const uint8_t *p, size_t n, std::vector<MetallibFunct
 				break;
 			if (end - t < 6)
 				return false;
-			uint16_t size = rd16(p + t + 4);
+			uint16_t size = rgfxRead16(p + t + 4);
 			const uint8_t *data = p + t + 6;
 			if (size > end - t - 6)
 				return false;
@@ -231,7 +211,7 @@ bool readMetallibFunctions(const uint8_t *p, size_t n, std::vector<MetallibFunct
 				std::memcpy(f.hash, data, sizeof(f.hash));
 				f.hasHash = true;
 			} else if (std::memcmp(p + t, "OFFT", 4) == 0 && size >= 8) {
-				f.publicOffset = rd64(data);
+				f.publicOffset = rgfxRead64(data);
 				f.haveOffsets = true;
 			} else if (std::memcmp(p + t, "TESS", 4) == 0 && size >= 1) {
 				f.tess = data[0];
@@ -334,25 +314,10 @@ RGFX_LOG_UNRECOGNIZED
 	return self;
 }
 
-- (NSString *)name
-{
-	return _name;
-}
-
-- (MTLDataType)type
-{
-	return _type;
-}
-
-- (NSUInteger)index
-{
-	return _index;
-}
-
-- (BOOL)required
-{
-	return _required;
-}
+RGFX_ANSWERS(NSString *, name, _name)
+RGFX_ANSWERS(MTLDataType, type, _type)
+RGFX_ANSWERS(NSUInteger, index, _index)
+RGFX_ANSWERS(BOOL, required, _required)
 
 @end
 
@@ -360,7 +325,7 @@ namespace {
 
 // A .metallib's function list as readMetallibFunctions reads it: `readable` where the bytes were
 // a readable .metallib; each function's place in `functions` by name (the first of a name); and
-// each function's bitcode, as rgfxMetallibBitcode finds it in those bytes, by name.
+// each function's bitcode, by name.
 struct FunctionTable {
 	std::vector<MetallibFunction> functions;
 	bool readable = false;
@@ -450,7 +415,11 @@ struct LibraryToolState {
 	std::once_flag _linkageRead;
 	RgfxMetallibLinkage _linkage;
 	BOOL _dynamic;       // a dynamic library's bytes (rgfxMetallibIsDynamic)
-	std::mutex _airLock; // guards the five below
+	std::mutex _airLock; // guards the six below
+	// The .metallib of `_source`'s functions, where that is a container of Metal's compiler
+	// (RgfxMetallibOfClLibrary), made at the first read of one: every function of the library is
+	// read from it, and making it copies and hashes them all. Empty where `_source` is a .metallib.
+	std::vector<uint8_t> _compiledMetallib;
 	// The module `_source` holds for each function a read below asked for, by name, as the process
 	// read it (rgfxAirModules), with why there is none (null where there is one): read without its
 	// entry points, and with them.
@@ -510,10 +479,7 @@ static bool rgfxMetallibIsDynamic(const uint8_t *bytes, size_t length)
 	return lib;
 }
 
-- (const void *)rgfxFunctionTable
-{
-	return _table.get();
-}
+RGFX_ANSWERS(const void *, rgfxFunctionTable, _table.get())
 
 + (instancetype)libraryWithData:(const void *)bytes
                          length:(NSUInteger)length
@@ -709,10 +675,10 @@ bool rgfxAirUnreadFirstLog(const std::string &name)
 	// for the shadow.
 	const uint8_t *bytes = static_cast<const uint8_t *>(mapped);
 	rgfxMetallibAirSlice(bytes, size);
-	std::vector<uint8_t> clKernels;
-	if (map != nil && RgfxMetallibOfClLibrary(bytes, size, clKernels)) {
-		bytes = clKernels.data();
-		size = clKernels.size();
+	if (!_compiledMetallib.empty() ||
+	    (map != nil && RgfxMetallibOfClLibrary(bytes, size, _compiledMetallib))) {
+		bytes = _compiledMetallib.data();
+		size = _compiledMetallib.size();
 	}
 	const uint8_t *bitcode = nullptr;
 	size_t bitcodeSize = 0;
@@ -1099,12 +1065,8 @@ rgfxDeclaredConstants(const std::vector<RgfxConstantDecl> &decls)
 {
 	name = [name copy];
 	constantValues = [constantValues copy];
-	completionHandler = [completionHandler copy];
-	RgfxRunCreation(^{
-		NSError *err = nil;
-		id<MTLFunction> fn = [self newFunctionWithName:name constantValues:constantValues error:&err];
-		if (completionHandler)
-			completionHandler(fn, err);
+	RgfxCreateLater(completionHandler, ^(NSError **error) {
+		return [self newFunctionWithName:name constantValues:constantValues error:error];
 	});
 }
 
@@ -1139,26 +1101,26 @@ rgfxDeclaredConstants(const std::vector<RgfxConstantDecl> &decls)
                 completionHandler:(void (^)(id<MTLFunction> _Nullable, NSError *_Nullable))completionHandler
 {
 	descriptor = [descriptor copy];
-	completionHandler = [completionHandler copy];
-	RgfxRunCreation(^{
-		NSError *err = nil;
-		id<MTLFunction> fn = [self newFunctionWithDescriptor:descriptor error:&err];
-		if (completionHandler)
-			completionHandler(fn, err);
+	RgfxCreateLater(completionHandler, ^(NSError **error) {
+		return [self newFunctionWithDescriptor:descriptor error:error];
 	});
 }
 
 - (NSArray<NSString *> *)functionNames
 {
 	// The .metallib's function list but its extern functions, as Metal lists it; for bytes whose
-	// list did not read, the shadow's, Metal's own over them (none where there is no shadow).
+	// list did not read, the shadow's, Metal's own over them (none where there is no shadow). A
+	// name that is no UTF-8 has no string, and is left out.
 	if (!_table->readable)
 		return [[self rgfxShadow] functionNames] ?: @[];
 	NSMutableArray<NSString *> *names =
 	    [NSMutableArray arrayWithCapacity:_table->functions.size()];
 	for (const MetallibFunction &f : _table->functions) {
-		if (f.type != kRgfxFunctionTypeExtern)
-			[names addObject:[NSString stringWithUTF8String:f.name.c_str()]];
+		NSString *name = f.type != kRgfxFunctionTypeExtern
+		                     ? [NSString stringWithUTF8String:f.name.c_str()]
+		                     : nil;
+		if (name != nil)
+			[names addObject:name];
 	}
 	return names;
 }
@@ -1265,10 +1227,7 @@ rgfxDeclaredConstants(const std::vector<RgfxConstantDecl> &decls)
 	return _linkage;
 }
 
-- (std::vector<std::string>)rgfxDependencies
-{
-	return [self rgfxLinkage].dependencies;
-}
+RGFX_ANSWERS(std::vector<std::string>, rgfxDependencies, [self rgfxLinkage].dependencies)
 
 // Metal answers nil for a library made from bytes, of data or of a URL (measured: macOS 27), as
 // every library of the device is, and so does the shadow of one; a library Metal's link or
@@ -1319,10 +1278,7 @@ rgfxDeclaredConstants(const std::vector<RgfxConstantDecl> &decls)
 // the shadow, Metal's own library over them; any other answers Executable, and as its install
 // name the last part of the URL it was made from (oracle_bundle.metallib), or default.metallib for
 // one made from data or source.
-- (MTLLibraryType)type
-{
-	return _dynamic ? MTLLibraryTypeDynamic : MTLLibraryTypeExecutable;
-}
+RGFX_ANSWERS(MTLLibraryType, type, _dynamic ? MTLLibraryTypeDynamic : MTLLibraryTypeExecutable)
 
 - (NSString *)installName
 {
@@ -1354,12 +1310,8 @@ rgfxDeclaredConstants(const std::vector<RgfxConstantDecl> &decls)
                                                         NSError *_Nullable))completionHandler
 {
 	descriptor = [descriptor copy];
-	completionHandler = [completionHandler copy];
-	RgfxRunCreation(^{
-		NSError *err = nil;
-		id<MTLFunction> fn = [self newIntersectionFunctionWithDescriptor:descriptor error:&err];
-		if (completionHandler)
-			completionHandler(fn, err);
+	RgfxCreateLater(completionHandler, ^(NSError **error) {
+		return [self newIntersectionFunctionWithDescriptor:descriptor error:error];
 	});
 }
 
@@ -1408,20 +1360,14 @@ rgfxDeclaredConstants(const std::vector<RgfxConstantDecl> &decls)
 	return [shadow respondsToSelector:_cmd] ? ((id (*)(id, SEL))objc_msgSend)(shadow, _cmd) : nil;
 }
 
-- (NSString *)overrideTriple
-{
-	return _tools.triple();
-}
+RGFX_ANSWERS(NSString *, overrideTriple, _tools.triple())
 
 - (void)setOverrideTriple:(NSString *)overrideTriple
 {
 	_tools.setTriple(overrideTriple);
 }
 
-- (BOOL)shaderValidationEnabled
-{
-	return _tools.shaderValidation.load();
-}
+RGFX_ANSWERS(BOOL, shaderValidationEnabled, _tools.shaderValidation.load())
 
 - (void)setShaderValidationEnabled:(BOOL)enabled
 {
@@ -1518,7 +1464,11 @@ id<MTLLibrary> RgfxCompileOverMetal(RgfxCompileBlock compile, RgfxLibraryMaker m
 id<MTLLibrary> RgfxStitchOverShadows(MTLStitchedLibraryDescriptor *descriptor, id<MTLBinaryArchive> destination,
                                      RgfxStitchBlock stitch, RgfxLibraryMaker makeLibrary, NSError **error)
 {
-	if ((descriptor.options & MTLStitchedLibraryOptionFailOnBinaryArchiveMiss) != 0 &&
+	// options and binaryArchives reached MTLStitchedLibraryDescriptor in macOS 15, the class in 12:
+	// before 15 a stitch names no archives, so there are none to miss or to keep from Metal.
+	const BOOL namesArchives = [descriptor respondsToSelector:@selector(options)] &&
+	                           [descriptor respondsToSelector:@selector(binaryArchives)];
+	if (namesArchives && (descriptor.options & MTLStitchedLibraryOptionFailOnBinaryArchiveMiss) != 0 &&
 	    ![RgfxBinaryArchive rgfxStitched:descriptor heldBy:descriptor.binaryArchives]) {
 		if (error)
 			*error = [NSError errorWithDomain:MTLLibraryErrorDomain
@@ -1530,8 +1480,10 @@ id<MTLLibrary> RgfxStitchOverShadows(MTLStitchedLibraryDescriptor *descriptor, i
 	}
 	MTLStitchedLibraryDescriptor *copy = [descriptor copy];
 	// Metal would read our archives as its own, and finds nothing where it fails on a miss with none.
-	copy.binaryArchives = @[];
-	copy.options &= ~MTLStitchedLibraryOptionFailOnBinaryArchiveMiss;
+	if (namesArchives) {
+		copy.binaryArchives = @[];
+		copy.options &= ~MTLStitchedLibraryOptionFailOnBinaryArchiveMiss;
+	}
 	id<MTLLibrary> lib = RgfxLinkOverShadows(
 	    descriptor.functions,
 	    ^id<MTLLibrary>(NSArray<id<MTLFunction>> *shadows, NSError *__autoreleasing *e) {
@@ -1610,7 +1562,6 @@ id<MTLLibrary> RgfxStitchOverShadows(MTLStitchedLibraryDescriptor *descriptor, i
                         constantValues:(MTLFunctionConstantValues *)constantValues
                                  error:(__autoreleasing NSError **)error
 {
-	(void)constantValues;
 	return [self rgfxGiven:name error:error];
 }
 
@@ -1620,12 +1571,8 @@ id<MTLLibrary> RgfxStitchOverShadows(MTLStitchedLibraryDescriptor *descriptor, i
 {
 	name = [name copy];
 	constantValues = [constantValues copy];
-	completionHandler = [completionHandler copy];
-	RgfxRunCreation(^{
-		NSError *err = nil;
-		id<MTLFunction> fn = [self newFunctionWithName:name constantValues:constantValues error:&err];
-		if (completionHandler)
-			completionHandler(fn, err);
+	RgfxCreateLater(completionHandler, ^(NSError **error) {
+		return [self newFunctionWithName:name constantValues:constantValues error:error];
 	});
 }
 
@@ -1639,12 +1586,8 @@ id<MTLLibrary> RgfxStitchOverShadows(MTLStitchedLibraryDescriptor *descriptor, i
                 completionHandler:(void (^)(id<MTLFunction> _Nullable, NSError *_Nullable))completionHandler
 {
 	descriptor = [descriptor copy];
-	completionHandler = [completionHandler copy];
-	RgfxRunCreation(^{
-		NSError *err = nil;
-		id<MTLFunction> fn = [self newFunctionWithDescriptor:descriptor error:&err];
-		if (completionHandler)
-			completionHandler(fn, err);
+	RgfxCreateLater(completionHandler, ^(NSError **error) {
+		return [self newFunctionWithDescriptor:descriptor error:error];
 	});
 }
 
@@ -1662,36 +1605,21 @@ id<MTLLibrary> RgfxStitchOverShadows(MTLStitchedLibraryDescriptor *descriptor, i
                                                         NSError *_Nullable))completionHandler
 {
 	descriptor = [descriptor copy];
-	completionHandler = [completionHandler copy];
-	RgfxRunCreation(^{
-		NSError *err = nil;
-		id<MTLFunction> fn = [self newIntersectionFunctionWithDescriptor:descriptor error:&err];
-		if (completionHandler)
-			completionHandler(fn, err);
+	RgfxCreateLater(completionHandler, ^(NSError **error) {
+		return [self newIntersectionFunctionWithDescriptor:descriptor error:error];
 	});
 }
 
 - (MTLFunctionReflection *)reflectionForFunctionWithName:(NSString *)functionName
 {
-	(void)functionName;
 	return nil;
 }
 
-- (MTLLibraryType)type
-{
-	return MTLLibraryTypeExecutable;
-}
-
-- (NSString *)installName
-{
-	return nil;
-}
+RGFX_ANSWERS(MTLLibraryType, type, MTLLibraryTypeExecutable)
+RGFX_ANSWERS(NSString *, installName, nil)
 
 // nil, as Metal's library of a function array answers (measured: M3 Max, macOS 27).
-- (NSArray<NSString *> *)externFunctionNames
-{
-	return nil;
-}
+RGFX_ANSWERS(NSArray<NSString *> *, externFunctionNames, nil)
 
 // The function given of that name, as Metal's library of a function array answers, and nil for a
 // name none has (measured: M3 Max, macOS 27).
@@ -1702,14 +1630,10 @@ id<MTLLibrary> RgfxStitchOverShadows(MTLStitchedLibraryDescriptor *descriptor, i
 
 // No bitcode of its own, as Metal's library of a function array answers (measured: M3 Max, macOS
 // 27): its functions keep theirs.
-- (id)bitcodeData
-{
-	return nil;
-}
+RGFX_ANSWERS(id, bitcodeData, nil)
 
 - (BOOL)serializeToURL:(NSURL *)url error:(__autoreleasing NSError **)error
 {
-	(void)url;
 	if (error)
 		*error = [NSError
 		    errorWithDomain:MTLLibraryErrorDomain
@@ -1724,25 +1648,15 @@ id<MTLLibrary> RgfxStitchOverShadows(MTLStitchedLibraryDescriptor *descriptor, i
 // compiles a library's functions for its own GPU, whatever the triple, and the device validates
 // no shader.
 
-- (id)libraryIdentifier
-{
-	return nil;
-}
-
-- (NSString *)overrideTriple
-{
-	return _tools.triple();
-}
+RGFX_ANSWERS(id, libraryIdentifier, nil)
+RGFX_ANSWERS(NSString *, overrideTriple, _tools.triple())
 
 - (void)setOverrideTriple:(NSString *)overrideTriple
 {
 	_tools.setTriple(overrideTriple);
 }
 
-- (BOOL)shaderValidationEnabled
-{
-	return _tools.shaderValidation.load();
-}
+RGFX_ANSWERS(BOOL, shaderValidationEnabled, _tools.shaderValidation.load())
 
 - (void)setShaderValidationEnabled:(BOOL)enabled
 {

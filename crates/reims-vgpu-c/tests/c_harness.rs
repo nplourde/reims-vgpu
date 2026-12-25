@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use reims_vgpu_vulkan::core::testkit::death::{exit_signal, no_core_at_spawn};
+use reims_vgpu_vulkan::core::testkit::child::{exit_signal, no_core_at_spawn};
 
 #[path = "support/cdylib.rs"]
 mod cdylib;
@@ -150,6 +150,10 @@ fn run(h: &Harness, args: &[&str]) -> Output {
     if args.first() == Some(&"die-null") {
         no_core_at_spawn(&mut command);
     }
+    // Its test reads why the create was refused, which the library logs.
+    if args.first() == Some(&"refused-create") {
+        command.env("REIMS_VGPU_LOG", "warn");
+    }
     command.args(args);
     if cfg!(windows) {
         let path = std::env::var_os("PATH").unwrap_or_default();
@@ -160,9 +164,7 @@ fn run(h: &Harness, args: &[&str]) -> Output {
 }
 
 /// The C API from C, end to end on the library's platform — every check of tests/c/harness.c
-/// passes, and its quiesce ahead of the exit, after its graphics devices were released, answers
-/// false on the Vulkan platform, which made a GPU device in the process, and true on the platform
-/// over metal2vulkan-runtime, whose release let go of it
+/// passes, and its quiesce ahead of the exit answers once, whatever it is asked again
 #[test]
 fn c_harness_passes() {
     let h = harness("run");
@@ -174,15 +176,37 @@ fn c_harness_passes() {
     );
     let out = run(&h, &[]);
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        out.status.success(),
-        "{stdout}\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(stdout.contains("harness: ok"), "{stdout}");
+    // Shown where the test fails: the library's lines on stderr name what was still running where
+    // the quiesce answers false.
+    println!("{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success());
+    assert!(stdout.contains("harness: ok"));
     // By lines, which end in "\r\n" where the harness, a C program, writes its stdout on Windows.
     let answered = "harness: quiesce answered true";
-    assert!(stdout.lines().any(|line| line == answered), "{stdout}");
+    assert!(stdout.lines().any(|line| line == answered));
+}
+
+/// A create refused once the GPU device is open leaves none live: the host has no device to
+/// release, and QEMU then ends with `exit`, which runs the driver's exit handlers
+#[test]
+fn a_refused_create_leaves_no_gpu_device_live() {
+    let h = harness("refused");
+    let missing = h.vulkan_missing.join(" and ");
+    assert!(missing.is_empty(), "no Vulkan driver to run on: {missing}");
+    let out = run(&h, &["refused-create"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}\n{stderr}");
+    let answered = "harness: after a refused create, quiesce answered true";
+    assert!(
+        stdout.lines().any(|line| line == answered),
+        "{stdout}\n{stderr}"
+    );
+    let overlap = "starts before the previous one's end";
+    assert!(
+        stderr.contains(overlap),
+        "refused for another reason: {stderr}"
+    );
 }
 
 /// On macOS the dylib's install name is `@rpath/libreims_vgpu_c.dylib`, and the harness links it
@@ -242,7 +266,7 @@ fn c_harness_calls_every_function() {
     // A function with a form of each OS's (Windows's under `#if defined(_WIN32)`, the others'
     // under `#if !defined(_WIN32)`) is declared once per form, one after the other.
     declared.dedup();
-    assert_eq!(declared.len(), 44, "{declared:?}");
+    assert_eq!(declared.len(), 54, "{declared:?}");
     let missing: Vec<&str> = declared
         .iter()
         .copied()

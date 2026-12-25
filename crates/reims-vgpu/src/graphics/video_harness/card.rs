@@ -1,11 +1,11 @@
 //! The harness's leg on a card: the rt platform, the guest's RAM as QEMU gives the device (a
-//! sealed memfd's shared mapping, `decode::surface_pages::costs::guest_ram`), and the arm the
+//! sealed memfd's shared mapping, `decode::surface_pages::guest_ram::guest_ram`), and the arm the
 //! test names, VA-API's or NVDEC's, on the rt device's GPU, which the test checks
 //! (`video_choice::tested_gpu::check_rt`). The run's clock is the platform's, real time. Opt-in
 //! (`#[ignore]`): run on the VA-API host or the NVIDIA host, holding its GPU, as
 //!
 //! ```sh
-//! cargo nextest run -p reims-vgpu --features reims-vgpu/testkit --run-ignored only \
+//! cargo nextest run -p reims-vgpu --run-ignored only \
 //!   -E 'test(/video_harness::card::/)'
 //! ```
 
@@ -22,7 +22,7 @@ use reims_vgpu_vulkan::core::memory::map::MemoryMap as CoreMemoryMap;
 use reims_vgpu_vulkan::core::platform::{Handle as _, Platform as _};
 
 use super::super::decode::GraphicsDecoder;
-use super::super::decode::surface_pages::costs::{RAM, guest_ram};
+use super::super::decode::surface_pages::guest_ram::{RAM, guest_ram};
 use super::super::video_choice::tested_gpu::{Arm, check_rt};
 use super::super::vt::VtBackend;
 use super::{
@@ -98,7 +98,7 @@ fn played_of(
     frames: Option<usize>,
     schedule: Schedule,
 ) -> Run {
-    crate::entry::run(|_| {
+    crate::entry::run(|| {
         let (mut rig, keep) = rig(arm);
         rig.luma_at = luma_at;
         let played = run(&rig, stream, frames, schedule);
@@ -125,6 +125,35 @@ fn every_picture_lands_as_the_stream_has_it(arm: Arm) {
         "a hardware write for each picture: {}",
         played.report()
     );
+}
+
+/// Each sample of a stream of spatial layers, a video call's, lands its largest picture on `arm`
+/// as libvpx decodes it, and every rule is kept: the arm's decoder is made for the size the
+/// session gives the stream, though its first frame is its smallest.
+fn a_stream_of_spatial_layers_lands_its_largest_pictures(arm: Arm) {
+    let stream = Stream::vp9_layers();
+    let played = played_of(arm, &stream, 0, None, Schedule::new());
+    played.assert_kept();
+    assert_eq!(played.frames.len(), stream.samples.len());
+    for frame in &played.frames {
+        assert_eq!(frame.verdict, Verdict::Matches, "{}", played.report());
+    }
+}
+
+/// [`a_stream_of_spatial_layers_lands_its_largest_pictures`] on VA-API, but on Windows, where the
+/// arm refuses such a stream (`docs/video/bugs.md`, U39).
+#[cfg(not(windows))]
+#[test]
+#[ignore = "needs a VA-API GPU: run on the VA-API host"]
+fn a_stream_of_spatial_layers_lands_its_largest_pictures_on_va_api() {
+    a_stream_of_spatial_layers_lands_its_largest_pictures(Arm::VaApi);
+}
+
+/// [`a_stream_of_spatial_layers_lands_its_largest_pictures`] on NVDEC.
+#[test]
+#[ignore = "needs an NVIDIA GPU: run on the NVIDIA host"]
+fn a_stream_of_spatial_layers_lands_its_largest_pictures_on_nvdec() {
+    a_stream_of_spatial_layers_lands_its_largest_pictures(Arm::Nvidia);
 }
 
 /// Each point's seeds' runs, a few frames each, its delays short of the device's wait: every
@@ -156,11 +185,7 @@ fn seeded_delays_keep_the_rules(arm: Arm) {
 fn a_surface_no_driver_writes_in_place_lands_by_the_gpus_copy_on_va_api() {
     use super::super::vt::{CPU_COPIED, GPU_COPIED};
 
-    let count = |code: &str| {
-        (reims_vgpu_vulkan::answer::counted_kinds().into_iter())
-            .find(|&(counted, _)| counted == code)
-            .map_or(0, |(_, n)| n)
-    };
+    let count = crate::platform::counted;
     let (gpu, cpu) = (count(GPU_COPIED), count(CPU_COPIED));
     let played = played_at(Arm::VaApi, 32, None, Schedule::new());
     played.assert_kept();
@@ -334,6 +359,48 @@ fn a_stalled_writes_failed_decodes_are_each_counted_and_said_once_a_kind_on_va_a
 #[ignore = "needs an NVIDIA GPU: run on the NVIDIA host"]
 fn a_stalled_writes_failed_decodes_are_each_counted_and_said_once_a_kind_on_nvdec() {
     a_stalled_writes_failed_decodes_are_each_counted_and_said_once_a_kind(Arm::Nvidia);
+}
+
+/// A session on `arm` whose first picture's work, at `point`, is answered done 6 s after it began,
+/// past the device's 5 s wait (`DEVICE_WAIT`), its decoder stopped: that picture and the inter
+/// frame after it fail, and from the stream's next key frame on each picture lands as `vpxdec`
+/// decodes it, on a decoder made again once the late work was done. The first picture's answer,
+/// which nothing may hold past the 5 s, is put off by 2 s more, so that the key frame comes once
+/// the late work is done. Every rule is kept.
+fn a_session_whose_late_work_is_done_starts_again_at_a_key_frame(arm: Arm, point: Point) {
+    let stream = Stream::vp9_profile_0().behind_its_first(2);
+    let schedule = Schedule::new().with(point, 0, Duration::from_secs(6)).with(
+        Point::Answer,
+        0,
+        Duration::from_secs(2),
+    );
+    let played = played_of(arm, &stream, 0, Some(6), schedule);
+    played.assert_kept();
+    assert_eq!(played.frames.len(), 6, "{}", played.report());
+    for frame in &played.frames[..2] {
+        assert!(
+            frame.emitted.is_some_and(|status| status != 0),
+            "the late picture and the one after it fail: {}",
+            played.report()
+        );
+    }
+    for frame in &played.frames[2..] {
+        assert_eq!(frame.verdict, Verdict::Matches, "{}", played.report());
+    }
+}
+
+/// [`a_session_whose_late_work_is_done_starts_again_at_a_key_frame`] on VA-API, its decode late.
+#[test]
+#[ignore = "needs a VA-API GPU: run on the VA-API host"]
+fn a_session_whose_late_work_is_done_starts_again_at_a_key_frame_on_va_api() {
+    a_session_whose_late_work_is_done_starts_again_at_a_key_frame(Arm::VaApi, Point::DecodeWait);
+}
+
+/// [`a_session_whose_late_work_is_done_starts_again_at_a_key_frame`] on NVDEC, its copies late.
+#[test]
+#[ignore = "needs an NVIDIA GPU: run on the NVIDIA host"]
+fn a_session_whose_late_work_is_done_starts_again_at_a_key_frame_on_nvdec() {
+    a_session_whose_late_work_is_done_starts_again_at_a_key_frame(Arm::Nvidia, Point::WriteWait);
 }
 
 /// A session that starts past the stream's key frame on `arm`, as a guest's second session of a

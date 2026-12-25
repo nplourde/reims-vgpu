@@ -11,7 +11,7 @@
 //! test capture's identity only: production never computes them. Under
 //! `cfg(any(test, feature = "testkit"))` with capture on (the default), `fatal` records the
 //! site for `testkit::capture` and panics with a `testkit::capture::Death` payload instead; with
-//! capture off (the subprocess harness, `testkit::death`) its line also carries the site.
+//! capture off, as the tests' own child processes turn it, it ends the process as production does.
 
 use std::fmt;
 
@@ -31,28 +31,20 @@ pub struct DeathSite {
 }
 
 /// The kinds of death, as the test capture classes them. Part of a death's identity in the test
-/// capture and the subprocess harness only; every death ends the same way, in `abort()`.
+/// capture only; every death ends the same way, in `abort()`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DeathKind {
     /// A failed assertion (`__assert_rtn`).
     Assert,
     /// `abort()`.
     Abort,
-    /// A call through a host block that is nil.
-    NilBlock,
     /// A NULL or near-NULL access.
     NullDeref,
-    /// An out-of-bounds read that faults.
-    OutOfBounds,
     /// A raise of core's own that dies at its site ([`DeathId::Raised`]): no handler is live
     /// there, or the site lets none take it ([`crate::core::raise::Raise::fatal`]).
     UnhandledRaise,
     /// A platform exception with no handler live, or at a send that no handler may take.
     UncaughtObjc,
-    /// libdispatch's own crash (`dispatch_sync` onto a queue the thread already owns).
-    DispatchMisuse,
-    /// A stamp or task completion called a second time.
-    DoubleCompletion,
     /// The host's code raised out of a call into it: `file` names the call.
     HostRaised,
 }
@@ -85,8 +77,6 @@ pub enum DeathId {
     },
     /// Memory's (`crate::core::memory::DeathKind`).
     Memory(crate::core::memory::DeathKind),
-    /// A display's pipelines'.
-    Display(crate::core::display::DeathKind),
     /// A panic in a refusal scope, which the scope refuses as a death there
     /// ([`crate::core::raise::refusals`], "Panics"): no death site raises it.
     Panic,
@@ -136,11 +126,6 @@ impl DeathId {
                 line: 0,
             },
             DeathId::Memory(k) => k.site(),
-            DeathId::Display(k) => DeathSite {
-                kind: k.class(),
-                file: k.id(),
-                line: 0,
-            },
             // A panic outside every scope ends the process in the panic hook's `abort()` (6.5).
             DeathId::Panic => DeathSite {
                 kind: DeathKind::Abort,
@@ -167,7 +152,6 @@ impl fmt::Display for DeathId {
             DeathId::Test { kind, name } => write!(f, "test.{kind:?}.{name}"),
             DeathId::HostRaised { call } => write!(f, "the host raised out of {call}"),
             DeathId::Memory(k) => k.fmt(f),
-            DeathId::Display(k) => write!(f, "{k}"),
             DeathId::Panic => f.write_str("a panic"),
         }
     }
@@ -187,33 +171,16 @@ pub fn fatal_with_detail(id: impl Into<DeathId>, detail: &str) -> ! {
 pub(crate) fn die(id: DeathId, detail: Option<&str>) -> ! {
     // A death inside a refusal scope (the graphics lane's ops) refuses the op instead.
     crate::core::raise::refusals::trap(id, detail);
+    // One write after the line's time, so the line never interleaves with another thread's.
+    crate::core::logging::write_stderr(&format!("{}\n", message(&id, detail)));
+    // A captured death unwinds quietly; its line shows what a test that dies where it should not
+    // died of.
     #[cfg(any(test, feature = "testkit"))]
     if crate::core::testkit::capture::capture_enabled() {
-        // A captured death unwinds quietly, before its line below is written: the line goes to
-        // stderr first, so a test that dies where it should not shows what it died of.
-        crate::core::logging::write_stderr(&format!("{}\n", message(&id, detail)));
         crate::core::testkit::capture::capture(id.site())
     }
-    let mut line = message(&id, detail);
-    // The subprocess harness names the death by its site (`testkit::death::parse_death_line`).
-    #[cfg(any(test, feature = "testkit"))]
-    {
-        let DeathSite {
-            kind,
-            file,
-            line: at,
-        } = id.site();
-        line = format!("{line} [site {kind:?} {file}:{at}]");
-    }
-    line.push('\n');
-    // One write after the line's time, so the line never interleaves with another thread's.
-    crate::core::logging::write_stderr(&line);
     // The trace's last lines, the events that led here (a diagnostic).
     crate::core::trace::flush_before_death();
-    // The subprocess harness's mark of the death on the dying thread, on Windows, where the abort
-    // below is a fast fail that no handler sees (`testkit::death`).
-    #[cfg(all(windows, any(test, feature = "testkit")))]
-    crate::core::testkit::death::dying();
     #[allow(clippy::disallowed_methods)] // the one fatal path's abort (6.4)
     std::process::abort()
 }
@@ -302,10 +269,10 @@ mod tests {
             message(&raised, Some("the reason")),
             "reims-vgpu: fatal: uncaught raise platform.raised at setPurgeableState:: the reason"
         );
-        let area = DeathId::from(crate::core::display::DeathKind::NoLibrary);
+        let area = DeathId::from(crate::core::memory::DeathKind::MappingLengthUnaligned);
         assert_eq!(
             message(&area, None),
-            "reims-vgpu: fatal: display.pipeline.no_library"
+            "reims-vgpu: fatal: memory.map.mapping_length_unaligned"
         );
     }
 }

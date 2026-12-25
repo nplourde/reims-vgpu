@@ -31,9 +31,9 @@
 //! decoder's `cuvidCreateDecoder` took 14 ms for 1080p H.264 and 20-26 ms
 //! for 4K H.264 and HEVC, 41-50 ms beside two running decoders or a busy
 //! loop on each of 16 CPUs, and a session's first decode on a kept decoder
-//! 0.05-0.26 ms, 2.0 ms at most beside them (**measured**, 2026-11-14, the
-//! session-start probe, `crate::probes`). The capabilities are asked once
-//! per GPU, codec, chroma format and bit depth, and kept
+//! 0.05-0.26 ms, 2.0 ms at most beside them (**measured**, 2026-11-14).
+//! The capabilities are asked once per GPU, codec, chroma format and bit
+//! depth, and kept
 //! (`super::decode_capabilities`). A kept decoder keeps its
 //! handle, its surfaces, its stream and its GPU's context, and nothing of
 //! its pictures:
@@ -55,7 +55,7 @@
 //! H.264 stream decoded on a kept 1920x1088 decoder left at that size,
 //! reconfigured only to map each picture, read back other pictures than on a
 //! decoder made for it, the first of them different from run to run
-//! (**measured** on an RTX 3090, driver 620.70.06, 2026-12-03, m3-max-83368).
+//! (**measured** on an RTX 3090, driver 620.70.06, 2026-12-03, job 83368).
 //! Its pictures are then decoded into its larger surfaces at the asked size,
 //! and into the surfaces added. So a session of a new size after a larger one
 //! of its format makes no decoder, nor a VP9 one where the kept one has
@@ -63,16 +63,16 @@
 //! `cuvidCreateDecoder`: 43.3 ms of the 43.4 ms a guest's 400x258 HEVC
 //! thumbnail took in its first session's first decode call, against 0.09-0.10
 //! ms in the sessions after it that took its decoder kept (**measured** on an
-//! RTX 3090, driver 620.70.06, 2026-12-03, m3-max-83275). A kept 1920x1088
+//! RTX 3090, driver 620.70.06, 2026-12-03, job 83275). A kept 1920x1088
 //! H.264 or HEVC decoder taken for 400x264, its reconfiguration included, took
 //! 0.08-0.09 ms, against 18-25 ms for one made in the same process
-//! (**measured**, the same GPU and driver, m3-max-83382). Raised from 2
+//! (**measured**, the same GPU and driver, job 83382). Raised from 2
 //! surfaces to as many as a stream asks, a kept 1024x1024 decoder decoded
 //! H.264, HEVC Main and Main 10 and AV1 streams, each picture held until no
 //! surface was free, to the pictures of a decoder made for them, and was
 //! taken for 400x272 with 8 surfaces in 3.9-4.1 ms, its reconfiguration
 //! included, against 11.6-12.7 ms for one made (**measured**, the same GPU and
-//! driver, m3-max-83708); a VP9 one did not decode its stream's second sample
+//! driver, job 83708); a VP9 one did not decode its stream's second sample
 //! (`adds_surfaces`). In a guest's boot, a thumbnail's first session, 25.8 s
 //! after the GPU's last work, took a kept 1024x1024 HEVC decoder of 5 surfaces
 //! and raised it to 8 in 11.7 ms, against 42.8-43.4 ms of `cuvidCreateDecoder`
@@ -80,14 +80,14 @@
 //! against under 1 ms after a make; a later session of that boot, 26.7 s after
 //! the last work, on a kept decoder with nothing reconfigured, took 30.4 ms to
 //! land its first picture (**measured**, the same GPU and driver,
-//! m3-max-83913, m3-max-83275, m3-max-83451): after such an idle, a session
+//! jobs 83913, 83275, 83451): after such an idle, a session
 //! that made no decoder paid about 30 ms at its first picture's landing, and
 //! one that made its decoder under 1 ms there. In a process working the GPU
 //! with no such idle, a 400x258 HEVC stream's first picture, from its
 //! decoder's start through its decode and read-back, took 7.1-7.4 ms on a kept
 //! 1024x1024 decoder raised from 5 surfaces, 6.9-7.2 ms on one with surfaces
 //! enough and 14.1-15.0 ms on one made (**measured**, the same GPU and driver,
-//! a probe, m3-max-83971).
+//! a probe, job 83971).
 //! A decoder whose work missed its deadline is destroyed, never kept. The
 //! kept decoders hold at most [`KEPT_BYTES`] of decode surfaces between
 //! them, the one kept longest destroyed first past it, and the rest stay for
@@ -103,7 +103,9 @@
 //! and so does every later call on the decoder; the picture's surface, the
 //! mapped frame, the decoder's handle and the memory its copies write
 //! (the staging memory, or the guest's buffer, its registration and its
-//! hold) are kept until the GPU is done ([`UnfinishedPicture`]).
+//! hold) are kept until the GPU is done ([`UnfinishedPicture`]). Once it is,
+//! the session makes another decoder at the stream's next picture that may
+//! start afresh ([`Decoder::late_work_done`]).
 //!
 //! The copies into pageable staging memory, where `cuMemHostAlloc` gives
 //! no page-locked memory, return only once the GPU is done: a
@@ -250,6 +252,8 @@ struct Inner {
     /// Set once a picture's work was not done by its deadline: every later
     /// call fails at once.
     stalled: AtomicBool,
+    /// Set once the GPU was found done with that work.
+    late_work_done: AtomicBool,
     /// The thread the copies into pageable memory are made on (module
     /// docs), started with the first; `None` inside where none starts, and
     /// those calls are made on the caller's thread.
@@ -523,7 +527,7 @@ fn takes_larger(spec: &DecoderSpec) -> bool {
 /// success, did not decode the stream's second sample, a superframe whose two
 /// frames take surfaces 1 and 2: `cuvidDecodePicture` answered
 /// `CUDA_ERROR_INVALID_VALUE`, where a decoder made for the stream decodes it
-/// (**measured** on an RTX 3090, driver 620.70.06, 2026-12-03, m3-max-83719;
+/// (**measured** on an RTX 3090, driver 620.70.06, 2026-12-03, job 83719;
 /// docs/video/bugs.md, D32).
 fn adds_surfaces(spec: &DecoderSpec) -> bool {
     takes_larger(spec) && spec.codec != NvdecCodec::Vp9
@@ -750,6 +754,7 @@ impl Decoder {
                 staging: Mutex::new(Staging::None),
                 stream: ManuallyDrop::new(stream),
                 stalled: AtomicBool::new(false),
+                late_work_done: AtomicBool::new(false),
                 caller: OnceLock::new(),
                 #[cfg(test)]
                 in_flight: AtomicBool::new(false),
@@ -762,6 +767,12 @@ impl Decoder {
     /// surfaces', which are a kept decoder's where it took one.
     pub(crate) fn size(&self) -> (u32, u32) {
         self.size
+    }
+
+    /// Whether a picture's work ran past its deadline and the GPU was since found done with it: the
+    /// decoder takes no picture again, but its session may make another.
+    pub(crate) fn late_work_done(&self) -> bool {
+        self.inner.late_work_done.load(Ordering::Acquire)
     }
 
     /// A free surface for a new picture of the asked size.
@@ -1592,11 +1603,15 @@ impl Unfinished for UnfinishedPicture {
         let Ok(_current) = inner.gpu.push() else {
             return false;
         };
-        match self.waiting {
+        let done = match self.waiting {
             Waiting::Decode => decode_status(inner, self.index)
                 .is_some_and(|status| status != ffi::cuvidDecodeStatus_InProgress),
             Waiting::Stream | Waiting::Copies(_) => inner.stream().is_done().unwrap_or(false),
+        };
+        if done {
+            inner.late_work_done.store(true, Ordering::Release);
         }
+        done
     }
 
     /// `false` where nothing the work can still write is the caller's:

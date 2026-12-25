@@ -1,0 +1,28 @@
+[package]
+name = "reims-vgpu-awdl"
+description = "The radio's end of AWDL, Apple's direct Wi-Fi link, for a guest whose own Wi-Fi system runs the link: its frames, its clock of windows, and when each frame goes on the air"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# The made-up air's one lock, with its feature.
+parking_lot = { workspace = true, optional = true }
+
+[features]
+# The made-up air as a service over a socket, and its program, for the proof boots and the tests.
+# Never a default: no host's build has it.
+testkit = ["dep:parking_lot"]
+
+[dev-dependencies]
+parking_lot.workspace = true
+
+[[bin]]
+name = "reims-vgpu-awdl-air"
+path = "src/bin/reims-vgpu-awdl-air.rs"
+required-features = ["testkit"]

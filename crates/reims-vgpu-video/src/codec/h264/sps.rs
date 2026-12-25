@@ -8,35 +8,36 @@ use super::bits::BitReader;
 use super::scaling::{ScalingLists, ScalingSyntax};
 use crate::codec::num::ToUsize;
 
+/// Where parts of an SPS lie, in its RBSP bits, the header byte's among them.
+pub(crate) struct Places {
+    /// `pic_order_cnt_type`, and what the type has after it.
+    pub(crate) order: std::ops::Range<usize>,
+    /// `max_num_ref_frames` and `gaps_in_frame_num_value_allowed_flag`.
+    pub(crate) references: std::ops::Range<usize>,
+    /// `vui_parameters_present_flag`, and the VUI after it.
+    pub(crate) vui: usize,
+}
+
 /// A sequence parameter set.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(missing_docs)] // each field is the syntax element or API field it is named after
 pub struct Sps {
-    /// `profile_idc`.
     pub profile_idc: u8,
     /// `constraint_set0_flag` to `constraint_set5_flag`, in bits 7 to 2.
     pub constraint_flags: u8,
-    /// `level_idc`.
     pub level_idc: u8,
-    /// `seq_parameter_set_id`.
     pub seq_parameter_set_id: u8,
     /// `chroma_format_idc` (1, 4:2:0, when the profile does not code it).
     pub chroma_format_idc: u8,
-    /// `separate_colour_plane_flag`.
     pub separate_colour_plane_flag: bool,
-    /// `bit_depth_luma_minus8`.
     pub bit_depth_luma_minus8: u8,
-    /// `bit_depth_chroma_minus8`.
     pub bit_depth_chroma_minus8: u8,
-    /// `qpprime_y_zero_transform_bypass_flag`.
     pub qpprime_y_zero_transform_bypass_flag: bool,
     /// The sequence-level scaling lists: flat unless
     /// `seq_scaling_matrix_present_flag`, else resolved by fall-back rule A.
     pub scaling_lists: ScalingLists,
-    /// `seq_scaling_matrix_present_flag`.
     pub seq_scaling_matrix_present_flag: bool,
-    /// `log2_max_frame_num_minus4`.
     pub log2_max_frame_num_minus4: u8,
-    /// `pic_order_cnt_type`.
     pub pic_order_cnt_type: u8,
     /// `log2_max_pic_order_cnt_lsb_minus4` (type 0).
     pub log2_max_pic_order_cnt_lsb_minus4: u8,
@@ -48,19 +49,12 @@ pub struct Sps {
     pub offset_for_top_to_bottom_field: i32,
     /// `offset_for_ref_frame[]` (type 1).
     pub offset_for_ref_frame: Vec<i32>,
-    /// `max_num_ref_frames`.
     pub max_num_ref_frames: u8,
-    /// `gaps_in_frame_num_value_allowed_flag`.
     pub gaps_in_frame_num_value_allowed_flag: bool,
-    /// `pic_width_in_mbs_minus1`.
     pub pic_width_in_mbs_minus1: u16,
-    /// `pic_height_in_map_units_minus1`.
     pub pic_height_in_map_units_minus1: u16,
-    /// `frame_mbs_only_flag`.
     pub frame_mbs_only_flag: bool,
-    /// `mb_adaptive_frame_field_flag`.
     pub mb_adaptive_frame_field_flag: bool,
-    /// `direct_8x8_inference_flag`.
     pub direct_8x8_inference_flag: bool,
     /// `frame_crop_{left,right,top,bottom}_offset`, in crop units.
     pub frame_crop: [u32; 4],
@@ -188,6 +182,11 @@ fn has_chroma_info(profile_idc: u8) -> bool {
 impl Sps {
     /// Parses an SPS NAL unit, header byte included.
     pub fn parse(nal: &[u8]) -> Result<Self, Error> {
+        Self::parse_places(nal).map(|(sps, _)| sps)
+    }
+
+    /// As [`Self::parse`], and where in it its references and its VUI lie.
+    pub(crate) fn parse_places(nal: &[u8]) -> Result<(Self, Places), Error> {
         let mut r = BitReader::new(nal);
         r.skip(8)?;
         let profile_idc = r.u8(8)?;
@@ -216,6 +215,7 @@ impl Sps {
             }
         }
         let log2_max_frame_num_minus4 = r.ue_u8(12, "log2_max_frame_num_minus4")?;
+        let order_from = r.position();
         let pic_order_cnt_type = r.ue_u8(2, "pic_order_cnt_type")?;
         let mut log2_max_pic_order_cnt_lsb_minus4 = 0;
         let mut delta_pic_order_always_zero_flag = false;
@@ -244,8 +244,10 @@ impl Sps {
             }
             _ => {}
         }
+        let references_from = r.position();
         let max_num_ref_frames = r.ue_u8(16, "max_num_ref_frames")?;
         let gaps_in_frame_num_value_allowed_flag = r.bit()?;
+        let references = references_from..r.position();
         // 8192 macroblocks a side is past every level's MaxFS (Table A-1).
         let pic_width_in_mbs_minus1 = r.ue_u16(8191, "pic_width_in_mbs_minus1")?;
         let pic_height_in_map_units_minus1 = r.ue_u16(8191, "pic_height_in_map_units_minus1")?;
@@ -258,6 +260,12 @@ impl Sps {
                 *offset = r.ue()?;
             }
         }
+        let vui = r.position();
+        let places = Places {
+            order: order_from..references.start,
+            references,
+            vui,
+        };
         let vui_parameters_present_flag = r.bit()?;
         // A VUI that does not parse costs nothing the decode needs: it
         // is dropped, as if absent, rather than refusing the stream.
@@ -283,7 +291,7 @@ impl Sps {
             crop_units,
             frame_crop,
         )?;
-        Ok(Self {
+        let sps = Self {
             profile_idc,
             constraint_flags,
             level_idc,
@@ -312,7 +320,8 @@ impl Sps {
             frame_crop,
             vui,
             derived,
-        })
+        };
+        Ok((sps, places))
     }
 
     /// `MaxFrameNum` (7-10).

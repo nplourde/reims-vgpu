@@ -27,7 +27,8 @@
  * Its notification port, type 0, is the queue's.
  *
  * A lent surface is held, retained and its memory wired, from the send until the host's `rels`
- * names its lend, whatever becomes of the client, and is let go of at the service's stop. The
+ * names its lend, whatever becomes of the client, and is let go of at the service's stop, or on a
+ * thread call after the `rels`, which may be taken on a thread inside IOSurface's own lock. The
  * host writes a decoded picture into its pages meanwhile. Apple's kext of the class binds only to
  * Apple's VM device (106b:1a03), which no VM of ours has, so the two never load together.
  *
@@ -42,6 +43,7 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOSharedDataQueue.h>
 #include <IOKit/IOUserClient.h>
+#include <kern/thread_call.h>
 
 #include "RgfxVtRoutes.hpp"
 
@@ -62,15 +64,17 @@ public:
 	IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
 	                       OSDictionary *properties, IOUserClient **handler) override;
 
-	// Selector 1: `uuid` registered for `client`; false where the routes are full.
+	// Selector 1: `uuid` registered for `client`; false where the routes are full, or the client
+	// closed (`gone`, its routesGone).
 	bool registerUuid(const AppleVideoToolboxParavirtualizationUserClient *client,
-	                  const uint8_t *uuid);
+	                  const uint8_t *uuid, const bool &gone);
 	// Selector 2: every registration of `uuid` for `client` let go of, and the host sent `-uui`
 	// of it where there was one.
 	void deregisterUuid(const AppleVideoToolboxParavirtualizationUserClient *client,
 	                    const uint8_t *uuid);
-	// A client's close: each UUID it registered let go of, and the host sent `-uui` of each.
-	void deregisterAll(const AppleVideoToolboxParavirtualizationUserClient *client);
+	// A client's close: each UUID it registered let go of, and the host sent `-uui` of each; from
+	// then on, by `gone`, its routesGone, it registers none.
+	void closeClient(const AppleVideoToolboxParavirtualizationUserClient *client, bool &gone);
 	// Sends the message of `length` bytes in the guest RAM runs `runs` (`count` of them) as a
 	// VT_MESSAGE, and waits for its VT_STATUS, its status into *status. Thread context only.
 	IOReturn send(const RgfxPageRun *runs, uint32_t count, uint64_t length, int32_t *status);
@@ -89,8 +93,9 @@ public:
 	// (RGFX_VT_SURFACE_RUN_TABLE). kIOReturnSuccess, or why not, with nothing held.
 	IOReturn lend(task_t task, uint32_t surfaceId, RgfxVtSurface *record, RgfxPageRun *runs,
 	              uint32_t max);
-	// Lets go of the lend `name`, where the service holds it.
-	void letGoLend(uint64_t name);
+	// Lets go of the lend `name`, or for 0, which names none, of one the host returned: whether the
+	// service held it. Releases the surface, so on a thread that holds no lock of IOSurface's.
+	bool letGoLend(uint64_t name);
 
 private:
 	// One lend the service holds.
@@ -100,7 +105,13 @@ private:
 		IOMemoryDescriptor *memory;
 		// The surface's run table, prepared, where its runs were more than its message holds.
 		IOBufferMemoryDescriptor *table;
+		// The host let go of it (`rels`): returnsCall is to.
+		bool returned;
 	};
+	// Marks the lends named returned: whether any lend held is, for returnsCall to let go of
+	// (letGoReturned).
+	bool returnLends(const uint64_t *names, uint32_t count);
+	static void letGoReturned(thread_call_param_t self, thread_call_param_t);
 	// The run table of `memory`'s `length` bytes from `base`: wired memory of the service's,
 	// prepared, of whole pages, that holds their runs (RgfxPageRun, in order), its own runs into
 	// `runs` (at most `max`) and *count. nullptr where it is not made or its runs are more.
@@ -129,6 +140,9 @@ private:
 	Lend *lends;
 	uint32_t lendCount;
 	uint64_t lastLend;
+	// Lets go of the lends the host returned, on a thread of its own: made in the start, waited
+	// for in stop and at the free.
+	thread_call_t returnsCall;
 };
 
 class AppleVideoToolboxParavirtualizationUserClient : public IOUserClient {
@@ -165,7 +179,8 @@ private:
 	// The service, retained from start until free.
 	AppleVideoToolboxParavirtualizationDriver *service;
 	// Under lock: the message buffer, its capacity, its process mapping and its runs; the queue,
-	// its process mapping and its port; the kept messages; and whether the client let go.
+	// its process mapping, whether its port was given and the port, a reference of the
+	// client's own; the kept messages; and whether the client let go.
 	IOLock *lock;
 	IOBufferMemoryDescriptor *buffer;
 	IOMemoryMap *bufferMap;
@@ -176,8 +191,12 @@ private:
 	IOSharedDataQueue *queue;
 	IOMemoryMap *queueMap;
 	bool portSet;
+	mach_port_t port;
 	OSArray *kept;
 	bool gone;
+	// Under the service's lock: whether the client's routes were let go of, for good
+	// (RgfxVtRoutes::closeClient).
+	bool routesGone;
 	// Serializes the client's sends, which share its buffer.
 	IOLock *sendLock;
 };

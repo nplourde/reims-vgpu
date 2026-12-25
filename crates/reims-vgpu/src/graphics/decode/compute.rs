@@ -17,219 +17,45 @@
 //! [`RGFX_OP_GROUP_COMPUTE`]: reims_vgpu_graphics::ops::RGFX_OP_GROUP_COMPUTE
 
 use reims_vgpu_graphics::ops::compute::{
-    RGFX_OP_COMPUTE_COMPRESSED_TEXTURE_REINTERPRETATION_FLUSH,
     RGFX_OP_COMPUTE_DISPATCH_THREADGROUPS, RGFX_OP_COMPUTE_DISPATCH_THREADGROUPS_INDIRECT,
-    RGFX_OP_COMPUTE_DISPATCH_THREADS, RGFX_OP_COMPUTE_DISPATCH_THREADS_INDIRECT,
-    RGFX_OP_COMPUTE_ENCODE_START_DO_WHILE, RGFX_OP_COMPUTE_ENCODE_START_ELSE,
-    RGFX_OP_COMPUTE_ENCODE_START_IF, RGFX_OP_COMPUTE_ENCODE_START_WHILE,
-    RGFX_OP_COMPUTE_EXECUTE_COMMANDS_IN_BUFFER, RGFX_OP_COMPUTE_EXECUTE_COMMANDS_INDIRECT,
-    RGFX_OP_COMPUTE_MEMORY_BARRIER_RESOURCES, RGFX_OP_COMPUTE_MEMORY_BARRIER_SCOPE,
-    RGFX_OP_COMPUTE_SET_BUFFER_OFFSET, RGFX_OP_COMPUTE_SET_BUFFER_OFFSET_ATTRIBUTE_STRIDE,
-    RGFX_OP_COMPUTE_SET_BUFFERS, RGFX_OP_COMPUTE_SET_BUFFERS_ATTRIBUTE_STRIDES,
-    RGFX_OP_COMPUTE_SET_COMPUTE_PIPELINE_STATE, RGFX_OP_COMPUTE_SET_IMAGEBLOCK_WIDTH,
-    RGFX_OP_COMPUTE_SET_SAMPLER_STATES, RGFX_OP_COMPUTE_SET_SAMPLER_STATES_LOD_CLAMPS,
-    RGFX_OP_COMPUTE_SET_STAGE_IN_REGION, RGFX_OP_COMPUTE_SET_STAGE_IN_REGION_INDIRECT,
-    RGFX_OP_COMPUTE_SET_TEXTURE, RGFX_OP_COMPUTE_SET_TEXTURES,
-    RGFX_OP_COMPUTE_SET_THREADGROUP_MEMORY_LENGTH, RGFX_OP_COMPUTE_SET_VISIBLE_FUNCTION_TABLE,
-    RGFX_OP_COMPUTE_SET_VISIBLE_FUNCTION_TABLES, RGFX_OP_COMPUTE_UPDATE_FENCE,
-    RGFX_OP_COMPUTE_USE_HEAPS, RGFX_OP_COMPUTE_USE_RESOURCES, RGFX_OP_COMPUTE_WAIT_FOR_FENCE,
-    RGFX_RESOURCE_KIND_BUFFER, RGFX_RESOURCE_KIND_ICB, RGFX_RESOURCE_KIND_NONE,
-    RGFX_RESOURCE_KIND_TEXTURE, RgfxComputeBufferBinding, RgfxComputeBufferStrideBinding,
-    RgfxComputeHeapBinding, RgfxComputeOpDispatchThreadgroups,
+    RGFX_OP_COMPUTE_DISPATCH_THREADS, RGFX_OP_COMPUTE_EXECUTE_COMMANDS_IN_BUFFER,
+    RGFX_OP_COMPUTE_EXECUTE_COMMANDS_INDIRECT, RGFX_OP_COMPUTE_MEMORY_BARRIER_RESOURCES,
+    RGFX_OP_COMPUTE_MEMORY_BARRIER_SCOPE, RGFX_OP_COMPUTE_SET_BUFFER_OFFSET,
+    RGFX_OP_COMPUTE_SET_BUFFER_OFFSET_ATTRIBUTE_STRIDE, RGFX_OP_COMPUTE_SET_BUFFERS,
+    RGFX_OP_COMPUTE_SET_BUFFERS_ATTRIBUTE_STRIDES, RGFX_OP_COMPUTE_SET_COMPUTE_PIPELINE_STATE,
+    RGFX_OP_COMPUTE_SET_IMAGEBLOCK_WIDTH, RGFX_OP_COMPUTE_SET_SAMPLER_STATES,
+    RGFX_OP_COMPUTE_SET_SAMPLER_STATES_LOD_CLAMPS, RGFX_OP_COMPUTE_SET_STAGE_IN_REGION,
+    RGFX_OP_COMPUTE_SET_STAGE_IN_REGION_INDIRECT, RGFX_OP_COMPUTE_SET_TEXTURE,
+    RGFX_OP_COMPUTE_SET_TEXTURES, RGFX_OP_COMPUTE_SET_THREADGROUP_MEMORY_LENGTH,
+    RGFX_OP_COMPUTE_SET_VISIBLE_FUNCTION_TABLE, RGFX_OP_COMPUTE_SET_VISIBLE_FUNCTION_TABLES,
+    RGFX_OP_COMPUTE_UPDATE_FENCE, RGFX_OP_COMPUTE_USE_HEAPS, RGFX_OP_COMPUTE_USE_RESOURCES,
+    RGFX_OP_COMPUTE_WAIT_FOR_FENCE, RGFX_RESOURCE_KIND_NONE, RgfxBufferBinding,
+    RgfxBufferStrideBinding, RgfxComputeOpDispatchThreadgroups,
     RgfxComputeOpDispatchThreadgroupsIndirect, RgfxComputeOpDispatchThreads,
-    RgfxComputeOpDispatchThreadsIndirect, RgfxComputeOpEncodeStartIf,
-    RgfxComputeOpEncodeStartWhile, RgfxComputeOpExecuteCommandsInBuffer,
-    RgfxComputeOpExecuteCommandsIndirect, RgfxComputeOpMemoryBarrierResources,
-    RgfxComputeOpMemoryBarrierScope, RgfxComputeOpSetBufferOffset,
-    RgfxComputeOpSetBufferOffsetAttributeStride, RgfxComputeOpSetBuffers,
-    RgfxComputeOpSetBuffersAttributeStrides, RgfxComputeOpSetComputePipelineState,
-    RgfxComputeOpSetImageblockWidth, RgfxComputeOpSetSamplerStates,
-    RgfxComputeOpSetSamplerStatesLodClamps, RgfxComputeOpSetStageInRegion,
-    RgfxComputeOpSetStageInRegionIndirect, RgfxComputeOpSetTexture, RgfxComputeOpSetTextures,
-    RgfxComputeOpSetThreadgroupMemoryLength, RgfxComputeOpSetVisibleFunctionTable,
-    RgfxComputeOpSetVisibleFunctionTables, RgfxComputeOpUpdateFence, RgfxComputeOpUseHeaps,
-    RgfxComputeOpUseResources, RgfxComputeOpWaitForFence, RgfxComputeResourceRef,
-    RgfxComputeSamplerBinding, RgfxComputeSamplerLodBinding, RgfxComputeTextureBinding,
-    RgfxComputeVisibleFunctionTableBinding,
+    RgfxComputeOpExecuteCommandsInBuffer, RgfxComputeOpExecuteCommandsIndirect,
+    RgfxComputeOpMemoryBarrierResources, RgfxComputeOpMemoryBarrierScope,
+    RgfxComputeOpSetImageblockWidth, RgfxComputeOpSetStageInRegion,
+    RgfxComputeOpSetStageInRegionIndirect, RgfxComputeOpSetVisibleFunctionTable,
+    RgfxComputeOpUseResources, RgfxComputeResourceRef, RgfxComputeVisibleFunctionTableBinding,
+    RgfxOpFence, RgfxOpSetBufferOffset, RgfxOpSetBufferOffsetStride, RgfxOpSetPipelineState,
+    RgfxOpSetTexture, RgfxOpSetThreadgroupLength, RgfxOpUseHeaps, RgfxSamplerBinding,
+    RgfxSamplerLodBinding, RgfxTextureBinding,
 };
 use reims_vgpu_vulkan::core::platform::Platform;
-use reims_vgpu_vulkan::core::platform::blit::ResourceRef;
 use reims_vgpu_vulkan::core::platform::compute::{ComputeCmd, ComputeEncoder};
 use reims_vgpu_vulkan::core::platform::types::{MtlOrigin, MtlRegion, MtlSize, NsRange};
-use reims_vgpu_vulkan::core::raise::{OnFault, Raise, RaiseResult};
-use std::marker::PhantomData;
+use reims_vgpu_vulkan::core::raise::RaiseResult;
 
-use zerocopy::{FromBytes, Immutable};
-
+use super::GraphicsDecoder;
+use super::op_body::{
+    Listed, Tail, bind_each, body, body_and_tail, bound, bound_run, each, head, resolve_resources,
+    run, tailed,
+};
 use super::refused::{self, Bound, Marks, Slot, Stage};
-use super::{GraphicsDecoder, op_fault};
 
-/// Reads op body `T` from the start of `payload`, or an exec fault when it is too
-/// short.
-#[inline]
-fn body<T: FromBytes>(tag: u16, payload: &[u8]) -> RaiseResult<T> {
-    match T::read_from_prefix(payload) {
-        Ok((t, _)) => Ok(t),
-        Err(_) => Err(short_body(tag)),
-    }
-}
-
-/// The exec fault of compute op `tag`, whose body is too short: out of line, as no well-formed
-/// op meets it.
-#[cold]
-#[inline(never)]
-fn short_body(tag: u16) -> Raise {
-    op_fault(format_args!("compute op {tag:#06x}: body too short"))
-}
-
-/// The `count` element records of `E` that follow a head of `head_len` bytes in `payload`, read
-/// in place, or an exec fault when the body is too short for them.
-fn tail<E: FromBytes + Immutable>(
-    tag: u16,
-    payload: &[u8],
-    head_len: usize,
-    count: usize,
-) -> RaiseResult<Tail<'_, E>> {
-    records(payload, head_len, count).ok_or_else(|| {
-        op_fault(format_args!(
-            "compute op {tag:#06x}: body too short for its records"
-        ))
-    })
-}
-
-/// [`tail`]'s records, `None` where the body is too short for them.
-fn records<E: FromBytes + Immutable>(
-    payload: &[u8],
-    head_len: usize,
-    count: usize,
-) -> Option<Tail<'_, E>> {
-    let span = count.checked_mul(size_of::<E>())?;
-    let end = head_len.checked_add(span)?;
-    let bytes = payload.get(head_len..end)?;
-    Some(Tail {
-        bytes,
-        count,
-        record: PhantomData,
-    })
-}
-
-/// An op's element records of `E`, in its body ([`tail`]): read where they lie, each as it is
-/// asked for.
-struct Tail<'p, E> {
-    bytes: &'p [u8],
-    count: usize,
-    record: PhantomData<E>,
-}
-
-impl<'p, E: FromBytes + Immutable> Tail<'p, E> {
-    /// How many records it holds.
-    fn len(&self) -> usize {
-        self.count
-    }
-
-    /// Each record, in order. Each lies whole in the body ([`tail`] checked their span), so
-    /// each reads.
-    fn iter(&self) -> impl Iterator<Item = E> + 'p {
-        (self.bytes.chunks_exact(size_of::<E>())).filter_map(|r| E::read_from_bytes(r).ok())
-    }
-}
-
-/// The most entries of an op's list that [`Listed`] holds on the stack: the bundle sends each
-/// `setBuffer:`, `setBytes:` and `setSamplerState:` as a list of one, a `setBuffers:` or a
-/// `setSamplerStates:` of its range.
-const ON_STACK: usize = 16;
-
-/// A list an op hands the encoder, of the length its range or count names: on the stack while it
-/// holds at most [`ON_STACK`] entries, so a bind of a few slots allocates nothing, else in a
-/// `Vec`. The encoder reads the slice alone, so where it lies changes nothing it does.
-enum Listed<T> {
-    Stack { items: [T; ON_STACK], len: usize },
-    Heap(Vec<T>),
-}
-
-impl<T: Copy + Default> Listed<T> {
-    /// An empty list, for `count` entries.
-    fn new(count: usize) -> Listed<T> {
-        if count <= ON_STACK {
-            Listed::Stack {
-                items: [T::default(); ON_STACK],
-                len: 0,
-            }
-        } else {
-            Listed::Heap(Vec::with_capacity(count))
-        }
-    }
-
-    /// The `count` entries `entries` gives.
-    fn of(count: usize, entries: impl Iterator<Item = T>) -> Listed<T> {
-        let mut list = Listed::new(count);
-        for entry in entries {
-            list.push(entry);
-        }
-        list
-    }
-
-    /// `entry`, after the others.
-    fn push(&mut self, entry: T) {
-        match self {
-            Listed::Stack { items, len } if *len < ON_STACK => {
-                items[*len] = entry;
-                *len += 1;
-            }
-            Listed::Stack { items, len } => {
-                let mut all = items[..*len].to_vec();
-                all.push(entry);
-                *self = Listed::Heap(all);
-            }
-            Listed::Heap(all) => all.push(entry),
-        }
-    }
-
-    /// Its entries, in order.
-    fn as_slice(&self) -> &[T] {
-        match self {
-            Listed::Stack { items, len } => &items[..*len],
-            Listed::Heap(all) => all,
-        }
-    }
-}
-
-/// Resolves one wire resource record: a nil kind is `None`, each other kind
-/// resolves `obj_id` through its resolver (a miss or wrong kind faults), and an
-/// unknown kind faults the exec. An object whose create the host refused is `None`, which no
-/// dispatch reads ([`refused`]).
-fn resolve_resource<'a, P: Platform>(
-    objs: &'a GraphicsDecoder<P>,
-    rec: &RgfxComputeResourceRef,
-) -> RaiseResult<Option<ResourceRef<'a, P>>> {
-    match rec.kind {
-        RGFX_RESOURCE_KIND_NONE => Ok(None),
-        RGFX_RESOURCE_KIND_BUFFER => {
-            refused::some_or_nil(objs.require_buffer(rec.obj_id).map(ResourceRef::Buffer))
-        }
-        RGFX_RESOURCE_KIND_TEXTURE => {
-            refused::some_or_nil(objs.require_texture(rec.obj_id).map(ResourceRef::Texture))
-        }
-        RGFX_RESOURCE_KIND_ICB => refused::some_or_nil(
-            objs.require_indirect_command_buffer(rec.obj_id)
-                .map(ResourceRef::Icb),
-        ),
-        other => Err(op_fault(format_args!(
-            "compute op: unknown resource kind {other}"
-        ))),
-    }
-}
-
-/// Resolves a wire resource array into the objects it names, for the encode.
-fn resolve_resources<'a, P: Platform>(
-    objs: &'a GraphicsDecoder<P>,
-    recs: &Tail<'_, RgfxComputeResourceRef>,
-) -> RaiseResult<Listed<Option<ResourceRef<'a, P>>>> {
-    let mut out = Listed::new(recs.len());
-    for r in recs.iter() {
-        out.push(resolve_resource(objs, &r)?);
-    }
-    Ok(out)
+tailed! {
+    RgfxComputeOpMemoryBarrierResources: [RgfxComputeResourceRef; count],
+    RgfxComputeOpUseResources: [RgfxComputeResourceRef; count],
 }
 
 /// Whether compute op `tag` dispatches (or executes an indirect command buffer): one dropped
@@ -241,33 +67,9 @@ pub(crate) fn dispatches(tag: u16) -> bool {
         RGFX_OP_COMPUTE_DISPATCH_THREADGROUPS
             | RGFX_OP_COMPUTE_DISPATCH_THREADGROUPS_INDIRECT
             | RGFX_OP_COMPUTE_DISPATCH_THREADS
-            | RGFX_OP_COMPUTE_DISPATCH_THREADS_INDIRECT
             | RGFX_OP_COMPUTE_EXECUTE_COMMANDS_INDIRECT
             | RGFX_OP_COMPUTE_EXECUTE_COMMANDS_IN_BUFFER
     )
-}
-
-/// The bindings at `first` on of the `recs` a resolve of each, `resolve`, names from its slot's
-/// index and its record, pushed onto `named`: an object whose create the host refused is nil, and
-/// marks its slot of `bound` in `marks` ([`refused`]). The caller's list is filled where it lies, so no `?` copies it: a
-/// [`Listed`] handed back in a `RaiseResult` is copied whole (16 entries and its length) through
-/// the `?` at each bind, measured at 0.4% of the dispatch cost test's decoder thread (780M) and
-/// 0.8% of the walks' samples in an XTX Geekbench 7.1.0 timed pass.
-fn bind_each<'a, R: FromBytes + Immutable, T>(
-    recs: &Tail<'_, R>,
-    (marks, bound, first): (&Marks, Bound, u64),
-    named: &mut Listed<Option<&'a T>>,
-    resolve: impl Fn(u64, &R) -> RaiseResult<Option<&'a T>>,
-) -> RaiseResult<()> {
-    for (i, r) in (0u64..).zip(recs.iter()) {
-        let index = first.wrapping_add(i);
-        named.push(refused::bind!(
-            marks,
-            Slot::new(Stage::Kernel, bound, index),
-            resolve(index, &r)
-        ));
-    }
-    Ok(())
 }
 
 /// The objects compute op `tag` names, read from its body `payload` with the types [`decode_op`]
@@ -278,71 +80,29 @@ fn bind_each<'a, R: FromBytes + Immutable, T>(
 /// else `Some(true)`. Each op [`decode_op`] decodes has an arm here, those that name no object
 /// among them (`every_compute_op_decoded_is_read_for_its_names`).
 pub(super) fn names(tag: u16, payload: &[u8], found: &mut impl FnMut(u64) -> bool) -> Option<bool> {
-    /// Op body `T`, as [`body`] reads it.
-    fn head<T: FromBytes>(payload: &[u8]) -> Option<T> {
-        T::read_from_prefix(payload).ok().map(|(t, _)| t)
-    }
-    /// The `count` records of `E` after head `H`, as [`tail`] reads them.
-    fn run<H, E: FromBytes + Immutable>(payload: &[u8], count: u64) -> Option<Tail<'_, E>> {
-        records(payload, size_of::<H>(), usize::try_from(count).ok()?)
-    }
-    /// Each of `ids` but nil to `found`: whether it wants more.
-    fn each(found: &mut impl FnMut(u64) -> bool, ids: impl IntoIterator<Item = u64>) -> bool {
-        ids.into_iter().filter(|&id| id != 0).all(found)
-    }
     let more = match tag {
         RGFX_OP_COMPUTE_SET_COMPUTE_PIPELINE_STATE => {
-            head::<RgfxComputeOpSetComputePipelineState>(payload)
-                .map(|m| each(found, [m.pipeline_obj_id]))
+            head::<RgfxOpSetPipelineState>(payload).map(|m| each(found, [m.pipeline_obj_id]))
         }
-        RGFX_OP_COMPUTE_SET_BUFFERS => head::<RgfxComputeOpSetBuffers>(payload)
-            .and_then(|m| {
-                run::<RgfxComputeOpSetBuffers, RgfxComputeBufferBinding>(payload, m.length)
-            })
+        RGFX_OP_COMPUTE_SET_BUFFERS => bound::<RgfxBufferBinding>(payload)
             .map(|r| each(found, r.iter().map(|r| r.buffer_obj_id))),
-        RGFX_OP_COMPUTE_SET_BUFFERS_ATTRIBUTE_STRIDES => {
-            head::<RgfxComputeOpSetBuffersAttributeStrides>(payload)
-                .and_then(|m| {
-                    run::<RgfxComputeOpSetBuffersAttributeStrides, RgfxComputeBufferStrideBinding>(
-                        payload, m.length,
-                    )
-                })
-                .map(|r| each(found, r.iter().map(|r| r.buffer_obj_id)))
-        }
+        RGFX_OP_COMPUTE_SET_BUFFERS_ATTRIBUTE_STRIDES => bound::<RgfxBufferStrideBinding>(payload)
+            .map(|r| each(found, r.iter().map(|r| r.buffer_obj_id))),
         RGFX_OP_COMPUTE_SET_TEXTURE => {
-            head::<RgfxComputeOpSetTexture>(payload).map(|m| each(found, [m.texture_obj_id]))
+            head::<RgfxOpSetTexture>(payload).map(|m| each(found, [m.texture_obj_id]))
         }
-        RGFX_OP_COMPUTE_SET_TEXTURES => head::<RgfxComputeOpSetTextures>(payload)
-            .and_then(|m| {
-                run::<RgfxComputeOpSetTextures, RgfxComputeTextureBinding>(payload, m.length)
-            })
+        RGFX_OP_COMPUTE_SET_TEXTURES => bound::<RgfxTextureBinding>(payload)
             .map(|r| each(found, r.iter().map(|r| r.texture_obj_id))),
-        RGFX_OP_COMPUTE_SET_SAMPLER_STATES => head::<RgfxComputeOpSetSamplerStates>(payload)
-            .and_then(|m| {
-                run::<RgfxComputeOpSetSamplerStates, RgfxComputeSamplerBinding>(payload, m.length)
-            })
+        RGFX_OP_COMPUTE_SET_SAMPLER_STATES => bound::<RgfxSamplerBinding>(payload)
             .map(|r| each(found, r.iter().map(|r| r.sampler_obj_id))),
-        RGFX_OP_COMPUTE_SET_SAMPLER_STATES_LOD_CLAMPS => {
-            head::<RgfxComputeOpSetSamplerStatesLodClamps>(payload)
-                .and_then(|m| {
-                    run::<RgfxComputeOpSetSamplerStatesLodClamps, RgfxComputeSamplerLodBinding>(
-                        payload, m.length,
-                    )
-                })
-                .map(|r| each(found, r.iter().map(|r| r.sampler_obj_id)))
-        }
+        RGFX_OP_COMPUTE_SET_SAMPLER_STATES_LOD_CLAMPS => bound::<RgfxSamplerLodBinding>(payload)
+            .map(|r| each(found, r.iter().map(|r| r.sampler_obj_id))),
         RGFX_OP_COMPUTE_SET_VISIBLE_FUNCTION_TABLE => {
             head::<RgfxComputeOpSetVisibleFunctionTable>(payload)
                 .map(|m| each(found, [m.table_obj_id]))
         }
         RGFX_OP_COMPUTE_SET_VISIBLE_FUNCTION_TABLES => {
-            head::<RgfxComputeOpSetVisibleFunctionTables>(payload)
-                .and_then(|m| {
-                    run::<
-                        RgfxComputeOpSetVisibleFunctionTables,
-                        RgfxComputeVisibleFunctionTableBinding,
-                    >(payload, m.length)
-                })
+            bound::<RgfxComputeVisibleFunctionTableBinding>(payload)
                 .map(|r| each(found, r.iter().map(|r| r.table_obj_id)))
         }
         RGFX_OP_COMPUTE_SET_STAGE_IN_REGION_INDIRECT => {
@@ -353,32 +113,21 @@ pub(super) fn names(tag: u16, payload: &[u8], found: &mut impl FnMut(u64) -> boo
             head::<RgfxComputeOpDispatchThreadgroupsIndirect>(payload)
                 .map(|m| each(found, [m.indirect_buffer_obj_id]))
         }
-        RGFX_OP_COMPUTE_DISPATCH_THREADS_INDIRECT => {
-            head::<RgfxComputeOpDispatchThreadsIndirect>(payload)
-                .map(|m| each(found, [m.indirect_buffer_obj_id]))
+        RGFX_OP_COMPUTE_USE_RESOURCES => {
+            run::<RgfxComputeOpUseResources>(payload).map(|r| each(found, resource_ids(&r)))
         }
-        RGFX_OP_COMPUTE_USE_RESOURCES => head::<RgfxComputeOpUseResources>(payload)
-            .and_then(|m| {
-                run::<RgfxComputeOpUseResources, RgfxComputeResourceRef>(payload, m.count)
-            })
-            .map(|r| each(found, resource_ids(&r))),
-        RGFX_OP_COMPUTE_USE_HEAPS => head::<RgfxComputeOpUseHeaps>(payload)
-            .and_then(|m| run::<RgfxComputeOpUseHeaps, RgfxComputeHeapBinding>(payload, m.count))
-            .map(|r| each(found, r.iter().map(|r| r.heap_obj_id))),
+        RGFX_OP_COMPUTE_USE_HEAPS => {
+            run::<RgfxOpUseHeaps>(payload).map(|r| each(found, r.iter().map(|r| r.heap_obj_id)))
+        }
         RGFX_OP_COMPUTE_MEMORY_BARRIER_RESOURCES => {
-            head::<RgfxComputeOpMemoryBarrierResources>(payload)
-                .and_then(|m| {
-                    run::<RgfxComputeOpMemoryBarrierResources, RgfxComputeResourceRef>(
-                        payload, m.count,
-                    )
-                })
+            run::<RgfxComputeOpMemoryBarrierResources>(payload)
                 .map(|r| each(found, resource_ids(&r)))
         }
         RGFX_OP_COMPUTE_UPDATE_FENCE => {
-            head::<RgfxComputeOpUpdateFence>(payload).map(|m| each(found, [m.fence_obj_id]))
+            head::<RgfxOpFence>(payload).map(|m| each(found, [m.fence_obj_id]))
         }
         RGFX_OP_COMPUTE_WAIT_FOR_FENCE => {
-            head::<RgfxComputeOpWaitForFence>(payload).map(|m| each(found, [m.fence_obj_id]))
+            head::<RgfxOpFence>(payload).map(|m| each(found, [m.fence_obj_id]))
         }
         RGFX_OP_COMPUTE_EXECUTE_COMMANDS_INDIRECT => {
             head::<RgfxComputeOpExecuteCommandsIndirect>(payload).map(|m| {
@@ -395,12 +144,6 @@ pub(super) fn names(tag: u16, payload: &[u8], found: &mut impl FnMut(u64) -> boo
             head::<RgfxComputeOpExecuteCommandsInBuffer>(payload)
                 .map(|m| each(found, [m.indirect_command_buffer_obj_id]))
         }
-        RGFX_OP_COMPUTE_ENCODE_START_IF => {
-            head::<RgfxComputeOpEncodeStartIf>(payload).map(|m| each(found, [m.buffer_obj_id]))
-        }
-        RGFX_OP_COMPUTE_ENCODE_START_WHILE => {
-            head::<RgfxComputeOpEncodeStartWhile>(payload).map(|m| each(found, [m.buffer_obj_id]))
-        }
         // The ops that name no object.
         RGFX_OP_COMPUTE_SET_BUFFER_OFFSET
         | RGFX_OP_COMPUTE_SET_BUFFER_OFFSET_ATTRIBUTE_STRIDE
@@ -409,16 +152,13 @@ pub(super) fn names(tag: u16, payload: &[u8], found: &mut impl FnMut(u64) -> boo
         | RGFX_OP_COMPUTE_SET_IMAGEBLOCK_WIDTH
         | RGFX_OP_COMPUTE_DISPATCH_THREADGROUPS
         | RGFX_OP_COMPUTE_DISPATCH_THREADS
-        | RGFX_OP_COMPUTE_MEMORY_BARRIER_SCOPE
-        | RGFX_OP_COMPUTE_ENCODE_START_ELSE
-        | RGFX_OP_COMPUTE_ENCODE_START_DO_WHILE
-        | RGFX_OP_COMPUTE_COMPRESSED_TEXTURE_REINTERPRETATION_FLUSH => Some(true),
+        | RGFX_OP_COMPUTE_MEMORY_BARRIER_SCOPE => Some(true),
         _ => return None,
     };
     Some(more.unwrap_or(false))
 }
 
-/// The objects resource records name, as [`resolve_resource`] resolves them: a nil kind names
+/// The objects resource records name, as [`resolve_resources`] resolves them: a nil kind names
 /// none.
 fn resource_ids(recs: &Tail<'_, RgfxComputeResourceRef>) -> impl Iterator<Item = u64> {
     recs.iter()
@@ -428,8 +168,8 @@ fn resource_ids(recs: &Tail<'_, RgfxComputeResourceRef>) -> impl Iterator<Item =
 
 /// Decodes one compute-encoder op: `tag` its op, `payload` its body (the bytes
 /// after the [`RgfxOpHeader`](reims_vgpu_graphics::ops::RgfxOpHeader)). `objs` resolves
-/// object references, `enc` is the open compute encoder, `marks` its slots that hold an object
-/// whose create the host refused, and `on` says how an encode's raise is taken. `Ok(true)` when
+/// object references, `enc` is the open compute encoder, and `marks` its slots that hold an object
+/// whose create the host refused. `Ok(true)` when
 /// the op was handled, `Ok(false)` for an unknown tag (the walk then faults); a platform raise
 /// propagates as `Err`.
 pub(crate) fn decode_op<P: Platform>(
@@ -438,11 +178,17 @@ pub(crate) fn decode_op<P: Platform>(
     objs: &GraphicsDecoder<P>,
     enc: &P::ComputeEncoder,
     marks: &Marks,
-    on: OnFault,
 ) -> RaiseResult<bool> {
+    // Sends the op's command: its refusal is the platform's to count, the ops after it run, and
+    // work dropped fails the command buffer ([`GraphicsDecoder::sent`]).
+    macro_rules! send {
+        ($command:expr) => {
+            objs.sent(enc.encode($command))
+        };
+    }
     match tag {
         RGFX_OP_COMPUTE_SET_COMPUTE_PIPELINE_STATE => {
-            let m: RgfxComputeOpSetComputePipelineState = body(tag, payload)?;
+            let m: RgfxOpSetPipelineState = body(tag, payload)?;
             let slot = Slot::state(Bound::Pipeline);
             let state = refused::bind!(marks, slot, objs.get_compute_pipeline(m.pipeline_obj_id));
             // A refused pipeline is not set: the encoder's dispatches are dropped until the next
@@ -451,111 +197,78 @@ pub(crate) fn decode_op<P: Platform>(
                 objs.pipeline_bound(0);
                 return Ok(true);
             }
-            enc.encode(on, ComputeCmd::SetComputePipelineState { state })?
-                .go_on();
+            send!(ComputeCmd::SetComputePipelineState { state });
             objs.pipeline_bound(m.pipeline_obj_id);
             objs.pipeline_set(false, m.pipeline_obj_id);
         }
         RGFX_OP_COMPUTE_SET_BUFFER_OFFSET => {
-            let m: RgfxComputeOpSetBufferOffset = body(tag, payload)?;
+            let m: RgfxOpSetBufferOffset = body(tag, payload)?;
             // The slot holds nil for a refused buffer ([`refused`]): nothing to offset.
             if marks.holds(Slot::new(Stage::Kernel, Bound::Buffer, m.index)) {
                 return Ok(true);
             }
-            enc.encode(
-                on,
-                ComputeCmd::SetBufferOffset {
-                    offset: m.offset,
-                    index: m.index,
-                },
-            )?
-            .go_on();
+            send!(ComputeCmd::SetBufferOffset {
+                offset: m.offset,
+                index: m.index,
+            });
         }
         RGFX_OP_COMPUTE_SET_BUFFER_OFFSET_ATTRIBUTE_STRIDE => {
-            let m: RgfxComputeOpSetBufferOffsetAttributeStride = body(tag, payload)?;
+            let m: RgfxOpSetBufferOffsetStride = body(tag, payload)?;
             // The slot holds nil for a refused buffer ([`refused`]): nothing to offset.
             if marks.holds(Slot::new(Stage::Kernel, Bound::Buffer, m.index)) {
                 return Ok(true);
             }
-            enc.encode(
-                on,
-                ComputeCmd::SetBufferOffsetAttributeStride {
-                    offset: m.offset,
-                    stride: m.stride,
-                    index: m.index,
-                },
-            )?
-            .go_on();
+            send!(ComputeCmd::SetBufferOffsetAttributeStride {
+                offset: m.offset,
+                stride: m.stride,
+                index: m.index,
+            });
         }
         RGFX_OP_COMPUTE_SET_BUFFERS => {
-            let m: RgfxComputeOpSetBuffers = body(tag, payload)?;
-            let recs: Tail<'_, RgfxComputeBufferBinding> = tail(
-                tag,
-                payload,
-                size_of::<RgfxComputeOpSetBuffers>(),
-                m.length as usize,
-            )?;
+            let (range, recs) = bound_run::<RgfxBufferBinding>(tag, payload)?;
             let mut buffers: Listed<Option<&P::Buffer>> = Listed::new(recs.len());
             bind_each(
                 &recs,
-                (marks, Bound::Buffer, m.location),
+                (marks, Stage::Kernel, Bound::Buffer, range.location),
                 &mut buffers,
-                |_, r| objs.get_buffer(r.buffer_obj_id),
+                |index, r| objs.slot_buffer((Stage::Kernel, index), r.buffer_obj_id),
             )?;
             let offsets = Listed::of(recs.len(), recs.iter().map(|r| r.offset));
-            enc.encode(
-                on,
-                ComputeCmd::SetBuffers {
-                    buffers: buffers.as_slice(),
-                    offsets: offsets.as_slice(),
-                    range: NsRange::new(m.location, m.length),
-                },
-            )?
-            .go_on();
+            send!(ComputeCmd::SetBuffers {
+                buffers: buffers.as_slice(),
+                offsets: offsets.as_slice(),
+                range,
+            });
         }
         RGFX_OP_COMPUTE_SET_BUFFERS_ATTRIBUTE_STRIDES => {
-            let m: RgfxComputeOpSetBuffersAttributeStrides = body(tag, payload)?;
-            let recs: Tail<'_, RgfxComputeBufferStrideBinding> = tail(
-                tag,
-                payload,
-                size_of::<RgfxComputeOpSetBuffersAttributeStrides>(),
-                m.length as usize,
-            )?;
+            let (range, recs) = bound_run::<RgfxBufferStrideBinding>(tag, payload)?;
             let mut buffers: Listed<Option<&P::Buffer>> = Listed::new(recs.len());
             bind_each(
                 &recs,
-                (marks, Bound::Buffer, m.location),
+                (marks, Stage::Kernel, Bound::Buffer, range.location),
                 &mut buffers,
-                |_, r| objs.get_buffer(r.buffer_obj_id),
+                |index, r| objs.slot_buffer((Stage::Kernel, index), r.buffer_obj_id),
             )?;
             let offsets = Listed::of(recs.len(), recs.iter().map(|r| r.offset));
             let strides = Listed::of(recs.len(), recs.iter().map(|r| r.stride));
-            enc.encode(
-                on,
-                ComputeCmd::SetBuffersAttributeStrides {
-                    buffers: buffers.as_slice(),
-                    offsets: offsets.as_slice(),
-                    strides: strides.as_slice(),
-                    range: NsRange::new(m.location, m.length),
-                },
-            )?
-            .go_on();
+            send!(ComputeCmd::SetBuffersAttributeStrides {
+                buffers: buffers.as_slice(),
+                offsets: offsets.as_slice(),
+                strides: strides.as_slice(),
+                range,
+            });
         }
         RGFX_OP_COMPUTE_SET_TEXTURE => {
-            let m: RgfxComputeOpSetTexture = body(tag, payload)?;
+            let m: RgfxOpSetTexture = body(tag, payload)?;
             let texture = refused::bind!(
                 marks,
                 Slot::new(Stage::Kernel, Bound::Texture, m.index),
                 objs.slot_texture((Stage::Kernel, m.index), m.texture_obj_id)
             );
-            enc.encode(
-                on,
-                ComputeCmd::SetTexture {
-                    texture,
-                    index: m.index,
-                },
-            )?
-            .go_on();
+            send!(ComputeCmd::SetTexture {
+                texture,
+                index: m.index,
+            });
         }
         RGFX_OP_COMPUTE_SET_VISIBLE_FUNCTION_TABLE => {
             let m: RgfxComputeOpSetVisibleFunctionTable = body(tag, payload)?;
@@ -564,100 +277,60 @@ pub(crate) fn decode_op<P: Platform>(
                 Slot::new(Stage::Kernel, Bound::Buffer, m.index),
                 objs.get_function_table(m.table_obj_id)
             );
-            enc.encode(
-                on,
-                ComputeCmd::SetVisibleFunctionTable {
-                    function_table,
-                    buffer_index: m.index,
-                },
-            )?
-            .go_on();
+            send!(ComputeCmd::SetVisibleFunctionTable {
+                function_table,
+                buffer_index: m.index,
+            });
         }
         RGFX_OP_COMPUTE_SET_VISIBLE_FUNCTION_TABLES => {
-            let m: RgfxComputeOpSetVisibleFunctionTables = body(tag, payload)?;
-            let recs: Tail<'_, RgfxComputeVisibleFunctionTableBinding> = tail(
-                tag,
-                payload,
-                size_of::<RgfxComputeOpSetVisibleFunctionTables>(),
-                m.length as usize,
-            )?;
+            let (range, recs) = bound_run::<RgfxComputeVisibleFunctionTableBinding>(tag, payload)?;
             let mut function_tables: Listed<Option<&P::VisibleFunctionTable>> =
                 Listed::new(recs.len());
             bind_each(
                 &recs,
-                (marks, Bound::Buffer, m.location),
+                (marks, Stage::Kernel, Bound::Buffer, range.location),
                 &mut function_tables,
                 |_, r| objs.get_function_table(r.table_obj_id),
             )?;
-            enc.encode(
-                on,
-                ComputeCmd::SetVisibleFunctionTables {
-                    function_tables: function_tables.as_slice(),
-                    range: NsRange::new(m.location, m.length),
-                },
-            )?
-            .go_on();
+            send!(ComputeCmd::SetVisibleFunctionTables {
+                function_tables: function_tables.as_slice(),
+                range,
+            });
         }
         RGFX_OP_COMPUTE_SET_TEXTURES => {
-            let m: RgfxComputeOpSetTextures = body(tag, payload)?;
-            let recs: Tail<'_, RgfxComputeTextureBinding> = tail(
-                tag,
-                payload,
-                size_of::<RgfxComputeOpSetTextures>(),
-                m.length as usize,
-            )?;
+            let (range, recs) = bound_run::<RgfxTextureBinding>(tag, payload)?;
             let mut textures: Listed<Option<&P::Texture>> = Listed::new(recs.len());
             bind_each(
                 &recs,
-                (marks, Bound::Texture, m.location),
+                (marks, Stage::Kernel, Bound::Texture, range.location),
                 &mut textures,
                 |index, r| objs.slot_texture((Stage::Kernel, index), r.texture_obj_id),
             )?;
-            enc.encode(
-                on,
-                ComputeCmd::SetTextures {
-                    textures: textures.as_slice(),
-                    range: NsRange::new(m.location, m.length),
-                },
-            )?
-            .go_on();
+            send!(ComputeCmd::SetTextures {
+                textures: textures.as_slice(),
+                range,
+            });
         }
         RGFX_OP_COMPUTE_SET_SAMPLER_STATES => {
-            let m: RgfxComputeOpSetSamplerStates = body(tag, payload)?;
-            let recs: Tail<'_, RgfxComputeSamplerBinding> = tail(
-                tag,
-                payload,
-                size_of::<RgfxComputeOpSetSamplerStates>(),
-                m.length as usize,
-            )?;
+            let (range, recs) = bound_run::<RgfxSamplerBinding>(tag, payload)?;
             let mut samplers: Listed<Option<&P::SamplerState>> = Listed::new(recs.len());
             bind_each(
                 &recs,
-                (marks, Bound::Sampler, m.location),
+                (marks, Stage::Kernel, Bound::Sampler, range.location),
                 &mut samplers,
                 |_, r| objs.get_sampler(r.sampler_obj_id),
             )?;
-            enc.encode(
-                on,
-                ComputeCmd::SetSamplerStates {
-                    samplers: samplers.as_slice(),
-                    range: NsRange::new(m.location, m.length),
-                },
-            )?
-            .go_on();
+            send!(ComputeCmd::SetSamplerStates {
+                samplers: samplers.as_slice(),
+                range,
+            });
         }
         RGFX_OP_COMPUTE_SET_SAMPLER_STATES_LOD_CLAMPS => {
-            let m: RgfxComputeOpSetSamplerStatesLodClamps = body(tag, payload)?;
-            let recs: Tail<'_, RgfxComputeSamplerLodBinding> = tail(
-                tag,
-                payload,
-                size_of::<RgfxComputeOpSetSamplerStatesLodClamps>(),
-                m.length as usize,
-            )?;
+            let (range, recs) = bound_run::<RgfxSamplerLodBinding>(tag, payload)?;
             let mut samplers: Listed<Option<&P::SamplerState>> = Listed::new(recs.len());
             bind_each(
                 &recs,
-                (marks, Bound::Sampler, m.location),
+                (marks, Stage::Kernel, Bound::Sampler, range.location),
                 &mut samplers,
                 |_, r| objs.get_sampler(r.sampler_obj_id),
             )?;
@@ -669,282 +342,157 @@ pub(crate) fn decode_op<P: Platform>(
                 recs.len(),
                 recs.iter().map(|r| f32::from_bits(r.lod_max_clamp_bits)),
             );
-            enc.encode(
-                on,
-                ComputeCmd::SetSamplerStatesLodClamps {
-                    samplers: samplers.as_slice(),
-                    lod_min_clamps: lod_min.as_slice(),
-                    lod_max_clamps: lod_max.as_slice(),
-                    range: NsRange::new(m.location, m.length),
-                },
-            )?
-            .go_on();
+            send!(ComputeCmd::SetSamplerStatesLodClamps {
+                samplers: samplers.as_slice(),
+                lod_min_clamps: lod_min.as_slice(),
+                lod_max_clamps: lod_max.as_slice(),
+                range,
+            });
         }
         RGFX_OP_COMPUTE_SET_THREADGROUP_MEMORY_LENGTH => {
-            let m: RgfxComputeOpSetThreadgroupMemoryLength = body(tag, payload)?;
-            enc.encode(
-                on,
-                ComputeCmd::SetThreadgroupMemoryLength {
-                    length: m.length,
-                    index: m.index,
-                },
-            )?
-            .go_on();
+            let m: RgfxOpSetThreadgroupLength = body(tag, payload)?;
+            send!(ComputeCmd::SetThreadgroupMemoryLength {
+                length: m.length,
+                index: m.index,
+            });
         }
         RGFX_OP_COMPUTE_SET_STAGE_IN_REGION => {
             let m: RgfxComputeOpSetStageInRegion = body(tag, payload)?;
-            enc.encode(
-                on,
-                ComputeCmd::SetStageInRegion {
-                    region: MtlRegion::new(
-                        MtlOrigin::new(m.origin_x, m.origin_y, m.origin_z),
-                        MtlSize::new(m.width, m.height, m.depth),
-                    ),
-                },
-            )?
-            .go_on();
+            send!(ComputeCmd::SetStageInRegion {
+                region: MtlRegion::new(
+                    MtlOrigin::new(m.origin_x, m.origin_y, m.origin_z),
+                    MtlSize::new(m.width, m.height, m.depth),
+                ),
+            });
         }
         RGFX_OP_COMPUTE_SET_STAGE_IN_REGION_INDIRECT => {
             let m: RgfxComputeOpSetStageInRegionIndirect = body(tag, payload)?;
             // The indirect buffer must name an object (nil faults the stream).
             let indirect_buffer = objs.require_buffer(m.indirect_buffer_obj_id)?;
-            enc.encode(
-                on,
-                ComputeCmd::SetStageInRegionIndirect {
-                    indirect_buffer,
-                    indirect_buffer_offset: m.indirect_buffer_offset,
-                },
-            )?
-            .go_on();
+            send!(ComputeCmd::SetStageInRegionIndirect {
+                indirect_buffer,
+                indirect_buffer_offset: m.indirect_buffer_offset,
+            });
         }
         RGFX_OP_COMPUTE_SET_IMAGEBLOCK_WIDTH => {
             let m: RgfxComputeOpSetImageblockWidth = body(tag, payload)?;
-            enc.encode(
-                on,
-                ComputeCmd::SetImageblockWidth {
-                    width: m.width,
-                    height: m.height,
-                },
-            )?
-            .go_on();
+            send!(ComputeCmd::SetImageblockWidth {
+                width: m.width,
+                height: m.height,
+            });
         }
         RGFX_OP_COMPUTE_DISPATCH_THREADGROUPS => {
             let m: RgfxComputeOpDispatchThreadgroups = body(tag, payload)?;
-            enc.encode(
-                on,
-                ComputeCmd::DispatchThreadgroups {
-                    threadgroups_per_grid: MtlSize::new(
-                        m.threadgroups_width,
-                        m.threadgroups_height,
-                        m.threadgroups_depth,
-                    ),
-                    threads_per_threadgroup: MtlSize::new(
-                        m.threads_width,
-                        m.threads_height,
-                        m.threads_depth,
-                    ),
-                },
-            )?
-            .go_on();
+            send!(ComputeCmd::DispatchThreadgroups {
+                threadgroups_per_grid: MtlSize::new(
+                    m.threadgroups_width,
+                    m.threadgroups_height,
+                    m.threadgroups_depth,
+                ),
+                threads_per_threadgroup: MtlSize::new(
+                    m.threads_width,
+                    m.threads_height,
+                    m.threads_depth,
+                ),
+            });
         }
         RGFX_OP_COMPUTE_DISPATCH_THREADGROUPS_INDIRECT => {
             let m: RgfxComputeOpDispatchThreadgroupsIndirect = body(tag, payload)?;
             let indirect_buffer = objs.get_buffer(m.indirect_buffer_obj_id)?;
-            enc.encode(
-                on,
-                ComputeCmd::DispatchThreadgroupsIndirect {
-                    indirect_buffer,
-                    indirect_buffer_offset: m.indirect_buffer_offset,
-                    threads_per_threadgroup: MtlSize::new(
-                        m.threads_width,
-                        m.threads_height,
-                        m.threads_depth,
-                    ),
-                },
-            )?
-            .go_on();
+            send!(ComputeCmd::DispatchThreadgroupsIndirect {
+                indirect_buffer,
+                indirect_buffer_offset: m.indirect_buffer_offset,
+                threads_per_threadgroup: MtlSize::new(
+                    m.threads_width,
+                    m.threads_height,
+                    m.threads_depth,
+                ),
+            });
         }
         RGFX_OP_COMPUTE_DISPATCH_THREADS => {
             let m: RgfxComputeOpDispatchThreads = body(tag, payload)?;
-            enc.encode(
-                on,
-                ComputeCmd::DispatchThreads {
-                    threads_per_grid: MtlSize::new(m.grid_width, m.grid_height, m.grid_depth),
-                    threads_per_threadgroup: MtlSize::new(
-                        m.threads_width,
-                        m.threads_height,
-                        m.threads_depth,
-                    ),
-                },
-            )?
-            .go_on();
-        }
-        RGFX_OP_COMPUTE_DISPATCH_THREADS_INDIRECT => {
-            let m: RgfxComputeOpDispatchThreadsIndirect = body(tag, payload)?;
-            let indirect_buffer = objs.get_buffer(m.indirect_buffer_obj_id)?;
-            enc.encode(
-                on,
-                ComputeCmd::DispatchThreadsIndirect {
-                    indirect_buffer,
-                    indirect_buffer_offset: m.indirect_buffer_offset,
-                },
-            )?
-            .go_on();
+            send!(ComputeCmd::DispatchThreads {
+                threads_per_grid: MtlSize::new(m.grid_width, m.grid_height, m.grid_depth),
+                threads_per_threadgroup: MtlSize::new(
+                    m.threads_width,
+                    m.threads_height,
+                    m.threads_depth,
+                ),
+            });
         }
         RGFX_OP_COMPUTE_USE_RESOURCES => {
-            let m: RgfxComputeOpUseResources = body(tag, payload)?;
-            let recs: Tail<'_, RgfxComputeResourceRef> = tail(
-                tag,
-                payload,
-                size_of::<RgfxComputeOpUseResources>(),
-                m.count as usize,
+            let (m, recs) = body_and_tail::<RgfxComputeOpUseResources>(tag, payload)?;
+            let mut resources = Listed::new(recs.len());
+            resolve_resources(
+                objs,
+                recs.iter().map(|r| (r.kind, r.obj_id)),
+                &mut resources,
             )?;
-            let resources = resolve_resources(objs, &recs)?;
-            enc.encode(
-                on,
-                ComputeCmd::UseResources {
-                    resources: resources.as_slice(),
-                    usage: m.usage,
-                },
-            )?
-            .go_on();
+            send!(ComputeCmd::UseResources {
+                resources: resources.as_slice(),
+                usage: m.usage,
+            });
         }
         RGFX_OP_COMPUTE_USE_HEAPS => {
-            let m: RgfxComputeOpUseHeaps = body(tag, payload)?;
-            let recs: Tail<'_, RgfxComputeHeapBinding> = tail(
-                tag,
-                payload,
-                size_of::<RgfxComputeOpUseHeaps>(),
-                m.count as usize,
-            )?;
+            let (_, recs) = body_and_tail::<RgfxOpUseHeaps>(tag, payload)?;
             let mut heaps = Listed::new(recs.len());
             for r in recs.iter() {
                 heaps.push(refused::or_nil(objs.get_heap(r.heap_obj_id))?);
             }
-            enc.encode(
-                on,
-                ComputeCmd::UseHeaps {
-                    heaps: heaps.as_slice(),
-                },
-            )?
-            .go_on();
+            send!(ComputeCmd::UseHeaps {
+                heaps: heaps.as_slice(),
+            });
         }
         RGFX_OP_COMPUTE_MEMORY_BARRIER_RESOURCES => {
-            let m: RgfxComputeOpMemoryBarrierResources = body(tag, payload)?;
-            let recs: Tail<'_, RgfxComputeResourceRef> = tail(
-                tag,
-                payload,
-                size_of::<RgfxComputeOpMemoryBarrierResources>(),
-                m.count as usize,
+            let (_, recs) = body_and_tail::<RgfxComputeOpMemoryBarrierResources>(tag, payload)?;
+            let mut resources = Listed::new(recs.len());
+            resolve_resources(
+                objs,
+                recs.iter().map(|r| (r.kind, r.obj_id)),
+                &mut resources,
             )?;
-            let resources = resolve_resources(objs, &recs)?;
-            enc.encode(
-                on,
-                ComputeCmd::MemoryBarrierWithResources {
-                    resources: resources.as_slice(),
-                },
-            )?
-            .go_on();
+            send!(ComputeCmd::MemoryBarrierWithResources {
+                resources: resources.as_slice(),
+            });
         }
         RGFX_OP_COMPUTE_MEMORY_BARRIER_SCOPE => {
             let m: RgfxComputeOpMemoryBarrierScope = body(tag, payload)?;
-            enc.encode(on, ComputeCmd::MemoryBarrierWithScope { scope: m.scope })?
-                .go_on();
+            send!(ComputeCmd::MemoryBarrierWithScope { scope: m.scope });
         }
         RGFX_OP_COMPUTE_UPDATE_FENCE => {
-            let m: RgfxComputeOpUpdateFence = body(tag, payload)?;
+            let m: RgfxOpFence = body(tag, payload)?;
             // The fence must name an object (nil faults the stream).
             let fence = objs.require_fence(m.fence_obj_id)?;
-            enc.encode(on, ComputeCmd::UpdateFence { fence })?.go_on();
+            send!(ComputeCmd::UpdateFence { fence });
         }
         RGFX_OP_COMPUTE_WAIT_FOR_FENCE => {
-            let m: RgfxComputeOpWaitForFence = body(tag, payload)?;
+            let m: RgfxOpFence = body(tag, payload)?;
             // The fence must name an object (nil faults the stream).
             let fence = objs.require_fence(m.fence_obj_id)?;
-            enc.encode(on, ComputeCmd::WaitForFence { fence })?.go_on();
+            send!(ComputeCmd::WaitForFence { fence });
         }
         RGFX_OP_COMPUTE_EXECUTE_COMMANDS_INDIRECT => {
             let m: RgfxComputeOpExecuteCommandsIndirect = body(tag, payload)?;
             // Both the ICB and the range buffer must name an object.
             let icb = objs.require_indirect_command_buffer(m.indirect_commandbuffer_obj_id)?;
             let range_buffer = objs.require_buffer(m.indirect_range_buffer_obj_id)?;
-            enc.encode(
-                on,
-                ComputeCmd::ExecuteCommandsIndirect {
-                    indirect_commandbuffer: icb,
-                    indirect_range_buffer: range_buffer,
-                    indirect_buffer_offset: m.indirect_buffer_offset,
-                },
-            )?
-            .go_on();
+            objs.slots_inherited();
+            send!(ComputeCmd::ExecuteCommandsIndirect {
+                indirect_commandbuffer: icb,
+                indirect_range_buffer: range_buffer,
+                indirect_buffer_offset: m.indirect_buffer_offset,
+            });
         }
         RGFX_OP_COMPUTE_EXECUTE_COMMANDS_IN_BUFFER => {
             let m: RgfxComputeOpExecuteCommandsInBuffer = body(tag, payload)?;
             // The ICB must name an object.
             let icb = objs.require_indirect_command_buffer(m.indirect_command_buffer_obj_id)?;
             objs.note_icb_execute(m.indirect_command_buffer_obj_id, m.location, m.length);
-            enc.encode(
-                on,
-                ComputeCmd::ExecuteCommandsInBuffer {
-                    indirect_command_buffer: icb,
-                    execution_range: NsRange::new(m.location, m.length),
-                },
-            )?
-            .go_on();
-        }
-        RGFX_OP_COMPUTE_ENCODE_START_IF => {
-            let m: RgfxComputeOpEncodeStartIf = body(tag, payload)?;
-            // A refused buffer's start would leave its else and its end unpaired: the encoder's
-            // later ops are dropped ([`refused`]).
-            let buffer = match objs.get_buffer(m.buffer_obj_id) {
-                Err(raise) if refused::is_refused(&raise) => {
-                    marks.skip_rest();
-                    return Ok(true);
-                }
-                buffer => buffer?,
-            };
-            enc.encode(
-                on,
-                ComputeCmd::EncodeStartIf {
-                    buffer,
-                    offset: m.offset,
-                    comparison: m.comparison,
-                    reference_value: m.reference_value,
-                },
-            )?
-            .go_on();
-        }
-        RGFX_OP_COMPUTE_ENCODE_START_WHILE => {
-            let m: RgfxComputeOpEncodeStartWhile = body(tag, payload)?;
-            // A refused buffer's start would leave its else and its end unpaired: the encoder's
-            // later ops are dropped ([`refused`]).
-            let buffer = match objs.get_buffer(m.buffer_obj_id) {
-                Err(raise) if refused::is_refused(&raise) => {
-                    marks.skip_rest();
-                    return Ok(true);
-                }
-                buffer => buffer?,
-            };
-            enc.encode(
-                on,
-                ComputeCmd::EncodeStartWhile {
-                    buffer,
-                    offset: m.offset,
-                    comparison: m.comparison,
-                    reference_value: m.reference_value,
-                },
-            )?
-            .go_on();
-        }
-        RGFX_OP_COMPUTE_ENCODE_START_ELSE => {
-            enc.encode(on, ComputeCmd::EncodeStartElse)?.go_on();
-        }
-        RGFX_OP_COMPUTE_ENCODE_START_DO_WHILE => {
-            enc.encode(on, ComputeCmd::EncodeStartDoWhile)?.go_on();
-        }
-        RGFX_OP_COMPUTE_COMPRESSED_TEXTURE_REINTERPRETATION_FLUSH => {
-            enc.encode(on, ComputeCmd::CompressedTextureReinterpretationFlush)?
-                .go_on();
+            objs.slots_inherited();
+            send!(ComputeCmd::ExecuteCommandsInBuffer {
+                indirect_command_buffer: icb,
+                execution_range: NsRange::new(m.location, m.length),
+            });
         }
         _ => return Ok(false),
     }
@@ -955,6 +503,9 @@ pub(crate) fn decode_op<P: Platform>(
 mod tests {
     use std::sync::Arc;
 
+    use reims_vgpu_graphics::ops::compute::{
+        RGFX_RESOURCE_KIND_BUFFER, RGFX_RESOURCE_KIND_TEXTURE, RgfxOpBindRange,
+    };
     use reims_vgpu_graphics::wire::{
         RGFX_CMD_BUFFER_CREATE, RGFX_CMD_FENCE_CREATE, RGFX_CMD_QUEUE_CREATE,
         RGFX_CMD_TEXTURE_CREATE, RgfxBufferCreate, RgfxMsgHeader, RgfxObjectCreate,
@@ -964,11 +515,12 @@ mod tests {
     use reims_vgpu_vulkan::core::platform::command::{CommandBuffer, CommandQueue};
     use reims_vgpu_vulkan::core::platform::device::GpuDevice;
     use reims_vgpu_vulkan::core::platform::values::ComputePassDesc;
-    use reims_vgpu_vulkan::core::raise::OnFault;
     use reims_vgpu_vulkan::core::testkit::FakePlatform;
     use reims_vgpu_vulkan::core::testkit::calllog::Arg;
     use zerocopy::IntoBytes;
 
+    use super::super::body_of;
+    use super::super::op_body::ON_STACK;
     use super::*;
 
     /// A decoder with a queue (1), two buffers (2, 3), a texture (4) and a fence (5)
@@ -986,11 +538,7 @@ mod tests {
         );
 
         let queue = RgfxQueueCreate {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_QUEUE_CREATE,
-                size: size_of::<RgfxQueueCreate>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(RGFX_CMD_QUEUE_CREATE, size_of::<RgfxQueueCreate>(), 0),
             obj_id: 1,
             ..RgfxQueueCreate::default()
         };
@@ -998,11 +546,7 @@ mod tests {
 
         for id in [2, 3] {
             let b = RgfxBufferCreate {
-                header: RgfxMsgHeader {
-                    r#type: RGFX_CMD_BUFFER_CREATE,
-                    size: size_of::<RgfxBufferCreate>() as u32,
-                    seqno: 0,
-                },
+                header: RgfxMsgHeader::of(RGFX_CMD_BUFFER_CREATE, size_of::<RgfxBufferCreate>(), 0),
                 obj_id: id,
                 length: 65536,
                 ..RgfxBufferCreate::default()
@@ -1012,11 +556,7 @@ mod tests {
 
         dec.hold_resource_ids(0, 0);
         let t = RgfxTextureCreate {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_TEXTURE_CREATE,
-                size: size_of::<RgfxTextureCreate>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(RGFX_CMD_TEXTURE_CREATE, size_of::<RgfxTextureCreate>(), 0),
             obj_id: 4,
             desc: RgfxTextureDescriptor {
                 pixel_format: 80,
@@ -1036,24 +576,16 @@ mod tests {
         assert_eq!(dec.decode(&device, t.as_bytes()).unwrap(), Ok(()));
 
         let fence = RgfxObjectCreate {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_FENCE_CREATE,
-                size: size_of::<RgfxObjectCreate>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(RGFX_CMD_FENCE_CREATE, size_of::<RgfxObjectCreate>(), 0),
             obj_id: 5,
         };
         assert_eq!(dec.decode(&device, fence.as_bytes()).unwrap(), Ok(()));
 
         // An open compute encoder on a fresh command buffer from the queue.
         let queue_handle = p.device().new_command_queue().unwrap();
-        let cb = queue_handle
-            .command_buffer(OnFault::Return)
-            .unwrap()
-            .unwrap();
+        let cb = queue_handle.command_buffer().unwrap();
         let enc = cb
             .compute_encoder_for_pass(&ComputePassDesc::default())
-            .unwrap()
             .unwrap();
         (p, dec, enc)
     }
@@ -1065,7 +597,7 @@ mod tests {
         tag: u16,
         body: &[u8],
     ) {
-        assert!(decode_op(tag, body, dec, enc, &Marks::default(), OnFault::Return).unwrap());
+        assert!(decode_op(tag, body, dec, enc, &Marks::default()).unwrap());
     }
 
     /// Each scalar compute op drives its selector with its arguments.
@@ -1078,7 +610,7 @@ mod tests {
             &dec,
             &enc,
             RGFX_OP_COMPUTE_SET_BUFFER_OFFSET,
-            RgfxComputeOpSetBufferOffset {
+            RgfxOpSetBufferOffset {
                 offset: 128,
                 index: 2,
             }
@@ -1118,7 +650,6 @@ mod tests {
             RGFX_OP_COMPUTE_MEMORY_BARRIER_SCOPE,
             RgfxComputeOpMemoryBarrierScope { scope: 3 }.as_bytes(),
         );
-        drive(&dec, &enc, RGFX_OP_COMPUTE_ENCODE_START_ELSE, &[]);
 
         let sels: Vec<&str> = p.call_log().sels_since(mark);
         assert_eq!(
@@ -1128,7 +659,6 @@ mod tests {
                 "dispatchThreadgroups:threadsPerThreadgroup:",
                 "setStageInRegion:",
                 "memoryBarrierWithScope:",
-                "encodeStartElse",
             ]
         );
 
@@ -1155,7 +685,7 @@ mod tests {
             &dec,
             &enc,
             RGFX_OP_COMPUTE_SET_TEXTURE,
-            RgfxComputeOpSetTexture {
+            RgfxOpSetTexture {
                 texture_obj_id: 4,
                 index: 1,
             }
@@ -1176,7 +706,7 @@ mod tests {
             &dec,
             &enc,
             RGFX_OP_COMPUTE_UPDATE_FENCE,
-            RgfxComputeOpUpdateFence { fence_obj_id: 5 }.as_bytes(),
+            RgfxOpFence { fence_obj_id: 5 }.as_bytes(),
         );
         let want = Arg::Obj(Some(dec.require_fence(5).unwrap().id()));
         assert_eq!(p.call_log().calls_to("updateFence:")[0].args, vec![want]);
@@ -1187,15 +717,13 @@ mod tests {
     #[test]
     fn set_buffers_decodes_its_tail() {
         let (p, dec, enc) = setup();
-        let mut msg = RgfxComputeOpSetBuffers {
+        let mut msg = body_of(&RgfxOpBindRange {
             location: 3,
             length: 3,
-        }
-        .as_bytes()
-        .to_vec();
+        });
         for (buffer_obj_id, offset) in [(2u64, 0u64), (0, 0), (3, 512)] {
             msg.extend_from_slice(
-                RgfxComputeBufferBinding {
+                RgfxBufferBinding {
                     buffer_obj_id,
                     offset,
                 }
@@ -1224,15 +752,13 @@ mod tests {
     fn a_long_set_buffers_sends_every_binding() {
         let (p, dec, enc) = setup();
         let n = ON_STACK as u64 + 3;
-        let mut msg = RgfxComputeOpSetBuffers {
+        let mut msg = body_of(&RgfxOpBindRange {
             location: 1,
             length: n,
-        }
-        .as_bytes()
-        .to_vec();
+        });
         for i in 0..n {
             msg.extend_from_slice(
-                RgfxComputeBufferBinding {
+                RgfxBufferBinding {
                     buffer_obj_id: [2, 0, 3][i as usize % 3],
                     offset: i * 16,
                 }
@@ -1256,36 +782,17 @@ mod tests {
         );
     }
 
-    /// A list of the decoder's keeps its entries in order on the stack and past it.
-    #[test]
-    fn a_listed_keeps_its_entries_in_order() {
-        for count in [0, 1, ON_STACK, ON_STACK + 1, 3 * ON_STACK] {
-            let list = Listed::of(count, 0..count as u64);
-            let want: Vec<u64> = (0..count as u64).collect();
-            assert_eq!(list.as_slice(), want.as_slice());
-        }
-        // More entries than it was made for move it off the stack.
-        let mut list = Listed::new(1);
-        for i in 0..ON_STACK as u64 + 2 {
-            list.push(i);
-        }
-        let want: Vec<u64> = (0..ON_STACK as u64 + 2).collect();
-        assert_eq!(list.as_slice(), want.as_slice());
-    }
-
     /// `setSamplerStates:lodMinClamps:lodMaxClamps:withRange:` carries the LOD clamps
     /// as f32 from their bits.
     #[test]
     fn sampler_lod_clamps_decode() {
         let (p, dec, enc) = setup();
-        let mut msg = RgfxComputeOpSetSamplerStatesLodClamps {
+        let mut msg = body_of(&RgfxOpBindRange {
             location: 0,
             length: 1,
-        }
-        .as_bytes()
-        .to_vec();
+        });
         msg.extend_from_slice(
-            RgfxComputeSamplerLodBinding {
+            RgfxSamplerLodBinding {
                 sampler_obj_id: 0, // nil sampler
                 lod_min_clamp_bits: 0.5f32.to_bits(),
                 lod_max_clamp_bits: 7.0f32.to_bits(),
@@ -1318,9 +825,7 @@ mod tests {
     #[test]
     fn use_resources_decodes_mixed_kinds() {
         let (p, dec, enc) = setup();
-        let mut msg = RgfxComputeOpUseResources { count: 3, usage: 1 }
-            .as_bytes()
-            .to_vec();
+        let mut msg = body_of(&RgfxComputeOpUseResources { count: 3, usage: 1 });
         for (kind, obj_id) in [
             (RGFX_RESOURCE_KIND_BUFFER, 2u64),
             (RGFX_RESOURCE_KIND_NONE, 0),
@@ -1346,6 +851,43 @@ mod tests {
         );
     }
 
+    /// A resource record with a kind and an id of 0, as the bundle names a resource none of its
+    /// own, is a nil entry of `useResources:` and of `memoryBarrierWithResources:`, as it is of
+    /// the render encoder's `useResources:`, and the entries beside it are sent.
+    #[test]
+    fn a_resource_of_a_kind_and_no_id_is_nil() {
+        let (p, dec, enc) = setup();
+        let mut records = Vec::new();
+        for (kind, obj_id) in [
+            (RGFX_RESOURCE_KIND_BUFFER, 0u64),
+            (RGFX_RESOURCE_KIND_BUFFER, 2),
+            (RGFX_RESOURCE_KIND_TEXTURE, 0),
+        ] {
+            let r = RgfxComputeResourceRef {
+                kind,
+                reserved_04: 0,
+                obj_id,
+            };
+            records.extend_from_slice(r.as_bytes());
+        }
+        let b2 = dec.require_buffer(2).unwrap().id();
+        let want = Arg::Objs(vec![None, Some(b2), None]);
+
+        let head = RgfxComputeOpUseResources { count: 3, usage: 1 };
+        let op = [head.as_bytes(), &records].concat();
+        drive(&dec, &enc, RGFX_OP_COMPUTE_USE_RESOURCES, &op);
+        let calls = p.call_log().calls_to("useResources:count:usage:");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].args[0], want);
+
+        let head = RgfxComputeOpMemoryBarrierResources { count: 3 };
+        let op = [head.as_bytes(), &records].concat();
+        drive(&dec, &enc, RGFX_OP_COMPUTE_MEMORY_BARRIER_RESOURCES, &op);
+        let calls = p.call_log().calls_to("memoryBarrierWithResources:count:");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].args[0], want);
+    }
+
     /// A body too short for its op faults the exec.
     #[test]
     fn a_short_body_faults() {
@@ -1356,7 +898,6 @@ mod tests {
             &dec,
             &enc,
             &Marks::default(),
-            OnFault::Return,
         );
         assert!(r.is_err());
     }
@@ -1366,19 +907,16 @@ mod tests {
     fn a_short_tail_faults() {
         let (_p, dec, enc) = setup();
         // Claims three bindings but carries none.
-        let msg = RgfxComputeOpSetBuffers {
+        let msg = body_of(&RgfxOpBindRange {
             location: 0,
             length: 3,
-        }
-        .as_bytes()
-        .to_vec();
+        });
         let r = decode_op(
             RGFX_OP_COMPUTE_SET_BUFFERS,
             &msg,
             &dec,
             &enc,
             &Marks::default(),
-            OnFault::Return,
         );
         assert!(r.is_err());
     }
@@ -1391,11 +929,10 @@ mod tests {
         // A fence the host never made.
         let r = decode_op(
             RGFX_OP_COMPUTE_UPDATE_FENCE,
-            RgfxComputeOpUpdateFence { fence_obj_id: 999 }.as_bytes(),
+            RgfxOpFence { fence_obj_id: 999 }.as_bytes(),
             &dec,
             &enc,
             &Marks::default(),
-            OnFault::Return,
         );
         assert!(r.is_err());
         // A nil required indirect buffer for the stage-in region.
@@ -1409,7 +946,6 @@ mod tests {
             &dec,
             &enc,
             &Marks::default(),
-            OnFault::Return,
         );
         assert!(r.is_err());
     }
@@ -1418,9 +954,7 @@ mod tests {
     #[test]
     fn an_unknown_resource_kind_faults() {
         let (_p, dec, enc) = setup();
-        let mut msg = RgfxComputeOpUseResources { count: 1, usage: 0 }
-            .as_bytes()
-            .to_vec();
+        let mut msg = body_of(&RgfxComputeOpUseResources { count: 1, usage: 0 });
         msg.extend_from_slice(
             RgfxComputeResourceRef {
                 kind: 99,
@@ -1435,7 +969,6 @@ mod tests {
             &dec,
             &enc,
             &Marks::default(),
-            OnFault::Return,
         );
         assert!(r.is_err());
     }
@@ -1444,17 +977,7 @@ mod tests {
     #[test]
     fn an_unknown_tag_is_unhandled() {
         let (_p, dec, enc) = setup();
-        assert!(
-            !decode_op(
-                0x2fff,
-                &[0u8; 8],
-                &dec,
-                &enc,
-                &Marks::default(),
-                OnFault::Return
-            )
-            .unwrap()
-        );
+        assert!(!decode_op(0x2fff, &[0u8; 8], &dec, &enc, &Marks::default()).unwrap());
     }
 
     /// Every array-tailed op decodes an empty tail (count 0) without a record.
@@ -1466,7 +989,7 @@ mod tests {
             &dec,
             &enc,
             RGFX_OP_COMPUTE_USE_HEAPS,
-            RgfxComputeOpUseHeaps { count: 0 }.as_bytes(),
+            RgfxOpUseHeaps { count: 0 }.as_bytes(),
         );
         drive(
             &dec,
@@ -1478,7 +1001,7 @@ mod tests {
             &dec,
             &enc,
             RGFX_OP_COMPUTE_SET_TEXTURES,
-            RgfxComputeOpSetTextures {
+            RgfxOpBindRange {
                 location: 0,
                 length: 0,
             }
@@ -1506,14 +1029,14 @@ mod tests {
         let mut decoded = 0;
         for tag in first..=first | 0xfff {
             let decodes = !matches!(
-                decode_op(tag, &zeros, &dec, &enc, &Marks::default(), OnFault::Return),
+                decode_op(tag, &zeros, &dec, &enc, &Marks::default()),
                 Ok(false)
             );
             let read = names(tag, &zeros, &mut |_| true);
             assert_eq!(decodes, read.is_some(), "compute op {tag:#06x}");
             decoded += usize::from(decodes);
         }
-        assert!(decoded >= 32, "the compute ops 0x2000 to 0x201f decode");
+        assert!(decoded >= 26, "the compute ops decode: {decoded}");
     }
 
     /// [`names`] reads each id an op names, in its order, nil and a nil resource kind left out;
@@ -1529,9 +1052,7 @@ mod tests {
             });
             (more, ids)
         };
-        let mut uses = RgfxComputeOpUseResources { count: 3, usage: 1 }
-            .as_bytes()
-            .to_vec();
+        let mut uses = body_of(&RgfxComputeOpUseResources { count: 3, usage: 1 });
         for (kind, obj_id) in [
             (RGFX_RESOURCE_KIND_BUFFER, 21),
             (RGFX_RESOURCE_KIND_NONE, 99),
@@ -1548,14 +1069,12 @@ mod tests {
             read(RGFX_OP_COMPUTE_USE_RESOURCES, &uses),
             (Some(true), vec![21, 22])
         );
-        let mut binds = RgfxComputeOpSetBuffers {
+        let mut binds = body_of(&RgfxOpBindRange {
             location: 0,
             length: 3,
-        }
-        .as_bytes()
-        .to_vec();
+        });
         for buffer_obj_id in [11, 0, 12] {
-            let b = RgfxComputeBufferBinding {
+            let b = RgfxBufferBinding {
                 buffer_obj_id,
                 offset: 256,
             };

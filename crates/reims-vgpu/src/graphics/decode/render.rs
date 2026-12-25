@@ -14,299 +14,261 @@
 //! This covers the whole `RenderCommand` set: the state setters, every draw,
 //! indexed draw, patch draw and indirect draw, the per-tile dispatches, the
 //! `useResource(s)`/`useHeap(s)` binds, the memory barrier, fence update and wait,
-//! `executeCommands`, the colour/depth/stencil store actions and resolve textures,
-//! tessellation, the viewport and scissor arrays, amplification and visibility. One
+//! `executeCommands`, the colour/depth/stencil store actions, tessellation, the
+//! viewport and scissor arrays, amplification and visibility. One
 //! command — `endEncoding` — has no op here: it is the framing `ENCODER_END`, which
 //! the command-buffer walk ([`super::cmdbuf`]) sends when it drops the encoder.
 //!
 //! The array-tailed binds (`setVertexBuffers:`, `useResources:`, `setViewports:`, …)
-//! read a fixed head then the trailing element array ([`tail`]), resolve each
+//! read a fixed head then the trailing element array ([`body_and_tail`]), resolve each
 //! element's reference, and pass the encode a local slice ([`Listed`]) of the decoder's
 //! handles, borrowed for the op.
 
 use std::cell::Cell;
-use std::marker::PhantomData;
 
 // The render-op tags and body structs (`Rgfx*`): the whole render group, so a glob.
 use reims_vgpu_graphics::ops::render::*;
 use reims_vgpu_vulkan::core::platform::Platform;
-use reims_vgpu_vulkan::core::platform::blit::ResourceRef;
-use reims_vgpu_vulkan::core::platform::render::{RenderCmd, RenderEncoder};
-use reims_vgpu_vulkan::core::platform::types::{
-    MtlOrigin, MtlRegion, MtlScissorRect, MtlSize, MtlViewport, NsRange,
-    VertexAmplificationViewMapping,
+use reims_vgpu_vulkan::core::platform::render::{
+    Draw, Instances, RenderCmd, RenderEncoder, RenderStage, Vertices,
 };
-use reims_vgpu_vulkan::core::raise::{OnFault, Raise, RaiseResult};
-use zerocopy::{FromBytes, Immutable};
+use reims_vgpu_vulkan::core::platform::types::{
+    MtlScissorRect, MtlSize, MtlViewport, NsRange, VertexAmplificationViewMapping,
+};
+use reims_vgpu_vulkan::core::raise::RaiseResult;
 
+use super::op_body::{
+    Listed, Tail, Tailed, bind_each, body, body_and_tail, bound, bound_run, each, head,
+    resolve_resources, run, tailed,
+};
 use super::refused::{self, Bound, Marks, Slot, Stage};
 use super::{GraphicsDecoder, op_fault};
 
-/// Reads op body `T` from `payload`, or an exec fault when it is too short.
-#[inline]
-fn body<T: FromBytes>(tag: u16, payload: &[u8]) -> RaiseResult<T> {
-    match T::read_from_prefix(payload) {
-        Ok((t, _)) => Ok(t),
-        Err(_) => Err(short_body(tag)),
+/// The stage the bind op `tag` names: each kind of bind has a tag for each stage, and the five
+/// tags of a kind one body. The vertex stage's are the tags not listed.
+fn stage_of(tag: u16) -> RenderStage {
+    match tag {
+        RGFX_OP_RENDER_SET_FRAGMENT_BUFFER_OFFSET
+        | RGFX_OP_RENDER_SET_FRAGMENT_BUFFERS
+        | RGFX_OP_RENDER_SET_FRAGMENT_TEXTURES
+        | RGFX_OP_RENDER_SET_FRAGMENT_SAMPLER_STATES
+        | RGFX_OP_RENDER_SET_FRAGMENT_SAMPLER_STATES_LOD_CLAMPS => RenderStage::Fragment,
+        RGFX_OP_RENDER_SET_TILE_BUFFER_OFFSET
+        | RGFX_OP_RENDER_SET_TILE_BUFFERS
+        | RGFX_OP_RENDER_SET_TILE_TEXTURES
+        | RGFX_OP_RENDER_SET_TILE_SAMPLER_STATES
+        | RGFX_OP_RENDER_SET_TILE_SAMPLER_STATES_LOD_CLAMPS => RenderStage::Tile,
+        RGFX_OP_RENDER_SET_OBJECT_BUFFER_OFFSET
+        | RGFX_OP_RENDER_SET_OBJECT_BUFFERS
+        | RGFX_OP_RENDER_SET_OBJECT_TEXTURES
+        | RGFX_OP_RENDER_SET_OBJECT_SAMPLER_STATES
+        | RGFX_OP_RENDER_SET_OBJECT_SAMPLER_STATES_LOD_CLAMPS => RenderStage::Object,
+        RGFX_OP_RENDER_SET_MESH_BUFFER_OFFSET
+        | RGFX_OP_RENDER_SET_MESH_BUFFERS
+        | RGFX_OP_RENDER_SET_MESH_TEXTURES
+        | RGFX_OP_RENDER_SET_MESH_SAMPLER_STATES
+        | RGFX_OP_RENDER_SET_MESH_SAMPLER_STATES_LOD_CLAMPS => RenderStage::Mesh,
+        _ => RenderStage::Vertex,
     }
 }
 
-/// The exec fault of render op `tag`, whose body is too short: out of line, as no well-formed
-/// op meets it.
-#[cold]
-#[inline(never)]
-fn short_body(tag: u16) -> Raise {
-    op_fault(format_args!("render op {tag:#06x}: body too short"))
-}
-
-/// The `count` trailing elements of `E` in `payload` starting at `head`, read in place without
-/// heap allocation, or an exec fault when the body is too short for them.
-#[inline]
-fn tail<E: FromBytes + Immutable>(
-    tag: u16,
-    payload: &[u8],
-    head: usize,
-    count: usize,
-) -> RaiseResult<Tail<'_, E>> {
-    let stride = size_of::<E>();
-    let Some(span) = count.checked_mul(stride) else {
-        return Err(short_array(tag, count));
-    };
-    let Some(end) = head.checked_add(span) else {
-        return Err(short_array(tag, count));
-    };
-    let Some(bytes) = payload.get(head..end) else {
-        return Err(short_array(tag, count));
-    };
-    Ok(Tail {
-        bytes,
-        count,
-        record: PhantomData,
-    })
-}
-
-/// The exec fault of render op `tag`, whose body is too short for its trailing array.
-#[cold]
-#[inline(never)]
-fn short_array(tag: u16, count: usize) -> Raise {
-    op_fault(format_args!(
-        "render op {tag:#06x}: body too short for its {count}-element array"
-    ))
-}
-
-/// Trailing array elements of `E` inside an op payload, iterated zero-copy.
-struct Tail<'p, E> {
-    bytes: &'p [u8],
-    count: usize,
-    record: PhantomData<E>,
-}
-
-impl<'p, E: FromBytes + Immutable> Tail<'p, E> {
-    /// How many elements it holds.
-    #[inline]
-    fn len(&self) -> usize {
-        self.count
-    }
-
-    /// Each element, in order.
-    #[inline]
-    fn iter(&self) -> impl Iterator<Item = E> + 'p {
-        (self.bytes.chunks_exact(size_of::<E>())).filter_map(|r| E::read_from_bytes(r).ok())
-    }
-}
-
-/// Stack capacity for resolved render array bindings before spilling to the heap.
-const ON_STACK: usize = 16;
-
-/// Stack-backed slice buffer for array-tailed render ops so typical binds (<= 16 slots) avoid
-/// heap allocation entirely.
-enum Listed<T> {
-    Stack { items: [T; ON_STACK], len: usize },
-    Heap(Vec<T>),
-}
-
-impl<T: Copy + Default> Listed<T> {
-    /// An empty buffer sized for `count` entries.
-    #[inline]
-    fn new(count: usize) -> Listed<T> {
-        if count <= ON_STACK {
-            Listed::Stack {
-                items: [T::default(); ON_STACK],
-                len: 0,
-            }
-        } else {
-            Listed::Heap(Vec::with_capacity(count))
-        }
-    }
-
-    /// Appends `entry`.
-    #[inline]
-    fn push(&mut self, entry: T) {
-        match self {
-            Listed::Stack { items, len } if *len < ON_STACK => {
-                items[*len] = entry;
-                *len += 1;
-            }
-            Listed::Stack { items, len } => {
-                let mut all = Vec::with_capacity(*len + 1);
-                all.extend_from_slice(&items[..*len]);
-                all.push(entry);
-                *self = Listed::Heap(all);
-            }
-            Listed::Heap(all) => all.push(entry),
-        }
-    }
-
-    /// Its entries, in order.
-    #[inline]
-    fn as_slice(&self) -> &[T] {
-        match self {
-            Listed::Stack { items, len } => &items[..*len],
-            Listed::Heap(all) => all,
-        }
-    }
-}
-
-/// Resolves one resource-array element: `None` for 0, else the object its
-/// [kind](reims_vgpu_graphics::ops::render::RGFX_RESOURCE_KIND_BUFFER) names (a miss or an
-/// unknown kind faults); `None` too for an object whose create the host refused, which no draw
-/// reads ([`refused`]).
-fn resolve_resource<'a, P: Platform>(
-    objs: &'a GraphicsDecoder<P>,
-    e: &RgfxResourceBinding,
-) -> RaiseResult<Option<ResourceRef<'a, P>>> {
-    if e.obj_id == 0 {
-        return Ok(None);
-    }
-    match e.kind {
-        RGFX_RESOURCE_KIND_NONE => Ok(None),
-        RGFX_RESOURCE_KIND_BUFFER => {
-            refused::some_or_nil(objs.require_buffer(e.obj_id).map(ResourceRef::Buffer))
-        }
-        RGFX_RESOURCE_KIND_TEXTURE => {
-            refused::some_or_nil(objs.require_texture(e.obj_id).map(ResourceRef::Texture))
-        }
-        RGFX_RESOURCE_KIND_ICB => refused::some_or_nil(
-            objs.require_indirect_command_buffer(e.obj_id)
-                .map(ResourceRef::Icb),
-        ),
-        other => Err(op_fault(format_args!(
-            "useResources: resource {} has unknown kind {other}",
-            e.obj_id
-        ))),
-    }
-}
-
-/// Resolves a buffer-binding array of `stage`'s from slot `first` into its objects (nil for 0)
-/// and their offsets, in order: an object whose create the host refused is nil, and marks its
-/// slot in `marks` ([`refused`]).
-#[allow(clippy::type_complexity)] // the pair mirrors the `buffers`/`offsets` arguments
-fn resolve_buffers<'a, P: Platform>(
+/// Binds a buffer-binding array of `stage`'s from slot `first`, its objects (nil for 0) pushed
+/// onto `buffers` in order: an object whose create the host refused is nil, and marks its slot in
+/// `marks` ([`bind_each`]).
+fn bind_buffers<'a, P: Platform>(
     objs: &'a GraphicsDecoder<P>,
     es: &Tail<'_, RgfxBufferBinding>,
     (marks, stage, first): (&Marks, Stage, u64),
-) -> RaiseResult<(Listed<Option<&'a P::Buffer>>, Listed<u64>)> {
-    let mut named = Listed::new(es.len());
-    let mut offsets = Listed::new(es.len());
-    for (i, e) in (0u64..).zip(es.iter()) {
-        named.push(refused::bind!(
-            marks,
-            Slot::new(stage, Bound::Buffer, first.wrapping_add(i)),
-            objs.get_buffer(e.buffer_obj_id)
-        ));
-        offsets.push(e.offset);
-    }
-    Ok((named, offsets))
+    buffers: &mut Listed<Option<&'a P::Buffer>>,
+) -> RaiseResult<()> {
+    bind_each(
+        es,
+        (marks, stage, Bound::Buffer, first),
+        buffers,
+        |index, e| objs.slot_buffer((stage, index), e.buffer_obj_id),
+    )
 }
 
-/// Resolves a texture-binding array of `stage`'s from slot `first` into its objects (nil for
-/// 0), in order, as [`resolve_buffers`] does, each bound at its slot
-/// ([`GraphicsDecoder::slot_texture`]).
-fn resolve_textures<'a, P: Platform>(
+/// The offsets of a buffer-binding array, in order.
+fn offsets_of(es: &Tail<'_, RgfxBufferBinding>) -> Listed<u64> {
+    Listed::of(es.len(), es.iter().map(|e| e.offset))
+}
+
+/// Binds a texture-binding array of `stage`'s from slot `first`, as [`bind_buffers`] does one of
+/// buffers, each at its slot ([`GraphicsDecoder::slot_texture`]).
+fn bind_textures<'a, P: Platform>(
     objs: &'a GraphicsDecoder<P>,
     es: &Tail<'_, RgfxTextureBinding>,
     (marks, stage, first): (&Marks, Stage, u64),
-) -> RaiseResult<Listed<Option<&'a P::Texture>>> {
-    let mut named = Listed::new(es.len());
-    for (i, e) in (0u64..).zip(es.iter()) {
-        let index = first.wrapping_add(i);
-        named.push(refused::bind!(
-            marks,
-            Slot::new(stage, Bound::Texture, index),
-            objs.slot_texture((stage, index), e.texture_obj_id)
-        ));
-    }
-    Ok(named)
+    textures: &mut Listed<Option<&'a P::Texture>>,
+) -> RaiseResult<()> {
+    let at = (marks, stage, Bound::Texture, first);
+    bind_each(es, at, textures, |index, e| {
+        objs.slot_texture((stage, index), e.texture_obj_id)
+    })
 }
 
-/// Resolves a sampler-binding array of `stage`'s from slot `first` into its objects (nil for
-/// 0), in order, as [`resolve_buffers`] does.
-fn resolve_samplers<'a, P: Platform>(
+/// Binds a sampler-binding array of `stage`'s from slot `first`, as [`bind_buffers`] does one of
+/// buffers.
+fn bind_samplers<'a, P: Platform>(
     objs: &'a GraphicsDecoder<P>,
     es: &Tail<'_, RgfxSamplerBinding>,
     (marks, stage, first): (&Marks, Stage, u64),
-) -> RaiseResult<Listed<Option<&'a P::SamplerState>>> {
-    let mut named = Listed::new(es.len());
-    for (i, e) in (0u64..).zip(es.iter()) {
-        named.push(refused::bind!(
-            marks,
-            Slot::new(stage, Bound::Sampler, first.wrapping_add(i)),
-            objs.get_sampler(e.sampler_obj_id)
-        ));
-    }
-    Ok(named)
+    samplers: &mut Listed<Option<&'a P::SamplerState>>,
+) -> RaiseResult<()> {
+    let at = (marks, stage, Bound::Sampler, first);
+    bind_each(es, at, samplers, |_, e| objs.get_sampler(e.sampler_obj_id))
 }
 
-/// Resolves a sampler-with-LOD-clamps array of `stage`'s from slot `first` into its objects
-/// (nil for 0) and the min and max LOD clamps, each in order, as [`resolve_buffers`] does.
-#[allow(clippy::type_complexity)] // the triple mirrors the three array arguments
-fn resolve_samplers_lod<'a, P: Platform>(
+/// Binds the samplers of a sampler-with-LOD-clamps array of `stage`'s from slot `first`, as
+/// [`bind_buffers`] does one of buffers.
+fn bind_samplers_lod<'a, P: Platform>(
     objs: &'a GraphicsDecoder<P>,
     es: &Tail<'_, RgfxSamplerLodBinding>,
     (marks, stage, first): (&Marks, Stage, u64),
-) -> RaiseResult<(
-    Listed<Option<&'a P::SamplerState>>,
-    Listed<f32>,
-    Listed<f32>,
-)> {
-    let mut named = Listed::new(es.len());
-    let mut mins = Listed::new(es.len());
-    let mut maxs = Listed::new(es.len());
-    for (i, e) in (0u64..).zip(es.iter()) {
-        named.push(refused::bind!(
-            marks,
-            Slot::new(stage, Bound::Sampler, first.wrapping_add(i)),
-            objs.get_sampler(e.sampler_obj_id)
-        ));
-        mins.push(f32::from_bits(e.lod_min_clamp_bits));
-        maxs.push(f32::from_bits(e.lod_max_clamp_bits));
-    }
-    Ok((named, mins, maxs))
+    samplers: &mut Listed<Option<&'a P::SamplerState>>,
+) -> RaiseResult<()> {
+    let at = (marks, stage, Bound::Sampler, first);
+    bind_each(es, at, samplers, |_, e| objs.get_sampler(e.sampler_obj_id))
+}
+
+/// The min LOD clamps of a sampler-with-LOD-clamps array, in order.
+fn min_clamps_of(es: &Tail<'_, RgfxSamplerLodBinding>) -> Listed<f32> {
+    let clamps = es.iter().map(|e| f32::from_bits(e.lod_min_clamp_bits));
+    Listed::of(es.len(), clamps)
+}
+
+/// The max LOD clamps of a sampler-with-LOD-clamps array, in order.
+fn max_clamps_of(es: &Tail<'_, RgfxSamplerLodBinding>) -> Listed<f32> {
+    let clamps = es.iter().map(|e| f32::from_bits(e.lod_max_clamp_bits));
+    Listed::of(es.len(), clamps)
 }
 
 /// Resolves a heap array into its objects (nil for 0, and for a heap whose create the host
-/// refused), in order.
+/// refused), pushed onto `heaps` in order.
 fn resolve_heaps<'a, P: Platform>(
     objs: &'a GraphicsDecoder<P>,
     es: &Tail<'_, RgfxHeapBinding>,
-) -> RaiseResult<Listed<Option<&'a P::Heap>>> {
-    let mut named = Listed::new(es.len());
+    heaps: &mut Listed<Option<&'a P::Heap>>,
+) -> RaiseResult<()> {
     for e in es.iter() {
-        named.push(refused::or_nil(objs.get_heap(e.heap_obj_id))?);
+        heaps.push(refused::or_nil(objs.get_heap(e.heap_obj_id))?);
     }
-    Ok(named)
+    Ok(())
 }
 
-/// Resolves a resource array into the objects it names, in order.
-fn resolve_resources<'a, P: Platform>(
+/// The draw op `tag` of `payload` asks, where it gives its vertices and instances itself; `None`
+/// for any other op. A body too short faults, and so does an index buffer the host does not hold.
+/// Inlined at the render walk's loops, as [`GraphicsDecoder::gathered`] is.
+#[inline(always)]
+pub(super) fn draw<'a, P: Platform>(
+    tag: u16,
+    payload: &[u8],
     objs: &'a GraphicsDecoder<P>,
-    es: &Tail<'_, RgfxResourceBinding>,
-) -> RaiseResult<Listed<Option<ResourceRef<'a, P>>>> {
-    let mut resources = Listed::new(es.len());
-    for e in es.iter() {
-        resources.push(resolve_resource(objs, &e)?);
+) -> RaiseResult<Option<Draw<'a, P>>> {
+    let run = |start, count| Vertices::Run { start, count };
+    let indexed = |count, index_type, (buffer, offset)| -> RaiseResult<_> {
+        Ok(Vertices::Indexed {
+            count,
+            index_type,
+            buffer: objs.require_buffer(buffer)?,
+            offset,
+        })
+    };
+    let (primitive_type, vertices, instances) = match tag {
+        RGFX_OP_RENDER_DRAW_PRIMITIVES => {
+            let m: RgfxOpDrawPrimitives = body(tag, payload)?;
+            let vertices = run(m.vertex_start, m.vertex_count);
+            (m.primitive_type, vertices, Instances::One)
+        }
+        RGFX_OP_RENDER_DRAW_PRIMITIVES_INSTANCES => {
+            let m: RgfxOpDrawPrimitivesInstances = body(tag, payload)?;
+            let vertices = run(m.vertex_start, m.vertex_count);
+            (
+                m.primitive_type,
+                vertices,
+                Instances::Count(m.instance_count),
+            )
+        }
+        RGFX_OP_RENDER_DRAW_PRIMITIVES_BASE => {
+            let m: RgfxOpDrawPrimitivesBase = body(tag, payload)?;
+            let instances = Instances::Based {
+                count: m.instance_count,
+                base_vertex: 0,
+                base_instance: m.base_instance,
+            };
+            (
+                m.primitive_type,
+                run(m.vertex_start, m.vertex_count),
+                instances,
+            )
+        }
+        RGFX_OP_RENDER_DRAW_INDEXED_PRIMITIVES => {
+            let m: RgfxOpDrawIndexedPrimitives = body(tag, payload)?;
+            let buffer = (m.index_buffer_obj_id, m.index_buffer_offset);
+            let vertices = indexed(m.index_count, m.index_type, buffer)?;
+            (m.primitive_type, vertices, Instances::One)
+        }
+        RGFX_OP_RENDER_DRAW_INDEXED_PRIMITIVES_INSTANCES => {
+            let m: RgfxOpDrawIndexedPrimitivesInstances = body(tag, payload)?;
+            let buffer = (m.index_buffer_obj_id, m.index_buffer_offset);
+            let vertices = indexed(m.index_count, m.index_type, buffer)?;
+            (
+                m.primitive_type,
+                vertices,
+                Instances::Count(m.instance_count),
+            )
+        }
+        RGFX_OP_RENDER_DRAW_INDEXED_PRIMITIVES_BASE => {
+            let m: RgfxOpDrawIndexedPrimitivesBase = body(tag, payload)?;
+            let buffer = (m.index_buffer_obj_id, m.index_buffer_offset);
+            let instances = Instances::Based {
+                count: m.instance_count,
+                base_vertex: m.base_vertex,
+                base_instance: m.base_instance,
+            };
+            let vertices = indexed(m.index_count, m.index_type, buffer)?;
+            (m.primitive_type, vertices, instances)
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(Draw {
+        primitive_type,
+        vertices,
+        instances,
+    }))
+}
+
+/// The viewport of a `SET_VIEWPORT`.
+pub(super) fn viewport(m: &RgfxOpViewport) -> MtlViewport {
+    MtlViewport {
+        origin_x: f64::from_bits(m.origin_x_bits),
+        origin_y: f64::from_bits(m.origin_y_bits),
+        width: f64::from_bits(m.width_bits),
+        height: f64::from_bits(m.height_bits),
+        znear: f64::from_bits(m.znear_bits),
+        zfar: f64::from_bits(m.zfar_bits),
     }
-    Ok(resources)
+}
+
+/// The rectangle of a `SET_SCISSOR_RECT`.
+pub(super) fn scissor_rect(m: &RgfxOpScissorRect) -> MtlScissorRect {
+    MtlScissorRect {
+        x: m.x,
+        y: m.y,
+        width: m.width,
+        height: m.height,
+    }
+}
+
+tailed! {
+    RgfxOpSetScissorRects: [RgfxOpScissorRect; count],
+    RgfxOpSetVertexAmplificationCount: [RgfxViewMapping; count],
+    RgfxOpSetViewports: [RgfxOpViewport; count],
+    RgfxOpUseHeaps: [RgfxHeapBinding; count],
+    RgfxOpUseHeapsStages: [RgfxHeapBinding; count],
+    RgfxOpUseResources: [RgfxResourceBinding; count],
+    RgfxOpUseResourcesStages: [RgfxResourceBinding; count],
 }
 
 /// Whether render op `tag` draws (or dispatches its tiles, or executes an indirect command
@@ -328,8 +290,6 @@ pub(crate) fn draws(tag: u16) -> bool {
             | RGFX_OP_RENDER_DRAW_INDEXED_PATCHES
             | RGFX_OP_RENDER_DRAW_INDEXED_PATCHES_INDIRECT
             | RGFX_OP_RENDER_DISPATCH_THREADS_PER_TILE
-            | RGFX_OP_RENDER_DISPATCH_THREADS_PER_TILE_IN_REGION
-            | RGFX_OP_RENDER_DISPATCH_THREADS_PER_TILE_IN_REGION_INDEX
             | RGFX_OP_RENDER_EXECUTE_COMMANDS_IN_BUFFER
             | RGFX_OP_RENDER_EXECUTE_COMMANDS_INDIRECT
             | RGFX_OP_RENDER_DRAW_MESH_THREADGROUPS
@@ -347,108 +307,35 @@ pub(crate) fn draws(tag: u16) -> bool {
 /// decodes has an arm here, those that name no object among them
 /// (`every_render_op_decoded_is_read_for_its_names`).
 pub(super) fn names(tag: u16, payload: &[u8], found: &mut impl FnMut(u64) -> bool) -> Option<bool> {
-    /// Op body `T`, as [`body`] reads it.
-    fn head<T: FromBytes>(payload: &[u8]) -> Option<T> {
-        T::read_from_prefix(payload).ok().map(|(t, _)| t)
-    }
-    /// The `count` elements of `E` after head `H`, as [`tail`] reads them: `None` where the body
-    /// is too short for them.
-    fn run<H, E: FromBytes>(payload: &[u8], count: u64) -> Option<impl Iterator<Item = E>> {
-        let count = usize::try_from(count).ok()?;
-        let stride = size_of::<E>();
-        let tail = payload.get(size_of::<H>()..)?;
-        if count > tail.len() / stride {
-            return None;
-        }
-        Some(
-            tail.chunks_exact(stride)
-                .take(count)
-                .filter_map(|e| E::read_from_bytes(e).ok()),
-        )
-    }
-    /// Each of `ids` but nil to `found`: whether it wants more.
-    fn each(found: &mut impl FnMut(u64) -> bool, ids: impl IntoIterator<Item = u64>) -> bool {
-        ids.into_iter().filter(|&id| id != 0).all(found)
-    }
-    /// The buffers of buffer-binding array op `H`, whose head holds the array's length.
-    fn buffers<H: FromBytes>(
+    /// The heaps of heap array op `H`.
+    fn heaps<H: Tailed<Entry = RgfxHeapBinding>>(
         payload: &[u8],
-        length: impl Fn(&H) -> u64,
         found: &mut impl FnMut(u64) -> bool,
     ) -> Option<bool> {
-        head::<H>(payload)
-            .and_then(|m| run::<H, RgfxBufferBinding>(payload, length(&m)))
-            .map(|r| each(found, r.map(|e| e.buffer_obj_id)))
+        run::<H>(payload).map(|r| each(found, r.iter().map(|e| e.heap_obj_id)))
     }
-    /// The textures of texture-binding array op `H`, as [`buffers`] reads its buffers.
-    fn textures<H: FromBytes>(
-        payload: &[u8],
-        length: impl Fn(&H) -> u64,
-        found: &mut impl FnMut(u64) -> bool,
-    ) -> Option<bool> {
-        head::<H>(payload)
-            .and_then(|m| run::<H, RgfxTextureBinding>(payload, length(&m)))
-            .map(|r| each(found, r.map(|e| e.texture_obj_id)))
-    }
-    /// The samplers of sampler-binding array op `H`, as [`buffers`] reads its buffers.
-    fn samplers<H: FromBytes>(
-        payload: &[u8],
-        length: impl Fn(&H) -> u64,
-        found: &mut impl FnMut(u64) -> bool,
-    ) -> Option<bool> {
-        head::<H>(payload)
-            .and_then(|m| run::<H, RgfxSamplerBinding>(payload, length(&m)))
-            .map(|r| each(found, r.map(|e| e.sampler_obj_id)))
-    }
-    /// The samplers of sampler-with-LOD-clamps array op `H`, as [`buffers`] reads its buffers.
-    fn samplers_lod<H: FromBytes>(
-        payload: &[u8],
-        length: impl Fn(&H) -> u64,
-        found: &mut impl FnMut(u64) -> bool,
-    ) -> Option<bool> {
-        head::<H>(payload)
-            .and_then(|m| run::<H, RgfxSamplerLodBinding>(payload, length(&m)))
-            .map(|r| each(found, r.map(|e| e.sampler_obj_id)))
-    }
-    /// The heaps of heap array op `H`, whose head holds the array's count.
-    fn heaps<H: FromBytes>(
-        payload: &[u8],
-        count: impl Fn(&H) -> u64,
-        found: &mut impl FnMut(u64) -> bool,
-    ) -> Option<bool> {
-        head::<H>(payload)
-            .and_then(|m| run::<H, RgfxHeapBinding>(payload, count(&m)))
-            .map(|r| each(found, r.map(|e| e.heap_obj_id)))
-    }
-    /// The objects of resource array op `H`, as [`resolve_resource`] resolves them: a nil kind
+    /// The objects of resource array op `H`, as [`resolve_resources`] resolves them: a nil kind
     /// names none.
-    fn resources<H: FromBytes>(
+    fn resources<H: Tailed<Entry = RgfxResourceBinding>>(
         payload: &[u8],
-        count: impl Fn(&H) -> u64,
         found: &mut impl FnMut(u64) -> bool,
     ) -> Option<bool> {
-        head::<H>(payload)
-            .and_then(|m| run::<H, RgfxResourceBinding>(payload, count(&m)))
-            .map(|r| {
-                each(
-                    found,
-                    r.filter(|e| e.kind != RGFX_RESOURCE_KIND_NONE)
-                        .map(|e| e.obj_id),
-                )
-            })
+        let named =
+            |e: RgfxResourceBinding| (e.kind != RGFX_RESOURCE_KIND_NONE).then_some(e.obj_id);
+        run::<H>(payload).map(|r| each(found, r.iter().filter_map(named)))
     }
     let more = match tag {
         RGFX_OP_RENDER_SET_RENDER_PIPELINE_STATE => {
-            head::<RgfxOpSetRenderPipelineState>(payload).map(|m| each(found, [m.pipeline_obj_id]))
+            head::<RgfxOpSetPipelineState>(payload).map(|m| each(found, [m.pipeline_obj_id]))
         }
         RGFX_OP_RENDER_SET_VERTEX_BUFFER => {
-            head::<RgfxOpSetVertexBuffer>(payload).map(|m| each(found, [m.buffer_obj_id]))
+            head::<RgfxOpSetBuffer>(payload).map(|m| each(found, [m.buffer_obj_id]))
         }
         RGFX_OP_RENDER_SET_FRAGMENT_BUFFER => {
-            head::<RgfxOpSetFragmentBuffer>(payload).map(|m| each(found, [m.buffer_obj_id]))
+            head::<RgfxOpSetBuffer>(payload).map(|m| each(found, [m.buffer_obj_id]))
         }
         RGFX_OP_RENDER_SET_FRAGMENT_TEXTURE => {
-            head::<RgfxOpSetFragmentTexture>(payload).map(|m| each(found, [m.texture_obj_id]))
+            head::<RgfxOpSetTexture>(payload).map(|m| each(found, [m.texture_obj_id]))
         }
         RGFX_OP_RENDER_DRAW_INDEXED_PRIMITIVES => head::<RgfxOpDrawIndexedPrimitives>(payload)
             .map(|m| each(found, [m.index_buffer_obj_id])),
@@ -511,131 +398,56 @@ pub(super) fn names(tag: u16, payload: &[u8], found: &mut impl FnMut(u64) -> boo
                 )
             }),
         RGFX_OP_RENDER_UPDATE_FENCE => {
-            head::<RgfxOpUpdateFence>(payload).map(|m| each(found, [m.fence_obj_id]))
+            head::<RgfxOpFenceStages>(payload).map(|m| each(found, [m.fence_obj_id]))
         }
         RGFX_OP_RENDER_WAIT_FOR_FENCE => {
-            head::<RgfxOpWaitForFence>(payload).map(|m| each(found, [m.fence_obj_id]))
+            head::<RgfxOpFenceStages>(payload).map(|m| each(found, [m.fence_obj_id]))
         }
         RGFX_OP_RENDER_SET_DEPTH_STENCIL_STATE => head::<RgfxOpSetDepthStencilState>(payload)
             .map(|m| each(found, [m.depth_stencil_state_obj_id])),
-        RGFX_OP_RENDER_SET_COLOR_RESOLVE_TEXTURE => {
-            head::<RgfxOpSetColorResolveTexture>(payload).map(|m| each(found, [m.texture_obj_id]))
-        }
-        RGFX_OP_RENDER_SET_DEPTH_RESOLVE_TEXTURE => {
-            head::<RgfxOpSetDepthResolveTexture>(payload).map(|m| each(found, [m.texture_obj_id]))
-        }
-        RGFX_OP_RENDER_SET_STENCIL_RESOLVE_TEXTURE => {
-            head::<RgfxOpSetStencilResolveTexture>(payload).map(|m| each(found, [m.texture_obj_id]))
-        }
         RGFX_OP_RENDER_SET_TESSELLATION_FACTOR_BUFFER => {
             head::<RgfxOpSetTessellationFactorBuffer>(payload)
                 .map(|m| each(found, [m.buffer_obj_id]))
         }
-        RGFX_OP_RENDER_SET_VERTEX_BUFFERS => {
-            buffers(payload, |m: &RgfxOpSetVertexBuffers| m.range_length, found)
-        }
-        RGFX_OP_RENDER_SET_FRAGMENT_BUFFERS => buffers(
-            payload,
-            |m: &RgfxOpSetFragmentBuffers| m.range_length,
-            found,
-        ),
-        RGFX_OP_RENDER_SET_TILE_BUFFERS => {
-            buffers(payload, |m: &RgfxOpSetTileBuffers| m.range_length, found)
-        }
-        RGFX_OP_RENDER_SET_OBJECT_BUFFERS => {
-            buffers(payload, |m: &RgfxOpSetObjectBuffers| m.range_length, found)
-        }
-        RGFX_OP_RENDER_SET_MESH_BUFFERS => {
-            buffers(payload, |m: &RgfxOpSetMeshBuffers| m.range_length, found)
-        }
+        RGFX_OP_RENDER_SET_VERTEX_BUFFERS
+        | RGFX_OP_RENDER_SET_FRAGMENT_BUFFERS
+        | RGFX_OP_RENDER_SET_TILE_BUFFERS
+        | RGFX_OP_RENDER_SET_OBJECT_BUFFERS
+        | RGFX_OP_RENDER_SET_MESH_BUFFERS => bound::<RgfxBufferBinding>(payload)
+            .map(|r| each(found, r.iter().map(|e| e.buffer_obj_id))),
         RGFX_OP_RENDER_SET_VERTEX_BUFFERS_ATTRIBUTE_STRIDES => {
-            head::<RgfxOpSetVertexBuffersAttributeStrides>(payload)
-                .and_then(|m| {
-                    run::<RgfxOpSetVertexBuffersAttributeStrides, RgfxBufferStrideBinding>(
-                        payload,
-                        m.range_length,
-                    )
-                })
-                .map(|r| each(found, r.map(|e| e.buffer_obj_id)))
+            bound::<RgfxBufferStrideBinding>(payload)
+                .map(|r| each(found, r.iter().map(|e| e.buffer_obj_id)))
         }
-        RGFX_OP_RENDER_SET_VERTEX_TEXTURES => {
-            textures(payload, |m: &RgfxOpSetVertexTextures| m.range_length, found)
+        RGFX_OP_RENDER_SET_VERTEX_TEXTURES
+        | RGFX_OP_RENDER_SET_FRAGMENT_TEXTURES
+        | RGFX_OP_RENDER_SET_TILE_TEXTURES
+        | RGFX_OP_RENDER_SET_OBJECT_TEXTURES
+        | RGFX_OP_RENDER_SET_MESH_TEXTURES => bound::<RgfxTextureBinding>(payload)
+            .map(|r| each(found, r.iter().map(|e| e.texture_obj_id))),
+        RGFX_OP_RENDER_SET_VERTEX_SAMPLER_STATES
+        | RGFX_OP_RENDER_SET_FRAGMENT_SAMPLER_STATES
+        | RGFX_OP_RENDER_SET_TILE_SAMPLER_STATES
+        | RGFX_OP_RENDER_SET_OBJECT_SAMPLER_STATES
+        | RGFX_OP_RENDER_SET_MESH_SAMPLER_STATES => bound::<RgfxSamplerBinding>(payload)
+            .map(|r| each(found, r.iter().map(|e| e.sampler_obj_id))),
+        RGFX_OP_RENDER_SET_VERTEX_SAMPLER_STATES_LOD_CLAMPS
+        | RGFX_OP_RENDER_SET_FRAGMENT_SAMPLER_STATES_LOD_CLAMPS
+        | RGFX_OP_RENDER_SET_TILE_SAMPLER_STATES_LOD_CLAMPS
+        | RGFX_OP_RENDER_SET_OBJECT_SAMPLER_STATES_LOD_CLAMPS
+        | RGFX_OP_RENDER_SET_MESH_SAMPLER_STATES_LOD_CLAMPS => {
+            bound::<RgfxSamplerLodBinding>(payload)
+                .map(|r| each(found, r.iter().map(|e| e.sampler_obj_id)))
         }
-        RGFX_OP_RENDER_SET_FRAGMENT_TEXTURES => textures(
-            payload,
-            |m: &RgfxOpSetFragmentTextures| m.range_length,
-            found,
-        ),
-        RGFX_OP_RENDER_SET_TILE_TEXTURES => {
-            textures(payload, |m: &RgfxOpSetTileTextures| m.range_length, found)
-        }
-        RGFX_OP_RENDER_SET_OBJECT_TEXTURES => {
-            textures(payload, |m: &RgfxOpSetObjectTextures| m.range_length, found)
-        }
-        RGFX_OP_RENDER_SET_MESH_TEXTURES => {
-            textures(payload, |m: &RgfxOpSetMeshTextures| m.range_length, found)
-        }
-        RGFX_OP_RENDER_SET_VERTEX_SAMPLER_STATES => samplers(
-            payload,
-            |m: &RgfxOpSetVertexSamplerStates| m.range_length,
-            found,
-        ),
-        RGFX_OP_RENDER_SET_FRAGMENT_SAMPLER_STATES => samplers(
-            payload,
-            |m: &RgfxOpSetFragmentSamplerStates| m.range_length,
-            found,
-        ),
-        RGFX_OP_RENDER_SET_TILE_SAMPLER_STATES => samplers(
-            payload,
-            |m: &RgfxOpSetTileSamplerStates| m.range_length,
-            found,
-        ),
-        RGFX_OP_RENDER_SET_OBJECT_SAMPLER_STATES => samplers(
-            payload,
-            |m: &RgfxOpSetObjectSamplerStates| m.range_length,
-            found,
-        ),
-        RGFX_OP_RENDER_SET_MESH_SAMPLER_STATES => samplers(
-            payload,
-            |m: &RgfxOpSetMeshSamplerStates| m.range_length,
-            found,
-        ),
-        RGFX_OP_RENDER_SET_VERTEX_SAMPLER_STATES_LOD_CLAMPS => samplers_lod(
-            payload,
-            |m: &RgfxOpSetVertexSamplerStatesLodClamps| m.range_length,
-            found,
-        ),
-        RGFX_OP_RENDER_SET_FRAGMENT_SAMPLER_STATES_LOD_CLAMPS => samplers_lod(
-            payload,
-            |m: &RgfxOpSetFragmentSamplerStatesLodClamps| m.range_length,
-            found,
-        ),
-        RGFX_OP_RENDER_SET_TILE_SAMPLER_STATES_LOD_CLAMPS => samplers_lod(
-            payload,
-            |m: &RgfxOpSetTileSamplerStatesLodClamps| m.range_length,
-            found,
-        ),
-        RGFX_OP_RENDER_SET_OBJECT_SAMPLER_STATES_LOD_CLAMPS => samplers_lod(
-            payload,
-            |m: &RgfxOpSetObjectSamplerStatesLodClamps| m.range_length,
-            found,
-        ),
-        RGFX_OP_RENDER_SET_MESH_SAMPLER_STATES_LOD_CLAMPS => samplers_lod(
-            payload,
-            |m: &RgfxOpSetMeshSamplerStatesLodClamps| m.range_length,
-            found,
-        ),
         RGFX_OP_RENDER_DRAW_MESH_THREADGROUPS_INDIRECT => {
             head::<RgfxOpDrawMeshThreadgroupsIndirect>(payload)
                 .map(|m| each(found, [m.indirect_buffer_obj_id]))
         }
-        RGFX_OP_RENDER_USE_HEAPS => heaps(payload, |m: &RgfxOpUseHeaps| m.count, found),
-        RGFX_OP_RENDER_USE_HEAPS_STAGES => {
-            heaps(payload, |m: &RgfxOpUseHeapsStages| m.count, found)
-        }
-        RGFX_OP_RENDER_USE_RESOURCES => resources(payload, |m: &RgfxOpUseResources| m.count, found),
+        RGFX_OP_RENDER_USE_HEAPS => heaps::<RgfxOpUseHeaps>(payload, found),
+        RGFX_OP_RENDER_USE_HEAPS_STAGES => heaps::<RgfxOpUseHeapsStages>(payload, found),
+        RGFX_OP_RENDER_USE_RESOURCES => resources::<RgfxOpUseResources>(payload, found),
         RGFX_OP_RENDER_USE_RESOURCES_STAGES => {
-            resources(payload, |m: &RgfxOpUseResourcesStages| m.count, found)
+            resources::<RgfxOpUseResourcesStages>(payload, found)
         }
         // The ops that name no object.
         RGFX_OP_RENDER_SET_VIEWPORT
@@ -644,8 +456,6 @@ pub(super) fn names(tag: u16, payload: &[u8], found: &mut impl FnMut(u64) -> boo
         | RGFX_OP_RENDER_DRAW_PRIMITIVES_INSTANCES
         | RGFX_OP_RENDER_DRAW_PRIMITIVES_BASE
         | RGFX_OP_RENDER_DISPATCH_THREADS_PER_TILE
-        | RGFX_OP_RENDER_DISPATCH_THREADS_PER_TILE_IN_REGION
-        | RGFX_OP_RENDER_DISPATCH_THREADS_PER_TILE_IN_REGION_INDEX
         | RGFX_OP_RENDER_MEMORY_BARRIER_WITH_SCOPE
         | RGFX_OP_RENDER_SET_CULL_MODE
         | RGFX_OP_RENDER_SET_FRONT_FACING_WINDING
@@ -659,23 +469,17 @@ pub(super) fn names(tag: u16, payload: &[u8], found: &mut impl FnMut(u64) -> boo
         | RGFX_OP_RENDER_SET_COLOR_STORE_ACTION
         | RGFX_OP_RENDER_SET_COLOR_STORE_ACTION_OPTIONS
         | RGFX_OP_RENDER_SET_VISIBILITY_RESULT_MODE
-        | RGFX_OP_RENDER_SET_VERTEX_AMPLIFICATION_MODE
         | RGFX_OP_RENDER_SET_VERTEX_BUFFER_OFFSET
         | RGFX_OP_RENDER_SET_FRAGMENT_BUFFER_OFFSET
         | RGFX_OP_RENDER_SET_TILE_BUFFER_OFFSET
         | RGFX_OP_RENDER_SET_VERTEX_BUFFER_OFFSET_ATTRIBUTE_STRIDE
         | RGFX_OP_RENDER_SET_THREADGROUP_MEMORY_LENGTH
-        | RGFX_OP_RENDER_SET_ALPHA_TEST_REFERENCE_VALUE
         | RGFX_OP_RENDER_SET_LINE_WIDTH
-        | RGFX_OP_RENDER_SET_POINT_SIZE
         | RGFX_OP_RENDER_SET_TESSELLATION_FACTOR_SCALE
         | RGFX_OP_RENDER_SET_BLEND_COLOR_RED
         | RGFX_OP_RENDER_SET_DEPTH_BIAS
-        | RGFX_OP_RENDER_SET_VIEWPORT_TRANSFORM_ENABLED
         | RGFX_OP_RENDER_SET_PRIMITIVE_RESTART_ENABLED
         | RGFX_OP_RENDER_SET_STENCIL_FRONT_REFERENCE_VALUE
-        | RGFX_OP_RENDER_SET_DEPTH_CLEARED
-        | RGFX_OP_RENDER_SET_STENCIL_CLEARED
         | RGFX_OP_RENDER_SET_OBJECT_BUFFER_OFFSET
         | RGFX_OP_RENDER_SET_MESH_BUFFER_OFFSET
         | RGFX_OP_RENDER_SET_OBJECT_THREADGROUP_MEMORY_LENGTH
@@ -751,8 +555,8 @@ fn visibility_offset(pass: &PassFacts, mode: u64, offset: u64) -> u64 {
 
 /// Decodes one render-encoder op: `tag` its op, `payload` its body (the bytes
 /// after the [`RgfxOpHeader`](reims_vgpu_graphics::ops::RgfxOpHeader)). `objs` resolves
-/// object references, `enc` is the open render encoder, `pass` what its ops' checks read of
-/// its pass, and `on` says how an encode's raise is taken. `Ok(true)` when the op was handled,
+/// object references, `enc` is the open render encoder, and `pass` what its ops' checks read
+/// of its pass. `Ok(true)` when the op was handled,
 /// `Ok(false)` for an unknown tag (the walk then faults); a platform raise, a bad reference or
 /// an op the pass refuses propagates as `Err`.
 pub(crate) fn decode_op<P: Platform>(
@@ -761,11 +565,16 @@ pub(crate) fn decode_op<P: Platform>(
     objs: &GraphicsDecoder<P>,
     enc: &P::RenderEncoder,
     pass: &PassFacts,
-    on: OnFault,
 ) -> RaiseResult<bool> {
+    // Sends the op's command: its refusal is the platform's to count, and the ops after it run.
+    macro_rules! send {
+        ($command:expr) => {
+            enc.encode($command).go_on()
+        };
+    }
     match tag {
         RGFX_OP_RENDER_SET_RENDER_PIPELINE_STATE => {
-            let m: RgfxOpSetRenderPipelineState = body(tag, payload)?;
+            let m: RgfxOpSetPipelineState = body(tag, payload)?;
             let slot = Slot::state(Bound::Pipeline);
             let pipeline = refused::bind!(
                 pass.refused,
@@ -778,275 +587,140 @@ pub(crate) fn decode_op<P: Platform>(
                 objs.pipeline_bound(0);
                 return Ok(true);
             }
-            enc.encode(
-                on,
-                RenderCmd::SetRenderPipelineState {
-                    pipeline_state: pipeline,
-                },
-            )?
-            .go_on();
+            send!(RenderCmd::SetRenderPipelineState {
+                pipeline_state: pipeline,
+            });
             objs.pipeline_bound(m.pipeline_obj_id);
             objs.pipeline_set(true, m.pipeline_obj_id);
         }
         RGFX_OP_RENDER_SET_VERTEX_BUFFER => {
-            let m: RgfxOpSetVertexBuffer = body(tag, payload)?;
+            let m: RgfxOpSetBuffer = body(tag, payload)?;
             let buffer = refused::bind!(
                 pass.refused,
                 Slot::new(Stage::Vertex, Bound::Buffer, m.index),
-                objs.get_buffer(m.buffer_obj_id)
+                objs.slot_buffer((Stage::Vertex, m.index), m.buffer_obj_id)
             );
-            enc.encode(
-                on,
-                RenderCmd::SetVertexBuffer {
-                    buffer,
-                    offset: m.offset,
-                    index: m.index,
-                },
-            )?
-            .go_on();
+            send!(RenderCmd::SetVertexBuffer {
+                buffer,
+                offset: m.offset,
+                index: m.index,
+            });
         }
         RGFX_OP_RENDER_SET_FRAGMENT_BUFFER => {
-            let m: RgfxOpSetFragmentBuffer = body(tag, payload)?;
+            let m: RgfxOpSetBuffer = body(tag, payload)?;
             let buffer = refused::bind!(
                 pass.refused,
                 Slot::new(Stage::Fragment, Bound::Buffer, m.index),
-                objs.get_buffer(m.buffer_obj_id)
+                objs.slot_buffer((Stage::Fragment, m.index), m.buffer_obj_id)
             );
-            enc.encode(
-                on,
-                RenderCmd::SetFragmentBuffer {
-                    buffer,
-                    offset: m.offset,
-                    index: m.index,
-                },
-            )?
-            .go_on();
+            send!(RenderCmd::SetFragmentBuffer {
+                buffer,
+                offset: m.offset,
+                index: m.index,
+            });
         }
         RGFX_OP_RENDER_SET_FRAGMENT_TEXTURE => {
-            let m: RgfxOpSetFragmentTexture = body(tag, payload)?;
+            let m: RgfxOpSetTexture = body(tag, payload)?;
             let texture = refused::bind!(
                 pass.refused,
                 Slot::new(Stage::Fragment, Bound::Texture, m.index),
                 objs.slot_texture((Stage::Fragment, m.index), m.texture_obj_id)
             );
-            enc.encode(
-                on,
-                RenderCmd::SetFragmentTexture {
-                    texture,
-                    index: m.index,
-                },
-            )?
-            .go_on();
+            send!(RenderCmd::SetFragmentTexture {
+                texture,
+                index: m.index,
+            });
         }
         RGFX_OP_RENDER_SET_VIEWPORT => {
-            let m: RgfxOpSetViewport = body(tag, payload)?;
-            enc.encode(
-                on,
-                RenderCmd::SetViewport {
-                    viewport: MtlViewport {
-                        origin_x: f64::from_bits(m.origin_x_bits),
-                        origin_y: f64::from_bits(m.origin_y_bits),
-                        width: f64::from_bits(m.width_bits),
-                        height: f64::from_bits(m.height_bits),
-                        znear: f64::from_bits(m.znear_bits),
-                        zfar: f64::from_bits(m.zfar_bits),
-                    },
-                },
-            )?
-            .go_on();
+            let m: RgfxOpViewport = body(tag, payload)?;
+            send!(RenderCmd::SetViewport {
+                viewport: viewport(&m),
+            });
         }
         RGFX_OP_RENDER_SET_SCISSOR_RECT => {
-            let m: RgfxOpSetScissorRect = body(tag, payload)?;
-            enc.encode(
-                on,
-                RenderCmd::SetScissorRect {
-                    rect: MtlScissorRect {
-                        x: m.x,
-                        y: m.y,
-                        width: m.width,
-                        height: m.height,
-                    },
-                },
-            )?
-            .go_on();
-        }
-        RGFX_OP_RENDER_DRAW_PRIMITIVES => {
-            let m: RgfxOpDrawPrimitives = body(tag, payload)?;
-            enc.encode(
-                on,
-                RenderCmd::DrawPrimitives {
-                    primitive_type: m.primitive_type,
-                    vertex_start: m.vertex_start,
-                    vertex_count: m.vertex_count,
-                },
-            )?
-            .go_on();
-        }
-        RGFX_OP_RENDER_DRAW_INDEXED_PRIMITIVES => {
-            let m: RgfxOpDrawIndexedPrimitives = body(tag, payload)?;
-            // The index buffer must name an object (an indexed draw without one).
-            let index_buffer = objs.require_buffer(m.index_buffer_obj_id)?;
-            enc.encode(
-                on,
-                RenderCmd::DrawIndexedPrimitives {
-                    primitive_type: m.primitive_type,
-                    index_count: m.index_count,
-                    index_type: m.index_type,
-                    index_buffer,
-                    index_buffer_offset: m.index_buffer_offset,
-                },
-            )?
-            .go_on();
+            let m: RgfxOpScissorRect = body(tag, payload)?;
+            send!(RenderCmd::SetScissorRect {
+                rect: scissor_rect(&m),
+            });
         }
 
         // ---- Draws ----
-        RGFX_OP_RENDER_DRAW_PRIMITIVES_INSTANCES => {
-            let m: RgfxOpDrawPrimitivesInstances = body(tag, payload)?;
-            enc.encode(
-                on,
-                RenderCmd::DrawPrimitivesInstances {
-                    primitive_type: m.primitive_type,
-                    vertex_start: m.vertex_start,
-                    vertex_count: m.vertex_count,
-                    instance_count: m.instance_count,
-                },
-            )?
-            .go_on();
-        }
-        RGFX_OP_RENDER_DRAW_PRIMITIVES_BASE => {
-            let m: RgfxOpDrawPrimitivesBase = body(tag, payload)?;
-            enc.encode(
-                on,
-                RenderCmd::DrawPrimitivesBase {
-                    primitive_type: m.primitive_type,
-                    vertex_start: m.vertex_start,
-                    vertex_count: m.vertex_count,
-                    instance_count: m.instance_count,
-                    base_instance: m.base_instance,
-                },
-            )?
-            .go_on();
+        RGFX_OP_RENDER_DRAW_PRIMITIVES
+        | RGFX_OP_RENDER_DRAW_PRIMITIVES_INSTANCES
+        | RGFX_OP_RENDER_DRAW_PRIMITIVES_BASE
+        | RGFX_OP_RENDER_DRAW_INDEXED_PRIMITIVES
+        | RGFX_OP_RENDER_DRAW_INDEXED_PRIMITIVES_INSTANCES
+        | RGFX_OP_RENDER_DRAW_INDEXED_PRIMITIVES_BASE => {
+            if let Some(draw) = draw(tag, payload, objs)? {
+                send!(RenderCmd::Draw(draw));
+            }
         }
         RGFX_OP_RENDER_DRAW_PRIMITIVES_INDIRECT => {
             let m: RgfxOpDrawPrimitivesIndirect = body(tag, payload)?;
             // The indirect buffer must name an object.
             let indirect_buffer = objs.require_buffer(m.indirect_buffer_obj_id)?;
-            enc.encode(
-                on,
-                RenderCmd::DrawPrimitivesIndirect {
-                    primitive_type: m.primitive_type,
-                    indirect_buffer,
-                    indirect_buffer_offset: m.indirect_buffer_offset,
-                },
-            )?
-            .go_on();
-        }
-        RGFX_OP_RENDER_DRAW_INDEXED_PRIMITIVES_INSTANCES => {
-            let m: RgfxOpDrawIndexedPrimitivesInstances = body(tag, payload)?;
-            let index_buffer = objs.require_buffer(m.index_buffer_obj_id)?;
-            enc.encode(
-                on,
-                RenderCmd::DrawIndexedPrimitivesInstances {
-                    primitive_type: m.primitive_type,
-                    index_count: m.index_count,
-                    index_type: m.index_type,
-                    index_buffer,
-                    index_buffer_offset: m.index_buffer_offset,
-                    instance_count: m.instance_count,
-                },
-            )?
-            .go_on();
-        }
-        RGFX_OP_RENDER_DRAW_INDEXED_PRIMITIVES_BASE => {
-            let m: RgfxOpDrawIndexedPrimitivesBase = body(tag, payload)?;
-            let index_buffer = objs.require_buffer(m.index_buffer_obj_id)?;
-            enc.encode(
-                on,
-                RenderCmd::DrawIndexedPrimitivesBase {
-                    primitive_type: m.primitive_type,
-                    index_count: m.index_count,
-                    index_type: m.index_type,
-                    index_buffer,
-                    index_buffer_offset: m.index_buffer_offset,
-                    instance_count: m.instance_count,
-                    base_vertex: m.base_vertex,
-                    base_instance: m.base_instance,
-                },
-            )?
-            .go_on();
+            send!(RenderCmd::DrawPrimitivesIndirect {
+                primitive_type: m.primitive_type,
+                indirect_buffer,
+                indirect_buffer_offset: m.indirect_buffer_offset,
+            });
         }
         RGFX_OP_RENDER_DRAW_INDEXED_PRIMITIVES_INDIRECT => {
             let m: RgfxOpDrawIndexedPrimitivesIndirect = body(tag, payload)?;
             let index_buffer = objs.require_buffer(m.index_buffer_obj_id)?;
             let indirect_buffer = objs.require_buffer(m.indirect_buffer_obj_id)?;
-            enc.encode(
-                on,
-                RenderCmd::DrawIndexedPrimitivesIndirect {
-                    primitive_type: m.primitive_type,
-                    index_type: m.index_type,
-                    index_buffer,
-                    index_buffer_offset: m.index_buffer_offset,
-                    indirect_buffer,
-                    indirect_buffer_offset: m.indirect_buffer_offset,
-                },
-            )?
-            .go_on();
+            send!(RenderCmd::DrawIndexedPrimitivesIndirect {
+                primitive_type: m.primitive_type,
+                index_type: m.index_type,
+                index_buffer,
+                index_buffer_offset: m.index_buffer_offset,
+                indirect_buffer,
+                indirect_buffer_offset: m.indirect_buffer_offset,
+            });
         }
 
         // ---- Patches ----
         RGFX_OP_RENDER_DRAW_PATCHES => {
             let m: RgfxOpDrawPatches = body(tag, payload)?;
             let patch_index_buffer = objs.get_buffer(m.patch_index_buffer_obj_id)?;
-            enc.encode(
-                on,
-                RenderCmd::DrawPatches {
-                    number_of_patch_control_points: m.number_of_patch_control_points,
-                    patch_start: m.patch_start,
-                    patch_count: m.patch_count,
-                    patch_index_buffer,
-                    patch_index_buffer_offset: m.patch_index_buffer_offset,
-                    instance_count: m.instance_count,
-                    base_instance: m.base_instance,
-                },
-            )?
-            .go_on();
+            send!(RenderCmd::DrawPatches {
+                number_of_patch_control_points: m.number_of_patch_control_points,
+                patch_start: m.patch_start,
+                patch_count: m.patch_count,
+                patch_index_buffer,
+                patch_index_buffer_offset: m.patch_index_buffer_offset,
+                instance_count: m.instance_count,
+                base_instance: m.base_instance,
+            });
         }
         RGFX_OP_RENDER_DRAW_PATCHES_INDIRECT => {
             let m: RgfxOpDrawPatchesIndirect = body(tag, payload)?;
             let patch_index_buffer = objs.get_buffer(m.patch_index_buffer_obj_id)?;
             let indirect_buffer = objs.require_buffer(m.indirect_buffer_obj_id)?;
-            enc.encode(
-                on,
-                RenderCmd::DrawPatchesIndirect {
-                    number_of_patch_control_points: m.number_of_patch_control_points,
-                    patch_index_buffer,
-                    patch_index_buffer_offset: m.patch_index_buffer_offset,
-                    indirect_buffer,
-                    indirect_buffer_offset: m.indirect_buffer_offset,
-                },
-            )?
-            .go_on();
+            send!(RenderCmd::DrawPatchesIndirect {
+                number_of_patch_control_points: m.number_of_patch_control_points,
+                patch_index_buffer,
+                patch_index_buffer_offset: m.patch_index_buffer_offset,
+                indirect_buffer,
+                indirect_buffer_offset: m.indirect_buffer_offset,
+            });
         }
         RGFX_OP_RENDER_DRAW_INDEXED_PATCHES => {
             let m: RgfxOpDrawIndexedPatches = body(tag, payload)?;
             let patch_index_buffer = objs.get_buffer(m.patch_index_buffer_obj_id)?;
             let control_point_index_buffer =
                 objs.require_buffer(m.control_point_index_buffer_obj_id)?;
-            enc.encode(
-                on,
-                RenderCmd::DrawIndexedPatches {
-                    number_of_patch_control_points: m.number_of_patch_control_points,
-                    patch_start: m.patch_start,
-                    patch_count: m.patch_count,
-                    patch_index_buffer,
-                    patch_index_buffer_offset: m.patch_index_buffer_offset,
-                    control_point_index_buffer,
-                    control_point_index_buffer_offset: m.control_point_index_buffer_offset,
-                    instance_count: m.instance_count,
-                    base_instance: m.base_instance,
-                },
-            )?
-            .go_on();
+            send!(RenderCmd::DrawIndexedPatches {
+                number_of_patch_control_points: m.number_of_patch_control_points,
+                patch_start: m.patch_start,
+                patch_count: m.patch_count,
+                patch_index_buffer,
+                patch_index_buffer_offset: m.patch_index_buffer_offset,
+                control_point_index_buffer,
+                control_point_index_buffer_offset: m.control_point_index_buffer_offset,
+                instance_count: m.instance_count,
+                base_instance: m.base_instance,
+            });
         }
         RGFX_OP_RENDER_DRAW_INDEXED_PATCHES_INDIRECT => {
             let m: RgfxOpDrawIndexedPatchesIndirect = body(tag, payload)?;
@@ -1054,88 +728,27 @@ pub(crate) fn decode_op<P: Platform>(
             let control_point_index_buffer =
                 objs.require_buffer(m.control_point_index_buffer_obj_id)?;
             let indirect_buffer = objs.require_buffer(m.indirect_buffer_obj_id)?;
-            enc.encode(
-                on,
-                RenderCmd::DrawIndexedPatchesIndirect {
-                    number_of_patch_control_points: m.number_of_patch_control_points,
-                    patch_index_buffer,
-                    patch_index_buffer_offset: m.patch_index_buffer_offset,
-                    control_point_index_buffer,
-                    control_point_index_buffer_offset: m.control_point_index_buffer_offset,
-                    indirect_buffer,
-                    indirect_buffer_offset: m.indirect_buffer_offset,
-                },
-            )?
-            .go_on();
+            send!(RenderCmd::DrawIndexedPatchesIndirect {
+                number_of_patch_control_points: m.number_of_patch_control_points,
+                patch_index_buffer,
+                patch_index_buffer_offset: m.patch_index_buffer_offset,
+                control_point_index_buffer,
+                control_point_index_buffer_offset: m.control_point_index_buffer_offset,
+                indirect_buffer,
+                indirect_buffer_offset: m.indirect_buffer_offset,
+            });
         }
 
         // ---- Dispatch threads per tile ----
         RGFX_OP_RENDER_DISPATCH_THREADS_PER_TILE => {
             let m: RgfxOpDispatchThreadsPerTile = body(tag, payload)?;
-            enc.encode(
-                on,
-                RenderCmd::DispatchThreadsPerTile {
-                    threads_per_tile: MtlSize {
-                        width: m.width,
-                        height: m.height,
-                        depth: m.depth,
-                    },
+            send!(RenderCmd::DispatchThreadsPerTile {
+                threads_per_tile: MtlSize {
+                    width: m.width,
+                    height: m.height,
+                    depth: m.depth,
                 },
-            )?
-            .go_on();
-        }
-        RGFX_OP_RENDER_DISPATCH_THREADS_PER_TILE_IN_REGION => {
-            let m: RgfxOpDispatchThreadsPerTileInRegion = body(tag, payload)?;
-            enc.encode(
-                on,
-                RenderCmd::DispatchThreadsPerTileInRegion {
-                    threads_per_tile: MtlSize {
-                        width: m.width,
-                        height: m.height,
-                        depth: m.depth,
-                    },
-                    region: MtlRegion {
-                        origin: MtlOrigin {
-                            x: m.origin_x,
-                            y: m.origin_y,
-                            z: m.origin_z,
-                        },
-                        size: MtlSize {
-                            width: m.region_width,
-                            height: m.region_height,
-                            depth: m.region_depth,
-                        },
-                    },
-                },
-            )?
-            .go_on();
-        }
-        RGFX_OP_RENDER_DISPATCH_THREADS_PER_TILE_IN_REGION_INDEX => {
-            let m: RgfxOpDispatchThreadsPerTileInRegionIndex = body(tag, payload)?;
-            enc.encode(
-                on,
-                RenderCmd::DispatchThreadsPerTileInRegionIndex {
-                    threads_per_tile: MtlSize {
-                        width: m.width,
-                        height: m.height,
-                        depth: m.depth,
-                    },
-                    region: MtlRegion {
-                        origin: MtlOrigin {
-                            x: m.origin_x,
-                            y: m.origin_y,
-                            z: m.origin_z,
-                        },
-                        size: MtlSize {
-                            width: m.region_width,
-                            height: m.region_height,
-                            depth: m.region_depth,
-                        },
-                    },
-                    render_target_array_index: m.render_target_array_index,
-                },
-            )?
-            .go_on();
+            });
         }
 
         // ---- Execute indirect command buffers ----
@@ -1144,174 +757,103 @@ pub(crate) fn decode_op<P: Platform>(
             let icb = objs.require_indirect_command_buffer(m.indirect_command_buffer_obj_id)?;
             let range = (m.range_location, m.range_length);
             objs.note_icb_execute(m.indirect_command_buffer_obj_id, range.0, range.1);
-            enc.encode(
-                on,
-                RenderCmd::ExecuteCommandsInBuffer {
-                    indirect_command_buffer: icb,
-                    execution_range: NsRange {
-                        location: m.range_location,
-                        length: m.range_length,
-                    },
+            objs.slots_inherited();
+            send!(RenderCmd::ExecuteCommandsInBuffer {
+                indirect_command_buffer: icb,
+                execution_range: NsRange {
+                    location: m.range_location,
+                    length: m.range_length,
                 },
-            )?
-            .go_on();
+            });
         }
         RGFX_OP_RENDER_EXECUTE_COMMANDS_INDIRECT => {
             let m: RgfxOpExecuteCommandsIndirect = body(tag, payload)?;
             let icb = objs.require_indirect_command_buffer(m.indirect_command_buffer_obj_id)?;
             let range_buffer = objs.require_buffer(m.indirect_range_buffer_obj_id)?;
-            enc.encode(
-                on,
-                RenderCmd::ExecuteCommandsIndirect {
-                    indirect_commandbuffer: icb,
-                    indirect_range_buffer: range_buffer,
-                    indirect_buffer_offset: m.indirect_buffer_offset,
-                },
-            )?
-            .go_on();
+            objs.slots_inherited();
+            send!(RenderCmd::ExecuteCommandsIndirect {
+                indirect_commandbuffer: icb,
+                indirect_range_buffer: range_buffer,
+                indirect_buffer_offset: m.indirect_buffer_offset,
+            });
         }
 
         // ---- Barrier and fences ----
         RGFX_OP_RENDER_MEMORY_BARRIER_WITH_SCOPE => {
             let m: RgfxOpMemoryBarrierWithScope = body(tag, payload)?;
-            enc.encode(
-                on,
-                RenderCmd::MemoryBarrierWithScope {
-                    scope: m.scope,
-                    after: m.after,
-                    before: m.before,
-                },
-            )?
-            .go_on();
+            send!(RenderCmd::MemoryBarrierWithScope {
+                scope: m.scope,
+                after: m.after,
+                before: m.before,
+            });
         }
         RGFX_OP_RENDER_UPDATE_FENCE => {
-            let m: RgfxOpUpdateFence = body(tag, payload)?;
+            let m: RgfxOpFenceStages = body(tag, payload)?;
             // The fence must name an object (core gets it from a non-nil getter).
             let fence = objs.require_fence(m.fence_obj_id)?;
-            enc.encode(
-                on,
-                RenderCmd::UpdateFence {
-                    fence,
-                    stages: m.stages,
-                },
-            )?
-            .go_on();
+            send!(RenderCmd::UpdateFence {
+                fence,
+                stages: m.stages,
+            });
         }
         RGFX_OP_RENDER_WAIT_FOR_FENCE => {
-            let m: RgfxOpWaitForFence = body(tag, payload)?;
+            let m: RgfxOpFenceStages = body(tag, payload)?;
             let fence = objs.require_fence(m.fence_obj_id)?;
-            enc.encode(
-                on,
-                RenderCmd::WaitForFence {
-                    fence,
-                    stages: m.stages,
-                },
-            )?
-            .go_on();
+            send!(RenderCmd::WaitForFence {
+                fence,
+                stages: m.stages,
+            });
         }
 
         // ---- Scalar state setters ----
         RGFX_OP_RENDER_SET_CULL_MODE => {
             let m: RgfxOpSetCullMode = body(tag, payload)?;
-            enc.encode(
-                on,
-                RenderCmd::SetCullMode {
-                    cull_mode: m.cull_mode,
-                },
-            )?
-            .go_on();
+            send!(RenderCmd::SetCullMode {
+                cull_mode: m.cull_mode,
+            });
         }
         RGFX_OP_RENDER_SET_FRONT_FACING_WINDING => {
             let m: RgfxOpSetFrontFacingWinding = body(tag, payload)?;
-            enc.encode(
-                on,
-                RenderCmd::SetFrontFacingWinding {
-                    front_facing_winding: m.front_facing_winding,
-                },
-            )?
-            .go_on();
+            send!(RenderCmd::SetFrontFacingWinding {
+                front_facing_winding: m.front_facing_winding,
+            });
         }
         RGFX_OP_RENDER_SET_TRIANGLE_FILL_MODE => {
             let m: RgfxOpSetTriangleFillMode = body(tag, payload)?;
-            enc.encode(
-                on,
-                RenderCmd::SetTriangleFillMode {
-                    fill_mode: m.fill_mode,
-                },
-            )?
-            .go_on();
+            send!(RenderCmd::SetTriangleFillMode {
+                fill_mode: m.fill_mode,
+            });
         }
         RGFX_OP_RENDER_SET_DEPTH_CLIP_MODE_SPI => {
-            let m: RgfxOpSetDepthClipModeSpi = body(tag, payload)?;
-            enc.encode(on, RenderCmd::SetDepthClipModeSpi { mode: m.mode })?
-                .go_on();
+            let m: RgfxOpSetMode = body(tag, payload)?;
+            send!(RenderCmd::SetDepthClipModeSpi { mode: m.mode });
         }
         RGFX_OP_RENDER_SET_PROVOKING_VERTEX_MODE => {
-            let m: RgfxOpSetProvokingVertexMode = body(tag, payload)?;
-            enc.encode(on, RenderCmd::SetProvokingVertexMode { mode: m.mode })?
-                .go_on();
+            let m: RgfxOpSetMode = body(tag, payload)?;
+            send!(RenderCmd::SetProvokingVertexMode { mode: m.mode });
         }
         RGFX_OP_RENDER_SET_DEPTH_STORE_ACTION => {
-            let m: RgfxOpSetDepthStoreAction = body(tag, payload)?;
-            enc.encode(
-                on,
-                RenderCmd::SetDepthStoreAction {
-                    store_action: m.store_action,
-                },
-            )?
-            .go_on();
+            let m: RgfxOpSetStoreAction = body(tag, payload)?;
+            send!(RenderCmd::SetDepthStoreAction {
+                store_action: m.store_action,
+            });
         }
         RGFX_OP_RENDER_SET_STENCIL_STORE_ACTION => {
-            let m: RgfxOpSetStencilStoreAction = body(tag, payload)?;
-            enc.encode(
-                on,
-                RenderCmd::SetStencilStoreAction {
-                    store_action: m.store_action,
-                },
-            )?
-            .go_on();
+            let m: RgfxOpSetStoreAction = body(tag, payload)?;
+            send!(RenderCmd::SetStencilStoreAction {
+                store_action: m.store_action,
+            });
         }
-        RGFX_OP_RENDER_SET_STENCIL_STORE_ACTION_OPTIONS => {
-            let m: RgfxOpSetStencilStoreActionOptions = body(tag, payload)?;
-            enc.encode(
-                on,
-                RenderCmd::SetStencilStoreActionOptions {
-                    store_action_options: m.store_action_options,
-                },
-            )?
-            .go_on();
-        }
-        RGFX_OP_RENDER_SET_DEPTH_STORE_ACTION_OPTIONS => {
-            let m: RgfxOpSetDepthStoreActionOptions = body(tag, payload)?;
-            enc.encode(
-                on,
-                RenderCmd::SetDepthStoreActionOptions {
-                    store_action_options: m.store_action_options,
-                },
-            )?
-            .go_on();
-        }
+        // The host's stores have no options. A bundle an update left in place still sends them.
+        RGFX_OP_RENDER_SET_STENCIL_STORE_ACTION_OPTIONS
+        | RGFX_OP_RENDER_SET_DEPTH_STORE_ACTION_OPTIONS
+        | RGFX_OP_RENDER_SET_COLOR_STORE_ACTION_OPTIONS => {}
         RGFX_OP_RENDER_SET_COLOR_STORE_ACTION => {
             let m: RgfxOpSetColorStoreAction = body(tag, payload)?;
-            enc.encode(
-                on,
-                RenderCmd::SetColorStoreAction {
-                    store_action: m.store_action,
-                    color_attachment_index: m.color_attachment_index,
-                },
-            )?
-            .go_on();
-        }
-        RGFX_OP_RENDER_SET_COLOR_STORE_ACTION_OPTIONS => {
-            let m: RgfxOpSetColorStoreActionOptions = body(tag, payload)?;
-            enc.encode(
-                on,
-                RenderCmd::SetColorStoreActionOptions {
-                    store_action_options: m.store_action_options,
-                    color_attachment_index: m.color_attachment_index,
-                },
-            )?
-            .go_on();
+            send!(RenderCmd::SetColorStoreAction {
+                store_action: m.store_action,
+                color_attachment_index: m.color_attachment_index,
+            });
         }
         RGFX_OP_RENDER_SET_VISIBILITY_RESULT_MODE => {
             let m: RgfxOpSetVisibilityResultMode = body(tag, payload)?;
@@ -1321,82 +863,33 @@ pub(crate) fn decode_op<P: Platform>(
                     m.mode, m.offset
                 )));
             }
-            enc.encode(
-                on,
-                RenderCmd::SetVisibilityResultMode {
-                    mode: m.mode,
-                    offset: visibility_offset(pass, m.mode, m.offset),
-                },
-            )?
-            .go_on();
+            send!(RenderCmd::SetVisibilityResultMode {
+                mode: m.mode,
+                offset: visibility_offset(pass, m.mode, m.offset),
+            });
         }
-        RGFX_OP_RENDER_SET_VERTEX_AMPLIFICATION_MODE => {
-            let m: RgfxOpSetVertexAmplificationMode = body(tag, payload)?;
-            enc.encode(
-                on,
-                RenderCmd::SetVertexAmplificationMode {
-                    mode: m.mode,
-                    value: m.value,
-                },
-            )?
-            .go_on();
-        }
-        RGFX_OP_RENDER_SET_VERTEX_BUFFER_OFFSET => {
-            let m: RgfxOpSetVertexBufferOffset = body(tag, payload)?;
+        RGFX_OP_RENDER_SET_VERTEX_BUFFER_OFFSET
+        | RGFX_OP_RENDER_SET_FRAGMENT_BUFFER_OFFSET
+        | RGFX_OP_RENDER_SET_TILE_BUFFER_OFFSET
+        | RGFX_OP_RENDER_SET_OBJECT_BUFFER_OFFSET
+        | RGFX_OP_RENDER_SET_MESH_BUFFER_OFFSET => {
+            let stage = stage_of(tag);
+            let m: RgfxOpSetBufferOffset = body(tag, payload)?;
             // The slot holds nil for a refused buffer ([`refused`]): nothing to offset.
             if pass
                 .refused
-                .holds(Slot::new(Stage::Vertex, Bound::Buffer, m.index))
+                .holds(Slot::new(stage.into(), Bound::Buffer, m.index))
             {
                 return Ok(true);
             }
-            enc.encode(
-                on,
-                RenderCmd::SetVertexBufferOffset {
-                    offset: m.offset,
-                    index: m.index,
-                },
-            )?
-            .go_on();
-        }
-        RGFX_OP_RENDER_SET_FRAGMENT_BUFFER_OFFSET => {
-            let m: RgfxOpSetFragmentBufferOffset = body(tag, payload)?;
-            // The slot holds nil for a refused buffer ([`refused`]): nothing to offset.
-            if pass
-                .refused
-                .holds(Slot::new(Stage::Fragment, Bound::Buffer, m.index))
-            {
-                return Ok(true);
-            }
-            enc.encode(
-                on,
-                RenderCmd::SetFragmentBufferOffset {
-                    offset: m.offset,
-                    index: m.index,
-                },
-            )?
-            .go_on();
-        }
-        RGFX_OP_RENDER_SET_TILE_BUFFER_OFFSET => {
-            let m: RgfxOpSetTileBufferOffset = body(tag, payload)?;
-            // The slot holds nil for a refused buffer ([`refused`]): nothing to offset.
-            if pass
-                .refused
-                .holds(Slot::new(Stage::Tile, Bound::Buffer, m.index))
-            {
-                return Ok(true);
-            }
-            enc.encode(
-                on,
-                RenderCmd::SetTileBufferOffset {
-                    offset: m.offset,
-                    index: m.index,
-                },
-            )?
-            .go_on();
+            send!(RenderCmd::SetBufferOffset {
+                stage,
+                offset: m.offset,
+                index: m.index,
+            });
         }
         RGFX_OP_RENDER_SET_VERTEX_BUFFER_OFFSET_ATTRIBUTE_STRIDE => {
-            let m: RgfxOpSetVertexBufferOffsetAttributeStride = body(tag, payload)?;
+            let m: RgfxOpSetBufferOffsetStride = body(tag, payload)?;
             // The slot holds nil for a refused buffer ([`refused`]): nothing to offset.
             if pass
                 .refused
@@ -1404,139 +897,71 @@ pub(crate) fn decode_op<P: Platform>(
             {
                 return Ok(true);
             }
-            enc.encode(
-                on,
-                RenderCmd::SetVertexBufferOffsetAttributeStride {
-                    offset: m.offset,
-                    stride: m.stride,
-                    index: m.index,
-                },
-            )?
-            .go_on();
+            send!(RenderCmd::SetVertexBufferOffsetAttributeStride {
+                offset: m.offset,
+                stride: m.stride,
+                index: m.index,
+            });
         }
         RGFX_OP_RENDER_SET_THREADGROUP_MEMORY_LENGTH => {
             let m: RgfxOpSetThreadgroupMemoryLength = body(tag, payload)?;
-            enc.encode(
-                on,
-                RenderCmd::SetThreadgroupMemoryLength {
-                    length: m.length,
-                    offset: m.offset,
-                    index: m.index,
-                },
-            )?
-            .go_on();
+            send!(RenderCmd::SetThreadgroupMemoryLength {
+                length: m.length,
+                offset: m.offset,
+                index: m.index,
+            });
         }
 
         // ---- Float setters (arguments as `f32` bits) ----
-        RGFX_OP_RENDER_SET_ALPHA_TEST_REFERENCE_VALUE => {
-            let m: RgfxOpSetAlphaTestReferenceValue = body(tag, payload)?;
-            enc.encode(
-                on,
-                RenderCmd::SetAlphaTestReferenceValue {
-                    reference_value: f32::from_bits(m.reference_value_bits),
-                },
-            )?
-            .go_on();
-        }
         RGFX_OP_RENDER_SET_LINE_WIDTH => {
             let m: RgfxOpSetLineWidth = body(tag, payload)?;
-            enc.encode(
-                on,
-                RenderCmd::SetLineWidth {
-                    line_width: f32::from_bits(m.line_width_bits),
-                },
-            )?
-            .go_on();
-        }
-        RGFX_OP_RENDER_SET_POINT_SIZE => {
-            let m: RgfxOpSetPointSize = body(tag, payload)?;
-            enc.encode(
-                on,
-                RenderCmd::SetPointSize {
-                    point_size: f32::from_bits(m.point_size_bits),
-                },
-            )?
-            .go_on();
+            send!(RenderCmd::SetLineWidth {
+                line_width: f32::from_bits(m.line_width_bits),
+            });
         }
         RGFX_OP_RENDER_SET_TESSELLATION_FACTOR_SCALE => {
             let m: RgfxOpSetTessellationFactorScale = body(tag, payload)?;
-            enc.encode(
-                on,
-                RenderCmd::SetTessellationFactorScale {
-                    scale: f32::from_bits(m.scale_bits),
-                },
-            )?
-            .go_on();
+            send!(RenderCmd::SetTessellationFactorScale {
+                scale: f32::from_bits(m.scale_bits),
+            });
         }
         RGFX_OP_RENDER_SET_BLEND_COLOR_RED => {
             let m: RgfxOpSetBlendColorRed = body(tag, payload)?;
-            enc.encode(
-                on,
-                RenderCmd::SetBlendColorRed {
-                    red: f32::from_bits(m.red_bits),
-                    green: f32::from_bits(m.green_bits),
-                    blue: f32::from_bits(m.blue_bits),
-                    alpha: f32::from_bits(m.alpha_bits),
-                },
-            )?
-            .go_on();
+            send!(RenderCmd::SetBlendColorRed {
+                red: f32::from_bits(m.red_bits),
+                green: f32::from_bits(m.green_bits),
+                blue: f32::from_bits(m.blue_bits),
+                alpha: f32::from_bits(m.alpha_bits),
+            });
         }
         RGFX_OP_RENDER_SET_DEPTH_BIAS => {
             let m: RgfxOpSetDepthBias = body(tag, payload)?;
-            enc.encode(
-                on,
-                RenderCmd::SetDepthBias {
-                    depth_bias: f32::from_bits(m.depth_bias_bits),
-                    slope_scale: f32::from_bits(m.slope_scale_bits),
-                    clamp: f32::from_bits(m.clamp_bits),
-                },
-            )?
-            .go_on();
+            send!(RenderCmd::SetDepthBias {
+                depth_bias: f32::from_bits(m.depth_bias_bits),
+                slope_scale: f32::from_bits(m.slope_scale_bits),
+                clamp: f32::from_bits(m.clamp_bits),
+            });
         }
 
-        // ---- Boolean setters ----
-        RGFX_OP_RENDER_SET_VIEWPORT_TRANSFORM_ENABLED => {
-            let m: RgfxOpSetViewportTransformEnabled = body(tag, payload)?;
-            enc.encode(
-                on,
-                RenderCmd::SetViewportTransformEnabled {
-                    enabled: m.enabled != 0,
-                },
-            )?
-            .go_on();
-        }
+        // ---- The primitive restart ----
         RGFX_OP_RENDER_SET_PRIMITIVE_RESTART_ENABLED => {
             let m: RgfxOpSetPrimitiveRestartEnabled = body(tag, payload)?;
-            enc.encode(
-                on,
-                RenderCmd::SetPrimitiveRestartEnabled {
-                    enabled: m.enabled != 0,
-                    index: m.index,
-                },
-            )?
-            .go_on();
+            send!(RenderCmd::SetPrimitiveRestartEnabled {
+                enabled: m.enabled != 0,
+                index: m.index,
+            });
         }
 
-        // ---- Stencil reference and clear flags ----
+        // ---- The stencil reference ----
         RGFX_OP_RENDER_SET_STENCIL_FRONT_REFERENCE_VALUE => {
             let m: RgfxOpSetStencilFrontReferenceValue = body(tag, payload)?;
-            enc.encode(
-                on,
-                RenderCmd::SetStencilFrontReferenceValue {
-                    front_reference_value: m.front_reference_value,
-                    back_reference_value: m.back_reference_value,
-                },
-            )?
-            .go_on();
-        }
-        RGFX_OP_RENDER_SET_DEPTH_CLEARED => {
-            enc.encode(on, RenderCmd::SetDepthCleared)?.go_on();
-        }
-        RGFX_OP_RENDER_SET_STENCIL_CLEARED => {
-            enc.encode(on, RenderCmd::SetStencilCleared)?.go_on();
+            send!(RenderCmd::SetStencilFrontReferenceValue {
+                front_reference_value: m.front_reference_value,
+                back_reference_value: m.back_reference_value,
+            });
         }
 
-        // ---- Depth/stencil state and resolve textures ----
+        // ---- The depth/stencil state ----
         RGFX_OP_RENDER_SET_DEPTH_STENCIL_STATE => {
             let m: RgfxOpSetDepthStencilState = body(tag, payload)?;
             let state = refused::bind!(
@@ -1544,65 +969,9 @@ pub(crate) fn decode_op<P: Platform>(
                 Slot::state(Bound::DepthStencil),
                 objs.get_depth_stencil(m.depth_stencil_state_obj_id)
             );
-            enc.encode(
-                on,
-                RenderCmd::SetDepthStencilState {
-                    depth_stencil_state: state,
-                },
-            )?
-            .go_on();
-        }
-        RGFX_OP_RENDER_SET_COLOR_RESOLVE_TEXTURE => {
-            let m: RgfxOpSetColorResolveTexture = body(tag, payload)?;
-            let texture = objs.get_texture(m.texture_obj_id)?;
-            // The pass writes its resolve texture as it ends.
-            objs.texture_written(m.texture_obj_id);
-            enc.encode(
-                on,
-                RenderCmd::SetColorResolveTexture {
-                    texture,
-                    slice: m.slice,
-                    depth_plane: m.depth_plane,
-                    level: m.level,
-                    y_invert: m.y_invert != 0,
-                    index: m.index,
-                },
-            )?
-            .go_on();
-        }
-        RGFX_OP_RENDER_SET_DEPTH_RESOLVE_TEXTURE => {
-            let m: RgfxOpSetDepthResolveTexture = body(tag, payload)?;
-            let texture = objs.get_texture(m.texture_obj_id)?;
-            // The pass writes its resolve texture as it ends.
-            objs.texture_written(m.texture_obj_id);
-            enc.encode(
-                on,
-                RenderCmd::SetDepthResolveTexture {
-                    texture,
-                    slice: m.slice,
-                    depth_plane: m.depth_plane,
-                    level: m.level,
-                    y_invert: m.y_invert != 0,
-                },
-            )?
-            .go_on();
-        }
-        RGFX_OP_RENDER_SET_STENCIL_RESOLVE_TEXTURE => {
-            let m: RgfxOpSetStencilResolveTexture = body(tag, payload)?;
-            let texture = objs.get_texture(m.texture_obj_id)?;
-            // The pass writes its resolve texture as it ends.
-            objs.texture_written(m.texture_obj_id);
-            enc.encode(
-                on,
-                RenderCmd::SetStencilResolveTexture {
-                    texture,
-                    slice: m.slice,
-                    depth_plane: m.depth_plane,
-                    level: m.level,
-                    y_invert: m.y_invert != 0,
-                },
-            )?
-            .go_on();
+            send!(RenderCmd::SetDepthStencilState {
+                depth_stencil_state: state,
+            });
         }
         RGFX_OP_RENDER_SET_TESSELLATION_FACTOR_BUFFER => {
             let m: RgfxOpSetTessellationFactorBuffer = body(tag, payload)?;
@@ -1611,625 +980,143 @@ pub(crate) fn decode_op<P: Platform>(
                 Slot::state(Bound::TessellationFactors),
                 objs.get_buffer(m.buffer_obj_id)
             );
-            enc.encode(
-                on,
-                RenderCmd::SetTessellationFactorBuffer {
-                    buffer,
-                    offset: m.offset,
-                    instance_stride: m.instance_stride,
-                },
-            )?
-            .go_on();
+            send!(RenderCmd::SetTessellationFactorBuffer {
+                buffer,
+                offset: m.offset,
+                instance_stride: m.instance_stride,
+            });
         }
 
         // ---- Array-tailed: buffers ----
-        RGFX_OP_RENDER_SET_VERTEX_BUFFERS => {
-            let m: RgfxOpSetVertexBuffers = body(tag, payload)?;
-            let es: Tail<'_, RgfxBufferBinding> = tail(
-                tag,
-                payload,
-                size_of::<RgfxOpSetVertexBuffers>(),
-                m.range_length as usize,
-            )?;
-            let (buffers, offsets) =
-                resolve_buffers(objs, &es, (&pass.refused, Stage::Vertex, m.range_location))?;
-            enc.encode(
-                on,
-                RenderCmd::SetVertexBuffers {
-                    buffers: buffers.as_slice(),
-                    offsets: offsets.as_slice(),
-                    range: NsRange {
-                        location: m.range_location,
-                        length: m.range_length,
-                    },
-                },
-            )?
-            .go_on();
-        }
-        RGFX_OP_RENDER_SET_FRAGMENT_BUFFERS => {
-            let m: RgfxOpSetFragmentBuffers = body(tag, payload)?;
-            let es: Tail<'_, RgfxBufferBinding> = tail(
-                tag,
-                payload,
-                size_of::<RgfxOpSetFragmentBuffers>(),
-                m.range_length as usize,
-            )?;
-            let (buffers, offsets) = resolve_buffers(
-                objs,
-                &es,
-                (&pass.refused, Stage::Fragment, m.range_location),
-            )?;
-            enc.encode(
-                on,
-                RenderCmd::SetFragmentBuffers {
-                    buffers: buffers.as_slice(),
-                    offsets: offsets.as_slice(),
-                    range: NsRange {
-                        location: m.range_location,
-                        length: m.range_length,
-                    },
-                },
-            )?
-            .go_on();
-        }
-        RGFX_OP_RENDER_SET_TILE_BUFFERS => {
-            let m: RgfxOpSetTileBuffers = body(tag, payload)?;
-            let es: Tail<'_, RgfxBufferBinding> = tail(
-                tag,
-                payload,
-                size_of::<RgfxOpSetTileBuffers>(),
-                m.range_length as usize,
-            )?;
-            let (buffers, offsets) =
-                resolve_buffers(objs, &es, (&pass.refused, Stage::Tile, m.range_location))?;
-            enc.encode(
-                on,
-                RenderCmd::SetTileBuffers {
-                    buffers: buffers.as_slice(),
-                    offsets: offsets.as_slice(),
-                    range: NsRange {
-                        location: m.range_location,
-                        length: m.range_length,
-                    },
-                },
-            )?
-            .go_on();
+        RGFX_OP_RENDER_SET_VERTEX_BUFFERS
+        | RGFX_OP_RENDER_SET_FRAGMENT_BUFFERS
+        | RGFX_OP_RENDER_SET_TILE_BUFFERS
+        | RGFX_OP_RENDER_SET_OBJECT_BUFFERS
+        | RGFX_OP_RENDER_SET_MESH_BUFFERS => {
+            let stage = stage_of(tag);
+            let (range, es) = bound_run::<RgfxBufferBinding>(tag, payload)?;
+            let at = (&pass.refused, stage.into(), range.location);
+            let mut buffers = Listed::new(es.len());
+            bind_buffers(objs, &es, at, &mut buffers)?;
+            let offsets = offsets_of(&es);
+            send!(RenderCmd::SetBuffers {
+                stage,
+                buffers: buffers.as_slice(),
+                offsets: offsets.as_slice(),
+                range,
+            });
         }
         RGFX_OP_RENDER_SET_VERTEX_BUFFERS_ATTRIBUTE_STRIDES => {
-            let m: RgfxOpSetVertexBuffersAttributeStrides = body(tag, payload)?;
-            let es: Tail<'_, RgfxBufferStrideBinding> = tail(
-                tag,
-                payload,
-                size_of::<RgfxOpSetVertexBuffersAttributeStrides>(),
-                m.range_length as usize,
-            )?;
+            let (range, es) = bound_run::<RgfxBufferStrideBinding>(tag, payload)?;
+            let at = (&pass.refused, Stage::Vertex, Bound::Buffer, range.location);
             let mut buffers = Listed::new(es.len());
-            let mut offsets = Listed::new(es.len());
-            let mut strides = Listed::new(es.len());
-            for (i, e) in (0u64..).zip(es.iter()) {
-                buffers.push(refused::bind!(
-                    pass.refused,
-                    Slot::new(
-                        Stage::Vertex,
-                        Bound::Buffer,
-                        m.range_location.wrapping_add(i),
-                    ),
-                    objs.get_buffer(e.buffer_obj_id)
-                ));
-                offsets.push(e.offset);
-                strides.push(e.stride);
-            }
-            enc.encode(
-                on,
-                RenderCmd::SetVertexBuffersAttributeStrides {
-                    buffers: buffers.as_slice(),
-                    offsets: offsets.as_slice(),
-                    strides: strides.as_slice(),
-                    range: NsRange {
-                        location: m.range_location,
-                        length: m.range_length,
-                    },
-                },
-            )?
-            .go_on();
+            bind_each(&es, at, &mut buffers, |index, e| {
+                objs.slot_buffer((Stage::Vertex, index), e.buffer_obj_id)
+            })?;
+            let offsets = Listed::of(es.len(), es.iter().map(|e| e.offset));
+            let strides = Listed::of(es.len(), es.iter().map(|e| e.stride));
+            send!(RenderCmd::SetVertexBuffersAttributeStrides {
+                buffers: buffers.as_slice(),
+                offsets: offsets.as_slice(),
+                strides: strides.as_slice(),
+                range,
+            });
         }
 
         // ---- Array-tailed: textures ----
-        RGFX_OP_RENDER_SET_VERTEX_TEXTURES => {
-            let m: RgfxOpSetVertexTextures = body(tag, payload)?;
-            let es: Tail<'_, RgfxTextureBinding> = tail(
-                tag,
-                payload,
-                size_of::<RgfxOpSetVertexTextures>(),
-                m.range_length as usize,
-            )?;
-            let textures =
-                resolve_textures(objs, &es, (&pass.refused, Stage::Vertex, m.range_location))?;
-            enc.encode(
-                on,
-                RenderCmd::SetVertexTextures {
-                    textures: textures.as_slice(),
-                    range: NsRange {
-                        location: m.range_location,
-                        length: m.range_length,
-                    },
-                },
-            )?
-            .go_on();
-        }
-        RGFX_OP_RENDER_SET_FRAGMENT_TEXTURES => {
-            let m: RgfxOpSetFragmentTextures = body(tag, payload)?;
-            let es: Tail<'_, RgfxTextureBinding> = tail(
-                tag,
-                payload,
-                size_of::<RgfxOpSetFragmentTextures>(),
-                m.range_length as usize,
-            )?;
-            let textures = resolve_textures(
-                objs,
-                &es,
-                (&pass.refused, Stage::Fragment, m.range_location),
-            )?;
-            enc.encode(
-                on,
-                RenderCmd::SetFragmentTextures {
-                    textures: textures.as_slice(),
-                    range: NsRange {
-                        location: m.range_location,
-                        length: m.range_length,
-                    },
-                },
-            )?
-            .go_on();
-        }
-        RGFX_OP_RENDER_SET_TILE_TEXTURES => {
-            let m: RgfxOpSetTileTextures = body(tag, payload)?;
-            let es: Tail<'_, RgfxTextureBinding> = tail(
-                tag,
-                payload,
-                size_of::<RgfxOpSetTileTextures>(),
-                m.range_length as usize,
-            )?;
-            let textures =
-                resolve_textures(objs, &es, (&pass.refused, Stage::Tile, m.range_location))?;
-            enc.encode(
-                on,
-                RenderCmd::SetTileTextures {
-                    textures: textures.as_slice(),
-                    range: NsRange {
-                        location: m.range_location,
-                        length: m.range_length,
-                    },
-                },
-            )?
-            .go_on();
+        RGFX_OP_RENDER_SET_VERTEX_TEXTURES
+        | RGFX_OP_RENDER_SET_FRAGMENT_TEXTURES
+        | RGFX_OP_RENDER_SET_TILE_TEXTURES
+        | RGFX_OP_RENDER_SET_OBJECT_TEXTURES
+        | RGFX_OP_RENDER_SET_MESH_TEXTURES => {
+            let stage = stage_of(tag);
+            let (range, es) = bound_run::<RgfxTextureBinding>(tag, payload)?;
+            let at = (&pass.refused, stage.into(), range.location);
+            let mut textures = Listed::new(es.len());
+            bind_textures(objs, &es, at, &mut textures)?;
+            send!(RenderCmd::SetTextures {
+                stage,
+                textures: textures.as_slice(),
+                range,
+            });
         }
 
         // ---- Array-tailed: samplers ----
-        RGFX_OP_RENDER_SET_VERTEX_SAMPLER_STATES => {
-            let m: RgfxOpSetVertexSamplerStates = body(tag, payload)?;
-            let es: Tail<'_, RgfxSamplerBinding> = tail(
-                tag,
-                payload,
-                size_of::<RgfxOpSetVertexSamplerStates>(),
-                m.range_length as usize,
-            )?;
-            let samplers =
-                resolve_samplers(objs, &es, (&pass.refused, Stage::Vertex, m.range_location))?;
-            enc.encode(
-                on,
-                RenderCmd::SetVertexSamplerStates {
-                    samplers: samplers.as_slice(),
-                    range: NsRange {
-                        location: m.range_location,
-                        length: m.range_length,
-                    },
-                },
-            )?
-            .go_on();
+        RGFX_OP_RENDER_SET_VERTEX_SAMPLER_STATES
+        | RGFX_OP_RENDER_SET_FRAGMENT_SAMPLER_STATES
+        | RGFX_OP_RENDER_SET_TILE_SAMPLER_STATES
+        | RGFX_OP_RENDER_SET_OBJECT_SAMPLER_STATES
+        | RGFX_OP_RENDER_SET_MESH_SAMPLER_STATES => {
+            let stage = stage_of(tag);
+            let (range, es) = bound_run::<RgfxSamplerBinding>(tag, payload)?;
+            let at = (&pass.refused, stage.into(), range.location);
+            let mut samplers = Listed::new(es.len());
+            bind_samplers(objs, &es, at, &mut samplers)?;
+            send!(RenderCmd::SetSamplerStates {
+                stage,
+                samplers: samplers.as_slice(),
+                range,
+            });
         }
-        RGFX_OP_RENDER_SET_FRAGMENT_SAMPLER_STATES => {
-            let m: RgfxOpSetFragmentSamplerStates = body(tag, payload)?;
-            let es: Tail<'_, RgfxSamplerBinding> = tail(
-                tag,
-                payload,
-                size_of::<RgfxOpSetFragmentSamplerStates>(),
-                m.range_length as usize,
-            )?;
-            let samplers = resolve_samplers(
-                objs,
-                &es,
-                (&pass.refused, Stage::Fragment, m.range_location),
-            )?;
-            enc.encode(
-                on,
-                RenderCmd::SetFragmentSamplerStates {
-                    samplers: samplers.as_slice(),
-                    range: NsRange {
-                        location: m.range_location,
-                        length: m.range_length,
-                    },
-                },
-            )?
-            .go_on();
-        }
-        RGFX_OP_RENDER_SET_TILE_SAMPLER_STATES => {
-            let m: RgfxOpSetTileSamplerStates = body(tag, payload)?;
-            let es: Tail<'_, RgfxSamplerBinding> = tail(
-                tag,
-                payload,
-                size_of::<RgfxOpSetTileSamplerStates>(),
-                m.range_length as usize,
-            )?;
-            let samplers =
-                resolve_samplers(objs, &es, (&pass.refused, Stage::Tile, m.range_location))?;
-            enc.encode(
-                on,
-                RenderCmd::SetTileSamplerStates {
-                    samplers: samplers.as_slice(),
-                    range: NsRange {
-                        location: m.range_location,
-                        length: m.range_length,
-                    },
-                },
-            )?
-            .go_on();
-        }
-        RGFX_OP_RENDER_SET_VERTEX_SAMPLER_STATES_LOD_CLAMPS => {
-            let m: RgfxOpSetVertexSamplerStatesLodClamps = body(tag, payload)?;
-            let es: Tail<'_, RgfxSamplerLodBinding> = tail(
-                tag,
-                payload,
-                size_of::<RgfxOpSetVertexSamplerStatesLodClamps>(),
-                m.range_length as usize,
-            )?;
-            let (samplers, mins, maxs) =
-                resolve_samplers_lod(objs, &es, (&pass.refused, Stage::Vertex, m.range_location))?;
-            enc.encode(
-                on,
-                RenderCmd::SetVertexSamplerStatesLodClamps {
-                    samplers: samplers.as_slice(),
-                    lod_min_clamps: mins.as_slice(),
-                    lod_max_clamps: maxs.as_slice(),
-                    range: NsRange {
-                        location: m.range_location,
-                        length: m.range_length,
-                    },
-                },
-            )?
-            .go_on();
-        }
-        RGFX_OP_RENDER_SET_FRAGMENT_SAMPLER_STATES_LOD_CLAMPS => {
-            let m: RgfxOpSetFragmentSamplerStatesLodClamps = body(tag, payload)?;
-            let es: Tail<'_, RgfxSamplerLodBinding> = tail(
-                tag,
-                payload,
-                size_of::<RgfxOpSetFragmentSamplerStatesLodClamps>(),
-                m.range_length as usize,
-            )?;
-            let (samplers, mins, maxs) = resolve_samplers_lod(
-                objs,
-                &es,
-                (&pass.refused, Stage::Fragment, m.range_location),
-            )?;
-            enc.encode(
-                on,
-                RenderCmd::SetFragmentSamplerStatesLodClamps {
-                    samplers: samplers.as_slice(),
-                    lod_min_clamps: mins.as_slice(),
-                    lod_max_clamps: maxs.as_slice(),
-                    range: NsRange {
-                        location: m.range_location,
-                        length: m.range_length,
-                    },
-                },
-            )?
-            .go_on();
-        }
-        RGFX_OP_RENDER_SET_TILE_SAMPLER_STATES_LOD_CLAMPS => {
-            let m: RgfxOpSetTileSamplerStatesLodClamps = body(tag, payload)?;
-            let es: Tail<'_, RgfxSamplerLodBinding> = tail(
-                tag,
-                payload,
-                size_of::<RgfxOpSetTileSamplerStatesLodClamps>(),
-                m.range_length as usize,
-            )?;
-            let (samplers, mins, maxs) =
-                resolve_samplers_lod(objs, &es, (&pass.refused, Stage::Tile, m.range_location))?;
-            enc.encode(
-                on,
-                RenderCmd::SetTileSamplerStatesLodClamps {
-                    samplers: samplers.as_slice(),
-                    lod_min_clamps: mins.as_slice(),
-                    lod_max_clamps: maxs.as_slice(),
-                    range: NsRange {
-                        location: m.range_location,
-                        length: m.range_length,
-                    },
-                },
-            )?
-            .go_on();
+        RGFX_OP_RENDER_SET_VERTEX_SAMPLER_STATES_LOD_CLAMPS
+        | RGFX_OP_RENDER_SET_FRAGMENT_SAMPLER_STATES_LOD_CLAMPS
+        | RGFX_OP_RENDER_SET_TILE_SAMPLER_STATES_LOD_CLAMPS
+        | RGFX_OP_RENDER_SET_OBJECT_SAMPLER_STATES_LOD_CLAMPS
+        | RGFX_OP_RENDER_SET_MESH_SAMPLER_STATES_LOD_CLAMPS => {
+            let stage = stage_of(tag);
+            let (range, es) = bound_run::<RgfxSamplerLodBinding>(tag, payload)?;
+            let at = (&pass.refused, stage.into(), range.location);
+            let mut samplers = Listed::new(es.len());
+            bind_samplers_lod(objs, &es, at, &mut samplers)?;
+            let (mins, maxs) = (min_clamps_of(&es), max_clamps_of(&es));
+            send!(RenderCmd::SetSamplerStatesLodClamps {
+                stage,
+                samplers: samplers.as_slice(),
+                lod_min_clamps: mins.as_slice(),
+                lod_max_clamps: maxs.as_slice(),
+                range,
+            });
         }
 
-        // ---- The object and mesh stages, and the mesh draws ----
-        RGFX_OP_RENDER_SET_OBJECT_BUFFER_OFFSET => {
-            let m: RgfxOpSetObjectBufferOffset = body(tag, payload)?;
-            // The slot holds nil for a refused buffer ([`refused`]): nothing to offset.
-            if pass
-                .refused
-                .holds(Slot::new(Stage::Object, Bound::Buffer, m.index))
-            {
-                return Ok(true);
-            }
-            enc.encode(
-                on,
-                RenderCmd::SetObjectBufferOffset {
-                    offset: m.offset,
-                    index: m.index,
-                },
-            )?
-            .go_on();
-        }
-        RGFX_OP_RENDER_SET_OBJECT_BUFFERS => {
-            let m: RgfxOpSetObjectBuffers = body(tag, payload)?;
-            let es: Tail<'_, RgfxBufferBinding> = tail(
-                tag,
-                payload,
-                size_of::<RgfxOpSetObjectBuffers>(),
-                m.range_length as usize,
-            )?;
-            let (buffers, offsets) =
-                resolve_buffers(objs, &es, (&pass.refused, Stage::Object, m.range_location))?;
-            enc.encode(
-                on,
-                RenderCmd::SetObjectBuffers {
-                    buffers: buffers.as_slice(),
-                    offsets: offsets.as_slice(),
-                    range: NsRange {
-                        location: m.range_location,
-                        length: m.range_length,
-                    },
-                },
-            )?
-            .go_on();
-        }
-        RGFX_OP_RENDER_SET_OBJECT_TEXTURES => {
-            let m: RgfxOpSetObjectTextures = body(tag, payload)?;
-            let es: Tail<'_, RgfxTextureBinding> = tail(
-                tag,
-                payload,
-                size_of::<RgfxOpSetObjectTextures>(),
-                m.range_length as usize,
-            )?;
-            let textures =
-                resolve_textures(objs, &es, (&pass.refused, Stage::Object, m.range_location))?;
-            enc.encode(
-                on,
-                RenderCmd::SetObjectTextures {
-                    textures: textures.as_slice(),
-                    range: NsRange {
-                        location: m.range_location,
-                        length: m.range_length,
-                    },
-                },
-            )?
-            .go_on();
-        }
-        RGFX_OP_RENDER_SET_OBJECT_SAMPLER_STATES => {
-            let m: RgfxOpSetObjectSamplerStates = body(tag, payload)?;
-            let es: Tail<'_, RgfxSamplerBinding> = tail(
-                tag,
-                payload,
-                size_of::<RgfxOpSetObjectSamplerStates>(),
-                m.range_length as usize,
-            )?;
-            let samplers =
-                resolve_samplers(objs, &es, (&pass.refused, Stage::Object, m.range_location))?;
-            enc.encode(
-                on,
-                RenderCmd::SetObjectSamplerStates {
-                    samplers: samplers.as_slice(),
-                    range: NsRange {
-                        location: m.range_location,
-                        length: m.range_length,
-                    },
-                },
-            )?
-            .go_on();
-        }
-        RGFX_OP_RENDER_SET_OBJECT_SAMPLER_STATES_LOD_CLAMPS => {
-            let m: RgfxOpSetObjectSamplerStatesLodClamps = body(tag, payload)?;
-            let es: Tail<'_, RgfxSamplerLodBinding> = tail(
-                tag,
-                payload,
-                size_of::<RgfxOpSetObjectSamplerStatesLodClamps>(),
-                m.range_length as usize,
-            )?;
-            let (samplers, mins, maxs) =
-                resolve_samplers_lod(objs, &es, (&pass.refused, Stage::Object, m.range_location))?;
-            enc.encode(
-                on,
-                RenderCmd::SetObjectSamplerStatesLodClamps {
-                    samplers: samplers.as_slice(),
-                    lod_min_clamps: mins.as_slice(),
-                    lod_max_clamps: maxs.as_slice(),
-                    range: NsRange {
-                        location: m.range_location,
-                        length: m.range_length,
-                    },
-                },
-            )?
-            .go_on();
-        }
-        RGFX_OP_RENDER_SET_MESH_BUFFER_OFFSET => {
-            let m: RgfxOpSetMeshBufferOffset = body(tag, payload)?;
-            // The slot holds nil for a refused buffer ([`refused`]): nothing to offset.
-            if pass
-                .refused
-                .holds(Slot::new(Stage::Mesh, Bound::Buffer, m.index))
-            {
-                return Ok(true);
-            }
-            enc.encode(
-                on,
-                RenderCmd::SetMeshBufferOffset {
-                    offset: m.offset,
-                    index: m.index,
-                },
-            )?
-            .go_on();
-        }
-        RGFX_OP_RENDER_SET_MESH_BUFFERS => {
-            let m: RgfxOpSetMeshBuffers = body(tag, payload)?;
-            let es: Tail<'_, RgfxBufferBinding> = tail(
-                tag,
-                payload,
-                size_of::<RgfxOpSetMeshBuffers>(),
-                m.range_length as usize,
-            )?;
-            let (buffers, offsets) =
-                resolve_buffers(objs, &es, (&pass.refused, Stage::Mesh, m.range_location))?;
-            enc.encode(
-                on,
-                RenderCmd::SetMeshBuffers {
-                    buffers: buffers.as_slice(),
-                    offsets: offsets.as_slice(),
-                    range: NsRange {
-                        location: m.range_location,
-                        length: m.range_length,
-                    },
-                },
-            )?
-            .go_on();
-        }
-        RGFX_OP_RENDER_SET_MESH_TEXTURES => {
-            let m: RgfxOpSetMeshTextures = body(tag, payload)?;
-            let es: Tail<'_, RgfxTextureBinding> = tail(
-                tag,
-                payload,
-                size_of::<RgfxOpSetMeshTextures>(),
-                m.range_length as usize,
-            )?;
-            let textures =
-                resolve_textures(objs, &es, (&pass.refused, Stage::Mesh, m.range_location))?;
-            enc.encode(
-                on,
-                RenderCmd::SetMeshTextures {
-                    textures: textures.as_slice(),
-                    range: NsRange {
-                        location: m.range_location,
-                        length: m.range_length,
-                    },
-                },
-            )?
-            .go_on();
-        }
-        RGFX_OP_RENDER_SET_MESH_SAMPLER_STATES => {
-            let m: RgfxOpSetMeshSamplerStates = body(tag, payload)?;
-            let es: Tail<'_, RgfxSamplerBinding> = tail(
-                tag,
-                payload,
-                size_of::<RgfxOpSetMeshSamplerStates>(),
-                m.range_length as usize,
-            )?;
-            let samplers =
-                resolve_samplers(objs, &es, (&pass.refused, Stage::Mesh, m.range_location))?;
-            enc.encode(
-                on,
-                RenderCmd::SetMeshSamplerStates {
-                    samplers: samplers.as_slice(),
-                    range: NsRange {
-                        location: m.range_location,
-                        length: m.range_length,
-                    },
-                },
-            )?
-            .go_on();
-        }
-        RGFX_OP_RENDER_SET_MESH_SAMPLER_STATES_LOD_CLAMPS => {
-            let m: RgfxOpSetMeshSamplerStatesLodClamps = body(tag, payload)?;
-            let es: Tail<'_, RgfxSamplerLodBinding> = tail(
-                tag,
-                payload,
-                size_of::<RgfxOpSetMeshSamplerStatesLodClamps>(),
-                m.range_length as usize,
-            )?;
-            let (samplers, mins, maxs) =
-                resolve_samplers_lod(objs, &es, (&pass.refused, Stage::Mesh, m.range_location))?;
-            enc.encode(
-                on,
-                RenderCmd::SetMeshSamplerStatesLodClamps {
-                    samplers: samplers.as_slice(),
-                    lod_min_clamps: mins.as_slice(),
-                    lod_max_clamps: maxs.as_slice(),
-                    range: NsRange {
-                        location: m.range_location,
-                        length: m.range_length,
-                    },
-                },
-            )?
-            .go_on();
-        }
+        // ---- The object stage's memory, and the mesh draws ----
         RGFX_OP_RENDER_SET_OBJECT_THREADGROUP_MEMORY_LENGTH => {
-            let m: RgfxOpSetObjectThreadgroupMemoryLength = body(tag, payload)?;
-            enc.encode(
-                on,
-                RenderCmd::SetObjectThreadgroupMemoryLength {
-                    length: m.length,
-                    index: m.index,
-                },
-            )?
-            .go_on();
+            let m: RgfxOpSetThreadgroupLength = body(tag, payload)?;
+            send!(RenderCmd::SetObjectThreadgroupMemoryLength {
+                length: m.length,
+                index: m.index,
+            });
         }
         RGFX_OP_RENDER_DRAW_MESH_THREADGROUPS => {
             let m: RgfxOpDrawMeshThreadgroups = body(tag, payload)?;
-            enc.encode(
-                on,
-                RenderCmd::DrawMeshThreadgroups {
-                    threadgroups_per_grid: size(m.threadgroups_per_grid),
-                    threads_per_object_threadgroup: size(m.threads_per_object_threadgroup),
-                    threads_per_mesh_threadgroup: size(m.threads_per_mesh_threadgroup),
-                },
-            )?
-            .go_on();
+            send!(RenderCmd::DrawMeshThreadgroups {
+                threadgroups_per_grid: size(m.threadgroups_per_grid),
+                threads_per_object_threadgroup: size(m.threads_per_object_threadgroup),
+                threads_per_mesh_threadgroup: size(m.threads_per_mesh_threadgroup),
+            });
         }
         RGFX_OP_RENDER_DRAW_MESH_THREADS => {
             let m: RgfxOpDrawMeshThreads = body(tag, payload)?;
-            enc.encode(
-                on,
-                RenderCmd::DrawMeshThreads {
-                    threads_per_grid: size(m.threads_per_grid),
-                    threads_per_object_threadgroup: size(m.threads_per_object_threadgroup),
-                    threads_per_mesh_threadgroup: size(m.threads_per_mesh_threadgroup),
-                },
-            )?
-            .go_on();
+            send!(RenderCmd::DrawMeshThreads {
+                threads_per_grid: size(m.threads_per_grid),
+                threads_per_object_threadgroup: size(m.threads_per_object_threadgroup),
+                threads_per_mesh_threadgroup: size(m.threads_per_mesh_threadgroup),
+            });
         }
         RGFX_OP_RENDER_DRAW_MESH_THREADGROUPS_INDIRECT => {
             let m: RgfxOpDrawMeshThreadgroupsIndirect = body(tag, payload)?;
             // The indirect buffer must name an object.
             let indirect_buffer = objs.require_buffer(m.indirect_buffer_obj_id)?;
-            enc.encode(
-                on,
-                RenderCmd::DrawMeshThreadgroupsIndirect {
-                    indirect_buffer,
-                    indirect_buffer_offset: m.indirect_buffer_offset,
-                    threads_per_object_threadgroup: size(m.threads_per_object_threadgroup),
-                    threads_per_mesh_threadgroup: size(m.threads_per_mesh_threadgroup),
-                },
-            )?
-            .go_on();
+            send!(RenderCmd::DrawMeshThreadgroupsIndirect {
+                indirect_buffer,
+                indirect_buffer_offset: m.indirect_buffer_offset,
+                threads_per_object_threadgroup: size(m.threads_per_object_threadgroup),
+                threads_per_mesh_threadgroup: size(m.threads_per_mesh_threadgroup),
+            });
         }
 
         // ---- Array-tailed: viewports, scissor rects, amplification ----
         RGFX_OP_RENDER_SET_SCISSOR_RECTS => {
-            let m: RgfxOpSetScissorRects = body(tag, payload)?;
-            let es: Tail<'_, RgfxScissorRectElem> = tail(
-                tag,
-                payload,
-                size_of::<RgfxOpSetScissorRects>(),
-                m.count as usize,
-            )?;
+            let (_, es) = body_and_tail::<RgfxOpSetScissorRects>(tag, payload)?;
             let mut rects = Listed::new(es.len());
             for e in es.iter() {
                 rects.push(MtlScissorRect {
@@ -2239,22 +1126,12 @@ pub(crate) fn decode_op<P: Platform>(
                     height: e.height,
                 });
             }
-            enc.encode(
-                on,
-                RenderCmd::SetScissorRects {
-                    scissor_rects: rects.as_slice(),
-                },
-            )?
-            .go_on();
+            send!(RenderCmd::SetScissorRects {
+                scissor_rects: rects.as_slice(),
+            });
         }
         RGFX_OP_RENDER_SET_VIEWPORTS => {
-            let m: RgfxOpSetViewports = body(tag, payload)?;
-            let es: Tail<'_, RgfxViewportElem> = tail(
-                tag,
-                payload,
-                size_of::<RgfxOpSetViewports>(),
-                m.count as usize,
-            )?;
+            let (_, es) = body_and_tail::<RgfxOpSetViewports>(tag, payload)?;
             let mut viewports = Listed::new(es.len());
             for e in es.iter() {
                 viewports.push(MtlViewport {
@@ -2266,22 +1143,12 @@ pub(crate) fn decode_op<P: Platform>(
                     zfar: f64::from_bits(e.zfar_bits),
                 });
             }
-            enc.encode(
-                on,
-                RenderCmd::SetViewports {
-                    viewports: viewports.as_slice(),
-                },
-            )?
-            .go_on();
+            send!(RenderCmd::SetViewports {
+                viewports: viewports.as_slice(),
+            });
         }
         RGFX_OP_RENDER_SET_VERTEX_AMPLIFICATION_COUNT => {
-            let m: RgfxOpSetVertexAmplificationCount = body(tag, payload)?;
-            let es: Tail<'_, RgfxViewMapping> = tail(
-                tag,
-                payload,
-                size_of::<RgfxOpSetVertexAmplificationCount>(),
-                m.count as usize,
-            )?;
+            let (_, es) = body_and_tail::<RgfxOpSetVertexAmplificationCount>(tag, payload)?;
             let mut view_mappings = Listed::new(es.len());
             for e in es.iter() {
                 view_mappings.push(VertexAmplificationViewMapping {
@@ -2289,83 +1156,47 @@ pub(crate) fn decode_op<P: Platform>(
                     render_target_array_index_offset: e.render_target_array_index_offset,
                 });
             }
-            enc.encode(
-                on,
-                RenderCmd::SetVertexAmplificationCount {
-                    view_mappings: view_mappings.as_slice(),
-                },
-            )?
-            .go_on();
+            send!(RenderCmd::SetVertexAmplificationCount {
+                view_mappings: view_mappings.as_slice(),
+            });
         }
 
         // ---- Array-tailed: heaps and resources ----
         RGFX_OP_RENDER_USE_HEAPS => {
-            let m: RgfxOpUseHeaps = body(tag, payload)?;
-            let es: Tail<'_, RgfxHeapBinding> =
-                tail(tag, payload, size_of::<RgfxOpUseHeaps>(), m.count as usize)?;
-            let heaps = resolve_heaps(objs, &es)?;
-            enc.encode(
-                on,
-                RenderCmd::UseHeaps {
-                    heaps: heaps.as_slice(),
-                },
-            )?
-            .go_on();
+            let (_, es) = body_and_tail::<RgfxOpUseHeaps>(tag, payload)?;
+            let mut heaps = Listed::new(es.len());
+            resolve_heaps(objs, &es, &mut heaps)?;
+            send!(RenderCmd::UseHeaps {
+                heaps: heaps.as_slice(),
+            });
         }
         RGFX_OP_RENDER_USE_HEAPS_STAGES => {
-            let m: RgfxOpUseHeapsStages = body(tag, payload)?;
-            let es: Tail<'_, RgfxHeapBinding> = tail(
-                tag,
-                payload,
-                size_of::<RgfxOpUseHeapsStages>(),
-                m.count as usize,
-            )?;
-            let heaps = resolve_heaps(objs, &es)?;
-            enc.encode(
-                on,
-                RenderCmd::UseHeapsStages {
-                    heaps: heaps.as_slice(),
-                    stages: m.stages,
-                },
-            )?
-            .go_on();
+            let (m, es) = body_and_tail::<RgfxOpUseHeapsStages>(tag, payload)?;
+            let mut heaps = Listed::new(es.len());
+            resolve_heaps(objs, &es, &mut heaps)?;
+            send!(RenderCmd::UseHeapsStages {
+                heaps: heaps.as_slice(),
+                stages: m.stages,
+            });
         }
         RGFX_OP_RENDER_USE_RESOURCES => {
-            let m: RgfxOpUseResources = body(tag, payload)?;
-            let es: Tail<'_, RgfxResourceBinding> = tail(
-                tag,
-                payload,
-                size_of::<RgfxOpUseResources>(),
-                m.count as usize,
-            )?;
-            let resources = resolve_resources(objs, &es)?;
-            enc.encode(
-                on,
-                RenderCmd::UseResources {
-                    resources: resources.as_slice(),
-                    usage: m.usage,
-                },
-            )?
-            .go_on();
+            let (m, es) = body_and_tail::<RgfxOpUseResources>(tag, payload)?;
+            let mut resources = Listed::new(es.len());
+            resolve_resources(objs, es.iter().map(|e| (e.kind, e.obj_id)), &mut resources)?;
+            send!(RenderCmd::UseResources {
+                resources: resources.as_slice(),
+                usage: m.usage,
+            });
         }
         RGFX_OP_RENDER_USE_RESOURCES_STAGES => {
-            let m: RgfxOpUseResourcesStages = body(tag, payload)?;
-            let es: Tail<'_, RgfxResourceBinding> = tail(
-                tag,
-                payload,
-                size_of::<RgfxOpUseResourcesStages>(),
-                m.count as usize,
-            )?;
-            let resources = resolve_resources(objs, &es)?;
-            enc.encode(
-                on,
-                RenderCmd::UseResourcesStages {
-                    resources: resources.as_slice(),
-                    usage: m.usage,
-                    stages: m.stages,
-                },
-            )?
-            .go_on();
+            let (m, es) = body_and_tail::<RgfxOpUseResourcesStages>(tag, payload)?;
+            let mut resources = Listed::new(es.len());
+            resolve_resources(objs, es.iter().map(|e| (e.kind, e.obj_id)), &mut resources)?;
+            send!(RenderCmd::UseResourcesStages {
+                resources: resources.as_slice(),
+                usage: m.usage,
+                stages: m.stages,
+            });
         }
         _ => return Ok(false),
     }
@@ -2389,11 +1220,8 @@ mod tests {
     use reims_vgpu_vulkan::core::testkit::{Arg, FakePlatform};
     use zerocopy::IntoBytes;
 
-    use super::super::ObjHandle;
+    use super::super::{ObjHandle, body_of};
     use super::*;
-
-    /// The op decode's fault policy, as the walk passes it.
-    const ON: OnFault = OnFault::Return;
 
     /// A pass without a visibility result buffer.
     fn no_pass() -> PassFacts {
@@ -2439,11 +1267,7 @@ mod tests {
 
         for id in [BUF_VERTEX, BUF_INDEX, BUF_INDIRECT, BUF_AUX] {
             let b = RgfxBufferCreate {
-                header: RgfxMsgHeader {
-                    r#type: RGFX_CMD_BUFFER_CREATE,
-                    size: size_of::<RgfxBufferCreate>() as u32,
-                    seqno: 0,
-                },
+                header: RgfxMsgHeader::of(RGFX_CMD_BUFFER_CREATE, size_of::<RgfxBufferCreate>(), 0),
                 obj_id: id,
                 length: 65536,
                 ..RgfxBufferCreate::default()
@@ -2454,11 +1278,11 @@ mod tests {
         dec.hold_resource_ids(0, 0);
         for id in [TEX_A, TEX_B] {
             let t = RgfxTextureCreate {
-                header: RgfxMsgHeader {
-                    r#type: RGFX_CMD_TEXTURE_CREATE,
-                    size: size_of::<RgfxTextureCreate>() as u32,
-                    seqno: 0,
-                },
+                header: RgfxMsgHeader::of(
+                    RGFX_CMD_TEXTURE_CREATE,
+                    size_of::<RgfxTextureCreate>(),
+                    0,
+                ),
                 obj_id: id,
                 desc: RgfxTextureDescriptor {
                     pixel_format: 80,
@@ -2479,11 +1303,11 @@ mod tests {
         }
         for id in [SAMP_A, SAMP_B] {
             let s = RgfxSamplerCreate {
-                header: RgfxMsgHeader {
-                    r#type: RGFX_CMD_SAMPLER_CREATE,
-                    size: size_of::<RgfxSamplerCreate>() as u32,
-                    seqno: 0,
-                },
+                header: RgfxMsgHeader::of(
+                    RGFX_CMD_SAMPLER_CREATE,
+                    size_of::<RgfxSamplerCreate>(),
+                    0,
+                ),
                 obj_id: id,
                 max_anisotropy: 1,
                 lod_max_clamp_bits: f32::MAX.to_bits(),
@@ -2492,30 +1316,22 @@ mod tests {
             assert_eq!(dec.decode(&device, s.as_bytes()).unwrap(), Ok(()));
         }
         let ds = RgfxDepthStencilCreate {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_DEPTH_STENCIL_CREATE,
-                size: size_of::<RgfxDepthStencilCreate>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(
+                RGFX_CMD_DEPTH_STENCIL_CREATE,
+                size_of::<RgfxDepthStencilCreate>(),
+                0,
+            ),
             obj_id: DEPTH_STENCIL,
             ..RgfxDepthStencilCreate::default()
         };
         assert_eq!(dec.decode(&device, ds.as_bytes()).unwrap(), Ok(()));
         let fence = RgfxObjectCreate {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_FENCE_CREATE,
-                size: size_of::<RgfxObjectCreate>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(RGFX_CMD_FENCE_CREATE, size_of::<RgfxObjectCreate>(), 0),
             obj_id: FENCE,
         };
         assert_eq!(dec.decode(&device, fence.as_bytes()).unwrap(), Ok(()));
         let heap = RgfxHeapCreate {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_HEAP_CREATE,
-                size: size_of::<RgfxHeapCreate>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(RGFX_CMD_HEAP_CREATE, size_of::<RgfxHeapCreate>(), 0),
             obj_id: HEAP,
             size_bytes: 1 << 20,
             heap_type: 1,
@@ -2527,9 +1343,8 @@ mod tests {
         // in the table directly so the execute and useResources ops can name it.
         let icb = device
             .new_indirect_command_buffer(&made_desc(1, 1), 4, 0)
-            .unwrap()
             .unwrap();
-        dec.insert(ICB, ObjHandle::Icb(icb)).unwrap().unwrap();
+        dec.insert(ICB, ObjHandle::Icb(icb)).unwrap();
 
         (p, dec)
     }
@@ -2543,9 +1358,9 @@ mod tests {
         <Fp as Platform>::RenderEncoder,
     ) {
         let q = p.device().new_command_queue().unwrap();
-        let cb = q.command_buffer(ON).unwrap().unwrap();
-        let pass = p.new_sized_pass();
-        let enc = cb.render_encoder(ON, &pass).unwrap().unwrap();
+        let cb = q.command_buffer().unwrap();
+        let pass = FakePlatform::sized_pass();
+        let enc = cb.render_encoder(&pass).unwrap();
         (cb, enc)
     }
 
@@ -2564,65 +1379,57 @@ mod tests {
         let (p, dec) = setup();
         let (_cb, enc) = encoder(&p);
 
-        let range = RgfxOpSetVertexBuffers {
-            range_location: 0,
-            range_length: 1,
+        let range = RgfxOpBindRange {
+            location: 0,
+            length: 1,
         };
         // Each entry is (tag, body, the selector the op must send).
         let entries: Vec<(u16, Vec<u8>, &str)> = vec![
             (
                 RGFX_OP_RENDER_DRAW_PRIMITIVES_INSTANCES,
-                RgfxOpDrawPrimitivesInstances {
+                body_of(&RgfxOpDrawPrimitivesInstances {
                     primitive_type: 3,
                     vertex_start: 0,
                     vertex_count: 3,
                     instance_count: 2,
-                }
-                .as_bytes()
-                .to_vec(),
+                }),
                 "drawPrimitives:vertexStart:vertexCount:instanceCount:",
             ),
             (
                 RGFX_OP_RENDER_DRAW_PRIMITIVES_BASE,
-                RgfxOpDrawPrimitivesBase {
+                body_of(&RgfxOpDrawPrimitivesBase {
                     primitive_type: 3,
                     vertex_start: 0,
                     vertex_count: 3,
                     instance_count: 2,
                     base_instance: 1,
-                }
-                .as_bytes()
-                .to_vec(),
+                }),
                 "drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:",
             ),
             (
                 RGFX_OP_RENDER_DRAW_PRIMITIVES_INDIRECT,
-                RgfxOpDrawPrimitivesIndirect {
+                body_of(&RgfxOpDrawPrimitivesIndirect {
                     primitive_type: 3,
                     indirect_buffer_obj_id: BUF_INDIRECT,
                     indirect_buffer_offset: 0,
-                }
-                .as_bytes()
-                .to_vec(),
+                }),
                 "drawPrimitives:indirectBuffer:indirectBufferOffset:",
             ),
             (
                 RGFX_OP_RENDER_DRAW_INDEXED_PRIMITIVES_INSTANCES,
-                RgfxOpDrawIndexedPrimitivesInstances {
+                body_of(&RgfxOpDrawIndexedPrimitivesInstances {
                     primitive_type: 3,
                     index_count: 6,
                     index_type: 1,
                     index_buffer_obj_id: BUF_INDEX,
                     index_buffer_offset: 0,
                     instance_count: 2,
-                }
-                .as_bytes()
-                .to_vec(),
+                }),
                 "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:",
             ),
             (
                 RGFX_OP_RENDER_DRAW_INDEXED_PRIMITIVES_BASE,
-                RgfxOpDrawIndexedPrimitivesBase {
+                body_of(&RgfxOpDrawIndexedPrimitivesBase {
                     primitive_type: 3,
                     index_count: 6,
                     index_type: 1,
@@ -2631,28 +1438,24 @@ mod tests {
                     instance_count: 2,
                     base_vertex: -3,
                     base_instance: 1,
-                }
-                .as_bytes()
-                .to_vec(),
+                }),
                 "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:",
             ),
             (
                 RGFX_OP_RENDER_DRAW_INDEXED_PRIMITIVES_INDIRECT,
-                RgfxOpDrawIndexedPrimitivesIndirect {
+                body_of(&RgfxOpDrawIndexedPrimitivesIndirect {
                     primitive_type: 3,
                     index_type: 1,
                     index_buffer_obj_id: BUF_INDEX,
                     index_buffer_offset: 0,
                     indirect_buffer_obj_id: BUF_INDIRECT,
                     indirect_buffer_offset: 0,
-                }
-                .as_bytes()
-                .to_vec(),
+                }),
                 "drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:",
             ),
             (
                 RGFX_OP_RENDER_DRAW_PATCHES,
-                RgfxOpDrawPatches {
+                body_of(&RgfxOpDrawPatches {
                     number_of_patch_control_points: 3,
                     patch_start: 0,
                     patch_count: 1,
@@ -2660,27 +1463,23 @@ mod tests {
                     patch_index_buffer_offset: 0,
                     instance_count: 1,
                     base_instance: 0,
-                }
-                .as_bytes()
-                .to_vec(),
+                }),
                 "drawPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:instanceCount:baseInstance:",
             ),
             (
                 RGFX_OP_RENDER_DRAW_PATCHES_INDIRECT,
-                RgfxOpDrawPatchesIndirect {
+                body_of(&RgfxOpDrawPatchesIndirect {
                     number_of_patch_control_points: 3,
                     patch_index_buffer_obj_id: BUF_AUX,
                     patch_index_buffer_offset: 0,
                     indirect_buffer_obj_id: BUF_INDIRECT,
                     indirect_buffer_offset: 0,
-                }
-                .as_bytes()
-                .to_vec(),
+                }),
                 "drawPatches:patchIndexBuffer:patchIndexBufferOffset:indirectBuffer:indirectBufferOffset:",
             ),
             (
                 RGFX_OP_RENDER_DRAW_INDEXED_PATCHES,
-                RgfxOpDrawIndexedPatches {
+                body_of(&RgfxOpDrawIndexedPatches {
                     number_of_patch_control_points: 3,
                     patch_start: 0,
                     patch_count: 1,
@@ -2690,14 +1489,12 @@ mod tests {
                     control_point_index_buffer_offset: 0,
                     instance_count: 1,
                     base_instance: 0,
-                }
-                .as_bytes()
-                .to_vec(),
+                }),
                 "drawIndexedPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:controlPointIndexBuffer:controlPointIndexBufferOffset:instanceCount:baseInstance:",
             ),
             (
                 RGFX_OP_RENDER_DRAW_INDEXED_PATCHES_INDIRECT,
-                RgfxOpDrawIndexedPatchesIndirect {
+                body_of(&RgfxOpDrawIndexedPatchesIndirect {
                     number_of_patch_control_points: 3,
                     patch_index_buffer_obj_id: 0,
                     patch_index_buffer_offset: 0,
@@ -2705,109 +1502,59 @@ mod tests {
                     control_point_index_buffer_offset: 0,
                     indirect_buffer_obj_id: BUF_INDIRECT,
                     indirect_buffer_offset: 0,
-                }
-                .as_bytes()
-                .to_vec(),
+                }),
                 "drawIndexedPatches:patchIndexBuffer:patchIndexBufferOffset:controlPointIndexBuffer:controlPointIndexBufferOffset:indirectBuffer:indirectBufferOffset:",
             ),
             (
                 RGFX_OP_RENDER_DISPATCH_THREADS_PER_TILE,
-                RgfxOpDispatchThreadsPerTile {
+                body_of(&RgfxOpDispatchThreadsPerTile {
                     width: 16,
                     height: 16,
                     depth: 1,
-                }
-                .as_bytes()
-                .to_vec(),
+                }),
                 "dispatchThreadsPerTile:",
             ),
             (
-                RGFX_OP_RENDER_DISPATCH_THREADS_PER_TILE_IN_REGION,
-                RgfxOpDispatchThreadsPerTileInRegion {
-                    width: 16,
-                    height: 16,
-                    depth: 1,
-                    origin_x: 0,
-                    origin_y: 0,
-                    origin_z: 0,
-                    region_width: 64,
-                    region_height: 64,
-                    region_depth: 1,
-                }
-                .as_bytes()
-                .to_vec(),
-                "dispatchThreadsPerTile:inRegion:",
-            ),
-            (
-                RGFX_OP_RENDER_DISPATCH_THREADS_PER_TILE_IN_REGION_INDEX,
-                RgfxOpDispatchThreadsPerTileInRegionIndex {
-                    width: 16,
-                    height: 16,
-                    depth: 1,
-                    origin_x: 0,
-                    origin_y: 0,
-                    origin_z: 0,
-                    region_width: 64,
-                    region_height: 64,
-                    region_depth: 1,
-                    render_target_array_index: 2,
-                    reserved_4c: 0,
-                }
-                .as_bytes()
-                .to_vec(),
-                "dispatchThreadsPerTile:inRegion:withRenderTargetArrayIndex:",
-            ),
-            (
                 RGFX_OP_RENDER_EXECUTE_COMMANDS_IN_BUFFER,
-                RgfxOpExecuteCommandsInBuffer {
+                body_of(&RgfxOpExecuteCommandsInBuffer {
                     indirect_command_buffer_obj_id: ICB,
                     range_location: 0,
                     range_length: 2,
-                }
-                .as_bytes()
-                .to_vec(),
+                }),
                 "executeCommandsInBuffer:withRange:",
             ),
             (
                 RGFX_OP_RENDER_EXECUTE_COMMANDS_INDIRECT,
-                RgfxOpExecuteCommandsIndirect {
+                body_of(&RgfxOpExecuteCommandsIndirect {
                     indirect_command_buffer_obj_id: ICB,
                     indirect_range_buffer_obj_id: BUF_AUX,
                     indirect_buffer_offset: 0,
-                }
-                .as_bytes()
-                .to_vec(),
+                }),
                 "executeCommandsInBuffer:indirectBuffer:indirectBufferOffset:",
             ),
             (
                 RGFX_OP_RENDER_MEMORY_BARRIER_WITH_SCOPE,
-                RgfxOpMemoryBarrierWithScope {
+                body_of(&RgfxOpMemoryBarrierWithScope {
                     scope: 1,
                     after: 2,
                     before: 4,
-                }
-                .as_bytes()
-                .to_vec(),
+                }),
                 "memoryBarrierWithScope:afterStages:beforeStages:",
             ),
             (
                 RGFX_OP_RENDER_UPDATE_FENCE,
-                RgfxOpUpdateFence {
+                body_of(&RgfxOpFenceStages {
                     fence_obj_id: FENCE,
                     stages: 1,
-                }
-                .as_bytes()
-                .to_vec(),
+                }),
                 "updateFence:afterStages:",
             ),
             (
                 RGFX_OP_RENDER_WAIT_FOR_FENCE,
-                RgfxOpWaitForFence {
+                body_of(&RgfxOpFenceStages {
                     fence_obj_id: FENCE,
                     stages: 1,
-                }
-                .as_bytes()
-                .to_vec(),
+                }),
                 "waitForFence:beforeStages:",
             ),
             (
@@ -2817,314 +1564,158 @@ mod tests {
             ),
             (
                 RGFX_OP_RENDER_SET_FRONT_FACING_WINDING,
-                RgfxOpSetFrontFacingWinding {
+                body_of(&RgfxOpSetFrontFacingWinding {
                     front_facing_winding: 1,
-                }
-                .as_bytes()
-                .to_vec(),
+                }),
                 "setFrontFacingWinding:",
             ),
             (
                 RGFX_OP_RENDER_SET_TRIANGLE_FILL_MODE,
-                RgfxOpSetTriangleFillMode { fill_mode: 1 }
-                    .as_bytes()
-                    .to_vec(),
+                body_of(&RgfxOpSetTriangleFillMode { fill_mode: 1 }),
                 "setTriangleFillMode:",
             ),
             (
                 RGFX_OP_RENDER_SET_DEPTH_CLIP_MODE_SPI,
-                RgfxOpSetDepthClipModeSpi { mode: 1 }.as_bytes().to_vec(),
+                RgfxOpSetMode { mode: 1 }.as_bytes().to_vec(),
                 "setDepthClipModeSPI:",
             ),
             (
                 RGFX_OP_RENDER_SET_PROVOKING_VERTEX_MODE,
-                RgfxOpSetProvokingVertexMode { mode: 1 }.as_bytes().to_vec(),
+                RgfxOpSetMode { mode: 1 }.as_bytes().to_vec(),
                 "setProvokingVertexMode:",
             ),
             (
                 RGFX_OP_RENDER_SET_DEPTH_STORE_ACTION,
-                RgfxOpSetDepthStoreAction { store_action: 1 }
-                    .as_bytes()
-                    .to_vec(),
+                body_of(&RgfxOpSetStoreAction { store_action: 1 }),
                 "setDepthStoreAction:",
             ),
             (
                 RGFX_OP_RENDER_SET_STENCIL_STORE_ACTION,
-                RgfxOpSetStencilStoreAction { store_action: 1 }
-                    .as_bytes()
-                    .to_vec(),
+                body_of(&RgfxOpSetStoreAction { store_action: 1 }),
                 "setStencilStoreAction:",
             ),
             (
-                RGFX_OP_RENDER_SET_STENCIL_STORE_ACTION_OPTIONS,
-                RgfxOpSetStencilStoreActionOptions {
-                    store_action_options: 1,
-                }
-                .as_bytes()
-                .to_vec(),
-                "setStencilStoreActionOptions:",
-            ),
-            (
-                RGFX_OP_RENDER_SET_DEPTH_STORE_ACTION_OPTIONS,
-                RgfxOpSetDepthStoreActionOptions {
-                    store_action_options: 1,
-                }
-                .as_bytes()
-                .to_vec(),
-                "setDepthStoreActionOptions:",
-            ),
-            (
                 RGFX_OP_RENDER_SET_COLOR_STORE_ACTION,
-                RgfxOpSetColorStoreAction {
+                body_of(&RgfxOpSetColorStoreAction {
                     store_action: 1,
                     color_attachment_index: 0,
-                }
-                .as_bytes()
-                .to_vec(),
+                }),
                 "setColorStoreAction:atIndex:",
             ),
             (
-                RGFX_OP_RENDER_SET_COLOR_STORE_ACTION_OPTIONS,
-                RgfxOpSetColorStoreActionOptions {
-                    store_action_options: 1,
-                    color_attachment_index: 0,
-                }
-                .as_bytes()
-                .to_vec(),
-                "setColorStoreActionOptions:atIndex:",
-            ),
-            (
                 RGFX_OP_RENDER_SET_VISIBILITY_RESULT_MODE,
-                RgfxOpSetVisibilityResultMode { mode: 1, offset: 8 }
-                    .as_bytes()
-                    .to_vec(),
+                body_of(&RgfxOpSetVisibilityResultMode { mode: 1, offset: 8 }),
                 "setVisibilityResultMode:offset:",
             ),
             (
-                RGFX_OP_RENDER_SET_VERTEX_AMPLIFICATION_MODE,
-                RgfxOpSetVertexAmplificationMode { mode: 1, value: 2 }
-                    .as_bytes()
-                    .to_vec(),
-                "setVertexAmplificationMode:value:",
-            ),
-            (
                 RGFX_OP_RENDER_SET_VERTEX_BUFFER_OFFSET,
-                RgfxOpSetVertexBufferOffset {
+                body_of(&RgfxOpSetBufferOffset {
                     offset: 32,
                     index: 1,
-                }
-                .as_bytes()
-                .to_vec(),
+                }),
                 "setVertexBufferOffset:atIndex:",
             ),
             (
                 RGFX_OP_RENDER_SET_FRAGMENT_BUFFER_OFFSET,
-                RgfxOpSetFragmentBufferOffset {
+                body_of(&RgfxOpSetBufferOffset {
                     offset: 32,
                     index: 1,
-                }
-                .as_bytes()
-                .to_vec(),
+                }),
                 "setFragmentBufferOffset:atIndex:",
             ),
             (
                 RGFX_OP_RENDER_SET_TILE_BUFFER_OFFSET,
-                RgfxOpSetTileBufferOffset {
+                body_of(&RgfxOpSetBufferOffset {
                     offset: 32,
                     index: 1,
-                }
-                .as_bytes()
-                .to_vec(),
+                }),
                 "setTileBufferOffset:atIndex:",
             ),
             (
                 RGFX_OP_RENDER_SET_VERTEX_BUFFER_OFFSET_ATTRIBUTE_STRIDE,
-                RgfxOpSetVertexBufferOffsetAttributeStride {
+                body_of(&RgfxOpSetBufferOffsetStride {
                     offset: 32,
                     stride: 16,
                     index: 1,
-                }
-                .as_bytes()
-                .to_vec(),
+                }),
                 "setVertexBufferOffset:attributeStride:atIndex:",
             ),
             (
                 RGFX_OP_RENDER_SET_THREADGROUP_MEMORY_LENGTH,
-                RgfxOpSetThreadgroupMemoryLength {
+                body_of(&RgfxOpSetThreadgroupMemoryLength {
                     length: 256,
                     offset: 0,
                     index: 0,
-                }
-                .as_bytes()
-                .to_vec(),
+                }),
                 "setThreadgroupMemoryLength:offset:atIndex:",
             ),
             (
-                RGFX_OP_RENDER_SET_ALPHA_TEST_REFERENCE_VALUE,
-                RgfxOpSetAlphaTestReferenceValue {
-                    reference_value_bits: 0.5f32.to_bits(),
-                    reserved_04: 0,
-                }
-                .as_bytes()
-                .to_vec(),
-                "setAlphaTestReferenceValue:",
-            ),
-            (
                 RGFX_OP_RENDER_SET_LINE_WIDTH,
-                RgfxOpSetLineWidth {
+                body_of(&RgfxOpSetLineWidth {
                     line_width_bits: 2.0f32.to_bits(),
                     reserved_04: 0,
-                }
-                .as_bytes()
-                .to_vec(),
+                }),
                 "setLineWidth:",
             ),
             (
-                RGFX_OP_RENDER_SET_POINT_SIZE,
-                RgfxOpSetPointSize {
-                    point_size_bits: 3.0f32.to_bits(),
-                    reserved_04: 0,
-                }
-                .as_bytes()
-                .to_vec(),
-                "setPointSize:",
-            ),
-            (
                 RGFX_OP_RENDER_SET_TESSELLATION_FACTOR_SCALE,
-                RgfxOpSetTessellationFactorScale {
+                body_of(&RgfxOpSetTessellationFactorScale {
                     scale_bits: 1.5f32.to_bits(),
                     reserved_04: 0,
-                }
-                .as_bytes()
-                .to_vec(),
+                }),
                 "setTessellationFactorScale:",
             ),
             (
                 RGFX_OP_RENDER_SET_BLEND_COLOR_RED,
-                RgfxOpSetBlendColorRed {
+                body_of(&RgfxOpSetBlendColorRed {
                     red_bits: 1.0f32.to_bits(),
                     green_bits: 0.0f32.to_bits(),
                     blue_bits: 0.0f32.to_bits(),
                     alpha_bits: 1.0f32.to_bits(),
-                }
-                .as_bytes()
-                .to_vec(),
+                }),
                 "setBlendColorRed:green:blue:alpha:",
             ),
             (
                 RGFX_OP_RENDER_SET_DEPTH_BIAS,
-                RgfxOpSetDepthBias {
+                body_of(&RgfxOpSetDepthBias {
                     depth_bias_bits: 0.1f32.to_bits(),
                     slope_scale_bits: 1.0f32.to_bits(),
                     clamp_bits: 0.0f32.to_bits(),
                     reserved_0c: 0,
-                }
-                .as_bytes()
-                .to_vec(),
+                }),
                 "setDepthBias:slopeScale:clamp:",
             ),
             (
-                RGFX_OP_RENDER_SET_VIEWPORT_TRANSFORM_ENABLED,
-                RgfxOpSetViewportTransformEnabled {
-                    enabled: 1,
-                    reserved_04: 0,
-                }
-                .as_bytes()
-                .to_vec(),
-                "setViewportTransformEnabled:",
-            ),
-            (
                 RGFX_OP_RENDER_SET_PRIMITIVE_RESTART_ENABLED,
-                RgfxOpSetPrimitiveRestartEnabled {
+                body_of(&RgfxOpSetPrimitiveRestartEnabled {
                     index: 0xffff,
                     enabled: 1,
                     reserved_0c: 0,
-                }
-                .as_bytes()
-                .to_vec(),
+                }),
                 "setPrimitiveRestartEnabled:index:",
             ),
             (
                 RGFX_OP_RENDER_SET_STENCIL_FRONT_REFERENCE_VALUE,
-                RgfxOpSetStencilFrontReferenceValue {
+                body_of(&RgfxOpSetStencilFrontReferenceValue {
                     front_reference_value: 1,
                     back_reference_value: 2,
-                }
-                .as_bytes()
-                .to_vec(),
+                }),
                 "setStencilFrontReferenceValue:backReferenceValue:",
             ),
             (
-                RGFX_OP_RENDER_SET_DEPTH_CLEARED,
-                Vec::new(),
-                "setDepthCleared",
-            ),
-            (
-                RGFX_OP_RENDER_SET_STENCIL_CLEARED,
-                Vec::new(),
-                "setStencilCleared",
-            ),
-            (
                 RGFX_OP_RENDER_SET_DEPTH_STENCIL_STATE,
-                RgfxOpSetDepthStencilState {
+                body_of(&RgfxOpSetDepthStencilState {
                     depth_stencil_state_obj_id: DEPTH_STENCIL,
-                }
-                .as_bytes()
-                .to_vec(),
+                }),
                 "setDepthStencilState:",
             ),
             (
-                RGFX_OP_RENDER_SET_COLOR_RESOLVE_TEXTURE,
-                RgfxOpSetColorResolveTexture {
-                    texture_obj_id: TEX_A,
-                    slice: 0,
-                    depth_plane: 0,
-                    level: 0,
-                    index: 0,
-                    y_invert: 1,
-                    reserved_2c: 0,
-                }
-                .as_bytes()
-                .to_vec(),
-                "setColorResolveTexture:slice:depthPlane:level:yInvert:atIndex:",
-            ),
-            (
-                RGFX_OP_RENDER_SET_DEPTH_RESOLVE_TEXTURE,
-                RgfxOpSetDepthResolveTexture {
-                    texture_obj_id: TEX_A,
-                    slice: 0,
-                    depth_plane: 0,
-                    level: 0,
-                    y_invert: 0,
-                    reserved_24: 0,
-                }
-                .as_bytes()
-                .to_vec(),
-                "setDepthResolveTexture:slice:depthPlane:level:yInvert:",
-            ),
-            (
-                RGFX_OP_RENDER_SET_STENCIL_RESOLVE_TEXTURE,
-                RgfxOpSetStencilResolveTexture {
-                    texture_obj_id: TEX_B,
-                    slice: 0,
-                    depth_plane: 0,
-                    level: 0,
-                    y_invert: 0,
-                    reserved_24: 0,
-                }
-                .as_bytes()
-                .to_vec(),
-                "setStencilResolveTexture:slice:depthPlane:level:yInvert:",
-            ),
-            (
                 RGFX_OP_RENDER_SET_TESSELLATION_FACTOR_BUFFER,
-                RgfxOpSetTessellationFactorBuffer {
+                body_of(&RgfxOpSetTessellationFactorBuffer {
                     buffer_obj_id: BUF_AUX,
                     offset: 0,
                     instance_stride: 0,
-                }
-                .as_bytes()
-                .to_vec(),
+                }),
                 "setTessellationFactorBuffer:offset:instanceStride:",
             ),
             (
@@ -3285,7 +1876,7 @@ mod tests {
                 RGFX_OP_RENDER_SET_SCISSOR_RECTS,
                 tailed(
                     RgfxOpSetScissorRects { count: 1 }.as_bytes(),
-                    &[RgfxScissorRectElem {
+                    &[RgfxOpScissorRect {
                         x: 0,
                         y: 0,
                         width: 100,
@@ -3299,7 +1890,7 @@ mod tests {
                 RGFX_OP_RENDER_SET_VIEWPORTS,
                 tailed(
                     RgfxOpSetViewports { count: 1 }.as_bytes(),
-                    &[RgfxViewportElem {
+                    &[RgfxOpViewport {
                         origin_x_bits: 0.0f64.to_bits(),
                         origin_y_bits: 0.0f64.to_bits(),
                         width_bits: 640.0f64.to_bits(),
@@ -3422,22 +2013,18 @@ mod tests {
             ),
             (
                 RGFX_OP_RENDER_SET_OBJECT_BUFFER_OFFSET,
-                RgfxOpSetObjectBufferOffset {
+                body_of(&RgfxOpSetBufferOffset {
                     offset: 32,
                     index: 0,
-                }
-                .as_bytes()
-                .to_vec(),
+                }),
                 "setObjectBufferOffset:atIndex:",
             ),
             (
                 RGFX_OP_RENDER_SET_MESH_BUFFER_OFFSET,
-                RgfxOpSetMeshBufferOffset {
+                body_of(&RgfxOpSetBufferOffset {
                     offset: 48,
                     index: 0,
-                }
-                .as_bytes()
-                .to_vec(),
+                }),
                 "setMeshBufferOffset:atIndex:",
             ),
             (
@@ -3512,46 +2099,38 @@ mod tests {
             ),
             (
                 RGFX_OP_RENDER_SET_OBJECT_THREADGROUP_MEMORY_LENGTH,
-                RgfxOpSetObjectThreadgroupMemoryLength {
+                body_of(&RgfxOpSetThreadgroupLength {
                     length: 256,
                     index: 0,
-                }
-                .as_bytes()
-                .to_vec(),
+                }),
                 "setObjectThreadgroupMemoryLength:atIndex:",
             ),
             (
                 RGFX_OP_RENDER_DRAW_MESH_THREADGROUPS,
-                RgfxOpDrawMeshThreadgroups {
+                body_of(&RgfxOpDrawMeshThreadgroups {
                     threadgroups_per_grid: [4, 1, 1],
                     threads_per_object_threadgroup: [32, 1, 1],
                     threads_per_mesh_threadgroup: [64, 1, 1],
-                }
-                .as_bytes()
-                .to_vec(),
+                }),
                 "drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:",
             ),
             (
                 RGFX_OP_RENDER_DRAW_MESH_THREADS,
-                RgfxOpDrawMeshThreads {
+                body_of(&RgfxOpDrawMeshThreads {
                     threads_per_grid: [128, 1, 1],
                     threads_per_object_threadgroup: [32, 1, 1],
                     threads_per_mesh_threadgroup: [64, 1, 1],
-                }
-                .as_bytes()
-                .to_vec(),
+                }),
                 "drawMeshThreads:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:",
             ),
             (
                 RGFX_OP_RENDER_DRAW_MESH_THREADGROUPS_INDIRECT,
-                RgfxOpDrawMeshThreadgroupsIndirect {
+                body_of(&RgfxOpDrawMeshThreadgroupsIndirect {
                     indirect_buffer_obj_id: BUF_INDIRECT,
                     indirect_buffer_offset: 0,
                     threads_per_object_threadgroup: [32, 1, 1],
                     threads_per_mesh_threadgroup: [64, 1, 1],
-                }
-                .as_bytes()
-                .to_vec(),
+                }),
                 "drawMeshThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:",
             ),
         ];
@@ -3560,7 +2139,7 @@ mod tests {
         let mut expected = Vec::new();
         for (tag, body, sel) in &entries {
             assert!(
-                decode_op(*tag, body, &dec, &enc, &results(2), ON).unwrap(),
+                decode_op(*tag, body, &dec, &enc, &results(2)).unwrap(),
                 "op {tag:#06x} ({sel}) was not handled",
             );
             expected.push(*sel);
@@ -3569,7 +2148,23 @@ mod tests {
         let got = p.call_log().sels_since(mark);
         assert_eq!(got, expected);
         // The whole remaining set was exercised.
-        assert_eq!(expected.len(), 86);
+        assert_eq!(expected.len(), 72);
+    }
+
+    /// The store actions' options, which only older bundles send, are taken and call nothing.
+    #[test]
+    fn a_store_action_s_options_are_taken_and_dropped() {
+        let (p, dec) = setup();
+        let (_cb, enc) = encoder(&p);
+        let mark = p.call_log().mark();
+        for tag in [
+            RGFX_OP_RENDER_SET_STENCIL_STORE_ACTION_OPTIONS,
+            RGFX_OP_RENDER_SET_DEPTH_STORE_ACTION_OPTIONS,
+            RGFX_OP_RENDER_SET_COLOR_STORE_ACTION_OPTIONS,
+        ] {
+            assert!(decode_op(tag, &[0; 16], &dec, &enc, &results(2)).unwrap());
+        }
+        assert!(p.call_log().sels_since(mark).is_empty());
     }
 
     /// An array-tailed op resolves each element and passes the slices through: the
@@ -3580,9 +2175,9 @@ mod tests {
         let (_cb, enc) = encoder(&p);
 
         let body = tailed(
-            RgfxOpSetVertexBuffers {
-                range_location: 3,
-                range_length: 2,
+            RgfxOpBindRange {
+                location: 3,
+                length: 2,
             }
             .as_bytes(),
             &[
@@ -3605,8 +2200,7 @@ mod tests {
                 &body,
                 &dec,
                 &enc,
-                &no_pass(),
-                ON
+                &no_pass()
             )
             .unwrap()
         );
@@ -3659,17 +2253,7 @@ mod tests {
             ],
         );
         let mark = p.call_log().mark();
-        assert!(
-            decode_op(
-                RGFX_OP_RENDER_USE_RESOURCES,
-                &body,
-                &dec,
-                &enc,
-                &no_pass(),
-                ON
-            )
-            .unwrap()
-        );
+        assert!(decode_op(RGFX_OP_RENDER_USE_RESOURCES, &body, &dec, &enc, &no_pass()).unwrap());
 
         let buf_id = dec.get_buffer(BUF_VERTEX).unwrap().unwrap().id();
         let tex_id = dec.get_texture(TEX_A).unwrap().unwrap().id();
@@ -3703,7 +2287,6 @@ mod tests {
                 &dec,
                 &enc,
                 pass,
-                ON,
             );
             let sent = p.call_log().sels_since(mark) == ["setVisibilityResultMode:offset:"];
             assert_eq!(r.is_ok(), sent, "mode {mode} at {offset}");
@@ -3737,7 +2320,7 @@ mod tests {
                 let mark = p.call_log().mark();
                 let body = RgfxOpSetVisibilityResultMode { mode, offset };
                 let tag = RGFX_OP_RENDER_SET_VISIBILITY_RESULT_MODE;
-                assert!(decode_op(tag, body.as_bytes(), &dec, &enc, &pass, ON).unwrap());
+                assert!(decode_op(tag, body.as_bytes(), &dec, &enc, &pass).unwrap());
                 let calls = p.call_log().since(mark);
                 assert_eq!(calls.len(), 1);
                 match calls[0].args[..] {
@@ -3763,16 +2346,15 @@ mod tests {
                 &short,
                 &dec,
                 &enc,
-                &no_pass(),
-                ON
+                &no_pass()
             )
             .is_err()
         );
         // An array op whose head claims more elements than the body carries.
         let claims_two = tailed(
-            RgfxOpSetVertexBuffers {
-                range_location: 0,
-                range_length: 2,
+            RgfxOpBindRange {
+                location: 0,
+                length: 2,
             }
             .as_bytes(),
             &[RgfxBufferBinding {
@@ -3787,8 +2369,7 @@ mod tests {
                 &claims_two,
                 &dec,
                 &enc,
-                &no_pass(),
-                ON
+                &no_pass()
             )
             .is_err()
         );
@@ -3814,12 +2395,11 @@ mod tests {
                 &dec,
                 &enc,
                 &no_pass(),
-                ON,
             )
             .is_err()
         );
 
-        let fence = RgfxOpUpdateFence {
+        let fence = RgfxOpFenceStages {
             fence_obj_id: 999,
             stages: 1,
         };
@@ -3829,8 +2409,7 @@ mod tests {
                 fence.as_bytes(),
                 &dec,
                 &enc,
-                &no_pass(),
-                ON
+                &no_pass()
             )
             .is_err()
         );
@@ -3851,8 +2430,7 @@ mod tests {
                 &bad_res,
                 &dec,
                 &enc,
-                &no_pass(),
-                ON
+                &no_pass()
             )
             .is_err()
         );
@@ -3873,8 +2451,7 @@ mod tests {
                 &bad_kind,
                 &dec,
                 &enc,
-                &no_pass(),
-                ON
+                &no_pass()
             )
             .is_err()
         );
@@ -3885,7 +2462,7 @@ mod tests {
     fn an_unknown_tag_is_not_handled() {
         let (p, dec) = setup();
         let (_cb, enc) = encoder(&p);
-        assert!(!decode_op(0x1fff, &[], &dec, &enc, &no_pass(), ON).unwrap());
+        assert!(!decode_op(0x1fff, &[], &dec, &enc, &no_pass()).unwrap());
     }
 
     /// Each render op [`decode_op`] decodes, [`names`] reads for the objects it names or lists as
@@ -3900,15 +2477,12 @@ mod tests {
         let first = RGFX_OP_GROUP_RENDER << 12;
         let mut decoded = 0;
         for tag in first..=first | 0xfff {
-            let decodes = !matches!(
-                decode_op(tag, &zeros, &dec, &enc, &no_pass(), ON),
-                Ok(false)
-            );
+            let decodes = !matches!(decode_op(tag, &zeros, &dec, &enc, &no_pass()), Ok(false));
             let read = names(tag, &zeros, &mut |_| true);
             assert_eq!(decodes, read.is_some(), "render op {tag:#06x}");
             decoded += usize::from(decodes);
         }
-        assert!(decoded >= 94, "the render ops decode: {decoded}");
+        assert!(decoded >= 83, "the render ops decode: {decoded}");
     }
 
     /// [`names`] reads each id a render op names, in its order, nil and a nil resource kind left
@@ -3957,9 +2531,9 @@ mod tests {
         };
         let (b11, b0, b12) = (binding(11), binding(0), binding(12));
         let binds = tailed(
-            RgfxOpSetFragmentBuffers {
-                range_location: 0,
-                range_length: 3,
+            RgfxOpBindRange {
+                location: 0,
+                length: 3,
             }
             .as_bytes(),
             &[b11.as_bytes(), b0.as_bytes(), b12.as_bytes()],
@@ -3989,7 +2563,7 @@ mod tests {
         assert_eq!(
             read(
                 RGFX_OP_RENDER_SET_VERTEX_BUFFER,
-                &RgfxOpSetVertexBuffer::default().as_bytes()[..8]
+                &RgfxOpSetBuffer::default().as_bytes()[..8]
             ),
             (Some(false), vec![]),
             "a head too short"

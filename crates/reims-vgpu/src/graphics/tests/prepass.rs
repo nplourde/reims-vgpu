@@ -9,16 +9,19 @@ use reims_vgpu_graphics::ops::compute::{
     RGFX_OP_COMPUTE_DISPATCH_THREADS, RGFX_OP_COMPUTE_SET_COMPUTE_PIPELINE_STATE,
     RGFX_OP_COMPUTE_SET_IMAGEBLOCK_WIDTH, RGFX_OP_COMPUTE_SET_THREADGROUP_MEMORY_LENGTH,
     RgfxComputeOpDispatchThreadgroups, RgfxComputeOpDispatchThreadgroupsIndirect,
-    RgfxComputeOpDispatchThreads, RgfxComputeOpSetComputePipelineState,
-    RgfxComputeOpSetImageblockWidth, RgfxComputeOpSetThreadgroupMemoryLength,
+    RgfxComputeOpDispatchThreads, RgfxComputeOpSetImageblockWidth, RgfxOpSetPipelineState,
+    RgfxOpSetThreadgroupLength,
 };
 use reims_vgpu_graphics::ops::{
-    RGFX_OP_ENCODER_BEGIN_COMPUTE, RGFX_OP_ENCODER_END, RgfxComputePassDesc, RgfxOpHeader,
+    RGFX_OP_ENCODER_BEGIN_COMPUTE, RGFX_OP_ENCODER_END, RGFX_OP_SUBMITTED, RGFX_OP_SURFACE_ORDER,
+    RgfxComputePassDesc, RgfxOpHeader,
 };
-use reims_vgpu_vulkan::core::testkit::{Prepared, PreparedGrid};
+use reims_vgpu_vulkan::core::testkit::impls::resource::PREPARE;
+use reims_vgpu_vulkan::core::testkit::{Prepared, PreparedGrid, Step};
 
 use super::*;
 use crate::graphics::decode::prepass::MOST;
+use crate::platform::counted;
 
 /// The queue's rings, as [`with_states`] makes them.
 const SUBMIT_OFF: u64 = RGFX_CONTEXT_ALLOCATIONS_OFFSET;
@@ -99,11 +102,7 @@ pub(super) fn op(tag: u16, body: &[u8]) -> Vec<u8> {
 pub(super) fn command_buffer_of(cb_obj_id: u64, ops: &[Vec<u8>]) -> Vec<u8> {
     let ops = ops.concat();
     let mut bytes = RgfxCommandBuffer {
-        header: RgfxMsgHeader {
-            r#type: RGFX_CMD_COMMAND_BUFFER,
-            size: 0,
-            seqno: 0,
-        },
+        header: RgfxMsgHeader::of(RGFX_CMD_COMMAND_BUFFER, 0, 0),
         queue_obj_id: obj(CONTEXT, 1),
         cb_obj_id,
         op_bytes: ops.len() as u64,
@@ -129,7 +128,7 @@ pub(super) fn end() -> Vec<u8> {
 
 /// `setComputePipelineState:` of [`CONTEXT`]'s object `n`.
 pub(super) fn set_state(n: u64) -> Vec<u8> {
-    let body = RgfxComputeOpSetComputePipelineState {
+    let body = RgfxOpSetPipelineState {
         pipeline_obj_id: obj(CONTEXT, n),
     };
     op(RGFX_OP_COMPUTE_SET_COMPUTE_PIPELINE_STATE, body.as_bytes())
@@ -137,7 +136,7 @@ pub(super) fn set_state(n: u64) -> Vec<u8> {
 
 /// `setThreadgroupMemoryLength:atIndex:`.
 fn length(length: u64, index: u64) -> Vec<u8> {
-    let body = RgfxComputeOpSetThreadgroupMemoryLength { length, index };
+    let body = RgfxOpSetThreadgroupLength { length, index };
     op(
         RGFX_OP_COMPUTE_SET_THREADGROUP_MEMORY_LENGTH,
         body.as_bytes(),
@@ -209,13 +208,6 @@ fn made(platform: &FakePlatform) -> Vec<Prepared> {
     let mut made = platform.world().prepared();
     made.sort();
     made
-}
-
-/// How many of code `code` this process counted.
-fn counted(code: &str) -> u64 {
-    (reims_vgpu_vulkan::answer::counted_kinds().into_iter())
-        .find(|&(c, _)| c == code)
-        .map_or(0, |(_, n)| n)
 }
 
 /// With the fake's keys, one of each compute state and shape: each shape of a command buffer's
@@ -348,6 +340,121 @@ fn each_dispatch_is_made_ahead_at_its_encoder_s_imageblock_size() {
     assert_eq!(made(&platform), expected);
     gate.open();
     assert_eq!(completed(&platform, &mut ring, 100), RGFX_CB_OK);
+}
+
+/// A command buffer that uses an IOSurface and runs a dispatch whose pipeline is not made gets its
+/// `CB_SUBMITTED` and `CB_SCHEDULED` once its walk, which waits for the make, has committed it, not
+/// at its doorbell or its take: its process hands the surface over no sooner. One that uses none,
+/// one whose dispatches are all made and one of the process that draws the display get theirs
+/// while they are walked
+#[test]
+fn a_surface_s_buffer_is_answered_once_the_pipelines_of_its_dispatches_are_made() {
+    let (device, platform, _guest, mut ring) = with_states(&[11, 12, 13]);
+    // The key of each state's dispatch: its state's place, 0 of 11's.
+    let states = platform.world().live(CLASS);
+    platform.world().key_dispatches(move |p| {
+        let at = states.iter().position(|&state| state == p.state)?;
+        u64::try_from(at).ok()
+    });
+    let mut buffer = |cb: u64, state: u64, surface: bool, at_take: bool| {
+        let mut ops = vec![
+            begin(),
+            set_state(state),
+            threads([64, 1, 1], [32, 1, 1]),
+            end(),
+            op(RGFX_OP_SUBMITTED, &[]),
+        ];
+        if surface {
+            ops.insert(0, op(RGFX_OP_SURFACE_ORDER, &[]));
+        }
+        let gate = WalkGate::on(&device);
+        wait_idle(&device, SUBMIT_OFF);
+        none_compiles(&device);
+        ring.send_as_guest(&device, command_buffer_of(cb, &ops));
+        assert!(gate.reached(), "buffer {cb}'s walk did not start");
+        if at_take {
+            submitted_then_scheduled(&mut ring, cb);
+        } else {
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(
+                !ring.has_event() && ring.scheduled.iter().all(|&(_, of)| of != cb),
+                "buffer {cb} was answered before its dispatch's pipeline was made"
+            );
+        }
+        gate.open();
+        if !at_take {
+            submitted_then_scheduled(&mut ring, cb);
+        }
+        assert_eq!(completed(&platform, &mut ring, cb), RGFX_CB_OK);
+    };
+    buffer(100, 11, true, false);
+    buffer(101, 12, false, true);
+    platform.world().variants_made([0]);
+    buffer(102, 11, true, true);
+    // Another buffer's state, never made, holds its own buffer all the same.
+    buffer(103, 12, true, false);
+    device.control.pool.favour(CONTEXT);
+    buffer(104, 13, true, true);
+}
+
+/// Waits for queue 1 to count none of its buffers among those that wait for a compile: the last
+/// one's job ends after its completion.
+fn none_compiles(device: &GraphicsDevice<FakePlatform>) {
+    // The queue's own and the one answered here.
+    let counts = || device.control.decoder().compiling(obj(CONTEXT, 1));
+    assert!(
+        eventually(|| counts().is_some_and(|count| Arc::strong_count(&count) <= 2)),
+        "a buffer of the queue still waits for a compile"
+    );
+}
+
+/// An app that computes an image in one command buffer, which names no IOSurface, and draws it
+/// into its drawable in the next: while the first's walk waits for its pipeline, the first has its
+/// records from its take and the second has none, so the drawable is not shown sooner. Both get
+/// theirs at once where the first's state has run
+#[test]
+fn a_surface_s_buffer_waits_for_the_dispatches_of_the_buffer_before_it() {
+    let (device, platform, _guest, mut ring) = with_states(&[11]);
+    platform.world().key_dispatches(|_| Some(1));
+    let asked = || op(RGFX_OP_SUBMITTED, &[]);
+    let mut pair = |first: u64, second_at_take: bool| {
+        let computes = [
+            begin(),
+            set_state(11),
+            threads([64, 1, 1], [32, 1, 1]),
+            end(),
+            asked(),
+        ];
+        let gate = WalkGate::on(&device);
+        wait_idle(&device, SUBMIT_OFF);
+        none_compiles(&device);
+        ring.send_as_guest(&device, command_buffer_of(first, &computes));
+        assert!(gate.reached(), "buffer {first}'s walk did not start");
+        submitted_then_scheduled(&mut ring, first);
+        let second = first + 1;
+        let draws = [op(RGFX_OP_SURFACE_ORDER, &[]), asked()];
+        ring.send_as_guest(&device, command_buffer_of(second, &draws));
+        if second_at_take {
+            submitted_then_scheduled(&mut ring, second);
+        } else {
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(
+                !ring.has_event() && ring.scheduled.iter().all(|&(_, of)| of != second),
+                "buffer {second} was answered before the pipeline of the one before it was made"
+            );
+        }
+        gate.open();
+        if !second_at_take {
+            submitted_then_scheduled(&mut ring, second);
+        }
+        assert_eq!(completed(&platform, &mut ring, first), RGFX_CB_OK);
+        assert_eq!(completed(&platform, &mut ring, second), RGFX_CB_OK);
+    };
+    pair(100, false);
+    platform.world().variants_made([1]);
+    // Its state's first buffer with nothing to make notes that it ran.
+    pair(102, false);
+    pair(104, true);
 }
 
 /// Dispatches of one key, of two shapes of a compute state or of two states, are made ahead
@@ -697,6 +804,35 @@ fn a_walk_ended_before_its_first_dispatch_drops_the_shapes_no_thread_took() {
     device.control.pool.release();
     std::thread::sleep(Duration::from_millis(50));
     assert_eq!(made(&platform), vec![], "a make ahead ran after its walk");
+}
+
+/// A make ahead the platform dies in is refused alone: it counts as ended, so the walk's end does
+/// not wait for it, its buffer completes, its dispatch made at its encode, and the compile threads
+/// are idle for the device's quiesce
+#[test]
+fn a_make_ahead_that_dies_is_refused_alone() {
+    let (device, platform, _guest, mut ring) = with_states(&[11]);
+    let world = platform.world();
+    world.script.push(PREPARE, Step::Die(None));
+    let ops = [
+        begin(),
+        set_state(11),
+        threads([64, 1, 1], [32, 1, 1]),
+        end(),
+    ];
+    // Held at its first op until a compile thread took the make, which the walk would make else.
+    let gate = WalkGate::on(&device);
+    ring.send(&device, command_buffer_of(100, &ops));
+    assert!(gate.reached(), "the walk did not start");
+    assert!(
+        eventually(|| world.script.pending() == 0),
+        "nothing was made ahead"
+    );
+    gate.open();
+    assert_eq!(completed(&platform, &mut ring, 100), RGFX_CB_OK);
+    assert_eq!(made(&platform).len(), 1);
+    assert_eq!(kind(device.quiesce()), Ok(()));
+    device.unquiesce();
 }
 
 /// A device released while its command buffer's makes ahead still wait for a compile thread ends

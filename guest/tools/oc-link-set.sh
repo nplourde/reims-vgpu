@@ -1,6 +1,7 @@
 #!/bin/bash
 # Prelink the committed Graft set with OpenCore's linker, in user space, in
-# Kernel > Add order; check every kext injects and every name resolves, then
+# Kernel > Add order, but the kexts whose MinKernel and MaxKernel leave the
+# collection's release out; check every kext injects and every name resolves, then
 # that each dormant consumer (a kext carrying a Graft manifest) stays
 # bindable in the prelinked collection (graft-kext check-prelinked, built
 # from guest/graft/sdk/tool).
@@ -26,16 +27,26 @@ rm -rf "$out"
 mkdir -p "$out/run"
 out=$(abs "$out")
 
-# The bundles in set.toml's order, each "BundlePath ExecutablePath".
-entries=$(python3 -I - "$set/set.toml" << 'EOF'
+# The bundles the collection's release is given, in set.toml's order, each "BundlePath
+# ExecutablePath".
+entries=$(python3 -I - "$set/set.toml" "$kc" << 'EOF'
 import json, re, sys
-bundle = None
+def numbers(version):
+    return [int(n) for n in version.split(".") if n]
+version = re.search(rb"Darwin Kernel Version (\d+\.\d+\.\d+)", open(sys.argv[2], "rb").read())
+if not version:
+    sys.exit(f"oc-link-set: {sys.argv[2]} names no Darwin version")
+release = numbers(version[1].decode())
+entries = [{}]  # the lines before the first [[kext]], which are the set's own
 for line in open(sys.argv[1]):
-    if m := re.match(r'BundlePath = (".*")$', line.strip()):
-        bundle = json.loads(m[1])
-    elif (m := re.match(r'ExecutablePath = (".*")$', line.strip())) and bundle:
-        print(bundle, json.loads(m[1]))
-        bundle = None
+    if line.strip() == "[[kext]]":
+        entries.append({})
+    elif m := re.match(r'(\w+) = (".*")$', line.strip()):
+        entries[-1][m[1]] = json.loads(m[2])
+for kext in entries[1:]:
+    until = numbers(kext["MaxKernel"])
+    if numbers(kext["MinKernel"]) <= release and (not until or release <= until):
+        print(kext["BundlePath"], kext["ExecutablePath"])
 EOF
 )
 args=()
@@ -73,18 +84,10 @@ for i in "${!binaries[@]}"; do
 done
 grep -q -F '[OK] Prelink inject complete success' "$log" ||
 	{ echo "oc-link-set: the injection did not complete; see $log" >&2; status=1; }
-# Every imported name must resolve to a nonzero address, and no kext may import one weakly:
-# where the kernel lacks it OpenCore's linker binds it to 0, which the kernel then rebases by the
-# collection's slide, so the kext reads a nonzero word it cannot tell from a definition and calls
-# it (docs/lessons.md). A name some release lacks is bound through Graft (a consumer's
-# `imports`), never weakly.
+# Every imported name must resolve to a nonzero address. No kext of a set imports one weakly,
+# which OpenCore's linker would bind to 0 (tools/prebuilt.py refuses such a set).
 for i in "${!binaries[@]}"; do
-	b=${binaries[$i]} id=${ids[$i]}
-	weak=$(nm -arch x86_64 -m "$b" | sed -n 's/^ *(undefined) weak external \([^ ]*\).*/\1/p')
-	for w in $weak; do
-		echo "oc-link-set: $(basename "$b") imports $w weakly, which OpenCore cannot bind absent" >&2
-		status=1
-	done
+	id=${ids[$i]}
 	unresolved=$(grep -E "was resolved for kext $id to 0\$|was unresolved for kext $id\$" "$log" |
 		sed -n 's/^OCAK: Symbol \([^ ]*\) was .*/\1/p' || true)
 	if [ -n "$unresolved" ]; then

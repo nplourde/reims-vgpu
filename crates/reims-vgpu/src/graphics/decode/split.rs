@@ -8,20 +8,21 @@
 //! against a refresh of 8.33 ms. So at an encoder's end, once the part walked so far took
 //! [`SPLIT_AFTER`], the walk hands the platform that part (`CommandBuffer::split`), which commits
 //! it on the buffer's queue and answers a command buffer of the queue that goes on from it, and
-//! the walk goes on in that one. The platform keeps a buffer whole where a part would answer
-//! otherwise than the whole (its docs list where).
+//! the walk goes on in that one. The platform keeps a buffer whole where it cannot make the
+//! next part.
 //!
 //! **Where a part is cut.** At an encoder's end that another encoder follows, by a cut as by a
-//! deal ("Two threads at once"). Between encoders a stream holds only framing ops, which put no
-//! work on the GPU: an event's signal or wait, and what the walk reads at the take. The bundle
-//! puts the buffer's ask for its submission (`SUBMITTED`) last, after its last encoder, on every
-//! buffer of a queue that presents, WindowServer's among them. A cut at the last encoder's end so
-//! left a last part of those ops alone, with no GPU work and a submission of its own, which a
-//! paced walk waited to commit: 3,736 of the 31,222 parts of an Iris Xe desk walk, a third of
-//! those of its Safari video step, and 1,676 of the 55,784 of a Radeon 780M's walk with a window
-//! drag, every one a split buffer's last part (perfdiff's walks i-C1 and m-C1, m3-max-38812 and
-//! m3-max-38802, read from their traces). The ops after the last encoder go with it into the last
-//! part, as in a buffer committed whole, so what they signal still follows its work.
+//! deal ("Two threads at once"), and by a cut inside a long render pass ("Inside a render pass").
+//! Between encoders a stream holds only framing ops, which put no work on the GPU: an event's
+//! signal or wait, and what the walk reads at the take. The bundle puts the buffer's ask for its
+//! submission (`SUBMITTED`) last, after its last encoder, on every buffer of a queue that
+//! presents, WindowServer's among them. A cut at the last encoder's end so left a last part of
+//! those ops alone, with no GPU work and a submission of its own, which a paced walk waited to
+//! commit: 3,736 of the 31,222 parts of an Iris Xe desk walk, a third of those of its Safari video
+//! step, and 1,676 of the 55,784 of a Radeon 780M's walk with a window drag, every one a split
+//! buffer's last part (perfdiff's walks i-C1 and m-C1, jobs 38812 and 38802, read from
+//! their traces). The ops after the last encoder go with it into the last part, as in a buffer
+//! committed whole, so what they signal still follows its work.
 //!
 //! **What it gains** (measured on the M3 Max under macOS 27.0.1, the Vulkan platform on
 //! MoltenVK, release, by `composite_cost`: a buffer of 60 render passes of 3 blended quads each,
@@ -35,14 +36,13 @@
 //! each shape and run: 100 µs cost the walk 5% more instructions and gained nothing, 500 µs left
 //! 0.2-0.4 ms on the table.
 //!
-//! A buffer of compute encoders alone is cut too, its unit of command predication going on in the
-//! next part (`gpu/command.rs` of the Vulkan platform, "A command buffer in parts"). Measured the
-//! same way by `dispatch_cost`'s `fluid` shape, a buffer shaped like Geekbench 7's Fluid
-//! Simulation's, of 2,600 encoders of one dispatch each, 6 a run, five runs: from the first
-//! message's take to its completion, the median fell from 87.0 ms whole to 34.8 ms in parts, and
-//! the walk's CPU time a dispatch from 14.7 to 8.8 µs (164.2k to 110.6k instructions): the runtime
-//! measured (metal2vulkan c796a88d6a) does more work for an encoder the more encoders its command
-//! buffer holds before it, and a part holds fewer.
+//! A buffer of compute encoders alone is cut too (`rt_platform/command.rs` of the Vulkan platform,
+//! "Parts"). Measured the same way by `dispatch_cost`'s `fluid` shape, a buffer shaped like
+//! Geekbench 7's Fluid Simulation's, of 2,600 encoders of one dispatch each, 6 a run, five runs:
+//! from the first message's take to its completion, the median fell from 87.0 ms whole to 34.8 ms
+//! in parts, and the walk's CPU time a dispatch from 14.7 to 8.8 µs (164.2k to 110.6k
+//! instructions): the runtime measured (metal2vulkan c796a88d6a) does more work for an encoder the
+//! more encoders its command buffer holds before it, and a part holds fewer.
 //!
 //! **How many parts.** A part is cut each [`SPLIT_AFTER`] while nothing the buffer's queue
 //! committed, its earlier parts and buffers, is incomplete (`QueueCounts::out`, counted from each
@@ -55,9 +55,9 @@
 //! a compute encoder's GPU time follows its grid and not its walk, so the parts before measure
 //! the next one poorly. On the UHD Graphics 630, consecutive parts of an ML burst's buffer took
 //! 0.4 to 102 times their walk, and the rate its first parts measured let a later one run for
-//! 16.6 ms of walk, which took 642 ms of GPU time (lane splitcut, m3-max-38430). Such a part is committed unmarked ("Its parts'
-//! completions", below), so its completion is seen at its own end. A buffer dealt to two threads
-//! behind such work is dealt in two chunks, one a thread ("Two threads at once", below).
+//! 16.6 ms of walk, which took 642 ms of GPU time (lane splitcut, job 38430). A buffer
+//! dealt to two threads behind such work is dealt in two chunks, one a thread ("Two threads at
+//! once", below).
 //! Each part is a submission to the driver and a job of its scheduler, and a part committed
 //! behind work only adds one where the GPU keeps up with the walk: the GPU starts it no earlier
 //! than the work before it ends. On an
@@ -69,17 +69,51 @@
 //! native run, measured). On an Iris Xe,
 //! WindowServer's frames of an animating page took 8.96 parts a command buffer, 22,155 of
 //! 25,856 cuts behind incomplete work, 847 of its 2,394 dealt walks begun behind it (lane joins'
-//! ja-dev, measured). So a part behind work is cut only where its GPU time is long: where the GPU
+//! ja-dev, measured). On an M3 Max, over KosmicKrisp, a part more costs 50 to 75 µs of GPU time,
+//! and two or three parts beat nine: a frame of 60 passes took the GPU 0.34 to 0.47 ms longer in
+//! nine parts, and was done 0.5 to 1.4 ms later (`composite_cost`, measured). So a part behind
+//! work is cut only where its GPU time is long: where the GPU
 //! is far slower than the walk, a walk that cut nothing behind its first part went on into parts
 //! of several hundred milliseconds of GPU time. On the UHD Graphics 630 of a Mac mini 2018 host
 //! (Windows, macOS 26.7.2 guest), an ML burst's command buffer of 794 dispatches in 582 compute
 //! encoders went to the GPU in three parts of 22.3, 855.1 and 923.8 ms, one of 541 dispatches in
 //! parts of 0.2, 66.2 and 507.3 ms, and the compositor's buffers committed behind them waited 442
-//! to 523 ms to start, the desktop's frames 550 ms apart (m3-max-38035, read by lane splitcut).
+//! to 523 ms to start, the desktop's frames 550 ms apart (job 38035, read by lane splitcut).
+//!
+//! **Inside a render pass.** A frame drawn in one long pass has no encoder's end to cut at, so the
+//! GPU waited for the walk of the whole pass: of a WebGL page's 30,000 draws a frame, 6.0 ms of a
+//! 36 ms frame on a Radeon 780M and 9.1 of 51 ms on an Iris Xe (measured, from the walk's start to
+//! the pass's on the GPU). So the walk also cuts an open pass (`CommandBuffer::split_pass`): the
+//! pass ends in the part so far, its attachments stored, and goes on in the next part, which loads
+//! them, with everything set on its encoder as it was. The walk looks each
+//! [`PASS_LOOK_OPS`](super::cmdbuf::PASS_LOOK_OPS) ops of a pass and cuts where all of these hold:
+//! - nothing its queue committed is incomplete but one part of the buffer's own at the most
+//!   (`work_holds_pass`): behind other work the GPU has work already, and a cut would only add to
+//!   it; behind one part the next waits ready for the GPU, which else goes idle from that part's
+//!   end until the walk sees its completion and cuts again;
+//! - the part was walked [`PASS_CUT_LEAST`] at least, and [`PASS_CUT_TIMES`] times what the cut's
+//!   store and load of the attachments, and its resolve of them, cost ([`pass_cut_least`]);
+//! - the ops left in the buffer, at the pass's own rate of time to bytes so far ([`walk_left`]),
+//!   take the walk as long again, so the GPU has that long to gain;
+//! - the queue holds room for another command buffer, the buffer could be committed now
+//!   (`GraphicsDecoder::may_commit_now`), and its context's gate is free or its own, as for a cut
+//!   at an encoder's end;
+//! - the platform cuts the pass (`CommandBuffer::pass_kept_whole`): the Vulkan platform keeps
+//!   whole a pass that resolves an attachment as it ends; one with a `Memoryless`
+//!   attachment, or an attachment rendered through another image; one that has read an attachment,
+//!   or counts its draws' samples now; and one whose command buffer holds a copy of host pages
+//!   or was refused memory.
+//!
+//! A buffer dealt to two threads, and a pass with a slot that holds a refused object, are not cut
+//! inside a pass. What the pieces keep of one another is the platform's: its order of the draws,
+//! its bindings and state, its fences (a fence the pass updates is updated in the last piece alone,
+//! and one it waited for is waited for in each) and its visibility results. Each cut is counted
+//! ([`PASS_CUTS`](super::cmdbuf::PASS_CUTS)), and each pass a cut was due in and not made, once,
+//! by its reason (`pass-cut-kept-*`).
 //!
 //! **How far ahead of the GPU.** Every command queue of the guest's may share one `VkQueue`
-//! (metal2vulkan's `queue_share.rs`: RADV's single graphics queue, any device with fewer queues
-//! than the guest's), whose work runs in its submission order, and the runtime submits each
+//! (RADV's single graphics queue, any device with fewer queues than the guest's), whose work runs
+//! in its submission order, and the runtime submits each
 //! command buffer's batches as they are ready, at its commit. So a buffer of another queue,
 //! WindowServer's among them, committed after a walk's parts runs after all of them: in the burst
 //! above, the walk committed its parts within 39 ms, and the probe's buffers committed 1.3 s
@@ -92,7 +126,7 @@
 //! complete is blind while none completes, as the GPU runs a part far longer than it estimated.
 //! In the burst above, a buffer of 541 dispatches walked parts that its first four, of 0.0 to 0.6
 //! times their walk, estimated at 0.6 ms each, and that took 164, 23, 55, 38 and up to 120 ms,
-//! none seen complete as its 22 parts were committed within 44 ms (lane splitcut, m3-max-38627).
+//! none seen complete as its 22 parts were committed within 44 ms (lane splitcut, job 38627).
 //! One part out never holds the walk, so the GPU runs a part while the walk walks the next, and
 //! a buffer of another queue committed meanwhile waits for about two of the walk's parts at most
 //! ([`PART_GPU`]), or for an encoder longer than that, which no cut divides. Where the GPU keeps
@@ -190,36 +224,11 @@
 //! 28 at most). Their gaps came to 2.3 to 2.6 ms at the median, and their records were posted 79
 //! to 80 us after the last part's own end at the median and 0.44 to 0.95 ms at the 99th
 //! percentile, against 66 to 69 and 115 us for a buffer committed whole (measured, lane splitend's
-//! walk sb-base1, m3-max-35830). Of the readers of these times in macOS 27's frameworks
+//! walk sb-base1, job 35830). Of the readers of these times in macOS 27's frameworks
 //! (QuartzCore's `CA::OGL::MetalContext` completed handlers, SkyLight's hitch telemetry and debug
 //! HUD, RenderBox's frame statistics), none paces frames from them. The
 //! handler the merge runs reads the last part's own GPU end ([`last_part_end`]), for the presents'
 //! late-show lines (`graphics/present.rs`).
-//!
-//! **Its parts' completions.** Each part before the last is marked to join the next one's
-//! completion as it is committed (`CommandBuffer::set_completion_joins_next`), so the platform may
-//! send several of a queue's parts found ready together, and the part behind them, to its driver
-//! in one submission, rather than each in a submission of its own: each costs the driver's
-//! submission, which grows with the memory the part's work lists. A marked part's work, its order
-//! on the queue and its GPU times are unchanged, but it is seen complete, and its handlers run,
-//! only once the last of its submission completed, late by the GPU time of at most three
-//! batches of work after it (the runtime's bound of a submission). Nothing
-//! observes that but its own handler ([`Parts::part_handler`]), which notes its outcome for the
-//! last part's and lets its place among its queue's command buffers go, a hold the guest never
-//! sees. So a part is marked only where its completion carries nothing else: never the last part,
-//! which carries the buffer's handlers, records, tickets and its queue's surface signal; never a
-//! part that waits for or signals an event, at its begin (a device cache's fill, a buffer of
-//! another queue in the surface order) or by an op, whose value another queue's GPU, the guest
-//! or the device's listener waits for; never a part cut behind incomplete work its queue committed
-//! ("How many parts"), whose completion a paced walk waits for ("How far ahead of the GPU"); and
-//! a part the platform keeps whole is unmarked again, as its commit is then the whole's. A fence a marked part updates is reached as late as its
-//! completion: the GPU's order of its work is unchanged, and a wait of another queue's for it is
-//! met at the end of the part's submission, never early. A fault in a marked part fails the
-//! buffer as before: its error reaches the last part's record, whose handler runs after every
-//! earlier part's in the queue's commit order. The guest sees its command buffer complete at its
-//! last part's own end, as before: the platform sends the first unmarked command buffer behind
-//! marked ones last in their submission, seen complete at its own end, and never holds it for
-//! later work.
 //!
 //! **What another message sees** ([`SplitGate`]). While a buffer of a context has parts out, from
 //! its first part's commit to its last, no other command buffer of the context is committed, and
@@ -232,37 +241,41 @@
 //! **Which buffers.** One of a context, whose walk is not ordered on its queue (a video buffer's
 //! is), that waits for no event and is behind no buffer of its queue that does ([`super::cmdbuf`]'s
 //! `Held`), and whose queue holds room for another command buffer, so the platform's make of the
-//! next part waits for none.
+//! next part waits for none. One that uses an IOSurface and waits for a pipeline's compile alone
+//! ([`super::tables::QueueCounts::compiles`]) gets its records as late as one that waits for an
+//! event, but is cut as any other: the compile ends by the host's work, and its records are its
+//! last part's either way. Uncut, a guest's image analysis of 795 dispatches ran 192 ms on an Iris
+//! Xe in one submission, every other queue's work behind it (measured).
 //!
 //! **Two threads at once.** A walk in parts still runs on one thread, and the runtime's lowering
 //! is most of it: WindowServer's frame in Launchpad's open view, one command buffer of about 107
 //! render passes, took a walk of 14.9 ms at the median, 91% of it in the runtime's calls, so its
 //! present was answered two refreshes on (an RTX 3090 host, every driver listed, metal2vulkan
-//! pin 92; m3-max-30753, measured). So a buffer that may be cut, of
+//! pin 92; job 30753, measured). So a buffer that may be cut, of
 //! [`DEAL_MIN_BYTES`](super::cmdbuf::DEAL_MIN_BYTES) of ops and
 //! [`DEAL_MIN_ENCODERS`](super::cmdbuf::DEAL_MIN_ENCODERS) at least, all of them render and
-//! blit encoders that hold no event, rate map, indirect command buffer or residency of
-//! resources (`cmdbuf.rs`'s `deal`), is cut at encoder ends into chunks of
-//! [`DEAL_CHUNK_BYTES`](super::cmdbuf::DEAL_CHUNK_BYTES) of ops or more (into two chunks, at the
-//! first encoder's end past half its ops, where its walk starts behind work its queue committed
-//! and not yet complete: "How many parts"), dealt to the lane's
-//! thread and a helper thread ([`super::helpers`]), handed over at once as the walk starts: the
-//! first chunk to the lane's thread, then the longest first, each to the thread dealt fewer bytes
-//! so far (`cmdbuf.rs`'s `helper_chunks`), so the longest starts at once on the thread that is
-//! free (chunks of one length go in turn, the odd ones to the helper), and each thread walks its
-//! chunks in their order. Each chunk goes into a command buffer of its own on the
-//! buffer's queue, which the platform makes before any chunk is walked (`CommandBuffer::part`),
-//! each while the queue holds room, as a cut's make does, so no make waits on the queue's room
-//! while parts of the buffer wait uncommitted (where the room runs out first, the buffer is
-//! walked as a whole is); the first chunk goes into the buffer's own;
-//! the helper walks its chunks on a handle whose view of the context's table is a twin of the
+//! blit encoders that hold no event, rate map, indirect command buffer, residency of resources
+//! or synchronize (`cmdbuf.rs`'s `deal`), is cut at encoder ends into chunks of
+//! [`DEAL_CHUNK_BYTES`](super::cmdbuf::DEAL_CHUNK_BYTES) of ops or more, the ones after the first
+//! longer ("The chunks after the first"), or into two chunks, at the first encoder's end past
+//! half its ops, where its walk starts behind work its queue committed and not yet complete ("How
+//! many parts"). They are dealt to the lane's thread and a helper thread ([`super::helpers`]),
+//! handed over at once as the walk starts: the first chunk to the lane's thread, then the longest
+//! first, each to the thread dealt fewer bytes so far (`cmdbuf.rs`'s `helper_chunks`), so the
+//! longest starts at once on the thread that is free (chunks of one length go in turn, the odd ones
+//! to the helper), and each thread walks its chunks in their order. Each chunk goes into a command
+//! buffer of its own on the buffer's queue, which the platform makes before any chunk is walked
+//! (`CommandBuffer::part`), each while the queue holds room, as a cut's make does, so no make waits
+//! on the queue's room while parts of the buffer wait uncommitted (where the room runs out first,
+//! the buffer is walked as a whole is); the first chunk goes into the buffer's own; the helper
+//! walks its chunks on a handle whose view of the context's table is a twin of the
 //! buffer's (`View::twin`), so it names what the buffer names. After each of its own chunks the
 //! lane's thread commits every chunk walked, in their order, each but the last as a part
 //! (`CommandBuffer::commit_part`), waiting for the helper only for the chunk it is to commit
 //! next, so the GPU runs each part while the rest is walked: a split into two ranges walked at
 //! once, the later range's work reaching the GPU only at their join, took the walk's end from
-//! 14.8 to 8.2 ms but left the later range's GPU work, 3.7 ms, after it (m3-max-31216 against
-//! m3-max-31226). A part goes where the whole buffer could be committed then, as a cut does; at
+//! 14.8 to 8.2 ms but left the later range's GPU work, 3.7 ms, after it (jobs 31216 against
+//! 31226). A part goes where the whole buffer could be committed then, as a cut does; at
 //! the walk's end, once every wait of the buffer's commit is met. The last chunk's command buffer
 //! is the buffer's last part. The runtime takes command buffers of one queue encoded on several
 //! threads at once and committed in order from one (metal2vulkan's answer, 11-14).
@@ -270,19 +283,47 @@
 //! What stays as it was is what a walk in parts keeps (above): the parts run in their order on
 //! the queue, their outcome is all of theirs, the last part carries the buffer's handlers,
 //! records and tickets, and the context's gate is held from its first part's commit to its last.
-//! No chunk signals or waits for an event, so no value goes to the guest from a helper. A walk
-//! that faults or stops in a chunk answers as the first such chunk in their order does, as a
-//! whole walk that faults there after its parts: the parts committed before it ran, and nothing
-//! at or after it is committed. Where a part fails from one of its encoders on (a draw of
-//! primitive type 9, a store into read-only memory), the platform keeps it whole and every later
-//! chunk's command buffer is folded into it in their order (`CommandBuffer::fold`): every
-//! encoder after the failing one runs nothing, in it as in a whole buffer, and its commit answers
-//! as one buffer's. Chunks no helper has started by the end of the lane's first are taken back
-//! and walked by the lane's thread into the buffer's current part, as a walk goes on, so a walk
-//! never waits for a helper to come free. Each op is walked once, on one thread or the other:
-//! what a walk does once a buffer (its names found, its uses of laid-out device caches told at
-//! the commit, in the chunks' order) is done once. A `cbpar` trace event gives each buffer's
-//! chunks and their walks, and a `cbdeal` event each chunk's.
+//! No chunk signals or waits for an event, so no value goes to the guest from a helper. None
+//! synchronizes a resource: that copies into an IOSurface's pages what the walk saw written before
+//! it, which a chunk walked beside those before it has not seen, and its landing goes with the
+//! buffer's completion. A walk that faults or stops in a chunk answers as the first such chunk in
+//! their order does, as a whole walk that faults there after its parts: the parts committed before
+//! it ran, and nothing at or after it is committed. Chunks no helper has started by the end of the
+//! lane's first are taken back and walked by the lane's thread into the buffer's current part, as a
+//! walk goes on, so a walk never waits for a helper to come free. Each op is walked once, on one
+//! thread or the other: what a walk does once a buffer (its names found, its uses of
+//! device caches told at the commit, in the chunks' order) is done once. A `cbpar` trace event
+//! gives each buffer's chunks and their walks, and a `cbdeal` event each chunk's.
+//!
+//! **The chunks after the first.** The first chunk is short, for the GPU to start soon. Each part
+//! costs its submission, though, and between two parts the GPU waits for the next one's: a
+//! composite of 140 to 200 KiB of ops, WindowServer's over a 5K display in Mission Control, went
+//! in 33 parts of 4 KiB, each about 50 us of a thread's walk, and its GPU spent 3.20 ms a frame at
+//! the median between parts against 1.63 ms at work; in 8 parts 0.51 ms, and the frame was shown
+//! 2.8 ms sooner (measured on RADV by the author of the change that found it). So a chunk after
+//! the first is as long as a thread walks in [`SPLIT_AFTER`], by the walk of its queue's last
+//! dealt buffer ([`QueueRate::dealt_in`]), as a part cut on one thread is; as short as the first
+//! where that thread walks slowly, or before a buffer of the queue was dealt; and no longer than
+//! what cuts the rest into [`DEAL_LATER_PARTS`](super::cmdbuf::DEAL_LATER_PARTS), which with the
+//! first are as many parts as the runtime takes with none seen complete, so fewer would save no
+//! wait for a completion. The lane's thread commits a chunk of the helper's only after its own
+//! beside it, so the GPU gets the work after the first chunk later, the longer they are: an
+//! RX 7900 XTX, which ran a composite of 60 passes in 1.5 to 1.8 times what it took to walk, was
+//! idle by then where the rest went in two or three chunks, and ended it 0.1 to 0.2 ms later than
+//! in chunks of 4 KiB; a Radeon 780M ended it as soon with either (`composite_cost`, measured).
+//!
+//! **The chunks on a Mac.** There a part costs the frame more than elsewhere: the runtime is on
+//! Vulkan over Metal, and the two timestamps of a committed command buffer took it 0.09 ms on an
+//! M3 Max (metal2vulkan's measure). So the chunks after a buffer's first, which stays short for
+//! the GPU to start soon, are as long as a thread walks in [`SPLIT_AFTER`], by the walk of its
+//! queue's last dealt buffer ([`QueueRate::dealt_in`]), and no longer than half of what the first
+//! leaves, so each thread has one. A composite of 60 passes went in 4 to 5 parts so, where it had
+//! gone in 9 of 4 KiB, and ended 0.58 to 0.98 ms sooner in each of 18 rounds, at 3840x2400,
+//! 1920x1200 and 960x600: 0.13 to 0.2 ms a part, the two timestamps among them (an M3 Max,
+//! `composite_cost`, measured). A walk that macOS runs on an efficiency core walks less in that
+//! time, and more parts would make its frame later still: so no chunk is shorter than a third of
+//! what the first leaves, or, in a longer buffer, whose GPU work a longer chunk would hold up,
+//! than [`DEAL_LATER_BYTES`](super::cmdbuf::DEAL_LATER_BYTES).
 
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
@@ -290,7 +331,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use reims_vgpu_vulkan::core::platform::command::{CompletedHandler, CompletedInfo};
+use reims_vgpu_graphics::open_wait::OpenWait;
+use reims_vgpu_vulkan::core::platform::command::{CompletedHandler, CompletedInfo, PassMoved};
 use reims_vgpu_vulkan::core::platform::os::clock::MonoTime;
 use reims_vgpu_vulkan::core::platform::types::{CommandBufferStatus, NsErrorText};
 use reims_vgpu_vulkan::core::sync::{Condvar, Mutex};
@@ -304,16 +346,64 @@ use super::sequencer::RangeOp;
 /// module docs, "What it gains").
 pub(crate) const SPLIT_AFTER: Duration = Duration::from_micros(250);
 
+/// The least a part is walked before the walk cuts it inside a render pass, and the least of the
+/// buffer left to walk then ("Inside a render pass"): on a Radeon 780M, the walk's commit of the
+/// part and its make of the next are 2% of it. It covers what a cut costs the GPU whatever the
+/// attachments' size: 0.01 to 0.05 ms in most passes on an RTX 2080, an RX 550, an RX 7900 XTX and
+/// that 780M, and up to 0.15 ms in one of blended draws at 2880 x 2880 on the RX 550. On an M3 Max,
+/// whose GPU renders in tiles, it is 0.2 to 0.6 ms, and a pass walked in 2 ms finished sooner all
+/// the same, cut in two, four or eight (measured by `draw_cost`'s `fish_cost`).
+pub(crate) const PASS_CUT_LEAST: Duration = Duration::from_micros(500);
+
+/// How many times a cut's own cost ([`PASS_CUT_NS_A_MIB`]) that least is, at the least. A cut
+/// gains what the GPU would have waited, up to the walk left, and where the GPU would not have
+/// waited it loses its cost.
+const PASS_CUT_TIMES: u64 = 4;
+
+/// What a cut of a render pass costs the GPU, in nanoseconds a MiB of the pass's attachments,
+/// which the earlier part stores and the later one loads. The 253 MiB of a colour and a depth
+/// attachment of four samples at 2880 x 2880 took 0.01 to 0.02 ms on an RX 7900 XTX, 0.04 to
+/// 0.11 ms on an RX 550, and on an M3 Max no more than 16 MiB took there (measured by
+/// `draw_cost`'s `fish_cost`): the slowest's, rounded up. No Apple GPU of less memory bandwidth
+/// is measured.
+const PASS_CUT_NS_A_MIB: u64 = 500;
+
+/// What a resolve costs the GPU, in nanoseconds a MiB of the samples it reads and the texels it
+/// writes: 7,000 to 11,000 on a Radeon 780M and an RX 550, a tenth of that on an RX 7900 XTX
+/// (measured by `draw_cost`'s `fish_cost`, a colour and a depth attachment of four samples at
+/// 1024 x 1024 to 2880 x 2880).
+const PASS_RESOLVE_NS_A_MIB: u64 = 11_000;
+
+/// The least walked, and left to walk, for a cut inside a render pass that has the GPU move
+/// `moved` ("Inside a render pass"): [`PASS_CUT_LEAST`], or [`PASS_CUT_TIMES`] the cut's cost.
+pub(crate) fn pass_cut_least(moved: PassMoved) -> Duration {
+    let cost = |bytes: u64, ns_a_mib| bytes.saturating_mul(ns_a_mib) >> 20;
+    let cost = (cost(moved.attachments, PASS_CUT_NS_A_MIB))
+        .saturating_add(cost(moved.resolves, PASS_RESOLVE_NS_A_MIB));
+    PASS_CUT_LEAST.max(Duration::from_nanos(cost.saturating_mul(PASS_CUT_TIMES)))
+}
+
+/// How long the walk of the `left` bytes of ops left takes, at the rate of the `walked` bytes that
+/// took it `spent`; none where it walked none.
+pub(crate) fn walk_left(spent: Duration, walked: usize, left: usize) -> Duration {
+    let Some(times) = (left as u128).checked_div(walked as u128) else {
+        return Duration::ZERO;
+    };
+    let rest = (left as u128 % walked as u128) * spent.as_nanos() / walked as u128;
+    let nanos = (times.saturating_mul(spent.as_nanos())).saturating_add(rest);
+    Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX))
+}
+
 /// The GPU time, as estimated ([`Estimate`]), a part cut behind its queue's incomplete work is
 /// walked to ("How many parts"): a refresh at 60 Hz, as [`PACE_AHEAD`], so a buffer of another
 /// queue committed behind a paced walk's parts waits for about two of them at most. Each part
 /// costs its boundary: on a Radeon 780M (RADV), `dispatch_cost`'s heavy shape cut behind work at
 /// 4 ms took 51.0 parts a command buffer against 3.0, and 186.4 ms against 181.8 ms, and at
-/// 16 ms 14.3 parts and 183.5 ms against 181.5 ms (lane splitcut, m3-max-38121 and
-/// m3-max-38356); Geekbench 7's Fluid Simulation took 2% more GPU time at 4 ms (m3-max-38192
-/// against m3-max-38191); an Iris Xe and the M3 Max lost nothing. A boundary's own GPU cost there
+/// 16 ms 14.3 parts and 183.5 ms against 181.5 ms (lane splitcut, jobs 38121 and
+/// 38356); Geekbench 7's Fluid Simulation took 2% more GPU time at 4 ms (jobs 38192
+/// against 38191); an Iris Xe and the M3 Max lost nothing. A boundary's own GPU cost there
 /// is smaller, a full barrier at the part's end and two timestamps, about 34 µs of span at the
-/// median (metal2vulkan's fills of 64 MiB in 3 or 51 parts, m3-max-38426); the rest is not
+/// median (metal2vulkan's fills of 64 MiB in 3 or 51 parts, job 38426); the rest is not
 /// measured, the overlap of independent dispatches lost across a cut its expected cause. Chosen
 /// from those.
 pub(crate) const PART_GPU: Duration = Duration::from_millis(16);
@@ -335,16 +425,20 @@ pub(crate) const PACE_AHEAD: Duration = Duration::from_millis(16);
 /// where nothing estimates their GPU time yet (no part of the buffer is seen complete, and no
 /// buffer of its queue was measured): on the UHD Graphics 630 of a Mac mini 2018 host, a part of
 /// an ML burst's compute encoders took 37 to 69 times its walk in GPU time (lane splitcut's
-/// reading of m3-max-38035), so 1 ms of walk is about 55 ms of its GPU's. Chosen, not measured.
+/// reading of job 38035), so 1 ms of walk is about 55 ms of its GPU's. Chosen, not measured.
 pub(crate) const PACE_UNKNOWN_WALK: Duration = Duration::from_millis(1);
 
 /// The longest a walk waits at one cut with none of its parts seen complete ("How far ahead of
 /// the GPU"), after which it goes on unpaced to its end, as a walk did before it was paced: a
 /// bound on a wait whose completion never comes. A part's own GPU time is what a wait for it
-/// needs, and on the UHD Graphics 630 of a Mac mini 2018 host one compute encoder of an ML burst,
-/// which no cut divides, took 267 ms (lane splitcut, m3-max-38307); twice that. Chosen, not
+/// needs. On a UHD Graphics 630 under Windows, a part of the image analysis that macOS runs
+/// after a start took 523 and 526 ms: with a bound of 500 ms the walk went on unpaced, filled its
+/// queue ([`TAKE_IN_FLIGHT_MAX`](super::cmdbuf::TAKE_IN_FLIGHT_MAX)) and committed all the rest as
+/// one part, for which WindowServer's buffers waited: of 1.1 s, and of 1.4 s in a boot of a build
+/// whose walk also waited for a part that outlasted its estimate (measured, a boot each). 2 s is as
+/// long as Windows lets one piece of GPU work run by default before it resets the GPU. Chosen, not
 /// measured.
-pub(crate) const PACE_WAIT_MOST: Duration = Duration::from_millis(500);
+pub(crate) const PACE_WAIT_MOST: Duration = Duration::from_secs(2);
 
 /// What a walk in parts estimates a part's GPU time from ("How far ahead of the GPU").
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -359,12 +453,9 @@ pub(crate) enum Estimate {
 }
 
 impl Estimate {
-    /// Whether a walk cuts its part at an encoder's end, the part walked `walked`, `behind`
-    /// incomplete work its queue committed ("How many parts").
-    pub(crate) fn cuts(self, walked: Duration, behind: bool) -> bool {
-        if !behind {
-            return walked >= SPLIT_AFTER;
-        }
+    /// Whether a walk behind incomplete work its queue committed cuts its part at an encoder's
+    /// end, the part walked `walked` ("How many parts").
+    pub(crate) fn cuts(self, walked: Duration) -> bool {
         match self {
             Estimate::Rate(rate) => {
                 walked.as_secs_f64() * rate >= PART_GPU.as_secs_f64() || walked >= PART_WALK_MOST
@@ -427,22 +518,45 @@ impl Progress {
 }
 
 /// A queue's last rate of GPU time to walk time, as a walk in parts of one of its buffers
-/// measured it ([`Estimate::Rate`]), its `f64`'s bits; 0 before the first.
+/// measured it ([`Estimate::Rate`]), and the walk time of the ops of its last buffer dealt to two
+/// threads ("Two threads at once").
 #[derive(Default)]
-pub(crate) struct QueueRate(AtomicU64);
+pub(crate) struct QueueRate {
+    /// GPU time to walk time, its `f64`'s bits; 0 before the first.
+    gpu: AtomicU64,
+    /// The nanoseconds a thread walked a MiB of ops in; 0 before the first.
+    walk: AtomicU64,
+}
 
 impl QueueRate {
     /// The last rate measured, where one was.
     pub(crate) fn get(&self) -> Option<f64> {
-        let bits = self.0.load(Ordering::Relaxed);
+        let bits = self.gpu.load(Ordering::Relaxed);
         (bits != 0).then(|| f64::from_bits(bits))
     }
 
     /// Notes `rate`, a walk's measure.
     pub(crate) fn set(&self, rate: f64) {
         if rate.is_finite() && rate > 0.0 {
-            self.0.store(rate.to_bits(), Ordering::Relaxed);
+            self.gpu.store(rate.to_bits(), Ordering::Relaxed);
         }
+    }
+
+    /// Notes that the chunks of a buffer dealt to two threads, `bytes` of ops, were walked in
+    /// `walk`, both threads' walks summed.
+    pub(crate) fn dealt(&self, bytes: usize, walk: Duration) {
+        if let Some(ns) = (walk.as_nanos() << 20).checked_div(bytes as u128) {
+            let ns = u64::try_from(ns).unwrap_or(u64::MAX);
+            self.walk.store(ns, Ordering::Relaxed);
+        }
+    }
+
+    /// The bytes of ops a thread walks in `span`, at the rate of the queue's last dealt buffer;
+    /// none before one was walked.
+    pub(crate) fn dealt_in(&self, span: Duration) -> Option<usize> {
+        let ns = u128::from(self.walk.load(Ordering::Relaxed));
+        let bytes = (span.as_nanos() << 20).checked_div(ns)?;
+        Some(usize::try_from(bytes).unwrap_or(usize::MAX))
     }
 }
 
@@ -478,8 +592,14 @@ impl SplitGate {
         let mut contexts = self.contexts.lock();
         if let Some(g) = contexts.get_mut(&context).filter(|g| g.split) {
             g.waiting += 1;
+            let mut open = OpenWait::new("split-commit");
             while contexts.get(&context).is_some_and(|g| g.split) {
-                self.changed.wait(&mut contexts);
+                open.wait(&self.changed, &mut contexts, |_| {
+                    format!(
+                        "a command buffer of context {context} waits to commit after one whose \
+                         parts are out"
+                    )
+                });
             }
             contexts.entry(context).or_default().waiting -= 1;
         }
@@ -533,6 +653,7 @@ impl SplitGate {
     /// wait of its commit is met: a buffer whose parts are out commits its last part, and a
     /// commit or range message under way ends, waiting for nothing of it.
     pub(crate) fn split(self: &Arc<Self>, context: u32) -> SplitHold {
+        let mut open = OpenWait::new("split-parts");
         let mut contexts = self.contexts.lock();
         loop {
             let gate = contexts.entry(context).or_default();
@@ -544,7 +665,12 @@ impl SplitGate {
                 };
             }
             gate.splitting += 1;
-            self.changed.wait(&mut contexts);
+            open.wait(&self.changed, &mut contexts, |_| {
+                format!(
+                    "a command buffer of context {context} waits to commit its parts after the \
+                     context's commits under way"
+                )
+            });
             contexts.entry(context).or_default().splitting -= 1;
         }
     }
@@ -747,6 +873,11 @@ impl Parts {
             drop(seen);
             drop(keep);
         })
+    }
+
+    /// How many of the walk's parts are committed and not seen complete.
+    pub(crate) fn out(&self) -> usize {
+        self.ahead.lock().out
     }
 
     /// The walk's estimate of its parts' GPU time ([`Estimate`]).
@@ -1053,36 +1184,28 @@ mod tests {
         assert_eq!(last_part_end(), None);
     }
 
-    /// Where a walk cuts its part ("How many parts"): with nothing out, at [`SPLIT_AFTER`];
-    /// behind incomplete work, once the part's estimated GPU time reaches [`PART_GPU`], or with
-    /// nothing to estimate it from yet at [`SPLIT_AFTER`], and never where its parts had no GPU
-    /// times.
+    /// Where a walk behind incomplete work cuts its part ("How many parts"): once the part's
+    /// estimated GPU time reaches [`PART_GPU`], or with nothing to estimate it from yet at
+    /// [`SPLIT_AFTER`], and never where its parts had no GPU times.
     #[test]
     fn a_part_behind_incomplete_work_is_cut_at_its_estimated_gpu_time() {
         let ms = Duration::from_millis;
         let us = Duration::from_micros;
-        for estimate in [Estimate::Rate(0.1), Estimate::Unknown, Estimate::Untimed] {
-            assert!(!estimate.cuts(us(249), false), "{estimate:?}");
-            assert!(estimate.cuts(SPLIT_AFTER, false), "{estimate:?}");
-        }
-        assert!(!Estimate::Rate(0.1).cuts(us(1_999), true));
+        assert!(!Estimate::Rate(0.1).cuts(us(1_999)));
+        assert!(Estimate::Rate(0.1).cuts(PART_WALK_MOST), "its walk's bound");
+        assert!(!Estimate::Rate(10.0).cuts(us(1_599)));
         assert!(
-            Estimate::Rate(0.1).cuts(PART_WALK_MOST, true),
-            "its walk's bound"
-        );
-        assert!(!Estimate::Rate(10.0).cuts(us(1_599), true));
-        assert!(
-            Estimate::Rate(10.0).cuts(us(1_600), true),
+            Estimate::Rate(10.0).cuts(us(1_600)),
             "16 ms at 10 times its walk"
         );
         assert!(
-            !Estimate::Rate(55.0).cuts(us(290), true),
+            !Estimate::Rate(55.0).cuts(us(290)),
             "16 ms at 55 times its walk"
         );
-        assert!(Estimate::Rate(55.0).cuts(us(291), true));
-        assert!(!Estimate::Unknown.cuts(us(249), true));
-        assert!(Estimate::Unknown.cuts(SPLIT_AFTER, true));
-        assert!(!Estimate::Untimed.cuts(ms(1000), true));
+        assert!(Estimate::Rate(55.0).cuts(us(291)));
+        assert!(!Estimate::Unknown.cuts(us(249)));
+        assert!(Estimate::Unknown.cuts(SPLIT_AFTER));
+        assert!(!Estimate::Untimed.cuts(ms(1000)));
     }
 
     /// Where a walk waits after a cut ("How far ahead of the GPU"): never with one part out;
@@ -1169,7 +1292,7 @@ mod tests {
         assert_eq!(progress.since(3, at(1_400)), ms(400));
         assert_eq!(progress.since(4, at(1_450)), ms(0), "a part seen complete");
         assert_eq!(progress.since(4, at(1_900)), ms(450));
-        assert_eq!(progress.since(4, at(1_950)), PACE_WAIT_MOST);
+        assert_eq!(progress.since(4, at(3_450)), PACE_WAIT_MOST);
     }
 
     /// A walk whose parts' estimate says they are close to the GPU waits while the oldest of them

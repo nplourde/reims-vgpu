@@ -61,9 +61,31 @@ function Step($what, [scriptblock]$do) {
     Say $what
     & $do
 }
+# Runs the checkout's scripts/install-ctl.sh, its options $flags, in MSYS2's login shell $bash. The
+# shell starts in the current directory (CHERE_INVOKING) and is given no path: one that cygpath
+# prints comes back read in the console's code page, which makes other letters of any outside
+# ASCII in a user's folder, and bash finds no such directory.
+function Invoke-InstallCtl($bash, $checkout, $flags) {
+    $env:CHERE_INVOKING = "1"
+    Push-Location -LiteralPath $checkout
+    try { & $bash -lc "scripts/install-ctl.sh$flags" } finally { Pop-Location }
+}
 
 if (-not [Environment]::Is64BitOperatingSystem -or $env:PROCESSOR_ARCHITECTURE -ne "AMD64") {
     Die "reims-ctl runs VMs on x86-64 Windows; this is $env:PROCESSOR_ARCHITECTURE"
+}
+
+# The folder of $dirs whose path has an apostrophe, the first: Rust can't build there on Windows,
+# and install-ctl.sh refuses it ("paths"), which this asks before it installs anything.
+function Get-ApostropheFolder($dirs) {
+    return $dirs | Where-Object { $_ -and $_.Contains("'") } | Select-Object -First 1
+}
+$rustup = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE ".rustup" }
+$cargo = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+$cache = if ($env:XDG_CACHE_HOME) { $env:XDG_CACHE_HOME } else { Join-Path $env:USERPROFILE ".cache" }
+$refused = Get-ApostropheFolder @($rustup, $cargo, $cache, $env:CARGO_TARGET_DIR)
+if ($refused) {
+    Die "$refused has an apostrophe in its path, and Rust can't build there on Windows: use a prebuilt archive, which needs no build (https://github.com/steelbrain/reims-vgpu/releases), or run this as a Windows user whose folder has no apostrophe"
 }
 
 # 1. MSYS2 and Git, with winget.
@@ -71,15 +93,17 @@ $bash = Join-Path $Msys2 "usr\bin\bash.exe"
 $haveMsys2 = (Test-Path $bash) -and -not ($pretend -contains "msys2")
 $gitCmd = Get-Command git.exe -ErrorAction SilentlyContinue
 $haveGit = ($null -ne $gitCmd) -and ($gitCmd.Source -notlike "$Msys2*") -and -not ($pretend -contains "git")
-foreach ($p in @(@{ name = "MSYS2"; id = "MSYS2.MSYS2"; have = $haveMsys2 }, @{ name = "Git for Windows"; id = "Git.Git"; have = $haveGit })) {
+foreach ($p in @(@{ name = "MSYS2"; id = "MSYS2.MSYS2"; have = $haveMsys2; elsewhere = ". If MSYS2 is installed already, in another folder than $Msys2, give that folder with -Msys2" }, @{ name = "Git for Windows"; id = "Git.Git"; have = $haveGit })) {
     if ($p.have) { Say "$($p.name) is installed"; continue }
     if (-not $DryRun -and -not (Get-Command winget.exe -ErrorAction SilentlyContinue)) {
-        Die "$($p.name) is missing, and winget, which installs it, is too: install App Installer from the Microsoft Store, or $($p.name) yourself, then run this again"
+        Die "$($p.name) is missing, and winget, which installs it, is too. A Windows you signed in to for the first time a moment ago may not have winget yet, and this adds it: Add-AppxPackage -RegisterByFamilyName -MainPackage Microsoft.DesktopAppInstaller_8wekyb3d8bbwe. Else install App Installer from the Microsoft Store, or $($p.name) yourself. Then run this again"
     }
     if (-not $DryRun -and -not (Ask "Install $($p.name) with winget?")) { Die "install $($p.name) ($($p.id)), then run this again" }
-    Step "install $($p.name): winget install --id $($p.id) -e" {
-        winget install --id $p.id -e --accept-source-agreements --accept-package-agreements
-        if ($LASTEXITCODE -ne 0) { Die "winget could not install $($p.name) (exit $LASTEXITCODE)" }
+    # From winget's own source, as winget's documentation installs Git.Git: without --source,
+    # winget searches every source it has, the Microsoft Store's too.
+    Step "install $($p.name): winget install --id $($p.id) -e --source winget" {
+        winget install --id $p.id -e --source winget --accept-source-agreements --accept-package-agreements
+        if ($LASTEXITCODE -ne 0) { Die "winget could not install $($p.name) (exit $LASTEXITCODE; its own lines above say why)$($p.elsewhere)" }
     }
 }
 if (-not $DryRun) {
@@ -124,14 +148,15 @@ if ($skipHostChecks) {
 # symlink-install-tree.py calls os.symlink() for every installed file, and Windows lets a
 # standard user make symbolic links only with Developer Mode on. A test link says whether this
 # process may make one (New-Item's own check refuses non-elevated shells even with Developer
-# Mode on, so the probe is mklink in a scratch folder).
+# Mode on, so the probe is mklink in a scratch folder). Windows' cmd is named by its path: with
+# MSYS2's usr\bin first on the PATH, as in its shells, cmd is a shell script of MSYS2's.
 function Test-CanSymlink {
     $dir = Join-Path ([IO.Path]::GetTempPath()) ("reims-install-link-" + [Guid]::NewGuid().ToString("N"))
     try {
         New-Item -ItemType Directory -Path $dir -Force -ErrorAction Stop | Out-Null
         Set-Content -LiteralPath (Join-Path $dir "target") -Value "probe" -ErrorAction Stop
         Push-Location -LiteralPath $dir
-        try { & cmd /c "mklink link target >nul 2>&1" } finally { Pop-Location }
+        try { & "$env:SystemRoot\System32\cmd.exe" /c "mklink link target >nul 2>&1" } finally { Pop-Location }
         return ($LASTEXITCODE -eq 0) -and (Test-Path -LiteralPath (Join-Path $dir "link"))
     } catch {
         return $false
@@ -151,7 +176,7 @@ if ($canSymlink) {
             try {
                 $p = Start-Process powershell.exe -Verb RunAs -Wait -PassThru -ArgumentList @(
                     "-NoProfile", "-Command",
-                    "try { New-Item -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock' -Force -ErrorAction Stop | Out-Null; New-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock' -Name AllowDevelopmentWithoutDevLicense -Value 1 -PropertyType DWord -Force -ErrorAction Stop | Out-Null; exit 0 } catch { exit 1 }")
+                    "try { if (-not (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock')) { New-Item -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock' -Force -ErrorAction Stop | Out-Null }; New-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock' -Name AllowDevelopmentWithoutDevLicense -Value 1 -PropertyType DWord -Force -ErrorAction Stop | Out-Null; exit 0 } catch { exit 1 }")
                 $ok = ($p.ExitCode -eq 0)
             } catch {
                 $ok = $false
@@ -247,24 +272,54 @@ function Test-CloneUpdate($dir, $branch, $dry) {
     return $true
 }
 
+# Whether the build takes the path $path: QEMU's refuses one that holds a space, and some of its
+# programs read their arguments in Windows' code page, so one with a letter that page lacks names
+# another folder there; and Rust can't build in one with an apostrophe (scripts/install-ctl.sh,
+# "paths").
+function Test-BuildPath($path) {
+    if ($path -match "[\s']") { return $false }
+    $page = [int](Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\Nls\CodePage").ACP
+    $encoding = [Text.Encoding]::GetEncoding($page)
+    return [string]::Equals($encoding.GetString($encoding.GetBytes($path)), $path, [StringComparison]::Ordinal)
+}
+# Makes the folder $dir, or takes one that is there, as the user's alone: at the drive's root,
+# where the checkout goes when it cannot be in the user's folder, Windows lets every user of the
+# computer change what is in a new folder, and the build runs what is in this one. The folder of
+# another user's is refused.
+function Protect-Folder($dir) {
+    $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    if (Test-Path -LiteralPath $dir) {
+        # A folder an administrator's window made is the Administrators' (S-1-5-32-544).
+        $owner = (Get-Acl -LiteralPath $dir).GetOwner([Security.Principal.SecurityIdentifier]).Value
+        if (@($me, "S-1-5-32-544") -notcontains $owner) { Die "$dir is another user's folder: give one of your own with -Checkout" }
+    } else {
+        New-Item -ItemType Directory -Path $dir | Out-Null
+    }
+    & (Join-Path $env:SystemRoot "System32\icacls.exe") $dir /inheritance:r /grant:r "*${me}:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" | Out-Null
+    if ($LASTEXITCODE -ne 0) { Die "could not make $dir yours alone (icacls, exit $LASTEXITCODE)" }
+}
+
 $here = if ($PSScriptRoot) { Split-Path -Parent $PSScriptRoot } else { "" }
 $fromCheckout = $here -and (Test-Path (Join-Path $here "scripts\install-ctl.sh"))
-# QEMU's build refuses a source directory whose path holds a space, and a user's folder can hold
-# one (C:\Users\First Last): there the default is reims-vgpu at the system drive's root, which a
-# user may make a folder in without an administrator.
+# A user's folder can have a path QEMU's build does not take (C:\Users\First Last): there the
+# default is reims-vgpu at the system drive's root, which a user may make a folder in without an
+# administrator.
+$atRoot = $false
 if ($Checkout -eq "") {
     if ($fromCheckout) { $Checkout = $here }
     else {
         $Checkout = Join-Path $env:USERPROFILE "reims-vgpu"
-        if ($Checkout -match "\s") {
+        if (-not (Test-BuildPath $Checkout)) {
             $Checkout = Join-Path "$env:SystemDrive\" "reims-vgpu"
-            Say "Your user folder's path has a space, which QEMU's build refuses: the checkout goes in $Checkout"
+            $atRoot = $true
+            Say "Your user folder's path has a space, an apostrophe or a letter that the build can't take: the checkout goes in $Checkout"
         }
     }
 }
-if ($Checkout -match "\s") {
-    Die "$Checkout has a space in its path, which QEMU's build refuses: give a folder without spaces with -Checkout, such as $(Join-Path "$env:SystemDrive\" "reims-vgpu")"
+if (-not (Test-BuildPath $Checkout)) {
+    Die "$Checkout has a space, an apostrophe or a letter in its path that the build can't take: give another folder with -Checkout, such as $(Join-Path "$env:SystemDrive\" "reims-vgpu")"
 }
+if ($atRoot) { Step "make $Checkout yours alone" { Protect-Folder $Checkout } }
 $branch = if ($Channel -eq "development") { "development" } else { "master" }
 $update = $false
 if (Test-Path (Join-Path $Checkout "scripts\install-ctl.sh")) {
@@ -286,18 +341,19 @@ if (Test-Path (Join-Path $Checkout "scripts\install-ctl.sh")) {
 # checkout (CHERE_INVOKING). MSYS2's packages come up to date first, as MSYS2 asks before any
 # install: a new MSYS2 holds the package lists of the day its archive was made, whose packages its
 # mirrors drop. Twice: an update that replaces pacman or MSYS2's runtime ends every MSYS2 program,
-# and the second run does the rest.
+# and the second run does the rest. So only the second run's failure is one, such as a mirror that
+# doesn't answer, and the install goes on after it: what is installed may do, and install-ctl.sh
+# installs what is missing.
 $env:MSYSTEM = "CLANG64"
 $env:CHERE_INVOKING = "1"
 Step "bring MSYS2's packages up to date: pacman -Syuu, twice" {
     foreach ($i in 1, 2) { & $bash -lc "pacman -Syuu --noconfirm" }
+    if ($LASTEXITCODE -ne 0) { Warn "pacman -Syuu failed (exit $LASTEXITCODE; its own lines above say why), so MSYS2's packages are not up to date. The install goes on with them as they are. If it stops at a package, run this again: a mirror of MSYS2's can be slow or down for a while" }
 }
-$unix = if ($DryRun) { $Checkout } else { (& $bash -lc "cygpath -u '$Checkout'").Trim() }
 $flags = if ($Yes) { " --yes" } else { "" }
 if ($update) { $flags += " --update" }
 Step "run scripts/install-ctl.sh$flags in MSYS2's CLANG64 shell, in $Checkout" {
-    Push-Location $Checkout
-    try { & $bash -lc "cd '$unix' && scripts/install-ctl.sh$flags" } finally { Pop-Location }
+    Invoke-InstallCtl $bash $Checkout $flags
     if ($LASTEXITCODE -ne 0) { Die "scripts/install-ctl.sh failed (exit $LASTEXITCODE)" }
 }
 if ($DryRun) { return }
@@ -309,7 +365,7 @@ if ($env:CARGO_INSTALL_ROOT) {
     $bin = Join-Path $env:CARGO_INSTALL_ROOT "bin"
     Write-Host "reims-ctl is installed in $bin, CARGO_INSTALL_ROOT's bin, which is on no PATH rustup set: add it to your PATH (Windows' 'Edit environment variables for your account'), then open a new PowerShell or Windows Terminal window and run reims-ctl. Until then, run it by its full path, $(Join-Path $bin "reims-ctl.exe")." -ForegroundColor Green
 } else {
-    Write-Host "reims-ctl is installed. Open a new PowerShell or Windows Terminal window and run reims-ctl." -ForegroundColor Green
+    Write-Host "reims-ctl is installed. Open it from the Start menu, or run reims-ctl in a new PowerShell or Windows Terminal window." -ForegroundColor Green
 }
 if ($restart) {
     Warn "restart Windows before you start a VM: the Windows Hypervisor Platform, which VMs run on, turns on at the restart"

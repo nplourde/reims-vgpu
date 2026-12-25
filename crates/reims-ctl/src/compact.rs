@@ -2,11 +2,13 @@
 //! space the image holds that the guest no longer uses goes back to the host. `qemu-img convert`
 //! writes the disk to a copy beside it, which is synced and then renamed over it.
 //!
-//! An image holds such space where clusters it freed, or marked to read as zeros, stay in its
-//! file: on a Windows host, where QEMU's `block/file-win32.c` punches no hole, a cluster the guest
-//! TRIMmed on a drive that passes TRIMs to the image (`crate::qemu`), and one a deleted internal
-//! snapshot held. Three numbers decide, read at each start, with no setting and no threshold of
-//! reims-ctl's own ([`Sizes`]):
+//! An image holds such space where clusters it freed, or marked to read as zeros, stay in its file.
+//! QEMU punches such a cluster out of the file as the guest TRIMs it, on a drive that passes TRIMs
+//! to the image (`crate::qemu`), or as a deleted internal snapshot frees it; it stays where the
+//! host's file system has no sparse files, and on a Windows host where a QEMU whose
+//! `block/file-win32.c` punched no hole left it. On a Windows host a start first frees, in place,
+//! the ranges a plain copy of the file filled again (`compact/holes.rs`). Three numbers decide, read
+//! at each start, with no setting and no threshold of reims-ctl's own ([`Sizes`]):
 //! - what the image needs: `qemu-img measure`'s `required`, the metadata of the whole disk's size
 //!   and every cluster that does not read as zeros, which a TRIMmed or unwritten cluster does;
 //! - what it holds on the host: its file's bytes no other file shares, where the file system
@@ -35,18 +37,36 @@
 //! reads as the image does, byte for byte. qemu-img writes a convert's target without flushing it
 //! (its `cache=unsafe` default for the target, `qemu-img.c`), so the copy is synced before it is
 //! renamed over the disk: a crash leaves the disk as it was or as the copy. A copy that fails is
-//! removed, the disk left as it was, and the start goes on; one stopped (Ctrl-C, SIGTERM, the
-//! interface quitting) is removed too, and the start ends ([`Stopped`]). A copy a crash left is
-//! removed at the next start ([`copy_of`]).
+//! removed, the disk left as it was, and the start goes on. It does too where a person gives the
+//! copy up with Ctrl-C, as a large disk's takes minutes the VM waits for; the next start makes it.
+//! One stopped by a second Ctrl-C, SIGTERM or the interface quitting is removed, and the start ends
+//! ([`Stopped`]). A copy a crash left is removed at the next start ([`left_copies`]).
+//!
+//! A start holds the VM and its disk ([`crate::hold::with_disk`]), so no two compact one disk at
+//! once, whether of one VM or of two on it. Where the file system those locks are on takes none,
+//! two can: each writes a copy of its own name, and renames it only over the
+//! file it copied, so the disk is never one's unfinished copy, nor an older one of the other's.
 
+use crate::ask::{LIMIT, LONG, ask_within};
+#[cfg(not(test))]
+use crate::copy::file_system_of;
 use crate::paths;
 use crate::reims_util::size;
 use crate::vm::{ImageFormat, Vm};
+use crate::work::Count;
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+#[cfg(test)]
+use tests::file_system_of;
+
+#[cfg(any(windows, test))]
+mod holes;
+
+/// Set by the first Ctrl-C while a start gives back its disk's space ([`Until::not_now`]).
+static NOT_NOW: AtomicBool = AtomicBool::new(false);
 
 /// Set to stop this process's compactions: at Ctrl-C or SIGTERM while a start looks at its disk
 /// ([`at_start`]), or as the interface quits ([`stop_all`]).
@@ -55,38 +75,35 @@ static CANCEL: AtomicBool = AtomicBool::new(false);
 /// Set as the interface quits ([`stop_all`]): no compaction runs after it.
 static QUITTING: AtomicBool = AtomicBool::new(false);
 
-/// The starts of this process looking at or compacting their disks ([`Busy`]).
-static RUNNING: AtomicUsize = AtomicUsize::new(0);
+/// What a line says that tells how far a disk's space is given back: how the VM starts at once
+/// ([`Until::not_now`]).
+pub const NOW: &str = "Ctrl-C starts the VM now";
+
+/// What ends the giving back of a disk's space before it is done.
+struct Until {
+    /// Set by the first Ctrl-C ([`crate::os::first_interrupt_while`]): what is left stays, and the
+    /// start goes on, on the disk as it is.
+    not_now: &'static AtomicBool,
+    /// Set by the next one, by SIGTERM and as the interface quits: the start ends ([`Stopped`]).
+    stop: &'static AtomicBool,
+}
+
+impl Until {
+    /// Whether neither is set.
+    fn go(&self) -> bool {
+        !self.not_now.load(Ordering::SeqCst) && !self.stop.load(Ordering::SeqCst)
+    }
+}
+
+/// The starts of this process looking at or compacting their disks.
+static RUNNING: Count = Count::new();
 
 /// Stops the compactions running in this process and waits up to `timeout` for each to remove
 /// its copy, leaving its disk as it was; whether they all did.
 pub fn stop_all(timeout: Duration) -> bool {
     QUITTING.store(true, Ordering::SeqCst);
     CANCEL.store(true, Ordering::SeqCst);
-    let end = Instant::now() + timeout;
-    while RUNNING.load(Ordering::SeqCst) > 0 {
-        if Instant::now() >= end {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    true
-}
-
-/// Held by a start while it looks at or compacts its disk.
-struct Busy(());
-
-impl Busy {
-    fn new() -> Busy {
-        RUNNING.fetch_add(1, Ordering::SeqCst);
-        Busy(())
-    }
-}
-
-impl Drop for Busy {
-    fn drop(&mut self) {
-        RUNNING.fetch_sub(1, Ordering::SeqCst);
-    }
+    RUNNING.wait(timeout)
 }
 
 /// A start stopped while it looked at or compacted its VM's disk: before the VM started, its
@@ -108,19 +125,46 @@ impl std::fmt::Display for Stopped {
 
 impl std::error::Error for Stopped {}
 
-/// The copy a compaction of `disk` writes beside it, `<its name>.compacting`, which a start
-/// removes where an earlier one left it.
-pub fn copy_of(disk: &Path) -> PathBuf {
+/// The end of a compaction's copy's name.
+const COPY: &str = ".compacting";
+
+/// The copy this process's compaction of `disk` writes beside it, `<its name>.<pid>.compacting`:
+/// one compaction runs in a process at a time ([`at_start`]).
+fn copy_of(disk: &Path) -> PathBuf {
     let mut name = disk.file_name().unwrap_or_default().to_os_string();
-    name.push(".compacting");
+    name.push(format!(".{}{COPY}", std::process::id()));
     disk.with_file_name(name)
 }
 
-/// What a start does to `vm`'s disk before its QEMU opens it: removes a copy an earlier start
-/// left ([`copy_of`]), then compacts the disk where the rule picks it ([`Sizes::worth`]), telling
-/// `progress` each step, and why where it leaves a disk the rule picks as it is. Ctrl-C and
-/// SIGTERM stop it meanwhile, and the start with it ([`Stopped`]), the only way it fails: a
-/// compaction that fails says why, its disk left as it was, and the start goes on. One start of
+/// The copies of `disk` beside it that earlier starts left, by whatever process ([`copy_of`]), or
+/// by a reims-ctl that named each `<its name>.compacting`.
+fn left_copies(disk: &Path) -> Vec<PathBuf> {
+    let name = disk.file_name().unwrap_or_default().to_string_lossy();
+    let entries = disk.parent().and_then(|d| std::fs::read_dir(d).ok());
+    let mut left: Vec<PathBuf> = (entries.into_iter().flatten().flatten())
+        .filter(|e| {
+            let file = e.file_name();
+            let by = (file.to_str())
+                .and_then(|f| f.strip_prefix(&*name))
+                .and_then(|f| f.strip_suffix(COPY));
+            let pid = |by: &str| {
+                (by.strip_prefix('.'))
+                    .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+            };
+            by.is_some_and(|by| by.is_empty() || pid(by))
+        })
+        .map(|e| e.path())
+        .collect();
+    left.sort();
+    left
+}
+
+/// What a start does to `vm`'s disk before its QEMU opens it: removes each copy an earlier start
+/// left ([`left_copies`]), then compacts the disk where the rule picks it ([`Sizes::worth`]), telling
+/// `progress` each step, and why where it leaves a disk the rule picks as it is. Ctrl-C gives up
+/// the copy it writes, and the start goes on; a second one, or SIGTERM, or a Ctrl-C while it only
+/// looks, stops the start ([`Stopped`]), the only way it fails: a compaction that fails says why,
+/// its disk left as it was, and the start goes on. One start of
 /// this process does this at a time, so that each puts back the signals' handling it found.
 /// Whether it found a copy an earlier start left: the qemu-img of a compaction that reims-ctl
 /// did not end, killed where the host has no parent-death signal, may still be writing it, holding
@@ -129,25 +173,32 @@ pub fn copy_of(disk: &Path) -> PathBuf {
 pub fn at_start(vm: &Vm, progress: &mut dyn FnMut(&str)) -> Result<bool> {
     static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-    let _busy = Busy::new();
+    let _busy = RUNNING.one();
     // Cleared before QUITTING is read, which stop_all sets before CANCEL.
     CANCEL.store(false, Ordering::SeqCst);
+    NOT_NOW.store(false, Ordering::SeqCst);
     if QUITTING.load(Ordering::SeqCst) {
         return Err(Stopped { compacted: false }.into());
     }
     let _interrupts = crate::os::at_interrupt_while(&CANCEL);
-    let left = std::fs::symlink_metadata(copy_of(&vm.disk())).is_ok();
-    let compacted = compact(vm, progress, &CANCEL)?;
+    let left = !left_copies(&vm.disk()).is_empty();
+    let until = Until {
+        not_now: &NOT_NOW,
+        stop: &CANCEL,
+    };
+    let compacted = compact(vm, progress, &until)?;
     if CANCEL.load(Ordering::SeqCst) {
         return Err(Stopped { compacted }.into());
     }
     Ok(left)
 }
 
-/// [`at_start`], stopped where `cancel` is set; whether it compacted the disk.
-fn compact(vm: &Vm, progress: &mut dyn FnMut(&str), cancel: &AtomicBool) -> Result<bool> {
+/// [`at_start`], ended early by `until`; whether it compacted the disk.
+fn compact(vm: &Vm, progress: &mut dyn FnMut(&str), until: &Until) -> Result<bool> {
     let disk = vm.disk();
-    remove_left_copy(&disk, progress);
+    for copy in left_copies(&disk) {
+        remove_left_copy(&copy, progress);
+    }
     if vm.config.disk_format != ImageFormat::Qcow2 {
         return Ok(false);
     }
@@ -155,6 +206,13 @@ fn compact(vm: &Vm, progress: &mut dyn FnMut(&str), cancel: &AtomicBool) -> Resu
     let Ok(img) = crate::install::qemu_img(vm.config.profile) else {
         return Ok(false);
     };
+    #[cfg(windows)]
+    {
+        holes::free(vm, &img, &disk, progress, until);
+        if until.not_now.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+    }
     let (info, sizes) = match look(&img, &disk) {
         Ok(found) => found,
         Err(e) => {
@@ -177,14 +235,16 @@ fn compact(vm: &Vm, progress: &mut dyn FnMut(&str), cancel: &AtomicBool) -> Resu
         progress(&format!("{gain}, but {why}"));
         return Ok(false);
     }
+    let _ctrl_c = crate::os::first_interrupt_while(until.not_now);
     progress(&format!(
         "compacting its disk, which takes {} here and needs {}, into a copy beside it; the VM \
-         starts once it is done",
+         starts once it is done. {NOW}, on its disk as it is",
         size(sizes.held),
         size(sizes.required)
     ));
+    let _awake = crate::awake::hold();
     let started = Instant::now();
-    match write_copy(&img, &disk, &info.options, progress, cancel) {
+    match write_copy(&img, &disk, &info.options, progress, until) {
         Ok(()) => {
             let now = held(&disk).map(|(b, _)| b).unwrap_or(sizes.required);
             progress(&format!(
@@ -194,8 +254,12 @@ fn compact(vm: &Vm, progress: &mut dyn FnMut(&str), cancel: &AtomicBool) -> Resu
                 size(sizes.held.saturating_sub(now))
             ));
         }
-        Err(_) if cancel.load(Ordering::SeqCst) => {
+        Err(_) if until.stop.load(Ordering::SeqCst) => {
             return Err(Stopped { compacted: false }.into());
+        }
+        Err(_) if until.not_now.load(Ordering::SeqCst) => {
+            progress("its disk was not compacted, as you chose; it starts on its disk as it was");
+            return Ok(false);
         }
         Err(e) => {
             progress(&format!(
@@ -217,15 +281,14 @@ fn took(d: Duration) -> String {
     }
 }
 
-/// Removes the copy of `disk` an earlier start left, saying so.
-fn remove_left_copy(disk: &Path, progress: &mut dyn FnMut(&str)) {
-    let copy = copy_of(disk);
-    let Ok(m) = std::fs::symlink_metadata(&copy) else {
+/// Removes `copy`, a copy of a VM's disk an earlier start left, saying so.
+fn remove_left_copy(copy: &Path, progress: &mut dyn FnMut(&str)) {
+    let Ok(m) = std::fs::symlink_metadata(copy) else {
         return;
     };
     let name = copy.file_name().unwrap_or_default().to_string_lossy();
-    let took = crate::os::bytes_on_disk(&copy).unwrap_or(m.len());
-    match std::fs::remove_file(&copy) {
+    let took = crate::os::bytes_on_disk(copy).unwrap_or(m.len());
+    match std::fs::remove_file(copy) {
         Ok(()) => progress(&format!(
             "removed {name}, an unfinished compacted copy of its disk that an earlier start left \
              ({})",
@@ -234,7 +297,7 @@ fn remove_left_copy(disk: &Path, progress: &mut dyn FnMut(&str)) {
         Err(e) => progress(&format!(
             "{} is an unfinished compacted copy of its disk that an earlier start left, and it \
              couldn't be removed ({e})",
-            paths::tilde(&copy)
+            paths::tilde(copy)
         )),
     }
 }
@@ -367,15 +430,12 @@ impl Info {
     }
 }
 
-/// What qemu-img at `img` answers in JSON to `args` then `path`, made absolute so that a name
-/// starting with `-` is no option; its error where it fails.
-fn answer(img: &Path, args: &[&str], path: &Path) -> Result<serde_json::Value> {
+/// What qemu-img at `img` prints for `args` then `path`, made absolute so that a name starting with
+/// `-` is no option; its error where it fails.
+fn output(img: &Path, args: &[&str], path: &Path) -> Result<Vec<u8>> {
     let path = std::path::absolute(path)?;
-    let out = Command::new(img)
-        .args(args)
-        .arg(&path)
-        .stdin(Stdio::null())
-        .output()
+    let limit = if args[0] == "info" { LIMIT } else { LONG };
+    let out = ask_within(Command::new(img).args(args).arg(&path), limit)
         .with_context(|| format!("run {}", img.display()))?;
     if !out.status.success() {
         bail!(
@@ -384,7 +444,13 @@ fn answer(img: &Path, args: &[&str], path: &Path) -> Result<serde_json::Value> {
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
-    serde_json::from_slice(&out.stdout).with_context(|| format!("read qemu-img {}", args[0]))
+    Ok(out.stdout)
+}
+
+/// [`output`] in JSON.
+fn answer(img: &Path, args: &[&str], path: &Path) -> Result<serde_json::Value> {
+    serde_json::from_slice(&output(img, args, path)?)
+        .with_context(|| format!("read qemu-img {}", args[0]))
 }
 
 /// What the rule reads of the qcow2 image `disk`, with the qemu-img at `img`.
@@ -446,7 +512,7 @@ impl Place {
             path: disk.to_path_buf(),
             own: crate::snapshot::own(vm, &vm.config.disk).is_some(),
             link: meta.is_ok_and(|m| !m.is_file()),
-            file_system: crate::copy::file_system_of(dir),
+            file_system: file_system_of(dir),
             private,
         }
     }
@@ -550,10 +616,8 @@ fn skip(info: &Info, place: &Place, sizes: Sizes) -> Option<Skip> {
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
-    /// Once qemu-img wrote the copy.
+    /// Once qemu-img wrote the copy, which was synced.
     Converted,
-    /// Once the copy was synced.
-    Synced,
     /// Just before the rename.
     Renaming,
 }
@@ -568,18 +632,18 @@ fn failing(step: Step) -> Result<()> {
 }
 
 /// Writes `disk` to its copy ([`copy_of`]) with qemu-img at `img`, as an image of the same
-/// `options`, syncs the copy and renames it over `disk`; where any step fails or `cancel` is set,
-/// removes the copy and leaves `disk` as it was.
+/// `options`, syncs the copy and renames it over `disk`; where any step fails, `until` ends it, or
+/// `disk` was written or replaced meanwhile, removes the copy and leaves `disk` as it is.
 fn write_copy(
     img: &Path,
     disk: &Path,
     options: &str,
     progress: &mut dyn FnMut(&str),
-    cancel: &AtomicBool,
+    until: &Until,
 ) -> Result<()> {
     let disk = std::path::absolute(disk)?;
     let copy = copy_of(&disk);
-    if let Err(e) = copy_and_rename(img, &disk, &copy, options, progress, cancel) {
+    if let Err(e) = copy_and_rename(img, &disk, &copy, options, progress, until) {
         let _ = std::fs::remove_file(&copy);
         return Err(e);
     }
@@ -596,9 +660,10 @@ fn copy_and_rename(
     copy: &Path,
     options: &str,
     progress: &mut dyn FnMut(&str),
-    cancel: &AtomicBool,
+    until: &Until,
 ) -> Result<()> {
     let before = std::fs::metadata(disk).with_context(|| format!("read {}", disk.display()))?;
+    let file = crate::os::file_id(disk, &before);
     let args = ["convert", "-p", "-f", "qcow2", "-O", "qcow2", "-o", options];
     crate::create::convert_told(
         img,
@@ -606,31 +671,28 @@ fn copy_and_rename(
         disk,
         copy,
         "compacting its disk",
-        "",
+        &format!(" ({NOW})"),
         progress,
-        Some(cancel),
+        &|| until.go(),
     )?;
     #[cfg(test)]
     failing(Step::Converted)?;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(copy)
-        .and_then(|f| f.sync_all())
-        .with_context(|| format!("sync {}", copy.display()))?;
-    #[cfg(test)]
-    failing(Step::Synced)?;
-    let now = std::fs::metadata(disk).with_context(|| format!("read {}", disk.display()))?;
-    if now.len() != before.len() || now.modified().ok() != before.modified().ok() {
-        bail!("the disk changed while it was copied");
-    }
     std::fs::set_permissions(copy, before.permissions())
         .with_context(|| format!("set the permissions of {}", copy.display()))?;
     #[cfg(test)]
     failing(Step::Renaming)?;
-    if cancel.load(Ordering::SeqCst) {
+    if !until.go() {
         bail!("stopped");
     }
-    std::fs::rename(copy, disk)
+    // Last before the rename: what another wrote or put there meanwhile stays.
+    let now = std::fs::metadata(disk).with_context(|| format!("read {}", disk.display()))?;
+    if now.len() != before.len()
+        || now.modified().ok() != before.modified().ok()
+        || crate::os::file_id(disk, &now) != file
+    {
+        bail!("the disk changed while it was copied");
+    }
+    crate::os::rename_held(copy, disk, crate::os::HELD_FILE)
         .with_context(|| format!("rename {} over {}", copy.display(), disk.display()))
 }
 

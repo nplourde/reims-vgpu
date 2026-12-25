@@ -2,11 +2,13 @@
 //! VM's calls over views of pagefile-backed sections ([`WindowsVm`]), whose views of the guest's
 //! pages map the sections the backing table names (`crate::os`'s `files`), what the window
 //! system's Vulkan extensions take here (`crate::os`'s `wsi`: the Win32 surface), and the user's
-//! cache directory (`app_data`). No Objective-C runs here: core pushes no autorelease pool where
-//! none is installed.
+//! cache directory (`app_data`). No Objective-C runs here, so core's autorelease
+//! pools do nothing.
 
 mod app_data;
 mod clock;
+#[cfg(test)]
+mod hidden_window;
 mod hints;
 mod lease;
 mod thread_times;
@@ -21,7 +23,9 @@ pub use threads::WindowsThreads;
 pub use vm::WindowsVm;
 
 pub(crate) use app_data::cache_directory;
-pub(crate) use thread_times::thread_times;
+#[cfg(test)]
+pub(crate) use hidden_window::HiddenWindow;
+pub(crate) use thread_times::{thread_cpu_ns, thread_times};
 #[cfg(test)]
 pub(crate) use vm::allocate_aliasable;
 #[cfg(test)]
@@ -32,6 +36,11 @@ pub(crate) use vm::tests::{PAGE, mapped, writable};
 /// The instance's surface extensions a display's window may present over, besides
 /// `VK_KHR_surface`, each asked for where the loader lists it (`crate::os`'s `wsi`): Win32's.
 pub(crate) const WINDOW_SURFACE_EXTENSIONS: [&CStr; 1] = [ash::khr::win32_surface::NAME];
+
+/// Whether a display's window waits no longer for its frames than it must: with FIFO its queue of
+/// frames is kept short (`crate::swapchain`'s module doc, "The queue in FIFO"), and a window of a
+/// new size waits for none of the old size's.
+pub(crate) const SHORT_WAITS: bool = true;
 
 /// The clocks.
 pub type OsClock = WindowsClock;
@@ -56,8 +65,8 @@ pub fn default_registry_id() -> Option<u64> {
     None
 }
 
-/// The feature profile and FP configs Metal answers for the device [`default_registry_id`]
+/// The FP configs Metal answers for the device [`default_registry_id`]
 /// names: none, as there is no Metal here to ask.
-pub fn default_driver_sizes() -> [Option<u64>; 4] {
-    [None; 4]
+pub fn default_driver_sizes() -> [Option<u64>; 3] {
+    [None; 3]
 }

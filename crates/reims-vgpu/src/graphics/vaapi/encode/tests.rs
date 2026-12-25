@@ -1,9 +1,14 @@
-use reims_vgpu_graphics::wire::RGFX_VIDEO_DECODE;
-use std::ptr::NonNull;
+use reims_vgpu_graphics::ops::video::RGFX_VIDEO_ENCODE_INTERACTIVE;
+use reims_vgpu_graphics::wire::{
+    RGFX_VIDEO_CODEC_HEVC, RGFX_VIDEO_DECODE, RGFX_VIDEO_FORMAT_NV12, RGFX_VIDEO_FORMAT_P010,
+    RGFX_VIDEO_H264_HIGH, RGFX_VIDEO_H264_MAIN, RGFX_VIDEO_HEVC_MAIN_10,
+};
 
-use reims_vgpu_video::core::device_memory::{DeviceMemory, HostView, MemoryIdentity, MemoryLife};
+use reims_vgpu_video::codec::encode::FrameRate;
+use reims_vgpu_video::core::device_memory::MemoryLife;
 use reims_vgpu_video::core::runtime::StdRuntime;
-use reims_vgpu_video::core::surfaces::{SurfaceError, SurfaceLayout};
+use reims_vgpu_video::core::surfaces::SurfaceLayout;
+use reims_vgpu_video::core::test_memory::HostSurface;
 use reims_vgpu_video::paravirt::Codec;
 use reims_vgpu_video::vaapi::{H264Decoder, HevcDecoder, encoder_support};
 
@@ -106,72 +111,10 @@ fn a_sample_becomes_annex_b_its_keyframe_s_parameter_sets_first() {
     assert!(annex_b(RGFX_VIDEO_CODEC_H264, None, &[0, 0, 1]).is_err());
 }
 
-/// The rate controls the wire's settings ask for: CQP's QPs at most 51, CBR's rate within a u32
-/// and at least one, and a VBR's peak 1.05 times its average where it names none, and never
-/// below its average.
-#[test]
-fn the_rate_control_of_each_mode() {
-    let s = RgfxVideoEncodeSettings {
-        rate_control: RGFX_VIDEO_RATE_CQP,
-        qp_i: 20,
-        qp_p: 60,
-        qp_b: 51,
-        ..RgfxVideoEncodeSettings::default()
-    };
-    assert_eq!(
-        rate_of(&s),
-        RateControl::ConstantQp {
-            intra: 20,
-            predicted: 51,
-            bidirectional: 51
-        }
-    );
-    let cbr = |average| RgfxVideoEncodeSettings {
-        rate_control: RGFX_VIDEO_RATE_CBR,
-        average_bitrate: average,
-        ..RgfxVideoEncodeSettings::default()
-    };
-    assert_eq!(
-        rate_of(&cbr(1 << 40)),
-        RateControl::ConstantBitRate {
-            bits_per_second: u32::MAX
-        }
-    );
-    assert_eq!(
-        rate_of(&cbr(0)),
-        RateControl::ConstantBitRate { bits_per_second: 1 }
-    );
-    let vbr = |average, max_bitrate| RgfxVideoEncodeSettings {
-        rate_control: RGFX_VIDEO_RATE_VBR,
-        average_bitrate: average,
-        max_bitrate,
-        ..RgfxVideoEncodeSettings::default()
-    };
-    assert_eq!(
-        rate_of(&vbr(4_000_000, 0)),
-        RateControl::VariableBitRate {
-            average_bits_per_second: 4_000_000,
-            peak_bits_per_second: 4_200_000
-        }
-    );
-    assert_eq!(
-        rate_of(&vbr(4_000_000, 6_000_000)),
-        RateControl::VariableBitRate {
-            average_bits_per_second: 4_000_000,
-            peak_bits_per_second: 6_000_000
-        }
-    );
-    assert_eq!(
-        rate_of(&vbr(4_000_000, 1_000_000)),
-        RateControl::VariableBitRate {
-            average_bits_per_second: 4_000_000,
-            peak_bits_per_second: 4_000_000
-        }
-    );
-}
-
 /// `quality` 0 is the driver's fastest level, its range's last, and 100 its best, 1, linearly
-/// between; no range, no level.
+/// between; no range, no level. A range wider than VA's scale is none, and `quality` picks one of
+/// three of its levels: the last, 2 from the middle, which an x86-64 guest asks, and 4 near the
+/// best.
 #[test]
 fn quality_maps_onto_the_driver_s_levels() {
     assert_eq!(quality_level(0, Some(7)), Some(7));
@@ -181,53 +124,8 @@ fn quality_maps_onto_the_driver_s_levels() {
     assert_eq!(quality_level(30, Some(1)), Some(1));
     assert_eq!(quality_level(30, None), None);
     assert_eq!(quality_level(30, Some(0)), None);
-}
-
-/// A change of the size, profile, keyframe interval or colour starts a new sequence; a change of
-/// the bitrate, QPs, quality or frame rate does not.
-#[test]
-fn what_starts_a_new_sequence() {
-    let old = settings(RGFX_VIDEO_CODEC_H264, RGFX_VIDEO_H264_HIGH);
-    for new in [
-        RgfxVideoEncodeSettings { width: 640, ..old },
-        RgfxVideoEncodeSettings {
-            profile: RGFX_VIDEO_H264_MAIN,
-            ..old
-        },
-        RgfxVideoEncodeSettings {
-            key_frame_interval: 30,
-            ..old
-        },
-        RgfxVideoEncodeSettings { matrix: 9, ..old },
-        RgfxVideoEncodeSettings {
-            entropy: RGFX_VIDEO_ENTROPY_CAVLC,
-            ..old
-        },
-        RgfxVideoEncodeSettings {
-            flags: RGFX_VIDEO_ENCODE_REORDERED,
-            ..old
-        },
-    ] {
-        assert!(new_sequence(&old, &new));
-    }
-    for new in [
-        RgfxVideoEncodeSettings { qp_p: 30, ..old },
-        RgfxVideoEncodeSettings { quality: 80, ..old },
-        RgfxVideoEncodeSettings {
-            frame_rate_num: 60,
-            ..old
-        },
-        RgfxVideoEncodeSettings {
-            rate_control: RGFX_VIDEO_RATE_CBR,
-            average_bitrate: 1_000_000,
-            ..old
-        },
-        RgfxVideoEncodeSettings {
-            flags: RGFX_VIDEO_ENCODE_HARD_LIMIT,
-            ..old
-        },
-    ] {
-        assert!(!new_sequence(&old, &new));
+    for (quality, level) in [(0, 32), (49, 32), (50, 2), (74, 2), (75, 4), (100, 4)] {
+        assert_eq!(quality_level(quality, Some(32)), Some(level), "{quality}");
     }
 }
 
@@ -256,7 +154,7 @@ fn the_va_settings_of_the_wire_s() {
         Some(4),
     )
     .unwrap();
-    assert_eq!(made.profile, EncodeProfile::H264Main);
+    assert_eq!(made.profile, Profile::H264Main);
     assert_eq!((made.width, made.height), (320, 192));
     assert_eq!(made.level, Some(41));
     assert_eq!(made.entropy, Some(Entropy::Cavlc));
@@ -274,7 +172,7 @@ fn the_va_settings_of_the_wire_s() {
     assert_eq!(made.timescale, 30000);
     assert_eq!(made.quality_level, Some(1));
     assert!(!made.allow_frame_reordering);
-    assert_eq!((made.b_frames, made.max_frame_delay), (Some(0), Some(0)));
+    assert_eq!(made.max_frame_delay, Some(0));
     assert!(!made.coding_order);
     let reordered = settings_of(
         RGFX_VIDEO_CODEC_H264,
@@ -286,7 +184,6 @@ fn the_va_settings_of_the_wire_s() {
     )
     .unwrap();
     assert!(reordered.coding_order && !reordered.allow_frame_reordering);
-    assert_eq!(reordered.b_frames, Some(0));
 
     let plain = settings_of(
         RGFX_VIDEO_CODEC_HEVC,
@@ -297,7 +194,7 @@ fn the_va_settings_of_the_wire_s() {
         None,
     )
     .unwrap();
-    assert_eq!(plain.profile, EncodeProfile::HevcMain10);
+    assert_eq!(plain.profile, Profile::HevcMain10);
     assert_eq!(
         (plain.frame_rate, plain.timescale),
         (FrameRate::new(30, 1), 30)
@@ -318,7 +215,8 @@ fn the_va_settings_of_the_wire_s() {
 
 /// The rate controls an encode entry lists: the wire's bit of each `VA_RC_*` its profiles'
 /// configs list; and it codes frames in place and takes them in the guest's coding order,
-/// H.264's and HEVC's alike. A decode entry lists none of it.
+/// H.264's and HEVC's alike. Where a config of H.264's lists a constant QP, the guest may choose
+/// which of its pictures are references. A decode entry lists none of it.
 #[test]
 fn an_encode_entry_lists_its_configs_rate_controls() {
     let entry = RgfxVideoCodecCaps {
@@ -336,6 +234,18 @@ fn an_encode_entry_lists_its_configs_rate_controls() {
         ..entry
     };
     assert_eq!(encode_caps(&hevc, &[]), in_place);
+    let supports = |rate_control| {
+        [Profile::H264Main, Profile::HevcMain].map(|profile| {
+            let mut listed = support(profile, 4096, 4096);
+            listed.capabilities.rate_control = Some(rate_control);
+            listed
+        })
+    };
+    let flags = |entry, rates| encode_caps(entry, &supports(rates)).flags;
+    let chosen = in_place.flags | RGFX_VIDEO_ENCODE_CAP_INTERACTIVE;
+    assert_eq!(flags(&entry, VA_RC_CQP | VA_RC_CBR), chosen);
+    assert_eq!(flags(&entry, VA_RC_CBR), in_place.flags);
+    assert_eq!(flags(&hevc, VA_RC_CQP), in_place.flags);
     let decode = RgfxVideoCodecCaps {
         direction: RGFX_VIDEO_DECODE,
         ..entry
@@ -343,9 +253,9 @@ fn an_encode_entry_lists_its_configs_rate_controls() {
     assert_eq!(encode_caps(&decode, &[]), RgfxVideoEncodeCaps::default());
 }
 
-/// The render node `RVG_VAAPI_NODE` names (`/dev/dri/renderD128` where it is unset).
+/// The render node under test, which `RVG_VAAPI_NODE` names.
 fn node() -> String {
-    std::env::var("RVG_VAAPI_NODE").unwrap_or_else(|_| "/dev/dri/renderD128".into())
+    reims_vgpu_video::vaapi::tested_node::render_node()
 }
 
 /// The VA display on [`node`].
@@ -401,24 +311,31 @@ fn picture(settings: &RgfxVideoEncodeSettings, index: u64) -> (Vec<u8>, Vec<u8>)
     (luma, chroma)
 }
 
-/// The NAL unit types of an Annex-B access unit of `codec`, in order.
-fn nal_types(codec: u32, au: &[u8]) -> Vec<u8> {
-    let mut types = Vec::new();
+/// The first byte of each NAL unit of an Annex-B access unit, in order.
+fn nal_headers(au: &[u8]) -> Vec<u8> {
+    let mut headers = Vec::new();
     let mut i = 0;
     while i + 4 < au.len() {
         if au[i..i + 4] == START_CODE {
-            let header = au[i + 4];
-            types.push(if codec == RGFX_VIDEO_CODEC_H264 {
-                header & 0x1f
-            } else {
-                (header >> 1) & 0x3f
-            });
+            headers.push(au[i + 4]);
             i += 4;
         } else {
             i += 1;
         }
     }
-    types
+    headers
+}
+
+/// The NAL unit types of an Annex-B access unit of `codec`, in order.
+fn nal_types(codec: u32, au: &[u8]) -> Vec<u8> {
+    let type_of = |header: u8| {
+        if codec == RGFX_VIDEO_CODEC_H264 {
+            header & 0x1f
+        } else {
+            (header >> 1) & 0x3f
+        }
+    };
+    nal_headers(au).into_iter().map(type_of).collect()
 }
 
 /// On the driver, each codec and profile it encodes (8 frames of a moving picture, at a
@@ -448,7 +365,7 @@ fn each_profile_encodes_on_the_driver_and_decodes_back() {
             .filter(|b| entry.profiles & b != 0)
         {
             let s = settings(entry.codec, bit);
-            let encoder = VaEncoder::<RtPlatform>::new(
+            let mut encoder = VaEncoder::<RtPlatform>::new(
                 &display,
                 entry.codec,
                 Arc::clone(&supports),
@@ -456,7 +373,7 @@ fn each_profile_encodes_on_the_driver_and_decodes_back() {
                 &rates,
                 Err("the test copies none by the GPU".to_owned()),
             );
-            HostEncoder::<RtPlatform>::check(&encoder, &s).unwrap();
+            encoder.checks.check(&s).unwrap();
             let sets: &[u8] = if entry.codec == RGFX_VIDEO_CODEC_H264 {
                 &[7, 8]
             } else {
@@ -471,7 +388,6 @@ fn each_profile_encodes_on_the_driver_and_decodes_back() {
                     force_keyframe: false,
                     in_place: false,
                 };
-                let frame = encoder.frame(frame);
                 let (luma, chroma) = picture(&s, index);
                 let row = luma.len() / s.height as usize;
                 let source = EncodeSource {
@@ -491,7 +407,7 @@ fn each_profile_encodes_on_the_driver_and_decodes_back() {
                     height: s.height,
                 };
                 let mut out = vec![0u8; capacity(index)];
-                let encoded = frame.finish_from_host(&source, &mut out).unwrap();
+                let encoded = encoder.encode_from_host(&frame, &source, &mut out).unwrap();
                 assert_eq!(encoded.frame_index, index);
                 let au = out[..encoded.size.min(out.len() as u64) as usize].to_vec();
                 let types = nal_types(entry.codec, &au);
@@ -557,8 +473,29 @@ fn encode_frames(
     s: &RgfxVideoEncodeSettings,
     frames: &[(u64, bool, u32)],
 ) -> Vec<Result<(Encoded, Vec<u8>), BackendError>> {
+    let frames: Vec<_> = (frames.iter())
+        .map(|&(index, in_place, qp)| {
+            let settings = RgfxVideoEncodeSettings {
+                qp_i: qp,
+                qp_p: qp,
+                qp_b: qp,
+                ..*s
+            };
+            (index, in_place, settings)
+        })
+        .collect();
+    encode_settled(display, supports, entry, &frames)
+}
+
+/// [`encode_frames`] of frames each with its own settings, `(index, in_place, settings)`.
+fn encode_settled(
+    display: &Display,
+    supports: &Arc<[EncoderSupport]>,
+    entry: &RgfxVideoCodecCaps,
+    frames: &[(u64, bool, RgfxVideoEncodeSettings)],
+) -> Vec<Result<(Encoded, Vec<u8>), BackendError>> {
     let rates = encode_caps(entry, supports);
-    let encoder = VaEncoder::<RtPlatform>::new(
+    let mut encoder = VaEncoder::<RtPlatform>::new(
         display,
         entry.codec,
         Arc::clone(supports),
@@ -566,24 +503,18 @@ fn encode_frames(
         &rates,
         Err("the test copies none by the GPU".to_owned()),
     );
-    let mut qp = None;
+    let mut last = None;
     let mut out = Vec::new();
-    for &(index, in_place, at) in frames {
-        let settings = RgfxVideoEncodeSettings {
-            qp_i: at,
-            qp_p: at,
-            qp_b: at,
-            ..*s
-        };
-        let changed = qp != Some(at);
-        qp = Some(at);
+    for (index, in_place, s) in frames {
+        let (index, in_place, settings) = (*index, *in_place, *s);
+        let changed = last != Some(settings);
+        last = Some(settings);
         let frame = EncodeFrame {
             settings: changed.then_some(settings),
             frame_index: index,
             force_keyframe: false,
             in_place,
         };
-        let frame = encoder.frame(frame);
         let (luma, chroma) = picture(s, index);
         let row = luma.len() / s.height as usize;
         let source = EncodeSource {
@@ -603,7 +534,7 @@ fn encode_frames(
             height: s.height,
         };
         let mut bytes = vec![0u8; 1 << 20];
-        let encoded = frame.finish_from_host(&source, &mut bytes);
+        let encoded = encoder.encode_from_host(&frame, &source, &mut bytes);
         out.push(encoded.map(|e| {
             bytes.truncate(e.size as usize);
             (e, bytes)
@@ -869,6 +800,101 @@ fn frames_sent_in_coding_order_decode_back_in_display_order() {
     }
 }
 
+/// On the driver, each H.264 profile it encodes, frames of a guest's low-latency encoder: every
+/// other one a P picture no other predicts from (`RGFX_VIDEO_ENCODE_NON_REFERENCE`), at its own
+/// QP, frame 8's settings starting a new sequence. Each access unit's slices say so in `nal_ref_idc`; and the
+/// driver's own decoder gives each frame its own picture, from the whole stream, and from the
+/// references alone, as a receiver on a slow link gets it.
+/// Passes with a note where the driver lists no encoder (`listed_encoders`), or no constant QP
+/// for H.264.
+#[test]
+#[ignore = "needs a VA-API GPU: run on the VA-API host"]
+fn pictures_the_guest_makes_no_references_can_be_left_out() {
+    let display = display();
+    let Some(supports) = listed_encoders(&display, &node()) else {
+        return;
+    };
+    let caps = display.capabilities().unwrap();
+    let entries = encode_caps_of(&supports, &caps);
+    let h264 = (entries.iter())
+        .find(|e| e.codec == RGFX_VIDEO_CODEC_H264)
+        .expect("an H.264 encode entry");
+    if encode_caps(h264, &supports).flags & RGFX_VIDEO_ENCODE_CAP_INTERACTIVE == 0 {
+        eprintln!("not run: the driver lists no constant QP for H.264");
+        return;
+    }
+    for bit in (0..32)
+        .map(|b| 1u32 << b)
+        .filter(|b| h264.profiles & b != 0)
+    {
+        let s = settings(RGFX_VIDEO_CODEC_H264, bit);
+        let left_out = |index: u64| index % 2 == 1;
+        let frames: Vec<_> = (0..16)
+            .map(|index| {
+                let (flag, qp) = if left_out(index) {
+                    (RGFX_VIDEO_ENCODE_NON_REFERENCE, 33)
+                } else {
+                    (0, 30)
+                };
+                let settings = RgfxVideoEncodeSettings {
+                    qp_i: qp,
+                    qp_p: qp,
+                    qp_b: qp,
+                    key_frame_interval: if index < 8 { u32::MAX } else { 1000 },
+                    flags: RGFX_VIDEO_ENCODE_INTERACTIVE | flag,
+                    ..s
+                };
+                (index, false, settings)
+            })
+            .collect();
+        let what = format!("profile {bit:#x}");
+        let mut units = Vec::new();
+        for (n, coded) in (0u64..).zip(encode_settled(&display, &supports, h264, &frames)) {
+            let (encoded, au) = coded.unwrap_or_else(|e| panic!("{what} frame {n}: {e}"));
+            assert_eq!(encoded.frame_index, n, "{what}");
+            assert!(!encoded.overflow, "{what} frame {n}");
+            assert_eq!(encoded.keyframe, n % 8 == 0, "{what} frame {n}");
+            let slices: Vec<u8> = nal_headers(&au)
+                .into_iter()
+                .filter(|h| matches!(h & 0x1f, 1 | 5))
+                .collect();
+            assert!(!slices.is_empty(), "{what} frame {n}");
+            for header in slices {
+                assert_eq!(
+                    header & 0x60 == 0,
+                    left_out(n),
+                    "{what} frame {n}: {header:#x}"
+                );
+            }
+            units.push((n, au));
+        }
+        for all in [true, false] {
+            let mut decoder = H264Decoder::new_annex_b(&display);
+            let mut decoded = Vec::new();
+            let sent: Vec<_> = (units.iter())
+                .filter(|(n, _)| all || !left_out(*n))
+                .collect();
+            for (n, au) in &sent {
+                decoded.extend(decoder.decode(au, *n).unwrap());
+            }
+            decoded.extend(decoder.flush().unwrap());
+            let want: Vec<u64> = sent.iter().map(|(n, _)| *n).collect();
+            let ids: Vec<u64> = decoded.iter().map(|frame| frame.id()).collect();
+            assert_eq!(ids, want, "{what}, every picture: {all}");
+            for frame in &decoded {
+                let n = frame.id();
+                let near = [n.saturating_sub(2), n.saturating_sub(1), n, n + 1, n + 2];
+                assert_eq!(
+                    nearest_picture(frame, &s, &near),
+                    n,
+                    "{what}, every picture: {all}"
+                );
+            }
+        }
+        println!("{what}: 16 frames, and the 8 references alone, decode to their own pictures");
+    }
+}
+
 /// A frame the runtime device's GPU writes into an input of the encoder's (`fill`'s filler)
 /// encodes as the same frame uploaded by the CPU, byte for byte: on the driver of the rt device's
 /// GPU, which the arm runs on (`video_choice::tested_gpu::check_rt`), for each codec and profile
@@ -887,13 +913,12 @@ fn a_frame_filled_by_the_gpu_encodes_as_the_uploaded_frame_byte_for_byte() {
     use reims_vgpu_vulkan::core::platform::HostRange;
     use reims_vgpu_vulkan::core::platform::device::GpuDevice as _;
     use reims_vgpu_vulkan::core::platform::resource::Buffer as _;
-    use reims_vgpu_vulkan::core::raise::OnFault;
 
     use super::super::super::video_host::OutputPlane;
     use super::super::{GpuCopies as _, fill};
 
     let platform = crate::rt_test_end::platform();
-    crate::entry::run(|_| {
+    crate::entry::run(|| {
         let device = platform.system_default_device().expect("an rt device");
         let gpu = device.host_gpu();
         let node = reims_vgpu_vulkan::host_gpus::render_node_at(gpu.render, gpu.pci);
@@ -942,9 +967,7 @@ fn a_frame_filled_by_the_gpu_encodes_as_the_uploaded_frame_byte_for_byte() {
                         let (luma, chroma) = picture(&s, n);
                         // The frame's bytes in a buffer: the device's own memory, or host pages.
                         let (buffer, at) = if n % 2 == 0 {
-                            let buffer = (device.new_buffer_of_length(OnFault::Return, len, 0))
-                                .expect("no raise")
-                                .expect("a buffer");
+                            let buffer = device.new_buffer_of_length(len, 0).expect("a buffer");
                             let at = buffer.contents();
                             (buffer, at)
                         } else {
@@ -956,14 +979,9 @@ fn a_frame_filled_by_the_gpu_encodes_as_the_uploaded_frame_byte_for_byte() {
                             let unmap: Box<dyn FnOnce() + Send> = Box::new(move || {
                                 let _ = keep.vm().deallocate(at, len);
                             });
-                            let buffer = (device.new_buffer_over_host_memory(
-                                OnFault::Return,
-                                bytes,
-                                0,
-                                Some(unmap),
-                            ))
-                            .expect("no raise")
-                            .expect("a buffer over the pages");
+                            let buffer = device
+                                .new_buffer_over_host_memory(bytes, 0, Some(unmap))
+                                .expect("a buffer over the pages");
                             (buffer, at)
                         };
                         for (plane, from, rows) in [
@@ -1054,31 +1072,6 @@ fn made_sample(settings: &RgfxVideoEncodeSettings) -> u64 {
         2
     } else {
         1
-    }
-}
-
-/// A guest surface's memory in host bytes, which a [`HostView`] reaches.
-struct HostSurface {
-    life: MemoryLife,
-    bytes: Box<[u8]>,
-}
-
-impl DeviceMemory for HostSurface {
-    fn identity(&self) -> MemoryIdentity {
-        self.life.identity()
-    }
-
-    fn length(&self) -> usize {
-        self.bytes.len()
-    }
-
-    fn host_view(&self) -> Result<HostView, SurfaceError> {
-        Ok(HostView {
-            first: NonNull::from(&self.bytes[0]),
-            size: self.bytes.len(),
-            offset: 0,
-            hold: Box::new(()),
-        })
     }
 }
 
@@ -1260,12 +1253,11 @@ fn a_guest_encoder_encodes_the_frames_of_the_surfaces_it_is_lent() {
 fn a_guest_encoders_frames_filled_by_the_gpu_code_as_read_by_the_cpu() {
     use reims_vgpu_vulkan::core::platform::device::GpuDevice as _;
     use reims_vgpu_vulkan::core::platform::resource::Buffer as _;
-    use reims_vgpu_vulkan::core::raise::OnFault;
 
     use super::super::{GpuCopies as _, fill};
 
     let platform = crate::rt_test_end::platform();
-    crate::entry::run(|_| {
+    crate::entry::run(|| {
         let device = platform.system_default_device().expect("an rt device");
         let gpu = device.host_gpu();
         let node = reims_vgpu_vulkan::host_gpus::render_node_at(gpu.render, gpu.pci);
@@ -1310,9 +1302,7 @@ fn a_guest_encoders_frames_filled_by_the_gpu_code_as_read_by_the_cpu() {
                 for index in 0..6 {
                     let (layout, memory) = guest_surface(index);
                     let length = memory.bytes.len() as u64;
-                    let buffer = (device.new_buffer_of_length(OnFault::Return, length, 0))
-                        .expect("no raise")
-                        .expect("a buffer");
+                    let buffer = device.new_buffer_of_length(length, 0).expect("a buffer");
                     // SAFETY: the buffer's `length` host bytes, which no GPU work reaches yet.
                     unsafe {
                         std::ptr::copy_nonoverlapping(
@@ -1343,11 +1333,6 @@ fn a_guest_encoders_frames_filled_by_the_gpu_code_as_read_by_the_cpu() {
                 }
                 read.extend(by_cpu.flush().unwrap());
                 filled.extend(by_gpu.flush().unwrap());
-                assert!(
-                    by_gpu.fills.said.is_empty(),
-                    "{profile:?}: frames uploaded by the CPU: {:?}",
-                    by_gpu.fills.said
-                );
                 assert_eq!(
                     (by_gpu.fills.filled, by_gpu.fills.uploaded),
                     (6, 0),
@@ -1368,21 +1353,19 @@ fn a_guest_encoders_frames_filled_by_the_gpu_code_as_read_by_the_cpu() {
 }
 
 /// A guest encoder's frame whose write by the GPU failed once submitted (here the test's, once
-/// the fill is done: `fill::DeviceFills::filler_failing_at`), which the GPU may write still,
-/// fails; the session keeps its filler, and the input with it, while it lives, and fills no more
-/// frames by it: its later frames are uploaded by the CPU and coded, so a session keeps one
-/// filler so at most. Passes with a note where the driver lists no encoder (`listed_encoders`).
+/// the fill is done: `fill::DeviceFills::filler_failing_at`) fails, and the session's later frames
+/// are uploaded by the CPU and coded. Passes with a note where the driver lists no encoder
+/// (`listed_encoders`).
 #[test]
 #[ignore = "needs a VA-API GPU: run on the VA-API host"]
 fn a_frame_whose_fill_fails_fails_and_the_session_uploads_its_later_frames() {
     use reims_vgpu_vulkan::core::platform::device::GpuDevice as _;
     use reims_vgpu_vulkan::core::platform::resource::Buffer as _;
-    use reims_vgpu_vulkan::core::raise::OnFault;
 
     use super::super::fill;
 
     let platform = crate::rt_test_end::platform();
-    crate::entry::run(|_| {
+    crate::entry::run(|| {
         let device = platform.system_default_device().expect("an rt device");
         let gpu = device.host_gpu();
         let node = reims_vgpu_vulkan::host_gpus::render_node_at(gpu.render, gpu.pci);
@@ -1421,9 +1404,7 @@ fn a_frame_whose_fill_fails_fails_and_the_session_uploads_its_later_frames() {
         for index in 0..4 {
             let (layout, memory) = guest_surface(index);
             let length = memory.bytes.len() as u64;
-            let buffer = (device.new_buffer_of_length(OnFault::Return, length, 0))
-                .expect("no raise")
-                .expect("a buffer");
+            let buffer = device.new_buffer_of_length(length, 0).expect("a buffer");
             // SAFETY: the buffer's `length` host bytes, which no GPU work reaches yet.
             unsafe {
                 std::ptr::copy_nonoverlapping(
@@ -1458,10 +1439,6 @@ fn a_frame_whose_fill_fails_fails_and_the_session_uploads_its_later_frames() {
             (by_gpu.fills.filled, by_gpu.fills.uploaded),
             (1, 2),
             "{profile:?}: frame 0 by the GPU, frames 2 and 3 by the CPU"
-        );
-        assert!(
-            by_gpu.fills._failed.is_some(),
-            "{profile:?}: the filler kept"
         );
         assert!(
             (by_gpu.fills.filler.as_ref().err())
@@ -1538,12 +1515,11 @@ fn a_guest_422_frame_repacked_by_the_gpu_codes_a_main_422_10_stream_that_decodes
     use reims_vgpu_video::vaapi::PlaneRows;
     use reims_vgpu_vulkan::core::platform::device::GpuDevice as _;
     use reims_vgpu_vulkan::core::platform::resource::Buffer as _;
-    use reims_vgpu_vulkan::core::raise::OnFault;
 
     use super::super::{GpuCopies as _, fill};
 
     let platform = crate::rt_test_end::platform();
-    crate::entry::run(|_| {
+    crate::entry::run(|| {
         let device = platform.system_default_device().expect("an rt device");
         let gpu = device.host_gpu();
         let node = reims_vgpu_vulkan::host_gpus::render_node_at(gpu.render, gpu.pci);
@@ -1556,7 +1532,7 @@ fn a_guest_422_frame_repacked_by_the_gpu_codes_a_main_422_10_stream_that_decodes
         };
         crate::graphics::video_choice::tested_gpu::check_rt(&device, Arm::VaApi);
         let copies = fill::DeviceFills::<RtPlatform>::new(&device, &runtime);
-        let profile = EncodeProfile::HevcMain42210;
+        let profile = Profile::HevcMain42210;
         let listed = guest_encoders(&supports)
             .iter()
             .any(|e| e.profiles.contains(&profile));
@@ -1584,9 +1560,7 @@ fn a_guest_422_frame_repacked_by_the_gpu_codes_a_main_422_10_stream_that_decodes
         for index in 0..6 {
             let (layout, memory) = guest_surface_422(index);
             let length = memory.bytes.len() as u64;
-            let buffer = (device.new_buffer_of_length(OnFault::Return, length, 0))
-                .expect("no raise")
-                .expect("a buffer");
+            let buffer = device.new_buffer_of_length(length, 0).expect("a buffer");
             // SAFETY: the buffer's `length` host bytes, which no GPU work reaches yet.
             unsafe {
                 std::ptr::copy_nonoverlapping(
@@ -1609,11 +1583,6 @@ fn a_guest_422_frame_repacked_by_the_gpu_codes_a_main_422_10_stream_that_decodes
             coded.extend(encoder.encode(&source, &frame).expect("the frame taken"));
         }
         coded.extend(encoder.flush().expect("the flush"));
-        assert!(
-            encoder.fills.said.is_empty(),
-            "frames not repacked by the GPU: {:?}",
-            encoder.fills.said
-        );
         assert_eq!((encoder.fills.filled, encoder.fills.uploaded), (6, 0));
         let samples: Vec<_> = (coded.into_iter()).map(|c| c.expect("a sample")).collect();
         assert_eq!(samples.len(), 6, "samples");
@@ -1688,26 +1657,18 @@ fn a_guest_422_frame_repacked_by_the_gpu_codes_a_main_422_10_stream_that_decodes
 
 /// A driver's answer for `profile` up to `max_width` by `max_height`, with no attribute but its
 /// quality range.
-fn support(profile: EncodeProfile, max_width: u32, max_height: u32) -> EncoderSupport {
-    use reims_vgpu_video::vaapi::{EncoderCapabilities, Entrypoint, Profile};
+fn support(profile: Profile, max_width: u32, max_height: u32) -> EncoderSupport {
+    use reims_vgpu_video::vaapi::{EncoderCapabilities, Entrypoint, Profile as VaProfile};
     EncoderSupport {
         profile,
         capabilities: EncoderCapabilities {
-            profile: Profile(0),
+            profile: VaProfile(0),
             entrypoint: Entrypoint(0),
             rt_formats: None,
             rate_control: None,
             packed_headers: None,
             max_ref_frames: None,
-            max_slices: None,
-            slice_structure: None,
             quality_range: Some(7),
-            intra_refresh: None,
-            skip_frame: None,
-            roi: None,
-            rate_control_ext: None,
-            max_frame_size: None,
-            prediction_direction: None,
             max_width: None,
             max_height: None,
             hevc_features: None,
@@ -1726,33 +1687,44 @@ fn support(profile: EncodeProfile, max_width: u32, max_height: u32) -> EncoderSu
 fn hevc_main_422_10_is_listed_where_the_gpu_repacks_its_frames() {
     use reims_vgpu_vulkan::core::testkit::FakePlatform;
 
-    use super::super::{DisplayAt, GpuCopies, fill, repacked_profiles};
+    use super::super::{DisplayAt, GpuCopier, GpuCopies, GpuFiller, fill, repacked_profiles};
+
+    /// The copies of a device that makes no filler.
+    struct NoFiller;
+    impl GpuCopies<FakePlatform> for NoFiller {
+        fn copier(&self) -> Result<Box<dyn GpuCopier<FakePlatform>>, String> {
+            Err("no copier".to_owned())
+        }
+
+        fn filler(&self) -> Result<Box<dyn GpuFiller<FakePlatform>>, String> {
+            Err("no filler".to_owned())
+        }
+    }
 
     let platform = FakePlatform::new();
     let runtime: Arc<dyn reims_vgpu_video::core::runtime::Runtime> = Arc::new(StdRuntime);
     let fills = fill::DeviceFills::<FakePlatform>::new(&platform.device(), &runtime);
     assert!(fills.filler().is_ok(), "the device makes a filler");
     let encoders: Arc<[EncoderSupport]> = vec![
-        support(EncodeProfile::HevcMain, 4096, 4096),
-        support(EncodeProfile::HevcMain42210, 4096, 4096),
-        support(EncodeProfile::HevcMain10, 4096, 4096),
+        support(Profile::HevcMain, 4096, 4096),
+        support(Profile::HevcMain42210, 4096, 4096),
+        support(Profile::HevcMain10, 4096, 4096),
     ]
     .into();
     let at = DisplayAt::Node(std::path::Path::new("/dev/dri/renderD128"));
     let profiles =
         |listed: Arc<[EncoderSupport]>| -> Vec<_> { listed.iter().map(|s| s.profile).collect() };
-    let copies: &dyn GpuCopies<FakePlatform> = &fills;
     assert_eq!(
-        profiles(repacked_profiles(Arc::clone(&encoders), Some(copies), &at)),
+        profiles(repacked_profiles(Arc::clone(&encoders), &fills, &at)),
         [
-            EncodeProfile::HevcMain,
-            EncodeProfile::HevcMain42210,
-            EncodeProfile::HevcMain10
+            Profile::HevcMain,
+            Profile::HevcMain42210,
+            Profile::HevcMain10
         ]
     );
     assert_eq!(
-        profiles(repacked_profiles::<FakePlatform>(encoders, None, &at)),
-        [EncodeProfile::HevcMain, EncodeProfile::HevcMain10]
+        profiles(repacked_profiles(encoders, &NoFiller, &at)),
+        [Profile::HevcMain, Profile::HevcMain10]
     );
 }
 
@@ -1763,34 +1735,34 @@ fn hevc_main_422_10_is_listed_where_the_gpu_repacks_its_frames() {
 #[test]
 fn the_guest_encoders_are_the_drivers_codecs() {
     let supports = [
-        support(EncodeProfile::H264Main, 4096, 2304),
-        support(EncodeProfile::H264High, 4096, 4096),
-        support(EncodeProfile::HevcMain, 8192, 4352),
+        support(Profile::H264Main, 4096, 2304),
+        support(Profile::H264High, 4096, 4096),
+        support(Profile::HevcMain, 8192, 4352),
     ];
     assert_eq!(
         guest_encoders(&supports),
         vec![
             Encoder {
                 codec: Codec::H264,
-                profiles: vec![EncodeProfile::H264Main, EncodeProfile::H264High],
+                profiles: vec![Profile::H264Main, Profile::H264High],
                 max_width: 4096,
                 max_height: 4096,
             },
             Encoder {
                 codec: Codec::Hevc,
-                profiles: vec![EncodeProfile::HevcMain],
+                profiles: vec![Profile::HevcMain],
                 max_width: 8192,
                 max_height: 4352,
             },
         ]
     );
     let ranges = vec![GuestProfile {
-        profile: EncodeProfile::H264High,
+        profile: Profile::H264High,
         quality_range: Some(7),
         constant_qp: true,
     }];
     let config = |quality| EncoderConfig {
-        settings: EncoderSettings::new(EncodeProfile::H264High, 64, 48),
+        settings: EncoderSettings::new(Profile::H264High, 64, 48),
         quality,
     };
     assert_eq!(guest_settings(&config(None), &ranges).quality_level, None);
@@ -1824,14 +1796,14 @@ fn the_guest_encoders_are_the_drivers_codecs() {
     }];
     assert_eq!(
         guest_settings(&constant, &no_constant_qp).rate_control,
-        EncoderSettings::new(EncodeProfile::H264High, 64, 48).rate_control
+        EncoderSettings::new(Profile::H264High, 64, 48).rate_control
     );
 }
 
 /// On the driver, an encoder it does not make fails its frame alone: the next frame, which
 /// carries no settings, as the guest sends them once, makes it again, and it and the frame after
 /// it are encoded, the first a keyframe with its parameter sets. The test fails the session's
-/// first make before it reaches the driver (`State::fail_makes`).
+/// first make before it reaches the driver (`MadeEncoder::fail_makes`).
 /// Passes with a note where the driver lists no encoder (`listed_encoders`).
 #[test]
 #[ignore = "needs a VA-API GPU: run on the VA-API host"]
@@ -1848,7 +1820,7 @@ fn an_encoder_not_made_is_made_again_at_the_next_frame() {
         .find(|b| entry.profiles & b != 0)
         .expect("a profile of the entry");
     let s = settings(entry.codec, bit);
-    let encoder = VaEncoder::<RtPlatform>::new(
+    let mut encoder = VaEncoder::<RtPlatform>::new(
         &display,
         entry.codec,
         Arc::clone(&supports),
@@ -1856,14 +1828,14 @@ fn an_encoder_not_made_is_made_again_at_the_next_frame() {
         &encode_caps(entry, &supports),
         Err("the test copies none by the GPU".to_owned()),
     );
-    encoder.state.lock().fail_makes = 1;
+    encoder.made.fail_makes = 1;
     for index in 0..3u64 {
-        let frame = encoder.frame(EncodeFrame {
+        let frame = EncodeFrame {
             settings: (index == 0).then_some(s),
             frame_index: index,
             force_keyframe: false,
             in_place: false,
-        });
+        };
         let (luma, chroma) = picture(&s, index);
         let row = luma.len() / s.height as usize;
         let source = EncodeSource {
@@ -1883,7 +1855,7 @@ fn an_encoder_not_made_is_made_again_at_the_next_frame() {
             height: s.height,
         };
         let mut out = vec![0u8; 1 << 20];
-        let encoded = frame.finish_from_host(&source, &mut out);
+        let encoded = encoder.encode_from_host(&frame, &source, &mut out);
         let what = format!("codec {} profile {bit:#x} frame {index}", entry.codec);
         match (index, encoded) {
             (0, encoded) => assert!(encoded.is_err(), "{what}: {encoded:?}"),
@@ -1896,6 +1868,111 @@ fn an_encoder_not_made_is_made_again_at_the_next_frame() {
             (_, Ok(encoded)) => assert!(!encoded.overflow, "{what}: {encoded:?}"),
             (_, Err(error)) => panic!("{what}: {error}"),
         }
+    }
+}
+
+/// On the driver, an H.264 and an HEVC session whose frame 1 is answered 6 s after its encode
+/// began, past the arm's 5 s wait (`DEVICE_WAIT`): that frame fails, and frame 2, sent while the
+/// GPU may still have it, fails at once. Frame 3, sent once the GPU is done, is a keyframe with
+/// its parameter sets, and frames 4 and 5 P pictures after it, on a context made while the late
+/// one is still open, as radeonsi's VCN needs (the VA crate's `encoder`'s docs). The driver's own
+/// decoder decodes every frame the guest got.
+/// Passes with a note where the driver lists no encoder (`listed_encoders`).
+#[test]
+#[ignore = "needs a VA-API GPU: run on the VA-API host"]
+fn a_late_frame_starts_the_session_again_once_the_gpu_is_done() {
+    use std::time::Duration;
+
+    use reims_vgpu_video::core::runtime::Runtime as _;
+    use reims_vgpu_video::video_delay::{self, Point, Schedule};
+
+    let display = display();
+    let Some(supports) = listed_encoders(&display, &node()) else {
+        return;
+    };
+    let caps = display.capabilities().unwrap();
+    for entry in &encode_caps_of(&supports, &caps) {
+        let bit = (0..32)
+            .map(|b| 1u32 << b)
+            .find(|b| entry.profiles & b != 0)
+            .expect("a profile of the entry");
+        let s = settings(entry.codec, bit);
+        let mut encoder = VaEncoder::<RtPlatform>::new(
+            &display,
+            entry.codec,
+            Arc::clone(&supports),
+            entry,
+            &encode_caps(entry, &supports),
+            Err("the test copies none by the GPU".to_owned()),
+        );
+        let late = Schedule::new().with(Point::EncodeWait, 1, Duration::from_secs(6));
+        let _late = video_delay::install(late, Arc::new(StdRuntime));
+        let mut units = Vec::new();
+        for index in 0..6u64 {
+            if index == 3 {
+                // Frame 1's encode is answered about 1 s after its frame failed.
+                std::thread::sleep(Duration::from_secs(2));
+            }
+            let frame = EncodeFrame {
+                settings: (index == 0).then_some(s),
+                frame_index: index,
+                force_keyframe: false,
+                in_place: false,
+            };
+            let (luma, chroma) = picture(&s, index);
+            let row = luma.len() / s.height as usize;
+            let plane = |bytes: &[u8], rows| SourcePlane {
+                at: bytes.as_ptr(),
+                bytes_per_row: row,
+                row_bytes: row,
+                rows,
+            };
+            let source = EncodeSource {
+                luma: plane(&luma, s.height as usize),
+                chroma: plane(&chroma, s.height as usize / 2),
+                width: s.width,
+                height: s.height,
+            };
+            let mut out = vec![0u8; 1 << 20];
+            let start = StdRuntime.now();
+            let encoded = encoder.encode_from_host(&frame, &source, &mut out);
+            let took = StdRuntime.elapsed_since(start);
+            let what = format!(
+                "codec {} profile {bit:#x} frame {index}, in {took:?}: {encoded:?}",
+                entry.codec
+            );
+            if matches!(index, 1 | 2) {
+                assert!(encoded.is_err(), "{what}");
+                assert_eq!(took.as_secs() >= 4, index == 1, "{what}");
+                continue;
+            }
+            let Ok(encoded) = encoded else {
+                panic!("{what}");
+            };
+            let key = matches!(index, 0 | 3);
+            assert_eq!(
+                (encoded.keyframe, encoded.parameter_sets, encoded.overflow),
+                (key, key, false),
+                "{what}"
+            );
+            out.truncate(encoded.size as usize);
+            units.push(out);
+        }
+        let mut decoded = 0;
+        if entry.codec == RGFX_VIDEO_CODEC_H264 {
+            let mut decoder = H264Decoder::new_annex_b(&display);
+            for (id, au) in units.iter().enumerate() {
+                decoded += decoder.decode(au, id as u64).unwrap().len();
+            }
+            decoded += decoder.flush().unwrap().len();
+        } else {
+            let mut decoder = HevcDecoder::new_annex_b(&display);
+            for (id, au) in units.iter().enumerate() {
+                decoded += decoder.decode(au, id as u64).unwrap().len();
+            }
+            decoded += decoder.flush().unwrap().len();
+        }
+        assert_eq!(decoded, 4, "codec {} profile {bit:#x}", entry.codec);
     }
 }
 
@@ -1913,12 +1990,9 @@ fn a_rate_control_is_held_to_its_profiles_own_config() {
         s
     };
     let supports = [
-        with(
-            EncodeProfile::H264High,
-            Some(VA_RC_CQP | VA_RC_CBR | VA_RC_VBR),
-        ),
-        with(EncodeProfile::H264Main, Some(VA_RC_CQP)),
-        with(EncodeProfile::H264ConstrainedBaseline, None),
+        with(Profile::H264High, Some(VA_RC_CQP | VA_RC_CBR | VA_RC_VBR)),
+        with(Profile::H264Main, Some(VA_RC_CQP)),
+        with(Profile::H264ConstrainedBaseline, None),
     ];
     let asked = |rate_control, flags| RgfxVideoEncodeSettings {
         rate_control,
@@ -1934,25 +2008,25 @@ fn a_rate_control_is_held_to_its_profiles_own_config() {
         RGFX_VIDEO_RATE_VBR,
     ] {
         assert!(
-            takes(EncodeProfile::H264High, rate, 0),
+            takes(Profile::H264High, rate, 0),
             "High, rate control {rate}"
         );
     }
-    assert!(takes(EncodeProfile::H264Main, RGFX_VIDEO_RATE_CQP, 0));
+    assert!(takes(Profile::H264Main, RGFX_VIDEO_RATE_CQP, 0));
     for rate in [RGFX_VIDEO_RATE_CBR, RGFX_VIDEO_RATE_VBR] {
         assert!(
-            !takes(EncodeProfile::H264Main, rate, 0),
+            !takes(Profile::H264Main, rate, 0),
             "Main, rate control {rate}"
         );
         assert!(
-            takes(EncodeProfile::H264Main, rate, RGFX_VIDEO_ENCODE_HARD_LIMIT),
+            takes(Profile::H264Main, rate, RGFX_VIDEO_ENCODE_HARD_LIMIT),
             "Main, rate control {rate} held to a hard limit"
         );
     }
     for rate in [RGFX_VIDEO_RATE_CQP, RGFX_VIDEO_RATE_CBR] {
         for flags in [0, RGFX_VIDEO_ENCODE_HARD_LIMIT] {
             assert!(
-                !takes(EncodeProfile::H264ConstrainedBaseline, rate, flags),
+                !takes(Profile::H264ConstrainedBaseline, rate, flags),
                 "Constrained Baseline, rate control {rate}, flags {flags:#x}"
             );
         }

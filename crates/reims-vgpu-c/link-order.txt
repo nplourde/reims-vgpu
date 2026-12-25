@@ -25,10 +25,10 @@ __rustc::__rust_alloc
 _rjem_malloc
 _rjem_je_arena_extent_dalloc_large_prep
 <std::sync::nonpoison::condvar::Condvar>::notify_one
-reims_vgpu_vulkan::core::rt::thread::enter_ours
+reims_vgpu_vulkan::core::work::thread::enter_ours
 reims_vgpu::graphics::sender_context
 _rjem_je_bin_choose
-<reims_vgpu_vulkan::core::rt::thread::OursGuard as core::ops::drop::Drop>::drop
+<reims_vgpu_vulkan::core::work::thread::OursGuard as core::ops::drop::Drop>::drop
 reims_vgpu_vulkan::rt_platform::blit::report
 <reims_vgpu_vulkan::rt_platform::RtObj<reims_vgpu_vulkan::rt_platform::render::RtRenderEncoder> as reims_vgpu_vulkan::core::platform::render::RenderEncoder<reims_vgpu_vulkan::rt_platform::RtPlatform>>::encode
 <reims_vgpu_vulkan::core::platform::render::RenderCmd<reims_vgpu_vulkan::rt_platform::RtPlatform>>::selector
@@ -38,14 +38,14 @@ reims_vgpu_vulkan::rt_platform::diag::message
 <reims_vgpu::graphics::GraphicsDevice>::with_platform::{closure#0}::{closure#2}
 <reims_vgpu::graphics::GraphicsDevice>::with_platform::{closure#0}::{closure#8}::{closure#0}
 <reims_vgpu_vulkan::os::linux::clock::LinuxClock as reims_vgpu_vulkan::core::platform::os::clock::Clock>::now_mono
-<reims_vgpu_vulkan::core::rt::pool::Pool>::here
+<reims_vgpu_vulkan::core::work::pool::Pool>::here
 <reims_vgpu::graphics::decode::sequencer::Sequencer>::mark
 <reims_vgpu::graphics::decode::GraphicsDecoder<reims_vgpu_vulkan::rt_platform::RtPlatform>>::render_ops
 reims_vgpu::graphics::decode::cmdbuf::next_op
 reims_vgpu::graphics::decode::cmdbuf::each_named::<<reims_vgpu::graphics::decode::GraphicsDecoder<reims_vgpu_vulkan::rt_platform::RtPlatform>>::find_named::{closure#1}>
 <reims_vgpu_vulkan::core::raise::refusals::Depth as core::ops::drop::Drop>::drop
 <reims_vgpu::graphics::decode::ClosedContexts>::resets
-<reims_vgpu::graphics::SharedScreen as reims_vgpu_graphics::display::Screen>::present
+<reims_vgpu::graphics::ScreenSlot as reims_vgpu_graphics::display::Screen>::present
 <reims_vgpu::graphics::WindowScreen as reims_vgpu_graphics::display::Screen>::present
 <reims_vgpu::graphics::WindowScreen>::open::<reims_vgpu_vulkan::rt_platform::RtPlatform>::{closure#1}
 <metal2vulkan_runtime::render_encoder::RenderCommandEncoder>::set_fragment_texture
@@ -99,7 +99,7 @@ core::ptr::drop_glue::<std::sync::poison::mutex::Mutex<metal2vulkan_runtime::com
 <reims_vgpu_vulkan::rt_platform::command::hand_on<<reims_vgpu_vulkan::rt_platform::RtObj<reims_vgpu_vulkan::rt_platform::command::RtCommandBuffer> as reims_vgpu_vulkan::core::platform::command::CommandBuffer<reims_vgpu_vulkan::rt_platform::RtPlatform>>::commit::{closure#0}::{closure#4}::{closure#0}>::{closure#0} as core::ops::function::FnOnce<(&metal2vulkan_runtime::command::CommandBuffer,)>>::call_once::{shim:vtable#0}
 <reims_vgpu_vulkan::rt_platform::command::completed::{closure#0} as core::ops::function::FnOnce<(&metal2vulkan_runtime::command::CommandBuffer,)>>::call_once::{shim:vtable#0}
 <alloc::rcs::arc::Arc<reims_vgpu_vulkan::rt_platform::command::Failure>>::drop_slow
-core::ptr::drop_glue::<reims_vgpu_vulkan::core::rt::block_env::BlockEnv>
+core::ptr::drop_glue::<reims_vgpu_vulkan::core::work::block_env::BlockEnv>
 <reims_vgpu_vulkan::core::raise::refusals::Carried>::run::<reims_vgpu_vulkan::core::platform::command::CompletedInfo, reims_vgpu_vulkan::rt_platform::command::completed::{closure#0}::{closure#0}::{closure#0}>
 <metal2vulkan_runtime::command::CommandBuffer>::gpu_start_time
 <metal2vulkan_runtime::command::CommandBuffer>::gpu_end_time
@@ -116,15 +116,15 @@ tcache_gc_event
 nstime_update_impl
 tcache_try_gc_bin
 _rjem_je_tcache_bin_flush_stashed
-<reims_vgpu_vulkan::core::rt::pool::LAST_RESORT::{K#0}::{closure#1} as core::ops::function::FnOnce<(core::option::Option<&mut core::option::Option<core::cell::Cell<core::option::Option<*mut core::ffi::c_void>>>>,)>>::call_once
-<<reims_vgpu_vulkan::core::rt::queue::Shared>::start_worker::{closure#0} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}
-<reims_vgpu_vulkan::core::rt::queue::Shared>::step
-<<reims_vgpu_vulkan::core::rt::queue::SerialQueue>::exec_async<alloc::boxed::Box<dyn core::ops::function::FnOnce<(), Output = ()> + core::marker::Send>>::{closure#0} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}
-<reims_vgpu_vulkan::core::rt::block_env::BlockEnv>::block
+<reims_vgpu_vulkan::core::work::pool::LAST_RESORT::{K#0}::{closure#1} as core::ops::function::FnOnce<(core::option::Option<&mut core::option::Option<core::cell::Cell<core::option::Option<*mut core::ffi::c_void>>>>,)>>::call_once
+<<reims_vgpu_vulkan::core::work::queue::Shared>::start_worker::{closure#0} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}
+<reims_vgpu_vulkan::core::work::queue::Shared>::step
+<<reims_vgpu_vulkan::core::work::queue::SerialQueue>::exec_async<alloc::boxed::Box<dyn core::ops::function::FnOnce<(), Output = ()> + core::marker::Send>>::{closure#0} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}
+<reims_vgpu_vulkan::core::work::block_env::BlockEnv>::block
 <<reims_vgpu::graphics::HostCursor>::moved::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}
 reims_vgpu_c::cursor::cursor_move::{closure#0}::{closure#0}
 reims_vgpu_c::ffi::catch::linux::catch::<(), reims_vgpu_c::window::window_callbacks::{closure#3}::{closure#0}::{closure#0}>
-<reims_vgpu_vulkan::core::rt::block_env::BlockEnv as core::ops::drop::Drop>::drop
+<reims_vgpu_vulkan::core::work::block_env::BlockEnv as core::ops::drop::Drop>::drop
 reims_vgpu::graphics::decode::described::<reims_vgpu_vulkan::rt_platform::RtPlatform>
 <reims_vgpu_vulkan::rt_platform::RtObj<reims_vgpu_vulkan::rt_platform::device::RtDevice> as reims_vgpu_vulkan::core::platform::device::GpuDevice<reims_vgpu_vulkan::rt_platform::RtPlatform>>::pixel_format_info
 <metal2vulkan_runtime::device::Device>::pixel_format_info
@@ -136,7 +136,7 @@ core::ptr::drop_glue::<metal2vulkan_air::ir::inst::Inst>
 <reims_vgpu_graphics::device::Shared>::post_pointer
 std::thread::functions::sleep
 <reims_vgpu_graphics::device::Shared>::refresh_thread
-<reims_vgpu::graphics::SharedScreen as reims_vgpu_graphics::display::Screen>::mode
+<reims_vgpu::graphics::ScreenSlot as reims_vgpu_graphics::display::Screen>::mode
 <reims_vgpu::graphics::WindowScreen as reims_vgpu_graphics::display::Screen>::mode
 <reims_vgpu_window::handle::Window>::offered
 <reims_vgpu_graphics::device::Shared>::post_motion
@@ -181,23 +181,19 @@ metal2vulkan_runtime::render_encoder::fill_push
 <reims_vgpu_vulkan::rt_platform::copied::Used>::add
 <alloc::vec::Vec<core::option::Option<alloc::rcs::arc::Arc<reims_vgpu_vulkan::rt_platform::diag::Made>>>>::resize
 <alloc::raw_vec::RawVec<&alloc::rcs::arc::Arc<std::os::fd::owned::OwnedFd>>>::grow_one
-<alloc::vec::Vec<alloc::rcs::arc::Arc<reims_vgpu_vulkan::rt_platform::tiled::Tiled>> as alloc::vec::spec_from_iter_nested::SpecFromIterNested<alloc::rcs::arc::Arc<reims_vgpu_vulkan::rt_platform::tiled::Tiled>, core::iter::adapters::filter_map::FilterMap<core::iter::adapters::chain::Chain<core::slice::iter::Iter<reims_vgpu_vulkan::rt_platform::descriptor::Attachment>, core::array::iter::IntoIter<&reims_vgpu_vulkan::rt_platform::descriptor::Attachment, 2>>, <reims_vgpu_vulkan::rt_platform::descriptor::PassFields>::tiled::{closure#0}>>>::from_iter
-<reims_vgpu_vulkan::rt_platform::descriptor::PassFields>::note_copies
+<reims_vgpu_vulkan::core::platform::values::RenderPassDesc<reims_vgpu_vulkan::rt_platform::RtPlatform>>::note_copies
 alloc::vec::in_place_collect::from_iter_in_place::<core::iter::adapters::filter::Filter<alloc::vec::into_iter::IntoIter<alloc::rcs::arc::Arc<reims_vgpu_vulkan::rt_platform::tiled::Tiled>>, <reims_vgpu_vulkan::rt_platform::tiled::Takes>::take::{closure#0}>, alloc::rcs::arc::Arc<reims_vgpu_vulkan::rt_platform::tiled::Tiled>>
 <alloc::vec::into_iter::IntoIter<alloc::rcs::arc::Arc<reims_vgpu_vulkan::rt_platform::tiled::Tiled>> as core::ops::drop::Drop>::drop
 <reims_vgpu_vulkan::rt_platform::RtObj<reims_vgpu_vulkan::rt_platform::command::RtCommandBuffer> as reims_vgpu_vulkan::core::platform::command::CommandBuffer<reims_vgpu_vulkan::rt_platform::RtPlatform>>::render_encoder
 <reims_vgpu_vulkan::rt_platform::texture::Reads>::note
 reims_vgpu_vulkan::rt_platform::copied::store_outs::<core::iter::adapters::filter_map::FilterMap<core::slice::iter::Iter<reims_vgpu_vulkan::rt_platform::diag::Target>, <reims_vgpu_vulkan::rt_platform::RtObj<reims_vgpu_vulkan::rt_platform::command::RtCommandBuffer> as reims_vgpu_vulkan::core::platform::command::CommandBuffer<reims_vgpu_vulkan::rt_platform::RtPlatform>>::render_encoder::{closure#0}::{closure#0}>>
-<reims_vgpu_vulkan::rt_platform::descriptor::PassFields>::targets
-<alloc::vec::Vec<reims_vgpu_vulkan::rt_platform::diag::Target> as alloc::vec::spec_from_iter_nested::SpecFromIterNested<reims_vgpu_vulkan::rt_platform::diag::Target, core::iter::adapters::chain::Chain<core::iter::adapters::chain::Chain<core::iter::adapters::filter_map::FilterMap<core::iter::adapters::enumerate::Enumerate<core::slice::iter::Iter<reims_vgpu_vulkan::rt_platform::descriptor::Attachment>>, <reims_vgpu_vulkan::rt_platform::descriptor::PassFields>::targets::{closure#1}>, core::option::IntoIter<reims_vgpu_vulkan::rt_platform::diag::Target>>, core::option::IntoIter<reims_vgpu_vulkan::rt_platform::diag::Target>>>>::from_iter
-<core::iter::adapters::chain::Chain<core::iter::adapters::chain::Chain<core::iter::adapters::filter_map::FilterMap<core::iter::adapters::enumerate::Enumerate<core::slice::iter::Iter<reims_vgpu_vulkan::rt_platform::descriptor::Attachment>>, <reims_vgpu_vulkan::rt_platform::descriptor::PassFields>::targets::{closure#1}>, core::option::IntoIter<reims_vgpu_vulkan::rt_platform::diag::Target>>, core::option::IntoIter<reims_vgpu_vulkan::rt_platform::diag::Target>> as core::iter::traits::iterator::Iterator>::next
+<reims_vgpu_vulkan::core::platform::values::RenderPassDesc<reims_vgpu_vulkan::rt_platform::RtPlatform>>::targets
 <metal2vulkan_runtime::texture::Texture>::gpu_resource_id
 core::ptr::drop_glue::<metal2vulkan_runtime::pass::RenderPassDescriptor>
 core::ptr::drop_glue::<metal2vulkan_runtime::pass::RenderPassColorAttachmentDescriptor>
 <[metal2vulkan_runtime::pass::RenderPassColorAttachmentDescriptor; 8] as core::default::Default>::default
 core::ptr::drop_glue::<metal2vulkan_runtime::pass::RenderPassDepthAttachmentDescriptor>
-<reims_vgpu_vulkan::rt_platform::descriptor::PassFields>::rt_pass
-<reims_vgpu_vulkan::rt_platform::descriptor::Attachment>::rt
+<reims_vgpu_vulkan::core::platform::values::RenderPassDesc<reims_vgpu_vulkan::rt_platform::RtPlatform>>::rt_pass
 alloc::fmt::format::format_inner
 core::fmt::write
 <usize as core::fmt::Display>::fmt
@@ -213,13 +209,13 @@ reims_vgpu::singleton::install_panic_hook
 reims_vgpu::entry::run::<(u16, u16), <reims_vgpu::graphics::GraphicsDevice>::cursor_position_at::{closure#0}>
 <reims_vgpu_vulkan::exit_gate::Step as core::ops::drop::Drop>::drop
 reims_vgpu::entry::run::<core::result::Result<core::option::Option<reims_vgpu::graphics::decode::surface_cache::FillWait>, reims_vgpu_vulkan::core::raise::Raise>, <reims_vgpu::graphics::GraphicsControl<reims_vgpu_vulkan::rt_platform::RtPlatform>>::present_surface::{closure#0}::{closure#0}>
-<alloc::vec::Vec<reims_vgpu_vulkan::core::rt::held::Value> as core::ops::drop::Drop>::drop
-<reims_vgpu_vulkan::core::rt::pool::Pool as core::ops::drop::Drop>::drop
+<alloc::vec::Vec<reims_vgpu_vulkan::core::work::held::Value> as core::ops::drop::Drop>::drop
+<reims_vgpu_vulkan::core::work::pool::Pool as core::ops::drop::Drop>::drop
 reims_vgpu::graphics::foreign_queue
-reims_vgpu::entry::run::<(), <reims_vgpu::graphics::GraphicsControl<reims_vgpu_vulkan::rt_platform::RtPlatform>>::handle_stage3::{closure#2}>
+reims_vgpu::entry::run::<(), <reims_vgpu::graphics::GraphicsControl<reims_vgpu_vulkan::rt_platform::RtPlatform>>::handle_metal::{closure#2}>
 reims_vgpu::graphics::message_identity
 <reims_vgpu_graphics::device::CompletionPoster>::stale
-<reims_vgpu_vulkan::core::rt::held::Held as core::ops::drop::Drop>::drop
+<reims_vgpu_vulkan::core::work::held::Held as core::ops::drop::Drop>::drop
 <reims_vgpu::graphics::compile::Pending>::cancel
 <reims_vgpu::graphics::decode::GraphicsDecoder<reims_vgpu_vulkan::rt_platform::RtPlatform>>::surface_textures
 <reims_vgpu::graphics::CallbackHost<reims_vgpu_vulkan::rt_platform::RtPlatform> as reims_vgpu_graphics::device::Host>::surface_textures
@@ -240,15 +236,15 @@ core::ptr::drop_glue::<reims_vgpu::graphics::decode::GraphicsDecoder<reims_vgpu_
 <reims_vgpu::graphics::decode::GraphicsDecoder<reims_vgpu_vulkan::rt_platform::RtPlatform>>::note_committed
 <reims_vgpu::graphics::decode::commit_order::CommitMark>::begin
 <reims_vgpu::graphics::decode::commit_order::CommitMark>::raise
-<reims_vgpu_vulkan::core::rt::thread::spawn_named<reims_vgpu_window::native::sdl_thread::render::start::{closure#0}>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}
+<reims_vgpu_vulkan::core::work::thread::spawn_named<reims_vgpu_window::native::sdl_thread::render::start::{closure#0}>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}
 <reims_vgpu_graphics::keep::Keep>::wait::<reims_vgpu_graphics::device::lanes::State>
 <std::time::SystemTime>::checked_add
 <parking_lot::condvar::Condvar>::wait_until_internal
 <std::time::Instant as core::ops::arith::Sub>::sub
 <std::sys::pal::unix::time::Timespec>::sub_timespec
-<reims_vgpu::platform::DisplayThread as reims_vgpu_vulkan::core::rt::queue::Executor>::exec_async
-<reims_vgpu_vulkan::core::rt::queue::SerialQueue>::exec_async::<alloc::boxed::Box<dyn core::ops::function::FnOnce<(), Output = ()> + core::marker::Send>>
-<reims_vgpu_vulkan::core::rt::queue::Shared>::submit
+<reims_vgpu::platform::DisplayThread as reims_vgpu_vulkan::core::work::queue::Executor>::exec_async
+<reims_vgpu_vulkan::core::work::queue::SerialQueue>::exec_async::<alloc::boxed::Box<dyn core::ops::function::FnOnce<(), Output = ()> + core::marker::Send>>
+<reims_vgpu_vulkan::core::work::queue::Shared>::submit
 <parking_lot::condvar::Condvar>::notify_one_slow
 <std::time::Instant as core::ops::arith::Add<core::time::Duration>>::add
 <std::time::Instant>::now
@@ -348,7 +344,7 @@ reims_vgpu::graphics::summary::on
 <reims_vgpu_graphics::device::CompleteAnswer>::answer
 <reims_vgpu_graphics::device::CompleteAnswer>::answer_at
 <reims_vgpu_graphics::device::Shared>::post_unwaiting
-<reims_vgpu_graphics::device::Shared>::post_telling
+<reims_vgpu_graphics::device::Shared>::post_held
 <reims_vgpu::graphics::decode::completions::CompletionTurn>::finish
 <reims_vgpu::graphics::decode::completions::Completions>::finish
 <<reims_vgpu::graphics::decode::GraphicsDecoder<reims_vgpu_vulkan::rt_platform::RtPlatform>>::completed_handler::{closure#1}::{closure#3} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}
@@ -393,7 +389,6 @@ reims_vgpu_vulkan::core::raise::refusals::refusing::<core::result::Result<core::
 <reims_vgpu::graphics::decode::surface_cache::Caches<reims_vgpu_vulkan::rt_platform::RtPlatform>>::shares_plane
 <reims_vgpu::graphics::decode::GraphicsDecoder<reims_vgpu_vulkan::rt_platform::RtPlatform>>::split_here
 <reims_vgpu::graphics::decode::split::QueueRate>::get
-<reims_vgpu_vulkan::rt_platform::RtObj<reims_vgpu_vulkan::rt_platform::descriptor::PassFields> as reims_vgpu_vulkan::core::platform::descriptor::RenderPassDescriptor<reims_vgpu_vulkan::rt_platform::RtPlatform>>::set_pass
 <alloc::vec::Vec<(u64, reims_vgpu::graphics::decode::surface_cache::shapes::ShapeRef)> as core::ops::drop::Drop>::drop
 <reims_vgpu_vulkan::rt_platform::diag::PassAttachments>::colour
 <hashbrown::raw::RawTable<(u64, core::option::Option<core::ptr::non_null::NonNull<reims_vgpu::graphics::decode::tables::Entry<reims_vgpu_vulkan::rt_platform::RtPlatform>>>)> as core::ops::drop::Drop>::drop
@@ -403,11 +398,6 @@ reims_vgpu::graphics::decode::work::render_encoder
 <reims_vgpu::graphics::decode::GraphicsDecoder<reims_vgpu_vulkan::rt_platform::RtPlatform>>::texture_written
 reims_vgpu_vulkan::rt_platform::diag::plane_pass
 <reims_vgpu_vulkan::rt_platform::diag::PlanePass>::of
-<reims_vgpu_vulkan::rt_platform::RtPlatform as reims_vgpu_vulkan::core::platform::Platform>::new_render_pass_descriptor
-<reims_vgpu_vulkan::rt_platform::RtObj<reims_vgpu_vulkan::rt_platform::descriptor::PassFields> as reims_vgpu_vulkan::core::platform::descriptor::RenderPassDescriptor<reims_vgpu_vulkan::rt_platform::RtPlatform>>::set_color_attachment
-<reims_vgpu_vulkan::rt_platform::descriptor::Attachment>::set
-<reims_vgpu_vulkan::rt_platform::RtObj<reims_vgpu_vulkan::rt_platform::descriptor::PassFields> as core::ops::drop::Drop>::drop
-<alloc::rcs::arc::Arc<reims_vgpu_vulkan::rt_platform::descriptor::PassFields>>::drop_slow
 <reims_vgpu_vulkan::rt_platform::RtObj<reims_vgpu_vulkan::rt_platform::texture::RtTexture> as core::ops::drop::Drop>::drop
 <reims_vgpu_vulkan::rt_platform::RtObj<reims_vgpu_vulkan::rt_platform::command::RtCommandBuffer> as core::ops::drop::Drop>::drop
 <alloc::rcs::arc::Arc<reims_vgpu_vulkan::rt_platform::command::RtCommandBuffer>>::drop_slow
@@ -832,8 +822,8 @@ reims_vgpu_graphics::control::unheld
 <alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Owned, (u64, u64), reims_vgpu_graphics::device::gate::File, alloc::collections::btree::node::marker::LeafOrInternal>>::split_off::<(u64, u64), alloc::alloc::Global>
 <reims_vgpu::graphics::decode::worker::Unsettled>::wait
 <reims_vgpu::graphics::CallbackHost<reims_vgpu_vulkan::rt_platform::RtPlatform> as reims_vgpu_graphics::device::Host>::command_buffer
-<reims_vgpu::graphics::CallbackHost<reims_vgpu_vulkan::rt_platform::RtPlatform> as reims_vgpu_graphics::device::Host>::stage3_message
-<reims_vgpu::graphics::GraphicsControl<reims_vgpu_vulkan::rt_platform::RtPlatform>>::handle_stage3
+<reims_vgpu::graphics::CallbackHost<reims_vgpu_vulkan::rt_platform::RtPlatform> as reims_vgpu_graphics::device::Host>::metal_message
+<reims_vgpu::graphics::GraphicsControl<reims_vgpu_vulkan::rt_platform::RtPlatform>>::handle_metal
 <reims_vgpu::graphics::decode::worker::Unsettled>::any::<core::iter::sources::once::Once<u64>>
 <reims_vgpu::graphics::decode::GraphicsDecoder<reims_vgpu_vulkan::rt_platform::RtPlatform>>::settle_surface
 <reims_vgpu::graphics::compile::Pending>::wait_for_command_buffer
@@ -844,7 +834,6 @@ reims_vgpu::entry::run::<(), <reims_vgpu::graphics::GraphicsControl<reims_vgpu_v
 <reims_vgpu::graphics::GraphicsControl<reims_vgpu_vulkan::rt_platform::RtPlatform>>::carry_out
 <reims_vgpu::graphics::decode::GraphicsDecoder<reims_vgpu_vulkan::rt_platform::RtPlatform>>::may_commit_now
 <reims_vgpu::graphics::decode::lane::Turn>::is_next
-<reims_vgpu::graphics::decode::GraphicsDecoder<reims_vgpu_vulkan::rt_platform::RtPlatform>>::commits_at_once
 <reims_vgpu::graphics::decode::sequencer::Sequencer>::reached
 <parking_lot::raw_mutex::RawMutex>::lock_slow
 std::thread::functions::yield_now
@@ -879,7 +868,7 @@ core::ptr::drop_glue::<reims_vgpu::graphics::color::ColorChange>
 reims_vgpu_vulkan::rt_platform::diag::presented
 <alloc::collections::btree::map::BTreeMap<u32, alloc::collections::btree::set_val::SetValZST>>::insert
 <metal2vulkan_runtime::counters::Counters>::metrics
-reims_vgpu_vulkan::core::rt::held::release_last_resort
+reims_vgpu_vulkan::core::work::held::release_last_resort
 <metal2vulkan_runtime::cache::Caches>::write_kept
 <metal2vulkan_runtime::cache::Store>::reserve
 <std::fs::File>::lock
@@ -987,7 +976,7 @@ metal2vulkan_air::canon::rewrite::scoped::<core::option::Option<metal2vulkan_air
 reims_vgpu_vulkan::rt_platform::copied::merge_back
 reims_vgpu::graphics::download_answers
 <reims_vgpu::graphics::HostCursor>::tell_shown
-<reims_vgpu::graphics::SharedScreen as reims_vgpu_graphics::display::Screen>::cursor_moved
+<reims_vgpu::graphics::ScreenSlot as reims_vgpu_graphics::display::Screen>::cursor_moved
 <reims_vgpu::graphics::WindowScreen as reims_vgpu_graphics::display::Screen>::cursor_moved
 <reims_vgpu_window::handle::Window>::cursor_at
 reims_vgpu_graphics::control::answer
@@ -1060,8 +1049,6 @@ reims_vgpu::graphics::decode::surface_pages::count
 <reims_vgpu::graphics::decode::surface_cache::SurfaceCaches<reims_vgpu_vulkan::rt_platform::RtPlatform>>::owes_shape_fill
 <reims_vgpu::graphics::decode::surface_cache::SurfaceCaches<reims_vgpu_vulkan::rt_platform::RtPlatform>>::will_hold
 <reims_vgpu::graphics::decode::surface_cache::Caches<reims_vgpu_vulkan::rt_platform::RtPlatform>>::waits_for_nothing::<core::iter::adapters::map::Map<core::iter::adapters::filter_map::FilterMap<core::iter::adapters::filter::Filter<core::iter::sources::from_fn::FromFn<reims_vgpu::graphics::decode::cmdbuf::op_bodies::{closure#0}>, <reims_vgpu::graphics::decode::cmdbuf::Glance>::uses::{closure#0}>, <reims_vgpu::graphics::decode::cmdbuf::Glance>::uses::{closure#1}>, <reims_vgpu::graphics::decode::cmdbuf::Glance>::uses::{closure#2}>>
-<reims_vgpu::graphics::decode::surface_cache::Watched>::try_writes
-<reims_vgpu::graphics::decode::surface_cache::Watched>::writes
 <std::hash::random::RandomState as core::hash::BuildHasher>::hash_one::<&reims_vgpu::pool::BlockId>
 core::ptr::drop_glue::<core::option::Option<reims_vgpu::graphics::decode::sequencer::Ticket>>
 <reims_vgpu::graphics::decode::sequencer::Ticket as core::ops::drop::Drop>::drop
@@ -1296,7 +1283,7 @@ reims_vgpu_graphics::device::page_runs
 <reims_vgpu::graphics::decode::surface_cache::Caches<reims_vgpu_vulkan::rt_platform::RtPlatform>>::wait_copies_into
 <alloc::vec::Vec<alloc::rcs::arc::Arc<reims_vgpu::graphics::decode::surface_cache::Landing>> as alloc::vec::spec_from_iter::SpecFromIter<alloc::rcs::arc::Arc<reims_vgpu::graphics::decode::surface_cache::Landing>, core::iter::adapters::map::Map<core::iter::adapters::filter::Filter<core::slice::iter::Iter<reims_vgpu::graphics::decode::surface_cache::IntoPages>, <reims_vgpu::graphics::decode::surface_cache::SurfaceCaches<reims_vgpu_vulkan::rt_platform::RtPlatform>>::copies_into::{closure#0}>, <reims_vgpu::graphics::decode::surface_cache::SurfaceCaches<reims_vgpu_vulkan::rt_platform::RtPlatform>>::copies_into::{closure#1}>>>::from_iter
 <reims_vgpu::graphics::decode::surface_pages::SurfaceViews<reims_vgpu_vulkan::rt_platform::RtPlatform>>::host_runs
-reims_vgpu::device_writes::page_runs
+reims_vgpu::runs::page_runs
 rvg_graphics_device_mmio_read
 reims_vgpu_c::ffi::export::<u32, reims_vgpu_c::graphics::rvg_graphics_device_mmio_read::{closure#0}>
 <alloc::boxed::Box<[metal2vulkan_air::ir::module::Param]> as core::clone::Clone>::clone

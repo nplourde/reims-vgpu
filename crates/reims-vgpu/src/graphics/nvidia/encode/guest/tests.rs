@@ -2,13 +2,14 @@
 //! of NVENC's access units; on the NVIDIA host, frames read from lent surfaces by the CPU and
 //! copied by the GPU code alike and decode back.
 
-use std::ptr::NonNull;
-
 use reims_vgpu_video::codec::encode::nal::{self, START_CODE};
-use reims_vgpu_video::codec::encode::{ColourDescription, EncoderSettings, FrameRate};
-use reims_vgpu_video::core::device_memory::{DeviceMemory, HostView, MemoryIdentity, MemoryLife};
+use reims_vgpu_video::codec::encode::{
+    ColourDescription, EncoderSettings, FrameRate, Profile, RateControl,
+};
+use reims_vgpu_video::core::device_memory::MemoryLife;
 use reims_vgpu_video::core::fourcc::FourCc;
-use reims_vgpu_video::core::surfaces::{PlaneLayout, SurfaceError, SurfaceLayout};
+use reims_vgpu_video::core::surfaces::{PlaneLayout, SurfaceLayout};
+use reims_vgpu_video::core::test_memory::HostSurface;
 use reims_vgpu_video::nvidia::{Error, Packet};
 use reims_vgpu_video::paravirt::Codec;
 
@@ -16,14 +17,13 @@ use super::*;
 use crate::graphics::video_choice::tested_gpu::Arm;
 
 /// NVENC's answer for `profile` up to `max_width` by `max_height`.
-fn support(profile: EncodeProfile, max_width: u32, max_height: u32) -> EncodeProfileSupport {
+fn support(profile: Profile, max_width: u32, max_height: u32) -> EncodeProfileSupport {
     EncodeProfileSupport {
         profile,
         min_width: 145,
         min_height: 49,
         max_width,
         max_height,
-        max_b_frames: 4,
         constant_bit_rate: true,
         variable_bit_rate: true,
         max_references: 7,
@@ -36,10 +36,10 @@ fn support(profile: EncodeProfile, max_width: u32, max_height: u32) -> EncodePro
 #[test]
 fn the_guest_encoders_are_nvencs_codecs() {
     let supports = [
-        support(EncodeProfile::H264Baseline, 4096, 4096),
-        support(EncodeProfile::H264High, 4096, 4096),
-        support(EncodeProfile::HevcMain, 8192, 8192),
-        support(EncodeProfile::HevcMain10, 4096, 8192),
+        support(Profile::H264ConstrainedBaseline, 4096, 4096),
+        support(Profile::H264High, 4096, 4096),
+        support(Profile::HevcMain, 8192, 8192),
+        support(Profile::HevcMain10, 4096, 8192),
     ];
     assert_eq!(
         guest_encoders(&supports),
@@ -71,9 +71,9 @@ fn config(profile: Profile, quality: Option<f32>) -> EncoderConfig {
 
 /// The NVIDIA crate's settings of a guest's: the profile, size, frame rate, level, colour, range
 /// and VBV buffer as given; CABAC for H.264 Main and High unless CAVLC is asked, CAVLC for
-/// Constrained Baseline, none for HEVC; no GOP and no B-frames; each rate control as NVENC's,
-/// a QVBR as a VBR at its target quality, QPs held to 51; and `Quality` onto the preset and
-/// tuning the device's quality takes, the middle where the guest sets none.
+/// Constrained Baseline, none for HEVC; no GOP and no B-frames; the rate control as given; and
+/// `Quality` onto the preset and tuning the device's quality takes, the middle where the guest
+/// sets none.
 #[test]
 fn the_nvenc_settings_of_a_guests() {
     let mut c = config(Profile::H264High, None);
@@ -90,20 +90,18 @@ fn the_nvenc_settings_of_a_guests() {
     c.settings.sample_aspect_ratio = Some((4, 3));
     let (preset, tuning) = speed_of(DEFAULT_QUALITY);
     assert_eq!(
-        params_of(&c).unwrap(),
+        params_of(&c),
         EncodeParams {
-            profile: EncodeProfile::H264High,
+            profile: Profile::H264High,
             width: 1920,
             height: 1080,
-            frame_rate: (60_000, 1001),
-            rate_control: EncodeRateControl::VariableBitRate {
+            frame_rate: FrameRate::new(60_000, 1001),
+            rate_control: RateControl::VariableBitRate {
                 average_bits_per_second: 5_000_000,
                 peak_bits_per_second: 7_500_000,
-                target_quality: None,
             },
             buffer_milliseconds: 500,
             gop_length: None,
-            b_frames: 0,
             coding_order: false,
             level: Some(42),
             cabac: Some(true),
@@ -115,17 +113,14 @@ fn the_nvenc_settings_of_a_guests() {
         }
     );
     c.settings.entropy = Some(Entropy::Cavlc);
-    assert_eq!(params_of(&c).unwrap().cabac, Some(false));
-    let baseline = params_of(&config(Profile::H264ConstrainedBaseline, None)).unwrap();
+    assert_eq!(params_of(&c).cabac, Some(false));
+    let baseline = params_of(&config(Profile::H264ConstrainedBaseline, None));
     assert_eq!(
         (baseline.profile, baseline.cabac),
-        (EncodeProfile::H264Baseline, Some(false))
+        (Profile::H264ConstrainedBaseline, Some(false))
     );
-    let hevc = params_of(&config(Profile::HevcMain10, None)).unwrap();
-    assert_eq!(
-        (hevc.profile, hevc.cabac),
-        (EncodeProfile::HevcMain10, None)
-    );
+    let hevc = params_of(&config(Profile::HevcMain10, None));
+    assert_eq!((hevc.profile, hevc.cabac), (Profile::HevcMain10, None));
     for (quality, percent) in [
         (Some(0.0), 0),
         (Some(0.25), 25),
@@ -133,70 +128,13 @@ fn the_nvenc_settings_of_a_guests() {
         (None, 50),
     ] {
         assert_eq!(
-            params_of(&config(Profile::HevcMain, quality))
-                .unwrap()
-                .preset,
+            params_of(&config(Profile::HevcMain, quality)).preset,
             speed_of(percent).0,
             "{quality:?}"
         );
     }
-    assert_eq!(
-        params_of(&config(Profile::HevcMain, Some(0.0)))
-            .unwrap()
-            .preset,
-        1
-    );
-    assert_eq!(
-        params_of(&config(Profile::HevcMain, Some(1.0)))
-            .unwrap()
-            .preset,
-        7
-    );
-    for (rate, nvenc) in [
-        (
-            RateControl::ConstantQp {
-                intra: 20,
-                predicted: 52,
-                bidirectional: 60,
-            },
-            EncodeRateControl::ConstantQp {
-                intra: 20,
-                predicted: 51,
-                bidirectional: 51,
-            },
-        ),
-        (
-            RateControl::ConstantBitRate { bits_per_second: 0 },
-            EncodeRateControl::ConstantBitRate { bits_per_second: 1 },
-        ),
-        (
-            RateControl::VariableBitRate {
-                average_bits_per_second: 4_000_000,
-                peak_bits_per_second: 3_000_000,
-            },
-            EncodeRateControl::VariableBitRate {
-                average_bits_per_second: 4_000_000,
-                peak_bits_per_second: 4_000_000,
-                target_quality: None,
-            },
-        ),
-        (
-            RateControl::QualityVariableBitRate {
-                average_bits_per_second: 4_000_000,
-                peak_bits_per_second: 6_000_000,
-                quality: 23,
-            },
-            EncodeRateControl::VariableBitRate {
-                average_bits_per_second: 4_000_000,
-                peak_bits_per_second: 6_000_000,
-                target_quality: Some(23),
-            },
-        ),
-    ] {
-        let mut c = config(Profile::H264Main, None);
-        c.settings.rate_control = rate;
-        assert_eq!(params_of(&c).unwrap().rate_control, nvenc, "{rate:?}");
-    }
+    assert_eq!(params_of(&config(Profile::HevcMain, Some(0.0))).preset, 1);
+    assert_eq!(params_of(&config(Profile::HevcMain, Some(1.0))).preset, 7);
 }
 
 /// An H.264 SPS's first bytes, of Main at `level_idc`: all the record reads of it.
@@ -228,8 +166,8 @@ fn packet(index: u64, picture_type: PictureType, units: &[&[u8]]) -> Bitstream {
     })
 }
 
-/// Each packet NVENC writes is the oldest pending frame's sample, at its times, its decode time
-/// its presentation time: an IDR picture's a sync sample that depends on nothing, with the
+/// Each packet NVENC writes is its frame's sample, at its times, its decode time its presentation
+/// time: an IDR picture's a sync sample that depends on nothing, with the
 /// record on the first sample and where its parameter sets changed, a P picture's not; its
 /// parameter sets are taken out. A bitstream that does not read, or holds no slice, fails its
 /// frame alone and makes the next frame an IDR picture.
@@ -238,23 +176,24 @@ fn a_packet_is_its_frames_sample_without_its_parameter_sets() {
     let first = sps(31);
     let mut samples = Samples {
         record: Record::of_annex_b(EncodeCodec::H264, &annex_b(&[&first, PPS])).expect("a record"),
-        pending: VecDeque::new(),
         restart: false,
     };
     let record = samples.record.current();
-    for id in 0..5 {
-        samples.pending.push_back(SourceFrame {
-            id,
-            pts: 1000 + i64::try_from(id).expect("an id") * 3000,
-            duration: 3000,
-            force_key_frame: false,
-        });
-    }
-    let coded = samples.of(vec![
+    let frame = |id: u64| SourceFrame {
+        id,
+        pts: 1000 + i64::try_from(id).expect("an id") * 3000,
+        duration: 3000,
+        force_key_frame: false,
+    };
+    let coded = [
         packet(0, PictureType::Idr, &[&first, PPS, IDR]),
         packet(1, PictureType::Predicted, &[P]),
         Err(Error::Unsupported("a lock".to_owned())),
-    ]);
+    ];
+    let coded: Vec<_> = (0..)
+        .zip(coded)
+        .map(|(id, bitstream)| samples.sample(&frame(id), bitstream))
+        .collect();
     let [Ok(idr), Ok(p), Err(failed)] = &coded[..] else {
         panic!("{coded:?}");
     };
@@ -285,48 +224,15 @@ fn a_packet_is_its_frames_sample_without_its_parameter_sets() {
     assert!(samples.restart);
     samples.restart = false;
     let new = sps(40);
-    let coded = samples.of(vec![
-        packet(3, PictureType::Predicted, &[PPS]),
-        packet(4, PictureType::Idr, &[&new, PPS, IDR]),
-    ]);
-    let [Err(no_slice), Ok(changed)] = &coded[..] else {
-        panic!("{coded:?}");
-    };
+    let no_slice = samples.sample(&frame(3), packet(3, PictureType::Predicted, &[PPS]));
+    let no_slice = no_slice.expect_err("no slice");
     assert_eq!(no_slice.id, 3);
     assert!(matches!(no_slice.error, Some(VideoError::Malfunction(_))));
     assert!(samples.restart);
+    let changed = packet(4, PictureType::Idr, &[&new, PPS, IDR]);
+    let changed = samples.sample(&frame(4), changed).expect("a sample");
     assert_eq!(changed.id, 4);
     assert!(changed.configuration.as_deref().is_some_and(|r| r[3] == 40));
-    assert!(
-        samples
-            .of(vec![packet(5, PictureType::Predicted, &[P])])
-            .is_empty()
-    );
-}
-
-/// A guest surface's memory in host bytes, which a [`HostView`] reaches.
-struct HostSurface {
-    life: MemoryLife,
-    bytes: Box<[u8]>,
-}
-
-impl DeviceMemory for HostSurface {
-    fn identity(&self) -> MemoryIdentity {
-        self.life.identity()
-    }
-
-    fn length(&self) -> usize {
-        self.bytes.len()
-    }
-
-    fn host_view(&self) -> Result<HostView, SurfaceError> {
-        Ok(HostView {
-            first: NonNull::from(&self.bytes[0]),
-            size: self.bytes.len(),
-            offset: 0,
-            hold: Box::new(()),
-        })
-    }
 }
 
 /// The stream the hardware test encodes: 640x360.
@@ -407,13 +313,12 @@ fn a_guest_encoders_frames_code_alike_from_the_cpu_and_the_gpu_and_decode_back()
     use reims_vgpu_vulkan::RtPlatform;
     use reims_vgpu_vulkan::core::platform::device::GpuDevice as _;
     use reims_vgpu_vulkan::core::platform::resource::Buffer as _;
-    use reims_vgpu_vulkan::core::raise::OnFault;
 
     use super::super::super::super::decode::GraphicsVideo as _;
     use super::super::super::{NvidiaVideo, Shared};
 
     let platform = crate::rt_test_end::platform();
-    crate::entry::run(|_| {
+    crate::entry::run(|| {
         let device = platform.system_default_device().expect("an rt device");
         crate::graphics::video_choice::tested_gpu::check_rt(&device, Arm::Nvidia);
         let runtime = crate::video::runtime::PlatformRuntime::of(&platform);
@@ -475,9 +380,7 @@ fn a_guest_encoders_frames_code_alike_from_the_cpu_and_the_gpu_and_decode_back()
                 for n in 0..12usize {
                     let (layout, memory) = guest_surface(n);
                     let length = u64::try_from(memory.bytes.len()).expect("a length");
-                    let buffer = (device.new_buffer_of_length(OnFault::Return, length, 0))
-                        .expect("no raise")
-                        .expect("a buffer");
+                    let buffer = device.new_buffer_of_length(length, 0).expect("a buffer");
                     // SAFETY: the buffer's `length` host bytes, which no GPU work reaches yet.
                     unsafe {
                         std::ptr::copy_nonoverlapping(
@@ -517,11 +420,8 @@ fn a_guest_encoders_frames_code_alike_from_the_cpu_and_the_gpu_and_decode_back()
                 }
                 read.extend(by_cpu.flush().expect("a flush"));
                 filled.extend(by_gpu.flush().expect("a flush"));
-                assert!(
-                    by_gpu.fills.said.is_empty(),
-                    "{profile:?}: frames uploaded by the CPU: {:?}",
-                    by_gpu.fills.said
-                );
+                let filler = by_gpu.fills.filler.as_ref().expect("the filler");
+                assert_eq!(filler.filled(), 12, "{profile:?}: every frame by the GPU");
                 let read: Vec<EncodedSample> =
                     read.into_iter().map(|c| c.expect("a sample")).collect();
                 let filled: Vec<EncodedSample> =
@@ -577,5 +477,100 @@ fn a_guest_encoders_frames_code_alike_from_the_cpu_and_the_gpu_and_decode_back()
             }
         }
         assert!(checked > 0);
+    });
+}
+
+/// On the NVIDIA host, a guest encoder whose frame 1 NVENC answers 6 s after it began, past the
+/// arm's 5 s wait (`DEVICE_WAIT`): that frame fails, and frame 2, sent while NVENC still has it,
+/// is refused at once, before any copy of it. Frame 3, sent once NVENC is done, is a sync sample
+/// of the stream the configuration record already describes. Frame 4 is late again, and the
+/// guest's session closes then: the memory NVENC reads it from is held until NVENC is done.
+#[test]
+#[ignore = "needs an NVIDIA GPU: run on the NVIDIA host"]
+fn a_guest_encoder_starts_again_after_a_late_frame_and_holds_its_memory() {
+    use std::time::Duration;
+
+    use reims_vgpu_video::video_delay::{self, Point, Schedule};
+    use reims_vgpu_vulkan::RtPlatform;
+    use reims_vgpu_vulkan::core::platform::device::GpuDevice as _;
+    use reims_vgpu_vulkan::core::platform::resource::Buffer as _;
+
+    use super::super::super::NvidiaVideo;
+    use super::super::tests::within_10_s;
+
+    let platform = crate::rt_test_end::platform();
+    crate::entry::run(|| {
+        let device = platform.system_default_device().expect("an rt device");
+        crate::graphics::video_choice::tested_gpu::check_rt(&device, Arm::Nvidia);
+        let runtime = crate::video::runtime::PlatformRuntime::of(&platform);
+        let gpu = crate::graphics::video_choice::rt_nvidia_gpu(&device);
+        let video =
+            NvidiaVideo::<RtPlatform>::new(&device, gpu, &runtime).expect("NVENC on the GPU");
+        let mut settings = EncoderSettings::new(Profile::H264High, 640, 360);
+        settings.timescale = 90_000;
+        settings.rate_control = RateControl::ConstantQp {
+            intra: 22,
+            predicted: 24,
+            bidirectional: 26,
+        };
+        let config = EncoderConfig {
+            settings,
+            quality: Some(0.5),
+        };
+        let mut guest = NvGuestEncoder::<RtPlatform>::new(&video.gpu, &config, video.filler())
+            .expect("a guest encoder");
+        // Frame 2 never reaches NVENC, so frame 4's encode is the fourth waited for.
+        let late = (Schedule::new())
+            .with(Point::EncodeWait, 1, Duration::from_secs(6))
+            .with(Point::EncodeWait, 3, Duration::from_secs(7));
+        let _late = video_delay::install(late, Arc::clone(&runtime));
+        for n in 0..5usize {
+            if n == 3 {
+                // Frame 1's encode is answered about 1 s after its frame failed.
+                std::thread::sleep(Duration::from_secs(2));
+            }
+            let (layout, memory) = guest_surface(n);
+            let length = u64::try_from(memory.bytes.len()).expect("a length");
+            let buffer = device.new_buffer_of_length(length, 0).expect("a buffer");
+            // SAFETY: the buffer's `length` host bytes, which no GPU work reaches yet.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    memory.bytes.as_ptr(),
+                    buffer.contents().as_ptr::<u8>(),
+                    memory.bytes.len(),
+                );
+            }
+            let source = GuestSource {
+                layout,
+                memory: &memory,
+                buffer: Some(&buffer),
+            };
+            let frame = SourceFrame {
+                id: u64::try_from(n).expect("an id"),
+                pts: i64::try_from(n).expect("a time") * 3000,
+                duration: 3000,
+                force_key_frame: false,
+            };
+            let coded = guest.encode(&source, &frame);
+            let said = format!("frame {n}: {coded:?}");
+            let expected = match (n, coded.as_deref()) {
+                (0 | 3, Ok([Ok(s)])) => {
+                    s.id == frame.id && s.is_sync && s.configuration.is_some() == (n == 0)
+                }
+                (1 | 4, Ok([Err(failed)])) => failed.id == frame.id,
+                (2, Err(VideoError::Malfunction(_))) => true,
+                _ => false,
+            };
+            assert!(expected, "{said}");
+        }
+        let filler = guest.fills.filler.as_ref().expect("the filler");
+        assert_eq!(filler.filled(), 4, "frame 2 alone not copied");
+        let input = filler.input().expect("its input");
+        drop(guest);
+        assert_eq!(input.strong_count(), 1, "NVENC still has frame 4's memory");
+        assert!(
+            within_10_s(|| input.strong_count() == 0),
+            "the memory is still held"
+        );
     });
 }

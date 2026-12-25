@@ -1,0 +1,433 @@
+//! A wait that stands, said in the log while it does ([`OpenWait`]): a line at info once a wait
+//! has been open for [`SAID_AFTER`], with whose it is and what it waits for, and one with its
+//! whole time once it ends. So a VM that stands still, and is then ended by force, leaves in its
+//! log what it stood on. The host's summary counts a wait only at its end.
+//!
+//! No thread and no timer is made for it, and nothing polls. The thread that waits gives its own
+//! sleep the deadline ([`OpenWait::wait`]), writes the line itself with its lock let go of, and
+//! then sleeps without one. A wait no thread sleeps in, a present's, is looked at by a thread that
+//! wakes meanwhile anyway ([`OpenWait::due`]). A wait's start reads the clock once; what finds
+//! nothing to wait for reads none.
+//!
+//! **An answer owed** to the guest ([`owed`]) is such a wait too, and so is a command buffer's for
+//! an event: it is given by whichever thread ends the work before it, and none sleeps for it. It
+//! is kept in a table while it is owed, which the process's counts' thread looks at
+//! ([`sleep_owed`], [`say_owed`]): told of a first answer, it wakes [`SAID_AFTER`] on, so however
+//! many come, it wakes for them once in that time at most, and not at all while none is owed.
+//!
+//! **The rate.** A site, the kind of wait, begins at most one line every [`SAID_EVERY`], however
+//! many waits of it stand. A wait held back so is not forgotten: it is looked at again as the
+//! site's next line may go, so of the waits that never end one of each site is always said, and
+//! the line counts those held back. A line's end is always said.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use parking_lot::{Condvar, Mutex, MutexGuard};
+
+use crate::clock::now_ns;
+
+/// How long a wait is open before it is said.
+pub const SAID_AFTER: Duration = Duration::from_secs(2);
+
+/// How long after a site's line its next may go.
+pub const SAID_EVERY: Duration = Duration::from_secs(60);
+
+/// By site: when its last line went, and how many waits were held back since.
+static SAID: Mutex<BTreeMap<&'static str, (u64, u64)>> = Mutex::new(BTreeMap::new());
+
+/// A look this long past its time says that the wait did not stand but the host did: it slept, or
+/// the device was stopped for a save. The wait is looked at again [`SAID_AFTER`] on.
+const LATE: Duration = Duration::from_secs(1);
+
+fn ns(time: Duration) -> u64 {
+    u64::try_from(time.as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// One wait, from its first sleep or look until it drops (the module doc). Made before the lock
+/// the wait holds is taken, so its end is said with the lock let go of.
+#[derive(Debug)]
+pub struct OpenWait {
+    site: &'static str,
+    /// When it began, and when it is looked at next.
+    times: Option<(u64, u64)>,
+    /// The line's text, once it was written.
+    said: Option<String>,
+    /// It was held back, and counted so.
+    held_back: bool,
+}
+
+impl OpenWait {
+    /// A wait of the kind `site`, which begins at its first sleep or look.
+    pub const fn new(site: &'static str) -> OpenWait {
+        OpenWait {
+            site,
+            times: None,
+            said: None,
+            held_back: false,
+        }
+    }
+
+    /// Sleeps on `moved`, whose lock `guard` holds, until it is notified, or once until the wait
+    /// is to be said: it is then, as `what` names it, with the lock let go of meanwhile. The
+    /// caller looks again at what it waits for, as after any wake.
+    pub fn wait<T>(
+        &mut self,
+        moved: &Condvar,
+        guard: &mut MutexGuard<'_, T>,
+        what: impl FnOnce(&T) -> String,
+    ) {
+        if self.sleep(moved, guard) {
+            let what = what(guard);
+            MutexGuard::unlocked(guard, || self.say(what));
+        }
+    }
+
+    /// Sleeps on `moved` until it is notified, or once until the wait is to be looked at: whether
+    /// it is to be said now ([`Self::due`]).
+    pub fn sleep<T>(&mut self, moved: &Condvar, guard: &mut MutexGuard<'_, T>) -> bool {
+        match self.left() {
+            None => {
+                moved.wait(guard);
+                false
+            }
+            Some(left) => moved.wait_for(guard, left).timed_out() && self.due(),
+        }
+    }
+
+    /// How long until it is to be looked at ([`Self::due`]); `None` once it was said.
+    pub fn left(&mut self) -> Option<Duration> {
+        if self.said.is_some() {
+            return None;
+        }
+        let now = now_ns();
+        let (_, next) = *(self.times).get_or_insert((now, now.saturating_add(ns(SAID_AFTER))));
+        Some(Duration::from_nanos(next.saturating_sub(now)))
+    }
+
+    /// Whether it is to be said now ([`Self::say`]): it stood for [`SAID_AFTER`], was not said,
+    /// and its site's line may go. Waits for nothing.
+    pub fn due(&mut self) -> bool {
+        if self.left() != Some(Duration::ZERO) {
+            return false;
+        }
+        let now = now_ns();
+        if let Some((_, next)) = &mut self.times
+            && now.saturating_sub(*next) > ns(LATE)
+        {
+            *next = now.saturating_add(ns(SAID_AFTER));
+            return false;
+        }
+        let mut said = SAID.lock();
+        let Some((last, held_back)) = said.get_mut(self.site) else {
+            said.insert(self.site, (now, 0));
+            return true;
+        };
+        let next = last.saturating_add(ns(SAID_EVERY));
+        if now >= next {
+            *last = now;
+            return true;
+        }
+        if !std::mem::replace(&mut self.held_back, true) {
+            *held_back += 1;
+        }
+        if let Some((_, at)) = &mut self.times {
+            *at = next;
+        }
+        false
+    }
+
+    /// Writes its line, once it is due: `what` says whose it is and what it waits for.
+    pub fn say(&mut self, what: String) {
+        let others = (SAID.lock().get_mut(self.site))
+            .map_or(0, |(_, held_back)| std::mem::take(held_back))
+            .saturating_sub(u64::from(self.held_back));
+        let others = match others {
+            0 => String::new(),
+            n => format!("; {n} more such wait(s) since the last such line"),
+        };
+        self.line(format!(
+            "a wait is open for {:.1} s so far: {what}{others}",
+            self.open_for().as_secs_f64()
+        ));
+        self.said = Some(what);
+    }
+
+    fn open_for(&self) -> Duration {
+        let began = self.times.map_or(u64::MAX, |(began, _)| began);
+        Duration::from_nanos(now_ns().saturating_sub(began))
+    }
+
+    fn line(&self, line: String) {
+        log::info!(target: "reims_vgpu::graphics", "{line}");
+        #[cfg(test)]
+        LINES.lock().push((self.site, line));
+    }
+}
+
+impl Drop for OpenWait {
+    fn drop(&mut self) {
+        if let Some(what) = self.said.take() {
+            let took = self.open_for().as_secs_f64();
+            self.line(format!("a wait ended after {took:.1} s: {what}"));
+        }
+    }
+}
+
+/// An answer owed in the table: its wait, and what names it.
+type Entry = std::sync::Arc<Mutex<(OpenWait, Box<dyn Fn() -> String + Send>)>>;
+
+/// The answers owed ([`owed`]).
+struct Table {
+    next: u64,
+    owed: BTreeMap<u64, Entry>,
+    /// When the table is to be looked at, where any of it is.
+    look: Option<u64>,
+}
+
+static OWED: Mutex<Table> = Mutex::new(Table {
+    next: 0,
+    owed: BTreeMap::new(),
+    look: None,
+});
+
+/// The table is to be looked at sooner than it was.
+static SOONER: Condvar = Condvar::new();
+
+/// An answer owed to the guest ([`owed`]), until it drops.
+#[derive(Debug)]
+pub struct Owed(u64);
+
+/// The guest waits from now for an answer of the kind `site`: said in the log where it is still
+/// owed [`SAID_AFTER`] on, as `what` names it, and again as it is given.
+pub fn owed(site: &'static str, what: impl Fn() -> String + Send + 'static) -> Owed {
+    let mut open = OpenWait::new(site);
+    let look = now_ns().saturating_add(open.left().map_or(0, ns));
+    let mut table = OWED.lock();
+    let id = table.next;
+    table.next += 1;
+    let entry: Entry = std::sync::Arc::new(Mutex::new((open, Box::new(what))));
+    table.owed.insert(id, entry);
+    let sooner = table.look.is_none_or(|at| look < at);
+    if sooner {
+        table.look = Some(look);
+    }
+    drop(table);
+    if sooner {
+        SOONER.notify_all();
+    }
+    Owed(id)
+}
+
+impl Drop for Owed {
+    /// The answer is given: its end is said, where it was, with the table's lock let go of.
+    fn drop(&mut self) {
+        let entry = OWED.lock().owed.remove(&self.0);
+        drop(entry);
+    }
+}
+
+/// `time` from now, for [`sleep_owed`].
+pub fn after(time: Duration) -> u64 {
+    now_ns().saturating_add(ns(time))
+}
+
+/// Sleeps until `until` ([`after`]), or until the answers owed are to be looked at ([`say_owed`]): whether they
+/// are.
+pub fn sleep_owed(until: u64) -> bool {
+    let mut table = OWED.lock();
+    loop {
+        let now = now_ns();
+        if table.look.is_some_and(|at| at <= now) {
+            return true;
+        }
+        if until <= now {
+            return false;
+        }
+        let next = table.look.map_or(until, |at| at.min(until));
+        let _ = SOONER.wait_for(&mut table, Duration::from_nanos(next - now));
+    }
+}
+
+/// Says each answer owed that is due, and sets when the table is looked at next. No lock an answer
+/// is given under is held over a line.
+pub fn say_owed() {
+    let entries: Vec<Entry> = {
+        let mut table = OWED.lock();
+        table.look = None;
+        table.owed.values().cloned().collect()
+    };
+    let mut next = None;
+    for entry in entries {
+        let mut entry = entry.lock();
+        let (open, what) = &mut *entry;
+        if open.due() {
+            open.say(what());
+        }
+        if let Some(left) = open.left() {
+            let at = now_ns().saturating_add(ns(left));
+            next = Some(next.map_or(at, |n: u64| n.min(at)));
+        }
+    }
+    let mut table = OWED.lock();
+    table.look = table.look.into_iter().chain(next).min();
+}
+
+/// The lines written, each with its site.
+#[cfg(test)]
+static LINES: Mutex<Vec<(&'static str, String)>> = Mutex::new(Vec::new());
+
+/// The lines of `site` written so far (the tests).
+#[cfg(test)]
+pub(crate) fn lines(site: &str) -> Vec<String> {
+    (LINES.lock().iter().filter(|(of, _)| *of == site))
+        .map(|(_, line)| line.clone())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    /// A thread that waits for the flag at `site`, under a name of its own.
+    fn waiter(
+        site: &'static str,
+        name: &'static str,
+    ) -> (Arc<(Mutex<bool>, Condvar)>, std::thread::JoinHandle<()>) {
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let its = Arc::clone(&gate);
+        let waits = move || {
+            let mut open = OpenWait::new(site);
+            let mut done = its.0.lock();
+            while !*done {
+                open.wait(&its.1, &mut done, |done| {
+                    format!("{name} waits for a flag, {done} now")
+                });
+            }
+        };
+        let thread = std::thread::Builder::new().spawn(waits);
+        (gate, thread.expect("a thread"))
+    }
+
+    fn end((gate, thread): (Arc<(Mutex<bool>, Condvar)>, std::thread::JoinHandle<()>)) {
+        *gate.0.lock() = true;
+        gate.1.notify_all();
+        thread.join().expect("the waiter ends");
+    }
+
+    /// Whether `wait` comes due within 30 s, looked at as its time comes: a look the host held up
+    /// for long leaves it to a later one ([`LATE`]).
+    fn comes_due(wait: &mut OpenWait) -> bool {
+        let deadline = now_ns() + ns(Duration::from_secs(30));
+        while now_ns() < deadline {
+            if wait.due() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+
+    /// A wait held past [`SAID_AFTER`] is said once while it stands, with what it waits for, and
+    /// once with its whole time at its end; one that ends before writes nothing. A second wait of
+    /// the site within the minute is held back, and counted in the site's next line.
+    #[test]
+    fn a_held_wait_is_said_and_a_short_one_is_not() {
+        let short = waiter("short", "a");
+        std::thread::sleep(Duration::from_millis(100));
+        end(short);
+        assert_eq!(lines("short"), Vec::<String>::new());
+
+        let held = waiter("held", "b");
+        let deadline = now_ns() + ns(Duration::from_secs(30));
+        while lines("held").is_empty() && now_ns() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let open = lines("held");
+        assert_eq!(open.len(), 1, "{open:?}");
+        assert!(
+            open[0].ends_with("s so far: b waits for a flag, false now"),
+            "{open:?}"
+        );
+        let second = waiter("held", "c");
+        let held_back = || SAID.lock().get("held").map(|&(_, n)| n);
+        let deadline = now_ns() + ns(Duration::from_secs(30));
+        while held_back() == Some(0) && now_ns() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        end(second);
+        assert_eq!(lines("held").len(), 1, "within the minute, held back");
+        assert_eq!(held_back(), Some(1));
+        end(held);
+        let all = lines("held");
+        assert_eq!(all.len(), 2, "{all:?}");
+        assert!(all[1].starts_with("a wait ended after "), "{all:?}");
+        assert!(
+            all[1].ends_with("s: b waits for a flag, false now"),
+            "{all:?}"
+        );
+    }
+
+    /// An answer owed past [`SAID_AFTER`] is said by the thread that looks at the table, and said
+    /// again once it is given; one given before is not, and with none owed the thread wakes for
+    /// nothing
+    #[test]
+    fn an_answer_the_guest_waits_for_is_said() {
+        assert!(!sleep_owed(after(Duration::ZERO)));
+        let what = |context: u32| move || format!("context {context}'s release of a block");
+        let short = owed("answer", what(4));
+        let long = owed("answer", what(5));
+        drop(short);
+        let from = now_ns();
+        assert!(sleep_owed(after(Duration::from_secs(30))));
+        assert!(now_ns() - from < ns(Duration::from_secs(10)));
+        say_owed();
+        let open = lines("answer");
+        assert_eq!(open.len(), 1, "{open:?}");
+        assert!(open[0].ends_with("context 5's release of a block"));
+        assert!(OWED.lock().look.is_none(), "said, it is looked at no more");
+        drop(long);
+        let all = lines("answer");
+        assert_eq!(all.len(), 2, "{all:?}");
+        assert!(all[1].starts_with("a wait ended after "), "{all:?}");
+        assert!(!sleep_owed(after(Duration::ZERO)) && OWED.lock().owed.is_empty());
+    }
+
+    /// A wait looked at long past its time, as after the host slept, is not said for it, only
+    /// where it still stands [`SAID_AFTER`] on.
+    #[test]
+    fn a_sleep_of_the_host_is_no_wait() {
+        let mut wait = OpenWait::new("slept");
+        let ago = |s| now_ns().saturating_sub(ns(Duration::from_secs(s)));
+        wait.times = Some((ago(3600), ago(3598)));
+        assert!(!wait.due());
+        let left = wait.left().expect("not said");
+        assert!(left > SAID_AFTER - LATE && left <= SAID_AFTER, "{left:?}");
+        assert!(comes_due(&mut wait));
+    }
+
+    /// A wait held back is due as its site's next line may go, and that line counts the others.
+    #[test]
+    fn a_wait_held_back_is_said_later() {
+        let ago = |s| now_ns().saturating_sub(ns(Duration::from_secs(s)));
+        SAID.lock().insert("later", (ago(59), 0));
+        let mut waits = [OpenWait::new("later"), OpenWait::new("later")];
+        for wait in &mut waits {
+            wait.times = Some((ago(3), now_ns()));
+            assert!(!wait.due());
+            let left = wait.left().expect("not said yet");
+            assert!(left <= Duration::from_secs(1), "{left:?}");
+        }
+        assert!(comes_due(&mut waits[0]));
+        waits[0].say("d waits".to_owned());
+        assert!(!waits[1].due(), "another minute");
+        let lines = lines("later");
+        assert_eq!(lines.len(), 1);
+        assert!(
+            lines[0].ends_with("d waits; 1 more such wait(s) since the last such line"),
+            "{lines:?}"
+        );
+    }
+}

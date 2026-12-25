@@ -6,10 +6,11 @@
 //! - **The descriptor** is rt's of core's values: the kernel as its function was made
 //!   (`super::library`), the linked functions as theirs were, the stage-input descriptor, and the
 //!   descriptor's numbers, a value past rt's word held at the word's maximum, which rt refuses as
-//!   Metal refuses a value past its limit. rt refuses a state for indirect command buffers
-//!   (`rt-refused-gap`). Every refusal is the creator's `NSError`, counted under its kind. A
-//!   kernel made unspecialized (`newFunctionWithName:`) that declares function constants is
-//!   refused before rt compiles it (`rt-refused-metal`): Metal's creation ends the process at it.
+//!   Metal refuses a value past its limit. A state for indirect command buffers is made as any
+//!   other, but rt makes no indirect command buffer of dispatches to name it from (`super::icb`).
+//!   Every refusal is the creator's `NSError`, counted under its kind. A kernel made unspecialized
+//!   (`newFunctionWithName:`) that declares function constants is refused before rt compiles it
+//!   (`rt-refused-metal`): Metal's creation ends the process at it.
 //! - **Its samplers' indices.** rt numbers the samplers a state samples through as Metal's
 //!   creation does: its constexpr samplers, then one for a texture read and one for a texture
 //!   write, and takes an index of a live sampler grant for each. A sampler equal to one a live
@@ -24,29 +25,29 @@
 //!   refused (`rt-refused-limit`).
 //! - **Its answers.** `maxTotalThreadsPerThreadgroup`, `staticThreadgroupMemoryLength`,
 //!   `threadExecutionWidth` (32, the SIMD-group width rt runs every kernel's SIMD groups at),
-//!   `supportIndirectCommandBuffers` (NO: rt refuses a compute state for indirect command
-//!   buffers, `Gap::IndirectCommandBuffers` of kind `ComputeCommands`) and
-//!   `imageblockMemoryLengthForDimensions:` are rt's. rt answers the last 0 for a kernel that
-//!   declares no imageblock; for one that does, it refuses (`Gap::ImageblockLength`), and the
-//!   answer is 0, counted (`rt-refused-gap`). `gpuResourceID` and `resourceIndex` are 0, as
-//!   Metal's are for a state without indirect command buffer support; and `uniqueIdentifier` is
-//!   one of a process-wide count from 1, where Metal's is an address that differs from run to
-//!   run. Function handles and visible function tables are rt's (`super::function_table`).
+//!   `supportIndirectCommandBuffers` (the descriptor's) are rt's. `gpuResourceID` and
+//!   `resourceIndex` are 0, as Metal's are for a state without indirect command buffer support,
+//!   and for a state with it, whose ID only an indirect command buffer of dispatches would take;
+//!   and `uniqueIdentifier` is one of a process-wide count from 1, where Metal's is an address
+//!   that differs from run to run. Function handles and visible function tables are rt's
+//!   (`super::function_table`).
 //! - **Its slots' writes.** Whether the kernel may write the texture bound at a slot is rt's
 //!   interface of it (`texture_accesses`): a slot it writes, or reads and writes, as its
 //!   operations do, not as its argument's `access::` qualifier says. Every other slot it only
 //!   samples, reads or queries, or does not use. The state keeps the written slots as it is made.
-//! - **Its dispatches made ahead.** rt's make of the state lowers every variant a dispatch can
-//!   run, but a kernel's `VkPipeline` depends on the dispatch's threadgroup size, threadgroup
-//!   memory lengths and grid tiles, so rt makes it at the dispatch's first use of them;
-//!   `prepare_dispatch` is rt's make of it ahead, at the size the dispatch gives, on the caller's
-//!   thread, for the device's pre-pass of a committed command buffer (reims-vgpu's
-//!   `graphics::decode::prepass`). It lowers nothing. A dispatch that needs what such a call is
-//!   making waits for that call alone, and gets every result and error of its own. The pre-pass
-//!   makes each pipeline once by rt's key of it (`dispatch_variant`), of the compiled content:
-//!   the states of one content share its `VkPipeline`s, and answer one key for one dispatch. rt
-//!   answers with the key whether its `VkPipeline` is made, so the pre-pass hands none made by
-//!   the state's finish or by an earlier make.
+//! - **Its dispatches made ahead.** rt's make of the state lowers the kernel's whole module, but a
+//!   kernel's `VkPipeline` depends on the dispatch's threadgroup size, threadgroup memory lengths
+//!   and grid tiles, and so does its need of a variant of the kernel (for a grid that is not whole
+//!   threadgroups, or a threadgroup that is not whole SIMD groups), so rt lowers and makes them at
+//!   the dispatch's first use of them; `prepare_dispatch` is rt's make of them ahead, at the size
+//!   the dispatch gives, on the caller's thread, for the device's pre-pass of a committed command
+//!   buffer (reims-vgpu's `graphics::decode::prepass`). A variant it lowers can carry a precision
+//!   note the state's make did not, counted then (`super::precision`). A dispatch that needs what
+//!   such a call is making waits for that call alone, and gets every result and error of its own.
+//!   The pre-pass makes each pipeline once by rt's key of it (`dispatch_variant`), of the compiled
+//!   content: the states of one content share its `VkPipeline`s, and answer one key for one
+//!   dispatch. rt answers with the key whether its `VkPipeline` is made, so the pre-pass hands
+//!   none made by the state's finish or by an earlier make.
 //! - **Its main pipeline.** rt's make of the state makes everything up to the driver's create of
 //!   the state's main `VkPipeline` (a tiling kernel's tiles', an image-only kernel's square
 //!   workgroups', or an observing kernel's two, its plain module's for its whole grids and its
@@ -74,15 +75,17 @@ use metal2vulkan::pipeline::{
 use metal2vulkan_runtime as rt;
 
 use crate::core::platform::compute::Dispatch;
+use crate::core::platform::made_again::take_place;
 use crate::core::platform::resource::ComputePipeline;
 use crate::core::platform::stage::{self, Site, StageFills};
 use crate::core::platform::types::{MtlSize, NsErrorText};
 use crate::core::platform::values::{FullComputePipelineDesc, LinkedFunctionsDesc, StageInputDesc};
 use crate::core::platform::{Handle, Platform};
-use crate::core::raise::RaiseResult;
 use crate::core::sync::Mutex;
 use crate::core::trace;
+use crate::recorder::recorded;
 
+use super::buffer::KnownBlocks;
 use super::device::RtDevice;
 use super::diag::FunctionName;
 use super::function_table::{RtFunctionHandle, RtFunctionTable};
@@ -91,8 +94,8 @@ use super::stage::{StageKey, UNFILLED_AT_MAKE, counted, stage_of};
 use super::state::value;
 use super::texture::OwnIndices;
 use super::unbuilt::{
-    RtRefusal, naming_functions, refused_error_as, rt_refused_create, rt_refused_error,
-    rt_refused_imageblock, stage_function, translation,
+    RtRefusal, naming_functions, refused_error_as, rt_refused, rt_refused_error, stage_function,
+    translation,
 };
 use super::{RtObj, RtPlatform};
 
@@ -102,13 +105,9 @@ pub const WITH_FUNCTION: &str = "newComputePipelineStateWithFunction:error:";
 /// `newComputePipelineStateWithDescriptor:options:reflection:error:`.
 pub const WITH_DESCRIPTOR: &str = "newComputePipelineStateWithDescriptor:options:reflection:error:";
 
-/// `imageblockMemoryLengthForDimensions:`, a compute or render state's.
-pub(super) const IMAGEBLOCK_MEMORY_LENGTH: &str = "imageblockMemoryLengthForDimensions:";
-
-/// The dimensions `size` as rt takes them, each past 32 bits held at the word's maximum.
-pub(super) fn dimensions(size: MtlSize) -> [u32; 3] {
-    [size.width, size.height, size.depth].map(|n| u32::try_from(n).unwrap_or(u32::MAX))
-}
+/// What the first line of a precision note names where a make ahead's variant brought it
+/// (`super::precision`): no selector of Metal's makes one.
+const MADE_AHEAD: &str = "a dispatch's make ahead";
 
 /// `MTLBufferLayoutStrideDynamic`: a layout whose stride the encoder binds the buffer with.
 const STRIDE_DYNAMIC: u64 = u64::MAX;
@@ -236,6 +235,11 @@ pub struct RtComputePipeline {
     /// names (`super::compute`): the name alone, which keeps none of a library the guest
     /// released.
     kernel: Option<FunctionName>,
+    /// The blocks its device knows, among them those the host takes for its function tables.
+    known: KnownBlocks,
+    /// rt's precision notes of it counted so far: the make's, and those of each variant a make
+    /// ahead lowered since (`super::precision`).
+    noted: Mutex<Vec<rt::PrecisionNote>>,
 }
 
 impl RtComputePipeline {
@@ -297,19 +301,20 @@ pub fn of_descriptor(
     specialized(WITH_DESCRIPTOR, &stage)?;
     stage.linked = linked_functions(&desc.linked);
     let mut d = rt::ComputePipelineDescriptor::new(rt::StageSource::Function(stage));
-    if let Some(input) = &desc.stage_input {
+    let fields = &desc.fields;
+    if let Some(input) = &fields.stage_input {
         match stage_input(input) {
             Ok(input) => d.stage_input = Some(input),
             Err(why) => return Err(refused_error_as(WITH_DESCRIPTOR, RtRefusal::Refused, &why)),
         }
     }
-    d.max_total_threads_per_threadgroup = (desc.max_total_threads_per_threadgroup != 0)
-        .then(|| word(desc.max_total_threads_per_threadgroup));
+    d.max_total_threads_per_threadgroup = (fields.max_total_threads_per_threadgroup != 0)
+        .then(|| word(fields.max_total_threads_per_threadgroup));
     d.threadgroup_size_is_multiple_of_execution_width =
-        desc.threadgroup_size_is_multiple_of_execution_width;
-    d.support_indirect_command_buffers = desc.support_indirect_command_buffers;
-    d.max_call_stack_depth = word(desc.max_call_stack_depth);
-    d.open_cl_mode_enabled = desc.open_cl_mode;
+        fields.threadgroup_size_is_multiple_of_execution_width;
+    d.support_indirect_command_buffers = fields.support_indirect_command_buffers;
+    d.max_call_stack_depth = word(fields.max_call_stack_depth);
+    d.open_cl_mode_enabled = fields.open_cl_mode;
     make(device, WITH_DESCRIPTOR, &d)
 }
 
@@ -400,6 +405,7 @@ fn make(
 ) -> Result<RtObj<RtComputePipeline>, NsErrorText> {
     let mut taking = Taking::new(device);
     let started = trace::on().then(trace::now);
+    let began = device.stage_fills().now();
     let made =
         (device.rt()).new_compute_pipeline_state(descriptor, |samplers| taking.ids(samplers));
     if let Some(started) = started {
@@ -412,7 +418,8 @@ fn make(
         // make's caller makes at the fill's end (`stage::making`); counted apart from the make's
         // refusal (`super::stage`).
         if let Some(stage) = counted(UNFILLED_AT_MAKE, stage_of(error)) {
-            stage::refused_for(&device.stage_fills().fill(stage, Site::Make));
+            let fills = device.stage_fills();
+            stage::refused_for(&fills.fill_since(stage, Site::Make, Some(began)));
         }
     }
     let kernel = stage_function(&descriptor.kernel);
@@ -421,7 +428,8 @@ fn make(
         _ => Vec::new(),
     };
     let (rt, lease) = naming_functions(named, || taking.made(sel, made))?;
-    super::precision::noted(sel, rt.precision_notes());
+    let notes = rt.precision_notes();
+    super::precision::noted(sel, notes.iter().copied());
     let written = written_slots(rt.texture_accesses());
     Ok(RtObj::new(RtComputePipeline {
         rt,
@@ -430,6 +438,8 @@ fn make(
         written,
         fills: Arc::clone(device.stage_fills()),
         kernel,
+        known: device.known_blocks().clone(),
+        noted: Mutex::new(notes),
     }))
 }
 
@@ -449,9 +459,20 @@ pub(super) fn writes(written: &[u32], index: u64) -> bool {
 }
 
 /// The next `uniqueIdentifier` of a pipeline state, compute or render: one of a process-wide count
-/// from 1.
+/// from 1, or the one a state made again had (`core::platform::made_again`).
 pub(super) fn next_identifier() -> u64 {
-    NEXT_IDENTIFIER.fetch_add(1, Ordering::Relaxed)
+    crate::core::platform::made_again::take_unique_identifier()
+        .unwrap_or_else(|| NEXT_IDENTIFIER.fetch_add(1, Ordering::Relaxed))
+}
+
+/// The `uniqueIdentifier` the next state takes.
+pub(super) fn identifiers_so_far() -> u64 {
+    NEXT_IDENTIFIER.load(Ordering::Relaxed)
+}
+
+/// Has the states made from now on take `uniqueIdentifier`s of at least `next`.
+pub(super) fn identifiers_from(next: u64) {
+    NEXT_IDENTIFIER.fetch_max(next, Ordering::Relaxed);
 }
 
 /// The sampler indices one creation of a state takes (the module's docs): the answer rt's
@@ -519,9 +540,9 @@ impl<'a> Taking<'a> {
 }
 
 impl ComputePipeline<RtPlatform> for RtObj<RtComputePipeline> {
-    /// 0: rt makes no state for indirect command buffers.
+    /// 0: rt makes no indirect command buffer of dispatches, whose commands would take the ID.
     fn gpu_resource_id(&self) -> u64 {
-        crate::recorder::plain_resource_id(self, || 0)
+        crate::recorder::resource_id(self, || 0)
     }
 
     /// rt's handle of `function` among the functions the kernel links in `functions` or
@@ -529,54 +550,54 @@ impl ComputePipeline<RtPlatform> for RtObj<RtComputePipeline> {
     fn function_handle(
         &self,
         function: &RtObj<RtFunction>,
-    ) -> RaiseResult<Option<<RtPlatform as Platform>::FunctionHandle>> {
-        let recorded_call =
-            crate::recorder::rec_call!("functionHandleWithFunction:", self, function);
-        let recorded_answer = crate::recorder::run(
-            || -> RaiseResult<Option<<RtPlatform as Platform>::FunctionHandle>> {
+    ) -> Option<<RtPlatform as Platform>::FunctionHandle> {
+        recorded!(
+            ("functionHandleWithFunction:", self, function),
+            || -> Option<<RtPlatform as Platform>::FunctionHandle> {
                 let handle = self.rt.function_handle(function.linked());
-                Ok(handle.map(|handle| RtObj::new(RtFunctionHandle::new(handle))))
-            },
-        );
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
+                handle.map(|handle| RtObj::new(RtFunctionHandle::new(handle)))
+            }
+        )
     }
 
-    /// rt's table of `function_count` null entries (`super::function_table`); nil where rt
-    /// refuses it, counted under its kind.
+    /// rt's length of the table's words.
+    fn visible_function_table_length(&self, function_count: u64) -> Option<u64> {
+        let descriptor = rt::VisibleFunctionTableDescriptor::new(function_count);
+        let taken = self.rt.visible_function_table_size_and_align(&descriptor);
+        taken.ok().map(|taken| taken.size)
+    }
+
+    /// rt's table of `function_count` null entries (`super::function_table`), its words at the
+    /// first byte of the block the host took for them where it took one, else in rt's own; nil
+    /// where rt refuses it, counted under its kind.
     fn new_visible_function_table(
         &self,
         function_count: u64,
-    ) -> RaiseResult<Option<<RtPlatform as Platform>::VisibleFunctionTable>> {
+    ) -> Option<<RtPlatform as Platform>::VisibleFunctionTable> {
         const SEL: &str = "newVisibleFunctionTableWithDescriptor:";
-        let recorded_call = crate::recorder::rec_call!(SEL, self, function_count);
-        let recorded_answer = crate::recorder::run(
-            || -> RaiseResult<Option<<RtPlatform as Platform>::VisibleFunctionTable>> {
+        recorded!(
+            (SEL, self, function_count),
+            || -> Option<<RtPlatform as Platform>::VisibleFunctionTable> {
                 let descriptor = rt::VisibleFunctionTableDescriptor::new(function_count);
-                match self.rt.new_visible_function_table(&descriptor) {
+                let made = match take_place() {
+                    Some(at) => {
+                        let (block, offset) = self.known.placed(at, SEL)?;
+                        (self.rt).new_visible_function_table_in(&descriptor, block, offset)
+                    }
+                    None => self.rt.new_visible_function_table(&descriptor),
+                };
+                match made {
                     // rt makes no table past `MAX_BUFFER_LENGTH`, whose entries fit 32 bits.
-                    Ok(table) => Ok(u32::try_from(function_count)
+                    Ok(table) => u32::try_from(function_count)
                         .ok()
-                        .map(|count| RtObj::new(RtFunctionTable::new(table, count)))),
+                        .map(|count| RtObj::new(RtFunctionTable::new(table, count))),
                     Err(error) => {
-                        rt_refused_create(SEL, &error);
-                        Ok(None)
+                        rt_refused(SEL, &error);
+                        None
                     }
                 }
-            },
-        );
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
-    }
-
-    /// rt's answer; 0 where rt refuses it, counted (`rt_refused_imageblock`).
-    fn imageblock_memory_length(&self, imageblock_dimensions: MtlSize) -> RaiseResult<u64> {
-        let asked = dimensions(imageblock_dimensions);
-        let made = self.rt.imageblock_memory_length_for_dimensions(asked);
-        Ok(made.unwrap_or_else(|error| {
-            rt_refused_imageblock(IMAGEBLOCK_MEMORY_LENGTH, &error);
-            0
-        }))
+            }
+        )
     }
 
     fn max_total_threads_per_threadgroup(&self) -> u64 {
@@ -610,13 +631,20 @@ impl ComputePipeline<RtPlatform> for RtObj<RtComputePipeline> {
         Some(writes(&self.written, index))
     }
 
+    /// rt's answer, which its first call for the state takes from the kernel's AIR, on this thread.
+    fn kept_addresses(&self) -> u32 {
+        self.rt.kept_addresses()
+    }
+
     /// rt's make ahead (`prepare_dispatch`) of the `VkPipeline` the dispatch would make at its
     /// first use, at its threadgroup size, threadgroup memory lengths, imageblock size and grid
     /// tiles. A value past rt's 32 bits makes nothing: the dispatch, or the length's or the
     /// size's set, refuses it (`super::compute`). So does a size rt's encoder refuses
     /// (`Refusal::ImageblockSize`), for a kernel that reaches an imageblock. rt's one refusal
     /// here is of a kernel past its stage bound whose compile the cache directory does not hold,
-    /// and its fill starts (`super::stage`): the dispatch waits for that fill in its walk.
+    /// and its fill starts (`super::stage`): the dispatch waits for that fill in its walk. Where
+    /// the call lowered a variant of the kernel, or may have before it met that bound, the notes
+    /// the variant brought are counted (`super::precision`).
     fn prepare_dispatch(
         &self,
         dispatch: Dispatch,
@@ -630,6 +658,9 @@ impl ComputePipeline<RtPlatform> for RtObj<RtComputePipeline> {
         let state = &self.rt;
         let prepared =
             state.prepare_dispatch(args.dispatch, args.threads, &args.lengths, args.imageblock);
+        if !matches!(prepared, Ok(false)) {
+            super::precision::noted_since(MADE_AHEAD, &self.noted, state.precision_notes());
+        }
         if let Err(error) = prepared
             && let Some(stage) = stage_of(&error)
         {
@@ -717,14 +748,17 @@ impl RtDispatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::answer::counted;
     use crate::core::platform::compute::IMAGEBLOCK_UNSET;
     use crate::core::platform::device::GpuDevice as _;
     use crate::core::platform::resource::{FunctionConstant, Library as _};
     use crate::core::platform::values::{AttributeDesc, BufferLayoutDesc};
-    use crate::core::raise::OnFault;
 
     /// `numbered_samplers.metal`'s functions, compiled by build.rs.
     const NUMBERED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/numbered_samplers.metallib"));
+
+    /// A kernel, a vertex and a fragment function that each store the address of their buffer 2.
+    const KEPT: &[u8] = include_bytes!("../../../../tests/shaders/kept_address.metallib");
 
     /// `optional_constant.metal`'s kernel, compiled by build.rs.
     const OPTIONAL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/optional_constant.metallib"));
@@ -736,51 +770,39 @@ mod tests {
     const IMAGEBLOCK: &[u8] =
         include_bytes!("../../../../tests/shaders/mutdec_imageblock.metallib");
 
-    fn counted(code: &str) -> u64 {
-        (crate::answer::degradation_counts().into_iter())
-            .find(|(c, _)| c == code)
-            .map_or(0, |(_, n)| n)
-    }
-
     /// A kernel made unspecialized that declares function constants is refused, and neither the
     /// refusal's line nor its `NSError` names the function, whose name is the guest's (in a child,
     /// whose stderr is its own)
     #[test]
     fn an_unspecialized_function_s_refusal_names_no_function() {
-        use crate::core::testkit::death::{Expect, Options, Outcome, run};
+        use crate::core::testkit::child::said_by_a_child;
         const NAME: &str = "optional_constant";
-        run(
-            Expect::Any,
-            Options::default(),
+        let out = said_by_a_child(
             module_path!(),
             "an_unspecialized_function_s_refusal_names_no_function",
-            |_| {
+            || {
                 let library = rt::Library::from_metallib(OPTIONAL).expect("a library");
                 let kernel = library.function(NAME).expect("the kernel");
                 let stage = rt::FunctionDescriptor::new(kernel);
                 let refused = specialized(WITH_FUNCTION, &stage).expect_err("a refusal");
                 super::super::unbuilt::say(&format!("test: NSError: {}\n", refused.description));
             },
-            |r| {
-                assert_eq!(r.outcome(), &Outcome::Returned, "{}", r.stderr());
-                let out = r.stderr();
-                let said = "a function that declares function constants was made unspecialized";
-                let line = format!(
-                    "reims-vgpu: {WITH_FUNCTION}: metal2vulkan-runtime refused it ({said}); \
-                     refused (rt-refused-metal), the first of its kind"
-                );
-                let answered = format!(
-                    "test: NSError: metal2vulkan-runtime refused it: {said} \
-                     (rt-refused-metal)"
-                );
-                // A line ends with what was written: the child's first line starts with
-                // libtest's own "test NAME ... ".
-                let lines: Vec<&str> = out.lines().collect();
-                assert!(lines.iter().any(|l| l.ends_with(&line)), "{out}");
-                assert!(lines.iter().any(|l| l.ends_with(&answered)), "{out}");
-                assert!(!out.contains(NAME), "{out}");
-            },
         );
+        let Some(out) = out else { return };
+        let said = "a function that declares function constants was made unspecialized";
+        let line = format!(
+            "reims-vgpu: {WITH_FUNCTION}: metal2vulkan-runtime refused it ({said}); \
+             refused (rt-refused-metal), the first of its kind"
+        );
+        let answered = format!(
+            "test: NSError: metal2vulkan-runtime refused it: {said} \
+             (rt-refused-metal)"
+        );
+        // Each line starts with its time.
+        let lines: Vec<&str> = out.lines().collect();
+        assert!(lines.iter().any(|l| l.ends_with(&line)), "{out}");
+        assert!(lines.iter().any(|l| l.ends_with(&answered)), "{out}");
+        assert!(!out.contains(NAME), "{out}");
     }
 
     /// Each value of a stage-input descriptor is the translator's, a dynamic stride none; a value
@@ -839,12 +861,11 @@ mod tests {
     fn libraries_and_compute_pipelines_on_vulkan() {
         let platform = RtPlatform::new();
         let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
-        let on = OnFault::Return;
         let translation = RtRefusal::Translation.code();
         let metal = RtRefusal::Refused.code();
 
         let before = counted(translation);
-        let junk = device.new_library(b"no metallib").expect("never a raise");
+        let junk = device.new_library(b"no metallib");
         assert!(junk.is_err());
         assert_eq!(counted(translation), before + 1);
 
@@ -859,25 +880,19 @@ mod tests {
         assert_eq!(shaders.id(), again.id());
         assert!(
             shaders
-                .function_names()
-                .iter()
-                .any(|n| n == "displayPresentVertex")
+                .rt()
+                .functions()
+                .any(|f| f.name == "displayPresentVertex")
         );
 
-        let library = device.new_library(NUMBERED).expect("never a raise");
+        let library = device.new_library(NUMBERED);
         let library = library.expect("a metallib").expect("a library");
-        let names = library.function_names();
         for name in ["numbered_read", "numbered_sample", "numbered_write"] {
-            assert!(names.iter().any(|n| n == name), "{names:?}");
+            assert!(library.rt().functions().any(|f| f.name == name), "{name}");
         }
-        assert!(
-            library
-                .new_function(on, "absent")
-                .expect("never a raise")
-                .is_none()
-        );
+        assert!(library.new_function("absent").is_none());
         let function = |name: &str| {
-            let made = library.new_function(on, name).expect("never a raise");
+            let made = library.new_function(name);
             made.expect("a function of the table")
         };
         let state = |f: &RtObj<RtFunction>| {
@@ -911,6 +926,13 @@ mod tests {
         assert_eq!(slots(&read), [Some(false); 2]);
         assert_eq!(slots(&first), [Some(false); 2]);
         assert_eq!(write.texture_slot_writes(u64::MAX), Some(false));
+        // It keeps no buffer's address; one that stores its slot 2's does.
+        assert_eq!(write.kept_addresses(), 0);
+        let kept = device.new_library(KEPT);
+        let kept = kept.expect("a metallib").expect("a library");
+        let kept = state(&kept.new_function("kept_kernel").expect("a function"));
+        assert_eq!(kept.kept_addresses(), 1 << 2);
+        drop(kept);
         drop(write);
 
         assert!(first.max_total_threads_per_threadgroup() > 0);
@@ -922,48 +944,39 @@ mod tests {
 
         // The kernel links no function, so it has no handle, itself included; a table of it is
         // made all the same (`super::function_table`'s tests call through one).
-        assert!(
-            first
-                .function_handle(&sample)
-                .expect("never a raise")
-                .is_none()
-        );
-        assert!(
-            first
-                .new_visible_function_table(2)
-                .expect("never a raise")
-                .is_some()
-        );
+        assert!(first.function_handle(&sample).is_none());
+        assert!(first.new_visible_function_table(2).is_some());
         assert_eq!(first.static_threadgroup_memory_length(), 0);
-        let length = first.imageblock_memory_length(MtlSize::new(8, 8, 1));
-        assert_eq!(length.expect("never a raise"), 0);
 
         drop((first, second, read));
         assert_eq!(device.numbering().held(), held);
 
         let mut desc = FullComputePipelineDesc::new(&sample);
-        desc.max_total_threads_per_threadgroup = 64;
+        desc.fields.max_total_threads_per_threadgroup = 64;
         let limited = device.new_compute_pipeline_state_full(&desc);
         let limited = limited.expect("a compute state").expect("a compute state");
         assert_eq!(limited.max_total_threads_per_threadgroup(), 64);
 
+        // A state for indirect command buffers is made, as Metal makes it, and answers the flag.
+        let mut desc = FullComputePipelineDesc::new(&sample);
+        desc.fields.support_indirect_command_buffers = true;
+        let flagged = device.new_compute_pipeline_state_full(&desc);
+        let flagged = flagged.expect("a compute state").expect("a compute state");
+        assert!(flagged.support_indirect_command_buffers());
+
         // A kernel's static threadgroup memory is rt's answer: Metal's for this kernel on an M3
         // Max.
-        let tgstatic = device.new_library(TGSTATIC).expect("never a raise");
+        let tgstatic = device.new_library(TGSTATIC);
         let tgstatic = tgstatic.expect("a metallib").expect("a library");
-        let kernel = tgstatic
-            .new_function(on, "tg_static")
-            .expect("never a raise");
+        let kernel = tgstatic.new_function("tg_static");
         let kernel = state(&kernel.expect("a function of the table"));
         assert_eq!(kernel.static_threadgroup_memory_length(), 256);
         assert_eq!(kernel.thread_execution_width(), 32);
         assert!(!kernel.support_indirect_command_buffers());
 
-        let optional = device.new_library(OPTIONAL).expect("never a raise");
+        let optional = device.new_library(OPTIONAL);
         let optional = optional.expect("a metallib").expect("a library");
-        let plain = optional
-            .new_function(on, "optional_constant")
-            .expect("never a raise");
+        let plain = optional.new_function("optional_constant");
         let plain = plain.expect("a function of the table");
         let before = counted(metal);
         let refused = device.new_compute_pipeline_state_for_function(Some(&plain));
@@ -974,15 +987,11 @@ mod tests {
             data_type: 29,
             value: [5; FunctionConstant::MAX_BYTES],
         };
-        let made = optional.new_function_with_constants(on, "optional_constant", &[five]);
-        let specialized = made
-            .expect("never a raise")
-            .expect("a specialized function");
+        let made = optional.new_function_with_constants("optional_constant", &[five]);
+        let specialized = made.expect("a specialized function");
         assert!(state(&specialized).max_total_threads_per_threadgroup() > 0);
-        let made = optional.new_function_with_options(on, "optional_constant", &[], 0, Some("o"));
-        let named = made
-            .expect("never a raise")
-            .expect("a function made by a descriptor");
+        let made = optional.new_function_with_options("optional_constant", &[], 0, Some("o"));
+        let named = made.expect("a function made by a descriptor");
         assert_eq!(named.name(), "o");
         assert!(state(&named).max_total_threads_per_threadgroup() > 0);
 
@@ -991,10 +1000,10 @@ mod tests {
             data_type: 7,
             ..five
         };
-        let made = optional.new_function_with_constants(on, "optional_constant", &[unknown]);
-        assert!(made.expect("never a raise").is_none());
-        let made = optional.new_function_with_options(on, "optional_constant", &[], 0x100, None);
-        assert!(made.expect("never a raise").is_none());
+        let made = optional.new_function_with_constants("optional_constant", &[unknown]);
+        assert!(made.is_none());
+        let made = optional.new_function_with_options("optional_constant", &[], 0x100, None);
+        assert!(made.is_none());
         assert_eq!(counted(metal), before + 2);
     }
 
@@ -1010,11 +1019,10 @@ mod tests {
     fn dispatch_variants_on_vulkan() {
         let platform = RtPlatform::new();
         let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
-        let on = OnFault::Return;
         let function = |metallib: &[u8], name: &str| {
-            let library = device.new_library(metallib).expect("never a raise");
+            let library = device.new_library(metallib);
             let library = library.expect("a metallib").expect("a library");
-            let made = library.new_function(on, name).expect("never a raise");
+            let made = library.new_function(name);
             made.expect("a function of the table")
         };
         let state = |f: &RtObj<RtFunction>| {
@@ -1100,11 +1108,10 @@ mod tests {
         let platform = RtPlatform::new();
         let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
         let counters = device.rt().counters();
-        let on = OnFault::Return;
         let function = |metallib: &[u8], name: &str| {
-            let library = device.new_library(metallib).expect("never a raise");
+            let library = device.new_library(metallib);
             let library = library.expect("a metallib").expect("a library");
-            let made = library.new_function(on, name).expect("never a raise");
+            let made = library.new_function(name);
             made.expect("a function of the table")
         };
         let state = |f: &RtObj<RtFunction>| {
@@ -1142,10 +1149,10 @@ mod tests {
         const ADD: &[u8] = include_bytes!("../../../../tests/shaders/compute_add.metallib");
         let platform = RtPlatform::new();
         let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
-        let library = device.new_library(ADD).expect("never a raise");
+        let library = device.new_library(ADD);
         let library = library.expect("a metallib").expect("a library");
-        let kernel = library.new_function(OnFault::Return, "add_one");
-        let kernel = kernel.expect("never a raise").expect("the kernel");
+        let kernel = library.new_function("add_one");
+        let kernel = kernel.expect("the kernel");
         let hash: String = (library.rt().content_hash().iter().take(8))
             .map(|b| format!("{b:02x}"))
             .collect();

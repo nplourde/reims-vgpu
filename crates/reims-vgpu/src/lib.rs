@@ -14,6 +14,8 @@
 // swapchains it retired, and the runtime's types under them) nests deeper than rustc's default
 // limit of 128 (E0275), as the C crate's does.
 #![recursion_limit = "256"]
+// Tests start threads of their own (`clippy.toml`).
+#![cfg_attr(test, allow(clippy::disallowed_types))]
 
 /// The unit tests' allocator, which counts a thread's allocations where a test asks.
 #[cfg(test)]
@@ -23,7 +25,6 @@ mod counted;
 static ALLOCATOR: counted::Counted = counted::Counted;
 
 mod cursor;
-mod device_writes;
 mod entry;
 mod error;
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -31,30 +32,33 @@ mod faults;
 mod graphics;
 mod memory;
 pub mod platform;
+mod polled;
 mod pool;
+mod refused;
 /// A unit test's rt devices, let go of as the test's thread ends.
 #[cfg(test)]
 mod rt_test_end;
+mod runs;
 pub mod singleton;
+mod snapshot_bytes;
 mod trail;
 mod video;
 mod window;
 
-pub use cursor::{
-    CursorGlyph, CursorGlyphAtFn, CursorGlyphFn, CursorMoveAtFn, CursorMoveFn, CursorShowAtFn,
-    CursorShowFn,
-};
+pub use cursor::{CursorGlyph, CursorGlyphFn, CursorMoveFn, CursorShowFn};
 pub use error::Error;
 pub use graphics::{
-    GraphicsCallbacks, GraphicsConfig, GraphicsDevice, GraphicsRaiseFn, GraphicsRouteDoorbellFn,
-    GraphicsRouteDoorbellPageFn, GraphicsVideo, GraphicsVideoSession, GuestArch, LET_GO_BOUND,
-    PlanePages, ScanoutWrittenFn, VideoDecode, VideoPlane, counts_rewrite_threads,
+    DisplayFrame, GraphicsCallbacks, GraphicsConfig, GraphicsDevice, GraphicsRaiseFn,
+    GraphicsRouteDoorbellFn, GraphicsVideo, GraphicsVideoSession, GuestArch, LET_GO_BOUND,
+    PlanePages, ScanoutWrittenFn, VideoDecode, VideoPlane,
 };
 pub use memory::{HostFile, MemoryFile, MemoryMap};
 pub use platform::ApiPlatform;
 pub use pool::{BLOCK_LEN, PIECE_ALIGN, PoolAddFn, PoolConfig, PoolRemoveFn, RELEASE_DELAY};
-pub use reims_vgpu_graphics::RawDoorbell;
+pub use refused::Refused;
+pub use reims_vgpu_graphics::{DoorbellAt, RawDoorbell};
 pub use reims_vgpu_vulkan::RtPlatform;
+pub use snapshot_bytes::{SnapshotRead, SnapshotWrite};
 
 /// The platform every handle is made on: `RtPlatform`, over metal2vulkan-runtime.
 pub type DefaultPlatform = RtPlatform;
@@ -63,6 +67,6 @@ pub type DefaultPlatform = RtPlatform;
 pub use reims_vgpu_window::geometry::{SHAPE_STEP_MAX, Shape, ShapeRefused};
 pub use reims_vgpu_window::{
     BUTTON_EXTRA, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, BUTTON_SIDE, CloseFn, KeyFn,
-    MomentumPhase, PointerFn, ScrollEvent, ScrollFn, ScrollPhase, WheelFn, WindowCallbacks,
+    MomentumPhase, PointerFn, ResumeFn, ScrollEvent, ScrollFn, ScrollPhase, WindowCallbacks,
     WindowConfig,
 };

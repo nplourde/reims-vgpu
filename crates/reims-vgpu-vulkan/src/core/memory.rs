@@ -2,8 +2,9 @@
 //!
 //! - [`descriptor`]: the host's ranges, in the order the host added them.
 //! - [`map`]: [`MemoryMap`](map::MemoryMap), the guest's physical ranges sorted at init, and the
-//!   mappings it makes (`mach_vm_remap` of each piece into a fresh or given region).
-//! - [`mapping`]: [`Mapping`](mapping::Mapping), a host range over guest memory, and its teardown.
+//!   mappings it makes (`mach_vm_remap` of each piece into a fresh region).
+//! - [`mapping`]: [`Mapping`](mapping::Mapping), a host range over guest memory, unmapped at its
+//!   last release.
 //!
 //! # Edges the host sees
 //!
@@ -15,9 +16,8 @@
 //!   checked against the previous range's end only.
 //! - **Lookups** (`map`): the first containing range decides and a straddle is refused, while a
 //!   range mapping splits across contiguous ranges. Guest physical 0 is refused even with
-//!   length 0. A failed protect deallocates and still returns the mapping; a length of 0 passes
-//!   the page assert.
-//! - **Mappings** (`mapping`): the last release runs the teardown.
+//!   length 0. A length of 0 passes the page assert.
+//! - **Mappings** (`mapping`): the last release unmaps the range.
 //!
 //! # Outcomes
 //!
@@ -35,12 +35,16 @@ use std::fmt;
 use crate::core::raise::DeathId;
 use crate::core::raise::death::{self, DeathSite};
 
-/// The granule a mapping's length is whole multiples of ([`map::MemoryMap::new_range_mapping`]):
-/// 16 KiB, 4 KiB in an x86-64 build.
-pub const PAGE_SIZE: u64 = if cfg!(target_arch = "x86_64") {
-    4096
-} else {
+/// The granule a mapping's length is whole multiples of ([`map::MemoryMap::new_range_mapping`]),
+/// the least page a host of the build's target has: 16 KiB on an arm64 Mac, 4 KiB on every other,
+/// an arm64 Linux host among them, whose kernel is built for pages of 4, 16 or 64 KiB
+/// ([`HostVm::page_size`] says which).
+///
+/// [`HostVm::page_size`]: crate::core::platform::os::vm::HostVm::page_size
+pub const PAGE_SIZE: u64 = if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
     16384
+} else {
+    4096
 };
 
 /// Where memory ends the process.

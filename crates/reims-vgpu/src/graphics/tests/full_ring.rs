@@ -318,11 +318,7 @@ fn a_reset_with_records_handed_over_posts_none_of_them() {
 /// as it takes it.
 fn vblanks_off() -> Vec<u8> {
     RgfxSetVblank {
-        header: RgfxMsgHeader {
-            r#type: RGFX_CMD_SET_VBLANK,
-            size: 0,
-            seqno: 0,
-        },
+        header: RgfxMsgHeader::of(RGFX_CMD_SET_VBLANK, 0, 0),
         display: 0,
         enabled: 0,
     }
@@ -345,9 +341,7 @@ fn send_with_room(guest: &mut Guest, device: &GraphicsDevice<FakePlatform>, comm
 
 /// How many full spells of the control completion ring this process told.
 fn control_ring_full_spells() -> u64 {
-    (reims_vgpu_vulkan::answer::degradation_counts().into_iter())
-        .find(|(code, _)| code == "control-ring-full")
-        .map_or(0, |(_, n)| n)
+    crate::platform::counted("control-ring-full")
 }
 
 /// A command buffer's completion handler that ends the drain of its context's close, run on the

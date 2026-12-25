@@ -5,8 +5,9 @@
 // signature, from which the device builds the reflection Metal answers for the function.
 //
 // A .metallib holds one LLVM bitcode module per function (its function list's OFFT tag places it
-// in the bitcode section, its MDSZ tag gives its size). The module lists its entry points in the
-// named metadata `air.kernel`, `air.vertex` and `air.fragment`: one node per entry point, of the
+// in the bitcode section, its MDSZ tag gives its size, or the LLVM wrapper does where that tag
+// is absent). The module lists its entry points in the named metadata
+// `air.kernel`, `air.vertex` and `air.fragment`: one node per entry point, of the
 // function, a node of its outputs and a node of its arguments, one node per argument. A binding
 // argument's node starts with its position and its kind (`air.buffer`, `air.indirect_buffer` for
 // an argument buffer, `air.texture`, `air.sampler`), then names its binding with
@@ -348,9 +349,9 @@ struct RgfxAirNode {
 	bool hasLocation = false, indexIsGlobal = false, countIsGlobal = false;
 	uint32_t index = 0, count = 0;
 	uint64_t indexGlobal = UINT64_MAX, countGlobal = UINT64_MAX;
-	// Those globals' names in the module (empty where it names none), which Metal's refusal of a
+	// `indexGlobal`'s name in the module (empty where it names none), which Metal's refusal of a
 	// location the values do not decide prints (RgfxInvalidLocationError).
-	std::string indexGlobalName, countGlobalName;
+	std::string indexGlobalName;
 	RgfxAirAccess access = RgfxAirAccess::Unknown;
 	bool hasAddressSpace = false, hasBufferSize = false, hasTypeSize = false, hasTypeAlign = false;
 	uint32_t addressSpace = 0, bufferSize = 0, typeSize = 0, typeAlign = 0;
@@ -358,12 +359,10 @@ struct RgfxAirNode {
 	bool unused = false;
 	std::shared_ptr<const std::vector<RgfxAirMember>> layout;
 	// `air.render_target` n, its kind: a fragment function's input of colour attachment n's value;
-	// `renderTargetIsGlobal` where function constants compute n, which the module's initialiser
-	// stores in the global `renderTargetGlobal`, `renderTarget` then 0. `air.raster_order_group`:
-	// the input's raster order group, or a texture's.
+	// `renderTargetIsGlobal` where function constants compute n, `renderTarget` then 0.
+	// `air.raster_order_group`: the input's raster order group, or a texture's.
 	bool hasRenderTarget = false, renderTargetIsGlobal = false, hasRasterOrderGroup = false;
 	uint32_t renderTarget = 0, rasterOrderGroup = 0;
-	uint64_t renderTargetGlobal = UINT64_MAX;
 	// `air.imageblock`: its layout's name (`explicit`, `implicit`); `air.imageblock_data_size`: its
 	// data's size in bytes; `air.imageblock_master`: the master struct imageblock data views.
 	std::string imageblockLayout;
@@ -436,16 +435,13 @@ bool rgfxReadAirEntries(const uint8_t *bitcode, size_t size, RgfxAirEntries &out
 
 // What the three readers above answer for one module, from one read of its bitstream: each
 // `...Read` and its value are what that reader returns and puts in `out` for the same bytes. The
-// entry points' are there only where the read asked for them (`withEntries`).
+// entry points' are there only where the read asked for them (rgfxReadAirModule's `entries`).
 struct RgfxAirModule {
 	bool functionsRead = false;
 	std::vector<RgfxAirFunction> functions; // rgfxReadAirFunctions
 	bool visibleRead = false;
 	std::vector<RgfxAirVisible> visible; // rgfxReadAirVisible
-	// Whether the read took the entry points (rgfxReadAirModule's `entries`); where it did not,
-	// `entriesRead` is false and `entries` empty, whatever the module holds.
-	bool withEntries = false;
-	bool entriesRead = false;
+	bool entriesRead = false; // false, and `entries` empty, where the read did not take them
 	RgfxAirEntries entries; // rgfxReadAirEntries
 };
 
@@ -588,31 +584,26 @@ uint64_t rgfxAirBodiesFollowed();
 // universal one with no such slice, are left as they are.
 void rgfxMetallibAirSlice(const uint8_t *&bytes, size_t &size);
 
-// The bitcode of the function `name` in the .metallib at `lib` (one slice, as
-// rgfxMetallibAirSlice gives): false where the bytes are no .metallib, or it has no such function
-// or no bitcode for it.
-bool rgfxMetallibBitcode(const uint8_t *lib, size_t size, const std::string &name,
-                         const uint8_t **bitcode, size_t *bitcodeSize);
-
-// rgfxMetallibBitcode's answers for a .metallib, by function name, from one walk of its function
-// list: a lookup hashes the name where rgfxMetallibBitcode walks the list to it. The list's first
-// function of a name answers for it, and a function past the first one whose group does not read
-// answers nothing, as there.
+// The bitcode of each function of a .metallib, by name, from one walk of its function list. The
+// list's first function of a name answers for it, and a function past the first one whose group
+// does not read answers nothing.
 class RgfxMetallibBitcodeIndex {
 public:
 	// Walks the function list of the `size` bytes at `lib` (one slice, as rgfxMetallibAirSlice
 	// gives).
 	RgfxMetallibBitcodeIndex(const uint8_t *lib, size_t size);
 
-	// rgfxMetallibBitcode(bytes, size, name, ...), for `bytes` whose function list is the one the
-	// index walked: the same bytes, or bytes of the same content key (RgfxLibraryKey.hpp), whose
-	// function list and header are those bytes'. Bytes of another length or header are walked.
+	// The bitcode of the function `name` in `bytes`, whose function list is the one the index
+	// walked: the same bytes, or bytes of the same content key (RgfxLibraryKey.hpp), whose
+	// function list and header are those bytes'. Bytes of another length or header have an index
+	// made of their own. False where the bytes are no .metallib, or it has no such function or no
+	// bitcode for it.
 	bool find(const uint8_t *bytes, size_t size, const std::string &name, const uint8_t **bitcode,
 	          size_t *bitcodeSize) const;
 
 private:
 	struct Range {
-		bool valid;
+		bool valid, fromWrapper;
 		uint64_t offset, size;
 	};
 	bool read_ = false; // the header read: the section lies inside the bytes
@@ -620,6 +611,13 @@ private:
 	uint64_t list_ = 0, section_ = 0, sectionSize_ = 0;
 	std::unordered_map<std::string, Range> byName_;
 };
+
+// One function's bitcode, by an index made for it alone (the tests and tools).
+inline bool rgfxMetallibBitcode(const uint8_t *lib, size_t size, const std::string &name,
+                                const uint8_t **bitcode, size_t *bitcodeSize)
+{
+	return RgfxMetallibBitcodeIndex(lib, size).find(lib, size, name, bitcode, bitcodeSize);
+}
 
 // What `fn` does with the textures bound at `index` of its stage: true where an argument there
 // may write them (write or read_write), false where its arguments there only read or sample them

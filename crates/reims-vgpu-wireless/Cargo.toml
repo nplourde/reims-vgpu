@@ -1,6 +1,6 @@
 [package]
 name = "reims-vgpu-wireless"
-description = "The Wi-Fi chip model for a VM's own Wi-Fi driver, which binds it but does not yet start it (its registers, its memory, the firmware download and the firmware side of its message rings), and the Bluetooth controller model its own Bluetooth stack drives over a serial port"
+description = "The host side of the guest's Wi-Fi and Bluetooth: the station behind the reims-wlan device, whose guest driver is this repository's, and the controller of the USB Bluetooth adapter the guest's own Bluetooth stack drives"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,7 +11,28 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-# The chip's state behind the device's one lock.
+# The radio's end of AWDL, which the guest's Wi-Fi device has a side for.
+reims-vgpu-awdl.workspace = true
+# Each device's state behind its one lock.
 parking_lot.workspace = true
-# The chip's lines: the download's sizes, firmware up, and the requests by name and count.
+# The devices' lines: the Bluetooth commands by opcode and count, and what the station met.
 log.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+# poll(2), on a link to the host's Bluetooth sharing service (`bluetooth::device`), and on Linux the
+# user's name, which the host's NetworkManager knows a profile's owner by
+# (`station::network_manager`).
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# The types and constants of Windows' Native Wifi API; its DLL is loaded as a radio starts
+# (`station::native_wifi`).
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_WiFi",
+] }
+
+[target.'cfg(unix)'.dev-dependencies]
+# The made-up air, which two guests' sides meet over in the tests.
+reims-vgpu-awdl = { workspace = true, features = ["testkit"] }

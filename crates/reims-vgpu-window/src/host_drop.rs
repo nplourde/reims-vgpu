@@ -20,7 +20,7 @@ use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::time::Duration;
 
 use reims_vgpu_vulkan::core::platform::os::{Clock as _, MonoTime};
-use reims_vgpu_vulkan::core::rt::spawn_named;
+use reims_vgpu_vulkan::core::work::spawn_named;
 use reims_vgpu_vulkan::os::{OsClock, OsThreads};
 
 use crate::env::HostDropToken;
@@ -405,13 +405,12 @@ pub(crate) fn post(url: HostDropUrl, token: Option<HostDropToken>, payload: Drop
             &OsThreads::new(),
             "reims-vgpu.host-drop",
             STACK,
-            Box::new(()),
             move || {
                 for post in posts {
                     let token = post.token.as_ref().map(HostDropToken::as_str);
                     if let Err(error) = send(&post.url, token, &post.payload) {
                         log::warn!(
-                            target: "reims_vgpu_window", kind:% = "host-drop";
+                            kind:% = "host-drop";
                             "host-drop to 127.0.0.1:{} failed: {error}",
                             post.url.port
                         );
@@ -427,7 +426,7 @@ pub(crate) fn post(url: HostDropUrl, token: Option<HostDropToken>, payload: Drop
         payload,
     }) {
         log::warn!(
-            target: "reims_vgpu_window", kind:% = "host-drop queue full";
+            kind:% = "host-drop queue full";
             "host-drop: {QUEUE} posts already wait, so a drop was not posted ({dropped} so far)"
         );
     }
@@ -776,7 +775,6 @@ mod tests {
             &OsThreads::new(),
             "reims-vgpu.host-drop-test",
             1024 * 1024,
-            Box::new(()),
             move || {
                 let Ok((mut stream, _)) = listener.accept() else {
                     return;

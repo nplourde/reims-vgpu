@@ -9,11 +9,16 @@ use std::sync::mpsc;
 
 use super::*;
 use crate::codec::encode::FrameType;
+use crate::core::fourcc::FourCc;
 use crate::core::runtime::StdRuntime;
 use crate::core::sync::Mutex;
 use crate::paravirt::image_description::tests::hand_written;
 use crate::paravirt::message::{MessageHeader, read_header};
-use crate::paravirt::{Answer, Host};
+use crate::paravirt::{Answer, Host, MESSAGE_UNREAD, plist};
+
+/// How long a test waits for what the host is to do: a guard against a hang alone, which a machine
+/// busy with a whole check does not reach.
+const NO_HANG: Duration = Duration::from_secs(60);
 
 /// An `avcC` header of High profile, level 1.1, 4-byte lengths, and no parameter sets.
 const RECORD: [u8; 7] = [1, 0x64, 0, 0x0b, 0xff, 0xe0, 0];
@@ -52,6 +57,28 @@ impl LentSurface for Surface {
     }
 }
 
+/// A lent surface that notes, as the host lets go of it, how many encoders were dropped by then.
+#[derive(Debug)]
+struct Watching {
+    id: u64,
+    dropped: Arc<AtomicUsize>,
+    seen: Arc<Mutex<Vec<usize>>>,
+}
+
+impl LentSurface for Watching {
+    fn id(&self) -> u64 {
+        self.id
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn letting_go(&self) {
+        self.seen.lock().push(self.dropped.load(Ordering::SeqCst));
+    }
+}
+
 /// How the fake encoder answers.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -66,6 +93,8 @@ enum Mode {
 enum Step {
     /// A sample of the frame.
     Sample,
+    /// A sample of the frame that no other predicts from.
+    Disposable,
     /// The frame dropped: a sample of no bytes.
     Dropped,
     /// The frame failed with the status.
@@ -78,6 +107,23 @@ enum Step {
 
 /// What the fake backend's encoders answer their next encodes, in order, before their mode.
 type Script = Arc<Mutex<std::collections::VecDeque<Step>>>;
+
+/// What the fake encoder holds comes out as, in order, once it is asked what came out, and what
+/// it rings then.
+#[derive(Clone, Default)]
+struct Coming {
+    steps: Script,
+    ready: Arc<Mutex<Option<Ready>>>,
+}
+
+impl Coming {
+    /// The oldest frames held come out as `steps`, one each, by themselves.
+    fn come(&self, steps: impl IntoIterator<Item = Step>) {
+        self.steps.lock().extend(steps);
+        let ready = self.ready.lock().clone();
+        ready.expect("the encoder was told what to ring").ring();
+    }
+}
 
 /// What the fake backend was given.
 #[derive(Default)]
@@ -100,6 +146,7 @@ struct FakeBackend {
     dropped: Arc<AtomicUsize>,
     /// What its encoders answer their next encodes.
     script: Script,
+    coming: Coming,
 }
 
 /// Where a fake encoder holds each encode before it reads its source ([`FakeEncoder::hold`]): it
@@ -141,6 +188,7 @@ struct FakeEncoder {
     gate: Option<Gate>,
     dropped: Arc<AtomicUsize>,
     script: Script,
+    coming: Coming,
 }
 
 impl Drop for FakeEncoder {
@@ -161,6 +209,7 @@ impl EncoderBackend for FakeBackend {
             gate: self.gate.clone(),
             dropped: Arc::clone(&self.dropped),
             script: Arc::clone(&self.script),
+            coming: self.coming.clone(),
         }))
     }
 }
@@ -205,6 +254,13 @@ impl BackendEncoder for FakeEncoder {
         let step = self.script.lock().pop_front();
         match step {
             Some(Step::Sample) => return Ok(vec![self.sample(frame, 0)]),
+            Some(Step::Disposable) => {
+                let mut disposable = self.sample(frame, 0);
+                if let Ok(sample) = &mut disposable {
+                    sample.is_depended_on = false;
+                }
+                return Ok(vec![disposable]);
+            }
             Some(Step::Dropped) => {
                 let mut dropped = self.sample(frame, 0);
                 if let Ok(sample) = &mut dropped {
@@ -232,6 +288,26 @@ impl BackendEncoder for FakeEncoder {
                 Ok(Vec::new())
             }
         }
+    }
+
+    fn rings(&mut self, ready: Ready) {
+        *self.coming.ready.lock() = Some(ready);
+    }
+
+    fn come_out(&mut self) -> Vec<Coded<OsStatus>> {
+        let steps: Vec<Step> = self.coming.steps.lock().drain(..).collect();
+        (steps.into_iter())
+            .map(|step| {
+                let frame = self.held.remove(0);
+                match step {
+                    Step::Failed(status) => Err(FailedSample {
+                        id: frame.id,
+                        error: Some(status),
+                    }),
+                    _ => self.sample(&frame, 0),
+                }
+            })
+            .collect()
     }
 
     fn flush(&mut self) -> Result<Vec<Coded<OsStatus>>, OsStatus> {
@@ -279,6 +355,8 @@ struct Guest {
     counted: Counted,
     /// What the backend's encoders answer their next encodes.
     script: Script,
+    /// What the frames the backend's encoder holds come out as by themselves.
+    coming: Coming,
 }
 
 impl Guest {
@@ -318,6 +396,7 @@ impl Guest {
         let calls = Recorded::default();
         let dropped = Arc::<AtomicUsize>::default();
         let script = Script::default();
+        let coming = Coming::default();
         let backend = Arc::new(FakeBackend {
             calls: Arc::clone(&calls),
             mode,
@@ -325,6 +404,7 @@ impl Guest {
             gate,
             dropped: Arc::clone(&dropped),
             script: Arc::clone(&script),
+            coming: coming.clone(),
         });
         let (sender, sent) = mpsc::channel();
         let counted = Counted::default();
@@ -338,6 +418,7 @@ impl Guest {
             codec,
             counted,
             script,
+            coming,
         };
         assert_eq!(guest.create(Some(listed)), 0, "the create is taken");
         guest
@@ -388,7 +469,7 @@ impl Guest {
 
     fn next(&self) -> Vec<u8> {
         self.sent
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(NO_HANG)
             .expect("a message from the host")
     }
 
@@ -564,13 +645,14 @@ fn a_sessions_frames_are_counted_by_what_they_came_to() {
         .properties_refused
         .note(status::PROPERTY_NOT_SUPPORTED);
     counts.unread = 2;
+    counts.too_long = 1;
     counts.encodes.note(Duration::from_millis(4));
     let line = counts.line(Codec::Hevc).expect("its end line");
     assert!(
         line.ends_with(
-            "1 emits the guest did not answer; its start refused (-19354); 1 property sets \
-             refused (-12900); 2 messages it could not read; 4.000 ms each in the encoder, 4.000 \
-             ms at most"
+            "1 emits the guest did not answer; 1 too long for the guest; its start refused \
+             (-19354); 1 property sets refused (-12900); 2 messages it could not read; 4.000 ms \
+             each in the encoder, 4.000 ms at most"
         ),
         "{line}"
     );
@@ -646,7 +728,7 @@ fn a_session_s_end_line_counts_each_frame_as_the_guest_was_told() {
     );
 
     guest.host.end_sessions();
-    assert_eq!(guest.host.sessions_left(Duration::from_secs(5)), 0);
+    assert_eq!(guest.host.sessions_left(NO_HANG), 0);
     let line = shared.end_line().expect("its end line");
     let says = "hardware video: a VideoToolbox encoder session of H.264 ended after 6 frames: 1 \
                 emitted with a sample; 1 dropped by the encoder; 1 failed by the encoder \
@@ -803,10 +885,10 @@ fn a_frame_is_encoded_from_its_surface_and_emitted_with_the_streams_description(
     );
     assert_eq!(
         sample.sample_attachments,
-        Some(vec![SerializedValue::Dictionary(vec![
-            ("DependsOnOthers".to_owned(), yes_no(false)),
-            ("EarlierDisplayTimesAllowed".to_owned(), yes_no(false)),
-        ])])
+        Some(vec![SerializedValue::Dictionary(vec![(
+            "DependsOnOthers".to_owned(),
+            yes_no(false)
+        ),])])
     );
     let (_, reply) = guest.next_of(b"efrm");
     assert_eq!(status_of(&reply), Some(0));
@@ -830,6 +912,49 @@ fn a_frame_is_encoded_from_its_surface_and_emitted_with_the_streams_description(
     );
 }
 
+/// The pixel aspect ratio the guest set is the encoder's and the samples' description's; the
+/// description says square pixels where it set none.
+#[test]
+fn a_pixel_aspect_ratio_set_reaches_the_encoder_and_the_description() {
+    let spacings = |horizontal, vertical| {
+        [
+            ("HorizontalSpacing", Value::Integer(horizontal)),
+            ("VerticalSpacing", Value::Integer(vertical)),
+        ]
+    };
+    for (set, encoded, described) in [
+        (Some(spacings(8, 6)), Some((4, 3)), spacings(4, 3)),
+        (None, None, spacings(1, 1)),
+    ] {
+        let guest = Guest::new(Mode::AtOnce(0), Ok(()));
+        let sent = encoded.map(|_| Value::dictionary(described.clone()));
+        if let Some(set) = set {
+            let (key, value) = (Value::string("PixelAspectRatio"), Value::dictionary(set));
+            guest.request(b"eset", 3, Vec::new(), |m| {
+                m.property_list(names::PROPERTY_KEY, Some(&key));
+                m.property_list(names::PROPERTY_VALUE, Some(&value));
+            });
+            assert_eq!(status_of(&guest.next_of(b"eset").1), Some(0));
+        }
+        guest.started(64, 48);
+        guest.frame(0, 7, None);
+        assert_eq!(guest.describe().get("CVPixelAspectRatio"), sent.as_ref());
+        let opened = guest.calls.lock().opened[0].settings.sample_aspect_ratio;
+        assert_eq!(opened, encoded);
+        let description = (guest.emitted().1)
+            .and_then(|sample| sample.format_description)
+            .and_then(|description| description.extensions)
+            .expect("the first sample's description");
+        let ratio = (description.into_iter())
+            .find(|(key, _)| key == "CVPixelAspectRatio")
+            .map(|(_, value)| value);
+        let described = described
+            .map(|(key, value)| (key.to_owned(), SerializedValue::PropertyList(value)))
+            .to_vec();
+        assert_eq!(ratio, Some(SerializedValue::Dictionary(described)));
+    }
+}
+
 #[test]
 fn later_samples_carry_no_description_and_are_marked_not_sync() {
     let guest = Guest::new(Mode::AtOnce(0), Ok(()));
@@ -848,11 +973,34 @@ fn later_samples_carry_no_description_and_are_marked_not_sync() {
         Some(vec![SerializedValue::Dictionary(vec![
             ("NotSync".to_owned(), yes_no(true)),
             ("DependsOnOthers".to_owned(), yes_no(true)),
-            ("EarlierDisplayTimesAllowed".to_owned(), yes_no(false)),
         ])])
     );
     guest.next_of(b"efrm");
     assert_eq!(guest.next_release(), vec![8]);
+}
+
+/// A picture no other predicts from is said so, as a Mac's encoder says it, so that a player or
+/// an editor may drop it; one that others may predict from says nothing.
+#[test]
+fn a_sample_no_other_depends_on_is_marked_so() {
+    let guest = Guest::new(Mode::AtOnce(0), Ok(()));
+    guest.started(64, 48);
+    guest.frame(0, 7, None);
+    guest.describe();
+    guest.emitted();
+    guest.next_of(b"efrm");
+    assert_eq!(guest.next_release(), [7]);
+    guest.script.lock().extend([Step::Disposable]);
+    guest.frame(1, 8, None);
+    let (_, sample) = guest.emitted();
+    assert_eq!(
+        sample.unwrap().sample_attachments,
+        Some(vec![SerializedValue::Dictionary(vec![
+            ("NotSync".to_owned(), yes_no(true)),
+            ("DependsOnOthers".to_owned(), yes_no(true)),
+            ("IsDependedOnByOthers".to_owned(), yes_no(false)),
+        ])])
+    );
 }
 
 #[test]
@@ -867,6 +1015,55 @@ fn a_long_sample_goes_in_fragments_that_read_back_whole() {
     assert_eq!(&data[..6], &SLICE);
     guest.next_of(b"efrm");
     assert_eq!(guest.next_release(), vec![7]);
+}
+
+/// The guest's kext keeps every fragment of the longest sample sent, and 200 messages beside it,
+/// where the app has read none: past what it keeps it drops them, and the sample would reach the
+/// app with a hole.
+#[test]
+fn the_guests_kext_keeps_every_fragment_of_the_longest_sample() {
+    let routes = include_str!("../../../../../guest/kext/src/RgfxVtRoutes.hpp");
+    let kept: usize = (routes.split_once("constexpr uint32_t kRgfxVtPendingMax = "))
+        .and_then(|(_, rest)| rest.split_once(';'))
+        .and_then(|(number, _)| number.parse().ok())
+        .expect("the kext's constant");
+    let mut writer = MessageWriter::new(
+        names::EMIT_ENCODED_FRAME,
+        MessageFlags::HOST_EXPECTS_REPLY,
+        Some(GuestUuid([0; 16])),
+        1,
+    );
+    let sample = [0; HOST_MESSAGE_MAX];
+    let rest = writer.sample_buffer_with_limit(names::SAMPLE_BUFFER, HOST_MESSAGE_MAX, &sample);
+    let fragments = ENCODED_FRAME_MAX.div_ceil(sample.len() - rest.len());
+    // The first carries the frame's number and status too, so one more.
+    assert!(
+        fragments + 1 + 200 <= kept,
+        "{fragments} fragments, {kept} kept"
+    );
+}
+
+/// A sample past what the guest's kext keeps is not sent: its frame is emitted with
+/// `kVTVideoEncoderMalfunctionErr`, which the app is told, and no sample. The next frame's goes,
+/// with the stream's format description, which the first did not deliver.
+#[test]
+fn a_sample_too_long_for_the_guest_is_emitted_as_an_error() {
+    let guest = Guest::new(Mode::AtOnce(ENCODED_FRAME_MAX), Ok(()));
+    guest.started(64, 48);
+    guest.frame(0, 7, None);
+    guest.describe();
+    let (emitted, sample) = guest.emitted();
+    assert_eq!(status_of(&emitted), Some(status::VIDEO_ENCODER_MALFUNCTION));
+    assert_eq!(sample, None);
+    guest.next_of(b"efrm");
+    assert_eq!(guest.next_release(), [7]);
+    guest.script.lock().extend([Step::Sample]);
+    guest.frame(1, 8, None);
+    let (emitted, sample) = guest.emitted();
+    assert_eq!(status_of(&emitted), Some(0));
+    let sample = sample.expect("a sample");
+    assert_eq!(sample.data.as_deref(), Some(&SLICE[..]));
+    assert!(sample.format_description.is_some());
 }
 
 #[test]
@@ -903,6 +1100,76 @@ fn frames_the_encoder_holds_are_emitted_at_complete_and_a_lost_one_with_an_error
     assert_eq!(status_of(&reply), Some(0));
 }
 
+/// Frames an encoder has under way as their `efrm`s are answered come out by themselves, with no
+/// further message of the guest's: each emitted in the encoder's order with its own result, an
+/// error on the second its status and no sample while the frames beside it have theirs, and each
+/// frame's surface goes back as it is emitted, not before.
+#[test]
+fn three_frames_under_way_come_out_in_order_each_with_its_own_result() {
+    let guest = Guest::new(Mode::Hold, Ok(()));
+    guest.started(64, 48);
+    for frame in 0..3 {
+        guest.frame(frame, 10 + frame as u64, None);
+        let (_, reply) = guest.next_of(b"efrm");
+        assert_eq!(status_of(&reply), Some(0));
+    }
+    assert!(guest.quiet(), "nothing out, so nothing goes back");
+
+    let failed = status::VIDEO_ENCODER_MALFUNCTION;
+    guest
+        .coming
+        .come([Step::Sample, Step::Failed(failed), Step::Sample]);
+    guest.describe();
+    for (frame, status) in [(0, 0), (1, failed), (2, 0)] {
+        let (emitted, sample) = guest.emitted();
+        let message = Message::parse(&emitted).unwrap();
+        assert_eq!(message.s64(names::FRAME).unwrap(), Some(frame));
+        assert_eq!(status_of(&emitted), Some(status), "frame {frame}'s own");
+        assert_eq!(sample.is_some(), status == 0, "frame {frame}'s sample");
+        assert_eq!(guest.next_release(), vec![10 + frame as u64]);
+    }
+
+    guest.request(b"ecfr", 9, Vec::new(), |m| {
+        m.time(names::PRESENTATION_TIME, MediaTime::INVALID);
+    });
+    let (_, reply) = guest.next_of(b"ecfr");
+    assert_eq!(status_of(&reply), Some(0), "none was left to complete");
+    assert!(guest.quiet());
+}
+
+/// A session invalidated with frames under way drops its encoder, then gives their surfaces back
+/// in one `rels`, then answers; and what still rings for the encoder gone, the session's own
+/// thread or another's, reaches nobody, the session closed or not.
+#[test]
+fn an_invalidate_with_frames_under_way_ends_the_encoder_before_their_surfaces_go() {
+    let guest = Guest::new(Mode::Hold, Ok(()));
+    guest.started(64, 48);
+    let seen = Arc::<Mutex<Vec<usize>>>::default();
+    for frame in 0..3 {
+        let surface = Watching {
+            id: 20 + frame as u64,
+            dropped: Arc::clone(&guest.dropped),
+            seen: Arc::clone(&seen),
+        };
+        guest.request(b"efrm", 100, vec![Arc::new(surface)], |m| {
+            m.s64(names::FRAME, frame);
+            m.time(names::PRESENTATION_TIME, time(frame, 30));
+        });
+        guest.next_of(b"efrm");
+    }
+    guest.request(b"einv", 9, Vec::new(), |_| {});
+    assert_eq!(guest.next_release(), vec![20, 21, 22]);
+    assert_eq!(*seen.lock(), [1, 1, 1], "each let go of past the encoder");
+    let (_, reply) = guest.next_of(b"einv");
+    assert_eq!(status_of(&reply), Some(0));
+
+    guest.coming.come([Step::Sample]);
+    assert!(guest.quiet(), "a ring for no encoder");
+    guest.request(b"-uui", 10, Vec::new(), |_| {});
+    guest.coming.come([Step::Sample]);
+    assert!(guest.quiet(), "a ring for no session");
+}
+
 #[test]
 fn a_frame_before_the_start_is_an_invalid_session_and_its_surface_goes() {
     let guest = Guest::new(Mode::AtOnce(0), Ok(()));
@@ -927,6 +1194,24 @@ fn an_invalidate_lets_go_of_the_frames_the_encoder_holds() {
     assert_eq!(status_of(&reply), Some(0));
 }
 
+/// The surfaces of the frames an encoder holds go back though the guest closes the session
+/// (`-uui`, which the kext sends for a client that died), in one `rels`, and nothing else of the
+/// session reaches the guest: the kext holds a lend until its `rels`, whatever became of the
+/// client.
+#[test]
+fn a_session_the_guest_closes_gives_back_the_frames_the_encoder_holds() {
+    let guest = Guest::new(Mode::Hold, Ok(()));
+    guest.started(64, 48);
+    for frame in 0..2 {
+        guest.frame(frame, 20 + frame as u64, None);
+        guest.next_of(b"efrm");
+    }
+    let answer = guest.request(b"-uui", 9, Vec::new(), |_| {});
+    assert_eq!(answer.status, 0, "the close is taken");
+    assert_eq!(guest.next_release(), [20, 21]);
+    assert!(guest.quiet(), "nothing else of the closed session");
+}
+
 /// The device's reset ends a session whose frame is encoding ([`Host::end_sessions`]): the
 /// reset's wait ([`Host::sessions_left`]) does not end while that encode may still read the
 /// guest's surface, and ends once it has. Past the wait nothing of the session reads the guest's
@@ -938,7 +1223,7 @@ fn a_reset_waits_for_the_read_in_hand_and_no_session_reads_past_it() {
     guest.started(64, 48);
     guest.frame(0, 30, None);
     held.entered
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(NO_HANG)
         .expect("the first frame's encode holds");
     guest.frame(1, 31, None);
 
@@ -953,7 +1238,7 @@ fn a_reset_waits_for_the_read_in_hand_and_no_session_reads_past_it() {
     for _ in 0..2 {
         held.release.send(()).unwrap();
     }
-    assert_eq!(guest.host.sessions_left(Duration::from_secs(5)), 0);
+    assert_eq!(guest.host.sessions_left(NO_HANG), 0);
     assert_eq!(
         guest.read(),
         [30],

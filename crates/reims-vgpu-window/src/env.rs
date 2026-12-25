@@ -10,25 +10,24 @@
 //!   as `60` or `59.94`: each window's display offers every size at that one rate alone, at most
 //!   its screen's (reims-vgpu-graphics' `Screen::fixed_rate`), titled or borderless. Default: the
 //!   screen's rates.
-//! - `REIMS_VGPU_WINDOW_IMPL`: on macOS, `sdl`, in any case, opens SDL3's window (`sdl`) in
-//!   place of AppKit's, in a build with the `macos-sdl` feature, on by default (one without it
-//!   logs that, and opens AppKit's). Default: AppKit's. Linux has SDL3's alone, and reads no
-//!   value.
 //! - `REIMS_VGPU_WINDOW_HOST_DROP_URL`: `http://127.0.0.1:<port>/<path>` and nothing else (the
 //!   literal loopback address, a port in 1..=65535): files dropped on a guest window are posted
 //!   there (`crate::host_drop`). Any other value leaves host-drop off, logged once without the
 //!   value. Default: off.
 //! - `REIMS_VGPU_WINDOW_HOST_DROP_TOKEN`: the bearer token such a post carries; empty is none.
 //!   Default: none.
+//! - `REIMS_VGPU_WINDOW_DRAG_OUT_DIR`: the full path of a directory: on a Windows host, files a
+//!   launcher stages there for a drag that leaves the guest go out as the host's own drag
+//!   (`crate::drag_out`). A path that is not absolute leaves it off, and so does a host other
+//!   than Windows, each logged once. Default: off.
 
+use std::path::PathBuf;
 use std::sync::OnceLock;
 
 /// The borderless switch's variable.
 pub const BORDERLESS_VAR: &str = "REIMS_VGPU_WINDOW_BORDERLESS";
 /// The screen list's variable.
 pub const SCREENS_VAR: &str = "REIMS_VGPU_WINDOW_SCREENS";
-/// The window implementation's variable (macOS).
-pub const IMPL_VAR: &str = "REIMS_VGPU_WINDOW_IMPL";
 /// The set refresh rate's variable.
 pub const REFRESH_RATE_VAR: &str = "REIMS_VGPU_WINDOW_REFRESH_RATE";
 /// The highest refresh rate the variable takes, in hertz.
@@ -37,15 +36,16 @@ pub const REFRESH_RATE_MAX_HZ: f64 = 1000.0;
 pub const HOST_DROP_URL_VAR: &str = "REIMS_VGPU_WINDOW_HOST_DROP_URL";
 /// The host-drop post's bearer token's variable.
 pub const HOST_DROP_TOKEN_VAR: &str = "REIMS_VGPU_WINDOW_HOST_DROP_TOKEN";
+/// The drag-out exchange's variable.
+pub const DRAG_OUT_DIR_VAR: &str = "REIMS_VGPU_WINDOW_DRAG_OUT_DIR";
+
 /// What the variables say.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Settings {
     /// Borderless windows that fill their screens.
     pub borderless: bool,
     /// The host screen of each display, by port; empty when unset.
     pub screens: Vec<usize>,
-    /// Which window a display opens on macOS.
-    pub window_impl: WindowImpl,
     /// The one refresh rate each display offers, in thousandths of a hertz; `None` when unset.
     pub refresh_mhz: Option<u32>,
     /// Where files dropped on a guest window are posted, the loopback URL of
@@ -55,6 +55,9 @@ pub struct Settings {
     /// The bearer token such a post carries (`REIMS_VGPU_WINDOW_HOST_DROP_TOKEN`); `None` when
     /// unset or empty. Its `Debug` writes nothing ([`HostDropToken`]).
     pub host_drop_token: Option<HostDropToken>,
+    /// Where a launcher stages files dragged out of the guest, `REIMS_VGPU_WINDOW_DRAG_OUT_DIR`;
+    /// `None` when unset, empty or not absolute, and on a host other than Windows.
+    pub drag_out_dir: Option<PathBuf>,
 }
 
 /// A host-drop post's bearer token ([`HOST_DROP_TOKEN_VAR`]). Its `Debug` writes nothing, so no
@@ -73,38 +76,6 @@ impl std::fmt::Debug for HostDropToken {
     /// Nothing: the token is never written by a `{:?}`.
     fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         Ok(())
-    }
-}
-
-impl Default for Settings {
-    fn default() -> Settings {
-        Settings {
-            borderless: false,
-            screens: Vec::new(),
-            window_impl: WindowImpl::AppKit,
-            refresh_mhz: None,
-            host_drop_url: None,
-            host_drop_token: None,
-        }
-    }
-}
-
-/// Which window a display opens on macOS (`REIMS_VGPU_WINDOW_IMPL`). Linux has SDL3's alone.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum WindowImpl {
-    /// AppKit's window, view and events (`shell`, `view`).
-    #[default]
-    AppKit,
-    /// SDL3's window, over Cocoa, with the macOS extensions (`sdl`).
-    Sdl,
-}
-
-/// The window implementation a value names: SDL3's for `sdl`, in any case and spaces aside, else
-/// AppKit's.
-pub fn parse_impl(value: Option<&str>) -> WindowImpl {
-    match value {
-        Some(value) if value.trim().eq_ignore_ascii_case("sdl") => WindowImpl::Sdl,
-        _ => WindowImpl::AppKit,
     }
 }
 
@@ -154,6 +125,13 @@ fn host_drop_token(value: Option<&str>) -> Option<HostDropToken> {
     }
 }
 
+/// The drag-out exchange's directory a value names: `None` where unset, empty or not an absolute
+/// path, and where the host's window has no drag of its own to give the files to (`supported`).
+fn drag_out_dir(value: Option<&str>, supported: bool) -> Option<PathBuf> {
+    let dir = PathBuf::from(value?);
+    (supported && dir.is_absolute()).then_some(dir)
+}
+
 /// Whether a switch's value turns it on.
 fn parse_switch(value: &str) -> bool {
     let value = value.trim();
@@ -182,12 +160,18 @@ pub fn settings() -> &'static Settings {
         // Read once, here: an unusable endpoint is logged once, and neither value is logged.
         if drop_url.as_deref().is_some_and(|v| !v.trim().is_empty()) && host_drop_url.is_none() {
             log::warn!(
-                target: "reims_vgpu_window",
                 "{HOST_DROP_URL_VAR} is not http://127.0.0.1:<port>/<path>: host-drop stays off"
             );
         }
+        let drag_out = var(DRAG_OUT_DIR_VAR).filter(|value| !value.is_empty());
+        let drag_out_dir = drag_out_dir(drag_out.as_deref(), cfg!(target_os = "windows"));
+        if drag_out.is_some() && drag_out_dir.is_none() {
+            log::warn!(
+                "{DRAG_OUT_DIR_VAR} is not a full path on a Windows host: no file is dragged out of a window"
+            );
+        }
         Settings {
-            window_impl: parse_impl(var(IMPL_VAR).as_deref()),
+            drag_out_dir,
             refresh_mhz: parse_refresh_rate(var(REFRESH_RATE_VAR).as_deref()),
             host_drop_token: host_drop_token(drop_token.as_deref()),
             host_drop_url,
@@ -250,18 +234,6 @@ mod tests {
         }
     }
 
-    /// The window is AppKit's unless the variable names SDL3's
-    #[test]
-    fn the_window_is_appkits_unless_sdl_is_named() {
-        for sdl in ["sdl", "SDL", " Sdl "] {
-            assert_eq!(parse_impl(Some(sdl)), WindowImpl::Sdl, "{sdl:?}");
-        }
-        for other in ["", "appkit", "sdl3", "1", "cocoa"] {
-            assert_eq!(parse_impl(Some(other)), WindowImpl::AppKit, "{other:?}");
-        }
-        assert_eq!(parse_impl(None), WindowImpl::AppKit);
-    }
-
     /// The host-drop endpoint is the literal loopback URL, spaces aside; unset or empty is off
     #[test]
     fn the_host_drop_url_is_the_loopback_url_or_off() {
@@ -293,16 +265,28 @@ mod tests {
         assert_eq!(host_drop_token(Some("sek\trit")), None);
     }
 
+    /// The drag-out exchange is an absolute path, and off where the host has no drag for it
+    #[test]
+    fn the_drag_out_directory_is_a_full_path_or_off() {
+        let full = std::env::temp_dir();
+        let value = full.to_str();
+        assert_eq!(drag_out_dir(value, true), Some(full.clone()));
+        assert_eq!(drag_out_dir(value, false), None);
+        for off in [None, Some(""), Some("staged"), Some("../staged")] {
+            assert_eq!(drag_out_dir(off, true), None, "{off:?}");
+        }
+    }
+
     /// Every variable the window reads is named for the window: `REIMS_VGPU_WINDOW_*`
     #[test]
     fn every_variable_is_named_for_the_window() {
         for name in [
             BORDERLESS_VAR,
             SCREENS_VAR,
-            IMPL_VAR,
             REFRESH_RATE_VAR,
             HOST_DROP_URL_VAR,
             HOST_DROP_TOKEN_VAR,
+            DRAG_OUT_DIR_VAR,
         ] {
             assert!(name.starts_with("REIMS_VGPU_WINDOW_"), "{name}");
         }

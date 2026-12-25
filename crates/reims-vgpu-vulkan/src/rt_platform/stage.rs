@@ -9,33 +9,42 @@
 //!   compile's cache data in the cache directory for the pipeline's later makes, and answers the
 //!   helper's own times (`StageSpans`): its device's creation and its compile, logged with the
 //!   talk's wall time and the module's weight (`StageRequest::weight`).
-//! - **The fill's end** ([`fill_end`]) is the talk's answer first: data kept fills the stage, and
-//!   a compile the driver failed is a breach rt kept. Otherwise it is how the helper ended. Killed
-//!   at its memory cap at the ceiling (`Limits::memory`) or at its time cap, or dead before its
-//!   whole reply (`HelperEnd::died`: a fault's signal, an exception's status or a panic, as a
-//!   driver that faults in its compile ends it, and alike where the death came before rt's
-//!   serve, in rt's instance or its devices' listing), the helper breached its stage: the breach is
-//!   recorded with rt (`Device::record_stage_breach`, `StageBreach::Ended` for a death), so the
-//!   pipeline's makes refuse it (`Gap::StageSize`) with no helper asked again. rt keeps a memory
-//!   breach with the ceiling the device was opened with (`DeviceOptions::stage_memory_ceiling`,
-//!   `super::device::shared_options`), and on a device given a higher ceiling, a host with more
-//!   memory, the breach is a miss and a helper is asked again; a death with the version of rt's
-//!   helper code, so a runtime whose helper code changed asks again; and under a driver of
-//!   another version every breach is a miss, as the stage's key holds the driver's cache header.
-//!   Otherwise the fill is cancelled, or failed, with nothing recorded: no helper, one of another
-//!   build's wire, one that found no device of the request's or enabled other features, a cache
-//!   directory that took no entry, a helper that ended before its reply with no death (its own
-//!   failure's exit, `os::compile_helper::SERVED_NONE`, or an end another process asked for, as a
-//!   terminal's Ctrl+C), and a helper killed at a memory cap the host's room set below the
-//!   ceiling, as the same stage fits on a host with room.
-//! - **What the guest meets.** A fill's end is kept for the process's run, as every end is. A
-//!   failed or a breached fill alike fails the guest's create of the pipeline held for it, and
-//!   skips the dispatches that waited for it, counted under its end's code. After a failed fill,
-//!   each later make or dispatch of the stage in the run is answered the kept end as these were,
-//!   and the VM's next start asks a helper again. After a breach, each later make or dispatch of
-//!   the stage, in this run or a later one, is rt's refusal at once (`Gap::StageSize`, counted
-//!   under `rt-refused-gap`), with no helper asked: a create fails, and a dispatch encodes
-//!   nothing.
+//! - **The fill's end** ([`fill_end`]) is the talk's answer first: data kept fills the stage, and a
+//!   compile the driver failed is a breach rt kept, but for one that ended out of memory or with
+//!   its device lost ([`of_the_host`]): that says nothing of the stage, rt keeps nothing of it, and
+//!   the fill failed. Otherwise it is how the helper ended. Killed at its memory cap at the ceiling
+//!   (`Limits::memory`) or at its time cap, or dead before its whole reply (`HelperEnd::died`: a
+//!   fault's signal, an exception's status or a panic, as a driver that faults in its compile ends
+//!   it, and alike where the death came before rt's serve, in rt's instance or its devices'
+//!   listing), the helper breached its stage: the breach is recorded with rt
+//!   (`Device::record_stage_breach`, `StageBreach::Ended` for a death), so the pipeline's makes
+//!   refuse it (`Gap::StageSize`) with no helper asked again. As the host's state can cause a death
+//!   or a kill at the time cap, rt keeps the first of a stage for its device's life alone: the VM's
+//!   next start asks a helper once more, and a second one, in another life, refuses in every later
+//!   one. It keeps a memory breach with the ceiling the device was opened with
+//!   (`DeviceOptions::stage_memory_ceiling`, `super::device::shared_options`), and on a device
+//!   given a higher ceiling, a host with more memory, the breach is a miss and a helper is asked
+//!   again; a death with the version of rt's helper code, so a runtime whose helper code changed
+//!   asks again; and under a driver of another version every breach is a miss, as the stage's key
+//!   holds the driver's cache header. Otherwise the fill is cancelled, or failed, with nothing
+//!   recorded: no helper, one of another build's wire, one that found no device of the request's or
+//!   enabled other features, no cache directory, a helper that ended before its reply with no death
+//!   (its own failure's exit, `os::compile_helper::SERVED_NONE`, or an end another process asked
+//!   for, as a terminal's Ctrl+C), and a helper killed at a memory cap the host's room set below
+//!   the ceiling, as the same stage fits on a host with room.
+//! - **What the guest meets.** A failed or a breached fill alike fails the guest's create of the
+//!   pipeline held for it, and skips the dispatches that waited for it, counted under its end's
+//!   code. After a failed fill, each make or dispatch of the stage within the next minute
+//!   (`END_KEPT`) is answered the kept end as these were, and the first after it asks a helper
+//!   again: a stage refused while the host was short of memory compiles once it has room, with no
+//!   restart of the VM. A filled stage refused more than a minute after its fill, as rt's cache
+//!   directory keeps a bounded size and removes the entries used longest ago, asks a helper again
+//!   too, and its dispatch waits as the first did; one refused right after its fill, as where the
+//!   helper's device keys it otherwise than this one, is not filled again in this run. After a
+//!   breach, each later make or dispatch of the stage, in this run and as long as rt keeps the
+//!   breach, is rt's refusal at once (`Gap::StageSize`, counted under `rt-refused-gap`), with no
+//!   helper asked: a create fails, and a dispatch encodes nothing and fails its command buffer
+//!   with `Internal` (1), as the first did (`super::compute`).
 //! - A cancel of the fill kills the helper.
 //!
 //! Where there is no helper to run, no fill starts, and the stage's fill ends
@@ -150,9 +159,16 @@ pub(crate) fn counted<K>(code: &'static str, stage: Option<K>) -> Option<K> {
 }
 
 /// The request whose fill a dispatch's refusal `error` waits for ([`stage_of`]), counted under
-/// [`UNFILLED_AT_DISPATCH`] where there is one.
+/// [`UNFILLED_AT_DISPATCH`] where there is one: twice for a dispatch refused so again after its
+/// stage's fill filled the store.
 pub(crate) fn unfilled_at_dispatch(error: &rt::Error) -> Option<StageKey> {
     counted(UNFILLED_AT_DISPATCH, stage_of(error))
+}
+
+/// Fills that `start` runs ([`StageFills`]), their ends timed by the OS's clock.
+fn timed_fills<K: Eq + std::hash::Hash + Clone + Send + 'static>(start: Start<K>) -> StageFills<K> {
+    let clock = OsClock::new();
+    StageFills::new(start, Box::new(move || clock.now_mono()))
 }
 
 /// The fills of `device`, whose physical device's `deviceUUID` is `uuid`: each runs the helper
@@ -160,7 +176,7 @@ pub(crate) fn unfilled_at_dispatch(error: &rt::Error) -> Option<StageKey> {
 /// killed at the ceiling or its time cap, or dead before its reply (the module's docs).
 pub(crate) fn fills(device: rt::Device, uuid: [u8; 16]) -> StageFills<StageKey> {
     let talks = device.clone();
-    StageFills::new(stage_start(
+    timed_fills(stage_start(
         move || helper_run(uuid),
         move |request: &StageKey, to_helper, from_helper| {
             let clock = OsClock::new();
@@ -251,6 +267,9 @@ fn device_uuid(instance: &rt::Instance, physical: &rt::PhysicalDevice) -> [u8; 1
 /// opened with. Every outcome of the compile is in its reply. Its lines go to stderr: its warnings
 /// and errors, or what `REIMS_VGPU_LOG` names where it is set (`crate::core::logging`).
 ///
+/// Run by reims-ctl with `super::device::LIST_DEVICES` in place of a `deviceUUID`, it writes what
+/// each of the host's devices lacks (`super::device::device_lines`) and serves no fill.
+///
 /// A failure where it served no reply, as its line says, exits with the code of a helper that
 /// served none (`os::compile_helper::SERVED_NONE`); the library's fill then ends failed
 /// ([`fill_end`]).
@@ -267,13 +286,28 @@ pub fn helper_main() -> ExitCode {
             "the stage helper's core-file limit stays as it was: {e}"
         );
     }
-    match serve_helper(std::env::args_os().nth(1).as_deref()) {
+    let arg = std::env::args_os().nth(1);
+    let served = if arg.as_deref() == Some(OsStr::new(super::device::LIST_DEVICES)) {
+        list_devices()
+    } else {
+        serve_helper(arg.as_deref())
+    };
+    match served {
         Ok(()) => ExitCode::SUCCESS,
         Err(why) => {
             log::error!(target: super::TARGET, "the stage helper served no fill: {why}");
             ExitCode::from(SERVED_NONE)
         }
     }
+}
+
+/// [`helper_main`]'s work for reims-ctl: `super::device::device_lines` on its stdout, and an empty
+/// line, after which reims-ctl waits for nothing more.
+fn list_devices() -> Result<(), String> {
+    let lines = super::device::device_lines().map_err(|e| format!("rt's devices: {e}"))?;
+    let mut out = std::io::stdout().lock();
+    (writeln!(out, "{}\n", lines.join("\n")).and_then(|()| out.flush()))
+        .map_err(|e| format!("its stdout: {e}"))
 }
 
 /// [`helper_main`]'s work, for the device its argument `arg` names.
@@ -313,6 +347,9 @@ where
         if let Some(breach) = breach {
             record(key, breach);
         }
+        if let Some(why) = driver_updated(said.as_ref()) {
+            log::warn!(target: super::TARGET, "{why}");
+        }
         if fill != FillEnd::Filled {
             let said = match said {
                 Some(Err(refused)) => format!("; its fill: {refused}"),
@@ -327,6 +364,16 @@ where
     })
 }
 
+/// What a fill whose talk answered `said` tells the host's user (docs/api.md, "The GPU's line"):
+/// that the graphics driver seems updated, where the helper, a new process, found another driver
+/// than the one this process has loaded. Every fill fails so until the VM's next start.
+fn driver_updated<S>(said: Option<&Result<S, rt::StageFill>>) -> Option<&'static str> {
+    matches!(said, Some(Err(rt::StageFill::NoDevice))).then_some(
+        "the graphics driver on this computer seems to have been updated while the VM ran, so \
+         heavy GPU work in it fails: shut the VM down and start it again",
+    )
+}
+
 /// The end of a stage's fill whose helper ended as `end`, and whose talk answered `said` (none
 /// where no talk ran), with the breach to record with rt, if any (the module's docs).
 fn fill_end<S>(
@@ -335,6 +382,10 @@ fn fill_end<S>(
 ) -> (FillEnd, Option<rt::StageBreach>) {
     match (said, end) {
         (Some(Ok(_)), _) => (FillEnd::Filled, None),
+        // rt kept nothing: a helper is asked again once the failed end is let go (`END_KEPT`).
+        (Some(Err(rt::StageFill::Compile(result))), _) if of_the_host(*result) => {
+            (FillEnd::Failed, None)
+        }
         // rt kept the breach itself.
         (Some(Err(rt::StageFill::Compile(_))), _) => (FillEnd::Breached, None),
         (_, HelperEnd::OverMemory { .. }) => (FillEnd::Breached, Some(rt::StageBreach::Memory)),
@@ -355,6 +406,16 @@ fn fill_end<S>(
             | HelperEnd::Unwatched(_),
         ) => (FillEnd::Failed, None),
     }
+}
+
+/// Whether `result`, of a helper's failed compile, is the host's state and not the driver's answer
+/// to the stage, so rt keeps no breach of it (`StageFill::Compile`'s docs).
+fn of_the_host(result: ash::vk::Result) -> bool {
+    use ash::vk::Result as R;
+    matches!(
+        result,
+        R::ERROR_OUT_OF_HOST_MEMORY | R::ERROR_OUT_OF_DEVICE_MEMORY | R::ERROR_DEVICE_LOST
+    )
 }
 
 /// A start of fills ([`Start`]) that runs each in a helper process: what `run` names, or no fill
@@ -442,17 +503,12 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::core::platform::stage::StageFills;
     use crate::os::compile_helper::{Limits, end_with_parent, no_core_files};
 
     /// A refusal of a stage is counted under its site's code, and one of no stage is not
     #[test]
     fn a_stage_s_refusal_is_counted_under_its_site_s_code() {
-        let count = |code: &str| {
-            (crate::answer::counted_kinds().into_iter())
-                .find(|(kind, _)| *kind == code)
-                .map_or(0, |(_, n)| n)
-        };
+        let count = crate::answer::counted;
         assert_eq!(counted(UNFILLED_AT_DISPATCH, Some(1)), Some(1));
         assert_eq!(counted::<u32>(UNFILLED_AT_MAKE, None), None);
         assert_eq!(unfilled_at_dispatch(&rt::Error::Quiesced), None);
@@ -464,11 +520,7 @@ mod tests {
     /// one after a fill that filled the store or was cancelled is not, and counts nothing.
     #[test]
     fn a_dispatch_is_skipped_after_a_failed_or_breached_fill_counted_by_its_end() {
-        let count = |code: &str| {
-            (crate::answer::counted_kinds().into_iter())
-                .find(|(kind, _)| *kind == code)
-                .map_or(0, |(_, n)| n)
-        };
+        let count = crate::answer::counted;
         let sel = "dispatchThreads:threadsPerThreadgroup:";
         assert!(!skipped(sel, FillEnd::Filled));
         assert!(!skipped(sel, FillEnd::Cancelled));
@@ -620,7 +672,7 @@ mod tests {
     #[test]
     fn a_stage_with_no_helper_fails_its_fill() {
         let (ends, ended) = mpsc::channel();
-        let fills = StageFills::new(helper_start(
+        let fills = timed_fills(helper_start(
             || Err("no helper here".to_owned()),
             |_: &u32, _, _| panic!("a talk with no helper"),
             move |_, end: &HelperEnd, _: Option<()>| {
@@ -639,7 +691,7 @@ mod tests {
     fn a_helper_that_does_not_start_ends_its_fill_as_on_end_says() {
         let test = "a_helper_that_does_not_start_ends_its_fill_as_on_end_says";
         let (ends, ended) = mpsc::channel();
-        let fills = StageFills::new(helper_start(
+        let fills = timed_fills(helper_start(
             move || {
                 let mut run = run_of(test, "echo");
                 run.program = PathBuf::from("/nonexistent/rvg-stage-helper");
@@ -667,7 +719,7 @@ mod tests {
         let test = "a_fill_talks_to_its_helper_and_ends_as_on_end_says";
         stand_in();
         let (ends, ended) = mpsc::channel();
-        let fills = StageFills::new(helper_start(
+        let fills = timed_fills(helper_start(
             move || Ok(run_of(test, "echo")),
             echo,
             move |key, end, said| {
@@ -689,9 +741,10 @@ mod tests {
         seats_of(test).remove_files();
     }
 
-    /// The talk's answer decides first: data kept fills the stage, and a failed compile is a
-    /// breach rt kept. Otherwise a kill at the ceiling or the time cap is a breach to record, a
-    /// cancel is a cancel, a death before the whole reply is a breach to record
+    /// The talk's answer decides first: data kept fills the stage, and a failed compile is a breach
+    /// rt kept, but for one the host's state failed, which rt keeps nothing of ([`of_the_host`])
+    /// and which fails the fill. Otherwise a kill at the ceiling or the time cap is a breach to
+    /// record, a cancel is a cancel, a death before the whole reply is a breach to record
     /// ([`a_fill_whose_helper_died_before_its_reply_breaches_it`]), and every other end, a kill at
     /// a cap the room set among them, fails the fill with nothing recorded.
     #[test]
@@ -699,7 +752,7 @@ mod tests {
         use rt::{StageBreach, StageFill};
         type Said = Result<(), StageFill>;
         let ok: Said = Ok(());
-        let compile: Said = Err(StageFill::Compile(ash::vk::Result::ERROR_DEVICE_LOST));
+        let compile: Said = Err(StageFill::Compile(ash::vk::Result::ERROR_UNKNOWN));
         let (version, ended): (Said, Said) = (Err(StageFill::Version), Err(StageFill::Ended));
         let over_memory = HelperEnd::OverMemory { bytes: 9 << 30 };
         let exited = || HelperEnd::Ended(exit_status(0));
@@ -722,6 +775,14 @@ mod tests {
         let cancelled = (FillEnd::Cancelled, None);
         assert_eq!(fill_end(&HelperEnd::Cancelled, Some(&ended)), cancelled);
         let failed = (FillEnd::Failed, None);
+        for host in [
+            ash::vk::Result::ERROR_OUT_OF_HOST_MEMORY,
+            ash::vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+            ash::vk::Result::ERROR_DEVICE_LOST,
+        ] {
+            let said: Said = Err(StageFill::Compile(host));
+            assert_eq!(fill_end(&exited(), Some(&said)), failed);
+        }
         assert_eq!(fill_end(&exited(), Some(&version)), failed);
         assert_eq!(fill_end(&exited(), Some(&ended)), failed);
         assert_eq!(fill_end::<()>(&not_started, None), failed);
@@ -734,6 +795,23 @@ mod tests {
         assert_eq!(fill_end(&over_room, Some(&ended)), failed);
         assert_eq!(fill_end::<()>(&over_room, None), failed);
         assert_eq!(fill_end(&over_room, Some(&ok)), (FillEnd::Filled, None));
+    }
+
+    /// The host's user is told of an updated driver where the helper found no device of the
+    /// request's, in the words reims-ctl looks for in QEMU's log, and at no other end.
+    #[test]
+    fn a_helper_on_another_driver_tells_of_the_update() {
+        use rt::StageFill;
+        let said = driver_updated(Some(&Err::<(), _>(StageFill::NoDevice)));
+        assert!(
+            said.unwrap()
+                .starts_with("the graphics driver on this computer seems ")
+        );
+        for other in [StageFill::Ended, StageFill::Version, StageFill::Enables] {
+            assert_eq!(driver_updated(Some(&Err::<(), _>(other))), None);
+        }
+        assert_eq!(driver_updated(Some(&Ok(()))), None);
+        assert_eq!(driver_updated::<()>(None), None);
     }
 
     /// A helper that died of a fault or a panic (exit code 101) before its whole reply, which
@@ -768,13 +846,13 @@ mod tests {
         }
         assert_eq!(fill_end::<()>(&died(), None), failed);
         assert_eq!(fill_end(&died(), Some(&Ok(()))), (FillEnd::Filled, None));
-        let compile: Said = Err(StageFill::Compile(ash::vk::Result::ERROR_DEVICE_LOST));
+        let compile: Said = Err(StageFill::Compile(ash::vk::Result::ERROR_UNKNOWN));
         assert_eq!(fill_end(&died(), Some(&compile)), (FillEnd::Breached, None));
     }
 
     /// A helper killed at a cap the host's room set below the ceiling, here a room of nothing,
     /// fails its fill with no breach recorded, as the stage fits on a host with room, and the end
-    /// is kept: no helper is asked again in the process's run.
+    /// is kept: a refusal right after it asks no helper.
     #[test]
     fn a_helper_past_a_cap_the_room_set_fails_its_fill_with_nothing_recorded() {
         let test = "a_helper_past_a_cap_the_room_set_fails_its_fill_with_nothing_recorded";
@@ -782,7 +860,7 @@ mod tests {
         let (records, recorded) = mpsc::channel();
         let (talks, talked) = mpsc::channel();
         // The stand-in passes a cap of nothing at its first read.
-        let fills = StageFills::new(stage_start(
+        let fills = timed_fills(stage_start(
             move || Ok(grow_run(test, 1 << 30, 0)),
             move |key: &u32, stdin, stdout| {
                 talks.send(*key).unwrap();
@@ -805,7 +883,7 @@ mod tests {
         let test = "a_helper_past_the_ceiling_records_a_memory_breach";
         stand_in();
         let (records, recorded) = mpsc::channel();
-        let fills = StageFills::new(stage_start(
+        let fills = timed_fills(stage_start(
             move || Ok(grow_run(test, 256 << 20, 1 << 40)),
             no_reply,
             move |key, breach| records.send((*key, breach)).unwrap(),
@@ -827,7 +905,7 @@ mod tests {
         stand_in();
         let (records, recorded) = mpsc::channel();
         let (talks, talked) = mpsc::channel();
-        let fills = StageFills::new(stage_start(
+        let fills = timed_fills(stage_start(
             move || Ok(run_of(test, "abort")),
             move |key: &u32, stdin, stdout| {
                 talks.send(*key).unwrap();
@@ -848,13 +926,14 @@ mod tests {
     }
 
     /// A helper that ends of its own accord before its reply, with the code of a helper that
-    /// served none, fails its fill with nothing recorded, and the end is kept for the run.
+    /// served none, fails its fill with nothing recorded, and the end is kept: a refusal right
+    /// after it asks no helper.
     #[test]
     fn a_helper_that_served_no_reply_fails_its_fill_with_nothing_recorded() {
         let test = "a_helper_that_served_no_reply_fails_its_fill_with_nothing_recorded";
         stand_in();
         let (records, recorded) = mpsc::channel();
-        let fills = StageFills::new(stage_start(
+        let fills = timed_fills(stage_start(
             move || Ok(run_of(test, "unserved")),
             no_reply,
             move |key, breach| records.send((*key, breach)).unwrap(),
@@ -866,14 +945,15 @@ mod tests {
     }
 
     /// A helper of another build's wire, which rt's fill answers `StageFill::Version`, fails the
-    /// stage's fill with no breach recorded, and the end is kept: no helper is asked again.
+    /// stage's fill with no breach recorded, and the end is kept: a refusal right after it asks no
+    /// helper.
     #[test]
     fn a_helper_of_another_wire_version_fails_its_fill_with_nothing_recorded() {
         let test = "a_helper_of_another_wire_version_fails_its_fill_with_nothing_recorded";
         stand_in();
         let (records, recorded) = mpsc::channel();
         let (talks, talked) = mpsc::channel();
-        let fills = StageFills::new(stage_start(
+        let fills = timed_fills(stage_start(
             move || Ok(run_of(test, "echo")),
             move |key: &u32, stdin, stdout| {
                 talks.send(echo(key, stdin, stdout)).unwrap();
@@ -896,7 +976,7 @@ mod tests {
         let test = "a_helper_past_its_time_cap_records_a_time_breach";
         stand_in();
         let (records, recorded) = mpsc::channel();
-        let fills = StageFills::new(stage_start(
+        let fills = timed_fills(stage_start(
             move || {
                 let mut run = run_of(test, "sleep");
                 run.limits.time = Duration::from_millis(300);
@@ -953,7 +1033,7 @@ mod tests {
         let test = "a_cancelled_fill_kills_its_helper";
         stand_in();
         let (ends, ended) = mpsc::channel();
-        let fills = StageFills::new(helper_start(
+        let fills = timed_fills(helper_start(
             move || Ok(run_of(test, "sleep")),
             |_: &u32, stdin, mut stdout| {
                 drop(stdin);
@@ -966,7 +1046,7 @@ mod tests {
         ));
         let fill = fills.fill(2, Site::Dispatch);
         assert_eq!(fill.end(), None);
-        fills.cancel_all();
+        fills.close();
         assert_eq!(fill.end(), Some(FillEnd::Cancelled));
         assert_eq!(ended.recv_timeout(WAIT).unwrap(), HelperEnd::Cancelled);
         assert_eq!(fill.end(), Some(FillEnd::Cancelled));

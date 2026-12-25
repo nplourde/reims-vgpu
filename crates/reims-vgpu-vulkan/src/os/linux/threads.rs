@@ -11,10 +11,8 @@
 
 use std::sync::Arc;
 
-use crate::core::platform::os::{Threads, TimerClock};
+use crate::core::platform::os::Threads;
 use crate::core::raise::death::{DeathId, DeathKind, fatal};
-
-use super::clock::LinuxClock;
 
 /// The bytes of a thread's name Linux keeps (`TASK_COMM_LEN` less its NUL).
 const NAME_BYTES: usize = 15;
@@ -28,18 +26,29 @@ fn kept_name(name: &str) -> &str {
     &name[..end]
 }
 
-/// A detached thread named `name` with `stack_size` bytes of stack that runs `body`. A refused
-/// thread ends the process.
-fn spawn_thread(name: &'static str, stack_size: usize, body: Box<dyn FnOnce() + Send>) {
-    let made = std::thread::Builder::new()
+/// A detached thread named `name` with `stack_size` bytes of stack that runs `body`, or the error
+/// the system refuses it with.
+#[expect(clippy::disallowed_types, reason = "its caller gives the stack")]
+pub(super) fn try_spawn_thread(
+    name: &'static str,
+    stack_size: usize,
+    body: Box<dyn FnOnce() + Send>,
+) -> std::io::Result<()> {
+    std::thread::Builder::new()
         .name(kept_name(name).to_owned())
         .stack_size(stack_size)
         .spawn(move || {
             // The whole name, for the pacing line (`crate::pacing`).
             super::thread_times::keep_name(name);
             body();
-        });
-    if made.is_err() {
+        })
+        .map(drop)
+}
+
+/// [`try_spawn_thread`], for a thread the library cannot go on without: a refused one ends the
+/// process.
+fn spawn_thread(name: &'static str, stack_size: usize, body: Box<dyn FnOnce() + Send>) {
+    if try_spawn_thread(name, stack_size, body).is_err() {
         fatal(DeathId::Platform {
             kind: DeathKind::Abort,
             call: "pthread_create",
@@ -47,7 +56,7 @@ fn spawn_thread(name: &'static str, stack_size: usize, body: Box<dyn FnOnce() + 
     }
 }
 
-/// The process's threads, and its clock for timers.
+/// The process's threads.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct LinuxThreads;
 
@@ -59,28 +68,15 @@ impl LinuxThreads {
 }
 
 impl Threads for LinuxThreads {
-    /// A thread that drops the hints it inherited ([`super::hints::drop_inherited_hints`]): a
-    /// display window's.
+    /// A thread that drops the utilization floor it inherited
+    /// ([`super::hints::drop_inherited_floor`]): a walk thread, or one of the runtime's threads,
+    /// may be the one that starts it.
     fn spawn(&self, name: &'static str, stack_size: usize, body: Box<dyn FnOnce() + Send>) {
         spawn_thread(
             name,
             stack_size,
             Box::new(move || {
-                super::hints::drop_inherited_hints();
-                body();
-            }),
-        );
-    }
-
-    /// A worker named after its queue, with a GCD worker's 512 KiB of stack, as on macOS. It drops
-    /// the hints it inherited ([`super::hints::drop_inherited_hints`]): a walk thread, or one of
-    /// the runtime's threads, may be the one that starts it.
-    fn spawn_worker(&self, label: &'static str, body: Box<dyn FnOnce() + Send>) {
-        spawn_thread(
-            label,
-            crate::core::rt::queue::WORKER_STACK,
-            Box::new(move || {
-                super::hints::drop_inherited_hints();
+                super::hints::drop_inherited_floor();
                 body();
             }),
         );
@@ -94,10 +90,6 @@ impl Threads for LinuxThreads {
 
     fn handle(&self) -> Arc<dyn Threads> {
         Arc::new(*self)
-    }
-
-    fn timer_clock(&self) -> Option<Arc<dyn TimerClock>> {
-        Some(Arc::new(LinuxClock::new()))
     }
 }
 
@@ -123,6 +115,19 @@ mod tests {
             .into_owned()
     }
 
+    /// The running thread's stack, in bytes.
+    fn current_stack() -> usize {
+        let mut attr = std::mem::MaybeUninit::<libc::pthread_attr_t>::uninit();
+        let mut size = 0usize;
+        // SAFETY: the running thread's attributes, read and destroyed here.
+        unsafe {
+            libc::pthread_getattr_np(libc::pthread_self(), attr.as_mut_ptr());
+            libc::pthread_attr_getstacksize(attr.as_ptr(), &mut size);
+            libc::pthread_attr_destroy(attr.as_mut_ptr());
+        }
+        size
+    }
+
     /// A spawned thread is named, cut to the 15 bytes Linux keeps, and has at least the stack
     /// asked for
     #[test]
@@ -131,17 +136,7 @@ mod tests {
         LinuxThreads::new().spawn(
             "reims-vgpu.test",
             512 * 1024,
-            Box::new(move || {
-                let mut attr = std::mem::MaybeUninit::<libc::pthread_attr_t>::uninit();
-                let mut size = 0usize;
-                // SAFETY: the running thread's attributes, read and destroyed here.
-                unsafe {
-                    libc::pthread_getattr_np(libc::pthread_self(), attr.as_mut_ptr());
-                    libc::pthread_attr_getstacksize(attr.as_ptr(), &mut size);
-                    libc::pthread_attr_destroy(attr.as_mut_ptr());
-                }
-                tx.send((current_name(), size)).unwrap();
-            }),
+            Box::new(move || tx.send((current_name(), current_stack())).unwrap()),
         );
         let (name, size) = rx.recv_timeout(WAIT).unwrap();
         assert_eq!(name, "reims-vgpu.test");
@@ -149,16 +144,5 @@ mod tests {
         assert_eq!(kept_name("reims-vgpu.display-present"), "reims-vgpu.disp");
         assert_eq!(kept_name("reims-vgpu.é1234"), "reims-vgpu.é12");
         assert_eq!(kept_name("reims-vgpu.ééé"), "reims-vgpu.éé");
-    }
-
-    /// A queue's worker is named after the queue, cut to the bytes Linux keeps
-    #[test]
-    fn a_worker_is_named_after_its_queue() {
-        let (tx, rx) = mpsc::channel();
-        LinuxThreads::new().spawn_worker(
-            "reims-vgpu.ui",
-            Box::new(move || tx.send(current_name()).unwrap()),
-        );
-        assert_eq!(rx.recv_timeout(WAIT).unwrap(), "reims-vgpu.ui");
     }
 }

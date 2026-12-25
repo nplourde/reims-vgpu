@@ -1,9 +1,13 @@
-//! Downloading the IPSW Apple's catalog lists (catalog.rs) into a cache directory: from Apple's
+//! Downloading an IPSW, the current one Apple's catalog lists (catalog.rs) or an earlier one of
+//! the tool's table (releases.rs), into a cache directory: from Apple's
 //! CDN through the crate's one client (http.rs), into `<name>.part`, which a later download
-//! continues by a ranged request, then checked against the SHA-1 Apple's catalog gives and
+//! continues by a ranged request, then checked against the SHA-1 the catalog or the table gives and
 //! renamed to Apple's own name for the file, so the file is never at that name before it is
 //! whole and checked. An IPSW already there is taken as it is: it was checked when it was
 //! renamed into place.
+//!
+//! Before anything is fetched, Apple is asked whether it still signs the release (signed.rs):
+//! one it doesn't can't be installed, and isn't downloaded.
 //!
 //! A download only ever appends to its `.part`: one it can't continue (longer than the file, or
 //! where the CDN answers the whole file rather than the rest) is unlinked and a new one made, so
@@ -39,6 +43,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -48,7 +53,9 @@ use sha1::{Digest as _, Sha1};
 
 use crate::catalog::{self, Entry};
 use crate::http::{Client, content_range};
-use crate::pipeline::Event;
+use crate::pipeline::{Event, size};
+use crate::tss::TssClient;
+use crate::{releases, signed};
 
 /// Tries of a request that fails other than by an outage ([`is_outage`]), in a row, before the
 /// download gives up.
@@ -86,7 +93,9 @@ const STOP_POLL: Duration = Duration::from_millis(100);
 /// What a download that meets a certificate the client doesn't trust ends with.
 const BAD_CERTIFICATE: &str = "Apple's CDN answered with a certificate that isn't valid";
 
-/// Downloads `e`'s IPSW into `dir`, or finds it there; its path.
+/// Downloads `e`'s IPSW into `dir`, or finds it there; its path. One Apple no longer signs is
+/// refused before any of it is fetched ([`signed`]), and so is one the guest's display driver shows
+/// nothing on; one nobody tried it on is told of ([`releases::check_display`]).
 pub fn download(
     client: &Client,
     e: &Entry,
@@ -94,10 +103,37 @@ pub fn download(
     events: &mut dyn FnMut(Event),
     cancel: &AtomicBool,
 ) -> Result<PathBuf> {
-    download_with(client, e, dir, events, cancel, &free_space)
+    if let Some(untried) = releases::check_display(&e.version)? {
+        events(Event::Note(untried));
+    }
+    download_signed(
+        client,
+        &Arc::new(TssClient::new()),
+        e,
+        &releases::entries(),
+        dir,
+        events,
+        cancel,
+    )
 }
 
-/// [`download`], with the space free where `dir` is from `free`.
+/// [`download`], asking `tss`, with `older` the earlier releases a refusal names.
+fn download_signed(
+    client: &Client,
+    tss: &Arc<TssClient>,
+    e: &Entry,
+    older: &[Entry],
+    dir: &Path,
+    events: &mut dyn FnMut(Event),
+    cancel: &AtomicBool,
+) -> Result<PathBuf> {
+    if !dir.join(e.file_name()).is_file() {
+        signed::check(client, tss, e, older, events, cancel)?;
+    }
+    download_with(client, e, dir, events, cancel, &crate::sys::free_space)
+}
+
+/// The download itself, with the space free where `dir` is from `free`.
 fn download_with(
     client: &Client,
     e: &Entry,
@@ -131,21 +167,25 @@ fn download_with(
     let (total, mut validator) = length(client, &e.url, cancel, &mut |began, err| {
         wait_out(&mut at_length, began, err, events, cancel)
     })?;
+    if let Some(size) = e.size {
+        ensure!(
+            total == size,
+            "Apple's CDN has another file for macOS {} than the one known ({total} bytes, not \
+             {size}): it was not downloaded",
+            e.release()
+        );
+    }
     let mut part = match std::fs::metadata(&part_path) {
         Ok(m) if m.len() > total => {
-            // longer than the file: start over
-            std::fs::remove_file(&part_path)
-                .with_context(|| format!("remove {}", part_path.display()))?;
-            new_part(&part_path)?
+            // longer than the file
+            replace_part(&part_path)?
         }
         Ok(_) if another(kept_validator(&kept_path).as_deref(), validator.as_deref()) => {
             events(Event::Note(format!(
                 "the IPSW on Apple's CDN changed since its part was downloaded: downloading {name} \
                  from its start"
             )));
-            std::fs::remove_file(&part_path)
-                .with_context(|| format!("remove {}", part_path.display()))?;
-            new_part(&part_path)?
+            replace_part(&part_path)?
         }
         Ok(_) => OpenOptions::new()
             .append(true)
@@ -164,9 +204,9 @@ fn download_with(
     if free < need {
         bail!(
             "downloading {name} needs {} free in {}, and there are {}",
-            gib(need),
+            size(need),
             dir.display(),
-            gib(free)
+            size(free)
         );
     }
     let (mut tries, mut outage) = (0, Outage::default());
@@ -187,16 +227,12 @@ fn download_with(
                 continue;
             }
             Ok((_, r)) => r,
-            Err(err) if is_bad_certificate(&err) => return Err(err.context(BAD_CERTIFICATE)),
-            Err(err) if is_outage(&err) => {
-                wait_out(&mut outage, began, err, events, cancel)?;
+            Err(err) => {
+                unanswered(err, &mut tries, |err| {
+                    wait_out(&mut outage, began, err, events, cancel)
+                })?;
                 continue;
             }
-            Err(err) if is_network(&err) => {
-                retry(&mut tries, err)?;
-                continue;
-            }
-            Err(err) => return Err(err),
         };
         match r.status().as_u16() {
             206 => {
@@ -273,7 +309,7 @@ fn download_with(
         };
         wait_out(&mut outage, last, err, events, cancel)?;
     }
-    part.sync_all()?;
+    crate::sys::synced(&part)?;
     drop(part);
 
     let got: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
@@ -282,8 +318,8 @@ fn download_with(
             let _ = std::fs::remove_file(&part_path);
             let _ = std::fs::remove_file(&kept_path);
             bail!(
-                "the downloaded {name} isn't the file Apple's catalog lists: its SHA-1 is {got}, \
-                 and Apple's is {want}. It was removed: download it again"
+                "the downloaded {name} isn't Apple's file, or was damaged on the way: its SHA-1 is \
+                 {got}, and it should be {want}. It was removed: download it again"
             );
         }
         Some(_) => {}
@@ -315,16 +351,10 @@ fn length(
         let (c, u) = (client.clone(), url.to_owned());
         let (_, r) = match unless_stopped(cancel, move || c.get(&u, Some("bytes=0-0")))? {
             Ok(a) => a,
-            Err(err) if is_bad_certificate(&err) => return Err(err.context(BAD_CERTIFICATE)),
-            Err(err) if is_outage(&err) => {
-                outage(began, err)?;
+            Err(err) => {
+                unanswered(err, &mut tries, |err| outage(began, err))?;
                 continue;
             }
-            Err(err) if is_network(&err) => {
-                retry(&mut tries, err)?;
-                continue;
-            }
-            Err(err) => return Err(err),
         };
         let total = match r.status().as_u16() {
             206 => header(&r, "content-range")
@@ -407,11 +437,18 @@ fn new_part(path: &Path) -> Result<File> {
 
 /// Unlinks the `.part` at `path` and makes a new one in its place, to download the file from
 /// its start: the old file is never truncated, so another name for it keeps what it holds.
-fn start_over(path: &Path, have: &mut u64, hash: &mut Sha1) -> Result<File> {
+fn replace_part(path: &Path) -> Result<File> {
     std::fs::remove_file(path).with_context(|| format!("remove {}", path.display()))?;
+    new_part(path)
+}
+
+/// Replaces the `.part` at `path` ([`replace_part`]) with a download under way: `have` and
+/// `hash`, its bytes held and their digest, start over too.
+fn start_over(path: &Path, have: &mut u64, hash: &mut Sha1) -> Result<File> {
+    let part = replace_part(path)?;
     *have = 0;
     *hash = Sha1::new();
-    new_part(path)
+    Ok(part)
 }
 
 /// What downloading `e`'s IPSW into `dir` still takes: the file's length on Apple's CDN, and how
@@ -493,6 +530,25 @@ fn hash_prefix(path: &Path, have: u64, hash: &mut Sha1, cancel: &AtomicBool) -> 
     }
 }
 
+/// What follows a request that ended in `err` with no answer: an outage goes to `outage`, which
+/// waits or gives up, and another failure of the network's is counted in `tries` ([`retry`]).
+/// Anything else ends the download, a certificate that isn't valid among it.
+fn unanswered(
+    err: anyhow::Error,
+    tries: &mut u32,
+    outage: impl FnOnce(anyhow::Error) -> Result<()>,
+) -> Result<()> {
+    if is_bad_certificate(&err) {
+        Err(err.context(BAD_CERTIFICATE))
+    } else if is_outage(&err) {
+        outage(err)
+    } else if is_network(&err) {
+        retry(tries, err)
+    } else {
+        Err(err)
+    }
+}
+
 /// Counts a try that failed other than by an outage, waiting before the next, or ends the
 /// download with `err` after the last ([`TRIES`]).
 fn retry(tries: &mut u32, err: anyhow::Error) -> Result<()> {
@@ -529,13 +585,38 @@ fn is_outage_status(status: u16) -> bool {
 /// inside the I/O error ureq answers (rustls 0.23.46's `complete_io`, ureq 3.5.1), which
 /// [`is_outage`] takes for an outage's.
 fn is_bad_certificate(err: &anyhow::Error) -> bool {
-    err.chain().any(|c| {
+    certificate_error(err).is_some()
+}
+
+/// What the client has against the TLS certificate `err` tells of, where it tells of one.
+fn certificate_error(err: &anyhow::Error) -> Option<&rustls::CertificateError> {
+    err.chain().find_map(|c| {
         let tls: Option<&rustls::Error> = match c.downcast_ref::<ureq::Error>() {
             Some(ureq::Error::Rustls(e)) => Some(e),
             Some(ureq::Error::Io(io)) => io.get_ref().and_then(|i| i.downcast_ref()),
             _ => None,
         };
-        matches!(tls, Some(rustls::Error::InvalidCertificate(_)))
+        match tls {
+            Some(rustls::Error::InvalidCertificate(e)) => Some(e),
+            _ => None,
+        }
+    })
+}
+
+/// What to tell a person of `err`, a request's, where the certificate it met has expired or is not
+/// valid yet by this computer's clock, which says `now`: every server's seems so where the clock is
+/// wrong, as an old computer's is once its battery is empty. None for any other error.
+pub fn wrong_clock(err: &anyhow::Error, now: &str) -> Option<String> {
+    use rustls::CertificateError as E;
+    let by_its_dates = matches!(
+        certificate_error(err)?,
+        E::Expired | E::ExpiredContext { .. } | E::NotValidYet | E::NotValidYetContext { .. }
+    );
+    by_its_dates.then(|| {
+        format!(
+            "This computer's date and time are {now}: if they are wrong, set them right and try \
+             again"
+        )
     })
 }
 
@@ -605,6 +686,18 @@ fn unless_stopped<T: Send + 'static>(
     cancel: &AtomicBool,
     request: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T> {
+    let answer = unless_stopped_for(cancel, None, request)?;
+    answer.context("the request ended unanswered")
+}
+
+/// [`unless_stopped`], waiting no longer than `limit` where one is given: `None` where no answer
+/// came in it.
+pub(crate) fn unless_stopped_for<T: Send + 'static>(
+    cancel: &AtomicBool,
+    limit: Option<Duration>,
+    request: impl FnOnce() -> T + Send + 'static,
+) -> Result<Option<T>> {
+    let began = Instant::now();
     let (tx, rx) = mpsc::sync_channel(1);
     std::thread::Builder::new()
         .name("ipsw-request".into())
@@ -615,7 +708,10 @@ fn unless_stopped<T: Send + 'static>(
     loop {
         ensure!(!cancel.load(Ordering::SeqCst), "the download was stopped");
         match rx.recv_timeout(STOP_POLL) {
-            Ok(answer) => return Ok(answer),
+            Ok(answer) => return Ok(Some(answer)),
+            Err(RecvTimeoutError::Timeout) if limit.is_some_and(|l| began.elapsed() >= l) => {
+                return Ok(None);
+            }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => bail!("the request ended unanswered"),
         }
@@ -651,15 +747,6 @@ fn read_on_a_thread(body: ureq::Body, limit: u64) -> Result<Receiver<io::Result<
 
 fn header<'a>(r: &'a ureq::http::Response<ureq::Body>, name: &str) -> Option<&'a str> {
     r.headers().get(name).and_then(|v| v.to_str().ok())
-}
-
-/// The space free to this user on the file system `dir` is on.
-pub fn free_space(dir: &Path) -> Result<u64> {
-    crate::sys::free_space(dir)
-}
-
-fn gib(bytes: u64) -> String {
-    format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64)
 }
 
 #[cfg(test)]
@@ -780,6 +867,7 @@ mod tests {
             build: "30A100".into(),
             url: s.url(&format!("/x/{NAME}")),
             sha1,
+            size: None,
         }
     }
 
@@ -1213,6 +1301,7 @@ ZeCM6uT0dnN+QlCBxKajGU8a5iVJ3Djj1Z27ICQb8NmveixxIoOzd2U2\n\
             build: "30A100".into(),
             url: format!("http://127.0.0.1:{port}/x/{NAME}"),
             sha1: None,
+            size: None,
         };
         let dir = temp_dir("refused-connection");
         let cancel = AtomicBool::new(false);
@@ -1306,6 +1395,7 @@ ZeCM6uT0dnN+QlCBxKajGU8a5iVJ3Djj1Z27ICQb8NmveixxIoOzd2U2\n\
             build: "30A100".into(),
             url: format!("https://127.0.0.1:{port}/x/{NAME}"),
             sha1: None,
+            size: None,
         };
         let dir = temp_dir("certificate");
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1325,6 +1415,34 @@ ZeCM6uT0dnN+QlCBxKajGU8a5iVJ3Djj1Z27ICQb8NmveixxIoOzd2U2\n\
         assert!(e.contains("invalid peer certificate"), "{e}");
         assert_eq!(connections.load(Ordering::SeqCst), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A certificate refused for its dates names this computer's, whichever way ureq carries
+    /// rustls's error; one refused for anything else, and an outage, don't.
+    #[test]
+    fn a_certificate_refused_for_its_dates_names_this_computers() {
+        use rustls::CertificateError as E;
+        let said = |e: ureq::Error| {
+            let err = anyhow::Error::from(e).context("GET https://127.0.0.1/x");
+            wrong_clock(&err.context(BAD_CERTIFICATE), "2019-01-01 00:12")
+        };
+        let refused = rustls::Error::InvalidCertificate;
+        let in_io = |e: E| ureq::Error::Io(io::Error::new(io::ErrorKind::InvalidData, refused(e)));
+        let clock = "This computer's date and time are 2019-01-01 00:12: if they are wrong, set \
+                     them right and try again";
+        let time = rustls::pki_types::UnixTime::since_unix_epoch(Duration::from_secs(1));
+        let not_before = rustls::pki_types::UnixTime::since_unix_epoch(Duration::from_secs(2));
+        for e in [
+            E::NotValidYet,
+            E::NotValidYetContext { time, not_before },
+            E::Expired,
+        ] {
+            assert_eq!(said(in_io(e)).as_deref(), Some(clock));
+        }
+        let plain = ureq::Error::Rustls(refused(E::Expired));
+        assert_eq!(said(plain).as_deref(), Some(clock));
+        assert_eq!(said(in_io(E::UnknownIssuer)), None);
+        assert_eq!(said(ureq::Error::HostNotFound), None);
     }
 
     /// Each wait for an outage to end says what failed and how long the outage has lasted, from
@@ -1518,7 +1636,7 @@ ZeCM6uT0dnN+QlCBxKajGU8a5iVJ3Djj1Z27ICQb8NmveixxIoOzd2U2\n\
         );
         let e = r.unwrap_err().to_string();
         assert!(
-            e.contains(&format!("and Apple's is {wrong}. It was removed")),
+            e.contains(&format!("and it should be {wrong}. It was removed")),
             "{e}"
         );
         assert!(!dir.join(NAME).exists());
@@ -1610,7 +1728,7 @@ ZeCM6uT0dnN+QlCBxKajGU8a5iVJ3Djj1Z27ICQb8NmveixxIoOzd2U2\n\
         );
         let e = r.unwrap_err().to_string();
         assert!(
-            e.starts_with(&format!("downloading {NAME} needs 0.1 GiB free in")),
+            e.starts_with(&format!("downloading {NAME} needs 70 MB free in")),
             "{e}"
         );
         let r = download_with(
@@ -1679,6 +1797,77 @@ ZeCM6uT0dnN+QlCBxKajGU8a5iVJ3Djj1Z27ICQb8NmveixxIoOzd2U2\n\
         exec.join().unwrap();
         assert!(taken.is_ok(), "{taken:?}");
         drop(taken);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A release Apple no longer signs is refused before its IPSW is asked for: only its
+    /// BuildManifest is read, by ranges, and nothing is written. One here already is taken with
+    /// nothing asked.
+    #[test]
+    fn a_release_apple_no_longer_signs_isnt_downloaded() {
+        let zip = crate::ipsw::tests::zip_with(&[(
+            "BuildManifest.plist",
+            &crate::tss::tests::manifest(),
+            true,
+        )]);
+        let ipsw = std::fs::read(&zip.0).unwrap();
+        let s = Server::start(move |_, req| answer(&ipsw, None, req));
+        let tss = Server::start(|_, _| {
+            let no = "STATUS=94&MESSAGE=This device isn't eligible for the requested build.";
+            (200, vec![], no.as_bytes().to_vec())
+        });
+        let client = Arc::new(TssClient::with_url(tss.url("/")).retries(1, Duration::ZERO));
+        let dir = temp_dir("not-signed");
+        let e = entry(&s, None);
+        let get = || {
+            let cancel = AtomicBool::new(false);
+            download_signed(
+                &Client::local(),
+                &client,
+                &e,
+                &[],
+                &dir,
+                &mut |_| {},
+                &cancel,
+            )
+        };
+        let err = get().unwrap_err().to_string();
+        assert!(err.starts_with("Apple no longer lets macOS 31.0"), "{err}");
+        assert!(!dir.exists());
+        for r in s.requests() {
+            let range = r.header("range").unwrap();
+            assert!(
+                !range.ends_with('-'),
+                "the whole file was asked for: {range}"
+            );
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(NAME), b"x").unwrap();
+        let (asked, read) = (tss.requests().len(), s.requests().len());
+        assert_eq!(get().unwrap(), dir.join(NAME));
+        assert_eq!((tss.requests().len(), s.requests().len()), (asked, read));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file of another length than the table's is not the one known, and none of it is
+    /// fetched.
+    #[test]
+    fn a_file_of_another_length_than_the_tables_isnt_downloaded() {
+        let s = cdn(data(), None, false);
+        let mut e = entry(&s, None);
+        let dir = temp_dir("size");
+        e.size = Some(2_999_999);
+        let (r, _) = run(&e, &dir, &AtomicBool::new(false));
+        assert_eq!(
+            r.unwrap_err().to_string(),
+            "Apple's CDN has another file for macOS 31.0 (30A100) than the one known (3000000 \
+             bytes, not 2999999): it was not downloaded"
+        );
+        assert_eq!(s.requests().len(), 1);
+        assert!(!dir.join(format!("{NAME}.part")).exists());
+        e.size = Some(3_000_000);
+        let (r, _) = run(&e, &dir, &AtomicBool::new(false));
+        assert_eq!(r.unwrap(), dir.join(NAME));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

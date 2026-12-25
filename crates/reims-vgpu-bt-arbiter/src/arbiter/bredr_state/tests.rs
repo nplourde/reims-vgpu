@@ -6,7 +6,7 @@ use crate::arbiter::classic;
 use crate::arbiter::{Arbiter, End, HOST_STATE, NO_GUEST_BUFFERS, Stack};
 use crate::claims::{GUEST_BREDR, GUEST_CLASSIC};
 use crate::hci;
-use crate::rig::Rig;
+use crate::rig::{Rig, answer_r, command, complete, drain, event, naming, opcodes};
 use crate::virt::Caps;
 
 /// Write Scan Enable and Read Scan Enable.
@@ -31,6 +31,8 @@ const READ_PAGE_TIMEOUT: u16 = 0x0c17;
 /// Write Simple Pairing Mode and its read.
 const WRITE_SSP: u16 = 0x0c56;
 const READ_SSP: u16 = 0x0c55;
+/// Create Connection.
+const CREATE_CONNECTION: u16 = 0x0405;
 /// Write Default Link Policy Settings, and Write Link Policy Settings (a link's).
 const WRITE_DEFAULT_POLICY: u16 = 0x080f;
 const WRITE_LINK_POLICY: u16 = 0x080d;
@@ -55,53 +57,6 @@ fn raw() -> Arbiter {
     rig.settle();
     assert!(rig.a.ready());
     rig.a
-}
-
-/// The H4 bytes of a command.
-fn command(opcode: u16, params: &[u8]) -> Vec<u8> {
-    hci::Command {
-        opcode,
-        params: params.to_vec(),
-    }
-    .h4()
-}
-
-/// The H4 bytes of an event.
-fn event(code: u8, params: &[u8]) -> Vec<u8> {
-    hci::Event {
-        code,
-        params: params.to_vec(),
-    }
-    .h4()
-}
-
-/// The H4 bytes of a Command Complete for `opcode` with `returns`, as a stack gets it.
-fn complete(opcode: u16, returns: &[u8]) -> Vec<u8> {
-    hci::command_complete(opcode, returns)
-}
-
-/// Every packet waiting for `end`.
-fn drain(a: &mut Arbiter, end: End) -> Vec<Vec<u8>> {
-    std::iter::from_fn(|| a.next_packet(end)).collect()
-}
-
-/// R, scripted: answers each command waiting for it with success, by Command Status where a
-/// controller answers it so, and gives back the commands in order.
-fn answer_r(a: &mut Arbiter) -> Vec<Vec<u8>> {
-    let mut sent = Vec::new();
-    while let Some(p) = a.next_packet(End::Real) {
-        assert_eq!(p[0], hci::COMMAND, "a command: {p:02x?}");
-        let [lo, hi] = [p[1], p[2]];
-        let op = u16::from_le_bytes([lo, hi]);
-        let answer = if hci::answered_by_status(op) {
-            event(hci::COMMAND_STATUS, &[0, 1, lo, hi])
-        } else {
-            event(hci::COMMAND_COMPLETE, &[1, lo, hi, 0])
-        };
-        a.input(End::Real, &answer);
-        sent.push(p);
-    }
-    sent
 }
 
 /// `stack` writes `params` with `opcode` and is answered with success at once.
@@ -397,6 +352,52 @@ fn each_stack_reads_back_its_own_settings() {
         read(&mut a, Stack::Host, READ_CLASS),
         [&[0][..], &class_h].concat()
     );
+}
+
+/// Where the host wrote no simple pairing, its stack never having powered its controller on, the
+/// guest's goes to R before the guest's page scan and its create, so that R asks its peers for no
+/// PIN. R keeps it over the guest's Reset, and the next guest's is not written again.
+#[test]
+fn the_guests_simple_pairing_goes_to_r_where_the_host_wrote_none() {
+    let mut a = raw();
+    write(&mut a, Stack::Guest, WRITE_SSP, &[1]);
+    write(&mut a, Stack::Guest, WRITE_SCAN_ENABLE, &[PAGE]);
+    a.input(End::Guest, &naming(CREATE_CONNECTION, PEER, &[0; 7]));
+    assert_eq!(
+        opcodes(&answer_r(&mut a)),
+        vec![WRITE_SSP, WRITE_SCAN_ENABLE, CREATE_CONNECTION]
+    );
+    let mut a = raw();
+    write(&mut a, Stack::Guest, WRITE_SSP, &[1]);
+    assert_eq!(answer_r(&mut a), vec![command(WRITE_SSP, &[1])]);
+    a.input(End::Guest, &command(hci::RESET, &[]));
+    assert!(!opcodes(&answer_r(&mut a)).contains(&WRITE_SSP));
+    assert_eq!(drain(&mut a, End::Guest), vec![complete(hci::RESET, &[0])]);
+    write(&mut a, Stack::Guest, WRITE_SSP, &[1]);
+    assert!(answer_r(&mut a).is_empty(), "R has it");
+    assert_eq!(a.count(STATE_REFUSED), 0);
+}
+
+/// The host's simple pairing, on or off, is R's, whatever the guest writes after it, and a write
+/// of the host's goes to R after the guest's too. A guest that wants none writes R nothing.
+#[test]
+fn the_hosts_simple_pairing_stands_on_r() {
+    for on in [0u8, 1] {
+        let mut a = raw();
+        write(&mut a, Stack::Guest, WRITE_SSP, &[0]);
+        assert!(answer_r(&mut a).is_empty(), "off as R is");
+        a.input(End::Host, &command(WRITE_SSP, &[on]));
+        assert_eq!(answer_r(&mut a), vec![command(WRITE_SSP, &[on])]);
+        assert_eq!(drain(&mut a, End::Host), vec![complete(WRITE_SSP, &[0])]);
+        write(&mut a, Stack::Guest, WRITE_SSP, &[1]);
+        assert!(answer_r(&mut a).is_empty(), "the host wrote {on}");
+        assert_eq!(read(&mut a, Stack::Guest, READ_SSP), vec![0, 1]);
+    }
+    let mut a = raw();
+    write(&mut a, Stack::Guest, WRITE_SSP, &[1]);
+    assert_eq!(answer_r(&mut a), vec![command(WRITE_SSP, &[1])]);
+    a.input(End::Host, &command(WRITE_SSP, &[0]));
+    assert_eq!(answer_r(&mut a), vec![command(WRITE_SSP, &[0])]);
 }
 
 /// The guest's default link policy goes on each of its links where it differs from R's, the

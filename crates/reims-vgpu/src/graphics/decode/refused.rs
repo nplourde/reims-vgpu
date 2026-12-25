@@ -45,21 +45,14 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 
 use reims_vgpu_graphics::wire::{
-    RGFX_CMD_BUFFER_AT_OFFSET, RGFX_CMD_BUFFER_CREATE, RGFX_CMD_BUFFER_MANAGED_AT_OFFSET,
-    RGFX_CMD_BUFFER_OVER_HOST_MEMORY, RGFX_CMD_BUFFER_OVER_PAGES,
-    RGFX_CMD_BUFFER_OVER_SURFACE_PAGES, RGFX_CMD_COMPUTE_PIPELINE_CREATE,
-    RGFX_CMD_DEPTH_STENCIL_CREATE, RGFX_CMD_EVENT_CREATE, RGFX_CMD_FENCE_CREATE,
-    RGFX_CMD_HEAP_CREATE, RGFX_CMD_HEAP_OVER_HOST_MEMORY, RGFX_CMD_HEAP_OVER_PAGES,
-    RGFX_CMD_HEAP_OVER_POOL, RGFX_CMD_LINEAR_TEXTURE_FROM_BUFFER, RGFX_CMD_MANAGED_BUFFER_CREATE,
-    RGFX_CMD_MANAGED_TEXTURE_CREATE, RGFX_CMD_MESH_RENDER_PIPELINE_CREATE,
-    RGFX_CMD_RENDER_PIPELINE_CREATE, RGFX_CMD_SAMPLER_CREATE, RGFX_CMD_SHARED_EVENT_CREATE,
-    RGFX_CMD_SHARED_TEXTURE_CREATE, RGFX_CMD_TEXTURE_CREATE, RGFX_CMD_TEXTURE_FROM_BUFFER,
-    RGFX_CMD_TEXTURE_FROM_IOSURFACE, RGFX_CMD_TEXTURE_VIEW, RGFX_CMD_VIDEO_SESSION_CREATE,
-    RgfxObjectCreate,
+    RGFX_CMD_QUEUE_CREATE, RGFX_CMD_SHARED_EVENT_CREATE, RgfxObjectCreate,
 };
+use reims_vgpu_vulkan::core::platform::render::RenderStage;
 use reims_vgpu_vulkan::core::raise::{Origin, Raise, RaiseResult};
 
 use super::read;
+use super::record::is_create;
+use crate::graphics::create_waits::is_pipeline_create;
 
 /// The site of [`reference()`]'s raise.
 const SITE: &str = "rgfx.decode.refused";
@@ -117,12 +110,11 @@ impl Refused {
     /// Notes a use of `obj_id`, which stands for it: counted ([`REFUSED_OBJECT_NAMED`]), and
     /// logged once a boot, the rest at debug (docs/conventions.md).
     pub(crate) fn used(&self, obj_id: u64) {
-        reims_vgpu_vulkan::answer::count_kind(REFUSED_OBJECT_NAMED);
-        log::warn!(
-            target: "reims_vgpu::graphics",
-            "object {obj_id:#x}, whose create (type {:#x}) the host refused, is named: what \
-             names it is dropped, and its command buffers run the rest and fail with the error of \
-             its cause, {:?} ({REFUSED_OBJECT_NAMED}; the rest are counted)",
+        reims_vgpu_vulkan::counted_warn!(
+            REFUSED_OBJECT_NAMED,
+            "object {obj_id:#x}, whose create (type {:#x}) the host refused, is named: what names \
+             it is dropped, and its command buffers run the rest and fail with the error of its \
+             cause, {:?}",
             self.kind,
             self.cause
         );
@@ -234,41 +226,12 @@ pub(crate) fn some_or_nil<T>(got: RaiseResult<T>) -> RaiseResult<Option<T>> {
 pub(crate) fn posted_create(message: &[u8]) -> Option<(u32, u64)> {
     let m = read::<RgfxObjectCreate>(message)?;
     let kind = m.header.r#type;
-    let posted = matches!(
-        kind,
-        RGFX_CMD_EVENT_CREATE
-            | RGFX_CMD_FENCE_CREATE
-            | RGFX_CMD_SHARED_EVENT_CREATE
-            | RGFX_CMD_SAMPLER_CREATE
-            | RGFX_CMD_DEPTH_STENCIL_CREATE
-            | RGFX_CMD_BUFFER_CREATE
-            | RGFX_CMD_BUFFER_OVER_HOST_MEMORY
-            | RGFX_CMD_BUFFER_OVER_SURFACE_PAGES
-            | RGFX_CMD_BUFFER_MANAGED_AT_OFFSET
-            | RGFX_CMD_MANAGED_BUFFER_CREATE
-            | RGFX_CMD_BUFFER_OVER_PAGES
-            | RGFX_CMD_BUFFER_AT_OFFSET
-            | RGFX_CMD_HEAP_CREATE
-            | RGFX_CMD_HEAP_OVER_HOST_MEMORY
-            | RGFX_CMD_HEAP_OVER_PAGES
-            | RGFX_CMD_HEAP_OVER_POOL
-            | RGFX_CMD_TEXTURE_CREATE
-            | RGFX_CMD_SHARED_TEXTURE_CREATE
-            | RGFX_CMD_MANAGED_TEXTURE_CREATE
-            | RGFX_CMD_TEXTURE_VIEW
-            | RGFX_CMD_TEXTURE_FROM_BUFFER
-            | RGFX_CMD_LINEAR_TEXTURE_FROM_BUFFER
-            | RGFX_CMD_TEXTURE_FROM_IOSURFACE
-            | RGFX_CMD_VIDEO_SESSION_CREATE
-            | RGFX_CMD_RENDER_PIPELINE_CREATE
-            | RGFX_CMD_MESH_RENDER_PIPELINE_CREATE
-            | RGFX_CMD_COMPUTE_PIPELINE_CREATE
-    );
-    (posted && m.obj_id != 0).then_some((kind, m.obj_id))
+    let made = is_create(kind) && kind != RGFX_CMD_QUEUE_CREATE;
+    ((made || is_pipeline_create(kind)) && m.obj_id != 0).then_some((kind, m.obj_id))
 }
 
 /// The stage of an encoder a binding is made for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) enum Stage {
     Vertex,
     Fragment,
@@ -280,6 +243,18 @@ pub(crate) enum Stage {
     Kernel,
     /// The encoder's own state: its pipeline, its depth/stencil state, its tessellation factors.
     Encoder,
+}
+
+impl From<RenderStage> for Stage {
+    fn from(stage: RenderStage) -> Self {
+        match stage {
+            RenderStage::Vertex => Self::Vertex,
+            RenderStage::Fragment => Self::Fragment,
+            RenderStage::Tile => Self::Tile,
+            RenderStage::Object => Self::Object,
+            RenderStage::Mesh => Self::Mesh,
+        }
+    }
 }
 
 /// What a binding binds.
@@ -339,11 +314,8 @@ pub(crate) struct Marks {
     /// Whether `slots` holds any.
     held: Cell<bool>,
     /// Whether the encoder's draws and dispatches are dropped ([`Self::drops_draws`]), kept where
-    /// `slots` and `skipped` change.
+    /// `slots` changes.
     drops: Cell<bool>,
-    /// The encoder's later ops are all dropped: a predication's start named a refused buffer, so
-    /// its ends and what lies between them have nothing to pair with.
-    skipped: Cell<bool>,
 }
 
 /// A binding, in the op's own function: `$got`, the resolve of an object to bind at `$slot` of
@@ -421,23 +393,11 @@ impl Marks {
         let mut slots = self.slots.borrow_mut();
         slots.remove(&slot);
         self.held.set(!slots.is_empty());
-        let drops = self.skipped.get() || slots.iter().any(Slot::drops_draws);
-        self.drops.set(drops);
+        self.drops.set(slots.iter().any(Slot::drops_draws));
     }
 
-    /// The encoder's later ops are all dropped.
-    pub(crate) fn skip_rest(&self) {
-        self.skipped.set(true);
-        self.drops.set(true);
-    }
-
-    /// Whether the encoder's later ops are all dropped ([`Self::skip_rest`]).
-    pub(crate) fn skips(&self) -> bool {
-        self.skipped.get()
-    }
-
-    /// Whether an op that draws or dispatches is dropped: the encoder's later ops are, or a slot of
-    /// its own state holds a refused object ([`Slot::drops_draws`]).
+    /// Whether an op that draws or dispatches is dropped: a slot of the encoder's own state holds a
+    /// refused object ([`Slot::drops_draws`]).
     #[inline]
     pub(crate) fn drops_draws(&self) -> bool {
         self.drops.get()
@@ -447,6 +407,12 @@ impl Marks {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reims_vgpu_graphics::wire::{
+        RGFX_CMD_BUFFER_CREATE, RGFX_CMD_COMMAND_BUFFER, RGFX_CMD_LIBRARY_CREATE,
+        RGFX_CMD_MANAGED_BUFFER_CREATE, RGFX_CMD_MESH_RENDER_PIPELINE_CREATE,
+        RGFX_CMD_RENDER_PIPELINE_CREATE, RGFX_CMD_TEXTURE_CREATE, RGFX_CMD_TEXTURE_FROM_IOSURFACE,
+        RgfxMsgHeader,
+    };
 
     /// A binding of `got` at `slot` of `marks`, as an op makes one ([`bind!`]).
     fn binding<T>(
@@ -455,37 +421,6 @@ mod tests {
         got: RaiseResult<Option<T>>,
     ) -> RaiseResult<Option<T>> {
         Ok(bind!(marks, slot, got))
-    }
-
-    /// Each use of a refused object is counted ([`REFUSED_OBJECT_NAMED`]), and logged at WARN
-    /// once a boot, the rest at debug: three uses of two objects make one line.
-    #[test]
-    fn each_use_of_a_refused_object_is_counted_and_logged_once() {
-        use reims_vgpu_vulkan::core::logging;
-        use reims_vgpu_vulkan::core::sync::Mutex;
-        use std::sync::Arc;
-
-        let lines = Arc::new(Mutex::new(Vec::new()));
-        let seen = Arc::clone(&lines);
-        assert!(logging::set_hook(
-            log::LevelFilter::Warn,
-            Box::new(move |_, _, message| seen.lock().push(message.to_owned())),
-        ));
-        let before = crate::platform::counted(REFUSED_OBJECT_NAMED);
-        let (buffer, texture) = (
-            Refused::of(RGFX_CMD_BUFFER_CREATE, Cause::Other),
-            Refused::of(RGFX_CMD_TEXTURE_CREATE, Cause::Other),
-        );
-        buffer.used(5);
-        buffer.used(5);
-        assert!(is_refused(&texture.reference(6)));
-        logging::clear_hook();
-        assert_eq!(crate::platform::counted(REFUSED_OBJECT_NAMED) - before, 3);
-        let lines = lines.lock().clone();
-        let said = (lines.iter())
-            .filter(|line| line.contains("the host refused, is named"))
-            .count();
-        assert_eq!(said, 1, "{lines:?}");
     }
 
     /// A binding of a refused object binds nil and marks its slot; a binding of another object, or
@@ -571,17 +506,10 @@ mod tests {
     /// command buffer, do not.
     #[test]
     fn only_posted_creates_stand_refused() {
-        use reims_vgpu_graphics::wire::{
-            RGFX_CMD_COMMAND_BUFFER, RGFX_CMD_LIBRARY_CREATE, RGFX_CMD_QUEUE_CREATE, RgfxMsgHeader,
-        };
         use zerocopy::IntoBytes;
         let create = |r#type, obj_id| {
             RgfxObjectCreate {
-                header: RgfxMsgHeader {
-                    r#type,
-                    size: 0,
-                    seqno: 0,
-                },
+                header: RgfxMsgHeader::of(r#type, 0, 0),
                 obj_id,
             }
             .as_bytes()

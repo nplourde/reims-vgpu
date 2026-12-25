@@ -345,10 +345,6 @@
 // `copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:`.
 #define RGFX_OP_BLIT_COPY_TEXTURE_REGION 12293
 
-// Op `COPY_TEXTURE_REGION_OPTIONS` ([`RgfxBlitOpCopyTextureRegionOptions`]): the
-// `:options:` form of the above (SPI).
-#define RGFX_OP_BLIT_COPY_TEXTURE_REGION_OPTIONS 12294
-
 // Op `COPY_TEXTURE_SLICES` ([`RgfxBlitOpCopyTextureSlices`]):
 // `copyFromTexture:sourceSlice:sourceLevel:toTexture:destinationSlice:destinationLevel:sliceCount:levelCount:`.
 #define RGFX_OP_BLIT_COPY_TEXTURE_SLICES 12295
@@ -360,46 +356,27 @@
 // Op `FILL_BUFFER` ([`RgfxBlitOpFillBuffer`]): `fillBuffer:range:value:`.
 #define RGFX_OP_BLIT_FILL_BUFFER 12297
 
-// Op `FILL_BUFFER_PATTERN4` ([`RgfxBlitOpFillBufferPattern4`]): `fillBuffer:range:pattern4:` (SPI).
-#define RGFX_OP_BLIT_FILL_BUFFER_PATTERN4 12298
-
-// Op `FILL_TEXTURE` ([`RgfxBlitOpFillTexture`]): `fillTexture:level:slice:region:bytes:length:` (SPI).
-#define RGFX_OP_BLIT_FILL_TEXTURE 12299
-
-// Op `FILL_TEXTURE_COLOR` ([`RgfxBlitOpFillTextureColor`]):
-// `fillTexture:level:slice:region:color:pixelFormat:` (SPI).
-#define RGFX_OP_BLIT_FILL_TEXTURE_COLOR 12300
-
 // Op `GENERATE_MIPMAPS` ([`RgfxBlitOpGenerateMipmaps`]): `generateMipmapsForTexture:`.
 #define RGFX_OP_BLIT_GENERATE_MIPMAPS 12301
 
-// Op `INVALIDATE_COMPRESSED_TEXTURE` ([`RgfxBlitOpInvalidateCompressedTexture`]):
-// `invalidateCompressedTexture:` (SPI).
-#define RGFX_OP_BLIT_INVALIDATE_COMPRESSED_TEXTURE 12302
-
-// Op `INVALIDATE_COMPRESSED_TEXTURE_SLICE` ([`RgfxBlitOpInvalidateCompressedTextureSlice`]):
-// `invalidateCompressedTexture:slice:level:` (SPI).
-#define RGFX_OP_BLIT_INVALIDATE_COMPRESSED_TEXTURE_SLICE 12303
-
-// Op `OPTIMIZE_FOR_CPU` ([`RgfxBlitOpOptimizeForCpu`]): `optimizeContentsForCPUAccess:`.
+// Op `OPTIMIZE_FOR_CPU`: `optimizeContentsForCPUAccess:`, which the host takes, whatever its
+// body, and drops, as it does the three after it. Only older bundles send them.
 #define RGFX_OP_BLIT_OPTIMIZE_FOR_CPU 12304
 
-// Op `OPTIMIZE_FOR_CPU_SLICE` ([`RgfxBlitOpOptimizeForCpuSlice`]):
-// `optimizeContentsForCPUAccess:slice:level:`.
+// Op `OPTIMIZE_FOR_CPU_SLICE`: `optimizeContentsForCPUAccess:slice:level:`.
 #define RGFX_OP_BLIT_OPTIMIZE_FOR_CPU_SLICE 12305
 
-// Op `OPTIMIZE_FOR_GPU` ([`RgfxBlitOpOptimizeForGpu`]): `optimizeContentsForGPUAccess:`.
+// Op `OPTIMIZE_FOR_GPU`: `optimizeContentsForGPUAccess:`.
 #define RGFX_OP_BLIT_OPTIMIZE_FOR_GPU 12306
 
-// Op `OPTIMIZE_FOR_GPU_SLICE` ([`RgfxBlitOpOptimizeForGpuSlice`]):
-// `optimizeContentsForGPUAccess:slice:level:`.
+// Op `OPTIMIZE_FOR_GPU_SLICE`: `optimizeContentsForGPUAccess:slice:level:`.
 #define RGFX_OP_BLIT_OPTIMIZE_FOR_GPU_SLICE 12307
 
-// Op `OPTIMIZE_INDIRECT_COMMAND_BUFFER` ([`RgfxBlitOpOptimizeIndirectCommandBuffer`]):
+// Op `OPTIMIZE_INDIRECT_COMMAND_BUFFER` ([`RgfxBlitOpIcbRange`]):
 // `optimizeIndirectCommandBuffer:withRange:`.
 #define RGFX_OP_BLIT_OPTIMIZE_INDIRECT_COMMAND_BUFFER 12308
 
-// Op `RESET_COMMANDS_IN_BUFFER` ([`RgfxBlitOpResetCommandsInBuffer`]):
+// Op `RESET_COMMANDS_IN_BUFFER` ([`RgfxBlitOpIcbRange`]):
 // `resetCommandsInBuffer:withRange:`.
 #define RGFX_OP_BLIT_RESET_COMMANDS_IN_BUFFER 12309
 
@@ -409,10 +386,10 @@
 // Op `SYNCHRONIZE_TEXTURE` ([`RgfxBlitOpSynchronizeTexture`]): `synchronizeTexture:slice:level:`.
 #define RGFX_OP_BLIT_SYNCHRONIZE_TEXTURE 12311
 
-// Op `UPDATE_FENCE` ([`RgfxBlitOpUpdateFence`]): `updateFence:`.
+// Op `UPDATE_FENCE` ([`RgfxOpFence`]): `updateFence:`.
 #define RGFX_OP_BLIT_UPDATE_FENCE 12312
 
-// Op `WAIT_FOR_FENCE` ([`RgfxBlitOpWaitForFence`]): `waitForFence:`.
+// Op `WAIT_FOR_FENCE` ([`RgfxOpFence`]): `waitForFence:`.
 #define RGFX_OP_BLIT_WAIT_FOR_FENCE 12313
 
 // The kind of resource a [`RgfxBlitOpSynchronizeResource`] names, which picks the
@@ -430,47 +407,41 @@
 // An `id<MTLIndirectCommandBuffer>` resource.
 #define RGFX_BLIT_RESOURCE_ICB 3
 
-// Where a `FILL_TEXTURE` op's fill bytes start in its body: right after the fixed
-// [`RgfxBlitOpFillTexture`] head.
-#define RGFX_OP_BLIT_FILL_TEXTURE_BYTES_OFFSET 80
-
-// Op `SET_COMPUTE_PIPELINE_STATE` ([`RgfxComputeOpSetComputePipelineState`]):
+// Op `SET_COMPUTE_PIPELINE_STATE` ([`RgfxOpSetPipelineState`]):
 // `setComputePipelineState:`.
 #define RGFX_OP_COMPUTE_SET_COMPUTE_PIPELINE_STATE 8192
 
-// Op `SET_BUFFER_OFFSET` ([`RgfxComputeOpSetBufferOffset`]): `setBufferOffset:atIndex:`.
+// Op `SET_BUFFER_OFFSET` ([`RgfxOpSetBufferOffset`]): `setBufferOffset:atIndex:`.
 #define RGFX_OP_COMPUTE_SET_BUFFER_OFFSET 8193
 
-// Op `SET_BUFFER_OFFSET_ATTRIBUTE_STRIDE` ([`RgfxComputeOpSetBufferOffsetAttributeStride`]):
+// Op `SET_BUFFER_OFFSET_ATTRIBUTE_STRIDE` ([`RgfxOpSetBufferOffsetStride`]):
 // `setBufferOffset:attributeStride:atIndex:`.
 #define RGFX_OP_COMPUTE_SET_BUFFER_OFFSET_ATTRIBUTE_STRIDE 8194
 
-// Op `SET_BUFFERS` ([`RgfxComputeOpSetBuffers`] then [`RgfxComputeBufferBinding`] records):
+// Op `SET_BUFFERS` ([`RgfxOpBindRange`] then [`RgfxBufferBinding`] records):
 // `setBuffers:offsets:withRange:`.
 #define RGFX_OP_COMPUTE_SET_BUFFERS 8195
 
-// Op `SET_BUFFERS_ATTRIBUTE_STRIDES` ([`RgfxComputeOpSetBuffersAttributeStrides`] then
-// [`RgfxComputeBufferStrideBinding`] records):
-// `setBuffers:offsets:attributeStrides:withRange:`.
+// Op `SET_BUFFERS_ATTRIBUTE_STRIDES` ([`RgfxOpBindRange`] then [`RgfxBufferStrideBinding`]
+// records): `setBuffers:offsets:attributeStrides:withRange:`.
 #define RGFX_OP_COMPUTE_SET_BUFFERS_ATTRIBUTE_STRIDES 8196
 
-// Op `SET_TEXTURE` ([`RgfxComputeOpSetTexture`]): `setTexture:atIndex:`.
+// Op `SET_TEXTURE` ([`RgfxOpSetTexture`]): `setTexture:atIndex:`.
 #define RGFX_OP_COMPUTE_SET_TEXTURE 8197
 
-// Op `SET_TEXTURES` ([`RgfxComputeOpSetTextures`] then [`RgfxComputeTextureBinding`] records):
+// Op `SET_TEXTURES` ([`RgfxOpBindRange`] then [`RgfxTextureBinding`] records):
 // `setTextures:withRange:`.
 #define RGFX_OP_COMPUTE_SET_TEXTURES 8198
 
-// Op `SET_SAMPLER_STATES` ([`RgfxComputeOpSetSamplerStates`] then
-// [`RgfxComputeSamplerBinding`] records): `setSamplerStates:withRange:`.
+// Op `SET_SAMPLER_STATES` ([`RgfxOpBindRange`] then [`RgfxSamplerBinding`] records):
+// `setSamplerStates:withRange:`.
 #define RGFX_OP_COMPUTE_SET_SAMPLER_STATES 8199
 
-// Op `SET_SAMPLER_STATES_LOD_CLAMPS` ([`RgfxComputeOpSetSamplerStatesLodClamps`] then
-// [`RgfxComputeSamplerLodBinding`] records):
-// `setSamplerStates:lodMinClamps:lodMaxClamps:withRange:`.
+// Op `SET_SAMPLER_STATES_LOD_CLAMPS` ([`RgfxOpBindRange`] then [`RgfxSamplerLodBinding`]
+// records): `setSamplerStates:lodMinClamps:lodMaxClamps:withRange:`.
 #define RGFX_OP_COMPUTE_SET_SAMPLER_STATES_LOD_CLAMPS 8200
 
-// Op `SET_THREADGROUP_MEMORY_LENGTH` ([`RgfxComputeOpSetThreadgroupMemoryLength`]):
+// Op `SET_THREADGROUP_MEMORY_LENGTH` ([`RgfxOpSetThreadgroupLength`]):
 // `setThreadgroupMemoryLength:atIndex:`.
 #define RGFX_OP_COMPUTE_SET_THREADGROUP_MEMORY_LENGTH 8201
 
@@ -496,15 +467,11 @@
 // `dispatchThreads:threadsPerThreadgroup:`.
 #define RGFX_OP_COMPUTE_DISPATCH_THREADS 8207
 
-// Op `DISPATCH_THREADS_INDIRECT` ([`RgfxComputeOpDispatchThreadsIndirect`]):
-// `dispatchThreadsWithIndirectBuffer:indirectBufferOffset:`.
-#define RGFX_OP_COMPUTE_DISPATCH_THREADS_INDIRECT 8208
-
 // Op `USE_RESOURCES` ([`RgfxComputeOpUseResources`] then [`RgfxComputeResourceRef`] records):
 // `useResources:count:usage:`.
 #define RGFX_OP_COMPUTE_USE_RESOURCES 8209
 
-// Op `USE_HEAPS` ([`RgfxComputeOpUseHeaps`] then [`RgfxComputeHeapBinding`] records):
+// Op `USE_HEAPS` ([`RgfxOpUseHeaps`] then [`RgfxHeapBinding`] records):
 // `useHeaps:count:`.
 #define RGFX_OP_COMPUTE_USE_HEAPS 8210
 
@@ -515,10 +482,10 @@
 // Op `MEMORY_BARRIER_SCOPE` ([`RgfxComputeOpMemoryBarrierScope`]): `memoryBarrierWithScope:`.
 #define RGFX_OP_COMPUTE_MEMORY_BARRIER_SCOPE 8212
 
-// Op `UPDATE_FENCE` ([`RgfxComputeOpUpdateFence`]): `updateFence:`.
+// Op `UPDATE_FENCE` ([`RgfxOpFence`]): `updateFence:`.
 #define RGFX_OP_COMPUTE_UPDATE_FENCE 8213
 
-// Op `WAIT_FOR_FENCE` ([`RgfxComputeOpWaitForFence`]): `waitForFence:`.
+// Op `WAIT_FOR_FENCE` ([`RgfxOpFence`]): `waitForFence:`.
 #define RGFX_OP_COMPUTE_WAIT_FOR_FENCE 8214
 
 // Op `EXECUTE_COMMANDS_INDIRECT` ([`RgfxComputeOpExecuteCommandsIndirect`]):
@@ -529,55 +496,37 @@
 // `executeCommandsInBuffer:withRange:`.
 #define RGFX_OP_COMPUTE_EXECUTE_COMMANDS_IN_BUFFER 8216
 
-// Op `ENCODE_START_IF` ([`RgfxComputeOpEncodeStartIf`]):
-// `encodeStartIf:offset:comparison:referenceValue:` (SPI).
-#define RGFX_OP_COMPUTE_ENCODE_START_IF 8217
-
-// Op `ENCODE_START_WHILE` ([`RgfxComputeOpEncodeStartWhile`]):
-// `encodeStartWhile:offset:comparison:referenceValue:` (SPI).
-#define RGFX_OP_COMPUTE_ENCODE_START_WHILE 8218
-
-// Op `ENCODE_START_ELSE`: `encodeStartElse` (SPI). No body.
-#define RGFX_OP_COMPUTE_ENCODE_START_ELSE 8219
-
-// Op `ENCODE_START_DO_WHILE`: `encodeStartDoWhile` (SPI). No body.
-#define RGFX_OP_COMPUTE_ENCODE_START_DO_WHILE 8220
-
-// Op `COMPRESSED_TEXTURE_REINTERPRETATION_FLUSH`:
-// `insertCompressedTextureReinterpretationFlush` (SPI). No body.
-#define RGFX_OP_COMPUTE_COMPRESSED_TEXTURE_REINTERPRETATION_FLUSH 8221
-
 // Op `SET_VISIBLE_FUNCTION_TABLE` ([`RgfxComputeOpSetVisibleFunctionTable`]):
 // `setVisibleFunctionTable:atBufferIndex:`, where the guest took
 // [`RGFX_FEATURE_FUNCTION_POINTERS`](crate::wire::RGFX_FEATURE_FUNCTION_POINTERS).
 #define RGFX_OP_COMPUTE_SET_VISIBLE_FUNCTION_TABLE 8222
 
-// Op `SET_VISIBLE_FUNCTION_TABLES` ([`RgfxComputeOpSetVisibleFunctionTables`] then
-// [`RgfxComputeVisibleFunctionTableBinding`] records): `setVisibleFunctionTables:withBufferRange:`,
-// where the guest took
+// Op `SET_VISIBLE_FUNCTION_TABLES` ([`RgfxOpBindRange`] then
+// [`RgfxComputeVisibleFunctionTableBinding`] records):
+// `setVisibleFunctionTables:withBufferRange:`, where the guest took
 // [`RGFX_FEATURE_FUNCTION_POINTERS`](crate::wire::RGFX_FEATURE_FUNCTION_POINTERS).
 #define RGFX_OP_COMPUTE_SET_VISIBLE_FUNCTION_TABLES 8223
 
-// Op `SET_RENDER_PIPELINE_STATE` ([`RgfxOpSetRenderPipelineState`]):
+// Op `SET_RENDER_PIPELINE_STATE` ([`RgfxOpSetPipelineState`]):
 // `setRenderPipelineState:`.
 #define RGFX_OP_RENDER_SET_RENDER_PIPELINE_STATE 4096
 
-// Op `SET_VERTEX_BUFFER` ([`RgfxOpSetVertexBuffer`]):
+// Op `SET_VERTEX_BUFFER` ([`RgfxOpSetBuffer`]):
 // `setVertexBuffer:offset:atIndex:`.
 #define RGFX_OP_RENDER_SET_VERTEX_BUFFER 4097
 
-// Op `SET_FRAGMENT_BUFFER` ([`RgfxOpSetFragmentBuffer`]):
+// Op `SET_FRAGMENT_BUFFER` ([`RgfxOpSetBuffer`]):
 // `setFragmentBuffer:offset:atIndex:`.
 #define RGFX_OP_RENDER_SET_FRAGMENT_BUFFER 4098
 
-// Op `SET_FRAGMENT_TEXTURE` ([`RgfxOpSetFragmentTexture`]):
+// Op `SET_FRAGMENT_TEXTURE` ([`RgfxOpSetTexture`]):
 // `setFragmentTexture:atIndex:`.
 #define RGFX_OP_RENDER_SET_FRAGMENT_TEXTURE 4099
 
-// Op `SET_VIEWPORT` ([`RgfxOpSetViewport`]): `setViewport:`.
+// Op `SET_VIEWPORT` ([`RgfxOpViewport`]): `setViewport:`.
 #define RGFX_OP_RENDER_SET_VIEWPORT 4100
 
-// Op `SET_SCISSOR_RECT` ([`RgfxOpSetScissorRect`]): `setScissorRect:`.
+// Op `SET_SCISSOR_RECT` ([`RgfxOpScissorRect`]): `setScissorRect:`.
 #define RGFX_OP_RENDER_SET_SCISSOR_RECT 4101
 
 // Op `DRAW_PRIMITIVES` ([`RgfxOpDrawPrimitives`]):
@@ -632,15 +581,6 @@
 // `dispatchThreadsPerTile:`.
 #define RGFX_OP_RENDER_DISPATCH_THREADS_PER_TILE 4114
 
-// Op `DISPATCH_THREADS_PER_TILE_IN_REGION` ([`RgfxOpDispatchThreadsPerTileInRegion`]):
-// `dispatchThreadsPerTile:inRegion:` (SPI).
-#define RGFX_OP_RENDER_DISPATCH_THREADS_PER_TILE_IN_REGION 4115
-
-// Op `DISPATCH_THREADS_PER_TILE_IN_REGION_INDEX`
-// ([`RgfxOpDispatchThreadsPerTileInRegionIndex`]):
-// `dispatchThreadsPerTile:inRegion:withRenderTargetArrayIndex:` (SPI).
-#define RGFX_OP_RENDER_DISPATCH_THREADS_PER_TILE_IN_REGION_INDEX 4116
-
 // Op `EXECUTE_COMMANDS_IN_BUFFER` ([`RgfxOpExecuteCommandsInBuffer`]):
 // `executeCommandsInBuffer:withRange:`.
 #define RGFX_OP_RENDER_EXECUTE_COMMANDS_IN_BUFFER 4117
@@ -653,10 +593,10 @@
 // `memoryBarrierWithScope:afterStages:beforeStages:`.
 #define RGFX_OP_RENDER_MEMORY_BARRIER_WITH_SCOPE 4119
 
-// Op `UPDATE_FENCE` ([`RgfxOpUpdateFence`]): `updateFence:afterStages:`.
+// Op `UPDATE_FENCE` ([`RgfxOpFenceStages`]): `updateFence:afterStages:`.
 #define RGFX_OP_RENDER_UPDATE_FENCE 4120
 
-// Op `WAIT_FOR_FENCE` ([`RgfxOpWaitForFence`]): `waitForFence:beforeStages:`.
+// Op `WAIT_FOR_FENCE` ([`RgfxOpFenceStages`]): `waitForFence:beforeStages:`.
 #define RGFX_OP_RENDER_WAIT_FOR_FENCE 4121
 
 // Op `SET_CULL_MODE` ([`RgfxOpSetCullMode`]): `setCullMode:`.
@@ -669,55 +609,51 @@
 // Op `SET_TRIANGLE_FILL_MODE` ([`RgfxOpSetTriangleFillMode`]): `setTriangleFillMode:`.
 #define RGFX_OP_RENDER_SET_TRIANGLE_FILL_MODE 4124
 
-// Op `SET_DEPTH_CLIP_MODE_SPI` ([`RgfxOpSetDepthClipModeSpi`]): `setDepthClipModeSPI:`
+// Op `SET_DEPTH_CLIP_MODE_SPI` ([`RgfxOpSetMode`]): `setDepthClipModeSPI:`
 // (SPI).
 #define RGFX_OP_RENDER_SET_DEPTH_CLIP_MODE_SPI 4125
 
-// Op `SET_PROVOKING_VERTEX_MODE` ([`RgfxOpSetProvokingVertexMode`]):
+// Op `SET_PROVOKING_VERTEX_MODE` ([`RgfxOpSetMode`]):
 // `setProvokingVertexMode:` (SPI).
 #define RGFX_OP_RENDER_SET_PROVOKING_VERTEX_MODE 4126
 
-// Op `SET_DEPTH_STORE_ACTION` ([`RgfxOpSetDepthStoreAction`]): `setDepthStoreAction:`.
+// Op `SET_DEPTH_STORE_ACTION` ([`RgfxOpSetStoreAction`]): `setDepthStoreAction:`.
 #define RGFX_OP_RENDER_SET_DEPTH_STORE_ACTION 4127
 
-// Op `SET_STENCIL_STORE_ACTION` ([`RgfxOpSetStencilStoreAction`]):
+// Op `SET_STENCIL_STORE_ACTION` ([`RgfxOpSetStoreAction`]):
 // `setStencilStoreAction:`.
 #define RGFX_OP_RENDER_SET_STENCIL_STORE_ACTION 4128
 
-// Op `SET_STENCIL_STORE_ACTION_OPTIONS` ([`RgfxOpSetStencilStoreActionOptions`]):
-// `setStencilStoreActionOptions:`.
+// Op `SET_STENCIL_STORE_ACTION_OPTIONS`: `setStencilStoreActionOptions:`, which the host takes,
+// whatever its body, and drops. Only older bundles send it.
 #define RGFX_OP_RENDER_SET_STENCIL_STORE_ACTION_OPTIONS 4129
 
 // Op `SET_COLOR_STORE_ACTION` ([`RgfxOpSetColorStoreAction`]):
 // `setColorStoreAction:atIndex:`.
 #define RGFX_OP_RENDER_SET_COLOR_STORE_ACTION 4130
 
-// Op `SET_COLOR_STORE_ACTION_OPTIONS` ([`RgfxOpSetColorStoreActionOptions`]):
-// `setColorStoreActionOptions:atIndex:`.
+// Op `SET_COLOR_STORE_ACTION_OPTIONS`: `setColorStoreActionOptions:atIndex:`, which the host
+// takes, whatever its body, and drops. Only older bundles send it.
 #define RGFX_OP_RENDER_SET_COLOR_STORE_ACTION_OPTIONS 4131
 
 // Op `SET_VISIBILITY_RESULT_MODE` ([`RgfxOpSetVisibilityResultMode`]):
 // `setVisibilityResultMode:offset:`.
 #define RGFX_OP_RENDER_SET_VISIBILITY_RESULT_MODE 4132
 
-// Op `SET_VERTEX_AMPLIFICATION_MODE` ([`RgfxOpSetVertexAmplificationMode`]):
-// `setVertexAmplificationMode:value:` (SPI).
-#define RGFX_OP_RENDER_SET_VERTEX_AMPLIFICATION_MODE 4133
-
-// Op `SET_VERTEX_BUFFER_OFFSET` ([`RgfxOpSetVertexBufferOffset`]):
+// Op `SET_VERTEX_BUFFER_OFFSET` ([`RgfxOpSetBufferOffset`]):
 // `setVertexBufferOffset:atIndex:`.
 #define RGFX_OP_RENDER_SET_VERTEX_BUFFER_OFFSET 4134
 
-// Op `SET_FRAGMENT_BUFFER_OFFSET` ([`RgfxOpSetFragmentBufferOffset`]):
+// Op `SET_FRAGMENT_BUFFER_OFFSET` ([`RgfxOpSetBufferOffset`]):
 // `setFragmentBufferOffset:atIndex:`.
 #define RGFX_OP_RENDER_SET_FRAGMENT_BUFFER_OFFSET 4135
 
-// Op `SET_TILE_BUFFER_OFFSET` ([`RgfxOpSetTileBufferOffset`]):
+// Op `SET_TILE_BUFFER_OFFSET` ([`RgfxOpSetBufferOffset`]):
 // `setTileBufferOffset:atIndex:`.
 #define RGFX_OP_RENDER_SET_TILE_BUFFER_OFFSET 4136
 
 // Op `SET_VERTEX_BUFFER_OFFSET_ATTRIBUTE_STRIDE`
-// ([`RgfxOpSetVertexBufferOffsetAttributeStride`]):
+// ([`RgfxOpSetBufferOffsetStride`]):
 // `setVertexBufferOffset:attributeStride:atIndex:`.
 #define RGFX_OP_RENDER_SET_VERTEX_BUFFER_OFFSET_ATTRIBUTE_STRIDE 4137
 
@@ -725,15 +661,8 @@
 // `setThreadgroupMemoryLength:offset:atIndex:`.
 #define RGFX_OP_RENDER_SET_THREADGROUP_MEMORY_LENGTH 4138
 
-// Op `SET_ALPHA_TEST_REFERENCE_VALUE` ([`RgfxOpSetAlphaTestReferenceValue`]):
-// `setAlphaTestReferenceValue:` (SPI).
-#define RGFX_OP_RENDER_SET_ALPHA_TEST_REFERENCE_VALUE 4139
-
 // Op `SET_LINE_WIDTH` ([`RgfxOpSetLineWidth`]): `setLineWidth:` (SPI).
 #define RGFX_OP_RENDER_SET_LINE_WIDTH 4140
-
-// Op `SET_POINT_SIZE` ([`RgfxOpSetPointSize`]): `setPointSize:` (SPI).
-#define RGFX_OP_RENDER_SET_POINT_SIZE 4141
 
 // Op `SET_TESSELLATION_FACTOR_SCALE` ([`RgfxOpSetTessellationFactorScale`]):
 // `setTessellationFactorScale:`.
@@ -746,10 +675,6 @@
 // Op `SET_DEPTH_BIAS` ([`RgfxOpSetDepthBias`]): `setDepthBias:slopeScale:clamp:`.
 #define RGFX_OP_RENDER_SET_DEPTH_BIAS 4144
 
-// Op `SET_VIEWPORT_TRANSFORM_ENABLED` ([`RgfxOpSetViewportTransformEnabled`]):
-// `setViewportTransformEnabled:` (SPI).
-#define RGFX_OP_RENDER_SET_VIEWPORT_TRANSFORM_ENABLED 4145
-
 // Op `SET_PRIMITIVE_RESTART_ENABLED` ([`RgfxOpSetPrimitiveRestartEnabled`]):
 // `setPrimitiveRestartEnabled:index:` (SPI).
 #define RGFX_OP_RENDER_SET_PRIMITIVE_RESTART_ENABLED 4146
@@ -758,80 +683,63 @@
 // `setStencilFrontReferenceValue:backReferenceValue:`.
 #define RGFX_OP_RENDER_SET_STENCIL_FRONT_REFERENCE_VALUE 4147
 
-// Op `SET_DEPTH_CLEARED` ([`RgfxOpSetDepthCleared`]): `setDepthCleared` (SPI, no body).
-#define RGFX_OP_RENDER_SET_DEPTH_CLEARED 4148
-
-// Op `SET_STENCIL_CLEARED` ([`RgfxOpSetStencilCleared`]): `setStencilCleared` (SPI, no
-// body).
-#define RGFX_OP_RENDER_SET_STENCIL_CLEARED 4149
-
 // Op `SET_DEPTH_STENCIL_STATE` ([`RgfxOpSetDepthStencilState`]): `setDepthStencilState:`.
 #define RGFX_OP_RENDER_SET_DEPTH_STENCIL_STATE 4150
-
-// Op `SET_COLOR_RESOLVE_TEXTURE` ([`RgfxOpSetColorResolveTexture`]):
-// `setColorResolveTexture:slice:depthPlane:level:yInvert:atIndex:` (SPI).
-#define RGFX_OP_RENDER_SET_COLOR_RESOLVE_TEXTURE 4151
-
-// Op `SET_DEPTH_RESOLVE_TEXTURE` ([`RgfxOpSetDepthResolveTexture`]):
-// `setDepthResolveTexture:slice:depthPlane:level:yInvert:` (SPI).
-#define RGFX_OP_RENDER_SET_DEPTH_RESOLVE_TEXTURE 4152
-
-// Op `SET_STENCIL_RESOLVE_TEXTURE` ([`RgfxOpSetStencilResolveTexture`]):
-// `setStencilResolveTexture:slice:depthPlane:level:yInvert:` (SPI).
-#define RGFX_OP_RENDER_SET_STENCIL_RESOLVE_TEXTURE 4153
 
 // Op `SET_TESSELLATION_FACTOR_BUFFER` ([`RgfxOpSetTessellationFactorBuffer`]):
 // `setTessellationFactorBuffer:offset:instanceStride:`.
 #define RGFX_OP_RENDER_SET_TESSELLATION_FACTOR_BUFFER 4154
 
-// Op `SET_VERTEX_BUFFERS` ([`RgfxOpSetVertexBuffers`]):
+// Op `SET_VERTEX_BUFFERS` ([`RgfxOpBindRange`] then [`RgfxBufferBinding`] records):
 // `setVertexBuffers:offsets:withRange:`.
 #define RGFX_OP_RENDER_SET_VERTEX_BUFFERS 4155
 
-// Op `SET_FRAGMENT_BUFFERS` ([`RgfxOpSetFragmentBuffers`]):
+// Op `SET_FRAGMENT_BUFFERS` ([`RgfxOpBindRange`] then [`RgfxBufferBinding`] records):
 // `setFragmentBuffers:offsets:withRange:`.
 #define RGFX_OP_RENDER_SET_FRAGMENT_BUFFERS 4156
 
-// Op `SET_TILE_BUFFERS` ([`RgfxOpSetTileBuffers`]): `setTileBuffers:offsets:withRange:`.
+// Op `SET_TILE_BUFFERS` ([`RgfxOpBindRange`] then [`RgfxBufferBinding`] records):
+// `setTileBuffers:offsets:withRange:`.
 #define RGFX_OP_RENDER_SET_TILE_BUFFERS 4157
 
-// Op `SET_VERTEX_BUFFERS_ATTRIBUTE_STRIDES` ([`RgfxOpSetVertexBuffersAttributeStrides`]):
-// `setVertexBuffers:offsets:attributeStrides:withRange:`.
+// Op `SET_VERTEX_BUFFERS_ATTRIBUTE_STRIDES` ([`RgfxOpBindRange`] then [`RgfxBufferStrideBinding`]
+// records): `setVertexBuffers:offsets:attributeStrides:withRange:`.
 #define RGFX_OP_RENDER_SET_VERTEX_BUFFERS_ATTRIBUTE_STRIDES 4158
 
-// Op `SET_VERTEX_TEXTURES` ([`RgfxOpSetVertexTextures`]): `setVertexTextures:withRange:`.
+// Op `SET_VERTEX_TEXTURES` ([`RgfxOpBindRange`] then [`RgfxTextureBinding`] records):
+// `setVertexTextures:withRange:`.
 #define RGFX_OP_RENDER_SET_VERTEX_TEXTURES 4159
 
-// Op `SET_FRAGMENT_TEXTURES` ([`RgfxOpSetFragmentTextures`]):
+// Op `SET_FRAGMENT_TEXTURES` ([`RgfxOpBindRange`] then [`RgfxTextureBinding`] records):
 // `setFragmentTextures:withRange:`.
 #define RGFX_OP_RENDER_SET_FRAGMENT_TEXTURES 4160
 
-// Op `SET_TILE_TEXTURES` ([`RgfxOpSetTileTextures`]): `setTileTextures:withRange:`.
+// Op `SET_TILE_TEXTURES` ([`RgfxOpBindRange`] then [`RgfxTextureBinding`] records):
+// `setTileTextures:withRange:`.
 #define RGFX_OP_RENDER_SET_TILE_TEXTURES 4161
 
-// Op `SET_VERTEX_SAMPLER_STATES` ([`RgfxOpSetVertexSamplerStates`]):
+// Op `SET_VERTEX_SAMPLER_STATES` ([`RgfxOpBindRange`] then [`RgfxSamplerBinding`] records):
 // `setVertexSamplerStates:withRange:`.
 #define RGFX_OP_RENDER_SET_VERTEX_SAMPLER_STATES 4162
 
-// Op `SET_FRAGMENT_SAMPLER_STATES` ([`RgfxOpSetFragmentSamplerStates`]):
+// Op `SET_FRAGMENT_SAMPLER_STATES` ([`RgfxOpBindRange`] then [`RgfxSamplerBinding`] records):
 // `setFragmentSamplerStates:withRange:`.
 #define RGFX_OP_RENDER_SET_FRAGMENT_SAMPLER_STATES 4163
 
-// Op `SET_TILE_SAMPLER_STATES` ([`RgfxOpSetTileSamplerStates`]):
+// Op `SET_TILE_SAMPLER_STATES` ([`RgfxOpBindRange`] then [`RgfxSamplerBinding`] records):
 // `setTileSamplerStates:withRange:`.
 #define RGFX_OP_RENDER_SET_TILE_SAMPLER_STATES 4164
 
-// Op `SET_VERTEX_SAMPLER_STATES_LOD_CLAMPS` ([`RgfxOpSetVertexSamplerStatesLodClamps`]):
-// `setVertexSamplerStates:lodMinClamps:lodMaxClamps:withRange:`.
+// Op `SET_VERTEX_SAMPLER_STATES_LOD_CLAMPS` ([`RgfxOpBindRange`] then [`RgfxSamplerLodBinding`]
+// records): `setVertexSamplerStates:lodMinClamps:lodMaxClamps:withRange:`.
 #define RGFX_OP_RENDER_SET_VERTEX_SAMPLER_STATES_LOD_CLAMPS 4165
 
-// Op `SET_FRAGMENT_SAMPLER_STATES_LOD_CLAMPS`
-// ([`RgfxOpSetFragmentSamplerStatesLodClamps`]):
-// `setFragmentSamplerStates:lodMinClamps:lodMaxClamps:withRange:`.
+// Op `SET_FRAGMENT_SAMPLER_STATES_LOD_CLAMPS` ([`RgfxOpBindRange`] then [`RgfxSamplerLodBinding`]
+// records): `setFragmentSamplerStates:lodMinClamps:lodMaxClamps:withRange:`.
 #define RGFX_OP_RENDER_SET_FRAGMENT_SAMPLER_STATES_LOD_CLAMPS 4166
 
-// Op `SET_TILE_SAMPLER_STATES_LOD_CLAMPS` ([`RgfxOpSetTileSamplerStatesLodClamps`]):
-// `setTileSamplerStates:lodMinClamps:lodMaxClamps:withRange:`.
+// Op `SET_TILE_SAMPLER_STATES_LOD_CLAMPS` ([`RgfxOpBindRange`] then [`RgfxSamplerLodBinding`]
+// records): `setTileSamplerStates:lodMinClamps:lodMaxClamps:withRange:`.
 #define RGFX_OP_RENDER_SET_TILE_SAMPLER_STATES_LOD_CLAMPS 4167
 
 // Op `SET_SCISSOR_RECTS` ([`RgfxOpSetScissorRects`]): `setScissorRects:count:`.
@@ -857,54 +765,50 @@
 // `useResources:count:usage:stages:`.
 #define RGFX_OP_RENDER_USE_RESOURCES_STAGES 4174
 
-// Op `SET_DEPTH_STORE_ACTION_OPTIONS` ([`RgfxOpSetDepthStoreActionOptions`]):
-// `setDepthStoreActionOptions:`.
+// Op `SET_DEPTH_STORE_ACTION_OPTIONS`: `setDepthStoreActionOptions:`, which the host takes,
+// whatever its body, and drops. Only older bundles send it.
 #define RGFX_OP_RENDER_SET_DEPTH_STORE_ACTION_OPTIONS 4175
 
-// Op `RESET_STATE` (no body), where the host offers
-// [`RGFX_FEATURE_CB_PARTS`](crate::wire::RGFX_FEATURE_CB_PARTS): the open render encoder's state
-// becomes a new encoder's for its pass, its bindings kept. No host offers the feature yet, and a
-// host without it faults the buffer at the op, as at any tag it does not know.
-#define RGFX_OP_RENDER_RESET_STATE 4176
-
-// Op `SET_OBJECT_BUFFERS` ([`RgfxOpSetObjectBuffers`]): `setObjectBuffers:offsets:withRange:`,
-// and `setObjectBuffer:offset:atIndex:` as a range of one.
+// Op `SET_OBJECT_BUFFERS` ([`RgfxOpBindRange`] then [`RgfxBufferBinding`] records):
+// `setObjectBuffers:offsets:withRange:`, and `setObjectBuffer:offset:atIndex:` as a range of one.
 #define RGFX_OP_RENDER_SET_OBJECT_BUFFERS 4177
 
-// Op `SET_MESH_BUFFERS` ([`RgfxOpSetMeshBuffers`]): `setMeshBuffers:offsets:withRange:`, and
-// `setMeshBuffer:offset:atIndex:` as a range of one.
+// Op `SET_MESH_BUFFERS` ([`RgfxOpBindRange`] then [`RgfxBufferBinding`] records):
+// `setMeshBuffers:offsets:withRange:`, and `setMeshBuffer:offset:atIndex:` as a range of one.
 #define RGFX_OP_RENDER_SET_MESH_BUFFERS 4178
 
-// Op `SET_OBJECT_BUFFER_OFFSET` ([`RgfxOpSetObjectBufferOffset`]):
+// Op `SET_OBJECT_BUFFER_OFFSET` ([`RgfxOpSetBufferOffset`]):
 // `setObjectBufferOffset:atIndex:`.
 #define RGFX_OP_RENDER_SET_OBJECT_BUFFER_OFFSET 4179
 
-// Op `SET_MESH_BUFFER_OFFSET` ([`RgfxOpSetMeshBufferOffset`]): `setMeshBufferOffset:atIndex:`.
+// Op `SET_MESH_BUFFER_OFFSET` ([`RgfxOpSetBufferOffset`]): `setMeshBufferOffset:atIndex:`.
 #define RGFX_OP_RENDER_SET_MESH_BUFFER_OFFSET 4180
 
-// Op `SET_OBJECT_TEXTURES` ([`RgfxOpSetObjectTextures`]): `setObjectTextures:withRange:`.
+// Op `SET_OBJECT_TEXTURES` ([`RgfxOpBindRange`] then [`RgfxTextureBinding`] records):
+// `setObjectTextures:withRange:`.
 #define RGFX_OP_RENDER_SET_OBJECT_TEXTURES 4181
 
-// Op `SET_MESH_TEXTURES` ([`RgfxOpSetMeshTextures`]): `setMeshTextures:withRange:`.
+// Op `SET_MESH_TEXTURES` ([`RgfxOpBindRange`] then [`RgfxTextureBinding`] records):
+// `setMeshTextures:withRange:`.
 #define RGFX_OP_RENDER_SET_MESH_TEXTURES 4182
 
-// Op `SET_OBJECT_SAMPLER_STATES` ([`RgfxOpSetObjectSamplerStates`]):
+// Op `SET_OBJECT_SAMPLER_STATES` ([`RgfxOpBindRange`] then [`RgfxSamplerBinding`] records):
 // `setObjectSamplerStates:withRange:`.
 #define RGFX_OP_RENDER_SET_OBJECT_SAMPLER_STATES 4183
 
-// Op `SET_MESH_SAMPLER_STATES` ([`RgfxOpSetMeshSamplerStates`]):
+// Op `SET_MESH_SAMPLER_STATES` ([`RgfxOpBindRange`] then [`RgfxSamplerBinding`] records):
 // `setMeshSamplerStates:withRange:`.
 #define RGFX_OP_RENDER_SET_MESH_SAMPLER_STATES 4184
 
-// Op `SET_OBJECT_SAMPLER_STATES_LOD_CLAMPS` ([`RgfxOpSetObjectSamplerStatesLodClamps`]):
-// `setObjectSamplerStates:lodMinClamps:lodMaxClamps:withRange:`.
+// Op `SET_OBJECT_SAMPLER_STATES_LOD_CLAMPS` ([`RgfxOpBindRange`] then [`RgfxSamplerLodBinding`]
+// records): `setObjectSamplerStates:lodMinClamps:lodMaxClamps:withRange:`.
 #define RGFX_OP_RENDER_SET_OBJECT_SAMPLER_STATES_LOD_CLAMPS 4185
 
-// Op `SET_MESH_SAMPLER_STATES_LOD_CLAMPS` ([`RgfxOpSetMeshSamplerStatesLodClamps`]):
-// `setMeshSamplerStates:lodMinClamps:lodMaxClamps:withRange:`.
+// Op `SET_MESH_SAMPLER_STATES_LOD_CLAMPS` ([`RgfxOpBindRange`] then [`RgfxSamplerLodBinding`]
+// records): `setMeshSamplerStates:lodMinClamps:lodMaxClamps:withRange:`.
 #define RGFX_OP_RENDER_SET_MESH_SAMPLER_STATES_LOD_CLAMPS 4186
 
-// Op `SET_OBJECT_THREADGROUP_MEMORY_LENGTH` ([`RgfxOpSetObjectThreadgroupMemoryLength`]):
+// Op `SET_OBJECT_THREADGROUP_MEMORY_LENGTH` ([`RgfxOpSetThreadgroupLength`]):
 // `setObjectThreadgroupMemoryLength:atIndex:`.
 #define RGFX_OP_RENDER_SET_OBJECT_THREADGROUP_MEMORY_LENGTH 4187
 
@@ -920,7 +824,7 @@
 // `drawMeshThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:`.
 #define RGFX_OP_RENDER_DRAW_MESH_THREADGROUPS_INDIRECT 4190
 
-// Op `DECODE_H264` ([`RgfxVideoOpDecodeH264`], then its parameter sets): decode one H.264
+// Op `DECODE_H264` ([`RgfxVideoOpDecode`], then its parameter sets): decode one H.264
 // access unit into an IOSurface of two planes, NV12's (`'420v'` or `'420f'`).
 //
 // The access unit is its slices' NAL units, in Annex-B form (each after a start code), the
@@ -941,7 +845,7 @@
 // Where a `DECODE_H264` op's parameter sets start: right after its body.
 #define RGFX_VIDEO_DECODE_H264_PARAMETER_SETS_OFFSET 48
 
-// Op `DECODE_H265` ([`RgfxVideoOpDecodeH265`], then its parameter sets): decode one HEVC
+// Op `DECODE_H265` ([`RgfxVideoOpDecode`], then its parameter sets): decode one HEVC
 // access unit into an IOSurface of two planes: NV12's (`'420v'` or `'420f'`) for a stream of 8
 // bits, P010's (`'x420'` or `'xf20'`) for one of 10.
 //
@@ -1148,18 +1052,16 @@
 // [`RGFX_FEATURE_SURFACE_PAGES`], [`RGFX_FEATURE_SURFACE_CACHE`] and
 // [`RGFX_FEATURE_CB_SUBMITTED`], and from bit 3 the ones the guest takes through
 // [`RGFX_REG_DRIVER_FEATURES_LO`] ([`RGFX_FEATURE_QUIET_SCHEDULED`] to
-// [`RGFX_FEATURE_QUEUE_VECTORS`], [`RGFX_FEATURE_IMPORT_ADDRESSES_LATER`],
-// [`RGFX_FEATURE_SURFACE_ORDER`],
-// [`RGFX_FEATURE_INDIRECT_COMMAND_BUFFERS`], [`RGFX_FEATURE_UNSHARED_QUEUES`],
-// [`RGFX_FEATURE_MANAGED_AT_OFFSET`], [`RGFX_FEATURE_HEAP_OVER_PAGES`],
-// [`RGFX_FEATURE_SUBMIT_ROOM`], [`RGFX_FEATURE_ICB_SLOTS`], [`RGFX_FEATURE_COMMIT_ORDER`],
-// [`RGFX_FEATURE_SURFACE_DEFERRED`], [`RGFX_FEATURE_HOST_TIME`],
+// [`RGFX_FEATURE_PAGES_BUFFERS`], [`RGFX_FEATURE_IMPORT_ADDRESSES_LATER`],
+// [`RGFX_FEATURE_SURFACE_ORDER`], [`RGFX_FEATURE_INDIRECT_COMMAND_BUFFERS`],
+// [`RGFX_FEATURE_UNSHARED_QUEUES`], [`RGFX_FEATURE_SUBMIT_ROOM`], [`RGFX_FEATURE_ICB_SLOTS`],
+// [`RGFX_FEATURE_COMMIT_ORDER`], [`RGFX_FEATURE_SURFACE_DEFERRED`], [`RGFX_FEATURE_HOST_TIME`],
 // [`RGFX_FEATURE_MANAGED_TEXTURE_SLABS`], [`RGFX_FEATURE_MANAGED_BUFFER_SLABS`],
 // [`RGFX_FEATURE_SMALL_ID_CHUNKS`], [`RGFX_FEATURE_DISPLAY_COLOR`],
 // [`RGFX_FEATURE_MESH_PIPELINES`], [`RGFX_FEATURE_SHARED_EVENT_NAMES`],
-// [`RGFX_FEATURE_OPENCL_MODE`], [`RGFX_FEATURE_PRIVATE_RENDER_STATE`],
-// [`RGFX_FEATURE_SURFACE_CACHE_REFUSED`], [`RGFX_FEATURE_SURFACE_DEFERRED_ASK`] and
-// [`RGFX_FEATURE_UNCHANGING_PAGES`]). Bit 10 is reserved.
+// [`RGFX_FEATURE_OPENCL_MODE`], [`RGFX_FEATURE_PRIVATE_RENDER_STATE`] and
+// [`RGFX_FEATURE_UNCHANGING_PAGES`]). Bits 10, 14 and 15 are reserved. Bits 4, 6, 8, 29 and 30,
+// which had names once, are never given another meaning.
 #define RGFX_REG_FEATURES_LO 8
 
 // `FEATURES_HI`, RO: feature bits 32 to 63, the ones the host offers, which the guest takes
@@ -1169,10 +1071,16 @@
 // [`RGFX_FEATURE_RATE_MAPS`], [`RGFX_FEATURE_FUNCTION_POINTERS`],
 // [`RGFX_FEATURE_DYNAMIC_LIBRARIES`], [`RGFX_FEATURE_PIPELINE_KEYS`],
 // [`RGFX_FEATURE_ICB_SLOTS_IN_PAGES`], [`RGFX_FEATURE_DOORBELL_ASKS`],
-// [`RGFX_FEATURE_GUEST_TIMES`], [`RGFX_FEATURE_READ_ONLY_PAGES`],
-// [`RGFX_FEATURE_DOORBELL_PAGES`] and [`RGFX_FEATURE_PIPELINE_ANSWERS`].
-// On a host that offers `PAGES_16K`, `FEATURES_LO` and `_HI` read the guest RAM features only
-// once the guest took it.
+// [`RGFX_FEATURE_GUEST_TIMES`], [`RGFX_FEATURE_READ_ONLY_PAGES`], [`RGFX_FEATURE_DOORBELL_PAGES`],
+// [`RGFX_FEATURE_MULTI_DISPLAY`], [`RGFX_FEATURE_POINTER_OVER`], [`RGFX_FEATURE_DISPLAY_BOUNDS`],
+// [`RGFX_FEATURE_POINTER_MOTION`], [`RGFX_FEATURE_VT_MESSAGES`], [`RGFX_FEATURE_UPLOADS_WRITTEN`],
+// [`RGFX_FEATURE_VT_RING`], [`RGFX_FEATURE_CURSOR_COLOR`], [`RGFX_FEATURE_BUFFER_ESCAPED`],
+// [`RGFX_FEATURE_POOL`], [`RGFX_FEATURE_SURFACE_REFILL`], [`RGFX_FEATURE_POOL_ADDRESSES`],
+// [`RGFX_FEATURE_PRIVATE_BLOCKS`], [`RGFX_FEATURE_IMPORT_ADDRESSES`],
+// [`RGFX_FEATURE_SURFACE_CACHE_EVERY`] and [`RGFX_FEATURE_MANAGED_AT_COPY`]. Bit 47
+// (`FEATURES_HI`'s 15), which hosts once offered, is never given another meaning. On a host that
+// offers `PAGES_16K`, `FEATURES_LO` and `_HI` read the guest RAM features only once the guest took
+// it.
 #define RGFX_REG_FEATURES_HI 12
 
 // `FEATURES_LO` bit 0, `SURFACE_PAGES`: the host maps an IOSurface's own guest pages for its GPU
@@ -1208,31 +1116,15 @@
 // the ring's `armed` as it was.
 #define RGFX_FEATURE_QUIET_SCHEDULED (1 << 3)
 
-// `FEATURES_LO` bit 4, `CONSUMED_DOORBELL`, which the guest takes through
-// [`RGFX_REG_DRIVER_FEATURES_LO`]: a host that finds a completion ring full sets the ring's
-// `producer_waiting` and waits for a [`RGFX_REG_CONSUMED`] write of the ring's offset, on ring 0's
-// completion ring and on a queue's created with [`RGFX_QUEUE_CONSUMED_DOORBELL`]. No host offers
-// it yet.
-#define RGFX_FEATURE_CONSUMED_DOORBELL (1 << 4)
-
 // `FEATURES_LO` bit 5, `QUEUE_BARRIER`, which the guest takes through
 // [`RGFX_REG_DRIVER_FEATURES_LO`]: the host decodes
 // [`RGFX_OP_QUEUE_BARRIER`](crate::ops::RGFX_OP_QUEUE_BARRIER). Every host offers it.
 #define RGFX_FEATURE_QUEUE_BARRIER (1 << 5)
 
-// `FEATURES_LO` bit 6, `CB_PARTS`: a queue's ring carries [`RGFX_CMD_COMMAND_BUFFER_PART`], and
-// the host decodes [`RGFX_OP_RENDER_RESET_STATE`](crate::ops::render::RGFX_OP_RENDER_RESET_STATE).
-// No host offers it yet.
-#define RGFX_FEATURE_CB_PARTS (1 << 6)
-
 // `FEATURES_LO` bit 7, `PAGES_BUFFERS`: ring 0 carries [`RGFX_CMD_BUFFER_OVER_PAGES`], and a
 // `SURFACE_PAGES` may carry [`RGFX_SURFACE_PAGES_PRIVATE`]. A host offers it where it offers
 // [`RGFX_FEATURE_SURFACE_PAGES`].
 #define RGFX_FEATURE_PAGES_BUFFERS (1 << 7)
-
-// `FEATURES_LO` bit 8, `QUEUE_VECTORS`: the device has an MSI-X vector for each context slot
-// after vector 0, and a queue's completion ring raises its context's. No host offers it yet.
-#define RGFX_FEATURE_QUEUE_VECTORS (1 << 8)
 
 // `FEATURES_LO` bit 9, `IMPORT_ADDRESSES_LATER`, which the guest takes through
 // [`RGFX_REG_DRIVER_FEATURES_LO`] beside [`RGFX_FEATURE_IMPORT_ADDRESSES`] and
@@ -1245,7 +1137,9 @@
 // places at the view's address plus the buffer's `offset`, where it would lie had the answer
 // carried the address, and asks a buffer's address with [`RGFX_CMD_PAGES_BUFFER_ADDRESS`] where
 // it needs it. A host offers it where a view's address is that of an import of the block's pages
-// (metal2vulkan-runtime's device), and else not, so a guest there sees `IMPORT_ADDRESSES` alone.
+// (metal2vulkan-runtime's device) and such an import writes none of the pages' bytes, which one on
+// a Windows host does: the guest may write its pages as soon as it has the answer. Any other host
+// does not offer it, so a guest there sees `IMPORT_ADDRESSES` alone.
 #define RGFX_FEATURE_IMPORT_ADDRESSES_LATER (1 << 9)
 
 // `FEATURES_LO` bit 11, `SURFACE_ORDER`, which the guest takes through
@@ -1269,19 +1163,6 @@
 // where the platform shares no GPU queue between command queues (Metal, a Vulkan device that
 // keeps a queue of its own for each), the queue is the one any create makes.
 #define RGFX_FEATURE_UNSHARED_QUEUES (1 << 13)
-
-// `FEATURES_LO` bit 14, `MANAGED_AT_OFFSET`, which the guest takes through
-// [`RGFX_REG_DRIVER_FEATURES_LO`]: ring 0 carries [`RGFX_CMD_BUFFER_MANAGED_AT_OFFSET`], a
-// `Managed` buffer whose CPU copy is placed in a heap over host memory, so no buffer imports
-// host memory of its own. Offered where a `Managed` buffer is two copies: where the host's GPU
-// does not share the CPU's memory.
-#define RGFX_FEATURE_MANAGED_AT_OFFSET (1 << 14)
-
-// `FEATURES_LO` bit 15, `HEAP_OVER_PAGES`, which the guest takes through
-// [`RGFX_REG_DRIVER_FEATURES_LO`]: ring 0 carries [`RGFX_CMD_HEAP_OVER_PAGES`], a heap over the
-// one run of guest RAM a pages block of the process's holds ([`RGFX_FEATURE_PAGES_BUFFERS`]), so
-// the buffers placed in it lie in the process's own pages. Offered wherever `PAGES_BUFFERS` is.
-#define RGFX_FEATURE_HEAP_OVER_PAGES (1 << 15)
 
 // `FEATURES_LO` bit 16, `SUBMIT_ROOM`, which the guest takes through
 // [`RGFX_REG_DRIVER_FEATURES_LO`]: a guest producer that finds a submission ring full, ring 0 or
@@ -1328,8 +1209,8 @@
 // [`RGFX_REG_DRIVER_FEATURES_LO`]: a [`RgfxManagedTextureCreate`]'s CPU copy may be any `Shared`
 // buffer over the guest's memory the sender holds, and the host reads and writes the copy where
 // that buffer's contents lie: over a block of the sender's (`BUFFER_OVER_HOST_MEMORY`), placed in
-// a heap over one or over a pages block's guest RAM (`BUFFER_AT_OFFSET`), or over a pages block's
-// view (`BUFFER_OVER_PAGES`). So the guest can lay the copies in its buffers' slabs, its own pages
+// a heap over one or over a block of the Shared pool (`BUFFER_AT_OFFSET`), or over a pages block's
+// view (`BUFFER_OVER_PAGES`). So the guest can lay the copies in its buffers' slabs, the pool's
 // among them, and not in the region. A host without it reads the copy in the region at the
 // buffer's span, which holds the copy only where the buffer lies over its own block. Every host
 // offers it.
@@ -1364,8 +1245,9 @@
 // ([`RGFX_OP_RENDER_SET_OBJECT_BUFFERS`](crate::ops::render::RGFX_OP_RENDER_SET_OBJECT_BUFFERS)
 // to [`RGFX_OP_RENDER_DRAW_MESH_THREADGROUPS_INDIRECT`](crate::ops::render::RGFX_OP_RENDER_DRAW_MESH_THREADGROUPS_INDIRECT)).
 // A host without it refuses the create as one it does not know, and faults a buffer at those
-// ops. Every host offers it; where the host's platform makes no mesh pipeline, the create is
-// refused as one the platform refused.
+// ops. A host offers it where its platform makes mesh pipelines: on Vulkan, where the GPU has
+// `VK_EXT_mesh_shader` with its task and mesh stages. The guest's `supportsMeshShaders` answers
+// by it.
 #define RGFX_FEATURE_MESH_PIPELINES (1 << 25)
 
 // `FEATURES_LO` bit 26, `SHARED_EVENT_NAMES`, which the guest takes through
@@ -1395,33 +1277,6 @@
 // the record as tail no offset names, so the guest sends them only where it took the bit.
 #define RGFX_FEATURE_PRIVATE_RENDER_STATE (1 << 28)
 
-// `FEATURES_LO` bit 29, `SURFACE_CACHE_REFUSED`, which the guest takes through
-// [`RGFX_REG_DRIVER_FEATURES_LO`], beside [`RGFX_FEATURE_SURFACE_PAGES`]: the host's GPU shares
-// the CPU's memory, and keeps a device cache only of the IOSurfaces whose pages its textures
-// cannot use in place, which it answers surface by surface. A kext that took it asks a new block
-// in place with [`RGFX_SURFACE_PAGES_ASK_CACHE`] and the surface's layout
-// ([`RgfxSurfacePagesLayout`]); the host answers [`RGFX_STATUS_CACHE`] where its textures over
-// those pages, for any access a texture over the surface may take, would not lie in place, and
-// the kext then names the block cached ([`RGFX_SURFACE_PAGES_CACHED`]), the host keeping its
-// device cache as [`RGFX_FEATURE_SURFACE_CACHE`] says. Every other block stays in place as on a
-// host without it. No host offers it now: one whose GPU shares the CPU's memory offers
-// `SURFACE_CACHE` and [`RGFX_FEATURE_SURFACE_DEFERRED`], as every other does.
-#define RGFX_FEATURE_SURFACE_CACHE_REFUSED (1 << 29)
-
-// `FEATURES_LO` bit 30, `SURFACE_DEFERRED_ASK`, which the guest takes through
-// [`RGFX_REG_DRIVER_FEATURES_LO`], beside [`RGFX_FEATURE_SURFACE_CACHE_REFUSED`]: a kext that took
-// both may defer a new block in place of a fresh surface ([`RGFX_SURFACE_PAGES_DEFERRED`]), as
-// [`RGFX_FEATURE_SURFACE_DEFERRED`] lets it on a host that keeps caches, asking with the
-// surface's layout ([`RGFX_SURFACE_PAGES_ASK_CACHE`]). The host defers it, a device cache with no
-// pages, only where the block would take a device cache whatever pages the surface comes to
-// have: textures over them would lie in place over no import of them the host makes. It refuses
-// every other, whose pages the kext then names asking, as without the feature. Such a surface's
-// pages are wired, and copied into its cache, only once a CPU lock needs them, as on a GPU of its
-// own memory, not at its first texture. The host says in [`RGFX_REG_DEFERRED_BUDGET_LO`] how many
-// bytes of its GPU's memory such caches may hold. A host offers it where it offers
-// `SURFACE_CACHE_REFUSED`.
-#define RGFX_FEATURE_SURFACE_DEFERRED_ASK (1 << 30)
-
 // `FEATURES_LO` bit 31, `UNCHANGING_PAGES`, which the guest takes through
 // [`RGFX_REG_DRIVER_FEATURES_LO`], and which means nothing without
 // [`RGFX_FEATURE_READ_ONLY_PAGES`]: a read-only pages block's `SURFACE_PAGES` may carry
@@ -1437,7 +1292,7 @@
 
 // `FEATURES_HI` bit 0, feature bit 32, `SURFACE_DEFERRED_CARRY`, which the guest takes through
 // [`RGFX_REG_DRIVER_FEATURES_HI`], and which means nothing without
-// [`RGFX_FEATURE_SURFACE_DEFERRED`] or [`RGFX_FEATURE_SURFACE_DEFERRED_ASK`]: a deferral
+// [`RGFX_FEATURE_SURFACE_DEFERRED`]: a deferral
 // ([`RGFX_SURFACE_PAGES_DEFERRED`]) of a surface no CPU lock has touched, a few of whose pages
 // are resident all the same (written by a process without a lock), may carry those pages, its
 // runs the surface's bytes in order, each run of pages that are not resident
@@ -1446,7 +1301,7 @@
 // what reads the cache next, or never where a decode writes the surface's planes whole first.
 // The kext keeps the carried pages wired until their block's pages are named
 // ([`RGFX_SURFACE_PAGES_ATTACH`]) or its release is answered. A host offers it where it offers
-// either deferral; one that does not never gets a deferral with runs.
+// `SURFACE_DEFERRED`; one that does not never gets a deferral with runs.
 #define RGFX_FEATURE_SURFACE_DEFERRED_CARRY 4294967296
 
 // `FEATURES_HI` bit 1, feature bit 33, `SCHEDULED_ASK`, which the guest takes through
@@ -1459,16 +1314,15 @@
 
 // `FEATURES_HI` bit 2, feature bit 34, `PAGES_16K`, which the guest takes through
 // [`RGFX_REG_DRIVER_FEATURES_HI`]: every run of guest RAM the guest names (a `SURFACE_PAGES`'
-// runs, a pages block's) is whole 16 KiB pages from a 16 KiB page's first byte, and the length
-// of a `SURFACE_PAGES` is whole such pages too, as an arm64 guest's pages are. A host whose page
-// is 16 KiB offers it where it maps the guest's RAM, and offers the features over guest RAM there
-// ([`RGFX_FEATURE_SURFACE_PAGES`], [`RGFX_FEATURE_PAGES_BUFFERS`],
-// [`RGFX_FEATURE_HEAP_OVER_PAGES`] and those that go with them) only to a guest that took it:
-// `FEATURES_LO` and `_HI` read them from the write that takes `PAGES_16K` on, that write and the
-// ones after it may take them, and a reset, which clears the take, hides them again. A guest that
-// never takes it, as an x86-64 guest's kext, reads every other bit and register as from a host
-// that maps no guest RAM. A host whose page is 4 KiB never offers it: any guest's runs are whole
-// pages of its own there.
+// runs, a pages block's) is whole 16 KiB pages from a 16 KiB page's first byte, and the length of
+// a `SURFACE_PAGES` is whole such pages too, as an arm64 guest's pages are. A host whose page is
+// 16 KiB offers it where it maps the guest's RAM, and offers the features over guest RAM there
+// ([`RGFX_FEATURE_SURFACE_PAGES`], [`RGFX_FEATURE_PAGES_BUFFERS`] and those that go with them)
+// only to a guest that took it: `FEATURES_LO` and `_HI` read them from the write that takes
+// `PAGES_16K` on, that write and the ones after it may take them, and a reset, which clears the
+// take, hides them again. A guest that never takes it, as an x86-64 guest's kext, reads every
+// other bit and register as from a host that maps no guest RAM. A host whose page is 4 KiB never
+// offers it: any guest's runs are whole pages of its own there.
 #define RGFX_FEATURE_PAGES_16K 17179869184
 
 // `FEATURES_HI` bit 3, feature bit 35, `DISPLAY_SCALE`, which the guest takes through
@@ -1577,16 +1431,6 @@
 // plain doorbell on its context's page where the context has one, and on `DOORBELL` otherwise.
 // A host offers it where it maps BAR 4 and hands the device its writes.
 #define RGFX_FEATURE_DOORBELL_PAGES 70368744177664
-
-// `FEATURES_HI` bit 15, feature bit 47, `PIPELINE_ANSWERS`, which the guest takes through
-// [`RGFX_REG_DRIVER_FEATURES_HI`], and which means nothing without
-// [`RGFX_FEATURE_PIPELINE_KEYS`]: the device keeps the answers it gave keyed pipeline creates
-// ([`RGFX_PIPELINE_REFLECT_KEYED`]) from one run of the host to the next, under the identity of
-// what decides them (its platform's runtime, translation profile and driver), and hands them to
-// the kext on [`RGFX_CMD_PIPELINE_ANSWERS`]. A kept answer is the device's own to a create of
-// that key, which it accepted: a refused create is never kept, and a kept answer whose create the
-// device later refuses, or answers otherwise, is dropped. Every host offers it.
-#define RGFX_FEATURE_PIPELINE_ANSWERS 140737488355328
 
 // `FEATURES_HI` bit 16, feature bit 48, `MULTI_DISPLAY`, which the guest takes through
 // [`RGFX_REG_DRIVER_FEATURES_HI`]: the device has two displays or more, up to
@@ -1714,16 +1558,16 @@
 
 // `FEATURES_HI` bit 28, feature bit 60, `PRIVATE_BLOCKS`: the host gives each context blocks of
 // GPU addresses for its Private objects. Ring 0 carries [`RGFX_CMD_PRIVATE_TAKE`] and
-// [`RGFX_CMD_PRIVATE_GIVE`], a context's ask for a block and its giving one back. Where the
-// guest took it, the guest places its Private buffers and its heaps that are not Shared
+// [`RGFX_CMD_PRIVATE_GIVE`], a context's ask for a block and its giving one back. Where the guest
+// took it, the guest places its Private buffers and its heaps that are not Shared
 // ([`RGFX_CMD_BUFFER_CREATE`], [`RGFX_CMD_HEAP_CREATE`]) and its Managed buffers' GPU copies
-// ([`RGFX_CMD_MANAGED_BUFFER_CREATE`], [`RGFX_CMD_BUFFER_MANAGED_AT_OFFSET`]) at addresses inside
-// blocks its context holds, rather than at addresses it picks in its context's range
-// ([`RGFX_CONTEXT_VA_BASE`]). On metal2vulkan-runtime's device a block is device memory no one
-// maps, and its address the memory's Vulkan device address; on a platform that gives no Private
-// blocks (the testkit's), a range of addresses the host picks in `[2^44, 2^45)`, below the Shared
-// pool's, with no memory of its own: the platform pins each object made there, as it pins the
-// guest's picks. Every host offers it; the x86-64 and arm64e kexts take it.
+// ([`RGFX_CMD_MANAGED_BUFFER_CREATE`]) at addresses inside blocks its context holds, rather than
+// at addresses it picks in its context's range ([`RGFX_CONTEXT_VA_BASE`]). On
+// metal2vulkan-runtime's device a block is device memory no one maps, and its address the memory's
+// Vulkan device address; on a platform that gives no Private blocks (the testkit's), a range of
+// addresses the host picks in `[2^44, 2^45)`, below the Shared pool's, with no memory of its own:
+// the platform pins each object made there, as it pins the guest's picks. Every host offers it;
+// the x86-64 and arm64e kexts take it.
 #define RGFX_FEATURE_PRIVATE_BLOCKS 1152921504606846976
 
 // `FEATURES_HI` bit 29, feature bit 61, `IMPORT_ADDRESSES`: the host gives each pages block of a
@@ -1806,17 +1650,12 @@
 // writes it (the option ROM, a kext built before it) gets the wire it had before.
 #define RGFX_REG_DRIVER_FEATURES_LO 36
 
-// `DRIVER_FEATURES_HI`, RW: feature bits 32 to 63, as [`RGFX_REG_DRIVER_FEATURES_LO`].
+// `DRIVER_FEATURES_HI`, RW: feature bits 32 to 63, as [`RGFX_REG_DRIVER_FEATURES_LO`]. The
+// register after it, 0x02c, is given no meaning: it reads 0 and ignores a write.
 #define RGFX_REG_DRIVER_FEATURES_HI 40
 
-// `CONSUMED`, WO: writing a completion ring's region offset wakes that ring's producer waiting
-// for room ([`RGFX_FEATURE_CONSUMED_DOORBELL`]). The host does not handle it yet: it reads 0 and
-// ignores a write, as at any offset it does not know.
-#define RGFX_REG_CONSUMED 44
-
 // `DEFERRED_BUDGET_LO`, RO: the bytes of the host GPU's memory the device caches of deferred
-// blocks ([`RGFX_FEATURE_SURFACE_DEFERRED`], [`RGFX_FEATURE_SURFACE_DEFERRED_ASK`]) may hold at
-// once, held and dormant, its low 32 bits:
+// blocks ([`RGFX_FEATURE_SURFACE_DEFERRED`]) may hold at once, held and dormant, its low 32 bits:
 // a quarter of the budget of the GPU's device-local memory (`VK_EXT_memory_budget`'s heap budget
 // where the device has it, else a quarter of the heap's size), read once at the device's start
 // and the same for its life, so the kext's one read at its start holds. The kext defers no block
@@ -1868,40 +1707,46 @@
 #define RGFX_REG_POOL_LENGTH_HI 80
 
 // `GUEST_BUNDLE`, WO: what the guest's accelerator found of its Metal bundle as WindowServer
-// opened the display, once a boot, so the host can tell its user why a desktop runs without
-// Metal: in bits 0 to 7 an `RGFX_GUEST_BUNDLE_*` (ours, another version's, none, or RgfxGate's
-// install still under way), in bits 8 to 15 the wire version another version's bundle's marker
-// names (0 where it names none the kext knows), in bits 16 to 23 RgfxGate's install pass, an
-// `RGFX_GATE_*`, and in bits 24 to 31 the error its failed write gave (`errno`, 0 for none). It
-// reads 0. A host that does not know it ignores the write, as at any offset it does not know, and
-// the guest acts on nothing of it, so it needs no feature: a kext built before it never writes
-// it, and a host then says nothing of the bundle.
+// opened the display, once a boot, so the host can tell its user why a desktop runs without Metal:
+// in bits 0 to 7 an `RGFX_GUEST_BUNDLE_*` (ours, another version's, none, RgfxGate's install still
+// under way, or one that RgfxGate did not put there), in bits 8 to 15 the wire version another
+// version's bundle's marker names (0 where it names none the kext knows), in bits 16 to 23
+// RgfxGate's install pass, an `RGFX_GATE_*`, and in bits 24 to 31 the error its failed write gave
+// (`errno`, 0 for none). It reads 0. A host that does not know it ignores the write, as at any
+// offset it does not know, and the guest acts on nothing of it, so it needs no feature: a kext
+// built before it never writes it, and a host then says nothing of the bundle.
 #define RGFX_REG_GUEST_BUNDLE 84
 
 // `FEATURES_EXT`, RO: feature bits 64 to 95 the host offers. The guest uses each with no take, but
 // those [`RGFX_REG_DRIVER_FEATURES_EXT`] takes ([`RGFX_FEATURE_EXT_SURFACE_HOLD`],
-// [`RGFX_FEATURE_EXT_DISPLAY_RATE`], [`RGFX_FEATURE_EXT_STOP_REQUEST`],
-// [`RGFX_FEATURE_EXT_QUEUE_COUNT`], [`RGFX_FEATURE_EXT_TEXTURE_CREATOR`]): a guest that sees one
-// of the others may send the messages it names, and the host carries out nothing else for a guest
-// that does, so a guest that never reads it gets the wire it had before. It reads
-// [`RGFX_FEATURE_EXT_SHARED_TEXTURE_NAMES`], [`RGFX_FEATURE_EXT_SURFACE_HOLD`],
-// [`RGFX_FEATURE_EXT_DISPLAY_RATE`], [`RGFX_FEATURE_EXT_STOP_REQUEST`],
-// [`RGFX_FEATURE_EXT_QUEUE_COUNT`] and [`RGFX_FEATURE_EXT_TEXTURE_CREATOR`] where the host offers
-// them; 0 from a host older than it, as at any offset a host does not know. A write is ignored.
-// Bit 1 is offered by no host: hosts built before the hold word left the block's header offered
+// [`RGFX_FEATURE_EXT_DISPLAY_RATE`], [`RGFX_FEATURE_EXT_DISPLAY_CONNECT`],
+// [`RGFX_FEATURE_EXT_STOP_REQUEST`], [`RGFX_FEATURE_EXT_QUEUE_COUNT`],
+// [`RGFX_FEATURE_EXT_TEXTURE_CREATOR`], [`RGFX_FEATURE_EXT_RESUMED`],
+// [`RGFX_FEATURE_EXT_MANAGED_PLACE`]): a guest that sees one of the others may send the messages
+// it names, and the host carries out nothing else for a guest that does, so a guest that never
+// reads it gets the wire it had before. It reads [`RGFX_FEATURE_EXT_SHARED_TEXTURE_NAMES`],
+// [`RGFX_FEATURE_EXT_SURFACE_HOLD`], [`RGFX_FEATURE_EXT_DISPLAY_RATE`],
+// [`RGFX_FEATURE_EXT_DISPLAY_CONNECT`], [`RGFX_FEATURE_EXT_STOP_REQUEST`],
+// [`RGFX_FEATURE_EXT_QUEUE_COUNT`], [`RGFX_FEATURE_EXT_TEXTURE_CREATOR`],
+// [`RGFX_FEATURE_EXT_RESUMED`], [`RGFX_FEATURE_EXT_MANAGED_PLACE`] and
+// [`RGFX_FEATURE_EXT_PIPELINE_AWAIT`] where the host offers them;
+// 0 from a host older than it, as at any offset a host does not know. A write is ignored. Bit 1 is
+// offered by no host: hosts built before the hold word left the block's header offered
 // `SURFACE_HOLD` there, with the word in the header, and kexts built before it take it; a write of
-// it takes nothing, so such a kext and this host, or this kext and such a host, take no hold.
+// it takes nothing, so such a kext and this host, or this kext and such a host, take no hold. Bit
+// 9 is offered by no host either, and is not to be used again.
 #define RGFX_REG_FEATURES_EXT 88
 
 // `DRIVER_FEATURES_EXT`, RW: the feature bits 64 to 95 the guest's driver took of those
 // `FEATURES_EXT` offers that are taken ([`RGFX_FEATURE_EXT_SURFACE_HOLD`],
-// [`RGFX_FEATURE_EXT_DISPLAY_RATE`], [`RGFX_FEATURE_EXT_STOP_REQUEST`],
-// [`RGFX_FEATURE_EXT_QUEUE_COUNT`], [`RGFX_FEATURE_EXT_TEXTURE_CREATOR`]). A write takes the bits
-// written that `FEATURES_EXT` offers and that are taken, and a read answers the bits taken.
-// As at `DRIVER_FEATURES_LO`, a write while `STATUS` reads [`RGFX_STATUS_DRIVER_READY`] is
-// ignored, and a reset clears it. A guest that never writes it (the option ROM, a kext built
-// before it) gets the wire it had before; a host older than it reads 0 there and ignores a
-// write, as at any offset it does not know.
+// [`RGFX_FEATURE_EXT_DISPLAY_RATE`], [`RGFX_FEATURE_EXT_DISPLAY_CONNECT`],
+// [`RGFX_FEATURE_EXT_STOP_REQUEST`], [`RGFX_FEATURE_EXT_QUEUE_COUNT`],
+// [`RGFX_FEATURE_EXT_TEXTURE_CREATOR`], [`RGFX_FEATURE_EXT_RESUMED`],
+// [`RGFX_FEATURE_EXT_MANAGED_PLACE`]). A write takes the bits written that `FEATURES_EXT` offers
+// and that are taken, and a read answers the bits taken. As at `DRIVER_FEATURES_LO`, a write while
+// `STATUS` reads [`RGFX_STATUS_DRIVER_READY`] is ignored, and a reset clears it. A guest that
+// never writes it (the option ROM, a kext built before it) gets the wire it had before; a host
+// older than it reads 0 there and ignores a write, as at any offset it does not know.
 #define RGFX_REG_DRIVER_FEATURES_EXT 92
 
 // `FEATURES_EXT` bit 0, feature bit 64, `SHARED_TEXTURE_NAMES`: ring 0 carries
@@ -2012,8 +1857,7 @@
 // runs macOS's own `/sbin/shutdown -h now`: the kernel shuts nothing down itself. The host posts
 // a request at the next refresh of display 0 after its user asked for one, once; a reset clears
 // the take and drops a request not yet posted, so no request reaches the guest's next boot. A
-// guest that does not take it is never asked. Every host offers it; the x86-64 kext takes it,
-// and the arm64e kext does not.
+// guest that does not take it is never asked. Every host offers it, and both kexts take it.
 #define RGFX_FEATURE_EXT_STOP_REQUEST (1 << 5)
 
 // `FEATURES_EXT` bit 6, feature bit 70, `QUEUE_COUNT`, taken in
@@ -2045,6 +1889,37 @@
 // offers it; both kexts take it.
 #define RGFX_FEATURE_EXT_TEXTURE_CREATOR (1 << 7)
 
+// `FEATURES_EXT` bit 8, feature bit 72, `RESUMED`, taken in [`RGFX_REG_DRIVER_FEATURES_EXT`].
+// Where the guest took it, the host tells it with [`RGFX_EVT_RESUMED`] on the control completion
+// ring that its VM was suspended and has come back in another process of the host's: the guest's
+// time counter went on from where the VM was saved, so its wall clock is behind by the time in
+// between, and its driver sets it from the machine's clock, as at a wake from sleep. The host
+// posts it once a load, before the guest runs. A guest that does not take it is told nothing.
+// Every host offers it; the x86-64 kext takes it, and the arm64e kext does not.
+#define RGFX_FEATURE_EXT_RESUMED (1 << 8)
+
+// `FEATURES_EXT` bit 10, feature bit 74, `MANAGED_PLACE`, taken in
+// [`RGFX_REG_DRIVER_FEATURES_EXT`]. Where the guest took it, the host picks how each `Managed`
+// texture that could lie over its CPU copy is kept, as its [`RGFX_CMD_MANAGED_TEXTURE_CREATE`] is
+// carried out: over the copy where the host's GPU uses the copy's bytes in place, else as two
+// copies, an image of the GPU's own beside the CPU copy, which each
+// [`RGFX_CMD_TEXTURE_REPLACE_REGION`] brings its texels to and each synchronize copies back. A
+// texture over bytes the GPU could not use would have an image of its own anyway, copied whole at
+// every submission that uses it. The guest predicts nothing, and asks which it is with
+// [`RGFX_CMD_MANAGED_TEXTURE_PLACE`] where it has to know: whether the CPU's reads of the texture
+// read its CPU copy. The pick stays for the texture's life, a suspend and a resume of the VM among
+// it. A guest that does not take it is told nothing, and its creates are carried out as before. A
+// host offers it where its GPU shares the CPU's memory, as every `Managed` texture is two copies
+// on any other; the x86-64 and arm64e kexts take it.
+#define RGFX_FEATURE_EXT_MANAGED_PLACE (1 << 10)
+
+// `FEATURES_EXT` bit 11, feature bit 75, `PIPELINE_AWAIT`: ring 0 carries
+// [`RGFX_CMD_PIPELINE_AWAIT`], which the host answers once the pipeline it names has ended its
+// compile, so a guest's asynchronous create calls its handler once the driver has compiled the
+// pipeline, as Metal does: the create's own reply comes before the driver's last step. Used with
+// no take. Every host offers it.
+#define RGFX_FEATURE_EXT_PIPELINE_AWAIT (1 << 11)
+
 // A [`RGFX_REG_GUEST_BUNDLE`] value's bundle field: the kext's own version's bundle is on disk,
 // and the accelerator registered for it.
 #define RGFX_GUEST_BUNDLE_OURS 1
@@ -2060,6 +1935,11 @@
 // A [`RGFX_REG_GUEST_BUNDLE`] value's bundle field: RgfxGate's install pass had not ended, so the
 // accelerator stays unregistered for the boot.
 #define RGFX_GUEST_BUNDLE_GATE_BUSY 4
+
+// A [`RGFX_REG_GUEST_BUNDLE`] value's bundle field: a bundle with the marker of the kext's version
+// is on disk, but RgfxGate's install pass did not end with its own in place, so macOS would refuse
+// to load it and the accelerator stays unregistered for the boot.
+#define RGFX_GUEST_BUNDLE_NOT_ADMITTED 5
 
 // Where a [`RGFX_REG_GUEST_BUNDLE`] value's other version starts: bits 8 to 15.
 #define RGFX_GUEST_BUNDLE_VERSION_SHIFT 8
@@ -2192,20 +2072,11 @@
 #define RGFX_RESOURCE_ID_LIMIT 16381
 
 // The texture resource ids in one chunk. The kext hands the processes their ids in chunks, from
-// one pool for the guest ([`RGFX_RESOURCE_ID_CHUNKS`]): chunk `k` holds ids `1 + k * 64` to
-// `64 + k * 64`, so a chunk's free ids fit in one 64-bit mask in the bundle.
-#define RGFX_RESOURCE_ID_CHUNK 64
-
-// How many chunks of texture resource ids the pool holds: every whole chunk below
-// [`RGFX_RESOURCE_ID_LIMIT`].
-#define RGFX_RESOURCE_ID_CHUNKS 255
-
-// The texture resource ids in one small chunk ([`RGFX_FEATURE_SMALL_ID_CHUNKS`]): small chunk
-// `k` holds ids `1 + k * 16` to `16 + k * 16`, so chunk `k` of [`RGFX_RESOURCE_ID_CHUNK`] ids is
-// small chunks `4k` to `4k + 3`.
+// one pool for the guest ([`RGFX_RESOURCE_ID_SMALL_CHUNKS`]): chunk `k` holds ids `1 + k * 16` to
+// `16 + k * 16`.
 #define RGFX_RESOURCE_ID_SMALL_CHUNK 16
 
-// How many small chunks the pool holds: the same ids as its [`RGFX_RESOURCE_ID_CHUNKS`] chunks.
+// How many chunks of texture resource ids the pool holds, all below [`RGFX_RESOURCE_ID_LIMIT`].
 #define RGFX_RESOURCE_ID_SMALL_CHUNKS 1020
 
 // The control submission ring's id, which the guest writes to `DOORBELL`.
@@ -2346,6 +2217,16 @@
 // [`RGFX_FEATURE_EXT_STOP_REQUEST`]: the host asks the guest to shut down.
 #define RGFX_EVT_STOP_REQUEST 264
 
+// Event `RESUMED` ([`RgfxResumed`]), sent only to a guest that took
+// [`RGFX_FEATURE_EXT_RESUMED`]: its VM was suspended and has come back.
+#define RGFX_EVT_RESUMED 265
+
+// Event `SCROLL_STEP` ([`RgfxScrollStep`]), sent in `SCROLL`'s place to a guest whose devices
+// since its last start ([`RGFX_CMD_SCROLL_DEVICES`]) glide ([`RGFX_SCROLL_DEVICE_GLIDE`]): the
+// host's wheel or trackpad scrolled, with where it is in its gesture and whether a wheel's
+// notches glide.
+#define RGFX_EVT_SCROLL_STEP 266
+
 // `COMPLETE`'s status: the command was done.
 #define RGFX_STATUS_OK 0
 
@@ -2373,16 +2254,14 @@
 // written.
 #define RGFX_STATUS_TOO_SMALL 6
 
-// `COMPLETE`'s status, to a `SURFACE_PAGES` that asks whether its block needs a device cache
-// ([`RGFX_SURFACE_PAGES_ASK_CACHE`]): the host's textures over the surface's pages would not lie
-// in place for every access, so the kext names the block cached
-// ([`RGFX_SURFACE_PAGES_CACHED`]) before any process holds it; the block has no view meanwhile.
-#define RGFX_STATUS_CACHE 7
-
 // Scanout pixels: 32-bit BGRA8, `kIO32BGRAPixelFormat`, the one format there is.
 #define RGFX_SCANOUT_BYTES_PER_PIXEL 4
 
-// The largest cursor image, in pixels each way.
+// The largest cursor image, in pixels each way. macOS sends none larger: an x86-64 one's
+// IOFramebuffer refuses it before it asks the kext (read in IOGraphics' published source), and the
+// pointer keeps its last image; an arm64 one draws a pointer over its usual size into the frame
+// itself (measured on 27.3 in a 2x mode, at 2 and 4 times the size: the device's image stayed at
+// the usual 56 x 80).
 #define RGFX_CURSOR_MAX_SIZE 256
 
 // The displays a device has where its host names no other count (`RvgGraphicsDeviceConfig`'s
@@ -2456,8 +2335,7 @@
 // a heap.
 #define RGFX_CMD_BUFFER_AT_OFFSET 518
 
-// Command `TEXTURE_CREATE`: a texture from a descriptor. Struct in a later
-// increment (carries the texture descriptor schema).
+// Command `TEXTURE_CREATE` ([`RgfxTextureCreate`]): a texture from a descriptor.
 #define RGFX_CMD_TEXTURE_CREATE 519
 
 // Command `TEXTURE_FROM_BUFFER` ([`RgfxTextureFromBuffer`]): a texture over a buffer, with the
@@ -2474,20 +2352,20 @@
 // [`RGFX_EVT_SAMPLER_STATE`] with the `gpuResourceID` the host's device numbers it by.
 #define RGFX_CMD_SAMPLER_CREATE 522
 
-// Command `DEPTH_STENCIL_CREATE`: a depth/stencil state from a descriptor.
-// Struct later.
+// Command `DEPTH_STENCIL_CREATE` ([`RgfxDepthStencilCreate`]): a depth/stencil state from a
+// descriptor.
 #define RGFX_CMD_DEPTH_STENCIL_CREATE 523
 
 // Command `LIBRARY_CREATE` ([`RgfxLibraryCreate`]): a library from `.metallib`/AIR bytes,
 // forwarded unchanged; answered by [`RGFX_EVT_COMPLETE`].
 #define RGFX_CMD_LIBRARY_CREATE 524
 
-// Command `RENDER_PIPELINE_CREATE`: a render pipeline from a descriptor;
-// answered by [`RGFX_EVT_PIPELINE_REFLECTION`]. Struct later.
+// Command `RENDER_PIPELINE_CREATE` ([`RgfxRenderPipelineCreate`]): a render pipeline from a
+// descriptor; answered by [`RGFX_EVT_PIPELINE_REFLECTION`].
 #define RGFX_CMD_RENDER_PIPELINE_CREATE 525
 
-// Command `COMPUTE_PIPELINE_CREATE`: a compute pipeline; answered by
-// [`RGFX_EVT_PIPELINE_REFLECTION`]. Struct later.
+// Command `COMPUTE_PIPELINE_CREATE` ([`RgfxComputePipelineCreate`]): a compute pipeline; answered
+// by [`RGFX_EVT_PIPELINE_REFLECTION`].
 #define RGFX_CMD_COMPUTE_PIPELINE_CREATE 526
 
 // Command `EVENT_CREATE` ([`RgfxObjectCreate`]): a Metal event.
@@ -2595,20 +2473,6 @@
 // buffer sees every encode posted before it. Not answered: a record the host cannot carry out
 // is skipped alone.
 #define RGFX_CMD_ICB_WRITE 553
-
-// Command `BUFFER_MANAGED_AT_OFFSET` ([`RgfxBufferManagedAtOffset`]), where the guest took
-// [`RGFX_FEATURE_MANAGED_AT_OFFSET`]: a `Managed` buffer at the guest's address, its CPU copy a
-// `Shared` buffer placed at an offset in a heap over host memory of the sender's
-// ([`RGFX_CMD_HEAP_OVER_HOST_MEMORY`]), whose bytes are the guest's copy. A host without the
-// feature refuses the message as one it does not know.
-#define RGFX_CMD_BUFFER_MANAGED_AT_OFFSET 555
-
-// Command `HEAP_OVER_PAGES` ([`RgfxHeapOverPages`]), where the guest took
-// [`RGFX_FEATURE_HEAP_OVER_PAGES`]: a Shared heap over the guest's RAM a pages block of the
-// sender's context holds, which must be one run, in place; buffers are placed in it as in a heap
-// over host memory (`BUFFER_AT_OFFSET`, `BUFFER_MANAGED_AT_OFFSET`). A host without the feature
-// refuses the message as one it does not know.
-#define RGFX_CMD_HEAP_OVER_PAGES 554
 
 // Command `ICB_SLOTS` ([`RgfxIcbSlots`], then its runs, [`RgfxIcbSlotRun`]), where the guest took
 // [`RGFX_FEATURE_ICB_SLOTS`]: for each run, the slots of `command_count` commands of indirect
@@ -2765,17 +2629,19 @@
 // answer gave it plus the span's offset in the block, else the guest's own pick. Not answered.
 #define RGFX_CMD_HEAP_OVER_POOL 572
 
-// Command `PAGES_BUFFER_ADDRESS` ([`RgfxPagesBufferAddress`]): the GPU address of buffer
-// `obj_id`, a no-copy buffer a `BUFFER_OVER_PAGES` (where the guest took
-// [`RGFX_FEATURE_IMPORT_ADDRESSES_LATER`]) or a `BUFFER_OVER_HOST_MEMORY` of the sender's made,
-// answered by an [`RgfxPagesAnswer`], an [`RGFX_EVT_COMPLETE`] of 32 bytes: [`RGFX_STATUS_OK`]
-// and the address the buffer lies at, which a pages buffer's `gpuAddress` answers, and which the
-// host picked for a region buffer whose create named none; [`RGFX_STATUS_REFUSED`] and 0 for a
-// buffer whose create the host refused; [`RGFX_STATUS_NOT_FOUND`] and 0 where `obj_id` names no
-// such buffer of the sender's (another context's object among them);
-// [`RGFX_STATUS_INVALID_ARGUMENT`] and 0 for a message too short. Carried out after the sender's
-// messages before it, the buffer's create among them, which for a pages buffer waits for its
-// block's view's address: the answer comes once the buffer lies there. Makes nothing.
+// Command `PAGES_BUFFER_ADDRESS` ([`RgfxPagesBufferAddress`]): the GPU address of
+// `obj_id`, any buffer, heap or texture of the sender's, answered by an [`RgfxPagesAnswer`], an
+// [`RGFX_EVT_COMPLETE`] of 32 bytes: [`RGFX_STATUS_OK`] and the address the object lies at, 0
+// for a texture, whose guest asks only whether it was made ([`RgfxRingHeader::memory_room`]). It
+// is the host's own pick for a pages buffer where the guest took
+// [`RGFX_FEATURE_IMPORT_ADDRESSES_LATER`], for a region buffer whose create named none, and for a
+// Private buffer or heap whose create named an address in no block of the sender's.
+// [`RGFX_STATUS_REFUSED`] and 0 for an object whose create the host refused;
+// [`RGFX_STATUS_NOT_FOUND`] and 0 where `obj_id` names no such object of the sender's (another
+// context's among them); [`RGFX_STATUS_INVALID_ARGUMENT`] and 0 for a message too short.
+// Carried out after the sender's messages before it, the object's create among them, which for a
+// pages buffer waits for its block's view's address: the answer comes once the buffer lies there.
+// Makes nothing.
 #define RGFX_CMD_PAGES_BUFFER_ADDRESS 573
 
 // Command `SHARED_TEXTURE_CREATE` ([`RgfxSharedTextureCreate`]), where the host offers
@@ -2820,6 +2686,27 @@
 // storage goes once no texture lies over it. Context 0's, which no process is. Not answered.
 #define RGFX_CMD_SHARED_TEXTURE_UNNAME 577
 
+// Command `MANAGED_TEXTURE_PLACE` ([`RgfxManagedTexturePlace`]), where the guest took
+// [`RGFX_FEATURE_EXT_MANAGED_PLACE`]: whether the sender's `Managed` texture `obj_id` lies over
+// its CPU copy. Answered by [`RGFX_EVT_COMPLETE`]: [`RGFX_STATUS_OK`] where it does, so a CPU
+// read of the copy reads the texture; [`RGFX_STATUS_NOT_FOUND`] where it does not, a texture of
+// two copies, one whose create the host refused, and an id that names no `Managed` texture of the
+// sender's alike; and [`RGFX_STATUS_INVALID_ARGUMENT`] for a message too short. The guest reads
+// every status but `OK` as two copies. Carried out after the sender's messages before it, the
+// texture's create among them, and behind no command buffer. Makes nothing.
+#define RGFX_CMD_MANAGED_TEXTURE_PLACE 578
+
+// Command `PIPELINE_AWAIT` ([`RgfxPipelineAwait`]), where the host offers
+// [`RGFX_FEATURE_EXT_PIPELINE_AWAIT`]: answered by [`RGFX_EVT_COMPLETE`] once no create of the
+// sender's pipeline `obj_id` that came before it is being compiled any more: after the driver's
+// last step, whether it made the pipeline or not, at once where that has ended or the id names no
+// pipeline, and at the pipeline's destroy or its context's close, whichever comes first. The
+// status is [`RGFX_STATUS_OK`] in each case, as a refusal is the reply of the create; it is
+// [`RGFX_STATUS_INVALID_ARGUMENT`] for a message too short. Carried out after the sender's
+// messages before it, the create among them; it holds up nothing behind it and makes nothing. The
+// device's reset drops it unanswered, as every answer.
+#define RGFX_CMD_PIPELINE_AWAIT 579
+
 // `CONTEXT_CLOSE` ([`RgfxContextClose`]), on ring 0 from the accelerator kext: the process that
 // held context `context` closed the device or died. The host ends the context's command queues
 // and drops every object whose id lies in its range ([`RGFX_CONTEXT_OBJ_ID_SHIFT`]), then answers
@@ -2828,29 +2715,12 @@
 // then.
 #define RGFX_CMD_CONTEXT_CLOSE 752
 
-// `RESOURCE_ID_CHUNK` ([`RgfxResourceIdChunk`]), on ring 0 from the accelerator kext: the kext
-// gave context `context` chunk `chunk` of the texture resource ids ([`RGFX_RESOURCE_ID_CHUNK`]),
-// which it holds until its `CONTEXT_CLOSE`. Posted before the process learns of the chunk, so it
-// comes before every create naming one of its ids. Not answered. A texture create whose id lies
-// in no chunk of its context is refused.
-#define RGFX_CMD_RESOURCE_ID_CHUNK 753
-
-// `RESOURCE_ID_SMALL_CHUNK` ([`RgfxResourceIdChunk`]), on ring 0 from the accelerator kext,
-// where the guest took [`RGFX_FEATURE_SMALL_ID_CHUNKS`]: as `RESOURCE_ID_CHUNK`, of small chunk
-// `chunk` ([`RGFX_RESOURCE_ID_SMALL_CHUNK`] ids, below [`RGFX_RESOURCE_ID_SMALL_CHUNKS`]). A host
-// without the feature refuses the message as one it does not know.
+// `RESOURCE_ID_SMALL_CHUNK` ([`RgfxResourceIdChunk`]), on ring 0 from the accelerator kext: the
+// kext gave context `context` chunk `chunk` of the texture resource ids
+// ([`RGFX_RESOURCE_ID_SMALL_CHUNK`]), which it holds until its `CONTEXT_CLOSE`. Posted before the
+// process learns of the chunk, so it comes before every create naming one of its ids. Not
+// answered. A texture create whose id lies in no chunk of its context is refused.
 #define RGFX_CMD_RESOURCE_ID_SMALL_CHUNK 760
-
-// `PIPELINE_ANSWERS` ([`RgfxPipelineAnswersQuery`]), on ring 0 from the kext, where the guest
-// took [`RGFX_FEATURE_PIPELINE_ANSWERS`]: the answers the device keeps from earlier runs, newest
-// first, from the `first`th, at most `most` of them. Each goes on the control completion ring as
-// a [`RGFX_EVT_PIPELINE_REFLECTION`] with this message's `seqno`: a made pipeline's keyed reply
-// (its `status` [`RGFX_PIPELINE_OK`], [`RGFX_PIPELINE_REFLECT_KEYED`] set, its key after it at
-// [`RGFX_PIPELINE_REFLECTION_KEY_OFFSET`]), with its `obj_id`, `gpu_resource_id`,
-// `unique_identifier` and `resource_index` 0, as the kext keeps an answer. Then an
-// [`RGFX_EVT_COMPLETE`] of the same `seqno` whose `status` is how many went; fewer than `most`
-// where none is left. No command buffer waits for it, and it makes nothing.
-#define RGFX_CMD_PIPELINE_ANSWERS 761
 
 // `BLOCK_RELEASE` ([`RgfxBlockRelease`]), on ring 0 from the accelerator kext: context `context`
 // freed its region block of `size` bytes at `offset`, which the kext gives out again only once
@@ -2973,18 +2843,7 @@
 // made no cache, and the kext then names the block's pages as above. The kext keeps the surface's
 // pages unwired meanwhile. Its first CPU lock that needs the pages posts a second `SURFACE_PAGES`
 // of the block, [`RGFX_SURFACE_PAGES_ATTACH`], with the runs, and the host takes them for the
-// cache, which keeps its bytes and the CPU's generation it holds. Where the guest took
-// [`RGFX_FEATURE_SURFACE_DEFERRED_ASK`] instead, the deferred block asks too
-// ([`RGFX_SURFACE_PAGES_ASK_CACHE`], with the layout), and the host answers [`RGFX_STATUS_OK`]
-// only where the block would take a device cache whatever its pages, else
-// [`RGFX_STATUS_REFUSED`], with nothing made; the kext then names its pages asking, as below.
-//
-// Where the guest took [`RGFX_FEATURE_SURFACE_CACHE_REFUSED`], a block not cached may ask
-// whether it needs a device cache ([`RGFX_SURFACE_PAGES_ASK_CACHE`]), with the surface's layout
-// after the cache part ([`RgfxSurfacePagesLayout`] at [`RGFX_SURFACE_PAGES_LAYOUT_OFFSET`]). The
-// host maps the pages, and answers [`RGFX_STATUS_OK`], the block in place as any, or
-// [`RGFX_STATUS_CACHE`], with no view kept for the block, where its textures over the pages
-// would not lie in place: the kext then posts the block's `SURFACE_PAGES` again, cached.
+// cache, which keeps its bytes and the CPU's generation it holds.
 //
 // Where the guest took [`RGFX_FEATURE_IMPORT_ADDRESSES`], a pages block's `SURFACE_PAGES`
 // ([`RGFX_SURFACE_PAGES_PRIVATE`]) is answered [`RgfxPagesAnswer`], an [`RGFX_EVT_COMPLETE`] of 32
@@ -3051,8 +2910,7 @@
 #define RGFX_VT_STATUS_MALFORMED -12902
 
 // Command `COMMAND_BUFFER` (a per-queue submission ring): one command buffer,
-// its `obj_id` followed by the encoder-op byte stream. Struct and op stream in
-// a later increment.
+// its `obj_id` followed by the encoder-op byte stream (`RgfxCommandBuffer`).
 #define RGFX_CMD_COMMAND_BUFFER 768
 
 // Command `COMMAND_BUFFER_IN_REGION` ([`RgfxCommandBufferInRegion`], a per-queue submission
@@ -3062,33 +2920,15 @@
 // completion names that seqno. The process keeps the block until the buffer completes.
 #define RGFX_CMD_COMMAND_BUFFER_IN_REGION 769
 
-// Command `COMMAND_BUFFER_PART` ([`RgfxCommandBufferPart`], a per-queue submission ring), where
-// the host offers [`RGFX_FEATURE_CB_PARTS`]: one part of a command buffer's ops, in a block of the
-// process's own; the part flagged [`RGFX_CB_PART_LAST`] commits the buffer, and its seqno is the
-// one the completion names. No host offers the feature yet, and a host without it refuses the
-// message as one the ring may not carry.
-#define RGFX_CMD_COMMAND_BUFFER_PART 770
-
-// [`RgfxCommandBufferPart::flags`]: the last part; the host commits the buffer after it.
-#define RGFX_CB_PART_LAST (1 << 0)
-
-// [`RgfxCommandBufferPart::flags`]: drop the buffer uncommitted, with no completion;
-// `region_offset` and `byte_length` are 0.
-#define RGFX_CB_PART_ABORT (1 << 1)
-
-// How many buffers a queue holds sent in part but not yet committed, under
-// [`RGFX_FEATURE_CB_PARTS`]: a part past it fails its buffer at its last part.
-#define RGFX_CB_PARTS_MAX_PARTIAL 64
-
 // Command `SCHEDULED_ASK` ([`RgfxScheduledAsk`], a per-queue submission ring), where the guest
 // took [`RGFX_FEATURE_SCHEDULED_ASK`]: a thread of the queue's process waits for the queue's
 // command buffer `cb_obj_id`, posted on the ring before the ask at `cb_seqno`, to be scheduled
 // (`waitUntilScheduled`). Where the buffer waits for no event, follows no deferred copy of a
-// device cache, is behind no buffer of its queue that waits for one, and found no buffer before
-// it on its queue owing its `CB_SCHEDULED` as it was taken, the host posts the buffer's
-// [`RGFX_EVT_CB_SCHEDULED`] as it takes the ask, whether or not the buffer's work has reached
-// its platform, and commits every command buffer the process sends after the record after that
-// buffer, as after a [`RGFX_EVT_CB_SUBMITTED`]. An ask of any other buffer, of one already
+// device cache and is behind no buffer of its queue that does and is not yet scheduled, the host
+// posts, as it takes the ask, the [`RGFX_EVT_CB_SCHEDULED`] of each buffer before it on its queue
+// that owes its own, in their order, then the buffer's, whether or not their work has reached its
+// platform, and commits every command buffer the process sends after a record after its buffer, as
+// after a [`RGFX_EVT_CB_SUBMITTED`]. An ask of any other buffer, of one already
 // scheduled, or of one the host does not hold changes nothing: the buffer is scheduled as
 // without it. The host answers nothing for the ask itself.
 #define RGFX_CMD_SCHEDULED_ASK 771
@@ -3101,8 +2941,8 @@
 // value.
 #define RGFX_EVT_EVENT_SIGNALLED 1025
 
-// Event `PIPELINE_REFLECTION`: a pipeline create's answer, with the reflection
-// the guest needs. Struct in a later increment.
+// Event `PIPELINE_REFLECTION` ([`RgfxPipelineReflection`]): a pipeline create's answer, with the
+// reflection the guest needs.
 #define RGFX_EVT_PIPELINE_REFLECTION 1026
 
 // Event `SIZE_AND_ALIGN` ([`RgfxSizeAndAlign`], on the control completion ring): a
@@ -3285,6 +3125,47 @@
 // the guest's takes a trackpad's distance ([`RgfxScroll`]'s `fine_up` and `fine_right`).
 #define RGFX_SCROLL_DEVICE_PRECISE (1 << 1)
 
+// [`RgfxScrollDevices`]'s `devices`, beside the wheel: the guest glides a wheel's notches, so its
+// scrolling comes as [`RGFX_EVT_SCROLL_STEP`] and not as [`RGFX_EVT_SCROLL`].
+#define RGFX_SCROLL_DEVICE_GLIDE (1 << 2)
+
+// [`RgfxScrollDevices`]'s `devices`, beside [`RGFX_SCROLL_DEVICE_PRECISE`] and
+// [`RGFX_SCROLL_DEVICE_GLIDE`]: the precise device takes a gesture's phases and coasts
+// ([`RgfxScrollStep`]'s `phase` and `momentum`, and [`RGFX_SCROLL_STEP_COAST`]), which reach no
+// other guest.
+#define RGFX_SCROLL_DEVICE_PHASES (1 << 3)
+
+// [`RgfxScrollStep`]'s `flags`: the notches glide, over a few of the guest's frames; without it
+// they turn the guest's wheel whole, at once.
+#define RGFX_SCROLL_STEP_GLIDE (1 << 0)
+
+// [`RgfxScrollStep`]'s `flags`: what still glides ends here, before the step's own scrolling: the
+// person pressed a key or a button.
+#define RGFX_SCROLL_STEP_END (1 << 1)
+
+// [`RgfxScrollStep`]'s `flags`, with `phase` `ENDED`: the host gives a gesture no momentum of its
+// own, so the guest coasts on from it. `fine_up` and `fine_right` are the speed the fingers
+// lifted at, in 1/256 point a second, and no distance.
+#define RGFX_SCROLL_STEP_COAST (1 << 2)
+
+// [`RgfxScrollStep`]'s `phase` and `momentum`: in none.
+#define RGFX_SCROLL_PHASE_NONE 0
+
+// [`RgfxScrollStep`]'s `phase`: fingers rest on the trackpad and may scroll.
+#define RGFX_SCROLL_PHASE_MAY_BEGIN 1
+
+// [`RgfxScrollStep`]'s `phase` and `momentum`: its first scroll.
+#define RGFX_SCROLL_PHASE_BEGAN 2
+
+// [`RgfxScrollStep`]'s `phase` and `momentum`: it went on.
+#define RGFX_SCROLL_PHASE_CHANGED 3
+
+// [`RgfxScrollStep`]'s `phase` and `momentum`: it ended; momentum may follow a gesture.
+#define RGFX_SCROLL_PHASE_ENDED 4
+
+// [`RgfxScrollStep`]'s `phase`: the fingers lifted without scrolling.
+#define RGFX_SCROLL_PHASE_CANCELLED 5
+
 // [`RgfxPointerOver`]'s `buttons`: the left button held.
 #define RGFX_POINTER_BUTTON_LEFT (1 << 0)
 
@@ -3311,13 +3192,9 @@
 // ([`RGFX_FEATURE_QUIET_SCHEDULED`]).
 #define RGFX_QUEUE_QUIET_SCHEDULED (1 << 0)
 
-// [`RgfxQueueCreateFlags::flags`]: the host waits for room on the queue's completion ring until a
-// [`RGFX_REG_CONSUMED`] write ([`RGFX_FEATURE_CONSUMED_DOORBELL`]).
-#define RGFX_QUEUE_CONSUMED_DOORBELL (1 << 1)
-
 // [`RgfxQueueCreateFlags::flags`]: the queue shares its GPU queue with no other command queue
 // ([`RGFX_FEATURE_UNSHARED_QUEUES`]). The kext sets it itself, for every queue of
-// WindowServer's, and never for a process that asks for it. Bit 2 is reserved.
+// WindowServer's, and never for a process that asks for it. Bits 1 and 2 are reserved.
 #define RGFX_QUEUE_UNSHARED (1 << 3)
 
 // [`RgfxQueueCreateFlags::flags`]: the tail's [`RgfxQueueCreateFlags::max_command_buffer_count`]
@@ -3356,9 +3233,9 @@
 // [`RGFX_FEATURE_SURFACE_CACHE`]: its `BUFFER_OVER_SURFACE_PAGES` buffers lie over the cache, every
 // command buffer that uses the surface names it in an `RGFX_OP_SURFACE_USE` with the CPU's
 // generation of the surface, and the kext asks a [`RGFX_CMD_SURFACE_DOWNLOAD`] before a CPU lock
-// that follows a GPU write. Without the feature the host gives the block none. Where the guest
-// took no [`RGFX_FEATURE_SURFACE_CACHE_REFUSED`], the message may carry the surface's layout, as
-// an ask does ([`RgfxSurfacePagesLayout`] at [`RGFX_SURFACE_PAGES_LAYOUT_OFFSET`]), a deferred
+// that follows a GPU write. Without the feature the host gives the block none. The message may
+// carry the surface's layout
+// ([`RgfxSurfacePagesLayout`] at [`RGFX_SURFACE_PAGES_LAYOUT_OFFSET`]), a deferred
 // block's ([`RGFX_SURFACE_PAGES_DEFERRED`]) among them: the host places the cache by it alone, its
 // surface's first plane's first byte where the host's GPU's textures over the cache may start in
 // place (as CoreVideo lays a frame's planes 32 bytes into their surface), and answers the
@@ -3374,8 +3251,7 @@
 #define RGFX_SURFACE_PAGES_PRIVATE (1 << 1)
 
 // [`RgfxSurfacePagesCache::flags`], with [`RGFX_SURFACE_PAGES_CACHED`], where the guest took
-// [`RGFX_FEATURE_SURFACE_DEFERRED`], or [`RGFX_FEATURE_SURFACE_DEFERRED_ASK`] and then with
-// [`RGFX_SURFACE_PAGES_ASK_CACHE`]: the block's surface has no pages yet (a fresh surface no CPU
+// [`RGFX_FEATURE_SURFACE_DEFERRED`]: the block's surface has no pages yet (a fresh surface no CPU
 // lock and no other device has touched), and its contents live in the device cache alone, as a
 // GPU of its own memory keeps a surface only the GPU uses. The message has `run_count` 0, or,
 // where the guest took [`RGFX_FEATURE_SURFACE_DEFERRED_CARRY`], runs of the surface's bytes in
@@ -3384,12 +3260,9 @@
 // the carried pages' fill, as a new cache owes its first), and makes no view and watches no
 // pages but the carried ones. Its `BLOCK_RELEASE` copies nothing, there being no pages
 // (the kext names them first where the surface still lives). Answered [`RGFX_STATUS_REFUSED`]
-// where the host made no cache (its GPU's memory, or its budget, is spent), and, asking, where
-// the surface's textures might lie in place over its pages. One with `ASK_CACHE` where the host
-// does not offer `SURFACE_DEFERRED_ASK`, or without it where it does, is
-// [`RGFX_STATUS_INVALID_ARGUMENT`], and so is one with runs where the host does not offer
-// `SURFACE_DEFERRED_CARRY`, or whose runs are not whole pages summing to the surface's bytes, or
-// carry none.
+// where the host made no cache (its GPU's memory, or its budget, is spent). One with runs where
+// the host does not offer `SURFACE_DEFERRED_CARRY`, or whose runs are not whole pages summing to
+// the surface's bytes, or carry none, is [`RGFX_STATUS_INVALID_ARGUMENT`].
 #define RGFX_SURFACE_PAGES_DEFERRED (1 << 2)
 
 // [`RgfxSurfacePagesCache::flags`], with [`RGFX_SURFACE_PAGES_CACHED`]: the pages of a deferred
@@ -3400,25 +3273,14 @@
 // [`RGFX_STATUS_INVALID_ARGUMENT`] for a block with no deferred cache.
 #define RGFX_SURFACE_PAGES_ATTACH (1 << 3)
 
-// [`RgfxSurfacePagesCache::flags`], without [`RGFX_SURFACE_PAGES_CACHED`], where the guest took
-// [`RGFX_FEATURE_SURFACE_CACHE_REFUSED`]: the kext asks whether the block's surface needs a
-// device cache. The message carries the surface's layout ([`RgfxSurfacePagesLayout`] at
-// [`RGFX_SURFACE_PAGES_LAYOUT_OFFSET`]); a message too short for it is
-// [`RGFX_STATUS_INVALID_ARGUMENT`]. Answered [`RGFX_STATUS_OK`], the block in place, or
-// [`RGFX_STATUS_CACHE`] (the command's doc). With [`RGFX_SURFACE_PAGES_CACHED`] and
-// [`RGFX_SURFACE_PAGES_DEFERRED`], where the guest took [`RGFX_FEATURE_SURFACE_DEFERRED_ASK`], a
-// fresh surface's block asks to be deferred, carrying the layout the same way.
-#define RGFX_SURFACE_PAGES_ASK_CACHE (1 << 4)
-
 // [`RgfxSurfacePagesCache::flags`], with [`RGFX_SURFACE_PAGES_PRIVATE`], where the guest took
 // [`RGFX_FEATURE_READ_ONLY_PAGES`]: the pages block's pages are ones its process maps read-only,
-// which the kext wired for reading alone. Their memory may be a file's, or another process's
-// that it writes; the guest's RAM under them is still the host's to map. Every object over the
-// block must leave its pages as they are: a `BUFFER_OVER_PAGES` over it that does not carry
-// `MTLResourceOptions` bit 24 is refused, as is a `HEAP_OVER_PAGES` over it, an
-// `ICB_SLOTS_IN_PAGES` that names it, and a `MANAGED_BUFFER_CREATE` or `MANAGED_TEXTURE_CREATE`
-// whose CPU copy lies over it. One without [`RGFX_SURFACE_PAGES_PRIVATE`] is
-// [`RGFX_STATUS_INVALID_ARGUMENT`].
+// which the kext wired for reading alone. Their memory may be a file's, or another process's that
+// it writes; the guest's RAM under them is still the host's to map. Every object over the block
+// must leave its pages as they are: a `BUFFER_OVER_PAGES` over it that does not carry
+// `MTLResourceOptions` bit 24 is refused, as is an `ICB_SLOTS_IN_PAGES` that names it, and a
+// `MANAGED_BUFFER_CREATE` or `MANAGED_TEXTURE_CREATE` whose CPU copy lies over it. One without
+// [`RGFX_SURFACE_PAGES_PRIVATE`] is [`RGFX_STATUS_INVALID_ARGUMENT`].
 #define RGFX_SURFACE_PAGES_READ_ONLY (1 << 5)
 
 // [`RgfxSurfacePagesCache::flags`], with [`RGFX_SURFACE_PAGES_READ_ONLY`], where the guest took
@@ -3620,6 +3482,12 @@
 // [`RgfxManagedTextureCreate::flags`]: the pixel format is one a texture over a buffer can
 // have (uncompressed, one texel a block, neither depth nor stencil).
 #define RGFX_MANAGED_TEXTURE_LINEAR 1
+
+// [`RgfxManagedTextureCreate::flags`], beside [`RGFX_MANAGED_TEXTURE_LINEAR`]: the texture is two
+// copies on a GPU that shares the CPU's memory too, an image of the GPU's own beside its CPU copy.
+// The host's own mark, in its record of a create whose texture it keeps so
+// ([`RGFX_FEATURE_EXT_MANAGED_PLACE`]): a guest's create that sets it is malformed.
+#define RGFX_MANAGED_TEXTURE_TWO_COPIES (1 << 1)
 
 // [`RgfxTextureView::flags`]: the view names its type, levels and slices
 // (`newTextureViewWithPixelFormat:textureType:levels:slices:`). Without it the view is of the
@@ -3861,6 +3729,11 @@
 // H.264 in display order where the guest selects which pictures may be references
 // ([`RGFX_VIDEO_ENCODE_INTERACTIVE`](crate::ops::video::RGFX_VIDEO_ENCODE_INTERACTIVE)).
 #define RGFX_VIDEO_ENCODE_CAP_INTERACTIVE (1 << 2)
+
+// Beside [`RGFX_VIDEO_ENCODE_CAP_INTERACTIVE`]: such sessions are the only ones the entry takes,
+// at a constant QP. The guest's own software encodes any other better than the host does. The
+// entry's `rate_controls` is 0, which a guest that does not know this flag reads as no encoder.
+#define RGFX_VIDEO_ENCODE_CAP_INTERACTIVE_ALONE (1 << 3)
 
 // A pipeline reflection reply's status: the pipeline was created.
 #define RGFX_PIPELINE_OK 0
@@ -4246,43 +4119,6 @@ typedef struct {
   uint64_t destination_origin_z;
 } RgfxBlitOpCopyTextureRegion;
 
-// The `:options:` form of [`RgfxBlitOpCopyTextureRegion`] (SPI). Both textures must
-// name an object (nil faults the stream).
-typedef struct {
-  // The source texture (must not be nil).
-  uint64_t source_texture_obj_id;
-  // The destination texture (must not be nil).
-  uint64_t destination_texture_obj_id;
-  // `sourceSlice`.
-  uint64_t source_slice;
-  // `sourceLevel`.
-  uint64_t source_level;
-  // `sourceOrigin.x`.
-  uint64_t source_origin_x;
-  // `sourceOrigin.y`.
-  uint64_t source_origin_y;
-  // `sourceOrigin.z`.
-  uint64_t source_origin_z;
-  // `sourceSize.width`.
-  uint64_t source_size_width;
-  // `sourceSize.height`.
-  uint64_t source_size_height;
-  // `sourceSize.depth`.
-  uint64_t source_size_depth;
-  // `destinationSlice`.
-  uint64_t destination_slice;
-  // `destinationLevel`.
-  uint64_t destination_level;
-  // `destinationOrigin.x`.
-  uint64_t destination_origin_x;
-  // `destinationOrigin.y`.
-  uint64_t destination_origin_y;
-  // `destinationOrigin.z`.
-  uint64_t destination_origin_z;
-  // `MTLBlitOption` set.
-  uint64_t options;
-} RgfxBlitOpCopyTextureRegionOptions;
-
 // `copyFromTexture:sourceSlice:sourceLevel:toTexture:destinationSlice:destinationLevel:sliceCount:levelCount:`.
 // Both textures must name an object (nil faults the stream).
 typedef struct {
@@ -4383,136 +4219,14 @@ typedef struct {
   uint8_t reserved_19[7];
 } RgfxBlitOpFillBuffer;
 
-// `fillBuffer:range:pattern4:` (SPI). The buffer must name an object (nil faults
-// the stream).
-typedef struct {
-  // The buffer (must not be nil).
-  uint64_t buffer_obj_id;
-  // `range.location`.
-  uint64_t range_location;
-  // `range.length`.
-  uint64_t range_length;
-  // The 4-byte pattern.
-  uint32_t pattern;
-  // Pads to a multiple of 8; 0.
-  uint32_t reserved_1c;
-} RgfxBlitOpFillBufferPattern4;
-
-// The fixed head of a `fillTexture:level:slice:region:bytes:length:` op (SPI).
-// The `length` bytes of fill data follow it at [`RGFX_OP_BLIT_FILL_TEXTURE_BYTES_OFFSET`].
-// The texture must name an object (nil faults the stream).
-typedef struct {
-  // The texture (must not be nil).
-  uint64_t texture_obj_id;
-  // `level`.
-  uint64_t level;
-  // `slice`.
-  uint64_t slice;
-  // `region.origin.x`.
-  uint64_t region_origin_x;
-  // `region.origin.y`.
-  uint64_t region_origin_y;
-  // `region.origin.z`.
-  uint64_t region_origin_z;
-  // `region.size.width`.
-  uint64_t region_size_width;
-  // `region.size.height`.
-  uint64_t region_size_height;
-  // `region.size.depth`.
-  uint64_t region_size_depth;
-  // `length`: the bytes of fill data that follow this head.
-  uint64_t length;
-} RgfxBlitOpFillTexture;
-
-// `fillTexture:level:slice:region:color:pixelFormat:` (SPI). The texture must
-// name an object (nil faults the stream).
-typedef struct {
-  // The texture (must not be nil).
-  uint64_t texture_obj_id;
-  // `level`.
-  uint64_t level;
-  // `slice`.
-  uint64_t slice;
-  // `region.origin.x`.
-  uint64_t region_origin_x;
-  // `region.origin.y`.
-  uint64_t region_origin_y;
-  // `region.origin.z`.
-  uint64_t region_origin_z;
-  // `region.size.width`.
-  uint64_t region_size_width;
-  // `region.size.height`.
-  uint64_t region_size_height;
-  // `region.size.depth`.
-  uint64_t region_size_depth;
-  // `MTLClearColor` as the bits of its four `f64` (red, green, blue, alpha).
-  uint64_t color_bits[4];
-  // `MTLPixelFormat`.
-  uint64_t pixel_format;
-} RgfxBlitOpFillTextureColor;
-
 // `generateMipmapsForTexture:`. The texture may be nil (`0`).
 typedef struct {
   // The texture, or 0 for nil.
   uint64_t texture_obj_id;
 } RgfxBlitOpGenerateMipmaps;
 
-// `invalidateCompressedTexture:` (SPI). The texture must name an object (nil
-// faults the stream).
-typedef struct {
-  // The texture (must not be nil).
-  uint64_t texture_obj_id;
-} RgfxBlitOpInvalidateCompressedTexture;
-
-// `invalidateCompressedTexture:slice:level:` (SPI). The texture must name an
-// object (nil faults the stream).
-typedef struct {
-  // The texture (must not be nil).
-  uint64_t texture_obj_id;
-  // `slice`.
-  uint64_t slice;
-  // `level`.
-  uint64_t level;
-} RgfxBlitOpInvalidateCompressedTextureSlice;
-
-// `optimizeContentsForCPUAccess:`. The texture must name an object (nil faults
-// the stream).
-typedef struct {
-  // The texture (must not be nil).
-  uint64_t texture_obj_id;
-} RgfxBlitOpOptimizeForCpu;
-
-// `optimizeContentsForCPUAccess:slice:level:`. The texture must name an object
-// (nil faults the stream).
-typedef struct {
-  // The texture (must not be nil).
-  uint64_t texture_obj_id;
-  // `slice`.
-  uint64_t slice;
-  // `level`.
-  uint64_t level;
-} RgfxBlitOpOptimizeForCpuSlice;
-
-// `optimizeContentsForGPUAccess:`. The texture must name an object (nil faults
-// the stream).
-typedef struct {
-  // The texture (must not be nil).
-  uint64_t texture_obj_id;
-} RgfxBlitOpOptimizeForGpu;
-
-// `optimizeContentsForGPUAccess:slice:level:`. The texture must name an object
-// (nil faults the stream).
-typedef struct {
-  // The texture (must not be nil).
-  uint64_t texture_obj_id;
-  // `slice`.
-  uint64_t slice;
-  // `level`.
-  uint64_t level;
-} RgfxBlitOpOptimizeForGpuSlice;
-
-// `optimizeIndirectCommandBuffer:withRange:`. The indirect command buffer must
-// name an object (nil faults the stream).
+// `optimizeIndirectCommandBuffer:withRange:` and `resetCommandsInBuffer:withRange:`. The indirect
+// command buffer must name an object (nil faults the stream).
 typedef struct {
   // The indirect command buffer (must not be nil).
   uint64_t icb_obj_id;
@@ -4520,18 +4234,7 @@ typedef struct {
   uint64_t range_location;
   // `range.length`.
   uint64_t range_length;
-} RgfxBlitOpOptimizeIndirectCommandBuffer;
-
-// `resetCommandsInBuffer:withRange:`. The indirect command buffer must name an
-// object (nil faults the stream).
-typedef struct {
-  // The indirect command buffer (must not be nil).
-  uint64_t icb_obj_id;
-  // `range.location`.
-  uint64_t range_location;
-  // `range.length`.
-  uint64_t range_length;
-} RgfxBlitOpResetCommandsInBuffer;
+} RgfxBlitOpIcbRange;
 
 // `synchronizeResource:`. The resource is any `id<MTLResource>`; `resource_kind`
 // (an `RGFX_BLIT_RESOURCE_*`) picks the resolver, and [`RGFX_BLIT_RESOURCE_NIL`]
@@ -4556,17 +4259,12 @@ typedef struct {
   uint64_t level;
 } RgfxBlitOpSynchronizeTexture;
 
-// `updateFence:`. The fence must name an object (nil faults the stream).
+// A compute or blit encoder's `updateFence:` and `waitForFence:`. The fence must name an object
+// (nil faults the stream).
 typedef struct {
   // The fence (must not be nil).
   uint64_t fence_obj_id;
-} RgfxBlitOpUpdateFence;
-
-// `waitForFence:`. The fence must name an object (nil faults the stream).
-typedef struct {
-  // The fence (must not be nil).
-  uint64_t fence_obj_id;
-} RgfxBlitOpWaitForFence;
+} RgfxOpFence;
 
 // `BLOCK_GRANT`: the kext gave context `context` the region block of `size` bytes at `offset`.
 // `BLOCK_SHARE` and `BLOCK_UNSHARE` have its layout: context `context` holds, or no longer
@@ -4617,8 +4315,8 @@ typedef struct {
   uint32_t reserved_34;
 } RgfxBufferAtOffset;
 
-// One element of a buffer-binding array ([`RgfxOpSetVertexBuffers`] and the like):
-// a buffer (0 = nil) and its offset.
+// One element of a buffer-binding array ([`RGFX_OP_RENDER_SET_VERTEX_BUFFERS`] and the
+// like): a buffer (0 = nil) and its offset.
 typedef struct {
   // The buffer, or 0 for nil.
   uint64_t buffer_obj_id;
@@ -4644,7 +4342,7 @@ typedef struct {
 } RgfxBufferCreate;
 
 // `BUFFER_DID_MODIFY_RANGE`: the guest wrote `length` bytes at `location` of `Managed` buffer
-// `obj_id`'s CPU copy, the region block its `BUFFER_OVER_HOST_MEMORY` named.
+// `obj_id`'s CPU copy, wherever it lies: a region block, a pages block or a pool block.
 typedef struct {
   // [`RGFX_CMD_BUFFER_DID_MODIFY_RANGE`].
   RgfxMsgHeader header;
@@ -4667,30 +4365,6 @@ typedef struct {
   // Pads to a multiple of 8; 0.
   uint32_t reserved_1c;
 } RgfxBufferEscaped;
-
-// `BUFFER_MANAGED_AT_OFFSET`: a `Managed` buffer of `length` bytes at the guest-picked
-// `gpu_address`, its CPU copy the `length` bytes at `offset` in the heap `heap_obj_id`, a heap
-// over host memory of the sender's. The host's GPU copy starts as the CPU copy's bytes;
-// `BUFFER_DID_MODIFY_RANGE` and a synchronize copy between the two as for a
-// [`RgfxBufferOverHostMemory`] of a `Managed` buffer.
-typedef struct {
-  // [`RGFX_CMD_BUFFER_MANAGED_AT_OFFSET`].
-  RgfxMsgHeader header;
-  // The new buffer's guest-picked id.
-  uint64_t obj_id;
-  // The buffer's guest-picked GPU address.
-  uint64_t gpu_address;
-  // The heap its CPU copy lies in.
-  uint64_t heap_obj_id;
-  // The CPU copy's offset in the heap.
-  uint64_t offset;
-  // The buffer's length in bytes.
-  uint64_t length;
-  // `MTLResourceOptions` of the `Managed` buffer: storage mode, cache mode, hazard tracking.
-  uint32_t options;
-  // Pads to a multiple of 8; 0.
-  uint32_t reserved_3c;
-} RgfxBufferManagedAtOffset;
 
 // `BUFFER_OVER_HOST_MEMORY`: a Shared buffer of `length` bytes over the block at
 // `region_offset` in the region, at the guest-picked `gpu_address`. The block is one
@@ -4762,8 +4436,8 @@ typedef struct {
 } RgfxBufferOverSurfacePages;
 
 // One element of an attribute-stride buffer-binding array
-// ([`RgfxOpSetVertexBuffersAttributeStrides`]): a buffer (0 = nil), its offset and
-// its attribute stride.
+// ([`RGFX_OP_RENDER_SET_VERTEX_BUFFERS_ATTRIBUTE_STRIDES`]): a buffer (0 = nil), its
+// offset and its attribute stride.
 typedef struct {
   // The buffer, or 0 for nil.
   uint64_t buffer_obj_id;
@@ -4896,26 +4570,6 @@ typedef struct {
   uint64_t byte_length;
 } RgfxCommandBufferInRegion;
 
-// `COMMAND_BUFFER_PART`: part `part` of command buffer `cb_obj_id`'s ops, the `byte_length` bytes
-// at region offset `region_offset`, in one block of the process's own. Its header's `seqno` is
-// the ring's; the completion names the last part's.
-typedef struct {
-  // [`RGFX_CMD_COMMAND_BUFFER_PART`].
-  RgfxMsgHeader header;
-  // The queue's id.
-  uint64_t queue_obj_id;
-  // The command buffer's guest-picked id.
-  uint64_t cb_obj_id;
-  // The part's number within its buffer, from 0.
-  uint32_t part;
-  // `RGFX_CB_PART_*`: [`RGFX_CB_PART_LAST`] and [`RGFX_CB_PART_ABORT`].
-  uint32_t flags;
-  // Where the part's ops start in the device's region: 8-aligned.
-  uint64_t region_offset;
-  // The part's length: a multiple of 8.
-  uint64_t byte_length;
-} RgfxCommandBufferPart;
-
 // `COMPLETE`: a command's answer.
 typedef struct {
   // [`RGFX_EVT_COMPLETE`], with the command's `seqno`.
@@ -4926,29 +4580,11 @@ typedef struct {
   uint32_t reserved_14;
 } RgfxComplete;
 
-// One `setBuffers:offsets:withRange:` binding.
-typedef struct {
-  // The buffer, or 0 for nil.
-  uint64_t buffer_obj_id;
-  // The offset into the buffer.
-  uint64_t offset;
-} RgfxComputeBufferBinding;
-
-// One `setBuffers:offsets:attributeStrides:withRange:` binding.
-typedef struct {
-  // The buffer, or 0 for nil.
-  uint64_t buffer_obj_id;
-  // The offset into the buffer.
-  uint64_t offset;
-  // The attribute stride.
-  uint64_t stride;
-} RgfxComputeBufferStrideBinding;
-
-// One `useHeaps:count:` heap.
+// One element of a heap array ([`RgfxOpUseHeaps`] and the like): a heap (0 = nil).
 typedef struct {
   // The heap, or 0 for nil.
   uint64_t heap_obj_id;
-} RgfxComputeHeapBinding;
+} RgfxHeapBinding;
 
 // `dispatchThreadgroups:threadsPerThreadgroup:`. Each `MTLSize` is three
 // `NSUInteger`.
@@ -4998,45 +4634,6 @@ typedef struct {
   uint64_t threads_depth;
 } RgfxComputeOpDispatchThreads;
 
-// `dispatchThreadsWithIndirectBuffer:indirectBufferOffset:` (SPI). The indirect
-// buffer may be nil (`0`); the platform aborts on a nil buffer.
-typedef struct {
-  // The indirect buffer, or 0 for nil.
-  uint64_t indirect_buffer_obj_id;
-  // The offset into the indirect buffer.
-  uint64_t indirect_buffer_offset;
-} RgfxComputeOpDispatchThreadsIndirect;
-
-// `encodeStartIf:offset:comparison:referenceValue:` (SPI). The buffer may be
-// nil (`0`).
-typedef struct {
-  // The buffer, or 0 for nil.
-  uint64_t buffer_obj_id;
-  // The offset into the buffer.
-  uint64_t offset;
-  // The `MTLComparisonFunction`.
-  uint64_t comparison;
-  // The reference value.
-  uint32_t reference_value;
-  // Padding, 0.
-  uint32_t reserved_1c;
-} RgfxComputeOpEncodeStartIf;
-
-// `encodeStartWhile:offset:comparison:referenceValue:` (SPI). The buffer may be
-// nil (`0`).
-typedef struct {
-  // The buffer, or 0 for nil.
-  uint64_t buffer_obj_id;
-  // The offset into the buffer.
-  uint64_t offset;
-  // The `MTLComparisonFunction`.
-  uint64_t comparison;
-  // The reference value.
-  uint32_t reference_value;
-  // Padding, 0.
-  uint32_t reserved_1c;
-} RgfxComputeOpEncodeStartWhile;
-
 // `executeCommandsInBuffer:withRange:`. The indirect command buffer must name
 // an object.
 typedef struct {
@@ -5072,47 +4669,31 @@ typedef struct {
   uint64_t scope;
 } RgfxComputeOpMemoryBarrierScope;
 
+// `set{Vertex,Fragment,Tile,Object,Mesh}BufferOffset:atIndex:` and a compute encoder's
 // `setBufferOffset:atIndex:`.
 typedef struct {
-  // The new offset into the bound buffer.
+  // The new offset.
   uint64_t offset;
   // The buffer binding index.
   uint64_t index;
-} RgfxComputeOpSetBufferOffset;
+} RgfxOpSetBufferOffset;
 
+// `setVertexBufferOffset:attributeStride:atIndex:` and a compute encoder's
 // `setBufferOffset:attributeStride:atIndex:`.
 typedef struct {
-  // The new offset into the bound buffer.
+  // The new offset.
   uint64_t offset;
   // The attribute stride.
   uint64_t stride;
   // The buffer binding index.
   uint64_t index;
-} RgfxComputeOpSetBufferOffsetAttributeStride;
+} RgfxOpSetBufferOffsetStride;
 
-// `setBuffers:offsets:withRange:` head. `length` [`RgfxComputeBufferBinding`]
-// records follow at [`size_of`]`::<RgfxComputeOpSetBuffers>()`.
+// `setRenderPipelineState:` and `setComputePipelineState:`. The pipeline may be nil (`0`).
 typedef struct {
-  // The first binding index (the range's `location`).
-  uint64_t location;
-  // How many bindings follow (the range's `length`).
-  uint64_t length;
-} RgfxComputeOpSetBuffers;
-
-// `setBuffers:offsets:attributeStrides:withRange:` head. `length`
-// [`RgfxComputeBufferStrideBinding`] records follow.
-typedef struct {
-  // The first binding index (the range's `location`).
-  uint64_t location;
-  // How many bindings follow (the range's `length`).
-  uint64_t length;
-} RgfxComputeOpSetBuffersAttributeStrides;
-
-// `setComputePipelineState:`. The pipeline may be nil (`0`).
-typedef struct {
-  // The compute pipeline state, or 0 for nil.
+  // The pipeline state, or 0 for nil.
   uint64_t pipeline_obj_id;
-} RgfxComputeOpSetComputePipelineState;
+} RgfxOpSetPipelineState;
 
 // `setImageblockWidth:height:`.
 typedef struct {
@@ -5121,24 +4702,6 @@ typedef struct {
   // The imageblock height in pixels.
   uint64_t height;
 } RgfxComputeOpSetImageblockWidth;
-
-// `setSamplerStates:withRange:` head. `length` [`RgfxComputeSamplerBinding`]
-// records follow.
-typedef struct {
-  // The first binding index (the range's `location`).
-  uint64_t location;
-  // How many bindings follow (the range's `length`).
-  uint64_t length;
-} RgfxComputeOpSetSamplerStates;
-
-// `setSamplerStates:lodMinClamps:lodMaxClamps:withRange:` head. `length`
-// [`RgfxComputeSamplerLodBinding`] records follow.
-typedef struct {
-  // The first binding index (the range's `location`).
-  uint64_t location;
-  // How many bindings follow (the range's `length`).
-  uint64_t length;
-} RgfxComputeOpSetSamplerStatesLodClamps;
 
 // `setStageInRegion:`. The `MTLRegion`'s six fields are `NSUInteger`.
 typedef struct {
@@ -5165,30 +4728,23 @@ typedef struct {
   uint64_t indirect_buffer_offset;
 } RgfxComputeOpSetStageInRegionIndirect;
 
-// `setTexture:atIndex:`. The texture may be nil (`0`).
+// `setFragmentTexture:atIndex:` and a compute encoder's `setTexture:atIndex:`. The texture may be
+// nil (`0`).
 typedef struct {
   // The texture, or 0 for nil.
   uint64_t texture_obj_id;
   // The texture binding index.
   uint64_t index;
-} RgfxComputeOpSetTexture;
+} RgfxOpSetTexture;
 
-// `setTextures:withRange:` head. `length` [`RgfxComputeTextureBinding`] records
-// follow.
-typedef struct {
-  // The first binding index (the range's `location`).
-  uint64_t location;
-  // How many bindings follow (the range's `length`).
-  uint64_t length;
-} RgfxComputeOpSetTextures;
-
+// `setObjectThreadgroupMemoryLength:atIndex:` and a compute encoder's
 // `setThreadgroupMemoryLength:atIndex:`.
 typedef struct {
-  // The threadgroup memory length in bytes.
+  // The threadgroup memory length.
   uint64_t length;
-  // The threadgroup memory binding index.
+  // The binding index.
   uint64_t index;
-} RgfxComputeOpSetThreadgroupMemoryLength;
+} RgfxOpSetThreadgroupLength;
 
 // `setVisibleFunctionTable:atBufferIndex:`. The table may be nil (`0`), which unbinds the index.
 typedef struct {
@@ -5198,26 +4754,12 @@ typedef struct {
   uint64_t index;
 } RgfxComputeOpSetVisibleFunctionTable;
 
-// `setVisibleFunctionTables:withBufferRange:` head. `length`
-// [`RgfxComputeVisibleFunctionTableBinding`] records follow.
+// `useHeaps:count:`. `count` [`RgfxHeapBinding`] records follow at
+// `size_of::<Self>()`.
 typedef struct {
-  // The first buffer binding index (the range's `location`).
-  uint64_t location;
-  // How many bindings follow (the range's `length`).
-  uint64_t length;
-} RgfxComputeOpSetVisibleFunctionTables;
-
-// `updateFence:`. The fence must name an object (nil faults the stream).
-typedef struct {
-  // The fence (must not be nil).
-  uint64_t fence_obj_id;
-} RgfxComputeOpUpdateFence;
-
-// `useHeaps:count:` head. `count` [`RgfxComputeHeapBinding`] records follow.
-typedef struct {
-  // How many heap records follow.
+  // The [`RgfxHeapBinding`] records that follow.
   uint64_t count;
-} RgfxComputeOpUseHeaps;
+} RgfxOpUseHeaps;
 
 // `useResources:count:usage:` head. `count` [`RgfxComputeResourceRef`] records
 // follow.
@@ -5227,12 +4769,6 @@ typedef struct {
   // The `MTLResourceUsage`.
   uint64_t usage;
 } RgfxComputeOpUseResources;
-
-// `waitForFence:`. The fence must name an object (nil faults the stream).
-typedef struct {
-  // The fence (must not be nil).
-  uint64_t fence_obj_id;
-} RgfxComputeOpWaitForFence;
 
 // The body of an `ENCODER_BEGIN_COMPUTE` op: the compute pass's properties.
 typedef struct {
@@ -5312,14 +4848,16 @@ typedef struct {
   uint64_t obj_id;
 } RgfxComputeResourceRef;
 
-// One `setSamplerStates:withRange:` binding.
+// One element of a sampler-binding array
+// ([`RGFX_OP_RENDER_SET_VERTEX_SAMPLER_STATES`] and the like): a sampler (0 = nil).
 typedef struct {
   // The sampler, or 0 for nil.
   uint64_t sampler_obj_id;
-} RgfxComputeSamplerBinding;
+} RgfxSamplerBinding;
 
-// One `setSamplerStates:lodMinClamps:lodMaxClamps:withRange:` binding. The LOD
-// clamps travel as the bits of their `f32`.
+// One element of a sampler-with-LOD-clamps array
+// ([`RGFX_OP_RENDER_SET_VERTEX_SAMPLER_STATES_LOD_CLAMPS`] and the like): a sampler
+// (0 = nil) and its LOD clamps, which travel as their `f32` bits.
 typedef struct {
   // The sampler, or 0 for nil.
   uint64_t sampler_obj_id;
@@ -5327,13 +4865,14 @@ typedef struct {
   uint32_t lod_min_clamp_bits;
   // `lodMaxClamp` as `f32` bits.
   uint32_t lod_max_clamp_bits;
-} RgfxComputeSamplerLodBinding;
+} RgfxSamplerLodBinding;
 
-// One `setTextures:withRange:` binding.
+// One element of a texture-binding array ([`RGFX_OP_RENDER_SET_VERTEX_TEXTURES`] and
+// the like): a texture (0 = nil).
 typedef struct {
   // The texture, or 0 for nil.
   uint64_t texture_obj_id;
-} RgfxComputeTextureBinding;
+} RgfxTextureBinding;
 
 // One `setVisibleFunctionTables:withBufferRange:` binding.
 typedef struct {
@@ -5500,9 +5039,16 @@ typedef struct {
   uint8_t primitive_types[10];
   // `supportsTextureWriteRoundingMode:` of 1, 2 by position; a gap reads 0.
   uint8_t write_rounding_modes[2];
-  // The 25 `BOOL` properties, in the host `Flags` field order
-  // (`are_raster_order_groups_supported` first, `supports_tile_shaders` last),
-  // 1 or 0 by position.
+  // The 25 `BOOL` answers, 1 or 0 by position, in the order of the guest's `RgfxFlag`
+  // (`guest/bundle/src/RgfxCaps.hpp`): properties of the device (`rasterOrderGroupsSupported`
+  // first, `supportsTileShaders` last), 0 where no guest reads one, but the eighth, which is
+  // 1 where the host draws under `setProvokingVertexMode:` 1, `setTriangleFillMode:` 2 and every
+  // index of `setPrimitiveRestartEnabled:index:`, none among them
+  // ([`RGFX_OP_RENDER_SET_PROVOKING_VERTEX_MODE`](crate::ops::render::RGFX_OP_RENDER_SET_PROVOKING_VERTEX_MODE),
+  // [`RGFX_OP_RENDER_SET_TRIANGLE_FILL_MODE`](crate::ops::render::RGFX_OP_RENDER_SET_TRIANGLE_FILL_MODE),
+  // [`RGFX_OP_RENDER_SET_PRIMITIVE_RESTART_ENABLED`](crate::ops::render::RGFX_OP_RENDER_SET_PRIMITIVE_RESTART_ENABLED)),
+  // by which the guest's OpenGL renderer is given the settings that send all three; 0 from a
+  // host older than that, which wrote it as zero.
   uint8_t flags[25];
   // The `BOOL` identity answers, in the host `IdentityFlags` field order
   // (`is_low_power` first, `supports_placement_sparse` last), 1 or 0 by
@@ -5787,12 +5333,6 @@ typedef struct {
   RgfxMsgHeader header;
 } RgfxGetDisplays;
 
-// One element of a heap array ([`RgfxOpUseHeaps`] and the like): a heap (0 = nil).
-typedef struct {
-  // The heap, or 0 for nil.
-  uint64_t heap_obj_id;
-} RgfxHeapBinding;
-
 // `HEAP_CREATE`: a device heap of `size_bytes` at the guest-picked
 // `gpu_address`. `options` carries the heap's storage and cache modes and type.
 typedef struct {
@@ -5831,28 +5371,6 @@ typedef struct {
   int32_t heap_type;
 } RgfxHeapOverHostMemory;
 
-// `HEAP_OVER_PAGES`: a heap of `size_bytes` at the guest-picked `gpu_address` over the guest's
-// RAM of the pages block of `block_size` bytes at `block_offset`, a block of the sender's
-// context whose pages are one run, at least `size_bytes` rounded up to Metal's 16 KiB page.
-typedef struct {
-  // [`RGFX_CMD_HEAP_OVER_PAGES`].
-  RgfxMsgHeader header;
-  // The new heap's guest-picked id.
-  uint64_t obj_id;
-  // The heap's guest-picked GPU address.
-  uint64_t gpu_address;
-  // The pages block's region offset, a block of the sender's context.
-  uint64_t block_offset;
-  // The pages block's size in bytes.
-  uint64_t block_size;
-  // The heap's size in bytes.
-  uint64_t size_bytes;
-  // `MTLResourceOptions`: storage mode, cache mode, hazard tracking.
-  uint32_t options;
-  // `MTLHeapType` (Automatic, Placement or Sparse); widened on decode.
-  int32_t heap_type;
-} RgfxHeapOverPages;
-
 // A texture's shape, as `MTLTextureDescriptor` gives it. Each enum is its Metal
 // raw value (`MTLPixelFormat`, `MTLTextureType`, `MTLTextureUsage`,
 // `MTLResourceOptions`); `swizzle` packs the four `MTLTextureSwizzle` channels,
@@ -5878,7 +5396,8 @@ typedef struct {
   uint32_t usage;
   // `MTLResourceOptions`: the storage, cache and hazard-tracking modes.
   uint32_t options;
-  // The four `MTLTextureSwizzle` channels, one byte each, red lowest.
+  // The four `MTLTextureSwizzle` channels, one byte each, red lowest: Metal's default is
+  // 0x05040302, and 0 is four Zeros, not the default.
   uint32_t swizzle;
   // Pads to a multiple of 8; 0.
   uint32_t reserved_2c;
@@ -6368,7 +5887,7 @@ typedef struct {
 // `MANAGED_BUFFER_CREATE`: a `Managed` buffer of `length` bytes at the guest-picked
 // `gpu_address`, its CPU copy the first `length` bytes of the `Shared` buffer
 // `cpu_buffer_obj_id`, which lies over the guest's memory: over a block of the sender's
-// (`BUFFER_OVER_HOST_MEMORY`), placed in a heap over one or over a pages block's guest RAM
+// (`BUFFER_OVER_HOST_MEMORY`), placed in a heap over one or over a block of the Shared pool
 // (`BUFFER_AT_OFFSET`), or over a pages block's view (`BUFFER_OVER_PAGES`). The host's GPU copy,
 // where it keeps one, starts as the CPU copy's bytes; `BUFFER_DID_MODIFY_RANGE` and a
 // synchronize copy between the two as for a [`RgfxBufferOverHostMemory`] of a `Managed` buffer.
@@ -6591,6 +6110,16 @@ typedef struct {
   uint64_t obj_id;
 } RgfxObjectDestroy;
 
+// The head of an op that binds a run of slots (`setBuffers:offsets:withRange:`,
+// `setTextures:withRange:` and the like, of any encoder and stage): the selector's `range`.
+// `length` records of what each slot takes follow at `size_of::<Self>()`; the op's tag says which.
+typedef struct {
+  // `range.location`: the first binding index.
+  uint64_t location;
+  // `range.length`: the records that follow.
+  uint64_t length;
+} RgfxOpBindRange;
+
 // `dispatchThreadsPerTile:`. The `MTLSize` fields are `NSUInteger`.
 typedef struct {
   // `threadsPerTile.width`.
@@ -6600,55 +6129,6 @@ typedef struct {
   // `threadsPerTile.depth`.
   uint64_t depth;
 } RgfxOpDispatchThreadsPerTile;
-
-// `dispatchThreadsPerTile:inRegion:` (SPI). The region is in pixels.
-typedef struct {
-  // `threadsPerTile.width`.
-  uint64_t width;
-  // `threadsPerTile.height`.
-  uint64_t height;
-  // `threadsPerTile.depth`.
-  uint64_t depth;
-  // `region.origin.x`.
-  uint64_t origin_x;
-  // `region.origin.y`.
-  uint64_t origin_y;
-  // `region.origin.z`.
-  uint64_t origin_z;
-  // `region.size.width`.
-  uint64_t region_width;
-  // `region.size.height`.
-  uint64_t region_height;
-  // `region.size.depth`.
-  uint64_t region_depth;
-} RgfxOpDispatchThreadsPerTileInRegion;
-
-// `dispatchThreadsPerTile:inRegion:withRenderTargetArrayIndex:` (SPI). The index is
-// a `uint32_t`.
-typedef struct {
-  // `threadsPerTile.width`.
-  uint64_t width;
-  // `threadsPerTile.height`.
-  uint64_t height;
-  // `threadsPerTile.depth`.
-  uint64_t depth;
-  // `region.origin.x`.
-  uint64_t origin_x;
-  // `region.origin.y`.
-  uint64_t origin_y;
-  // `region.origin.z`.
-  uint64_t origin_z;
-  // `region.size.width`.
-  uint64_t region_width;
-  // `region.size.height`.
-  uint64_t region_height;
-  // `region.size.depth`.
-  uint64_t region_depth;
-  // `renderTargetArrayIndex`.
-  uint32_t render_target_array_index;
-  // Pads to a multiple of 8; 0.
-  uint32_t reserved_4c;
-} RgfxOpDispatchThreadsPerTileInRegionIndex;
 
 // `drawIndexedPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:controlPointIndexBuffer:controlPointIndexBufferOffset:instanceCount:baseInstance:`.
 // The patch index buffer may be nil; the control-point index buffer must name an
@@ -6953,14 +6433,6 @@ typedef struct {
   uint64_t before_stages;
 } RgfxOpQueueBarrier;
 
-// `setAlphaTestReferenceValue:` (SPI). The value travels as its `f32` bits.
-typedef struct {
-  // `referenceValue` as `f32` bits.
-  uint32_t reference_value_bits;
-  // Pads to a multiple of 8; 0.
-  uint32_t reserved_04;
-} RgfxOpSetAlphaTestReferenceValue;
-
 // `setBlendColorRed:green:blue:alpha:`. Each channel travels as its `f32` bits.
 typedef struct {
   // `red` as `f32` bits.
@@ -6973,25 +6445,6 @@ typedef struct {
   uint32_t alpha_bits;
 } RgfxOpSetBlendColorRed;
 
-// `setColorResolveTexture:slice:depthPlane:level:yInvert:atIndex:` (SPI). The
-// texture may be nil (`0`).
-typedef struct {
-  // The resolve texture, or 0 for nil.
-  uint64_t texture_obj_id;
-  // The slice.
-  uint64_t slice;
-  // The depth plane.
-  uint64_t depth_plane;
-  // The mip level.
-  uint64_t level;
-  // The colour attachment index.
-  uint64_t index;
-  // `yInvert` (0 or 1).
-  uint32_t y_invert;
-  // Pads to a multiple of 8; 0.
-  uint32_t reserved_2c;
-} RgfxOpSetColorResolveTexture;
-
 // `setColorStoreAction:atIndex:`.
 typedef struct {
   // `MTLStoreAction`.
@@ -6999,14 +6452,6 @@ typedef struct {
   // The colour attachment index.
   uint64_t color_attachment_index;
 } RgfxOpSetColorStoreAction;
-
-// `setColorStoreActionOptions:atIndex:`.
-typedef struct {
-  // `MTLStoreActionOptions`.
-  uint64_t store_action_options;
-  // The colour attachment index.
-  uint64_t color_attachment_index;
-} RgfxOpSetColorStoreActionOptions;
 
 // `setCullMode:`.
 typedef struct {
@@ -7026,28 +6471,11 @@ typedef struct {
   uint32_t reserved_0c;
 } RgfxOpSetDepthBias;
 
-// `setDepthClipModeSPI:` (SPI).
+// `setDepthClipModeSPI:` and `setProvokingVertexMode:` (SPI).
 typedef struct {
   // `MTLDepthClipMode`.
   uint64_t mode;
-} RgfxOpSetDepthClipModeSpi;
-
-// `setDepthResolveTexture:slice:depthPlane:level:yInvert:` (SPI). The texture may be
-// nil (`0`).
-typedef struct {
-  // The resolve texture, or 0 for nil.
-  uint64_t texture_obj_id;
-  // The slice.
-  uint64_t slice;
-  // The depth plane.
-  uint64_t depth_plane;
-  // The mip level.
-  uint64_t level;
-  // `yInvert` (0 or 1).
-  uint32_t y_invert;
-  // Pads to a multiple of 8; 0.
-  uint32_t reserved_24;
-} RgfxOpSetDepthResolveTexture;
+} RgfxOpSetMode;
 
 // `setDepthStencilState:`. The state may be nil (`0`).
 typedef struct {
@@ -7055,19 +6483,14 @@ typedef struct {
   uint64_t depth_stencil_state_obj_id;
 } RgfxOpSetDepthStencilState;
 
-// `setDepthStoreAction:`.
+// `setDepthStoreAction:` and `setStencilStoreAction:`.
 typedef struct {
   // `MTLStoreAction`.
   uint64_t store_action;
-} RgfxOpSetDepthStoreAction;
+} RgfxOpSetStoreAction;
 
-// `setDepthStoreActionOptions:`.
-typedef struct {
-  // `MTLStoreActionOptions`.
-  uint64_t store_action_options;
-} RgfxOpSetDepthStoreActionOptions;
-
-// `setFragmentBuffer:offset:atIndex:`. The buffer may be nil (`0`).
+// `setVertexBuffer:offset:atIndex:` and `setFragmentBuffer:offset:atIndex:`. The buffer may be nil
+// (`0`).
 typedef struct {
   // The buffer, or 0 for nil.
   uint64_t buffer_obj_id;
@@ -7075,59 +6498,7 @@ typedef struct {
   uint64_t offset;
   // The buffer binding index.
   uint64_t index;
-} RgfxOpSetFragmentBuffer;
-
-// `setFragmentBufferOffset:atIndex:`.
-typedef struct {
-  // The new offset.
-  uint64_t offset;
-  // The buffer binding index.
-  uint64_t index;
-} RgfxOpSetFragmentBufferOffset;
-
-// `setFragmentBuffers:offsets:withRange:`. `range.length` [`RgfxBufferBinding`]
-// records follow at `size_of::<Self>()`.
-typedef struct {
-  // `range.location`: the first binding index.
-  uint64_t range_location;
-  // `range.length`: the [`RgfxBufferBinding`] records that follow.
-  uint64_t range_length;
-} RgfxOpSetFragmentBuffers;
-
-// `setFragmentSamplerStates:withRange:`. `range.length` [`RgfxSamplerBinding`]
-// records follow at `size_of::<Self>()`.
-typedef struct {
-  // `range.location`: the first binding index.
-  uint64_t range_location;
-  // `range.length`: the [`RgfxSamplerBinding`] records that follow.
-  uint64_t range_length;
-} RgfxOpSetFragmentSamplerStates;
-
-// `setFragmentSamplerStates:lodMinClamps:lodMaxClamps:withRange:`. `range.length`
-// [`RgfxSamplerLodBinding`] records follow at `size_of::<Self>()`.
-typedef struct {
-  // `range.location`: the first binding index.
-  uint64_t range_location;
-  // `range.length`: the [`RgfxSamplerLodBinding`] records that follow.
-  uint64_t range_length;
-} RgfxOpSetFragmentSamplerStatesLodClamps;
-
-// `setFragmentTexture:atIndex:`. The texture may be nil (`0`).
-typedef struct {
-  // The texture, or 0 for nil.
-  uint64_t texture_obj_id;
-  // The texture binding index.
-  uint64_t index;
-} RgfxOpSetFragmentTexture;
-
-// `setFragmentTextures:withRange:`. `range.length` [`RgfxTextureBinding`] records
-// follow at `size_of::<Self>()`.
-typedef struct {
-  // `range.location`: the first binding index.
-  uint64_t range_location;
-  // `range.length`: the [`RgfxTextureBinding`] records that follow.
-  uint64_t range_length;
-} RgfxOpSetFragmentTextures;
+} RgfxOpSetBuffer;
 
 // `setFrontFacingWinding:`.
 typedef struct {
@@ -7143,113 +6514,13 @@ typedef struct {
   uint32_t reserved_04;
 } RgfxOpSetLineWidth;
 
-// `setMeshBufferOffset:atIndex:`.
+// `setPrimitiveRestartEnabled:index:` (SPI): where the encoder's indexed line and triangle strips
+// restart from here on. `enabled` 1: at `index` alone, or at the index type's all-ones index where
+// that is less. `enabled` 0 and `index` 0: at no index, which a guest sends only where
+// [`RgfxDeviceInfo::flags`](crate::wire::RgfxDeviceInfo::flags) says its host draws it. `enabled` 0
+// and any other `index`: at the index type's all-ones index, as with no op.
 typedef struct {
-  // The new offset.
-  uint64_t offset;
-  // The buffer binding index.
-  uint64_t index;
-} RgfxOpSetMeshBufferOffset;
-
-// `setMeshBuffers:offsets:withRange:`. `range.length` [`RgfxBufferBinding`] records follow at
-// `size_of::<Self>()`.
-typedef struct {
-  // `range.location`: the first binding index.
-  uint64_t range_location;
-  // `range.length`: the [`RgfxBufferBinding`] records that follow.
-  uint64_t range_length;
-} RgfxOpSetMeshBuffers;
-
-// `setMeshSamplerStates:withRange:`. `range.length` [`RgfxSamplerBinding`] records follow at
-// `size_of::<Self>()`.
-typedef struct {
-  // `range.location`: the first binding index.
-  uint64_t range_location;
-  // `range.length`: the [`RgfxSamplerBinding`] records that follow.
-  uint64_t range_length;
-} RgfxOpSetMeshSamplerStates;
-
-// `setMeshSamplerStates:lodMinClamps:lodMaxClamps:withRange:`. `range.length`
-// [`RgfxSamplerLodBinding`] records follow at `size_of::<Self>()`.
-typedef struct {
-  // `range.location`: the first binding index.
-  uint64_t range_location;
-  // `range.length`: the [`RgfxSamplerLodBinding`] records that follow.
-  uint64_t range_length;
-} RgfxOpSetMeshSamplerStatesLodClamps;
-
-// `setMeshTextures:withRange:`. `range.length` [`RgfxTextureBinding`] records follow at
-// `size_of::<Self>()`.
-typedef struct {
-  // `range.location`: the first binding index.
-  uint64_t range_location;
-  // `range.length`: the [`RgfxTextureBinding`] records that follow.
-  uint64_t range_length;
-} RgfxOpSetMeshTextures;
-
-// `setObjectBufferOffset:atIndex:`.
-typedef struct {
-  // The new offset.
-  uint64_t offset;
-  // The buffer binding index.
-  uint64_t index;
-} RgfxOpSetObjectBufferOffset;
-
-// `setObjectBuffers:offsets:withRange:`. `range.length` [`RgfxBufferBinding`] records follow at
-// `size_of::<Self>()`.
-typedef struct {
-  // `range.location`: the first binding index.
-  uint64_t range_location;
-  // `range.length`: the [`RgfxBufferBinding`] records that follow.
-  uint64_t range_length;
-} RgfxOpSetObjectBuffers;
-
-// `setObjectSamplerStates:withRange:`. `range.length` [`RgfxSamplerBinding`] records follow at
-// `size_of::<Self>()`.
-typedef struct {
-  // `range.location`: the first binding index.
-  uint64_t range_location;
-  // `range.length`: the [`RgfxSamplerBinding`] records that follow.
-  uint64_t range_length;
-} RgfxOpSetObjectSamplerStates;
-
-// `setObjectSamplerStates:lodMinClamps:lodMaxClamps:withRange:`. `range.length`
-// [`RgfxSamplerLodBinding`] records follow at `size_of::<Self>()`.
-typedef struct {
-  // `range.location`: the first binding index.
-  uint64_t range_location;
-  // `range.length`: the [`RgfxSamplerLodBinding`] records that follow.
-  uint64_t range_length;
-} RgfxOpSetObjectSamplerStatesLodClamps;
-
-// `setObjectTextures:withRange:`. `range.length` [`RgfxTextureBinding`] records follow at
-// `size_of::<Self>()`.
-typedef struct {
-  // `range.location`: the first binding index.
-  uint64_t range_location;
-  // `range.length`: the [`RgfxTextureBinding`] records that follow.
-  uint64_t range_length;
-} RgfxOpSetObjectTextures;
-
-// `setObjectThreadgroupMemoryLength:atIndex:`.
-typedef struct {
-  // The threadgroup memory length.
-  uint64_t length;
-  // The binding index.
-  uint64_t index;
-} RgfxOpSetObjectThreadgroupMemoryLength;
-
-// `setPointSize:` (SPI). The size travels as its `f32` bits.
-typedef struct {
-  // `pointSize` as `f32` bits.
-  uint32_t point_size_bits;
-  // Pads to a multiple of 8; 0.
-  uint32_t reserved_04;
-} RgfxOpSetPointSize;
-
-// `setPrimitiveRestartEnabled:index:` (SPI). `enabled` is a `BOOL` (0 or 1).
-typedef struct {
-  // The restart index.
+  // The restart index, or with `enabled` 0 which of the two it asks for.
   uint64_t index;
   // `enabled` (0 or 1).
   uint32_t enabled;
@@ -7257,19 +6528,7 @@ typedef struct {
   uint32_t reserved_0c;
 } RgfxOpSetPrimitiveRestartEnabled;
 
-// `setProvokingVertexMode:` (SPI).
-typedef struct {
-  // The provoking-vertex mode.
-  uint64_t mode;
-} RgfxOpSetProvokingVertexMode;
-
-// `setRenderPipelineState:`. The pipeline may be nil (`0`).
-typedef struct {
-  // The render pipeline state, or 0 for nil.
-  uint64_t pipeline_obj_id;
-} RgfxOpSetRenderPipelineState;
-
-// `setScissorRect:`. The four `MTLScissorRect` fields are `NSUInteger`.
+// An `MTLScissorRect`, `setScissorRect:`'s and one element of `setScissorRects:count:`'s.
 typedef struct {
   // `x`.
   uint64_t x;
@@ -7279,12 +6538,12 @@ typedef struct {
   uint64_t width;
   // `height`.
   uint64_t height;
-} RgfxOpSetScissorRect;
+} RgfxOpScissorRect;
 
-// `setScissorRects:count:`. `count` [`RgfxScissorRectElem`] records follow at
+// `setScissorRects:count:`. `count` [`RgfxOpScissorRect`] records follow at
 // `size_of::<Self>()`.
 typedef struct {
-  // The [`RgfxScissorRectElem`] records that follow.
+  // The [`RgfxOpScissorRect`] records that follow.
   uint64_t count;
 } RgfxOpSetScissorRects;
 
@@ -7295,35 +6554,6 @@ typedef struct {
   // The back reference value.
   uint32_t back_reference_value;
 } RgfxOpSetStencilFrontReferenceValue;
-
-// `setStencilResolveTexture:slice:depthPlane:level:yInvert:` (SPI). The texture may
-// be nil (`0`).
-typedef struct {
-  // The resolve texture, or 0 for nil.
-  uint64_t texture_obj_id;
-  // The slice.
-  uint64_t slice;
-  // The depth plane.
-  uint64_t depth_plane;
-  // The mip level.
-  uint64_t level;
-  // `yInvert` (0 or 1).
-  uint32_t y_invert;
-  // Pads to a multiple of 8; 0.
-  uint32_t reserved_24;
-} RgfxOpSetStencilResolveTexture;
-
-// `setStencilStoreAction:`.
-typedef struct {
-  // `MTLStoreAction`.
-  uint64_t store_action;
-} RgfxOpSetStencilStoreAction;
-
-// `setStencilStoreActionOptions:`.
-typedef struct {
-  // `MTLStoreActionOptions`.
-  uint64_t store_action_options;
-} RgfxOpSetStencilStoreActionOptions;
 
 // `setTessellationFactorBuffer:offset:instanceStride:`. The buffer may be nil (`0`).
 typedef struct {
@@ -7353,50 +6583,6 @@ typedef struct {
   uint64_t index;
 } RgfxOpSetThreadgroupMemoryLength;
 
-// `setTileBufferOffset:atIndex:`.
-typedef struct {
-  // The new offset.
-  uint64_t offset;
-  // The buffer binding index.
-  uint64_t index;
-} RgfxOpSetTileBufferOffset;
-
-// `setTileBuffers:offsets:withRange:`. `range.length` [`RgfxBufferBinding`] records
-// follow at `size_of::<Self>()`.
-typedef struct {
-  // `range.location`: the first binding index.
-  uint64_t range_location;
-  // `range.length`: the [`RgfxBufferBinding`] records that follow.
-  uint64_t range_length;
-} RgfxOpSetTileBuffers;
-
-// `setTileSamplerStates:withRange:`. `range.length` [`RgfxSamplerBinding`] records
-// follow at `size_of::<Self>()`.
-typedef struct {
-  // `range.location`: the first binding index.
-  uint64_t range_location;
-  // `range.length`: the [`RgfxSamplerBinding`] records that follow.
-  uint64_t range_length;
-} RgfxOpSetTileSamplerStates;
-
-// `setTileSamplerStates:lodMinClamps:lodMaxClamps:withRange:`. `range.length`
-// [`RgfxSamplerLodBinding`] records follow at `size_of::<Self>()`.
-typedef struct {
-  // `range.location`: the first binding index.
-  uint64_t range_location;
-  // `range.length`: the [`RgfxSamplerLodBinding`] records that follow.
-  uint64_t range_length;
-} RgfxOpSetTileSamplerStatesLodClamps;
-
-// `setTileTextures:withRange:`. `range.length` [`RgfxTextureBinding`] records follow
-// at `size_of::<Self>()`.
-typedef struct {
-  // `range.location`: the first binding index.
-  uint64_t range_location;
-  // `range.length`: the [`RgfxTextureBinding`] records that follow.
-  uint64_t range_length;
-} RgfxOpSetTileTextures;
-
 // `setTriangleFillMode:`.
 typedef struct {
   // `MTLTriangleFillMode`.
@@ -7410,88 +6596,8 @@ typedef struct {
   uint64_t count;
 } RgfxOpSetVertexAmplificationCount;
 
-// `setVertexAmplificationMode:value:` (SPI).
-typedef struct {
-  // The amplification mode.
-  uint64_t mode;
-  // The amplification value.
-  uint64_t value;
-} RgfxOpSetVertexAmplificationMode;
-
-// `setVertexBuffer:offset:atIndex:`. The buffer may be nil (`0`).
-typedef struct {
-  // The buffer, or 0 for nil.
-  uint64_t buffer_obj_id;
-  // The offset into the buffer.
-  uint64_t offset;
-  // The buffer binding index.
-  uint64_t index;
-} RgfxOpSetVertexBuffer;
-
-// `setVertexBufferOffset:atIndex:`.
-typedef struct {
-  // The new offset.
-  uint64_t offset;
-  // The buffer binding index.
-  uint64_t index;
-} RgfxOpSetVertexBufferOffset;
-
-// `setVertexBufferOffset:attributeStride:atIndex:`.
-typedef struct {
-  // The new offset.
-  uint64_t offset;
-  // The attribute stride.
-  uint64_t stride;
-  // The buffer binding index.
-  uint64_t index;
-} RgfxOpSetVertexBufferOffsetAttributeStride;
-
-// `setVertexBuffers:offsets:withRange:`. `range.length` [`RgfxBufferBinding`]
-// records follow at `size_of::<Self>()`.
-typedef struct {
-  // `range.location`: the first binding index.
-  uint64_t range_location;
-  // `range.length`: the [`RgfxBufferBinding`] records that follow.
-  uint64_t range_length;
-} RgfxOpSetVertexBuffers;
-
-// `setVertexBuffers:offsets:attributeStrides:withRange:`. `range.length`
-// [`RgfxBufferStrideBinding`] records follow at `size_of::<Self>()`.
-typedef struct {
-  // `range.location`: the first binding index.
-  uint64_t range_location;
-  // `range.length`: the [`RgfxBufferStrideBinding`] records that follow.
-  uint64_t range_length;
-} RgfxOpSetVertexBuffersAttributeStrides;
-
-// `setVertexSamplerStates:withRange:`. `range.length` [`RgfxSamplerBinding`] records
-// follow at `size_of::<Self>()`.
-typedef struct {
-  // `range.location`: the first binding index.
-  uint64_t range_location;
-  // `range.length`: the [`RgfxSamplerBinding`] records that follow.
-  uint64_t range_length;
-} RgfxOpSetVertexSamplerStates;
-
-// `setVertexSamplerStates:lodMinClamps:lodMaxClamps:withRange:`. `range.length`
-// [`RgfxSamplerLodBinding`] records follow at `size_of::<Self>()`.
-typedef struct {
-  // `range.location`: the first binding index.
-  uint64_t range_location;
-  // `range.length`: the [`RgfxSamplerLodBinding`] records that follow.
-  uint64_t range_length;
-} RgfxOpSetVertexSamplerStatesLodClamps;
-
-// `setVertexTextures:withRange:`. `range.length` [`RgfxTextureBinding`] records
-// follow at `size_of::<Self>()`.
-typedef struct {
-  // `range.location`: the first binding index.
-  uint64_t range_location;
-  // `range.length`: the [`RgfxTextureBinding`] records that follow.
-  uint64_t range_length;
-} RgfxOpSetVertexTextures;
-
-// `setViewport:`. The six `MTLViewport` fields travel as the bits of their `f64`.
+// An `MTLViewport`, `setViewport:`'s and one element of `setViewports:count:`'s. Its six fields
+// travel as the bits of their `f64`.
 typedef struct {
   // `originX` as `f64` bits.
   uint64_t origin_x_bits;
@@ -7505,20 +6611,12 @@ typedef struct {
   uint64_t znear_bits;
   // `zfar` as `f64` bits.
   uint64_t zfar_bits;
-} RgfxOpSetViewport;
+} RgfxOpViewport;
 
-// `setViewportTransformEnabled:` (SPI). `enabled` is a `BOOL` (0 or 1).
-typedef struct {
-  // `enabled` (0 or 1).
-  uint32_t enabled;
-  // Pads to a multiple of 8; 0.
-  uint32_t reserved_04;
-} RgfxOpSetViewportTransformEnabled;
-
-// `setViewports:count:`. `count` [`RgfxViewportElem`] records follow at
+// `setViewports:count:`. `count` [`RgfxOpViewport`] records follow at
 // `size_of::<Self>()`.
 typedef struct {
-  // The [`RgfxViewportElem`] records that follow.
+  // The [`RgfxOpViewport`] records that follow.
   uint64_t count;
 } RgfxOpSetViewports;
 
@@ -7543,20 +6641,13 @@ typedef struct {
   uint32_t reserved_14;
 } RgfxOpSurfaceUse;
 
-// `updateFence:afterStages:`. The fence must name an object.
+// `updateFence:afterStages:` and `waitForFence:beforeStages:`. The fence must name an object.
 typedef struct {
   // The fence (must not be nil).
   uint64_t fence_obj_id;
   // `MTLRenderStages`.
   uint64_t stages;
-} RgfxOpUpdateFence;
-
-// `useHeaps:count:`. `count` [`RgfxHeapBinding`] records follow at
-// `size_of::<Self>()`.
-typedef struct {
-  // The [`RgfxHeapBinding`] records that follow.
-  uint64_t count;
-} RgfxOpUseHeaps;
+} RgfxOpFenceStages;
 
 // `useHeaps:count:stages:`. `count` [`RgfxHeapBinding`] records follow at
 // `size_of::<Self>()`.
@@ -7594,17 +6685,9 @@ typedef struct {
   uint64_t session_obj_id;
 } RgfxOpVideoPass;
 
-// `waitForFence:beforeStages:`. The fence must name an object.
-typedef struct {
-  // The fence (must not be nil).
-  uint64_t fence_obj_id;
-  // `MTLRenderStages`.
-  uint64_t stages;
-} RgfxOpWaitForFence;
-
 // A run of an IOSurface's guest RAM, which `SURFACE_PAGES` lists: `length` bytes at guest
-// physical address `address`, both multiples of the guest's 4 KiB page (but a carrying
-// deferral's [`RGFX_PAGE_RUN_ZEROS`]).
+// physical address `address`, both multiples of the guest's page, 4 KiB, or 16 KiB where it took
+// [`RGFX_FEATURE_PAGES_16K`] (but a carrying deferral's [`RGFX_PAGE_RUN_ZEROS`]).
 typedef struct {
   // The run's first guest physical address.
   uint64_t address;
@@ -7615,7 +6698,7 @@ typedef struct {
 // A pages block's `SURFACE_PAGES` answer where the guest took
 // [`RGFX_FEATURE_IMPORT_ADDRESSES`]: an [`RgfxComplete`] and the GPU address of the block's
 // view's first byte. Also a `PAGES_BUFFER_ADDRESS`'s answer
-// ([`RGFX_CMD_PAGES_BUFFER_ADDRESS`]), with the buffer's address.
+// ([`RGFX_CMD_PAGES_BUFFER_ADDRESS`]), with the object's address.
 typedef struct {
   // [`RGFX_EVT_COMPLETE`], with the `SURFACE_PAGES`' or `PAGES_BUFFER_ADDRESS`' `seqno`.
   RgfxMsgHeader header;
@@ -7626,30 +6709,37 @@ typedef struct {
   // The GPU address of the first byte of the block's view, never 0 where given; 0 unless
   // the status is [`RGFX_STATUS_OK`], where the host gives the block none, and where the
   // guest took [`RGFX_FEATURE_IMPORT_ADDRESSES_LATER`], whose block's view is given its
-  // address after the answer. A `PAGES_BUFFER_ADDRESS`' answer: the buffer's GPU address, 0
+  // address after the answer. A `PAGES_BUFFER_ADDRESS`' answer: the object's GPU address, 0
   // unless the status is [`RGFX_STATUS_OK`].
   uint64_t gpu_address;
 } RgfxPagesAnswer;
 
-// `PAGES_BUFFER_ADDRESS`: the GPU address of buffer `obj_id`, answered by an
+// `PAGES_BUFFER_ADDRESS`: the GPU address of `obj_id`, answered by an
 // [`RgfxPagesAnswer`].
 typedef struct {
   // [`RGFX_CMD_PAGES_BUFFER_ADDRESS`].
   RgfxMsgHeader header;
-  // The buffer, one a `BUFFER_OVER_PAGES` or a `BUFFER_OVER_HOST_MEMORY` of the sender's made.
+  // The buffer, heap or texture, one of the sender's.
   uint64_t obj_id;
 } RgfxPagesBufferAddress;
 
-// `PIPELINE_ANSWERS`: the kept answers the kext asks for, from the `first`th, at most `most`
-// ([`RGFX_CMD_PIPELINE_ANSWERS`]).
+// `MANAGED_TEXTURE_PLACE`: whether `Managed` texture `obj_id` lies over its CPU copy, answered by
+// an [`RgfxComplete`].
 typedef struct {
-  // [`RGFX_CMD_PIPELINE_ANSWERS`].
+  // [`RGFX_CMD_MANAGED_TEXTURE_PLACE`].
   RgfxMsgHeader header;
-  // The first answer wanted, counted from the newest.
-  uint32_t first;
-  // The most answers wanted.
-  uint32_t most;
-} RgfxPipelineAnswersQuery;
+  // The texture, one a `MANAGED_TEXTURE_CREATE` of the sender's made.
+  uint64_t obj_id;
+} RgfxManagedTexturePlace;
+
+// `PIPELINE_AWAIT`: when pipeline `obj_id` has ended its compile, answered by an [`RgfxComplete`].
+typedef struct {
+  // [`RGFX_CMD_PIPELINE_AWAIT`].
+  RgfxMsgHeader header;
+  // The pipeline, one a `RENDER_PIPELINE_CREATE`, a `MESH_RENDER_PIPELINE_CREATE` or a
+  // `COMPUTE_PIPELINE_CREATE` of the sender's makes.
+  uint64_t obj_id;
+} RgfxPipelineAwait;
 
 // One dynamic library a compute pipeline's kernel links, of the run that ends its
 // [`RgfxComputePipelineCreate`]: dynamic library `obj_id`, one of the sender's, preloaded
@@ -7899,10 +6989,10 @@ typedef struct {
 // [`RGFX_QUEUE_CREATE_FLAGS_OFFSET`]. A flag whose feature the guest did not take
 // ([`RGFX_REG_DRIVER_FEATURES_LO`], [`RGFX_REG_DRIVER_FEATURES_EXT`]), or one the host does not
 // carry out, refuses the create with [`RGFX_STATUS_INVALID_ARGUMENT`]; the host carries out
-// [`RGFX_QUEUE_UNSHARED`] and [`RGFX_QUEUE_COUNT`].
+// [`RGFX_QUEUE_QUIET_SCHEDULED`], [`RGFX_QUEUE_UNSHARED`] and [`RGFX_QUEUE_COUNT`].
 typedef struct {
-  // `RGFX_QUEUE_*`: [`RGFX_QUEUE_QUIET_SCHEDULED`], [`RGFX_QUEUE_CONSUMED_DOORBELL`],
-  // [`RGFX_QUEUE_UNSHARED`] and [`RGFX_QUEUE_COUNT`].
+  // `RGFX_QUEUE_*`: [`RGFX_QUEUE_QUIET_SCHEDULED`], [`RGFX_QUEUE_UNSHARED`] and
+  // [`RGFX_QUEUE_COUNT`].
   uint32_t flags;
   // With [`RGFX_QUEUE_COUNT`]: the queue's `maxCommandBufferCount`, as the bundle holds its
   // command buffers to it (64 for a queue made with 0, as Metal's `newCommandQueue`), any count of
@@ -7934,8 +7024,7 @@ typedef struct {
 // `layers_offset`, the descriptor's layers from index 0, each naming its samples. Offsets are
 // bytes from the message start; the message's `size` is the head plus the tail, rounded up to a
 // multiple of 8. The descriptor's minimum factor (SPI) is not carried: it changes nothing a map
-// answers or draws (`reims-vgpu-vulkan`'s `gpu/rate_map.rs`), and neither is its label, which
-// the guest's map answers itself.
+// answers or draws, and neither is its label, which the guest's map answers itself.
 typedef struct {
   // [`RGFX_CMD_RATE_MAP_CREATE`] or [`RGFX_CMD_RATE_MAP_RESET`].
   RgfxMsgHeader header;
@@ -8179,7 +7268,7 @@ typedef struct {
 } RgfxRenderPassVisibility;
 
 // `RENDER_PIPELINE_CREATE`: a render pipeline from a descriptor, answered by
-// [`RgfxPipelineReflection`] on the queue's completion ring with this create's
+// [`RgfxPipelineReflection`] on the control completion ring with this create's
 // `seqno`.
 //
 // The vertex and fragment functions are each named by a library `obj_id` and an
@@ -8311,14 +7400,13 @@ typedef struct {
   uint32_t reserved_0c;
 } RgfxResourceBinding;
 
-// `RESOURCE_ID_CHUNK`: context `context` holds chunk `chunk` of the texture resource ids.
+// `RESOURCE_ID_SMALL_CHUNK`: context `context` holds chunk `chunk` of the texture resource ids.
 typedef struct {
-  // [`RGFX_CMD_RESOURCE_ID_CHUNK`].
+  // [`RGFX_CMD_RESOURCE_ID_SMALL_CHUNK`].
   RgfxMsgHeader header;
   // The context.
   uint32_t context;
-  // The chunk, below [`RGFX_RESOURCE_ID_CHUNKS`]: ids `1 + chunk * RGFX_RESOURCE_ID_CHUNK` and
-  // up; of a `RESOURCE_ID_SMALL_CHUNK`, below [`RGFX_RESOURCE_ID_SMALL_CHUNKS`]: ids
+  // The chunk, below [`RGFX_RESOURCE_ID_SMALL_CHUNKS`]: ids
   // `1 + chunk * RGFX_RESOURCE_ID_SMALL_CHUNK` and up.
   uint32_t chunk;
 } RgfxResourceIdChunk;
@@ -8336,10 +7424,9 @@ typedef struct {
   // kext reads it to let the CPU locks of IOSurfaces drawn in place go on
   // (docs/graphics-kext/design.md, "Surface locks").
   uint64_t completed_seqno;
-  // 1 while the host waits for room on a completion ring created to wake it
-  // ([`RGFX_FEATURE_CONSUMED_DOORBELL`]), written by the host; on a submission ring, 1 while a
-  // guest producer waits for room ([`RGFX_FEATURE_SUBMIT_ROOM`]), written 1 by the guest and 0
-  // by the host as it posts the ring's [`RGFX_EVT_SUBMIT_ROOM`]; 0 on every other ring.
+  // On a submission ring, 1 while a guest producer waits for room
+  // ([`RGFX_FEATURE_SUBMIT_ROOM`]), written 1 by the guest and 0 by the host as it posts the
+  // ring's [`RGFX_EVT_SUBMIT_ROOM`]; 0 on every other ring.
   uint32_t producer_waiting;
   // Zero.
   uint32_t reserved_14;
@@ -8364,8 +7451,16 @@ typedef struct {
   // [`RGFX_CONSUMER_WALKING`] while a queue's consumer carries out a command buffer and comes
   // back to the ring after it, 0 while it takes the ring; written by the consumer.
   uint32_t consumer_idle;
+  // On the control submission ring (ring 0): the memory the host has left for the guest's GPU
+  // objects, in MiB, plus 1, written by the host whenever it found the ring empty, before it
+  // sleeps; 0 where it holds them to no limit, and until the first write. Past it the host
+  // refuses a texture, buffer or heap that needs memory of its own, so a guest that finds
+  // little left asks whether an object was made ([`RGFX_CMD_PAGES_BUFFER_ADDRESS`]). It falls
+  // and rises with every process's objects, and memory a refusal would free counts as taken.
+  // 0 on every other ring.
+  uint32_t memory_room;
   // The rest of `consumer_idle`'s line.
-  uint8_t reserved_84[60];
+  uint8_t reserved_88[56];
   // 1 when the guest wants an interrupt, set by the guest on a completion ring and cleared by
   // the host as it raises one; the host sets it again where the guest had taken every message
   // as the host cleared it.
@@ -8377,13 +7472,6 @@ typedef struct {
   // The rest of `armed`'s line.
   uint8_t reserved_c8[56];
 } RgfxRingHeader;
-
-// One element of a sampler-binding array ([`RgfxOpSetVertexSamplerStates`] and the
-// like): a sampler (0 = nil).
-typedef struct {
-  // The sampler, or 0 for nil.
-  uint64_t sampler_obj_id;
-} RgfxSamplerBinding;
 
 // `SAMPLER_CREATE`: a sampler as `MTLSamplerDescriptor` gives it. Each enum is
 // its Metal raw value; `lod_min_clamp_bits`/`lod_max_clamp_bits` are the `f32`
@@ -8430,18 +7518,6 @@ typedef struct {
   uint32_t lod_bias_bits;
 } RgfxSamplerCreateExt;
 
-// One element of a sampler-with-LOD-clamps array
-// ([`RgfxOpSetVertexSamplerStatesLodClamps`] and the like): a sampler (0 = nil) and
-// its LOD clamps, which travel as their `f32` bits.
-typedef struct {
-  // The sampler, or 0 for nil.
-  uint64_t sampler_obj_id;
-  // `lodMinClamp` as `f32` bits.
-  uint32_t lod_min_clamp_bits;
-  // `lodMaxClamp` as `f32` bits.
-  uint32_t lod_max_clamp_bits;
-} RgfxSamplerLodBinding;
-
 // `SAMPLER_STATE`: a `SAMPLER_CREATE`'s answer. `status` is [`RGFX_STATUS_OK`] with the sampler's
 // `gpu_resource_id`, or [`RGFX_STATUS_REFUSED`] (the device made none) or
 // [`RGFX_STATUS_INVALID_ARGUMENT`] (the create was short), with 0. The host's device numbers its
@@ -8468,19 +7544,6 @@ typedef struct {
   // The seqno of the buffer's `COMMAND_BUFFER` or `COMMAND_BUFFER_IN_REGION` on the ring.
   uint64_t cb_seqno;
 } RgfxScheduledAsk;
-
-// One element of a scissor-rect array ([`RgfxOpSetScissorRects`]): an
-// `MTLScissorRect`.
-typedef struct {
-  // `x`.
-  uint64_t x;
-  // `y`.
-  uint64_t y;
-  // `width`.
-  uint64_t width;
-  // `height`.
-  uint64_t height;
-} RgfxScissorRectElem;
 
 // `SCROLL`: the host's wheel turned `notches_up` notches up (away from the person) and
 // `notches_right` to the right, or its precise device (a trackpad) scrolled `fine_up` up and
@@ -8519,6 +7582,34 @@ typedef struct {
   // 0.
   uint32_t reserved_14;
 } RgfxScrollDevices;
+
+// `SCROLL_STEP`: [`RgfxScroll`]'s notches and distance, to a guest that glides them
+// ([`RGFX_SCROLL_DEVICE_GLIDE`]), with `flags` (`RGFX_SCROLL_STEP_*`: whether the notches glide,
+// and whether what glides ends) and where the step is in its gesture (`phase`) and in the
+// momentum scrolling after it (`momentum`), `RGFX_SCROLL_PHASE_*` each, both none for a wheel and
+// for a host that knows no phases. A step that finds the ring held or full waits for the next
+// refresh, and scrolling of the same flags and phases, in the middle of a gesture or in none,
+// joins it.
+typedef struct {
+  // [`RGFX_EVT_SCROLL_STEP`], `seqno` 0.
+  RgfxMsgHeader header;
+  // Wheel notches, above 0 up.
+  int32_t notches_up;
+  // Wheel notches, above 0 right.
+  int32_t notches_right;
+  // The precise distance up, in 1/256 point.
+  int32_t fine_up;
+  // The precise distance right, in 1/256 point.
+  int32_t fine_right;
+  // `RGFX_SCROLL_STEP_*` bits.
+  uint32_t flags;
+  // The gesture's phase: `RGFX_SCROLL_PHASE_*`.
+  uint32_t phase;
+  // The momentum's phase: `RGFX_SCROLL_PHASE_*`.
+  uint32_t momentum;
+  // 0.
+  uint32_t reserved_2c;
+} RgfxScrollStep;
 
 // `SET_CURSOR`: the display's cursor is `height` rows of `width` premultiplied BGRA8 pixels,
 // `width * 4` bytes a row, from `offset` in the region, its hot spot at (`hot_x`, `hot_y`). A
@@ -8584,8 +7675,8 @@ typedef struct {
   uint32_t height;
   // Bytes from one row's start to the next's: a multiple of 4, at least `width * 4`.
   uint32_t stride;
-  // Where the first row starts in the region: a multiple of 4, the whole scanout in the
-  // scanout's room ([`RGFX_SCANOUT_SPAN`] bytes at [`RGFX_ALLOCATIONS_OFFSET`]).
+  // Where the first row starts in the region: a multiple of 4, the whole scanout in the room of
+  // the display it names ([`RGFX_SCANOUT_ROOM_ALIGN`]).
   uint64_t offset;
 } RgfxSetScanout;
 
@@ -8759,6 +7850,13 @@ typedef struct {
   RgfxMsgHeader header;
 } RgfxStopRequest;
 
+// `RESUMED`: the guest's VM was suspended and has come back ([`RGFX_FEATURE_EXT_RESUMED`]). The
+// header is the whole message.
+typedef struct {
+  // [`RGFX_EVT_RESUMED`], `seqno` 0.
+  RgfxMsgHeader header;
+} RgfxResumed;
+
 // `SURFACE_DOWNLOAD`: the device cache of the IOSurface whose cached block is at
 // `block_offset`, copied into the surface's pages.
 typedef struct {
@@ -8843,9 +7941,10 @@ typedef struct {
 typedef struct {
   // `RGFX_SURFACE_PAGES_*`: [`RGFX_SURFACE_PAGES_CACHED`], [`RGFX_SURFACE_PAGES_PRIVATE`],
   // [`RGFX_SURFACE_PAGES_DEFERRED`], [`RGFX_SURFACE_PAGES_ATTACH`],
-  // [`RGFX_SURFACE_PAGES_ASK_CACHE`], [`RGFX_SURFACE_PAGES_READ_ONLY`],
-  // [`RGFX_SURFACE_PAGES_UNCHANGING`] and [`RGFX_SURFACE_PAGES_COPY_ON_WRITE`]; and a why
-  // ([`RGFX_SURFACE_PAGES_WHY_SHIFT`]).
+  // [`RGFX_SURFACE_PAGES_READ_ONLY`], [`RGFX_SURFACE_PAGES_UNCHANGING`] and
+  // [`RGFX_SURFACE_PAGES_COPY_ON_WRITE`]; and a why ([`RGFX_SURFACE_PAGES_WHY_SHIFT`]). Bit 4 is
+  // never given a meaning: a message with it, or with any other bit that has none, is
+  // [`RGFX_STATUS_INVALID_ARGUMENT`], and changes nothing.
   uint32_t flags;
   // Zero.
   uint32_t reserved_04;
@@ -8866,9 +7965,9 @@ typedef struct {
   uint64_t rows;
 } RgfxSurfacePlaneLayout;
 
-// The layout of an IOSurface whose block asks whether it needs a device cache
-// ([`RGFX_SURFACE_PAGES_ASK_CACHE`]), after the [`RgfxSurfacePagesCache`] at
-// [`RGFX_SURFACE_PAGES_LAYOUT_OFFSET`]: its planes, as every texture over it lies over them.
+// The layout of an IOSurface whose block takes a device cache ([`RGFX_SURFACE_PAGES_CACHED`]),
+// after the [`RgfxSurfacePagesCache`] at [`RGFX_SURFACE_PAGES_LAYOUT_OFFSET`]: its planes, as
+// every texture over it lies over them.
 typedef struct {
   // The planes `planes` holds, 1 to [`RGFX_SURFACE_PAGES_PLANES`]: 1 for a surface without
   // planes.
@@ -8905,13 +8004,6 @@ typedef struct {
   // The slots.
   RgfxSurfaceWriter writers[RGFX_SURFACE_WRITER_SLOTS];
 } RgfxSurfaceWriters;
-
-// One element of a texture-binding array ([`RgfxOpSetVertexTextures`] and the like):
-// a texture (0 = nil).
-typedef struct {
-  // The texture, or 0 for nil.
-  uint64_t texture_obj_id;
-} RgfxTextureBinding;
 
 // `TEXTURE_CREATE`: a texture of shape `desc` at the guest-picked `gpu_address`
 // (device-placed, `heap_obj_id` 0) or at `heap_offset` in `heap_obj_id`, with
@@ -9174,7 +8266,7 @@ typedef struct {
 // guest's video driver asks AppleGVA for such surfaces: each plane's rows the frame's height
 // rounded up to a multiple of `granularity[1]` (chroma half), its rows `alignment` apart, from
 // the frame's width rounded up to a multiple of `granularity[0]`, and its first byte at a
-// multiple of `alignment` ([`RgfxVideoOpDecodeH264`]'s `output_rows` says what a surface holds).
+// multiple of `alignment` ([`RgfxVideoOpDecode`]'s `output_rows` says what a surface holds).
 // All zero where the host lands a picture by a copy of its crop alone, and from a host older
 // than these: the driver then asks for planes of the frame's height.
 typedef struct {
@@ -9193,13 +8285,15 @@ typedef struct {
 typedef struct {
   // The rate controls taken, a bit `1 << RGFX_VIDEO_RATE_*` each
   // ([`RGFX_VIDEO_RATE_CQP`](crate::ops::video::RGFX_VIDEO_RATE_CQP)), as the host's API lists
-  // them for the codec's profiles.
+  // them for the codec's profiles. 0 where the entry takes interactive sessions alone
+  // ([`RGFX_VIDEO_ENCODE_CAP_INTERACTIVE_ALONE`]).
   uint32_t rate_controls;
   // The most consecutive B pictures an encode takes
   // ([`RgfxVideoEncodeSettings::b_frames`](crate::ops::video::RgfxVideoEncodeSettings)).
   uint32_t max_b_frames;
   // `RGFX_VIDEO_ENCODE_CAP_*`: [`RGFX_VIDEO_ENCODE_CAP_IN_PLACE`],
-  // [`RGFX_VIDEO_ENCODE_CAP_REORDERED`], [`RGFX_VIDEO_ENCODE_CAP_INTERACTIVE`].
+  // [`RGFX_VIDEO_ENCODE_CAP_REORDERED`], [`RGFX_VIDEO_ENCODE_CAP_INTERACTIVE`],
+  // [`RGFX_VIDEO_ENCODE_CAP_INTERACTIVE_ALONE`].
   // Zero from a host older than these.
   uint32_t flags;
   // Zero.
@@ -9354,25 +8448,7 @@ typedef struct {
   // there. 0 where the textures are the picture's crop alone (a tile of a larger surface, or a
   // guest older than the field).
   uint32_t output_rows;
-} RgfxVideoOpDecodeH264;
-
-// The body of [`RGFX_OP_VIDEO_DECODE_H265`], followed by its parameter sets.
-typedef struct {
-  // The buffer that holds the access unit.
-  uint64_t bitstream_buffer_obj_id;
-  // The access unit's first byte in the buffer.
-  uint64_t bitstream_offset;
-  // The access unit's bytes.
-  uint64_t bitstream_size;
-  // The texture over the output surface's plane 0.
-  uint64_t luma_texture_obj_id;
-  // The texture over the output surface's plane 1.
-  uint64_t chroma_texture_obj_id;
-  // The bytes of the SPS and PPS NAL units after this body, before its padding; 0 for none.
-  uint32_t parameter_sets_size;
-  // As [`RgfxVideoOpDecodeH264::output_rows`].
-  uint32_t output_rows;
-} RgfxVideoOpDecodeH265;
+} RgfxVideoOpDecode;
 
 // The body of [`RGFX_OP_VIDEO_ENCODE_H264`] and [`RGFX_OP_VIDEO_ENCODE_H265`], followed by
 // `settings_size` bytes of [`RgfxVideoEncodeSettings`] where the settings changed since the
@@ -9422,23 +8498,6 @@ typedef struct {
   // `renderTargetArrayIndexOffset`.
   uint32_t render_target_array_index_offset;
 } RgfxViewMapping;
-
-// One element of a viewport array ([`RgfxOpSetViewports`]): an `MTLViewport`, its
-// `f64` fields as bits.
-typedef struct {
-  // `originX` as `f64` bits.
-  uint64_t origin_x_bits;
-  // `originY` as `f64` bits.
-  uint64_t origin_y_bits;
-  // `width` as `f64` bits.
-  uint64_t width_bits;
-  // `height` as `f64` bits.
-  uint64_t height_bits;
-  // `znear` as `f64` bits.
-  uint64_t znear_bits;
-  // `zfar` as `f64` bits.
-  uint64_t zfar_bits;
-} RgfxViewportElem;
 
 // The `VT_MESSAGE` event: one message of VideoToolbox's host side, its `length` bytes after
 // this struct.

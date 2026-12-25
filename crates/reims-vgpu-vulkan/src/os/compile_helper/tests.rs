@@ -2,6 +2,7 @@
 //! itself again with [`STAND_IN`] naming what the stand-in does ([`stand_in`]). No GPU.
 
 use std::ffi::OsString;
+use std::fs::{File, TryLockError};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{ChildStdin, ChildStdout, Command, Stdio};
@@ -9,10 +10,11 @@ use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use super::{
-    Beside, Footprints, GUEST_RAM, Helper, HelperEnd, HelperRun, Limits, MEMORY_MOST, SERVED_NONE,
-    Seats, TIME_MOST, admits, end_with_parent, hold_guest_ram, host, seat_cap,
+    Awake, Beside, Footprints, GAP_MOST, GUEST_RAM, Helper, HelperEnd, HelperRun, Limits,
+    MEMORY_MOST, POLL, Place, SERVED_NONE, Seats, TIME_MOST, Tried, admits, end_with_parent,
+    hold_guest_ram, host, room_of, seat_cap, try_seat,
 };
-use crate::core::platform::os::Clock;
+use crate::core::platform::os::{Clock, MonoTime};
 use crate::os::OsClock;
 
 /// The variable that makes this test binary a stand-in helper, and names what it does.
@@ -341,6 +343,25 @@ fn a_helper_past_its_time_cap_is_killed_over_time() {
     seats.remove_files();
 }
 
+/// A host's sleep between two polls does not run a helper's time out: an hour's gap counts as
+/// [`GAP_MOST`], while polls on an awake host, on time or late, count whole and reach the cap.
+#[test]
+fn a_host_s_sleep_is_not_the_helper_s_time() {
+    let mut now = MonoTime::from_nanos(7);
+    let mut awake = Awake::since(now);
+    let mut after = |gap: Duration| {
+        now = now.saturating_add(gap);
+        awake.read(now)
+    };
+    assert_eq!(after(POLL), POLL);
+    assert_eq!(after(Duration::from_secs(3600)), POLL + GAP_MOST);
+    let late = Duration::from_millis(900);
+    assert_eq!(after(late), POLL + GAP_MOST + late);
+    let polls = TIME_MOST.as_nanos() / POLL.as_nanos();
+    let ran = (0..polls).fold(Duration::ZERO, |_, _| after(POLL));
+    assert_eq!(ran, TIME_MOST + POLL + GAP_MOST + late);
+}
+
 /// A cancel kills the helper at once, and its process is gone when the end is known.
 #[test]
 fn a_cancelled_helper_is_killed_at_once() {
@@ -536,6 +557,52 @@ fn a_helper_alone_always_runs_at_a_cap_no_larger_than_the_room() {
     assert_eq!(seat_cap(ceiling, beside), ceiling);
 }
 
+/// A file that takes no lock, as one of an NFS home without its lock service.
+#[cfg(target_os = "linux")]
+fn no_lock() -> File {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut path_alone = File::options();
+    path_alone.read(true).custom_flags(libc::O_PATH);
+    path_alone.open(std::env::temp_dir()).unwrap()
+}
+
+/// A file that takes no lock: a pipe, which Linux alone locks.
+#[cfg(not(target_os = "linux"))]
+fn no_lock() -> File {
+    #[cfg(unix)]
+    use std::os::fd::OwnedFd as Owned;
+    #[cfg(windows)]
+    use std::os::windows::io::OwnedHandle as Owned;
+    let (read, _) = io::pipe().unwrap();
+    File::from(Owned::from(read))
+}
+
+/// Where the seats' file system takes no lock, on the guard or on a seat, a process's helpers still
+/// run, one at a time, each capped as a helper alone.
+#[test]
+fn seats_that_take_no_lock_run_one_helper_of_a_process_at_a_time() {
+    const ROOM: u64 = 2 << 30;
+    let seats = seats_of("no-lock", 1, || Some(ROOM));
+    let guard = guard_of(std::process::id(), "no-lock-guard");
+    let locks = || File::create(&guard).unwrap();
+    for (guard, seat) in [(no_lock(), no_lock()), (locks(), no_lock())] {
+        assert!(matches!(seat.try_lock(), Err(TryLockError::Error(_))));
+        let files = [seat];
+        let try_for = |place: &Place| try_seat(&seats, 3 << 30, place, &guard, &files, true);
+        let first = Place::join(&seats.guard);
+        let second = Place::join(&seats.guard);
+        match try_for(&first) {
+            Tried::Seated(0, beside) => assert_eq!(seat_cap(3 << 30, beside), ROOM),
+            tried => panic!("{tried:?}"),
+        }
+        assert!(second.first());
+        assert!(matches!(try_for(&second), Tried::Full));
+        drop(first);
+        assert!(matches!(try_for(&second), Tried::Seated(0, _)));
+    }
+    std::fs::remove_file(guard).unwrap();
+}
+
 /// The guest's RAM is named to the room while its hold lives, and no longer once it drops.
 #[test]
 fn the_guests_ram_is_named_to_the_room_while_its_hold_lives() {
@@ -575,6 +642,75 @@ fn the_guests_untouched_pages_are_unresident() {
     assert!((len / 2 - (2 << 20)..=len / 2).contains(&left), "{left}");
     // SAFETY: the mapping made above, which nothing refers to past here.
     assert_eq!(unsafe { libc::munmap(at, LEN) }, 0);
+}
+
+/// On Windows too: of a section's view the pages it has not touched are not resident, and those
+/// it has touched are.
+#[cfg(windows)]
+#[test]
+fn the_guests_untouched_pages_are_unresident_on_windows() {
+    use crate::core::num::ToU64 as _;
+    use crate::core::platform::os::vm::{HostVm as _, KernReturn};
+    const LEN: u64 = 64 << 20;
+    let vm = crate::os::OsVm::new();
+    let at = vm.allocate_anywhere(LEN).expect("a section's view");
+    let range = [(at.addr().to_u64(), LEN)];
+    assert_eq!(host::unresident(&range), LEN);
+    // SAFETY: the first half lies in the view, which nothing else holds.
+    unsafe { std::ptr::write_bytes(at.as_ptr::<u8>(), 1, usize::try_from(LEN / 2).unwrap()) };
+    // Windows may bring in a few pages past the touched half.
+    let left = host::unresident(&range);
+    assert!((LEN / 2 - (2 << 20)..=LEN / 2).contains(&left), "{left}");
+    assert_eq!(vm.deallocate(at, LEN), KernReturn::SUCCESS);
+}
+
+/// The room is what the host has free less what the guest has still to touch, and no more than
+/// processes may still commit, out of which the guest's untouched RAM does not come again.
+#[test]
+fn the_room_leaves_the_guest_its_untouched_ram_and_keeps_to_the_commit_limit() {
+    const GIB: u64 = 1 << 30;
+    assert_eq!(room_of(6 * GIB, 2 * GIB, u64::MAX), 4 * GIB);
+    assert_eq!(room_of(6 * GIB, 2 * GIB, 5 * GIB), 4 * GIB);
+    assert_eq!(room_of(6 * GIB, 2 * GIB, 3 * GIB), 3 * GIB);
+    assert_eq!(room_of(2 * GIB, 6 * GIB, 3 * GIB), 0);
+}
+
+/// Memory a program commits and does not touch takes no physical memory from the host, so it is
+/// free still, though it is charged. Other processes' memory moves meanwhile: one try of a few
+/// has to see none of it gone.
+#[cfg(windows)]
+#[test]
+fn memory_committed_and_not_touched_is_free_still_on_windows() {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+    const LEN: usize = 2 << 30;
+    let took = |_| {
+        let (free, committable) = (host::free_memory()?, host::committable()?);
+        // SAFETY: a new private allocation, released below, that nothing touches.
+        let at = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                LEN,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        };
+        assert!(!at.is_null(), "{}", std::io::Error::last_os_error());
+        let now = (host::free_memory()?, host::committable()?);
+        // SAFETY: the allocation made above, whole.
+        assert_ne!(unsafe { VirtualFree(at, 0, MEM_RELEASE) }, 0);
+        Some((
+            free.saturating_sub(now.0),
+            committable.saturating_sub(now.1),
+        ))
+    };
+    let tries: Vec<_> = (0..5).map_while(took).collect();
+    let half = u64::try_from(LEN / 2).unwrap();
+    assert!(
+        (tries.iter()).any(|&(free, charged)| free < half && charged > half),
+        "{tries:?}"
+    );
 }
 
 /// A helper ends with the process that started it, which exits without a word to it: on Linux

@@ -110,11 +110,10 @@
  * seqno. A block made again has its writers emptied by the process that made it, before its
  * texture is created.
  *
- * Where the process names its command buffers' order (RGFX_FEATURE_SURFACE_ORDER in the
- * device's feature word; docs/graphics-kext/design.md, "Surface order"), the readers follow the
- * writers, in every block: the same record, each queue's latest buffer that only reads the view,
- * which only the bundles read. The post of a buffer that uses surfaces names
- * the buffers of other queues it runs after (rgfxIOSurfaceNameOrder), as a Mac's GPU orders a
+ * The process names its command buffers' order (docs/graphics-kext/design.md, "Surface order"),
+ * so the readers follow the writers, in every block: the same record, each queue's latest buffer
+ * that only reads the view, which only the bundles read. The post of a buffer that uses surfaces
+ * names the buffers of other queues it runs after (rgfxIOSurfaceNameOrder), as a Mac's GPU orders a
  * process's access to an IOSurface after another's committed before it where one of the two
  * writes: the writers of each surface it uses, and the readers of each it writes, as the blocks
  * name them at its post (rgfxIOSurfaceNameOrder). Once posted it raises its own queue's slot, a
@@ -219,6 +218,35 @@ public:
 	RgfxAskUncachedScope &operator=(const RgfxAskUncachedScope &) = delete;
 };
 
+/// Whether an encode reads `source` at P010 (`deep`) or NV12: a surface of two planes, an 'x420'
+/// or 'xf20' one for P010, a '420v' or '420f' one for NV12.
+bool rgfxVideoSourceTaken(IOSurfaceRef _Nonnull source, bool deep);
+
+/// The textures over `source`'s two planes an encode reads (rgfxVideoSourceTaken), each of its
+/// plane's size and read alone (ShaderRead): R8Unorm and RG8Unorm over a '420v' or '420f'
+/// surface's bytes for NV12, R16Unorm and RG16Unorm over an 'x420' or 'xf20' surface's 16-bit
+/// samples, the 10 bits high in each as P010 has them, for P010 (`deep`). `make` makes each from
+/// its descriptor and its plane: the video driver's device's newTextureWithDescriptor:iosurface:
+/// plane: (RgfxMetalDevice+Video.mm). Each asks its surface's block in place with a device cache,
+/// as every surface's (RgfxAskUncachedScope is a decoder's outputs' alone): where the device
+/// caches every surface, the kext refuses a block in place asked none, and the view would be a
+/// copy in a region block, its buffer at the host's own GPU address, which its textures answer 0
+/// for. The ask decides only where these textures are the first view of the surface in the process:
+/// where a view of it is live already, as when a framework made a texture over it first, that
+/// view is given whatever the ask (the process's views by IOSurfaceID, shadowFor). Their own ask
+/// is met for a source nothing in the process viewed before its first encode, such as one the
+/// CPU wrote.
+/// The host's encode reads a source in its device cache, the cache's plane images or its buffer,
+/// filled from the pages where a CPU wrote them under a lock since (docs/video/hand-overs.md,
+/// rows 23, 26 and 27). False where the encode does not read the surface or `make` answers nil,
+/// `luma` and `chroma` then untouched. They are the caller's strong variables
+/// (tests/bundle_autorelease_check.py, --sources).
+bool rgfxVideoSourceTextures(IOSurfaceRef _Nonnull source, bool deep,
+                             id<MTLTexture> _Nullable (^_Nonnull make)(
+                                 MTLTextureDescriptor *_Nonnull descriptor, NSUInteger plane),
+                             id<MTLTexture> _Nullable __strong *_Nonnull luma,
+                             id<MTLTexture> _Nullable __strong *_Nonnull chroma);
+
 /// Lets go of every view the keep holds (the views in place kept past their textures,
 /// RgfxIOSurface.mm): at the process's memory pressure, and for the tests.
 void rgfxIOSurfaceKeepFlush(void);
@@ -261,11 +289,17 @@ uint64_t rgfxIOSurfaceRowsHeld(__unsafe_unretained id _Nullable texture);
 void rgfxIOSurfaceNoteWrite(RgfxEncoder *_Nullable enc, __unsafe_unretained id _Nullable texture);
 
 /// Records on `enc` that its command buffer uses `resource`, when `resource` is a texture over an
-/// IOSurface or a view of one: once a command buffer where its shared block is cached (a device
-/// cache on the host, rgfxIOSurfaceNameUses) or the process names its buffers' order
-/// (rgfxIOSurfaceSetOrder), and where its view is a copy, that its commit syncs it
-/// (rgfxIOSurfaceSyncBeforeCommit); otherwise nothing.
+/// IOSurface or a view of one: once a command buffer, for the names of its uses and of its order
+/// (rgfxIOSurfaceNameUses, rgfxIOSurfaceNameOrder), and where its view is a copy, that its commit
+/// syncs it (rgfxIOSurfaceSyncBeforeCommit); otherwise nothing.
 void rgfxIOSurfaceNoteUse(RgfxEncoder *_Nullable enc, __unsafe_unretained id _Nullable resource);
+
+/// A use of a cached surface that asked the host to fill its device cache again
+/// (RGFX_SURFACE_USE_REFILL): its view, and the CPU generation it named.
+struct RgfxSurfaceRefillAsk {
+	std::shared_ptr<void> shadow;
+	uint64_t gen;
+};
 
 /// At a commit: names in `enc`'s op stream, before its first encoder, each cached surface the
 /// buffer uses (rgfxIOSurfaceNoteUse) or writes (`writes`, taken from `enc`), once each
@@ -277,30 +311,37 @@ void rgfxIOSurfaceNoteUse(RgfxEncoder *_Nullable enc, __unsafe_unretained id _Nu
 /// surface's device cache from its pages before the buffer's work where the cache holds an older
 /// generation, or the use asks it again. The answer
 /// is every surface the buffer uses, taken from `enc`, for its post to name its order by
-/// (rgfxIOSurfaceNameOrder).
+/// (rgfxIOSurfaceNameOrder). The uses that ask a refill are added to `refills`, for a post that
+/// fails (rgfxIOSurfaceRefillsLost).
 std::vector<std::shared_ptr<void>> rgfxIOSurfaceNameUses(
-    RgfxEncoder *_Nonnull enc, const std::vector<std::shared_ptr<void>> &writes);
+    RgfxEncoder *_Nonnull enc, const std::vector<std::shared_ptr<void>> &writes,
+    std::vector<RgfxSurfaceRefillAsk> *_Nonnull refills);
+
+/// The command buffer whose uses asked `refills` never went on its ring, or went with its events
+/// alone: each is owed again, for the next use of the surface in any process to ask, as a refill
+/// is asked once for each unlock.
+void rgfxIOSurfaceRefillsLost(const std::vector<RgfxSurfaceRefillAsk> &refills);
 
 /// At the post of the command buffer of queue `queueObjId`, just before it goes on its ring:
-/// where the process names its buffers' order (rgfxIOSurfaceSetOrder) and the buffer uses or
-/// writes a surface (`uses`, rgfxIOSurfaceNameUses' answer, and `writes`), names in `enc`'s op
-/// stream, once (RGFX_OP_SURFACE_ORDER), the buffers of other queues it runs after: each queue
-/// once, at its highest seqno, of the writers of every surface it uses, and the readers of every
-/// surface it writes, as the blocks hold them now. The post is where the kext gets the buffer, as
-/// a Mac's kernel gets it at its submission, which waits for every buffer enqueued before it on
+/// where the buffer uses or writes a surface (`uses`, rgfxIOSurfaceNameUses' answer, and
+/// `writes`), names in `enc`'s op stream, once (RGFX_OP_SURFACE_ORDER), the buffers of other queues
+/// it runs after: each queue once, at its highest seqno, of the writers of every surface it uses,
+/// and the readers of every surface it writes, as the blocks hold them now. The post is where the
+/// kext gets the buffer, as a Mac's kernel gets it at its submission, which waits for every buffer enqueued before it on
 /// its queue to be committed: a buffer committed behind one not yet committed runs after the
 /// accesses of other queues posted meanwhile, as it would on a Mac. The answer is the surfaces it
-/// only reads, whose readers it raises once posted (rgfxIOSurfaceNoteRead); empty without the
-/// order. `named` is set to the buffers the op names, which its naming of its accesses takes
-/// (rgfxIOSurfaceNoteCommitted, rgfxIOSurfaceNoteRead); empty without the order.
+/// only reads, whose readers it raises once posted (rgfxIOSurfaceNoteRead). `named` is set to the
+/// buffers the op names, which its naming of its accesses takes (rgfxIOSurfaceNoteCommitted,
+/// rgfxIOSurfaceNoteRead).
+///
+/// Where `upload` is given, the stream holds the op whether or not the buffer uses a surface, and
+/// the op names it too: the texture upload the buffer runs after (RgfxTextureUploads.hpp), or, at
+/// a seqno of 0, none, for the upload's own buffer, whose op has it signal its end.
 std::vector<std::shared_ptr<void>> rgfxIOSurfaceNameOrder(
     RgfxEncoder *_Nonnull enc, const std::vector<std::shared_ptr<void>> &writes,
     const std::vector<std::shared_ptr<void>> &uses, uint64_t queueObjId,
+    const RgfxSurfaceOrderWait *_Nullable upload,
     std::vector<RgfxSurfaceOrderWait> *_Nonnull named);
-
-/// Whether the process names its command buffers' order over IOSurfaces: where the device's
-/// feature word holds RGFX_FEATURE_SURFACE_ORDER, as the device is made.
-void rgfxIOSurfaceSetOrder(bool on);
 
 /// Whether the process has the host fill a cached surface's device cache again once the read-write
 /// lock that moved its generation has been let go (RGFX_SURFACE_USE_REFILL,
@@ -375,6 +416,13 @@ public:
 		if (m_changed || fn != m_lastFn)
 			noteChangedWrites(enc, fn);
 	}
+	/// At an execute of an indirect command buffer, whose commands' functions the encoder does not
+	/// know: records on `enc` as written, once each while it stays resident, each resident
+	/// texture whose usage has ShaderWrite or is MTLTextureUsageUnknown, and each resident
+	/// buffer over app memory, and that a texture may be written through an argument buffer
+	/// (RgfxEncoder::noteIndirectTextureWrites). A bound texture is not: an indirect command
+	/// uses no texture the encoder binds.
+	void noteIndirectWrites(RgfxEncoder *_Nullable enc);
 	/// The encoder's pipeline changed: the next draw looks at every binding again, the
 	/// function's arguments being another's.
 	void pipelineChanged() { m_changed = true; }
@@ -389,6 +437,7 @@ public:
 private:
 	void rebind(NSUInteger index, __unsafe_unretained id _Nullable texture, bool overSurface);
 	void noteChangedWrites(RgfxEncoder *_Nullable enc, const RgfxAirFunction *_Nullable fn);
+	void noteResident(RgfxEncoder *_Nullable enc, size_t i);
 
 	struct Bound {
 		NSUInteger index;

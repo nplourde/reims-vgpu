@@ -10,17 +10,25 @@
 //! - `vaapi` is VA-API through libva, and `nvidia` NVDEC and NVENC over the CUDA driver API, each
 //!   with its libraries loaded at run time: Linux's, and `vaapi` Windows's too, over Mesa's
 //!   VA-on-D3D12 driver.
+//! - `mediafoundation` is the H.264 encoder of a GPU's driver on Windows, through Media
+//!   Foundation.
 //! - `videotoolbox` is VideoToolbox's hardware decoders on a Mac host, through its public C API.
 //! - [`video_delay`] is the test-only delays at named points of the arms and the sessions, which
 //!   tests and the `testkit` feature build, and no other build.
 
+#[cfg(all(test, any(target_os = "linux", windows)))]
+mod c_layout;
 pub mod codec;
+#[cfg(windows)]
+mod com;
 pub mod core;
+#[cfg(any(target_os = "linux", windows))]
+mod dl;
+#[cfg(windows)]
+pub mod mediafoundation;
 #[cfg(any(target_os = "linux", windows))]
 pub mod nvidia;
 pub mod paravirt;
-#[cfg(all(test, target_os = "linux"))]
-mod probes;
 #[cfg(any(target_os = "linux", windows))]
 pub mod vaapi;
 pub mod video_delay;

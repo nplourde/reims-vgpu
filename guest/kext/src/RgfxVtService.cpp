@@ -66,6 +66,7 @@ AppleVideoToolboxParavirtualizationDriver::withFramebuffer(ReimsGraphics *fb)
 	service->surfaceRoot = nullptr;
 	service->lends = nullptr;
 	service->lendCount = 0;
+	service->returnsCall = nullptr;
 	service->lastLend = 0;
 	if (!service->init(nullptr) || !service->attach(fb)) {
 		service->release();
@@ -94,6 +95,7 @@ bool AppleVideoToolboxParavirtualizationDriver::start(IOService *provider)
 		bzero(routes, sizeof(RgfxVtRoutes));
 	delivered = static_cast<uint8_t *>(IOMalloc(RGFX_VT_HOST_MESSAGE_MAX));
 	lends = static_cast<Lend *>(IOMalloc(kRgfxVtLendsMax * sizeof(Lend)));
+	returnsCall = thread_call_allocate(letGoReturned, this);
 	// IOSurfaceRoot starts with IOSurface.kext, before any display's framebuffer.
 	if (OSDictionary *matching = IOService::serviceMatching("IOSurfaceRoot")) {
 		surfaceRoot = IOService::copyMatchingService(matching);
@@ -111,8 +113,8 @@ bool AppleVideoToolboxParavirtualizationDriver::start(IOService *provider)
 	}
 	if (!surfaceRoot)
 		IOLog("RgfxVtService: no IOSurfaceRoot: the service lends the host no surface\n");
-	if (!lock || !forgetLock || !routes || !delivered || !lends || !forgetBuffer ||
-	    !forgetRun.address) {
+	if (!lock || !forgetLock || !routes || !delivered || !lends || !returnsCall ||
+	    !forgetBuffer || !forgetRun.address) {
 		IOLog("RgfxVtService: no memory for the VideoToolbox service\n");
 		super::stop(provider);
 		return false;
@@ -124,6 +126,7 @@ bool AppleVideoToolboxParavirtualizationDriver::start(IOService *provider)
 void AppleVideoToolboxParavirtualizationDriver::stop(IOService *provider)
 {
 	// The device stops with the framebuffer: what the host held of the guest's goes with it.
+	thread_call_cancel_wait(returnsCall);
 	letGoLends();
 	super::stop(provider);
 }
@@ -135,6 +138,12 @@ void AppleVideoToolboxParavirtualizationDriver::free()
 		forgetBuffer->release();
 		forgetBuffer = nullptr;
 	}
+	// The call holds no reference to the service: none runs past here.
+	if (returnsCall) {
+		thread_call_cancel_wait(returnsCall);
+		thread_call_free(returnsCall);
+	}
+	returnsCall = nullptr;
 	if (lends && lock)
 		letGoLends();
 	if (lends)
@@ -186,10 +195,11 @@ IOReturn AppleVideoToolboxParavirtualizationDriver::newUserClient(task_t owningT
 }
 
 bool AppleVideoToolboxParavirtualizationDriver::registerUuid(
-    const AppleVideoToolboxParavirtualizationUserClient *client, const uint8_t *uuid)
+    const AppleVideoToolboxParavirtualizationUserClient *client, const uint8_t *uuid,
+    const bool &gone)
 {
 	IOLockLock(lock);
-	const bool added = routes->add(uuid, client);
+	const bool added = routes->add(uuid, client, gone);
 	IOLockUnlock(lock);
 	return added;
 }
@@ -204,19 +214,18 @@ void AppleVideoToolboxParavirtualizationDriver::deregisterUuid(
 		sendForget(uuid);
 }
 
-void AppleVideoToolboxParavirtualizationDriver::deregisterAll(
-    const AppleVideoToolboxParavirtualizationUserClient *client)
+void AppleVideoToolboxParavirtualizationDriver::closeClient(
+    const AppleVideoToolboxParavirtualizationUserClient *client, bool &gone)
 {
 	uint8_t(*held)[kRgfxVtUuidBytes] = static_cast<uint8_t(*)[kRgfxVtUuidBytes]>(
 	    IOMalloc(kRgfxVtRoutesMax * kRgfxVtUuidBytes));
-	if (!held)
-		return;
 	IOLockLock(lock);
-	const uint32_t n = routes->removeClient(client, held, kRgfxVtRoutesMax);
+	const uint32_t n = routes->closeClient(client, gone, held, held ? kRgfxVtRoutesMax : 0);
 	IOLockUnlock(lock);
 	for (uint32_t i = 0; i < n; i++)
 		sendForget(held[i]);
-	IOFree(held, kRgfxVtRoutesMax * kRgfxVtUuidBytes);
+	if (held)
+		IOFree(held, kRgfxVtRoutesMax * kRgfxVtUuidBytes);
 }
 
 void AppleVideoToolboxParavirtualizationDriver::sendForget(const uint8_t *uuid)
@@ -288,8 +297,8 @@ void AppleVideoToolboxParavirtualizationDriver::deliver(const volatile uint8_t *
 		static char unread;
 		if (!n && rgfxFirstCalls(&unread, 0, 1))
 			IOLog("RgfxVtService: a host rels of %u bytes names no lend\n", length);
-		for (uint32_t i = 0; i < n; i++)
-			letGoLend(released[i]);
+		if (returnLends(released, n))
+			thread_call_enter(returnsCall);
 		return;
 	}
 	if (kind == kRgfxVtUnreadable) {
@@ -413,7 +422,7 @@ IOReturn AppleVideoToolboxParavirtualizationDriver::lend(task_t task, uint32_t s
 	if (held) {
 		lastLend = lastLend + 1 ? lastLend + 1 : 1;
 		record->lend = lastLend;
-		lends[lendCount++] = {lastLend, surface, memory, table};
+		lends[lendCount++] = {lastLend, surface, memory, table, false};
 	}
 	IOLockUnlock(lock);
 	if (!held) {
@@ -491,12 +500,38 @@ IOBufferMemoryDescriptor *AppleVideoToolboxParavirtualizationDriver::runTable(
 	return table;
 }
 
-void AppleVideoToolboxParavirtualizationDriver::letGoLend(uint64_t name)
+// The host's `rels`, in the work loop's gate, which a thread that waits for an answer may hold too
+// (ReimsGraphics::lookForAnswer), one inside IOSurface's CPU lock of a surface among them. The
+// last reference to a surface frees it inside IOSurface, under IOSurface's own locks, so as every
+// release of a surface the kext makes from there (RgfxSharedTextures.cpp), these are left to a
+// thread call, which holds no lock.
+bool AppleVideoToolboxParavirtualizationDriver::returnLends(const uint64_t *names, uint32_t count)
+{
+	bool any = false;
+	IOLockLock(lock);
+	for (uint32_t i = 0; i < lendCount; i++) {
+		for (uint32_t n = 0; n < count && !lends[i].returned; n++)
+			lends[i].returned = lends[i].name == names[n];
+		any = any || lends[i].returned;
+	}
+	IOLockUnlock(lock);
+	return any;
+}
+
+void AppleVideoToolboxParavirtualizationDriver::letGoReturned(thread_call_param_t self,
+                                                              thread_call_param_t)
+{
+	auto *service = static_cast<AppleVideoToolboxParavirtualizationDriver *>(self);
+	while (service->letGoLend(0)) {
+	}
+}
+
+bool AppleVideoToolboxParavirtualizationDriver::letGoLend(uint64_t name)
 {
 	Lend gone = {};
 	IOLockLock(lock);
 	for (uint32_t i = 0; i < lendCount; i++) {
-		if (lends[i].name != name)
+		if (name ? lends[i].name != name : !lends[i].returned)
 			continue;
 		gone = lends[i];
 		lends[i] = lends[--lendCount];
@@ -504,7 +539,7 @@ void AppleVideoToolboxParavirtualizationDriver::letGoLend(uint64_t name)
 	}
 	IOLockUnlock(lock);
 	if (!gone.surface)
-		return;
+		return false;
 	if (gone.table) {
 		gone.table->complete(kIODirectionOut);
 		gone.table->release();
@@ -512,6 +547,7 @@ void AppleVideoToolboxParavirtualizationDriver::letGoLend(uint64_t name)
 	gone.memory->complete(kIODirectionInOut);
 	gone.memory->release();
 	gone.surface->release();
+	return true;
 }
 
 void AppleVideoToolboxParavirtualizationDriver::letGoLends()
@@ -548,8 +584,10 @@ bool AppleVideoToolboxParavirtualizationUserClient::initWithTask(task_t owningTa
 	queue = nullptr;
 	queueMap = nullptr;
 	portSet = false;
+	port = MACH_PORT_NULL;
 	kept = nullptr;
 	gone = false;
+	routesGone = false;
 	lock = nullptr;
 	sendLock = nullptr;
 	if (!super::initWithTask(owningTask, securityID, type, properties))
@@ -587,7 +625,7 @@ void AppleVideoToolboxParavirtualizationUserClient::letGo()
 	gone = true;
 	IOLockUnlock(lock);
 	if (first && service)
-		service->deregisterAll(this);
+		service->closeClient(this, routesGone);
 }
 
 IOReturn AppleVideoToolboxParavirtualizationUserClient::clientClose()
@@ -609,6 +647,10 @@ void AppleVideoToolboxParavirtualizationUserClient::free()
 		letGo();
 	OSSafeReleaseNULL(queueMap);
 	OSSafeReleaseNULL(queue);
+	// The reference registerNotificationPort was given, once the queue sends to it no more.
+	if (port != MACH_PORT_NULL)
+		releaseNotificationPort(port);
+	port = MACH_PORT_NULL;
 	OSSafeReleaseNULL(bufferMap);
 	if (buffer) {
 		buffer->complete();
@@ -630,7 +672,7 @@ void AppleVideoToolboxParavirtualizationUserClient::free()
 }
 
 IOReturn AppleVideoToolboxParavirtualizationUserClient::registerNotificationPort(
-    mach_port_t port, UInt32 type, io_user_reference_t refCon)
+    mach_port_t given, UInt32 type, io_user_reference_t refCon)
 {
 	if (type != 0)
 		return kIOReturnUnsupported;
@@ -638,7 +680,8 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::registerNotificationPort
 	const bool set = portSet;
 	if (!set) {
 		portSet = true;
-		queue->setNotificationPort(port);
+		port = given;
+		queue->setNotificationPort(given);
 	}
 	IOLockUnlock(lock);
 	return set ? kIOReturnBadArgument : kIOReturnSuccess;
@@ -664,7 +707,7 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::externalMethod(
 			service->deregisterUuid(this, uuid);
 			return kIOReturnSuccess;
 		}
-		return service->registerUuid(this, uuid) ? kIOReturnSuccess : kIOReturnNoResources;
+		return service->registerUuid(this, uuid, routesGone) ? kIOReturnSuccess : kIOReturnNoResources;
 	}
 	case kVtSend:
 		if (a->scalarInputCount < 1 || a->scalarInputCount > kVtSendScalarsMax ||
@@ -818,16 +861,19 @@ void AppleVideoToolboxParavirtualizationUserClient::deliver(const uint8_t *messa
 	if (!gone) {
 		const bool queued = kept->getCount() == 0 &&
 		                    queue->enqueue(const_cast<uint8_t *>(message), length);
-		if (!queued && kept->getCount() < kRgfxVtPendingMax) {
+		bool held = queued;
+		if (!held && kept->getCount() < kRgfxVtPendingMax) {
 			if (OSData *copy = OSData::withBytes(message, length)) {
-				kept->setObject(copy);
+				held = kept->setObject(copy);
 				copy->release();
 			}
-		} else if (!queued) {
+		}
+		if (!held) {
 			static char full;
 			if (rgfxFirstCalls(&full, 0, 1))
-				IOLog("RgfxVtService: a client keeps %u host messages already: one dropped\n",
-				      kRgfxVtPendingMax);
+				IOLog("RgfxVtService: a client keeps %u host messages (%u at most) and no room "
+				      "for one more: dropped\n",
+				      kept->getCount(), kRgfxVtPendingMax);
 		}
 	}
 	IOLockUnlock(lock);

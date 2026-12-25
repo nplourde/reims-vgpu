@@ -40,7 +40,7 @@ use crate::core::platform::types::{ArgumentKind, ArgumentLayout, ArgumentMember}
 use crate::core::platform::values::ArgumentDesc;
 
 use super::library::RtFunction;
-use super::unbuilt::{RtRefusal, refused_as, rt_refused_create, translation};
+use super::unbuilt::{RtRefusal, refused_as, rt_refused, translation};
 
 /// `newArgumentEncoderWithArguments:`.
 const DESCRIPTORS: &str = "newArgumentEncoderWithArguments:";
@@ -118,7 +118,7 @@ fn answer(
             converted
         }
         Err(ArgumentLayoutError::Compile(error)) => {
-            rt_refused_create(sel, &translation(error));
+            rt_refused(sel, &translation(error));
             None
         }
         Err(error) => {
@@ -177,19 +177,12 @@ fn kind(ty: ArgumentType) -> Option<ArgumentKind> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::answer::counted;
     use crate::core::platform::resource::Library as _;
-    use crate::core::raise::OnFault;
 
     /// The kernels of `tests/shaders/argument_buffers.metal`.
     const ARGUMENT_BUFFERS: &[u8] =
         include_bytes!("../../../../tests/shaders/argument_buffers.metallib");
-
-    /// The count of `code` in the process's degradation counts.
-    fn counted(code: &str) -> u64 {
-        (crate::answer::degradation_counts().into_iter())
-            .find(|(c, _)| c == code)
-            .map_or(0, |(_, n)| n)
-    }
 
     /// A descriptor of `data_type` at `index`, of `array_length` elements, with Metal's defaults.
     fn desc(data_type: u64, index: u64, array_length: u64) -> ArgumentDesc {
@@ -297,12 +290,7 @@ mod tests {
     fn a_function_s_argument_buffer_answers_the_layout_its_translation_reads() {
         use ArgumentKind as K;
         let library = super::super::library::new_library(ARGUMENT_BUFFERS).unwrap();
-        let function = |name| {
-            library
-                .new_function(OnFault::Return, name)
-                .unwrap()
-                .unwrap()
-        };
+        let function = |name| library.new_function(name).unwrap();
         let sum = function("sum_args");
         assert_eq!(
             function_layout(&sum, 0),
@@ -346,5 +334,168 @@ mod tests {
         assert_eq!(function_layout(&sum, 1), None);
         assert_eq!(function_layout(&sum, 1 << 32), None);
         assert_eq!(counted("rt-refused-metal"), before + 2);
+    }
+
+    /// On the GPU the test holds: a kernel reads a texture its argument buffer holds the same by
+    /// the texture's bare index, as a guest's bundle writes most IDs, as by the whole
+    /// `gpuResourceID`, the word above the index included, inside the texture, outside it and at a
+    /// sampler's white border, for every colour format of `float` texels the device makes a texture
+    /// of, but the ones shaders map by the word; those of plain textures among them,
+    /// `GBGR422`, `BGRG422`, `RGB10A8_2P_XR10` and the packed extended-range ones, read otherwise
+    /// (`guest/bundle/src/RgfxTextureWord.hpp`). A view of another swizzle reads the same too.
+    #[test]
+    fn the_guest_s_bare_texture_ids_read_as_whole_ones_on_vulkan() {
+        use metal2vulkan::metal::format::{is_depth_stencil, sampled_type};
+        use metal2vulkan::pipeline::SampledType;
+
+        use crate::core::platform::Platform as _;
+        use crate::core::platform::blit::ResourceRef;
+        use crate::core::platform::command::{CommandBuffer as _, CommandQueue as _};
+        use crate::core::platform::compute::{ComputeCmd, ComputeEncoder as _};
+        use crate::core::platform::device::GpuDevice as _;
+        use crate::core::platform::host_range::HostRange;
+        use crate::core::platform::resource::{Buffer as _, Texture as _};
+        use crate::core::platform::types::{MtlOrigin, MtlRegion, MtlSize, NsRange, Swizzle};
+        use crate::core::platform::values::TextureDesc;
+        use crate::rt_platform::RtPlatform;
+        const TEXEL_ARGS: &[u8] =
+            include_bytes!("../../../../tests/shaders/texture_argument.metallib");
+        /// Texels a side of the textures, and threads a side of the grid.
+        const SIDE: u64 = 24;
+        const GRID: u64 = SIDE + 2;
+        /// The formats a shader maps by the word that a texture over no surface may have, and
+        /// whether its reads without the word are told apart here: a 10-bit plane's image is of
+        /// integers, whose reads as `float` Vulkan leaves undefined.
+        const MAPPED: [(u64, bool); 8] = [
+            (240, true),
+            (241, true),
+            (550, true),
+            (552, true),
+            (554, true),
+            (555, true),
+            (576, false),
+            (578, false),
+        ];
+
+        let platform = RtPlatform::new();
+        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        let queue = device.new_command_queue().expect("a command queue");
+        let library = device.new_library(TEXEL_ARGS);
+        let library = library.expect("a metallib").expect("a library");
+        let function = library.new_function("texel_args");
+        let function = function.expect("a function of the table");
+        let state = device.new_compute_pipeline_state_for_function(Some(&function));
+        let state = state.expect("a compute state").expect("a compute state");
+        let shared = |length: u64| {
+            let made = device.new_buffer_of_length(length, 0);
+            made.expect("a Shared buffer")
+        };
+        let out_bytes = GRID * GRID * 3 * 16;
+        // What the kernel reads of `texture` by the ID `id`.
+        let reads = |texture: &<RtPlatform as crate::core::platform::Platform>::Texture,
+                     id: u64| {
+            let (held, out) = (shared(8), shared(out_bytes));
+            // SAFETY: a Shared buffer's contents are mapped, 8 bytes long, and no work reads them.
+            unsafe { (held.contents().as_ptr::<[u8; 8]>()).write(id.to_le_bytes()) };
+            let commands = queue.command_buffer();
+            let commands = commands.expect("a command buffer");
+            let encoder = commands.compute_encoder();
+            let encoder = encoder.expect("a compute encoder");
+            let cmds = [
+                ComputeCmd::SetComputePipelineState {
+                    state: Some(&state),
+                },
+                ComputeCmd::UseResources {
+                    resources: &[Some(ResourceRef::Texture(texture))],
+                    usage: 1,
+                },
+                ComputeCmd::SetBuffers {
+                    buffers: &[Some(&held), Some(&out)],
+                    offsets: &[0, 0],
+                    range: NsRange::new(0, 2),
+                },
+                ComputeCmd::DispatchThreads {
+                    threads_per_grid: MtlSize::new(GRID, GRID, 1),
+                    threads_per_threadgroup: MtlSize::new(8, 8, 1),
+                },
+                ComputeCmd::EndEncoding,
+            ];
+            for cmd in cmds {
+                encoder.encode(cmd).go_on();
+            }
+            drop(encoder);
+            assert_eq!(commands.commit(), Ok(()));
+            commands.wait_until_completed();
+            let mut bytes = vec![0u8; usize::try_from(out_bytes).expect("a length")];
+            let from = out.contents().as_ptr::<u8>();
+            // SAFETY: the buffer's contents are mapped, `out_bytes` long, and its work has ended.
+            unsafe { from.copy_to_nonoverlapping(bytes.as_mut_ptr(), bytes.len()) };
+            bytes
+        };
+        let noise: Vec<u8> = (0..u64::from(u16::MAX))
+            .map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15).to_le_bytes()[5])
+            .collect();
+        let region = MtlRegion::new(MtlOrigin { x: 0, y: 0, z: 0 }, MtlSize::new(SIDE, SIDE, 1));
+        // The formats compared, and those whose two reads agree, or differ, where they must not.
+        let (mut compared, mut wrong) = (Vec::new(), Vec::new());
+        for &format in metal2vulkan::metal::PixelFormat::ALL {
+            let raw = u64::from(format.as_raw());
+            let (bytes, [width, _]) = super::super::tiled::block(device.rt(), raw);
+            let float = sampled_type(format) == Some(SampledType::Float);
+            if bytes == 0 || is_depth_stencil(format) || !float {
+                continue;
+            }
+            let desc = platform.texture_descriptor(&TextureDesc {
+                pixel_format: raw,
+                width: SIDE,
+                height: SIDE,
+                usage: 0x11,
+                resource_options: Some(0),
+                ..TextureDesc::default()
+            });
+            let Some(texture) = device.new_texture(&desc) else {
+                continue; // a format the device makes no such texture of
+            };
+            let row = SIDE.div_ceil(width) * bytes;
+            let texels = HostRange::of_slice(&noise);
+            let replaced = texture.replace_region(region, 0, 0, texels, row, 0);
+            replaced.go_on();
+            let (id, index) = (texture.gpu_resource_id(), texture.resource_index());
+            assert_ne!(id, index, "{raw}: rt's word");
+            let same = reads(&texture, index) == reads(&texture, id);
+            let expected = match MAPPED.iter().find(|&&(mapped, _)| mapped == raw) {
+                None => same,
+                Some(&(_, told)) => !(told && same),
+            };
+            if !expected {
+                wrong.push((raw, same));
+            }
+            compared.push(raw);
+            if raw == 70 || raw == 10 {
+                let swizzle = Swizzle {
+                    red: 5,
+                    green: 1,
+                    blue: 2,
+                    alpha: 3,
+                };
+                let one = NsRange::new(0, 1);
+                let view =
+                    texture.new_swizzled_texture_subview_at_index(raw, 2, one, one, swizzle, 0);
+                let view = view.expect("a swizzled view");
+                let (id, index) = (view.gpu_resource_id(), view.resource_index());
+                assert!(
+                    reads(&view, index) == reads(&view, id),
+                    "{raw}: a swizzled view"
+                );
+            }
+        }
+        eprintln!("compared {compared:?}");
+        assert!(
+            wrong.is_empty(),
+            "formats, and whether both IDs read the same: {wrong:?}"
+        );
+        for raw in [1, 10, 30, 40, 70, 71, 80, 90, 92, 115, 125, 552, 554] {
+            assert!(compared.contains(&raw), "{raw}: no texture of it");
+        }
     }
 }

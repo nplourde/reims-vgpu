@@ -1,24 +1,16 @@
 // The native test of what the display says it is (RgfxDisplayIdentity.hpp): the x86-64
 // framebuffer's connection flags and its EDID.
 #include "RgfxDisplayIdentity.hpp"
+#include "check.hpp"
 
 #include <cmath>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <iterator>
+#include <string>
 
 namespace {
-
-int checks = 0;
-
-void check(bool ok, const char *what, const char *about)
-{
-	checks++;
-	if (!ok) {
-		std::fprintf(stderr, "display_identity_test: FAILED (%s): %s\n", about, what);
-		std::exit(1);
-	}
-}
 
 // The connection is built in (kIOConnectionBuiltIn, 0x800) and nothing else: no DisplayPort or
 // HDMI type, no backlight, no mirroring flags.
@@ -61,6 +53,13 @@ void edidBlock()
 			check(serial == ((0x5247u << 16) | (id + 1)), "the serial names the display", "edid");
 			check(b[17] == 36 && b[18] == 1 && b[19] == 4, "made in 2026, EDID 1.4", "edid");
 			check(b[20] == 0xa5 && b[24] == 0x04, "digital, 8 bits, sRGB the default", "edid");
+			check(b[23] == 120, "a gamma of 2.2", "edid");
+			// Red's and green's low bits, blue's and white's, then the high eight bits of red x,
+			// red y, green x, green y, blue x, blue y, white x and white y. An EDID that says
+			// sRGB is its default colour space gives sRGB's points: these ten bytes.
+			const uint8_t srgb[10] = {0xee, 0x91, 0xa3, 0x54, 0x4c,
+			                          0x99, 0x26, 0x0f, 0x50, 0x54};
+			check(std::memcmp(b + 25, srgb, 10) == 0, "sRGB's primaries and white", "edid");
 			for (int i = 35; i < 38; i++)
 				check(b[i] == 0, "no established timings", "edid");
 			for (int i = 38; i < 54; i++)
@@ -144,10 +143,23 @@ void edidIdentity()
 	check(std::memcmp(one, two, sizeof(one)) != 0, "another display: another EDID", "identity");
 }
 
+// An arm64 guest's display says the same gamma as an x86-64 guest's, in 16.16. With another one
+// ColorSync's profile of the display carries a curve of its own, and an app that sets, dims or
+// tints the screen's curve starts from that one, not from the straight line it finds on a Mac.
+void gamma()
+{
+	check(rgfxDisplayGammaFixed() == 0x23333, "2.2 in 16.16", "gamma");
+	std::ifstream in(std::string(RGFX_KEXT_SRC) + "/ReimsGraphicsMobile.cpp");
+	const std::string src((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+	check(src.find("putNumber(dict, \"Gamma\", rgfxDisplayGammaFixed());") != std::string::npos,
+	      "DisplayAttributes carries it", "gamma");
+}
+
 } // namespace
 
 int main()
 {
+	gamma();
 	connectionFlags();
 	edidBlock();
 	edidSize();

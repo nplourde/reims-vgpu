@@ -1,16 +1,17 @@
 //! The host's own encode sessions on the reims-graphics device ([`HostEncodeSession`]): hardware
 //! encode on a host API whose work no runtime queue carries (VA-API, NVENC), whose access units
 //! the host writes into the guest's buffers, and whose session event the host signals. A backend
-//! gives the encoder ([`HostEncoder`]) and each frame's encode ([`HostEncodedFrame`]); the rest,
-//! here, is the same for every backend:
+//! gives the encoder ([`HostEncoder`]); the rest, here, is the same for every backend:
 //!
 //! - **An encode** ([`GraphicsVideoSession::encode`]) checks the op on the thread that takes the
 //!   command buffer: the settings it carries (the session's first encode carries them, and each
 //!   change after), the source's size against them, and the buffers the access unit and its
-//!   result go in. It hands the encoder the frame, and sends it to the session's encode thread
+//!   result go in, and sends the frame to the session's encode thread
 //!   (`reims-vgpu.graphics-video-encode`). A refusal faults the command buffer and spends no value
-//!   of the event.
-//! - **The encode thread** finishes each frame in the order the encodes were taken: the backend
+//!   of the event. The settings come first, on their own
+//!   ([`GraphicsVideoSession::encode_settings`]), and stay the session's whatever becomes of the
+//!   frame they came with: the first frame the encode thread is sent after them carries them.
+//! - **The encode thread** has the encoder, and encodes each frame in the order taken: the backend
 //!   reads the source's planes where they lie, in the surface's pages or its device caches, by a
 //!   device of its own ([`FrameSource::planes`]), or as host bytes ([`FrameSource::host`]): in the
 //!   surface's pages, or, for a plane in the surface's device cache, in a staging buffer the GPU
@@ -26,21 +27,27 @@
 //!   the last value: the thread finishes every frame it was given first.
 //!
 //! The session logs the first frame of each result at `info` ("hardware video: ..."), and its
-//! counts at its end.
+//! counts and its frames' times at its end.
 
 use std::sync::{Arc, mpsc};
+use std::time::Duration;
 
 use reims_vgpu_graphics::ops::video::{
-    RGFX_VIDEO_ENCODE_FAILED, RGFX_VIDEO_ENCODE_OK, RGFX_VIDEO_ENCODE_OVERFLOW,
+    RGFX_VIDEO_ENCODE_FAILED, RGFX_VIDEO_ENCODE_INTERACTIVE, RGFX_VIDEO_ENCODE_NON_REFERENCE,
+    RGFX_VIDEO_ENCODE_OK, RGFX_VIDEO_ENCODE_OVERFLOW, RGFX_VIDEO_ENCODE_REORDERED,
     RGFX_VIDEO_ENCODED_KEYFRAME, RGFX_VIDEO_ENCODED_PARAMETER_SETS, RGFX_VIDEO_ENTROPY_CABAC,
     RGFX_VIDEO_ENTROPY_CAVLC, RGFX_VIDEO_RATE_CBR, RGFX_VIDEO_RATE_CQP, RGFX_VIDEO_RATE_VBR,
     RgfxVideoEncodeResult, RgfxVideoEncodeSettings,
 };
 use reims_vgpu_graphics::wire::{
-    RGFX_VIDEO_CODEC_H264, RGFX_VIDEO_CODEC_HEVC, RGFX_VIDEO_FORMAT_NV12, RGFX_VIDEO_FORMAT_P010,
-    RGFX_VIDEO_H264_BASELINE, RGFX_VIDEO_H264_HIGH, RGFX_VIDEO_H264_MAIN, RGFX_VIDEO_HEVC_MAIN,
-    RGFX_VIDEO_HEVC_MAIN_10,
+    RGFX_VIDEO_CODEC_H264, RGFX_VIDEO_CODEC_HEVC, RGFX_VIDEO_ENCODE,
+    RGFX_VIDEO_ENCODE_CAP_INTERACTIVE, RGFX_VIDEO_ENCODE_CAP_INTERACTIVE_ALONE,
+    RGFX_VIDEO_FORMAT_NV12, RGFX_VIDEO_FORMAT_P010, RGFX_VIDEO_H264_BASELINE, RGFX_VIDEO_H264_HIGH,
+    RGFX_VIDEO_H264_MAIN, RGFX_VIDEO_HEVC_MAIN, RGFX_VIDEO_HEVC_MAIN_10, RgfxVideoCodecCaps,
+    RgfxVideoEncodeCaps,
 };
+use reims_vgpu_video::codec::encode::{FrameRate, Profile, RateControl};
+use reims_vgpu_video::core::runtime::{MonoTime, Runtime};
 use reims_vgpu_vulkan::core::host::HostPtr;
 use reims_vgpu_vulkan::core::platform::Handle as _;
 use reims_vgpu_vulkan::core::platform::Platform;
@@ -53,8 +60,8 @@ use zerocopy::IntoBytes;
 
 use super::super::decode::{Decoded, GraphicsVideoSession, VideoDecode, VideoEncode, op_fault};
 use super::{
-    BackendError, FAILURES_LOGGED, OutOfUse, OutputPlane, SourcePlane, Stage, Staged,
-    TEARDOWN_WAIT, output_plane_of, plane_end,
+    BackendError, FAILURES_LOGGED, H264_TOP_LEVEL, HEVC_TOP_LEVEL, OutputPlane, SourcePlane, Stage,
+    Staged, TEARDOWN_WAIT, output_plane_of, plane_end,
 };
 
 /// One frame a backend's encoder takes ([`HostEncoder::encode`]).
@@ -73,34 +80,160 @@ pub(crate) struct EncodeFrame {
     pub(crate) in_place: bool,
 }
 
-/// A backend's encoder of one codec, whose session is a [`HostEncodeSession`]. Its calls run on
-/// the thread that takes each encode's command buffer, in the order the encodes were taken.
-pub(crate) trait HostEncoder<P: Platform>: Send + 'static {
-    /// Checks settings an encode carries, beyond what the session checks of every backend's
-    /// (their size, format, profile, rate control and entropy): what the hardware takes of them.
-    /// `Err` faults the encode's command buffer.
+/// What a backend's hardware takes of the settings an encode carries, asked on the thread that
+/// takes the encode's command buffer.
+pub(crate) trait EncodeChecks: Send + Sync + 'static {
+    /// Checks `settings` beyond what the session checks of every backend's (their size, format,
+    /// profile, rate control and entropy). `Err` faults the encode's command buffer.
     fn check(&self, settings: &RgfxVideoEncodeSettings) -> Result<(), BackendError>;
-
-    /// Takes the next frame, in display order, with the settings it carries applied from it on,
-    /// and answers its encode, which the session's encode thread finishes, in the order taken.
-    /// `Err` faults the encode's command buffer.
-    fn encode(&mut self, frame: EncodeFrame) -> Result<Box<dyn HostEncodedFrame<P>>, BackendError>;
 }
 
-/// One frame's encode, which the session's encode thread finishes.
-pub(crate) trait HostEncodedFrame<P: Platform>: Send {
-    /// Encodes the frame from `source`'s planes, and writes its access unit, NAL units in
-    /// Annex-B form, its keyframe's parameter sets before its slices, at the front of `out`
-    /// where it fits there; where it does not, writes nothing of it. Answers what came of it;
-    /// `Err` where the hardware did not encode it, which the session logs.
-    fn finish(
-        self: Box<Self>,
+/// A backend's encoder of one codec, which its session's encode thread has
+/// ([`HostEncodeSession`]).
+pub(crate) trait HostEncoder<P: Platform>: Send + 'static {
+    /// What its hardware takes of the settings, as it answers for as long as the session lives.
+    fn checks(&self) -> Box<dyn EncodeChecks>;
+
+    /// Encodes the next frame taken, in display order, from `source`'s planes, with the settings
+    /// it carries applied from it on, and writes its access unit, NAL units in Annex-B form, its
+    /// keyframe's parameter sets before its slices, at the front of `out` where it fits there;
+    /// where it does not, writes nothing of it. Answers what came of it; `Err` where the hardware
+    /// did not encode it, which the session logs.
+    fn encode(
+        &mut self,
+        frame: &EncodeFrame,
         source: &mut FrameSource<'_, P>,
         out: &mut [u8],
     ) -> Result<Encoded, BackendError>;
 }
 
-/// One frame's source as a backend's encode reads it ([`HostEncodedFrame::finish`]): its planes
+/// An encoder a test reaches into while its session has it.
+#[cfg(test)]
+impl<P: Platform, E: HostEncoder<P>> HostEncoder<P> for Arc<Mutex<E>> {
+    fn checks(&self) -> Box<dyn EncodeChecks> {
+        self.lock().checks()
+    }
+
+    fn encode(
+        &mut self,
+        frame: &EncodeFrame,
+        source: &mut FrameSource<'_, P>,
+        out: &mut [u8],
+    ) -> Result<Encoded, BackendError> {
+        self.lock().encode(frame, source, out)
+    }
+}
+
+/// An encoder `E` of a backend's API as its frames' settings make it and make it again.
+pub(crate) struct MadeEncoder<E> {
+    encoder: Option<E>,
+    /// The settings in force: the last ones `encoder` took.
+    settings: Option<RgfxVideoEncodeSettings>,
+    /// Settings a frame carried whose encoder was not made, or which the encoder there was refused:
+    /// each later frame that carries none makes one of them, until one is made, as the guest sends
+    /// its settings once. Set only while `encoder` is `None`.
+    unmade: Option<RgfxVideoEncodeSettings>,
+    /// Why no encoder is made or used any more (`Self::give_up`, which Windows alone has).
+    given_up: Option<String>,
+    /// The makes the test fails before they reach the backend.
+    #[cfg(test)]
+    pub(crate) fail_makes: usize,
+}
+
+impl<E> Default for MadeEncoder<E> {
+    fn default() -> Self {
+        Self {
+            encoder: None,
+            settings: None,
+            unmade: None,
+            given_up: None,
+            #[cfg(test)]
+            fail_makes: 0,
+        }
+    }
+}
+
+impl<E> MadeEncoder<E> {
+    /// The encoder; `Err` where none is made.
+    pub(crate) fn get(&mut self) -> Result<&mut E, BackendError> {
+        if let Some(why) = &self.given_up {
+            return Err(why.clone().into());
+        }
+        let encoder = self.encoder.as_mut();
+        encoder.ok_or_else(|| "an encode with no settings".into())
+    }
+
+    /// The settings in force: the last ones the encoder took.
+    #[cfg(any(windows, test))]
+    pub(crate) fn settings(&self) -> Option<RgfxVideoEncodeSettings> {
+        self.encoder.as_ref().and(self.settings)
+    }
+
+    /// Lets go of an encoder that failed a frame: the next frame makes one of the settings in
+    /// force, or of those it carries.
+    #[cfg(any(windows, test))]
+    pub(crate) fn unmake(&mut self) {
+        if self.encoder.take().is_some() {
+            self.unmade = self.settings;
+        }
+    }
+
+    /// Lets go of an encoder that missed a deadline, and makes no other: its device may still be at
+    /// the frame, so each later frame of the session fails with `why`, and none is put behind it.
+    #[cfg(any(windows, test))]
+    pub(crate) fn give_up(&mut self, why: String) {
+        self.encoder = None;
+        self.given_up = Some(why);
+    }
+
+    /// Takes the settings a frame carries, `carried`, from it on, and answers the encoder: `make`
+    /// makes one where they start a new sequence ([`new_sequence`]) or none is made, else `change`
+    /// takes them from the old ones, its second argument, to the new. Where the frame carries none
+    /// and the encoder of the last settings was not made, makes it again. An encoder that refuses a
+    /// change goes, as it may have taken part of it, and the next frame makes one of the new
+    /// settings.
+    pub(crate) fn take(
+        &mut self,
+        carried: Option<&RgfxVideoEncodeSettings>,
+        make: impl FnOnce(&RgfxVideoEncodeSettings) -> Result<E, BackendError>,
+        change: impl FnOnce(
+            &mut E,
+            &RgfxVideoEncodeSettings,
+            &RgfxVideoEncodeSettings,
+        ) -> Result<(), BackendError>,
+    ) -> Result<&mut E, BackendError> {
+        if self.given_up.is_some() {
+            return self.get();
+        }
+        let Some(settings) = carried.copied().or(self.unmade) else {
+            return self.get();
+        };
+        match (self.encoder.as_mut(), self.settings.as_ref()) {
+            (Some(encoder), Some(old)) if !new_sequence(old, &settings) => {
+                if let Err(refused) = change(encoder, old, &settings) {
+                    self.encoder = None;
+                    self.unmade = Some(settings);
+                    return Err(refused);
+                }
+            }
+            _ => {
+                self.encoder = None;
+                self.unmade = Some(settings);
+                #[cfg(test)]
+                if self.fail_makes > 0 {
+                    self.fail_makes -= 1;
+                    return Err("a make the test fails".into());
+                }
+                self.encoder = Some(make(&settings)?);
+                self.unmade = None;
+            }
+        }
+        self.settings = Some(settings);
+        self.get()
+    }
+}
+
+/// One frame's source as a backend's encode reads it ([`HostEncoder::encode`]): its planes
 /// where they lie, or their host bytes. Either way they hold the frame until its value is
 /// signalled (the module docs).
 pub(crate) struct FrameSource<'a, P: Platform> {
@@ -108,6 +241,9 @@ pub(crate) struct FrameSource<'a, P: Platform> {
     stage: &'a mut Stage<P>,
     /// Where the planes in a device cache are staged, once [`Self::host`] staged them.
     staged: Option<Staged>,
+    clock: &'a dyn Runtime,
+    /// How long that copy took, its wait included.
+    staging: Duration,
 }
 
 impl<P: Platform> FrameSource<'_, P> {
@@ -129,8 +265,10 @@ impl<P: Platform> FrameSource<'_, P> {
         let staged = match self.staged {
             Some(staged) => staged,
             None => {
+                let start = self.clock.now();
                 let staged =
                     (self.stage).copy_out_of_caches(&self.source.luma, &self.source.chroma)?;
+                self.staging = self.clock.elapsed_since(start);
                 self.staged = Some(staged);
                 staged
             }
@@ -167,10 +305,12 @@ impl<P: Platform> FrameSource<'_, P> {
         })
     }
 
-    /// Whether a plane was copied out of its device cache for [`Self::host`].
-    fn staged(&self) -> bool {
+    /// How long the copy of a plane out of its device cache took for [`Self::host`]; `None` where
+    /// none was copied.
+    fn staged(&self) -> Option<Duration> {
         self.staged
-            .is_some_and(|staged| staged.luma.is_some() || staged.chroma.is_some())
+            .filter(|staged| staged.luma.is_some() || staged.chroma.is_some())
+            .map(|_| self.staging)
     }
 }
 
@@ -187,7 +327,7 @@ pub(crate) struct EncodeSource {
     pub(crate) height: u32,
 }
 
-/// What came of one frame's encode ([`HostEncodedFrame::finish`]).
+/// What came of one frame's encode ([`HostEncoder::encode`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Encoded {
     /// The access unit's bytes: written at the front of `out`, or, where `overflow`, the bytes
@@ -282,6 +422,246 @@ pub(crate) fn check_settings(codec: u32, settings: &RgfxVideoEncodeSettings) -> 
     Ok(())
 }
 
+/// The profiles the wire names, each by its codec and its bit: HEVC Main 4:2:2 10, which
+/// VideoToolbox's paravirtual encoders alone take, has none.
+const PROFILES: [(Profile, u32, u32); 5] = [
+    (
+        Profile::H264ConstrainedBaseline,
+        RGFX_VIDEO_CODEC_H264,
+        RGFX_VIDEO_H264_BASELINE,
+    ),
+    (
+        Profile::H264Main,
+        RGFX_VIDEO_CODEC_H264,
+        RGFX_VIDEO_H264_MAIN,
+    ),
+    (
+        Profile::H264High,
+        RGFX_VIDEO_CODEC_H264,
+        RGFX_VIDEO_H264_HIGH,
+    ),
+    (
+        Profile::HevcMain,
+        RGFX_VIDEO_CODEC_HEVC,
+        RGFX_VIDEO_HEVC_MAIN,
+    ),
+    (
+        Profile::HevcMain10,
+        RGFX_VIDEO_CODEC_HEVC,
+        RGFX_VIDEO_HEVC_MAIN_10,
+    ),
+];
+
+/// The wire's codec and profile bit of an encode profile, where it names one ([`PROFILES`]).
+pub(crate) fn wire_profile(profile: Profile) -> Option<(u32, u32)> {
+    (PROFILES.iter())
+        .find(|(p, ..)| *p == profile)
+        .map(|&(_, codec, bit)| (codec, bit))
+}
+
+/// The encode profile of the wire's `profile` bit of `codec`.
+pub(crate) fn encode_profile(codec: u32, profile: u32) -> Option<Profile> {
+    (PROFILES.iter())
+        .find(|&&(_, c, bit)| (c, bit) == (codec, profile))
+        .map(|&(p, ..)| p)
+}
+
+/// The encode entry of `codec` in `entries`, made where there is none yet: to the codec's top
+/// level, from `min_size` by `min_size`, its most sizes, references and pictures not yet bounded,
+/// which the caller holds to each profile's.
+pub(crate) fn encode_entry(
+    entries: &mut Vec<RgfxVideoCodecCaps>,
+    codec: u32,
+    min_size: u32,
+) -> &mut RgfxVideoCodecCaps {
+    let index = (entries.iter().position(|e| e.codec == codec)).unwrap_or_else(|| {
+        entries.push(RgfxVideoCodecCaps {
+            codec,
+            direction: RGFX_VIDEO_ENCODE,
+            max_level: if codec == RGFX_VIDEO_CODEC_H264 {
+                H264_TOP_LEVEL
+            } else {
+                HEVC_TOP_LEVEL
+            },
+            min_size: [min_size; 2],
+            max_size: [u32::MAX; 2],
+            max_dpb_pictures: u32::MAX,
+            max_references: u32::MAX,
+            ..RgfxVideoCodecCaps::default()
+        });
+        entries.len() - 1
+    });
+    &mut entries[index]
+}
+
+/// The wire's source format of an encode profile, by its bit depth.
+pub(crate) fn source_format(profile: Profile) -> u32 {
+    if profile.bit_depth() > 8 {
+        RGFX_VIDEO_FORMAT_P010
+    } else {
+        RGFX_VIDEO_FORMAT_NV12
+    }
+}
+
+/// Ours: the frame rate where the guest says none.
+const DEFAULT_FRAME_RATE: FrameRate = FrameRate::new(30, 1);
+
+/// The frame rate `settings` asks for; [`DEFAULT_FRAME_RATE`] where it says none.
+pub(crate) fn frame_rate_of(settings: &RgfxVideoEncodeSettings) -> FrameRate {
+    match (settings.frame_rate_num, settings.frame_rate_den) {
+        (0, _) | (_, 0) => DEFAULT_FRAME_RATE,
+        (num, den) => FrameRate::new(num, den),
+    }
+}
+
+/// The rate control `settings` asks for.
+pub(crate) fn rate_of(settings: &RgfxVideoEncodeSettings) -> RateControl {
+    let qp = |qp: u32| u8::try_from(qp.min(51)).unwrap_or(51);
+    match settings.rate_control {
+        RGFX_VIDEO_RATE_CQP => RateControl::ConstantQp {
+            intra: qp(settings.qp_i),
+            predicted: qp(settings.qp_p),
+            bidirectional: qp(settings.qp_b),
+        },
+        RGFX_VIDEO_RATE_CBR => RateControl::ConstantBitRate {
+            bits_per_second: rate_bits(settings.average_bitrate),
+        },
+        _ => {
+            let (average, peak) = variable_rates(settings);
+            RateControl::VariableBitRate {
+                average_bits_per_second: average,
+                peak_bits_per_second: peak,
+            }
+        }
+    }
+}
+
+/// A rate in bits a second as the arms' encoders take one: a u32's largest past one, and at least
+/// one.
+fn rate_bits(rate: u64) -> u32 {
+    u32::try_from(rate).unwrap_or(u32::MAX).max(1)
+}
+
+/// Ours: a VBR's peak where the guest sets none, as a share of its average: 1.05.
+const PEAK_NUMERATOR: u64 = 21;
+const PEAK_DENOMINATOR: u64 = 20;
+
+/// What a codec's entry and its encode caps say its sessions take, which [`EncodeChecks::check`]
+/// holds settings to.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Limits {
+    /// The sizes the codec's entry gives.
+    min_size: [u32; 2],
+    max_size: [u32; 2],
+    /// The rate controls the entry lists, `1 << RGFX_VIDEO_RATE_*` bits.
+    rate_controls: u32,
+    /// Whether the entry lets the guest choose which pictures are references
+    /// (`RGFX_VIDEO_ENCODE_CAP_INTERACTIVE`).
+    interactive: bool,
+    /// Whether it takes such sessions alone (`RGFX_VIDEO_ENCODE_CAP_INTERACTIVE_ALONE`).
+    alone: bool,
+}
+
+impl Limits {
+    /// The limits of a codec's `entry` and its `encode`.
+    pub(crate) fn of(entry: &RgfxVideoCodecCaps, encode: &RgfxVideoEncodeCaps) -> Limits {
+        let alone = encode.flags & RGFX_VIDEO_ENCODE_CAP_INTERACTIVE_ALONE != 0;
+        Limits {
+            min_size: entry.min_size,
+            max_size: entry.max_size,
+            // Such an entry lists none, so that older guests read no encoder.
+            rate_controls: if alone {
+                1 << RGFX_VIDEO_RATE_CQP
+            } else {
+                encode.rate_controls
+            },
+            interactive: encode.flags & RGFX_VIDEO_ENCODE_CAP_INTERACTIVE != 0,
+            alone,
+        }
+    }
+
+    /// Whether `settings`, of `profile`, lie in them: their size, no B-frame, a rate control
+    /// `lister`, the encoder's API as the refusal names it, lists, and pictures the guest chooses
+    /// as references ([`RGFX_VIDEO_ENCODE_INTERACTIVE`]) where the entry takes them, in display
+    /// order, and nothing else where it takes them alone; [`RGFX_VIDEO_ENCODE_NON_REFERENCE`] is
+    /// such a stream's alone.
+    pub(crate) fn take(
+        &self,
+        settings: &RgfxVideoEncodeSettings,
+        profile: impl std::fmt::Debug,
+        lister: &str,
+    ) -> Result<(), BackendError> {
+        let (width, height) = (settings.width, settings.height);
+        let fits = (self.min_size[0]..=self.max_size[0]).contains(&width)
+            && (self.min_size[1]..=self.max_size[1]).contains(&height);
+        if !fits {
+            return Err(format!(
+                "{width}x{height} of {profile:?}, outside {}x{} to {}x{}",
+                self.min_size[0], self.min_size[1], self.max_size[0], self.max_size[1]
+            )
+            .into());
+        }
+        if settings.b_frames > 0 {
+            return Err(format!("{} B-frames: the encoder has none", settings.b_frames).into());
+        }
+        if self.rate_controls & (1 << settings.rate_control) == 0 {
+            return Err(format!(
+                "rate control {}, which {lister} does not list",
+                settings.rate_control
+            )
+            .into());
+        }
+        let asks = |flag| settings.flags & flag != 0;
+        let interactive = asks(RGFX_VIDEO_ENCODE_INTERACTIVE);
+        if interactive && !self.interactive {
+            return Err(format!(
+                "references the guest chooses, of {profile:?}, which {lister} does not list"
+            )
+            .into());
+        }
+        if self.alone && !interactive {
+            return Err(format!(
+                "a session that is not low-latency, of {profile:?}, which is offered none"
+            )
+            .into());
+        }
+        if interactive && asks(RGFX_VIDEO_ENCODE_REORDERED) {
+            return Err("references the guest chooses, of frames in coding order".into());
+        }
+        if !interactive && asks(RGFX_VIDEO_ENCODE_NON_REFERENCE) {
+            return Err("a picture that is no reference, of references the encoder chooses".into());
+        }
+        Ok(())
+    }
+}
+
+/// The average and the peak of `settings`' VBR, in bits a second, the peak no less than the
+/// average.
+fn variable_rates(settings: &RgfxVideoEncodeSettings) -> (u32, u32) {
+    let average = rate_bits(settings.average_bitrate);
+    let peak = match settings.max_bitrate {
+        0 => (u64::from(average).checked_mul(PEAK_NUMERATOR))
+            .map_or(u32::MAX, |b| rate_bits(b / PEAK_DENOMINATOR)),
+        peak => rate_bits(peak),
+    };
+    (average, peak.max(average))
+}
+
+/// Whether `new` starts a new sequence after `old` (the wire's settings doc): another size,
+/// format, profile, level, entropy coder, B-frames, keyframe interval, colour or frame order
+/// ([`RGFX_VIDEO_ENCODE_REORDERED`], and [`RGFX_VIDEO_ENCODE_INTERACTIVE`]).
+fn new_sequence(old: &RgfxVideoEncodeSettings, new: &RgfxVideoEncodeSettings) -> bool {
+    let sequence = |s: &RgfxVideoEncodeSettings| {
+        (
+            (s.width, s.height, s.format, s.profile, s.level),
+            (s.entropy, s.b_frames, s.key_frame_interval),
+            (s.color_primaries, s.transfer, s.matrix, s.full_range),
+            s.flags & (RGFX_VIDEO_ENCODE_REORDERED | RGFX_VIDEO_ENCODE_INTERACTIVE),
+        )
+    };
+    sequence(old) != sequence(new)
+}
+
 /// The bytes a sample of `settings`' format takes.
 fn bytes_per_sample(settings: &RgfxVideoEncodeSettings) -> u64 {
     if settings.format == RGFX_VIDEO_FORMAT_P010 {
@@ -367,9 +747,11 @@ impl<P: Platform> Out<P> {
 /// One encode's work for the encode thread.
 struct Job<P: Platform> {
     value: u64,
-    frame: Box<dyn HostEncodedFrame<P>>,
+    frame: EncodeFrame,
     source: Source<P>,
     out: Out<P>,
+    /// When the session took the encode, on the session's clock ([`Counts::waited`]).
+    taken: MonoTime,
 }
 
 /// What became of a frame, which the session counts.
@@ -396,29 +778,75 @@ impl Outcome {
 /// those whose source the GPU copied out of a device cache first.
 #[derive(Debug, Default)]
 struct Counts {
+    /// Why the last frame that failed did.
+    last_failure: String,
     frames: [u64; 3],
     staged: u64,
+    /// The time those copies took, all told.
+    staging: Duration,
+    /// The time from each encode's take to the encode thread's start on it, behind the session's
+    /// earlier frames, all told.
+    waited: Duration,
+    /// The time the thread took over each frame, a copy of its source out of a device cache
+    /// included, all told, and the longest.
+    encoding: Duration,
+    encoding_most: Duration,
 }
 
-/// An encode session on a host API ([`HostEncoder`]): its frames finished by its encode
+impl Counts {
+    /// Whether the log says a frame's failure `why`, before it is counted: the session's first
+    /// [`FAILURES_LOGGED`], but a run of the same once, as each frame past an encoder that missed
+    /// a deadline fails alike.
+    fn is_new_failure(&mut self, why: String) -> bool {
+        let is_new = self.frames[2] < FAILURES_LOGGED && why != self.last_failure;
+        self.last_failure = why;
+        is_new
+    }
+
+    /// What the end's line says of the frames' times; nothing where there were none.
+    fn times(&self) -> String {
+        let frames = u32::try_from(self.frames.iter().sum::<u64>()).unwrap_or(u32::MAX);
+        if frames == 0 {
+            return String::new();
+        }
+        let ms = |d: Duration| d.as_secs_f64() * 1e3;
+        let staged = u32::try_from(self.staged).unwrap_or(u32::MAX);
+        let staging = match self.staging.checked_div(staged) {
+            Some(each) => format!(" (the copy out of the cache {:.3} ms)", ms(each)),
+            None => String::new(),
+        };
+        format!(
+            "; {:.3} ms each to encode{staging}, {:.3} ms at most, after a wait of {:.3} ms each",
+            ms(self.encoding / frames),
+            ms(self.encoding_most),
+            ms(self.waited / frames)
+        )
+    }
+}
+
+/// An encode session on a host API ([`HostEncoder`]): its frames encoded by its encode
 /// thread, which signals its shared event from the host.
 pub(crate) struct HostEncodeSession<P: Platform> {
     codec: u32,
     /// The backend's name, which the log lines say.
     name: &'static str,
+    /// The clock the frames' times are read on.
+    clock: Arc<dyn Runtime>,
+    checks: Box<dyn EncodeChecks>,
     state: Mutex<State<P>>,
     event: P::SharedEvent,
     counts: Arc<Mutex<Counts>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
-/// A session's encoder, the encode thread's queue, the last value an encode answered, and the
-/// settings in force.
+/// The encode thread's queue, the last value an encode answered, and the settings in force: the
+/// last the guest sent.
 struct State<P: Platform> {
-    encoder: Box<dyn HostEncoder<P>>,
     jobs: Option<mpsc::SyncSender<Job<P>>>,
     value: u64,
     settings: Option<RgfxVideoEncodeSettings>,
+    /// The encode thread was sent no frame since the settings came: the next one carries them.
+    unsent: bool,
 }
 
 /// The frames a session holds unfinished, queued for the encode thread, beside the one it
@@ -427,10 +855,11 @@ const QUEUED: usize = 2;
 
 impl<P: Platform> HostEncodeSession<P> {
     /// A session of `codec` (`RGFX_VIDEO_CODEC_*`) on `encoder`, the backend `name`'s, its event
-    /// and its copies out of device caches on `device`; `None`, logged, where the device makes no
-    /// shared event or no thread starts.
+    /// and its copies out of device caches on `device`, its frames timed on `clock`'s clock;
+    /// `None`, logged, where the device makes no shared event or no thread starts.
     pub(crate) fn new(
         device: &P::Device,
+        clock: Arc<dyn Runtime>,
         codec: u32,
         name: &'static str,
         encoder: Box<dyn HostEncoder<P>>,
@@ -439,25 +868,21 @@ impl<P: Platform> HostEncodeSession<P> {
             log::warn!("hardware video: {name}: no shared event for an encode session");
             return None;
         };
+        let checks = encoder.checks();
         let (jobs, taken) = mpsc::sync_channel(QUEUED);
         let counts = Arc::new(Mutex::new(Counts::default()));
         let stage = Stage {
             device: device.clone_ref(),
             queue: None,
             buffer: None,
-            out_of_use: OutOfUse::new(),
             unmade: false,
         };
         let thread = {
-            let (event, counts) = (event.clone_ref(), Arc::clone(&counts));
-            std::thread::Builder::new()
-                .name("reims-vgpu.graphics-video-encode".into())
-                .spawn(move || {
-                    reims_vgpu_vulkan::pacing::name_this_thread();
-                    // Off the guest's wake path, maybe started from a thread on it.
-                    reims_vgpu_vulkan::os::keep_kernel_slice();
-                    finish_frames(&taken, stage, &event, &counts, name)
-                })
+            let (event, counts, clock) =
+                (event.clone_ref(), Arc::clone(&counts), Arc::clone(&clock));
+            crate::singleton::spawn_off_wake_path("reims-vgpu.graphics-video-encode", move || {
+                encode_frames(&taken, encoder, stage, &*clock, &event, &counts, name)
+            })
         };
         let thread = match thread {
             Ok(thread) => thread,
@@ -466,14 +891,17 @@ impl<P: Platform> HostEncodeSession<P> {
                 return None;
             }
         };
+        log::info!("hardware video: {name}: an encode session started");
         Some(Self {
             codec,
             name,
+            clock,
+            checks,
             state: Mutex::new(State {
-                encoder,
                 jobs: Some(jobs),
                 value: 0,
                 settings: None,
+                unsent: false,
             }),
             event,
             counts,
@@ -495,39 +923,44 @@ impl<P: Platform> GraphicsVideoSession<P> for HostEncodeSession<P> {
         Err(op_fault("a video decode on a session that encodes"))
     }
 
+    fn encode_settings(&self, settings: &RgfxVideoEncodeSettings) -> RaiseResult<()> {
+        check_settings(self.codec, settings)
+            .map_err(|why| encode_fault(format_args!("its settings: {why}")))?;
+        (self.checks.check(settings))
+            .map_err(|why| encode_fault(format_args!("its settings: {why}")))?;
+        let mut state = self.state.lock();
+        state.settings = Some(*settings);
+        state.unsent = true;
+        Ok(())
+    }
+
     fn encode(&self, encode: &VideoEncode<'_, P>) -> RaiseResult<u64> {
         let mut state = self.state.lock();
-        if let Some(settings) = &encode.settings {
-            check_settings(self.codec, settings)
-                .map_err(|why| encode_fault(format_args!("its settings: {why}")))?;
-            (state.encoder.check(settings))
-                .map_err(|why| encode_fault(format_args!("its settings: {why}")))?;
-        }
-        let Some(settings) = encode.settings.or(state.settings) else {
+        let Some(settings) = state.settings else {
             return Err(encode_fault("a first encode with no settings"));
         };
         let source = Source::of(encode, &settings)?;
         let out = Out::of(encode)?;
         let frame = EncodeFrame {
-            settings: encode.settings,
+            settings: state.unsent.then_some(settings),
             frame_index: encode.frame_index,
             force_keyframe: encode.force_keyframe,
             in_place: encode.in_place,
         };
-        let frame = state.encoder.encode(frame).map_err(encode_fault)?;
         let value = state.value + 1;
         let job = Job {
             value,
             frame,
             source,
             out,
+            taken: self.clock.now(),
         };
         let sent = (state.jobs.as_ref()).is_some_and(|jobs| jobs.send(job).is_ok());
         if !sent {
             return Err(encode_fault("the session's encode thread is gone"));
         }
         state.value = value;
-        state.settings = Some(settings);
+        state.unsent = false;
         Ok(value)
     }
 }
@@ -561,22 +994,25 @@ impl<P: Platform> Drop for HostEncodeSession<P> {
             .collect::<Vec<_>>();
         log::info!(
             "hardware video: {name}: an encode session ended after {last} encodes: {}; {} read \
-             from a device cache",
+             from a device cache{}",
             if frames.is_empty() {
                 "none".to_owned()
             } else {
                 frames.join(", ")
             },
-            counts.staged
+            counts.staged,
+            counts.times()
         );
     }
 }
 
-/// The encode thread: finishes each encode, in the order taken, writes its result, and signals
-/// its value.
-fn finish_frames<P: Platform>(
+/// The encode thread: encodes each frame, in the order taken, writes its result, and signals its
+/// value.
+fn encode_frames<P: Platform>(
     jobs: &mpsc::Receiver<Job<P>>,
+    mut encoder: Box<dyn HostEncoder<P>>,
     mut stage: Stage<P>,
+    clock: &dyn Runtime,
     event: &P::SharedEvent,
     counts: &Mutex<Counts>,
     name: &'static str,
@@ -591,8 +1027,11 @@ fn finish_frames<P: Platform>(
             frame,
             source,
             out,
+            taken,
         } = job;
-        let (outcome, result, staged) = match finish(frame, &source, &out, &mut stage) {
+        let began = clock.now();
+        let encoded = encode_frame(&mut *encoder, &frame, &source, &out, &mut stage, clock);
+        let (outcome, result, staged) = match encoded {
             Ok((encoded, staged)) => {
                 let outcome = if encoded.overflow {
                     Outcome::Overflowed
@@ -602,8 +1041,8 @@ fn finish_frames<P: Platform>(
                 (outcome, encoded.result(), staged)
             }
             Err(error) => {
-                let failed = counts.lock().frames[2];
-                if failed < FAILURES_LOGGED {
+                let said = counts.lock().is_new_failure(error.to_string());
+                if said {
                     log::error!(
                         kind:% = error;
                         "hardware video: {name}: a frame was not encoded: {error}"
@@ -613,9 +1052,10 @@ fn finish_frames<P: Platform>(
                     status: RGFX_VIDEO_ENCODE_FAILED,
                     ..RgfxVideoEncodeResult::default()
                 };
-                (Outcome::Failed, result, false)
+                (Outcome::Failed, result, None)
             }
         };
+        let took = clock.elapsed_since(began);
         // SAFETY: the result's 32 bytes from `result_at` lie in its Shared buffer's host bytes
         // (the op's check), which `out` holds, apart from the access unit's (the session's).
         unsafe {
@@ -638,42 +1078,52 @@ fn finish_frames<P: Platform>(
                 }
                 counts.frames[i] += 1;
             }
-            counts.staged += u64::from(staged);
+            counts.staged += u64::from(staged.is_some());
+            counts.staging += staged.unwrap_or_default();
+            counts.waited += began.saturating_duration_since(taken);
+            counts.encoding += took;
+            counts.encoding_most = counts.encoding_most.max(took);
         }
         // The holds go, and the brackets end, before the guest may read them.
         drop((source, out));
-        if let Err(raise) = event.set_signaled_value(value) {
-            log::error!(
-                kind:% = raise;
-                "hardware video: {name}: the session's signal of {value}: {raise}"
-            );
-        }
+        event.set_signaled_value(value);
+    }
+    // The encoder's end calls the driver, so it is a step too: none past the process' exit, which
+    // frees all it holds and may join this thread.
+    if let Some(_step) = reims_vgpu_vulkan::exit_gate::step() {
+        drop(encoder);
+    } else {
+        std::mem::forget(encoder);
     }
 }
 
-/// Finishes `frame` from `source` into `out`, and answers what came of it and whether a plane
-/// was copied out of its device cache for its host bytes.
-fn finish<P: Platform>(
-    frame: Box<dyn HostEncodedFrame<P>>,
+/// Encodes `frame` from `source` into `out`, and answers what came of it and, where a plane was
+/// copied out of its device cache for its host bytes, how long that took on `clock`.
+fn encode_frame<P: Platform>(
+    encoder: &mut dyn HostEncoder<P>,
+    frame: &EncodeFrame,
     source: &Source<P>,
     out: &Out<P>,
     stage: &mut Stage<P>,
-) -> Result<(Encoded, bool), BackendError> {
+    clock: &dyn Runtime,
+) -> Result<(Encoded, Option<Duration>), BackendError> {
     let mut source = FrameSource {
         source,
         stage,
         staged: None,
+        clock,
+        staging: Duration::ZERO,
     };
     // SAFETY: the capacity's bytes from `at` lie in the bitstream's Shared buffer's host bytes
     // (the op's check), which `out` holds until the signal, and nothing else reads or writes them
     // until then: the guest's command buffer waits for the signal, and the result lies apart.
     let bytes = unsafe { std::slice::from_raw_parts_mut(out.at.as_ptr::<u8>(), out.capacity) };
-    let encoded = frame.finish(&mut source, bytes)?;
+    let encoded = encoder.encode(frame, &mut source, bytes)?;
     Ok((encoded, source.staged()))
 }
 
 /// The bytes a source plane takes staged out of its device cache: its rows at its pitch.
-fn staged_len<P: Platform>(p: &OutputPlane<P>) -> u64 {
+fn staged_source_len<P: Platform>(p: &OutputPlane<P>) -> u64 {
     plane_end(0, p.bytes_per_row, p.height, p.row_bytes).unwrap_or(0)
 }
 
@@ -689,8 +1139,8 @@ impl<P: Platform> Stage<P> {
         if !luma.cached && !chroma.cached {
             return Ok(Staged::default());
         }
-        let luma_len = luma.cached.then(|| staged_len(luma));
-        let chroma_len = chroma.cached.then(|| staged_len(chroma));
+        let luma_len = luma.cached.then(|| staged_source_len(luma));
+        let chroma_len = chroma.cached.then(|| staged_source_len(chroma));
         let chroma_at = (luma_len.unwrap_or(0))
             .checked_next_multiple_of(super::STAGING_ALIGNMENT)
             .ok_or("a staged plane past 2^64 bytes")?;
@@ -708,7 +1158,7 @@ impl<P: Platform> Stage<P> {
         };
         self.copy_with_caches(luma, chroma, staged, false)?;
         if luma.image.is_some() || chroma.image.is_some() {
-            reims_vgpu_vulkan::answer::count_kind(super::ENCODE_FILLS_FROM_PLANE_CODE);
+            reims_vgpu_vulkan::answer::count_measure(super::ENCODE_FILLS_FROM_PLANE_CODE);
         }
         Ok(staged)
     }

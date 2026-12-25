@@ -5,10 +5,10 @@ use super::{
 use crate::bits;
 use crate::drv;
 use crate::hci;
-use crate::rig::Rig;
+use crate::rig::{Rig, acl, command, drain, event, opcode};
 use crate::scan::SEEN;
 use crate::virt::Caps;
-use reims_vgpu_wireless::bluetooth::h4;
+use reims_vgpu_wireless::bluetooth::{h4, sharing};
 
 const GUEST_HANDLE: u16 = 0x0001;
 const HOST_HANDLE: u16 = 0x0002;
@@ -31,38 +31,6 @@ fn arbiter() -> Arbiter {
     a
 }
 
-/// The H4 bytes of a command.
-fn command(opcode: u16, params: &[u8]) -> Vec<u8> {
-    hci::Command {
-        opcode,
-        params: params.to_vec(),
-    }
-    .h4()
-}
-
-/// The H4 bytes of an event.
-fn event(code: u8, params: &[u8]) -> Vec<u8> {
-    hci::Event {
-        code,
-        params: params.to_vec(),
-    }
-    .h4()
-}
-
-/// The H4 bytes of an ACL packet on `handle` carrying `data`.
-fn acl(handle: u16, data: &[u8]) -> Vec<u8> {
-    let mut out = vec![hci::ACL];
-    out.extend_from_slice(&(handle | 0x2000).to_le_bytes());
-    out.extend_from_slice(&u16::try_from(data.len()).unwrap().to_le_bytes());
-    out.extend_from_slice(data);
-    out
-}
-
-/// Every packet waiting for `end`.
-fn drain(a: &mut Arbiter, end: End) -> Vec<Vec<u8>> {
-    std::iter::from_fn(|| a.next_packet(end)).collect()
-}
-
 /// The H4 bytes of R's Connection Complete with `status` for a BR/EDR link of `link_type` on
 /// `handle`.
 fn connection_complete(status: u8, handle: u16, link_type: u8) -> Vec<u8> {
@@ -80,12 +48,6 @@ fn nocp(pairs: &[(u16, u16)]) -> Vec<u8> {
         p.extend_from_slice(&n.to_le_bytes());
     }
     event(hci::NUMBER_OF_COMPLETED_PACKETS, &p)
-}
-
-/// The opcode of an H4 command packet.
-fn opcode(packet: &[u8]) -> u16 {
-    assert_eq!(packet[0], hci::COMMAND, "a command: {packet:02x?}");
-    u16::from_le_bytes([packet[1], packet[2]])
 }
 
 /// R, scripted: answers every command waiting for it with a Command Complete of success that
@@ -253,6 +215,34 @@ fn handle_events_go_to_their_owner() {
     }
     assert_eq!(drain(&mut a, End::Guest), to_guest.to_vec());
     assert_eq!(drain(&mut a, End::Host), to_host.to_vec());
+}
+
+/// A peer's request for other connection parameters goes to the link's stack where its LE event
+/// mask asks for it. Where it does not, as macOS's does not, the arbiter refuses the request, as a
+/// controller does for a host that masks it: R, told of it for the other stack's mask, waits for
+/// an answer.
+#[test]
+fn a_parameter_request_the_guest_masks_is_refused_for_it() {
+    let mut a = arbiter();
+    a.input(End::Host, &command(0x2001, &[0xff; 8]));
+    answer_all(&mut a, 1);
+    drain(&mut a, End::Host);
+    let [lo, hi] = GUEST_HANDLE.to_le_bytes();
+    let asked = event(hci::LE_META, &[0x06, lo, hi, 6, 0, 6, 0, 0, 0, 0x48, 0]);
+    a.input(End::Real, &asked);
+    let refused = a.next_packet(End::Real);
+    assert_eq!(refused, Some(command(0x2021, &[lo, hi, 0x1a])));
+    let done = event(hci::COMMAND_COMPLETE, &[1, 0x21, 0x20, 0, lo, hi]);
+    a.input(End::Real, &done);
+    for end in [End::Guest, End::Host] {
+        assert!(drain(&mut a, end).is_empty(), "{end:?} hears nothing");
+    }
+    a.input(End::Guest, &command(0x2001, &[0x3f, 0, 0, 0, 0, 0, 0, 0]));
+    answer_all(&mut a, 1);
+    drain(&mut a, End::Guest);
+    a.input(End::Real, &asked);
+    assert!(a.next_packet(End::Real).is_none(), "the guest answers");
+    assert_eq!(drain(&mut a, End::Guest), vec![asked]);
 }
 
 /// A link's Disconnection Complete goes to its owner, and then its handle is no stack's.
@@ -604,4 +594,69 @@ fn acl_data_on_no_link_never_reaches_r() {
     assert!(a.next_packet(End::Real).is_none());
     assert_eq!(a.count("ACL data from G on no link of R's, dropped"), 1);
     assert_eq!(a.count("ACL data from H on no link of R's, dropped"), 1);
+}
+
+/// The commands macOS sends its adapter from its start until it scans, in order and each once,
+/// as captured on 13.7.8 to 26.7.2, the same on each, and the two more that 11.7.11 sends; an
+/// inquiry response's parameters are left zeros.
+const MACOS_START: [(u16, &[u8]); 32] = [
+    (0x0c03, &[]),
+    (0x1001, &[]),
+    (0x1002, &[]),
+    (0x1009, &[]),
+    (0x1003, &[]),
+    (0x1004, &[2]),
+    (0x2003, &[]),
+    (0x0c01, &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x3f]),
+    (0x2001, &[0x1f, 0, 0, 0, 0, 0, 0, 0]),
+    (0x0c56, &[1]),
+    (0x0c6d, &[1, 1]),
+    (0x2002, &[]),
+    (0x202f, &[]),
+    (0x2024, &[0xfb, 0, 0x48, 0x08]),
+    (0x201c, &[]),
+    (0x200f, &[]),
+    (0x1005, &[]),
+    (0x0c33, &[0x01, 0x04, 0xff, 0x01, 0x00, 0x01, 0x00]),
+    (0x0c31, &[0]),
+    (0x080f, &[5, 0]),
+    (0x0c16, &[0xa0, 0x1f]),
+    (0x0c18, &[0, 0x20]),
+    (0x0c1c, &[0, 0x08, 0x12, 0]),
+    (0x0c1e, &[0, 0x08, 0x12, 0]),
+    (0x0c47, &[0]),
+    (0x2010, &[]),
+    (0x0c26, &[0x60, 0]),
+    (0x0c45, &[2]),
+    (0x0c52, &[0; 241]),
+    (0x0c24, &[0x04, 0x01, 0x38]),
+    (0x200b, &[0, 0xe0, 0x01, 0x30, 0, 1, 0]),
+    (0x200c, &[1, 1]),
+];
+
+/// Every command of macOS's start that the model sends the arbiter succeeds there, and is named
+/// among the guest's where the model takes its name from the arbiter: macOS 26.7.2 leaves the
+/// adapter off where one it needs is not named (LE Read Supported States). LE Read Maximum Data
+/// Length alone is not named, as the guest is not told of the feature macOS asks it for.
+#[test]
+fn every_command_of_macos_start_is_named_and_succeeds() {
+    let mut rig = Rig::new(Caps {
+        kernel: true,
+        ..Caps::default()
+    });
+    rig.settle();
+    let named: [u8; 64] = rig.send(Stack::Guest, 0x1002, &[])[1..].try_into().unwrap();
+    for (op, params) in MACOS_START {
+        if !sharing::forwards(op) {
+            continue;
+        }
+        assert!(
+            !sharing::shared(op) || bits::has(&named, op) != (op == 0x202f),
+            "{op:#06x}: named or not"
+        );
+        let answer = rig.send(Stack::Guest, op, params);
+        assert_eq!(answer.first(), Some(&hci::SUCCESS), "{op:#06x}");
+    }
+    assert!(rig.r.scanning());
+    assert!(rig.r.violations.is_empty(), "{:?}", rig.r.violations);
 }

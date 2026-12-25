@@ -26,6 +26,17 @@ pub fn sha384(b: &[u8]) -> [u8; 48] {
     Sha384::digest(b).into()
 }
 
+/// `b` in upper-case hex.
+pub(crate) fn upper_hex(b: &[u8]) -> String {
+    b.iter().map(|b| format!("{b:02X}")).collect()
+}
+
+/// `b`'s SHA-384 in upper-case hex: the name of a boot directory, from its manifest, and of a
+/// LocalPolicy, from its nonce.
+pub(crate) fn hash_name(b: &[u8]) -> String {
+    upper_hex(&sha384(b))
+}
+
 /// An IM4P: a payload with its four-character type.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Im4p {
@@ -50,20 +61,24 @@ pub struct Compression {
     pub size: u64,
 }
 
-/// Parses an IM4P.
-pub fn parse_im4p(der: &[u8]) -> Result<Im4p> {
-    let top = read_whole(der).context("IM4P")?;
+/// What follows the magic, `magic`, of `der`: an IMG4, an IM4P or an IM4M, each a SEQUENCE that
+/// opens with its own name.
+fn parts<'a>(der: &'a [u8], magic: &str) -> Result<Children<'a>> {
+    let top = read_whole(der).with_context(|| magic.to_owned())?;
     ensure!(
         top.is(Class::Universal, true, SEQUENCE),
-        "an IM4P is not a SEQUENCE"
+        "an {magic} is not a SEQUENCE"
     );
     let mut it = Children::new(top.value);
-    let magic = it.next_req("IM4P magic")?;
-    ensure!(
-        ia5(&magic)? == "IM4P",
-        "not an IM4P (magic {:?})",
-        ia5(&magic)?
-    );
+    let found = it.next_req(&format!("{magic} magic"))?;
+    let found = ia5(&found)?;
+    ensure!(found == magic, "not an {magic} (magic {found:?})");
+    Ok(it)
+}
+
+/// Parses an IM4P.
+pub fn parse_im4p(der: &[u8]) -> Result<Im4p> {
+    let mut it = parts(der, "IM4P")?;
     let tag = it.next_req("IM4P type")?;
     let tag = ia5(&tag)?;
     let tag: [u8; 4] = tag
@@ -121,13 +136,7 @@ pub fn stitch_img4(im4p: &[u8], im4m: &[u8]) -> Vec<u8> {
 
 /// An IMG4's IM4P and IM4M (where it has one), as encoded.
 pub fn split_img4(der: &[u8]) -> Result<(&[u8], Option<&[u8]>)> {
-    let top = read_whole(der).context("IMG4")?;
-    ensure!(
-        top.is(Class::Universal, true, SEQUENCE),
-        "an IMG4 is not a SEQUENCE"
-    );
-    let mut it = Children::new(top.value);
-    ensure!(ia5(&it.next_req("IMG4 magic")?)? == "IMG4", "not an IMG4");
+    let mut it = parts(der, "IMG4")?;
     let im4p = it.next_req("IMG4's IM4P")?;
     let mut im4m = None;
     while let Some(e) = it.next()? {
@@ -141,15 +150,15 @@ pub fn split_img4(der: &[u8]) -> Result<(&[u8], Option<&[u8]>)> {
 
 /// A sealed volume's root hashes, as an IPSW's root hash IM4P (`isys` for the system volume,
 /// `csys` for a BaseSystem) carries them: a 16-byte header, then three 32-byte hashes, each
-/// followed by 32 zero bytes, 208 bytes in all, on every release from 14.6.1 to 27.2.1 **[ipsw]**.
-/// The first is the volume's root hash; a BaseSystem's other two are zero, and what a system
-/// volume's other two are is not known yet.
+/// followed by 32 zero bytes, 208 bytes in all, on every release from 14.6.1 to 27.2.1
+/// **\[ipsw\]**. The first is the volume's root hash; a BaseSystem's other two are zero, and what
+/// a system volume's other two are is not known yet.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RootHash {
     pub hashes: [[u8; 32]; 3],
 }
 
-/// The header every root hash payload starts with **[ipsw]**.
+/// The header every root hash payload starts with **\[ipsw\]**.
 const ROOT_HASH_HEADER: [u8; 16] = [2, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0x20, 0, 0, 0];
 
 impl RootHash {
@@ -192,16 +201,15 @@ impl RootHash {
     }
 
     /// The system volume's root hash IM4P: tag `isys`, version `0`, as the IPSW's are
-    /// **[ipsw]**.
+    /// **\[ipsw\]**.
     pub fn system_im4p(&self) -> Vec<u8> {
         encode_im4p(b"isys", "0", &self.payload())
     }
 
     /// The name of the sealed volume's snapshot: `com.apple.os.update-` and the root hash in
-    /// upper-case hex **[vz]**.
+    /// upper-case hex **\[vz\]**.
     pub fn snapshot_name(&self) -> String {
-        let hex: String = self.hashes[0].iter().map(|b| format!("{b:02X}")).collect();
-        format!("com.apple.os.update-{hex}")
+        format!("com.apple.os.update-{}", upper_hex(&self.hashes[0]))
     }
 }
 
@@ -266,13 +274,7 @@ const RETAGGED: [&str; 4] = [
 
 /// `im4p` with its type replaced by `tag`, every other byte kept.
 pub fn retag_im4p(im4p: &[u8], tag: [u8; 4]) -> Result<Vec<u8>> {
-    let top = read_whole(im4p).context("IM4P")?;
-    ensure!(
-        top.is(Class::Universal, true, SEQUENCE),
-        "an IM4P is not a SEQUENCE"
-    );
-    let mut it = Children::new(top.value);
-    ensure!(ia5(&it.next_req("IM4P magic")?)? == "IM4P", "not an IM4P");
+    let mut it = parts(im4p, "IM4P")?;
     let old = it.next_req("IM4P type")?;
     ensure!(
         ia5(&old)?.len() == 4,
@@ -378,13 +380,7 @@ pub struct Im4m {
 
 /// Parses an IM4M.
 pub fn parse_im4m(der: &[u8]) -> Result<Im4m> {
-    let top = read_whole(der).context("IM4M")?;
-    ensure!(
-        top.is(Class::Universal, true, SEQUENCE),
-        "an IM4M is not a SEQUENCE"
-    );
-    let mut it = Children::new(top.value);
-    ensure!(ia5(&it.next_req("IM4M magic")?)? == "IM4M", "not an IM4M");
+    let mut it = parts(der, "IM4M")?;
     let version = uint(&it.next_req("IM4M version")?)?;
     ensure!(version == 0, "IM4M version {version}, not 0");
     let body = it.next_req("IM4M body")?;

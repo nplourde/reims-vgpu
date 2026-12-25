@@ -3,11 +3,9 @@
 //! `ComputeCmd::selector` names each command's selector. `ComputePipeline`'s own selectors are in
 //! `platform/resource.rs`.
 //!
-//! Conventions (architecture 4.2): every method takes arguments or encodes, so every one returns
-//! `RaiseResult<T>`; an object argument is `Option<&P::X>` unless every caller is shown never to
-//! pass nil, and the `nil:` line of such a method says why. A C array passed with a count or a
-//! range is a slice whose length is that count or `range.length`; its elements are `Option` because
-//! they are filled from lookups that return nil.
+//! Conventions (architecture 4.2): an object argument is `Option<&P::X>` unless no caller passes
+//! nil. A C array passed with a count or a range is a slice whose length is that count or
+//! `range.length`; its elements are `Option` because they are filled from lookups that return nil.
 
 // One method per selector and one argument per keyword (D4).
 #![allow(clippy::too_many_arguments)]
@@ -15,7 +13,6 @@
 use super::blit::ResourceRef;
 use super::types::{MtlRegion, MtlSize, NsRange};
 use super::{Encoded, Handle, Platform};
-use crate::core::raise::{OnFault, RaiseResult};
 
 /// One `MTLComputeCommandEncoder` command.
 ///
@@ -51,31 +48,6 @@ pub enum ComputeCmd<'a, P: Platform> {
         threads_per_grid: MtlSize,
         threads_per_threadgroup: MtlSize,
     },
-    /// `dispatchThreadsWithIndirectBuffer:indirectBufferOffset:` (SPI)
-    /// aborts: a nil indirect buffer (IOGPUResourceListAddResource:
-    /// compute_death_threads_indirect_nil)
-    DispatchThreadsIndirect {
-        indirect_buffer: Option<&'a P::Buffer>,
-        indirect_buffer_offset: u64,
-    },
-    /// `encodeStartDoWhile` (SPI)
-    EncodeStartDoWhile,
-    /// `encodeStartElse` (SPI)
-    EncodeStartElse,
-    /// `encodeStartIf:offset:comparison:referenceValue:` (SPI)
-    EncodeStartIf {
-        buffer: Option<&'a P::Buffer>,
-        offset: u64,
-        comparison: u64,
-        reference_value: u32,
-    },
-    /// `encodeStartWhile:offset:comparison:referenceValue:` (SPI)
-    EncodeStartWhile {
-        buffer: Option<&'a P::Buffer>,
-        offset: u64,
-        comparison: u64,
-        reference_value: u32,
-    },
     /// `endEncoding`
     EndEncoding,
     /// `executeCommandsInBuffer:indirectBuffer:indirectBufferOffset:`
@@ -93,8 +65,6 @@ pub enum ComputeCmd<'a, P: Platform> {
         indirect_command_buffer: &'a P::Icb,
         execution_range: NsRange,
     },
-    /// `insertCompressedTextureReinterpretationFlush` (SPI)
-    CompressedTextureReinterpretationFlush,
     /// `memoryBarrierWithResources:count:`
     MemoryBarrierWithResources {
         resources: &'a [Option<ResourceRef<'a, P>>],
@@ -158,8 +128,7 @@ pub enum ComputeCmd<'a, P: Platform> {
         indirect_buffer_offset: u64,
     },
     /// `setTexture:atIndex:`
-    /// nil: kept `Option`; the dual-plane paging binds `_planeTextures[i]`, which `-discard` sets
-    /// to nil
+    /// nil: kept `Option`; nil unbinds the index, as Metal's does.
     SetTexture {
         texture: Option<&'a P::Texture>,
         index: u64,
@@ -185,8 +154,6 @@ pub enum ComputeCmd<'a, P: Platform> {
         range: NsRange,
     },
     /// `updateFence:`
-    /// nil: `fence` — never nil: it comes from `getFenceForReferenceNonNull:`, which
-    /// throws on nil.
     UpdateFence { fence: &'a P::Fence },
     /// `useHeaps:count:`
     UseHeaps { heaps: &'a [Option<&'a P::Heap>] },
@@ -197,8 +164,6 @@ pub enum ComputeCmd<'a, P: Platform> {
         usage: u64,
     },
     /// `waitForFence:`
-    /// nil: `fence` — never nil: it comes from `getFenceForReferenceNonNull:`, which
-    /// throws on nil.
     WaitForFence { fence: &'a P::Fence },
 }
 
@@ -212,21 +177,11 @@ impl<P: Platform> ComputeCmd<'_, P> {
                 "dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:"
             }
             Self::DispatchThreads { .. } => "dispatchThreads:threadsPerThreadgroup:",
-            Self::DispatchThreadsIndirect { .. } => {
-                "dispatchThreadsWithIndirectBuffer:indirectBufferOffset:"
-            }
-            Self::EncodeStartDoWhile => "encodeStartDoWhile",
-            Self::EncodeStartElse => "encodeStartElse",
-            Self::EncodeStartIf { .. } => "encodeStartIf:offset:comparison:referenceValue:",
-            Self::EncodeStartWhile { .. } => "encodeStartWhile:offset:comparison:referenceValue:",
             Self::EndEncoding => "endEncoding",
             Self::ExecuteCommandsIndirect { .. } => {
                 "executeCommandsInBuffer:indirectBuffer:indirectBufferOffset:"
             }
             Self::ExecuteCommandsInBuffer { .. } => "executeCommandsInBuffer:withRange:",
-            Self::CompressedTextureReinterpretationFlush => {
-                "insertCompressedTextureReinterpretationFlush"
-            }
             Self::MemoryBarrierWithResources { .. } => "memoryBarrierWithResources:count:",
             Self::MemoryBarrierWithScope { .. } => "memoryBarrierWithScope:",
             Self::SetBufferOffset { .. } => "setBufferOffset:atIndex:",
@@ -287,27 +242,11 @@ pub const IMAGEBLOCK_UNSET: [u64; 2] = [1, 1];
 /// `-computeCommandEncoderWithDescriptor:` (`CommandBuffer`).
 pub trait ComputeEncoder<P: Platform>: Handle {
     /// Sends one [`ComputeCmd`], and answers whether the platform recorded it ([`Encoded`], the
-    /// blit and render encoders' answer). `on` says what a raise in a command reached both under
-    /// a handler and with none (`EndEncoding`) does; the other commands are reached one way only.
-    fn encode(&self, on: OnFault, cmd: ComputeCmd<'_, P>) -> RaiseResult<Encoded>;
+    /// blit and render encoders' answer).
+    fn encode(&self, cmd: ComputeCmd<'_, P>) -> Encoded;
     /// [`ComputeCmd::UpdateFence`] of `fence`, sent as [`Self::encode`] sends it, answering
     /// whether the platform recorded it, as a render or a blit encoder's command answers
     /// ([`Encoded`]): for a caller that adds the update for itself, whose work after relies on
     /// it.
-    fn update_fence(&self, on: OnFault, fence: &P::Fence) -> RaiseResult<Encoded>;
-    /// sel: encodeEndDoWhile:offset:comparison:referenceValue: SPI
-    /// Declared on MTLComputeCommandEncoderSPI (protocol).
-    fn encode_end_do_while(
-        &self,
-        buffer: Option<&P::Buffer>,
-        offset: u64,
-        comparison: u64,
-        reference_value: u32,
-    ) -> RaiseResult<bool>;
-    /// sel: encodeEndIf SPI
-    /// Declared on MTLComputeCommandEncoderSPI (protocol).
-    fn encode_end_if(&self) -> RaiseResult<bool>;
-    /// sel: encodeEndWhile SPI
-    /// Declared on MTLComputeCommandEncoderSPI (protocol).
-    fn encode_end_while(&self) -> RaiseResult<bool>;
+    fn update_fence(&self, fence: &P::Fence) -> Encoded;
 }

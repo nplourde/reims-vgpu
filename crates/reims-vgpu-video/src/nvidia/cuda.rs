@@ -20,11 +20,19 @@ use std::marker::PhantomData;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
-use crate::nvidia::dl::Library;
+use crate::nvidia::dl::{self, Library};
 use crate::nvidia::error::Error;
 use ffi::{
     CUcontext, CUdevice, CUresult, CudaExternalMemory, CudaFunctions, CudaLuid, CudaRegistration,
 };
+
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    /// The calls answered on this thread ([`Cuda::check`]) since a test set a list here, for a
+    /// test that checks a call is not made.
+    pub(crate) static CALLS: std::cell::RefCell<Option<Vec<&'static str>>> =
+        const { std::cell::RefCell::new(None) };
+}
 
 /// libcuda, loaded and initialised once per process.
 pub(crate) struct Cuda {
@@ -50,9 +58,9 @@ impl Cuda {
 
     fn load() -> Result<Self, Error> {
         #[cfg(target_os = "linux")]
-        let library = Library::open(c"libcuda.so.1")?;
+        let library = dl::open(c"libcuda.so.1")?;
         #[cfg(windows)]
-        let library = Library::open(c"nvcuda.dll")?;
+        let library = dl::open(c"nvcuda.dll")?;
         let f = CudaFunctions::load(&library)?;
         let registration = CudaRegistration::load(&library)
             .inspect_err(|e| log::info!("{e}: zero copy into guest memory is off"))
@@ -71,7 +79,7 @@ impl Cuda {
         };
         // SAFETY: cuInit takes flags, which must be 0.
         let init = unsafe { (cuda.f.cuInit)(0) };
-        // As after the library's load (`Library::open`): what cuInit registered runs after the
+        // As after the library's load (`dl::open`): what cuInit registered runs after the
         // host's exit gate's handler.
         super::wait::arm_exit();
         cuda.check("cuInit", init)?;
@@ -89,9 +97,12 @@ impl Cuda {
     /// `Ok` for `CUDA_SUCCESS`, else the error with the driver's name and
     /// text for the code.
     pub(crate) fn check(&self, call: &'static str, result: CUresult) -> Result<(), Error> {
-        // The session-start probe's timeline of the calls (`crate::probes::timeline`).
         #[cfg(all(test, target_os = "linux"))]
-        crate::probes::timeline::stamp(call);
+        CALLS.with_borrow_mut(|calls| {
+            if let Some(calls) = calls {
+                calls.push(call);
+            }
+        });
         if result == ffi::CUDA_SUCCESS {
             return Ok(());
         }

@@ -1,26 +1,24 @@
-//! What the API needs of a platform beyond core's [`Platform`] ([`ApiPlatform`]), and the state
-//! it keeps once per platform instance, which in the product is once per process: the display
-//! thread.
+//! What the API needs of a platform beyond core's [`Platform`] ([`ApiPlatform`]), the
+//! process's display thread among it.
 //!
 //! **The display thread.** A graphics device queues its host's cursor callbacks onto one core
 //! [`SerialQueue`], made at the process's first device whose host takes them (`graphics`'
 //! `HostCursor`), so every display callback of the process runs one at a time in the order it
-//! was queued. The queue's worker exits after [`reims_vgpu_vulkan::core::rt::queue::IDLE_EXIT`] idle and
+//! was queued. The queue's worker exits after [`reims_vgpu_vulkan::core::work::queue::IDLE_EXIT`] idle and
 //! the next job starts another. The library never waits for it, and a queue's drop joins nothing.
 //!
 //! **By platform.** The rt platform's `ApiPlatform` is `platform/rt.rs`; on Linux the dma-bufs
 //! of host memory mapped from files, which a device imports, are `platform/dma_buf.rs`.
 
 use std::any::Any;
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::Arc;
 
-use reims_vgpu_vulkan::core::host::{HostPtr, HostQueue};
+use reims_vgpu_vulkan::core::host::HostPtr;
 use reims_vgpu_vulkan::core::platform::Platform;
 use reims_vgpu_vulkan::core::platform::device::GpuDevice as _;
 use reims_vgpu_vulkan::core::platform::values::{PagesAccess, TextureDesc};
-use reims_vgpu_vulkan::core::raise::OnFault;
-use reims_vgpu_vulkan::core::rt::{Executor, Job, SerialQueue};
 use reims_vgpu_vulkan::core::sync::Mutex;
+use reims_vgpu_vulkan::core::work::SerialQueue;
 use reims_vgpu_vulkan::rt_platform::RestoreFence;
 
 use crate::memory::MemoryMap;
@@ -74,10 +72,15 @@ pub struct InPlaceRefused {
     /// The kind of memory the refused buffer's bytes lie in, as
     /// [`ApiPlatform::pages_memory_kind`] names it, where the refusal comes from the descriptor
     /// and that kind alone, so it holds for a texture of the same descriptor over any buffer of
-    /// that kind at any place: the caches then ask no further import of it
-    /// (`graphics::decode::surface_cache`'s `shapes`, "In place"). `None` where it depends on
-    /// the buffer or its place, or the kind is not known.
+    /// that kind at any place, at the pitch [`Self::bytes_per_row`] names where it names one: the
+    /// caches then ask no further import of it (`graphics::decode::surface_cache`'s `shapes`,
+    /// "In place"). `None` where it depends on the buffer or its place, or the kind is not known.
     pub memory: Option<&'static str>,
+    /// The pitch the refusal holds at, in bytes, where it comes from the texture's rows too, as
+    /// one for the rows the device lays an image of the descriptor out in: a texture of the same
+    /// descriptor at another pitch may lie in place. `None` where it holds at every pitch, or
+    /// [`Self::memory`] is `None`.
+    pub bytes_per_row: Option<u64>,
 }
 
 impl InPlaceRefused {
@@ -86,7 +89,11 @@ impl InPlaceRefused {
 
     /// A refusal for `why` that depends on the buffer or its place.
     pub const fn of(why: &'static str) -> InPlaceRefused {
-        InPlaceRefused { why, memory: None }
+        InPlaceRefused {
+            why,
+            memory: None,
+            bytes_per_row: None,
+        }
     }
 }
 
@@ -106,12 +113,6 @@ pub struct ExportedPlane {
 /// What the API asks of a platform beyond core's: the process's instance, its GPU device, a
 /// texture's pixels, what it holds of the guest's RAM, a graphics device's region and its video.
 pub trait ApiPlatform: Platform {
-    /// Whether a graphics device on the platform keeps the per-shape form of the textures over
-    /// its IOSurface device caches (`graphics::decode::surface_shapes`): each a view of its
-    /// shape's image ([`ApiPlatform::shape_image`]) rather than a texture over the cache's buffer,
-    /// and every surface cached. False by default.
-    const SURFACE_SHAPES: bool = false;
-
     /// Whether the platform places a shape's image in memory of its own whose bytes are as they
     /// are ([`ApiPlatform::placed_shape_image`]): a graphics device on it asks for one where a new
     /// shape takes its first fill with its make (`graphics::decode::surface_cache`'s `shapes`,
@@ -126,25 +127,17 @@ pub trait ApiPlatform: Platform {
     /// pin.
     const PINS_IN_BLOCKS: bool = false;
 
-    /// Whether a graphics device on the platform stages its IOSurface device caches' copies
-    /// (`graphics::decode::surface_cache`, "Staged copies"): through the host's CPU and a Shared
-    /// buffer of each copy's own, with no import of a surface's pages, where an import of the
-    /// host's memory may cost each of the platform's submissions while it lives. False by default.
-    const STAGED_SURFACE_COPIES: bool = false;
-
-    /// Whether a graphics device on the platform makes views of an IOSurface's pages
-    /// (`graphics::decode::surface_pages`): where false, an IOSurface block's `SURFACE_PAGES`, and
-    /// a deferred block's pages, make no view and import nothing, however the guest's RAM is
-    /// mapped, and the surface takes a device cache whose copies move its bytes at the guest's
-    /// events. A pages block, an app's own no-copy memory, still takes its view. True by default.
-    const SURFACE_VIEWS: bool = true;
-
     /// The process's platform, made on first use.
     fn process() -> Arc<Self>;
 
+    /// The display thread, made at the first device whose host takes the cursor: another handle to
+    /// the process's one queue ([`DISPLAY_THREAD_LABEL`]).
+    fn display_thread(&self) -> SerialQueue;
+
     /// Whether `platform` is the process's own ([`ApiPlatform::process`]) rather than one a test
-    /// made: a graphics device on the process's platform holds the process's degradation counts'
-    /// rewrite (`graphics::CountsRewrite`), and one on a test's starts no thread. It answers
+    /// made: a graphics device on the process's platform has the process's degradation counts
+    /// written again as they change (`graphics`'s `start_counts_thread`), and one on a test's
+    /// starts no thread for them. It answers
     /// without making the process's platform. False by default, which only the testkit's platform
     /// keeps: `RtPlatform`, the one platform the C API builds on (`DefaultPlatform`), answers.
     fn is_process(platform: &Arc<Self>) -> bool {
@@ -161,14 +154,24 @@ pub trait ApiPlatform: Platform {
     /// ([`Self::metal_device`]): the guest's RAM (`graphics::GraphicsDevice::with_platform`), as a
     /// Mac's GPU holds what it keeps outside its own memory in the Mac's RAM. A platform whose
     /// device holds host memory for the guest past its own memory (metal2vulkan-runtime's: the
-    /// Shared pool's allocations and Private memory that spilled out of the GPU's) refuses an
-    /// allocation that would take it past them, as one for memory. Nothing by default.
+    /// Shared pool's allocations, and Private memory that spilled out of the GPU's, or all of it
+    /// where the GPU shares the host's memory) refuses an allocation that would take it past them,
+    /// as one for memory. Nothing by default.
     fn limit_host_memory(&self, bytes: Option<u64>) {
         let _ = bytes;
     }
 
+    /// The bytes of the host's memory `device` may still take for the guest before it refuses an
+    /// object for memory ([`Self::limit_host_memory`]); `None` where it has no limit. It waits for
+    /// nothing. `None` by default.
+    fn memory_room(device: &Self::Device) -> Option<u64> {
+        let _ = device;
+        None
+    }
+
     /// Copies the whole of `texture` into `dst`: `height` rows of `width * 4` bytes, each
-    /// `bytes_per_row` after the last. The caller has checked that `dst` holds them.
+    /// `bytes_per_row` after the last, for the tests. The caller has checked that `dst` holds them.
+    #[cfg(test)]
     fn read_pixels(&self, texture: &Self::Texture, dst: &mut [u8], bytes_per_row: usize);
 
     /// The layout of the dma-buf `texture`'s pixels lie in, every memory plane of it, where the
@@ -195,14 +198,14 @@ pub trait ApiPlatform: Platform {
     /// default. `None` where the platform refuses it.
     fn own_texture(&self, device: &Self::Device, desc: &TextureDesc) -> Option<Self::Texture> {
         let descriptor = self.texture_descriptor(desc);
-        crate::entry::no_catch(device.new_texture(OnFault::Die, &descriptor))
+        device.new_texture(&descriptor)
     }
 
-    /// A shape's image of `desc` on `device`, in the per-shape form
-    /// ([`ApiPlatform::SURFACE_SHAPES`]): the texture that the guest's textures over one shape of
-    /// an IOSurface plane are views of, each at its own resource index, so that no address or ID
-    /// the guest reads depends on the image. The platform's own texture by default
-    /// ([`ApiPlatform::own_texture`]). `None` where the platform refuses it.
+    /// A shape's image of `desc` on `device` (`graphics::decode::surface_shapes`): the texture that
+    /// the guest's textures over one shape of an IOSurface plane are views of, each at its own
+    /// resource index, so that no address or ID the guest reads depends on the image. The
+    /// platform's own texture by default ([`ApiPlatform::own_texture`]). `None` where the platform
+    /// refuses it.
     fn shape_image(&self, device: &Self::Device, desc: &TextureDesc) -> Option<Self::Texture> {
         self.own_texture(device, desc)
     }
@@ -264,6 +267,22 @@ pub trait ApiPlatform: Platform {
         Err(InPlaceRefused::UNBUILT)
     }
 
+    /// Why [`Self::shape_image_in_place`] would refuse an image of `desc` over a buffer over the
+    /// host's import of a surface's `length` bytes of pages, at the place and pitch given, asked
+    /// before any import: the caches then import no pages for it, and make the shape's image as
+    /// before. `None` where it would make the image, or cannot tell before the import: the caches
+    /// then import the pages and ask it for the image. `None` by default.
+    fn shape_image_refused(
+        &self,
+        device: &Self::Device,
+        length: u64,
+        desc: &TextureDesc,
+        (offset, bytes_per_row): (u64, u64),
+    ) -> Option<InPlaceRefused> {
+        let _ = (device, length, desc, offset, bytes_per_row);
+        None
+    }
+
     /// What the platform holds of the guest's RAM while a graphics device made over `map` lives:
     /// the views of the surfaces' pages made through the map hold it, and so do the deallocators
     /// of the platform's imports of the map's bytes, until the platform has run them. Nothing by
@@ -275,8 +294,8 @@ pub trait ApiPlatform: Platform {
 
     /// The source of the blocks of a graphics device on `device`: the guest's Shared pool's
     /// (`crate::pool`) and its contexts' Private blocks (`pool::PrivateBlocks`). `None` by
-    /// default, where the pool's blocks are the process's own memory (`pool::HostBlocks`) and a
-    /// Private block is a range of addresses the host picks.
+    /// default, where the pool's blocks are [`Self::host_memory_block_source`]'s and a Private
+    /// block is a range of addresses the host picks.
     fn block_source(&self, device: &Self::Device) -> Option<Arc<dyn crate::pool::BlockSource>> {
         let _ = device;
         None
@@ -287,9 +306,8 @@ pub trait ApiPlatform: Platform {
     /// (`GraphicsConfig::pool_host_memory`): memory of the process's own that the GPU imports,
     /// which the host maps into the guest as it maps the guest's RAM. `Some(Err)`, with why in
     /// words, where the platform makes such blocks but the GPU refuses the first, which the source
-    /// imports as it is made. `None` by default, where the platform makes none: the pool's blocks
-    /// are then the process's own memory where [`Self::block_source`] gives none, and the device
-    /// refuses the host's word otherwise.
+    /// imports as it is made. `None` by default, where the platform makes none, and the device
+    /// refuses the host's word.
     fn host_memory_block_source(
         &self,
         device: &Self::Device,
@@ -308,6 +326,18 @@ pub trait ApiPlatform: Platform {
         Self: Sized,
     {
         None
+    }
+
+    /// Whether an import of host memory ([`Self::view_imports`]) may write bytes of its pages back
+    /// as it found them while it is made, so that a write of the guest's meanwhile is lost: a
+    /// graphics device on such a platform answers a pages block's `SURFACE_PAGES` once its view's
+    /// import is made, not before (it offers no `IMPORT_ADDRESSES_LATER`), and a `SET_SCANOUT`
+    /// once the scanout's pages are imported (`graphics::sink`, "The import"); and it waits before
+    /// a pages block's import for the GPU work that may write the pages through an earlier one, which
+    /// the import undoes too (`graphics::decode::surface_pages`, "An import over pages imported
+    /// already"). False by default.
+    fn imports_write_pages(&self) -> bool {
+        false
     }
 
     /// Lets go of the GPU devices the platform keeps for the process, once nothing beyond its own
@@ -359,86 +389,11 @@ pub(crate) fn test_region<P: ApiPlatform>(
         .expect("a region")
 }
 
-/// This process's count of the degradation kind `code`
-/// (`reims_vgpu_vulkan::answer::degradation_counts`), which another test in it may have counted
-/// before: a test reads it before and after what it checks.
 #[cfg(test)]
-pub(crate) fn counted(code: &str) -> u64 {
-    (reims_vgpu_vulkan::answer::degradation_counts().into_iter())
-        .find(|(c, _)| c == code)
-        .map_or(0, |(_, n)| n)
-}
-
-/// The API's state for one platform instance.
-pub(crate) struct ApiState<P: Platform> {
-    /// The display thread, made at the first device whose host takes the cursor.
-    display_thread: Mutex<Option<DisplayThread>>,
-    /// The platform the state is of.
-    platform: std::marker::PhantomData<fn() -> P>,
-}
-
-/// A platform instance's state, found by the platform's identity: the platform, held weakly,
-/// and its [`ApiState`].
-type Entry = (Weak<dyn Any + Send + Sync>, Arc<dyn Any + Send + Sync>);
-
-/// Every live platform instance's state (one in the product; one per test platform).
-static STATES: OnceLock<Mutex<Vec<Entry>>> = OnceLock::new();
-
-/// The state of `platform`, made on first use. Entries of platforms that are gone are dropped
-/// here, so an address is never matched to a platform it no longer holds.
-pub(crate) fn api_state<P: Platform>(platform: &Arc<P>) -> Arc<ApiState<P>> {
-    let states = STATES.get_or_init(|| Mutex::new(Vec::new()));
-    let mut states = states.lock();
-    states.retain(|(weak, _)| weak.strong_count() > 0);
-    let me = Arc::as_ptr(platform).cast::<()>();
-    for (weak, state) in states.iter() {
-        if weak.as_ptr().cast::<()>() == me
-            && let Ok(state) = Arc::clone(state).downcast::<ApiState<P>>()
-        {
-            return state;
-        }
-    }
-    let state = Arc::new(ApiState::<P> {
-        display_thread: Mutex::new(None),
-        platform: std::marker::PhantomData,
-    });
-    let weak: Weak<dyn Any + Send + Sync> = Arc::downgrade(platform) as Weak<dyn Any + Send + Sync>;
-    states.push((weak, state.clone() as Arc<dyn Any + Send + Sync>));
-    state
-}
-
-impl<P: Platform> ApiState<P> {
-    /// The display thread, made now if this is the process's first graphics device whose host
-    /// takes the cursor.
-    pub(crate) fn display_thread(&self, platform: &P) -> Arc<dyn HostQueue> {
-        let mut slot = self.display_thread.lock();
-        let thread = slot.get_or_insert_with(|| {
-            DisplayThread(SerialQueue::new(platform.threads(), DISPLAY_THREAD_LABEL))
-        });
-        Arc::new(thread.clone())
-    }
-}
+pub(crate) use reims_vgpu_vulkan::answer::counted;
 
 /// The display thread's label: a diagnostic.
 pub const DISPLAY_THREAD_LABEL: &str = "reims-vgpu.display";
-
-/// The executor the cursor callbacks run on: one serial queue for the process. Another handle is
-/// the same queue.
-#[derive(Clone, Debug)]
-struct DisplayThread(SerialQueue);
-
-impl Executor for DisplayThread {
-    fn exec_async(&self, job: Job) {
-        self.0.exec_async(job);
-    }
-}
-
-impl HostQueue for DisplayThread {
-    /// Another handle to the same queue.
-    fn dispatch_retain(&self) -> Arc<dyn HostQueue> {
-        Arc::new(self.clone())
-    }
-}
 
 #[cfg(target_os = "linux")]
 mod dma_buf;
@@ -454,6 +409,10 @@ mod fake {
 
     use super::*;
 
+    /// The memory a fake device says it has left for the guest ([`ApiPlatform::memory_room`]):
+    /// more than any test makes.
+    pub(crate) const FAKE_MEMORY_ROOM: u64 = 7 << 30;
+
     thread_local! {
         /// Each test thread's process.
         static PLATFORM: Arc<FakePlatform> = Arc::new(FakePlatform::new());
@@ -464,6 +423,16 @@ mod fake {
             const { std::cell::RefCell::new(Vec::new()) };
         /// Whether a fake process was asked for a device on this thread.
         static DEVICE_ASKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Whether a fake process's imports may write their pages on this thread
+        /// (`fake_imports_write_pages`, in tests).
+        static IMPORTS_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Has fake processes answer on this thread, from now on, that their imports may write their
+    /// pages ([`ApiPlatform::imports_write_pages`]).
+    #[cfg(test)]
+    pub(crate) fn fake_imports_write_pages() {
+        IMPORTS_WRITE.with(|write| write.set(true));
     }
 
     /// What fake processes on this thread were told of the host memory their device may hold,
@@ -491,12 +460,57 @@ mod fake {
         held.push((Arc::downgrade(platform), imports));
     }
 
+    /// The fake processes that give blocks, each with their source (`fake_block_source`, in tests).
+    static BLOCK_SOURCES: Mutex<Vec<(std::sync::Weak<FakePlatform>, FakeSource)>> =
+        parking_lot::const_mutex(Vec::new());
+
+    /// A fake process's block source.
+    type FakeSource = Arc<dyn crate::pool::BlockSource>;
+
+    /// Has `platform` give the blocks of `source`, as metal2vulkan-runtime's gives its own
+    /// ([`ApiPlatform::block_source`]), to a graphics device made on it from now on. The entries
+    /// of processes gone are dropped here.
+    #[cfg(test)]
+    pub(crate) fn fake_block_source(
+        platform: &Arc<FakePlatform>,
+        source: Arc<dyn crate::pool::BlockSource>,
+    ) {
+        let mut held = BLOCK_SOURCES.lock();
+        held.retain(|(p, _)| p.strong_count() > 0);
+        held.push((Arc::downgrade(platform), source));
+    }
+
     /// The testkit's platform: a process per test thread, its one device (registry ID
     /// [`FAKE_REGISTRY_ID`]), and pixels that read as zero. A process a test gave view imports
-    /// (`fake_view_imports`, in tests) answers them.
+    /// (`fake_view_imports`, in tests) answers them, and one it gave a block source
+    /// (`fake_block_source`) gives its blocks; its host memory blocks are [`HostBlocks`]'.
+    ///
+    /// [`HostBlocks`]: crate::pool::HostBlocks
     impl ApiPlatform for FakePlatform {
         fn process() -> Arc<FakePlatform> {
             PLATFORM.with(Arc::clone)
+        }
+
+        /// The fake process's own.
+        fn display_thread(&self) -> SerialQueue {
+            self.serial_queue(DISPLAY_THREAD_LABEL)
+        }
+
+        fn block_source(
+            &self,
+            _device: &<Self as Platform>::Device,
+        ) -> Option<Arc<dyn crate::pool::BlockSource>> {
+            let held = BLOCK_SOURCES.lock();
+            let mine =
+                (held.iter()).find(|(p, _)| p.strong_count() > 0 && std::ptr::eq(p.as_ptr(), self));
+            mine.map(|(_, source)| Arc::clone(source))
+        }
+
+        fn host_memory_block_source(
+            &self,
+            _device: &<Self as Platform>::Device,
+        ) -> Option<Result<Arc<dyn crate::pool::BlockSource>, String>> {
+            Some(Ok(Arc::new(crate::pool::HostBlocks::new())))
         }
 
         fn view_imports(&self) -> Option<ViewImports<Self>> {
@@ -505,6 +519,11 @@ mod fake {
             let mine =
                 (held.iter()).find(|(p, _)| p.strong_count() > 0 && std::ptr::eq(p.as_ptr(), self));
             mine.map(|(_, imports)| Arc::clone(imports))
+        }
+
+        /// Whether a test said so on this thread (`fake_imports_write_pages`, in tests).
+        fn imports_write_pages(&self) -> bool {
+            IMPORTS_WRITE.with(std::cell::Cell::get)
         }
 
         fn metal_device(&self, registry_id: Option<u64>) -> Option<<Self as Platform>::Device> {
@@ -523,6 +542,12 @@ mod fake {
             HOST_MEMORY_LIMITS.with(|told| told.borrow_mut().push((bytes, asked)));
         }
 
+        /// [`FAKE_MEMORY_ROOM`].
+        fn memory_room(_device: &Self::Device) -> Option<u64> {
+            Some(FAKE_MEMORY_ROOM)
+        }
+
+        #[cfg(test)]
         fn read_pixels(
             &self,
             _texture: &<Self as Platform>::Texture,
@@ -587,7 +612,10 @@ mod fake {
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use fake::fake_exported_plane;
 #[cfg(test)]
-pub(crate) use fake::{fake_host_memory_limits, fake_view_imports};
+pub(crate) use fake::{
+    FAKE_MEMORY_ROOM, fake_block_source, fake_host_memory_limits, fake_imports_write_pages,
+    fake_view_imports,
+};
 
 #[cfg(test)]
 mod tests {
@@ -597,32 +625,18 @@ mod tests {
 
     use super::*;
 
-    /// One state per platform instance; a platform that is gone leaves no entry to match
-    #[test]
-    fn one_state_per_platform() {
-        let a = Arc::new(FakePlatform::new());
-        let b = Arc::new(FakePlatform::new());
-        let sa = api_state(&a);
-        assert!(Arc::ptr_eq(&sa, &api_state(&a)));
-        assert!(!Arc::ptr_eq(&sa, &api_state(&b)));
-        drop(b);
-        let c = Arc::new(FakePlatform::new());
-        assert!(!Arc::ptr_eq(&sa, &api_state(&c)));
-    }
-
     /// Every display gets the same thread: jobs through two handles run in one order, on the
     /// queue's worker
     #[test]
     fn one_display_thread() {
         let p = Arc::new(FakePlatform::new());
-        let s = api_state(&p);
-        let a = s.display_thread(&p);
-        let b = s.display_thread(&p).dispatch_retain();
+        let a = p.display_thread();
+        let b = p.display_thread();
         let (tx, rx) = mpsc::channel();
         for i in 0..8 {
             let tx = tx.clone();
             let q = if i % 2 == 0 { &a } else { &b };
-            q.exec_async(Box::new(move || tx.send(i).unwrap()));
+            q.exec_async(move || tx.send(i).unwrap());
         }
         let got: Vec<i32> = (0..8).map(|_| rx.recv().unwrap()).collect();
         assert_eq!(got, (0..8).collect::<Vec<_>>());

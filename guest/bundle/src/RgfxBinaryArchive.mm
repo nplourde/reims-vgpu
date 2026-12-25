@@ -425,8 +425,12 @@ RGFX_LOG_UNRECOGNIZED
 		}
 		// Of precise lifetime, so -bytes does not park the file's bytes in the caller's
 		// autorelease pool (tests/bundle_autorelease_check.py): they go at the end of the call.
+		// Mapped where it is safe to: only its headers and tables are read.
 		NS_VALID_UNTIL_END_OF_SCOPE NSData *data =
-		    directory ? nil : [NSData dataWithContentsOfURL:url];
+		    directory ? nil
+		              : [NSData dataWithContentsOfURL:url
+		                                      options:NSDataReadingMappedIfSafe
+		                                        error:nil];
 		if (!directory && data == nil) {
 			if (error)
 				*error = invalidURL();
@@ -458,10 +462,7 @@ RGFX_LOG_UNRECOGNIZED
 	return self;
 }
 
-- (id<MTLDevice>)device
-{
-	return _device;
-}
+RGFX_ANSWERS(id<MTLDevice>, device, _device)
 
 // This device's section, made where there is none.
 - (RgfxArchiveSection &)rgfxOwnSection
@@ -490,10 +491,7 @@ RGFX_LOG_UNRECOGNIZED
 	return [keys copy];
 }
 
-- (NSUInteger)options
-{
-	return _options;
-}
+RGFX_ANSWERS(NSUInteger, options, _options)
 
 - (BOOL)rgfxHolds:(const RgfxArchiveEntry &)entry
 {
@@ -571,7 +569,6 @@ RGFX_LOG_UNRECOGNIZED
 - (BOOL)addMeshRenderPipelineFunctionsWithDescriptor:(MTLMeshRenderPipelineDescriptor *)descriptor
                                                error:(__autoreleasing NSError **)error
 {
-	(void)descriptor;
 	if (error)
 		*error = archiveError(MTLBinaryArchiveErrorCompilationFailure,
 		                      @"Compiling mesh pipelines for binary archives is not supported!");
@@ -591,7 +588,9 @@ RGFX_LOG_UNRECOGNIZED
 	// The library answers a name it lacks as Metal's does (MTLLibraryErrorFunctionNotFound). The
 	// function is made as it is to be kept, not looked up in the archives the descriptor names.
 	MTLFunctionDescriptor *made = [descriptor copy];
-	made.binaryArchives = nil;
+	// MTLFunctionDescriptor names archives from macOS 12 on.
+	if ([made respondsToSelector:@selector(setBinaryArchives:)])
+		made.binaryArchives = nil;
 	NSError *err = nil;
 	id<MTLFunction> fn = [library newFunctionWithDescriptor:made error:&err];
 	if (fn == nil) {
@@ -778,7 +777,9 @@ static BOOL rgfxAnyHolds(NSArray *archives, const RgfxArchiveEntry &entry)
 // the device makes it.
 + (NSError *)rgfxMissOfMeshRenderPipeline:(MTLMeshRenderPipelineDescriptor *)descriptor
 {
-	if (descriptor.binaryArchives.count == 0 || descriptor.meshFunction == nil ||
+	// binaryArchives reached mesh descriptors in macOS 15, the class in 13: before 15 one names none.
+	if (![descriptor respondsToSelector:@selector(binaryArchives)] ||
+	    descriptor.binaryArchives.count == 0 || descriptor.meshFunction == nil ||
 	    !ours(descriptor.objectFunction) || !ours(descriptor.meshFunction) ||
 	    !ours(descriptor.fragmentFunction))
 		return nil;
@@ -829,23 +830,18 @@ static BOOL rgfxAnyHolds(NSArray *archives, const RgfxArchiveEntry &entry)
 
 // Metal's pipeline collection of the archive: none here (null, as a fresh archive of both x86 Macs
 // answers; measured).
-- (void *)pipelineCollection
-{
-	return nullptr;
-}
+RGFX_ANSWERS(void *, pipelineCollection, nullptr)
 
 // Metal walks the archives of its own backing file or pipeline collection; the archive has
 // neither, so these walk nothing.
 - (BOOL)enumerateArchivesFromBackingFile:(id)enumerator
 {
-	(void)enumerator;
 	RGFX_UNSUPPORTED("Metal's archive backing files");
 	return NO;
 }
 
 - (BOOL)enumerateArchivesFromPipelineCollection:(id)enumerator
 {
-	(void)enumerator;
 	RGFX_UNSUPPORTED("Metal's archive backing files");
 	return NO;
 }
@@ -857,7 +853,6 @@ static BOOL rgfxAnyHolds(NSArray *archives, const RgfxArchiveEntry &entry)
 // own GPU alone and keeps nothing to recompile, so every archive answers so.
 - (BOOL)recompileToArchiveWithURL:(NSURL *)url error:(__autoreleasing NSError **)error
 {
-	(void)url;
 	RGFX_UNSUPPORTED("recompiling an archive for another target");
 	if (error)
 		*error = archiveError(MTLBinaryArchiveErrorInvalidFile, @"No recompilable artifacts found");
@@ -868,28 +863,24 @@ static BOOL rgfxAnyHolds(NSArray *archives, const RgfxArchiveEntry &entry)
 // (the add…FunctionsWithDescriptor: members keep a pipeline's functions).
 - (BOOL)storeComputePipelineDescriptor:(MTLComputePipelineDescriptor *)descriptor
 {
-	(void)descriptor;
 	RGFX_UNSUPPORTED("Metal's archive pipeline collections");
 	return NO;
 }
 
 - (BOOL)storeRenderPipelineDescriptor:(MTLRenderPipelineDescriptor *)descriptor
 {
-	(void)descriptor;
 	RGFX_UNSUPPORTED("Metal's archive pipeline collections");
 	return NO;
 }
 
 - (BOOL)storeTileRenderPipelineDescriptor:(MTLTileRenderPipelineDescriptor *)descriptor
 {
-	(void)descriptor;
 	RGFX_UNSUPPORTED("Metal's archive pipeline collections");
 	return NO;
 }
 
 - (BOOL)storeMeshRenderPipelineDescriptor:(MTLMeshRenderPipelineDescriptor *)descriptor
 {
-	(void)descriptor;
 	RGFX_UNSUPPORTED("Metal's archive pipeline collections");
 	return NO;
 }

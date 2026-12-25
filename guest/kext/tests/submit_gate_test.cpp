@@ -2,22 +2,16 @@
 // strictly between QUEUE_CREATE and CONTEXT_CLOSE, and of those only OBJECT_DESTROY (a queue's)
 // must be routed through the queue-destroy path rather than posted to the device raw.
 #include "RgfxSubmitGate.hpp"
+#include "check.hpp"
 
 #include <cstdio>
-#include <cstdlib>
+#include <fstream>
+#include <sstream>
+#include <string>
 
-namespace {
-int checks = 0;
-
-void check(bool ok, const char *what)
-{
-	checks++;
-	if (!ok) {
-		std::fprintf(stderr, "submit_gate_test: FAILED: %s\n", what);
-		std::exit(1);
-	}
-}
-} // namespace
+#ifndef RGFX_KEXT_SRC
+#error "RGFX_KEXT_SRC, the kext's src directory, comes from the Makefile"
+#endif
 
 int main()
 {
@@ -25,7 +19,6 @@ int main()
 	// block messages above it are the kext's; neither end is accepted through submit.
 	check(!rgfxSubmitAdmitted(RGFX_CMD_QUEUE_CREATE), "QUEUE_CREATE is not a submit message");
 	check(!rgfxSubmitAdmitted(RGFX_CMD_CONTEXT_CLOSE), "CONTEXT_CLOSE is the kext's");
-	check(!rgfxSubmitAdmitted(RGFX_CMD_RESOURCE_ID_CHUNK), "RESOURCE_ID_CHUNK is the kext's");
 	check(!rgfxSubmitAdmitted(RGFX_CMD_RESOURCE_ID_SMALL_CHUNK),
 	      "RESOURCE_ID_SMALL_CHUNK is the kext's");
 	check(!rgfxSubmitAdmitted(RGFX_CMD_BLOCK_RELEASE), "BLOCK_RELEASE is the kext's");
@@ -117,8 +110,8 @@ int main()
 	    RGFX_CMD_FENCE_CREATE, RGFX_CMD_LIBRARY_FROM_REGION, RGFX_CMD_LIBRARY_LOOKUP,
 	    RGFX_CMD_MANAGED_TEXTURE_CREATE, RGFX_CMD_TEXTURE_VIEW, RGFX_CMD_LINEAR_TEXTURE_FROM_BUFFER,
 	    RGFX_CMD_BUFFER_OVER_SURFACE_PAGES, RGFX_CMD_VIDEO_SESSION_CREATE,
-	    RGFX_CMD_BUFFER_OVER_PAGES, RGFX_CMD_ICB_CREATE, RGFX_CMD_BUFFER_MANAGED_AT_OFFSET,
-	    RGFX_CMD_HEAP_OVER_PAGES, RGFX_CMD_MANAGED_BUFFER_CREATE,
+	    RGFX_CMD_BUFFER_OVER_PAGES, RGFX_CMD_ICB_CREATE,
+	    RGFX_CMD_MANAGED_BUFFER_CREATE,
 	    RGFX_CMD_MESH_RENDER_PIPELINE_CREATE, RGFX_CMD_RATE_MAP_CREATE,
 	    RGFX_CMD_FUNCTION_HANDLE_CREATE, RGFX_CMD_FUNCTION_TABLE_CREATE,
 	    RGFX_CMD_DYNAMIC_LIBRARY_CREATE, RGFX_CMD_HEAP_OVER_POOL, RGFX_CMD_SHARED_TEXTURE_CREATE,
@@ -128,7 +121,8 @@ int main()
 	    RGFX_CMD_HEAP_TEXTURE_SIZE_AND_ALIGN, RGFX_CMD_ARGUMENT_LAYOUT,
 	    RGFX_CMD_SHARED_EVENT_SET_VALUE, RGFX_CMD_ICB_WRITE, RGFX_CMD_TEXTURE_DID_MODIFY_DATA,
 	    RGFX_CMD_RATE_MAP_RESET, RGFX_CMD_RATE_MAP_QUERY, RGFX_CMD_FUNCTION_TABLE_SET,
-	    RGFX_CMD_ICB_SLOTS_IN_PAGES, RGFX_CMD_BUFFER_ESCAPED,
+	    RGFX_CMD_ICB_SLOTS_IN_PAGES, RGFX_CMD_BUFFER_ESCAPED, RGFX_CMD_MANAGED_TEXTURE_PLACE,
+	    RGFX_CMD_PIPELINE_AWAIT,
 	};
 	for (uint32_t t : makes)
 		check(rgfxSubmitAdmitted(t) && rgfxSubmitMakes(t), "a create makes an object");
@@ -141,8 +135,8 @@ int main()
 			listed |= t == type;
 		for (uint32_t t : makesNone)
 			listed |= t == type;
-		if (type <= RGFX_CMD_BUFFER_OVER_PAGES || type == RGFX_CMD_BUFFER_MANAGED_AT_OFFSET ||
-		    type == RGFX_CMD_HEAP_OVER_PAGES || type == RGFX_CMD_MANAGED_BUFFER_CREATE ||
+		if (type <= RGFX_CMD_BUFFER_OVER_PAGES ||
+		    type == RGFX_CMD_MANAGED_BUFFER_CREATE ||
 		    type == RGFX_CMD_MESH_RENDER_PIPELINE_CREATE || type == RGFX_CMD_TEXTURE_DID_MODIFY_DATA ||
 		    (type >= RGFX_CMD_RATE_MAP_CREATE && type <= RGFX_CMD_HEAP_OVER_POOL))
 			check(listed, "every wire type of the accepted range is placed");
@@ -160,13 +154,70 @@ int main()
 	      "a Private take and give are the kext's");
 
 	// The pipeline creates, which the device answers with a PIPELINE_REFLECTION and a client may
-	// post deferred: the render, mesh render and compute pipelines', and no other type.
+	// post deferred or shared: the render, mesh render and compute pipelines', and no other type.
 	for (uint32_t type = RGFX_CMD_QUEUE_CREATE + 1; type < RGFX_CMD_CONTEXT_CLOSE; type++)
 		check(rgfxSubmitIsPipelineCreate(type) == (type == RGFX_CMD_RENDER_PIPELINE_CREATE ||
 		                                           type == RGFX_CMD_MESH_RENDER_PIPELINE_CREATE ||
 		                                           type == RGFX_CMD_COMPUTE_PIPELINE_CREATE),
 		      "the render, mesh render and compute pipeline creates are the pipeline creates");
 	check(rgfxSubmitAdmitted(RGFX_CMD_MESH_RENDER_PIPELINE_CREATE), "a mesh pipeline create is accepted");
+
+	// What goes deferred, and the event that answers it: a pipeline create, or a pipeline's await,
+	// which goes no other way, as its answer may be a compile away and a waiter is the guest's.
+	for (uint32_t type = RGFX_CMD_QUEUE_CREATE + 1; type < RGFX_CMD_CONTEXT_CLOSE; type++) {
+		const uint32_t reply = rgfxSubmitIsPipelineCreate(type) ? RGFX_EVT_PIPELINE_REFLECTION
+		                       : type == RGFX_CMD_PIPELINE_AWAIT ? RGFX_EVT_COMPLETE
+		                                                         : 0;
+		check(rgfxSubmitDeferredReply(type) == reply, "a create's reflection, an await's COMPLETE");
+		check(rgfxSubmitOnlyDeferred(type) == (type == RGFX_CMD_PIPELINE_AWAIT),
+		      "an await alone is never waited for in the submit");
+	}
+	// The wait for any answer has no struct out, and reaches the wait without one; the answers'
+	// own ask needs one, and a closed context is told from a refusal.
+	for (bool structOut : {false, true}) {
+		check(rgfxTakeAskOf(true, kRgfxTakeAnyAnswer, structOut) == kRgfxTakeWaitsForAny,
+		      "the ask for any answer waits, with a struct out or none");
+		for (uint64_t waitFor : {uint64_t{0}, uint64_t{41}, uint64_t{kRgfxTakeAnyAnswer}})
+			check(rgfxTakeAskOf(false, waitFor, structOut) == kRgfxTakeClosed,
+			      "a closed context's ask is told so");
+	}
+	check(rgfxTakeAskOf(true, 0, true) == kRgfxTakeAnswers &&
+	          rgfxTakeAskOf(true, 41, true) == kRgfxTakeAnswers,
+	      "the kept answers go to a struct out");
+	check(rgfxTakeAskOf(true, 0, false) == kRgfxTakeRefused &&
+	          rgfxTakeAskOf(true, 41, false) == kRgfxTakeRefused,
+	      "and to nothing else");
+	// The kext's method decides by it alone: a test of the struct out of its own, as the method had
+	// before there was an ask for any answer, would refuse that ask.
+	{
+		std::ifstream in(std::string(RGFX_KEXT_SRC) + "/RgfxAcceleratorUserClientContexts.cpp");
+		std::stringstream text;
+		text << in.rdbuf();
+		const std::string source = text.str();
+		const size_t at = source.find("IOReturn RgfxAcceleratorUserClient::takeAnswersMethod(");
+		check(at != std::string::npos, "the kext has the method");
+		const std::string method = source.substr(at, source.find("\n}\n", at) - at);
+		const size_t ask = method.find(
+		    "switch (rgfxTakeAskOf(open, a->scalarInput[0], a->structureOutput != nullptr)) {");
+		check(ask != std::string::npos, "it asks rgfxTakeAskOf");
+		const std::string before = method.substr(0, ask);
+		check(before.find("structureOutput") == std::string::npos &&
+		          before.find("!open") == std::string::npos,
+		      "and looks at neither the struct out nor the context before");
+		const size_t any = method.find("case kRgfxTakeWaitsForAny:", ask);
+		const size_t next = method.find("case ", any + 1);
+		check(any != std::string::npos &&
+		          method.substr(any, next - any).find(
+		              "return owner->takeDeferred(ctx, kRgfxTakeAnyAnswer,") != std::string::npos,
+		      "the ask for any answer reaches the wait");
+	}
+	// The kext's word: the await only where the device offers it.
+	check(rgfxAwaitKextWord(kRgfxKextFeaturePagesBlock, RGFX_FEATURE_EXT_PIPELINE_AWAIT) ==
+	          (kRgfxKextFeaturePagesBlock | kRgfxKextFeaturePipelineAwait),
+	      "offered: the bit");
+	check(rgfxAwaitKextWord(kRgfxKextFeaturePagesBlock | kRgfxKextFeaturePipelineAwait,
+	                        ~RGFX_FEATURE_EXT_PIPELINE_AWAIT) == kRgfxKextFeaturePagesBlock,
+	      "not offered, as by a host built before it: no bit");
 
 	// A destroy follows a create only where it was posted and made something, and either its wait
 	// ended unanswered (its thread aborted) or its context closed since the submit's check.

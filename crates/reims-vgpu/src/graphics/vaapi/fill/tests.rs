@@ -1,6 +1,10 @@
 use reims_vgpu_video::vaapi::TargetFormat;
+use reims_vgpu_vulkan::core::platform::command::CommandQueue as _;
+use reims_vgpu_vulkan::core::platform::device::GpuDevice as _;
+use reims_vgpu_vulkan::core::platform::types::CommandBufferStatus;
 use reims_vgpu_vulkan::core::testkit::FakePlatform;
 
+use super::super::super::video_pass::ARGUMENTS_APART;
 use super::*;
 
 /// A frame's shape: NV12 or P010, coded at `coded`.
@@ -83,6 +87,7 @@ fn a_frames_planes_fill_the_input_as_the_upload_does() {
             coded_rows,
             pitch_words,
             tiling,
+            sample: 1,
         },
     };
     let linear = (128, TILING_LINEAR);
@@ -114,9 +119,10 @@ fn a_frames_planes_fill_the_input_as_the_upload_does() {
             f.plane.row_bytes,
             f.plane.unit,
             f.plane.coded_words,
-            f.plane.pitch_words
+            f.plane.pitch_words,
+            f.plane.sample
         )),
-        [(660, 2, 168, 192), (660, 4, 168, 192)]
+        [(660, 2, 168, 192, 2), (660, 4, 168, 192, 2)]
     );
     assert_eq!(fills.map(|f| f.at), [0, 768 * 208]);
 }
@@ -238,7 +244,7 @@ fn a_frame_the_input_or_its_planes_cannot_hold_is_declined() {
     }
 }
 
-/// A plane's arguments are `shaders.metal`'s `VideoFillPlane`, nine 32-bit words in its order,
+/// A plane's arguments are `shaders.metal`'s `VideoFillPlane`, ten 32-bit words in its order,
 /// and its dispatch a threadgroup of 64 threads a 64 words of a row, a row of threadgroups each
 /// coded row.
 #[test]
@@ -253,12 +259,13 @@ fn a_planes_arguments_are_the_kernels_and_its_grid_covers_its_words() {
         coded_rows: 7,
         pitch_words: 8,
         tiling: 9,
+        sample: 10,
     };
-    let bytes = plane.bytes();
+    let bytes = plane.as_bytes();
     let words: Vec<u32> = (bytes.as_chunks::<4>().0.iter())
         .map(|w| u32::from_le_bytes(*w))
         .collect();
-    assert_eq!(words, [1, 2, 3, 4, 5, 130, 7, 8, 9]);
+    assert_eq!(words, [1, 2, 3, 4, 5, 130, 7, 8, 9, 10]);
     assert_eq!(plane.threadgroups(), MtlSize::new(3, 7, 1));
 }
 
@@ -285,14 +292,13 @@ fn a_command_of_the_pass_the_platform_refuses_declines_the_frame() {
     const DISPATCH: &str = "dispatchThreadgroups:threadsPerThreadgroup:";
     let platform = FakePlatform::new();
     let device = platform.device();
-    let pipeline = Pipeline::<FakePlatform>::new(&device);
+    let pipeline = Pipeline::<FakePlatform>::of(&device, FILL_KERNEL);
     let pipeline = pipeline
         .get()
         .expect("the fake makes the kernel's pipeline");
     let buffer = |length| {
-        (device.new_buffer_of_length(OnFault::Return, length, 0))
-            .ok()
-            .flatten()
+        device
+            .new_buffer_of_length(length, 0)
             .expect("the fake makes buffers")
     };
     let (arguments, input, source_buffer) = (
@@ -310,16 +316,12 @@ fn a_command_of_the_pass_the_platform_refuses_declines_the_frame() {
         pipeline: &pipeline,
         arguments: &arguments,
         destinations: [&input, &input],
-        sources: [&source_buffer, &source_buffer],
+        read: Read::Buffers([&source_buffer, &source_buffer]),
     };
     let queue = device.new_command_queue().expect("the fake makes queues");
-    let cb = || {
-        (queue.command_buffer(OnFault::Return))
-            .expect("no raise")
-            .expect("a command buffer")
-    };
+    let cb = || queue.command_buffer().expect("a command buffer");
     platform.script().push(DISPATCH, Step::Nil);
-    let refused = encode_planes::<FakePlatform>(&cb(), &planes, &fills);
+    let refused = encode_planes::<FakePlatform>(&cb(), &planes, &Pass::Planes(fills));
     assert_eq!(
         refused.as_deref(),
         Some("a plane's dispatch: refused by the platform")
@@ -331,7 +333,10 @@ fn a_command_of_the_pass_the_platform_refuses_declines_the_frame() {
     );
     assert_eq!(platform.call_log().count("commit"), 0, "nothing submitted");
 
-    assert_eq!(encode_planes::<FakePlatform>(&cb(), &planes, &fills), None);
+    assert_eq!(
+        encode_planes::<FakePlatform>(&cb(), &planes, &Pass::Planes(fills)),
+        None
+    );
     assert_eq!(
         platform.call_log().count(DISPATCH),
         3,
@@ -357,20 +362,12 @@ fn on_rt_the_kernel_writes_a_frame_as_the_upload_writes_it() {
 
     const UNTOUCHED: u8 = 0xa5;
     let platform = crate::rt_test_end::platform();
-    crate::entry::run(|_| {
+    crate::entry::run(|| {
         let device = platform.system_default_device().expect("an rt device");
-        let pipeline = Pipeline::<RtPlatform> {
-            device: device.clone_ref(),
-            kernel: FILL_KERNEL,
-            made: OnceLock::new(),
-        };
+        let pipeline = Pipeline::<RtPlatform>::of(&device, FILL_KERNEL);
         let pipeline = pipeline.get().expect("the kernel's pipeline");
         let queue = device.new_command_queue().expect("a queue");
-        let shared = |length: u64| {
-            (device.new_buffer_of_length(OnFault::Return, length, 0))
-                .expect("no raise")
-                .expect("a buffer")
-        };
+        let shared = |length: u64| device.new_buffer_of_length(length, 0).expect("a buffer");
         let arguments = shared(2 * ARGUMENTS_APART);
         let cases = [
             (TargetFormat::Nv12, (330, 202), (336, 208), 32, 512),
@@ -427,22 +424,20 @@ fn on_rt_the_kernel_writes_a_frame_as_the_upload_writes_it() {
                     input_length as usize,
                 );
             }
-            let cb = (queue.command_buffer(OnFault::Return))
-                .expect("no raise")
-                .expect("a command buffer");
+            let cb = queue.command_buffer().expect("a command buffer");
             let planes = Planes::<RtPlatform> {
                 pipeline: &pipeline,
                 arguments: &arguments,
                 destinations: [&input, &input],
-                sources: [&source_buffer, &source_buffer],
+                read: Read::Buffers([&source_buffer, &source_buffer]),
             };
             assert_eq!(
-                encode_planes::<RtPlatform>(&cb, &planes, &fills),
+                encode_planes::<RtPlatform>(&cb, &planes, &Pass::Planes(fills)),
                 None,
                 "{what}"
             );
-            cb.commit(OnFault::Return).expect("the commit");
-            cb.wait_until_completed(OnFault::Return).expect("the wait");
+            cb.commit().expect("the commit");
+            cb.wait_until_completed();
             assert_eq!(cb.status(), CommandBufferStatus::COMPLETED, "{what}");
             // SAFETY: the input's host bytes, which the GPU wrote and the wait saw done.
             let written = unsafe {
@@ -488,20 +483,12 @@ fn on_rt_a_row_with_no_margin_keeps_the_bytes_past_it_in_its_last_word() {
     use reims_vgpu_vulkan::RtPlatform;
 
     let platform = crate::rt_test_end::platform();
-    crate::entry::run(|_| {
+    crate::entry::run(|| {
         let device = platform.system_default_device().expect("an rt device");
-        let pipeline = Pipeline::<RtPlatform> {
-            device: device.clone_ref(),
-            kernel: FILL_KERNEL,
-            made: OnceLock::new(),
-        };
+        let pipeline = Pipeline::<RtPlatform>::of(&device, FILL_KERNEL);
         let pipeline = pipeline.get().expect("the kernel's pipeline");
         let queue = device.new_command_queue().expect("a queue");
-        let shared = |length: u64| {
-            (device.new_buffer_of_length(OnFault::Return, length, 0))
-                .expect("no raise")
-                .expect("a buffer")
-        };
+        let shared = |length: u64| device.new_buffer_of_length(length, 0).expect("a buffer");
         let arguments = shared(2 * ARGUMENTS_APART);
         // (the luma's and the chroma's row bytes, the output's pitch, the luma's rows, the source
         // planes' first byte).
@@ -528,6 +515,7 @@ fn on_rt_a_row_with_no_margin_keeps_the_bytes_past_it_in_its_last_word() {
                 coded_rows: rows,
                 pitch_words: pitch / 4,
                 tiling: TILING_LINEAR,
+                sample: 1,
             };
             let source_chroma = u64::from(source_pitch * rows).next_multiple_of(BINDING_ALIGNMENT);
             let source_length = source_chroma + u64::from(source_pitch * chroma_rows) + 64;
@@ -564,22 +552,20 @@ fn on_rt_a_row_with_no_margin_keeps_the_bytes_past_it_in_its_last_word() {
                     before.len(),
                 );
             }
-            let cb = (queue.command_buffer(OnFault::Return))
-                .expect("no raise")
-                .expect("a command buffer");
+            let cb = queue.command_buffer().expect("a command buffer");
             let planes = Planes::<RtPlatform> {
                 pipeline: &pipeline,
                 arguments: &arguments,
                 destinations: [&output, &output],
-                sources: [&source, &source],
+                read: Read::Buffers([&source, &source]),
             };
             assert_eq!(
-                encode_planes::<RtPlatform>(&cb, &planes, &fills),
+                encode_planes::<RtPlatform>(&cb, &planes, &Pass::Planes(fills)),
                 None,
                 "{what}"
             );
-            cb.commit(OnFault::Return).expect("the commit");
-            cb.wait_until_completed(OnFault::Return).expect("the wait");
+            cb.commit().expect("the commit");
+            cb.wait_until_completed();
             assert_eq!(cb.status(), CommandBufferStatus::COMPLETED, "{what}");
             // SAFETY: the output's host bytes, which the GPU wrote and the wait saw done.
             let written = unsafe {
@@ -656,7 +642,7 @@ fn a_422_frames_repack_reads_both_planes_into_the_y210_input() {
             "{layout:?}"
         );
         assert_eq!(repack.args.threadgroups(), MtlSize::new(6, 208, 1));
-        let bytes = repack.args.bytes();
+        let bytes = repack.args.as_bytes();
         assert_eq!(&bytes[16..20], &330u32.to_le_bytes());
         assert_eq!(&bytes[36..40], &tiling.to_le_bytes());
     }
@@ -736,16 +722,12 @@ fn on_rt_the_repack_writes_a_422_frame_into_a_y210_input() {
 
     const UNTOUCHED: u8 = 0xa5;
     let platform = crate::rt_test_end::platform();
-    crate::entry::run(|_| {
+    crate::entry::run(|| {
         let device = platform.system_default_device().expect("an rt device");
         let pipeline = Pipeline::<RtPlatform>::of(&device, REPACK_KERNEL);
         let pipeline = pipeline.get().expect("the repack's pipeline");
         let queue = device.new_command_queue().expect("a queue");
-        let shared = |length: u64| {
-            (device.new_buffer_of_length(OnFault::Return, length, 0))
-                .expect("no raise")
-                .expect("a buffer")
-        };
+        let shared = |length: u64| device.new_buffer_of_length(length, 0).expect("a buffer");
         let arguments = shared(2 * ARGUMENTS_APART);
         // (the frame's size, the input's coded size, the luma plane's first byte, the planes'
         // pitch).
@@ -795,22 +777,20 @@ fn on_rt_the_repack_writes_a_422_frame_into_a_y210_input() {
                     layout.length as usize,
                 );
             }
-            let cb = (queue.command_buffer(OnFault::Return))
-                .expect("no raise")
-                .expect("a command buffer");
+            let cb = queue.command_buffer().expect("a command buffer");
             let planes = Planes::<RtPlatform> {
                 pipeline: &pipeline,
                 arguments: &arguments,
                 destinations: [&input, &input],
-                sources: [&source_buffer, &source_buffer],
+                read: Read::Buffers([&source_buffer, &source_buffer]),
             };
             assert_eq!(
-                encode_repack::<RtPlatform>(&cb, &planes, &repack),
+                encode_planes::<RtPlatform>(&cb, &planes, &Pass::Repack(repack)),
                 None,
                 "{what}"
             );
-            cb.commit(OnFault::Return).expect("the commit");
-            cb.wait_until_completed(OnFault::Return).expect("the wait");
+            cb.commit().expect("the commit");
+            cb.wait_until_completed();
             assert_eq!(cb.status(), CommandBufferStatus::COMPLETED, "{what}");
             // SAFETY: the input's host bytes, which the GPU wrote and the wait saw done.
             let written = unsafe {
@@ -855,9 +835,8 @@ fn the_repacks_pass_binds_both_planes_and_a_refusal_declines_the_frame() {
         .get()
         .expect("the fake makes the repack's pipeline");
     let buffer = |length| {
-        (device.new_buffer_of_length(OnFault::Return, length, 0))
-            .ok()
-            .flatten()
+        device
+            .new_buffer_of_length(length, 0)
             .expect("the fake makes buffers")
     };
     let (arguments, input, source_buffer) = (
@@ -877,21 +856,20 @@ fn the_repacks_pass_binds_both_planes_and_a_refusal_declines_the_frame() {
         pipeline: &pipeline,
         arguments: &arguments,
         destinations: [&input, &input],
-        sources: [&source_buffer, &source_buffer],
+        read: Read::Buffers([&source_buffer, &source_buffer]),
     };
     let queue = device.new_command_queue().expect("the fake makes queues");
-    let cb = || {
-        (queue.command_buffer(OnFault::Return))
-            .expect("no raise")
-            .expect("a command buffer")
-    };
+    let cb = || queue.command_buffer().expect("a command buffer");
     platform.script().push(DISPATCH, Step::Nil);
     assert_eq!(
-        encode_repack::<FakePlatform>(&cb(), &planes, &repack).as_deref(),
+        encode_planes::<FakePlatform>(&cb(), &planes, &Pass::Repack(repack)).as_deref(),
         Some("its dispatch: refused by the platform")
     );
     assert_eq!(platform.call_log().count("commit"), 0, "nothing submitted");
-    assert_eq!(encode_repack::<FakePlatform>(&cb(), &planes, &repack), None);
+    assert_eq!(
+        encode_planes::<FakePlatform>(&cb(), &planes, &Pass::Repack(repack)),
+        None
+    );
     assert_eq!(
         platform.call_log().count(DISPATCH),
         2,
@@ -914,7 +892,7 @@ fn on_rt_the_texture_kernels_write_a_frame_as_the_buffer_kernels_write_it() {
 
     const UNTOUCHED: u8 = 0xa5;
     let platform = crate::rt_test_end::platform();
-    crate::entry::run(|_| {
+    crate::entry::run(|| {
         let device = platform.system_default_device().expect("an rt device");
         let pipeline = |kernel| {
             (Pipeline::<RtPlatform>::of(&device, kernel).get()).expect("the kernel's pipeline")
@@ -927,19 +905,13 @@ fn on_rt_the_texture_kernels_write_a_frame_as_the_buffer_kernels_write_it() {
         ]
         .map(pipeline);
         let queue = device.new_command_queue().expect("a queue");
-        let shared = |length: u64| {
-            (device.new_buffer_of_length(OnFault::Return, length, 0))
-                .expect("no raise")
-                .expect("a buffer")
-        };
+        let shared = |length: u64| device.new_buffer_of_length(length, 0).expect("a buffer");
         let arguments = shared(2 * ARGUMENTS_APART);
         let run = |what: &str, encode: &dyn Fn(&<RtPlatform as Platform>::CommandBuffer)| {
-            let cb = (queue.command_buffer(OnFault::Return))
-                .expect("no raise")
-                .expect("a command buffer");
+            let cb = queue.command_buffer().expect("a command buffer");
             encode(&cb);
-            cb.commit(OnFault::Return).expect("the commit");
-            cb.wait_until_completed(OnFault::Return).expect("the wait");
+            cb.commit().expect("the commit");
+            cb.wait_until_completed();
             assert_eq!(cb.status(), CommandBufferStatus::COMPLETED, "{what}");
         };
         // An input of `length` bytes, each UNTOUCHED.
@@ -975,28 +947,23 @@ fn on_rt_the_texture_kernels_write_a_frame_as_the_buffer_kernels_write_it() {
                 resource_options: Some(0x20),
                 ..TextureDesc::default()
             });
-            let image = (device.new_texture(OnFault::Return, &made))
-                .expect("no raise")
-                .expect("an image");
+            let image = device.new_texture(&made).expect("an image");
             run("the image's copy", &|cb| {
-                let blit = cb.blit_encoder(OnFault::Return).unwrap().unwrap();
+                let blit = cb.blit_encoder().unwrap();
                 let copy = BlitCmd::CopyBufferToTexture {
-                    source_buffer: source,
+                    source_buffer: Some(source),
                     source_offset: from,
                     source_bytes_per_row: texels * texel,
                     source_bytes_per_image: texels * texel * rows,
                     source_size: MtlSize::new(texels, rows, 1),
-                    destination_texture: &image,
+                    destination_texture: Some(&image),
                     destination_slice: 0,
                     destination_level: 0,
                     destination_origin: MtlOrigin::default(),
+                    options: None,
                 };
-                assert!(blit.encode(OnFault::Return, copy).unwrap().recorded());
-                assert!(
-                    blit.encode(OnFault::Return, BlitCmd::EndEncoding)
-                        .unwrap()
-                        .recorded()
-                );
+                assert!(blit.encode(copy).recorded());
+                assert!(blit.encode(BlitCmd::EndEncoding).recorded());
             });
             image
         };
@@ -1075,57 +1042,48 @@ fn on_rt_the_texture_kernels_write_a_frame_as_the_buffer_kernels_write_it() {
             if y210 {
                 let laid = repack_fill(sources, (width, height), shape, layout).expect(&what);
                 let from = repack_fill(from_images, (width, height), shape, layout).expect(&what);
-                images_hold::<RtPlatform>(
-                    images.each_ref().map(|i| i),
-                    &Pass::Repack(from),
-                    sample,
-                )
-                .expect(&what);
+                let (laid, from) = (Pass::Repack(laid), Pass::Repack(from));
+                images_hold::<RtPlatform>(images.each_ref(), &from).expect(&what);
                 let planes = Planes::<RtPlatform> {
                     pipeline: &repack,
                     arguments: &arguments,
                     destinations: [&by_buffers, &by_buffers],
-                    sources: [&source_buffer, &source_buffer],
+                    read: Read::Buffers([&source_buffer, &source_buffer]),
                 };
                 run(&what, &|cb| {
-                    assert_eq!(encode_repack::<RtPlatform>(cb, &planes, &laid), None)
+                    assert_eq!(encode_planes::<RtPlatform>(cb, &planes, &laid), None)
                 });
-                let planes = ImagePlanes::<RtPlatform> {
+                let planes = Planes::<RtPlatform> {
                     pipeline: &repack_texture,
                     arguments: &arguments,
-                    destination: &by_images,
-                    images: views,
+                    destinations: [&by_images, &by_images],
+                    read: Read::Images(views),
                 };
                 run(&what, &|cb| {
-                    assert_eq!(encode_image_repack::<RtPlatform>(cb, &planes, &from), None)
+                    assert_eq!(encode_planes::<RtPlatform>(cb, &planes, &from), None)
                 });
             } else {
                 let fills = plane_fills(sources, (width, height), shape, layout).expect(&what);
                 let from = plane_fills(from_images, (width, height), shape, layout).expect(&what);
-                images_hold::<RtPlatform>(
-                    images.each_ref().map(|i| i),
-                    &Pass::Planes(from),
-                    sample,
-                )
-                .expect(&what);
+                let (fills, from) = (Pass::Planes(fills), Pass::Planes(from));
+                images_hold::<RtPlatform>(images.each_ref(), &from).expect(&what);
                 let planes = Planes::<RtPlatform> {
                     pipeline: &fill,
                     arguments: &arguments,
                     destinations: [&by_buffers, &by_buffers],
-                    sources: [&source_buffer, &source_buffer],
+                    read: Read::Buffers([&source_buffer, &source_buffer]),
                 };
                 run(&what, &|cb| {
                     assert_eq!(encode_planes::<RtPlatform>(cb, &planes, &fills), None)
                 });
-                let planes = ImagePlanes::<RtPlatform> {
+                let planes = Planes::<RtPlatform> {
                     pipeline: &fill_texture,
                     arguments: &arguments,
-                    destination: &by_images,
-                    images: views,
+                    destinations: [&by_images, &by_images],
+                    read: Read::Images(views),
                 };
-                let from = from.map(|f| (f.at, FillTexture::of(&f.plane, sample as u32)));
                 run(&what, &|cb| {
-                    assert_eq!(encode_image_planes::<RtPlatform>(cb, &planes, &from), None)
+                    assert_eq!(encode_planes::<RtPlatform>(cb, &planes, &from), None)
                 });
             }
             let (want, written) = (bytes_of(&by_buffers), bytes_of(&by_images));
@@ -1156,10 +1114,7 @@ fn a_frame_whose_images_hold_other_texels_than_its_input_is_declined() {
             height: 48,
             ..Default::default()
         });
-        p.device()
-            .new_texture(OnFault::Return, &d)
-            .unwrap()
-            .unwrap()
+        p.device().new_texture(&d).unwrap()
     };
     let (r8, rg8, r16, rg16) = (made(10), made(30), made(20), made(60));
     let nv12 = shape(TargetFormat::Nv12, (64, 48));
@@ -1167,13 +1122,7 @@ fn a_frame_whose_images_hold_other_texels_than_its_input_is_declined() {
     let fills = |shape: TargetShape, images: [&<FakePlatform as Platform>::Texture; 2]| {
         let sources = images.map(|i| Source::image::<FakePlatform>(i).unwrap());
         let fills = plane_fills(sources, (64, 48), shape, InputLayout::linear(shape));
-        fills.map(|fills| {
-            images_hold::<FakePlatform>(
-                images,
-                &Pass::Planes(fills),
-                shape.format.bytes_per_sample(),
-            )
-        })
+        fills.map(|fills| images_hold::<FakePlatform>(images, &Pass::Planes(fills)))
     };
     assert_eq!(fills(nv12, [&r8, &rg8]), Ok(Ok(())));
     assert_eq!(fills(p010, [&r16, &rg16]), Ok(Ok(())));

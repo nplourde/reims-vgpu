@@ -3,27 +3,30 @@
 //! come from — bytes the restore made, an IPSW member, an image's plaintext, or a boot object
 //! stitched to its ticket (docs/design.md, "Writing the containers").
 
+use std::cell::RefCell;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, ensure};
-use reims_apfs::write::{self as apfs_write, VolumeDef, copy, fsbuild, sealed, volume};
+use reims_apfs::canon::SourceRun;
+use reims_apfs::write::tree::Run;
+use reims_apfs::write::{self as apfs_write, Kept, VolumeDef, fsbuild, sealed, volume};
 use uuid::Uuid;
 
-use crate::aea::KeyService;
+use crate::aea::AppleKeyService;
 use crate::gpt::Partition;
 use crate::image;
 use crate::img4;
 use crate::ipsw::Ipsw;
 use crate::pipeline::{Event, cancelled};
-use crate::plan::{self, Content, Data, Node, Role};
+use crate::plan::{self, Content, Data, Node};
 
 /// Where the writer reads what it writes.
 pub struct Sources<'a> {
     pub ipsw: &'a Ipsw,
-    pub keys: &'a dyn KeyService,
+    pub keys: &'a AppleKeyService,
     /// The system volume's root hash, once it is sealed: the boot directories' root hash
     /// objects are made from it.
     pub root_hash: Option<img4::RootHash>,
@@ -61,7 +64,7 @@ impl Bytes {
 struct Runs {
     src: image::Source,
     block: u64,
-    runs: Vec<copy::SourceRun>,
+    runs: Vec<SourceRun>,
     at: usize,
     within: u64,
 }
@@ -97,6 +100,7 @@ fn system_volume<'a>(
     mtree: &str,
     root_hash: &str,
     src: &mut Sources,
+    events: &mut dyn FnMut(Event),
 ) -> Result<(VolumeDef<'a>, Vec<Bytes>)> {
     let t = crate::mtree::root_time(&src.ipsw.read(mtree)?)
         .with_context(|| format!("read the seal's time from {mtree}"))?;
@@ -111,7 +115,15 @@ fn system_volume<'a>(
     );
     let sys = c.system_volume()?;
     let cancel = src.cancel;
-    let set = reims_apfs::canon::sealed_set_until(&sys, t, &|| cancel.load(Ordering::SeqCst));
+    let what = "Sealing the system volume";
+    events(Event::Step(what.to_owned()));
+    let told = RefCell::new(Told::new(what, &mut *events));
+    let set = reims_apfs::canon::sealed_set_until(
+        &sys,
+        t,
+        &|| cancel.load(Ordering::SeqCst),
+        &|done, total| told.borrow_mut().at(done, total),
+    );
     cancelled(cancel)?;
     let set = set.with_context(|| format!("read {image_name}'s system volume"))?;
     let tree = reims_apfs::seal::build(&set.records, 0);
@@ -122,8 +134,13 @@ fn system_volume<'a>(
         counts,
         next_obj_id,
         next_doc_id,
-        ..
+        shared_streams,
     } = set;
+    // Such a file's hashes go under its own number, not its data's, which no image has been seen
+    // to need: the log says whether one does.
+    events(Event::Note(format!(
+        "{image_name}'s system volume has {shared_streams} files that share another's data"
+    )));
     drop(records);
     let hash = img4::RootHash {
         hashes: [tree.root_hash, apple.hashes[1], apple.hashes[2]],
@@ -158,7 +175,7 @@ fn system_volume<'a>(
             );
             let mut runs = s.runs;
             if len > s.size {
-                runs.push(copy::SourceRun {
+                runs.push(SourceRun {
                     len: len - s.size,
                     phys: None,
                 });
@@ -180,23 +197,17 @@ fn system_volume<'a>(
     Ok((def, bytes))
 }
 
-/// A file's length and where its bytes come from.
-fn open_data(data: &Data, src: &Sources) -> Result<(u64, Bytes)> {
+/// Where a file's bytes come from, opened.
+fn open_data(data: &Data, src: &Sources) -> Result<Bytes> {
     Ok(match data {
-        Data::Bytes(b) => (b.len() as u64, Bytes::Held(b.clone())),
-        Data::Member(m) => {
-            let len = src.ipsw.member(m)?.size;
-            (
-                len,
-                Bytes::Stream {
-                    len,
-                    r: src.ipsw.reader(m)?,
-                },
-            )
-        }
+        Data::Bytes(b) => Bytes::Held(b.clone()),
+        Data::Member(m) => Bytes::Stream {
+            len: src.ipsw.member(m)?.size,
+            r: src.ipsw.reader(m)?,
+        },
         Data::Plain(m) => {
             let (len, r) = image::plain_stream(src.ipsw, m, src.keys)?;
-            (len, Bytes::Stream { len, r })
+            Bytes::Stream { len, r }
         }
         Data::Stitched {
             component,
@@ -205,7 +216,7 @@ fn open_data(data: &Data, src: &Sources) -> Result<(u64, Bytes)> {
         } => {
             let out = img4::personalize(component, &src.ipsw.read(member)?, manifest)
                 .with_context(|| format!("stitch {component} from {member}"))?;
-            (out.len() as u64, Bytes::Held(out.into()))
+            Bytes::Held(out.into())
         }
         Data::SealedRootHash { manifest } => {
             let seal = src
@@ -213,7 +224,7 @@ fn open_data(data: &Data, src: &Sources) -> Result<(u64, Bytes)> {
                 .as_ref()
                 .context("a boot directory's root hash before the system volume is sealed")?;
             let out = img4::stitch_img4(&seal.system_im4p(), manifest);
-            (out.len() as u64, Bytes::Held(out.into()))
+            Bytes::Held(out.into())
         }
     })
 }
@@ -231,9 +242,8 @@ fn entries_volume<'a>(
         let (kind, b) = match &e.node {
             Node::Dir => (fsbuild::Kind::Dir, None),
             Node::File(d) => {
-                let (len, b) =
-                    open_data(d, src).with_context(|| format!("{}/{}", v.name, e.path))?;
-                (fsbuild::Kind::File { len }, Some(b))
+                let b = open_data(d, src).with_context(|| format!("{}/{}", v.name, e.path))?;
+                (fsbuild::Kind::File { len: b.len() }, Some(b))
             }
             Node::Symlink(t) => (fsbuild::Kind::Symlink(t.as_bytes().to_vec()), None),
             Node::Clone(of) => (fsbuild::Kind::Clone(of.clone()), None),
@@ -244,13 +254,10 @@ fn entries_volume<'a>(
             mode: e.mode,
             uid: e.uid,
             gid: e.gid,
-            bsd_flags: 0,
-            xattrs: Vec::new(),
         });
         bytes.push(b);
     }
-    let built =
-        fsbuild::build(&items, true, src.t).with_context(|| format!("lay out {}", v.name))?;
+    let built = fsbuild::build(&items, src.t).with_context(|| format!("lay out {}", v.name))?;
     let streams = built
         .stream_items
         .iter()
@@ -260,24 +267,57 @@ fn entries_volume<'a>(
                 .context("a stream for an entry without bytes")
         })
         .collect::<Result<Vec<_>>>()?;
-    let mut def = VolumeDef::of(v.name, *v.uuid.as_bytes(), v.role.apfs(), built);
-    def.system = v.role == Role::System;
+    let mut def = VolumeDef::of(v.name, *v.uuid.as_bytes(), v.role as u16, built);
     def.group = v.group.map_or([0; 16], |g| *g.as_bytes());
     Ok((def, streams))
 }
 
-/// Copy exactly `len` bytes from `r` to `w`, a [`CHUNK`] at a time, failing before the next once
-/// `cancel` is set.
-fn copy_exact(r: &mut dyn Read, w: &mut File, len: u64, cancel: &AtomicBool) -> Result<()> {
-    let mut buf = vec![0u8; CHUNK];
-    let mut left = len;
-    while left > 0 {
-        cancelled(cancel)?;
-        let n = (buf.len() as u64).min(left) as usize;
-        r.read_exact(&mut buf[..n])?;
-        w.write_all(&buf[..n])?;
-        left -= n as u64;
+/// How far a long step is, told as [`Event::Progress`]: at each [`CHUNK`] or more on, and at the
+/// end.
+struct Told<'a> {
+    what: &'a str,
+    events: &'a mut dyn FnMut(Event),
+    said: u64,
+}
+
+impl<'a> Told<'a> {
+    fn new(what: &'a str, events: &'a mut dyn FnMut(Event)) -> Told<'a> {
+        let said = 0;
+        Told { what, events, said }
     }
+
+    fn at(&mut self, done: u64, total: u64) {
+        if done - self.said >= CHUNK as u64 || done == total && done > self.said {
+            self.said = done;
+            (self.events)(Event::Progress {
+                what: self.what.to_owned(),
+                done,
+                total,
+            });
+        }
+    }
+}
+
+/// Copy a stream's `len` bytes from `r` into its `runs` of blocks, in order, in the container that
+/// starts at byte `base` of `disk`: exactly as many as it gave, or an error.
+fn copy_runs(
+    r: &mut dyn Read,
+    disk: &mut File,
+    base: u64,
+    runs: &[Run],
+    len: u64,
+    cancel: &AtomicBool,
+    wrote: &mut dyn FnMut(u64),
+) -> Result<()> {
+    let block = apfs_write::geometry::BLOCK_SIZE;
+    let mut left = len;
+    for run in runs {
+        let n = left.min((run.end - run.start) * block);
+        disk.seek(SeekFrom::Start(base + run.start * block))?;
+        copy_exact(r, disk, n, cancel, wrote)?;
+        left -= n;
+    }
+    ensure!(left == 0, "a stream of {len} bytes past its blocks");
     // Nothing past the length the stream gave.
     let mut probe = [0u8; 1];
     ensure!(
@@ -287,8 +327,33 @@ fn copy_exact(r: &mut dyn Read, w: &mut File, len: u64, cancel: &AtomicBool) -> 
     Ok(())
 }
 
+/// Copy exactly `len` bytes from `r` to `w`, a [`CHUNK`] at a time, telling `wrote` of each and
+/// failing before the next once `cancel` is set.
+fn copy_exact(
+    r: &mut dyn Read,
+    w: &mut File,
+    len: u64,
+    cancel: &AtomicBool,
+    wrote: &mut dyn FnMut(u64),
+) -> Result<()> {
+    let mut buf = vec![0u8; CHUNK];
+    let mut left = len;
+    while left > 0 {
+        cancelled(cancel)?;
+        let n = (buf.len() as u64).min(left) as usize;
+        r.read_exact(&mut buf[..n])?;
+        w.write_all(&buf[..n])?;
+        left -= n as u64;
+        wrote(n as u64);
+    }
+    Ok(())
+}
+
 /// Write the container of `volumes` at `part` of `disk`. Sealing a system volume sets
-/// `src.root_hash`, which the volumes after it that hold boot directories need.
+/// `src.root_hash`, which the volumes after it that hold boot directories need. The seal is a step
+/// of `events`, and the write one it calls `what`; each tells how far it is, the seal by the
+/// content it has read and the write by the bytes it has written. With `kept`, the container is
+/// formed around the volumes and blocks `kept` names of the one at `part`, which stay as they are.
 ///
 /// # Errors
 ///
@@ -296,8 +361,10 @@ fn copy_exact(r: &mut dyn Read, w: &mut File, len: u64, cancel: &AtomicBool) -> 
 /// the partition, or a write that fails.
 pub fn write_container(
     disk: &mut File,
+    what: &str,
     part: &Partition,
     volumes: &[plan::Volume],
+    kept: Option<&Kept>,
     src: &mut Sources,
     events: &mut dyn FnMut(Event),
 ) -> Result<()> {
@@ -317,7 +384,7 @@ pub fn write_container(
                 mtree,
                 root_hash,
             } => {
-                let (def, bytes) = system_volume(v, image, mtree, root_hash, src)
+                let (def, bytes) = system_volume(v, image, mtree, root_hash, src, events)
                     .with_context(|| format!("seal {}", v.name))?;
                 if let Some(h) = &src.root_hash {
                     let hex: String = h.hashes[0].iter().map(|b| format!("{b:02x}")).collect();
@@ -338,6 +405,7 @@ pub fn write_container(
         src.t,
         src.key_os_version,
         defs,
+        kept,
     )
     .context("lay out the container")?;
     // The log's line between the seal's read, which ends with the layout, and the copy.
@@ -347,20 +415,34 @@ pub fn write_container(
     events(Event::Note(format!(
         "laid out the container: writing {structures} blocks, then {files} files of {bytes} bytes"
     )));
+    events(Event::Step(what.to_owned()));
+    let total = formed
+        .blocks
+        .iter()
+        .map(|(_, b)| b.len() as u64)
+        .sum::<u64>()
+        + bytes;
+    let mut told = Told::new(what, events);
+    let mut done = 0;
+    let mut wrote = |n: u64| {
+        done += n;
+        told.at(done, total);
+    };
     let base = part.offset();
     for (addr, b) in &formed.blocks {
         disk.seek(SeekFrom::Start(base + addr * block))?;
         disk.write_all(b)?;
+        wrote(b.len() as u64);
     }
-    for ((v, firsts), bytes) in volumes.iter().zip(&formed.stream_blocks).zip(all_bytes) {
-        for (first, b) in firsts.iter().zip(bytes) {
-            disk.seek(SeekFrom::Start(base + first * block))?;
-            match b {
-                Bytes::Held(h) => disk.write_all(&h)?,
-                // A stream that gives other than the length the writer laid out fails here.
-                Bytes::Stream { len, mut r } => copy_exact(&mut r, disk, len, src.cancel)
-                    .with_context(|| format!("write {}'s files", v.name))?,
-            }
+    for ((v, streams), bytes) in volumes.iter().zip(&formed.stream_blocks).zip(all_bytes) {
+        for (runs, b) in streams.iter().zip(bytes) {
+            let len = b.len();
+            let mut r: Box<dyn Read + Send> = match b {
+                Bytes::Held(h) => Box::new(std::io::Cursor::new(h)),
+                Bytes::Stream { r, .. } => r,
+            };
+            copy_runs(&mut r, disk, base, runs, len, src.cancel, &mut wrote)
+                .with_context(|| format!("write {}'s files", v.name))?;
         }
     }
     disk.flush()?;
@@ -407,11 +489,84 @@ mod tests {
         let name = format!("reims-restore-copy-{}", std::process::id());
         let path = std::env::temp_dir().join(name);
         let mut w = File::create(&path).unwrap();
-        let e = copy_exact(&mut r, &mut w, len, &cancel).unwrap_err();
+        let mut told = 0;
+        let e = copy_exact(&mut r, &mut w, len, &cancel, &mut |n| told += n).unwrap_err();
         let written = w.metadata().unwrap().len();
         std::fs::remove_file(&path).unwrap();
         assert_eq!(format!("{e:#}"), "the restore was cancelled");
         assert_eq!(r.given, CHUNK as u64, "one chunk read");
         assert_eq!(written, CHUNK as u64, "one chunk written");
+        assert_eq!(told, CHUNK as u64, "one chunk told of");
+    }
+
+    /// A container's write is one step that tells how much of it is in the disk, from its first
+    /// chunk to all of it: its structures and every file's bytes, those the restore holds and those
+    /// it streams from the IPSW alike.
+    #[test]
+    fn a_containers_write_tells_how_far_it_is() {
+        use crate::ipsw::tests::{tempfile_path::TempPath, zip_with};
+        let (held, streamed) = (3 * CHUNK + 5, 5 * CHUNK + 7);
+        let zip = zip_with(&[("a.bin", &vec![7; streamed], false)]);
+        let ipsw = Ipsw::open(&zip.0).unwrap();
+        let entry = |path: &str, data| plan::Entry {
+            path: path.to_owned(),
+            node: Node::File(data),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+        };
+        let volume = plan::Volume {
+            name: "Recovery",
+            role: plan::Role::Recovery,
+            uuid: Uuid::new_v4(),
+            group: None,
+            content: Content::Entries(vec![
+                entry("held", Data::Bytes(vec![9; held].into())),
+                entry("streamed", Data::Member("a.bin".to_owned())),
+            ]),
+        };
+        let part = Partition {
+            kind: Uuid::nil(),
+            guid: Uuid::new_v4(),
+            name: "test",
+            first: 0,
+            last: (500 << 20) / crate::gpt::SECTOR - 1,
+        };
+        let mut src = Sources {
+            ipsw: &ipsw,
+            keys: &AppleKeyService::default(),
+            root_hash: None,
+            t: apfs_write::FORMAT_TIME,
+            key_os_version: 0,
+            cancel: &AtomicBool::new(false),
+        };
+        let disk = TempPath::new("img");
+        let mut seen = Vec::new();
+        write_container(
+            &mut File::create(&disk.0).unwrap(),
+            "Writing it",
+            &part,
+            &[volume],
+            None,
+            &mut src,
+            &mut |e| seen.push(e),
+        )
+        .unwrap();
+        seen.retain(|e| !matches!(e, Event::Note(_)));
+        assert_eq!(seen.remove(0), Event::Step("Writing it".to_owned()));
+        let told: Vec<(u64, u64)> = seen
+            .iter()
+            .map(|e| match e {
+                Event::Progress { what, done, total } if what == "Writing it" => (*done, *total),
+                e => panic!("{e:?}"),
+            })
+            .collect();
+        let total = told[0].1;
+        assert!(total > (held + streamed) as u64, "{told:?}");
+        assert!(told.iter().all(|t| t.1 == total), "{told:?}");
+        assert!(told.windows(2).all(|w| w[0].0 < w[1].0), "{told:?}");
+        // The held file is written whole, the streamed one a chunk at a time.
+        assert!(told.len() >= 6, "{told:?}");
+        assert_eq!(told.last().unwrap().0, total);
     }
 }

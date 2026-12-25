@@ -17,19 +17,22 @@
 //!   modes, scanout and cursor, and [`region`] the region's memory.
 //! - [`keep`] is how long the device's pools of threads, and the host's, keep a thread with
 //!   nothing to do.
-//! - [`clock`] is the device's clock, `HOST_TIME`'s, and [`clock::runtime`] places the
-//!   platform's GPU times on it before they reach the guest.
+//! - `clock` is the device's clock, `HOST_TIME`'s.
 //! - [`threads`] is what each thread the device starts runs first, which the host sets.
 //! - [`trip`] times a command buffer's completion's trip down to the guest and the guest's next
 //!   buffer's up, by stage: a diagnostic, off unless reims-vgpu turns it on.
 
-pub mod clock;
+// Tests start threads of their own (`clippy.toml`).
+#![cfg_attr(test, allow(clippy::disallowed_types))]
+
+mod clock;
 mod control;
 pub mod device;
 pub mod display;
 pub mod icb;
 pub mod keep;
 pub mod managed;
+pub mod open_wait;
 pub mod ops;
 pub mod region;
 mod ring;
@@ -44,8 +47,8 @@ pub mod wire;
 pub use device::{
     CompleteAnswer, CompletionPoster, ConnectRefusal, Device, DoorbellAt, GuestBundle, HoldWaker,
     Host, PointerLink, PoolAnswer, PresentAnswer, PrivateAnswer, QueueClaim, QuiesceRefused,
-    REGION_SIZE, RingDegradation, SLOW_ANSWER_NS, ScreenWake, SnapshotRefusal, Spot, Then,
-    VtAnswer, VtLink, VtMessage, VtSurface, raise_elsewhere,
+    REGION_SIZE, RingDegradation, SLOW_ANSWER_NS, ScreenWake, ScrollStep, Spot, Then, VtAnswer,
+    VtLink, VtMessage, VtSurface, raise_elsewhere,
 };
 pub use display::{CursorImage, FixedScreen, Mode, Scanout, ScanoutRoom, Screen};
 pub use wake::RawDoorbell;

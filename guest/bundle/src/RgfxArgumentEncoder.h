@@ -17,10 +17,11 @@
  * (plain Metal's process ends there). constantDataAtIndex: answers the place itself.
  *
  * A sampler's word is the resource id the host's device numbered it by (RgfxSampler.h). What the
- * device makes no object of (acceleration structures, function tables) only nil reaches, which
- * writes 0. A depth/stencil state has no resource id, as on the x86 Macs: setting one raises an
- * unrecognized selector at its gpuResourceID (RgfxDepthStencilState.h); on an Apple GPU setting
- * one writes nothing, as on the M3 Max.
+ * device makes no object of (acceleration structures, intersection function tables) only nil
+ * reaches, which writes 0; a visible function table's word is the resource id the host gave it. A
+ * depth/stencil state has no resource id, as on the x86 Macs: setting one raises an unrecognized
+ * selector at its gpuResourceID (RgfxDepthStencilState.h); on an Apple GPU setting one writes
+ * nothing, as on the M3 Max.
  *
  * An encoder of a buffer binding (newArgumentEncoderWithBufferBinding:) is laid out as Metal lays
  * one out, from the argument buffer the binding describes: the function's own encoder where the
@@ -69,7 +70,8 @@ NS_ASSUME_NONNULL_BEGIN
                                  serializer:(nullable RgfxSerializer *)serializer;
 
 /// The encoder of the argument buffer `function` takes at `bufferIndex`, laid out as
-/// encoderOfArguments: lays out; nil where the host answers none. Where the function's AIR
+/// encoderOfArguments: lays out; nil where the host answers none. The function keeps the layout,
+/// so the host is asked once for each of its buffers. Where the function's AIR
 /// declares a plain buffer there, an encoder of no arguments, 0 bytes long, and where it declares
 /// no buffer there, the end of the process with Metal's words, as both x86 Macs answer.
 + (nullable instancetype)encoderOfFunction:(RgfxFunction *)function

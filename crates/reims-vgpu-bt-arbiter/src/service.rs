@@ -11,6 +11,18 @@
 //!   socket NOTIFY_SOCKET names: a path, or where it starts with '@', a name in Linux's
 //!   abstract namespace (sd_notify(3)). Without NOTIFY_SOCKET it sends nothing.
 //!
+//! - **No guest.** The service is started by the first guest that connects, and ends
+//!   [`IDLE_MS`] after the last one left, so that the host has its own controller back
+//!   ([`crate::runner`]).
+//! - **No R.** Where there is no adapter to share, the guests that wait are taken and let go
+//!   ([`refuse`]), each going on without one, and the service ends well. So are they where the
+//!   service fails, before it served anyone or later ([`let_go_where_failed`]), and it then ends
+//!   as failed. A guest left waiting in the socket would have systemd start the service again
+//!   at once, for as long as it fails.
+//! - **Stop.** systemd ends the service with SIGTERM, a user at a terminal with SIGINT.
+//!   `stop_signals` turns both into a descriptor that is readable once one came, the runner's
+//!   stop end, so that A ends its links before it goes ([`crate::runner`]).
+//!
 //! The variables' values come from the caller, so the parsing is tested without them.
 
 use std::ffi::OsStr;
@@ -19,6 +31,8 @@ use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::{UnixDatagram, UnixListener};
 use std::path::Path;
+
+use crate::runner::Death;
 
 /// The first descriptor systemd passes (SD_LISTEN_FDS_START).
 pub const FIRST_FD: RawFd = 3;
@@ -100,6 +114,38 @@ pub unsafe fn take_guests(fds: Vec<(String, RawFd)>) -> Result<UnixListener, &'s
     guests.ok_or(NO_GUESTS)
 }
 
+/// How long the service goes on after the last guest left, in milliseconds: 5 minutes, past a
+/// guest's restart, as each end and each start of the service drops the host's links once.
+pub const IDLE_MS: u64 = 5 * 60 * 1000;
+
+/// Takes each guest that waits on `guests` and closes its stream: how many.
+pub fn refuse(guests: &UnixListener) -> io::Result<usize> {
+    guests.set_nonblocking(true)?;
+    let mut refused = 0usize;
+    loop {
+        match guests.accept() {
+            Ok(guest) => drop(guest),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(refused),
+            Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => continue,
+            Err(e) => return Err(e),
+        }
+        refused = refused.saturating_add(1);
+    }
+}
+
+/// `death`, how the service ended, as it is; where that is a failure, the guests that wait on
+/// `guests` are let go first ([`refuse`]).
+pub fn let_go_where_failed(guests: &UnixListener, death: io::Result<Death>) -> io::Result<Death> {
+    let well = matches!(death, Ok(Death::Stopped | Death::Idle | Death::SwitchedOff));
+    if !well {
+        match refuse(guests) {
+            Ok(n) => log::info!("the service fails: {n} waiting guests let go to go on without it"),
+            Err(e) => log::error!("the service fails, and the waiting guests are not let go: {e}"),
+        }
+    }
+    death
+}
+
 /// Tells systemd the service is ready: [`READY`] to the socket `socket` names, NOTIFY_SOCKET's
 /// value. Nothing where it is None.
 pub fn notify_ready(socket: Option<&OsStr>) -> io::Result<()> {
@@ -125,6 +171,32 @@ fn send_abstract(out: &UnixDatagram, name: &[u8]) -> io::Result<()> {
 #[cfg(not(target_os = "linux"))]
 fn send_abstract(_: &UnixDatagram, _: &[u8]) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
+}
+
+/// A descriptor readable once SIGTERM or SIGINT came, neither of which ends the process from
+/// here on: they are blocked in the calling thread and in every thread it starts after, so the
+/// process's first thread calls it before it starts one.
+#[cfg(target_os = "linux")]
+pub fn stop_signals() -> io::Result<OwnedFd> {
+    // SAFETY: an all-zero sigset_t is valid memory for sigemptyset to make an empty set of.
+    let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
+    // SAFETY: `set` is a live sigset_t for each call, which sigemptyset and sigaddset write and
+    // the others read; the null pointer asks for no old mask, and -1 for a new descriptor.
+    let raw = unsafe {
+        libc::sigemptyset(&raw mut set);
+        libc::sigaddset(&raw mut set, libc::SIGTERM);
+        libc::sigaddset(&raw mut set, libc::SIGINT);
+        let blocked = libc::pthread_sigmask(libc::SIG_BLOCK, &raw const set, std::ptr::null_mut());
+        if blocked != 0 {
+            return Err(io::Error::from_raw_os_error(blocked));
+        }
+        libc::signalfd(-1, &raw const set, libc::SFD_CLOEXEC | libc::SFD_NONBLOCK)
+    };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw` is the descriptor signalfd just made, which nothing else owns or closes.
+    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
 }
 
 #[cfg(test)]

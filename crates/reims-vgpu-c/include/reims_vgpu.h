@@ -9,21 +9,16 @@
  * that returns an RvgStatus, and ends the process from any other.
  *
  * Configs. Every config struct, callback table and struct the library hands out starts with
- * `struct_size`: the size of the struct as the writer was compiled. For a struct the host
- * writes, a size below the library's is RVG_ERR_INVALID_ARGUMENT; a size above the library's
- * is accepted when every byte past the library's size is zero, and is RVG_ERR_UNSUPPORTED
- * otherwise. Zero is each field's default. Configs and everything they point to are borrowed
- * for the call: the library copies what it keeps.
+ * `struct_size`: the size of the struct as the writer was compiled. The host is built with this
+ * header, from the library's own tree: for a struct it writes, a size other than the library's
+ * is RVG_ERR_INVALID_ARGUMENT. Zero is each field's default. Configs and everything they point
+ * to are borrowed for the call: the library copies what it keeps.
  *
- * Callbacks. A callback table carries one `ctx` for its functions and one optional
- * `destroy(ctx)`. A NULL function is a callback the host does not give; the library then does
- * what the function's comment says it does without it. `destroy` runs exactly once, on any
- * thread, when no function of the table will run again: at the end of the object the table was
- * given to (for a table with no function, at the host's release of the object), or before a
- * create that refuses returns. A create given no config, or a config or table it refuses for
- * its `struct_size`, has not read the table, and runs no destroy. Each callback type says the
- * thread it arrives on, what it is serialized with, and which functions of this header it may
- * call. The library never waits for the display thread.
+ * Callbacks. A callback table carries one `ctx` for its functions. A NULL function is a callback
+ * the host does not give; the library then does what the function's comment says it does without
+ * it. A create that refuses calls none. Each table's `ctx` says how long the host keeps it usable,
+ * and each callback type the thread it arrives on, what it is serialized with, and which functions
+ * of this header it may call. The library never waits for the display thread.
  *
  * Deaths. Where the host breaks a rule this header says ends the process, the process ends at
  * that operation: a line on stderr, then abort(). No function unwinds into its caller: an
@@ -43,15 +38,12 @@
 // Success.
 #define RVG_OK 0
 
-// A NULL handle, config or out-pointer where one is needed; a `struct_size` below the
-// struct's; a value outside its documented range.
+// A NULL handle, config or out-pointer where one is needed; a `struct_size` other than
+// the struct's; a value outside its documented range.
 #define RVG_ERR_INVALID_ARGUMENT 1
 
-// A `struct_size` above the library's with a non-zero byte past the library's size.
-#define RVG_ERR_UNSUPPORTED 2
-
 // The platform refused an object the call needs: the display's texture or its draw
-// (rvg_graphics_device_read_display).
+// (rvg_graphics_device_display_frame_at).
 #define RVG_ERR_METAL 3
 
 // The call's GPU work ended with an error.
@@ -113,36 +105,9 @@
 // Momentum scrolling stopped.
 #define RVG_WINDOW_SCROLL_MOMENTUM_ENDED 3
 
-// The PCI vendor ID the controller's serial port presents.
-#define RVG_BLUETOOTH_PCI_VENDOR_ID 32902
-
-// The PCI device ID the port presents, a low-power serial port's: the model's choice, since the
-// guest's serial driver matches the port by the name of its ACPI node.
-#define RVG_BLUETOOTH_PCI_DEVICE_ID 1704
-
-// The PCI class code the port presents (class, subclass and interface): a communication
-// controller of the "other" kind.
-#define RVG_BLUETOOTH_PCI_CLASS 491520
-
-// The PCI config registers through which the host's ACPI tables report each call the guest makes
-// to a method of the port's nodes, which the host passes on (rvg_bluetooth_device_config_write):
-// first the call's argument count, here. The layout is the Wi-Fi device's
-// (RVG_WIRELESS_CONFIG_METHOD_ARGC and on).
-#define RVG_BLUETOOTH_CONFIG_METHOD_ARGC 232
-
-// Then its arguments, one 32-bit register each from here, at most
-// RVG_BLUETOOTH_CONFIG_METHOD_MAX_ARGS.
-#define RVG_BLUETOOTH_CONFIG_METHOD_ARGS 236
-
-// Then, for a method that returns a value, that value, here.
-#define RVG_BLUETOOTH_CONFIG_METHOD_RET 248
-
-// Then the method's name, four ASCII bytes with the first lowest, here: its write counts the
-// call, and a call of BTRS resets the controller to its state at power-on.
-#define RVG_BLUETOOTH_CONFIG_METHOD_NAME 252
-
-// How many arguments a call reports (RVG_BLUETOOTH_CONFIG_METHOD_ARGS).
-#define RVG_BLUETOOTH_CONFIG_METHOD_MAX_ARGS 3
+// AWDL's radio (RvgAwdlConfig): one that a service on this host has, over the socket it listens
+// on. Hosts with Unix sockets that this library uses, Linux and macOS, alone have it.
+#define RVG_AWDL_RADIO_SERVICE 1
 
 // The most of the controller's bytes the library keeps waiting for the guest; past it, an
 // answer is dropped whole and counted.
@@ -190,10 +155,10 @@
 // control rings.
 #define RVG_GRAPHICS_ALLOCATIONS_OFFSET 4194304
 
-// The BAR of the graphics device's doorbell pages, where the host maps it
-// (RvgGraphicsDeviceConfig's `doorbell_pages`): 32-bit MMIO, not prefetchable,
-// RVG_GRAPHICS_DOORBELLS_SIZE bytes, whose 32-bit writes the host sends to
-// rvg_graphics_device_doorbell_write and whose reads it answers 0 itself.
+// The BAR of the graphics device's doorbell pages: 32-bit MMIO, not prefetchable,
+// RVG_GRAPHICS_DOORBELLS_SIZE bytes. The guest's kext maps each process's own page into it, and
+// the process rings its queues there with no call into the kext. The host sends its 32-bit writes
+// to rvg_graphics_device_doorbell_write and answers its reads 0 itself.
 #define RVG_GRAPHICS_PCI_BAR_DOORBELLS 4
 
 // The BAR of the scanouts of displays 1 and up (rvg_graphics_device_scanouts), on a device whose
@@ -212,98 +177,103 @@
 // How many doorbell pages BAR 4 holds.
 #define RVG_GRAPHICS_DOORBELL_PAGES 256
 
+// The `page` route_doorbell gives for a doorbell at RVG_GRAPHICS_REG_DOORBELL, on no page.
+#define RVG_GRAPHICS_DOORBELL_REGISTER UINT32_MAX
+
 // The most displays a graphics device has (RvgGraphicsDeviceConfig's `display_count`).
 #define RVG_GRAPHICS_DISPLAYS_MAX 4
 
-// An x86-64 guest: the default, and what a host built before `guest_arch` serves.
+// An x86-64 guest: the default.
 #define RVG_GUEST_ARCH_X86_64 0
 
 // An arm64 guest.
 #define RVG_GUEST_ARCH_ARM64 1
 
-// The PCI vendor ID the Wi-Fi device presents; the host gives its device ID
-// (RvgWirelessDeviceConfig).
-#define RVG_WIRELESS_PCI_VENDOR_ID 5348
+// The most bytes a refusal's reason takes with its NUL ([`rvg_graphics_device_quiesce`]'s `why`).
+#define RVG_WHY_LENGTH 1024
 
-// The PCI class code the Wi-Fi device presents (class, subclass and interface): a network
-// controller of the "other" kind.
-#define RVG_WIRELESS_PCI_CLASS 163840
+// A station's radio (RvgStationConfig): a made-up one, whose networks the host names
+// (rvg_station_command).
+#define RVG_STATION_RADIO_MADE_UP 1
 
-// The BAR of the chip's registers.
-#define RVG_WIRELESS_PCI_BAR_REGISTERS 0
+// A station's radio: the host's own, which its NetworkManager manages. Linux hosts alone have it.
+#define RVG_STATION_RADIO_NETWORK_MANAGER 2
 
-// The size of RVG_WIRELESS_PCI_BAR_REGISTERS, a 64-bit memory BAR.
-#define RVG_WIRELESS_REGISTERS_SIZE 32768
+// A station's radio: the host's own, by Windows' Native Wifi API. Windows hosts alone have it.
+#define RVG_STATION_RADIO_NATIVE_WIFI 3
 
-// The BAR of the chip's RAM.
-#define RVG_WIRELESS_PCI_BAR_MEMORY 2
-
-// The size of RVG_WIRELESS_PCI_BAR_MEMORY, a 64-bit memory BAR.
-#define RVG_WIRELESS_MEMORY_SIZE 4194304
-
-// The two PCI config registers the chip's driver writes its register windows' bases into: the
-// host makes them writable and passes their writes on (rvg_wireless_device_config_write).
-#define RVG_WIRELESS_CONFIG_WINDOW_A 128
-
-// The second of them (RVG_WIRELESS_CONFIG_WINDOW_A).
-#define RVG_WIRELESS_CONFIG_WINDOW_B 112
-
-// The PCI config registers through which the host's ACPI tables report each call the guest makes
-// to a method of the chip's node, which the host passes on (rvg_wireless_device_config_write):
-// first the call's argument count, here.
-#define RVG_WIRELESS_CONFIG_METHOD_ARGC 232
-
-// Then its arguments, one 32-bit register each from here, at most
-// RVG_WIRELESS_CONFIG_METHOD_MAX_ARGS.
-#define RVG_WIRELESS_CONFIG_METHOD_ARGS 236
-
-// Then, for a method that returns a value, that value, here; a call that writes none here
-// returned none.
-#define RVG_WIRELESS_CONFIG_METHOD_RET 248
-
-// Then the method's name, four ASCII bytes with the first lowest, here: its write counts the
-// call by name, arguments and returned value.
-#define RVG_WIRELESS_CONFIG_METHOD_NAME 252
-
-// How many arguments a call reports (RVG_WIRELESS_CONFIG_METHOD_ARGS).
-#define RVG_WIRELESS_CONFIG_METHOD_MAX_ARGS 3
+// One device's AWDL.
+typedef struct RvgAwdl RvgAwdl;
 
 // The Bluetooth device.
 typedef struct RvgBluetoothDevice RvgBluetoothDevice;
 
+// What a display showed at one moment, in memory the host shows and reads as it is
+// (rvg_graphics_device_display_frame_at).
+typedef struct RvgDisplayFrame RvgDisplayFrame;
+
 // The graphics device.
 typedef struct RvgGraphicsDevice RvgGraphicsDevice;
 
-// The Wi-Fi device.
-typedef struct RvgWirelessDevice RvgWirelessDevice;
+// The Wi-Fi station.
+typedef struct RvgStation RvgStation;
 
 // A function's result: RVG_OK or one of RVG_ERR_*.
 typedef uint32_t RvgStatus;
 
-// `destroy(ctx)`: the last call of a callback table (see the preamble).
-typedef void (*RvgDestroyFn)(void *ctx);
+// `wake(ctx)`: events for the guest wait where none did, or frames where none did; the host
+// calls rvg_awdl_next_event and rvg_awdl_receive until each gives none, once the VM runs. On any
+// thread, one call at a time: a thread of the library's, or the host's own inside
+// rvg_awdl_request or rvg_awdl_send. It calls no rvg_awdl_* function, and waits for no lock the
+// host holds while it calls one: rvg_awdl_release waits for a call under way. QEMU's schedules a
+// bottom half.
+typedef void (*RvgAwdlWakeFn)(void *ctx);
+
+// AWDL's callbacks.
+typedef struct {
+  // sizeof(RvgAwdlCallbacks) as the host was compiled.
+  uint32_t struct_size;
+  // The host's own pointer, which wake gets as its `ctx`: no call of it comes once AWDL's
+  // release has returned.
+  void *ctx;
+  // Tells the host that events or frames wait (RvgAwdlWakeFn); required.
+  RvgAwdlWakeFn wake;
+} RvgAwdlCallbacks;
+
+// What AWDL is made with.
+typedef struct {
+  // sizeof(RvgAwdlConfig) as the host was compiled.
+  uint32_t struct_size;
+  // The radio: RVG_AWDL_RADIO_SERVICE.
+  uint32_t radio;
+  // The path of the socket its service listens on, in UTF-8; required. The library copies it.
+  const char *socket;
+  // The callbacks; required.
+  const RvgAwdlCallbacks *callbacks;
+} RvgAwdlConfig;
 
 // `bytes_waiting(ctx)`: bytes for the guest came on their own, from the Bluetooth sharing
-// arbiter, and wait for rvg_bluetooth_device_read. Thread: the device's link thread,
-// `reims-vgpu.bluetooth-arbiter`, never inside a call of the host's, and with no lock of the
-// library's held that a function of the device takes. It calls none of the device's
-// functions, and waits for no lock the host holds while it calls them: the device's power-on
-// (rvg_bluetooth_device_reset, and the BTRS method's rvg_bluetooth_device_config_write) and
-// its release wait for the link's thread. QEMU's schedules a bottom half, which reads the
-// bytes on QEMU's main loop, and calls nothing else.
+// arbiter or at the end of an inquiry the device ran itself, and wait for
+// rvg_bluetooth_device_read. Thread: the device's link thread, `reims-vgpu.bluetooth-arbiter`,
+// for the first, and its inquiries' thread, `reims-vgpu.bluetooth-inquiry`, for the second;
+// both can call at once. Never inside a call of the host's, and with no lock of the library's
+// held that a function of the device takes. It calls none of the device's functions, and waits
+// for no lock the host holds while it calls them: the write that links again
+// (rvg_bluetooth_device_write) waits for the link's thread, and the device's release for both.
+// QEMU's schedules a bottom half, which reads the bytes on QEMU's main loop, and calls nothing
+// else.
 typedef void (*RvgBluetoothBytesWaitingFn)(void *ctx);
 
 // The Bluetooth device's callbacks.
 typedef struct {
   // sizeof(RvgBluetoothCallbacks) as the host was compiled.
   uint32_t struct_size;
-  // The host's own pointer, which every callback, destroy's included, gets as its `ctx`.
+  // The host's own pointer, which bytes_waiting gets as its `ctx`: no call of it comes once the
+  // device's release has returned.
   void *ctx;
-  // Runs once, inside the device's release on the releasing thread, after the last
-  // bytes_waiting; or inside a refused create.
-  RvgDestroyFn destroy;
-  // Tells the host the arbiter's bytes wait (RvgBluetoothBytesWaitingFn); NULL leaves the
-  // device unlinked, answering alone.
+  // Tells the host that bytes that came on their own wait (RvgBluetoothBytesWaitingFn); NULL
+  // leaves the device unlinked, answering alone, and the end of its inquiries waiting for the
+  // host's next read.
   RvgBluetoothBytesWaitingFn bytes_waiting;
 } RvgBluetoothCallbacks;
 
@@ -311,14 +281,22 @@ typedef struct {
 typedef struct {
   // sizeof(RvgBluetoothDeviceConfig) as the host was compiled.
   uint32_t struct_size;
-  // The controller's address, which it answers until the guest writes another, and goes back
-  // to at a restart; not all zero.
+  // The controller's address; not all zero. The guest reads the host adapter's in its place
+  // while the device is linked to the arbiter, and from then on for as long as the device lives.
+  // A host that knows the adapter's address gives that one here, so a guest that starts with no
+  // arbiter running reads the same address as with one: macOS deletes its pairings where its
+  // address is another at its next start. Once the guest has an adapter's address, given here
+  // (one that is not locally administered) or read since, the device links to that adapter
+  // alone: where the arbiter has another, it answers alone, and the guest keeps its pairings.
   uint8_t address[6];
   // The callbacks, or NULL. With bytes_waiting, the device shares the host's own adapter
-  // where the Bluetooth sharing arbiter runs: at its create and at each power-on (the BTRS
-  // method, rvg_bluetooth_device_reset) it links to the arbiter's socket for guests, and the
-  // guest's LE goes to the host's adapter through it; where none runs, or it takes another
-  // guest, the device answers alone, as without bytes_waiting.
+  // where the Bluetooth sharing arbiter runs: at the guest's first packet after its create
+  // or a power-on (rvg_bluetooth_device_reset), and at its HCI Reset while not linked, it links
+  // to the arbiter's socket for guests, and the guest's Bluetooth goes to the host's adapter
+  // through it; where none runs, or it takes another guest, the device answers alone, as
+  // without bytes_waiting. While the guest uses its Bluetooth, the device then looks for the
+  // arbiter from time to time, on a thread of its own, and where one serves the guest, tells the
+  // guest that its controller failed (Hardware Error), whose HCI Reset puts it on the new link.
   const RvgBluetoothCallbacks *callbacks;
   // The guest's LE identity, which the device names to the arbiter at each link: a static
   // random address (the top two bits of its last byte set, and its other 46 bits neither all
@@ -355,7 +333,8 @@ typedef struct {
 // session's picture landing thread, which posts a decode's completion as the decode is done
 // (`reims-vgpu.graphics-video-land`), or the platform's thread that runs a command buffer's
 // scheduled or completed handler; or the host's own, inside
-// rvg_graphics_device_mmio_write_taking or rvg_graphics_device_doorbell_write.
+// rvg_graphics_device_mmio_write_taking, rvg_graphics_device_doorbell_write,
+// rvg_graphics_device_quiesce, rvg_graphics_device_snapshot_save or rvg_graphics_device_resumed.
 // Never inside another call of the host's into the library. The library may hold locks of its
 // own around it (docs/api.md section 5 names them), but none that a function it may call waits
 // for, directly or through a thread of the library's, so it may call them at once. It may wait
@@ -364,7 +343,8 @@ typedef struct {
 // rvg_graphics_device_doorbell_write, nor, on any thread, for one the host holds around
 // rvg_graphics_device_reset or a write of 0 to STATUS: those wait for the platform's completed
 // handlers while the GPU work before them completes, and at most 30 s for locks of the library's
-// it may hold around this (docs/api.md section 5). May call: rvg_status_message and the
+// it may hold around this (docs/api.md section 5). Several threads may call it at once, each after
+// the event it raises for is on its ring. May call: rvg_status_message and the
 // rvg_graphics_device_* functions, except the release of its own device; a reset called here waits
 // for none of the GPU work committed before it (rvg_graphics_device_reset). Without it the guest
 // gets no interrupt.
@@ -389,9 +369,9 @@ typedef struct {
   size_t rgba_length;
 } RvgCursorGlyph;
 
-// `cursor_glyph(ctx, glyph)`: the guest set its cursor's image, or the colour chain the display
-// shows it through (an arm64 guest's, `CURSOR_COLOR`): the image is the guest's converted
-// through that chain, where it set one.
+// `cursor_glyph(ctx, display, glyph)`: the guest set the cursor's image of display `display`, or
+// the colour chain the display shows it through (an arm64 guest's, `CURSOR_COLOR`): the image is
+// the guest's converted through that chain, where it set one.
 //
 // Thread: the library's display thread, a serial worker that runs every display callback of
 // the process one at a time, in the order the library queued them, and never inside a call of
@@ -399,99 +379,67 @@ typedef struct {
 // May call: every function of this header. A display callback may block (the host's big lock,
 // for example): the library never waits for this thread, and the next display callback waits
 // until it returns.
-typedef void (*RvgCursorGlyphFn)(void *ctx, const RvgCursorGlyph *glyph);
+typedef void (*RvgCursorGlyphFn)(void *ctx, uint32_t display, const RvgCursorGlyph *glyph);
 
-// `cursor_show(ctx, show)`: whether the cursor shows changed: 1 shows it, 0 hides it.
+// `cursor_show(ctx, display, show)`: whether display `display`'s cursor shows changed: 1 shows
+// it, 0 hides it.
 //
 // Thread, and what it may call: as RvgCursorGlyphFn.
-typedef void (*RvgCursorShowFn)(void *ctx, uint8_t show);
+typedef void (*RvgCursorShowFn)(void *ctx, uint32_t display, uint8_t show);
 
-// `cursor_move(ctx)`: the guest moved the cursor; rvg_graphics_device_cursor_position reads
-// where.
+// `cursor_move(ctx, display)`: the guest moved display `display`'s cursor;
+// rvg_graphics_device_cursor_position reads where.
 //
 // Thread, and what it may call: as RvgCursorGlyphFn.
-typedef void (*RvgCursorMoveFn)(void *ctx);
+typedef void (*RvgCursorMoveFn)(void *ctx, uint32_t display);
 
-// `route_doorbell(ctx, route, ring_id, bell)`: with `bell` 0 or more, route a command queue's
-// plain doorbell into the file `bell`: from then on the host takes a write of exactly `ring_id`
-// to RVG_GRAPHICS_REG_DOORBELL without calling rvg_graphics_device_mmio_write_taking, and makes
-// `bell` readable (QEMU: memory_region_add_eventfd on the register, matching `ring_id`, which
-// KVM's ioeventfd takes in the kernel). `bell` is an eventfd the queue's thread sleeps on, which
-// the host duplicates during the call; `route` names the route, a number the device gives no
-// other. A route of a `ring_id` another route holds replaces that one. Return true where the
-// host takes the route, during the call or after it: until then a write comes through
-// rvg_graphics_device_mmio_write_taking as before. Return false to refuse it: the queue's
-// writes all come through there. With `bell` -1, drop route `route` (of `ring_id`), whose queue
-// ended, before returning: no write reaches the host's copy once the call returns, as the ring
-// may be a later queue's; the answer is not read. The device offers the reims-graphics wire's
-// DOORBELL_ASKS only where the host gives this function, on Linux (a host on macOS or Windows
-// has no kernel ioeventfd, and its guest's doorbells stay as they were; a device on Windows
-// calls neither route function), and routes a queue only where
-// the guest's driver took it, whose write for a command buffer
-// the device may answer at its doorbell holds bit 0 beside the ring's id and so matches no
-// route; at most RVG_GRAPHICS_DOORBELL_ROUTES at once; and it drops none at its end: the host
-// drops those it holds as it releases the device.
+// `route_doorbell(ctx, route, page, ring_id, bell)`: with `bell` 0 or more, route a command
+// queue's plain doorbell into the file `bell`: from then on the host takes a write of exactly
+// `ring_id` at the queue's doorbell with no call of the library's, and makes `bell` readable
+// (QEMU: memory_region_add_eventfd there, matching `ring_id`, which KVM's ioeventfd takes in the
+// kernel). The doorbell is `page`'s, at `page * RVG_GRAPHICS_DOORBELL_PAGE_SIZE` in BAR 4, for a
+// queue whose guest process has that doorbell page, which its process writes; else `page` is
+// RVG_GRAPHICS_DOORBELL_REGISTER, and the doorbell RVG_GRAPHICS_REG_DOORBELL. `bell` is an eventfd
+// the queue's thread sleeps on, which the host duplicates during the call; `route` names the
+// route, a number the device gives no other. A route of a `ring_id` at the doorbell another route
+// holds replaces that one. Return true where the host takes the route, during the call or after
+// it: until then a write comes through rvg_graphics_device_mmio_write_taking, or for a page
+// through rvg_graphics_device_doorbell_write, as before. Return false to refuse it: the queue's
+// writes all come through there. With `bell` -1, drop route `route` (of `ring_id` at `page`),
+// whose queue ended or whose page was bound to another context, before returning: no write reaches
+// the host's copy once the call returns, as the ring may be a later queue's; the answer is not
+// read. The device offers the reims-graphics wire's DOORBELL_ASKS only where the host gives this
+// function, on Linux (a host on macOS or Windows has no kernel ioeventfd, and its guest's
+// doorbells stay as they were; a device on Windows never calls it), and routes a queue only where
+// the guest's driver took it, whose write for a command buffer the device may answer at its
+// doorbell holds bit 0 beside the ring's id and so matches no route; at most
+// RVG_GRAPHICS_DOORBELL_ROUTES at once; and it drops none at its end: the host drops those it
+// holds as it releases the device.
 //
 // Thread: to route a queue, the queue's own thread (`reims-vgpu.graphics-queue-<id>`), once the
-// host has the queue's create, before or after the guest has the create's answer; to drop a
-// route, one of ring 0's threads (`reims-vgpu.graphics-ring0-<i>`) or the control thread
+// host has the queue's create, before or after the guest has the create's answer; to drop a route,
+// one of ring 0's threads (`reims-vgpu.graphics-ring0-<i>`) or the control thread
 // (`reims-vgpu.graphics-control`) as a queue is made, destroyed or its process closed, or the
-// queue's own thread, for the route it asked for where the queue ended meanwhile, which it
-// drops once the host has taken it, after the reset that ended the queue has returned. On each
-// it may wait for a lock the host holds while it calls the device (QEMU's BQL): no function of
-// this header the host calls under that lock waits for a thread inside it, but the release of
-// the process's last device, rvg_graphics_device_quiesce and rvg_graphics_device_snapshot_save,
-// each at most 5 s, the quiesce and the save then refused. With `bell` -1 also the host's own
-// inside rvg_graphics_device_mmio_write_taking (a write of 0 to STATUS) or
+// queue's own thread, for the route it asked for where the queue ended or its page was bound to
+// another context meanwhile, which it drops once the host has taken it, after the reset that ended
+// the queue has returned. On each it may wait for a lock the host holds while it calls the device
+// (QEMU's BQL): no function of this header the host calls under that lock waits for a thread
+// inside it, but the release of the process's last device, rvg_graphics_device_quiesce and
+// rvg_graphics_device_snapshot_save, each at most 5 s, the quiesce and the save then refused. With
+// `bell` -1 also the host's own inside rvg_graphics_device_mmio_write_taking (a write of 0 to
+// STATUS, or a DOORBELL_PAGE_BIND write that binds the page to another context) or
 // rvg_graphics_device_reset, where it must not wait for a lock the host holds around that call;
 // and, to route the queues it makes again, the host's own inside
-// rvg_graphics_device_snapshot_load. The library holds no lock around it that a function of
-// this header waits for, and it may call nothing of the library's. Without it every doorbell
-// write comes through rvg_graphics_device_mmio_write_taking.
-typedef bool (*RvgGraphicsRouteDoorbellFn)(void *ctx, uint64_t route, uint32_t ring_id, int32_t bell);
-
-// `route_doorbell_page(ctx, route, page, ring_id, bell)`: as route_doorbell, for a write of
-// exactly `ring_id` at doorbell page `page`'s doorbell, `page * RVG_GRAPHICS_DOORBELL_PAGE_SIZE`
-// in BAR 4, in place of RVG_GRAPHICS_REG_DOORBELL (QEMU: memory_region_add_eventfd on BAR 4 at
-// that offset, matching `ring_id`): the route of a command queue whose guest process has that
-// page, which its process writes. Until the host takes the route, and where it refuses it, the
-// writes come through rvg_graphics_device_doorbell_write. A route of a `ring_id` at `page`
-// another route holds replaces that one. With `bell` -1, drop route `route` (of `ring_id` at
-// `page`), as route_doorbell does. The device asks it only of a host that maps BAR 4
-// (RvgGraphicsDeviceConfig's `doorbell_pages`), and routes a queue on its page only where the
-// host gives this function; it counts these routes among RVG_GRAPHICS_DOORBELL_ROUTES.
-//
-// Thread: as route_doorbell's, the queue's own thread also dropping the route it asked for where
-// the page was bound to another context meanwhile; with `bell` -1 also inside
-// rvg_graphics_device_mmio_write_taking (a write of 0 to STATUS, or a DOORBELL_PAGE_BIND write
-// that binds the page to another context) or rvg_graphics_device_reset; never inside
-// rvg_graphics_device_doorbell_write. The library holds no lock around it that a
-// function of this header waits for, and it may call nothing of the library's. Without it the
-// writes of a queue whose process has a page all come through
+// rvg_graphics_device_snapshot_load. Several threads may call it at once. A queue's route is
+// dropped before its destroy or its process's close is answered. The library holds no lock around
+// it that a function of this header waits for, and it may call nothing of the library's. Without
+// it every doorbell write comes through rvg_graphics_device_mmio_write_taking or
 // rvg_graphics_device_doorbell_write.
-typedef bool (*RvgGraphicsRouteDoorbellPageFn)(void *ctx,
-                                               uint64_t route,
-                                               uint32_t page,
-                                               uint32_t ring_id,
-                                               int32_t bell);
-
-// `cursor_glyph_at(ctx, display, glyph)`: the guest set the cursor's image of display `display`,
-// 1 or above, or its colour chain (display 0's is cursor_glyph).
-//
-// Thread, and what it may call: as RvgCursorGlyphFn, in order with every display callback.
-typedef void (*RvgCursorGlyphAtFn)(void *ctx, uint32_t display, const RvgCursorGlyph *glyph);
-
-// `cursor_show_at(ctx, display, show)`: whether display `display`'s cursor shows changed, 1 or
-// above (display 0's is cursor_show).
-//
-// Thread, and what it may call: as RvgCursorGlyphFn, in order with every display callback.
-typedef void (*RvgCursorShowAtFn)(void *ctx, uint32_t display, uint8_t show);
-
-// `cursor_move_at(ctx, display)`: the guest moved display `display`'s cursor, 1 or above
-// (display 0's is cursor_move); rvg_graphics_device_cursor_position_at reads where.
-//
-// Thread, and what it may call: as RvgCursorGlyphFn, in order with every display callback.
-typedef void (*RvgCursorMoveAtFn)(void *ctx, uint32_t display);
+typedef bool (*RvgGraphicsRouteDoorbellFn)(void *ctx,
+                                           uint64_t route,
+                                           uint32_t page,
+                                           uint32_t ring_id,
+                                           int32_t bell);
 
 // `pool_add(ctx, physical_address, host_address, length)`: map `length` bytes of host memory
 // from `host_address` into the guest at `physical_address`, a piece of the guest's Shared pool
@@ -505,8 +453,9 @@ typedef void (*RvgCursorMoveAtFn)(void *ctx, uint32_t display);
 // GPU's `bufferImageGranularity` where that is larger), so a piece can end short of a 2 MiB
 // boundary, and the next piece starts at the first 2 MiB boundary past it.
 //
-// Thread: the device's pool thread (`reims-vgpu.graphics-pool`), never inside a call of the
-// host's, with no lock of the library's held. It must not wait for a lock the host holds while
+// Thread: the device's pool thread (`reims-vgpu.graphics-pool`), or, for each piece a load takes
+// again, the host's own inside rvg_graphics_device_snapshot_load; never inside another call of the
+// host's, and with no lock of the library's held. It must not wait for a lock the host holds while
 // it calls the device (QEMU's BQL): QEMU queues the add for its main loop. One piece at a time,
 // in the order the device places them, each before its pool_remove. Not called once
 // rvg_graphics_device_release has closed the pool, at its start; a call the pool thread began
@@ -541,7 +490,7 @@ typedef void (*RvgGraphicsPoolRemoveFn)(void *ctx, uint64_t physical_address, ui
 // one). The display's window draws the scanout again at a refresh only where it answered true
 // since the scanout last drew, and at most 60 times a second whatever the refresh rate. The
 // first call of a watch starts the host's log and answers true; so does a call the host cannot
-// tell (QEMU under WHPX, whose log marks every page written), and false is only a log that saw no
+// tell (QEMU under WHPX where Hyper-V tracks no writes), and false is only a log that saw no
 // write. With `length` 0 (`bar` and `offset` 0) the display's watch ends and the host stops its
 // log; the answer is not read. The device ends a watch once the display's window shows a
 // presented surface, its panel goes off or the guest blanks the scanout, so an accelerated
@@ -551,12 +500,12 @@ typedef void (*RvgGraphicsPoolRemoveFn)(void *ctx, uint64_t physical_address, ui
 //
 // Thread: the display's refresh thread (`reims-vgpu.graphics-refresh`, and
 // `reims-vgpu.graphics-refresh-<i>` for display i from 1), with no lock of the library's held,
-// never inside a call of the host's. It must not block: the display's `VBLANK` follows it, so a
-// host whose log is read under a lock it holds while it calls the device (QEMU's BQL) takes the
-// log on its own loop, and answers with what the log held as of its last take there (one refresh
-// behind the guest's writes). May call: nothing of the library's. Without it, the window draws
-// the scanout again at every refresh while it shows it, at most 60 times a second, as for a host
-// built before it.
+// never inside a call of the host's; the displays' threads may call it at once, each for its own.
+// It must not block: the display's `VBLANK` follows it, so a host whose log is read under a lock
+// it holds while it calls the device (QEMU's BQL) takes the log on its own loop, and answers with
+// what the log held as of its last take there (one refresh behind the guest's writes). May call:
+// nothing of the library's. Without it, the window draws the scanout again at every refresh while
+// it shows it, at most 60 times a second.
 typedef bool (*RvgGraphicsScanoutWrittenFn)(void *ctx,
                                             uint32_t display,
                                             uint32_t bar,
@@ -565,23 +514,22 @@ typedef bool (*RvgGraphicsScanoutWrittenFn)(void *ctx,
 
 // The graphics device's callbacks.
 //
-// The cursor's three tell the host the guest's cursor on the device's display, for a host that
-// draws it (QEMU's console, for its SPICE, VNC, GTK and D-Bus displays); the device's window
-// shows it either way. Thread, and what they may call: as RvgCursorGlyphFn's, on the display
-// thread, one at a time with every display callback of the process, in the order the device
-// took the guest's cursor and display power commands and resets. The guest sees nothing of
-// whether the host gives them. They are display 0's; on a device of several displays
-// (RvgGraphicsDeviceConfig's `display_count`) the `_at` three are those of displays 1 and up,
-// each called as display 0's is, naming the display, in order with every display callback.
+// The cursor's three tell the host the guest's cursor on each of the device's displays, which
+// they name, for a host that draws it (QEMU's console, for its SPICE, VNC, GTK and D-Bus
+// displays); the device's windows show it either way. Thread, and what they may call: as
+// RvgCursorGlyphFn's, on the display thread, one at a time with every display callback of the
+// process, in the order the device took the guest's cursor and display power commands and
+// resets. The guest sees nothing of whether the host gives them.
 typedef struct {
   // sizeof(RvgGraphicsCallbacks) as the host was compiled.
   uint32_t struct_size;
+  // The host's own pointer, which every callback gets as its `ctx`. A callback of one of the
+  // device's threads can still run after rvg_graphics_device_release has returned, which waits
+  // for them only for the process's last device, and then at most 5 s: the host keeps it
+  // usable to the process's exit.
   void *ctx;
-  // Runs once when the device's threads have ended, after their last callback: possibly on
-  // one of them, after rvg_graphics_device_release has returned.
-  RvgDestroyFn destroy;
   RvgGraphicsRaiseFn raise_interrupt;
-  // The guest set its cursor's image: `rgba` holds its pixels as straight-alpha RGBA (the
+  // The guest set a display's cursor's image: `rgba` holds its pixels as straight-alpha RGBA (the
   // guest gives them premultiplied, BGRA), each side 1 to 256 pixels, the hot spot inside.
   // Followed by `cursor_show` where whether the cursor shows changed.
   RvgCursorGlyphFn cursor_glyph;
@@ -589,32 +537,17 @@ typedef struct {
   // shows its cursor and its display is awake; 0 once it hides it, removes its image, which a
   // reset removes, or its display sleeps (the panel off). It is hidden until the first call.
   RvgCursorShowFn cursor_show;
-  // The guest moved its cursor, or a reset put it at (0, 0):
+  // The guest moved a display's cursor, or a reset put it at (0, 0):
   // rvg_graphics_device_cursor_position reads where its hot spot is.
   RvgCursorMoveFn cursor_move;
-  // Routes a command queue's plain doorbell into its bell, or drops the route. A host built
-  // before it, whose `struct_size` ends before it, gives none.
+  // Routes a command queue's plain doorbell into its bell, or drops the route.
   RvgGraphicsRouteDoorbellFn route_doorbell;
-  // Routes a command queue's plain doorbell on its process's doorbell page into its bell, or
-  // drops the route. A host built before it, whose `struct_size` ends before it, gives none.
-  RvgGraphicsRouteDoorbellPageFn route_doorbell_page;
-  // cursor_glyph of display 1 and up. A host built before it, whose `struct_size` ends before
-  // it, gives none.
-  RvgCursorGlyphAtFn cursor_glyph_at;
-  // cursor_show of display 1 and up, hidden until its first call. A host built before it gives
-  // none.
-  RvgCursorShowAtFn cursor_show_at;
-  // cursor_move of display 1 and up: rvg_graphics_device_cursor_position_at reads where. A
-  // host built before it gives none.
-  RvgCursorMoveAtFn cursor_move_at;
-  // Maps a piece of the guest's Shared pool. A host built before it, whose `struct_size` ends
-  // before it, gives none, and has no pool.
+  // Maps a piece of the guest's Shared pool. Without it the device has no pool.
   RvgGraphicsPoolAddFn pool_add;
-  // Unmaps a piece of the guest's Shared pool. A host built before it gives none.
+  // Unmaps a piece of the guest's Shared pool.
   RvgGraphicsPoolRemoveFn pool_remove;
   // Whether the guest wrote a display's scanout since the last call, from the host's dirty
-  // log. A host built before it, whose `struct_size` ends before it, gives none: every refresh
-  // draws the scanout again while the window shows it.
+  // log. Without it every refresh draws the scanout again while the window shows it.
   RvgGraphicsScanoutWrittenFn scanout_written;
 } RvgGraphicsCallbacks;
 
@@ -635,15 +568,6 @@ typedef void (*RvgWindowPointerFn)(void *ctx,
                                    uint16_t width,
                                    uint16_t height,
                                    uint32_t buttons);
-
-// `wheel(ctx, dy, dx)`: wheel notches. `dy` above 0 is the wheel turned away from the person
-// (up), `dx` above 0 is to the left: the device's own direction, whatever the host's scrolling
-// setting, so the guest's applies.
-//
-// Thread, and what it may call: as RvgWindowPointerFn. Not called where the table has
-// `scroll`, nor for scrolling the guest's own devices take (as `scroll`). Without either,
-// scrolling goes nowhere.
-typedef void (*RvgWindowWheelFn)(void *ctx, int32_t dy, int32_t dx);
 
 // `key(ctx, usage, down)`: the key with USB HID keyboard usage `usage` (page 0x07) went down
 // or up. A held key is one down: the guest repeats it. Every key still down gets its up when
@@ -678,8 +602,7 @@ typedef struct {
   // Where the event is in the momentum scrolling after its gesture:
   // RVG_WINDOW_SCROLL_MOMENTUM_*.
   uint32_t momentum;
-  // The event as the wheel notches RvgWindowWheelFn would have had, for a guest that takes
-  // no smooth scrolling: up.
+  // The event as wheel notches, for a guest that takes no smooth scrolling: up.
   int32_t notches_dy;
   // As `notches_dy`, to the left.
   int32_t notches_dx;
@@ -697,23 +620,28 @@ typedef struct {
 // tablet has no wheel for; the window's distance then reaches its precise device at the same 10
 // points a line where the window reports lines.
 //
-// Thread, and what it may call: as RvgWindowPointerFn. With it, scrolling comes here and not to
-// `wheel`.
+// Thread, and what it may call: as RvgWindowPointerFn. Without it, scrolling goes nowhere.
 typedef void (*RvgWindowScrollFn)(void *ctx, const RvgWindowScroll *scroll);
+
+// `resume(ctx)`: the person chose Resume in the dialog that says the host's disk is full
+// (rvg_graphics_device_disk_full): the host runs the VM again, and calls that function again
+// where it stops again.
+//
+// Thread, and what it may call: as RvgWindowPointerFn. Without it, Resume does nothing.
+typedef void (*RvgWindowResumeFn)(void *ctx);
 
 // A window's callbacks.
 typedef struct {
   // sizeof(RvgWindowCallbacks) as the host was compiled.
   uint32_t struct_size;
+  // The host's own pointer, which every callback gets as its `ctx`. The release of the device
+  // waits for no callback already running, so the host keeps it usable after that.
   void *ctx;
-  // Runs once after the device's release has closed the window, when no callback of the
-  // table runs again.
-  RvgDestroyFn destroy;
   RvgWindowPointerFn pointer;
-  RvgWindowWheelFn wheel;
   RvgWindowKeyFn key;
   RvgWindowCloseFn close;
   RvgWindowScrollFn scroll;
+  RvgWindowResumeFn resume;
 } RvgWindowCallbacks;
 
 // The graphics device's window (RvgGraphicsDeviceConfig's `window`).
@@ -814,10 +742,11 @@ typedef struct {
   // `headless_mode_width` x `headless_mode_height`) at 60 Hz and shows nothing. Otherwise the
   // library opens a window for the display, with its input as the window's callbacks, sized
   // for its mode (1920 x 1080 where it has none). The window keeps its size: the display
-  // offers the guest one mode, the window's size in pixels at the refresh rate of the host
-  // screen it opens on, and tells the guest when the person resizes it. The guest's scanout is
-  // blitted out of the region into the window's drawables on the GPU at each of the display's
-  // refreshes, at the screen's rate, while the display shows no presented surface.
+  // offers the guest the window's size in pixels and smaller ones, at the refresh rates of the
+  // host screen it is on, and tells the guest when the person resizes it. While the display
+  // shows no presented surface, the guest's scanout is blitted out of the region into the
+  // window's drawables on the GPU as the guest writes it (scanout_written), at most 60 times a
+  // second.
   const RvgWindowConfig *window;
   // The guest's RAM, or NULL. With it, where the host's page is the guest's 4 KiB, or 16 KiB
   // for a guest that lays its pages out in 16 KiB (`RGFX_FEATURE_PAGES_16K`), the GPU uses an
@@ -854,24 +783,13 @@ typedef struct {
   // Apple silicon Mac's for an arm64 guest and an Intel or AMD Mac's for an x86-64 guest,
   // whatever the host's GPU. Those results are the process's: the guest of its first graphics
   // device decides them for every device it makes. Refused (RVG_ERR_INVALID_ARGUMENT): any
-  // other value. A host built before this field, whose `struct_size` ends before it, serves an
-  // x86-64 guest.
+  // other value.
   RvgGuestArch guest_arch;
-  // 1 where the host maps BAR 4, the doorbell pages (RVG_GRAPHICS_PCI_BAR_DOORBELLS), and
-  // sends each 32-bit write of it to rvg_graphics_device_doorbell_write, answering its reads
-  // 0: the device then offers the wire's DOORBELL_PAGES, on which the guest's kext maps each
-  // process's own page into it, and the process rings its queues there with no call into the
-  // kext. 0 for none, as a host built before this field, whose `struct_size` ends before it,
-  // has. Refused (RVG_ERR_INVALID_ARGUMENT): any other value.
-  uint32_t doorbell_pages;
-  // How many displays the device has: 0 and 1 are one display, as a host built before this
-  // field, whose `struct_size` ends before it, has; 2 to RVG_GRAPHICS_DISPLAYS_MAX make a device
-  // of that many, each with its own scanout, mode, cursor, presents and colour, which the
-  // guest's driver sees where it takes the reims-graphics wire's MULTI_DISPLAY (one that does
-  // not sees display 0 alone). Each display's scanout keeps to an even share of the scanout's
-  // room, and is offered the largest mode of its window's ratio that fits there. Display 0 is
-  // the one every other function and callback names; rvg_graphics_device_read_display_at,
-  // rvg_graphics_device_cursor_position_at and the `_at` cursor callbacks name each display.
+  // How many displays the device has: 0 and 1 are one display; 2 to RVG_GRAPHICS_DISPLAYS_MAX
+  // make a device of that many, each with its own scanout, mode, cursor, presents and colour,
+  // which the guest's driver sees where it takes the reims-graphics wire's MULTI_DISPLAY (one
+  // that does not sees display 0 alone). Each display's scanout keeps to an even share of the
+  // scanout's room, and is offered the largest mode of its window's ratio that fits there.
   // Refused (RVG_ERR_INVALID_ARGUMENT): any other value.
   uint32_t display_count;
   // The window configs of displays 1 to `display_count - 1`, an array of that many pointers,
@@ -880,8 +798,7 @@ typedef struct {
   // REIMS_VGPU_WINDOW_SCREENS picks), given exactly where `window` is: with `window` and more
   // than one display, `display_count - 1` non-NULL pointers; otherwise NULL. Refused
   // (RVG_ERR_INVALID_ARGUMENT): one given where `window` is NULL or the device has one
-  // display, missing where `window` is given and it has several, or a NULL entry. A host built
-  // before this field gives none.
+  // display, missing where `window` is given and it has several, or a NULL entry.
   const RvgWindowConfig *const *display_windows;
   // The first guest physical address of the range the host can give the guest's Shared pool,
   // with no RAM or device under it, which the device fills with blocks of host memory as the
@@ -889,10 +806,9 @@ typedef struct {
   // heaps hold, every heap summed, at most the guest's RAM that `memory_map` holds (the heaps
   // alone where it is NULL), rounded up to 2 MiB, at most `pool_physical_length`, and none where
   // the GPU answers no heap; rvg_graphics_device_pool_range answers what it took, which
-  // the host keeps free while the device lives. 0, with `pool_physical_length` 0, for none, as a
-  // host built before this field, whose `struct_size` ends before it, has. Refused
-  // (RVG_ERR_INVALID_ARGUMENT): a range not in whole multiples of 2 MiB, one past the address
-  // space, one a range of `memory_map` overlaps, and one given without both pool_add and
+  // the host keeps free while the device lives. 0, with `pool_physical_length` 0, for none.
+  // Refused (RVG_ERR_INVALID_ARGUMENT): a range not in whole multiples of 2 MiB, one past the
+  // address space, one a range of `memory_map` overlaps, and one given without both pool_add and
   // pool_remove.
   uint64_t pool_physical_address;
   // The range's length in bytes, the most the pool may take: 0 for none.
@@ -901,7 +817,7 @@ typedef struct {
   // 1 where the hypervisor takes no cacheable mapping of the GPU's own memory as guest memory,
   // as QEMU finds under Linux's KVM on arm64 where the VM does not answer
   // KVM_CAP_ARM_CACHEABLE_PFNMAP_SUPPORTED (KVM then refuses a cacheable VM_PFNMAP mapping as a
-  // memory slot); 0 where it takes one, every other host, and a host built before this field.
+  // memory slot); 0 where it takes one, and on every other host.
   // At 1 each of the pool's blocks is ordinary memory of the library's own (on Linux a memfd
   // it maps shared) that the GPU imports as a dma-buf, which pool_add then maps; at 0 the
   // GPU's own memory. Nothing without a pool. Refused (RVG_ERR_INVALID_ARGUMENT): any other
@@ -913,8 +829,7 @@ typedef struct {
   // window config's `mode_width` gives the mode its window opens for: its width rounded down
   // to a multiple of 16 and its height to even, at 60 Hz (no host screen shows the display,
   // so none sets its rate), sized to each display's scanout room on a device of several. 0 in
-  // either is 1920 x 1080, as a host built before this field, whose `struct_size` ends before
-  // it, has. Unread where `window` is given: the window's size is then the mode.
+  // either is 1920 x 1080. Unread where `window` is given: the window's size is then the mode.
   uint16_t headless_mode_width;
   // As `headless_mode_width`.
   uint16_t headless_mode_height;
@@ -922,82 +837,79 @@ typedef struct {
   // x `headless_mode_height` for every display: an array of `display_count` sizes (one where
   // it is 0), display i's at i, its `x` the width and `y` the height, each taken as
   // `headless_mode_width` and `headless_mode_height` are (a 0 in either is 1920 x 1080). NULL
-  // is those two for every display, as a host built before this field, whose `struct_size`
-  // ends before it, has. Unread where `window` is given.
+  // is those two for every display. Unread where `window` is given.
   const RvgDisplayCoord *headless_modes;
   // Which displays are plugged in at the start, display i where bit i is set, on a device whose
   // displays the host plugs in and out while it runs (rvg_graphics_device_set_display_connected),
   // an x86-64 guest's of two displays or more. 0 is no connected state: every display plugged
-  // in from the device's start to its end, as a host built before this field, whose
-  // `struct_size` ends before it, has. With one, the device offers the guest the wire's
+  // in from the device's start to its end. With one, the device offers the guest the wire's
   // DISPLAY_CONNECT; display 0 keeps its scanout room, and displays 1 and up scan out in BAR 5
   // (RVG_GRAPHICS_PCI_BAR_SCANOUTS, rvg_graphics_device_scanouts), each in a room of its own,
-  // whichever displays are plugged in. Each display offers the largest mode of its window's ratio
-  // its room holds, and a window opens only for a display plugged in: display 0's at the
+  // whichever displays are plugged in. Each display offers the largest mode of its window's
+  // ratio its room holds, and a window opens only for a display plugged in: display 0's at the
   // creation, the others' once the guest has taken DISPLAY_CONNECT (the write that takes it
   // opens them before it returns), so a guest whose driver never takes it shows display 0's
-  // window alone. Refused
-  // (RVG_ERR_INVALID_ARGUMENT): a mask without bit 0 (display 0 is always plugged in), with a bit
-  // at or past `display_count`, on a device of one display, or for an arm64 guest.
+  // window alone. Refused (RVG_ERR_INVALID_ARGUMENT): a mask without bit 0 (display 0 is always
+  // plugged in), with a bit at or past `display_count`, on a device of one display, or for an
+  // arm64 guest.
   uint32_t connected_displays;
+  // Whether the host loads a snapshot into the device
+  // (rvg_graphics_device_snapshot_load) before its guest runs: 0 or 1. The load takes the guest's
+  // GPU memory again at the addresses it holds, one of which the GPU's driver may have given to
+  // anything the device took before, so a device made with 1 takes none until the load has it all:
+  // its windows open at the load, and a read of a display is black until then. A device made
+  // with 0 refuses a snapshot whose guest holds GPU memory. Refused (RVG_ERR_INVALID_ARGUMENT):
+  // any other value.
+  uint32_t loads_snapshot;
 } RvgGraphicsDeviceConfig;
 
-// `dma_read(ctx, address, buf, len)`: read `len` bytes of guest memory at guest physical
-// `address` into `buf`, as the device's DMA (QEMU: pci_dma_read, which honours bus mastering).
-// Return false where the guest memory refused; the device then reads zeros there. Called on the
-// thread that called the device, inside rvg_wireless_device_mmio_write, with the device's lock
-// held: it may call no rvg_wireless_device_* function of the same device.
-typedef bool (*RvgWirelessDmaReadFn)(void *ctx, uint64_t address, uint8_t *buf, size_t len);
+// `write(ctx, data, length)`: take the next `length` bytes of a snapshot, at `data`, which the
+// library may use again once the call returns. Return false where the host takes no more (its
+// file failed or its disk is full): the save then ends, refused, with no further call.
+//
+// Thread: the one that called rvg_graphics_device_snapshot_save, inside that call, with no lock
+// of the library's held that a callback waits for. It may block. May call: nothing of the
+// library's.
+typedef bool (*RvgSnapshotWriteFn)(void *ctx, const uint8_t *data, size_t length);
 
-// `dma_write(ctx, address, data, len)`: write `len` bytes of `data` into guest memory at guest
-// physical `address`, as the device's DMA (QEMU: pci_dma_write). Return false where the guest
-// memory refused. Called as dma_read is.
-typedef bool (*RvgWirelessDmaWriteFn)(void *ctx, uint64_t address, const uint8_t *data, size_t len);
+// `read(ctx, data, length)`: fill the `length` bytes at `data` with a snapshot's next bytes, in
+// the order `write` was given them. Return false where there are no such many more: the load then
+// ends, refused, with no further call.
+//
+// Thread: the one that called rvg_graphics_device_snapshot_load, inside that call, as `write` is
+// called. It must return on the thread's own stack before anything else runs on the thread (in
+// QEMU, a coroutine that calls the load must not yield in it).
+typedef bool (*RvgSnapshotReadFn)(void *ctx, uint8_t *data, size_t length);
 
-// `set_interrupt(ctx, asserted)`: the device's interrupt's new level, called only where it
-// changes; true while a status bit the guest's driver unmasked is raised. A host on MSI signals
-// at each rise; one on INTx follows the level. Called as dma_read is, and also inside
-// rvg_wireless_device_reset, on its calling thread with the device's lock held, to lower an
-// asserted interrupt. Without it the guest gets no interrupt.
-typedef void (*RvgWirelessSetInterruptFn)(void *ctx, bool asserted);
+// `wake(ctx)`: events for the guest wait, and none did before, or a network the guest left is due
+// to end; the host calls rvg_station_next_event until it gives none, once the VM runs. On any
+// thread, one call at a time: a thread of the library's, or the host's own inside
+// rvg_station_request or rvg_station_command. It calls no rvg_station_* function, and waits for
+// no lock the host holds while it calls one: rvg_station_release waits for a call under way.
+// QEMU's schedules a bottom half.
+typedef void (*RvgStationWakeFn)(void *ctx);
 
-// The Wi-Fi device's callbacks.
+// The station's callbacks.
 typedef struct {
-  // sizeof(RvgWirelessCallbacks) as the host was compiled.
+  // sizeof(RvgStationCallbacks) as the host was compiled.
   uint32_t struct_size;
-  // The host's own pointer, which every callback, destroy's included, gets as its `ctx`.
+  // The host's own pointer, which wake gets as its `ctx`: no call of it comes once the station's
+  // release has returned.
   void *ctx;
-  // Runs once at the device's release, after its last callback.
-  RvgDestroyFn destroy;
-  // Reads guest memory as the device's DMA (RvgWirelessDmaReadFn); required.
-  RvgWirelessDmaReadFn dma_read;
-  // Writes guest memory as the device's DMA (RvgWirelessDmaWriteFn); required.
-  RvgWirelessDmaWriteFn dma_write;
-  // Sets the device's interrupt's level (RvgWirelessSetInterruptFn); NULL leaves the guest
-  // without an interrupt.
-  RvgWirelessSetInterruptFn set_interrupt;
-} RvgWirelessCallbacks;
+  // Tells the host that events wait (RvgStationWakeFn); required.
+  RvgStationWakeFn wake;
+} RvgStationCallbacks;
 
-// What a Wi-Fi device is made with.
+// What a station is made with.
 typedef struct {
-  // sizeof(RvgWirelessDeviceConfig) as the host was compiled.
+  // sizeof(RvgStationConfig) as the host was compiled.
   uint32_t struct_size;
-  // The callbacks; dma_read and dma_write are required.
-  const RvgWirelessCallbacks *callbacks;
-  // The MAC the chip's firmware answers: a unicast one (bit 0 of its first byte clear), not
-  // all zeros.
-  uint8_t mac[6];
-  // The PCI device ID the host presents, which the firmware answers too; not 0.
-  uint16_t pci_device_id;
-  // The PCI subsystem vendor ID the host presents.
-  uint16_t subsystem_vendor_id;
-  // The PCI subsystem ID the host presents.
-  uint16_t subsystem_id;
-  // The chip's number, which its registers answer; not 0.
-  uint16_t chip_id;
-  // The chip's revision, which its registers answer (0 to 15).
-  uint8_t chip_revision;
-} RvgWirelessDeviceConfig;
+  // The radio: RVG_STATION_RADIO_MADE_UP, or the host's own, RVG_STATION_RADIO_NETWORK_MANAGER
+  // or RVG_STATION_RADIO_NATIVE_WIFI.
+  uint32_t radio;
+  // The callbacks; required.
+  const RvgStationCallbacks *callbacks;
+} RvgStationConfig;
 
 #ifdef __cplusplus
 extern "C" {
@@ -1007,28 +919,110 @@ extern "C" {
 // library does not define. Any thread, inside any callback.
 const char *rvg_status_message(RvgStatus status);
 
-// A new Bluetooth device, as the controller comes out of power-on, linked to the Bluetooth
-// sharing arbiter where the host gives bytes_waiting and the arbiter runs. Its config and
-// callbacks are read before the table is the library's: a struct_size refusal runs no destroy,
-// and a later refusal runs it. Refusals: RVG_ERR_INVALID_ARGUMENT (no config or out-pointer,
-// an address of all zeros, an identity that is neither all zeros nor a static random address),
-// RVG_ERR_UNSUPPORTED. Calls back: never, but a refusal's destroy.
+// A new AWDL, which the guest has not turned on yet. The radio's service may be away: it is asked
+// for each time the guest turns AWDL on, and the guest is told where there is none. It is asked
+// once here for what the guest is to plan for (rvg_awdl_channels, rvg_awdl_capabilities), and
+// waited for 2 s at most. Refusals: RVG_ERR_INVALID_ARGUMENT (no config or out-pointer, no socket
+// or one not in UTF-8, no wake, a radio this host has none of), RVG_ERR_HOST_RESOURCES (no
+// thread). Calls back: never.
+//
+// # Safety
+// `config` is NULL or a live config; `awdl` is NULL or writable.
+RvgStatus rvg_awdl_create(const RvgAwdlConfig *config, RvgAwdl **awdl);
+
+// Releases AWDL, which goes off the air; a wake under way ends first, and none comes after. NULL
+// does nothing. Calls back: never.
+//
+// # Safety
+// `awdl` is NULL or a live AWDL handle, not used again.
+void rvg_awdl_release(RvgAwdl *awdl);
+
+// The device's reset (the machine's, or the guest's driver stopping it): AWDL is off until the
+// guest turns it on, and the events and frames that wait for it are dropped. On any thread. Calls
+// back: never.
+//
+// # Safety
+// `awdl` is a live AWDL handle.
+void rvg_awdl_reset(RvgAwdl *awdl);
+
+// The channels beside 6 that the host may put the radio on for the guest, the wire's
+// RWL_AWDL_CHANNEL_* bits, the same for the handle's life. 0, also where the radio's service did
+// not answer at the create, is channel 6 alone. The radio stays on one channel for as long as
+// AWDL is on, and the clock events say which. On any thread. Calls back: never.
+//
+// # Safety
+// `awdl` is a live AWDL handle.
+uint32_t rvg_awdl_channels(const RvgAwdl *awdl);
+
+// What the radio hears of 802.11n and of 802.11ac on the channel it will be on: the 26 bytes of the
+// HT Capabilities element's body, the last two 0, at `ht`, and the 12 of VHT Capabilities' at `vht`,
+// which the guest's macOS puts into its frames for the other nodes. They say what the link can do,
+// which is 20 MHz wide, not all the card can. Each is all zeros where there is none, and both are
+// the same for the handle's life. On any thread. Calls back: never.
+//
+// # Safety
+// `awdl` is a live AWDL handle; `ht` is NULL or has room for 26 bytes, and `vht` for 12.
+void rvg_awdl_capabilities(const RvgAwdl *awdl,
+                           uint8_t *ht,
+                           uint8_t *vht);
+
+// Takes one record of the guest's AWDL request ring, `len` bytes at `record` as the guest wrote
+// them: the library checks every field, and drops a malformed one. The host passes on a copy the
+// guest cannot write to. On any thread. Calls back: wake.
+//
+// # Safety
+// `awdl` is a live AWDL handle; `record` has `len` readable bytes, or `len` is 0.
+void rvg_awdl_request(RvgAwdl *awdl, const uint8_t *record, size_t len);
+
+// Moves the next AWDL event for the guest into `buf` and answers its length, a record for one
+// slot of the event ring; 0 where none waits, or where the next is longer than `cap`, which then
+// stays. A `cap` of RWL_AWDL_EVENT_MAX takes every event. On any thread. Calls back: never.
+//
+// # Safety
+// `awdl` is a live AWDL handle; `buf` has `cap` writable bytes, or `cap` is 0.
+size_t rvg_awdl_next_event(RvgAwdl *awdl, uint8_t *buf, size_t cap);
+
+// Sends one Ethernet frame of the guest's, `len` bytes at `frame` with no check sequence, under
+// rvg_awdl_request's rules for the bytes. The link carries IPv6 from the guest's own address: any
+// other frame is dropped, as is every one while AWDL is off. On any thread. Calls back: wake.
+//
+// # Safety
+// `awdl` is a live AWDL handle; `frame` has `len` readable bytes, or `len` is 0.
+void rvg_awdl_send(RvgAwdl *awdl, const uint8_t *frame, size_t len);
+
+// Moves the next Ethernet frame for the guest into `buf` and answers its length, with no check
+// sequence; 0 where none waits, or where the next is longer than `cap`, which then stays. A `cap`
+// of RWL_FRAME_MAX takes every frame. On any thread. Calls back: never.
+//
+// # Safety
+// `awdl` is a live AWDL handle; `buf` has `cap` writable bytes, or `cap` is 0.
+size_t rvg_awdl_receive(RvgAwdl *awdl, uint8_t *buf, size_t cap);
+
+// A new Bluetooth device, as the controller comes out of power-on. Refusals:
+// RVG_ERR_INVALID_ARGUMENT (no config or out-pointer, an address of all zeros, an identity that
+// is neither all zeros nor a static random address). Calls back: never.
 //
 // # Safety
 // `config` is NULL or a live config; `device` is NULL or writable.
 RvgStatus rvg_bluetooth_device_create(const RvgBluetoothDeviceConfig *config,
                                       RvgBluetoothDevice **device);
 
-// Releases the device: its link to the arbiter goes, and its thread ends, before its table's
-// destroy runs, on the calling thread. NULL does nothing. Calls back: destroy alone.
+// Releases the device: its link to the arbiter goes, and its threads end, before this returns.
+// NULL does nothing. Calls back: never.
 //
 // # Safety
 // `device` is NULL or a live Bluetooth device handle, not used again.
 void rvg_bluetooth_device_release(RvgBluetoothDevice *device);
 
-// The `len` bytes at `data` that the guest's driver sent on the line, in order. The
-// controller's answers to the packets they end wait for rvg_bluetooth_device_read. On any
-// thread; the calls on one device take its lock in turn. Calls back: never.
+// The `len` bytes at `data`, of the H4 packets the guest's stack sent, in order. The controller's
+// answers to the packets they end wait for rvg_bluetooth_device_read. On any thread; the calls on
+// one device take its lock in turn. Where the host gives bytes_waiting, the guest's first packet
+// after a power-on, and its HCI Reset while not linked, links the device to the arbiter: it waits
+// for the last link's thread, and for the connect to the arbiter's socket, at once, or as long as
+// the arbiter's listen queue is full. While linked, this waits, 1 s at most, for the arbiter to
+// take the guest's packets, past which the link is let go and the device answers alone. A look for
+// the arbiter holds the device's lock over its own connect, as long as this would wait for one.
+// Calls back: never.
 //
 // # Safety
 // `device` is a live Bluetooth device handle; `data` is readable for `len` bytes, or `len` is 0.
@@ -1047,42 +1041,30 @@ size_t rvg_bluetooth_device_read(RvgBluetoothDevice *device, uint8_t *buf, size_
 // `device` is a live Bluetooth device handle.
 size_t rvg_bluetooth_device_pending(RvgBluetoothDevice *device);
 
-// A write of `size` bytes of `value` at PCI config `offset` the guest made, which the host
-// passes on after taking it: the method registers (RVG_BLUETOOTH_CONFIG_METHOD_ARGC to _NAME)
-// among them. A call of BTRS drops the bytes waiting for the guest. Calls back: never.
-//
-// # Safety
-// `device` is a live Bluetooth device handle.
-void rvg_bluetooth_device_config_write(RvgBluetoothDevice *device,
-                                       uint32_t offset,
-                                       uint32_t value,
-                                       uint32_t size);
-
-// The machine's reset: the controller back to its state at power-on, the bytes waiting for the
-// guest dropped, its counts kept. Calls back: never.
+// The adapter's reset: the controller back to its state at power-on, the bytes waiting for the
+// guest dropped, its link to the arbiter let go until the guest's next packet, its counts kept.
+// Calls back: never.
 //
 // # Safety
 // `device` is a live Bluetooth device handle.
 void rvg_bluetooth_device_reset(RvgBluetoothDevice *device);
 
 // Writes the device's counts to the library's log, where any came since the last time: every
-// command by opcode, the vendor commands acknowledged without acting by opcode, the patch's
-// blocks and the controller's restarts, the ACPI methods' calls, and what the model dropped
-// (`wireless: bluetooth commands: …` and the like). QEMU calls it once a minute. Calls back:
-// never.
+// command by opcode, the controller's resets, its links to the arbiter, and what the model
+// dropped (`wireless: bluetooth commands: …` and the like). QEMU calls it once a minute. Calls
+// back: never.
 //
 // # Safety
 // `device` is a live Bluetooth device handle.
 void rvg_bluetooth_device_write_counts(RvgBluetoothDevice *device);
 
 // A new graphics device, its region mapped and zeroed, its threads started, with a window for
-// each display where the config gives them. Its config and window configs are read, with their
-// tables, before any table is the library's: a struct_size refusal runs no destroy, and a later
-// refusal runs each, the windows' first, display 0's first. Refusals: RVG_ERR_INVALID_ARGUMENT,
-// RVG_ERR_UNSUPPORTED, RVG_ERR_HOST_RESOURCES (the host refused the region's memory, a pipe or
-// a thread, or has no GPU device the library can use: none, or one its driver refused; or
-// the GPU refused the pool's host memory, `pool_host_memory`). Calls back: never, but a
-// refusal's destroys.
+// each display where the config gives them. Refusals: RVG_ERR_INVALID_ARGUMENT,
+// RVG_ERR_HOST_RESOURCES (the host refused the region's memory, a pipe or a thread, or has no GPU
+// device the library can use: none, or one its driver refused; or the GPU refused the pool's host
+// memory, `pool_host_memory`). A refusal lets go of the GPU device it opened, as the release of
+// the process's last graphics device does and with its wait, since the host's next step may be its
+// exit. Calls back: never.
 //
 // # Safety
 // `config` is NULL or a live config; `device` is NULL or writable.
@@ -1109,27 +1091,16 @@ RvgStatus rvg_graphics_device_pool_added(RvgGraphicsDevice *device, uint64_t phy
 // `device` is NULL or a live graphics device handle.
 RvgStatus rvg_graphics_device_pool_removed(RvgGraphicsDevice *device, uint64_t physical_address);
 
-// Asks for at least `length` more bytes of the guest's Shared pool now, ahead of the guest's own
-// ask, as that ask does: the device's pool thread takes a block of at least `length` bytes (one
-// metal2vulkan-runtime unit, 16 MiB, for each piece of the guest's headroom) and asks the host to
-// map it (pool_add). QEMU calls it for its device's `x-pool-grow` property.
-// RVG_ERR_INVALID_ARGUMENT for a device without a pool or a `length` of 0. On any thread: waits
-// for nothing. Calls back: never.
-//
-// # Safety
-// `device` is NULL or a live graphics device handle.
-RvgStatus rvg_graphics_device_pool_grow(RvgGraphicsDevice *device, uint64_t length);
-
 // The range of guest physical addresses the device's Shared pool took, of those its config gave
 // (`pool_physical_address`, `pool_physical_length`): its first address, and, through `length`
 // where it is not NULL, its length, a multiple of 2 MiB; 0 and 0 for a device without a pool. The
 // device takes it at its creation: from the config's address, as many bytes as the GPU's memory
-// heaps hold, every heap summed, whatever memory lies under each (on the Vulkan platform, their
-// sizes in VkPhysicalDeviceMemoryProperties), at most the guest's RAM that the config's
-// `memory_map` holds (the heaps alone without one), rounded up to 2 MiB, at most the config's
-// length, and logs a warning where the config's length holds less; none, with a warning, where
-// the GPU answers no heap. QEMU reserves it at realize, after the create, and gives the firmware
-// its end. Calls back: never.
+// heaps hold, every heap summed, whatever memory lies under each (their sizes in
+// VkPhysicalDeviceMemoryProperties), at most the guest's RAM that the config's `memory_map` holds
+// (the heaps alone without one), rounded up to 2 MiB, at most the config's length, and logs a
+// warning where the config's length holds less; none, with a warning, where the GPU answers no
+// heap. QEMU reserves it at realize, after the create, and gives the firmware its end. Calls back:
+// never.
 //
 // # Safety
 // `device` is a live graphics device handle; `length` is NULL or writable.
@@ -1137,18 +1108,16 @@ uint64_t rvg_graphics_device_pool_range(const RvgGraphicsDevice *device, uint64_
 
 // Drops the host's reference; the last one closes the device's pool first, waiting for a pool_add
 // or pool_remove the pool's thread began, then closes the window, waiting for nothing, and ends
-// the device's threads without waiting for them: the callbacks' destroy runs once both have ended,
-// possibly after this returns, and the region stays mapped until then and until the window's GPU
-// work has let it go. The release of the process's last graphics device then waits, at most 5 s,
-// for its threads, its objects and their GPU work to let go of the GPU device, and lets go of
-// every GPU device the library keeps for the process, so that none is live as the process exits:
-// on NVIDIA's driver an exit with one live can end in SIGSEGV inside the driver's exit handler. A
-// device callback still running holds the wait up, one that waits for a lock the host holds around
-// this call for the whole 5 s; past them the library keeps the GPU device for the process, and
-// logs a warning saying what held it. A device created after it runs on a new GPU device. The host
-// unmaps BAR 2 from the guest first. Calls back: the window table's destroy, on the calling
-// thread unless a window callback is running then, and the device table's where this call drops
-// the last of its closures, as it does for a table with no functions; no other callback.
+// the device's threads without waiting for them, so a callback of theirs can still run after this
+// returns; the region stays mapped until both have ended and the window's GPU work has let it go.
+// The release of the process's last graphics device then waits, at most 5 s, for its threads, its
+// objects and their GPU work to let go of the GPU device, and lets go of every GPU device the
+// library keeps for the process, so that none is live as the process exits: on NVIDIA's driver an
+// exit with one live can end in SIGSEGV inside the driver's exit handler. A device callback still
+// running holds the wait up, one that waits for a lock the host holds around this call for the
+// whole 5 s; past them the library keeps the GPU device for the process, and logs a warning saying
+// what held it. A device created after it runs on a new GPU device. The host unmaps BAR 2 from the
+// guest first. Calls back: never.
 //
 // # Safety
 // `device` is NULL or a live graphics device handle, not used again.
@@ -1160,26 +1129,23 @@ void rvg_graphics_device_release(RvgGraphicsDevice *device);
 // no call made and a graphics device unreleased ends with `_exit` there instead. It takes no
 // handle: the GPU devices the library keeps are the process's. Its answer is whether the host may
 // then call `exit`. The library's threads park for good at their next call into it, and its calls
-// in progress on other threads are waited for; on the platform over metal2vulkan-runtime, then,
-// where a GPU device is still live, the runtime's threads end and the GPU completes what was
-// submitted, and GPU work asked for on this thread after it is refused. Nothing is freed, and a
-// call on another thread after it never returns. Every wait ends within `timeout_ms`. True where
-// the calls ended in time and, on the Vulkan platform, the library never opened a GPU device in
-// the process, or, on the platform over metal2vulkan-runtime, it keeps none (the release of the
-// last graphics device let go of them). False otherwise, the device stopped or not, and where a
-// call outlasted the wait: the library then writes its degradation counts, and the host runs its
-// own exit work and ends with `_exit` rather than `exit`, since neither platform's runtime
-// supports an `exit` with a device live (on NVIDIA's driver one can end in SIGSEGV inside the
-// driver's exit handler), and on Linux the Vulkan platform's runtime can end the process with
-// `_exit` inside its own exit handler, before the host's ran, while its work outlasts the let-go
-// of its device (a pipeline's making in the driver). A second call on the same thread answers at
-// once, with the first answer. Calls back: never.
+// in progress on other threads are waited for. Then, where a GPU device is still live, the
+// runtime's threads end and the GPU completes what was submitted, and GPU work asked for on this
+// thread after it is refused. Nothing is freed, and a call on another thread after it never
+// returns. Every wait ends within `timeout_ms`. True where the calls ended in time and the library
+// keeps no GPU device: none was opened in the process, or the release of the last graphics device
+// let go of it. False otherwise, the device stopped or not: the library then writes its
+// degradation counts, and the host runs its own exit work and ends with `_exit` rather than
+// `exit`, since the runtime supports no `exit` with a device live (on NVIDIA's driver one can end
+// in SIGSEGV inside the driver's exit handler). A second call on the same thread answers at once,
+// with the first answer. Calls back: never.
 bool rvg_quiesce_for_exit(uint64_t timeout_ms);
 
-// Writes the library's degradation counts on stderr now, as a device's reset and the process's
-// exit do: `reims-vgpu: degradation counts: <code> <n>, ...`, every kind counted since the process
-// began, where any was and where the line changed since the library last wrote it, then the log's
-// count of its repeated lines. Then two lines only the ask writes: the library's build,
+// Writes the library's counts on stderr now, as a device's reset and the process's exit do:
+// `reims-vgpu: degradation counts: <code> <n>, ...`, every degradation counted since the process
+// began, and after it `reims-vgpu: counts: <code> <n>, ...`, every measure of its work, where any
+// was counted and where either changed since the library last wrote them, then the log's count of
+// its repeated lines. Then two lines only the ask writes: the library's build,
 // `reims-vgpu: build <commit> on metal2vulkan <commit>`, and, where the ask before this one was 2
 // to 60 s earlier, the pacing line of the span between the two: presents a second, the GPU's time
 // a frame and the CPU time of the guest's vCPU threads, of the library's by role and of the rest
@@ -1235,7 +1201,7 @@ uint32_t rvg_graphics_device_scanouts_open(const RvgGraphicsDevice *device);
 // displays again. Where the device has windows, a plug opens the display's window as the
 // device's creation opens one, and an unplug closes it without asking anything, as the release
 // does; the display offers the mode it last offered while it is unplugged, and its reads go on
-// (rvg_graphics_device_read_display_at). A plug of a display plugged in, or an unplug of one
+// (rvg_graphics_device_display_frame_at). A plug of a display plugged in, or an unplug of one
 // unplugged, does nothing. QEMU calls it for its device's `connected` property. Refused
 // (RVG_ERR_INVALID_ARGUMENT): a device without a connected state, a display at or past the
 // device's count, an unplug of display 0, a `connected` other than 0 or 1, and a plug while
@@ -1264,24 +1230,23 @@ uint32_t rvg_graphics_device_mmio_read(RvgGraphicsDevice *device, uint64_t offse
 // rvg_graphics_device_reset does.
 //
 // A write to RVG_GRAPHICS_REG_DOORBELL of a command queue's ring (any value but
-// RVG_GRAPHICS_DOORBELL_CONTROL) wakes the queue's thread, and may answer the queue's next
-// command buffer on the calling thread, ahead of the queue's own thread (where the guest's
-// driver took the wire's DOORBELL_ASKS, only a write that holds bit 0 beside the ring's id, which
-// no route_doorbell route matches), posting the event that says it is submitted there: raise_interrupt is then called on the calling thread, inside this
-// call, after that event is published. The host's raise_interrupt must therefore not wait for a
-// lock the host holds while it calls this. A buffer is answered only where nothing need be
-// waited for (each lock the answer needs is tried, and the queue's thread holds none of the
-// queue's messages), and the answer allocates nothing; the queue's thread then takes the
-// buffer, as it takes any. A write of RVG_GRAPHICS_DOORBELL_CONTROL may likewise take the
-// control ring's next message on the calling thread and answer it there, raising the interrupt
-// inside the call, where it is a surface download whose pages hold the surface's GPU copy
-// already and the control thread sleeps with every earlier message carried out (each lock
-// tried, nothing allocated); else the control thread takes it. What the guest sees is the same
-// either way but for when the event comes. On any thread, the vCPU's included. Calls back:
-// raise_interrupt, as above; and on the calling thread route_doorbell and route_doorbell_page,
-// dropping the routes of the queues a STATUS write of 0 ends, and route_doorbell_page,
-// dropping the routes on a doorbell page a DOORBELL_PAGE_BIND write binds to another
-// context (docs/api.md section 5).
+// RVG_GRAPHICS_DOORBELL_CONTROL) wakes the queue's thread, and may answer the queue's next command
+// buffer on the calling thread, ahead of the queue's own thread (where the guest's driver took the
+// wire's DOORBELL_ASKS, only a write that holds bit 0 beside the ring's id, which no
+// route_doorbell route matches), posting the event that says it is submitted there:
+// raise_interrupt is then called on the calling thread, inside this call, after that event is
+// published. The host's raise_interrupt must therefore not wait for a lock the host holds while it
+// calls this. A buffer is answered only where nothing need be waited for (each lock the answer
+// needs is tried, and the queue's thread holds none of the queue's messages), and the answer
+// allocates nothing; the queue's thread then takes the buffer, as it takes any. A write of
+// RVG_GRAPHICS_DOORBELL_CONTROL may likewise take the control ring's next message on the calling
+// thread and answer it there, raising the interrupt inside the call, where it is a surface
+// download whose pages hold the surface's GPU copy already and the control thread sleeps with
+// every earlier message carried out (each lock tried, nothing allocated); else the control thread
+// takes it. What the guest sees is the same either way but for when the event comes. On any
+// thread, the vCPU's included. Calls back: raise_interrupt, as above; and on the calling thread
+// route_doorbell, dropping the routes of the queues a STATUS write of 0 ends, and those on a
+// doorbell page a DOORBELL_PAGE_BIND write binds to another context.
 //
 // # Safety
 // `device` is a live graphics device handle.
@@ -1289,8 +1254,7 @@ void rvg_graphics_device_mmio_write_taking(RvgGraphicsDevice *device,
                                            uint64_t offset,
                                            uint32_t value);
 
-// A 32-bit write of BAR 4, the doorbell pages, at `offset`, where the host maps it
-// (RvgGraphicsDeviceConfig's `doorbell_pages`) and no route_doorbell_page route took the write.
+// A 32-bit write of BAR 4, the doorbell pages, at `offset`, that no route_doorbell route took.
 // A write of a command queue's ring's id at a page's doorbell (`page *
 // RVG_GRAPHICS_DOORBELL_PAGE_SIZE`) does what that write to RVG_GRAPHICS_REG_DOORBELL through
 // rvg_graphics_device_mmio_write_taking does, where the ring is one of the queues of the guest
@@ -1345,22 +1309,23 @@ RvgStatus rvg_graphics_device_set_doorbell(RvgGraphicsDevice *device, void *even
 // for the locks of the library's it takes. Waiting 2 s on for the GPU, it writes a line on stderr
 // that it waits, and one once it is done (docs/api.md, "The reset's lines"). A walk still running
 // after 30 s, a GPU that completes none of that work for 30 s or runs it past 10 min, or such a
-// lock still held after 30 s, is one no driver recovered, and the process ends there. Called
-// inside raise_interrupt, it is the one reset that waits for none of that work,
+// lock still held after 30 s, is one no driver recovered, and the process ends there. So it does
+// where the device's GPU is lost, before the call or in it: the guest would start again with
+// nothing to draw it (a write of 0 to STATUS, which a guest that runs makes, does not end it).
+// Called inside raise_interrupt, it is the one reset that waits for none of that work,
 // which may then write the guest's memory after it returns: the raise's thread may hold those
 // locks, and the work it raises for began before the reset and ends only once this returns. QEMU's
-// raise_interrupt never resets the device. Calls back: route_doorbell and route_doorbell_page, on
-// the calling thread, dropping the routes of the queues it ends (docs/api.md section 5); no other
-// callback.
+// raise_interrupt never resets the device. Calls back: route_doorbell, on the calling thread,
+// dropping the routes of the queues it ends; no other callback.
 //
 // # Safety
 // `device` is a live graphics device handle.
 void rvg_graphics_device_reset(RvgGraphicsDevice *device);
 
 // Asks the guest to shut down: 1 where the guest's driver took the wire's STOP_REQUEST since the
-// device's last reset, which the x86-64 kext does, and the device then posts the request to the
+// device's last reset, which our kexts do, and the device then posts the request to the
 // guest once, at display 0's next refresh after the driver's start; 0, with nothing posted, where
-// it did not (the option ROM, a kext built before the bit, the arm64e kext). The guest's kext
+// it did not (the option ROM, a kext built before the bit). The guest's kext
 // then has a launchd job of the guest's run macOS's own `/sbin/shutdown -h now`, where the
 // guest's system has loaded that job (docs/graphics-kext/design.md, "The stop request"). A reset
 // before the post drops the request, so none reaches the guest's next boot. QEMU calls it for its
@@ -1371,93 +1336,167 @@ void rvg_graphics_device_reset(RvgGraphicsDevice *device);
 // `device` is a live graphics device handle.
 uint32_t rvg_graphics_device_request_stop(RvgGraphicsDevice *device);
 
-// What the device's display shows now, read back into `dst`: the guest's scanout, or the
-// IOSurface its display pipe presents, through the display's colour, drawn as the device's
-// window draws it into a drawable of the display's mode, the size the guest is told (the
-// window's size in pixels, or 1920 x 1080 with no window); black where the guest shows nothing,
-// and while the guest's display sleeps (the panel off).
-// `*height` rows of `*width * 4` bytes each, BGRA8: B, G, R and A in memory, pixman's
-// x8r8g8b8 on a little-endian host. `width` and `height` (each NULL or writable) get the mode's
-// size whatever the result, so a call with a NULL `dst` asks the size. RVG_ERR_INVALID_ARGUMENT,
-// with nothing written to `dst`, where it is NULL or `dst_length` is below the mode's
-// `width * height * 4` bytes; RVG_ERR_METAL where the platform refuses the draw or its
-// texture; RVG_ERR_GPU where the draw ended with an error. Waits on the calling thread for the draw on the GPU, and for no lock
-// the device's callbacks may wait on, so the host may hold its own (QEMU's BQL) but need not:
-// QEMU calls it on a thread of its pool. The guest sees nothing of it: no present is answered,
-// and the mode is only asked. One read runs at a time. On any thread. Calls back: never.
-//
-// # Safety
-// `device` is NULL or a live graphics device handle; `dst` is NULL or holds `dst_length`
-// writable bytes; `width` and `height` are each NULL or writable.
-RvgStatus rvg_graphics_device_read_display(RvgGraphicsDevice *device,
-                                           uint8_t *dst,
-                                           size_t dst_length,
-                                           uint32_t *width,
-                                           uint32_t *height);
-
-// Where the guest last put its cursor's hot spot, in the display's pixels, each axis kept to 0
-// to 65535: (0, 0) before it moved it and after a reset. The host reads it at its cursor_move
-// (RvgGraphicsCallbacks). On any thread. Calls back: never.
+// The display the guest's cursor is on, as the guest's last moves of it told: the one the guest
+// scales its pointing device's positions over. 0 from a reset, and for a guest that sees one
+// display. QEMU calls it for its device's `cursor-display` property. On any thread, the host's
+// lock held or not: waits for nothing. Calls back: never.
 //
 // # Safety
 // `device` is a live graphics device handle.
-RvgDisplayCoord rvg_graphics_device_cursor_position(const RvgGraphicsDevice *device);
+uint32_t rvg_graphics_device_cursor_display(const RvgGraphicsDevice *device);
 
-// What display `display` of the device shows now, read back into `dst`, as
-// rvg_graphics_device_read_display reads display 0's, which is this with `display` 0: at the
-// display's own mode, the size the guest is told for it. RVG_ERR_INVALID_ARGUMENT, with nothing
-// written to `dst` and `*width` and `*height` 0, for a display at or past the device's count
-// (RvgGraphicsDeviceConfig's `display_count`); otherwise as rvg_graphics_device_read_display.
-// Reads of one display run one at a time. On any thread. Calls back: never.
-//
-// # Safety
-// `device` is NULL or a live graphics device handle; `dst` is NULL or holds `dst_length`
-// writable bytes; `width` and `height` are each NULL or writable.
-RvgStatus rvg_graphics_device_read_display_at(RvgGraphicsDevice *device,
-                                              uint32_t display,
-                                              uint8_t *dst,
-                                              size_t dst_length,
-                                              uint32_t *width,
-                                              uint32_t *height);
-
-// Where the guest last put display `display`'s cursor's hot spot, in that display's pixels, as
-// rvg_graphics_device_cursor_position reads display 0's, which is this with `display` 0: (0, 0)
-// before the guest moved it, after a reset, and for a display at or past the device's count. The
-// host reads it at its cursor_move_at. On any thread. Calls back: never.
+// Has the guest move its cursor to the middle of display `display`, so that the guest's pointing
+// device's next positions land there: for a host that moves that device with no window's pointer,
+// which moves the cursor by itself. 1 where the guest is told, or its cursor is there; the guest
+// has moved it once rvg_graphics_device_cursor_display names the display. 0, with nothing told,
+// where the guest can't: its driver did not take the wire's POINTER_OVER or has not started, or it
+// does not see the display or shows nothing on it. QEMU calls it for its device's `cursor-display`
+// property. On any thread, the host's lock held or not: waits for nothing. Calls back: never.
 //
 // # Safety
 // `device` is a live graphics device handle.
-RvgDisplayCoord rvg_graphics_device_cursor_position_at(const RvgGraphicsDevice *device,
-                                                       uint32_t display);
+uint32_t rvg_graphics_device_bring_cursor(RvgGraphicsDevice *device, uint32_t display);
+
+// Tells the guest that time passed which its clock may not have counted: the host slept, or the
+// VM was stopped and runs again. Where the guest's driver took the wire's RESUMED since the
+// device's last reset and has started, which the x86-64 kext does, the device posts it, and the
+// guest's kernel sets its wall clock forward to the machine's clock, never back
+// (docs/graphics-kext/design.md, "The resume"); elsewhere nothing happens. A guest whose clock is
+// right keeps it, so the host need not know whether the guest's counter counted the time. Not for
+// a load: rvg_graphics_device_snapshot_load tells the guest itself. On any thread, the host's
+// lock held or not: waits for nothing. Calls back: `raise_interrupt`, on the calling thread.
+//
+// # Safety
+// `device` is a live graphics device handle.
+void rvg_graphics_device_resumed(RvgGraphicsDevice *device);
+
+// Tells the device's windows that the host stopped the VM because its disk is full (`full`), and
+// holds the write that found it so, or that the VM runs again. While it waits, each window's title
+// says so, and a dialog over one of them offers Resume, the default, which calls that window's
+// `resume`, and Turn Off, which calls its `close`: a window that keeps its last picture looks like
+// a guest that hangs, and turning the VM off loses what it holds. Called again with `full` where the
+// VM stops again. On any thread, the host's lock held or not: waits for nothing. Calls back: never.
+//
+// # Safety
+// `device` is a live graphics device handle.
+void rvg_graphics_device_disk_full(RvgGraphicsDevice *device,
+                                   bool full);
+
+// Tells the device's windows that the host stopped the VM because the hypervisor could not go on
+// with it (`failed`), or, called with false, that the VM runs again, which a reset alone does not
+// say. While it stands, each window's title says so, and a dialog over one of them says what is
+// left to do, with Turn Off, which calls that window's `close`: a window that keeps its last picture
+// looks like a guest that hangs, and this one goes on by nothing. On any thread, the host's lock
+// held or not: waits for nothing. Calls back: never.
+//
+// # Safety
+// `device` is a live graphics device handle.
+void rvg_graphics_device_vm_failed(RvgGraphicsDevice *device,
+                                   bool failed);
+
+// What display `display` of the device shows now: the guest's scanout, or the IOSurface its
+// display pipe presents, through the display's colour, drawn as the device's window draws it into
+// a drawable of the display's mode, the size the guest is told for it (the window's size in
+// pixels, or with no window its headless mode, 1920 x 1080 where the config gives none); black
+// where the guest shows nothing, and while the guest's display sleeps (the panel off). The GPU
+// draws the display and copies it into memory of the library's, which `*frame` holds. `*pixels` is
+// that memory: `*height` rows of `*width * 4` bytes, B, G, R and A in memory, pixman's x8r8g8b8 on
+// a little-endian host. The host reads it as it
+// reads its own and does not write it. It is one whole picture and stays as it is until the
+// host's rvg_display_frame_release of `*frame`: the device draws its next frame elsewhere, and a
+// reset, another mode, a loss of the GPU and the device's release leave it be. A host that
+// releases one frame as it shows the next has the device keep two frames' memory in all.
+//
+// `count` names the frame the host shows: on the call the count an earlier call gave for this
+// display, or 0 for none, and after RVG_OK the count of what the display shows now. Where that is
+// the host's frame still, `*count` is as it was, `*frame` and `*pixels` are NULL, `*width` and
+// `*height` are 0, and the GPU did nothing: no present was shown since, no colour, scanout,
+// panel or mode set, and the device was neither reset nor loaded. A display that shows the
+// guest's scanout, before the guest's first present, gives a new frame at each call, as the
+// guest writes it with no command.
+//
+// RVG_ERR_INVALID_ARGUMENT for a NULL `device`, `count`, `frame` or `pixels` and for a display at
+// or past the device's count; RVG_ERR_METAL where the platform refuses the draw, the copy, or its
+// texture or buffer; RVG_ERR_GPU where the draw ended with an error. `*count` is then as it was,
+// `*frame` and `*pixels` are NULL, and `*width` and `*height` 0. Waits on the calling thread for
+// the draw on the GPU, and for no lock the device's callbacks may wait on, so the host may hold
+// its own (QEMU's BQL) but need not: QEMU calls it on a thread of its pool. The frames of one
+// display are drawn one at a time. The guest sees nothing of it: no present is answered, and the
+// mode is only asked. On any thread. Calls back: never.
+//
+// # Safety
+// `device` is NULL or a live graphics device handle; `count`, `frame` and `pixels` are each NULL
+// or writable, and `count` readable; `width` and `height` are each NULL or writable.
+RvgStatus rvg_graphics_device_display_frame_at(RvgGraphicsDevice *device,
+                                               uint32_t display,
+                                               uint64_t *count,
+                                               RvgDisplayFrame **frame,
+                                               uint8_t **pixels,
+                                               uint32_t *width,
+                                               uint32_t *height);
+
+// Gives back a frame of rvg_graphics_device_display_frame_at, whose pixels the host reads no
+// more. A release of NULL does nothing. Before or after its device's release, but before
+// rvg_quiesce_for_exit, and before the release of the process's last device where that is to let
+// go of the GPU: a frame holds the GPU device. Waits for nothing. On any thread. Calls back:
+// never.
+//
+// # Safety
+// `frame` is NULL or a frame of rvg_graphics_device_display_frame_at not yet released.
+void rvg_display_frame_release(RvgDisplayFrame *frame);
+
+// Where the guest last put display `display`'s cursor's hot spot, in that display's pixels, each
+// axis kept to 0 to 65535: (0, 0) before the guest moved it, after a reset, and for a display at or
+// past the device's count. The host reads it at its cursor_move (RvgGraphicsCallbacks). On any
+// thread. Calls back: never.
+//
+// # Safety
+// `device` is a live graphics device handle.
+RvgDisplayCoord rvg_graphics_device_cursor_position(const RvgGraphicsDevice *device,
+                                                    uint32_t display);
 
 // Whether a save asked now ([`rvg_graphics_device_snapshot_save`]) would pass the refusals
 // the guest's state answers, without stopping the device: for a host to refuse a save before it
 // stops anything, as QEMU's migration notifier does at a migration's setup. An early answer, not
 // the authority: the guest may make an object after it, and the save asks every refusal again.
-// RVG_OK, or RVG_ERR_HOST_RESOURCES, with the save's error line, while the guest holds any GPU
-// object or registered IOSurface pages; where a display after display 0 is plugged in, or was
-// plugged in while the guest held BAR 5; and where a pool piece or Private block has no capture
-// of its block. On any thread. Waits only for the locks of the state it reads. Calls back: never.
+// RVG_OK, or RVG_ERR_HOST_RESOURCES, with the save's error line, while the guest holds a GPU
+// object or an IOSurface a load could not make again as the guest holds it; where the GPU or its
+// driver gives no block of memory again at its GPU address; and where a pool piece or Private
+// block has no capture of its block. A refusal's reason is written to `why`, as
+// [`rvg_graphics_device_quiesce`] says. On any thread. Waits only for the locks of the state it
+// reads. Calls back: never.
 //
 // # Safety
-// `device` is NULL or a live graphics device handle.
-RvgStatus rvg_graphics_device_snapshot_check(const RvgGraphicsDevice *device);
+// `device` is NULL or a live graphics device handle; `why` is NULL or points to `why_length`
+// writable bytes.
+RvgStatus rvg_graphics_device_snapshot_check(const RvgGraphicsDevice *device,
+                                             char *why,
+                                             size_t why_length);
 
 // Stops the device for a save of the VM. Its threads take no more of the guest's work and its
 // displays raise no VBLANK; what the guest has published by then is taken and carried out,
 // on the calling thread and the device's, so the call may call `raise_interrupt` on the
 // calling thread for an answer it posts there. It then waits for the device's work under way
-// (5 s at most), the guest's Shared pool's takes (5 s at most), its compiles and workers, and
-// the GPU's work, and writes the surface caches the GPU holds back into the guest's memory. The
-// device stays stopped until [`rvg_graphics_device_unquiesce`]. Refusals:
+// (5 s at most), the guest's Shared pool's takes (5 s at most), its compiles (10 s at most) and
+// workers, and the GPU's work, and writes the surface caches the GPU holds back into the guest's
+// memory. The device stays stopped until [`rvg_graphics_device_unquiesce`]. Refusals:
 // RVG_ERR_HOST_RESOURCES, the device left running if it was, where the device's work under way
 // has not ended after 5 s (a callback of the device's may wait for a lock the host holds around
-// this call, as QEMU's `route_doorbell` waits for the BQL), or the pool's takes are still busy
-// after 5 s.
+// this call, as QEMU's `route_doorbell` waits for the BQL), a completion ring of the guest's has
+// had no room for the device's answers by then, the pool's takes or the GPU's work are still busy
+// after 5 s, a pipeline is still being compiled after 10 s, the guest still waits for an answer or
+// a completion of the device's 1 s after that, a surface cache could not be written back, or the
+// guest is part way through sending a library.
+//
+// `why`, where it is not NULL, takes the reason of a refusal in words, for the host to show its
+// user: UTF-8 with a NUL, as much of it as fits `why_length` bytes and RVG_WHY_LENGTH. It is for
+// people to read, not for the host to parse, and names nothing of the guest's: its words change.
+// It is the empty string where the call refuses for no reason of the device's, or succeeds.
 //
 // # Safety
-// `device` is NULL or a live graphics device handle.
-RvgStatus rvg_graphics_device_quiesce(RvgGraphicsDevice *device);
+// `device` is NULL or a live graphics device handle; `why` is NULL or points to `why_length`
+// writable bytes.
+RvgStatus rvg_graphics_device_quiesce(RvgGraphicsDevice *device, char *why, size_t why_length);
 
 // Lets a device stopped by [`rvg_graphics_device_quiesce`] or by a load run again: its threads
 // take the guest's work and its displays raise VBLANK again. RVG_OK, or RVG_ERR_INVALID_ARGUMENT
@@ -1467,126 +1506,130 @@ RvgStatus rvg_graphics_device_quiesce(RvgGraphicsDevice *device);
 // `device` is NULL or a live graphics device handle.
 RvgStatus rvg_graphics_device_unquiesce(RvgGraphicsDevice *device);
 
-// Writes the device's state into a buffer the caller frees with
-// [`rvg_graphics_snapshot_free`]: its registers, rings, displays and queues, the guest's
-// Shared pool's pieces and Private blocks with their bytes, and the values of the GPU's that a
-// load sets again. It stops the device as [`rvg_graphics_device_quiesce`] does, with its
-// waits and `raise_interrupt`s, then waits for the Private blocks' takes (5 s at most), and
-// leaves the device stopped or running as it found it. Refusals:
-// RVG_ERR_INVALID_ARGUMENT for a NULL `out_data` or `out_len`; RVG_ERR_HOST_RESOURCES while
-// the guest holds any GPU object or registered IOSurface pages, none of which a snapshot
-// carries; where a display after display 0 is plugged in, or was plugged in while the guest
-// held BAR 5, since a snapshot carries neither the displays' connected state nor BAR 5's
-// scanouts; where a pool piece or Private block has no capture of its block, which a load
-// could not take again at its GPU address; where the device's work under way has not ended, or
-// the pool's or the Private blocks' takes are still busy, after 5 s; and where a read of the
-// GPU's values fails. [`rvg_graphics_device_snapshot_check`] gives the refusals of the guest's
-// state without stopping the device.
+// Writes the device's state through `write`, a piece at a time: its registers, rings, displays
+// (which are plugged in, and BAR 5's bytes where the guest may have used them) and queues, the
+// guest's Shared pool's pieces and Private blocks with their bytes, what makes its GPU objects
+// again, and the values of the GPU's that a load sets again. BAR 2's bytes are the host's to save.
+// It stops the device as [`rvg_graphics_device_quiesce`] does, with its waits and
+// `raise_interrupt`s, then waits for the Private blocks' takes (5 s at most), and leaves the
+// device stopped or running as it found it. What `write` took of a save that is refused is no
+// snapshot. Refusals: RVG_ERR_INVALID_ARGUMENT for a NULL `write`; RVG_ERR_HOST_RESOURCES while
+// the guest holds a GPU object or an IOSurface a load could not make again as the guest holds it,
+// or a library it has not sent whole; where the GPU or its driver gives no block of memory again
+// at its GPU address, or a pool piece or Private block has no capture of its block, which a load
+// could not take again there; where the device's work under way has not ended, or the pool's or
+// the Private blocks' takes are still busy, after 5 s, or a pipeline is still being compiled after
+// 10 s, or the guest still waits for an answer or a completion of the device's 1 s after that,
+// which no snapshot carries; where a read of the GPU's memory or values is refused; and where
+// `write` returns false; RVG_ERR_GPU where a read of the GPU's memory ends in an error.
+// [`rvg_graphics_device_snapshot_check`] gives the refusals of the guest's state without stopping
+// the device. A refusal's reason is written to `why`, as [`rvg_graphics_device_quiesce`] says.
 //
 // # Safety
-// `device` is NULL or a live graphics device handle; `out_data` and `out_len` are valid non-null
-// pointers.
+// `device` is NULL or a live graphics device handle; `write` is NULL or a function that takes
+// `ctx`; `why` is NULL or points to `why_length` writable bytes.
 RvgStatus rvg_graphics_device_snapshot_save(RvgGraphicsDevice *device,
-                                            uint8_t **out_data,
-                                            size_t *out_len);
+                                            RvgSnapshotWriteFn write,
+                                            void *ctx,
+                                            char *why,
+                                            size_t why_length);
 
-// Frees a buffer [`rvg_graphics_device_snapshot_save`] returned; NULL frees nothing. On any
-// thread. Waits for nothing. Calls back: never.
+// Loads a snapshot [`rvg_graphics_device_snapshot_save`] wrote, whose bytes `read` gives, into a
+// device made for it in a new process, before the guest runs, once the host has loaded BAR 2's
+// bytes: the device's state, the Shared pool's pieces and the Private blocks, each block taken
+// again at its GPU address and given its bytes, and the guest's GPU objects, made again. Each
+// display is plugged in or out as it was saved, whatever `connected_displays` the device was made
+// with, its window opened where it is plugged in; the host asks
+// [`rvg_graphics_device_scanouts_open`] after it, as after a register write. It calls `pool_add`
+// on the calling thread for each pool piece, at its guest address, and `route_doorbell`
+// there for each command queue it makes again where the guest took
+// DOORBELL_ASKS, and waits for the GPU's work. A load that succeeds has read every byte the save
+// wrote and none past them, and leaves the device running. Bytes that are not a snapshot, a
+// snapshot whose guest took a device feature this device does not offer, one of a device with
+// another count of displays or without this one's connected state, one saved on another GPU,
+// driver version or build of the library, and a load into a device whose guest already made an
+// object or took a block are refused with the device as it was, and any later refusal leaves it
+// stopped. Refusals: RVG_ERR_INVALID_ARGUMENT for a NULL `read`, bytes that are not a snapshot,
+// end early or are not one of this device's form, a snapshot whose guest took a device feature
+// this device does not offer, one of a device with other displays, one saved on another GPU,
+// driver version or build, and a pool piece with no capture of its block; RVG_ERR_HOST_RESOURCES
+// where the device already holds a guest's objects or blocks, the host has no memory for BAR 5,
+// the device has no pool and the snapshot has pieces, or a block, object or shown surface cannot
+// be made again, where a write of the GPU's memory is refused, or where the GPU's work has not
+// ended after 5 s; RVG_ERR_GPU where a write of the GPU's memory ends in an error. A refusal's
+// reason is written to `why`, as [`rvg_graphics_device_quiesce`] says.
 //
 // # Safety
-// `data` and `len` must come from a single [`rvg_graphics_device_snapshot_save`] call and not
-// be freed more than once.
-void rvg_graphics_snapshot_free(uint8_t *data, size_t len);
-
-// Loads a snapshot [`rvg_graphics_device_snapshot_save`] wrote into a device made for it in a
-// new process, before the guest runs: the device's state, the Shared pool's pieces and the
-// Private blocks, each block taken again at its GPU address and given its bytes. It calls
-// `pool_add` on the calling thread for each pool piece, at its guest address, and
-// `route_doorbell` or `route_doorbell_page` there for each command queue it makes again where
-// the guest took DOORBELL_ASKS, and waits for the GPU's work. A load that succeeds leaves the
-// device running. Bytes that are not a snapshot, and a snapshot whose guest took a device
-// feature this device does not offer, are refused with the device as it was, and any later
-// refusal leaves it stopped.
-// Refusals: RVG_ERR_INVALID_ARGUMENT for NULL `data` with a length, bytes that are not a
-// snapshot or not one of this device's form, a snapshot whose guest took a device feature
-// this device does not offer, and a pool piece with no capture of its block;
-// RVG_ERR_HOST_RESOURCES where the device has no pool and the snapshot has pieces, or a block,
-// object or shown surface cannot be made again.
-//
-// # Safety
-// `device` is NULL or a live graphics device handle; `data` points to `len` readable bytes.
+// `device` is NULL or a live graphics device handle; `read` is NULL or a function that takes
+// `ctx`; `why` is NULL or points to `why_length` writable bytes.
 RvgStatus rvg_graphics_device_snapshot_load(RvgGraphicsDevice *device,
-                                            const uint8_t *data,
-                                            size_t len);
+                                            RvgSnapshotReadFn read,
+                                            void *ctx,
+                                            char *why,
+                                            size_t why_length);
 
-// A new Wi-Fi device, as the chip comes out of reset. Its config and table are read before the
-// table is the library's: a struct_size refusal runs no destroy, and a later refusal runs it.
-// Refusals: RVG_ERR_INVALID_ARGUMENT (no config or out-pointer, no dma_read or dma_write, a
-// PCI device ID or chip number of 0, a chip revision past 15, a multicast MAC or one of all
-// zeros),
-// RVG_ERR_UNSUPPORTED. Calls back: never, but a refusal's destroy.
+// A new station, whose Wi-Fi the guest has not turned on yet. Refusals: RVG_ERR_INVALID_ARGUMENT
+// (no config or out-pointer, no wake, a radio this host has none of), RVG_ERR_HOST_RESOURCES (no
+// thread for the radio; or no radio of the host's that this process may use, which a line of the
+// log says why). It waits for the host's NetworkManager or Windows' Wi-Fi service, 10 s at the
+// most. Calls back: never.
 //
 // # Safety
-// `config` is NULL or a live config; `device` is NULL or writable.
-RvgStatus rvg_wireless_device_create(const RvgWirelessDeviceConfig *config,
-                                     RvgWirelessDevice **device);
+// `config` is NULL or a live config; `station` is NULL or writable.
+RvgStatus rvg_station_create(const RvgStationConfig *config, RvgStation **station);
 
-// Releases the device; its table's destroy runs on the calling thread. NULL does nothing.
-// Calls back: destroy alone.
+// Releases the station and its radio; a wake under way ends first, and none comes after. NULL does
+// nothing. Calls back: never.
 //
 // # Safety
-// `device` is NULL or a live Wi-Fi device handle, not used again.
-void rvg_wireless_device_release(RvgWirelessDevice *device);
+// `station` is NULL or a live station handle, not used again.
+void rvg_station_release(RvgStation *station);
 
-// A read of `size` bytes (1, 2, 4 or 8) at `offset` of BAR `bar`
-// (RVG_WIRELESS_PCI_BAR_REGISTERS or RVG_WIRELESS_PCI_BAR_MEMORY); any other BAR reads 0. On any
-// thread, the vCPU's included; the calls on one device take its lock in turn. Calls back: never.
+// The device's reset (the machine's, or the guest's driver stopping it): the guest's Wi-Fi is
+// off until it turns it on, its scan and its join are ended, and the events that wait for it are
+// dropped. The host's connection stays, one the guest left within the last 2 s too. On any
+// thread. Calls back: never.
 //
 // # Safety
-// `device` is a live Wi-Fi device handle.
-uint64_t rvg_wireless_device_mmio_read(RvgWirelessDevice *device,
-                                       uint32_t bar,
-                                       uint64_t offset,
-                                       uint32_t size);
+// `station` is a live station handle.
+void rvg_station_reset(RvgStation *station);
 
-// A write of `size` bytes (1, 2, 4 or 8) of `value` at `offset` of BAR `bar`; any other BAR's
-// writes are dropped. On any thread, the vCPU's included. Calls back: dma_read, dma_write and
-// set_interrupt, on the calling thread, inside the call (a doorbell's ring work runs here).
+// Takes the word the guest's driver wrote to `RWL_REG_DRIVER`, for the log alone: whether it
+// knows the guest's macOS and has started. Nothing else goes by it, and any value is taken. The
+// host passes on one for each boot of the guest, and 0 as the machine is reset after one. On any
+// thread. Calls back: never.
 //
 // # Safety
-// `device` is a live Wi-Fi device handle.
-void rvg_wireless_device_mmio_write(RvgWirelessDevice *device,
-                                    uint32_t bar,
-                                    uint64_t offset,
-                                    uint64_t value,
-                                    uint32_t size);
+// `station` is a live station handle.
+void rvg_station_driver(RvgStation *station, uint32_t word);
 
-// A write of `size` bytes of `value` at PCI config `offset` the guest made, which the host
-// passes on after taking it: the window registers (RVG_WIRELESS_CONFIG_WINDOW_A and _B) among
-// them. Calls back: never.
+// Takes one record of the guest's request ring, `len` bytes at `record` as the guest wrote
+// them: the library checks every field, and drops a malformed one. The host passes on a copy
+// the guest cannot write to. On any thread. Calls back: wake.
 //
 // # Safety
-// `device` is a live Wi-Fi device handle.
-void rvg_wireless_device_config_write(RvgWirelessDevice *device,
-                                      uint32_t offset,
-                                      uint32_t value,
-                                      uint32_t size);
+// `station` is a live station handle; `record` has `len` readable bytes, or `len` is 0.
+void rvg_station_request(RvgStation *station, const uint8_t *record, size_t len);
 
-// The chip's reset (the machine's): back to how it came out of reset, its request counts kept.
-// Calls back: set_interrupt where the interrupt was asserted.
+// Moves the next event for the guest into `buf` and answers its length, a record for one slot
+// of the event ring; 0 where none waits, or where the next is longer than `cap`, which then
+// stays. A `cap` of RWL_EVENT_MAX takes every event. The host calls it only while the VM runs, as
+// the station takes that for the guest being there: a network the guest joined and then left ends
+// here, 2 s after the leave. On any thread. Calls back: never.
 //
 // # Safety
-// `device` is a live Wi-Fi device handle.
-void rvg_wireless_device_reset(RvgWirelessDevice *device);
+// `station` is a live station handle; `buf` has `cap` writable bytes, or `cap` is 0.
+size_t rvg_station_next_event(RvgStation *station, uint8_t *buf, size_t cap);
 
-// Writes the device's counts to the library's log, where any came since the last time: every
-// request the guest's driver made of the chip's firmware side by name and count, and its
-// register accesses (`wireless: requests: …`, `wireless: registers: …`). QEMU calls it once a
-// minute. Calls back: never.
+// Moves the made-up radio, for a harness: `commands` are those
+// `crates/reims-vgpu-wireless/src/station/made_up.rs` lists, or the word `ready`, which has the
+// guest's driver tell macOS once more that the adapter is there. Text that is neither is
+// RVG_ERR_INVALID_ARGUMENT, as every command but `ready` is for another radio, and nothing of it
+// is carried out. On any thread. Calls back: wake.
 //
 // # Safety
-// `device` is a live Wi-Fi device handle.
-void rvg_wireless_device_write_counts(RvgWirelessDevice *device);
+// `station` is a live station handle; `commands` is NULL or a C string.
+RvgStatus rvg_station_command(RvgStation *station, const char *commands);
 
 #ifdef __cplusplus
 }  // extern "C"

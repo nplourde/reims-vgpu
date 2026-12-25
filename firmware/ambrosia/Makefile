@@ -12,18 +12,22 @@
 #                and the module as Drivers/ReimsGraphics.elf, in the cpio "newc" format with
 #                config.plist first, as Ambrosia reads it
 #   make config-bundle GRAFT=<Graft.kext> REIMS_GRAPHICS=<ReimsGraphics.kext>
-#                      RGFXGATE=<RgfxGate.kext>
+#                      RGFXGATE=<RgfxGate.kext> \
+#                      [[REIMS_WLAN_AWDL=<ReimsWlanAwdl.kext>] \
+#                      REIMS_WLAN=<ReimsWlan.kext> REIMS_WLAN15=<ReimsWlan15.kext>
+#                      REIMS_WLAN14=<ReimsWlan14.kext>]
 #                build/Config.cpio, our configuration: the bundle's config.plist with a
 #                Kernel > Add entry for each kext, in that order, and the displays' nodes
 #                (Graphics > DisplayNode, a list of names, which Ambrosia takes from its
 #                interface's revision 2 on and refuses before), and the kexts under Kexts/
-#                (tools/stage-config.py). Each must be given, and be a kext bundle
+#                (tools/stage-config.py). Each but the Wi-Fi card's, for a guest with
+#                QEMU's Wi-Fi card, must be given, and each must be a kext bundle
 #                with the identifier its role expects and an arm64e executable; where one
 #                is not, the target names it and why, and writes no bundle. KVM=1 adds
 #                kvm.plist's Kernel > Patch, which a guest under KVM on an arm64 Linux host
 #                needs (kvm.plist says why), for check-boot.sh -k
 #   make guest-tools
-#                build/guest-tools: the lane gate's guest probes that check-boot.sh runs
+#                build/guest-tools: the guest probes that check-boot.sh runs
 #                in an arm64 guest, built on a Mac for arm64 and macOS 13 and later from
 #                ../../guest/bundle/tools: bench, whose -l lists the Metal devices,
 #                present_probe, an on-screen Metal app, and sole_holder_probe, the
@@ -68,11 +72,11 @@ config-bundle: $(BUILD)/ReimsGraphics.elf
 	rm -f $(BUILD)/Config.cpio
 	python3 -I -B tools/stage-config.py $(if $(filter 1,$(KVM)),--patches kvm.plist) \
 		$(BUILD)/config config.plist $(BUILD)/ReimsGraphics.elf \
-		"$(GRAFT)" "$(REIMS_GRAPHICS)" "$(RGFXGATE)"
+		"$(GRAFT)" "$(REIMS_GRAPHICS)" "$(RGFXGATE)" $(if $(REIMS_WLAN_AWDL),"$(REIMS_WLAN_AWDL)") $(if $(REIMS_WLAN_AWDL)$(REIMS_WLAN)$(REIMS_WLAN15)$(REIMS_WLAN14),"$(REIMS_WLAN)" "$(REIMS_WLAN15)" "$(REIMS_WLAN14)")
 	cd $(BUILD)/config && { echo config.plist; echo Drivers/ReimsGraphics.elf; \
 		find Kexts -type f | LC_ALL=C sort; } | cpio -o -H newc > ../Config.cpio
 
-# As lane-gate.sh builds them for an x86-64 guest, but for arm64, and for macOS 13 and later.
+# The guest probes, for arm64 and macOS 13 and later.
 GUEST_TOOLS = ../../guest/bundle/tools
 TOOLCC = xcrun clang -arch arm64 -mmacosx-version-min=13.0 -fobjc-arc -O2 -Wall -Wextra -Werror \
 	-Wno-unused-parameter

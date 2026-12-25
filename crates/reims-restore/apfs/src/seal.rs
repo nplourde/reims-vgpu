@@ -9,7 +9,6 @@
 
 use sha2::{Digest, Sha256};
 
-use crate::fs;
 use crate::ondisk::{btree, obj};
 use crate::write::node::{Layout, NodeSpec};
 
@@ -30,12 +29,10 @@ pub struct Record {
     pub val: Vec<u8>,
 }
 
-/// A built node: its identifier, level, first key (its parent's separator), the SHA-256 of its
-/// block, and the block itself.
+/// A built node: its identifier, level, the SHA-256 of its block, and the block itself.
 pub struct BuiltNode {
     pub oid: u64,
     pub level: u16,
-    pub first_key: Vec<u8>,
     pub hash: [u8; 32],
     pub block: Vec<u8>,
 }
@@ -49,10 +46,6 @@ pub struct SealedTree {
     pub root_oid: u64,
     /// The signed root hash: SHA-256 of the root block.
     pub root_hash: [u8; 32],
-    /// The tree info recorded in the root node.
-    pub longest_key: u32,
-    pub longest_val: u32,
-    pub key_count: u64,
 }
 
 impl SealedTree {
@@ -154,7 +147,6 @@ pub fn build(records: &[Record], root_oid: u64) -> SealedTree {
             nodes.push(BuiltNode {
                 oid: root_oid + rel,
                 level,
-                first_key: entries[0].0.clone(),
                 hash,
                 block,
             });
@@ -206,9 +198,6 @@ pub fn build(records: &[Record], root_oid: u64) -> SealedTree {
         nodes,
         root_oid,
         root_hash,
-        longest_key,
-        longest_val,
-        key_count,
     }
 }
 
@@ -266,6 +255,5 @@ pub fn verify(tree: &SealedTree) -> Result<u64, String> {
     if !root_seen {
         return Err("no root node".into());
     }
-    let _ = fs::key_header;
     Ok(checked)
 }

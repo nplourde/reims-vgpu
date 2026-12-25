@@ -12,32 +12,30 @@
  * test exercises.
  *
  * ===========================================================================
- * THE CATEGORY SPLIT (established by slice 0; the four later slices each own one
- * category file so the slices never collide in one .mm):
+ * THE CATEGORY SPLIT:
  *
- *   RgfxMetalDevice.mm            slice 0 — THIS FILE. init + wire handshake, the
- *                                 device identity (name/registryID/location/peer…),
+ *   RgfxMetalDevice.mm            init + wire handshake, the device identity
+ *                                 (name/registryID/location/peer…),
  *                                 supportsFamily:/supportsFeatureSet:/sample counts,
  *                                 and the limit & feature getters, answered from
  *                                 RgfxCaps. Holds the RgfxSerializer / RgfxIdSpace /
  *                                 RgfxCaps the categories reach through the
  *                                 accessors below.
- *   RgfxMetalDevice+Resources.mm  slice 1 — newBufferWith…, newTextureWith…,
+ *   RgfxMetalDevice+Resources.mm  newBufferWith…, newTextureWith…,
  *                                 newSamplerStateWith…, newHeapWith…,
  *                                 newDepthStencilStateWith…; each serialises a
  *                                 create and wraps the result (RgfxBuffer-style).
- *   RgfxMetalDevice+Pipelines.mm  slice 2 — newLibraryWith…, newRenderPipelineState…,
+ *   RgfxMetalDevice+Pipelines.mm  newLibraryWith…, newRenderPipelineState…,
  *                                 newComputePipelineState…, argument encoders,
  *                                 reflection.
- *   RgfxMetalDevice+CommandBuffer.mm  slice 3 — newCommandQueue* (RgfxEncoder path),
+ *   RgfxMetalDevice+CommandBuffer.mm  newCommandQueue* (RgfxEncoder path),
  *                                 the command-buffer and encoder object graph.
- *   RgfxMetalDevice+Sync.mm       slice 4 — newEvent/newFence/newSharedEvent and
- *                                 event wrappers.
+ *   RgfxMetalDevice+Sync.mm       newEvent/newFence/newSharedEvent and event wrappers.
  *   RgfxMetalDevice+Video.mm      the video driver's way to the host (RgfxVideoChannel.hpp):
  *                                 its sessions, bitstream buffers and decodes.
  *
  * Each category implements its MTLDevice/MTLDeviceSPI selectors using the three
- * accessors below. Each slice adds any private selectors it overrides to the
+ * accessors below. The private selectors they override are in the
  * forward-declared protocols in RgfxMetalPrivate.h, tagged measured.
  * ===========================================================================
  *
@@ -60,7 +58,9 @@
 #include <memory>
 
 class RgfxCommitOrder;
+class RgfxTextureUploads;
 class RgfxKnownPipelines;
+class RgfxPipelineAwaits;
 class RgfxSerializer;
 class RgfxRegion;
 class RgfxReplyReader;
@@ -81,22 +81,30 @@ NS_ASSUME_NONNULL_BEGIN
 /// base allows.
 - (nullable instancetype)initWithAcceleratorPort:(mach_port_t)port;
 
-// --- accessors the category slices route through -----------------------------
+// --- accessors the categories route through --------------------------------
 
 /// The resource/create serialiser (null where the wire handshake failed).
 - (nullable RgfxSerializer *)serializer;
 
 /// The pipeline creates the device accepted for this process (RgfxKnownPipelines), against which
-/// an equal create is posted without waiting: null where the kext keeps no answers for later
-/// (its feature word lacks kRgfxKextFeatureDeferredAnswers), so every create waits.
+/// an equal create is posted without waiting: null until the wire handshake.
 - (std::shared_ptr<RgfxKnownPipelines>)knownPipelines;
+
+/// The process's asks of when the device has compiled a pipeline (RgfxPipelineAwaits.hpp), by
+/// which an asynchronous create's handler is called: null where the kext takes none (its feature
+/// word lacks kRgfxKextFeaturePipelineAwait, as where the host does not offer them).
+- (nullable RgfxPipelineAwaits *)rgfxPipelineAwaits;
 
 /// The per-device id space (object ids, GPU addresses, resource ids).
 - (RgfxIdSpace *)ids;
 
 /// The order of the process's command buffers across its queues, which each queue takes part in
-/// where the device's word holds RGFX_FEATURE_COMMIT_ORDER (RgfxCommitOrder.hpp).
+/// (RgfxCommitOrder.hpp).
 - (std::shared_ptr<RgfxCommitOrder>)commitOrder;
+
+/// The process's uploads into textures no call waits for, which each queue's buffers run after
+/// (RgfxTextureUploads.hpp).
+- (std::shared_ptr<RgfxTextureUploads>)textureUploads;
 
 /// The device's samplers and depth/stencil states, one for equal descriptors (RgfxStateCache.h).
 /// Nil where the wire handshake failed.
@@ -110,9 +118,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// RGFX_FEATURE_MESH_PIPELINES (RgfxMeshPipelineDevice, which the render encoders ask).
 - (BOOL)rgfxMakesMeshPipelines;
 
-/// Whether the host carries out barrierAfterQueueStages:beforeStages: as its op: the caps' features
-/// hold RGFX_FEATURE_QUEUE_BARRIER (RgfxQueueBarrierDevice, which the queues ask as they are made).
-- (BOOL)rgfxTakesQueueBarriers;
+/// Whether the host draws OpenGL's modes: the caps' kRgfxFlagSupportsGLRasterModes
+/// (RgfxGLRasterModeDevice, which the render encoders ask).
+- (BOOL)rgfxDrawsGLRasterModes;
 
 /// Whether the host makes compute pipelines of OpenCL mode, of the GL renderer's OpenCL kernels:
 /// the caps' features hold RGFX_FEATURE_OPENCL_MODE (RgfxFunction's newFunctionWithPluginData:).
@@ -124,7 +132,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// The BAR-region allocator (RgfxRegion), from which queue rings and Shared/no-copy
 /// resource blocks are placed. Null until the wire handshake maps the region (a later
-/// piece); the resource and command-queue slices fall back to their non-region path
+/// piece); the resource and command-queue categories fall back to their non-region path
 /// (or nil) while it is null.
 - (nullable RgfxRegion *)region;
 
@@ -137,7 +145,7 @@ NS_ASSUME_NONNULL_BEGIN
 /// until the wire handshake maps the region.
 - (nullable RgfxSlabs *)slabs;
 
-/// The Shared pool's source, where it is the slabs' one source (RgfxSlabs.hpp, THE SOURCES): what
+/// The Shared pool's source, where it is the slabs' one source (RgfxSlabs.hpp, THE SOURCE): what
 /// a Shared heap's block comes from too (RgfxHeap). Null where the device has no pool.
 - (nullable RgfxPoolSlabSource *)rgfxPool;
 
@@ -154,7 +162,7 @@ NS_ASSUME_NONNULL_BEGIN
 /// Places a queue submission ring at `regionOffset` in the device region with a byte
 /// ring of `dataSize` bytes, owns the RgfxRingWriter over it until the queue's end
 /// (dropQueueSubmitRing:), and returns it (null when there is no region). The
-/// command-queue slice calls this.
+/// command-queue category calls this.
 - (nullable RgfxRingWriter *)addQueueSubmitRingAtOffset:(uint64_t)regionOffset
                                               dataSize:(uint32_t)dataSize;
 

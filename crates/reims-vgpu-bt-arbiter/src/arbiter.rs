@@ -54,6 +54,7 @@ use crate::buffers::{self, Buffers, Refusal, Shares};
 use crate::claims::{self, Claims};
 use crate::classify::{self, Class};
 use crate::conn;
+use crate::connects::{Beside, Connects, Ending};
 use crate::counts::Counts;
 use crate::drv::{self, Driver};
 use crate::hci::{self, Command, Event};
@@ -193,9 +194,9 @@ pub const SCRIPT_STEPS: usize = MAX_LIST + 18;
 /// [`inquiry`]), which may each keep one queued; a reject of R's connection request and a
 /// negative reply for a refused pairing ([`pairing`]); and the key bridge's link key reply and
 /// its authentication request after a refused key, for a guest's link and for a host's
-/// ([`bridge`]). A step past them is dropped and counted, but for a hold's end, which is done
+/// ([`bridge`]); and a refusal of a peer's connection parameters ([`le`]). A step past them is dropped and counted, but for a hold's end, which is done
 /// at once.
-pub const OWN_STEPS: usize = 18;
+pub const OWN_STEPS: usize = 19;
 
 /// How long the host's create waits behind the guest's before the arbiter cancels the guest's
 /// and makes it again after the host's: 1 second, which keeps the host's reconnection of a
@@ -218,9 +219,10 @@ pub struct Config {
     /// How long the host's create waits behind the guest's, in milliseconds ([`PREEMPT_MS`]).
     pub preempt_ms: u64,
     /// The guest's identity address, a static random address: what the air carries for the
-    /// guest's advertising and connections whose own address type names the public address or
-    /// a resolvable private one, as R's public address is the host's. None: the guest's
-    /// commands that need it are refused ([`NO_IDENTITY`]).
+    /// guest's advertising whose own address type names the public address or a resolvable
+    /// private one, as the host advertises under R's public address, and for its creates of a
+    /// random type before it set a random address. None: the guest's commands that need it are
+    /// refused ([`NO_IDENTITY`]).
     pub guest_address: Option<[u8; 6]>,
     /// The most advertisers each stack's duplicate filter remembers ([`scan::SEEN`]).
     pub seen: usize,
@@ -276,8 +278,9 @@ const GUEST_SYNC_DATA: &str = "SCO or ISO data from G, dropped: the host's alone
 pub const NOT_SHARED: &str = "a command from a stack, refused: R could not be shared";
 
 /// The kind counted for each of the guest's commands refused for want of its identity
-/// ([`Config::guest_address`]): an advertising set, legacy advertising or a create whose own
-/// address type names the public address or a resolvable private one.
+/// ([`Config::guest_address`]): an advertising set or legacy advertising whose own address type
+/// names the public address or a resolvable private one, or a create of a random type before a
+/// random address was set.
 pub const NO_IDENTITY: &str = "an LE command from G that needs its identity, refused: none given";
 
 /// The kind counted for each advertising command of the guest's refused on an R with one
@@ -285,7 +288,7 @@ pub const NO_IDENTITY: &str = "an LE command from G that needs its identity, ref
 pub const NO_GUEST_SET: &str = "an advertising command from G, refused: R's one set is the host's";
 
 /// The kind counted for each address of the guest's refused for naming R's public address,
-/// which is the host's identity (R12).
+/// which its own address types name (R12).
 pub const PUBLIC_ADDRESS: &str = "an address from G naming R's public address, refused";
 
 /// The kind counted for each create the arbiter cancelled on R for the other stack: the
@@ -489,6 +492,8 @@ pub struct Arbiter {
     /// Why R could not be shared, if it could not.
     refused: Option<&'static str>,
     counts: Counts,
+    /// How the guest's classic connects and pairings that came to nothing ended.
+    connects: Connects,
     /// The time, in milliseconds, as the caller last told it.
     now: u64,
     /// Each stack's LE event mask.
@@ -564,11 +569,18 @@ pub struct Arbiter {
     /// Whether the guest went and its view still resets ([`reset`]): nothing goes to G, and no
     /// guest attaches, until the Reset ends.
     detached: bool,
+    /// Whether A ends ([`Arbiter::end`]): neither stack is heard or told anything.
+    ending: bool,
+    /// Whether the host's view is still to be reset for A's end.
+    host_leaves: bool,
     /// Whether the attached guest's first command is still to come, which may name its identity
     /// ([`Arbiter::attach_guest`]).
     hello_due: bool,
     /// The identity the attached guest's model named, until the guest goes.
     named: Option<[u8; 6]>,
+    /// Whether the attached guest's model named it as one that uses advertising sets, until the
+    /// guest goes ([`Arbiter::guest_uses_sets`]).
+    uses_sets: bool,
 }
 
 impl Arbiter {
@@ -602,6 +614,7 @@ impl Arbiter {
             sco: Sco::new(config.owners),
             refused: None,
             counts: Counts::default(),
+            connects: Connects::default(),
             now: 0,
             masks: PerStack::both(conn::DEFAULT_MASK),
             real_mask: conn::DEFAULT_MASK,
@@ -632,8 +645,11 @@ impl Arbiter {
             held: Table::new(0),
             ended_first: Table::new(0),
             detached: false,
+            ending: false,
+            host_leaves: false,
             hello_due: false,
             named: None,
+            uses_sets: false,
             resets: PerStack::both(None),
             classic: classic::Classic::new(config.owners),
             bredr: bredr_state::BredrState::default(),
@@ -695,6 +711,9 @@ impl Arbiter {
     /// another as if each came alone (R takes a command as soon as it can, before the next packet
     /// is read), and what they make waits for [`Arbiter::next_packet`].
     pub fn input(&mut self, end: End, bytes: &[u8]) {
+        if self.ending && end != End::Real {
+            return;
+        }
         if end == End::Guest && self.detached {
             return self.counts.note(GUEST_GONE);
         }
@@ -731,6 +750,30 @@ impl Arbiter {
         self.counts.all()
     }
 
+    /// How the guest's classic connects and pairings that came to nothing ended, each in words, with
+    /// its count.
+    pub fn connects(&self) -> Vec<(String, u64)> {
+        self.connects.all()
+    }
+
+    /// What the adapter does now beside a connect of the guest's.
+    fn beside(&self) -> Beside {
+        if self.host_searches() {
+            Beside::HostSearches
+        } else if self.reads_names() {
+            Beside::Name
+        } else if self.creating.as_ref().is_some_and(|c| c.on_r) {
+            Beside::LeConnect
+        } else {
+            Beside::Nothing
+        }
+    }
+
+    /// Notes that a connect of the guest's, or its pairing, ended so now.
+    fn guest_ended(&mut self, ending: Ending, status: u8) {
+        self.connects.note(ending, status, self.beside());
+    }
+
     /// One thing `end`'s splitter gave.
     fn split(&mut self, end: End, split: Split) {
         match split {
@@ -759,6 +802,7 @@ impl Arbiter {
     fn send(&mut self, end: End, packet: Vec<u8>) -> bool {
         let unheard = match end {
             End::Real => false,
+            _ if self.ending => true,
             End::Host => self.resetting(Stack::Host) || !self.mask_allows(Stack::Host, &packet),
             End::Guest => {
                 self.resetting(Stack::Guest)
@@ -784,6 +828,7 @@ impl Arbiter {
             if command.opcode == sharing::HELLO {
                 // The model's, never the guest's: it names the guest's identity, unanswered.
                 self.named = sharing::named(&command.params);
+                self.guest_uses_sets(sharing::named_with_sets(&command.params));
                 return;
             }
         }
@@ -890,7 +935,7 @@ impl Arbiter {
                 },
             )),
             _ if self.refused.is_some() => Some((hci::COMMAND_DISALLOWED, NOT_SHARED)),
-            _ if Claims::reads(stack, opcode) => None,
+            _ if Claims::reads(opcode) => None,
             // Each stack's Reset is its own view's ([`reset`]).
             _ if opcode == hci::RESET => None,
             Class::Link(_) if stack == Stack::Guest && !guest_may_bredr(opcode) => {
@@ -938,6 +983,7 @@ impl Arbiter {
         let refusal = refusal.or_else(|| self.bridge_refusal(stack, &command));
         if let Some((status, kind)) = refusal {
             self.counts.note(kind);
+            self.connect_refused(stack, &command, status);
             self.send(stack.end(), hci::refusal_of(&command, status));
             return;
         }
@@ -1018,6 +1064,7 @@ impl Arbiter {
     /// are made to R's sizes, and R's LE event mask is given the events the arbiter routes by.
     fn ready_up(&mut self, mut claims: Option<Claims>) {
         if let Some(c) = claims.as_mut() {
+            c.uses_sets = self.uses_sets;
             if drv::narrowband(self.driver.alts()) {
                 c.narrowband();
             }
@@ -1078,7 +1125,7 @@ impl Arbiter {
                 self.reset_step(stack);
                 return true;
             }
-            if stack == Stack::Guest && self.detached {
+            if self.leaving(stack) {
                 self.start_reset(stack);
                 return true;
             }
@@ -1278,8 +1325,7 @@ impl Arbiter {
         if let Some(returns) = claims.answer(stack, command) {
             return Some(hci::command_complete(command.opcode, &returns));
         }
-        Claims::reads(stack, command.opcode)
-            .then(|| hci::refusal(command.opcode, hci::UNKNOWN_COMMAND))
+        Claims::reads(command.opcode).then(|| hci::refusal(command.opcode, hci::UNKNOWN_COMMAND))
     }
 
     /// Ends the init: R cannot be shared, for `why`.
@@ -1356,6 +1402,9 @@ impl Arbiter {
                     self.ended_first.remove(&h);
                     if self.sco.closed(h) {
                         self.switch_setting();
+                    }
+                    if self.guest_pairs(h) {
+                        self.guest_ended(Ending::LinkEnded, hci::u8_at(&event.params, 3));
                     }
                     self.classic_closed(h);
                     self.link_closed(h);

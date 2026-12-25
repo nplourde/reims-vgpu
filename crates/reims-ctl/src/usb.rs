@@ -15,10 +15,15 @@
 //! - QEMU takes the device from the host's drivers when it opens it, and gives it back when it
 //!   closes it: when the VM stops, or the device is taken back. The guest sees it on its xHCI
 //!   controller as a Mac sees one plugged into it, and drives it with macOS's own drivers.
+//!   Where QEMU ends with no word (a crash, a kill), nothing gives the device back, and Linux
+//!   leaves it with no driver until it is plugged in again: reims-ctl has the host's drivers
+//!   take it ([`let_go`]).
 //! - A chosen device that is not plugged in when the VM starts joins the guest when it is: QEMU
 //!   looks for the match of each `usb-host` device without one every 2 s
 //!   (hw/usb/host-libusb.c, `usb_host_auto_check`). One unplugged leaves the guest, and comes
-//!   back when it is plugged in again.
+//!   back when it is plugged in again, in any port. QEMU takes no other device with its IDs for
+//!   it: one with another serial number, or, without any, one that was plugged in already as it
+//!   left. A suspend and a resume hand on what QEMU knows of that ([`LAST`]).
 //! - While the VM runs, a device chosen or taken back is attached or detached at once, with
 //!   QMP's `device_add` and `device_del`, and kept for the next start ([`apply`]): on an x86-64
 //!   VM, on its first controller with a free port; with none free, it joins at the next start.
@@ -47,6 +52,7 @@ use crate::vm::{UsbDevice, Vm};
 use crate::{qmp, runtime};
 use anyhow::{Context, Result, bail};
 use serde_json::json;
+use std::collections::BTreeMap;
 #[cfg(not(windows))]
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -191,6 +197,58 @@ impl HostDevice {
     }
 }
 
+/// The program on the host that uses the camera `d`, where the host tells: on Linux, one that has
+/// a video device of `d`'s open, by its name, and else "another program" where `d` sends
+/// pictures. PipeWire keeps cameras open without using them, and isn't named. A program of
+/// another user's isn't seen, nor a camera that sends pictures by bulk transfers. Windows is not
+/// asked.
+pub fn used_by(d: &HostDevice) -> Option<String> {
+    #[cfg(windows)]
+    {
+        let _ = d;
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        used_by_in(Path::new(SYSFS), Path::new("/proc"), d)
+    }
+}
+
+/// [`used_by`], from `sysfs` and `proc`.
+#[cfg(not(windows))]
+fn used_by_in(sysfs: &Path, proc: &Path, d: &HostDevice) -> Option<String> {
+    let entries = |dir: &Path| std::fs::read_dir(dir).into_iter().flatten().flatten();
+    let interface = format!("{}:", d.port);
+    let mut sends = false;
+    let mut nodes = Vec::new();
+    for e in entries(sysfs) {
+        if !e.file_name().to_string_lossy().starts_with(&interface) {
+            continue;
+        }
+        let dir = e.path();
+        let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap_or_default();
+        // A camera of isochronous transfers sends pictures in an alternate setting other than 0.
+        sends |= read("bInterfaceClass").trim() == "0e"
+            && (read("bAlternateSetting").trim().parse::<u32>()).is_ok_and(|n| n != 0);
+        let video = entries(&dir.join("video4linux"));
+        nodes.extend(video.map(|n| Path::new("/dev").join(n.file_name())));
+    }
+    let opens = |process: &Path| {
+        entries(&process.join("fd"))
+            .filter_map(|f| std::fs::read_link(f.path()).ok())
+            .any(|to| nodes.contains(&to))
+    };
+    let by_name = (!nodes.is_empty()).then(|| {
+        entries(proc)
+            .map(|e| e.path())
+            .filter(|p| p.join("fd").is_dir() && opens(p))
+            .filter_map(|p| std::fs::read_to_string(p.join("comm")).ok())
+            .map(|name| name.trim().to_string())
+            .find(|name| !matches!(name.as_str(), "pipewire" | "wireplumber"))
+    });
+    (by_name.flatten()).or_else(|| sends.then(|| "another program".into()))
+}
+
 /// What reims-ctl says where the host has no USB device to list but hubs.
 pub const NONE_PLUGGED_IN: &str = "No USB devices are plugged into this host, other than hubs.";
 
@@ -225,19 +283,11 @@ fn libusb_beside<T>(
 ) -> Result<T, String> {
     let q = qemu.as_ref().map_err(|e| format!("{e:#}"))?;
     let dll = q.with_file_name("libusb-1.0.dll");
-    let reinstall = crate::install::INSTALL_SCRIPT;
+    let again = crate::install::run_install_again();
     if !dll.is_file() {
-        return Err(format!(
-            "{} is missing: reinstall with {reinstall}",
-            dll.display()
-        ));
+        return Err(format!("{} is missing: {again}", dll.display()));
     }
-    load(&dll).ok_or_else(|| {
-        format!(
-            "{} can't be loaded: reinstall with {reinstall}",
-            dll.display()
-        )
-    })
+    load(&dll).ok_or_else(|| format!("{} can't be loaded: {again}", dll.display()))
 }
 
 /// The USB devices plugged into the host, other than hubs, by bus and port: on Linux from sysfs,
@@ -427,6 +477,27 @@ pub struct Row {
 }
 
 impl Row {
+    /// Whether `o`, a row of another read of the devices, is the same device's: the one at its
+    /// port with its IDs, plugged in or, where the VM has it, since pulled out.
+    pub fn same(&self, o: &Row) -> bool {
+        match (&self.device, &o.device) {
+            (Some(a), Some(b)) => a.port == b.port && a.id() == b.id(),
+            (Some(d), None) => o.chosen.as_ref().is_some_and(|u| d.is(u)),
+            (None, Some(d)) => self.chosen.as_ref().is_some_and(|u| d.is(u)),
+            (None, None) => self.chosen == o.chosen,
+        }
+    }
+
+    /// What tells it from every other row, in another read of the devices too; one that was given
+    /// or taken back meanwhile is another.
+    pub fn key(&self) -> String {
+        let given = self.chosen.is_some();
+        match &self.device {
+            Some(d) => format!("{} {} {given}", d.port, d.id()),
+            None => format!("{:?}", self.chosen),
+        }
+    }
+
     pub fn name(&self) -> &str {
         match (&self.device, &self.chosen) {
             (Some(d), _) => &d.name,
@@ -556,6 +627,20 @@ pub fn toggle(chosen: &[UsbDevice], devices: &[HostDevice], row: &Row) -> Vec<Us
         }
     }
     kept
+}
+
+/// What taking `row`'s device back from the running VM `name` asks first, where it is a drive the
+/// guest may have mounted: to macOS it is the drive pulled out. None for any other device, and for
+/// one the VM doesn't have or that isn't plugged in.
+pub fn eject_first(name: &str, row: &Row) -> Option<String> {
+    let d = row.device.as_ref().filter(|_| row.chosen.is_some())?;
+    d.kinds.contains(&"storage").then(|| {
+        format!(
+            "To macOS in {name}, taking {} back now is pulling it out: what macOS has not written \
+             to it yet is lost. Eject it in macOS first.",
+            row.name()
+        )
+    })
 }
 
 /// The id of the `usb-host` device that passes `u` through, which `device_del` names: from its
@@ -688,33 +773,37 @@ fn live_bus(used: &[usize]) -> Option<String> {
         .map(|(i, _)| controller_bus(Profile::Q35X86_64, i))
 }
 
-/// How many `usb-host` devices each of a running x86-64 VM's xHCI controllers has, by index, as
+/// The bus with a free port for a drive of files ([`crate::disc`]) on the running x86-64 VM of
+/// QMP's `q`, where it has one.
+pub fn free_bus(q: &mut qmp::Qmp) -> Result<Option<String>> {
+    Ok(live_bus(&running_usb(q)?))
+}
+
+/// How many devices beside its keyboard and tablet, the host's and the drive of files
+/// ([`crate::disc`]), each of a running x86-64 VM's xHCI controllers has, by index, as
 /// its QEMU lists them over QMP: the controllers reims-ctl gave it (`xhci`, `xhciN`) and the
 /// host's devices among its devices with ids, each by the bus it is on (`parent_bus`, whose path
 /// ends in the bus's name).
 fn running_usb(q: &mut qmp::Qmp) -> Result<Vec<usize>> {
-    let listed = q.execute("qom-list", Some(json!({ "path": "/machine/peripheral" })))?;
-    let entries = listed.as_array().cloned().unwrap_or_default();
-    let of = |kind: &str| -> Vec<String> {
-        let t = format!("child<{kind}>");
-        entries
-            .iter()
-            .filter(|e| e["type"] == t.as_str())
-            .filter_map(|e| e["name"].as_str().map(String::from))
-            .collect()
-    };
     let index = |name: &str| match name.strip_prefix("xhci")? {
         "" => Some(0),
         n => n.parse::<usize>().ok().filter(|&i| i > 0),
     };
-    let n = of("qemu-xhci")
+    let n = peripherals(q, "qemu-xhci")?
         .iter()
         .filter_map(|c| index(c.as_str()))
         .max()
         .map_or(0, |i| i + 1);
     let mut used = vec![0; n];
-    // The host's devices, and a host Bluetooth controller's (bluetooth.rs), each on a port.
-    for d in of("usb-host").into_iter().chain(of("usb-bt-hci")) {
+    // The host's devices, the drive of files, and a host Bluetooth controller's
+    // (bluetooth.rs), each on a port.
+    for d in [
+        given(q)?,
+        peripherals(q, "usb-bot")?,
+        peripherals(q, "usb-bt-hci")?,
+    ]
+    .concat()
+    {
         let at = q.execute(
             "qom-get",
             Some(json!({ "path": format!("/machine/peripheral/{d}"), "property": "parent_bus" })),
@@ -729,11 +818,118 @@ fn running_usb(q: &mut qmp::Qmp) -> Result<Vec<usize>> {
     Ok(used)
 }
 
+/// The devices of `kind` the VM of QMP's `q` has now, by their ids there.
+fn peripherals(q: &mut qmp::Qmp, kind: &str) -> Result<Vec<String>> {
+    let listed = q.execute("qom-list", Some(json!({ "path": "/machine/peripheral" })))?;
+    let kind = format!("child<{kind}>");
+    let of_kind = listed.as_array().into_iter().flatten();
+    Ok(of_kind
+        .filter(|e| e["type"] == kind.as_str())
+        .filter_map(|e| e["name"].as_str().map(String::from))
+        .collect())
+}
+
+/// The host's USB devices the VM of QMP's `q` has now, by their ids there.
+pub(crate) fn given(q: &mut qmp::Qmp) -> Result<Vec<String>> {
+    peripherals(q, "usb-host")
+}
+
+/// The file in a VM's directory that holds, from a suspend that takes its USB devices out to the
+/// moment they are given back, what QEMU knew of each by its id: which of the host's devices it
+/// was, and which others with its IDs are not it (vendor/qemu's `usb-host`, `last-device`). It
+/// can hold a device's serial number, which no report, log or error line is to show.
+pub(crate) const LAST: &str = ".reims-ctl-usb-last";
+
+/// Takes every one of the host's USB devices out of the running VM `vm` of QMP's `q`, as a pull
+/// of each does, for a suspend, whose state holds none of the host's hardware, until
+/// [`put_back`].
+pub fn take_out(vm: &Vm, q: &mut qmp::Qmp) -> Result<()> {
+    let all = given(q)?;
+    let mut last = BTreeMap::new();
+    for id in &all {
+        let at = json!({ "path": format!("/machine/peripheral/{id}"), "property": "last-device" });
+        // A QEMU from before it had this says nothing.
+        if let Ok(serde_json::Value::String(known)) = q.execute("qom-get", Some(at))
+            && !known.is_empty()
+        {
+            last.insert(id.as_str(), known);
+        }
+    }
+    // Where it can't be written, each is found by its IDs again, as at a start.
+    let file = vm.dir.join(LAST);
+    let _ = match last.is_empty() {
+        true => std::fs::remove_file(&file),
+        false => std::fs::write(&file, json!(last).to_string()),
+    };
+    take_out_these(q, &all)
+}
+
+/// [`take_out`] of those with the ids `ids` alone.
+pub(crate) fn take_out_these(q: &mut qmp::Qmp, ids: &[String]) -> Result<()> {
+    for id in ids {
+        q.execute("device_del", Some(json!({ "id": id })))?;
+    }
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    while given(q)?.iter().any(|id| ids.contains(id)) {
+        if std::time::Instant::now() > until {
+            bail!("its USB devices were not taken out of it within 5 s");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(())
+}
+
+/// Gives the running VM of QMP's `q` the USB devices of `vm`'s settings again, those a free port
+/// is there for: the guest sees each plugged in, and gets the one [`take_out`] took and no other
+/// with its IDs. One it has already stays, and one QEMU does not take is the guest's at the VM's
+/// next boot.
+pub fn put_back(vm: &Vm, q: &mut qmp::Qmp) {
+    let webcam = crate::webcam::take(vm, Host::current());
+    let file = vm.dir.join(LAST);
+    let last: BTreeMap<String, String> = (std::fs::read(&file).ok())
+        .and_then(|text| serde_json::from_slice(&text).ok())
+        .unwrap_or_default();
+    for u in vm.config.usb.iter().chain(&webcam) {
+        let known = last.get(&qemu_id(u)).map(String::as_str);
+        let _ = give_as(q, vm.config.profile, u, known);
+    }
+    let _ = std::fs::remove_file(&file);
+}
+
+/// Gives the running VM of QMP's `q` the device `u`, on an x86-64 VM on its first controller with a
+/// free port, on an arm64 VM on the machine's own, which has room for every device the VM takes.
+/// False where every port is taken.
+pub(crate) fn give(q: &mut qmp::Qmp, profile: Profile, u: &UsbDevice) -> Result<bool> {
+    give_as(q, profile, u, None)
+}
+
+/// [`give`], of the device that QEMU `last` knew it for ([`LAST`]), where it did.
+fn give_as(q: &mut qmp::Qmp, profile: Profile, u: &UsbDevice, last: Option<&str>) -> Result<bool> {
+    let bus = match profile {
+        Profile::VmappleArm64 => controller_bus(profile, 0),
+        Profile::Q35X86_64 => match live_bus(&running_usb(q)?) {
+            Some(bus) => bus,
+            None => return Ok(false),
+        },
+    };
+    let device = device_add(u, &bus)?;
+    if let Some(last) = last {
+        let mut known = device.clone();
+        known["last-device"] = json!(last);
+        // A QEMU from before it had this refuses the device with it, and takes it without.
+        if q.execute("device_add", Some(known)).is_ok() {
+            return Ok(true);
+        }
+    }
+    q.execute("device_add", Some(device))?;
+    Ok(true)
+}
+
 /// Whether QEMU never resets the device with IDs `v` and `p`: neither at the guest's port resets
 /// (`usb-host`'s `guest-reset=off`) nor as it lets go of it, at a `device_del`, an unplug or
 /// QEMU's exit (`reset-on-close=off`, vendor/qemu's own). Apple's iOS devices, the IDs usbmuxd's
-/// udev rule names (39-usbmuxd.rules: `5ac/12[9a][0-9a-f]`, `5ac/190[1-5]`, `5ac/8600`). A
-/// reset makes an iPhone leave the bus and come back as a new device. macOS asks a new iPhone to
+/// udev rule names (39-usbmuxd.rules: `5ac/12[9ab][0-9a-f]`, `5ac/190[1-5]`, `5ac/8600`; an
+/// older usbmuxd's ends at `12af`). A reset makes an iPhone leave the bus and come back as a new device. macOS asks a new iPhone to
 /// switch its USB mode (vendor request 0xc052), which re-enumerates it once. With the guest's
 /// resets passed on as well it re-enumerated again at each, and after the second mode switch it
 /// left the bus until it was plugged in again; after the reset QEMU made as a VM stopped, the
@@ -743,12 +939,12 @@ fn running_usb(q: &mut qmp::Qmp) -> Result<Vec<usize>> {
 /// not measured (docs/qemu.md, "arm64 guests: USB passthrough"). Every other device keeps QEMU's
 /// defaults, with which a USB stick and an audio device were measured.
 pub fn never_reset(v: u16, p: u16) -> bool {
-    v == 0x05ac && matches!(p, 0x1290..=0x12af | 0x1901..=0x1905 | 0x8600)
+    v == 0x05ac && matches!(p, 0x1290..=0x12bf | 0x1901..=0x1905 | 0x8600)
 }
 
 /// A device's name and IDs as reims-ctl's lines say them: `iPhone (05ac:12a8)`, or its IDs alone
 /// where it has no name.
-fn shown(u: &UsbDevice) -> String {
+pub(crate) fn shown(u: &UsbDevice) -> String {
     match u.name.as_str() {
         "" => u.id.clone(),
         n => format!("{n} ({})", u.id),
@@ -822,8 +1018,9 @@ fn host_notes(
         } else {
             format!(
                 "This host's usbmuxd takes USB device {shown} as it's plugged in, and the guest \
-                 then can't use it: run reims-ctl update, whose install adds the udev rule that \
-                 keeps usbmuxd off it while the VM runs."
+                 then can't use it: {}, for the udev rule that keeps usbmuxd off it while the VM \
+                 runs.",
+                crate::install::add_udev_rules()
             )
         }
     };
@@ -966,6 +1163,120 @@ fn hold_in(
     }
 }
 
+/// What a VM that ended owes the host's USB devices, `ended` those it had: the markers that keep
+/// usbmuxd off them go ([`hold_ios`]), and the host's drivers take those its QEMU left with none
+/// ([`give_back`]). With none named, that of every VM that ended with no reims-ctl watching.
+pub fn let_go(ended: &[UsbDevice]) {
+    hold_ios(None, ended);
+    give_back();
+}
+
+/// Has the host's drivers take the USB devices of this user's VMs that no longer run, where
+/// their QEMU ended without giving them back, as in a crash or a kill: on a Linux host, a device
+/// whose interfaces all have no driver (`undriven`), and which no running VM has. Asked at each
+/// run of reims-ctl and as a VM is seen to have ended, it finds nothing to do after a QEMU that
+/// ended by itself. A device no driver of the host's wants stays as it is.
+fn give_back() {
+    #[cfg(not(windows))]
+    {
+        // The tests' VMs have none of the host's devices.
+        if cfg!(test) {
+            return;
+        }
+        let vms = crate::vm::Registry::load().unwrap_or_default().vms;
+        let given = |vm: &Vm| !vm.config.usb.is_empty() || crate::webcam::last(vm).is_some();
+        let (running, ended): (Vec<Vm>, Vec<Vm>) = (vms.iter())
+            .filter_map(|e| Vm::load(&e.dir).ok())
+            .filter(given)
+            .partition(runtime::running);
+        if ended.is_empty() {
+            return;
+        }
+        let devices = host_devices();
+        let usb = |vms: Vec<Vm>| {
+            let of = |v: Vm| {
+                // The camera its QEMU was given, which its guest may not use yet.
+                let camera = crate::webcam::last(&v);
+                v.config.usb.into_iter().chain(camera)
+            };
+            vms.into_iter().flat_map(of).collect::<Vec<_>>()
+        };
+        let (ended, running) = (usb(ended), usb(running));
+        for (d, interfaces) in undriven(&ended, &running, &devices, Path::new(SYSFS)) {
+            let Ok(file) = std::fs::OpenOptions::new().write(true).open(d.file()) else {
+                continue;
+            };
+            for i in interfaces {
+                probe_drivers(&file, i);
+            }
+        }
+    }
+}
+
+/// The devices of `ended`, the USB devices of VMs that ended, that `running`'s VMs don't have and
+/// whose interfaces, as `sysfs` lists them, all have no driver, usbfs among them, by which a
+/// program holds one; each with its interfaces' numbers. QEMU takes every interface of a device
+/// from its driver, so one that still has a driver was given back, or never taken.
+#[cfg(not(windows))]
+fn undriven<'a>(
+    ended: &[UsbDevice],
+    running: &[UsbDevice],
+    devices: &'a [HostDevice],
+    sysfs: &Path,
+) -> Vec<(&'a HostDevice, Vec<i32>)> {
+    let entries = std::fs::read_dir(sysfs).into_iter().flatten().flatten();
+    let names: Vec<String> = entries
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    let mut out = Vec::new();
+    for d in devices {
+        if !ended.iter().any(|u| d.is(u)) || running.iter().any(|u| d.is(u)) {
+            continue;
+        }
+        // PORT:CONFIGURATION.INTERFACE
+        let prefix = format!("{}:", d.port);
+        let of = || names.iter().filter(|n| n.starts_with(&prefix));
+        if of().any(|n| sysfs.join(n).join("driver").exists()) {
+            continue;
+        }
+        let mut interfaces: Vec<i32> = of()
+            .filter_map(|n| n.rsplit_once('.')?.1.parse().ok())
+            .collect();
+        interfaces.sort();
+        out.push((d, interfaces));
+    }
+    out
+}
+
+/// Has Linux look for a driver for the interface `number` of the USB device whose file is `file`,
+/// as it does when the device is plugged in: usbfs's `USBDEVFS_CONNECT`, which is what libusb's
+/// `libusb_attach_kernel_driver` asks. One that a driver took meanwhile, as a camera's second
+/// interface goes with its first, is refused, which is as well.
+#[cfg(not(windows))]
+fn probe_drivers(file: &std::fs::File, number: i32) {
+    use std::os::fd::AsRawFd;
+    /// linux/usbdevice_fs.h's `struct usbdevfs_ioctl`.
+    #[repr(C)]
+    struct Ioctl {
+        ifno: i32,
+        ioctl_code: i32,
+        data: *mut libc::c_void,
+    }
+    /// `_IOWR('U', 18, struct usbdevfs_ioctl)`, whose struct is 16 bytes on a 64-bit host.
+    const USBDEVFS_IOCTL: u32 = 0xc010_5512;
+    /// `_IO('U', 23)`
+    const USBDEVFS_CONNECT: i32 = 0x5517;
+    const _: () = assert!(size_of::<Ioctl>() == 16);
+    let mut ask = Ioctl {
+        ifno: number,
+        ioctl_code: USBDEVFS_CONNECT,
+        data: std::ptr::null_mut(),
+    };
+    // SAFETY: the request takes one `struct usbdevfs_ioctl`, which `ask` is and which outlives the
+    // call; USBDEVFS_CONNECT reads no `data`.
+    unsafe { libc::ioctl(file.as_raw_fd(), USBDEVFS_IOCTL as _, &mut ask) };
+}
+
 /// The line that says an Apple iOS device ([`never_reset`]) won't work in a guest on a Windows
 /// host: macOS sets it to a configuration other than its first (5, read from an arm64 guest's
 /// boot, docs/qemu.md), and QEMU's libusb sets none on Windows. Read from libusb's source: under
@@ -1000,6 +1311,27 @@ fn runs(proc: &Path, comm: &str) -> bool {
         }
     }
     false
+}
+
+/// The line that says that this host has no USB keyboard left while the VM runs, where one of
+/// `new`, just given, is a keyboard and `given`, all the VM has, are all the keyboards among
+/// `devices`, the host's. None while another stays, which a laptop's own does unseen where it is
+/// no USB device.
+fn last_keyboard(
+    new: &[&UsbDevice],
+    given: &[UsbDevice],
+    devices: &[HostDevice],
+) -> Option<String> {
+    let boards = || devices.iter().filter(|d| d.kinds.contains(&"keyboard"));
+    let u = new.iter().find(|u| boards().any(|d| d.is(u)))?;
+    let all = boards().all(|d| given.iter().any(|g| d.is(g)));
+    all.then(|| {
+        format!(
+            "{} is the last USB keyboard this host has: unless it has a built-in one, you can't \
+             type on this host until macOS shuts down.",
+            shown(u)
+        )
+    })
 }
 
 /// What keeps each of `chosen` from the guest though QEMU attaches it, a line each. On Linux, one
@@ -1090,6 +1422,11 @@ fn device_add(u: &UsbDevice, bus: &str) -> Result<serde_json::Value> {
     Ok(a)
 }
 
+/// Those of `now` that are not among `old`.
+fn added<'a>(now: &'a [UsbDevice], old: &[UsbDevice]) -> Vec<&'a UsbDevice> {
+    now.iter().filter(|u| !old.contains(u)).collect()
+}
+
 /// Gives the VM the USB devices `change` makes of those it has, in its settings as they are
 /// now, and saves them; while it runs, detaches the devices it no longer has and attaches the
 /// new ones at once. Returns the VM as saved, and what happened, a sentence a device.
@@ -1097,16 +1434,17 @@ pub fn apply(
     vm: &Vm,
     change: impl FnOnce(&[UsbDevice]) -> Vec<UsbDevice>,
 ) -> Result<(Vm, Vec<String>)> {
-    let mut now = Vm::load(&vm.dir)?;
-    let old = now.config.usb.clone();
-    now.config.usb = change(&old);
+    let (now, old) = Vm::change(&vm.dir, |now| {
+        let new = change(&now.config.usb);
+        let old = std::mem::replace(&mut now.config.usb, new);
+        refuse_in_use_here(&added(&now.config.usb, &old))?;
+        Ok(old)
+    })?;
     let name = now.name().to_string();
     if now.config.usb == old {
         return Ok((now, vec![format!("{name}: nothing changed")]));
     }
-    let new: Vec<&UsbDevice> = now.config.usb.iter().filter(|u| !old.contains(u)).collect();
-    refuse_in_use_here(&new)?;
-    now.save()?;
+    let new = added(&now.config.usb, &old);
     let gone: Vec<&UsbDevice> = old.iter().filter(|u| !now.config.usb.contains(u)).collect();
     let label = |u: &UsbDevice| match u.name.as_str() {
         "" => u.id.clone(),
@@ -1117,6 +1455,9 @@ pub fn apply(
     let kept = kept_from_guest(&new, &devices, false);
     #[cfg(not(windows))]
     let kept = [kept, host_notes_here(&new, &devices)].concat();
+    let kept: Vec<String> = (kept.into_iter())
+        .chain(last_keyboard(&new, &now.config.usb, &devices))
+        .collect();
     let running = runtime::running(&now);
     // Marked before QEMU takes the new ones, and the markers of those taken back removed.
     let taken_back: Vec<UsbDevice> = gone.iter().map(|u| (*u).clone()).collect();
@@ -1154,34 +1495,28 @@ pub fn apply(
             )),
         }
     }
+    let has = given(&mut q).unwrap_or_default();
     for u in new {
         let plugged = devices.iter().find(|d| d.is(u));
-        // On an x86-64 VM, the first controller with a free port; on an arm64 VM, the machine's
-        // own, which has room for every device the VM takes.
-        let bus = match now.config.profile {
-            Profile::VmappleArm64 => controller_bus(Profile::VmappleArm64, 0),
-            Profile::Q35X86_64 => match running_usb(&mut q).map(|used| live_bus(&used)) {
-                Ok(Some(bus)) => bus,
-                Ok(None) => {
-                    said.push(format!(
-                        "{name}: {} is the guest's from its next start: every USB port the VM \
-                         has is taken until then",
-                        label(u)
-                    ));
-                    continue;
-                }
-                Err(e) => {
-                    said.push(format!(
-                        "{name}: {} is the guest's from its next start; attaching it now \
-                         failed: {e:#}",
-                        label(u)
-                    ));
-                    continue;
-                }
-            },
+        // The guest's already, as its webcam followed by default.
+        let as_webcam = plugged.map(|d| qemu_id(&crate::webcam::at_its_port(d)));
+        if has.contains(&qemu_id(u)) || as_webcam.is_some_and(|id| has.contains(&id)) {
+            said.push(format!("{name}: {} is the guest's", label(u)));
+            continue;
+        }
+        let later = |e: &anyhow::Error| {
+            format!(
+                "{name}: {} is the guest's from its next start; attaching it now failed: {e:#}",
+                label(u)
+            )
         };
-        match q.execute("device_add", Some(device_add(u, &bus)?)) {
-            Ok(_) => said.push(match plugged {
+        match give(&mut q, now.config.profile, u) {
+            Ok(false) => said.push(format!(
+                "{name}: {} is the guest's from its next start: every USB port the VM has is \
+                 taken until then",
+                label(u)
+            )),
+            Ok(true) => said.push(match plugged {
                 Some(d) if !d.usable() => {
                     format!("{name}: {} can't be the guest's: {}", label(u), unusable(d))
                 }
@@ -1191,10 +1526,7 @@ pub fn apply(
                     label(u)
                 ),
             }),
-            Err(e) => said.push(format!(
-                "{name}: {} is the guest's from its next start; attaching it now failed: {e:#}",
-                label(u)
-            )),
+            Err(e) => said.push(later(&e)),
         }
     }
     said.extend(kept.into_iter().map(|k| format!("{name}: {k}")));
@@ -1278,7 +1610,7 @@ fn refuse_in_use(
 /// The guard on this host's USB devices and disks; none where `chosen` is empty. On Linux
 /// `refuse_in_use`, from sysfs; on Windows, by the disk each device holds as the listing found
 /// it ([`HostDevice::holds`], from Windows' device tree and volumes: `pnp`).
-fn refuse_in_use_here(chosen: &[&UsbDevice]) -> Result<()> {
+pub(crate) fn refuse_in_use_here(chosen: &[&UsbDevice]) -> Result<()> {
     if chosen.is_empty() {
         return Ok(());
     }
@@ -1299,7 +1631,8 @@ fn refuse_in_use_here(chosen: &[&UsbDevice]) -> Result<()> {
 /// ([`refuse_in_use_here`]): one chosen and plugged in. One plugged in while the VM runs is
 /// QEMU's to take (`usb_host_auto_check`), unseen here.
 pub fn check_start(vm: &Vm) -> Result<()> {
-    let chosen: Vec<&UsbDevice> = vm.config.usb.iter().collect();
+    let pinned = vm.config.webcam.pinned();
+    let chosen: Vec<&UsbDevice> = vm.config.usb.iter().chain(pinned).collect();
     refuse_in_use_here(&chosen)
 }
 
@@ -1324,17 +1657,22 @@ pub fn fix() -> String {
     }
     #[cfg(not(windows))]
     {
-        if Path::new(UDEV_RULE_FILE).exists() {
-            "the udev rule reims-ctl's install added gives USB devices to the kvm group and to \
-             whoever is at this host's screen: add yourself to kvm (sudo usermod -aG kvm $USER) and \
-             log in again"
-                .into()
-        } else {
-            format!(
-                "run reims-ctl update, whose install adds the udev rule {UDEV_RULE_FILE} for USB \
-                 devices (reims-ctl usb --help shows it)"
-            )
-        }
+        fix_with(Path::new(UDEV_RULE_FILE).exists())
+    }
+}
+
+/// [`fix`] on a Unix host, whose udev rule is there where `rule`.
+#[cfg(not(windows))]
+fn fix_with(rule: bool) -> String {
+    if rule {
+        "the udev rule reims-ctl's install added gives USB devices to the kvm group and to whoever \
+         is at this host's screen: add yourself to kvm (sudo usermod -aG kvm $USER) and log in again"
+            .into()
+    } else {
+        format!(
+            "no udev rule gives you this host's USB devices (reims-ctl usb --help shows it): {}",
+            crate::install::add_udev_rules()
+        )
     }
 }
 
@@ -1372,6 +1710,16 @@ pub fn problems(vm: &Vm) -> Vec<String> {
     p
 }
 
+/// The Bluetooth adapter among `chosen`, a VM's USB devices, as far as those plugged in, `devices`,
+/// say what they are.
+pub fn bluetooth_adapter(chosen: &[UsbDevice], devices: &[HostDevice]) -> Option<UsbDevice> {
+    let adapter = |u: &&UsbDevice| {
+        let is = |d: &HostDevice| d.is(u) && d.kinds.contains(&"Bluetooth");
+        devices.iter().any(is)
+    };
+    chosen.iter().find(adapter).cloned()
+}
+
 /// The row a command line's `DEVICE` names: its number in the list, its IDs, its port, or words
 /// of its name.
 pub fn find(rows: &[Row], arg: &str) -> Result<usize> {
@@ -1382,25 +1730,11 @@ pub fn find(rows: &[Row], arg: &str) -> Result<usize> {
         return Ok(n - 1);
     }
     let low = a.to_ascii_lowercase();
-    let by = |f: &dyn Fn(&Row) -> bool| -> Vec<usize> {
-        rows.iter()
-            .enumerate()
-            .filter(|(_, r)| f(r))
-            .map(|(i, _)| i)
-            .collect()
-    };
-    for hits in [
-        by(&|r| r.device.as_ref().is_some_and(|d| d.port == a)),
-        by(&|r| r.id() == low),
-        by(&|r| r.name().to_ascii_lowercase().contains(&low)),
-    ] {
-        match hits.len() {
-            0 => continue,
-            1 => return Ok(hits[0]),
-            _ => bail!("{a:?} names several USB devices: give its number or its port"),
-        }
-    }
-    bail!("no USB device matches {a:?}: reims-ctl usb lists them")
+    let at_port = |r: &Row| r.device.as_ref().is_some_and(|d| d.port == a);
+    let of_name = |r: &Row| r.name().to_ascii_lowercase().contains(&low);
+    let found = crate::disks::pick(rows, &[&at_port, &|r| r.id() == low, &of_name])
+        .with_context(|| format!("{a:?} names several USB devices: give its number or its port"))?;
+    found.with_context(|| format!("no USB device matches {a:?}: reims-ctl usb lists them"))
 }
 
 #[cfg(test)]
@@ -1749,6 +2083,21 @@ mod tests {
         assert_eq!(name_of(Some("FTDI".into()), None), None);
     }
 
+    #[test]
+    fn a_chosen_bluetooth_adapter_is_named() {
+        let mut adapter = dev("3-10", "8087:0032", "Intel Corp. AX210 Bluetooth");
+        adapter.kinds = vec!["Bluetooth"];
+        let mut stick = dev("3-2", "0951:1666", "Kingston DataTraveler");
+        stick.kinds = vec!["storage"];
+        let devices = [stick, adapter];
+        let chosen = |at: usize| [choice_of(&devices[at], &devices)];
+        let named = bluetooth_adapter(&chosen(1), &devices);
+        assert_eq!(named, Some(chosen(1)[0].clone()));
+        assert_eq!(bluetooth_adapter(&chosen(0), &devices), None);
+        assert_eq!(bluetooth_adapter(&chosen(1), &devices[..1]), None);
+        assert_eq!(bluetooth_adapter(&[], &devices), None);
+    }
+
     fn dev(port: &str, id: &str, name: &str) -> HostDevice {
         let (v, p) = id.split_once(':').unwrap();
         HostDevice {
@@ -1991,10 +2340,8 @@ mod tests {
     /// devices, and buses that are not a controller of reims-ctl's, are not counted.
     #[test]
     fn a_running_vms_usb_devices_are_counted_by_controller_over_qmp() {
-        use std::io::{BufRead, BufReader, Write};
         let dir = crate::testenv::SocketDir::new("usb-qom");
         let sock = dir.0.join("qmp.sock");
-        let listener = crate::os::UnixListener::bind(&sock).unwrap();
         let on = |dev: &str| match dev {
             "usb-1050-0407" | "usb-0403-6001" | "usb-046d-c52b" | "usb-05ac-12a8" => {
                 "/machine/peripheral/xhci/xhci.0"
@@ -2002,37 +2349,29 @@ mod tests {
             "usb-0e8d-7902" | "usb-1d6b-0104" => "/machine/peripheral/xhci1/xhci1.0",
             _ => "/machine/unattached/device[9]/usb-bus.0",
         };
-        std::thread::spawn(move || {
-            let Some(Ok(mut conn)) = listener.incoming().next() else {
-                return;
+        crate::testenv::fake_qmp(&sock, move |asked| {
+            let ret = match asked["execute"].as_str().unwrap() {
+                "qom-list" => json!([
+                    { "name": "type", "type": "string" },
+                    { "name": "xhci", "type": "child<qemu-xhci>" },
+                    { "name": "xhci1", "type": "child<qemu-xhci>" },
+                    { "name": "kbd", "type": "child<usb-kbd>" },
+                    { "name": "gfx", "type": "child<reims-graphics-pci>" },
+                    { "name": "usb-1050-0407", "type": "child<usb-host>" },
+                    { "name": "usb-0403-6001", "type": "child<usb-host>" },
+                    { "name": "usb-046d-c52b", "type": "child<usb-host>" },
+                    { "name": "usb-05ac-12a8", "type": "child<usb-host>" },
+                    { "name": "usb-0e8d-7902", "type": "child<usb-host>" },
+                    { "name": "usb-1d6b-0104", "type": "child<usb-host>" },
+                    { "name": "usb-ffff-0001", "type": "child<usb-host>" },
+                ]),
+                "qom-get" => {
+                    let path = asked["arguments"]["path"].as_str().unwrap();
+                    json!(on(path.rsplit('/').next().unwrap()))
+                }
+                _ => json!({}),
             };
-            let _ = conn.write_all(b"{\"QMP\": {}}\n");
-            let reader = BufReader::new(conn.try_clone().unwrap());
-            for line in reader.lines().map_while(Result::ok) {
-                let m: serde_json::Value = serde_json::from_str(&line).unwrap();
-                let ret = match m["execute"].as_str().unwrap() {
-                    "qom-list" => json!([
-                        { "name": "type", "type": "string" },
-                        { "name": "xhci", "type": "child<qemu-xhci>" },
-                        { "name": "xhci1", "type": "child<qemu-xhci>" },
-                        { "name": "kbd", "type": "child<usb-kbd>" },
-                        { "name": "gfx", "type": "child<reims-graphics-pci>" },
-                        { "name": "usb-1050-0407", "type": "child<usb-host>" },
-                        { "name": "usb-0403-6001", "type": "child<usb-host>" },
-                        { "name": "usb-046d-c52b", "type": "child<usb-host>" },
-                        { "name": "usb-05ac-12a8", "type": "child<usb-host>" },
-                        { "name": "usb-0e8d-7902", "type": "child<usb-host>" },
-                        { "name": "usb-1d6b-0104", "type": "child<usb-host>" },
-                        { "name": "usb-ffff-0001", "type": "child<usb-host>" },
-                    ]),
-                    "qom-get" => {
-                        let path = m["arguments"]["path"].as_str().unwrap();
-                        json!(on(path.rsplit('/').next().unwrap()))
-                    }
-                    _ => json!({}),
-                };
-                let _ = conn.write_all(format!("{}\n", json!({ "return": ret })).as_bytes());
-            }
+            json!({ "return": ret })
         });
         let mut q = qmp::Qmp::connect(&sock, Duration::from_secs(5)).unwrap();
         let used = running_usb(&mut q).unwrap();
@@ -2040,18 +2379,219 @@ mod tests {
         assert_eq!(live_bus(&used), Some("xhci1.0".into()));
     }
 
+    /// A suspend takes a VM's devices out with what QEMU knows each for, and whoever brings the
+    /// VM back, another reims-ctl among them, gives QEMU each with that, once. A QEMU that
+    /// doesn't know that is given the device without it.
+    #[test]
+    fn a_suspend_hands_on_which_device_a_vm_had() {
+        let dir = crate::testenv::SocketDir::new("usb-last");
+        let sock = dir.0.join("qmp.sock");
+        let had = std::sync::Mutex::new(vec!["usb-1050-0407", "usb-0403-6001"]);
+        let (tell, added) = std::sync::mpsc::channel();
+        crate::testenv::fake_qmp(&sock, move |asked| {
+            let a = &asked["arguments"];
+            let mut had = had.lock().unwrap();
+            let ret = match asked["execute"].as_str().unwrap() {
+                "qom-list" => {
+                    let child = |d: &&str| json!({ "name": d, "type": "child<usb-host>" });
+                    let mut all: Vec<_> = had.iter().map(child).collect();
+                    all.push(json!({ "name": "xhci", "type": "child<qemu-xhci>" }));
+                    json!(all)
+                }
+                "qom-get" if a["property"] == "last-device" => {
+                    match a["path"].as_str().unwrap().ends_with("usb-1050-0407") {
+                        true => json!("in;3-2;3-4;=A;\"1"),
+                        false => json!(""),
+                    }
+                }
+                "device_del" => {
+                    had.retain(|d| a["id"] != *d);
+                    json!({})
+                }
+                "device_add" => {
+                    let told = (a["id"].clone(), a["last-device"].clone());
+                    tell.send(told).unwrap();
+                    if a["last-device"] == "in;1-1;;=B" {
+                        return json!({ "error": { "class": "GenericError",
+                            "desc": "Property 'usb-host.last-device' not found" } });
+                    }
+                    json!({})
+                }
+                _ => json!({}),
+            };
+            json!({ "return": ret })
+        });
+        let mut vm = crate::qemu::tests::q35_vm();
+        vm.dir = dir.0.clone();
+        vm.config.usb = ["1050:0407", "0403:6001"]
+            .map(|id| choice(id, None, ""))
+            .into();
+        let mut q = qmp::Qmp::connect(&sock, Duration::from_secs(5)).unwrap();
+        take_out(&vm, &mut q).unwrap();
+        assert!(given(&mut q).unwrap().is_empty());
+        put_back(&vm, &mut q);
+        let none = serde_json::Value::Null;
+        let known = (json!("usb-1050-0407"), json!("in;3-2;3-4;=A;\"1"));
+        assert_eq!(added.try_recv().unwrap(), known);
+        let unknown = (json!("usb-0403-6001"), none.clone());
+        assert_eq!(added.try_recv().unwrap(), unknown);
+        put_back(&vm, &mut q);
+        let without = (json!("usb-1050-0407"), none);
+        assert_eq!(added.try_recv().unwrap(), without);
+        added.try_recv().unwrap();
+        let refused = json!({ "usb-1050-0407": "in;1-1;;=B" });
+        std::fs::write(vm.dir.join(LAST), refused.to_string()).unwrap();
+        put_back(&vm, &mut q);
+        let with = (json!("usb-1050-0407"), json!("in;1-1;;=B"));
+        assert_eq!(added.try_recv().unwrap(), with);
+        assert_eq!(added.try_recv().unwrap(), without);
+    }
+
     /// Apple's iOS devices, as usbmuxd's udev rule names them, and those alone are never reset:
     /// an iPhone, an iPad, an Apple TV; not a Mac's keyboard, nor another vendor's device with an
     /// iPhone's product ID.
     #[test]
     fn apple_ios_devices_are_never_reset() {
-        for p in [0x1290, 0x12a8, 0x12ab, 0x12af, 0x1901, 0x1905, 0x8600] {
+        for p in [
+            0x1290, 0x12a8, 0x12ab, 0x12b0, 0x12bf, 0x1901, 0x1905, 0x8600,
+        ] {
             assert!(never_reset(0x05ac, p), "{p:#x}");
         }
-        for p in [0x128f, 0x12b0, 0x1900, 0x1906, 0x8601, 0x024f] {
+        for p in [0x128f, 0x12c0, 0x1900, 0x1906, 0x8601, 0x024f] {
             assert!(!never_reset(0x05ac, p), "{p:#x}");
         }
         assert!(!never_reset(0x1050, 0x12a8));
+    }
+
+    /// A drive a VM has is ejected in macOS before it is taken back; another device, or a drive the
+    /// VM doesn't have, is taken or given with no question.
+    #[cfg(unix)]
+    #[test]
+    fn a_drive_is_ejected_in_macos_before_it_is_taken_back() {
+        let s = Sysfs::new("eject");
+        s.device("1-1", "0781:5583", 5, &[("product", "Ultra Fit")])
+            .interface("1-1:1.0", "08/06/50")
+            .device("1-2", "1050:0407", 6, &[("product", "YubiKey")])
+            .interface("1-2:1.0", "0b/00/00");
+        let devices = read_devices(&s.0, || "");
+        let given = [
+            choice("0781:5583", None, "Ultra Fit"),
+            choice("1050:0407", None, "YubiKey"),
+        ];
+        let had = rows(&given, &devices);
+        let said = eject_first("mac", &had[0]).unwrap();
+        assert!(
+            said.contains("taking Ultra Fit back now is pulling it out")
+                && said.contains("Eject it in macOS first."),
+            "{said}"
+        );
+        assert_eq!(eject_first("mac", &had[1]), None);
+        assert_eq!(eject_first("mac", &rows(&[], &devices)[0]), None);
+        assert_eq!(eject_first("mac", &rows(&given, &[])[0]), None);
+    }
+
+    /// Giving a VM the host's last USB keyboard says so, with the way back; not while another
+    /// stays, nor for a device that is no keyboard.
+    #[cfg(unix)]
+    #[test]
+    fn the_hosts_last_keyboard_is_given_with_a_word() {
+        let s = Sysfs::new("keyboard");
+        s.device("1-1", "046d:c31c", 5, &[])
+            .interface("1-1:1.0", "03/01/01")
+            .device("1-2", "046d:c52b", 6, &[])
+            .interface("1-2:1.0", "03/01/01")
+            .device("1-3", "0781:5583", 7, &[])
+            .interface("1-3:1.0", "08/06/50");
+        let devices = read_devices(&s.0, || "");
+        let k120 = choice("046d:c31c", None, "K120");
+        let unifying = choice("046d:c52b", None, "Unifying");
+        let stick = choice("0781:5583", None, "Stick");
+        let one = std::slice::from_ref(&k120);
+        assert_eq!(last_keyboard(&[&k120], one, &devices), None);
+        let both = [k120.clone(), unifying.clone(), stick.clone()];
+        let said = last_keyboard(&[&unifying], &both, &devices).unwrap();
+        assert!(
+            said.starts_with("Unifying (046d:c52b) is the last USB keyboard this host has: ")
+                && said.ends_with("type on this host until macOS shuts down."),
+            "{said}"
+        );
+        assert_eq!(last_keyboard(&[&stick], &both, &devices), None);
+    }
+
+    /// The host's drivers are asked for the devices of a VM that ended whose interfaces have none
+    /// left, each interface by its number: not one that still has a driver on any of them, or that
+    /// a program holds through usbfs, nor one a running VM has, nor one no VM was given.
+    #[cfg(unix)]
+    #[test]
+    fn a_dead_vms_devices_get_their_drivers_back() {
+        let s = Sysfs::new("back");
+        s.device("1-1", "046d:c31c", 5, &[])
+            .interface("1-1:1.0", "03/01/01")
+            .interface("1-1:1.1", "03/00/00")
+            .interface("1-1:1.10", "ff/00/00")
+            .device("1-1.1", "0781:5583", 6, &[])
+            .interface("1-1.1:1.0", "08/06/50")
+            .device("1-2", "0c45:6366", 7, &[])
+            .interface("1-2:1.0", "0e/01/00")
+            .interface("1-2:1.1", "0e/02/00")
+            .device("1-3", "1050:0407", 8, &[])
+            .interface("1-3:1.0", "03/00/00")
+            .device("1-4", "0403:6001", 9, &[])
+            .interface("1-4:1.0", "ff/ff/ff")
+            .device("1-5", "0bda:8153", 10, &[])
+            .interface("1-5:1.0", "02/06/00");
+        let driver = |interface: &str, name: &str| {
+            let d = s.0.join("drivers").join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            std::os::unix::fs::symlink(&d, s.0.join(interface).join("driver")).unwrap();
+        };
+        driver("1-2:1.1", "uvcvideo");
+        driver("1-3:1.0", "usbfs");
+        let devices = read_devices(&s.0, || "");
+        let ended = [
+            choice("046d:c31c", None, "Keyboard"),
+            choice("0781:5583", None, "Stick"),
+            choice("0c45:6366", None, "Camera"),
+            choice("1050:0407", None, "YubiKey"),
+            choice("0403:6001", None, "FT232R"),
+            choice("05ac:12ab", None, "iPad"),
+        ];
+        let running = [choice("0403:6001", Some("1-4"), "FT232R")];
+        let left: Vec<(&str, Vec<i32>)> = undriven(&ended, &running, &devices, &s.0)
+            .into_iter()
+            .map(|(d, i)| (d.port.as_str(), i))
+            .collect();
+        assert_eq!(left, [("1-1", vec![0, 1, 10]), ("1-1.1", vec![0])]);
+    }
+
+    /// A camera is used by the program that has a video device of its open, but for PipeWire, and
+    /// by one that isn't named where it sends pictures. A program that has another camera open
+    /// doesn't use it.
+    #[cfg(unix)]
+    #[test]
+    fn a_camera_is_used_by_the_program_that_has_it_open() {
+        let s = Sysfs::new("used");
+        s.device("1-4", "5986:1193", 3, &[("product", "FHD Camera")])
+            .interface("1-4:1.0", "0e/01/00")
+            .interface("1-4:1.1", "0e/02/00");
+        std::fs::create_dir_all(s.0.join("1-4:1.0/video4linux/video2")).unwrap();
+        let d = &read_devices(&s.0, || "")[0];
+        let proc = Sysfs::new("used-proc");
+        let opens = |pid: &str, name: &str, node: &str| {
+            let fd = proc.0.join(pid).join("fd");
+            std::fs::create_dir_all(&fd).unwrap();
+            std::fs::write(proc.0.join(pid).join("comm"), format!("{name}\n")).unwrap();
+            std::os::unix::fs::symlink(node, fd.join("7")).unwrap();
+        };
+        let used = || used_by_in(&s.0, &proc.0, d);
+        assert_eq!(used(), None);
+        opens("100", "wireplumber", "/dev/video2");
+        opens("101", "firefox", "/dev/video0");
+        assert_eq!(used(), None);
+        std::fs::write(s.0.join("1-4:1.1/bAlternateSetting"), " 7\n").unwrap();
+        assert_eq!(used().as_deref(), Some("another program"));
+        opens("102", "zoom", "/dev/video2");
+        assert_eq!(used().as_deref(), Some("zoom"));
     }
 
     /// A device one of whose interfaces a program holds through usbfs, its driver in sysfs, is
@@ -2217,15 +2757,15 @@ mod tests {
         env.set("REIMS_CTL_QEMU", env.root.join("qemu-system-x86_64.exe"));
         let qemu = crate::install::qemu_binary(Profile::Q35X86_64);
         let dll = env.root.join("libusb-1.0.dll");
-        let script = crate::install::INSTALL_SCRIPT;
+        let again = crate::install::run_install_again();
         assert_eq!(
             libusb_beside(&qemu, |_| Some(())).unwrap_err(),
-            format!("{} is missing: reinstall with {script}", dll.display())
+            format!("{} is missing: {again}", dll.display())
         );
         std::fs::write(&dll, b"").unwrap();
         assert_eq!(
             libusb_beside(&qemu, |_| None::<()>).unwrap_err(),
-            format!("{} can't be loaded: reinstall with {script}", dll.display())
+            format!("{} can't be loaded: {again}", dll.display())
         );
         assert_eq!(libusb_beside(&qemu, |p| Some(p.to_path_buf())), Ok(dll));
         assert_eq!(
@@ -2627,8 +3167,8 @@ mod tests {
 
     /// On a host whose usbmuxd takes Apple's iOS devices, a VM given one is told what that does
     /// to the host's own tools for it, where nothing holds it now: with the install's line, that
-    /// they lose it while the VM runs; without it, that usbmuxd takes it, which an update ends.
-    /// A host without usbmuxd, a held device, which `held_line` speaks for, and every other
+    /// they lose it while the VM runs; without it, that usbmuxd takes it, which another install
+    /// ends. A host without usbmuxd, a held device, which `held_line` speaks for, and every other
     /// device get nothing.
     #[cfg(unix)]
     #[test]
@@ -2652,13 +3192,26 @@ mod tests {
             host_notes(&chosen, &devices, true, false),
             [
                 "This host's usbmuxd takes USB device iPhone (05ac:12a8) as it's plugged in, and \
-                 the guest then can't use it: run reims-ctl update, whose install adds the udev \
-                 rule that keeps usbmuxd off it while the VM runs."
+                 the guest then can't use it: run scripts/install-ctl.sh in your reims-vgpu \
+                 checkout, for the udev rule that keeps usbmuxd off it while the VM runs."
             ]
         );
         assert!(host_notes(&chosen, &devices, false, true).is_empty());
         devices[0].held = true;
         assert!(host_notes(&chosen, &devices, true, true).is_empty());
+    }
+
+    /// A user the udev rule is missing for is sent to the script that writes it, not to `reims-ctl
+    /// update`, which builds nothing and writes no rule where the install is current.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_missing_udev_rule_names_the_script_that_writes_it() {
+        assert_eq!(
+            fix_with(false),
+            "no udev rule gives you this host's USB devices (reims-ctl usb --help shows it): run \
+             scripts/install-ctl.sh in your reims-vgpu checkout"
+        );
+        assert!(fix_with(true).contains("add yourself to kvm"));
     }
 
     #[test]

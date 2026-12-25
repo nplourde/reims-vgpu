@@ -15,14 +15,18 @@
 //! `build/qemu/qemu-system-x86_64`); `qemu-img` is taken from beside it. A reims-ctl unpacked from
 //! a release archive (`.github/workflows/release.yml`), whose `bin/` is beside the archive's
 //! `qemu/`, runs that QEMU ([`packed_qemu`]); an install's reims-ctl, in cargo's bin, has none
-//! beside it.
+//! beside it. An update of such an archive puts the new QEMU there as `qemu-<version>/`, beside the
+//! one that running VMs run on, and each reims-ctl runs its own version's first (release.rs).
 //!
 //! An operating system's package that installs that tree, as Reims OS's does, adds
 //! `packaged.toml` to its root, naming the command that updates the system's packages: such a
-//! reims-ctl builds no update of its own, and `update` names that command ([`packaged`]).
+//! reims-ctl builds no update of its own, and `update` names that command ([`packaged`]), or runs
+//! the system's program that follows the releases, where the file names one.
 
+use crate::ask::ask;
 use crate::host::Profile;
 use crate::paths;
+use crate::update::Source;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -37,6 +41,62 @@ pub const INSTALL_SCRIPT: &str = if cfg!(windows) {
 } else {
     "scripts/install-ctl.sh"
 };
+
+/// What a message tells the user to do where something the install sets up is missing, as a program
+/// beside reims-ctl, in the way this reims-ctl was installed. Not `reims-ctl update`, which does
+/// nothing where the install is already the latest.
+pub fn run_install_again() -> String {
+    install_again(&source())
+}
+
+/// [`run_install_again`] where `tool`, which a build from a checkout did without, kept a part out
+/// of this reims-ctl. A release's build has it, so only a checkout's user is told to install it.
+pub fn install_again_with(tool: &str) -> String {
+    let source = source();
+    let again = install_again(&source);
+    match source {
+        Source::Checkout => format!("install {tool}, then {again}"),
+        _ => again,
+    }
+}
+
+/// What a message tells the user to do where the host lacks the udev rules that
+/// scripts/install-ctl.sh writes: [`UDEV_RULE_FILE`](crate::usb::UDEV_RULE_FILE).
+#[cfg(not(windows))]
+pub fn add_udev_rules() -> String {
+    udev_rules(&source())
+}
+
+/// How this reims-ctl was installed; from a checkout where that can't be read.
+pub fn source() -> Source {
+    Source::here().unwrap_or(Source::Checkout)
+}
+
+fn install_again(source: &Source) -> String {
+    match source {
+        Source::Checkout => format!("run {INSTALL_SCRIPT} in your reims-vgpu checkout"),
+        Source::Archive(tree) => format!(
+            "replace {} with a new copy of its archive ({})",
+            paths::tilde(&tree.root),
+            crate::release::RELEASES
+        ),
+        Source::System(..) | Source::Package(_) => {
+            "reinstall this system's reims-vgpu package".into()
+        }
+    }
+}
+
+#[cfg(any(not(windows), test))]
+fn udev_rules(source: &Source) -> String {
+    match source {
+        Source::Checkout => install_again(source),
+        _ => format!(
+            "put the two udev rules that reims-ctl usb --help shows in {}, as root, and plug the \
+             device in again",
+            crate::usb::UDEV_RULE_FILE
+        ),
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Install {
@@ -89,10 +149,7 @@ impl Install {
     pub fn save(&self) -> Result<()> {
         let file = paths::install_file();
         std::fs::create_dir_all(file.parent().unwrap())?;
-        let old = crate::record::old_text(&file)?;
-        let text = crate::record::text_over(self, &file, old.as_deref(), &[])?;
-        crate::record::replace(&file, text.as_bytes())
-            .with_context(|| format!("write {}", file.display()))?;
+        crate::record::save(self, &file, &[])?;
         let old = paths::config_install_file();
         if let Ok(text) = std::fs::read_to_string(&old)
             && let Ok(i) = toml::from_str::<Install>(&text)
@@ -118,6 +175,43 @@ impl Install {
     }
 }
 
+/// How many QEMU builds [`take_qemu`] keeps, the newest.
+const BUILDS_KEPT: usize = 3;
+
+/// Has reims-ctl run the QEMU build at `qemu`, just installed among the others: `current` beside
+/// it is made to lead there, and the older builds go but the [`BUILDS_KEPT`] newest and those a
+/// process runs. One it runs already, as an install that kept its QEMU names, changes nothing.
+///
+/// The install does this once its reims-ctl is in place, whose macOS drivers and option ROM match
+/// this QEMU: a VM started while that one compiled, for minutes, or after its build failed, runs
+/// the QEMU of the reims-ctl that starts it.
+pub fn take_qemu(qemu: &Path) -> Result<()> {
+    let (Some(root), Some(build)) = (qemu.parent(), qemu.file_name()) else {
+        bail!("{} is no QEMU build", qemu.display());
+    };
+    let current = root.join("current");
+    if paths::real(&current) == paths::real(qemu) {
+        return Ok(());
+    }
+    crate::os::link_dir(qemu, &current)
+        .with_context(|| format!("link {} to {}", paths::tilde(&current), paths::tilde(qemu)))?;
+    // Each is named for when it was built, so the names sort by age.
+    let mut builds: Vec<_> = (std::fs::read_dir(root)?.flatten())
+        .map(|e| e.file_name())
+        .filter(|n| n.as_encoded_bytes().first().is_some_and(u8::is_ascii_digit))
+        .collect();
+    builds.sort();
+    builds.reverse();
+    for old in builds.iter().skip(BUILDS_KEPT).filter(|n| *n != build) {
+        let old = root.join(old);
+        if !crate::release::archive::in_use(&old) {
+            // One that stays is asked of again at the next install.
+            let _ = std::fs::remove_dir_all(old);
+        }
+    }
+    Ok(())
+}
+
 /// The QEMU binary for `profile`: `REIMS_CTL_QEMU`'s, else the release archive's this reims-ctl
 /// was unpacked from ([`packed_qemu`]), else the install's.
 pub fn qemu_binary(profile: Profile) -> Result<PathBuf> {
@@ -133,24 +227,38 @@ pub fn qemu_binary(profile: Profile) -> Result<PathBuf> {
         .join(profile.qemu_binary());
     if !bin.exists() {
         bail!(
-            "QEMU is not installed ({} is missing): run {INSTALL_SCRIPT} in your reims-vgpu \
-             checkout, or set REIMS_CTL_QEMU to a qemu-system binary",
-            bin.display()
+            "QEMU is not installed ({} is missing): {}, or set REIMS_CTL_QEMU to a qemu-system \
+             binary",
+            bin.display(),
+            run_install_again()
         );
     }
     Ok(bin)
 }
 
-/// `binary` in the release archive the reims-ctl at `exe` was unpacked from, `qemu/bin/<binary>`
-/// beside the archive's `bin/reims-ctl`, where it is there.
+/// `binary` in the release archive the reims-ctl at `exe` was unpacked from: in `qemu-<version>/bin`
+/// of this reims-ctl's version, where an update put it, else in `qemu/bin`, beside the archive's
+/// `bin/reims-ctl`, where it is there.
 pub fn packed_qemu(exe: &Path, binary: &str) -> Option<PathBuf> {
     let root = exe.parent()?.parent()?;
-    Some(root.join("qemu").join("bin").join(binary)).filter(|p| p.is_file())
+    let own = crate::release::archive::qemu_name(crate::release::VERSION);
+    ([own.as_str(), "qemu"].iter())
+        .map(|d| root.join(d).join("bin").join(binary))
+        .find(|p| p.is_file())
 }
 
 /// [`packed_qemu`] of the running reims-ctl, for `profile`.
 fn packed_qemu_here(profile: Profile) -> Option<PathBuf> {
-    packed_qemu(&std::env::current_exe().ok()?, profile.qemu_binary())
+    packed_qemu(&this_exe()?, profile.qemu_binary())
+}
+
+/// The running reims-ctl's file, as it is: macOS names a link it was run by, which is not beside
+/// what the file is.
+pub fn this_exe() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    #[cfg(unix)]
+    let exe = exe.canonicalize().unwrap_or(exe);
+    Some(exe)
 }
 
 /// The file an operating system's package adds at the root of the tree it installs, the release
@@ -158,13 +266,17 @@ fn packed_qemu_here(profile: Profile) -> Option<PathBuf> {
 /// its QEMU.
 pub const PACKAGED_FILE: &str = "packaged.toml";
 
-/// What [`PACKAGED_FILE`] holds: the update command, and nothing else, which it refuses.
+/// What [`PACKAGED_FILE`] holds, and nothing else, which it refuses.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Packaged {
     /// The command that updates the system's packages, reims-ctl's among them, as a person runs
     /// it: `sudo pacman -Syu`.
     pub update: String,
+    /// The system's program that has its packages follow reims-vgpu's releases, where it has one
+    /// (release/system.rs): `update` runs it.
+    #[serde(default)]
+    pub channels: Option<PathBuf>,
 }
 
 impl Packaged {
@@ -195,14 +307,6 @@ pub fn packaged(exe: &Path) -> Result<Option<Packaged>> {
     }
 }
 
-/// [`packaged`] of the running reims-ctl; None where its path can't be read.
-pub fn packaged_here() -> Result<Option<Packaged>> {
-    match std::env::current_exe() {
-        Ok(exe) => packaged(&exe),
-        Err(_) => Ok(None),
-    }
-}
-
 /// The QEMU binary for `profile`, or where it would be, for printing a command.
 pub fn qemu_binary_or_default(profile: Profile) -> PathBuf {
     qemu_binary(profile).unwrap_or_else(|_| {
@@ -222,73 +326,81 @@ pub fn qemu_img(profile: Profile) -> Result<PathBuf> {
         "qemu-img"
     });
     if !img.exists() {
-        bail!(
-            "{} is missing: reinstall with {INSTALL_SCRIPT}",
-            img.display()
-        );
+        bail!("{} is missing: {}", img.display(), run_install_again());
     }
     Ok(img)
 }
 
-/// The audio backends `qemu` was built with (`-audiodev help`), cached per binary.
+/// What `qemu ARGS` printed on its standard output and whether it ended well; None where QEMU does
+/// not run, or does not answer ([`ask`]). A process asks each QEMU a question once: an answer is
+/// kept by the binary's path and modification time, which an update, or a build over it, changes,
+/// and by `args`.
+fn asked(qemu: &Path, args: &[&str]) -> Option<(bool, String)> {
+    type Question = (PathBuf, Option<std::time::SystemTime>, Vec<String>);
+    type Answers = HashMap<Question, Option<(bool, String)>>;
+    static ASKED: OnceLock<Mutex<Answers>> = OnceLock::new();
+    let answers = ASKED.get_or_init(Default::default);
+    let built = std::fs::metadata(qemu).and_then(|m| m.modified()).ok();
+    let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+    let question = (qemu.to_path_buf(), built, args);
+    if let Some(answer) = answers.lock().unwrap().get(&question) {
+        return answer.clone();
+    }
+    let answer = ask(std::process::Command::new(qemu).args(&question.2));
+    let answer = answer.ok().map(|o| {
+        let text = String::from_utf8_lossy(&o.stdout).into_owned();
+        (o.status.success(), text)
+    });
+    answers.lock().unwrap().insert(question, answer.clone());
+    answer
+}
+
+/// The audio backends `qemu` was built with (`-audiodev help`).
 pub fn audio_backends(qemu: &Path) -> Vec<String> {
     backends(qemu, "-audiodev")
 }
 
-/// The display backends `qemu` was built with (`-display help`), cached per binary.
+/// The display backends `qemu` was built with (`-display help`).
 pub fn display_backends(qemu: &Path) -> Vec<String> {
     backends(qemu, "-display")
 }
 
-/// What `qemu <option> help` listed, by binary and option.
-type Lists = HashMap<(PathBuf, &'static str), Vec<String>>;
-
 /// What `qemu <option> help` lists, a name to a line.
-fn backends(qemu: &Path, option: &'static str) -> Vec<String> {
-    static CACHE: OnceLock<Mutex<Lists>> = OnceLock::new();
-    let cache = CACHE.get_or_init(Default::default);
-    let key = (qemu.to_path_buf(), option);
-    if let Some(v) = cache.lock().unwrap().get(&key) {
-        return v.clone();
-    }
-    let out = std::process::Command::new(qemu)
-        .args([option, "help"])
-        .output();
-    let list: Vec<String> = match out {
-        Ok(o) => String::from_utf8_lossy(&o.stdout)
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty() && !l.contains(' ') && !l.ends_with(':'))
-            .map(String::from)
-            .collect(),
-        Err(_) => Vec::new(),
-    };
-    cache.lock().unwrap().insert(key, list.clone());
-    list
+fn backends(qemu: &Path, option: &str) -> Vec<String> {
+    let (_, text) = asked(qemu, &[option, "help"]).unwrap_or_default();
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.contains(' ') && !l.ends_with(':'))
+        .map(String::from)
+        .collect()
 }
 
-/// What `qemu -device NAME,help` answered, by binary and device.
-type Probes = HashMap<(PathBuf, &'static str), Option<bool>>;
-
 /// Whether `qemu` was built with the device `name` (`-device NAME,help` lists its properties,
-/// and fails for a device it does not have), cached per binary; None where it does not run.
-pub fn has_device(qemu: &Path, name: &'static str) -> Option<bool> {
-    static CACHE: OnceLock<Mutex<Probes>> = OnceLock::new();
-    let cache = CACHE.get_or_init(Default::default);
-    let key = (qemu.to_path_buf(), name);
-    if let Some(v) = cache.lock().unwrap().get(&key) {
-        return *v;
-    }
-    let has = std::process::Command::new(qemu)
-        .args(["-device", &format!("{name},help")])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .ok()
-        .map(|s| s.success());
-    cache.lock().unwrap().insert(key, has);
-    has
+/// and fails for a device it does not have); None where it does not run, as where a library it
+/// loads isn't there.
+pub fn has_device(qemu: &Path, name: &str) -> Option<bool> {
+    let (has, _) = asked(qemu, &["-device", &format!("{name},help")])?;
+    (has || asked(qemu, &["--version"])?.0).then_some(has)
+}
+
+/// Whether `qemu` has the device `typename` with the property `name`; None where QEMU does not run
+/// or has no such device.
+pub fn device_has_property(qemu: &Path, typename: &str, name: &str) -> Option<bool> {
+    help_lists(qemu, "-device", typename, name)
+}
+
+/// Whether `qemu`'s device `typename` names `word` in what `-device TYPE,help` says of its property
+/// `name`, as its Wi-Fi card names the radios it takes; None where QEMU does not run.
+pub fn device_property_says(qemu: &Path, typename: &str, name: &str, word: &str) -> Option<bool> {
+    let (_, text) = asked(qemu, &["-device", &format!("{typename},help")])?;
+    Some(property_says(&text, name, word))
+}
+
+/// Whether `-device TYPE,help`'s output names `word` on the line of the property `name`, whose
+/// description QEMU prints after its type.
+fn property_says(out: &str, name: &str, word: &str) -> bool {
+    let line = out.lines().find(|l| lists_property(l, name));
+    line.is_some_and(|l| l.contains(word))
 }
 
 /// Whether `qemu`'s x86-64 CPUs have the property `name`, which `-device qemu64-x86_64-cpu,help`
@@ -303,54 +415,20 @@ pub fn cpu_has_property(qemu: &Path, name: &str) -> Option<bool> {
 /// QEMU does not run or has no such type. A QEMU ends at its start on an accelerator property it
 /// does not know.
 ///
-/// A process asks once per type ([`help_lists`]), so a VM's start pays one more start of QEMU.
+/// A process asks once per type ([`asked`]), so a VM's start pays one more start of QEMU.
 /// Measured on the Windows host (an i7-8700B, 2026-12-07): `-object whpx-accel,help` took 140 ms
 /// (median of 15), and `reims-ctl command` 756 ms with `whpx-accel`'s probe against 625 ms without
 /// it (medians of 11, debug builds), 131 ms more.
-pub fn object_has_property(qemu: &Path, typename: &'static str, name: &str) -> Option<bool> {
+pub fn object_has_property(qemu: &Path, typename: &str, name: &str) -> Option<bool> {
     help_lists(qemu, "-object", typename, name)
 }
 
-/// What `qemu OPTION TYPE,help` printed, by binary, its modification time, the option and the
-/// type; None where QEMU did not run or ended with an error.
-type HelpProbes = HashMap<
-    (
-        PathBuf,
-        Option<std::time::SystemTime>,
-        &'static str,
-        &'static str,
-    ),
-    Option<String>,
->;
-
 /// Whether `qemu OPTION TYPE,help` lists the property `name` ([`lists_property`]): the
-/// properties QEMU's `-device` and `-object` print for a type. QEMU runs once per binary, its
-/// modification time (an update replaces it), option and type in a process, which asks about
-/// several properties of one type and starts several VMs; None where it does not run.
-fn help_lists(
-    qemu: &Path,
-    option: &'static str,
-    typename: &'static str,
-    name: &str,
-) -> Option<bool> {
-    static CACHE: OnceLock<Mutex<HelpProbes>> = OnceLock::new();
-    let cache = CACHE.get_or_init(Default::default);
-    let mtime = std::fs::metadata(qemu).and_then(|m| m.modified()).ok();
-    let key = (qemu.to_path_buf(), mtime, option, typename);
-    let cached = cache.lock().unwrap().get(&key).cloned();
-    let out = cached.unwrap_or_else(|| {
-        let out = std::process::Command::new(qemu)
-            .args([option, &format!("{typename},help")])
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
-        cache.lock().unwrap().insert(key, out.clone());
-        out
-    });
-    out.map(|o| lists_property(&o, name))
+/// properties QEMU's `-device` and `-object` print for a type. None where QEMU does not run or ends
+/// with an error.
+fn help_lists(qemu: &Path, option: &str, typename: &str, name: &str) -> Option<bool> {
+    let (ok, text) = asked(qemu, &[option, &format!("{typename},help")])?;
+    ok.then(|| lists_property(&text, name))
 }
 
 /// Whether `-device TYPE,help` or `-object TYPE,help`'s output lists the property `name`, on a line
@@ -363,51 +441,47 @@ fn lists_property(out: &str, name: &str) -> bool {
     })
 }
 
-/// What `qemu -smbios OPTION -version` answered, by binary, its modification time and the option.
-type SmbiosProbes = HashMap<(PathBuf, Option<std::time::SystemTime>, &'static str), bool>;
+/// All the `-smbios` options a start asks about ([`smbios_takes`]), as one QEMU takes them.
+const SMBIOS: &[&str] = &[
+    "type=17,slots=4,form_factor=13,memory_type=26",
+    "type=16,error_correction=3",
+];
 
 /// Whether `qemu` takes `-smbios type=17`'s `memory_type`, the memory devices' SMBIOS Memory
 /// Type, which reims-vgpu's QEMU has since vendor/qemu's `0c91b471` ([`smbios_takes`]).
 pub fn smbios_takes_memory_type(qemu: &Path) -> bool {
-    smbios_takes(qemu, "type=17,memory_type=26")
+    smbios_takes(qemu, &["type=17,memory_type=26"])
 }
 
 /// Whether `qemu` takes `-smbios type=16`'s `error_correction`, the memory array's SMBIOS Memory
 /// Error Correction, which reims-vgpu's QEMU has since vendor/qemu's `d72b4ac3`
 /// ([`smbios_takes`]).
 pub fn smbios_takes_error_correction(qemu: &Path) -> bool {
-    smbios_takes(qemu, "type=16,error_correction=3")
+    smbios_takes(qemu, &["type=16,error_correction=3"])
 }
 
 /// Whether `qemu` takes `-smbios type=17`'s `slots` and `form_factor`, the memory array's empty
 /// slots and its devices' SMBIOS Form Factor, which reims-vgpu's QEMU has since vendor/qemu's
 /// `445170b5` ([`smbios_takes`]).
 pub fn smbios_takes_memory_slots(qemu: &Path) -> bool {
-    smbios_takes(qemu, "type=17,slots=4,form_factor=13")
+    smbios_takes(qemu, &["type=17,slots=4,form_factor=13"])
 }
 
-/// Whether `qemu` takes `-smbios option`. A QEMU without it, upstream's or one built from an
-/// older tree (`REIMS_CTL_QEMU` names any), ends at its start on the option. QEMU takes its
-/// options in order, so it checks `-smbios` and exits with an error before `-version` prints and
-/// exits with 0. Cached per binary and option, by the binary's path and modification time; false
-/// where QEMU does not run.
-fn smbios_takes(qemu: &Path, option: &'static str) -> bool {
-    static CACHE: OnceLock<Mutex<SmbiosProbes>> = OnceLock::new();
-    let cache = CACHE.get_or_init(Default::default);
-    let mtime = std::fs::metadata(qemu).and_then(|m| m.modified()).ok();
-    let key = (qemu.to_path_buf(), mtime, option);
-    if let Some(v) = cache.lock().unwrap().get(&key) {
-        return *v;
-    }
-    let takes = std::process::Command::new(qemu)
-        .args(["-smbios", option, "-version"])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
-    cache.lock().unwrap().insert(key, takes);
-    takes
+/// Whether `qemu` takes `-smbios` with each of `options`. One run asks about all a start needs
+/// ([`SMBIOS`]), which every QEMU the installer builds takes; only where it refuses one is QEMU run
+/// for these alone.
+fn smbios_takes(qemu: &Path, options: &[&str]) -> bool {
+    smbios_answers(qemu, SMBIOS) || smbios_answers(qemu, options)
+}
+
+/// Whether a run of `qemu` with `-smbios` for each of `options` ends well. A QEMU without one,
+/// upstream's or one built from an older tree (`REIMS_CTL_QEMU` names any), ends at its start on
+/// the option. QEMU takes its options in order, so it checks `-smbios` and exits with an error
+/// before `-version` prints and exits with 0. False where QEMU does not run.
+fn smbios_answers(qemu: &Path, options: &[&str]) -> bool {
+    let mut args: Vec<&str> = options.iter().flat_map(|o| ["-smbios", o]).collect();
+    args.push("-version");
+    asked(qemu, &args).is_some_and(|(ok, _)| ok)
 }
 
 /// The audio backends that reach a host's sound server or device, in the order a VM that names
@@ -417,9 +491,10 @@ pub const HOST_SOUND: [&str; 3] = ["pipewire", "pa", "alsa"];
 /// The audio backend to use where the VM names none, decided at each start from what answers on
 /// `host` then ([`sound_answers`]), among `available`, the backends this QEMU was built with
 /// ([`audio_backends`]): PipeWire, then PulseAudio, then ALSA ([`HOST_SOUND`]), then DirectSound
-/// (Windows', which `crate::qemu::sound_routing` routes by Windows' devices), then SDL; else
-/// `none`, on which the guest's sound devices play and record silence. Where QEMU could not be
-/// asked (not installed yet), among the backends the installer's QEMU has on this host's OS.
+/// (Windows', which waits for a device where Windows has none: `crate::qemu::input_apart`), then
+/// CoreAudio (macOS's, which only a Mac's QEMU has), then SDL; else `none`, on which the guest's
+/// sound devices play and record silence. Where QEMU could not be asked (not installed yet), among
+/// the backends the installer's QEMU has on this host's OS.
 ///
 /// A choice by what QEMU was built with alone killed the start of a QEMU with PulseAudio's on a
 /// host where no sound server runs: its `pa` exits at its start ("could not stat pidfile").
@@ -428,6 +503,8 @@ pub const HOST_SOUND: [&str; 3] = ["pipewire", "pa", "alsa"];
 pub fn default_audio_backend(available: &[String], host: &crate::os::SoundHost) -> String {
     let usual: &[&str] = if cfg!(windows) {
         &["dsound"]
+    } else if cfg!(target_os = "macos") {
+        &["coreaudio"]
     } else {
         &HOST_SOUND
     };
@@ -438,7 +515,7 @@ pub fn default_audio_backend(available: &[String], host: &crate::os::SoundHost) 
             available.iter().any(|a| a == w)
         }
     };
-    ["pipewire", "pa", "alsa", "dsound", "sdl"]
+    ["pipewire", "pa", "alsa", "dsound", "coreaudio", "sdl"]
         .into_iter()
         .find(|&w| built(w) && sound_answers(w, host))
         .unwrap_or("none")
@@ -464,7 +541,9 @@ pub fn default_audio_backend(available: &[String], host: &crate::os::SoundHost) 
 ///   `/dev/snd`: not in an ssh or service session of a user with no `audio` group, which the
 ///   seat's ACL leaves out.
 /// - `sdl` reaches the host's sound through one of those three, and answers where one does.
-/// - Every other (`dsound`, `none`) answers.
+/// - Every other (`dsound`, `coreaudio`, `none`) answers. CoreAudio's opens the Mac's output
+///   device as the guest's sound starts, on a queue of its own. Where the Mac has none it drops the
+///   sound at its rate, so that the guest gets its buffers back, and takes one that comes later.
 ///
 /// A server that ends between this and QEMU's own connect gives QEMU's error, as a backend the VM
 /// names does.
@@ -501,21 +580,553 @@ fn alsa_playback(dir: &Path, may_open: fn(&Path) -> bool) -> bool {
     })
 }
 
-/// `qemu --version`'s first line.
-pub fn qemu_version(qemu: &Path) -> Option<String> {
-    let o = std::process::Command::new(qemu)
-        .arg("--version")
-        .output()
-        .ok()?;
-    String::from_utf8_lossy(&o.stdout)
+/// What the program at `p` prints of its version; an error with what it says where it fails.
+pub fn says_version(p: &Path) -> Result<String> {
+    let name = p.file_name().unwrap_or_default().to_string_lossy();
+    let out = ask(std::process::Command::new(p).arg("--version"))
+        .with_context(|| format!("run {name}"))?;
+    if !out.status.success() {
+        let why = String::from_utf8_lossy(&out.stderr);
+        bail!("{name}: {}: {}", out.status, why.trim());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// `qemu --version`'s first line; an error with what it says where it fails, or, where that is for
+/// a library it loads, with the way on alone ([`library_note`]), which names it.
+pub fn qemu_version(qemu: &Path) -> Result<String> {
+    let said = says_version(qemu).map_err(|why| {
+        let why = format!("{why:#}");
+        match library_note(qemu, &why) {
+            Some(note) => anyhow::anyhow!(note),
+            None => anyhow::anyhow!(why),
+        }
+    })?;
+    Ok(said.lines().next().unwrap_or_default().to_string())
+}
+
+/// The library that `said`, a program's last words, says isn't there: Linux's dynamic loader names
+/// it so, and macOS's.
+fn missing_library(said: &str) -> Option<&str> {
+    let after = |words: &str| Some(said.split_once(words)?.1.trim_start());
+    if let Some(rest) = after("error while loading shared libraries:") {
+        return rest.split([':', '\n']).next();
+    }
+    after("Library not loaded:")?.split_whitespace().next()
+}
+
+/// The way on where `said`, `qemu`'s last words, says that a library it loads isn't there or lacks
+/// something QEMU takes from it: for a release archive's, whose programs load the system's
+/// libraries, the packages to install, or what a system older than the archive needs; and the
+/// update that builds a QEMU for the libraries here where it was built here.
+pub fn library_note(qemu: &Path, said: &str) -> Option<String> {
+    let named = missing_library(said);
+    let lacking = lacking_symbol(qemu, said);
+    let short_of = named.or(lacking)?;
+    // `qemu/bin` and an update's `qemu-<version>/bin` lie in the archive's root.
+    let list = qemu.ancestors().nth(3).map(|r| r.join("THIRD-PARTY.txt"));
+    let Some(list) = list.and_then(|l| std::fs::read_to_string(l).ok()) else {
+        return Some(
+            "A library that reims-vgpu's QEMU loads is gone or changed, as after an update of this \
+             system. Run reims-ctl update to get a QEMU that runs here"
+                .into(),
+        );
+    };
+    if let Some(note) = older_note(&list, crate::os::glibc()) {
+        return Some(note);
+    }
+    // macOS names the first library alone; the archive's list has every package.
+    if named.is_some_and(|l| l.starts_with(HOMEBREW)) {
+        return homebrew_note(&list, Path::new(HOMEBREW));
+    }
+    let Some(named) = named else {
+        return Some(format!(
+            "A library of this system's is older than the one this archive's QEMU was built with, and \
+             lacks {short_of}. Update this system. If that doesn't help, {FROM_SOURCE}"
+        ));
+    };
+    let mut libraries = libraries_not_found(qemu);
+    if !libraries.iter().any(|l| l == named) {
+        libraries.insert(0, named.to_string());
+    }
+    Some(packages_note(&libraries, &list, &os_release()))
+}
+
+/// Homebrew's directory on an Apple silicon Mac.
+pub(crate) const HOMEBREW: &str = "/opt/homebrew";
+
+/// Where Homebrew comes from.
+pub(crate) const HOMEBREW_PAGE: &str = "https://brew.sh";
+
+/// What keeps the release archive that `qemu` lies in from running a VM on this Mac: a package of
+/// Homebrew's it needs, which isn't here. None where it needs none more, and for a QEMU built here.
+pub fn homebrew_problem(qemu: &Path) -> Option<String> {
+    let list = std::fs::read_to_string(qemu.ancestors().nth(3)?.join("THIRD-PARTY.txt")).ok()?;
+    homebrew_note(&list, Path::new(HOMEBREW))
+}
+
+/// How to install every package of Homebrew's, whose directory is `homebrew`, that `list`, a
+/// release archive's THIRD-PARTY.txt, names and this Mac lacks: in one command, and with where
+/// Homebrew itself comes from on a Mac without it. None where all are here.
+pub(crate) fn homebrew_note(list: &str, homebrew: &Path) -> Option<String> {
+    let missing: Vec<&str> = homebrew_packages(list)
+        .into_iter()
+        .filter(|p| !homebrew.join("opt").join(p).exists())
+        .collect();
+    let packages = match missing.as_slice() {
+        [] => return None,
+        [one] => format!("a package of Homebrew's that this Mac doesn't have, {one}"),
+        all => format!(
+            "packages of Homebrew's that this Mac doesn't have, {}",
+            all.join(", ")
+        ),
+    };
+    let how = brew_install(&missing, homebrew);
+    Some(format!("QEMU needs {packages}: {how}"))
+}
+
+/// The packages of Homebrew's that `list`, a Mac release archive's THIRD-PARTY.txt, says it needs,
+/// each once: those whose libraries its programs name, which `.github/release.sh` lists as
+/// "  - glib [2.90.2]" below its line on Homebrew, and those its links lead to.
+fn homebrew_packages(list: &str) -> Vec<&str> {
+    let below = list
         .lines()
-        .next()
-        .map(String::from)
+        .skip_while(|l| !l.starts_with("- Homebrew, at "));
+    let named = (below.skip(1).take_while(|l| l.starts_with("  ")))
+        .filter_map(|l| Some(l.strip_prefix("  - ")?.split_once(" [")?.0));
+    let linked = (list.lines())
+        .filter_map(|l| l.split_once("/opt/homebrew/opt/")?.1.split_once('/'))
+        .map(|(package, _)| package);
+    let mut all = Vec::new();
+    for p in named.chain(linked) {
+        if !all.contains(&p) {
+            all.push(p);
+        }
+    }
+    all
+}
+
+/// The command that installs `packages` with Homebrew, whose directory is `homebrew`.
+fn brew_install(packages: &[&str], homebrew: &Path) -> String {
+    let command = format!("brew install {}", packages.join(" "));
+    if homebrew.join("bin/brew").exists() {
+        format!("run {command}")
+    } else {
+        format!("install Homebrew ({HOMEBREW_PAGE}), then run {command}")
+    }
+}
+
+/// How to install the Vulkan driver and loader that a Mac's VMs run on.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+pub fn mac_vulkan_install() -> String {
+    brew_install(&["mesa", "vulkan-loader"], Path::new(HOMEBREW))
+}
+
+/// The way on where no archive's QEMU runs.
+const FROM_SOURCE: &str = "build reims-vgpu here from its source: git clone \
+                           https://github.com/steelbrain/reims-vgpu, then run \
+                           scripts/install-ctl.sh in that folder";
+
+/// What a system whose glibc, `here`, is older than a release archive takes is told: its other
+/// libraries are older too, and its packages have other names than the archive's `list`, its
+/// THIRD-PARTY.txt, which says the glibc ("- glibc 2.39 or later"). None where it is new enough, or
+/// where either is not known.
+fn older_note(list: &str, here: Option<(u32, u32)>) -> Option<String> {
+    let needs = |l: &str| {
+        let (needs, _) = l.trim().strip_prefix("- glibc ")?.split_once(' ')?;
+        version(needs)
+    };
+    let needs = list.lines().find_map(needs)?;
+    let here = here.filter(|&h| h < needs)?;
+    Some(format!(
+        "This system is too old for this archive, which needs glibc {}.{} or later: it has {}.{}. \
+         Upgrade it, or {FROM_SOURCE}",
+        needs.0, needs.1, here.0, here.1
+    ))
+}
+
+/// The first two numbers of `text`, a version.
+pub fn version(text: &str) -> Option<(u32, u32)> {
+    let mut parts = text.trim().split('.');
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+}
+
+/// What `said`, `qemu`'s last words, says that a library here lacks: Linux's dynamic loader names a
+/// symbol so, or a version of a library's symbols. Of QEMU itself alone: a driver or a module that
+/// it loads as it runs can say the same of another program's, and QEMU go on.
+fn lacking_symbol<'a>(qemu: &Path, said: &'a str) -> Option<&'a str> {
+    let program = qemu.file_name()?.to_str()?;
+    said.lines().find_map(|l| {
+        if let Some((_, rest)) = l.split_once(": symbol lookup error: ") {
+            let (object, symbol) = rest.split_once(": undefined symbol: ")?;
+            let symbol = symbol.split([',', ' ']).next()?;
+            return object.ends_with(program).then_some(symbol);
+        }
+        let (_, rest) = l.split_once(": version `")?;
+        let (version, by) = rest.split_once("' not found (required by ")?;
+        let by = by.trim_end_matches(')');
+        by.ends_with(program).then_some(version)
+    })
+}
+
+/// This system's /etc/os-release, which names its distribution; empty where it has none.
+fn os_release() -> String {
+    std::fs::read_to_string("/etc/os-release").unwrap_or_default()
+}
+
+/// Whether the distribution `os_release` names, an /etc/os-release, is one of `names` or like one.
+fn distribution_of(os_release: &str, names: &[&str]) -> bool {
+    let field = |name| crate::runtime::os_release_field(os_release, name).unwrap_or_default();
+    let ids = format!("{} {}", field("ID"), field("ID_LIKE"));
+    ids.split_whitespace().any(|i| names.contains(&i))
+}
+
+/// How to install a GPU's own Vulkan driver, in brackets after a space: the commands of this
+/// system's distribution; empty where reims-ctl knows none, and in a test, which must not hang on
+/// the machine's.
+pub fn vulkan_driver_note() -> String {
+    if cfg!(test) {
+        return String::new();
+    }
+    vulkan_packages(&os_release()).unwrap_or_default()
+}
+
+/// [`vulkan_driver_note`] on the distribution `os_release` names, by its package list of
+/// 2026-12-24. Each command installs the Vulkan loader too. NVIDIA's driver is the user's to
+/// choose: the distributions have it under names that change with its release, or not at all.
+pub fn vulkan_packages(os_release: &str) -> Option<String> {
+    let of = |names: &[&str]| distribution_of(os_release, names);
+    let each = |install: &str, amd: &str, intel: &str| {
+        format!(" (AMD: {install} {amd}; Intel: {install} {intel}; NVIDIA: NVIDIA's own driver)")
+    };
+    let both = |install: &str| {
+        format!(" (AMD and Intel: {install} mesa-vulkan-drivers; NVIDIA: NVIDIA's own driver)")
+    };
+    if of(&["fedora", "rhel"]) {
+        Some(both("sudo dnf install vulkan-loader"))
+    } else if of(&["suse", "opensuse"]) {
+        let install = "sudo zypper install libvulkan1";
+        Some(each(install, "libvulkan_radeon", "libvulkan_intel"))
+    } else if of(&["debian", "ubuntu"]) {
+        Some(both("sudo apt install"))
+    } else if of(&["arch"]) {
+        let install = "sudo pacman -S --needed vulkan-icd-loader";
+        Some(each(install, "vulkan-radeon", "vulkan-intel"))
+    } else {
+        None
+    }
+}
+
+/// Every library `program` loads that Linux's dynamic loader does not find, where the loader's own
+/// error names the first alone: what `ldd` asks it.
+fn libraries_not_found(program: &Path) -> Vec<String> {
+    if !cfg!(target_os = "linux") {
+        return Vec::new();
+    }
+    let out = ask(std::process::Command::new(program).env("LD_TRACE_LOADED_OBJECTS", "1"));
+    let said = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+    not_found(&said.unwrap_or_default())
+}
+
+/// The libraries a trace of the loader's (`ldd`) lists as not found.
+fn not_found(trace: &str) -> Vec<String> {
+    let name = |l: &str| Some(l.trim().strip_suffix("=> not found")?.trim().to_string());
+    trace.lines().filter_map(name).collect()
+}
+
+/// Arch Linux's packages of the libraries a release archive's programs load, by its package lists
+/// of 2026-12-24.
+const ARCH_PACKAGES: [(&str, &[&str]); 14] = [
+    ("dtc", &["libfdt.so.1"]),
+    ("libslirp", &["libslirp.so.0"]),
+    ("spice", &["libspice-server.so.1"]),
+    ("libpng", &["libpng16.so.16"]),
+    ("pixman", &["libpixman-1.so.0"]),
+    ("libepoxy", &["libepoxy.so.0"]),
+    ("mesa", &["libgbm.so.1"]),
+    ("gtk3", &["libgtk-3.so.0", "libgdk-3.so.0"]),
+    ("cairo", &["libcairo.so.2"]),
+    ("gdk-pixbuf2", &["libgdk_pixbuf-2.0.so.0"]),
+    ("libx11", &["libX11.so.6"]),
+    ("alsa-lib", &["libasound.so.2"]),
+    ("libpulse", &["libpulse.so.0"]),
+    ("libpipewire", &["libpipewire-0.3.so.0"]),
+];
+
+/// How to install `libraries`, which a release archive's QEMU loads and this system lacks: by
+/// `list`, the archive's THIRD-PARTY.txt, which names Debian's package of each, on the
+/// distribution `os_release` names, an /etc/os-release.
+pub fn packages_note(libraries: &[String], list: &str, os_release: &str) -> String {
+    let (what, it, the_package) = match libraries.len() {
+        1 => ("a library", "it", "the package that has it"),
+        _ => ("libraries", "them", "the packages that have them"),
+    };
+    let of = |names: &[&str]| distribution_of(os_release, names);
+    // A library's package in what `package` gives, each once; None where one has none.
+    let named = |package: &dyn Fn(&str) -> Option<String>| {
+        let mut all = Vec::new();
+        for p in libraries.iter().map(|l| package(l)) {
+            let p = p?;
+            if !all.contains(&p) {
+                all.push(p);
+            }
+        }
+        Some(all.join(" "))
+    };
+    let provided = || named(&|l| Some(format!("'{l}()(64bit)'"))).unwrap_or_default();
+    let debian = |l: &str| {
+        let line = |t: &str| Some(t.trim().strip_prefix(&format!("- {l} ["))?.to_string());
+        let package = list.lines().find_map(line)?;
+        Some(package.strip_suffix(']')?.to_string())
+    };
+    let how = if of(&["fedora", "rhel"]) {
+        Some(format!(": sudo dnf install {}", provided()))
+    } else if of(&["suse", "opensuse"]) {
+        Some(format!(": sudo zypper install {}", provided()))
+    } else if of(&["debian", "ubuntu"]) {
+        named(&debian).map(|p| format!(": sudo apt install {p}"))
+    } else if of(&["arch"]) {
+        let arch = |l: &str| {
+            let (package, _) = ARCH_PACKAGES.iter().find(|(_, has)| has.contains(&l))?;
+            Some(package.to_string())
+        };
+        Some(match named(&arch) {
+            Some(p) => format!(": sudo pacman -S --needed {p}"),
+            None => {
+                let all = libraries.join(" ");
+                format!(", which pacman -F {all} names after sudo pacman -Fy")
+            }
+        })
+    } else {
+        None
+    };
+    let how = how.unwrap_or_default();
+    format!(
+        "QEMU needs {what} this system doesn't have, {}. To get {it}, install {the_package}{how}",
+        libraries.join(", ")
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testenv::{bash, between, repo_file, script_function};
+
+    /// An archive's QEMU that lacks libraries names the packages that have them, as the system it is
+    /// on installs one: each distribution the archives run on, and macOS.
+    #[test]
+    fn a_missing_library_names_what_installs_it() {
+        let linux = ["libepoxy.so.0", "libgtk-3.so.0", "libgdk-3.so.0"].map(String::from);
+        let list = "  - libepoxy.so.0 [libepoxy0]\n  - libgdk-3.so.0 [libgtk-3-0t64]\n  \
+                    - libgtk-3.so.0 [libgtk-3-0t64]\n";
+        let install = |libraries: &[String], os_release: &str| {
+            let said = packages_note(libraries, list, os_release);
+            said.split_once("install the package")
+                .unwrap()
+                .1
+                .to_string()
+        };
+        for (os_release, how) in [
+            (
+                "NAME=\"Fedora Linux\"\nID=fedora\n",
+                ": sudo dnf install 'libepoxy.so.0()(64bit)'",
+            ),
+            (
+                "ID=\"opensuse-tumbleweed\"\nID_LIKE=\"opensuse suse\"\n",
+                ": sudo zypper install 'libepoxy.so.0()(64bit)'",
+            ),
+            (
+                "ID=cachyos\nID_LIKE=arch\n",
+                ": sudo pacman -S --needed libepoxy",
+            ),
+            (
+                "ID=ubuntu\nID_LIKE=debian\n",
+                ": sudo apt install libepoxy0",
+            ),
+            ("ID=other\n", ""),
+        ] {
+            assert_eq!(
+                install(&linux[..1], os_release),
+                format!(" that has it{how}")
+            );
+        }
+        assert_eq!(
+            packages_note(&linux, list, "ID=debian\n"),
+            "QEMU needs libraries this system doesn't have, libepoxy.so.0, libgtk-3.so.0, \
+             libgdk-3.so.0. To get them, install the packages that have them: sudo apt install \
+             libepoxy0 libgtk-3-0t64"
+        );
+        // Arch Linux's packages, one that has two of them named once; and where reims-ctl knows no
+        // package of a library's, the command that finds each.
+        let arch = |libraries: &[&str]| {
+            let libraries: Vec<String> = libraries.iter().map(|l| l.to_string()).collect();
+            install(&libraries, "ID=arch\n")
+        };
+        assert_eq!(
+            arch(&["libfdt.so.1", "libgtk-3.so.0", "libgdk-3.so.0"]),
+            "s that have them: sudo pacman -S --needed dtc gtk3"
+        );
+        assert_eq!(
+            arch(&["libfdt.so.1", "libnew.so.1"]),
+            "s that have them, which pacman -F libfdt.so.1 libnew.so.1 names after sudo pacman -Fy"
+        );
+    }
+
+    /// On a Mac an archive names every package of Homebrew's it needs and the Mac lacks at once,
+    /// where the system's loader names the first library alone; and Homebrew, where that is
+    /// missing. One QEMU built here has no list, and no such line.
+    #[test]
+    fn a_mac_s_missing_packages_are_named_in_one_command() {
+        let env = crate::testenv::Env::new("homebrew");
+        let brew = env.root.join("homebrew");
+        let list = "Not bundled, needed at run time:\n\
+                    - Homebrew, at /opt/homebrew, with these packages, whose libraries the programs \
+                    name\n  (the version on the build host in brackets):\n  - glib [2.90.2]\n  \
+                    - pixman [0.46.4]\n- macOS 26.0 or later, the newest.\n\
+                    - Links in qemu/, to Homebrew's files, which the library loads (not bundled):\n  \
+                    - qemu/lib/a.dylib -> /opt/homebrew/opt/mesa/lib/a.dylib\n  \
+                    - qemu/lib/b.dylib -> /opt/homebrew/opt/vulkan-loader/lib/b.dylib\n";
+        let all = "QEMU needs packages of Homebrew's that this Mac doesn't have, glib, pixman, mesa, \
+                   vulkan-loader: ";
+        let command = "brew install glib pixman mesa vulkan-loader";
+        assert_eq!(
+            homebrew_note(list, &brew).unwrap(),
+            format!("{all}install Homebrew (https://brew.sh), then run {command}")
+        );
+        std::fs::create_dir_all(brew.join("bin")).unwrap();
+        std::fs::write(brew.join("bin/brew"), "").unwrap();
+        assert_eq!(
+            homebrew_note(list, &brew).unwrap(),
+            format!("{all}run {command}")
+        );
+        for p in ["glib", "pixman", "vulkan-loader"] {
+            std::fs::create_dir_all(brew.join("opt").join(p)).unwrap();
+        }
+        assert_eq!(
+            homebrew_note(list, &brew).unwrap(),
+            "QEMU needs a package of Homebrew's that this Mac doesn't have, mesa: run brew install \
+             mesa"
+        );
+        std::fs::create_dir_all(brew.join("opt/mesa")).unwrap();
+        assert_eq!(homebrew_note(list, &brew), None);
+        assert_eq!(homebrew_problem(&env.root.join("qemu/bin/qemu")), None);
+        // The list as .github/release.sh writes it.
+        let script = repo_file(".github/release.sh");
+        for line in [
+            "- Homebrew, at /opt/homebrew, with these packages",
+            "  - $f [$(brew list --versions",
+        ] {
+            assert!(script.contains(line), "{line}");
+        }
+    }
+
+    /// Where no GPU's Vulkan driver is found, the message gives the packages by the distribution, and
+    /// nothing of one it doesn't know.
+    #[test]
+    fn a_missing_vulkan_driver_names_the_distributions_packages() {
+        for (os_release, how) in [
+            (
+                "ID=ubuntu\nID_LIKE=debian\n",
+                " (AMD and Intel: sudo apt install mesa-vulkan-drivers; NVIDIA: NVIDIA's own driver)",
+            ),
+            (
+                "ID=fedora\n",
+                " (AMD and Intel: sudo dnf install vulkan-loader mesa-vulkan-drivers; NVIDIA: \
+                 NVIDIA's own driver)",
+            ),
+            (
+                "ID=arch\n",
+                " (AMD: sudo pacman -S --needed vulkan-icd-loader vulkan-radeon; Intel: sudo pacman \
+                 -S --needed vulkan-icd-loader vulkan-intel; NVIDIA: NVIDIA's own driver)",
+            ),
+            (
+                "ID=\"opensuse-leap\"\nID_LIKE=\"suse opensuse\"\n",
+                " (AMD: sudo zypper install libvulkan1 libvulkan_radeon; Intel: sudo zypper install \
+                 libvulkan1 libvulkan_intel; NVIDIA: NVIDIA's own driver)",
+            ),
+        ] {
+            assert_eq!(vulkan_packages(os_release).as_deref(), Some(how));
+        }
+        assert_eq!(vulkan_packages("ID=other\n"), None);
+    }
+
+    /// An archive's QEMU on a system older than the archive takes names no package, as that
+    /// system's have other names and are as old: it says to upgrade or to build from source.
+    #[test]
+    fn an_archive_on_a_system_too_old_for_it_says_so() {
+        let list =
+            "  - libfdt.so.1 [libfdt1]\n- glibc 2.39 or later, Ubuntu 24.04's. The programs\n";
+        let said = older_note(list, Some((2, 36))).unwrap();
+        assert!(
+            said.contains("needs glibc 2.39 or later: it has 2.36.")
+                && said.ends_with("then run scripts/install-ctl.sh in that folder"),
+            "{said}"
+        );
+        for (list, here) in [
+            (list, Some((2, 39))),
+            (list, Some((2, 41))),
+            (list, None),
+            ("", Some((2, 36))),
+        ] {
+            assert_eq!(older_note(list, here), None, "{here:?}");
+        }
+    }
+
+    /// Where a library is there but lacks what QEMU takes from it, the loader names a symbol or a
+    /// version of the library's symbols: an archive's QEMU says so, and one built here names the
+    /// update. What a driver that QEMU loads lacks is no reason of QEMU's.
+    #[test]
+    fn a_library_that_lacks_what_qemu_takes_is_told_of() {
+        let env = crate::testenv::Env::new("lacking-symbol");
+        let qemu = env.root.join("qemu/bin/qemu-system-x86_64");
+        let q = qemu.display();
+        let symbol = format!("{q}: symbol lookup error: {q}: undefined symbol: g_new_function");
+        let version = format!(
+            "qemu-system-x86_64: exit status: 1: {q}: /lib64/libncursesw.so.6: version \
+             `NCURSESW6_5.3' not found (required by {q})"
+        );
+        for said in [&symbol, &version] {
+            let note = library_note(&qemu, said).unwrap();
+            assert!(note.contains("Run reims-ctl update"), "{note}");
+        }
+        std::fs::write(env.root.join("THIRD-PARTY.txt"), "").unwrap();
+        for (said, lacks) in [(&symbol, "g_new_function"), (&version, "NCURSESW6_5.3")] {
+            let note = library_note(&qemu, said).unwrap();
+            assert!(note.contains(&format!("lacks {lacks}. Update")), "{note}");
+        }
+        for said in [
+            format!("{q}: symbol lookup error: /usr/lib/libdriver.so: undefined symbol: f"),
+            "ERROR: /lib/libc.so.6: version `GLIBC_2.44' not found (required by /usr/lib/x.so)"
+                .to_string(),
+        ] {
+            assert_eq!(library_note(&qemu, &said), None, "{said}");
+        }
+    }
+
+    /// A QEMU that can't start is asked nothing of its devices: one that lacks a library was said
+    /// to have no usb-host, which another download of the archive would bring.
+    #[test]
+    fn a_qemu_that_cannot_start_is_not_said_to_lack_a_device() {
+        let env = crate::testenv::Env::new("has-device");
+        let qemu = |name: &str, script: &str| crate::testenv::program(&env.root.join(name), script);
+        let dead = qemu("dead", "#!/bin/sh\nexit 127\n");
+        assert_eq!(has_device(&dead, "usb-host"), None);
+        let without = qemu("without", "#!/bin/sh\n[ \"$1\" = --version ]\n");
+        assert_eq!(has_device(&without, "usb-host"), Some(false));
+        let with = qemu("with", "#!/bin/sh\nexit 0\n");
+        assert_eq!(has_device(&with, "usb-host"), Some(true));
+    }
+
+    /// The loader's trace gives every library that isn't there, where its error names one.
+    #[test]
+    fn a_loader_s_trace_lists_each_library_not_found() {
+        let trace = "\tlinux-vdso.so.1 (0x00007ffd)\n\tlibepoxy.so.0 => not found\n\tlibc.so.6 => \
+                     /usr/lib/libc.so.6 (0x00007f)\n\tlibfdt.so.1 => not found\n";
+        assert_eq!(not_found(trace), ["libepoxy.so.0", "libfdt.so.1"]);
+        let said = "qemu-img: error while loading shared libraries: libz.so.1: cannot open shared";
+        assert_eq!(missing_library(said), Some("libz.so.1"));
+        assert_eq!(missing_library("qemu-img: no such option"), None);
+    }
 
     /// A reims-ctl unpacked from a release archive finds the archive's QEMU, `qemu/bin` beside its
     /// `bin`.
@@ -532,6 +1143,17 @@ mod tests {
             assert_eq!(packed_qemu(&exe, binary), None, "{binary} is not there yet");
             std::fs::write(qemu.join(binary), "").unwrap();
             assert_eq!(packed_qemu(&exe, binary), Some(qemu.join(binary)));
+        }
+        // One an update put there for this version comes first, and another version's never.
+        for (version, runs) in [
+            ("2026-01-01.0000000", false),
+            (crate::release::VERSION, true),
+        ] {
+            let bin = root.join(format!("qemu-{version}")).join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            std::fs::write(bin.join("qemu-system-x86_64"), "").unwrap();
+            let found = packed_qemu(&exe, "qemu-system-x86_64").unwrap();
+            assert_eq!(found.starts_with(&bin), runs, "{}", found.display());
         }
     }
 
@@ -603,30 +1225,44 @@ mod tests {
         assert_eq!(packaged(&me).unwrap(), None, "{}", me.display());
     }
 
-    /// The shell function `name` of scripts/install-ctl.sh, as the script defines it.
-    fn script_function(script: &str, name: &str) -> String {
-        let start = script.find(&format!("\n{name}() {{")).expect(name) + 1;
-        let len = script[start..].find("\n}\n").expect(name) + 3;
-        script[start..start + len].to_string()
+    /// What mends an install is what made it: the script in a checkout alone, a new copy of an
+    /// archive's folder, a package's reinstall; and where no script writes the udev rules, the
+    /// user is told to.
+    #[test]
+    fn a_broken_install_s_user_is_sent_to_what_installed_it() {
+        let package = Packaged {
+            update: "sudo pacman -Syu".into(),
+            channels: None,
+        };
+        // As this host writes a path, which is how a user is shown it.
+        let root = paths::native("/opt/reims-vgpu".into());
+        let replace = format!(
+            "replace {} with a new copy of its archive \
+             (https://github.com/steelbrain/reims-vgpu/releases)",
+            root.display()
+        );
+        let archive = Source::Archive(crate::release::archive::Tree {
+            root,
+            version: crate::release::VERSION.into(),
+            platform: "linux-x86_64".into(),
+            committed: None,
+        });
+        let script = format!("run {INSTALL_SCRIPT} in your reims-vgpu checkout");
+        assert_eq!(install_again(&Source::Checkout), script);
+        assert_eq!(udev_rules(&Source::Checkout), script);
+        assert_eq!(install_again(&archive), replace);
+        let system = Source::System(package.clone(), "/usr/lib/x/channel".into());
+        for source in [archive, system, Source::Package(package)] {
+            for said in [install_again(&source), udev_rules(&source)] {
+                assert!(!said.contains("checkout"), "{said}");
+                assert!(!said.contains("install-ctl.sh"), "{said}");
+            }
+            let rules = udev_rules(&source);
+            assert!(rules.contains(crate::usb::UDEV_RULE_FILE), "{rules}");
+        }
     }
 
-    /// bash, as a shell finds it on PATH: on Windows MSYS2's, which the installer runs in. A
-    /// `Command::new("bash")` there looks in System32 before PATH, and takes WSL's launcher where
-    /// WSL is installed: it ran none of these tests on GitHub's Windows runners, which have WSL
-    /// and no distribution for it (2026-12-03).
-    fn bash() -> std::process::Command {
-        #[cfg(windows)]
-        let program = (std::env::var_os("PATH").iter())
-            .flat_map(std::env::split_paths)
-            .map(|dir| dir.join("bash.exe"))
-            .find(|exe| exe.is_file())
-            .unwrap_or_else(|| "bash".into());
-        #[cfg(not(windows))]
-        let program = "bash";
-        std::process::Command::new(program)
-    }
-
-    /// What the prune test runs as a QEMU: this test binary, copied into a build, idling here.
+    /// What the test of [`take_qemu`] runs as a QEMU: this test binary, copied into a build, idling here.
     #[test]
     fn idle_as_a_qemu() {
         if std::env::var_os("REIMS_CTL_TEST_IDLE").is_some() {
@@ -668,6 +1304,25 @@ mod tests {
         assert!(!lists_property(out, "nested"));
         assert!(!lists_property(out, "virt"));
         assert!(!lists_property(out, "ssd-off"));
+    }
+
+    /// The radios a Wi-Fi card takes are the words of its `radio` property's description. A card
+    /// from before that says none, and another property's line does not count.
+    #[test]
+    fn a_property_says_what_it_takes() {
+        let help = |radio: &str| {
+            format!(
+                "reims-wlan options:\n  mac=<str>              - not native-wifi\n  \
+                 radio=<str>{radio}\n  wired=<str>\n"
+            )
+        };
+        let windows = help("            - native-wifi");
+        assert!(property_says(&windows, "radio", "native-wifi"));
+        assert!(!property_says(&windows, "radio", "network-manager"));
+        for older in ["", "            - network-manager"] {
+            assert!(!property_says(&help(older), "radio", "native-wifi"));
+        }
+        assert!(!property_says("", "radio", "native-wifi"));
     }
 
     /// A QEMU that does not run, or that refuses the probe's options, has neither a CPU property
@@ -718,6 +1373,47 @@ mod tests {
         assert_eq!(answers, (true, false), "(memory_type, error_correction)");
     }
 
+    /// What a QEMU was built with is asked again where another build took its place.
+    #[cfg(unix)]
+    #[test]
+    fn a_qemu_built_anew_is_asked_again() {
+        let env = crate::testenv::Env::new("probe-again");
+        let at = env.root.join("qemu");
+        let builds = |sound: &str, at_secs: u64| {
+            let script = format!("#!/bin/sh\necho {sound}\n");
+            let qemu = crate::testenv::program(&at, &script);
+            // Two writes can fall in one tick of the file system's clock. Opened to read alone: a
+            // child another test forks would hold it, and no file open to write runs.
+            let f = std::fs::File::open(&qemu).unwrap();
+            f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(at_secs))
+                .unwrap();
+            drop(f);
+            qemu
+        };
+        let qemu = builds("alsa", 1_000_000_000);
+        assert_eq!(audio_backends(&qemu), ["alsa"]);
+        let qemu = builds("pipewire", 1_000_000_010);
+        assert_eq!(audio_backends(&qemu), ["pipewire"]);
+    }
+
+    /// A QEMU that takes every option, as the installer's does, is run once for all three answers.
+    #[test]
+    fn one_run_answers_every_smbios_question() {
+        let env = crate::testenv::Env::new("smbios-once");
+        let runs = env.root.join("runs");
+        let script = format!("#!/bin/sh\necho \"$*\" >> '{}'\n", runs.display());
+        let qemu = crate::testenv::program(&env.root.join("qemu"), &script);
+        assert!(smbios_takes_memory_type(&qemu));
+        assert!(smbios_takes_error_correction(&qemu));
+        assert!(smbios_takes_memory_slots(&qemu));
+        let runs = std::fs::read_to_string(runs).unwrap();
+        assert_eq!(
+            runs.trim(),
+            "-smbios type=17,slots=4,form_factor=13,memory_type=26 -smbios \
+             type=16,error_correction=3 -version"
+        );
+    }
+
     /// A QEMU that takes `type=16,error_correction=3` takes the memory array's error correction:
     /// a stand-in that ends with 0 only when asked for it.
     #[test]
@@ -752,51 +1448,259 @@ mod tests {
         assert_eq!(answers, (true, false), "(slots, memory_type)");
     }
 
-    /// The installer's prune keeps a build older than the newest three while a QEMU runs from
-    /// it, started as reims-ctl starts it, through `qemu/current`, which a newer build then
-    /// took; and removes the old builds nothing runs. The test runs on Linux alone, whose /proc
-    /// names each process's executable.
-    #[cfg(target_os = "linux")]
+    /// The installer says, before it builds, that VMs won't start on a Linux older than the one
+    /// they need, and nothing on that one or a newer one.
     #[test]
-    fn the_installers_prune_keeps_a_build_a_running_qemu_executes() {
-        // The crate's directory, which cargo and nextest give a test process: read at run time, so
-        // the test is the same binary in every worktree (docs/development.md, "Building through
-        // kache").
+    fn the_installer_says_that_vms_need_a_newer_kernel() {
         let dir = std::env::var_os("CARGO_MANIFEST_DIR")
             .expect("CARGO_MANIFEST_DIR: run the tests with cargo");
         let script = Path::new(&dir).join("../../scripts/install-ctl.sh");
         let text = std::fs::read_to_string(&script).unwrap();
-        let functions: String = ["qemu_executables", "prune_qemu"]
-            .iter()
-            .map(|f| script_function(&text, f))
-            .collect();
-        let root = std::env::temp_dir().join(format!("reims-ctl-prune-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let qemu = root.join("qemu");
-        let builds = [
-            "20260101-000000-a",
-            "20260102-000000-b",
-            "20260103-000000-c",
-        ]
-        .into_iter()
-        .chain(["20260104-000000-d", "20260105-000000-e"])
-        .collect::<Vec<_>>();
-        for b in &builds {
-            std::fs::create_dir_all(qemu.join(b).join("bin")).unwrap();
-        }
-        let bin = "bin/qemu-system-test";
-        std::fs::copy(
-            std::env::current_exe().unwrap(),
-            qemu.join(builds[0]).join(bin),
-        )
-        .unwrap();
-        let link = |b: &str| {
-            let _ = std::fs::remove_file(qemu.join("current"));
-            std::os::unix::fs::symlink(b, qemu.join("current")).unwrap();
+        assert!(text.contains("kernel_note=\"$(old_kernel_note \"$(uname -r)\")\""));
+        let function = script_function(&text, "old_kernel_note");
+        let note = |release: &str| {
+            let out = bash()
+                .arg("-c")
+                .arg(format!(
+                    "set -euo pipefail\n{function}old_kernel_note \"$1\""
+                ))
+                .arg("note")
+                .arg(release)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{release}");
+            String::from_utf8(out.stdout).unwrap()
         };
-        link(builds[0]);
+        let (major, minor) = crate::runtime::MIN_LINUX;
+        let need = format!("need Linux {major}.{minor} or later");
+        for (release, shown) in [("7.1.9-arch1-1", "7.1"), ("6.17.0-8-generic", "6.17")] {
+            let said = note(release);
+            assert!(said.contains(&format!("it runs Linux {shown},")), "{said}");
+            assert!(said.contains(&need), "{said}");
+        }
+        for release in ["7.2.0-1-default", "7.10.3", "8.0.1", "odd"] {
+            assert_eq!(note(release), "", "{release}");
+        }
+    }
+
+    /// On Windows and Arch the installer asks one pacman for all its packages, and takes as missing
+    /// those pacman names, or all of them where it fails and names none: with a stand-in whose
+    /// lines are pacman's.
+    #[test]
+    fn the_installer_asks_one_pacman_for_every_package() {
+        let script = include_str!("../../../scripts/install-ctl.sh");
+        let function = script_function(script, "not_installed");
+        let missing = |pacman: &str| {
+            let out = bash()
+                .arg("-c")
+                .arg(format!(
+                    "set -euo pipefail\npacman() {{\n  echo \"asked $*\" >&3\n{pacman}\n}}\n{function}\
+                     exec 3>&1\nwhile read -r p; do echo \"missing $p\"; done \\\n  \
+                     < <(not_installed git zlib gone lost)"
+                ))
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            let said = String::from_utf8(out.stdout).unwrap();
+            let (asked, missing): (Vec<_>, Vec<_>) =
+                (said.lines().map(str::to_string)).partition(|l| l.starts_with("asked "));
+            assert_eq!(asked, ["asked -Qq git zlib gone lost"]);
+            missing
+        };
+        assert!(missing("  printf '%s\\n' git zlib-ng-compat gone lost").is_empty());
+        let two = "  printf '%s\\n' git zlib-ng-compat\n  \
+                   echo \"error: package 'gone' was not found\" >&2\n  \
+                   echo \"error: package 'lost' was not found\" >&2\n  \
+                   echo \"warning: 'lost' is a file, you might want to use -p/--file.\" >&2\n  return 1";
+        assert_eq!(missing(two), ["missing gone", "missing lost"]);
+        let none = "  echo \"error: failed to initialize alpm library\" >&2\n  return 1";
+        let all = [
+            "missing git",
+            "missing zlib",
+            "missing gone",
+            "missing lost",
+        ];
+        assert_eq!(missing(none), all);
+    }
+
+    /// What .github/release.sh and Reims OS's package say of the installers and of reims-ctl is what
+    /// those say: a release's build stops, or Reims OS keeps an old line, where one side alone
+    /// changes. The one command the install runs with sudo is run here by the installer's own lines
+    /// and told to release.sh's own check.
+    #[test]
+    fn the_release_knows_the_installers_words() {
+        let env = crate::testenv::Env::new("release-words");
+        let release = repo_file(".github/release.sh");
+        let user_install = script_function(&release, "user_install");
+        let with = |words: &str| -> Vec<String> {
+            let lines = release.lines().filter(|l| l.contains(words));
+            lines.map(str::to_owned).collect()
+        };
+        let run = |script: String| {
+            let out = (bash().arg("-c"))
+                .arg(format!("set -euo pipefail\n{script}"))
+                .env("LOG", env.root.join("log"))
+                .env("ROOT", crate::testenv::repo())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{script}: {out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+
+        let installer = repo_file("scripts/install-ctl.sh");
+        run(format!(
+            "die() {{ echo \"$*\"; exit 1; }}\nsay() {{ :; }}\nask() {{ :; }}\n\
+             sudo() {{ echo \"$*\"; }}\nlog=$LOG\nmissing=(git ninja-build)\n{}{} >\"$log\"\n{}{}",
+            script_function(&installer, "offer_missing"),
+            between(&installer, "    offer_missing \"sudo apt-get\"", "\n    ;;"),
+            script_function(&release, "sudo_only"),
+            between(&user_install, "  sudo_only ", "\n"),
+        ));
+        let log = std::fs::read_to_string(env.root.join("log")).unwrap();
+        assert_eq!(log.lines().count(), 1, "{log}");
+
+        let revisions = with("util_rev=$(sed ");
+        assert!(!revisions.is_empty());
+        for line in revisions {
+            let read = run(format!("{line}\necho \"$util_rev\""));
+            assert_eq!(read.trim(), crate::reims_util::REV, "{line}");
+        }
+
+        let ps1 = repo_file("scripts/install.ps1");
+        let says = |words: &str| ps1.contains(words);
+        let wants = with("want='");
+        let wants: Vec<_> = wants.iter().filter_map(|l| l.split('\'').nth(1)).collect();
+        let [can, would] = wants[..] else {
+            panic!("{wants:?}")
+        };
+        assert!(says(&format!("Say \"{can} ")), "{can}");
+        let step = would.strip_prefix("would ").expect(would);
+        assert!(says("Say \"would $what\"") && says(&format!("Step \"{step}, ")));
+
+        let line = format!("'{}' \\\n", crate::runtime::MIN_TTL_TMPFILES);
+        assert!(repo_file("os/pkg/reims-vgpu/PKGBUILD").contains(&line));
+    }
+
+    /// The installer says how the distributions whose releases have no such kernel give one, in
+    /// reims-ctl's words, and nothing on another.
+    #[test]
+    fn the_installer_names_a_distributions_newer_kernel() {
+        let dir = std::env::var_os("CARGO_MANIFEST_DIR")
+            .expect("CARGO_MANIFEST_DIR: run the tests with cargo");
+        let script = Path::new(&dir).join("../../scripts/install-ctl.sh");
+        let text = std::fs::read_to_string(&script).unwrap();
+        let function = script_function(&text, "newer_kernel");
+        let env = crate::testenv::Env::new("newer-kernel");
+        let file = env.root.join("os-release");
+        for (os_release, named) in [
+            (
+                "PRETTY_NAME=\"Debian GNU/Linux 13 (trixie)\"\nVERSION_ID=\"13\"\nID=debian\n",
+                Some("-t trixie-backports linux-image-"),
+            ),
+            (
+                "NAME=\"Ubuntu\"\nVERSION_ID=\"26.04\"\nID=ubuntu\nID_LIKE=debian\n",
+                Some("from 26.10 on"),
+            ),
+            (
+                "ID=linuxmint\nID_LIKE=\"ubuntu debian\"\nVERSION_ID=\"23\"\n",
+                None,
+            ),
+            ("NAME=\"Arch Linux\"\nID=arch\n", None),
+            ("ID=fedora\nVERSION_ID=44\n", None),
+            ("", None),
+        ] {
+            std::fs::write(&file, os_release).unwrap();
+            let ours = crate::runtime::newer_kernel(os_release);
+            assert_eq!(ours.is_some(), named.is_some(), "{os_release}");
+            if let (Some(way), Some(named)) = (&ours, named) {
+                assert!(way.contains(named), "{way}");
+            }
+            let out = bash()
+                .arg("-c")
+                .arg(format!("set -euo pipefail\n{function}newer_kernel \"$1\""))
+                .arg("way")
+                .arg(&file)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{os_release}");
+            let said = String::from_utf8(out.stdout).unwrap();
+            assert_eq!(said.trim_end(), ours.unwrap_or_default(), "{os_release}");
+        }
+    }
+
+    /// On Windows the installer has Python write UTF-8 before it builds QEMU, whose configure
+    /// prints the build's path: in Windows' code page it stops at a letter the page lacks, as a
+    /// user's folder can have.
+    #[test]
+    fn the_installer_builds_on_windows_with_python_in_utf_8() {
+        let dir = std::env::var_os("CARGO_MANIFEST_DIR")
+            .expect("CARGO_MANIFEST_DIR: run the tests with cargo");
+        let script = Path::new(&dir).join("../../scripts/install-ctl.sh");
+        let text = std::fs::read_to_string(&script).unwrap();
+        let at = |s: &str| text.find(s).unwrap_or_else(|| panic!("no {s}"));
+        let set = at("\n  export PYTHONUTF8=1\nfi\n");
+        assert!(set < at("\"${CONFIGURE[@]}\")") && set < at("\n  ninja -C \"$BUILD\" ||"));
+        let windows = text[..set]
+            .rfind("\nif [[ $WINDOWS == 1 ]]; then\n")
+            .unwrap();
+        assert!(
+            !text[windows + 1..set].contains("\nfi\n"),
+            "for Windows alone"
+        );
+    }
+
+    /// The installer builds QEMU in an empty directory where the QEMU built there before no longer
+    /// runs, and keeps the directory of one that runs, and one with no QEMU in it.
+    #[cfg(unix)]
+    #[test]
+    fn the_installer_drops_a_build_whose_qemu_no_longer_runs() {
+        let dir = std::env::var_os("CARGO_MANIFEST_DIR")
+            .expect("CARGO_MANIFEST_DIR: run the tests with cargo");
+        let script = Path::new(&dir).join("../../scripts/install-ctl.sh");
+        let text = std::fs::read_to_string(&script).unwrap();
+        assert!(text.contains("\n  drop_dead_build \"$BUILD\"\n"));
+        let function = script_function(&text, "drop_dead_build");
+        let env = crate::testenv::Env::new("dead-build");
+        let build = env.root.join("qemu-build");
+        let kept = || {
+            let run = format!("set -euo pipefail\n{function}drop_dead_build \"$1\"");
+            let out = bash().args(["-c", &run, "drop"]).arg(&build).status();
+            assert!(out.unwrap().success());
+            build.is_dir()
+        };
+        std::fs::create_dir_all(&build).unwrap();
+        assert!(kept());
+        let qemu = build.join("qemu-system-x86_64");
+        crate::testenv::program(&qemu, "#!/bin/sh\n[ \"$1\" = --version ]\n");
+        assert!(kept());
+        crate::testenv::program(&qemu, "#!/bin/sh\nexit 127\n");
+        assert!(!kept());
+    }
+
+    /// An install's QEMU build is the one `current` leads to, and of the older ones the three
+    /// newest stay, and one a QEMU runs from, started as reims-ctl starts it, through `current`,
+    /// which then led there; that one goes at the next install after its QEMU ended. The
+    /// directory's name holds a space and letters outside ASCII, as a user's folder can, and a
+    /// character cmd reads.
+    #[test]
+    fn an_install_takes_its_qemu_and_drops_old_builds_nothing_runs() {
+        let env = crate::testenv::Env::new("take-qemu");
+        let root = env.root.join("José & Łukasz").join("qemu");
+        let bin = format!("bin/qemu-system-test{}", std::env::consts::EXE_SUFFIX);
+        let build = |day: u32| root.join(format!("2026010{day}-000000-abc"));
+        let make = |day: u32| {
+            std::fs::create_dir_all(build(day).join("bin")).unwrap();
+            std::fs::copy(std::env::current_exe().unwrap(), build(day).join(&bin)).unwrap();
+            build(day)
+        };
+        let left = || -> Vec<u32> { (1..=6).filter(|d| build(*d).is_dir()).collect() };
+        let current = || paths::real(&root.join("current"));
+
+        make(2);
+        take_qemu(&make(1)).unwrap();
+        assert_eq!(current(), paths::real(&build(1)));
         let spawn = || {
-            std::process::Command::new(qemu.join("current").join(bin))
+            std::process::Command::new(root.join("current").join(&bin))
                 .args(["--exact", "install::tests::idle_as_a_qemu"])
                 .env("REIMS_CTL_TEST_IDLE", "1")
                 .stdout(std::process::Stdio::null())
@@ -814,103 +1718,19 @@ mod tests {
                 r => break r.unwrap(),
             }
         };
-        link(builds[4]);
-        let pruned = bash()
-            .arg("-c")
-            .arg(format!("set -euo pipefail\n{functions}prune_qemu \"$1\""))
-            .arg("prune")
-            .arg(&qemu)
-            .status();
+        (3..=4).for_each(|day| drop(make(day)));
+        let taken = take_qemu(&make(5));
+        let (led, stayed) = (current(), left());
         let _ = running.kill();
         let _ = running.wait();
-        assert!(pruned.unwrap().success());
-        let left: Vec<_> = builds.iter().filter(|b| qemu.join(b).exists()).collect();
-        let _ = std::fs::remove_dir_all(&root);
-        assert_eq!(left, [&builds[0], &builds[2], &builds[3], &builds[4]]);
-    }
-
-    /// On Windows the installer's prune removes no build while a QEMU runs from the QEMU
-    /// directory, as reims-ctl starts it, through `qemu/current`, a junction there: Windows names
-    /// a running program by the path it started from, which a newer build then took. With none
-    /// running it keeps the newest three.
-    #[cfg(windows)]
-    #[test]
-    fn the_installers_prune_keeps_every_build_while_a_qemu_runs_on_windows() {
-        let dir = std::env::var_os("CARGO_MANIFEST_DIR")
-            .expect("CARGO_MANIFEST_DIR: run the tests with cargo");
-        let script = Path::new(&dir).join("../../scripts/install-ctl.sh");
-        let text = std::fs::read_to_string(&script).unwrap();
-        let functions: String = ["qemu_executables", "prune_qemu"]
-            .iter()
-            .map(|f| script_function(&text, f))
-            .collect();
-        let root = std::env::temp_dir().join(format!("reims-ctl-prune-win-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let qemu = root.join("qemu");
-        let builds = [
-            "20260101-000000-a",
-            "20260102-000000-b",
-            "20260103-000000-c",
-            "20260104-000000-d",
-            "20260105-000000-e",
-        ];
-        for b in &builds {
-            std::fs::create_dir_all(qemu.join(b).join("bin")).unwrap();
-        }
-        let bin = "bin/qemu-system-test.exe";
-        std::fs::copy(
-            std::env::current_exe().unwrap(),
-            qemu.join(builds[2]).join(bin),
-        )
-        .unwrap();
-        let current = qemu.join("current");
-        let link = |b: &str| {
-            let _ = std::process::Command::new("cmd")
-                .args(["/c", "rmdir"])
-                .arg(&current)
-                .output();
-            let made = std::process::Command::new("cmd")
-                .args(["/c", "mklink", "/J"])
-                .arg(&current)
-                .arg(qemu.join(b))
-                .output()
-                .unwrap();
-            assert!(made.status.success(), "{made:?}");
-        };
-        link(builds[2]);
-        let mut running = std::process::Command::new(current.join(bin))
-            .args(["--exact", "install::tests::idle_as_a_qemu"])
-            .env("REIMS_CTL_TEST_IDLE", "1")
-            .stdout(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
-        link(builds[4]);
-        let prune = || {
-            bash()
-                .arg("-c")
-                .arg(format!(
-                    "set -euo pipefail\nWINDOWS=1\n{functions}prune_qemu \"$(cygpath -u \"$1\")\""
-                ))
-                .arg("prune")
-                .arg(&qemu)
-                .env("MSYSTEM", "CLANG64")
-                .status()
-        };
-        let pruned_running = prune();
-        let left_running: Vec<_> = builds.iter().filter(|b| qemu.join(b).exists()).collect();
-        let _ = running.kill();
-        let _ = running.wait();
-        let pruned = prune();
-        let left: Vec<_> = builds.iter().filter(|b| qemu.join(b).exists()).collect();
-        let _ = std::process::Command::new("cmd")
-            .args(["/c", "rmdir"])
-            .arg(&current)
-            .output();
-        let _ = std::fs::remove_dir_all(&root);
-        assert!(pruned_running.unwrap().success());
-        assert_eq!(left_running, builds.iter().collect::<Vec<_>>());
-        assert!(pruned.unwrap().success());
-        assert_eq!(left, [&builds[2], &builds[3], &builds[4]]);
+        taken.unwrap();
+        assert_eq!(led, paths::real(&build(5)));
+        assert_eq!(stayed, [1, 3, 4, 5]);
+        // The build it runs already changes nothing, and a new one does.
+        take_qemu(&build(5)).unwrap();
+        assert_eq!(left(), [1, 3, 4, 5]);
+        take_qemu(&make(6)).unwrap();
+        assert_eq!(left(), [4, 5, 6]);
     }
 
     /// QEMU's configure gets the library's pkg-config directory first and the shell's own
@@ -1106,6 +1926,54 @@ mod tests {
         // A program not installed yet: nothing set aside.
         assert_eq!(with_set_aside(&d, "set_aside none.exe"), "");
         assert!(!d.join("none.exe").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// install.ps1 started in an MSYS2 or Git Bash shell gives the installer's bash PWD in
+    /// Windows' form (P:/reims-vgpu), which bash keeps: the installer finds its checkout as it
+    /// does without one, and does not refuse it for a colon.
+    #[cfg(windows)]
+    #[test]
+    fn the_installer_finds_its_checkout_where_pwd_has_windows_form() {
+        let manifest = std::env::var_os("CARGO_MANIFEST_DIR")
+            .expect("CARGO_MANIFEST_DIR: run the tests with cargo");
+        let text =
+            std::fs::read_to_string(Path::new(&manifest).join("../../scripts/install-ctl.sh"))
+                .unwrap();
+        let start = text.find("\nset -euo pipefail\n").expect("its options") + 1;
+        let root = start + text[start..].find("\nROOT=").expect("its checkout") + 1;
+        let end = root + text[root..].find('\n').expect("the line's end") + 1;
+        let d = std::env::temp_dir().join(format!("reims-ctl-pwd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("scripts")).unwrap();
+        std::fs::write(
+            d.join("scripts/root.sh"),
+            format!("{}printf %s \"$ROOT\"\n", &text[start..end]),
+        )
+        .unwrap();
+        let root = |pwd: Option<String>| {
+            let mut bash = bash();
+            bash.args(["-lc", "bash scripts/root.sh"])
+                .current_dir(&d)
+                .env("MSYSTEM", "CLANG64")
+                .env("CHERE_INVOKING", "1");
+            match pwd {
+                Some(pwd) => bash.env("PWD", pwd),
+                None => bash.env_remove("PWD"),
+            };
+            let out = bash.output().unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let want = root(None);
+        assert!(want.starts_with('/') && !want.contains(':'), "{want}");
+        let windows = d.to_str().unwrap();
+        assert_eq!(root(Some(windows.to_owned())), want);
+        assert_eq!(root(Some(windows.replace('\\', "/"))), want);
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -1338,6 +2206,260 @@ mod tests {
         );
     }
 
+    /// On every host the installer refuses a checkout whose path QEMU's build refuses before it
+    /// installs or builds anything.
+    #[test]
+    fn the_installer_refuses_a_checkout_in_a_folder_with_a_space_first() {
+        let dir = std::env::var_os("CARGO_MANIFEST_DIR")
+            .expect("CARGO_MANIFEST_DIR: run the tests with cargo");
+        let text =
+            std::fs::read_to_string(Path::new(&dir).join("../../scripts/install-ctl.sh")).unwrap();
+        let check = "if [[ $SKIP_QEMU == 0 ]]; then\n  refused=\"$(checkout_refused)\"\n";
+        assert!(text.find(check).unwrap() < text.find("--- dependencies\n").unwrap());
+        let functions =
+            ["shown", "letters_fit", "checkout_refused"].map(|n| script_function(&text, n));
+        let refused = |root: &str| {
+            let out = bash()
+                .arg("-c")
+                .arg(format!(
+                    "set -euo pipefail\n{}checkout_refused",
+                    functions.concat()
+                ))
+                .env("ROOT", root)
+                .env("WINDOWS", "0")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        assert_eq!(refused("/home/u/reims-vgpu"), "");
+        for root in ["/home/u/my code/reims-vgpu", "/home/u/a:b/reims-vgpu"] {
+            let said = refused(root);
+            assert!(
+                said.starts_with(&format!(
+                    "the checkout's path, {root}, has a space or a colon"
+                )),
+                "{said}"
+            );
+            assert!(
+                said.contains("into a folder without spaces or colons"),
+                "{said}"
+            );
+        }
+    }
+
+    /// On Windows the installer builds nothing in a folder with a letter that Windows' code page
+    /// lacks, as a user's folder can have: some programs of QEMU's build read their arguments in
+    /// that page. It refuses such a checkout, and QEMU, reims-ctl and reims-util then build in the
+    /// checkout, not in the cache. A letter the page has, and every path off Windows, is taken.
+    #[test]
+    fn the_installer_builds_in_no_folder_with_a_letter_the_code_page_lacks() {
+        let dir = std::env::var_os("CARGO_MANIFEST_DIR")
+            .expect("CARGO_MANIFEST_DIR: run the tests with cargo");
+        let text =
+            std::fs::read_to_string(Path::new(&dir).join("../../scripts/install-ctl.sh")).unwrap();
+        let functions =
+            ["shown", "letters_fit", "checkout_refused"].map(|n| script_function(&text, n));
+        let builds = text.find("\nBUILDS=\"$CACHE\"\n").unwrap();
+        let builds = &text[builds
+            ..text
+                .find("\nif [[ $SKIP_QEMU == 0 ]]; then\n  say")
+                .unwrap()];
+        // PowerShell's answer for the code page 1252.
+        let page = "powershell.exe() { [[ $FOLDER != *Ł* && $FOLDER != *太* ]]; }";
+        let run = |windows: &str, user: &str| {
+            let out = bash()
+                .arg("-c")
+                .arg(format!(
+                    "set -euo pipefail\ncygpath() {{ echo \"${{!#}}\"; }}\n{page}\n{}\
+                     refused=$(checkout_refused)\necho \"${{refused:+refused}}\"\n{builds}\n\
+                     echo \"$BUILDS|$QEMU_BUILDS\"",
+                    functions.concat()
+                ))
+                .env("ROOT", format!("/c/Users/{user}/reims-vgpu"))
+                .env("CACHE", format!("/c/Users/{user}/.cache"))
+                .env("TARGET", "/c/reims-vgpu/target")
+                .env("WINDOWS", windows)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let cache = |user: &str| format!("/c/Users/{user}/.cache");
+        let target = "/c/reims-vgpu/target";
+        for (windows, user) in [("1", "Jose"), ("1", "José"), ("0", "José-Łukasz")] {
+            let c = cache(user);
+            assert_eq!(run(windows, user), format!("\n{c}|{c}\n"));
+        }
+        for user in ["José-Łukasz", "太郎"] {
+            assert_eq!(run("1", user), format!("refused\n{target}|{target}\n"));
+        }
+        // A space moves QEMU's build alone, as before.
+        let user = "First Last";
+        assert_eq!(
+            run("1", user),
+            format!("refused\n{}|{target}\n", cache(user))
+        );
+        let used = text
+            .matches("CARGO_TARGET_DIR=\"$BUILDS/ctl-target\" cargo install")
+            .count();
+        assert_eq!(used, 1, "reims-ctl");
+        assert!(text.contains("|| export CARGO_TARGET_DIR=\"$(cygpath -w \"$BUILDS\")\"\n"));
+    }
+
+    /// On Windows the installer builds nothing with an apostrophe in a path of its build, which
+    /// rustc does not escape in the file it gives the linker its arguments in: it names the first
+    /// such folder before it installs anything, as install.ps1 does. Off Windows it takes them all.
+    #[test]
+    fn the_installer_refuses_a_folder_with_an_apostrophe_first_on_windows() {
+        let dir = std::env::var_os("CARGO_MANIFEST_DIR")
+            .expect("CARGO_MANIFEST_DIR: run the tests with cargo");
+        let read = |f: &str| {
+            std::fs::read_to_string(Path::new(&dir).join("../../scripts").join(f)).unwrap()
+        };
+        let (sh, ps1) = (read("install-ctl.sh"), read("install.ps1"));
+        let check = "\nrefused=\"$(apostrophe_refused)\"\n[[ -z $refused ]] || die \"$refused\"\n";
+        assert!(sh.find(check).unwrap() < sh.find("--- dependencies\n").unwrap());
+        let check = "\n$refused = Get-ApostropheFolder ";
+        assert!(ps1.find(check).unwrap() < ps1.find("\n# 1. MSYS2 and Git").unwrap());
+        let why = " has an apostrophe in its path, and Rust can't build there on Windows: ";
+        let advice = |text: &str| {
+            let said = &text[text.find(why).expect(why)..];
+            said[..said.find('"').unwrap()].to_string()
+        };
+        assert_eq!(advice(&sh), advice(&ps1));
+        let function = script_function(&sh, "apostrophe_refused");
+        let run = |windows: &str, home: &str, moved: &[(&str, &str)]| {
+            let mut c = bash();
+            for v in ["RUSTUP_HOME", "CARGO_HOME", "CARGO_TARGET_DIR"] {
+                c.env_remove(v);
+            }
+            let out = c
+                .arg("-c")
+                .arg(format!(
+                    "set -euo pipefail\nshown() {{ printf '%s' \"$1\"; }}\n{function}\
+                     apostrophe_refused"
+                ))
+                .env("USER_HOME", home)
+                .env("CACHE", "/c/cache/reims-ctl")
+                .env("ROOT", "/c/reims-vgpu")
+                .env("WINDOWS", windows)
+                .envs(moved.iter().copied())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let (plain, odd) = ("/c/Users/José Brien", "/c/Users/O'Brien");
+        let away = [("RUSTUP_HOME", "/c/rustup"), ("CARGO_HOME", "/c/cargo")];
+        assert_eq!(run("1", plain, &[]), "");
+        assert_eq!(run("0", odd, &[]), "");
+        assert_eq!(run("1", odd, &away), "");
+        let named = |dir: &str| format!("{dir}{}\n", advice(&sh));
+        assert_eq!(run("1", odd, &[]), named("/c/Users/O'Brien/.rustup"));
+        assert_eq!(run("1", odd, &away[..1]), named("/c/Users/O'Brien/.cargo"));
+        for v in ["CACHE", "CARGO_TARGET_DIR", "ROOT"] {
+            assert_eq!(run("1", plain, &[(v, "/d/it's")]), named("/d/it's"), "{v}");
+        }
+    }
+
+    /// Where install.ps1 clones: a folder the build takes, one with no space, no apostrophe and no
+    /// letter that Windows' code page lacks; and one at the drive's root, where Windows lets every user write,
+    /// is made the user's alone, a folder that is there too.
+    #[cfg(windows)]
+    #[test]
+    fn install_ps1_clones_where_the_build_can_read_and_no_other_user_can_write() {
+        let dir = std::env::var_os("CARGO_MANIFEST_DIR")
+            .expect("CARGO_MANIFEST_DIR: run the tests with cargo");
+        let ps1 =
+            std::fs::read_to_string(Path::new(&dir).join("../../scripts/install.ps1")).unwrap();
+        let folder = std::env::temp_dir().join(format!("reims-ctl-ps1-own-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let functions = ["Die", "Test-BuildPath", "Protect-Folder"].map(|n| ps_function(&ps1, n));
+        // U+1F600 is in no code page but UTF-8's, and ASCII is in each.
+        let out = powershell()
+            .arg("-Command")
+            .arg(format!(
+                "$ErrorActionPreference = 'Stop'; {}\
+                 $page = [int](Get-ItemProperty \
+                 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Nls\\CodePage').ACP; \
+                 foreach ($n in 'First', 'First Last', 'O''Brien', [char]::ConvertFromUtf32(0x1F600)) \
+                 {{ Test-BuildPath \"C:\\Users\\$n\\reims-vgpu\" }}; $page -eq 65001; \
+                 foreach ($i in 1, 2) {{ Protect-Folder $env:T_FOLDER; \
+                 $acl = Get-Acl -LiteralPath $env:T_FOLDER; $acl.AreAccessRulesProtected; \
+                 @($acl.Access).Count }}",
+                functions.concat()
+            ))
+            .env("T_FOLDER", &folder)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&folder);
+        assert!(out.status.success(), "{out:?}");
+        let said = String::from_utf8(out.stdout).unwrap();
+        let said: Vec<_> = said.split_whitespace().collect();
+        assert_eq!(said[..3], ["True", "False", "False"]);
+        assert_eq!(said[3], said[4], "only UTF-8 has the fourth's letter");
+        assert_eq!(said[5..], ["True", "3", "True", "3"]);
+    }
+
+    /// A fetch of vendor/qemu stopped while git wrote its files, as by Ctrl-C, leaves some of them
+    /// and no index: the installer sees that, though `configure` is there, and its next fetch
+    /// writes every file, where git without --force refuses to write over the ones that are.
+    #[test]
+    fn the_installer_finishes_an_interrupted_fetch_of_vendor_qemu() {
+        let dir = std::env::var_os("CARGO_MANIFEST_DIR")
+            .expect("CARGO_MANIFEST_DIR: run the tests with cargo");
+        let text =
+            std::fs::read_to_string(Path::new(&dir).join("../../scripts/install-ctl.sh")).unwrap();
+        assert!(text.contains("vendor/qemu/configure\" ]] || qemu_half_fetched; then"));
+        let functions = ["qemu_half_fetched", "fetch_qemu"].map(|n| script_function(&text, n));
+        let d = std::env::temp_dir().join(format!("reims-ctl-half-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let (qemu, repo) = (d.join("qemu"), d.join("repo"));
+        for r in [&qemu, &repo] {
+            std::fs::create_dir_all(r).unwrap();
+            scratch_git(r, &["init", "-q"]);
+        }
+        scratch_commit(&qemu, "configure", "one");
+        let named = scratch_commit(&qemu, "meson.build", "two");
+        let later = scratch_commit(&qemu, "configure", "three");
+        let q = qemu.to_str().unwrap();
+        scratch_git(&repo, &["submodule", "add", "-q", q, "vendor/qemu"]);
+        let source = repo.join("vendor/qemu");
+        scratch_git(&source, &["checkout", "-q", &named]);
+        scratch_git(&repo, &["add", "vendor/qemu"]);
+        scratch_git(&repo, &["commit", "-q", "-m", "qemu"]);
+        let bash = |script: &str| {
+            let mut bash = bash();
+            for v in crate::update::GIT_REPOSITORY_ENV {
+                bash.env_remove(v);
+            }
+            let [half, fetch] = &functions;
+            bash.arg("-c")
+                .arg(format!(
+                    "set -euo pipefail\ndie() {{ echo \"$*\" >&2; exit 1; }}\n{half}{fetch}{script}"
+                ))
+                .env("ROOT", &repo)
+                .env("GIT_ALLOW_PROTOCOL", "file")
+                .output()
+                .unwrap()
+        };
+        let half = || bash("qemu_half_fetched").status.success();
+        let whole = half();
+        // As git is stopped in a first fetch: on the remote's own commit, with no index yet.
+        scratch_git(&source, &["checkout", "-q", &later]);
+        std::fs::remove_file(repo.join(".git/modules/vendor/qemu/index")).unwrap();
+        std::fs::remove_file(source.join("meson.build")).unwrap();
+        let stopped = half();
+        let fetched = bash("fetch_qemu");
+        let after = half();
+        let files = ["configure", "meson.build"].map(|f| std::fs::read_to_string(source.join(f)));
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!((whole, stopped, after), (false, true, false));
+        assert!(fetched.status.success(), "{fetched:?}");
+        assert_eq!(files.map(|f| f.unwrap().trim().to_string()), ["one", "two"]);
+    }
+
     /// The PowerShell install.ps1 runs in: on Windows, Windows PowerShell, by its path, which a
     /// new PowerShell window runs `irm ... | iex` in; elsewhere PowerShell 7, pwsh, from PATH,
     /// for the tests ignored there. git in it works on the repository each test names alone.
@@ -1374,6 +2496,51 @@ mod tests {
             script[start..].find("\n}\n").expect(name) + 3
         };
         script[start..start + len].to_string()
+    }
+
+    /// install.ps1's run of install-ctl.sh (`Invoke-InstallCtl`) starts it in the checkout with
+    /// its options, where the checkout's folder holds letters outside ASCII, one of them in few
+    /// code pages, a space and an apostrophe, as a user's folder can. Here the script is a
+    /// stand-in that writes a file where it runs.
+    #[test]
+    #[cfg_attr(
+        not(windows),
+        ignore = "runs install.ps1's PowerShell, which Windows has: elsewhere run it with \
+                  --ignored where pwsh is on PATH"
+    )]
+    fn install_ps1_runs_the_installer_in_a_folder_with_letters_outside_ascii() {
+        let dir = std::env::var_os("CARGO_MANIFEST_DIR")
+            .expect("CARGO_MANIFEST_DIR: run the tests with cargo");
+        let ps1 =
+            std::fs::read_to_string(Path::new(&dir).join("../../scripts/install.ps1")).unwrap();
+        assert!(
+            ps1.is_ascii(),
+            "Windows PowerShell reads a file with no mark in the code page"
+        );
+        let root = std::env::temp_dir().join(format!("reims-ctl-ps1-run-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let checkout = root.join("José O'Łukasz");
+        std::fs::create_dir_all(checkout.join("scripts")).unwrap();
+        crate::testenv::program(
+            &checkout.join("scripts/install-ctl.sh"),
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > ran\n",
+        );
+        let out = powershell()
+            .arg("-Command")
+            .arg(format!(
+                "{}Invoke-InstallCtl $env:T_BASH $env:T_CHECKOUT ' --yes --update'; \
+                 exit $LASTEXITCODE",
+                ps_function(&ps1, "Invoke-InstallCtl")
+            ))
+            .env("T_BASH", bash().get_program())
+            .env("T_CHECKOUT", &checkout)
+            .env("MSYSTEM", "CLANG64")
+            .output()
+            .unwrap();
+        let ran = std::fs::read_to_string(checkout.join("ran"));
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(ran.unwrap(), "--yes\n--update\n");
     }
 
     /// git in `dir`, as a test makes a repository there, its output trimmed.
@@ -1635,6 +2802,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// install.ps1 takes MSYS2 and Git from winget's own source, and where that fails says what
+    /// the user can do: winget is on its way to a Windows signed in to for the first time, and an
+    /// MSYS2 in another folder is one winget doesn't install again.
+    #[test]
+    fn the_windows_installer_names_a_way_on_where_winget_fails() {
+        let ps1 = repo_file("scripts/install.ps1");
+        let installs: Vec<&str> = ps1
+            .lines()
+            .filter(|l| l.trim_start().starts_with("winget install"))
+            .collect();
+        assert_eq!(installs.len(), 1, "{installs:?}");
+        assert!(installs[0].contains(" --source winget "), "{installs:?}");
+        for said in [
+            "Add-AppxPackage -RegisterByFamilyName -MainPackage \
+             Microsoft.DesktopAppInstaller_8wekyb3d8bbwe",
+            "If MSYS2 is installed already, in another folder than $Msys2, give that folder with \
+             -Msys2",
+        ] {
+            assert!(ps1.contains(said), "install.ps1 doesn't say: {said}");
+        }
+    }
+
     /// install.ps1's dry run: run from no checkout, as `irm ... | iex` runs it (here a script
     /// block of its text, which takes its parameters), it says it would run install-ctl.sh with
     /// --update in a clone the remote is ahead of, and moves no ref; run from that clone's own
@@ -1642,8 +2831,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(windows),
-        ignore = "runs install.ps1's PowerShell, which Windows has: elsewhere run it with \
-                  --ignored where pwsh is on PATH"
+        ignore = "runs install.ps1, which reads Windows' registry"
     )]
     fn the_installers_dry_run_updates_only_a_clone_it_does_not_run_from() {
         let d = std::env::temp_dir().join(format!("reims-ctl-ps1-dry-{}", std::process::id()));
@@ -1687,6 +2875,8 @@ mod tests {
         );
         assert!(one_line.lines().any(|l| l == ahead), "{one_line}");
         assert!(one_line.lines().any(|l| l == update), "{one_line}");
+        let winget = "==> would install MSYS2: winget install --id MSYS2.MSYS2 -e --source winget";
+        assert!(one_line.lines().any(|l| l == winget), "{one_line}");
         assert_eq!(
             scratch_git(&clone, &["rev-parse", "HEAD", "origin/master"]),
             format!("{first}\n{first}")
@@ -1982,6 +3172,15 @@ echo installed
         assert_eq!(Install::load().unwrap().unwrap().commit, "bbbbbbb");
     }
 
+    /// The install's record is on the disk before the save's rename gives it its name.
+    #[test]
+    fn the_install_s_record_is_synced_before_it_is_renamed() {
+        let _env = crate::testenv::Env::new("synced-install-record");
+        let record = Install::default();
+        let save = || record.save();
+        crate::record::assert_synced_before_renamed(&paths::install_file(), &save);
+    }
+
     /// The install's save over a record this build can't read, as one that isn't UTF-8 or that its
     /// mode keeps from the user, is refused, naming the file, and leaves the file byte for byte.
     #[test]
@@ -2173,7 +3372,12 @@ echo installed
         assert_eq!(pick(&["none", "alsa", "pa"]), "alsa");
         assert_eq!(pick(&["none", "sdl"]), "sdl");
         assert_eq!(pick(&["none", "dbus"]), "none");
-        let installer = if cfg!(windows) { "dsound" } else { "pipewire" };
+        assert_eq!(pick(&["none", "coreaudio", "dbus", "wav"]), "coreaudio");
+        let installer = match std::env::consts::OS {
+            "windows" => "dsound",
+            "macos" => "coreaudio",
+            _ => "pipewire",
+        };
         assert_eq!(pick(&[]), installer);
     }
 }

@@ -7,13 +7,16 @@
     python3 -I -B guest/tools/prebuilt.py check [DIR]
 
 The x86-64 set (stage, guest/prebuilt) includes the vendored Graft build, dormant
-ReimsGraphics and RgfxGate. The arm64e set (stage-arm64e, guest/prebuilt-arm64e) is
-the vendored arm64e Graft build, dormant ReimsGraphics and RgfxGate for the arm64
+ReimsGraphics, RgfxGate and the dormant builds of ReimsWlan, two a macOS release,
+one of them with AWDL. The arm64e set (stage-arm64e,
+guest/prebuilt-arm64e) is the vendored arm64e Graft build, dormant ReimsGraphics,
+RgfxGate and four dormant builds of ReimsWlan, one of them with AWDL, for the arm64
 guests Ambrosia boots.
 No kernel-range gate, KDK, loader, shim or downloaded build input is used.
 check also verifies guest/graft against the record Graft's tools/vendor.py
 wrote beside it. stage and check both fail a set where a kext leaves one of our
-own symbols undefined that no kext before it in the set defines.
+own symbols undefined that no kext before it in the set defines on every
+release it is given to, and an x86-64 set where a kext imports a name weakly.
 """
 
 import hashlib
@@ -38,20 +41,76 @@ FORMAT = 1
 # never from a version; this bound keeps the set off releases where the display or Metal is
 # not ready, and a release joins in its own commit once its row passes.
 MIN_KERNEL, MAX_KERNEL = "20.0.0", ""
+EVERY = (MIN_KERNEL, MAX_KERNEL)
+# The Wi-Fi kexts each declare one macOS's Wi-Fi classes: 26's (Darwin 25), and those of the last
+# versions of 15 to 11. So each release is given its own, and a second, with AWDL, right before the
+# plain one: Graft binds them in this order, and where it refuses the one with AWDL the plain one
+# takes the device. Of their releases they take the builds they know and leave any other as it is
+# (guest/wlan/src/RwlnBuild.hpp).
+WLAN_26, WLAN_15 = ("25.0.0", MAX_KERNEL), ("24.6.0", "24.99.99")
+WLAN_14 = ("23.6.0", "23.99.99")
+WLAN_13, WLAN_12 = ("22.6.0", "22.99.99"), ("21.6.0", "21.99.99")
+WLAN_11 = ("20.6.0", "20.99.99")
+# Each kext below the work directory, its comment, and the releases it is given to.
 SET = (
-    ("Graft.kext", "Binds and routes the owned guest kexts"),
-    ("kext/ReimsGraphics.kext", "The reims-graphics display, accelerator and device control"),
-    ("rgfxgate/RgfxGate.kext", "Installs the reims-graphics Metal bundle and admits it"),
+    ("Graft.kext", "Binds and routes the owned guest kexts", EVERY),
+    ("kext/ReimsGraphics.kext", "The reims-graphics display, accelerator and device control", EVERY),
+    ("rgfxgate/RgfxGate.kext", "Installs the reims-graphics Metal bundle and admits it", EVERY),
+    ("wlan/awdl/ReimsWlanAwdl.kext", "The Wi-Fi adapter on QEMU's reims-wlan device, with AWDL", WLAN_26),
+    ("wlan/ReimsWlan.kext", "The Wi-Fi adapter on QEMU's reims-wlan device", WLAN_26),
+    ("wlan/15/awdl/ReimsWlan15Awdl.kext", "The Wi-Fi adapter on QEMU's reims-wlan device, for macOS 15, with AWDL", WLAN_15),
+    ("wlan/15/ReimsWlan15.kext", "The Wi-Fi adapter on QEMU's reims-wlan device, for macOS 15", WLAN_15),
+    ("wlan/14/awdl/ReimsWlan14Awdl.kext", "The Wi-Fi adapter on QEMU's reims-wlan device, for macOS 14, with AWDL", WLAN_14),
+    ("wlan/14/ReimsWlan14.kext", "The Wi-Fi adapter on QEMU's reims-wlan device, for macOS 14", WLAN_14),
+    ("wlan/13/awdl/ReimsWlan13Awdl.kext", "The Wi-Fi adapter on QEMU's reims-wlan device, for macOS 13, with AWDL", WLAN_13),
+    ("wlan/13/ReimsWlan13.kext", "The Wi-Fi adapter on QEMU's reims-wlan device, for macOS 13", WLAN_13),
+    ("wlan/12/awdl/ReimsWlan12Awdl.kext", "The Wi-Fi adapter on QEMU's reims-wlan device, for macOS 12, with AWDL", WLAN_12),
+    ("wlan/12/ReimsWlan12.kext", "The Wi-Fi adapter on QEMU's reims-wlan device, for macOS 12", WLAN_12),
+    ("wlan/11/awdl/ReimsWlan11Awdl.kext", "The Wi-Fi adapter on QEMU's reims-wlan device, for macOS 11, with AWDL", WLAN_11),
+    ("wlan/11/ReimsWlan11.kext", "The Wi-Fi adapter on QEMU's reims-wlan device, for macOS 11", WLAN_11),
 )
 # The arm64e set, for the arm64 guests Ambrosia boots: from macOS 14 (Darwin 23). arm64 macOS 11
 # to 13 are not supported for now: 13.6 offers the device no MSI, and the kexts have no INTx
-# path. Ambrosia's config bundle places these kexts.
+# path. Ambrosia's config bundle places these kexts, each on every release: its Kernel > Add has no
+# kernel bounds. So the releases of a kext here are those Graft is to take it on, and its imports must
+# resolve on all (kc-imports.py checks both). ReimsWlan is for macOS 26.6 (Darwin 25.6.0),
+# ReimsWlan15 for 15.6 (Darwin 24.6.0) and ReimsWlan14 for 14.6 (Darwin 23.6.0): others, 26.0 among
+# them, have other Wi-Fi classes than they declare. 26.6 has a second with AWDL, right before the
+# plain one, as on x86-64.
 MIN_KERNEL_ARM64E = "23.0.0"
+EVERY_ARM64E = (MIN_KERNEL_ARM64E, MAX_KERNEL)
+WLAN_26_ARM64E, WLAN_15_ARM64E = ("25.6.0", "25.6.99"), ("24.6.0", "24.6.99")
+WLAN_14_ARM64E = ("23.6.0", "23.6.99")
 SET_ARM64E = (
-    ("Graft-arm64e.kext", "Binds and routes the owned guest kexts"),
-    ("kext/ReimsGraphics.kext", "The reims-graphics display and accelerator"),
-    ("rgfxgate/RgfxGate.kext", "Installs the reims-graphics Metal bundle and admits it"),
+    ("Graft-arm64e.kext", "Binds and routes the owned guest kexts", EVERY_ARM64E),
+    ("kext/ReimsGraphics.kext", "The reims-graphics display and accelerator", EVERY_ARM64E),
+    ("rgfxgate/RgfxGate.kext", "Installs the reims-graphics Metal bundle and admits it", EVERY_ARM64E),
+    ("wlan/awdl/ReimsWlanAwdl.kext", "The Wi-Fi adapter on QEMU's reims-wlan device, with AWDL", WLAN_26_ARM64E),
+    ("wlan/ReimsWlan.kext", "The Wi-Fi adapter on QEMU's reims-wlan device", WLAN_26_ARM64E),
+    ("wlan/15/ReimsWlan15.kext", "The Wi-Fi adapter on QEMU's reims-wlan device, for macOS 15", WLAN_15_ARM64E),
+    ("wlan/14/ReimsWlan14.kext", "The Wi-Fi adapter on QEMU's reims-wlan device, for macOS 14", WLAN_14_ARM64E),
 )
+# The kexts Graft binds, and the libraries of the System kernel collection each names in its
+# sources, which staging takes out: OpenCore links a kext against the Boot collection alone.
+WLAN_LIBRARIES = {"com.apple.iokit.IO80211Family", "com.apple.iokit.IOSkywalkFamily",
+                  "com.apple.driver.corecapture", "com.apple.iokit.IONetworkingFamily"}
+WLAN_OLDER_LIBRARIES = {"com.apple.iokit.IO80211FamilyLegacy", "com.apple.iokit.IONetworkingFamily"}
+WLAN_11_LIBRARIES = {"com.apple.iokit.IO80211Family", "com.apple.iokit.IONetworkingFamily"}
+DORMANT = {
+    "ReimsGraphics.kext": {"com.apple.iokit.IOGraphicsFamily", "com.apple.AppleGraphicsDeviceControl"},
+    "ReimsWlan.kext": WLAN_LIBRARIES,
+    "ReimsWlanAwdl.kext": WLAN_LIBRARIES,
+    "ReimsWlan15.kext": WLAN_LIBRARIES,
+    "ReimsWlan15Awdl.kext": WLAN_LIBRARIES,
+    "ReimsWlan14.kext": WLAN_LIBRARIES,
+    "ReimsWlan14Awdl.kext": WLAN_LIBRARIES,
+    "ReimsWlan13.kext": WLAN_OLDER_LIBRARIES,
+    "ReimsWlan13Awdl.kext": WLAN_OLDER_LIBRARIES,
+    "ReimsWlan12.kext": WLAN_OLDER_LIBRARIES,
+    "ReimsWlan12Awdl.kext": WLAN_OLDER_LIBRARIES,
+    "ReimsWlan11.kext": WLAN_11_LIBRARIES,
+    "ReimsWlan11Awdl.kext": WLAN_11_LIBRARIES,
+}
 HEADER = (
     "# The kexts an x86-64 macOS guest's OpenCore image injects for the reims-graphics",
     "# device: one [[kext]] per Kernel > Add entry, in order, each the bundle",
@@ -60,9 +119,10 @@ HEADER_ARM64E = (
     "# The kexts an arm64 macOS guest's Ambrosia config places for the reims-graphics",
     "# device: one [[kext]] per Kernel > Add entry, in order, each the bundle",
 )
-# What the set is built from, below the repository's root: what each part's
-# build reads (guest/kext, guest/bundle, guest/rgfxgate, guest/graft and the
-# wire header), and the files that build and stage it.
+# What a set is built from, below the repository's root: what each part's
+# build reads (guest/kext, guest/bundle, guest/rgfxgate, guest/wlan, guest/graft and the
+# wire headers), and the files that build and stage it. A part's tests.mk, the
+# rules of its tests and tools, builds nothing of the set and is not among them.
 INPUTS = (
     "crates/reims-vgpu-graphics/include",
     "guest/Makefile",
@@ -71,6 +131,7 @@ INPUTS = (
     "guest/bundle/Makefile", "guest/bundle/Info.plist", "guest/bundle/src",
     "guest/rgfxgate/Makefile", "guest/rgfxgate/Info.plist", "guest/rgfxgate/src",
     "guest/rgfxgate/tools",
+    "crates/reims-vgpu-wireless/include", "guest/wlan/Makefile", "guest/wlan/src",
     "guest/graft",
 )
 IGNORED = (".DS_Store", "__pycache__")
@@ -80,7 +141,7 @@ IGNORED = (".DS_Store", "__pycache__")
 # kexts linked before it, so one of ours that no kext before it defines leaves the kext
 # unlinkable and the guest unbootable: an arm64e ReimsGraphics that called a member compiled for
 # x86-64 alone stopped Ambrosia before the kernel ("boot failed: NoSymbol").
-OWN_NAMES = re.compile(r"ReimsGraphics|Rgfx|rgfx|RGFX|Graft|graft")
+OWN_NAMES = re.compile(r"ReimsGraphics|Rgfx|rgfx|RGFX|ReimsWlan|Rwln|rwln|Graft|graft")
 
 
 def sha256(path):
@@ -104,7 +165,7 @@ def files_under(top):
 
 
 def sources():
-    """{path: sha256} of INPUTS' files that git tracks or would add (their
+    """{path: sha256} of the set's inputs' files that git tracks or would add (their
     contents in the work tree); every file below them where git cannot list
     them."""
     try:
@@ -137,9 +198,9 @@ def stage(out, work, arch="x86_64"):
     if out.exists():
         shutil.rmtree(out)
     out.mkdir(parents=True)
-    kexts = [(work / src, comment) for src, comment in members]
+    kexts = [(work / src, comment, given) for src, comment, given in members]
     infos = {}
-    for kext, _ in kexts:
+    for kext, _, _ in kexts:
         info = plist(kext)
         exe = kext / "Contents/MacOS" / info["CFBundleExecutable"]
         if not exe.is_file():
@@ -148,27 +209,30 @@ def stage(out, work, arch="x86_64"):
     # Graft's staging keeps the personalities, each gated on its provider by the property Graft
     # sets, once it has bound the kext, on each nub a personality's provider matching matches, so
     # none is even constructed before that.
-    personalities = infos["ReimsGraphics.kext"].get("IOKitPersonalities", {})
-    gate = {"ai.aneesiqbal.ReimsGraphics.graft-bound": True}
-    if not personalities or any(p.get("IOPropertyMatch") != gate for p in personalities.values()):
-        raise SystemExit("prebuilt: dormant ReimsGraphics has a personality without Graft's gate")
-    dependencies = infos["ReimsGraphics.kext"].get("OSBundleLibraries", {})
-    if {"com.apple.iokit.IOGraphicsFamily", "com.apple.AppleGraphicsDeviceControl"} & set(dependencies):
-        raise SystemExit("prebuilt: dormant ReimsGraphics still names System-KC dependencies")
+    for name, libraries in DORMANT.items():
+        if name not in infos:
+            continue
+        personalities = infos[name].get("IOKitPersonalities", {})
+        gate = {f"{infos[name]['CFBundleIdentifier']}.graft-bound": True}
+        if not personalities or any(p.get("IOPropertyMatch") != gate for p in personalities.values()):
+            raise SystemExit(f"prebuilt: dormant {name} has a personality without Graft's gate")
+        if libraries & set(infos[name].get("OSBundleLibraries", {})):
+            raise SystemExit(f"prebuilt: dormant {name} still names System-KC dependencies")
     graft = "Graft-arm64e.kext" if arm64e else "Graft.kext"
     if sha256(work / graft / "Contents/MacOS/Graft") != sha256(GRAFT / graft / "Contents/MacOS/Graft"):
         raise SystemExit(f"prebuilt: {graft} differs from the vendored build")
-    for kext, _ in kexts:
+    for kext, _, _ in kexts:
         exe = kext / "Contents/MacOS" / infos[kext.name]["CFBundleExecutable"]
         if arch not in tool("lipo", "-archs", str(exe)).split():
             raise SystemExit(f"prebuilt: {kext.name} has no {arch} slice")
-    unresolved = unresolved_own(
-        [(k.name, k / "Contents/MacOS" / infos[k.name]["CFBundleExecutable"]) for k, _ in kexts], arch)
-    if unresolved:
-        raise SystemExit("\n".join(f"prebuilt: {e}" for e in unresolved))
+    unlinkable = import_errors(
+        [(k.name, k / "Contents/MacOS" / infos[k.name]["CFBundleExecutable"], given) for k, _, given in kexts],
+        arch)
+    if unlinkable:
+        raise SystemExit("\n".join(f"prebuilt: {e}" for e in unlinkable))
     # Each kext after those of the set it names.
-    ids = [infos[k.name]["CFBundleIdentifier"] for k, _ in kexts]
-    for i, (kext, _) in enumerate(kexts):
+    ids = [infos[k.name]["CFBundleIdentifier"] for k, _, _ in kexts]
+    for i, (kext, _, _) in enumerate(kexts):
         later = set(infos[kext.name].get("OSBundleLibraries", {})) & set(ids[i:])
         if later:
             raise SystemExit(f"prebuilt: {kext.name} names {sorted(later)}, which come at or after it")
@@ -181,7 +245,7 @@ def stage(out, work, arch="x86_64"):
         f"MinKernel = {quote(min_kernel)}",
         f"MaxKernel = {quote(MAX_KERNEL)}",
     ]
-    for kext, comment in kexts:
+    for kext, comment, (since, until) in kexts:
         exe = infos[kext.name]["CFBundleExecutable"]
         shutil.copytree(kext, out / kext.name, ignore=shutil.ignore_patterns(*IGNORED))
         lines += [
@@ -191,18 +255,19 @@ def stage(out, work, arch="x86_64"):
             f"ExecutablePath = {quote('Contents/MacOS/' + exe)}",
             f"PlistPath = {quote('Contents/Info.plist')}",
             f"Arch = {quote(arch)}",
-            f"MinKernel = {quote(min_kernel)}",
-            f"MaxKernel = {quote(MAX_KERNEL)}",
+            f"MinKernel = {quote(since)}",
+            f"MaxKernel = {quote(until)}",
             f"Comment = {quote(comment)}",
             f"sha256 = {quote(sha256(kext / 'Contents/MacOS' / exe))}",
         ]
     (out / MANIFEST).write_text("\n".join(lines) + "\n")
-    print(f"prebuilt: {out}: {', '.join(k.name for k, _ in kexts)}")
+    print(f"prebuilt: {out}: {', '.join(k.name for k, _, _ in kexts)}")
 
 
 def macho_symbols(exe, arch):
     """The external symbols the Mach-O at `exe` (its `arch` slice, where it is fat) leaves
-    undefined, and those it defines: two sets of names, from its LC_SYMTAB."""
+    undefined, those of them it references weakly, and those it defines: three sets of names,
+    from its LC_SYMTAB."""
     data = Path(exe).read_bytes()
     base = 0
     if int.from_bytes(data[:4], "big") == 0xCAFEBABE:
@@ -217,7 +282,7 @@ def macho_symbols(exe, arch):
     if int.from_bytes(data[base:base + 4], "little") != 0xFEEDFACF:
         raise SystemExit(f"prebuilt: {exe} is not a 64-bit Mach-O")
     ncmds = int.from_bytes(data[base + 16:base + 20], "little")
-    at, undefined, defined = base + 32, set(), set()
+    at, undefined, weak, defined = base + 32, set(), set(), set()
     for _ in range(ncmds):
         cmd, size = (int.from_bytes(data[at + k:at + k + 4], "little") for k in (0, 4))
         if cmd == 0x2:  # LC_SYMTAB
@@ -233,21 +298,42 @@ def macho_symbols(exe, arch):
                     continue
                 if n_type & 0x0E == 0x00:  # N_UNDF
                     undefined.add(name)
+                    if int.from_bytes(data[entry + 6:entry + 8], "little") & 0x40:  # N_WEAK_REF
+                        weak.add(name)
                 elif n_type & 0x0E == 0x0E:  # N_SECT
                     defined.add(name)
         at += size
-    return undefined, defined
+    return undefined, weak, defined
 
 
-def unresolved_own(kexts, arch):
-    """Errors for each of our own symbols (OWN_NAMES) a kext of `kexts`, (name, executable)
-    pairs in the set's order, leaves undefined where no kext before it defines it."""
-    errors, defined = [], set()
-    for name, exe in kexts:
-        undefined, exported = macho_symbols(exe, arch)
+def within(inner, outer):
+    """Whether every release of the range `inner`, (MinKernel, MaxKernel), is one of `outer`'s."""
+    def bounds(given):
+        low, high = (tuple(int(n) for n in v.split(".") if n) for v in given)
+        return low, high or (float("inf"),)
+    (low, high), (outer_low, outer_high) = bounds(inner), bounds(outer)
+    return outer_low <= low and high <= outer_high
+
+
+def import_errors(kexts, arch):
+    """Errors for the imports of `kexts`, (name, executable, the releases it is given to) in the
+    set's order, that keep a guest from booting well: each of our own symbols (OWN_NAMES) a kext
+    leaves undefined where no kext before it that is given to each of its releases defines it, and on
+    x86-64 each name a kext imports weakly. Where the kernel lacks such a name OpenCore's linker
+    binds it to 0, which the kernel then rebases by the collection's slide, so the kext reads a
+    nonzero word it cannot tell from a definition and calls it (docs/lessons.md). A name some release
+    lacks is bound through Graft (guest/kext/src/graft.json, `imports`), whose staging leaves no
+    undefined symbol of it."""
+    errors, before = [], []
+    for name, exe, given in kexts:
+        undefined, weak, exported = macho_symbols(exe, arch)
+        defined = set().union(*(names for names, theirs in before if within(given, theirs)))
         errors += [f"{name} leaves {symbol} undefined, and no kext before it in the set defines it"
                    for symbol in sorted(undefined) if OWN_NAMES.search(symbol) and symbol not in defined]
-        defined |= exported
+        if arch == "x86_64":
+            errors += [f"{name} imports {symbol} weakly, which OpenCore cannot bind absent"
+                       for symbol in sorted(weak)]
+        before.append((exported, given))
     return errors
 
 
@@ -326,6 +412,7 @@ def check(top):
         return 1
     tables = read_record(path)
     errors = check_graft()
+    arm64e = top.name.endswith("arm64e")
     want, have = tables.get("sources", {}), sources()
     errors += [f"source changed since the set was built: {p}" for p in sorted(want.keys() & have.keys())
                if want[p] != have[p]]
@@ -338,15 +425,14 @@ def check(top):
         elif sha256(top / p) != outputs[p]:
             errors.append(f"{rel}/{p}: not the file the set was built as")
     errors += [f"{rel}/{p}: not part of the built set" for p in sorted(present - outputs.keys())]
-    arm64e = top.name.endswith("arm64e")
     kexts = []
-    for src, _ in SET_ARM64E if arm64e else SET:
+    for src, _, given in SET_ARM64E if arm64e else SET:
         kext = top / Path(src).name
         if (kext / "Contents/Info.plist").is_file():
             exe = kext / "Contents/MacOS" / plist(kext)["CFBundleExecutable"]
             if exe.is_file():
-                kexts.append((kext.name, exe))
-    errors += unresolved_own(kexts, "arm64e" if arm64e else "x86_64")
+                kexts.append((kext.name, exe, given))
+    errors += import_errors(kexts, "arm64e" if arm64e else "x86_64")
     if not outputs:
         errors.append(f"{rel / RECORD}: records no outputs")
     for e in errors:

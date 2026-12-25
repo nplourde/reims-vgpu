@@ -57,7 +57,10 @@
 //!   one, in its block's order. Those drops are off the surface worker's threads: a session's
 //!   video caches, released together, take a while each to go (a Direct3D 11 target pair's
 //!   flushes, `drawn`), and a `SURFACE_PAGES` handed over behind them would wait for a thread
-//!   until they were done. They answer nothing, and no job waits for them.
+//!   until they were done. They answer nothing, and no job waits for them. A display that showed
+//!   a cached surface's texture over a released block hands what it held over the block there
+//!   too, once its own copy shows in its place, and that job then runs the release's answer
+//!   (`super::LetGoAfter`); it waits for nothing either.
 //! - The ICB worker's (`reims-vgpu.icb-create-<i>`) key is the buffer's context: a process's
 //!   `ICB_CREATE`s are made in its ring order, other processes' beside them.
 //! - The closes' worker's (`reims-vgpu.graphics-closes-<i>`) key is the closed context: a
@@ -67,6 +70,9 @@
 //!   staged copy out of its cache, its command buffer completed, moves into its pages there and
 //!   lands, answering what waited for it (`surface_cache`, "Staged copies"), in the order its
 //!   block's copies completed, other blocks' beside it. It waits for nothing.
+//! - The staged copies' kept pieces' worker's (`reims-vgpu.graphics-staging-pieces-<i>`) jobs share
+//!   one key: the pieces made ahead of the copies, one at a time (`surface_cache`, "Staged
+//!   copies"), waiting for nothing and answering nothing.
 //! - The video caches' spare surfaces' worker's (`reims-vgpu.graphics-drawn-spares-<i>`, on
 //!   Windows) jobs share one key: the spare surfaces over Direct3D 11 textures an ask hands over,
 //!   made ahead one at a time (`surface_cache`'s `exported` and `spares`), each under the reset
@@ -74,12 +80,16 @@
 //!
 //! **No job waits for another key's.** A job waits only for jobs of its own key, which were handed
 //! over before it and are done when it runs: a `BUFFER_OVER_PAGES` waits for its block's
-//! `SURFACE_PAGES` ([`Unsettled::wait`]), and a `SURFACE_PAGES` waits for nothing
-//! ([`Worker::submit_waitless`]). So jobs waiting for a thread never wait for each other, and the
-//! cap cannot deadlock. A debug build checks it where a wait would block. A surface worker's job
-//! that hands a job to the views worker may wait there for room; the views worker's jobs wait
-//! for no job of the surface worker's and hand none to the views worker (a `SURFACE_PAGES` run
-//! there makes its view itself), so that wait ends.
+//! `SURFACE_PAGES` ([`Unsettled::wait`]), and a `SURFACE_PAGES` waits for no job
+//! ([`Worker::submit_waitless`]); a debug build checks it where a wait would block. Before it is
+//! carried out, a `SURFACE_PAGES` waits only for the copies into its pages
+//! (`GraphicsDecoder::wait_copies_into`), each wait 10 s at most, logged where the copy is still
+//! in flight after: a make in place's copy of its block's pages out and back, and each copy of a
+//! released block's device cache into them. So jobs waiting for a
+//! thread never wait for each other, and the cap cannot deadlock: a thread those copy waits hold
+//! goes on within their bounds. A surface worker's job that hands a job to the views worker may
+//! wait there for room; the views worker's jobs wait for no job of the surface worker's and hand
+//! none to the views worker (a `SURFACE_PAGES` run there makes its view itself), so that wait ends.
 //!
 //! What the keys keep of a single thread's order:
 //! - A doorbell's thread asks as before ([`Unsettled::try_any`]): the unsettled keys and their
@@ -104,6 +114,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use reims_vgpu_graphics::keep::{KEEP, Keep};
+use reims_vgpu_graphics::open_wait::OpenWait;
 use reims_vgpu_vulkan::core::platform::os::MonoTime;
 use reims_vgpu_vulkan::core::raise::death::{DeathId, DeathKind, fatal_with_detail};
 use reims_vgpu_vulkan::core::sync::{Condvar, Mutex, MutexGuard};
@@ -338,7 +349,6 @@ impl Worker {
             drop(state);
             let hits = shared.cap_hits.fetch_add(1, Ordering::Relaxed) + 1;
             log::debug!(
-                target: "reims_vgpu::graphics",
                 "{}: a job of key {key:#x} waits for one of the {POOL_THREADS} threads, all busy \
                  ({hits} such waits)",
                 shared.name
@@ -356,7 +366,6 @@ impl Worker {
         };
         if !shared.refused.swap(true, Ordering::Relaxed) {
             log::warn!(
-                target: "reims_vgpu::graphics",
                 "{}-{index} could not be started ({e}): a job waits for the threads running, \
                  and runs where it is handed over where none runs",
                 shared.name
@@ -398,7 +407,7 @@ impl Worker {
         while let Some(next) = job {
             {
                 let _turn = Turn::enter(key, true);
-                crate::entry::run(|_| next());
+                crate::entry::run(next);
             }
             let mut state = shared.state.lock();
             job = if state.ended(key) {
@@ -427,7 +436,6 @@ impl Worker {
         }
         let waits = shared.room_waits.fetch_add(1, Ordering::Relaxed) + 1;
         log::debug!(
-            target: "reims_vgpu::graphics",
             "{}: a job of key {key:#x} waits for room, {most} jobs waiting ({waits} such waits)",
             shared.name
         );
@@ -516,6 +524,20 @@ impl Worker {
             self.shared.done.wait(&mut state);
         }
     }
+
+    /// [`Self::flush`], while `within`, asked again as it waits, answers some time left; whether
+    /// no job of any key waits or runs.
+    pub(crate) fn flush_within(&self, within: &dyn Fn() -> std::time::Duration) -> bool {
+        let mut state = self.shared.state.lock();
+        while !state.keys.is_empty() {
+            let left = within().min(super::TAKEN_WITHIN_SLICE);
+            if left.is_zero() {
+                return false;
+            }
+            let _ = self.shared.done.wait_for(&mut state, left);
+        }
+        true
+    }
 }
 
 impl Drop for Worker {
@@ -549,15 +571,10 @@ impl Shared {
             return Err(std::io::Error::other("refused by the test"));
         }
         let shared = Arc::clone(self);
-        std::thread::Builder::new()
-            .name(format!("{}-{index}", self.name))
-            .spawn(move || {
-                reims_vgpu_vulkan::pacing::name_this_thread();
-                // Long work, off the guest's wake path, maybe started from a thread on it.
-                reims_vgpu_vulkan::os::keep_kernel_slice();
-                work(&shared, index)
-            })
-            .map(drop)
+        crate::singleton::spawn_off_wake_path(format!("{}-{index}", self.name), move || {
+            work(&shared, index)
+        })
+        .map(drop)
     }
 }
 
@@ -577,7 +594,7 @@ fn work(shared: &Shared, index: usize) {
             shared.gate.pass();
             {
                 let _turn = Turn::enter(key, true);
-                crate::entry::run(|_| job());
+                crate::entry::run(job);
             }
             state = shared.state.lock();
             if state.ended(key) {
@@ -680,8 +697,12 @@ impl Unsettled {
             );
         }
         let began = reims_vgpu_vulkan::core::long_waits::begin();
+        let mut open = OpenWait::new("surface-worker");
         while keys.contains_key(&key) {
-            self.settled.wait(&mut keys);
+            open.wait(&self.settled, &mut keys, |keys| {
+                let count = keys.len();
+                format!("a job handed to a worker for {key:#x}, of {count} keys with one")
+            });
         }
         drop(keys);
         began.end("surface-worker");
@@ -1270,82 +1291,5 @@ mod tests {
         drop(second);
         waiter.join().unwrap();
         assert!(!unsettled.any([1].into_iter()));
-    }
-
-    /// Hands `job`, of `key`, to `worker`.
-    fn submit_of(worker: &Worker, key: u64, job: Job) {
-        worker.submit(key, job);
-    }
-
-    /// The times a ready key waited for a thread, where the worker counts them.
-    fn cap_hits_of(worker: &Worker) -> Option<u64> {
-        Some(worker.cap_hits())
-    }
-
-    /// Another block's job beside `K` blocks that each run 25 ms jobs back to back: the time
-    /// from its submit to its start, as a mean, a median and a 99th percentile, for each `K`, with
-    /// the times a ready key waited for a thread
-    #[test]
-    #[ignore = "a measurement, run by hand in a release build with --no-capture"]
-    #[allow(clippy::disallowed_methods)] // a measurement: real time is what it measures
-    fn another_blocks_job_beside_busy_blocks() {
-        use std::time::Instant;
-
-        const PROBE: u64 = 1 << 40;
-        for k in [1u64, 2, 4, 6, 8] {
-            let worker = Arc::new(Worker::new("reims-vgpu.bench-worker"));
-            let stop = Arc::new(AtomicBool::new(false));
-            let blocks: Vec<_> = (0..k)
-                .map(|block| {
-                    let worker = Arc::clone(&worker);
-                    let stop = Arc::clone(&stop);
-                    std::thread::Builder::new()
-                        .name(format!("reims-vgpu.bench-block-{block}"))
-                        .spawn(move || {
-                            while !stop.load(Ordering::Relaxed) {
-                                let (done, wait) = mpsc::channel();
-                                let job = move || {
-                                    std::thread::sleep(Duration::from_millis(25));
-                                    let _ = done.send(());
-                                };
-                                submit_of(&worker, block, Box::new(job));
-                                let _ = wait.recv();
-                            }
-                        })
-                        .unwrap()
-                })
-                .collect();
-            std::thread::sleep(Duration::from_millis(100));
-            let mut waits = Vec::new();
-            let from = Instant::now();
-            while waits.len() < 100 || from.elapsed() < Duration::from_secs(2) {
-                let (started, wait) = mpsc::channel();
-                let handed = Instant::now();
-                submit_of(
-                    &worker,
-                    PROBE,
-                    Box::new(move || {
-                        let _ = started.send(Instant::now());
-                    }),
-                );
-                waits.push(wait.recv().unwrap().duration_since(handed));
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            stop.store(true, Ordering::Relaxed);
-            for block in blocks {
-                block.join().unwrap();
-            }
-            waits.sort();
-            let ms = |d: Duration| d.as_secs_f64() * 1e3;
-            let mean = waits.iter().copied().map(ms).sum::<f64>() / waits.len() as f64;
-            let at = |q: f64| ms(waits[((waits.len() - 1) as f64 * q).round() as usize]);
-            let hits = cap_hits_of(&worker).map_or("-".to_owned(), |n| n.to_string());
-            println!(
-                "K={k}: {} jobs, mean {mean:.3} ms, p50 {:.3} ms, p99 {:.3} ms, cap hits {hits}",
-                waits.len(),
-                at(0.5),
-                at(0.99),
-            );
-        }
     }
 }

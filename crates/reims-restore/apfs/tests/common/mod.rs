@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use ferrosys::apfs::{FormatOptions, VolumeGroup, VolumeName, VolumeRequest, format_to};
 use ferrosys::{CompressedFile, Darwin, EntryKind, Metadata, SourceEntry, Timestamp};
-use reims_apfs::dev::Source;
+use reims_apfs::source::ReadAt;
 
 pub const FRAMEWORK: &str = "/System/Library/Frameworks/Virtualization.framework";
 pub const BOOTER: &str = "/System/Library/Frameworks/Virtualization.framework/Versions/A/Resources/AVPBooter.vmapple2.bin";
@@ -241,7 +241,7 @@ impl Sparse {
 
     pub fn get(&self, off: u64, len: usize) -> Vec<u8> {
         let mut b = vec![0; len];
-        self.read_at(off, &mut b).unwrap();
+        self.read_exact_at(off, &mut b).unwrap();
         b
     }
 }
@@ -265,7 +265,7 @@ impl Read for Sparse {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let at = self.base + self.pos;
         let n = buf.len().min(self.len.saturating_sub(at) as usize);
-        self.read_at(at, &mut buf[..n])?;
+        self.read_exact_at(at, &mut buf[..n])?;
         self.pos += n as u64;
         Ok(n)
     }
@@ -282,19 +282,17 @@ impl Seek for Sparse {
     }
 }
 
-impl Source for Sparse {
-    fn read_at(&self, off: u64, buf: &mut [u8]) -> std::io::Result<()> {
-        if off + buf.len() as u64 > self.len {
-            return Err(std::io::ErrorKind::UnexpectedEof.into());
-        }
-        for (i, b) in buf.iter_mut().enumerate() {
+impl ReadAt for Sparse {
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = buf.len().min(self.len.saturating_sub(off) as usize);
+        for (i, b) in buf[..n].iter_mut().enumerate() {
             let at = off + i as u64;
             *b = self
                 .pages
                 .get(&(at / PAGE))
                 .map_or(0, |p| p[(at % PAGE) as usize]);
         }
-        Ok(())
+        Ok(n)
     }
 
     fn len(&self) -> u64 {
@@ -330,6 +328,37 @@ pub fn container() -> Sparse {
     disk
 }
 
-pub fn source(b: Sparse) -> Arc<dyn Source> {
+pub fn source(b: Sparse) -> Arc<dyn ReadAt> {
     Arc::new(b)
+}
+
+/// Writes a GUID partition table to `disk`, of `ss`-byte sectors, as the UEFI specification lays
+/// it out: the primary header and 128 entries, the first an APFS partition of the sectors `first`
+/// to `last`.
+pub fn write_gpt(disk: &mut Sparse, ss: u64, first: u64, last: u64) {
+    let crc = |b: &[u8]| crc::Crc::<u32>::new(&crc::CRC_32_ISO_HDLC).checksum(b);
+    let mut entries = vec![0u8; 128 * 128];
+    // 7C3457EF-0000-11AA-AA11-00306543ECAC, on disk.
+    entries[..16].copy_from_slice(&[
+        0xef, 0x57, 0x34, 0x7c, 0, 0, 0xaa, 0x11, 0xaa, 0x11, 0x00, 0x30, 0x65, 0x43, 0xec, 0xac,
+    ]);
+    entries[16..32].fill(0x55);
+    entries[32..40].copy_from_slice(&first.to_le_bytes());
+    entries[40..48].copy_from_slice(&last.to_le_bytes());
+    let mut h = [0u8; 92];
+    h[..8].copy_from_slice(b"EFI PART");
+    h[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+    h[12..16].copy_from_slice(&92u32.to_le_bytes());
+    h[24..32].copy_from_slice(&1u64.to_le_bytes());
+    h[56..72].fill(0x44);
+    h[72..80].copy_from_slice(&2u64.to_le_bytes());
+    h[80..84].copy_from_slice(&128u32.to_le_bytes());
+    h[84..88].copy_from_slice(&128u32.to_le_bytes());
+    h[88..92].copy_from_slice(&crc(&entries).to_le_bytes());
+    let sum = crc(&h);
+    h[16..20].copy_from_slice(&sum.to_le_bytes());
+    for (at, bytes) in [(ss, &h[..]), (2 * ss, &entries[..])] {
+        disk.seek(SeekFrom::Start(at)).unwrap();
+        disk.write_all(bytes).unwrap();
+    }
 }

@@ -1,8 +1,7 @@
 /*
  * RgfxBuffer: the reims-graphics bundle's MTLBuffer wrapper, and the worked
- * example of the wrapper convention (RgfxResource.h). The resource slice adds
- * RgfxTexture/RgfxSampler/RgfxHeap/… the same way; this is the one concrete
- * wrapper slice 0 ships so the pattern is pinned and unit-tested.
+ * example of the wrapper convention (RgfxResource.h), which RgfxTexture, RgfxSampler,
+ * RgfxHeap and the rest follow.
  *
  * A buffer is created by `+bufferWithLength:options:device:serializer:`, which
  * routes an `RGFX_CMD_BUFFER_CREATE` through the serialiser (picking the objId and
@@ -56,7 +55,7 @@ static inline BOOL RgfxMakesNoResourceOf(MTLResourceOptions options)
 /// NULL). Where the control ring batches, the create is held to go with the messages
 /// around it (RgfxSerializer::createBuffer). Returns nil if `serializer` is null (a
 /// buffer must have a route), no GPU address is left for it, the route refused its
-/// create, or the backing cannot be allocated.
+/// create, the host refused one it had no Private block for, or the backing cannot be allocated.
 + (nullable instancetype)bufferWithLength:(NSUInteger)length
                                   options:(MTLResourceOptions)options
                                    device:(nullable id<MTLDevice>)device
@@ -77,13 +76,15 @@ static inline BOOL RgfxMakesNoResourceOf(MTLResourceOptions options)
                                                serializer:(nullable RgfxSerializer *)serializer;
 
 /// As bufferOverHostMemoryWithContents:..., for the bundle's own buffer over a region block that
-/// only its own blits name by id (RgfxCopyReserve): at the host's own GPU address, so it picks
-/// none of the context's addresses (RgfxSerializer::createBufferOverHostMemoryAtHostAddress), and
-/// its gpuAddress answers 0. No deallocator: the block is its maker's.
+/// only its own blits name by id (RgfxCopyReserve, whose block stays its maker's: no
+/// `deallocator`) or that an IOSurface's copy lies in (RgfxIOSurface.mm): at the host's own GPU
+/// address, so it picks none of the context's addresses
+/// (RgfxSerializer::createBufferOverHostMemoryAtHostAddress), and its gpuAddress answers 0.
 + (nullable instancetype)bufferOverRegionAtHostAddress:(void *)contents
                                           regionOffset:(uint64_t)regionOffset
                                                 length:(NSUInteger)length
                                                options:(MTLResourceOptions)options
+                                           deallocator:(nullable void (^)(void))deallocator
                                                 device:(nullable id<MTLDevice>)device
                                             serializer:(nullable RgfxSerializer *)serializer;
 
@@ -129,16 +130,13 @@ static inline BOOL RgfxMakesNoResourceOf(MTLResourceOptions options)
 /// process's) the host sees in place. Shared or Managed bytes the process may write, where
 /// `region` has pages blocks (RgfxRegion::acquirePages), the host sees in place too: the kext
 /// wires their pages for the buffer's life, the buffer's GPU address keeps the pointer's offset
-/// in its page, and a Managed one's CPU copy is a Shared buffer over them, where `slabs` lays
-/// Managed buffers over Shared copies (RgfxSlabs::overCopy). Shared bytes the process maps
-/// read-only the host sees in place where the kext makes a pages block of them
+/// in its page, and a Managed one's CPU copy is a Shared buffer over them. Shared bytes the
+/// process maps read-only the host sees in place where the kext makes a pages block of them
 /// (RGFX_FEATURE_READ_ONLY_PAGES), a buffer of Metal's private bit 24, whose GPU writes the host
 /// drops. Read-only Managed bytes, and those the kext or the host makes no pages block of, get a
-/// range of a
-/// slab of `slabs` as a device buffer of their options does (RgfxSlabs.hpp), the GPU's copy,
-/// synced with them at the command buffers that use the buffer (RgfxMemoryShadow.hpp): the
-/// process's own pages where the device takes them, the region's only where the kernel has none.
-/// A null `pointer` is a buffer with contents of its own, zeroed, in such a range, whose
+/// range of a slab of `slabs` as a device buffer of their options does (RgfxSlabs.hpp), the GPU's
+/// copy, synced with them at the command buffers that use the buffer (RgfxMemoryShadow.hpp). A
+/// null `pointer` is a buffer with contents of its own, zeroed, in such a range, whose
 /// deallocator gets null.
 ///
 /// What Metal makes, as measured (M3 Max, macOS 27, 16 KiB and, under Rosetta, 4 KiB pages):

@@ -23,6 +23,7 @@
 
 use crate::vm::{HostWifi, Vm};
 use anyhow::{Context, Result, bail};
+#[cfg(target_os = "linux")] // only the helper's socket check in mod linux reads an inode
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -167,6 +168,8 @@ pub fn device_arg(vm_name: &str) -> String {
 /// Where the helper program is: `$REIMS_WIFI_RADIO` where set, else beside reims-ctl itself,
 /// which is where `cargo install --path crates/reims-wifi-radio` and scripts/install-ctl.sh
 /// leave it. The file capabilities it needs are the install's doing, never a setuid bit.
+#[cfg(target_os = "linux")] // only the Linux helper runs it
+#[cfg(target_os = "linux")] // only the Linux helper runs it
 pub fn helper_program() -> Result<PathBuf> {
     if let Some(p) = std::env::var_os("REIMS_WIFI_RADIO") {
         let p = PathBuf::from(p);
@@ -198,13 +201,15 @@ pub fn helper_program() -> Result<PathBuf> {
 pub use linux::{start, stop_radio};
 
 #[cfg(not(target_os = "linux"))]
-pub use other::{start, stop_radio};
+pub use other::stop_radio;
 
 /// The helper's log and pid file, in the VM's directory beside QEMU's.
+#[cfg(target_os = "linux")] // the helper's files, which only Linux's helper runs
 fn log_file(vm: &Vm) -> PathBuf {
     vm.dir.join("wifi.log")
 }
 
+#[cfg(target_os = "linux")] // as above
 fn pid_file(vm: &Vm) -> PathBuf {
     vm.dir.join("wifi.pid")
 }
@@ -213,6 +218,7 @@ fn pid_file(vm: &Vm) -> PathBuf {
 /// still belongs to a radio helper: a pid file outlives a crashed helper, and pids get
 /// recycled; signalling an unrelated process that inherited the number would be worse than
 /// useless.
+#[cfg(target_os = "linux")] // the running helper is Linux's
 fn helper_pid(vm: &Vm) -> Option<i32> {
     let p: i32 = std::fs::read_to_string(pid_file(vm))
         .ok()?
@@ -224,6 +230,8 @@ fn helper_pid(vm: &Vm) -> Option<i32> {
 
 /// Whether the process at `p` is a reims-wifi-radio: its command line names the program,
 /// whether it was found beside reims-ctl or by `$REIMS_WIFI_RADIO`.
+#[cfg(target_os = "linux")] // of the Linux helper's process
+#[cfg(target_os = "linux")] // of the Linux helper's process
 fn is_helper(p: i32) -> bool {
     let Ok(cmdline) = std::fs::read_to_string(format!("/proc/{p}/cmdline")) else {
         return false;
@@ -241,6 +249,8 @@ fn is_helper(p: i32) -> bool {
 }
 
 /// Whether reims-ctl runs in a distrobox or toolbox container rather than on the host.
+#[cfg(target_os = "linux")] // asked only by the Linux helper's start
+#[cfg(target_os = "linux")] // asked only by the Linux helper's start
 fn in_container() -> bool {
     std::env::var_os("CONTAINER_ID").is_some()
         || Path::new("/run/.containerenv").exists()
@@ -386,10 +396,6 @@ mod linux {
 #[cfg(not(target_os = "linux"))]
 mod other {
     use super::*;
-
-    pub fn start(_vm: &Vm, _w: &HostWifi, _progress: &mut dyn FnMut(&str)) -> Result<()> {
-        bail!("{}", ONLY);
-    }
 
     pub fn stop_radio(_vm: &Vm, _progress: &mut dyn FnMut(&str)) {}
 }

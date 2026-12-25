@@ -13,8 +13,7 @@ impl Profile {
     /// The directory under the target dir the profile writes to (`dev` writes to `debug`).
     pub fn dir(&self) -> &str {
         match self.0.as_str() {
-            "dev" | "test" => "debug",
-            "bench" => "release",
+            "dev" => "debug",
             other => other,
         }
     }
@@ -118,32 +117,13 @@ fn json_string(text: &str) -> Option<(String, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Records every call; `output` answers with `answer`.
-    #[derive(Default)]
-    struct Log {
-        calls: Vec<(String, Vec<String>)>,
-        answer: String,
-    }
-
-    impl Tools for Log {
-        fn run(&mut self, program: &str, args: &[String]) -> Res<()> {
-            self.calls.push((program.to_owned(), args.to_vec()));
-            Ok(())
-        }
-        fn output(&mut self, program: &str, args: &[String]) -> Res<String> {
-            self.calls.push((program.to_owned(), args.to_vec()));
-            Ok(self.answer.clone())
-        }
-    }
+    use crate::dist::testing::Log;
 
     #[test]
     fn profile_dir_maps_dev_to_debug() {
         assert_eq!(Profile("dev".into()).dir(), "debug");
-        assert_eq!(Profile("test".into()).dir(), "debug");
-        assert_eq!(Profile("bench".into()).dir(), "release");
         assert_eq!(Profile("release".into()).dir(), "release");
-        assert_eq!(Profile("checked".into()).dir(), "checked");
+        assert_eq!(Profile("debugging".into()).dir(), "debugging");
     }
 
     #[test]

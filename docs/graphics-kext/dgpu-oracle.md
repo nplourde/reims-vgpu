@@ -21,6 +21,8 @@ and `oracle_twinwrites`; the upload costs (Q17) are `guest/bundle/tools/upload_p
 - **Intel**: Intel UHD Graphics 630 in the same Mac. It drives the Mac's display.
 - **M3**: Apple M3 Max, Mac15,9, macOS 27.0.1 (26A434), arm64. It ran only the probes where it
   shows the gap.
+- **M4 Pro**: Apple M4 Pro, macOS 27.2.1, arm64, for Q55 alone: the measurement of the author of
+  the change that relies on it, with a probe of the author's own, not one of ours.
 
 The two x86 GPUs agree on every coherence question except the ones named, so "x86" below
 means both.
@@ -43,17 +45,21 @@ it:
 A boot overrides all four: what a guest's frameworks do on the lane decides, whatever the class.
 The tags below, *(class N)*, say which class each answer is read in.
 
-## Ranked relaxations
+## Relaxations taken
 
-| # | relaxation | evidence | what it removes | expected win |
-|---|---|---|---|---|
-| 1 | *(class 2)* **An IOSurface's GPU copy is a device cache.** Copy the surface's pages in only at the first GPU use after a CPU read-write unlock, and write the GPU copy back only when a CPU lock follows a GPU write. | Q1: on x86 an unlocked CPU write is never seen by the GPU, and a GPU write is never seen in the pages without a lock, the committing process included. | m2v's whole-surface shadow copy-in before each command buffer, and its merge-back after each writing encoder, of every render-target surface. The copy path's per-command-buffer write-back on the guest CPU. | In WindowServer's steady state nothing CPU-locks the 3840x2400 display surface, so both copies of 36.9 MB per composite go to zero. That is most of the pl1 gap: CLTD 28.2 ms against stock's 0.53. The copies x86 does make cost 5.6 to 7.6 ms each at 4K, paid only at those locks. |
-| 2 | *(class 3; landed, c95fca750)* **`commitAndWaitUntilSubmitted` and `waitUntilScheduled` return at submission.** | Q7: x86 returns 0.29 to 0.41 ms after commit, behind a 200 ms command buffer, as the M3 does. | The wait for completion the bundle restored (bbb153d9e), once rgk-lock's lock wait lands. | rgk-perf's fix 1 measured CLTD 19.6 to 6.1 ms. This is the M3's rule too; the oracle confirms x86 has no stricter one. |
-| 3 | *(class 3; the handler's queue class 2)* **Asynchronous pipeline creators return before the compile.** | Q7: the handler runs about 60 ms later, on Metal's `Device serial queue`. | Our bundle compiles on the caller's thread, inside the call. | Compile time moves off apps' calling threads (launch, first frames). Nothing in WindowServer's steady state. |
-| 4 | *(withdrawn)* **Shared textures' CPU access on a discrete host may use a CPU copy.** | Q3: on AMD, `getBytes:` of a Shared texture never sees GPU writes, and `replaceRegion:` uploads the CPU copy whole. | The waited staging blit of each `getBytes:`/`replaceRegion:` of a Shared texture. | Small: the calls are rare, and Intel and the M3 keep such textures coherent. |
+Where the x86 Macs promise less than the M3 does, or than the lane did, the host does less work.
+Each is built:
+- *(class 2)* **An IOSurface's GPU copy is a device cache** (Q1): filled from the surface's pages at
+  the first GPU use after a CPU read-write lock, and written back to them only when a CPU lock
+  follows a GPU write. In design.md, Decided 14, "The device cache".
+- *(class 3)* **`commitAndWaitUntilSubmitted` and `waitUntilScheduled` return at submission** (Q7),
+  not at completion.
+- *(class 3; the handler's queue class 2)* **Asynchronous pipeline creators return before the
+  compile** (Q7), which then runs off the app's calling thread.
 
-Relaxation 4 is withdrawn: the calls are rare, and Intel and the M3 keep such textures
-coherent, as ours does.
+One was found and is not taken: on the AMD, `getBytes:` of a Shared texture never sees GPU writes,
+and `replaceRegion:` uploads the CPU copy whole (Q3), so a discrete host could keep a CPU copy of
+one. The calls are rare, and Intel and the M3 keep such textures coherent, as ours does.
 
 No relaxation was found for Managed storage (Q2: our discrete path already keeps two copies
 synced by `didModifyRange:` and `synchronizeResource:`, as AMD does), Shared buffers (Q3:
@@ -67,8 +73,7 @@ Every x86 Mac behaved this way. Where the M3 does otherwise, the answer is diver
 agreed:
 - *(class 2: the lane keeps the M3's, which copies less)* **DontCare stores keep color.** A
   pass with store action DontCare writes its draws and clears to memory on both x86 GPUs. On the
-  M3 it drops them, and m2v copies nothing back for a DontCare store (`render/shadows.rs`), as
-  the M3 does (Q4).
+  M3 it drops them, and m2v copies nothing back for a DontCare store, as the M3 does (Q4).
 - *(class 2: the lane keeps the M3's)* **Untracked resources are ordered across command
   buffers.** An untracked buffer written by one command buffer and read by the next on the same
   queue, with no event, is ordered on both x86 GPUs and races on the M3 (Q6).
@@ -135,49 +140,23 @@ use (AMD 5.6 + 5.6 ms at 4K), even when the CPU wrote nothing.
 
 ### What our stack does
 
-- **In place** (`RGFX_FEATURE_SURFACE_PAGES`): the host maps the surface's guest pages and
-  makes each texture over them. A texture the GPU only samples is a linear image over the
-  pages. One the GPU renders to or writes is a shadow image: m2v copies the pages in before the
-  first command of each command buffer that uses it, and merges the changed words back at the
-  end of each encoder that wrote it. The copy-in is the whole texture: the graphics device
-  takes no dirty-page source, whose resolution of the surface's pages cost the host more per
-  command buffer than the copies it saved (measured on the 5080).
-  Nothing consults the seed or a lock.
-- **The copy:** at each commit the bundle copies every surface of the process whose seed moved
-  into its block, and at each completion writes every written surface back under a lock.
-
-### The relaxation
-
-Hold one GPU copy per surface (m2v's shadow image is that copy), keyed by the surface, not the
-texture:
-- **In:** copy the pages to the GPU copy only at the first GPU use after a CPU read-write unlock
-  took the seed past the GPU copy's. Record the seed after each GPU write as the GPU copy's own.
-- **Out:** copy the GPU copy back to the pages only when a CPU lock comes after a GPU write.
-  That is rgk-lock's page-off (op 0) at the kext's lock callback, which op 2 then waits for.
-- Unlocked CPU readers and writers then see what they see on x86.
-
-What it needs:
-- the surface's seed at the host at each use (the copy path's block header holds it; the
-  in-place path would report it);
-- the lock callback (rgk-lock);
-- every texture over a surface reading the one GPU copy, where a sampled-only texture today
-  reads the pages in place;
-- the host's scanout or present reading the GPU copy. AMD scans out of VRAM; a present that
-  read the pages would need the copy back once a present.
-
-**Expected win:** WindowServer composites into the 3840 x 2400 display surface every frame and
-nothing locks it on the CPU, so the steady state copies nothing. Today each composite copies
-36.9 MB in and merges back the changed words; pl1 measured CLTD 28.2 ms against stock's 0.53.
-Surfaces apps draw on the CPU (backing stores) are copied in once per read-write unlock, as on
-x86.
+- **A device cache**, as x86 keeps one: one GPU copy a surface, shared by every texture and every
+  process over it, moved to and from the pages at the points above (design.md, Decided 14, "The
+  device cache"). A lane that held no such copy copied each surface that the GPU draws to, whole,
+  into a shadow image before each command buffer. For WindowServer's 3840 x 2400 display surface
+  that is 36.9 MB a composite, though nothing on the CPU locks it, and a composite took 28.2 ms of
+  WindowServer's time, against 0.53 ms on Apple's own paravirtual device.
+- **The copy**, for a surface that cannot go in place: at each commit the bundle copies every
+  surface of the process whose seed moved into its block, and at each completion writes every
+  written surface back.
 
 ## Q2: Managed storage
 
-Probe: `oracle_storage DEVICE mbuf 4096|67108864`, `mtex` and `capture` (11-12, m3-max-22553 on
+Probe: `oracle_storage DEVICE mbuf 4096|67108864`, `mtex` and `capture` (11-12, job 22553 on
 the AMD, 22554 on the Intel; not run on the M3); `capture 4096|67108864` with steps 5 to 7
-(11-17: m3-max-44786 and 44795 on the AMD, 44789 and 44796 on the Intel; 44788 and 44790, at
+(11-17: jobs 44786 and 44795 on the AMD, 44789 and 44796 on the Intel; 44788 and 44790, at
 64 MiB, ended at their 1 GiB cap in step 7 and agree on steps 0 to 6). A 64 MiB `capture`
-peaks at 1.0 GiB, so it runs with `--ram 2`. `mtexcap full|part` (11-18: m3-max-45008 and 45010
+peaks at 1.0 GiB, so it runs with `--ram 2`. `mtexcap full|part` (11-18: jobs 45008 and 45010
 on the AMD, 45011 and 45012 on the Intel, macOS 26.7.1 (25G241), API validation off; not run on
 the M3).
 
@@ -199,17 +178,22 @@ the M3).
 | texture: as above, with a first kernel that spins in place of the event wait, the replace 24 ms after the GPU started the buffer (`mtexcap full`, last step) | not seen: the blit reads A | seen |
 | texture: the three above with only the rect (64,64)-(192,128) replaced (`mtexcap part`) | B in the rect, A elsewhere, while the wait holds the buffer; A where the replace came 29 ms after the GPU's start | B in the rect, A elsewhere, in all three |
 
-Our stack: on a discrete host Managed resources are two copies. `didModifyRange:` copies exactly
-the named range to the GPU copy, ordered before the next commit; `synchronizeResource:` copies
-back inside the blit encoder; `replaceRegion:` uploads its region (decode/managed.rs). On a
-unified host they are one copy, as on Intel, a one-level 2D array by the linear SPI among them,
-but for a texture of a shape no texture over a buffer has (more than one level, a cube or 3D
-texture, multisampled, or of a block-compressed format): it keeps two copies there too, and the
-bundle's `getBytes:` of it reads its GPU copy, copied on the device, so the GPU's writes show
-with no synchronize, as on Intel. **Relaxation: none.** AMD is
-looser than Metal in one way that costs us nothing: it uploads more than the named range when the
-GPU copy is clean, so an app with a short `didModifyRange:` works on AMD, where ours uploads the
-range alone.
+Our stack: on a discrete host Managed resources are two copies. `didModifyRange:` copies the
+named range to the GPU copy, ordered before the next commit, and the whole of a buffer of at
+most 64 KiB while no command may have written its GPU copy; `synchronizeResource:` copies back
+inside the blit encoder; `replaceRegion:` uploads its region (decode/managed.rs). On a unified
+host they are one copy, as on Intel, but for a texture of a shape no texture over a buffer has
+(more than one level, an array, a cube or 3D texture, multisampled, or of a block-compressed
+format): it keeps two copies there too, and the bundle's `getBytes:` of it reads its GPU copy,
+copied on the device, so the GPU's writes show with no synchronize, as on Intel. **Relaxation:
+none.** AMD is looser than Metal's contract in one way that an app relies on: it uploads more
+than the named range when the GPU copy is clean. The Memoji picker and editor write each mesh's
+128-byte matrix into one Managed buffer and never name it, only bytes beside it: while ours
+uploaded the named range alone, the heads were missing on every discrete card (macOS 26.7.2,
+issue 300). So ours uploads the whole buffer there too, up to 64 KiB (metal2vulkan-runtime's
+`Buffer::did_modify_range`). A longer buffer's unnamed bytes stay undefined, as Metal has them.
+The bundle's own upload chunks, which name every byte they wrote, are copied by their ranges
+(`Buffer::did_modify_range_only`).
 
 When the 5300M takes the bytes (`capture`, 11-17): after the commit returns and by the time the
 command buffer starts on the GPU. A write in that window (step 5) is seen whole at 64 MiB, so
@@ -228,8 +212,8 @@ scheduled 1.98 ms after the commit and started 0.03 ms later). No read was mixed
 was seen whole or not at all.
 
 Ours, by `capture` in an x86-64 macOS 26.7.2 guest on two-copy hosts, 11-12: on the RX 7900 XTX
-(m3-max-22650, metal2vulkan 38ab829481) the five steps read A, B, B, A, B, the 5300M's answers;
-on the RX 550 (m3-max-22791, metal2vulkan 86d01646ae, which takes the range's bytes at the commit)
+(job 22650, metal2vulkan 38ab829481) the five steps read A, B, B, A, B, the 5300M's answers;
+on the RX 550 (job 22791, metal2vulkan 86d01646ae, which takes the range's bytes at the commit)
 the first four read A, B, B, A, and the fifth has no answer: the fourth step's spin held the GPU
 for 2 s there, until the driver recovered the context (`radv/amdgpu: ... guilty of a soft
 recovery`), and the fifth step's command buffer was discarded as its victim. A CPU write
@@ -249,7 +233,8 @@ Probes: `oracle_storage DEVICE shtex`, `lintex shared|managed`, `argenc shared|m
   the M3. On AMD such a texture behaves like an unsynchronized Managed one: `getBytes:` never
   sees a render clear or blit write (also 200 ms later), and `replaceRegion:` of a corner
   uploads the CPU copy whole over the GPU's write. Intel and the M3 are coherent. Ours: CPU
-  access goes through a staging blit the call waits for (`RgfxTexture.mm`), which is coherent.
+  access goes through a staging blit (`RgfxTexture.mm`), which is coherent: a read waits for it,
+  and the command buffers after a write wait for the write's.
 - **A linear texture over a Shared buffer** is in place on both x86 GPUs: a CPU write to the
   buffer is seen by the next GPU read of the texture, and a render clear of the texture lands
   in the buffer at completion. Over a Managed buffer it follows Managed's rules. That is our
@@ -269,8 +254,7 @@ Probes: `oracle_storage DEVICE shtex`, `lintex shared|managed`, `argenc shared|m
   buffer's bytes hold the rows. A replaceRegion: of a 16 x 1 corner after a CPU write of the
   whole buffer with no call shows the GPU the corner and the CPU's write: AMD uploads the whole
   buffer, Intel is one copy. Ours: the bundle tells the host the rows' span, as the buffer's
-  `didModifyRange:` of it (`RgfxTexture.mm`, rgfxCopyRegion:), and only the span, as Q2's
-  `didModifyRange:` uploads its range alone.
+  `didModifyRange:` of it (`RgfxTexture.mm`, rgfxCopyRegion:), which uploads what Q2's does.
 - **didModifyData (SPI) of a linear texture over a Managed buffer** (`didmodify`, 11-03): on AMD
   the GPU sees a CPU write with no call only after the texture's `didModifyData`, which uploads
   the whole buffer, made by `newBufferWithLength:` or over the app's pages alike; Intel is one
@@ -296,7 +280,7 @@ Probes: `oracle_storage DEVICE shtex`, `lintex shared|managed`, `argenc shared|m
   coherent at command-buffer boundaries only. (Over a 6 s kernel the 5300M saw the CPU's write
   at 5.8 s, once.) Ours is in place and at least as coherent.
 
-**Relaxation:** only the Shared texture's CPU access (ranked 4), and only on a discrete host.
+**Relaxation:** only the Shared texture's CPU access, only on a discrete host, and not taken.
 
 ## Q4: render-pass load and store actions
 
@@ -490,7 +474,7 @@ is still `Committed`, as on all three. The host
 sends the platform's GPU times, from which the bundle answers `GPUStartTime` and `GPUEndTime`,
 and the async creators run their create and handler on the global default-QoS queue, after the
 creator returns, as the M3 does.
-**Relaxations:** ranked 2 and 3.
+**Relaxations:** the waits' return at submission and the asynchronous creators, both above.
 
 ## Q8: errors and refusals
 
@@ -517,7 +501,11 @@ kernel completes on both.
 
 Our stack: the bundle's code 2 carries the M3's "Caused GPU Hang Error
 (00000003:kIOGPUCommandBufferCallbackErrorHang)", and code 9 an underlying
-`IOGPUCommandQueueErrorDomain` error (measured on the M3). **Relaxation: none.**
+`IOGPUCommandQueueErrorDomain` error (measured on the M3). With the option, the error names each
+encoder by its label and signposts, in the order they were made; the host reports no status per
+encoder, so a buffer's only encoder is status 2, as above, and each of several is
+`MTLCommandEncoderErrorStateUnknown`, where Metal says which one failed *(class 4)*.
+**Relaxation: none.**
 
 The creates Metal bounds by a length (`bounds`, each step in a child process of its own,
 `MTL_DEBUG_LAYER` unset). L is the device's `maxBufferLength`, 3208642560 on the AMD and
@@ -558,7 +546,7 @@ Probe: `oracle_caps DEVICE`. Where the x86 GPUs' answers differ from the M3's or
 |---|---|---|---|---|
 | `maxBufferLength` | 3208642560 | 2147483648 | 41747087360 | 2147483648 (c795bf3d5; 12821200896 from 4ee4bcaf0, 1099511627776 before) |
 | `maxThreadgroupMemoryLength` | 65536 | 65536 | 32768 | 32768 |
-| `maxComputeThreadgroupMemory` (SPI; oracle_caps 12-02, m3-max-79873 and 79874) | 65536 | 65536 | 65536 | the device info's: for an x86-64 guest the device's `maxThreadgroupMemoryLength` (32752 or 32768), for an arm64 guest 65536, the M3 Max's (65536 for both before the bundle read it, Metal's base's under the feature profile) |
+| `maxComputeThreadgroupMemory` (SPI; oracle_caps 12-02, jobs 79873 and 79874) | 65536 | 65536 | 65536 | the device info's: for an x86-64 guest the device's `maxThreadgroupMemoryLength` (32752 or 32768), for an arm64 guest 65536, the M3 Max's (65536 for both before the bundle read it, Metal's base's under the feature profile) |
 | `maxArgumentBufferSamplerCount` | 2048 | 2048 | 500000 | 3999, the runtime's sampler indices, one of which each sampler state an argument buffer names takes (`crates/reims-vgpu-vulkan/src/rt_platform/answers.rs`, `sampler_count`) |
 | `readWriteTextureSupport` | 2 | 1 | 2 | 2 |
 | `minimumLinearTextureAlignmentForPixelFormat:`, `linearTextureAlignmentBytes` | 256 | 256 | 16 | 128, the platform's on the 5080's driver (256 from 4a329e614 to 2026-11-12) |
@@ -566,16 +554,16 @@ Probe: `oracle_caps DEVICE`. Where the x86 GPUs' answers differ from the M3's or
 | `isDepth24Stencil8PixelFormatSupported` | 1 | 0 | 0 | 0 |
 | `supports32BitMSAA`, `supportsPullModelInterpolation` | 1, 1 | 1, 1 | 1, 1 | the runtime's: 1, 1 on the 5080 (metal2vulkan 7da81ee3d8; 0, 0 before) |
 | `supportsTextureSampleCount:(8)` | 1 | 1 | 0 | 0 |
-| `areRasterOrderGroupsSupported` (oracle_caps 12-02, m3-max-79873 and 79874) | 1 | 1 | 1 | the runtime's: 1 where the host GPU has the fragment shader pixel interlock, in which the runtime orders raster order groups, 0 where it has none (an RX 550 on RADV), where the runtime refuses them (1 on every host before 2026-12-02, the M3's) |
-| `supportsTextureWriteRoundingMode:` of 1 and 2 (oracle_caps 12-02, m3-max-79873 and 79874) | 0, 0 | 0, 0 | 1, 1 | 0, 0, as the x86 GPUs answer: no pipeline create carries a rounding mode (1, 1 before 2026-12-02, the M3's) |
-| `supportsPrimitiveType:` of the raw 5 to 9, which no public `MTLPrimitiveType` names (oracle_caps 12-02, m3-max-79873 and 79874) | 0 | 1 | 1 for 5 to 8, 0 for 9 | 0, as the AMD answers: the runtime draws only the public types (1 for 5 to 8 before 2026-12-02, the M3's) |
+| `areRasterOrderGroupsSupported` (oracle_caps 12-02, jobs 79873 and 79874) | 1 | 1 | 1 | the runtime's: 1 where the host GPU has the fragment shader pixel interlock, in which the runtime orders raster order groups, 0 where it has none (an RX 550 on RADV), where the runtime refuses them (1 on every host before 2026-12-02, the M3's) |
+| `supportsTextureWriteRoundingMode:` of 1 and 2 (oracle_caps 12-02, jobs 79873 and 79874) | 0, 0 | 0, 0 | 1, 1 | 0, 0, as the x86 GPUs answer: no pipeline create carries a rounding mode (1, 1 before 2026-12-02, the M3's) |
+| `supportsPrimitiveType:` of the raw 5 to 9, which no public `MTLPrimitiveType` names (oracle_caps 12-02, jobs 79873 and 79874) | 0 | 1 | 1 for 5 to 8, 0 for 9 | 0, as the AMD answers: the runtime draws only the public types (1 for 5 to 8 before 2026-12-02, the M3's) |
 | barycentrics | 1 | 0 | 1 | 1 |
 | `supportsRaytracing`, `supportsFunctionPointers`, `supportsDynamicLibraries` | 1 | 1 | 1 | 0, the lane's; 1, the runtime's: its compute pipeline states make function handles and visible function tables; 0, the runtime's: it makes no dynamic library (Q30) (`crates/reims-vgpu-vulkan/src/rt_platform/answers.rs`) |
-| `gpuCoreCount` (SPI; oracle_caps 11-16, m3-max-37201 and 37202) | does not respond | does not respond | 40 | an x86-64 guest's device does not respond, and a call raises; an arm64 guest's answers the host's count, 0 where the driver has none (Intel's) |
+| `gpuCoreCount` (SPI; oracle_caps 11-16, jobs 37201 and 37202) | does not respond | does not respond | 40 | an x86-64 guest's device does not respond, and a call raises; an arm64 guest's answers the host's count, 0 where the driver has none (Intel's) |
 | `supportsPlacementSparse` | raises (not implemented) | raises | 1 | 0 |
 | sparse tile sizes | 0x0x0 | n/r | 64x64 and up | 0x0x0, as the AMD answers: the runtime has no sparse textures, and the device info carries no tile (`crates/reims-vgpu-vulkan/src/rt_platform/answers.rs`) |
 | families | Mac2, Common1-3, Metal3; no Apple | the same | Apple1-9, Metal4 too | as AMD |
-| `supportsFeatureSet:(10002)` | 1 | 0 | 0 | 0 |
+| `supportsFeatureSet:(10002)` | 1 | 0 | 0 | 0 as measured; since then 1 for an x86-64 guest where `readWriteTextureSupport` is tier 2 (read from code) |
 | `featureProfile` (SPI) | 10002 | 10002 | 10 | 10002, the x86 Macs' (Q11); 10001 where the guest's Metal lacks the MTLArchitecture class (macOS 11 and 12) |
 | `heapTextureSizeAndAlign` alignment | 65536 | 4096 | 128 | |
 
@@ -601,7 +589,12 @@ direct form (c795bf3d5): today's runtime lands an access 4 GiB or more past a bu
 address 4 GiB lower in it.
 `minimumLinearTextureAlignmentForPixelFormat:` and the SPI linear alignments describe the GPU,
 each Mac answering its own, so the device answers the host GPU's: the platform's, 256 on RADV
-and 128 on NVIDIA's driver (`device_info.rs`). Both x86 GPUs answer one value for every format;
+and 128 on NVIDIA's driver, and for an x86-64 guest no less than the line the GPU writes back for
+a store (Vulkan's `nonCoherentAtomSize`), 64 on ANV, whose rows are rounded to the texel alone
+(`device_info.rs`). ANV's linear images hold no longer row, so there a texture an app pads to the
+line is a shadow (`rt-over-copies-pitch`): 183 copies of 1.86 MB in all, of small pictures shaders
+only read, in a cold boot of macOS 26.7.2 and a walk of its apps, where the driver's own answer
+made none; no frame time was measured. Both x86 GPUs answer one value for every format;
 a host GPU that asks more of larger texels answers each format its own, and the SPI ones the
 largest (a Radeon RX 550: 256 bytes for texels of 1 to 4 bytes, 512 for 8, 1024 for 16). The
 lane answered 256 for every format from 4ee4bcaf0 and 4a329e614, as both x86 GPUs answer, while
@@ -730,9 +723,9 @@ class (`rt-tiled-refused-compressed`, `rt-tiled-refused-depth`, `rt-tiled-refuse
 the validation layer off, Metal makes the `BC1_RGBA` texture, and the depth and stencil ones of a
 Private descriptor (the same records). A format whose levels the runtime's blits do not make on the
 host's GPU (an integer one whose blits the GPU does not take, a float one it does not filter, or one
-the image holds through a conversion), or of a shape the runtime makes none over a buffer of, is the
-platform's own take of level 0 alone, its later levels not made, where both x86 Macs make every
-level *(class 4)*, each such make counted (`rt-tiled-levels-gap`).
+the image holds through a conversion that is not linear), or of a shape the runtime makes none over
+a buffer of, is the platform's own take of level 0 alone, its later levels not made, where both x86
+Macs make every level *(class 4)*, each such make counted (`rt-tiled-levels-gap`).
 
 *(class 2: the tiled forms are x86's alone.)* WindowServer's tiled backings use the buffer's SPI
 (RgfxBuffer.mm). Our stack: the public form ends the process at more than one level with
@@ -796,7 +789,7 @@ answers nil, as the M3's and as the host's platform answers it on every device, 
 GPUs make it *(class 2)*; so does a 2D texture by the public form or the linear SPI and a 2D array
 by the linear SPI, whose slices metal2vulkan measured the M3's nil for (`rgfxPastAllocation:`)
 (the texture buffer rows and ends: a scratch probe, `tbprobe`, not kept, macOS 26.7.1; past the
-allocation `tbpa`, a scratch probe, jobs m3-max-30900 to 30902, the M3 under macOS 27.0.1). The
+allocation `tbpa`, a scratch probe, jobs 30900 to 30902, the M3 under macOS 27.0.1). The
 tiled SPI answers nil for every type but 2D,
 logged once, as it does for more than one level: the host does not carry the others. The linear
 SPI makes a 2D array as the M3 does *(class 2)*, its slices where the M3 lays them
@@ -806,9 +799,9 @@ and so does one of every slice, named by its pixel format alone, as the M3 asser
 
 
 **Texels past the buffer's length.** Probe: `oracle_pastlen DEVICE paths` and `oracle_pastlen
-DEVICE limits`, 11-15: the M3 Max under macOS 27.0.1 as arm64 (m3-max-32055, and its bounds
-m3-max-32081, 32093 and 32098) and as x86_64 under Rosetta (m3-max-32056), the AMD 5300M
-(m3-max-32058) and the Intel 630 (m3-max-32057) under macOS 26.7.1. Each `paths` texture is
+DEVICE limits`, 11-15: the M3 Max under macOS 27.0.1 as arm64 (job 32055, and its bounds
+jobs 32081, 32093 and 32098) and as x86_64 under Rosetta (job 32056), the AMD 5300M
+(job 32058) and the Intel 630 (job 32057) under macOS 26.7.1. Each `paths` texture is
 R32Uint over a buffer whose words name their offsets, made beside 128 neighbour buffers of 4096
 bytes whose words name theirs, so a texel read names the byte it came from. Each path runs in a
 process of its own: a kernel's `read()`, a blit to a buffer and `getBytes:`, and the writes a
@@ -838,32 +831,30 @@ over every buffer, inside its length too, which the Intel makes; that is not abo
 and the device makes it, as the Intel does *(class 2)*.
 
 Our stack: the host's platform keeps a texture's bytes past its buffer's length in a tail of the
-texture's own, zero when made, which every GPU path reads and writes (metal2vulkan's
-`linear_plan.rs`, "Length"), while the guest's memory past the buffer is another allocation's or
-none. The bundle's `getBytes:` and `replaceRegion:` copy the bytes inside the length in place,
-and those past it by a blit on the device's copy queue that the call waits for
-(`rgfxCopyRegion`), so every path sees one memory past the length: the M3's answer inside its
-allocation, and inside the envelope past the x86 Macs' allocations, where they differ *(class
-2)*. It costs one round trip to the host for each call whose region has a byte past the length,
-and nothing else. Before it the CPU's copies read and wrote the guest's memory past the buffer,
-another allocation's bytes, which no GPU path saw. A no-copy buffer's bytes past its length are
-the app's own memory, which Metal's CPU paths reach on all three, dying where the app's mapping
-ends *(class 3)*: the bundle copies them in place, as Metal does, and the GPU's paths there use
-the tail, as each GPU's read memory of its own past the app's mapping (the table's last row). Past
-the length inside the app's last page is not measured. Under an Apple GPU's rules (`rgfxAppleGPU`:
-an arm64 guest's device) the bundle answers nil past the M3's bound from arm64, the table's
-`resourceSize` (`rgfxAppleAllocation`), sending nothing; the x86 guest's device makes them, as
-the x86 Macs do, short of the host's platform's own bound above *(class 3 for each guest)*. The
-shell tests check both: `test_buffer_texture_copies_past_the_length_reach_the_tail` and
+texture's own, zero when made, which every GPU path reads and writes, while the guest's memory past
+the buffer is another allocation's or none. The bundle's `getBytes:` and `replaceRegion:` copy the
+bytes inside the length in place, and those past it by a blit on the device's copy queue that the
+call waits for (`rgfxCopyRegion`), so every path sees one memory past the length: the M3's answer
+inside its allocation, and inside the envelope past the x86 Macs' allocations, where they differ
+*(class 2)*. It costs one round trip to the host for each call whose region has a byte past the
+length, and nothing else. Before it the CPU's copies read and wrote the guest's memory past the
+buffer, another allocation's bytes, which no GPU path saw. A no-copy buffer's bytes past its length
+are the app's own memory, which Metal's CPU paths reach on all three, dying where the app's mapping
+ends *(class 3)*: the bundle copies them in place, as Metal does, and the GPU's paths there use the
+tail, as each GPU's read memory of its own past the app's mapping (the table's last row). Past the
+length inside the app's last page is not measured. Under an Apple GPU's rules (`rgfxAppleGPU`: an
+arm64 guest's device) the bundle answers nil past the M3's bound from arm64, the table's
+`resourceSize` (`rgfxAppleAllocation`), sending nothing; the x86 guest's device makes them, as the
+x86 Macs do, short of the host's platform's own bound above *(class 3 for each guest)*. The shell
+tests check both: `test_buffer_texture_copies_past_the_length_reach_the_tail` and
 `test_apple_textures_past_a_buffers_allocation_answer_nil`. Over a buffer of 16 KiB or more the
-host's platform counts as the M3 does (metal2vulkan's `linear_plan.rs`, "Length"): a 2D
-texture's and a texture buffer's last texel, a 2D array's slices' end, against the length
-rounded up to 16 KiB, or a heap's buffer's heap's size. A buffer over pages, a no-copy buffer's
-or one over the device's region, it counts from the host pointer's offset in its 16 KiB page,
-which the guest does not know; the bundle counts the length rounded up to 16 KiB for those on
-either guest (`rgfxHostAllocation`), never past the host's bound, and so answers nil for a
-no-copy buffer's texture the M3 makes where its bytes start into a page and cross one more page
-than its length alone *(class 2)*.
+host's platform counts as the M3 does: a 2D texture's and a texture buffer's last texel, a 2D
+array's slices' end, against the length rounded up to 16 KiB, or a heap's buffer's heap's size. A
+buffer over pages, a no-copy buffer's or one over the device's region, it counts from the host
+pointer's offset in its 16 KiB page, which the guest does not know; the bundle counts the length
+rounded up to 16 KiB for those on either guest (`rgfxHostAllocation`), never past the host's bound,
+and so answers nil for a no-copy buffer's texture the M3 makes where its bytes start into a page and
+cross one more page than its length alone *(class 2)*.
 
 ## Q12: texture descriptors Metal's validation ends the process at
 
@@ -1006,10 +997,8 @@ compute commands add 5 into an output.
 
 - **What a reset keeps of the state** *(class 2: divergent. The M3 keeps a compute command's
   state, the Intel 630 drops it and the AMD times out; the AMD alone keeps a render command's.
-  The lane takes the cheapest answer)*. The lane's Vulkan arm keeps a compute command's state
-  after its `reset`, as the M3 does. A range reset, one platform call for the range however many
-  commands it spans, leaves every command fresh, as the Intel 630 does. A render command's reset
-  leaves it fresh on both arms.
+  The lane takes the cheapest answer)*. In the lane a render command is fresh after either reset,
+  as on the Intel 630 and the M3, and there is no compute command to reset ("Dispatches", below).
 
 `freed` executes commands whose buffers the app released before the execute:
 - a render command's fragment buffer, then also its vertex buffer, then buffers made since at
@@ -1029,21 +1018,22 @@ compute commands add 5 into an output.
 
 - **No error, and the command runs** *(class 3)*. Every case completes, and every dispatch runs
   and writes its live buffers.
-- **What a released buffer reads** *(class 2)*. The lane's Metal arm reads what the host's Metal
-  reads. Its Vulkan arm reads zero, the runtime resolving the address to no live buffer, except
-  in an indirect command buffer resident for writing, which runs nothing there yet (below).
+- **What a released buffer reads** *(class 2)*. Metal's documentation has an encoder name each
+  buffer the commands reach (`useResource:usage:`), which an app cannot do for one it released,
+  and leaves undefined what the command then reads. A command's record on the host is its buffers'
+  addresses, and neither the bundle, the library nor metal2vulkan-runtime keeps a buffer for it.
+  So a draw reads what lies at the address as it runs: the buffer's last bytes while its memory
+  stays, as on the Intel 630 and the M3, with no error
+  (`an_indirect_draw_reads_its_released_buffers_last_bytes_on_vulkan`).
+- **Where the memory is gone too** *(class 4; read from code, not measured)*. The runtime gives an
+  allocation back to the driver once nothing has lain in it for 250 ms or more. A read there can
+  fault, and a fault can lose the GPU device that every process of the guest shares, where each
+  Mac's command buffer completes.
 - **A buffer made since at the same address** *(class 2 for the lane)*. All three Macs reuse the
-  address. The guest's next-fit picks do not reuse a range soon after its release, so the lane's
+  address. The guest's next-fit picks do not reuse a range soon after its release, so an app's
   commands do not reach a buffer made soon after.
-- **The command a miss skips** *(class 4)*. On the Vulkan arm over MoltenVK, a dispatch whose
-  input was released runs nothing, with no error and no notice, where an encoder made its
-  indirect command buffer resident for writing: the runtime then executes the buffer from its
-  records on the host. Made resident for reading alone, the dispatch runs, reading zero there,
-  as it does through a nil buffer at the same index. Skipping the command is no Mac's answer.
-  It is handed to metal2vulkan, whose host replay is to run the command with the slot reading
-  zero; the lane's test of it,
-  `a_command_naming_a_released_buffer_reads_zero_in_a_buffer_resident_for_writing`, waits
-  ignored until it does.
+- **Dispatches.** The runtime makes no indirect command buffer of dispatches: the guest gets nil,
+  so the dispatch rows above are the Macs' alone.
 
 ## Q16: the order of IOSurface accesses across queues and processes, and its records
 
@@ -1118,8 +1108,11 @@ Ours:
   carries each out on its own before the context's next buffer (`decode/managed.rs`), at 85 to
   98 us a texture on the 5080: twice the AMD's, in metal2vulkan's `replace_region`, which submits
   and waits for each upload (read from its code at the 392ce3daf pin).
-- **Shared:** the call is a staging blit the call waits for (`RgfxTexture.mm`, rgfxCopyRegion:),
-  hundreds of times a Mac's. The AMD's Shared texture is an unsynchronized Managed one (Q3).
+- **Shared:** the call is a staging blit (`RgfxTexture.mm`, rgfxUploadRegion:) that every later
+  command buffer waits for on the GPU, not the call (design.md, "Surface order"). The table's 340
+  to 420 us are of the call that waited for its blit, as it still does while an event holds a
+  posted command buffer and past 32 MiB in flight. The AMD's Shared texture is an unsynchronized
+  Managed one (Q3).
 
 ## Q18: when the CPU sees a signal from the middle of a command buffer
 
@@ -1163,41 +1156,13 @@ signal for a value the CPU sets only after it saw the signal never reaches: a de
 value, from a notification on a listener of its device's, as the AMD and the M3 do, and one at the
 buffer's end with the buffer's completion, ahead of its record (design.md, "Shared events").
 
-## The display's colour against the stock lane: deliberate divergences
+## The display's colour
 
-Measured on a Linux host, in boots of 11-02: the stock lane's host shot of the desktop beside
-ours, 20 minutes apart, and each lane's guest capture (`screencapture`) beside its host shot.
-
-- **The profile.** The guest builds each display's ColorSync profile from its EDID. Ours
-  (`makeEdid`, ReimsGraphics.cpp) sets the base block's "sRGB is the default colour space" bit
-  (byte 0x18, bit 2), and macOS builds an sRGB profile: its tone curve is the sRGB curve (within
-  1e-5), its colourants and white sRGB's and D65's, whatever the chromaticity bytes say. The stock
-  framebuffer's EDID, made from the host's display descriptor (its default colour space: sRGB's
-  primaries and white 0.312727, 0.329023, each truncated to 10 bits), clears the bit and gives the
-  same gamma byte, 2.2, and macOS builds a profile of gamma 2.2 and those chromaticities. Both
-  profiles' video-card gamma (`vcgt`) is the identity.
-- **The pixels.** Both WindowServers render the same sRGB-encoded frame: text in the desktop's
-  widgets matches within 1.5 levels (a mean of 0.3) once the stock host's curve is undone. Stock's
-  display pipe then gives the host a gamma table and a colour matrix that re-encode the frame for
-  its profile's gamma 2.2 (`displayPresentFragmentWithGammaTableAndColorMatrix`, shaders.metal):
-  about enc2.2(dec_sRGB(v)) a channel, 16 to 23, 32 to 38, 64 to 67, 128 to 127 and 200 to 199.
-  Our display pipe took no gamma table then (request 2 of RgfxDeviceControl answered none), and
-  the host presented our frame as it is: the guest capture and the host shot agree within 2 levels
-  for 98.5% of pixels. Request 2 now answers the AMD's gamma (design.md, "The display's colour"),
-  so CoreDisplay sends our pipe its profile's tables; the pixels have not been compared since. On the host, the stock lane's dark tones are lighter than ours, by up to about
-  7 levels.
-- **Decided: the lane keeps its own.** Colour management depends on the display, and each lane
-  is consistent with what it declares: ours declares sRGB and shows sRGB pixels, which is right
-  for the usual sRGB monitor showing the host's window without colour management, and stock
-  declares gamma 2.2 and re-encodes for it. Real Macs differ by panel too. Matching stock would
-  take its EDID's colour bytes, a profile change that may move no pixel, or a gamma table and a
-  colour matrix on our display pipe, through the kext, the wire and the host, and would make our
-  pixels less faithful on an sRGB monitor.
-- **Y'CbCr images: decided, the lane keeps the tag's matrix.** The default aerial wallpaper, a
-  frame tagged ITU_R_709_2, shows by BT.709 on our lane and by BT.601 on the stock lane: that is
-  the shift between the two lanes' guest captures, which the display pipe's gamma does not reach
-  (Q13). CoreAnimation and VideoToolbox convert such a frame by BT.709 on the AMD, the Intel 630
-  and the M3 *(class 3)*: ours is the Macs' answer, and the stock lane's BT.601 is its own.
+The guest builds each display's ColorSync profile from its EDID, and ours (`makeEdid`,
+ReimsGraphics.cpp) sets the base block's "sRGB is the default colour space" bit, so macOS builds an
+sRGB profile, and the host shows the frame's sRGB pixels as they are. A Y'CbCr frame tagged
+ITU_R_709_2, the default aerial wallpaper's among them, shows by BT.709, as CoreAnimation and
+VideoToolbox convert it on the AMD, the Intel 630 and the M3 *(class 3)*.
 
 ## Q19: the words of two refusals, and the framebuffer's memory size
 
@@ -1287,19 +1252,18 @@ What our stack does:
 - *(class 3)* A BC1 to BC7 texture over a surface is made and posted, as both x86 Macs make it
   wherever its rows fit (`RgfxIOSurfaceTexture`). The Vulkan runtime makes it in their form since
   metal2vulkan's stack 34, row j of its blocks at the plane's row j, over a surface without planes
-  and over a plane at an offset and rows that are multiples of 16 bytes
-  (`bc_textures_over_a_surface_s_rows_are_made`). The bundle's own CPU access takes the same rows
+  and over a plane at an offset and rows that are multiples of 16 bytes. The bundle's own CPU access takes the same rows
   (`test_iosurface_block_compressed_textures_are_made`). Until then the bundle answered nil for
   every block-compressed texture over a surface, as the runtime made none.
 - *(outside the envelope, the host's limit)* Metal's buffer creator answers nil for a BC1 or BC7
   texture over the buffer that stands for a surface's plane, as the M3's own IOSurface creator
   does (measured on the M3 under macOS 27).
-- What the x86 Macs make, the Vulkan runtime still refuses in places, as its
-  `NotImplemented(SurfacePlaneShape)` at stack 34, where the three GPUs lay the texels out no one
-  way: over a planar surface's plane, a texture wider than its rows, a mipmapped one, a 2DArray of
+- What the x86 Macs make, metal2vulkan's runtime refused in places at its stack 34, where the
+  three GPUs lay the texels out no one way (what it refuses now is
+  [accuracy-ledger.md](../accuracy-ledger.md)'s): over a planar surface's plane, a texture wider than its rows, a mipmapped one, a 2DArray of
   more than one slice, a 3D, Cube or 2DMultisample one, a 1D one wider than a row, and a BC
   texture or a TextureBuffer at an offset or rows off 16 bytes; and, over any surface, a texture
-  past the surface's end (`TexelsPastBufferLength`). The bundle sends these, posted, and the
+  past the surface's end. The bundle sends these, posted, and the
   host's refusal fails the command buffers that name them (`refused.rs`). They are the host
   runtime's gaps. Stack 34 makes a TextureBuffer over any surface, and over a planar surface's
   plane a 1D texture whose row fits and a 2DArray of one slice, each laid out as the 2D texture of
@@ -1357,7 +1321,7 @@ alike. AMD and Intel agree on every value but one (below) *(class 3)*:
 **Post-tessellation vertex functions** (11-12, `pipeline_reflection_check`'s r_patch,
 r_patch_points, r_patch_buffers, r_patch_plain and r_patch_unused, of a descriptor of the control
 points' attributes in buffer 0, stepping per control point, and the patch's attribute in buffer 1,
-stepping per patch; m3-max-22312 on the AMD, 22313 on the Intel, 22314 on the M3): AMD, Intel and
+stepping per patch; job 22312 on the AMD, 22313 on the Intel, 22314 on the M3): AMD, Intel and
 the M3 agree *(class 3)* that the control points (`patch_control_point<T>`) and the patch's
 attributes are no binding, that the descriptor's buffers are unused (`isUsed` and `isActive` 0)
 though the function reads them, and that `position_in_patch` and `patch_id` are built-ins 14 and
@@ -1384,7 +1348,7 @@ alignment and `_flags`, as everywhere.
 c_deep_ab, an argument buffer of structs nested 6 deep; r_fetch_group and r_fetch_at, colour
 attachment inputs in a raster order group and at an index a function constant gives; and
 c_imageblock_explicit, c_imageblock_late, c_imageblock_on, c_imageblock_off, r_imageblock_data,
-r_imageblock_master and r_rog_texture: m3-max-31129 and 31135 on the M3, 31132 and 31210 on the
+r_imageblock_master and r_rog_texture: jobs 31129 and 31135 on the M3, 31132 and 31210 on the
 AMD, 31133 and 31211 on the Intel). The deep argument buffer and the colour inputs answer as the
 rest on all three (the colour inputs listed nowhere). A kernel's explicit imageblock
 (`imageblock<T, imageblock_layout_explicit>`) is a binding in its place on the M3, an
@@ -1412,9 +1376,10 @@ Probe: `oracle_mesh DEVICE`, 11-05, each step in a child process of its own, wit
 M3 answers all five yes. All three answer the SPI's `supportsMeshShaders` YES. The x86 Macs answer
 `supportsMeshShadersInICB` NO and `requiresMeshShaderEmulation` YES, and the M3 answers YES and NO.
 Ours answers the Apple families no and Metal3 and Mac2 as the host's platform does (`device_info.rs`).
-It offers `MESH_PIPELINES` where the platform answers Metal3, and then answers `supportsMeshShaders`
-YES. It leaves `supportsMeshShadersInICB` and `requiresMeshShaderEmulation` to the IOGPU base's NO
-*(class 2)*.
+It offers `MESH_PIPELINES` where the host's GPU has mesh shaders, and then answers
+`supportsMeshShaders` YES; elsewhere it answers NO, Metal3 still yes, and each mesh pipeline's create
+an `NSError` (docs/accuracy-ledger.md). It leaves `supportsMeshShadersInICB` and
+`requiresMeshShaderEmulation` to the IOGPU base's NO *(class 2)*.
 
 **What a made pipeline answers.** The descriptor is oracle_mesh's, with and without an object
 function:
@@ -1471,9 +1436,7 @@ host is asked, in the x86 Macs' domain and codes *(class 2)*:
 - the archive miss in their words, without the key;
 - every function of another stage, with the validation layer's words in place of the XPC ones.
 
-The host refuses a function of another stage too, before its GPU's Metal sees it (the Metal
-platform's `wrong_mesh_stage`), since the M3's Metal ends the host's process at three of them.
-With no archive named it makes the pipeline, as the M3 does *(class 2)*.
+With no archive named the host makes the pipeline, as the M3 does *(class 2)*.
 
 **The draws**, into a 16 x 4 target, each mesh threadgroup covering its column of the grid in
 the colour its draw names:
@@ -1547,14 +1510,14 @@ process.
   received port as its destination (`IOObjectGetClass`) kills the process (SIGKILL) before it
   answers.
 
-**Ours** (design.md, "Shared events across processes"): the port is a connection of the kext's
-(the kext can link no call that gives a process a port of its own objects), the handle Metal's own
-over it, and both processes' events one host event, so GPU signals and waits, CPU sets, waits and
-listeners work across them, and the references, labels, refusals and coding are as measured. The
-port outlives a maker killed with SIGKILL, as measured: the host event lives as long as the port.
-Before it calls on a port it was handed, the bundle asks `IOConnectAddClient` of it to its own
-connection, which the kext answers success only for its own shared event ports, so a port of
-another process's own is answered nil, where a call on it would kill the process. Two
+**Ours** (design.md, "Shared events across processes"): the port is a token IOSurface's Mach port
+(the kext can link no call that gives a process a port of its own objects, and the kernel makes the
+send right of a connection to it immovable), the handle is Metal's own over the port, and both
+processes' events one host event, so GPU signals and waits, CPU sets, waits and listeners work
+across them, and the references, labels, refusals and coding are as measured. The port outlives a
+maker killed with SIGKILL, as measured: the host event lives as long as the port. The bundle looks a
+port it was handed up as an IOSurface's (`IOSurfaceLookupFromMachPort`) and calls on none, so a port
+of another process's own is answered nil, where a call on it would kill the process. Two
 events of one port in one process are one object's, so they read each other at once. Across
 processes a value reaches the other process as the host posts it there, so a read right after the
 other's CPU set may see the value before it, where Metal's shared page is read at once *(class
@@ -1644,7 +1607,7 @@ asked of it, as its memory is the desktop's).
 
 **Texture buffers** (`oracle_texdesc DEVICE CREATOR --texbuf` and `--tbread`, 11-14, the AMD and
 the Intel under macOS 26.7.1 and the M3 Max under 27.0.1, each step in a child process of its
-own; jobs m3-max-31563, 31564 and 31565). The descriptor was
+own; jobs 31563, 31564 and 31565). The descriptor was
 `textureBufferDescriptorWithPixelFormat:width:resourceOptions:usage:`, as MoltenVK makes a texel
 buffer view's texture, of R8Sint, RG8Unorm, RGBA8Unorm, RG32Float and RGBA32Float (1 to 16 bytes),
 usage ShaderRead. It was Private at the device's creator and a Private heap's (the heap of the
@@ -1678,11 +1641,11 @@ In a guest (macOS 26.7.2 on our device over the Iris Xe of Raptor Lake-P, which 
 R8Sint and RGBA8Unorm at each creator, with heaps and buffers of at most 256 MiB and 64 KiB
 (`ORACLE_TB_CAP`): development's set before 11-14 (52caf9a57) ended the process one element past
 16384 at every creator, 46626 included, in the 2D words ("MTLTextureDescriptor has width (16385)
-greater than the maximum allowed size of 16384.", job m3-max-31642). The fixed set (5e75bfa39) makes
+greater than the maximum allowed size of 16384.", job 31642). The fixed set (5e75bfa39) makes
 them up to 268435456 elements at every creator, the largest width R8Sint makes and the largest it
 lives at, bisected, and ends the process at every width past it, to 2^35, in the measured words, as
 the x86 Macs do. A kernel reads elements 0, 1, W / 2, W - 2 and W - 1 right, R8Sint 46626 and 2^24
-wide and RGBA32Sint 46626 wide, at every creator (job m3-max-31664, no fatal line). RGBA8Unorm 2^27
+wide and RGBA32Sint 46626 wide, at every creator (job 31664, no fatal line). RGBA8Unorm 2^27
 and 2^28 wide answer nil at the heap's and the buffer's creators, past the cap: the heap has no
 room, and the bundle answers nil past a buffer's allocation.
 
@@ -1700,7 +1663,7 @@ What our stack does:
   `maxTexelBufferElements`: 2^29 on RADV (the RX 7900 XTX and both 780Ms, Mesa 26.2.6), 2^28 on
   NVIDIA's 620.70.06 (the RTX 3090 and 2080) and on the RTX 5080 (metal2vulkan's profile), and 2^27
   on ANV (the Iris Xe of Raptor Lake-P, Mesa 26.2.6), below Metal's 2^28. On ANV, metal2vulkan
-  refuses a binding of one past 2^27 elements (`TexelBufferTooLarge`), which is metal2vulkan's to
+  refuses such a texture past 2^27 elements (`TextureSize`), which is metal2vulkan's to
   carry. Over a buffer, its rules past the buffer's end stay as they were (`rgfxPastAllocation:`,
   RgfxBuffer.mm), and at rows of 2^32 bytes it takes the AMD's answer, sending the create.
 - *(class 3)* Every texture creator runs one copy of the validation before it sends the host
@@ -1761,7 +1724,7 @@ What our stack does with an object whose posted create the host refused (`decode
 ## Q26: when a resource is complete, and what orders a read-back across queues
 
 Probe: `oracle_complete DEVICE answers 300` and `... answers 300 sched`, and `oracle_complete
-DEVICE xqueue 200`, 11-11 (m3-max-17599, 17600 and 17601), the M3 Max on macOS 27 among them.
+DEVICE xqueue 200`, 11-11 (jobs 17599, 17600 and 17601), the M3 Max on macOS 27 among them.
 Each command buffer spins about 300 ms (200 ms for `xqueue`) before it uses the resource.
 
 | asked | AMD | Intel 630 | M3 |
@@ -1805,7 +1768,7 @@ arm64 guests see NO, which only waits for readers too.
 
 ## Q27: the rows IOSurface works out where none are named
 
-Probe: `oracle_rows DEVICE`, 11-12 (m3-max-21363, 21364 and 21365), the M3 Max on macOS 27.0.1
+Probe: `oracle_rows DEVICE`, 11-12 (jobs 21363, 21364 and 21365), the M3 Max on macOS 27.0.1
 among them. Surfaces made by `IOSurfaceCreate` with a width, a height, bytes an element and an
 OSType alone (`kIOSurfacePlaneInfo` with each plane's width, height and bytes an element for
 `420v`), and CVPixelBuffers made with an empty `kCVPixelBufferIOSurfacePropertiesKey`. Rows are
@@ -1840,7 +1803,7 @@ among them, stay as it names them, as on these Macs.
 
 ## Q28: rasterization rate maps
 
-Probe: `oracle_ratemap DEVICE`, 11-12 (m3-max-20796), the AMD alone: a map of a 256 x 128 screen
+Probe: `oracle_ratemap DEVICE`, 11-12 (job 20796), the AMD alone: a map of a 256 x 128 screen
 of one layer (horizontal samples 1, 0.25, 1, vertical 1, 0.5) and of two (a second layer of
 0.5, 1 and 0.25, 1, 0.75), their answers, their parameter data, a full-target triangle drawn
 through each, and the calls that may end the process, each in a child process.
@@ -1878,7 +1841,7 @@ screen, and the physical-to-screen map of a `Mutable` map not yet reset.
 
 ## Q29: function pointers
 
-Probe: `oracle_fnptr DEVICE`, 11-12 (m3-max-21084 the AMD, m3-max-21086 the Intel, with
+Probe: `oracle_fnptr DEVICE`, 11-12 (job 21084 the AMD, job 21086 the Intel, with
 `ORACLE_FNPTR_NO_RENDER`): three compute pipelines linking `fp_add1`, `fp_mul2` and `fp_neg` of
 one library, their handles, visible function tables of 0 to 4096 entries, dispatches calling
 through a table bound at a buffer index, a range, and an argument buffer, and a render
@@ -1900,7 +1863,7 @@ pipeline's handles and tables.
 | the same with `useResource:` | 20 12 24 14 28 30 | the same |
 | a render pipeline's handle | not measured (the AMD's compiler service failed the pipeline) | ends the process: Metal's base asserts "Driver needs to override this" |
 
-What our stack does (m3-max-21123, a macOS 26.7.2 guest on an Iris Xe, and m3-max-21327 on a
+What our stack does (job 21123, a macOS 26.7.2 guest on an Iris Xe, and job 21327 on a
 Radeon 780M): every compute answer above as the two Macs give it, but the tables'
 `allocatedSize` and `resourceOptions`, which are the host's table's (256 bytes and 8 an entry,
 past 16 KiB rounded up to a multiple of it: 256, 264, 280, 16384, 32768 and 49152 for the counts
@@ -1912,7 +1875,7 @@ times out: inside the envelope, as no Mac's correct use depends on it. A table a
 
 ## Q30: dynamic libraries
 
-Probe: `oracle_fnptr DEVICE`, 11-12 (m3-max-21413 the AMD, m3-max-21414 the Intel, with
+Probe: `oracle_fnptr DEVICE`, 11-12 (job 21413 the AMD, job 21414 the Intel, with
 `ORACLE_FNPTR_NO_RENDER`): a dynamic library (`metal -dynamiclib`, install name
 `@executable_path/liboracle_fnptr_dyn.metallib`, exporting `fpd_triple`) made of its library and
 read from its file; a kernel linked against it (`-l`) whose library is read from its file, or made
@@ -1953,16 +1916,16 @@ of a library not of type dynamic and of a URL or its file, are the AMD's above.
 
 ## Q31: residency sets
 
-Probe: `oracle_residency DEVICE`, 11-12, the M3 Max alone (m3-max-21721, m3-max-21768 with the
-internal use, and m3-max-21882 with when a queue lets a removed set go; m3-max-21701 stopped at the
+Probe: `oracle_residency DEVICE`, 11-12, the M3 Max alone (jobs 21721, 21768 with the
+internal use, and job 21882 with when a queue lets a removed set go; job 21701 stopped at the
 huge capacity): sets of a default descriptor, of one with
 a label and an initial capacity of 16, and of one of 1,048,576; a 4 KiB Shared buffer, a 64 x 64
 texture, a 1 MiB heap, a buffer of the heap and a view of the texture added, removed and committed
 in turn; the sizes of more shapes; residency requests; what holds what; the residency calls of a
 queue, a command buffer and its encoders; a `CAMetalLayer`'s set, with the members a set is sent by
 caller; and the bad inputs, each case in a child process. The x86 Macs make no set:
-`newResidencySetWithDescriptor:error:` answers nil and sets the error out to nil (m3-max-21028 and
-m3-max-21029, the AMD and the Intel, macOS 26.7.1).
+`newResidencySetWithDescriptor:error:` answers nil and sets the error out to nil (jobs 21028 and
+21029, the AMD and the Intel, macOS 26.7.1).
 
 | asked | M3 |
 |---|---|
@@ -2007,18 +1970,18 @@ member, as no Metal protocol gives a blit encoder one. A layer's `residencySet` 
 arm64 guest, as its device answers `supportsFamily:` of Apple6 NO: the device's family answers
 decide it, not the set. The x86 device answers nil, as before.
 The guest run, `oracle_residency` in the arm64 macOS 27.0.1 guest on the M3 Max under HVF
-(m3-max-21942 at b15191aed, 11-12), answers what the M3 answered, case by case: every
+(job 21942 at b15191aed, 11-12), answers what the M3 answered, case by case: every
 count, `containsAllocation:` and hold, every queue and command buffer run, and every death. It
 differs only where the paragraph above says it does, and in what only diagnostics show: the
 classes are ours; `retainCount` counts other holds (the set's count of the memory it lies in
 holds a plain buffer once more, and the queue holds a set once, however often it was added); and
 a nil allocation ends the process with SIGABRT and a log line, not SIGSEGV. A first run
-(m3-max-21874) showed a commit keeping the allocations it dropped alive until the caller's pool
+(21874) showed a commit keeping the allocations it dropped alive until the caller's pool
 drained, as it listed them in an autoreleased array; the set now lets them go at the commit.
 
 ## Q32: compute pipelines' threadgroup fields
 
-Probe: `oracle_threads DEVICE`, 11-12 (m3-max-22216 on the AMD, 22217 on the Intel, 22214 on the
+Probe: `oracle_threads DEVICE`, 11-12 (job 22216 on the AMD, 22217 on the Intel, 22214 on the
 M3; the same with `MTL_DEBUG_LAYER=1` answers the same), each step a first compile of a salted
 kernel in a child process: `plain`, `max64` of `[[max_total_threads_per_threadgroup(64)]]` and
 `max256`, made of required sizes (`requiredThreadsPerThreadgroup`) and descriptor maxima
@@ -2048,9 +2011,9 @@ size answers its threads as its maximum, and the arm64 guest's pipelines answer
 
 ## Q33: function constants that put two arguments at one location
 
-Probe: `oracle_overlap DEVICE`, 11-13 (m3-max-25546 on the AMD, 25547 on the Intel, 25548 on the
+Probe: `oracle_overlap DEVICE`, 11-13 (job 25546 on the AMD, 25547 on the Intel, 25548 on the
 M3), then 11-14 with eight more functions (k_halfpred, k_halfidx, k_fidx, k_sidx, k_vft, k_ift,
-k_pas and k_ias; m3-max-28663 on the AMD, 28662 on the Intel, 28659 on the M3). It covers 22
+k_pas and k_ias; job 28663 on the AMD, 28662 on the Intel, 28659 on the M3). It covers 22
 functions of `oracle_overlap.metal`: kernels, a vertex function and a fragment function. Each
 has arguments of one argument table that may take overlapping locations, each present under
 function constants. Every value of the two bools that gate them was tried, by
@@ -2143,15 +2106,15 @@ x86 Macs'. This section measures the M3 where the bundle had taken the x86 Macs'
 Probes, 11-13, on the M3 Max under macOS 27.0.1 (26A434), each case in a child process of its
 own, with `MTL_DEBUG_LAYER`, `METAL_DEVICE_WRAPPER_TYPE`, `MTL_SHADER_VALIDATION` and
 `METAL_ERROR_MODE` unset (each probe prints them): `oracle_surftex Apple`, 297 cases with its
-fourth and fifth rounds (m3-max-26136, 26149 and 26152); `oracle_bundle Apple` view.*,
+fourth and fifth rounds (jobs 26136, 26149 and 26152); `oracle_bundle Apple` view.*,
 buftex.*, linear.*, linalign, heapbuffers, heap.shared, bit17 to bit19, tiled.responds,
-iosurf.buffer and devtex.* (m3-max-26136 and 26149), and argbuf.ds.* (m3-max-26237 and 26239);
-`oracle_mesh Apple icb` (m3-max-26237); and `oracle_spi_members` (m3-max-26149). Then
+iosurf.buffer and devtex.* (jobs 26136 and 26149), and argbuf.ds.* (jobs 26237 and 26239);
+`oracle_mesh Apple icb` (job 26237); and `oracle_spi_members` (job 26149). Then
 `oracle_bundle Apple` ds.queries, ds.resourceIndex, ds.uniqueIdentifier, tiled.bytes, tiled.buffer,
 functypes.dyn, libforms3, texmem and texaddr, `oracle_icb Apple spi`, `oracle_fnptr Apple`,
-`tools/pipeline_reflection_check Apple` and `tools/reflection_check` (m3-max-26347),
-`oracle_bundle Apple ds.grid` with `pipeline_reflection_check Apple` again (m3-max-26373), and
-`oracle_profile 10 10002` (m3-max-26482).
+`tools/pipeline_reflection_check Apple` and `tools/reflection_check` (job 26347),
+`oracle_bundle Apple ds.grid` with `pipeline_reflection_check Apple` again (job 26373), and
+`oracle_profile 10 10002` (job 26482).
 Every answer is measured with no validation layer, as a guest's app meets it: every process end
 below is the release Metal's, not the validation layer's.
 
@@ -2164,7 +2127,7 @@ below is the release Metal's, not the validation layer's.
 | a view in a format of another class, of levels or slices past the texture's, of a type of another family, or a cube of slices not a multiple of six (`view.class`, `.levels`, `.slices`, `.type`, `.slicecount`) | ends the process | ends the process, in the x86 Macs' words | unchanged |
 | `newHeapWithDescriptor:`, Shared, 4 MiB | ends the process ("Shared storage mode disallowed") | made (`AGXG15XFamilyHeap`); Shared buffers of 1 to 65537 bytes in it, each with contents; a Shared BGRA8Unorm texture in it | the M3's: a heap over a block of the Shared pool where the device has one, else of the device region (`heapForDeviceWithDescriptor:`) |
 | `minimumLinearTextureAlignmentForPixelFormat:`, every raw value from 0 to 799 and 1000, 1023, 4096 and 65535 | 64 values answered; ends at the rest | 175 values answered, 16 each: those the x86 Macs answer, those they lack but Invalid, D24S8 and X24S8 (B5G6R5, A1BGR5, ABGR4, sRGB R8 and RG8, Unspecialized, the two-plane and XR10 formats), and 26, 44, 66, 116, 501, 504, 521, 524, 546 to 548, 560, 562 to 613 and 615 to 629; ends as at a compressed format at 130 to 135, 140 to 143, 150 to 153, 160 to 167, 170, 172, 174, 176, 178 to 183, 185 to 200, 203 to 218, 221 to 236, 240 and 241; as at a depth or stencil one at 250, 252, 253, 260, 261, 651 and 652; as Invalid at every other | the M3's (`rgfxLinearAlignmentAnswer`); the alignment answered stays the host GPU's |
-| a texture buffer, a 2D texture by the public form or the linear SPI, or a linear 2D array, over a buffer, whose texels end past the buffer's length (`oracle_pastlen Apple limits`, m3-max-32081, 32093 and 32098, 11-15) | made at every end bisected, up to 16 MiB from the buffer's start (Q11) | nil past the buffer's `resourceSize` from its start: 128 KiB for a buffer under 16 KiB, a heap's size for a heap's buffer, the 16 KiB pages a no-copy buffer's bytes meet, and the length rounded up to 16 KiB for the rest (Q11) | the M3's (`rgfxAppleAllocation`, `rgfxPastAllocation:`) |
+| a texture buffer, a 2D texture by the public form or the linear SPI, or a linear 2D array, over a buffer, whose texels end past the buffer's length (`oracle_pastlen Apple limits`, jobs 32081, 32093 and 32098, 11-15) | made at every end bisected, up to 16 MiB from the buffer's start (Q11) | nil past the buffer's `resourceSize` from its start: 128 KiB for a buffer under 16 KiB, a heap's size for a heap's buffer, the 16 KiB pages a no-copy buffer's bytes meet, and the length rounded up to 16 KiB for the rest (Q11) | the M3's (`rgfxAppleAllocation`, `rgfxPastAllocation:`) |
 | a depth or stencil texture (Depth16Unorm, Depth32Float, Stencil8, Depth32Float_Stencil8, X32_Stencil8) in Shared storage over a Shared buffer, by `newTextureWithDescriptor:offset:bytesPerRow:`, and Depth32Float by the linear SPI | ends the process at the descriptor's validation (the storage) | ends the process after the validation, which takes it: `_mtlValidateStrideTextureParameters`, "Linear texture: cannot create compressed, depth, or stencil textures, pixelFormat (...) disallowed" | the M3's (`rgfxEndAtLinearDepthStencil`) |
 | a depth/stencil state's `gpuResourceID`; an argument encoder's `setDepthStencilState:atIndex:` of a state or nil, at a depth/stencil descriptor's index, beside a texture and a pointer, on an encoder of one texture, and on one of a function's argument buffer (`argbuf.ds.*`) | raise an unrecognized selector, though each answers that it responds | `gpuResourceID` 0 for every state; the encoders write nothing and raise nothing | the M3's (`RgfxDepthStencilState`, `RgfxArgumentEncoder`) |
 | a depth/stencil state's `resourceIndex` and `uniqueIdentifier` (SPI; `ds.resourceIndex`, `ds.uniqueIdentifier`) | answer that they respond, and raise an unrecognized selector | the same | unchanged |
@@ -2178,14 +2141,14 @@ below is the release Metal's, not the validation layer's.
 | `newDynamicLibrary:` of an executable library, `newDynamicLibraryWithURL:` of its file or of a missing file; `serializeToURL:` into a missing directory | MTLBinaryArchiveDomain 5 (Q30); NSCocoaErrorDomain 260; MTLDynamicLibraryDomain 1, "Invalid URL" | the same, in the same words | unchanged |
 | a function of a dynamic library's exported function (`functypes.dyn`) | ends the process at `validateMTLFunctionType`'s assertion | the same | unchanged |
 | a texture's SPI `virtualAddress` and `gpuAddress`, of each storage mode and shape, in heaps, over buffers, views and over a surface (`texaddr`, `texmem`) | a Shared or Managed texture's CPU address of its memory, in its GPU's layout; NULL for a Private one and one over a surface; a heap's offset in a Placement heap | the same pattern, in the M3's twiddled and compressed layouts | unchanged: as on an x86 guest, a Shared texture answers NULL (`RgfxTexture`) |
-| `featureProfile` (SPI), which Metal reads at device creation; what Metal's base device (`_MTLDevice`) answers under it (`oracle_profile 10 10002`, a subclass of the base that answers the profile alone, m3-max-26482) | 10002 | 10; under 10 the base answers 143 of its getters otherwise than under 10002, 20 of which the device answers itself (families, feature sets, function pointers, image blocks, tile shaders, programmable blending, raster order groups, barycentrics, the linear texture alignment), and 123 it leaves to the base: among them `supportsMemorylessRenderTargets`, `supportsSparseTextures`, `supportsSparseHeaps` and `sparseTexturesSupport` (3), the `supportsMTL4*` queues, encoders, compiler and counters, `supportsMeshShadersInICB`, `supportsBufferWithIOSurface`, `supportsTensors`, `supportsMachineLearningCommandEncoders`, `supportsLossyCompression`, `supportsRasterOrderGroupsColorAttachment`, `supportsVariableRateRasterization`, `supportsPVRTC` and the ASTC and YCbCr format queries, YES under 10 and NO under 10002; `maxTileBuffers`, `maxTileTextures`, `maxTileSamplers`, `maxTileInlineDataSize` and `minTilePixels` (31, 128, 16, 4096 and 256, against 0), `maxInterpolants` (124 against 32), `maxIndirectBuffers` and `maxIndirectTextures` (96 against 64 and 128), `maxFramebufferStorageBits` (512 against 1024) and `minConstantBufferAlignmentBytes` (4 against 32); the base's feature queries (`_MTLDeviceFeatureQueries`) follow the same split | unchanged, 10002: under 10 the base would answer that the device has an Apple GPU's memoryless targets, tile memory, sparse textures, Metal 4 queues and mesh commands in indirect command buffers, which the host's GPU does not; the move waits for the device to answer those members itself. The tiled texture SPI stays as it is with it: the M3's device's `newTiledTextureWithBytesNoCopy:` in both forms raises an unrecognized selector of its buffer's `newTiledTextureWithDescriptor:offset:bytesPerRow:`, which its buffers do not answer, in every storage mode and at 1 and 6 levels (`tiled.bytes`, `tiled.buffer`), while under 10002 WindowServer asks for those textures (Q11) |
+| `featureProfile` (SPI), which Metal reads at device creation; what Metal's base device (`_MTLDevice`) answers under it (`oracle_profile 10 10002`, a subclass of the base that answers the profile alone, job 26482) | 10002 | 10; under 10 the base answers 143 of its getters otherwise than under 10002, 20 of which the device answers itself (families, feature sets, function pointers, image blocks, tile shaders, programmable blending, raster order groups, barycentrics, the linear texture alignment), and 123 it leaves to the base: among them `supportsMemorylessRenderTargets`, `supportsSparseTextures`, `supportsSparseHeaps` and `sparseTexturesSupport` (3), the `supportsMTL4*` queues, encoders, compiler and counters, `supportsMeshShadersInICB`, `supportsBufferWithIOSurface`, `supportsTensors`, `supportsMachineLearningCommandEncoders`, `supportsLossyCompression`, `supportsRasterOrderGroupsColorAttachment`, `supportsVariableRateRasterization`, `supportsPVRTC` and the ASTC and YCbCr format queries, YES under 10 and NO under 10002; `maxTileBuffers`, `maxTileTextures`, `maxTileSamplers`, `maxTileInlineDataSize` and `minTilePixels` (31, 128, 16, 4096 and 256, against 0), `maxInterpolants` (124 against 32), `maxIndirectBuffers` and `maxIndirectTextures` (96 against 64 and 128), `maxFramebufferStorageBits` (512 against 1024) and `minConstantBufferAlignmentBytes` (4 against 32); the base's feature queries (`_MTLDeviceFeatureQueries`) follow the same split | unchanged, 10002: under 10 the base would answer that the device has an Apple GPU's memoryless targets, tile memory, sparse textures, Metal 4 queues and mesh commands in indirect command buffers, which the host's GPU does not; the move waits for the device to answer those members itself. The tiled texture SPI stays as it is with it: the M3's device's `newTiledTextureWithBytesNoCopy:` in both forms raises an unrecognized selector of its buffer's `newTiledTextureWithDescriptor:offset:bytesPerRow:`, which its buffers do not answer, in every storage mode and at 1 and 6 levels (`tiled.bytes`, `tiled.buffer`), while under 10002 WindowServer asks for those textures (Q11) |
 | an indirect render or compute command's read-back SPI (`oracle_icb Apple spi`) | what each command holds | the same; a fresh command's draw arguments are 0x20000000 | unchanged: the device keeps commands where these cannot read them, on either guest (`RgfxIndirectCommandBuffer`) |
 | an indirect command buffer of the mesh command types, and a mesh draw through it (`oracle_mesh Apple icb`) | no mesh pipeline supports indirect command buffers (Q22) | made, 2 commands, `allocatedSize` 16384; both mesh draws through it draw | unchanged: mesh pipelines that support indirect command buffers are a feature the device lacks |
 | a buffer by length (each storage mode) or by bytes (Shared, Managed), or the device's texture, of options holding bit 18 | nil | nil | unchanged (`RgfxMakesNoResourceOf`) |
 | the same of options holding bit 17 or 19 | made | bit 17: buffers made, then a Shared texture of the same process ends it in `IOGPUMetalSuballocatorAllocate` ("Different MTLResourceOptions used for the same heap index, this is not supported"); bit 19: buffers nil, the texture ends it the same | unchanged; not measured one call a process |
 | `newBufferWithIOSurface:` (SPI) over 64 x 64 and 100 x 7 BGRA surfaces and a 420v one | nil | a buffer (`AGXG15XFamilyBuffer`) of the surface's allocation size, options 0x200, contents NULL, `iosurface` the surface, a GPU write through it reaching the surface's pages | unchanged: nil; a buffer over a surface is a feature the device lacks |
 | a buffer's tiled texture SPI, `newTiledTextureWithDescriptor:offset:bytesPerRow:` | answered | not answered by the M3's buffers in any storage mode (the linear SPI is); the device answers `newTiledTextureWithBytesNoCopy:` in both forms | unchanged: the bundle's buffers answer it |
-| the members `tests/protocol_members.txt` gives the x86 Macs' verdicts for (`%spi-both`, `%spi-neither`, `%spi-differ`), by `respondsToSelector:` | the bundle answers each as they do | of the 67 the probe asks, the M3's objects answer 50 (44 selectors) the bundle's do not: 49 of the `%spi-neither` ones (a buffer's backing SPI such as `detachBacking` and `parentGPUAddress`, a command buffer's resource groups and `encodeSignalEventScheduled:value:` (which an arm64 guest's buffers answer since 11-14, Q45), a compute encoder's virtual substreams, a render encoder's resolve textures and tile dispatches, a texture's `compressionMetadata` and `generateMipmapLevel:slice:`), and `copyFromTexture:...options:`, a `%spi-differ` one | unchanged: SPI members, not rules |
+| the members `tests/protocol_members.txt` gives the x86 Macs' verdicts for (`%spi-both`, `%spi-neither`, `%spi-differ`), by `respondsToSelector:` | the bundle answers each as they do | of the 67 the probe asks, the M3's objects answer 50 (44 selectors) the bundle's do not: 49 of the `%spi-neither` ones (a buffer's backing SPI such as `detachBacking` and `parentGPUAddress`, a command buffer's resource groups and `encodeSignalEventScheduled:value:` (which an arm64 guest's buffers answer since 11-14, Q45), a compute encoder's virtual substreams, a render encoder's resolve textures and tile dispatches, a texture's `compressionMetadata`, `canGenerateMipmapLevels` (which an arm64 guest's textures answer NO since 12-22) and `generateMipmapLevel:slice:`), and `copyFromTexture:...options:`, a `%spi-differ` one | unchanged: SPI members, not rules |
 
 The M3 answers the rest of what this section asked as the x86 Macs do (the surface cases of Q20
 it shares with them, the views' rules, a BC1 texture over a buffer's bytes answered nil, rows
@@ -2206,8 +2169,8 @@ the x86 Macs' tests they keep.
 
 ## Q35: what each kind of resource answers to `setPurgeableState:`
 
-Probe: `oracle_bundle DEVICE purgeable.kinds`, 11-13 (m3-max-26711 the AMD and m3-max-26712 the
-Intel under macOS 26.7.1, m3-max-26713 the M3 Max under macOS 27.0.1): each resource is told
+Probe: `oracle_bundle DEVICE purgeable.kinds`, 11-13 (job 26711 the AMD and job 26712 the
+Intel under macOS 26.7.1, job 26713 the M3 Max under macOS 27.0.1): each resource is told
 Volatile, KeepCurrent, Empty, KeepCurrent, NonVolatile and KeepCurrent in turn, and each answer
 is printed (2 NonVolatile, 3 Volatile, 4 Empty).
 
@@ -2226,7 +2189,7 @@ keep the state told (`RgfxResource`). The device purges nothing, whatever the st
 
 ## Q36: which usage bits a texture answers, and which end the process
 
-Probe: `oracle_surftex DEVICE`, its sixth and seventh rounds, 11-13 (m3-max-27149 and 27157 the
+Probe: `oracle_surftex DEVICE`, its sixth and seventh rounds, 11-13 (jobs 27149 and 27157 the
 M3 Max under macOS 27.0.1, 27152 and 27156 the AMD 5300M and 27151 and 27155 the Intel UHD 630
 under 26.7.1), each case in a child process of its own with `MTL_DEBUG_LAYER`,
 `METAL_DEVICE_WRAPPER_TYPE`, `MTL_SHADER_VALIDATION` and `METAL_ERROR_MODE` unset. The atomic bit
@@ -2256,8 +2219,8 @@ given, and the bundle ended the process at 0x80 alone. The shell tests'
 
 ## Q37: what one command buffer's encoders see of each other's writes through two textures over one plane
 
-Probe: `oracle_surftex DEVICE --alias N`, its aliasing cases, 11-13 (m3-max-27359 the M3 Max
-under macOS 27.0.1; m3-max-27356 the AMD 5300M and the Intel UHD 630 under 26.7.1), each case in
+Probe: `oracle_surftex DEVICE --alias N`, its aliasing cases, 11-13 (job 27359 the M3 Max
+under macOS 27.0.1; job 27356 the AMD 5300M and the Intel UHD 630 under 26.7.1), each case in
 a child process of its own with `MTL_DEBUG_LAYER` unset. An `'L008'` surface 64 x 64 in rows of
 128 bytes; `wide`, an `RG8Unorm` 64 x 64 texture over its plane 0, its rows the surface's whole
 128 bytes, and `narrow`, an `R8Unorm` 64 x 64 one, the plane's own texels. One command buffer's
@@ -2278,25 +2241,18 @@ another over it, on all three; the bytes past a plane's texels are the surface's
 and the GPU's own on the x86 Macs, which sync only the texels with the CPU. Neither answer is a
 promise of Metal's.
 
-What our stack does *(class 3 for the order; class 2 for the bytes past the texels)*: on a host
-whose device cache lays a plane out at the GPU's pitch, a texture past the plane's texels lies over
-the block's wide home, and each encoder that writes through either it or a texture over the cache is
-followed in its command buffer by a copy of its texel rows into the other side, before the next
-encoder (`decode::surface_cache`, "Wider than the plane"). The home over the block's view of its
-pages gives the M3's bytes past the texels; the stand-in, where the block has no view, gives the x86
-Macs'. Until 11-13 such a texture raised `RowPitch` where it was wider than the cache's pitch
-(`l008.fmt.rg8` on an arm64 macOS 27 guest, MoltenVK), and read the cache's own bytes past the plane
-where it fitted the pitch. On an arm64 macOS 27.0.1 guest on the M3 the eight cases now answer as
-the M3 does natively (before: the wide texture refused, so its writes never landed and the narrow
-texture's never reached it).
+What our stack does *(class 3 for the order; class 2 for the bytes past the texels)*: each shape of
+texture over a plane has an image of its own over the surface's device cache, and a write through
+one is copied, at the end of the encoder that made it, into the plane's other shapes, before the
+next encoder (`decode::surface_cache::shapes`, rule 1).
 
 ## Q38: writes into read-only memory
 
 Probe: `oracle_readonly.sh DEVICE` (`oracle_readonly`), 11-14, every shape in a process of its
-own, against a writable control (`plain`): the M3 Max under macOS 27.0.1 (26A434), m3-max-29292
-(2 runs a shape) and m3-max-29309 (4 runs of the shapes it asked again); the AMD 5300M and the
-Intel UHD 630 under macOS 26.7.1 (25G241), m3-max-29293 and m3-max-29294, then m3-max-29310 and
-m3-max-29311 (2 runs a shape each). Read-only memory is a no-copy buffer over the process's pages
+own, against a writable control (`plain`): the M3 Max under macOS 27.0.1 (26A434), jobs 29292
+(2 runs a shape) and 29309 (4 runs of the shapes it asked again); the AMD 5300M and the
+Intel UHD 630 under macOS 26.7.1 (25G241), jobs 29293 and 29294, then 29310 and
+29311 (2 runs a shape each). Read-only memory is a no-copy buffer over the process's pages
 or a heap made with `MTLResourceOptions` bit 24, Metal's private read-only option, which the
 guest's no-copy buffers over memory its process maps read-only carry (design.md, "No-copy
 buffers"), or a buffer over pages the process maps read-only (`ro-pages-`). Each shape's command
@@ -2341,10 +2297,10 @@ and ends the process over pages it maps read-only *(class 3)*.
 ## Q39: a command buffer failed two ways: a read-only store-out beside protection options
 
 Probe: `oracle_failways.sh DEVICE` (`oracle_failways`), 11-14, every shape in a process of its
-own, against a writable control (`plain`): the M3 Max under macOS 27.0.1 (26A434), m3-max-29535
-(2 runs a shape) and m3-max-29547 (4 runs); the AMD 5300M and the Intel UHD 630 under macOS
-26.7.1 (25G241), m3-max-29536 and m3-max-29537 (2 runs; a probe error lost the shapes of four
-encoders there) and m3-max-29549 and m3-max-29550 (4 runs). A command buffer of compute encoders
+own, against a writable control (`plain`): the M3 Max under macOS 27.0.1 (26A434), jobs 29535
+(2 runs a shape) and 29547 (4 runs); the AMD 5300M and the Intel UHD 630 under macOS
+26.7.1 (25G241), jobs 29536 and 29537 (2 runs; a probe error lost the shapes of four
+encoders there) and 29549 and 29550 (4 runs). A command buffer of compute encoders
 that each write a mark and a render pass that clears and stores a 4 x 4 RGBA8Unorm texture over a
 no-copy buffer made with bit 24 (Q38's store-out), each encoder followed by the signal of an
 event of its own, with `setProtectionOptions:` (the command buffer's SPI) of 2 or 0x10 set before
@@ -2365,10 +2321,10 @@ every Mac: what one does beside another failure is not measured.
 The next command buffer on the same queue, and one on a new queue, ran after every shape on all
 three Macs.
 
-What our stack does: the rt platform builds no protection options. A command buffer with options
-other than 0 runs as one without them, every encoder running and every signal firing, counted
-`rt-unbuilt-protection` (accuracy-ledger.md;
-`crates/reims-vgpu-vulkan/src/rt_platform/command.rs`, "Protection options"): where encoders
+What our stack does: the guest's bundle keeps a command buffer's options and logs the first that
+ask for protection (`guest/bundle/src/RgfxCommandObjects.mm`, `setProtectionOptions:`), and no op
+carries them to the host. A command buffer with options other than 0 runs as one without them,
+every encoder running and every signal firing: where encoders
 are made under options 2 or 0x10 it completes, which no Mac answers *(class 4)*; options set
 after every encoder complete it, as the x86 Macs answer under both and the M3 Max under 2
 *(class 2)*. A store-out into
@@ -2384,8 +2340,8 @@ answer code 16 and complete the latter. The platform fails no command buffer for
 ## Q40: what Metal stores through the 4:4:4 `_sRGB` two-plane formats
 
 Probe: `oracle_twinwrites.sh DEVICE` (`oracle_twinwrites`), 11-14, one process a format and a
-write: the M3 Max under macOS 27.0.1 (26A434), m3-max-29535; the AMD 5300M and the Intel UHD
-630 under macOS 26.7.1 (25G241), m3-max-29536 and m3-max-29537, which end the process at every
+write: the M3 Max under macOS 27.0.1 (26A434), job 29535; the AMD 5300M and the Intel UHD
+630 under macOS 26.7.1 (25G241), jobs 29536 and 29537, which end the process at every
 texture of the four formats, at its creation ("MTLTextureDescriptor has invalid pixelFormat
 (N)", as Q13 and Q20 found): the x86 Macs make none. An 8 x 2 texture of 503, 507 or their
 `_sRGB` twins 523 (YCBCR8_444_2P_sRGB) and 527 (YCBCR10_444_2P_sRGB) over plane 0 of a two-plane
@@ -2423,14 +2379,13 @@ to metal2vulkan)*. Through an argument buffer the runtime refuses a write of eve
 YCbCr texture, of 503, 507, 542 and 545, whose slot writes it stores, and of 500, whose slot
 writes it drops as Metal does, among them, ending the process at the dispatch *(class 4: the M3
 Max stores them as through a slot, below; metal2vulkan takes them on)*. Measured on an Iris
-Xe (ANV), m3-max-29517 and m3-max-29593, over
-textures made as the device makes them over a guest's surface plane
-(`gpu::ycbcr::plane_writes`). Only an arm64 guest reaches it: the x86 guests' bundle ends the
+Xe (ANV), jobs 29517 and 29593, over
+textures made as the device makes them over a guest's surface plane. Only an arm64 guest reaches it: the x86 guests' bundle ends the
 process at a texture of a two-plane format's creation, as the x86 Macs do (Q13; read from code,
 `guest/bundle/src/RgfxTexture.mm`'s descriptor check).
 
 **Through an argument buffer.** `oracle_twinwrites.sh Apple` with `FORMATS="500 503 507 523
-527" OPS="kernel argbuf"`, the M3 Max under macOS 27.0.1 (26A434), m3-max-29643: the kernel
+527" OPS="kernel argbuf"`, the M3 Max under macOS 27.0.1 (26A434), job 29643: the kernel
 writes the eight colours through an argument buffer that holds the texture
 (`MTLArgumentEncoder`), made resident with `useResource:usage:` of `MTLResourceUsageWrite`,
 beside the same kernel's write through a slot, one process each. 500 is an 8 x 2 texture over
@@ -2444,9 +2399,9 @@ the x86 Macs make none of these textures)*.
 ## Q41: a colour resolve into a texture over an IOSurface, in a pair the M3 leaves untouched
 
 Probe: `oracle_surfresolve.sh DEVICE` (`oracle_surfresolve`), 11-14, one process a case: the M3
-Max under macOS 27.0.1 (26A434), m3-max-29682, and m3-max-29690 for plane 1; the AMD 5300M and
-the Intel UHD 630 under macOS 26.7.1 (25G241), m3-max-29684 and m3-max-29683, and m3-max-29691
-and m3-max-29692 for plane 1. A 16 x 16 4-sample `BGRA8Unorm` or `BGRA8Unorm_sRGB` attachment
+Max under macOS 27.0.1 (26A434), jobs 29682, and 29690 for plane 1; the AMD 5300M and
+the Intel UHD 630 under macOS 26.7.1 (25G241), jobs 29684 and 29683, and 29691
+and 29692 for plane 1. A 16 x 16 4-sample `BGRA8Unorm` or `BGRA8Unorm_sRGB` attachment
 (Private, of its own) is cleared and stored, then loaded, drawn over every texel and stored by
 `MultisampleResolve` or `StoreAndMultisampleResolve` into a 16 x 16 texture of usage
 `ShaderRead` and `RenderTarget`, filled with 0xA5 bytes first, of `RGBA16Float`, `BGR10_XR`,
@@ -2469,22 +2424,19 @@ each GPU answers as for a texture of its own: what decides the resolve is the fo
 the texture's memory *(class 2: the M3 Max leaves the texture untouched where the x86 Macs write
 it)*.
 
-What our stack does: a resolve into a texture of another format that the M3 Max leaves untouched
-is dropped (`gpu::encode_render`'s `untouched_resolves`): the pass is made without it, its
-samples kept as the M3 Max keeps them, and the texture keeps its texels, the M3 Max's answer,
-which costs nothing, as the runtime resolves into no other format. A texture the guest makes
-over a surface's plane, which the device makes over the buffer that stands for the surface
-(`new_texture_over_surface_plane`), Private over a device cache whatever the guest asked, is
-dropped into alike, over a surface without planes or a plane of one with planes, in any storage
-mode, and so is one over read-only memory, whose pass completes with the memory unchanged as the
-M3 Max completes it (Q38). Until 11-14 such a pass ended the process at its making, as a
-resolve into a texture over a buffer, a shape not measured.
+What our stack does: the runtime refuses a pass that resolves into a texture of another format
+than its attachment's (metal2vulkan-runtime's `Gap::RenderPass`, `Resolve`), and the host skips
+the whole pass, its clear and its draws ([accuracy-ledger.md](../accuracy-ledger.md), "skipped
+whole"; read from code). The attachment and the resolve texture both keep what they held. The M3
+Max draws the pass and leaves the resolve texture alone, and the x86 Macs draw it and write the
+resolve texture, so ours differs from both *(class 4: metal2vulkan's to build)*. No log kept of a
+guest holds such a refusal.
 
 ## Q42: the device's compiler target, and Metal's archive readers
 
 Probe: `oracle_archtype DEVICE FILE...`, 11-14: the AMD 5300M and the Intel UHD 630 under macOS
-26.7.1 (25G241), m3-max-30048 and m3-max-30049, and the M3 Max under macOS 27.0.1 (26A434),
-m3-max-30050. The files: a `.metallib` of AIR (`oracle.metallib`), a dynamic library of AIR
+26.7.1 (25G241), jobs 30048 and 30049, and the M3 Max under macOS 27.0.1 (26A434),
+job 30050. The files: a `.metallib` of AIR (`oracle.metallib`), a dynamic library of AIR
 (`oracle_bundle_dyn.metallib`), and a binary archive and a dynamic library the device serializes
 itself.
 
@@ -2527,8 +2479,8 @@ slice of it, and the device's own archives are of its own format.
 ## Q43: a command a kernel encodes naming a released state
 
 Probe: `oracle_icb DEVICE freedstate`, 11-14, 2 runs on each Mac: the M3 Max under macOS 27.0.1
-(26A434), m3-max-30466; the AMD 5300M and the Intel UHD 630 under macOS 26.7.1 (25G241),
-m3-max-30464 and m3-max-30465. A kernel writes compute command 0 of an indirect command buffer
+(26A434), job 30466; the AMD 5300M and the Intel UHD 630 under macOS 26.7.1 (25G241),
+jobs 30464 and 30465. A kernel writes compute command 0 of an indirect command buffer
 from an argument buffer holding the ID of an `icb_add` state x of indirect command buffer support,
 which the program released (its last reference dropped in an autorelease pool), and the command is
 executed. `out` reads 5 where `icb_add` ran, 6 where an `icb_mul` state y ran, and 2 where nothing
@@ -2563,7 +2515,7 @@ ID's last four holders. Until 11-14 the process ended there.
 ## Q44: an indirect command buffer made with `MTLResourceOptions` bit 24
 
 Probe: `oracle_readonly.sh DEVICE` with `SHAPES="icb-cpu icb-gpu icb-gpu-over-cpu"`, 11-14, 2 runs
-a shape and backing, beside Q43's jobs (m3-max-30466, m3-max-30464, m3-max-30465). An indirect
+a shape and backing, beside Q43's jobs (30466, 30464, 30465). An indirect
 command buffer of one compute command, made with bit 24 or without it (the control), Shared where
 the CPU encodes and Private where a kernel alone does; its command a dispatch that adds 5 to a word
 of 16, the CPU's (`icb-cpu`), a kernel's (`icb-gpu`), or a kernel's over the CPU's add of 1
@@ -2587,7 +2539,7 @@ writes is the runtime's to build, for an arm64 guest's frameworks.
 
 Probe: `oracle_cmdbuf Apple schedsig` and its child cases `schedsig_open`, `schedsig_late`,
 `schedsig_nil`, `schedsig_nil_unretained`, `schedsig_plain` and `schedsig_plain_unretained`, 11-14,
-on the M3 Max under macOS 27.0.1 (26A434): m3-max-30621 and m3-max-30629. The x86 Macs' buffers
+on the M3 Max under macOS 27.0.1 (26A434): jobs 30621 and 30629. The x86 Macs' buffers
 do not answer the member (`%spi-neither`, Q34), so it is the M3's alone. Its command buffer
 (`AGXG15XFamilyCommandBuffer`) answers it from `IOGPUMetalCommandBuffer`, retaining its
 references or not. Times are ms from the commit, medians of 5 runs; a kernel ran 92 ms.
@@ -2646,8 +2598,8 @@ an encoder open (Q53) are the M3's. The tests are
 ## Q46: an argument encoder's reflection, and a function array's names
 
 Probes, 11-14: `oracle_bundle DEVICE` argbuf.reflection, argbuf.binding, argbuf.binding.lib,
-libforms3 and libforms.order, on the M3 Max under macOS 27.0.1 (m3-max-31079) and on the AMD
-Radeon Pro 5300M and the Intel UHD Graphics 630 under macOS 26.7.1 (m3-max-31082 and 31083), as
+libforms3 and libforms.order, on the M3 Max under macOS 27.0.1 (job 31079) and on the AMD
+Radeon Pro 5300M and the Intel UHD Graphics 630 under macOS 26.7.1 (jobs 31082 and 31083), as
 on 11-05 for argbuf.* (the x86 Macs) and 11-13 for libforms3 (the M3).
 
 **An argument encoder's reflection.** `newArgumentEncoderWithBufferIndex:reflection:` of a
@@ -2664,7 +2616,7 @@ stitched forms, libforms3) answers `functionNames` in an order of its own, which
 the functions were given without reversing it, alike on AMD, Intel and the M3 *(class 3)*:
 libforms.order's 6 orders of div_kernel, div_visible and div_stitchable and 4 orders of five
 (adding div_vertex and div_fragment), and a probe's 60 orders of two, three and four of
-div_visible, div_stitchable, div_vertex and div_fragment (m3-max-31122 on the M3, 31123 and 31124
+div_visible, div_stitchable, div_vertex and div_fragment (job 31122 on the M3, 31123 and 31124
 on AMD and Intel, the same 60 answers). Given div_visible first, the three answer div_kernel,
 div_stitchable, div_visible whatever follows; given div_stitchable first, div_kernel, div_visible,
 div_stitchable; given div_kernel first, div_stitchable, div_visible, div_kernel. The given order
@@ -2672,15 +2624,15 @@ reversed is the answer for 3 of libforms.order's 6 orders of three and 2 of its 
 28 of the probe's 60: all 12 of two, 12 of the 24 of three and 4 of the 24 of four. No container
 of the names gives it: `NSMutableDictionary` (with and without a capacity), `NSDictionary`,
 `NSMutableSet`, `NSMapTable` and `CFMutableDictionary`, filled in the given order or reversed and
-read by their keys, matched at best 10 of the 60 (m3-max-31104 and the probe above), and libc++'s
-`std::unordered_map` and `std::unordered_set` of the names 44 of 70 orders (m3-max-31128): it is
+read by their keys, matched at best 10 of the 60 (job 31104 and the probe above), and libc++'s
+`std::unordered_map` and `std::unordered_set` of the names 44 of 70 orders (job 31128): it is
 a hash structure of Metal's own. Ours (`RgfxLibrary.mm`, `functionNames`) answers the given order
 reversed *(class 2: Metal's for every array of two and for some longer ones)*.
 
 ## Q47: binary functions, and the device's compile of a visible function
 
 Probe: `oracle_binfn DEVICE`, 11-16, on the AMD Radeon Pro 5300M and the Intel UHD Graphics 630
-under macOS 26.7.1 (m3-max-37213 and 37214; the device's own handles and tables m3-max-37220 and
+under macOS 26.7.1 (jobs 37213 and 37214; the device's own handles and tables jobs 37220 and
 37221). It wraps the device class's three forms of `compileVisibleFunction:withDescriptor:`, so
 each call Metal makes of them is printed. macOS 12 and 13 guests' iconservicesagent and
 `com.apple.dock.extra` send the form with an error out at start-up, from Metal's own link of
@@ -2711,7 +2663,7 @@ device's table stays unsupported: a table of the wire belongs to a pipeline
 ## Q48: another process's read of an IOSurface behind the writing process's backlog
 
 Probe: `oracle_backlog DEVICE ARM 6 20`, 11-21, on the AMD Radeon Pro 5300M and the Intel UHD
-Graphics 630 under macOS 26.7.1 (25G241), off screen: m3-max-64081. It takes Q16's `xproc raw`
+Graphics 630 under macOS 26.7.1 (25G241), off screen: job 64081. It takes Q16's `xproc raw`
 from one long pass to a queue of work. Process A commits 8 busy compute buffers on one queue, each
 calibrated to about 20 ms of GPU time, then a ninth that writes 1000 + round into a 1024 x 1024
 R32Uint surface S: by `commitAndWaitUntilSubmitted` in arms 1 and 2, by a plain `commit` in arm 3.
@@ -2768,8 +2720,8 @@ is on the GPU and holds back no record (Q16, "A divergence the lane does not use
 
 Probes, 11-21, off screen:
 - `oracle_depth DEVICE 10 48` on the AMD Radeon Pro 5300M and the Intel UHD Graphics 630 under
-  macOS 26.7.1 (25G241), run twice on the 5300M and once on the 630 (m3-max-65538), and twice on
-  the M3 (m3-max-65551). It makes a queue and makes and commits busy compute buffers back to back
+  macOS 26.7.1 (25G241), run twice on the 5300M and once on the 630 (job 65538), and twice on
+  the M3 (job 65551). It makes a queue and makes and commits busy compute buffers back to back
   from one thread: 48 on a queue made with `newCommandQueueWithMaxCommandBufferCount:32`, by
   `commitAndWaitUntilSubmitted` and by `commit`, and 80 on a queue of `newCommandQueue`'s default
   count, each way. Each buffer's spin is calibrated to about 10 ms of GPU time, and a fifth arm
@@ -2777,7 +2729,7 @@ Probes, 11-21, off screen:
   completion, came within 2.1% of the buffers' GPU times added up, so the GPU ran them one after
   another, with the queue full. Counts are of buffers made and not completed when a creation
   starts.
-- `oracle_gldepth 5 120` and `oracle_gldepth 10 80` on the M3 (m3-max-65545). It hooks the Metal
+- `oracle_gldepth 5 120` and `oracle_gldepth 10 80` on the M3 (job 65545). It hooks the Metal
   device's queue creators, and each queue's command-buffer creators, before it makes a CGL context.
   Then it draws into an FBO, calibrated to about 5 or 10 ms of the GPU's wall time a flush:
   - one draw a `glFlush`;
@@ -2834,7 +2786,7 @@ What our stack does:
   36-buffer scheduling limit: no x86 GPU has it, and the GL renderer's 32 stays under it.
 - **The guest's GL renderer.** The x86-64 guest's GL is the same renderer, and a guest's GL
   thread blocks in its command-buffer getters, in the bundle's slot take. Lane glblock's walk of
-  the GPU benchmark scene on the Iris Xe (m3-max-63902) measured the renderer's queue at 32
+  the GPU benchmark scene on the Iris Xe (job 63902) measured the renderer's queue at 32
   uncompleted, at most, for a third of the scene. That is the M3's depth, about 3.8 frames at that
   scene's 8.4 buffers a frame.
 - **What a Mac's own GL drivers show.** The x86 Macs' own GL drivers do not run over Metal. The
@@ -2844,9 +2796,9 @@ What our stack does:
 ## Q50: a background service's queue priority marks, and another process's short buffer
 
 Probe: `oracle_prio DEVICE ARM 8 60 20`, 11-22, on the Intel UHD Graphics 630 and the AMD Radeon
-Pro 5300M under macOS 26.7.1 (25G241), off screen: on the 630 arms 1, 2, 3 and 1 in m3-max-68129
-and arms 1, 4 and 1 in m3-max-68139, on the 5300M arms 1, 2, 3, 4 and 1 in m3-max-68137 (built
-in m3-max-68121 and m3-max-68136). It asks what an Intel Mac's queues do with the priority marks a
+Pro 5300M under macOS 26.7.1 (25G241), off screen: on the 630 arms 1, 2, 3 and 1 in job 68129
+and arms 1, 4 and 1 in job 68139, on the 5300M arms 1, 2, 3, 4 and 1 in job 68137 (built
+in jobs 68121 and 68136). It asks what an Intel Mac's queues do with the priority marks a
 guest's processes set. The guest bundle's log of the setters (lane priolog's set, in a walk on the
 Iris Xe) shows the guest's background media-analysis service marking each of its five heavy queues
 `setBackgroundGPUPriority: 2` and then `setGPUPriority: 2`, and WindowServer marking two of its
@@ -2863,7 +2815,7 @@ L3 are committed and waiting when B commits. The arms:
 A run of an arm is 8 rounds. Times are ms from B's commit, on one clock for both processes. The
 buffers' `GPUStartTime` and `GPUEndTime` are on it: each run's calibration buffer started 0.20 to
 0.56 ms after its commit, and its completed handler ran 0.09 to 0.16 ms after its GPU end.
-m3-max-68129 ran the probe before its arm 4 and its 500 ms warm-up were added. That job's first run
+job 68129 ran the probe before its arm 4 and its 500 ms warm-up were added. That job's first run
 calibrated short, and its buffers ran 46.7 ms. In every other run, L1 to L3 ran 59.84 to 60.27 ms.
 
 What a queue answers, the same on both GPUs and on the M3 *(class 3)*:
@@ -2880,7 +2832,7 @@ What a queue answers, the same on both GPUs and on the M3 *(class 3)*:
   - The offset forms set the same values (`setGPUPriority: 2 offset: 1` reads 2), and no getter
     reads an offset back.
 - The M3 Max under macOS 27.0.1 (26A434) answers the same, every setter returning 1 and every
-  readback above (m3-max-68256: the probe built for arm64 and stopped after these lines by a flag
+  readback above (job 68256: the probe built for arm64 and stopped after these lines by a flag
   not committed). Its queue is `AGXG15XFamilyCommandQueue`, an `IOGPUMetalCommandQueue`, with the
   setters as `B24@0:8Q16` and `B28@0:8Q16S24`.
 - So the service's marks change one value: its queues' GPU priority, from 1 to 2. WindowServer's
@@ -2935,9 +2887,9 @@ What our stack does:
 
 ## Q51: a write through one no-copy buffer and a read through another over the same pages
 
-Probe: `oracle_aliasbuf DEVICE 16`, 12-02: the AMD Radeon Pro 5300M (m3-max-80200) and the Intel
-UHD Graphics 630 (m3-max-80202) under macOS 26.7.1 (25G241), the M3 Max under macOS 27.0.1
-(26A434, m3-max-80204). It asks whether Metal orders a GPU write through one resource before a
+Probe: `oracle_aliasbuf DEVICE 16`, 12-02: the AMD Radeon Pro 5300M (job 80200) and the Intel
+UHD Graphics 630 (job 80202) under macOS 26.7.1 (25G241), the M3 Max under macOS 27.0.1
+(26A434, job 80204). It asks whether Metal orders a GPU write through one resource before a
 read through another resource over the same memory, as the host's runtime holds two imports of
 the same guest pages for two pages blocks that overlap (`decode::surface_pages`, "Pages blocks"),
 which its hazard tracking does not tie together. Two Shared buffers, A and B, made by
@@ -2968,8 +2920,8 @@ after it, as on the M3 (`decode::surface_pages`, "Pages blocks").
 ## Q52: where the bundle answered nil or refused and Metal may end the process
 
 Probe: `oracle_aborts DEVICE`, 12-02, every case in a child process of its own, Metal's validation
-layer unset as apps run: the AMD 5300M and the Intel 630 under macOS 26.7.1 (m3-max-80283/80284,
-80292/80293, 80305/80306) and the M3 Max under macOS 27.0.1 (m3-max-80282, 80291, 80304). "Ends"
+layer unset as apps run: the AMD 5300M and the Intel 630 under macOS 26.7.1 (job 80283/80284,
+80292/80293, 80305/80306) and the M3 Max under macOS 27.0.1 (jobs 80282, 80291, 80304). "Ends"
 means a failed assertion of Metal's, SIGABRT, with the words given. Each case's control (one
 level, rows of the texels' bytes, a function made with constant values, minLOD 0, a view of one
 slice) is made on all three, but where a row says otherwise.
@@ -3012,8 +2964,8 @@ detail, and the host's runtime makes no view with one.
 
 Probe: `oracle_cmdbuf DEVICE`, 12-02, its `evsig_open_*`, `evwait_open_*`, `schedsig_open` and
 `open_*` cases, each in a child process of its own, Metal's validation layer unset as apps run:
-the M3 Max under macOS 27.0.1 (m3-max-80519, 80630, 80653) and the AMD 5300M and the Intel 630
-under macOS 26.7.1 (m3-max-80607, 80632, 80651, each one job holding both GPUs). An encoder is
+the M3 Max under macOS 27.0.1 (jobs 80519, 80630, 80653) and the AMD 5300M and the Intel 630
+under macOS 26.7.1 (jobs 80607, 80632, 80651, each one job holding both GPUs). An encoder is
 "open" from its making to its `endEncoding`. "Ends" means a failed assertion of Metal's, SIGABRT,
 with the words given.
 
@@ -3050,8 +3002,8 @@ calls each Mac lets through with an encoder open are carried as before.
 Probe: `oracle_failways DEVICE plain SHAPE OPTIONS`, whose report gives each command buffer's
 `GPUStartTime` and `GPUEndTime` as raw doubles, 12-10, the shapes `prot` (options 2 and 0x10),
 `late` with 0x10 and `late` with 2, two runs each, each in a process of its own: the M3 Max under
-macOS 27.0.1 (m3-max-97117) and the AMD 5300M and the Intel 630 under macOS 26.7.1
-(m3-max-97118, one job holding both GPUs). The backing is `plain`, so no store faults; nothing
+macOS 27.0.1 (job 97117) and the AMD 5300M and the Intel 630 under macOS 26.7.1
+(job 97118, one job holding both GPUs). The backing is `plain`, so no store faults; nothing
 hangs. Each process's next two buffers, on the same queue and on a new one, complete: the
 controls. Spans are `GPUEndTime` less `GPUStartTime`, in ms.
 
@@ -3093,6 +3045,52 @@ answers a completed buffer's (`rgfxNoteGPUTimes:`). Which of a buffer's other wo
 ends with `InvalidResource` is not emulated: the Vulkan platform's runtime records nothing for
 the refused command and runs every other command of the buffer, its event signals included, as
 it runs a buffer that completes (metal2vulkan's `docs/API.md`, its accepted differences).
+
+## Q55: a wait for a shared event whose value is already reached
+
+Measured by the author of the change that relies on it, on the M4 Pro under macOS 27.2.1, with a
+probe of the author's own; no probe of `guest/bundle/tools/oracle` ran it, and the 5300M, the 630
+and the M3 were not measured. Unclassed: one Mac measured it.
+
+- A blit that waits for 3 and then 4 on a shared event already at 4 returned from
+  `commitAndWaitUntilSubmitted` in 0.06 ms (the median of 12), where a blit with no wait
+  returned in 0.07 ms.
+- A blit that waits for 3 and then 5 on the same event returned after the CPU set the event to
+  5, 58.5 ms (the median).
+- A later blit on the same queue waited for that set too.
+
+So a wait already reached holds up neither the buffer's submission nor its queue, and one not
+yet reached holds both, as Q7's buffer that waits on an event does. Whether an event's value can
+fall below a wait it reached was not measured.
+
+What our stack does: a buffer whose every wait is for a shared event the host holds at or past
+the wait's value as the host takes the buffer gets its `CB_SUBMITTED` at its take, as a buffer
+with no wait does, and holds no later buffer of its queue; a wait for a private event, an event
+the host refused, an unknown one or a value not yet reached holds the buffer and its queue until
+its scheduling (`decode/cmdbuf.rs`'s module docs and `take`, held by
+`a_reached_shared_event_wait_leaves_the_queue_free` and
+`the_take_keeps_reached_and_unreadable_waits_distinct`). The walk still encodes every wait.
+
+## Q56: a buffer offset on a slot last set with bytes
+
+Measured on the M3 with `oracle_byteoffset`; the 5300M and the 630 were not measured.
+Unclassed: one Mac measured it, and Metal's header asks for a buffer set at the slot before an
+offset call, which its validation layer aborts without.
+
+- After `setBytes:length:atIndex:` at a slot, `setBufferOffset:atIndex:` at it leaves the shader
+  reading 0 there, at offsets 0, 16 and 256, whether sent once or twice and whatever is set at
+  another slot after it. So do the vertex and the fragment calls. The bytes at the other slot
+  read as they were set, and the command buffer completes with no error.
+- With a buffer set at the slot since, the offset is that buffer's, as documented.
+
+So no app that works on the M3 sends the call: the slot holds no bytes after it, at offset 0
+too.
+
+What our stack does: the bundle sends the offset as it is, and the host binds the upload chunk
+the bytes lie in at that offset from the chunk's start, so the shader reads bytes the same
+process set in the same command buffer or earlier, or zeros, and never another process's. It is
+kept: the call is an app's error that Metal leaves undefined, and an answer of 0 would take a
+note of every slot's bytes at each `setBytes:` and `setBuffer:`.
 
 ## Not measured
 

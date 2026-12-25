@@ -10,31 +10,24 @@
 #ifndef RGFX_USER_CLIENT_ABI_HPP_
 #define RGFX_USER_CLIENT_ABI_HPP_
 
-// Our own user-client type: a private one ('RGFX'), clear of the public IOAccel surface type 0
-// (kRgfxSurfaceUserClientType) and of the types Apple's frameworks open.
+// Our own user-client type: a private one ('RGFX'), clear of the public IOAccel surface type 0,
+// which the accelerator refuses, and of the types Apple's frameworks open.
 enum {
 	kRgfxAccelUserClientType = 0x52474658,
-	// A shared event's port ('RGSE', RgfxSharedEventUserClient.hpp): a connection the process
-	// that hands its shared event to another opens on the accelerator. Its send right is the
-	// event's eventPort, which a handle carries to another process, and which that process's
-	// calls on it (kRgfxSharedEventMethodImport) prove it holds. Where the kext's word holds
-	// kRgfxKextFeatureSharedEvents.
-	kRgfxSharedEventUserClientType = 0x52475345,
 };
 
 // External-method selectors the user client dispatches.
 //
-// Every selector of ours, on the 'RGFX' client and on a shared event's port, is a number that
-// every WebKit web-content sandbox lets its process call on an IOAccelerator connection, on every
-// release from macOS 11 to 26: the web content process of Safari 15.1 to 17.6 on macOS 12 may
-// call only 0 to 13, 15 to 18, 22 to 24, 28 to 31, 40, 42, 48, 256 to 265, 267, 268 and 512
-// there, the numbers Apple's own drivers take, and its sandbox refuses any other before the kext
-// sees it; on macOS 11, 13 and later it may call any number (design.md, "The accelerator's user
-// client: its numbers"; tests/user_client_words_test.cpp holds the set and checks every selector
-// the bundle calls against it). The numbers are free to move only because the bundle and the
-// kext ship as one set: the features call stays at kRgfxAccelMethodFeatures in every map and
-// answers the map's number, kRgfxSelectorMap, and a bundle that meets a kext of another map, or
-// none, refuses the device rather than call a number that means something else there.
+// Every selector of ours is a number that every WebKit web-content sandbox lets its process call on
+// an IOAccelerator connection, on every release from macOS 11 to 26: the web content process of
+// Safari 15.1 to 17.6 on macOS 12 may call only 0 to 13, 15 to 18, 22 to 24, 28 to 31, 40, 42, 48,
+// 256 to 265, 267, 268 and 512 there, the numbers Apple's own drivers take, and its sandbox refuses
+// any other before the kext sees it; on macOS 11, 13 and later it may call any number (design.md,
+// "The accelerator's user client: its numbers"; tests/user_client_words_test.cpp holds the set and
+// checks every selector the bundle calls against it). The numbers are free to move only because the
+// bundle and the kext ship as one set: the features call stays at kRgfxAccelMethodFeatures in every
+// map and answers the map's number, kRgfxSelectorMap, and a bundle that meets a kext of another
+// map, or none, refuses the device rather than call a number that means something else there.
 enum {
 	// The selector map these numbers make, which the features call answers third. A change of
 	// any number below takes the next map number.
@@ -45,9 +38,9 @@ enum {
 	// Ring a ring's doorbell: scalarInput[0] is the ring id, written to
 	// RGFX_REG_DOORBELL. No output.
 	kRgfxAccelMethodDoorbell = 0,
-	// 1 is kept for Consumed, the completion ring's room doorbell (kRgfxKextFeatureConsumedDoorbell).
-	// 2 is given to no selector of ours: it is the IOGPU base's device-info call on its own client
-	// type (RgfxIOGPUReplies.hpp), so a trace names one call per number.
+	// 1 and 6 were kept for calls no kext ever answered, and are given to none. Nor is 2: it is
+	// the IOGPU base's device-info call on its own client type (RgfxIOGPUReplies.hpp), so a trace
+	// names one call per number.
 	// The features: no input; out: the device's feature word (the kext's RgfxFeatures.hpp), the
 	// RGFX_FEATURE_* bits 0 to 2 as the host offers them and from bit 3 the ones the framebuffer
 	// took for the kext and its bundle; then the kext's own word (kRgfxKextFeature*, below); then
@@ -100,10 +93,11 @@ enum {
 	// MANAGED_BUFFER_CREATE, BUFFER_DID_MODIFY_RANGE and BUFFER_ESCAPED), each whole (its
 	// header's type and size set, the size its type's; the kext stamps its seqno) and of an
 	// object in the client's context, at most kRgfxSubmitBatchBytes in all; out: how many were
-	// posted, in their order, each as kRgfxAccelMethodSubmit posts it (a destroy of one of the
-	// client's command queues ends the queue as Submit's does, after the messages before it; an
-	// object made for a context closed since is destroyed behind it). None is posted where any is
-	// not such a message (kIOReturnBadArgument). Succeeds with fewer than all only where the
+	// posted, with the memory the device has left (rgfxSubmitBatchOut), in their order, each as
+	// kRgfxAccelMethodSubmit posts it (a destroy of one of the client's command queues ends the
+	// queue as Submit's does, after the messages before it; an object made for a context closed
+	// since is destroyed behind it). None is posted where any is not such a message
+	// (kIOReturnBadArgument). Succeeds with fewer than all only where the
 	// control ring stayed full or the device stopped: the rest were not posted, and go in a later
 	// call, before anything else of the client's.
 	// With three scalars in and two out (kRgfxKextFeatureQueuePublish): one of the client's
@@ -113,14 +107,17 @@ enum {
 	// says whether it did (0 where any message was not posted, or the queue is not one whose ring
 	// header the kext keeps: the bundle then publishes the buffer itself, or fails it).
 	kRgfxAccelMethodSubmitBatch = 5,
-	// 6 is kept for WakeCompletions (kRgfxKextFeatureWakeCompletions).
-	// The answers to the client's deferred pipeline creates (Submit's kRgfxSubmitDeferred) the
+	// The answers to the client's deferred creates and awaits (Submit's kRgfxSubmitDeferred) the
 	// device has given (kRgfxKextFeatureDeferredAnswers): in the seqno of one to wait for first
 	// (0: none), until it is answered, the device stops or the thread is aborted; struct out, the
-	// answers taken, each a whole
-	// RGFX_EVT_PIPELINE_REFLECTION, in their seqnos' order, as many as fit; out their count.
-	// Returns success whether or not the one waited for came: the answers that did are out all
-	// the same.
+	// answers taken, each a whole RGFX_EVT_PIPELINE_REFLECTION, or an await's RGFX_EVT_COMPLETE,
+	// in their seqnos' order, as many as fit; out their count. Returns success whether or not the
+	// one waited for came: the answers that did are out all the same.
+	// With kRgfxTakeAnyAnswer in place of the seqno (kRgfxKextFeaturePipelineAwait), waits for
+	// any of them and takes none, its count 0: success once the device has answered one that is
+	// not taken, kIOReturnNotFound where none is answered and none waits, kIOReturnAborted where
+	// the thread is aborted, kIOReturnNotReady where the device stopped and kIOReturnNotOpen where
+	// the context is closed. It has no struct out, and is refused for none.
 	kRgfxAccelMethodTakeAnswers = 7,
 	// Lets go of one ask of the shared block at the region offset scalarInput[0]; the block goes
 	// once no process holds it, through its BLOCK_RELEASE.
@@ -128,20 +125,20 @@ enum {
 	// The client's queue scalarInput[0] has its buffers up to the seqno scalarInput[1] complete,
 	// their copies written back: their writes retire.
 	kRgfxAccelMethodSurfaceRetire = 9,
-	// 10 and 11 are a shared event's port's own (below).
+	// 10 and 11 were of a connection opened for each shared event, and are never given other calls.
 	// A pages block over memory of the kext's own (kRgfxKextFeaturePagesChunked;
 	// RgfxPagesBlock.hpp): in the memory's length, a multiple of kRgfxPagesChunk (below); out its address
 	// in the process, the block's region offset and its size. The kext takes the length in
 	// physically contiguous chunks of kRgfxPagesChunk bytes each, each at a multiple of its bytes
 	// in guest RAM, zero-filled, maps them into the process in order, read and write, and makes the
-	// block of their runs as PagesBlock makes one of the process's pages: so a 2 MiB slab is a few
-	// runs of the guest's RAM where the process's own pages are hundreds. The memory is the
-	// block's: the process never unmaps it, and kRgfxAccelMethodFree of the block takes it with the
-	// block, unmapped from the process and freed once the device has answered the block's release,
-	// or the client's close.
+	// block of their runs as PagesBlock makes one of the process's pages, for an indirect command
+	// buffer's slots: 2 MiB are 32 runs of the guest's RAM at most, where the process's own pages
+	// may be 512. The memory is the block's: the process never unmaps it, and kRgfxAccelMethodFree
+	// of the block takes it with the block, unmapped from the process and freed once the device has
+	// answered the block's release, or the client's close.
 	// kIOReturnUnsupported as for PagesBlock; kIOReturnBadArgument for a length of no chunks, not a
 	// multiple of one, or past kRgfxPagesChunkedMaxBytes; kIOReturnNoMemory where the kernel has
-	// not that many chunks to give, which the process then takes plain pages for.
+	// not that many chunks to give, for which the process then takes a block of the region.
 	kRgfxAccelMethodPagesChunked = 12,
 	// The two seeds of an IOSurface the client's process holds (kRgfxKextFeatureSurfaceSeeds): in
 	// its IOSurfaceID; out its lock seed (IOSurfaceGetSeed's) and its unlock seed. IOSurface moves
@@ -152,16 +149,9 @@ enum {
 	// syncs again once the unlock seed moves, and, where the host took RGFX_FEATURE_SURFACE_REFILL,
 	// for a cached surface a commit named at a new CPU generation, whose device cache it has the
 	// host fill again once the unlock seed moves. kIOReturnNotFound where the process holds no such
-	// surface; kIOReturnUnsupported where IOSurface has no unlock seed to read.
+	// surface.
 	kRgfxAccelMethodSurfaceSeeds = 13,
-	// Every CPU's page attribute table, IA32_PAT, which the x86-64 kext reads on each online CPU
-	// itself (kRgfxKextFeatureCpuPats; the kext's RgfxPat.hpp): no input; struct out, inline, a
-	// 64-bit word per CPU number from 0, as many as fit, RGFX_PAT_NONE for a CPU that did not
-	// answer (one offline); out the CPUs that answered, the kernel's CPU count, and the CPUs that
-	// answered with a number past that count, which the struct does not hold. For an
-	// administrator's process alone, as the read stops every CPU for a moment:
-	// kIOReturnNotPrivileged for any other. kIOReturnUnsupported on arm64, which has no PAT.
-	kRgfxAccelMethodCpuPats = 15,
+	// 15 was the read of every CPU's PAT, and is never given another call.
 	// A block of the device's Shared pool for the client's context (kRgfxKextFeaturePool; the
 	// device's RGFX_FEATURE_POOL, design.md, "The Shared pool"): in the bytes asked for; out the
 	// block's address in the process, its offset in the pool and its length, the bytes asked for
@@ -222,6 +212,28 @@ enum {
 	// that is what makes the token the capability. kIOReturnUnsupported, kIOReturnBadArgument and
 	// kIOReturnNotFound as Export's; kIOReturnNotReady where the token names no texture.
 	kRgfxAccelMethodSharedTextureImport = 24,
+	// Names the caller's shared event for other processes by its token, an IOSurface the process
+	// holds that carries nothing, once per token (kRgfxKextFeatureSharedEventTokens;
+	// RgfxSharedTextureNames.hpp's table, RgfxSharedTextures.cpp): in the caller's context
+	// (OpenContext's out[0]), the event's obj_id, the obj_id of the caller's queue whose completion
+	// ring takes the values other holders give the event, and the token's IOSurfaceID; out the
+	// device's status (RGFX_STATUS_OK, or the refusal). The device has the name when it returns
+	// OK, and the token names the event until no task holds it (SHARED_EVENT_UNNAME). The token's
+	// Mach port is the event's eventPort, which crosses XPC and Mach messages where a connection's
+	// send right cannot (design.md, "Shared events across processes"). kIOReturnUnsupported where
+	// the device offers no shared event names; kIOReturnBadArgument where the context is not the
+	// client's or the ids are not in it; kIOReturnNotFound where the caller's task holds no
+	// surface of that ID; kIOReturnExclusiveAccess where the token names an event already, or its
+	// export is under way; kIOReturnNoResources where the kext names kRgfxSharedTextureNamesMax
+	// events already, or could not watch the token.
+	kRgfxAccelMethodSharedEventTokenExport = 28,
+	// Makes the caller's new shared event from the event a token names: in the caller's context,
+	// the new event's obj_id, its listen queue and the token's IOSurfaceID; out the device's status,
+	// and the event's value, which the new event starts at. Any task that holds the token may call
+	// it, and only one that does: that is what makes the token the capability.
+	// kIOReturnUnsupported, kIOReturnBadArgument and kIOReturnNotFound as Export's;
+	// kIOReturnNotReady where the token names no event.
+	kRgfxAccelMethodSharedEventTokenImport = 29,
 	// A new selector takes the next number design.md's registry gives out.
 };
 
@@ -278,6 +290,8 @@ enum {
 	// kRgfxSubmit* flags, may follow: kRgfxSubmitDeferred posts a pipeline create without
 	// waiting, its answer kept for kRgfxAccelMethodTakeAnswers, and answers no struct out; where
 	// the kext has no slot left for the answer, the create is posted and answered as without it.
+	// A PIPELINE_AWAIT (kRgfxKextFeaturePipelineAwait) goes only with kRgfxSubmitDeferred, and
+	// where no slot is left it is not posted: kIOReturnNoResources.
 	// kRgfxSubmitShared, with the create's pipeline key after the flags (kRgfxSubmitKeyWords
 	// scalars, its bytes in order) and two outputs: where the kext keeps the device's answer to an
 	// equal create of any process (RgfxSharedPipelines.hpp) and has a slot left, the create is
@@ -285,13 +299,11 @@ enum {
 	// create's seqno and obj_id, the second output 1; else it is posted and answered as without it,
 	// the second output 0.
 	kRgfxAccelMethodSubmit = 0x105,
-	// Gives the client's context a chunk of texture resource ids from the guest's one pool:
-	// RGFX_RESOURCE_ID_SMALL_CHUNK of them where the kext's feature word holds
-	// RGFX_FEATURE_SMALL_ID_CHUNKS, else RGFX_RESOURCE_ID_CHUNK. No input; out: the chunk's first
-	// id, and, where two outputs are asked, how many ids the chunk holds, which the bundle takes
-	// as the chunk's size. kIOReturnNoResources once every chunk is held. The device has the grant
-	// (RESOURCE_ID_SMALL_CHUNK or RESOURCE_ID_CHUNK) before it returns; the context holds the
-	// chunk until its close.
+	// Gives the client's context a chunk of RGFX_RESOURCE_ID_SMALL_CHUNK texture resource ids from
+	// the guest's one pool. No input; out: the chunk's first id, and, for a bundle before this one
+	// that asks a second output, how many ids the chunk holds. kIOReturnNoResources once every
+	// chunk is held. The device has the grant (RESOURCE_ID_SMALL_CHUNK) before it returns; the
+	// context holds the chunk until its close.
 	kRgfxAccelMethodResourceIds = 0x106,
 	// Waits for the client's command buffers to complete: in the last count this returned (0
 	// at first); out: the count now. Returns once the count is not the one given, which it
@@ -302,12 +314,7 @@ enum {
 	// scalar in may follow: the GPU time of the client's command buffers completed since its last
 	// call, charged before the wait.
 	kRgfxAccelMethodWaitCompletions = 0x107,
-	// The scanout an IOAccel surface of the client's process is drawn into, for a texture over
-	// it: in the surface's id and its buffer (0, the one buffer); out its region offset, its
-	// bytes, its width, height and bytes per row (BGRA8 pixels). The surface must be the
-	// framebuffer's whole scanout (RgfxSurfaceUserClient::isScanout); from then on the client's
-	// lifecycle messages may name the span, until its context is released or the surface goes.
-	kRgfxAccelMethodSurfaceScanout = 0x108,
+	// 0x108 was the scanout an IOAccel surface is drawn into, and is not given again.
 	// The shared block of an IOSurface plane the client's process holds (RgfxSurfaceBlocks.hpp):
 	// in the plane's CPU address in the process, its bytes there, and the block's size (whole
 	// pages, at least those bytes); out the block's region offset, its size, its serial (unique
@@ -328,9 +335,8 @@ enum {
 	// its header holds the surface's CPU generation at kRgfxSurfaceCpuGenOffset and its clients at
 	// kRgfxSurfaceClientsOffset. A fifth output, where asked, is 1 where the block is cached, else
 	// 0. With six inputs, a struct input of exactly sizeof(RgfxSurfacePagesLayout) is the
-	// surface's planes as its memory holds them: where the device answers which surfaces need a
-	// device cache (RGFX_FEATURE_SURFACE_CACHE_REFUSED), a new cacheable block asks it with them,
-	// and is cached only where it answers so; with none, it stays in place. A struct input of
+	// surface's planes as its memory holds them, which a cached block's messages hand the host, to
+	// place its device cache by. A struct input of
 	// the layout followed by an RgfxSurfaceResident (RgfxDeferCarry.hpp) lists the surface's
 	// resident pages the process found in its mapping, where the kext took
 	// RGFX_FEATURE_SURFACE_DEFERRED_CARRY: a new block of a surface fresh but for those is
@@ -360,7 +366,6 @@ static inline int rgfxAccelContextSelector(unsigned selector)
 	case kRgfxAccelMethodPagesBlock:
 	case kRgfxAccelMethodPagesChunked:
 	case kRgfxAccelMethodSurfaceSeeds:
-	case kRgfxAccelMethodCpuPats:
 	case kRgfxAccelMethodPoolTake:
 	case kRgfxAccelMethodPoolGive:
 	case kRgfxAccelMethodPrivateTake:
@@ -377,36 +382,26 @@ static inline int rgfxAccelContextSelector(unsigned selector)
 	case kRgfxAccelMethodSubmit:
 	case kRgfxAccelMethodResourceIds:
 	case kRgfxAccelMethodWaitCompletions:
-	case kRgfxAccelMethodSurfaceScanout:
 	case kRgfxAccelMethodSurfaceBlock:
 	case kRgfxAccelMethodDeviceInfo:
 	case kRgfxAccelMethodSurfaceWrites:
 	case kRgfxAccelMethodSharedTextureExport:
 	case kRgfxAccelMethodSharedTextureImport:
+	case kRgfxAccelMethodSharedEventTokenExport:
+	case kRgfxAccelMethodSharedEventTokenImport:
 		return 1;
 	default:
 		return 0;
 	}
 }
 
-// A shared event's port's selectors (kRgfxSharedEventUserClientType), numbered apart from the
-// accelerator's own so that a call on a connection of another kind is refused there as unknown.
+// The scalar counts of a token-named shared event's calls (kRgfxAccelMethodSharedEventTokenExport
+// and Import), as the bundle makes them: in the context, the event, its listen queue and the
+// token's IOSurfaceID; out the device's status, and the import's event's value.
 enum {
-	// Names the caller's shared event for other processes, once per port: in the caller's
-	// context (OpenContext's out[0]), the event's obj_id and the obj_id of the caller's queue
-	// whose completion ring takes the values other holders give the event; out the device's
-	// status (RGFX_STATUS_OK, or the refusal). The device has the name when it returns OK, and
-	// the port then names the event until no process holds it (SHARED_EVENT_UNNAME).
-	// kIOReturnBadArgument where the context is not one the calling task holds, or the ids are
-	// not in it; kIOReturnExclusiveAccess where the port names an event already.
-	kRgfxSharedEventMethodExport = 10,
-	// Makes the caller's new shared event from the event the port names: in the caller's context,
-	// the new event's obj_id and its listen queue, as Export's; out the device's status, and the
-	// event's value, which the new event starts at. Any task that holds the port may call it, and
-	// only one that does: that is what makes the port the capability. kIOReturnBadArgument where
-	// the context is not one the calling task holds, or the ids are not in it;
-	// kIOReturnNotReady where the port names no event yet.
-	kRgfxSharedEventMethodImport = 11,
+	kRgfxEventTokenIns = 4,
+	kRgfxEventTokenExportOuts = 1,
+	kRgfxEventTokenImportOuts = 2,
 };
 
 // How the process maps the memory of a PagesBlock (4), its third scalar in: writable; unchanging,
@@ -451,6 +446,23 @@ enum {
 	kRgfxSubmitBatchBytes = 4096,
 };
 
+// The first output of a kRgfxAccelMethodSubmitBatch: how many messages it posted, in the low half,
+// and in the high half the control ring's `memory_room` as the kext then read it, the memory the
+// device has left for GPU objects in MiB, plus 1, or 0 where it tells none
+// (reims_graphics_wire.h's RgfxRingHeader).
+static inline unsigned long long rgfxSubmitBatchOut(unsigned posted, unsigned memoryRoom)
+{
+	return (unsigned long long)posted | (unsigned long long)memoryRoom << 32;
+}
+static inline unsigned rgfxSubmitBatchPosted(unsigned long long out)
+{
+	return (unsigned)out;
+}
+static inline unsigned rgfxSubmitBatchRoom(unsigned long long out)
+{
+	return (unsigned)(out >> 32);
+}
+
 // kRgfxAccelMethodSubmit's flags, its optional scalar in.
 enum {
 	// Post a pipeline create without waiting for its answer (kRgfxAccelMethodTakeAnswers;
@@ -467,6 +479,9 @@ enum {
 	kRgfxSubmitKeyWords = 4,
 };
 
+// kRgfxAccelMethodTakeAnswers' scalar in that names no seqno but any: no message has it.
+#define kRgfxTakeAnyAnswer (~0ULL)
+
 // The kext's own features, the second word kRgfxAccelMethodFeatures answers: the user-client
 // calls and flags a kext may lack, which the bundle uses only where the word holds their bit
 // (design.md, "The accelerator's user client").
@@ -475,17 +490,13 @@ enum {
 	kRgfxKextFeaturePagesBlock = 1 << 0,
 	// SubmitBatch, 5.
 	kRgfxKextFeatureSubmitBatch = 1 << 1,
-	// WakeCompletions, 6.
-	kRgfxKextFeatureWakeCompletions = 1 << 2,
-	// The doorbell table's method 1, Consumed.
-	kRgfxKextFeatureConsumedDoorbell = 1 << 3,
+	// 1 << 2 and 1 << 3 were kept for the calls at 6 and 1, which no kext ever answered, and are
+	// never given another meaning.
 	// Submit's (0x105) deferred-answer flag, and TakeAnswers, 7.
 	kRgfxKextFeatureDeferredAnswers = 1 << 4,
 	// OpenContext's (0x100) sixth output, the span of the context's GPU addresses.
 	kRgfxKextFeatureContextSpan = 1 << 5,
-	// A shared event's port (kRgfxSharedEventUserClientType) and its selectors, 10 and 11,
-	// which the bundle uses where the feature word holds RGFX_FEATURE_SHARED_EVENT_NAMES too.
-	kRgfxKextFeatureSharedEvents = 1 << 6,
+	// 1 << 6 was of the calls at 10 and 11, and is never given another meaning.
 	// Alloc's (0x101) third input, the part of the block mapped write-combined.
 	kRgfxKextFeatureWriteCombined = 1 << 7,
 	// PagesChunked, 12.
@@ -499,8 +510,7 @@ enum {
 	kRgfxKextFeatureQueuePublish = 1 << 11,
 	// OpenContext's (0x100) seventh output, the context's doorbell page in the process.
 	kRgfxKextFeatureDoorbellPage = 1 << 12,
-	// CpuPats, 15.
-	kRgfxKextFeatureCpuPats = 1 << 13,
+	// 1 << 13 was of the call at 15, and is never given another meaning.
 	// Every block Alloc (0x101) gives, and every new block SurfaceBlock (0x109) makes, reads zero
 	// over every byte the process's window maps of it, whatever its last holder, of any context,
 	// left there (the kext's RgfxBlockZero.hpp).
@@ -534,7 +544,7 @@ enum {
 	kRgfxKextFeatureAnsweredCreates = 1 << 22,
 	// WaitCompletions' (0x107) second scalar in: the GPU time, in nanoseconds, of the client's
 	// command buffers completed since its last call, which the kext charges to the process
-	// (RgfxGpuTime.hpp); set only on macOS 26 (Darwin 25) and later; the x86-64 and arm64e kexts.
+	// (RgfxGpuTime.hpp); the x86-64 and arm64e kexts.
 	kRgfxKextFeatureGpuTime = 1 << 23,
 	// QueueCreate's (0x103) eighth input, the queue's maxCommandBufferCount, which the bundle
 	// sends for each queue it makes; the x86-64 and arm64e kexts.
@@ -545,16 +555,95 @@ enum {
 	// RGFX_FEATURE_EXT_TEXTURE_CREATOR in DRIVER_FEATURES_EXT (rgfxCreatorKextWord,
 	// RgfxSurfaceHold.hpp); the x86-64 and arm64e kexts.
 	kRgfxKextFeatureTextureCreator = 1 << 25,
+	// SharedEventTokenExport, 28, and SharedEventTokenImport, 29: a shared event handed to another
+	// process by a token IOSurface's Mach port, which the bundle uses where the feature word holds
+	// RGFX_FEATURE_SHARED_EVENT_NAMES too; the x86-64 and arm64e kexts.
+	kRgfxKextFeatureSharedEventTokens = 1 << 26,
+	// Submit's MANAGED_TEXTURE_PLACE, the ask whether the host laid a Managed texture over its CPU
+	// copy or keeps it in two copies, which the host picks where the word holds it; set only where
+	// the kext took RGFX_FEATURE_EXT_MANAGED_PLACE in DRIVER_FEATURES_EXT
+	// (rgfxManagedPlaceKextWord, RgfxSurfaceHold.hpp); the x86-64 and arm64e kexts.
+	// Bit 27 is not to be used: no kext sets it.
+	kRgfxKextFeatureManagedPlace = 1 << 28,
+	// Submit's PIPELINE_AWAIT, posted deferred, and TakeAnswers' (7) kRgfxTakeAnyAnswer, by which
+	// the bundle calls an asynchronous pipeline create's handler once the device has compiled the
+	// pipeline; set only where the device offers RGFX_FEATURE_EXT_PIPELINE_AWAIT in FEATURES_EXT
+	// (rgfxAwaitKextWord, RgfxSubmitGate.hpp); the x86-64 and arm64e kexts.
+	kRgfxKextFeaturePipelineAwait = 1 << 29,
 };
 
 // Where a cached block's header holds its surface's CPU generation, a 64-bit count the kext
 // writes at each read-write CPU lock (the bundle's RgfxSurfaceHeader::cpuGen), and its clients,
 // a 32-bit count of the processes that hold the surface (IOSurface's client retain count), which
 // the kext writes as it caches the block, as a process holds the block again and as each client
-// goes; 0 where no count was written.
+// goes; 0 where no count was written. After the header lie the surface's writers and then its
+// readers (two RgfxSurfaceWriters), whose slots the kext empties of a process whose context
+// closed.
 enum {
 	kRgfxSurfaceClientsOffset = 12,
 	kRgfxSurfaceCpuGenOffset = 16,
+	kRgfxSurfaceWritersOffset = 32,
 };
+
+// Whether the kext's context methods take a call of `selector` with `ins` scalars in and `outs`
+// out: the counts this bundle calls it with, and those of the released bundles a process may still
+// load beside this kext, whose replacement found no room on the guest's disk. A call with other
+// counts is refused, so a count goes from here only when no such bundle passes it
+// (user_client_words_test.cpp has the last release's).
+static inline int rgfxAccelCallTakes(unsigned selector, unsigned ins, unsigned outs)
+{
+	switch (selector) {
+	case kRgfxAccelMethodFeatures:
+		return ins == 0 && outs == 3;
+	case kRgfxAccelMethodOpenContext:
+		return ins == 0 && outs >= 5 && outs <= 7;
+	case kRgfxAccelMethodDeviceInfo:
+	case kRgfxAccelMethodSurfaceWrites:
+		return ins == 0 && outs == 0;
+	case kRgfxAccelMethodResourceIds:
+		return ins == 0 && (outs == 1 || outs == 2);
+	case kRgfxAccelMethodAlloc:
+		return (ins == 2 || ins == 3) && outs == 1;
+	case kRgfxAccelMethodFree:
+	case kRgfxAccelMethodQueueDestroy:
+	case kRgfxAccelMethodSurfaceBlockRelease:
+	case kRgfxAccelMethodPoolGive:
+		return ins == 1 && outs == 0;
+	case kRgfxAccelMethodSurfaceRetire:
+	case kRgfxAccelMethodPrivateGive:
+		return ins == 2 && outs == 0;
+	case kRgfxAccelMethodQueueCreate:
+		return ins == 6 ? outs == 1 : (ins == 7 || ins == 8) && outs == 2;
+	case kRgfxAccelMethodSubmit:
+		return ins <= 1 ? outs == 1 : ins == 1 + kRgfxSubmitKeyWords && outs == 2;
+	case kRgfxAccelMethodSubmitBatch:
+		return ins == 0 ? outs == 1 : ins == 3 && outs == 2;
+	case kRgfxAccelMethodTakeAnswers:
+		return ins == 1 && outs == 1;
+	case kRgfxAccelMethodWaitCompletions:
+		return (ins == 1 || ins == 2) && outs == 1;
+	case kRgfxAccelMethodSurfaceBlock:
+		return (ins == 3 || ins == 4 || ins == 6) && (outs == 4 || outs == 5);
+	case kRgfxAccelMethodPagesBlock:
+		return ins == 3 && (outs == 2 || outs == 3);
+	case kRgfxAccelMethodPagesChunked:
+		return ins == 1 && outs == 3;
+	case kRgfxAccelMethodSurfaceSeeds:
+	case kRgfxAccelMethodPrivateTake:
+		return ins == 1 && outs == 2;
+	case kRgfxAccelMethodPoolTake:
+		return ins == 1 && (outs == 3 || outs == 4);
+	case kRgfxAccelMethodSharedTextureExport:
+		return ins == 3 && outs == 1;
+	case kRgfxAccelMethodSharedTextureImport:
+		return ins == 4 && outs == 1;
+	case kRgfxAccelMethodSharedEventTokenExport:
+		return ins == kRgfxEventTokenIns && outs == kRgfxEventTokenExportOuts;
+	case kRgfxAccelMethodSharedEventTokenImport:
+		return ins == kRgfxEventTokenIns && outs == kRgfxEventTokenImportOuts;
+	default:
+		return 0;
+	}
+}
 
 #endif // RGFX_USER_CLIENT_ABI_HPP_

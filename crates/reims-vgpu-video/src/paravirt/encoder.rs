@@ -14,7 +14,7 @@
 //!   guest's source buffers in that format (`Epba`, as `esta` asks, below), and the set's reply
 //!   is that request's status. An M3 Max's session gives `x422` buffers from its pool once
 //!   `HEVC_Main42210_AutoLevel` is set (macOS 27.0.1, measured); asked at `esta` alone, an arm64
-//!   guest's gave `420v` ones after that set (boot m3-max-79012). `eset` of `Paravirtualized`, a
+//!   guest's gave `420v` ones after that set (boot 79012). `eset` of `Paravirtualized`, a
 //!   `,key` that is no string and an `emul` with nothing but `Paravirtualized` get no reply;
 //!   `emul` sets each in turn and answers the first refusal.
 //! - **`esta`** opens the backend's encoder at the source frames' size, `,vdi`. A side under 1
@@ -34,14 +34,20 @@
 //!   encode goes at once, and so does a waiting frame's surface where a frame of its number
 //!   comes. The reply carries the encode's status and info flags 0. With no encoder it answers
 //!   `kVTInvalidSessionErr`.
+//! - **An encoder may give a frame back after its `efrm` was answered**: from a later message's
+//!   call, or by itself, where it rings the session ([`Ready`]), whose thread then takes what came
+//!   out ([`BackendEncoder::come_out`]) between two messages. So the guest has each frame as it
+//!   comes, whether or not it sends another.
 //! - **Emission**: each sample the encoder gives goes to the guest in `Eemt` (waited for
 //!   [`EMIT_REPLY_WAIT`]) with the frame's UUID, as a sample buffer of one sample: its data, the
-//!   frame's own times and the decode time, the sync attachments, and the stream's format
+//!   frame's own times and the decode time, its attachments, and the stream's format
 //!   description on the first sample after it changes. A new configuration record first asks
 //!   the guest to make the description (`Efds`, waited for [`FORMAT_REPLY_WAIT`]), which the
 //!   samples carry as the guest made it. A sample buffer past the guest's
 //!   [`HOST_MESSAGE_MAX`]-byte buffer goes in fragments: each but the last flagged
-//!   `MORE_FRAGMENTS` with reply identifier 0, the last waited for. A frame the encoder dropped
+//!   `MORE_FRAGMENTS` with reply identifier 0, the last waited for. A sample buffer past
+//!   [`ENCODED_FRAME_MAX`], more than the guest's kext keeps of one frame, is not sent: its
+//!   frame goes with `kVTVideoEncoderMalfunctionErr` and no sample. A frame the encoder dropped
 //!   goes with `kVTEncodeInfo_FrameDropped` and no sample, one that failed with its status and
 //!   no sample.
 //! - **`ecfr`** emits every frame the encoder holds, then each frame it took and gave nothing
@@ -58,12 +64,14 @@
 //! was sent a frame: totals, statuses and causes alone. Of the frames it took (`efrm`s carried
 //! out): emitted with a sample, dropped by the encoder (`kVTEncodeInfo_FrameDropped`), failed by
 //! the encoder, failed at the stream's format description (an `Efds` refused or unanswered),
+//! too long for the guest ([`ENCODED_FRAME_MAX`]),
 //! refused at their take (the `efrm` answered the backend's status), answered with no encoder,
 //! lost in the encoder at an `ecfr`, replaced while waiting by a frame of their number, and held
 //! by the encoder at the session's end; each failure with its statuses. It also counts its
 //! emits the guest did not answer within [`EMIT_REPLY_WAIT`], an `esta` it refused, the
 //! property sets its running encoder refused, its messages it could not read, and the time each
-//! backend encode took.
+//! of the backend's encode calls took, which is a frame's whole encode only where the encoder
+//! gives the frame back in it.
 
 mod properties;
 #[cfg(target_os = "macos")]
@@ -77,22 +85,23 @@ use std::time::Duration;
 use crate::codec::encode::{
     Coded, EncodedSample, EncoderSettings, FailedSample, InputFormat, Profile,
 };
-use crate::core::fourcc::FourCc;
 use crate::core::runtime::Runtime;
 use crate::paravirt::counts::{Statuses, Timing};
 use crate::paravirt::host::Codec;
 use crate::paravirt::message::{
     GuestUuid, MediaTime, Message, MessageFlags, MessageWriter, ValueType,
 };
-use crate::paravirt::plist::{self, Value};
+use crate::paravirt::plist::Value;
 use crate::paravirt::sample_buffer::{
     MEDIA_TYPE_VIDEO, SampleBuffer, SampleTiming, SerializedFormatDescription, SerializedValue,
 };
-use crate::paravirt::session::{Job, LentSurface, Link, Session, Shared};
+use crate::paravirt::session::{Handled, Job, LentSurface, Link, Ready, Session, Shared, reply_to};
 use crate::paravirt::status::{self, OsStatus};
-use crate::paravirt::{ENCODER_PROPERTY_REFUSED, MESSAGE_UNREAD, WireError, names};
+use crate::paravirt::{ENCODER_PROPERTY_REFUSED, WireError, names};
 
-use self::properties::{PARAVIRTUALIZED, Properties};
+use self::properties::{
+    ASPECT_EXTENSION, HORIZONTAL_SPACING, PARAVIRTUALIZED, Properties, VERTICAL_SPACING,
+};
 
 /// How long an `Epba` waits for the guest's answer.
 pub const ATTRIBUTES_REPLY_WAIT: Duration = Duration::from_millis(1100);
@@ -104,6 +113,12 @@ pub const EMIT_REPLY_WAIT: Duration = Duration::from_secs(10);
 /// The longest message the guest's VideoToolbox takes from its host: the 16 KiB it reads each
 /// one into.
 pub const HOST_MESSAGE_MAX: usize = 16 << 10;
+
+/// The longest serialized sample buffer sent to a guest, in fragments: what its kext keeps for a
+/// client that has read none of them yet (`kRgfxVtPendingMax`, guest/kext/src/RgfxVtRoutes.hpp),
+/// past which it drops them. 64 MiB is more than a 7680x4320 4:2:0 picture's samples at 10 bits,
+/// uncompressed: 62.2 MB.
+pub const ENCODED_FRAME_MAX: usize = 64 << 20;
 
 /// Ticks a second of the times a backend is given: ours, the 90 kHz clock of MPEG streams.
 pub const TICKS_PER_SECOND: u32 = 90_000;
@@ -181,6 +196,14 @@ pub trait BackendEncoder: Send {
         source: &dyn LentSurface,
         frame: &SourceFrame,
     ) -> Result<Vec<Coded<OsStatus>>, OsStatus>;
+    /// What to ring where frames come out after the call that took them returned, for the session
+    /// to take them ([`Self::come_out`]): told once, before the first frame. An encoder that gives
+    /// frames back in its calls alone rings nothing.
+    fn rings(&mut self, _ready: Ready) {}
+    /// What came out since the last call, in decode order, waiting for nothing.
+    fn come_out(&mut self) -> Vec<Coded<OsStatus>> {
+        Vec::new()
+    }
     /// Encodes every frame it holds and returns their samples.
     fn flush(&mut self) -> Result<Vec<Coded<OsStatus>>, OsStatus>;
     /// Takes `config` from the next frame on, or the status a property set that asked for it is
@@ -210,7 +233,6 @@ pub(crate) fn start(
     Session::start(uuid, THREAD_NAME, &*runtime, link, move |shared, jobs| {
         Worker {
             shared,
-            jobs,
             runtime: thread_runtime,
             backend,
             properties: Properties::new(encoder.codec, encoder.profiles.clone()),
@@ -225,7 +247,7 @@ pub(crate) fn start(
             format: None,
             counts: Counts::default(),
         }
-        .run();
+        .run(&jobs);
     })
 }
 
@@ -247,12 +269,9 @@ struct StreamFormat {
     written: bool,
 }
 
-type Handled = Result<(), WireError>;
-
 /// The session's thread and what only it touches.
 struct Worker {
     shared: Arc<Shared>,
-    jobs: Receiver<Job>,
     runtime: Arc<dyn Runtime>,
     backend: Arc<dyn EncoderBackend>,
     encoder: Encoder,
@@ -289,6 +308,8 @@ struct Counts {
     failed: Statuses,
     /// Frames emitted with the status of the stream's format description, by status.
     format_failed: Statuses,
+    /// Frames emitted with an error, their sample past [`ENCODED_FRAME_MAX`].
+    too_long: u64,
     /// Frames whose `efrm` was answered the backend's status, not taken, by status.
     refused: Statuses,
     /// Frames answered `kVTInvalidSessionErr`, with no encoder.
@@ -305,7 +326,7 @@ struct Counts {
     start_refused: Option<OsStatus>,
     /// Property sets the running encoder refused, by status.
     properties_refused: Statuses,
-    /// Messages it could not read ([`MESSAGE_UNREAD`]).
+    /// Messages it could not read ([`crate::paravirt::MESSAGE_UNREAD`]).
     unread: u64,
     /// The backend's encodes.
     encodes: Timing,
@@ -332,11 +353,15 @@ impl Counts {
             0 => String::new(),
             n => format!("; {n} messages it could not read"),
         };
+        let too_long = match self.too_long {
+            0 => String::new(),
+            n => format!("; {n} too long for the guest"),
+        };
         Some(format!(
             "hardware video: a VideoToolbox encoder session of {} ended after {} frames: {} \
              emitted with a sample; {} dropped by the encoder; {}; {}; {}; {} answered with no \
              encoder; {} lost in the encoder; {} replaced while waiting; {} held by the encoder \
-             at the end; {} emits the guest did not answer{start}{properties}{unread}{}",
+             at the end; {} emits the guest did not answer{too_long}{start}{properties}{unread}{}",
             codec.name(),
             self.frames,
             self.sampled,
@@ -356,32 +381,15 @@ impl Counts {
 }
 
 impl Worker {
-    fn run(mut self) {
-        while let Ok(job) = self.jobs.recv() {
-            let mut surfaces = job.surfaces;
-            // Past the device's reset, which closed the session, no message is carried out: none
-            // writes the guest's memory.
-            let handled = if self.shared.closed() {
-                Ok(())
-            } else {
-                self.handle(&job.bytes, &mut surfaces)
-            };
-            if let Err(error) = handled {
-                self.counts.unread += 1;
-                self.shared.count_on_link(MESSAGE_UNREAD);
-                log::warn!(
-                    kind:% = error;
-                    "hardware video: a VideoToolbox message the host cannot read: {error} \
-                     ({MESSAGE_UNREAD}; the rest are counted)"
-                );
-            }
-            // What a message lent and the session did not keep goes back.
-            self.shared.let_go(&surfaces);
-        }
+    fn run(mut self, jobs: &Receiver<Job>) {
+        let shared = Arc::clone(&self.shared);
+        self.counts.unread = shared.serve(&mut self, jobs, Self::handle, Self::emit_what_came_out);
         let held = (self.pending.values())
             .filter(|pending| pending.submitted && !pending.emitted)
             .count();
         self.counts.held_at_end = u64::try_from(held).unwrap_or(u64::MAX);
+        // The encoder goes first, as at `einv`: it may read a frame it holds until then.
+        self.running = None;
         self.let_go_of_pending();
         if let Some(line) = self.counts.line(self.encoder.codec) {
             log::info!("{line}");
@@ -390,107 +398,81 @@ impl Worker {
         }
     }
 
-    fn send(&self, message: &[u8]) {
-        if !self.shared.send(message) {
-            log::warn!(
-                "hardware video: a {}-byte VideoToolbox message was not sent",
-                message.len()
-            );
+    /// Emits what the encoder rang for; past the session's close, nothing.
+    fn emit_what_came_out(&mut self) {
+        if self.shared.closed() {
+            return;
         }
-    }
-
-    fn reply(&self, message: &Message<'_>) -> MessageWriter {
-        MessageWriter::reply_to(&message.header(), MessageFlags::REPLY_TO_GUEST)
-    }
-
-    fn reply_status(&self, message: &Message<'_>, status: OsStatus) -> Handled {
-        let mut reply = self.reply(message);
-        reply.s32(names::ERROR, status);
-        self.send(&reply.finish());
-        Ok(())
+        let came = (self.running.as_mut()).map_or_else(Vec::new, |encoder| encoder.come_out());
+        for coded in came {
+            self.emit(coded);
+        }
     }
 
     fn handle(&mut self, bytes: &[u8], surfaces: &mut Vec<Arc<dyn LentSurface>>) -> Handled {
         let message = Message::parse(bytes)?;
         let kind = message.header().message_type;
         match &kind.to_be_bytes() {
-            b"esup" => {
-                let mut reply = self.reply(&message);
-                reply.s32(names::ERROR, status::NO_ERROR);
-                reply.property_list(
-                    names::SUPPORTED_PROPERTIES,
-                    Some(&self.properties.supported()),
-                );
-                self.send(&reply.finish());
-                Ok(())
-            }
+            b"esup" => (self.shared).reply_supported(&message, &self.properties.supported()),
             b"ecop" => self.copy_property(&message),
             b"eset" => self.set_property(&message),
             b"emul" => self.set_properties(&message),
             b"esta" => self.start_session(&message),
-            b"epfr" => self.reply_status(&message, status::NO_ERROR),
+            b"epfr" => self.shared.reply_status(&message, status::NO_ERROR),
             b"efrm" => self.encode_frame(&message, surfaces),
             b"ecfr" => {
                 message.time(names::PRESENTATION_TIME)?;
                 let status = self.complete_held_frames();
-                self.reply_status(&message, status)
+                self.shared.reply_status(&message, status)
             }
             b"einv" => {
                 self.running = None;
                 self.let_go_of_pending();
-                self.reply_status(&message, status::NO_ERROR)
+                self.shared.reply_status(&message, status::NO_ERROR)
             }
             b"emif" => {
-                let mut reply = self.reply(&message);
-                reply.s32(names::ERROR, status::UNIMPLEMENTED);
-                reply.u32(names::INFO_FLAGS, 0);
-                self.send(&reply.finish());
+                self.shared
+                    .reply_frame(message.header(), status::UNIMPLEMENTED);
                 Ok(())
             }
             b"eeps" => {
-                let mut reply = self.reply(&message);
+                let mut reply = reply_to(&message.header());
                 reply.s32(names::FRAME_PROPERTIES, 0);
                 reply.s32(names::ERROR, status::UNIMPLEMENTED);
-                self.send(&reply.finish());
+                self.shared.post(&reply.finish());
                 Ok(())
             }
             b"esav" | b"ebps" | b"ests" | b"epti" | b"etil" | b"ecti" => {
-                self.reply_status(&message, status::UNIMPLEMENTED)
+                self.shared.reply_status(&message, status::UNIMPLEMENTED)
             }
             _ => {
                 log::warn!("hardware video: an unknown encoder message {kind}");
-                self.reply_status(&message, status::UNIMPLEMENTED)
+                self.shared.reply_status(&message, status::UNIMPLEMENTED)
             }
         }
     }
 
     /// `ecop`: a property's value.
     fn copy_property(&self, message: &Message<'_>) -> Handled {
-        let key = property_key(message)?;
+        let key = message.property_key()?;
         let (status, value) = self.properties.copy(&key);
-        let mut reply = self.reply(message);
-        reply.s32(names::ERROR, status);
-        if let Some(value) = value {
-            reply.property_list(names::PROPERTY_VALUE, Some(&value));
-        }
-        self.send(&reply.finish());
-        Ok(())
+        self.shared.reply_property(message, status, value.as_ref())
     }
 
     /// `eset`: sets a property.
     fn set_property(&mut self, message: &Message<'_>) -> Handled {
-        let key = property_key(message)?;
+        let key = message.property_key()?;
         if key == PARAVIRTUALIZED {
             return Err(WireError::Malformed("a property the guest keeps"));
         }
-        let value = property_list(message, names::PROPERTY_VALUE)?;
+        let value = message.property_list(names::PROPERTY_VALUE)?;
         let status = self.set(&key, value);
-        self.reply_status(message, status)
+        self.shared.reply_status(message, status)
     }
 
     /// `emul`: sets each property in turn.
     fn set_properties(&mut self, message: &Message<'_>) -> Handled {
-        let properties = match property_list(message, names::PROPERTIES)? {
+        let properties = match message.property_list(names::PROPERTIES)? {
             Some(Value::Dictionary(entries)) => entries,
             Some(_) => return Err(WireError::Malformed("properties that are no dictionary")),
             None => Vec::new(),
@@ -508,7 +490,7 @@ impl Worker {
                 status = set;
             }
         }
-        self.reply_status(message, status)
+        self.shared.reply_status(message, status)
     }
 
     /// Sets one property, and hands a running encoder the configuration it makes.
@@ -558,7 +540,7 @@ impl Worker {
             (message.i32_pair(names::DIMENSIONS, ValueType::Dimensions)?).unwrap_or((0, 0));
         let (Ok(width @ 1..), Ok(height @ 1..)) = (u32::try_from(width), u32::try_from(height))
         else {
-            return self.reply_status(message, status::MALFORMED_MESSAGE);
+            return self.shared.reply_status(message, status::MALFORMED_MESSAGE);
         };
         let status = if width > self.encoder.max_width || height > self.encoder.max_height {
             status::ENCODER_SIZE_UNSUPPORTED
@@ -574,7 +556,7 @@ impl Worker {
         if status != status::NO_ERROR {
             self.counts.start_refused = Some(status);
         }
-        self.reply_status(message, status)
+        self.shared.reply_status(message, status)
     }
 
     /// Opens an encoder of `config` for `width` by `height` frames, completing the frames the
@@ -589,7 +571,8 @@ impl Worker {
             }
         }
         match self.backend.open(config) {
-            Ok(encoder) => {
+            Ok(mut encoder) => {
+                encoder.rings(self.shared.ready());
                 self.running = Some(encoder);
                 self.dimensions = Some((width, height));
                 self.format = None;
@@ -633,7 +616,7 @@ impl Worker {
                 0,
             );
             fill(&mut message);
-            self.send(&message.finish());
+            self.shared.post(&message.finish());
             return status::NO_ERROR;
         }
         let (id, message) = self
@@ -674,7 +657,7 @@ impl Worker {
                 u64::from(pts.timescale.cast_unsigned()),
             ],
         );
-        let frame_properties = property_list(message, names::FRAME_PROPERTIES)?;
+        let frame_properties = message.property_list(names::FRAME_PROPERTIES)?;
         let uuid = message.uuid(names::PIXEL_BUFFER_UUID)?;
         message.property_list_bytes(names::PIXEL_BUFFER_ATTACHMENTS)?;
         let [_] = surfaces.as_slice() else {
@@ -691,10 +674,8 @@ impl Worker {
         if self.running.is_none() {
             self.counts.no_encoder += 1;
             self.shared.let_go(&[surface]);
-            let mut reply = self.reply(message);
-            reply.s32(names::ERROR, status::INVALID_SESSION);
-            reply.u32(names::INFO_FLAGS, 0);
-            self.send(&reply.finish());
+            self.shared
+                .reply_frame(message.header(), status::INVALID_SESSION);
             return Ok(());
         }
         // Each frame later than the last on the backend's clock, as its encoder takes them.
@@ -754,10 +735,7 @@ impl Worker {
                 status
             }
         };
-        let mut reply = self.reply(message);
-        reply.s32(names::ERROR, status);
-        reply.u32(names::INFO_FLAGS, 0);
-        self.send(&reply.finish());
+        self.shared.reply_frame(message.header(), status);
         self.frame_submitted(frame, status != status::NO_ERROR);
         Ok(())
     }
@@ -847,6 +825,20 @@ impl Worker {
         let serialization = self.sample_buffer(&sample).map(|buffer| buffer.serialize());
         let (uuid, taken) = self.frame_emitted(frame);
         match serialization {
+            Ok(bytes) if bytes.len() > ENCODED_FRAME_MAX => {
+                self.counts.too_long += 1;
+                log::warn!(
+                    "hardware video: frame {frame}'s sample, {} bytes, is past the \
+                     {ENCODED_FRAME_MAX} the guest keeps: emitted with an error",
+                    bytes.len()
+                );
+                // The stream's description goes with the next sample, where this one had it.
+                if let Some(format) = &mut self.format {
+                    format.written = false;
+                }
+                let status = status::VIDEO_ENCODER_MALFUNCTION;
+                self.emit_encoded_frame(frame, status, 0, uuid, None);
+            }
             Ok(bytes) => {
                 self.counts.sampled += 1;
                 self.emit_encoded_frame(frame, status::NO_ERROR, 0, uuid, Some(&bytes));
@@ -878,7 +870,10 @@ impl Worker {
     }
 
     /// `sample` as a sample buffer of one sample, in the guest's times, with the stream's format
-    /// description where it is new; the status where the stream has none.
+    /// description where it is new; the status where the stream has none. Its attachments are
+    /// those a Mac's hardware encoder writes, for H.264 and HEVC, reordering frames or not:
+    /// `NotSync` where it is, `DependsOnOthers` always, `IsDependedOnByOthers` only as false, and
+    /// no `EarlierDisplayTimesAllowed` (**measured**, an M3 Max, 2026-12-23, job 112839).
     fn sample_buffer(&mut self, sample: &EncodedSample) -> Result<SampleBuffer, OsStatus> {
         if let Some(record) = &sample.configuration
             && self
@@ -912,7 +907,9 @@ impl Worker {
             attachments.push(("NotSync".to_owned(), flag(true)));
         }
         attachments.push(("DependsOnOthers".to_owned(), flag(sample.depends_on_others)));
-        attachments.push(("EarlierDisplayTimesAllowed".to_owned(), flag(false)));
+        if !sample.is_depended_on {
+            attachments.push(("IsDependedOnByOthers".to_owned(), flag(false)));
+        }
         Ok(SampleBuffer {
             sample_count: 1,
             timings: vec![SampleTiming {
@@ -948,8 +945,8 @@ impl Worker {
                 Value::dictionary([(atom, Value::Data(record.to_vec()))]),
             ),
         ];
-        for (key, value) in self.properties.colour_extensions() {
-            extensions.push((key.to_owned(), Value::String(value)));
+        for (key, value) in self.properties.description_extensions() {
+            extensions.push((key.to_owned(), value));
         }
         let extensions = Value::Dictionary(extensions);
         let (id, message) =
@@ -1051,23 +1048,6 @@ fn reply_error(bytes: &[u8]) -> OsStatus {
     }
 }
 
-/// A message's property list `key`: none where it is absent or empty (NULL).
-fn property_list(message: &Message<'_>, key: FourCc) -> Result<Option<Value>, WireError> {
-    match message.property_list_bytes(key)? {
-        Some(bytes) if !bytes.is_empty() => Ok(Some(plist::decode(bytes)?)),
-        _ => Ok(None),
-    }
-}
-
-/// A message's `,key`, which must be a string.
-fn property_key(message: &Message<'_>) -> Result<String, WireError> {
-    match property_list(message, names::PROPERTY_KEY)? {
-        Some(Value::String(key)) => Ok(key),
-        Some(_) => Err(WireError::Malformed("a property key that is no string")),
-        None => Err(WireError::Malformed("no property key")),
-    }
-}
-
 /// `time` in ticks of [`TICKS_PER_SECOND`], to the nearest; `None` for an invalid time.
 fn to_ticks(time: MediaTime) -> Option<i64> {
     if !time.is_valid() || time.timescale <= 0 {
@@ -1120,7 +1100,7 @@ fn codec_name(codec: Codec) -> &'static str {
 /// The format description the samples carry: what CoreMedia makes of the guest's
 /// ImageDescription `image`, the extensions sent in `Efds` and what the description's header
 /// says (`Version`, `RevisionLevel`, the qualities, `Depth`, `VerbatimSampleDescription`), a
-/// progressive frame of square pixels.
+/// progressive frame, of square pixels where the guest set no pixel aspect ratio.
 fn serialized_description(
     codec: Codec,
     width: u32,
@@ -1139,6 +1119,13 @@ fn serialized_description(
         (image.get(offset..))
             .and_then(<[u8]>::first_chunk)
             .map_or(0, |bytes| i64::from(u32::from_be_bytes(*bytes)))
+    };
+    let spacing = |key: &str| {
+        let set = sent.get(ASPECT_EXTENSION).and_then(|ratio| ratio.get(key));
+        (
+            key.to_owned(),
+            leaf(set.cloned().unwrap_or(Value::Integer(1))),
+        )
     };
     let mut extensions = vec![
         (
@@ -1164,10 +1151,10 @@ fn serialized_description(
             leaf(Value::Data(image.to_vec())),
         ),
         (
-            "CVPixelAspectRatio".to_owned(),
+            ASPECT_EXTENSION.to_owned(),
             SerializedValue::Dictionary(vec![
-                ("HorizontalSpacing".to_owned(), leaf(Value::Integer(1))),
-                ("VerticalSpacing".to_owned(), leaf(Value::Integer(1))),
+                spacing(HORIZONTAL_SPACING),
+                spacing(VERTICAL_SPACING),
             ]),
         ),
         ("CVFieldCount".to_owned(), leaf(Value::Integer(1))),

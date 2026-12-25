@@ -5,8 +5,8 @@
 //!
 //! The payload is `pbze`: a big-endian block size, then blocks, each its decoded and stored sizes
 //! (big-endian) and its bytes, an LZFSE stream where it is stored smaller than it decodes and the
-//! bytes themselves where not **[measured]**. Decoded, it is an Apple Archive (`AA01`) of three
-//! entries on 27.2.1, a directory, `digest.db` (135 MB) and `mtree.txt` (90 MB) **[ipsw]**; the
+//! bytes themselves where not **\[measured\]**. Decoded, it is an Apple Archive (`AA01`) of three
+//! entries on 27.2.1, a directory, `digest.db` (135 MB) and `mtree.txt` (90 MB) **\[ipsw\]**; the
 //! mtree's text has its root directory's entry first: `. type=dir time=<seconds>.<nanoseconds>`.
 //! An archive entry is `AA01`, its header's size (16-bit little-endian, the magic included), and
 //! fields each a three-letter key, a type letter and a value, its blobs following the header in
@@ -71,7 +71,7 @@ impl<'a> Pbze<'a> {
         let size = u64::from_be_bytes(h[..8].try_into().unwrap()) as usize;
         let stored = u64::from_be_bytes(h[8..].try_into().unwrap()) as usize;
         ensure!(
-            self.at + 16 + stored <= self.b.len(),
+            stored <= self.b.len() - self.at - 16,
             "a pbze block runs past the payload"
         );
         Ok(Some((size, stored)))
@@ -365,6 +365,14 @@ mod tests {
                 "{block}"
             );
         }
+    }
+
+    #[test]
+    fn a_block_said_to_be_longer_than_any_payload_is_an_error() {
+        let mut b = pbze(b"some text", 64);
+        b[20..28].copy_from_slice(&u64::MAX.to_be_bytes());
+        let e = Pbze::new(&b).unwrap().decode_next().unwrap_err();
+        assert!(e.to_string().contains("runs past the payload"), "{e:#}");
     }
 
     #[test]

@@ -1,6 +1,6 @@
 [package]
 name = "reims-vgpu-window"
-description = "A guest display's own window: on macOS AppKit (or SDL3) and a CAMetalLayer, on Linux and Windows SDL3 and Vulkan; input and the host's screens"
+description = "A guest display's own window: on macOS AppKit and a CAMetalLayer, on Linux and Windows SDL3 and Vulkan; input and the host's screens"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -29,37 +29,47 @@ libc.workspace = true
 # The shell's full-screen mark of a borderless window (`native/windows.rs`): COM, and the taskbar
 # list's class ID; user32's IsWindowArranged, looked up at run time (LibraryLoader); the window
 # messages SDL's message hook reads, and the close's question, a message box with a CBT hook of its
-# thread's own (WindowsAndMessaging, Threading); the host's input method turned off in each window
-# (Input_Ime).
+# thread's own (WindowsAndMessaging, Threading); the reason a window holds the session's end for
+# (Shutdown); the host's input method turned off in each window (Input_Ime); the refresh rates
+# of the screen a window fills (Gdi).
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
     "Win32_System_Com",
     "Win32_System_LibraryLoader",
+    "Win32_System_Shutdown",
     "Win32_System_Threading",
     "Win32_UI_Input_Ime",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+# The OLE drag source of files dragged out of a window (`native/windows/drag.rs`): the generated
+# `IDataObject` and `IDropSource` interfaces (`#[implement]`), `DoDragDrop`, the global memory a
+# `CF_HDROP` lives in, and the key state a drag query reads.
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_SystemServices",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+] }
+# What `#[implement]`'s expansion names (the COM implementation macros of `windows`).
+windows-core = "0.62.2"
 
 [features]
-default = ["macos-sdl"]
 # SDL's library left unbuilt and unlinked: for a check of the Linux or Windows target on another
 # OS, which compiles but never links (`cargo xtask check`'s clippy of the Linux target on a Mac).
-sdl-no-link = ["sdl3-sys?/no-link"]
-# SDL3's window on macOS (`sdl`, `native/macos/sdl.rs`), which `REIMS_VGPU_WINDOW_IMPL=sdl` opens
-# in place of AppKit's. `cargo xtask dist` keeps SDL's symbols out of the archive's globals and
-# gives its Objective-C classes the library's own names (xtask/src/dist/macos.rs), so a host's
-# own SDL never binds to them. Without the feature the macOS build has no SDL, and its windows
-# are AppKit's: `reims-vgpu` and `reims-vgpu-c` forward it as their default, so
-# `cargo build -p reims-vgpu-c --no-default-features` builds the library without SDL.
-macos-sdl = ["dep:sdl3-sys"]
+sdl-no-link = ["sdl3-sys/no-link"]
 # The compositor that stands in for the host's behind the window's plane (`direct::stand_in`), for
 # `reims-vgpu`'s tests of its sink's direct route.
 testkit = []
 
 # The window's AppKit side (`native/macos.rs`): AppKit, Core Animation, CoreGraphics and Carbon.
 [target.'cfg(target_os = "macos")'.dependencies]
-sdl3-sys = { workspace = true, optional = true }
 libc.workspace = true
 objc2.workspace = true
 objc2-foundation.workspace = true

@@ -1,6 +1,13 @@
-//! The commands the controller answers, and how. Every command gets a Command Complete event
-//! (volume 4, part E, 7.7.14): its opcode, then its return parameters, a status byte first.
+//! The commands the controller answers, and how. Every command but Inquiry gets a Command
+//! Complete event (volume 4, part E, 7.7.14): its opcode, then its return parameters, a status
+//! byte first.
 //!
+//! - Inquiry gets Command Status (7.7.15), and an accepted one ends with Inquiry Complete once
+//!   its length has passed, with no device found, as an adapter's does with nothing near it.
+//!   Refused, it would come again at once for as long as the guest looks for devices: macOS
+//!   26.7.2 repeated a refused one 22,863 times in half a minute, and its Bluetooth daemon,
+//!   turned off meanwhile, did not stop but started anew 10 s later (measured). Inquiry Cancel
+//!   ends one early, with no Inquiry Complete, and is disallowed where none runs.
 //! - A standard command in [`KNOWN`] gets a status of success and return parameters of the
 //!   length the specification gives it: the controller's identity and fixed values for the reads,
 //!   what the host last wrote for the reads of a setting it writes, zeros for the rest. Set
@@ -10,45 +17,10 @@
 //!   command's bit, where the specification's table has one (Read Local Supported Commands has
 //!   none), is set in the map Read Local Supported Commands answers, and no other bit is.
 //! - Any other standard command gets the status Unknown HCI Command (0x01) and nothing else.
-//! - A vendor command (group 0x3f) gets a status of success. The model acts on four: the read of
-//!   its configuration, which it answers ([`super::identity::VENDOR_CONFIG`]); the read of one
-//!   kind of its information ([`VENDOR_FCFE`]), which it answers by the kind the parameter byte
-//!   asks for, three bytes past the status: [`FCFE_MODE_ANSWER`] for [`FCFE_KIND_MODE`], the
-//!   kind and two zeros for any other ([`Effect::FcfeKind`]); the write of its address, which it
-//!   keeps until the controller next restarts; and the launch of a downloaded patch, after which
-//!   it restarts, as a chip does. It acts on no other: the patch's download, the line's speed,
-//!   sleep, audio routing and whatever else the host sends are acknowledged only
-//!   ([`Effect::Acknowledged`]), with the status alone.
+//! - A vendor command (group 0x3f) gets the same: the controller has no vendor's commands, as an
+//!   adapter the guest's stack takes for a third party's.
 
 use super::identity;
-
-/// The group of a vendor command's opcode (its top 6 bits).
-pub const VENDOR_GROUP: u16 = 0x3f;
-
-/// The vendor command that writes the controller's address.
-pub const VENDOR_WRITE_ADDRESS: u16 = 0xfc01;
-
-/// The vendor command that writes a block of a downloaded patch: a 4-byte address, then the
-/// block.
-pub const VENDOR_WRITE_PATCH: u16 = 0xfc4c;
-
-/// The vendor command that starts a downloaded patch, after which the chip restarts.
-pub const VENDOR_LAUNCH_PATCH: u16 = 0xfc4e;
-
-/// The vendor command that reads the controller's configuration.
-pub const VENDOR_READ_CONFIG: u16 = 0xfc79;
-
-/// The vendor command that reads one kind of the controller's information: its one parameter
-/// byte is the kind asked for. The answer's three bytes past the status are the kind, a byte
-/// the host reads for every kind, and the kind's value.
-pub const VENDOR_FCFE: u16 = 0xfcfe;
-
-/// The kind of [`VENDOR_FCFE`] answer that reads the controller's current mode.
-pub const FCFE_KIND_MODE: u8 = 0x04;
-
-/// The model's answer to [`VENDOR_FCFE`] for [`FCFE_KIND_MODE`], past the status: the kind, a
-/// zero, and mode 2, the plain mode, the only one the model's controller has.
-pub const FCFE_MODE_ANSWER: [u8; 3] = [FCFE_KIND_MODE, 0x00, 0x02];
 
 /// The status of success.
 pub const SUCCESS: u8 = 0x00;
@@ -56,17 +28,39 @@ pub const SUCCESS: u8 = 0x00;
 /// The status of a command the controller does not know.
 pub const UNKNOWN_COMMAND: u8 = 0x01;
 
+/// The status Command Disallowed.
+pub const DISALLOWED: u8 = 0x0c;
+
 /// The status Unsupported Feature or Parameter Value.
 pub const UNSUPPORTED_VALUE: u8 = 0x11;
 
 /// The status Invalid HCI Command Parameters.
 pub const INVALID_PARAMETERS: u8 = 0x12;
 
+/// The code of the Inquiry Complete event.
+pub const INQUIRY_COMPLETE: u8 = 0x01;
+
 /// The code of the Command Complete event.
 pub const COMMAND_COMPLETE: u8 = 0x0e;
 
+/// The code of the Command Status event.
+pub const COMMAND_STATUS: u8 = 0x0f;
+
+/// Hardware Error: the controller failed, and its stack is to reset it (volume 4, part E,
+/// 7.7.16).
+pub const HARDWARE_ERROR: u8 = 0x10;
+
+/// Inquiry.
+pub const INQUIRY: u16 = 0x0401;
+
+/// Inquiry Cancel.
+pub const INQUIRY_CANCEL: u16 = 0x0402;
+
 /// HCI Reset.
 pub const RESET: u16 = 0x0c03;
+
+/// Read BD_ADDR.
+pub const READ_BD_ADDR: u16 = 0x1009;
 
 /// A standard command the model answers: its opcode, its bit in the map of supported commands
 /// (octet × 8 + bit), and the length of its return parameters, the status byte included.
@@ -76,7 +70,8 @@ pub struct Known {
     pub opcode: u16,
     /// Its bit in the supported commands' map, or None for a command the map has no bit for.
     pub bit: Option<u16>,
-    /// The length of its return parameters, status included.
+    /// The length of its return parameters, status included; for Inquiry, which has none, its
+    /// status alone.
     pub returns: usize,
 }
 
@@ -89,7 +84,9 @@ const fn known(opcode: u16, bit: u16, returns: usize) -> Known {
     }
 }
 
-/// One entry of [`KNOWN`] that the map of supported commands has no bit for.
+/// One entry of [`KNOWN`] that the map of supported commands has no bit for, or that the model
+/// answers and does not name: macOS asks for the data length's commands whatever is named, and the
+/// model has no such feature ([`identity::LE_FEATURES`]).
 const fn unlisted(opcode: u16, returns: usize) -> Known {
     Known {
         opcode,
@@ -101,6 +98,8 @@ const fn unlisted(opcode: u16, returns: usize) -> Known {
 /// The standard commands the model answers, by opcode: their bits and the lengths of their
 /// return parameters are the Core specification's (volume 4, part E, 6.27 and 7).
 pub const KNOWN: &[Known] = &[
+    known(0x0401, 0, 1),     // Inquiry
+    known(0x0402, 1, 1),     // Inquiry Cancel
     known(0x080e, 43, 3),    // Read Default Link Policy Settings
     known(0x080f, 44, 1),    // Write Default Link Policy Settings
     known(0x0c01, 46, 1),    // Set Event Mask
@@ -162,11 +161,11 @@ pub const KNOWN: &[Known] = &[
     known(0x200f, 214, 2),   // LE Read Filter Accept List Size
     known(0x2018, 223, 9),   // LE Rand
     known(0x201c, 227, 9),   // LE Read Supported States
-    known(0x2023, 271, 5),   // LE Read Suggested Default Data Length
-    known(0x2024, 272, 1),   // LE Write Suggested Default Data Length
+    unlisted(0x2023, 5),     // LE Read Suggested Default Data Length
+    unlisted(0x2024, 1),     // LE Write Suggested Default Data Length
     known(0x2029, 277, 1),   // LE Clear Resolving List
     known(0x202a, 278, 2),   // LE Read Resolving List Size
-    known(0x202f, 283, 9),   // LE Read Maximum Data Length
+    unlisted(0x202f, 9),     // LE Read Maximum Data Length
 ];
 
 /// The entry of [`KNOWN`] for `opcode`.
@@ -198,11 +197,6 @@ fn zero_only(value: u8, last: u8) -> u8 {
     }
 }
 
-/// Whether `opcode` is a vendor command's.
-pub fn is_vendor(opcode: u16) -> bool {
-    opcode >> 10 == VENDOR_GROUP
-}
-
 /// What answering a command did, beside its answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Effect {
@@ -210,22 +204,8 @@ pub enum Effect {
     None,
     /// The controller went back to its state after a reset (HCI Reset).
     Reset,
-    /// The controller restarted, as a chip does after its patch's launch: back to its state at
-    /// power-on, its configured address with it.
-    Restarted,
-    /// A vendor command the model acknowledged without acting on it.
-    Acknowledged,
-    /// An answer to [`VENDOR_FCFE`] for a kind the model has no value for, this one: the kind
-    /// and two zeros past the status.
-    FcfeKind(u8),
-    /// A write of Set Controller To Host Flow Control or Write Default Erroneous Data Reporting:
-    /// the value the host sent.
-    Setting(u8),
-    /// An answer to Read Local Extended Features for this page, which depends on the page the
-    /// host asks for: the device logs its bytes at the page's first ask.
-    FeaturesPage(u8),
-    /// A block of a downloaded patch, of this many bytes, which the model dropped.
-    PatchBlock(usize),
+    /// An inquiry runs, of this length, in units of 1.28 s.
+    Inquiry(u8),
     /// A command the model does not know.
     Unknown,
 }
@@ -233,19 +213,16 @@ pub enum Effect {
 /// The controller's state: what the host wrote that the model answers back.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Controller {
-    /// The address it was made with, which a restart goes back to.
-    configured: [u8; 6],
     /// The address it answers.
     pub address: [u8; 6],
+    /// Whether an inquiry runs.
+    pub inquiring: bool,
     name: Vec<u8>,
     scan_enable: u8,
     class: [u8; 3],
     simple_pairing: u8,
     le_host: [u8; 2],
     secure_connections: u8,
-    /// Set Controller To Host Flow Control's Flow_Control_Enable: 0, off, the only value the
-    /// model accepts.
-    pub flow_control: u8,
     /// Write Default Erroneous Data Reporting's value, disabled (0) or enabled (1), which Read
     /// Default Erroneous Data Reporting answers.
     pub erroneous_data_reporting: u8,
@@ -268,15 +245,14 @@ impl Controller {
     /// A controller at power-on, with the address `address`.
     pub fn new(address: [u8; 6]) -> Controller {
         Controller {
-            configured: address,
             address,
+            inquiring: false,
             name: vec![0; 248],
             scan_enable: 0,
             class: [0; 3],
             simple_pairing: 0,
             le_host: [0; 2],
             secure_connections: 0,
-            flow_control: 0,
             erroneous_data_reporting: 0,
             inquiry_mode: 0,
             link_policy: [0; 2],
@@ -295,24 +271,12 @@ impl Controller {
 
     /// Back to the state after HCI Reset: every setting at its default, the address kept.
     pub fn reset(&mut self) {
-        let address = self.address;
-        *self = Controller {
-            address,
-            ..Controller::new(self.configured)
-        };
-    }
-
-    /// Back to the state at power-on: the address too.
-    pub fn restart(&mut self) {
-        *self = Controller::new(self.configured);
+        *self = Controller::new(self.address);
     }
 
     /// The answer to the command `opcode` with `params`: the Command Complete event's return
-    /// parameters, status first, and what answering it did.
+    /// parameters, status first, or Inquiry's status, and what answering it did.
     pub fn command(&mut self, opcode: u16, params: &[u8]) -> (Vec<u8>, Effect) {
-        if is_vendor(opcode) {
-            return self.vendor(opcode, params);
-        }
         let Some(known) = lookup(opcode) else {
             return (vec![UNKNOWN_COMMAND], Effect::Unknown);
         };
@@ -320,35 +284,6 @@ impl Controller {
         // The status is success (0) unless the command's answer sets another.
         let effect = self.standard(opcode, params, &mut out);
         (out, effect)
-    }
-
-    /// A vendor command's answer.
-    fn vendor(&mut self, opcode: u16, params: &[u8]) -> (Vec<u8>, Effect) {
-        match opcode {
-            VENDOR_READ_CONFIG => {
-                let mut out = vec![SUCCESS];
-                out.extend_from_slice(&identity::VENDOR_CONFIG);
-                (out, Effect::None)
-            }
-            VENDOR_WRITE_ADDRESS if params.len() >= 6 => {
-                self.address.copy_from_slice(&params[..6]);
-                (vec![SUCCESS], Effect::None)
-            }
-            VENDOR_LAUNCH_PATCH => (vec![SUCCESS], Effect::Restarted),
-            VENDOR_WRITE_PATCH => (
-                vec![SUCCESS],
-                Effect::PatchBlock(params.len().saturating_sub(4)),
-            ),
-            VENDOR_FCFE => match params.first().copied().unwrap_or(0) {
-                FCFE_KIND_MODE => {
-                    let mut out = vec![SUCCESS];
-                    out.extend_from_slice(&FCFE_MODE_ANSWER);
-                    (out, Effect::None)
-                }
-                kind => (vec![SUCCESS, kind, 0, 0], Effect::FcfeKind(kind)),
-            },
-            _ => (vec![SUCCESS], Effect::Acknowledged),
-        }
     }
 
     /// A known standard command: fills `out`'s return parameters after the status, and keeps
@@ -367,6 +302,24 @@ impl Controller {
                 self.reset();
                 return Effect::Reset;
             }
+            INQUIRY => {
+                // The LAPs of the inquiry access codes are 0x9e8b00 to 0x9e8b3f, and an inquiry
+                // is 1 to 0x30 units long.
+                let valid = p(0) <= 0x3f && [p(1), p(2)] == [0x8b, 0x9e];
+                if !valid || !(1..=0x30).contains(&p(3)) {
+                    put(0, &[INVALID_PARAMETERS]);
+                } else if self.inquiring {
+                    put(0, &[DISALLOWED]);
+                } else {
+                    self.inquiring = true;
+                    return Effect::Inquiry(p(3));
+                }
+            }
+            INQUIRY_CANCEL => {
+                if !std::mem::take(&mut self.inquiring) {
+                    put(0, &[DISALLOWED]);
+                }
+            }
             0x080e => put(1, &self.link_policy),
             0x080f => self.link_policy = [p(0), p(1)],
             0x0c13 => {
@@ -378,12 +331,7 @@ impl Controller {
             0x0c31 => {
                 // Flow control on (1 to 3) would oblige the model to honour the host's buffer
                 // credits, which it does not.
-                let status = zero_only(p(0), 0x03);
-                if status == SUCCESS {
-                    self.flow_control = p(0);
-                }
-                put(0, &[status]);
-                return Effect::Setting(p(0));
+                put(0, &[zero_only(p(0), 0x03)]);
             }
             0x0c5a => put(1, &[self.erroneous_data_reporting]),
             0x0c5b => {
@@ -401,7 +349,6 @@ impl Controller {
                     self.erroneous_data_reporting = p(0);
                 }
                 put(0, &[status]);
-                return Effect::Setting(p(0));
             }
             0x0c1b => put(1, &self.page_scan_activity),
             0x0c1c => self.page_scan_activity = [p(0), p(1), p(2), p(3)],
@@ -449,7 +396,6 @@ impl Controller {
                     1 => put(3, &[self.host_features()]),
                     _ => {}
                 }
-                return Effect::FeaturesPage(page);
             }
             0x1005 => {
                 let (acl_len, acl_n) = identity::ACL_BUFFERS;
@@ -459,7 +405,7 @@ impl Controller {
                 put(4, &acl_n.to_le_bytes());
                 put(6, &sco_n.to_le_bytes());
             }
-            0x1009 => put(1, &self.address),
+            READ_BD_ADDR => put(1, &self.address),
             0x2002 => {
                 let (len, n) = identity::LE_BUFFERS;
                 put(1, &len.to_le_bytes());
@@ -507,6 +453,22 @@ impl Controller {
         }
         f
     }
+}
+
+/// The H4 bytes of the event that answers `opcode` with `returns`: Command Status for Inquiry,
+/// Command Complete for any other.
+pub fn answer(opcode: u16, returns: &[u8]) -> Vec<u8> {
+    if opcode != INQUIRY {
+        return complete(opcode, returns);
+    }
+    let status = returns.first().copied().unwrap_or(SUCCESS);
+    let [lo, hi] = opcode.to_le_bytes();
+    super::h4::event(COMMAND_STATUS, &[status, 1, lo, hi])
+}
+
+/// The H4 bytes of the Inquiry Complete event.
+pub fn inquiry_complete() -> Vec<u8> {
+    super::h4::event(INQUIRY_COMPLETE, &[SUCCESS])
 }
 
 /// The H4 bytes of the Command Complete event that answers `opcode` with `returns`.

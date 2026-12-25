@@ -1,12 +1,12 @@
 //! The build's version, which reims-ctl's build script (`build.rs`) gives `reims-ctl --version`
-//! (`REIMS_CTL_VERSION`), before the build stamp (`build_stamp.rs`), and reims-restore's, which
-//! includes this file alone, gives `reims-restore --version` (`REIMS_RESTORE_VERSION`); the crate
-//! compiles this module for its tests alone. A commit's version is its committer date in UTC and
-//! the first 7 characters of its hash, `2026-12-05.c5bc54c`: a property of the commit, so every
-//! build of one commit has the same. The release workflow (`.github/workflows/release.yml`) gives
+//! (`REIMS_CTL_VERSION`), before the build stamp (`build_stamp.rs`); the crate
+//! compiles this module for its tests, and to know a release's version (release.rs). A commit's
+//! version is its committer date in UTC and the first 7 characters of its hash,
+//! `2026-12-05.c5bc54c`: a property of the commit, so every build of one commit has the same. The release workflow (`.github/workflows/release.yml`) gives
 //! it in [`VERSION_VAR`]; a build given none reads it from git, and one outside a checkout is
-//! [`UNVERSIONED`]. Each build script reads it again where the checkout's HEAD moves
-//! ([`git_files`]) or the build is given another. A diagnostic: nothing decides on it.
+//! [`UNVERSIONED`]. The build script reads it again where the checkout's HEAD moves
+//! ([`git_files`]) or the build is given another. An update of
+//! a prebuilt release decides on it (release.rs); nothing else does.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -24,23 +24,35 @@ pub fn git(dir: &Path, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// The files of the checkout at `root` whose change moves HEAD or the index: its HEAD and index,
-/// the branch's ref HEAD names, and the packed refs, those that exist (Cargo runs a build script
-/// again at every build for a path that does not).
+/// The files of the checkout at `root` whose change moves HEAD or the index ([`watched`]), those
+/// that exist (Cargo runs a build script again at every build for a path that does not).
 pub fn git_files(root: &Path) -> Vec<PathBuf> {
     let dir = |args: &[&str]| git(root, args).map(|d| PathBuf::from(d.trim()));
+    let own = dir(&["rev-parse", "--absolute-git-dir"]);
+    let common = dir(&["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+    let branch = git(root, &["symbolic-ref", "-q", "HEAD"]);
+    let mut files = watched(own.as_deref(), common.as_deref(), branch.as_deref());
+    files.retain(|f| f.exists());
+    files
+}
+
+/// The files whose change moves the HEAD or the index of a checkout whose own git directory is
+/// `own`, whose common directory is `common` and whose HEAD names the ref `branch` (`None` where
+/// HEAD is detached), each `None` where git could not say: its HEAD and index, and where HEAD names
+/// a branch, that branch's ref and the packed refs. A detached HEAD holds its commit itself, so no
+/// ref moves it: a worktree of a shared repository would otherwise have its build script run again,
+/// and the crate built again, whenever a fetch into that repository rewrote its packed refs.
+pub fn watched(own: Option<&Path>, common: Option<&Path>, branch: Option<&str>) -> Vec<PathBuf> {
     let mut files = Vec::new();
-    if let Some(own) = dir(&["rev-parse", "--absolute-git-dir"]) {
+    if let Some(own) = own {
         files.push(own.join("HEAD"));
         files.push(own.join("index"));
     }
-    if let Some(common) = dir(&["rev-parse", "--path-format=absolute", "--git-common-dir"]) {
-        if let Some(branch) = git(root, &["symbolic-ref", "-q", "HEAD"]) {
-            files.push(common.join(branch.trim()));
-        }
+    let branch = branch.map(str::trim).filter(|b| !b.is_empty());
+    if let (Some(common), Some(branch)) = (common, branch) {
+        files.push(common.join(branch));
         files.push(common.join("packed-refs"));
     }
-    files.retain(|f| f.exists());
     files
 }
 
@@ -82,7 +94,7 @@ fn is_hex(c: u8) -> bool {
 
 /// The date, (year, month, day), of the day `days` after 1970-01-01 in the proleptic Gregorian
 /// calendar (Howard Hinnant's `civil_from_days`).
-fn civil_date(days: i64) -> (i64, i64, i64) {
+pub fn civil_date(days: i64) -> (i64, i64, i64) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
@@ -131,6 +143,35 @@ pub fn read_version(root: &Path) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A detached HEAD's version is watched through the checkout's own HEAD and index alone, not
+    /// through the refs of the repository it shares, which a fetch into it may rewrite; where HEAD
+    /// names a branch, that branch's ref and the packed refs are watched too.
+    #[test]
+    fn a_detached_checkout_watches_its_own_head_and_index_alone() {
+        let own = Path::new("/repo.git/worktrees/w");
+        let common = Path::new("/repo.git");
+        let ours = [own.join("HEAD"), own.join("index")];
+        assert_eq!(watched(Some(own), Some(common), None), ours);
+        assert_eq!(watched(Some(own), Some(common), Some("\n")), ours);
+        assert_eq!(
+            watched(Some(own), Some(common), Some("refs/heads/development\n")),
+            [
+                own.join("HEAD"),
+                own.join("index"),
+                common.join("refs/heads/development"),
+                common.join("packed-refs"),
+            ]
+        );
+        assert_eq!(
+            watched(None, Some(common), Some("refs/heads/development")),
+            [
+                common.join("refs/heads/development"),
+                common.join("packed-refs")
+            ]
+        );
+        assert!(watched(None, None, None).is_empty());
+    }
 
     /// A commit's version is its committer date in UTC, whatever zone it was committed in, and
     /// its hash's first 7 characters.

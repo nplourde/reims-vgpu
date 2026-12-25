@@ -13,8 +13,8 @@
 //!   OpenCore's image. QEMU opens it as a raw disk, named so (`driver=raw` over
 //!   `driver=host_device`), never probed for an image format, so an image header the guest
 //!   writes on it is never read as one; with `cache.direct=on`, so the guest's writes go to the
-//!   disk with no copy in the host's page cache; and with `locking=on`, so a second QEMU can't
-//!   open it for writing. QEMU attaches no SATA disk to a running machine, so a disk given or
+//!   disk with no copy in the host's page cache; and with `locking=on`, by which QEMU claims the
+//!   disk from the host too. QEMU attaches no SATA disk to a running machine, so a disk given or
 //!   taken back while the VM runs is the guest's, or the host's again, from the VM's next start.
 //! - Two systems writing one file system destroy it, so the host must not use a disk the guest
 //!   has. A disk is refused ([`refusal`]) while it or one of its partitions is mounted (the
@@ -22,7 +22,10 @@
 //!   md device (LVM, LUKS, RAID), and where it holds the VM's own disk image. A start also asks
 //!   the kernel ([`claimed`]): it opens the disk exclusively, which fails while anything in the
 //!   kernel claims the disk or a partition of it, as a file system on several disks (btrfs's)
-//!   claims each.
+//!   claims each. While the VM runs, QEMU keeps its own such claim (vendor/qemu's
+//!   `raw_claim_device`), so a click on the disk in the host's file manager, or a desktop that
+//!   mounts drives by itself, can't mount it. Linux alone has such an open: a Mac would need a
+//!   claim of Disk Arbitration's, and Windows each of the disk's volumes locked and dismounted.
 //! - QEMU opens the disk's file, which is root's and the disk group's (`brw-rw----`). The disk
 //!   group may write every disk of the host, its system disk too, so reims-ctl never names it:
 //!   where this user can't open a disk, it gives the udev rule that makes that one disk this
@@ -31,7 +34,7 @@
 
 use crate::host::{Host, Os};
 use crate::vm::{HostDiskChoice, Vm};
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 
 /// What reims-ctl says where it passes no disk through.
@@ -70,7 +73,7 @@ impl HostUse {
         if let Some(d) = stat(f) {
             return Some(d);
         }
-        let f = std::fs::canonicalize(f).unwrap_or_else(|_| f.to_path_buf());
+        let f = crate::paths::real(f);
         self.mounts
             .iter()
             .filter(|(_, point)| f.starts_with(point))
@@ -438,10 +441,16 @@ pub fn refusal(d: &HostDisk, own: &[Dev]) -> Option<String> {
     if d.devs.iter().any(|x| own.contains(x)) {
         why.push("it holds this VM's own disk".to_string());
     }
+    let first = if d.uses.is_empty() {
+        "A"
+    } else {
+        "Unmount or eject it on the host first: a"
+    };
     why.extend(d.uses.iter().cloned());
     if !why.is_empty() {
         return Some(format!(
-            "{} ({}) is this host's: {}. A guest writing a disk the host uses would destroy it",
+            "{} ({}) is this host's: {}. {first} guest writing a disk the host uses would destroy \
+             it",
             d.label(),
             d.path.display(),
             why.join(", ")
@@ -473,6 +482,25 @@ pub struct Row {
 }
 
 impl Row {
+    /// Whether `o`, a row of another read of the disks, is the same disk's: the one its file
+    /// leads to, which for a name of the kernel's may by then be another disk.
+    pub fn same(&self, o: &Row) -> bool {
+        match (&self.disk, &o.disk) {
+            (Some(a), Some(b)) => (&a.path, &a.name, a.bytes) == (&b.path, &b.name, b.bytes),
+            _ => self.path() == o.path(),
+        }
+    }
+
+    /// What tells it from every other row, in another read of the disks too, as [`Row::same`]
+    /// does; one that was given or taken back meanwhile is another.
+    pub fn key(&self) -> String {
+        let given = self.chosen.is_some();
+        match &self.disk {
+            Some(d) => format!("{} {} {} {given}", d.path.display(), d.name, d.bytes),
+            None => format!("{:?}", self.chosen),
+        }
+    }
+
     pub fn name(&self) -> String {
         match (&self.disk, &self.chosen) {
             (Some(d), _) => d.label(),
@@ -575,14 +603,14 @@ pub fn apply(
     vm: &Vm,
     change: impl FnOnce(&[HostDiskChoice]) -> Result<Vec<HostDiskChoice>>,
 ) -> Result<(Vm, Vec<String>)> {
-    let mut now = Vm::load(&vm.dir)?;
-    let old = now.config.host_disks.clone();
-    now.config.host_disks = change(&old)?;
+    let (now, old) = Vm::change(&vm.dir, |now| {
+        let new = change(&now.config.host_disks)?;
+        Ok(std::mem::replace(&mut now.config.host_disks, new))
+    })?;
     let name = now.name().to_string();
     if now.config.host_disks == old {
         return Ok((now, vec![format!("{name}: nothing changed")]));
     }
-    now.save()?;
     let running = crate::runtime::running(&now);
     let label = |c: &HostDiskChoice| match c.name.as_str() {
         "" => c.path.display().to_string(),
@@ -655,8 +683,8 @@ fn udev_rule(path: &Path, user: &str) -> (String, String) {
     )
 }
 
-/// This user's name, for a udev rule's owner: the login's, else the user's number.
-fn user() -> String {
+/// This user's name, for a file's owner: the login's, else the user's number.
+pub fn user() -> String {
     std::env::var("USER")
         .or_else(|_| std::env::var("LOGNAME"))
         .ok()
@@ -706,8 +734,25 @@ pub fn problems(vm: &Vm) -> Vec<String> {
     p
 }
 
+/// Why a start of the VM `name` can't have the disk `c`, which something holds ([`claimed`]): the
+/// VM `other`, which runs on it, or the host.
+fn held(name: &str, c: &HostDiskChoice, other: Option<&str>) -> String {
+    let disk = match c.name.as_str() {
+        "" => c.path.display().to_string(),
+        n => format!("{n} ({})", c.path.display()),
+    };
+    match other {
+        Some(o) => format!("{o} is running on the disk {disk}: stop {o} first, then start {name}"),
+        None => format!(
+            "this host is using the disk {disk}: it or a partition of it is mounted, is swap, or \
+             is part of another device, and a guest writing it would destroy it. Unmount or eject \
+             it on the host, then start {name} again"
+        ),
+    }
+}
+
 /// Refuses a start whose disks the guest can't have: on a host or VM that passes none through,
-/// the [`problems`], and a disk the kernel holds for the host ([`claimed`]).
+/// the [`problems`], and a disk that the host's kernel or another VM holds ([`claimed`]).
 pub fn check_start(vm: &Vm, host: Host) -> Result<()> {
     if vm.config.host_disks.is_empty() {
         return Ok(());
@@ -720,13 +765,13 @@ pub fn check_start(vm: &Vm, host: Host) -> Result<()> {
     }
     for c in &vm.config.host_disks {
         if claimed(&c.path) {
-            bail!(
-                "the host is using the disk {} ({}): the kernel holds it or a partition of it \
-                 (mounted, swap, or part of another device), and a guest writing it would \
-                 destroy it",
-                c.name,
-                c.path.display()
-            );
+            let whether = format!("another VM runs on {}", c.path.display());
+            let dev = block_dev(&c.path);
+            let other = crate::runtime::other_using(Some(vm.name()), &whether, |o| {
+                let mut theirs = o.config.host_disks.iter();
+                theirs.any(|t| block_dev(&t.path) == dev) && crate::runtime::running(o)
+            })?;
+            bail!("{}", held(vm.name(), c, other.as_deref()));
         }
     }
     Ok(())
@@ -748,30 +793,31 @@ pub fn find(rows: &[Row], arg: &str) -> Result<usize> {
         path: PathBuf::from(a),
         name: String::new(),
     };
-    let by = |f: &dyn Fn(&Row) -> bool| -> Vec<usize> {
-        rows.iter()
-            .enumerate()
-            .filter(|(_, r)| f(r))
-            .map(|(i, _)| i)
-            .collect()
+    let of_file = |r: &Row| {
+        r.path() == Path::new(a)
+            || r.path().file_name() == Some(std::ffi::OsStr::new(a))
+            || (r.disk.as_ref()).is_some_and(|d| d.kernel == a || d.is(&given))
     };
-    for hits in [
-        by(&|r| {
-            r.path() == Path::new(a)
-                || r.path().file_name() == Some(std::ffi::OsStr::new(a))
-                || r.disk
-                    .as_ref()
-                    .is_some_and(|d| d.kernel == a || d.is(&given))
-        }),
-        by(&|r| r.name().to_ascii_lowercase().contains(&low)),
-    ] {
-        match hits.len() {
-            0 => continue,
-            1 => return Ok(hits[0]),
-            _ => bail!("{a:?} names several disks: give its number or its file"),
+    let of_name = |r: &Row| r.name().to_ascii_lowercase().contains(&low);
+    let found = pick(rows, &[&of_file, &of_name])
+        .with_context(|| format!("{a:?} names several disks: give its number or its file"))?;
+    found.with_context(|| {
+        format!("no disk of this host's matches {a:?}: reims-ctl disks lists them")
+    })
+}
+
+/// Which of `rows` the first of `tests` that any passes names: Some(None) where none passes one, and
+/// None where several pass it.
+pub(crate) fn pick<R>(rows: &[R], tests: &[&dyn Fn(&R) -> bool]) -> Option<Option<usize>> {
+    for test in tests {
+        let mut hits = (0..rows.len()).filter(|&i| test(&rows[i]));
+        match (hits.next(), hits.next()) {
+            (None, _) => continue,
+            (one, None) => return Some(one),
+            _ => return None,
         }
     }
-    bail!("no disk of this host's matches {a:?}: reims-ctl disks lists them")
+    Some(None)
 }
 
 #[cfg(test)]
@@ -1084,7 +1130,11 @@ mod tests {
             root.contains("nvme0n1p1 mounted at /boot/efi, nvme0n1p2 in dm-0 (mounted at /)"),
             "{root}"
         );
-        assert!(refusal(&disks[3], &[]).unwrap().contains("sda2 swap"));
+        let swap = refusal(&disks[3], &[]).unwrap();
+        assert!(
+            swap.contains("sda2 swap. Unmount or eject it on the host first: a guest"),
+            "{swap}"
+        );
         let e = toggle(&[], &r[2], &[]).unwrap_err().to_string();
         assert!(e.contains("sda2 swap"), "{e}");
         // The USB disk is free, unless the VM's own image is on it.
@@ -1146,6 +1196,28 @@ mod tests {
             toggle(std::slice::from_ref(&away), last, &[])
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    /// A start refused over a disk something holds names the VM that runs on it, or says that the
+    /// host uses it and what to do.
+    #[test]
+    fn a_held_disk_names_its_vm_or_the_way_out_on_the_host() {
+        let mut c = HostDiskChoice {
+            path: "/dev/disk/by-id/usb-Stick_1-0:0".into(),
+            name: "Stick, 32 GB".into(),
+        };
+        assert_eq!(
+            held("mac", &c, None),
+            "this host is using the disk Stick, 32 GB (/dev/disk/by-id/usb-Stick_1-0:0): it or a \
+             partition of it is mounted, is swap, or is part of another device, and a guest \
+             writing it would destroy it. Unmount or eject it on the host, then start mac again"
+        );
+        c.name.clear();
+        assert_eq!(
+            held("mac", &c, Some("other")),
+            "other is running on the disk /dev/disk/by-id/usb-Stick_1-0:0: stop other first, then \
+             start mac"
         );
     }
 

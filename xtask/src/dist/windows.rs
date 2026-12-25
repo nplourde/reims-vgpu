@@ -1,10 +1,8 @@
 //! `cargo xtask dist` on Windows, run in MSYS2's CLANG64 environment: the library for
 //! `x86_64-pc-windows-gnullvm` ([`TARGET`]), the target whose archive QEMU's MinGW build links
 //! (docs/qemu.md, "Windows hosts"). The archive is rustc's staticlib for that target with its
-//! objects' symbols renamed ([`localize`]); the shared library, `lib/libreims_vgpu.dll`, is linked
-//! from that archive and exports the C API's functions alone (a module-definition file names
-//! them). `Libs.private` is what rustc prints for linking the archive
-//! (`--print native-static-libs`).
+//! objects' symbols renamed ([`localize`]). `Libs.private` is what rustc prints for linking the
+//! archive (`--print native-static-libs`).
 //!
 //! No import library is installed, so a host links the archive: `-lreims_vgpu` takes
 //! `libreims_vgpu.a` in lld's and GNU ld's MinGW search, which take `libreims_vgpu.dll.a` before
@@ -12,8 +10,7 @@
 //! as `libreims_vgpu.a` comes first among its static names.
 //!
 //! The library's shaders are metallibs that only a Mac compiles: the build copies those the
-//! repository holds (`crates/reims-vgpu-vulkan/metallibs`), or those in the directory
-//! `RVG_METALLIB_DIR` names.
+//! repository holds (`crates/reims-vgpu-vulkan/metallibs`).
 //!
 //! **The archive's symbols.** As on Linux (`linux.rs`), the archive bundles Rust's standard
 //! library and SDL3, and a host that links it beside its own SDL (QEMU's `-display sdl`, SDL 2)
@@ -35,19 +32,10 @@ use std::path::{Path, PathBuf};
 
 use std::collections::BTreeSet;
 
-use super::archive::{
-    API_PREFIX, LOCALIZED, api_functions, check_globals, defined_globals, native_static_libs,
-    nm_args,
-};
-use super::{
-    LIB, Options, c_api_args, helper_args, install, install_helper, layout, pc_file, strs,
-    strs_with, write,
-};
+use super::archive::{API_PREFIX, api_functions, check_globals, defined_globals, nm_args};
+use super::{LIB, Options, install, strs, strs_with, write};
 use crate::tools::Tools;
 use crate::util::Res;
-
-/// The shared library's extension, `dll`: `lib/libreims_vgpu.dll`.
-pub const SHARED_LIBRARY_EXTENSION: &str = "dll";
 
 /// The target the library is built for: MinGW's, with LLVM's runtime, which QEMU's Windows build
 /// links.
@@ -57,64 +45,19 @@ pub const TARGET: &str = "x86_64-pc-windows-gnullvm";
 const AR: &str = "llvm-ar";
 const NM: &str = "llvm-nm";
 const OBJCOPY: &str = "llvm-objcopy";
-/// The C compiler driver that links the shared library: the one rustc links [`TARGET`] with.
-const CC: &str = "x86_64-w64-mingw32-clang";
 
 /// The suffix of every global the archive's objects define but the C API's functions (module
 /// doc). A `.` is in no C name.
 const RENAMED: &str = ".rvg";
 
-/// The `cargo rustc` arguments that build `reims-vgpu-c`'s archive for [`TARGET`] in the
-/// profile, with rustc's note of the native libraries a static link of it needs.
-pub fn cargo_args(o: &Options) -> Vec<String> {
-    let mut args = vec!["rustc".to_owned()];
-    args.extend(c_api_args(o));
-    args.extend(strs(&[
-        "--target",
-        TARGET,
-        "--crate-type",
-        "staticlib",
-        "--",
-        "--print",
-        "native-static-libs",
-    ]));
-    args
+/// Cargo's arguments of this OS's own for the library's build and the helper's: for [`TARGET`].
+pub fn cargo_args() -> Vec<String> {
+    strs(&["--target", TARGET])
 }
 
-/// [`cargo_args`] with Cargo's JSON messages on stdout: the same build, which Cargo finds fresh
-/// and whose messages, rustc's note among them, it prints again.
-pub fn static_libs_args(o: &Options) -> Vec<String> {
-    let mut args = cargo_args(o);
-    let rustc = args.iter().position(|a| a == "--").unwrap_or(args.len());
-    args.splice(rustc..rustc, strs(&["--message-format", "json"]));
-    args
-}
-
-/// Builds and writes the tree with `tools`; `header` is the committed header. Returns the output
-/// directory.
-pub fn dist(tools: &mut dyn Tools, o: &Options, target_dir: &Path, header: &Path) -> Res<PathBuf> {
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
-    tools.run(&cargo, &cargo_args(o))?;
-    let built = target_dir.join(TARGET).join(o.profile.dir());
-    let [archive, shared, pc, include, helper] = layout().map(|p| o.out.join(p));
-    let work = target_dir.join(LOCALIZED);
-
-    let api = localize(tools, &built.join("libreims_vgpu_c.a"), &work, &archive)?;
-    let libs = native_static_libs(&tools.output(&cargo, &static_libs_args(o))?)?;
-    link_shared(tools, &archive, &api, &libs, &work, &shared)?;
-    install(header, &include, 0o644)?;
-    write(&pc, &pc_file(env!("CARGO_PKG_VERSION"), &libs))?;
-    install_helper(tools, &helper_build_args(o), &built, &helper)?;
-    Ok(o.out.clone())
-}
-
-/// The `cargo build` arguments that build the helper ([`super::HELPER`]) in the profile, for
-/// [`TARGET`].
-pub fn helper_build_args(o: &Options) -> Vec<String> {
-    let mut args = vec!["build".to_owned()];
-    args.extend(helper_args(o));
-    args.extend(strs(&["--target", TARGET]));
-    args
+/// The directory Cargo's profiles write in: [`TARGET`]'s.
+pub fn build_dir(target_dir: &Path) -> PathBuf {
+    target_dir.join(TARGET)
 }
 
 /// Whether an archive's member is one of rustc's raw-dylib import members, which it names after
@@ -125,22 +68,27 @@ fn is_import(member: &str) -> bool {
 
 /// Writes `archive`, the archive installed, from `built`, Cargo's, in `work` (module doc): its
 /// objects with every global but the C API's renamed, after its import members as built, and
-/// installed with mode 0644. `llvm-ar` and `llvm-objcopy` keep the members' zero dates, so the
-/// same build gives the same bytes and leaves the installed archive as it was. Returns the C
-/// API's functions. Fails where the objects define no `rvg_` function, or where the archive
-/// written still defines another global outside its import members.
-fn localize(tools: &mut dyn Tools, built: &Path, work: &Path, archive: &Path) -> Res<Vec<String>> {
-    std::fs::create_dir_all(work).map_err(|e| format!("{}: {e}", work.display()))?;
+/// installed with mode 0644. `llvm-ar` and `llvm-objcopy` keep the members' zero dates, so the same
+/// build gives the same bytes and leaves the installed archive as it was. Fails where the objects
+/// define no `rvg_` function, or where the archive written still defines another global outside its
+/// import members.
+pub fn localize(
+    tools: &mut dyn Tools,
+    _: &Options,
+    built: &Path,
+    work: &Path,
+    archive: &Path,
+) -> Res<()> {
     let members = tools.output(AR, &strs_with(&["t"], built))?;
     let (imports, objects): (Vec<&str>, Vec<&str>) = members.lines().partition(|m| is_import(m));
 
     let built_objects = work.join("objects.a");
     copy(built, &built_objects)?;
     remove_members(tools, &built_objects, &imports, &work.join("imports.rsp"))?;
-    let listing = tools.output(NM, &nm_args(&built_objects))?;
-    let api = api_functions(&listing, &built_objects)?;
+    let globals = defined_globals(&tools.output(NM, &nm_args(&built_objects))?);
+    api_functions(&globals, &built_objects)?;
     let renames = work.join("rename-symbols");
-    write(&renames, &rename_list(&defined_globals(&listing)))?;
+    write(&renames, &rename_list(&globals))?;
     let renamed = work.join("renamed.a");
     let mut rename = vec![format!("--redefine-syms={}", renames.display())];
     rename.push(built_objects.to_string_lossy().into_owned());
@@ -159,8 +107,7 @@ fn localize(tools: &mut dyn Tools, built: &Path, work: &Path, archive: &Path) ->
         .into_iter()
         .filter(|(member, name)| !is_import(member) && !name.ends_with(RENAMED))
         .map(|(_, name)| name);
-    check_globals(archive, globals)?;
-    Ok(api)
+    check_globals(archive, globals)
 }
 
 /// `llvm-objcopy --redefine-syms`' list for `globals`, the globals the archive's objects define:
@@ -219,36 +166,11 @@ fn member_globals(nm: &str) -> Vec<(String, String)> {
     globals
 }
 
-/// Links `shared`, the shared library installed, from `archive`, the archive installed, with the
-/// native libraries `libs`, in `work`: a module-definition file there exports `api`, the C API's
-/// functions, alone, and the link writes no timestamp, so the same build gives the same bytes.
-/// The exports pull the object in; the archive is not linked whole, as its import members hold
-/// one import descriptor of a DLL for each crate that imports from it, which a whole link would
-/// define more than once (measured: `duplicate symbol: __IMPORT_DESCRIPTOR_kernel32`).
-fn link_shared(
-    tools: &mut dyn Tools,
-    archive: &Path,
-    api: &[String],
-    libs: &[String],
-    work: &Path,
-    shared: &Path,
-) -> Res<()> {
-    let def = work.join(format!("{LIB}.def"));
-    write(&def, &format!("EXPORTS\n{}\n", api.join("\n")))?;
-    let linked = work.join(format!("lib{LIB}.dll"));
-    let mut args = strs_with(&["-shared", "-o"], &linked);
-    args.push(def.to_string_lossy().into_owned());
-    args.push("-Wl,--no-insert-timestamp".to_owned());
-    args.push(archive.to_string_lossy().into_owned());
-    args.extend(libs.iter().cloned());
-    tools.run(CC, &args)?;
-    install(&linked, shared, 0o755)
-}
-
 #[cfg(test)]
-mod tests {
-    use super::super::parse_args;
-    use super::super::testing::{LONG_AGO, Log, age, mtime, put, tmp};
+pub mod tests {
+    use super::super::archive::with_json_messages;
+    use super::super::testing::{Log, built, put};
+    use super::super::{dist, library_args, parse_args};
     use super::*;
 
     /// What `cargo rustc --message-format json ... -- --print native-static-libs` prints for
@@ -267,55 +189,34 @@ mod tests {
         parse_args(&strs(args), target).unwrap()
     }
 
-    #[test]
-    fn cargo_args_build_the_archive_for_gnullvm_and_print_its_libraries() {
-        assert_eq!(
-            cargo_args(&options(&[], Path::new("t"))).join(" "),
-            "rustc --profile release -p reims-vgpu-c --lib \
-             --target x86_64-pc-windows-gnullvm --crate-type staticlib \
-             -- --print native-static-libs"
-        );
-    }
-
     /// The JSON build is the same build, so Cargo finds it fresh
     #[test]
-    fn static_libs_args_are_the_build_with_json_messages() {
+    fn json_messages_change_nothing_else_of_the_build() {
         let o = options(&["--profile", "dev"], Path::new("t"));
-        let mut json = static_libs_args(&o);
+        let args = library_args(&o, &cargo_args());
+        assert_eq!(
+            args.join(" "),
+            "rustc --profile dev -p reims-vgpu-c --lib --crate-type staticlib \
+             --target x86_64-pc-windows-gnullvm -- --print native-static-libs"
+        );
+        let mut json = with_json_messages(args.clone());
         assert_eq!(
             json.join(" "),
-            "rustc --profile dev -p reims-vgpu-c --lib \
-             --target x86_64-pc-windows-gnullvm --crate-type staticlib \
-             --message-format json -- --print native-static-libs"
+            "rustc --profile dev -p reims-vgpu-c --lib --crate-type staticlib \
+             --target x86_64-pc-windows-gnullvm --message-format json \
+             -- --print native-static-libs"
         );
         json.retain(|a| a != "--message-format" && a != "json");
-        assert_eq!(json, cargo_args(&o));
+        assert_eq!(json, args);
     }
 
-    #[test]
-    fn layout_names_the_dll() {
-        assert_eq!(layout()[1], "lib/libreims_vgpu.dll");
-    }
-
-    /// A tree the build would write: the archive Cargo built for the target, and the header.
-    fn built(name: &str) -> (PathBuf, PathBuf, PathBuf) {
-        let root = tmp(name);
-        let target = root.join("target");
-        put(
-            &target.join("x86_64-pc-windows-gnullvm/release/libreims_vgpu_c.a"),
-            "archive",
-        );
-        put(
-            &target.join("x86_64-pc-windows-gnullvm/release/reims-vgpu-compile.exe"),
-            "helper",
-        );
-        let header = root.join("reims_vgpu.h");
-        put(&header, "header");
-        (root.clone(), target, header)
+    /// The programs of a dist that succeeds.
+    pub fn programs() -> impl Tools {
+        Programs::new(OBJECTS, LOCALIZED_ARCHIVE)
     }
 
     /// The programs as `dist` runs them: each call recorded; `llvm-ar qLsD` writes the archive it
-    /// names and the compiler driver the library it links; `llvm-nm` lists `objects` for the
+    /// names; `llvm-nm` lists `objects` for the
     /// built archive's objects and `archive` for the archive installed.
     struct Programs {
         log: Log,
@@ -338,10 +239,8 @@ mod tests {
 
     impl Tools for Programs {
         fn run(&mut self, program: &str, args: &[String]) -> Res<()> {
-            match (program, args[0].as_str()) {
-                (AR, "qLsD") => put(Path::new(&args[1]), "localized"),
-                (CC, _) => put(Path::new(&args[2]), "dll"),
-                _ => {}
+            if program == AR && args[0] == "qLsD" {
+                put(Path::new(&args[1]), "localized");
             }
             self.log.run(program, args)
         }
@@ -381,14 +280,12 @@ mod tests {
         let (root, target, header) = built("tree");
         let o = options(&[], &target);
         // A previous tree's files are replaced.
-        put(&o.out.join("lib/libreims_vgpu.dll"), "old");
         put(&o.out.join("lib/libreims_vgpu.a"), "old");
         let mut tools = Programs::new(OBJECTS, LOCALIZED_ARCHIVE);
         let out = dist(&mut tools, &o, &target, &header).unwrap();
         assert_eq!(out, target.join("dist-vulkan"));
         let read = |p: &str| std::fs::read_to_string(out.join(p)).unwrap();
         assert_eq!(read("lib/libreims_vgpu.a"), "localized");
-        assert_eq!(read("lib/libreims_vgpu.dll"), "dll");
         assert_eq!(read("include/reims_vgpu.h"), "header");
         assert!(read("lib/pkgconfig/reims-vgpu.pc").contains(
             "Libs.private: -lm -lkernel32 -luser32 -lgdi32 -lwinmm -limm32 -lole32 -loleaut32 \
@@ -414,10 +311,6 @@ mod tests {
              _ZN4core3fmt5write17h0E _ZN4core3fmt5write17h0E.rvg\n\
              __imp__ZN4core3fmt5write17h0E __imp__ZN4core3fmt5write17h0E.rvg\n"
         );
-        assert_eq!(
-            work_file("reims_vgpu.def"),
-            "EXPORTS\nrvg_graphics_device_create\nrvg_status_message\n"
-        );
 
         let built = target
             .join(TARGET)
@@ -427,13 +320,11 @@ mod tests {
         let packed = work.join("libreims_vgpu.a");
         let archive = out.join("lib/libreims_vgpu.a");
         let calls = tools.log.lines();
-        assert!(
-            calls[0].ends_with(" --crate-type staticlib -- --print native-static-libs"),
-            "{}",
-            calls[0]
-        );
+        let build = library_args(&o, &cargo_args()).join(" ");
+        assert!(calls[0].ends_with(&format!(" {build}")), "{}", calls[0]);
+        assert_eq!(calls[1].replacen(" --message-format json", "", 1), calls[0]);
         assert_eq!(
-            calls[1..8],
+            calls[2..9],
             [
                 format!("llvm-ar t {}", built.display()),
                 format!(
@@ -458,57 +349,19 @@ mod tests {
             ]
         );
         assert!(
-            calls[8].ends_with(" --message-format json -- --print native-static-libs"),
-            "{}",
-            calls[8]
-        );
-        assert_eq!(
-            calls[9],
-            format!(
-                "x86_64-w64-mingw32-clang -shared -o {} {} -Wl,--no-insert-timestamp {} \
-                 -lm -lkernel32 -luser32 -lgdi32 -lwinmm -limm32 -lole32 -loleaut32 -lversion \
-                 -luuid -ladvapi32 -lsetupapi -lshell32 -lkernel32 -lntdll -luserenv -lws2_32 \
-                 -ldbghelp -lsynchronization",
-                work.join("libreims_vgpu.dll").display(),
-                work.join("reims_vgpu.def").display(),
-                archive.display()
-            )
-        );
-        assert!(
-            calls[10].ends_with(
+            calls[9].ends_with(
                 " build --profile release -p reims-vgpu-c -p reims-vgpu-vulkan \
                  --bin reims-vgpu-compile --target x86_64-pc-windows-gnullvm"
             ),
             "{}",
-            calls[10]
+            calls[9]
         );
-        assert_eq!(calls.len(), 11, "{calls:?}");
-        std::fs::remove_dir_all(&root).unwrap();
-    }
-
-    /// A dist of the same build again leaves every file of the tree as it was, mtime included,
-    /// so what is built from the tree is not built again
-    #[test]
-    fn dist_again_keeps_the_tree() {
-        let (root, target, header) = built("again");
-        let o = options(&[], &target);
-        let run = || {
-            let mut tools = Programs::new(OBJECTS, LOCALIZED_ARCHIVE);
-            dist(&mut tools, &o, &target, &header).unwrap();
-        };
-        run();
-        for p in layout() {
-            age(&o.out.join(p));
-        }
-        run();
-        for p in layout() {
-            assert_eq!(mtime(&o.out.join(&p)), LONG_AGO, "{p}");
-        }
+        assert_eq!(calls.len(), 10, "{calls:?}");
         std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// A global an object still defines under its own name besides the C API's fails the dist,
-    /// naming it, before the shared library is linked; the import members' globals are theirs
+    /// naming it; the import members' globals are theirs
     #[test]
     fn dist_fails_where_the_archive_keeps_another_global() {
         let (root, target, header) = built("leak");
@@ -520,11 +373,6 @@ mod tests {
         let e = dist(&mut tools, &o, &target, &header).unwrap_err();
         assert!(e.contains("1 global symbols besides the C API's"), "{e}");
         assert!(e.contains("SDL_Init"), "{e}");
-        assert!(
-            !tools.log.lines().iter().any(|l| l.starts_with(CC)),
-            "{:?}",
-            tools.log.lines()
-        );
         std::fs::remove_dir_all(&root).unwrap();
     }
 

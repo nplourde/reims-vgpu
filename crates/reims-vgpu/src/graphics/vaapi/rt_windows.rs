@@ -1,14 +1,19 @@
 //! The rt platform's GPU copies of the VA-API arm's pictures on Windows (`super::open_on_rt`):
-//! none yet. A picture there is decoded into a shared Direct3D 12 texture of the VA crate's pool
-//! (`Frame::texture`), which rt imports no image of, so [`RtCopies`]' copier declines each
-//! picture at the GPU's copy, the module doc's second way, and counts it ([`DECLINED_CODE`]); the
-//! picture then lands by the CPU's copy, the third way: read back by `vaGetImage` and copied into
-//! the session's staging, which is copied into the output's device cache.
+//! the draws into a cache's surface, and a copier that takes no picture. A picture there is
+//! decoded into a shared Direct3D 12 texture of the VA crate's pool (`Frame::texture`). Where its
+//! output is its cache's surface, it is drawn into the Direct3D 11 textures under the surface's
+//! planes (`graphics::drawn`), and the copier is not asked. Elsewhere, as for a picture that
+//! lands in a cache's buffer, [`RtCopies`]' copier declines it at the GPU's copy, the module
+//! doc's second way, as rt imports no image of the Direct3D 12 texture, and counts it
+//! ([`DECLINED_CODE`]); the picture then lands by the CPU's copy, the third way: read back by
+//! `vaGetImage` and copied into the session's staging, which is copied into the output's device
+//! cache.
 //!
 //! **Measured** (2026-11-19, Intel UHD 630, Vulkan driver 101.2145, Mesa 26.2.7's `vaon12`): the
-//! Vulkan platform's GPU copy of a 1080p NV12 picture took 1.47 ms at the mean, a 4K NV12
-//! picture's 4.18 ms and a 4K P010 picture's 10.36 ms; the CPU's copy took 18.77 ms, 68.35 ms
-//! and 79.28 ms, of which the read back took 15.09 ms, 57.00 ms and 60.49 ms.
+//! CPU's copy of a 1080p NV12 picture took 18.77 ms at the mean, a 4K NV12 picture's 68.35 ms
+//! and a 4K P010 picture's 79.28 ms, of which the read back took 15.09 ms, 57.00 ms and
+//! 60.49 ms. The draws took 0.6 to 3.6 ms a picture by stream, 6.8 ms at most (2026-12-03, the
+//! same GPU, 75 streams of the conformance suite).
 //!
 //! **The draws.** The copies also make the video's draws into a cache's planes over Direct3D 11
 //! textures (`graphics::drawn`), at the video's open, so that no picture waits for their devices
@@ -24,6 +29,7 @@ use reims_vgpu_video::vaapi::{Frame, GuestWrites, PlaneDraw};
 use reims_vgpu_vulkan::RtPlatform;
 
 use super::super::drawn::DRAW_HOLD;
+use super::super::media_foundation::Encoders;
 use super::super::video_host::{BackendError, OutputPlane};
 use super::{GpuCopier, GpuCopies, GpuFiller};
 
@@ -34,12 +40,15 @@ pub(crate) const DECLINED_CODE: &str = "rt-video-gpu-copy-declined";
 /// Why the rt platform's GPU copy declines a picture on Windows.
 const WHY: &str = "the rt platform imports no shared Direct3D 12 texture to copy from";
 
-/// The rt platform's GPU copies on Windows: a copier that declines each picture, no encoder's
-/// fills, as the arm answers no encoder there, and the draws into a cache's planes over Direct3D
-/// 11 textures where they were made (module doc).
+/// The rt platform's GPU copies on Windows: a copier that declines each picture, no VA-API
+/// encoder's fills, as the arm answers none there, the draws into a cache's planes over Direct3D
+/// 11 textures where they were made (module doc), and the driver's encoder through Media
+/// Foundation (`graphics::media_foundation`).
 pub(super) struct RtCopies {
     /// The draws, made at the video's open.
     draw: Option<Arc<PlaneDraw>>,
+    /// The driver's H.264 encoder through Media Foundation, its trial begun at the video's open.
+    encoders: Option<Encoders>,
 }
 
 impl RtCopies {
@@ -48,6 +57,7 @@ impl RtCopies {
     /// the GPU's work stalled, as a landing's are; where none are made, the line says why (module
     /// doc's "The draws").
     pub(super) fn new(luid: [u8; 8], runtime: Arc<dyn Runtime>) -> RtCopies {
+        let encoders = Some(Encoders::open(luid, &runtime));
         let draw = match PlaneDraw::new(Some(luid), runtime, DRAW_HOLD) {
             Ok(draw) => Some(Arc::new(draw)),
             Err(why) => {
@@ -58,7 +68,7 @@ impl RtCopies {
                 None
             }
         };
-        RtCopies { draw }
+        RtCopies { draw, encoders }
     }
 }
 
@@ -73,6 +83,10 @@ impl GpuCopies<RtPlatform> for RtCopies {
 
     fn plane_draws(&self) -> Option<Arc<PlaneDraw>> {
         self.draw.clone()
+    }
+
+    fn encoders(&self) -> Option<&Encoders> {
+        self.encoders.as_ref()
     }
 }
 
@@ -105,12 +119,11 @@ mod tests {
     /// so that the CPU's copy lands each; and its fills are refused with why (module doc).
     #[test]
     fn each_picture_is_declined_with_why_and_counted_and_the_fills_are_refused() {
-        let counted = || {
-            (reims_vgpu_vulkan::answer::counted_kinds().into_iter())
-                .find(|&(code, _)| code == DECLINED_CODE)
-                .map_or(0, |(_, n)| n)
+        let counted = || crate::platform::counted(DECLINED_CODE);
+        let copies = RtCopies {
+            draw: None,
+            encoders: None,
         };
-        let copies = RtCopies { draw: None };
         assert!(copies.copier().is_ok());
         assert_eq!(copies.filler().err().as_deref(), Some(WHY));
         assert!(copies.plane_draws().is_none());

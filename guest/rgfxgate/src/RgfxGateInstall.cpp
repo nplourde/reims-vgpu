@@ -36,6 +36,7 @@
 #include <sys/fcntl.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <sys/dirent.h>
 #include <sys/uio.h>
 #include <sys/vnode.h>
@@ -50,6 +51,7 @@
 #include "rgfx_match.h"
 #include "rgfx_pass.h"
 #include "rgfx_alias.h"
+#include "rgfx_bluetool.h"
 #include "rgfx_tree.h"
 #include "rgfx_place.h"
 
@@ -587,11 +589,6 @@ static bool stageTree(const char *root, vfs_context_t ctx) {
 // rules.
 static const char kPlaceDir[] =
     "/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/ai.aneesiqbal.reims-graphics";
-// The place earlier builds put the tree in, /System/Library/Caches' firmlinked
-// directory, which the browser engine's GPU-process profile does not read. A
-// full system's pass first moves a tree placed there back to the link's path
-// and removes the directory (leaveOldPlace), so the pass places it in kPlaceDir.
-static const char kOldPlaceDir[] = "/System/Library/Caches/ai.aneesiqbal.reims-graphics";
 
 // The tree's path in the place `dir`: the bundle's own name there.
 static void placePath(char *out, size_t cap, const char *dir) {
@@ -715,16 +712,6 @@ struct KernelPlace {
 		case kRgfxNotePlacedReadOnly:
 			graft_client_log(kClientID, "unplace: the placed tree is on a read-only volume; no install");
 			break;
-		case kRgfxNoteOldPlaceLeft:
-			graft_client_log(kClientID, "old place: %s removed", kOldPlaceDir);
-			break;
-		case kRgfxNoteOldPlaceStays:
-			graft_client_log(kClientID, "old place: the tree in %s did not move back; it stays, linked",
-			                 kOldPlaceDir);
-			break;
-		case kRgfxNoteOldPlaceNotGone:
-			graft_client_log(kClientID, "old place: %s could not be removed whole", kOldPlaceDir);
-			break;
 		}
 	}
 };
@@ -734,22 +721,6 @@ static void placeBundle(vfs_context_t ctx) {
 	placePath(placed, sizeof(placed), kPlaceDir);
 	KernelPlace fs = {ctx};
 	rgfx_place(fs, kPlaceDir, kBundlePath, placed);
-}
-
-// Leave the place an earlier build put the tree in (kOldPlaceDir), before the
-// pass reads the bundle: its tree back at the link's path and the directory
-// removed (rgfx_leave_old_place), on our install thread, whose writes there the
-// hooks admit (RgfxGateHooks.cpp).
-static void leaveOldPlace(vfs_context_t ctx) {
-	char placed[1024], oldPlaced[1024];
-	placePath(placed, sizeof(placed), kPlaceDir);
-	placePath(oldPlaced, sizeof(oldPlaced), kOldPlaceDir);
-	KernelPlace fs = {ctx};
-	gInstallThread = current_thread();
-	gInstalling = true;
-	rgfx_leave_old_place(fs, kBundlePath, placed, kOldPlaceDir, oldPlaced);
-	gInstalling = false;
-	gInstallThread = nullptr;
 }
 
 // The sibling staging directory's suffix: NAME.bundle.new beside NAME.bundle,
@@ -935,18 +906,11 @@ static void doInstall() {
 #if defined(__arm64e__)
 	// The arm64 install writes through the vnode op vector, whose offset in
 	// struct vnode is a measured per-release fact. Confirm it against a live
-	// vnode before any op-vector call: the root always exists and carries no
-	// probe xattr, so the cross-check against the exported VNOP_GETXATTR is
-	// clean. A release outside the measured five, or a failed cross-check,
-	// refuses the install rather than dereferencing an unverified layout.
+	// vnode before any op-vector call: a failed check refuses the install
+	// rather than dereferencing an unverified layout.
 	{
-		vnode_t root = nullptr;
-		const char *why = "no root vnode";
-		bool ready = vnode_lookup("/", 0, &root, ctx) == 0 &&
-		             rgfxVnopInstallReady(root, ctx, &why);
-		if (root != nullptr)
-			vnode_put(root);
-		if (!ready) {
+		const char *why = nullptr;
+		if (!rgfxVnopReady(ctx, &why)) {
 			graft_client_log(kClientID, "vnode op vector unverified (%s); no install", why);
 			recordInstallState(RGFX_GATE_REFUSED, "refused", why);
 			vfs_context_rele(ctx);
@@ -954,11 +918,6 @@ static void doInstall() {
 		}
 	}
 #endif
-
-	// A tree an earlier build placed elsewhere comes back to the bundle's path
-	// first, so what follows reads it there and places it anew.
-	if (!baseSystem)
-		leaveOldPlace(ctx);
 
 	bool needWrite = installNeeded(ctx);
 	bool tagged = bundleTagged(ctx);
@@ -1023,6 +982,24 @@ static void doInstall() {
 // it runs, true once it has ended.
 static void publishPass(bool done) {
 	IOService::publishResource(kInstallDoneKey, done ? kOSBooleanTrue : kOSBooleanFalse);
+}
+
+// The files the pass keeps on a full system's Data volume beside the bundle, each
+// left alone in a base system: AppleGVA's preference and the stop request's job.
+// arm64 writes them as the install writes the bundle, through the vnode op
+// vector, so only where the live kernel's has been confirmed.
+static void keepDataFiles() {
+#if defined(__arm64e__)
+	vfs_context_t ctx = vfs_context_create(nullptr);
+	const char *why = nullptr;
+	const bool ready = ctx != nullptr && rgfxVnopReady(ctx, &why);
+	if (ctx != nullptr)
+		vfs_context_rele(ctx);
+	if (!ready)
+		return;
+#endif
+	keepVideoPreference();
+	keepStopDaemon();
 }
 
 #if defined(__arm64e__)
@@ -1127,15 +1104,66 @@ static void watchDataVolumes(uint64_t last) {
 			doInstall();
 			publishPassRoot();
 			publishPass(true);
-			keepVideoPreference();
 			logAt("the pass ended");
 		}
 		if (rgfx_watch_ends(base, have, id, last)) {
 			IOService::publishResource(kPassRootKey, kOSBooleanFalse);
+			// Here and not after each pass: the full system's Data volume can be there, and have
+			// its pass, before the root moves off the BaseSystem, where nothing is kept.
+			keepDataFiles();
 			logAt("the full system's Data volume has had its pass: the watch ends");
 			return;
 		}
 	}
+}
+#endif
+
+#if defined(__x86_64__)
+// The file that has BlueTool leave out the internal module's firmware
+// (rgfx_bluetool.h), kept as this boot's arguments ask. BlueTool looks for it
+// once, soon after the Data volume mounts, so this runs before the install. Where
+// it comes too late, Bluetooth is off in this boot and on from the next. x86-64
+// alone: an arm64 guest has no such adapter.
+static void keepBluetoolSkip() {
+	char args[1024]; // the kernel's limit, BOOT_LINE_LENGTH
+	size_t len = sizeof(args) - 1;
+	if (sysctlbyname("kern.bootargs", args, &len, nullptr, 0) != 0)
+		return;
+	args[len < sizeof(args) ? len : sizeof(args) - 1] = '\0';
+	vfs_context_t ctx = vfs_context_create(nullptr);
+	if (ctx == nullptr)
+		return;
+	vnode_t vp = nullptr;
+	// Installer/Recovery: do nothing.
+	if (vnode_lookup("/System/Installation", 0, &vp, ctx) == 0) {
+		vnode_put(vp);
+		vfs_context_rele(ctx);
+		return;
+	}
+	vp = nullptr;
+	const bool exists = vnode_lookup(RGFX_BLUETOOL_SKIP_PATH, VNODE_LOOKUP_NOFOLLOW, &vp, ctx) == 0;
+	if (exists)
+		vnode_put(vp);
+	const bool wanted = rgfx_has_boot_arg(args, RGFX_BLUETOOL_BOOT_ARG);
+	size_t size = 0;
+	uint8_t *file = exists && !wanted ? readFile(RGFX_BLUETOOL_SKIP_PATH, size, kRgfxBluetoolSkipSize) : nullptr;
+	const RgfxBluetoolSkip verdict = rgfx_bluetool_skip_verdict(wanted, exists, file, size);
+	if (file != nullptr)
+		IOFree(file, size);
+	if (verdict == kRgfxBluetoolSkipWrite) {
+		const int err = ensureDir(RGFX_BLUETOOL_DIR, ctx)
+		                    ? writeFile(RGFX_BLUETOOL_SKIP_PATH, kRgfxBluetoolSkip, kRgfxBluetoolSkipSize,
+		                                O_CREAT | O_TRUNC | O_WRONLY | O_NOFOLLOW, 0644)
+		                    : ENOENT;
+		if (err == 0)
+			graft_client_log(kClientID, "BlueTool's skip file written");
+		else
+			graft_client_log(kClientID, "BlueTool's skip file FAILED (%d)", err);
+	} else if (verdict == kRgfxBluetoolSkipRemove) {
+		removeFile(RGFX_BLUETOOL_SKIP_PATH, ctx);
+		graft_client_log(kClientID, "BlueTool's skip file removed: no USB adapter in this boot's arguments");
+	}
+	vfs_context_rele(ctx);
 }
 #endif
 
@@ -1144,7 +1172,8 @@ static void installEntry(void *, wait_result_t) {
 	// exists once Data is up, so waiting on it (rather than /Library, a firmlink
 	// that can resolve to the read-only system volume first) means a container
 	// we create afterwards always lands on Data, not a placeholder Data later
-	// shadows. Up to ~60 s, then give up for this boot. Sleep before the first
+	// shadows. After 60 s without it the pass is published as ended, and the wait
+	// goes on (rgfx_data_wait). Sleep before the first
 	// lookup: this thread is entered as a continuation very early in boot, and
 	// IOSleep yields it through the scheduler into a normal preemptible state
 	// before it takes the VFS namecache lock, which a development kernel
@@ -1154,48 +1183,50 @@ static void installEntry(void *, wait_result_t) {
 	// process panics (Darwin 20: "thread wants credential but has no BSD
 	// process").
 	vfs_context_t ctx = nullptr;
-	bool ready = false;
-	for (int i = 0; i < 600; i++) {
-		IOSleep(100);
+	bool endedForNow = false;
+	for (uint64_t look = 1;; look++) {
+		IOSleep(rgfx_data_look_ms(look));
 		if (!ctx) {
 			IOService *resources = IOService::getResourceService();
-			if (!resources || !resources->getProperty("IOBSD"))
-				continue;
-			ctx = vfs_context_create(nullptr);
+			if (resources && resources->getProperty("IOBSD"))
+				ctx = vfs_context_create(nullptr);
 		}
 		vnode_t vp = nullptr;
-		if (ctx && vnode_lookup("/Library/Preferences", 0, &vp, ctx) == 0) {
+		const bool have = ctx && vnode_lookup("/Library/Preferences", 0, &vp, ctx) == 0;
+		if (have)
 			vnode_put(vp);
-			ready = true;
+		const RgfxDataWait wait = rgfx_data_wait(have, look);
+		if (wait == kRgfxDataWaitOver)
 			break;
+		if (wait == kRgfxDataWaitEndedForNow) {
+			graft_client_log(kClientID, "no Data volume after 60 s; the pass runs once it mounts");
+			recordInstallState(RGFX_GATE_NO_DATA_VOLUME, "refused", "Data volume not mounted yet");
+			publishPass(true);
+			endedForNow = true;
 		}
 	}
-	if (ctx)
-		vfs_context_rele(ctx);
+	vfs_context_rele(ctx);
+	if (endedForNow)
+		publishPass(false);
+#if defined(__x86_64__)
+	keepBluetoolSkip();
+#endif
 #if defined(__arm64e__)
 	// The Data volume the first pass runs on, and whether the watch follows it.
 	uint64_t firstData = 0;
-	const bool watch = ready && dataVolumeId(&firstData) &&
+	const bool watch = dataVolumeId(&firstData) &&
 	                   rgfx_pass_kind(inBaseSystem(), kInstallsInBaseSystem) ==
 	                       kRgfxPassInstallThenWatch;
 	if (watch)
 		logAt("BaseSystem: the pass");
 #endif
-	if (ready)
-		doInstall();
-	else {
-		graft_client_log(kClientID, "Data volume never appeared; no install");
-		recordInstallState(RGFX_GATE_NO_DATA_VOLUME, "refused", "Data volume never mounted");
-	}
+	doInstall();
 #if defined(__arm64e__)
 	if (watch)
 		publishPassRoot();
 #endif
 	publishPass(true);
-	if (ready) {
-		keepVideoPreference();
-		keepStopDaemon();
-	}
+	keepDataFiles();
 #if defined(__arm64e__)
 	if (watch) {
 		logAt("the pass ended");

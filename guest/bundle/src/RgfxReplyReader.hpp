@@ -28,7 +28,7 @@
  * host posts its command buffers' completions on, and a reader over it; the device's
  * ringless reader takes the replies the kext hands back from the control ring (deliver).
  *
- * DRIVEN BY THE COMPLETION THREAD. The read is `pump()` (alias `drainReplies()`). The
+ * DRIVEN BY THE COMPLETION THREAD. The read is `pump()`. The
  * process's completion thread (RgfxCompletionThread) drives each queue's reader: it
  * pumps, arms the ring (armAndCheck: `armed` set, so the host raises the vector for its
  * next completion) and sleeps in the kext until the vector shows a record for it. While
@@ -153,6 +153,13 @@ public:
 	/// Fires this reader's listeners for `msg`'s shared event, in registration order.
 	void signalled(const RgfxEventSignalled &msg);
 
+	/// Around the import of another process's shared event, from before the ask to after its
+	/// listener's registration. The host signals the event's id from the import on, ahead of the
+	/// listener: meanwhile a signal of an id with no listener is kept, and addEventListener hands
+	/// it over, the highest where there were several, as an event's value only rises.
+	void beginEventImport();
+	void endEventImport();
+
 	/// Hands each RGFX_EVT_SUBMIT_ROOM this reader reads to `room` (arrived): a queue's reader,
 	/// to its submission ring's writer (RgfxRingWriter::setRoomEvents).
 	void setRoomEvents(std::shared_ptr<RgfxRingRoomEvents> room);
@@ -164,9 +171,6 @@ public:
 	/// malformed message size (a broken ring). Once stopped (stop), it reads nothing and fails
 	/// every completion expected, returning how many.
 	uint32_t pump();
-
-	/// Alias for pump() (the device's boot-thread name).
-	uint32_t drainReplies() { return pump(); }
 
 	/// Arms the ring (its `armed` set to 1, so the host raises the vector with its next
 	/// completion), then, after a full fence, whether the host published records this has
@@ -307,6 +311,8 @@ private:
 	std::unordered_map<uint64_t, ReflectionHandler> m_reflections;
 	std::unordered_map<uint64_t, RgfxPipelineReply> m_earlyReflections;
 	std::unordered_map<uint64_t, EventListener> m_eventListeners;
+	uint32_t m_eventImports = 0; // beginEventImport's under way
+	std::unordered_map<uint64_t, RgfxEventSignalled> m_unheardSignals; // by obj_id, while any is
 	uint64_t m_nextToken;
 	RgfxReplyReader *m_eventsTo = nullptr; // setEventsTo: borrowed
 	std::shared_ptr<RgfxRingRoomEvents> m_room; // setRoomEvents'

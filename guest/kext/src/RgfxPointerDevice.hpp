@@ -8,7 +8,9 @@
 // 0x5247, the PCI IDs of the device it belongs to. It is a child of display 0's framebuffer,
 // started by it once the guest took the feature and stopped with it. The x86-64 kext's
 // framebuffer starts a second beside it, the precise scroller, "Reims vGPU Scroller", product
-// 0x5248, which takes a SCROLL's distance (RgfxPointerMotion.hpp) with its acceleration off.
+// 0x5248, which takes a SCROLL's distance (RgfxPointerMotion.hpp) at a gain of its own. The
+// distance, and a wheel's notches as glides on the mouse (RgfxScrollGlide.hpp), go through the
+// event service macOS makes for each (RgfxPointerScroll.cpp).
 //
 // It imports only what every release of both sets defines (x86-64 11 to 26, arm64 14 to 27).
 // The SDK's IOHIDDevice.h is the newest release's, and a class inheriting a method imports it by
@@ -30,6 +32,9 @@
 #include <IOKit/hid/IOHIDDevice.h>
 
 #include "RgfxPointerMotion.hpp"
+#if !RGFX_GUEST_ARM64
+#include "RgfxScrollGlide.hpp"
+#endif
 
 class RgfxPointerDevice final : public IOHIDDevice
 {
@@ -52,9 +57,20 @@ public:
 	// Hands it a SCROLL's notches as reports, with the buttons the last POINTER_MOTION left held,
 	// as post does.
 	void scroll(const RgfxScrolled &scrolled);
-	// Hands the scroller a SCROLL's distance as counts of 10 points, keeping the rest for the
-	// next (rgfxScrollerCounts); nothing where it makes no count.
+	// Hands the scroller a SCROLL's distance and phases as a scroll event of whole points, keeping
+	// the rest for the next (rgfxScrollerCounts), or as reports before macOS has made its event
+	// service. After a gesture's end that says so (RGFX_SCROLL_STEP_COAST) it coasts, a step at each
+	// refresh, as the mouse glides (below).
 	void scrollFine(const RgfxScrolled &scrolled);
+	// Glides a SCROLL_STEP's notches on the mouse, the first step at once: false, and nothing
+	// scrolled, before macOS has made its event service. Then a step at each refresh while
+	// `glides`, until what is left has gone or endGlide drops it.
+	bool glide(const RgfxScrolled &scrolled);
+	void stepGlide();
+	bool glides() const { return glideUp.active() || glideRight.active() || coasting.active(); }
+	void endGlide();
+	// Lets the event service go, and looks for none more, before the device stops.
+	void dropEventService();
 #endif
 
 	IOReturn newReportDescriptor(IOMemoryDescriptor **descriptor) const override;
@@ -70,7 +86,7 @@ public:
 	// dictionary (ReimsGraphicsMobile.cpp), which a lookup of the mouse's transport through its
 	// parents finds where the mouse names none: macOS 26.6.2's ReportIntervalServiceFilter took it
 	// for a string, and WindowServer died of the exception at each start, so no desktop came (lane
-	// a64ptr, potluck job m3-max-35949). The x86-64 kext's framebuffer has no "Transport", so its
+	// a64ptr, potluck job 35949). The x86-64 kext's framebuffer has no "Transport", so its
 	// mouse names none, as before.
 	OSString *newTransportString() const override;
 #endif
@@ -115,9 +131,43 @@ private:
 	// The buttons the last report held.
 	uint32_t buttons;
 	// The scroller (withProvider), and the distance its counts have left, up and right, in 1/256
-	// point.
+	// point; and what tells it of the event service macOS makes for it, whose curve it sets
+	// (setCurve).
 	bool scroller;
 	int64_t rest[2];
+	IONotifier *published;
+	// The device's event service (RgfxPointerScroll.cpp), retained once found, and the mouse's
+	// glides of a wheel's notches.
+	IOService *service;
+	RgfxGlideAxis glideUp;
+	RgfxGlideAxis glideRight;
+	RgfxNotchPace paceUp;
+	RgfxNotchPace paceRight;
+	// One step of a gesture on the scroller, and the coast of one whose fingers lifted: where the
+	// guest was told of the gesture, a momentum's start, its steps and its end.
+	RgfxToldGesture told;
+	bool momentumTold;
+	RgfxCoast coasting;
+	void gesture(const RgfxScrolled &scrolled);
+	void stepCoast(uint64_t now, uint32_t momentum);
+	void endMomentum();
+	// Stops what an app has moving of itself, as fingers that touch a trackpad and lift do. AppKit
+	// coasts on from a gesture that ended at speed, cancelled or not, 207 points from 1500 a second,
+	// and Safari on macOS 26 makes its own of a momentum's start and runs 217 points past the end of
+	// one cut short. Both stop at once for this (measured on 26.7.2, potluck job 110011).
+	void touch();
+	// Hands the scroller this much more, in 1/256 point, as whole points with `options`
+	// (rgfxScrollOptions).
+	void scrollPoints(int32_t fineUp, int32_t fineRight, uint32_t options);
+	// Has macOS's event service for the scroller, `made`, which it is about to publish, scroll at
+	// kRgfxScrollerGain: true, as the other devices' services are none of its own.
+	static bool setCurve(void *device, void *, IOService *made, IONotifier *);
+	IOService *eventService();
+	// The guest's scrolling speed (HIDMouseScrollAcceleration, 16.16), as macOS last gave it to the
+	// service.
+	int32_t scrollSpeed();
+	// Hands the service one scroll event of `scroll`, with `options`: false where there is none yet.
+	bool dispatchScroll(const RgfxScrollDispatch &scroll, uint32_t options);
 #endif
 };
 

@@ -1,7 +1,7 @@
 //! The rt platform's buffers whose memory another API imports: IOSurface device caches that the
-//! host's video writes its pictures into on its own GPU work ([`exportable`]), through CUDA's
-//! import of an opaque fd (`GpuDevice::new_exportable_buffer_of_length`, NVDEC's) or VA-API's of
-//! a dma-buf (`GpuDevice::new_dma_buf_buffer_of_length_padding_unobserved`).
+//! host's video writes its pictures into on its own GPU work ([`exportable`],
+//! `GpuDevice::new_exportable_buffer_of_length`), through CUDA's import of an opaque fd (NVDEC's)
+//! or VA-API's of a dma-buf.
 //!
 //! **One block a buffer.** Each is a buffer of its own exported block (rt's
 //! `Device::new_exported_block`): one dedicated allocation of Private memory, exported as the
@@ -40,7 +40,7 @@
 //! waits for nothing, so that a texture over a buffer in the block in an image of its own takes
 //! the block's bytes again before its next use.
 //!
-//! **Deferred exports** ([`deferred`], `GpuDevice::new_deferred_exportable_buffer_of_length`). A
+//! **Deferred exports** ([`deferred`], `GpuDevice::new_exportable_buffer_of_length`). A
 //! deferred buffer (`super::buffer`, "Deferred memory") may name the export its memory takes:
 //! its first use then makes the memory as [`exportable`] makes a buffer's, a buffer of its own
 //! exported block, on the thread of that use, and an export of the memory
@@ -112,13 +112,10 @@ pub(super) struct Exported {
 /// Counts rt's refusal `why` of an exportable buffer for `sel` ([`EXPORT_REFUSED_CODE`]); the
 /// first of each kind of `why` writes its line, the rest at debug (docs/conventions.md).
 fn refused(sel: &'static str, why: &dyn std::fmt::Display) {
-    crate::answer::count_kind(EXPORT_REFUSED_CODE);
-    log::warn!(
-        target: TARGET,
-        kind:% = why;
-        "{sel}: metal2vulkan-runtime makes no exportable buffer ({why}); the buffer is made as \
-         any other, and the host's video lands its pictures another way \
-         ({EXPORT_REFUSED_CODE}), counted from here"
+    crate::counted_warn!(
+        EXPORT_REFUSED_CODE, target: TARGET, kind: why,
+        "{sel}: metal2vulkan-runtime makes no exportable buffer ({why}); the buffer is made as any \
+         other, and the host's video lands its pictures another way"
     );
 }
 
@@ -296,10 +293,10 @@ impl Exported {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::answer::counted;
     use crate::core::platform::Handle as _;
     use crate::core::platform::device::GpuDevice as _;
-    use crate::core::platform::resource::{Buffer as _, GpuResource as _};
-    use crate::core::raise::OnFault;
+    use crate::core::platform::resource::{Buffer as _, GpuResource as _, SurfaceHandle};
     use crate::rt_platform::RtPlatform;
 
     /// A byte the caller names lies on a multiple of 256 bytes: the buffer starts as far before
@@ -313,66 +310,18 @@ mod tests {
         assert_eq!(start_for(Some(0x2d0)), 0x30);
     }
 
-    fn counted(code: &str) -> u64 {
-        (crate::answer::degradation_counts().into_iter())
-            .find(|(c, _)| c == code)
-            .map_or(0, |(_, n)| n)
-    }
-
-    /// Each refused exportable buffer is counted ([`EXPORT_REFUSED_CODE`]), and the first of each
-    /// kind of rt's why is logged at WARN, the rest at debug (docs/conventions.md): two whys of
-    /// two kinds twice each make two lines.
-    #[test]
-    fn each_refused_export_is_counted_and_logged_once_a_kind() {
-        use std::sync::Arc;
-
-        use crate::core::logging;
-        use crate::core::sync::Mutex;
-
-        let lines = Arc::new(Mutex::new(Vec::new()));
-        let seen = Arc::clone(&lines);
-        assert!(logging::set_hook(
-            log::LevelFilter::Warn,
-            Box::new(move |_, _, message| seen.lock().push(message.to_owned())),
-        ));
-        let before = counted(EXPORT_REFUSED_CODE);
-        let sel = "newBufferWithLength:options:";
-        for _ in 0..2 {
-            refused(sel, &"the device exports no opaque fd");
-            refused(sel, &"no memory type holds the buffer");
-        }
-        logging::clear_hook();
-        assert_eq!(counted(EXPORT_REFUSED_CODE) - before, 4);
-        let lines = lines.lock().clone();
-        let said = (lines.iter())
-            .filter(|line| line.contains("makes no exportable buffer ("))
-            .count();
-        assert_eq!(said, 2, "{lines:?}");
-    }
-
     /// rt's refusals of one class that differ by a value, the handle asked for, are one kind: the
     /// first logged at WARN, the next at debug, both counted
     #[test]
     fn rt_s_refusals_of_one_class_are_one_kind() {
-        use std::sync::Arc;
-
-        use crate::core::logging;
-        use crate::core::sync::Mutex;
-
-        let lines = Arc::new(Mutex::new(Vec::new()));
-        let seen = Arc::clone(&lines);
-        assert!(logging::set_hook(
-            log::LevelFilter::Warn,
-            Box::new(move |_, _, message| seen.lock().push(message.to_owned())),
-        ));
+        let lines = crate::core::testkit::logs::written(log::LevelFilter::Warn);
         let before = counted(EXPORT_REFUSED_CODE);
         let sel = "newBufferWithLength:options:";
         let no_export = |handle| rt::Error::Limit(rt::Limit::NoExport { handle });
         refused_by_rt(sel, &no_export(rt::ExportHandle::OpaqueFd));
         refused_by_rt(sel, &no_export(rt::ExportHandle::DmaBuf));
-        logging::clear_hook();
+        let lines = lines.end();
         assert_eq!(counted(EXPORT_REFUSED_CODE) - before, 2);
-        let lines = lines.lock().clone();
         let said: Vec<_> = (lines.iter())
             .filter(|line| line.contains("makes no exportable buffer ("))
             .collect();
@@ -384,14 +333,14 @@ mod tests {
     }
 
     /// An exported buffer of `length` bytes is kept by a lost device's walk by its block's number
-    /// and its offset in it, rt's, as rt's fault line names the block, with no range or block of
+    /// and its offset in it, rt's, as rt's fault line names the block, with no range of
     /// its own (`super::super::fault::buffer_parts`).
     fn kept_by_its_block(buffer: &RtObj<RtBuffer>, length: u64) {
         let made = buffer.made_rt().expect("made by rt");
         let block = (made.block().get(), made.offset());
         assert_eq!(buffer.exported_block(), Some(block));
         let parts = super::super::fault::buffer_parts(3, 7, false, buffer);
-        assert!(parts.object.is_none() && parts.block.is_none());
+        assert!(parts.object.is_none());
         let held = parts.exported.expect("kept by its block");
         assert_eq!(((held.block, held.offset), held.len), (block, length));
         assert_eq!((held.context, held.id, held.storage), (3, 7, 2));
@@ -423,13 +372,18 @@ mod tests {
     fn exportable_buffers_on_vulkan() {
         let platform = RtPlatform::new();
         let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
-        let on = OnFault::Return;
         let length = 3840 * 2160 * 3 / 2 + 32;
         let refusals = counted(EXPORT_REFUSED_CODE);
         let addressed = || device.rt().counters().metrics().exported_blocks_addressed;
         let before = addressed();
-        let made = device.new_exportable_buffer_of_length(on, length, 0x20, Some(32));
-        let Some(buffer) = made.expect("never a raise") else {
+        let made = device.new_exportable_buffer_of_length(
+            length,
+            0x20,
+            Some(32),
+            SurfaceHandle::Opaque,
+            false,
+        );
+        let Some(buffer) = made else {
             assert_eq!(counted(EXPORT_REFUSED_CODE), refusals + 1);
             println!("the device exports no opaque handle: refused, counted");
             return;
@@ -468,23 +422,23 @@ mod tests {
             "an export of another kind waits for nothing"
         );
         assert_eq!(buffer.external_write_done(), Ok(()));
-        let unaligned = device.new_exportable_buffer_of_length(on, 4096, 0x20, None);
-        let unaligned = unaligned
-            .expect("never a raise")
-            .expect("an exportable buffer");
+        let unaligned =
+            device.new_exportable_buffer_of_length(4096, 0x20, None, SurfaceHandle::Opaque, false);
+        let unaligned = unaligned.expect("an exportable buffer");
         assert_eq!(unaligned.export_memory().expect("an export").offset, 0);
         assert_eq!(unaligned.fault_address(), None);
         assert_eq!(addressed() - before, 1, "no address of its block out");
 
-        let plain = (device.new_buffer_of_length(on, 4096, 0x20))
-            .expect("never a raise")
+        let plain = device
+            .new_buffer_of_length(4096, 0x20)
             .expect("a Private buffer");
         assert!(plain.export_memory().is_err());
         assert!(plain.external_write_done().is_err());
         assert_eq!(plain.fault_address(), Some(plain.gpu_address()));
         assert_eq!(plain.exported_block(), None);
-        let shared = device.new_exportable_buffer_of_length(on, 4096, 0, None);
-        assert!(shared.expect("never a raise").is_none());
+        let shared =
+            device.new_exportable_buffer_of_length(4096, 0, None, SurfaceHandle::Opaque, false);
+        assert!(shared.is_none());
         assert_eq!(counted(EXPORT_REFUSED_CODE), refusals);
         assert_ne!(buffer.id(), unaligned.id());
     }
@@ -501,14 +455,18 @@ mod tests {
     fn dma_buf_buffers_on_vulkan() {
         let platform = RtPlatform::new();
         let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
-        let on = OnFault::Return;
         let length = 3840 * 2160 * 3 / 2 + 32;
         let refusals = counted(EXPORT_REFUSED_CODE);
         let addressed = || device.rt().counters().metrics().exported_blocks_addressed;
         let before = addressed();
-        let made =
-            device.new_dma_buf_buffer_of_length_padding_unobserved(on, length, 0x20, Some(32));
-        let Some(buffer) = made.expect("never a raise") else {
+        let made = device.new_exportable_buffer_of_length(
+            length,
+            0x20,
+            Some(32),
+            SurfaceHandle::DmaBuf,
+            false,
+        );
+        let Some(buffer) = made else {
             assert_eq!(counted(EXPORT_REFUSED_CODE), refusals + 1);
             println!("the device exports no dma-buf: refused, counted");
             return;
@@ -535,13 +493,14 @@ mod tests {
         assert!(buffer.export_memory().is_err());
         assert_eq!(buffer.external_write_done(), Ok(()));
         let unaligned =
-            device.new_dma_buf_buffer_of_length_padding_unobserved(on, 4096, 0x20, None);
-        let unaligned = unaligned.expect("never a raise").expect("a dma-buf buffer");
+            device.new_exportable_buffer_of_length(4096, 0x20, None, SurfaceHandle::DmaBuf, false);
+        let unaligned = unaligned.expect("a dma-buf buffer");
         assert_eq!(unaligned.export_dma_buf().expect("an export").offset, 0);
         assert_eq!(unaligned.fault_address(), None);
         assert_eq!(addressed() - before, 1, "no address of its block out");
-        let shared = device.new_dma_buf_buffer_of_length_padding_unobserved(on, 4096, 0, None);
-        assert!(shared.expect("never a raise").is_none());
+        let shared =
+            device.new_exportable_buffer_of_length(4096, 0, None, SurfaceHandle::DmaBuf, false);
+        assert!(shared.is_none());
         assert_eq!(counted(EXPORT_REFUSED_CODE), refusals);
     }
 
@@ -556,10 +515,9 @@ mod tests {
     /// other storage make the eager make's buffer, or none, as it does.
     #[test]
     fn deferred_exportable_buffers_on_vulkan() {
-        use crate::core::platform::resource::{MemoryFor, SurfaceHandle};
+        use crate::core::platform::resource::MemoryFor;
         let platform = RtPlatform::new();
         let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
-        let on = OnFault::Return;
         let length = 3840 * 2160 * 3 / 2 + 32;
         for handle in [SurfaceHandle::Opaque, SurfaceHandle::DmaBuf] {
             let export = |buffer: &RtObj<RtBuffer>, as_handle: SurfaceHandle| match as_handle {
@@ -571,9 +529,8 @@ mod tests {
                 SurfaceHandle::DmaBuf => SurfaceHandle::Opaque,
             };
             let refusals = counted(EXPORT_REFUSED_CODE);
-            let made =
-                device.new_deferred_exportable_buffer_of_length(on, length, 0x20, Some(32), handle);
-            let buffer = (made.expect("never a raise")).expect("a deferred buffer");
+            let made = device.new_exportable_buffer_of_length(length, 0x20, Some(32), handle, true);
+            let buffer = (made).expect("a deferred buffer");
             assert_eq!((buffer.length(), buffer.storage_mode()), (length, 2));
             assert_eq!(buffer.resource_options(), 0x220);
             assert!(
@@ -618,24 +575,18 @@ mod tests {
             assert!(export(&buffer, other).is_err());
             assert_eq!(buffer.external_write_done(), Ok(()));
 
-            let used =
-                device.new_deferred_exportable_buffer_of_length(on, 4096, 0x20, None, handle);
-            let used = (used.expect("never a raise")).expect("a deferred buffer");
+            let used = device.new_exportable_buffer_of_length(4096, 0x20, None, handle, true);
+            let used = (used).expect("a deferred buffer");
             assert!(used.make_memory(MemoryFor::Command));
             assert!(used.memory_made());
             let exported = export(&used, handle).expect("an export of memory made by a use");
             assert!(exported.dedicated && exported.offset == 0);
 
-            let shared = device.new_deferred_exportable_buffer_of_length(on, 4096, 0, None, handle);
-            let eager = match handle {
-                SurfaceHandle::Opaque => device.new_exportable_buffer_of_length(on, 4096, 0, None),
-                SurfaceHandle::DmaBuf => {
-                    device.new_dma_buf_buffer_of_length_padding_unobserved(on, 4096, 0, None)
-                }
-            };
+            let shared = device.new_exportable_buffer_of_length(4096, 0, None, handle, true);
+            let eager = device.new_exportable_buffer_of_length(4096, 0, None, handle, false);
             assert_eq!(
-                (shared.expect("never a raise").is_none()),
-                (eager.expect("never a raise").is_none()),
+                (shared.is_none()),
+                (eager.is_none()),
                 "{handle:?}: other storage as the eager make"
             );
             assert_eq!(counted(EXPORT_REFUSED_CODE), refusals);

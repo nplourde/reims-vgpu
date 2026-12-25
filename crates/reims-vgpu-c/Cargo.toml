@@ -8,19 +8,11 @@ publish.workspace = true
 license.workspace = true
 
 [lib]
-# cdylib: the dist tree's lib/libreims_vgpu.dylib (@rpath/libreims_vgpu.dylib), which the C
-# harness links (built as @rpath/libreims_vgpu_c.dylib on macOS, build.rs); staticlib:
-# lib/libreims_vgpu.a, which QEMU links; rlib so Rust tests link it.
+# cdylib: what the C harness links (as @rpath/libreims_vgpu_c.dylib on macOS, build.rs);
+# staticlib: the dist tree's lib/libreims_vgpu.a, which QEMU links; rlib so Rust tests link it.
+# `cargo xtask dist` builds the staticlib alone: beside an rlib Cargo leaves out the release
+# profile's `lto`.
 crate-type = ["cdylib", "staticlib", "rlib"]
-
-[features]
-default = ["macos-sdl"]
-# SDL3's window on macOS (`reims-vgpu`'s `macos-sdl`), on by default: `--no-default-features`
-# builds the macOS library without SDL, its windows AppKit's alone.
-macos-sdl = ["reims-vgpu/macos-sdl"]
-# Kept for the builds that name it (`--features vulkan`): every handle is made on `RtPlatform`
-# with or without it (`Plat`, `lib.rs`).
-vulkan = ["reims-vgpu/vulkan"]
 
 [dependencies]
 reims-vgpu.workspace = true
@@ -31,7 +23,8 @@ reims-vgpu-graphics.workspace = true
 reims-vgpu-vulkan.workspace = true
 # A refusal of a memory map's files.
 log.workspace = true
-# The Wi-Fi chip model behind `rvg_wireless_device_*`.
+# The Bluetooth controller model behind `rvg_bluetooth_device_*`, and the Wi-Fi station behind
+# `rvg_station_*`.
 reims-vgpu-wireless.workspace = true
 
 # On Linux and macOS, `fstat` and the host's page size, for the files behind a memory map's

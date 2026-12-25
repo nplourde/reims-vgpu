@@ -735,6 +735,8 @@ struct Recorder {
     next: u32,
     /// Each picture's role, as it was asked for.
     roles: Vec<PictureRole>,
+    /// Whether its decoder's late work is done, and the decoder not renewed since.
+    late_work_done: bool,
 }
 
 impl Accelerator for Recorder {
@@ -749,6 +751,10 @@ impl Accelerator for Recorder {
             dpb_size,
         ));
         Ok(())
+    }
+
+    fn renew(&mut self) -> bool {
+        std::mem::take(&mut self.late_work_done)
     }
 
     fn new_picture(&mut self, role: PictureRole) -> Result<u32, Error> {
@@ -1003,6 +1009,247 @@ fn a_leading_cra_skips_its_rasl_pictures_and_decodes_radl_ones() -> Result<(), E
     d.reset();
     assert_eq!(run(&mut d, &samples[2..4])?, [16]);
     Ok(())
+}
+
+/// A jump onto a CRA picture in mid-stream, as a player's seek in one session makes, which
+/// nothing tells the decoder of: the CRA picture's RASL pictures, which predict from pictures the
+/// decoder was never given, are skipped, and its RADL and trailing pictures decode. Taken as a
+/// failure, the first RASL picture held back every picture up to the next random access point.
+#[test]
+fn a_jump_onto_a_cra_picture_skips_its_rasl_pictures_alone() -> Result<(), Error> {
+    let spec = SpsSpec {
+        sets: vec![
+            Set::Explicit(vec![], vec![(1, true)]),          // 0: +2
+            Set::Explicit(vec![(0, true)], vec![(0, true)]), // 1: -1, +1
+            Set::Explicit(vec![(1, true)], vec![]),          // 2: -2
+            Set::Explicit(vec![(3, false)], vec![]),         // 3: -4, kept
+            Set::Explicit(vec![(1, true)], vec![(1, true)]), // 4: -2, +2
+        ],
+        ..SpsSpec::default()
+    };
+    let one = |unit_type, slice_type, poc, set| {
+        sample(&[picture(&spec, unit_type, slice_type, poc, set)])
+    };
+    let mut first = vec![sps(&spec), pps(&PpsSpec::default())];
+    first.push(picture(&spec, nal_type::CRA_NUT, 2, 10, 3));
+    let mut d = decoder();
+    let before = [sample(&first), one(nal_type::TRAIL_R, 1, 12, 2)];
+    assert_eq!(run(&mut d, &before)?, [10, 12]);
+    // The pictures from 14 to 38 are never sent. The RASL pictures are at 38, from 36 and the
+    // CRA picture, and at 37, from the one at 38 and 36.
+    assert_eq!(run(&mut d, &[one(nal_type::CRA_NUT, 2, 40, 3)])?, [40]);
+    for (poc, set) in [(38, 4), (37, 1)] {
+        let rasl = one(nal_type::RASL_R, 0, poc, set);
+        assert_eq!(
+            d.decode(&rasl, 0).err(),
+            Some(Error::SkippedLeadingPicture),
+            "the RASL picture at {poc}"
+        );
+    }
+    let after = [
+        one(nal_type::RADL_N, 1, 38, 0),
+        one(nal_type::TRAIL_R, 1, 42, 2),
+        one(nal_type::TRAIL_R, 1, 44, 2),
+    ];
+    assert_eq!(run(&mut d, &after)?, [38, 42, 44]);
+    let decoded = &d.accelerator().decoded;
+    let lists: Vec<_> = decoded[3..].iter().map(|p| p.lists[0][0].clone()).collect();
+    assert_eq!(lists, [[40], [40], [42]], "from the CRA picture on");
+    // The next CRA picture's RASL pictures, which miss nothing, decode.
+    let next = [
+        one(nal_type::CRA_NUT, 2, 48, 3),
+        one(nal_type::RASL_N, 0, 46, 4),
+    ];
+    assert_eq!(run(&mut d, &next)?, [48, 46]);
+    Ok(())
+}
+
+/// A decoder whose late work is done is made again at the next IRAP picture, not before: a CRA
+/// picture, whose RASL pictures, which predict from the old decoder's, are skipped.
+#[test]
+fn a_decoder_whose_late_work_is_done_is_made_again_at_the_next_cra_picture() -> Result<(), Error> {
+    let spec = SpsSpec {
+        sets: vec![
+            Set::Explicit(vec![], vec![]),                   // 0: none
+            Set::Explicit(vec![(1, true)], vec![]),          // 1: -2
+            Set::Explicit(vec![(1, true)], vec![(1, true)]), // 2: -2, +2
+        ],
+        ..SpsSpec::default()
+    };
+    let one = |unit_type, slice_type, poc, set| {
+        sample(&[picture(&spec, unit_type, slice_type, poc, set)])
+    };
+    let mut first = vec![sps(&spec), pps(&PpsSpec::default())];
+    first.push(picture(&spec, nal_type::CRA_NUT, 2, 10, 0));
+    let mut d = decoder();
+    run(&mut d, &[sample(&first)])?;
+    d.accelerator_mut().late_work_done = true;
+    run(&mut d, &[one(nal_type::TRAIL_R, 1, 12, 1)])?;
+    assert_eq!(d.accelerator().configured.len(), 1, "at a P picture");
+    let after = [
+        one(nal_type::CRA_NUT, 2, 16, 0),
+        one(nal_type::RASL_N, 0, 14, 2),
+        one(nal_type::TRAIL_R, 1, 18, 1),
+    ];
+    assert_eq!(run(&mut d, &after)?, [16, 18], "the RASL picture skipped");
+    assert_eq!(d.accelerator().configured.len(), 2, "at the CRA picture");
+    Ok(())
+}
+
+/// What each of `samples` came to on `decoder`: its output's order counts, or its error, and what
+/// the accelerator was asked to decode of it.
+fn each(decoder: &mut Decoder<Recorder>, samples: &[Vec<u8>]) -> Vec<String> {
+    let mut came = Vec::new();
+    for sample in samples {
+        let before = decoder.accelerator().decoded.len();
+        let out = decoder.decode(sample, 0);
+        let out = out.map(|out| out.iter().map(|o| o.poc).collect::<Vec<_>>());
+        came.push(format!(
+            "{out:?} {:?}",
+            &decoder.accelerator().decoded[before..]
+        ));
+    }
+    came
+}
+
+/// A decoder handed what a stream kept, written and read as a save and a load do, decodes what
+/// comes after as the first does: over an open GOP's leading pictures, past a CRA picture whose
+/// own are skipped, after an IDR picture, and with a picture set that changed.
+#[test]
+fn a_kept_stream_makes_the_decoders_state_again_at_every_picture() -> Result<(), Error> {
+    use crate::codec::kept::{KeptCodec, KeptStream, KeptUnit};
+
+    let spec = SpsSpec {
+        sets: vec![
+            Set::Explicit(vec![], vec![(1, true)]),          // 0: +2
+            Set::Explicit(vec![(0, true)], vec![(0, true)]), // 1: -1, +1
+            Set::Explicit(vec![(1, true)], vec![]),          // 2: -2
+            Set::Explicit(vec![(3, false)], vec![]),         // 3: -4, kept
+            Set::Explicit(vec![(1, true)], vec![(1, true)]), // 4: -2, +2
+        ],
+        ..SpsSpec::default()
+    };
+    let one = |unit_type, slice_type, poc, set| {
+        sample(&[picture(&spec, unit_type, slice_type, poc, set)])
+    };
+    let sets = sample(&[sps(&spec), pps(&PpsSpec::default())]);
+    let samples = [
+        one(nal_type::CRA_NUT, 2, 10, 3),
+        one(nal_type::RASL_N, 0, 9, 1),
+        one(nal_type::TRAIL_R, 1, 12, 2),
+        one(nal_type::CRA_NUT, 2, 16, 3),
+        one(nal_type::RASL_N, 0, 14, 4),
+        one(nal_type::TRAIL_R, 1, 18, 2),
+        one(nal_type::CRA_NUT, 2, 22, 3),
+        one(nal_type::RASL_N, 0, 20, 4),
+        one(nal_type::TRAIL_R, 1, 24, 2),
+        one(nal_type::IDR_W_RADL, 2, 0, 0),
+        one(nal_type::TRAIL_R, 1, 2, 2),
+        one(nal_type::TRAIL_R, 1, 4, 2),
+    ];
+    let mut whole = decoder();
+    whole.decode(&sets, 0)?;
+    let whole = each(&mut whole, &samples);
+    assert!(whole[4].contains("lists: [[[12], [16]]]"), "{}", whole[4]);
+
+    let mut kept = KeptStream::new(KeptCodec::Hevc, 1 << 20);
+    kept.took_sets(&sets);
+    let mut pictures = Vec::new();
+    for (at, sample) in samples.iter().enumerate() {
+        assert_eq!(kept.starts_alone(sample), at == 9, "{at}");
+        kept.took(sample);
+        let bytes = kept.write().expect("nothing was let go of for its size");
+        let read = KeptStream::read(KeptCodec::Hevc, 1 << 20, &bytes).expect("what was written");
+        assert_eq!(read.write(), Some(bytes));
+        let mut again = decoder();
+        again.decode(&read.sets(), 0)?;
+        let mut handed = 0;
+        for unit in read.units() {
+            match unit {
+                KeptUnit::Sets(sets) => drop(again.decode(sets, 0)?),
+                KeptUnit::Picture(au) => {
+                    handed += 1;
+                    let _ = again.decode(au, 0);
+                }
+            }
+        }
+        pictures.push(handed);
+        assert_eq!(
+            each(&mut again, &samples[at + 1..]),
+            whole[at + 1..],
+            "{at}"
+        );
+    }
+    // From the random access picture before a CRA picture's on, and from an IDR picture on.
+    assert_eq!(pictures, [1, 2, 3, 4, 5, 6, 4, 5, 6, 1, 2, 3]);
+    Ok(())
+}
+
+/// Past its limit a stream lets go of its units and says so until it is whole again: at an IDR
+/// picture at once, and at the second CRA picture, whose leading pictures may need what the first
+/// one's run lacks. The parameter sets are kept through it.
+#[test]
+fn a_kept_stream_past_its_limit_is_whole_again_at_the_next_random_access_picture() {
+    use crate::codec::kept::{KeptCodec, KeptStream};
+
+    let spec = SpsSpec {
+        sets: gop_sets(),
+        ..SpsSpec::default()
+    };
+    let sets = sample(&[sps(&spec), pps(&PpsSpec::default())]);
+    let padded = |unit_type| {
+        let mut au = sample(&[picture(&spec, unit_type, 2, 0, 0)]);
+        au.extend([0xff; 400]);
+        au
+    };
+    let (cra, idr) = (padded(nal_type::CRA_NUT), padded(nal_type::IDR_N_LP));
+    let trail = padded(nal_type::TRAIL_R);
+    let mut kept = KeptStream::new(KeptCodec::Hevc, 1900);
+    kept.took_sets(&sets);
+    for au in [&cra, &trail, &trail] {
+        kept.took(au);
+        assert!(kept.is_whole());
+    }
+    for _ in 0..3 {
+        kept.took(&trail);
+        assert!(!kept.is_whole());
+        assert_eq!((kept.write(), kept.units().count()), (None, 0));
+        assert_eq!(kept.sets(), sets);
+    }
+    kept.took(&cra);
+    assert!(!kept.is_whole());
+    kept.took(&cra);
+    assert!(kept.is_whole());
+    for _ in 0..4 {
+        kept.took(&trail);
+    }
+    assert!(!kept.is_whole());
+    kept.took(&idr);
+    assert!(kept.is_whole());
+    assert_eq!((kept.sets(), kept.units().count()), (sets, 1));
+}
+
+/// Bytes cut short, of another kind or past the limit read as no stream.
+#[test]
+fn what_no_stream_wrote_reads_as_none() {
+    use crate::codec::kept::{KeptCodec, KeptStream};
+
+    let spec = SpsSpec {
+        sets: gop_sets(),
+        ..SpsSpec::default()
+    };
+    let mut kept = KeptStream::new(KeptCodec::Hevc, 1 << 20);
+    kept.took(&sample(&[picture(&spec, nal_type::IDR_N_LP, 2, 0, 0)]));
+    let bytes = kept.write().expect("whole");
+    let read = |limit, bytes: &[u8]| KeptStream::read(KeptCodec::Hevc, limit, bytes).is_some();
+    assert!(read(1 << 20, &bytes) && read(1 << 20, &[]));
+    for cut in 1..bytes.len() {
+        assert!(!read(1 << 20, &bytes[..cut]), "{cut}");
+    }
+    assert!(!read(64, &bytes));
+    let mut other = bytes;
+    other[0] = 2;
+    assert!(!read(1 << 20, &other));
 }
 
 /// A sample whose one NAL unit has `forbidden_zero_bit` set: one that

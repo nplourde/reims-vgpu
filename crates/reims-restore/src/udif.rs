@@ -123,7 +123,10 @@ impl<S: ReadAt> Udif<S> {
             );
             let first = be64(data, 8);
             let count = be64(data, 16);
-            let base = data_fork + be64(data, 24);
+            // Offsets and lengths are added up as the image gives them: a sum past the largest
+            // number is past the image's end, or no disk's size.
+            let far = || format!("blkx {name:?} names sectors or bytes no image holds");
+            let base = data_fork.checked_add(be64(data, 24)).with_context(far)?;
             let n = be32(data, 200) as usize;
             ensure!(
                 data.len() >= 204 + n * 40,
@@ -146,11 +149,15 @@ impl<S: ReadAt> Udif<S> {
                 };
                 let ch = Chunk {
                     kind,
-                    start: first + be64(c, 8),
+                    start: first.checked_add(be64(c, 8)).with_context(far)?,
                     count: be64(c, 16),
-                    offset: base + be64(c, 24),
+                    offset: base.checked_add(be64(c, 24)).with_context(far)?,
                     len: be64(c, 32),
                 };
+                ch.start
+                    .checked_add(ch.count)
+                    .and_then(|end| end.checked_mul(SECTOR))
+                    .with_context(far)?;
                 // Zero and raw chunks are read in place, at any size; a compressed one is
                 // expanded whole.
                 ensure!(
@@ -166,11 +173,9 @@ impl<S: ReadAt> Udif<S> {
                     chunks.push(ch);
                 }
             }
-            partitions.push(Partition {
-                name,
-                offset: first * SECTOR,
-                len: count * SECTOR,
-            });
+            let offset = first.checked_mul(SECTOR).with_context(far)?;
+            let len = count.checked_mul(SECTOR).with_context(far)?;
+            partitions.push(Partition { name, offset, len });
         }
         chunks.sort_by_key(|c| c.start);
         for w in chunks.windows(2) {
@@ -348,6 +353,11 @@ pub(crate) mod tests {
     /// A UDIF image written from scratch: one partition holding `data`, in 4-sector chunks
     /// of each kind in turn, with a run of zeroes left as a zero-fill chunk.
     pub fn synthetic(data: &[u8]) -> Vec<u8> {
+        synthetic_with(data, |_| {})
+    }
+
+    /// [`synthetic`], its partition's chunk table changed by `edit` before it is written.
+    fn synthetic_with(data: &[u8], edit: impl FnOnce(&mut [u8])) -> Vec<u8> {
         assert_eq!(data.len() % 2048, 0);
         let mut fork = Vec::new();
         let mut table = Vec::new();
@@ -403,6 +413,7 @@ pub(crate) mod tests {
         for c in &chunks {
             table.extend_from_slice(c);
         }
+        edit(&mut table);
         let mut part = plist::Dictionary::new();
         part.insert("Name".into(), Value::String("Apple_APFS : 1".into()));
         part.insert("Data".into(), Value::Data(table));
@@ -457,6 +468,23 @@ pub(crate) mod tests {
         }
         let mut buf = [0u8; 4];
         assert_eq!(img.read_at(data.len() as u64, &mut buf).unwrap(), 0);
+    }
+
+    /// A table whose sectors or offsets add up past the largest number is an error, not a panic
+    /// or an offset that starts again from 0.
+    #[test]
+    fn a_table_of_numbers_no_image_has_is_an_error() {
+        let far = u64::MAX.to_be_bytes();
+        // Chunk 1's offset in the file, from the table's own of one byte; the table's first
+        // sector; and its count of them.
+        for (at, base) in [(204 + 40 + 24, 1u64), (8, 0), (16, 0)] {
+            let raw = synthetic_with(&pattern(2048 * 4), |table| {
+                table[24..32].copy_from_slice(&base.to_be_bytes());
+                table[at..at + 8].copy_from_slice(&far);
+            });
+            let e = Udif::open(raw).err().unwrap();
+            assert!(format!("{e:#}").contains("no image holds"), "{at}: {e:#}");
+        }
     }
 
     #[test]

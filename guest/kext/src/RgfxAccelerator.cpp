@@ -9,7 +9,6 @@
 #include "RgfxAcceleratorUserClient.hpp"
 #include "RgfxDisplayPipeUserClient.hpp"
 #include "RgfxGLUserClients.hpp"
-#include "RgfxSurfaceUserClient.hpp"
 
 #include <IOKit/IOLib.h>
 #include <IOKit/graphics/IOGraphicsInterfaceTypes.h>
@@ -21,6 +20,7 @@
 
 #include "RgfxAccelTypes.hpp"
 #include "RgfxBundlePaths.hpp"
+#include "RgfxDeviceBars.hpp"
 #include "RgfxFeatures.hpp"
 #include "RgfxGpuTime.hpp"
 #include "RgfxIOSurfaceKPI.hpp"
@@ -30,6 +30,7 @@
 #include "RgfxSurfaceLimits.hpp"
 #include "RgfxSurfaceRows.hpp"
 #include "RgfxTrace.hpp"
+#include "RgfxUptime.hpp"
 #include "RgfxVideoCodecs.hpp"
 
 #define super IOAccelerator
@@ -86,13 +87,14 @@ struct KeptOps {
 // would have its messages and its close refused. The check repeats until both hold; with the
 // bundle found and no framebuffer started it says so once.
 //
-// Where RgfxGate installs the bundle, nothing on disk counts while its install pass is under way
-// (rgfxBundleRegisters): an update that keeps the wire version finds the old bundle and its
-// marker before the pass drops the marker and rewrites the files. The pass publishes itself on
-// IOResources (kRgfxGateInstallDoneKey), and the check looks again until it has ended. The
-// settling connection waits up to kGatePassWaitMs for a pass under way; one still under way then
-// leaves the accelerator unregistered for the boot. Without RgfxGate there is no property, and
-// the check registers for what it finds.
+// Nothing on disk counts before RgfxGate's install pass has ended with its own bundle in place
+// (rgfxGateAdmits): RgfxGate's hooks admit that executable alone, so macOS refuses to load an older
+// build's of the same wire version, which an update leaves where the pass fails (a full disk), and
+// any at all where Graft or a hook was refused. WindowServer would abort for it as it does for
+// none. The pass publishes itself and its result on IOResources (kRgfxGateInstallDoneKey,
+// kRgfxGateInstallResultKey), and the check looks again until it has ended. The settling
+// connection waits up to kGatePassWaitMs for a pass under way; one still under way then, one that
+// failed, and no RgfxGate leave the accelerator unregistered for the boot.
 //
 // On arm64 every boot starts in the paired recoveryOS's BaseSystem, and one that stays there
 // (FileVault's unlock, Recovery) registers the accelerator for the bundle RgfxGate's pass puts
@@ -212,6 +214,16 @@ bool gateResult(uint32_t *result)
 	return number != nullptr;
 }
 
+// Whether RgfxGate's pass, `pass` as gatePass read it, ended with its own bundle in place
+// (rgfxGateAdmits). A pass publishes its result before it publishes itself ended, so a pass read
+// as ended has its result there.
+bool gateAdmits(RgfxGatePass pass)
+{
+	uint32_t result = 0;
+	const bool told = gateResult(&result);
+	return rgfxGateAdmits(pass, told, result);
+}
+
 // The wire version of the marker another version's bundle carries, 1 to kRgfxOtherMarkerMax,
 // `name` the accelerator's MetalPluginName; 0 where it carries none of theirs.
 unsigned otherMarker(const char *name)
@@ -273,10 +285,10 @@ void checkBundle(thread_call_param_t accelerator, thread_call_param_t)
 	bundle.running = true;
 	IOLockUnlock(bundle.lock);
 	// The pass first: once it has ended, the disk holds what it left.
-	const RgfxGatePass gate = gatePass();
-	const bool ours = gate != kRgfxGateInstalling && bundleOnDisk() == kBundleOurs;
+	const bool admitted = gateAdmits(gatePass());
+	const bool ours = admitted && bundleOnDisk() == kBundleOurs;
 	const bool framebuffer = static_cast<RgfxAccelerator *>(accelerator)->framebufferStarted();
-	bool found = rgfxBundleRegisters(gate, ours, framebuffer);
+	bool found = rgfxBundleRegisters(admitted, ours, framebuffer);
 	if (ours && !framebuffer && !bundle.toldFramebuffer) {
 		bundle.toldFramebuffer = true;
 		IOLog("RgfxAccelerator: the bundle is at %s, and the framebuffer has not started: not "
@@ -298,7 +310,7 @@ void checkBundle(thread_call_param_t accelerator, thread_call_param_t)
 	IOLockUnlock(bundle.lock);
 }
 
-// The device's GPU busy time and its statistics (RgfxGpuTime.hpp), on macOS 26 and later alone.
+// The device's GPU busy time and its statistics (RgfxGpuTime.hpp).
 // The busy time every client charged, added atomically (addGpuBusy); and the repeating tick that
 // publishes its share of each second as PerformanceStatistics, as Intel's and AMD's accelerators
 // publish theirs, so an idle device reads 0 again. Under lock: whether the tick runs and whether
@@ -317,15 +329,6 @@ GpuStats gpuStats = {nullptr, nullptr, false, false, 0, 0};
 
 // The statistics' period: 1 s.
 constexpr uint32_t kGpuStatsMs = 1000;
-
-// The uptime in nanoseconds, through mach_absolute_time, which the kext imports already
-// (ReimsGraphicsPointer.cpp).
-uint64_t uptimeNs()
-{
-	uint64_t ns = 0;
-	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-	return ns;
-}
 
 // Under gpuStats.lock.
 void armGpuStats()
@@ -346,7 +349,7 @@ void tickGpuStats(thread_call_param_t accelerator, thread_call_param_t)
 	}
 	gpuStats.running = true;
 	IOLockUnlock(gpuStats.lock);
-	const uint64_t now = uptimeNs();
+	const uint64_t now = rgfxUptimeNs();
 	const uint64_t busy = static_cast<uint64_t>(OSAddAtomic64(0, &gpuBusyNs));
 	const uint32_t share = gpuStats.lastTickNs == 0
 	                           ? 0
@@ -375,12 +378,9 @@ void tickGpuStats(thread_call_param_t accelerator, thread_call_param_t)
 	IOLockUnlock(gpuStats.lock);
 }
 
-// Starts the tick on macOS 26 and later; nothing where the release charges no GPU time, or where
-// there is no memory for it (the statistics then stay unpublished).
+// Starts the tick; nothing where there is no memory for it (the statistics then stay unpublished).
 void startGpuStats(RgfxAccelerator *accelerator)
 {
-	if (!rgfxGpuTimeKernel())
-		return;
 	// The lock a stop left is taken again (it is never freed: stopGpuStats).
 	IOLock *lock = gpuStats.lock ? gpuStats.lock : IOLockAlloc();
 	thread_call_t call = thread_call_allocate(tickGpuStats, accelerator);
@@ -474,13 +474,14 @@ void RgfxAccelerator::settleBundle()
 		BundleFound found = gate == kRgfxGateInstalling ? kBundleAbsent : bundleOnDisk();
 		// The framebuffer that calls this is registered, its start under way or done: its
 		// connection is the server's first.
-		if (rgfxBundleRegisters(gate, found == kBundleOurs, true)) {
+		if (rgfxBundleRegisters(gateAdmits(gate), found == kBundleOurs, true)) {
 			if (leaveWatching(kBundleRegistering))
 				registerAccelerator(this, " as WindowServer opens the display");
 		} else if (leaveWatching(kBundleSettled)) {
-			told = gate == kRgfxGateInstalling          ? RGFX_GUEST_BUNDLE_GATE_BUSY
-			       : found == kBundleOtherVersion       ? RGFX_GUEST_BUNDLE_OTHER_VERSION
-			                                            : RGFX_GUEST_BUNDLE_ABSENT;
+			told = gate == kRgfxGateInstalling    ? RGFX_GUEST_BUNDLE_GATE_BUSY
+			       : found == kBundleOtherVersion ? RGFX_GUEST_BUNDLE_OTHER_VERSION
+			       : found == kBundleOurs         ? RGFX_GUEST_BUNDLE_NOT_ADMITTED
+			                                      : RGFX_GUEST_BUNDLE_ABSENT;
 			OSString *name = OSDynamicCast(OSString, getProperty("MetalPluginName"));
 			if (told == RGFX_GUEST_BUNDLE_OTHER_VERSION && name)
 				version = otherMarker(name->getCStringNoCopy());
@@ -492,6 +493,11 @@ void RgfxAccelerator::settleBundle()
 				      "WindowServer opens the display: not registered this boot. The bundle, the "
 				      "kext and the host must come from one build.\n",
 				      bundle.paths.executable, RGFX_VERSION, bundle.paths.marker);
+			else if (found == kBundleOurs)
+				IOLog("RgfxAccelerator: RgfxGate's install pass did not leave its own bundle at %s "
+				      "as WindowServer opens the display, and macOS refuses any other: not "
+				      "registered this boot\n",
+				      bundle.paths.executable);
 			else
 				IOLog("RgfxAccelerator: no bundle at %s as WindowServer opens the display: not "
 				      "registered this boot\n",
@@ -690,39 +696,12 @@ bool RgfxAccelerator::start(IOService *provider)
 	pci->setBusMasterEnable(true);
 #pragma clang diagnostic pop
 
-	registerMap = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
-	if (!registerMap) {
-		IOLog("RgfxAccelerator: BAR0 not mapped\n");
+	if (!rgfxMapRegisters(pci, "RgfxAccelerator", &registerMap, &registers))
 		goto fail;
-	}
-	registers = reinterpret_cast<volatile UInt8 *>(registerMap->getVirtualAddress());
-	if (readRegister(RGFX_REG_MAGIC) != RGFX_MAGIC) {
-		IOLog("RgfxAccelerator: not the device: magic 0x%x\n", readRegister(RGFX_REG_MAGIC));
-		goto fail;
-	}
-	// The wire's version names the region's layout and the messages (design.md, "The wire's
-	// version"): a kext of another version misreads them, so it leaves the device.
-	if (readRegister(RGFX_REG_VERSION) != RGFX_VERSION) {
-		IOLog("RgfxAccelerator: the device speaks wire version %u, this kext version %u: not starting. "
-		      "The kext and the host must come from one build.\n",
-		      readRegister(RGFX_REG_VERSION), RGFX_VERSION);
-		goto fail;
-	}
 
-	region = pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress2);
-	if (!region) {
-		IOLog("RgfxAccelerator: no BAR2\n");
+	if (!rgfxFindRegion(pci, "RgfxAccelerator", registers, RGFX_ALLOCATIONS_OFFSET,
+	                    &region, &regionSize))
 		goto fail;
-	}
-	region->retain();
-	regionSize = (static_cast<UInt64>(readRegister(RGFX_REG_REGION_SIZE_HI)) << 32) |
-	             readRegister(RGFX_REG_REGION_SIZE_LO);
-	if (regionSize > region->getLength())
-		regionSize = region->getLength();
-	if (regionSize <= RGFX_ALLOCATIONS_OFFSET) {
-		IOLog("RgfxAccelerator: the region is too small: 0x%llx bytes\n", regionSize);
-		goto fail;
-	}
 
 	// The Metal discovery keys (MetalPluginName / MetalPluginClassName) that make Metal
 	// load the bundle are on this service already (setDriverKeys, above); so is
@@ -787,7 +766,7 @@ bool RgfxAccelerator::start(IOService *provider)
 		      "and %s are on disk\n",
 		      regionSize, fb ? "named" : "not yet started", bundle.paths.executable,
 		      bundle.paths.marker);
-	// The GPU statistics, on macOS 26 and later (RgfxGpuTime.hpp).
+	// The GPU statistics (RgfxGpuTime.hpp).
 	startGpuStats(this);
 	OSSafeReleaseNULL(fb);
 	return true;
@@ -810,6 +789,10 @@ void RgfxAccelerator::stop(IOService *provider)
 		IOLockUnlock(bundle.lock);
 		thread_call_free(bundle.call);
 	}
+	// The HEVC encoder's nub hangs off IOResources, which stays (publishHevcEncoder).
+	if (hevcEncoder)
+		hevcEncoder->terminate();
+	OSSafeReleaseNULL(hevcEncoder);
 	// The framebuffer stops calling queueFilter, queueInterrupt and the release hook (and lets
 	// this accelerator go).
 	if (ReimsGraphics *fb = copyFramebuffer()) {
@@ -846,13 +829,11 @@ IOReturn RgfxAccelerator::newUserClient(task_t owningTask, void *securityID, UIn
                                         OSDictionary *properties, IOUserClient **handler)
 {
 	// The types served: the display pipe (4), the one the IOGPUMetalDevice base builds its
-	// device over (5), ours, a shared event's port (RgfxSharedEventUserClient), and a GL
-	// window's drawable (7) and surface (0x20) (RgfxGLUserClients.hpp). Any other is refused,
-	// logged once per type. IOAccel surfaces (0) are among them: CoreDisplay opens them at
-	// display start for its display surface, and maps the framebuffer's memory for it when
-	// they are refused.
+	// device over (5), ours, and a GL window's drawable (7) and surface (0x20)
+	// (RgfxGLUserClients.hpp). Any other is refused, logged once per type. IOAccel surfaces (0)
+	// are among them: CoreDisplay opens them at display start for its display surface, and maps
+	// the framebuffer's memory for it when they are refused.
 	RgfxCaller caller;
-	IOLog("RGFX: newUserClient type=%u from %s[%d]\n", type, caller.name, caller.pid);
 	// Unregistered, without its bundle, the accelerator is no GPU ("The bundle"): a task that
 	// reaches it by path (the framebuffer's IOAccelTypes) is refused, logged once per type.
 	UInt32 standing = bundleState();
@@ -866,8 +847,6 @@ IOReturn RgfxAccelerator::newUserClient(task_t owningTask, void *securityID, UIn
 	}
 	if (type == kRgfxDisplayPipeUserClientType)
 		return newDisplayPipe(owningTask, securityID, type, properties, handler);
-	if (type == kRgfxSharedEventUserClientType)
-		return newSharedEventPort(owningTask, securityID, type, properties, handler);
 	if (type == kRgfxGLDrawableUserClientType || type == kRgfxGLSurfaceUserClientType)
 		return newGLClient(owningTask, securityID, type, properties, handler);
 	if (type != kRgfxAccelUserClientType && type != kRgfxIOGPUDeviceUserClientType) {
@@ -878,12 +857,19 @@ IOReturn RgfxAccelerator::newUserClient(task_t owningTask, void *securityID, UIn
 		return kIOReturnUnsupported;
 	}
 
-	RgfxAcceleratorUserClient *client = OSTypeAlloc(RgfxAcceleratorUserClient);
+	return openClient(OSTypeAlloc(RgfxAcceleratorUserClient), owningTask, securityID, type, properties,
+	                  kIOReturnBadArgument, handler);
+}
+
+IOReturn RgfxAccelerator::openClient(IOUserClient *client, task_t owningTask, void *securityID,
+                                     UInt32 type, OSDictionary *properties, IOReturn refused,
+                                     IOUserClient **handler)
+{
 	if (!client)
 		return kIOReturnNoMemory;
 	if (!client->initWithTask(owningTask, securityID, type, properties)) {
 		client->release();
-		return kIOReturnBadArgument;
+		return refused;
 	}
 	if (!client->attach(this)) {
 		client->release();
@@ -902,24 +888,8 @@ IOReturn RgfxAccelerator::newUserClient(task_t owningTask, void *securityID, UIn
 IOReturn RgfxAccelerator::newDisplayPipe(task_t owningTask, void *securityID, UInt32 type,
                                          OSDictionary *properties, IOUserClient **handler)
 {
-	RgfxDisplayPipeUserClient *client = OSTypeAlloc(RgfxDisplayPipeUserClient);
-	if (!client)
-		return kIOReturnNoMemory;
-	if (!client->initWithTask(owningTask, securityID, type, properties)) {
-		client->release();
-		return kIOReturnBadArgument;
-	}
-	if (!client->attach(this)) {
-		client->release();
-		return kIOReturnInternalError;
-	}
-	if (!client->start(this)) {
-		client->detach(this);
-		client->release();
-		return kIOReturnInternalError;
-	}
-	*handler = client;
-	return kIOReturnSuccess;
+	return openClient(OSTypeAlloc(RgfxDisplayPipeUserClient), owningTask, securityID, type, properties,
+	                  kIOReturnBadArgument, handler);
 }
 
 // A GL window's drawable or surface (RgfxGLUserClients.hpp).
@@ -931,47 +901,8 @@ IOReturn RgfxAccelerator::newGLClient(task_t owningTask, void *securityID, UInt3
 		client = OSTypeAlloc(RgfxGLDrawableUserClient);
 	else
 		client = OSTypeAlloc(RgfxGLSurfaceUserClient);
-	if (!client)
-		return kIOReturnNoMemory;
-	if (!client->initWithTask(owningTask, securityID, type, properties)) {
-		client->release();
-		return kIOReturnNoResources;
-	}
-	if (!client->attach(this)) {
-		client->release();
-		return kIOReturnInternalError;
-	}
-	if (!client->start(this)) {
-		client->detach(this);
-		client->release();
-		return kIOReturnInternalError;
-	}
-	*handler = client;
-	return kIOReturnSuccess;
-}
-
-// An IOAccel surface (RgfxSurfaceUserClient).
-IOReturn RgfxAccelerator::newSurface(task_t owningTask, void *securityID, UInt32 type,
-                                     OSDictionary *properties, IOUserClient **handler)
-{
-	RgfxSurfaceUserClient *client = OSTypeAlloc(RgfxSurfaceUserClient);
-	if (!client)
-		return kIOReturnNoMemory;
-	if (!client->initWithTask(owningTask, securityID, type, properties)) {
-		client->release();
-		return kIOReturnBadArgument;
-	}
-	if (!client->attach(this)) {
-		client->release();
-		return kIOReturnInternalError;
-	}
-	if (!client->start(this)) {
-		client->detach(this);
-		client->release();
-		return kIOReturnInternalError;
-	}
-	*handler = client;
-	return kIOReturnSuccess;
+	return openClient(client, owningTask, securityID, type, properties, kIOReturnNoResources,
+	                  handler);
 }
 
 // MARK: - Reached from the user client
@@ -1212,9 +1143,17 @@ void RgfxAccelerator::publishVideoCodecs()
 		OSSafeReleaseNULL(rating);
 		OSSafeReleaseNULL(h264);
 	}
+	// A host that decodes and encodes no H.264: AppleGVA's encoder stays off VideoToolbox's list,
+	// where no session on it could be made, and apps take macOS's software encoder.
+	if (rgfxHidesH264Encoder(caps)) {
+		setProperty("IOGVAEncoderRestricted", kOSBooleanTrue);
+		IOLog("RgfxAccelerator: the host encodes no H.264: AppleGVA's encoder is hidden\n");
+	}
 	RgfxHevcEncode hevcEncode;
-	if (rgfxHevcEncode(caps, &hevcEncode))
+	if (rgfxHevcEncode(caps, &hevcEncode)) {
 		hevcEncodeLevel = hevcEncode.maxLevel;
+		hevcEncodeMain10 = hevcEncode.main10;
+	}
 	RgfxHevcDecode hevc;
 	if (!rgfxHevcDecode(caps, &hevc))
 		return;
@@ -1249,12 +1188,25 @@ void RgfxAccelerator::publishVideoCodecs()
 // name alone: the last service named IntelAccelerator whose IOGVACodec names an Intel generation
 // ("Gen9" picks the driver at AppleIntelSKLGraphicsVADriver.bundle, which RgfxGate links to the
 // bundle), with IOGVAHEVCEncode and IOVARendererID on it, and VideoToolbox lists that encoder
-// with the capabilities IOGVAHEVCEncodeCapabilities carries. The nub is a plain IOService, a
-// child of the accelerator, with no IODVDBundleName, which AppleGVA's own loader skips: no Metal
-// device, no framebuffer, and none of AppleGVA's other routes moves to it (their Intel route
-// looks only under IGPU@2 or GFX0@2). Main and Main 10, up to the host encoder's level: the two
-// profiles the plug-in names, both of which the host encodes where the nub is published
+// with the capabilities IOGVAHEVCEncodeCapabilities carries. The nub is a plain IOService with no
+// IODVDBundleName, which AppleGVA's own loader skips: no Metal device, no framebuffer, and none
+// of AppleGVA's other routes moves to it (their Intel route looks only under IGPU@2 or GFX0@2).
+// It lists Main, and Main 10 where the host encodes it, up to the host encoder's level
 // (rgfxHevcEncode).
+//
+// The nub hangs off IOResources and not off the accelerator. VideoToolbox lists the encoder once
+// for each GPU it finds IOGVAHEVCEncode on or below: for the service named IntelAccelerator with
+// no GPU named, and for a Metal device in a slot by the device's registry ID. The plug-in looks
+// for an Intel GPU only for a session that names none, and VideoToolbox walks its GPUs in the
+// order of a dictionary keyed by registry IDs, which change at each boot: with the nub below the
+// accelerator, a GPU in a slot had no hardware HEVC encoder in the boots that listed it first
+// (read in macOS 26.7.2's VideoToolbox and in the plug-in; measured, one boot in seven).
+//
+// IOGVAHEVCEncode tells the plug-in the depths, as a number: 2, an Intel GPU's of 8 and 10 bits
+// (Kaby Lake and later), or 1, one's of 8 bits alone (Skylake). At 1 the plug-in asks VideoToolbox
+// for 420v and 420f frames alone, lists Main alone, and refuses a session's Main 10 with -12900
+// (kVTPropertyNotSupportedErr); at 2 it takes x420 and xf20 frames too, whatever profiles are
+// listed (read in the plug-ins and kexts of macOS 11.7.11, 14.8.9 and 26.7.2).
 void RgfxAccelerator::publishHevcEncoder()
 {
 	const uint32_t level = hevcEncodeLevel;
@@ -1268,13 +1220,13 @@ void RgfxAccelerator::publishHevcEncoder()
 	}
 	nub->setName("IntelAccelerator");
 	nub->setProperty("IOGVACodec", "Gen9");
-	nub->setProperty("IOGVAHEVCEncode", "2");
+	nub->setProperty("IOGVAHEVCEncode", hevcEncodeMain10 ? "2" : "1");
 	nub->setProperty("IOVARendererID", kVideoRendererID, kDriverKeyNumberBits);
 	OSArray *profiles = OSArray::withCapacity(2);
 	OSDictionary *details = OSDictionary::withCapacity(2);
 	OSDictionary *capabilities = OSDictionary::withCapacity(4);
 	OSNumber *maxLevel = OSNumber::withNumber(level, 32);
-	OSNumber *rating = OSNumber::withNumber(kRgfxHevcEncodeRating, 32);
+	OSNumber *rating = OSNumber::withNumber(rgfxHevcEncodeRating(hevcEncodeMain10), 32);
 	OSNumber *quality = OSNumber::withNumber(kRgfxHevcEncodeQualityRating, 32);
 	OSNumber *mainProfile = OSNumber::withNumber(1, 32);
 	OSNumber *main10Profile = OSNumber::withNumber(2, 32);
@@ -1282,14 +1234,18 @@ void RgfxAccelerator::publishHevcEncoder()
 	const bool made = profiles && details && capabilities && maxLevel && rating && quality &&
 	                  mainProfile && main10Profile && profileDetail &&
 	                  profileDetail->setObject("VTMaxEncodeLevel", maxLevel) &&
-	                  profiles->setObject(mainProfile) && profiles->setObject(main10Profile) &&
-	                  details->setObject("1", profileDetail) &&
-	                  details->setObject("2", profileDetail) &&
+	                  profiles->setObject(mainProfile) && details->setObject("1", profileDetail) &&
+	                  (!hevcEncodeMain10 || (profiles->setObject(main10Profile) &&
+	                                         details->setObject("2", profileDetail))) &&
 	                  capabilities->setObject("VTSupportedProfileArray", profiles) &&
 	                  capabilities->setObject("VTPerProfileDetails", details) &&
 	                  capabilities->setObject("VTRating", rating) &&
 	                  capabilities->setObject("VTQualityRating", quality) &&
 	                  nub->setProperty("IOGVAHEVCEncodeCapabilities", capabilities);
+	// VideoToolbox reads the capabilities of an encoder that names no GPU from the one it takes for
+	// the built-in one, the nub, or this where it is not in a slot either.
+	if (made)
+		setProperty("IOGVAHEVCEncodeCapabilities", capabilities);
 	OSSafeReleaseNULL(profileDetail);
 	OSSafeReleaseNULL(main10Profile);
 	OSSafeReleaseNULL(mainProfile);
@@ -1299,9 +1255,13 @@ void RgfxAccelerator::publishHevcEncoder()
 	OSSafeReleaseNULL(capabilities);
 	OSSafeReleaseNULL(details);
 	OSSafeReleaseNULL(profiles);
-	if (made && nub->attach(this)) {
+	IOService *resources = IOService::getResourceService();
+	if (made && resources && nub->attach(resources)) {
 		nub->registerService();
-		IOLog("RgfxAccelerator: HEVC encode, Main and Main 10, level %u\n", level);
+		hevcEncoder = nub;
+		hevcEncoder->retain();
+		IOLog("RgfxAccelerator: HEVC encode, %s, level %u\n",
+		      hevcEncodeMain10 ? "Main and Main 10" : "Main alone", level);
 	} else {
 		IOLog("RgfxAccelerator: no HEVC encoder: its nub not made\n");
 	}
@@ -1319,53 +1279,33 @@ void RgfxAccelerator::ringDoorbell(UInt32 ringId)
 	writeRegister(RGFX_REG_DOORBELL, ringId);
 }
 
-#if RGFX_FB_TRACE || defined(__arm64e__)
+#if defined(__arm64e__)
 // MARK: - The properties processes read
 //
-// A trace build logs them. On arm64 a read of MetalPluginName waits for RgfxGate's pass of the
-// reader's root first (holdMetalName, "the bundle").
+// On arm64 a read of MetalPluginName waits for RgfxGate's pass of the reader's root first
+// (holdMetalName, "the bundle").
 
 OSObject *RgfxAccelerator::copyProperty(const OSSymbol *aKey) const
 {
-#if defined(__arm64e__)
 	if (aKey && isMetalName(aKey->getCStringNoCopy()))
 		holdMetalName("MetalPluginName");
-#endif
-	OSObject *o = super::copyProperty(aKey);
-#if RGFX_FB_TRACE
-	rgfxTracePropertyRead("accel", aKey ? aKey->getCStringNoCopy() : nullptr, o != nullptr);
-#endif
-	return o;
+	return super::copyProperty(aKey);
 }
 
 OSObject *RgfxAccelerator::copyProperty(const OSString *aKey) const
 {
-#if defined(__arm64e__)
 	if (aKey && isMetalName(aKey->getCStringNoCopy()))
 		holdMetalName("MetalPluginName");
-#endif
-	OSObject *o = super::copyProperty(aKey);
-#if RGFX_FB_TRACE
-	rgfxTracePropertyRead("accel", aKey ? aKey->getCStringNoCopy() : nullptr, o != nullptr);
-#endif
-	return o;
+	return super::copyProperty(aKey);
 }
 
 OSObject *RgfxAccelerator::copyProperty(const char *aKey) const
 {
-#if defined(__arm64e__)
 	if (isMetalName(aKey))
 		holdMetalName("MetalPluginName");
-#endif
-	OSObject *o = super::copyProperty(aKey);
-#if RGFX_FB_TRACE
-	rgfxTracePropertyRead("accel", aKey, o != nullptr);
-#endif
-	return o;
+	return super::copyProperty(aKey);
 }
-#endif
 
-#if defined(__arm64e__)
 bool RgfxAccelerator::serializeProperties(OSSerialize *s) const
 {
 	holdMetalName("its properties");

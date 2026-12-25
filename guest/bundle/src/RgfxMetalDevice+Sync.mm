@@ -1,5 +1,5 @@
 /*
- * RgfxMetalDevice (Sync): see RgfxMetalDevice+Sync.h. Slice 4 — the device's
+ * RgfxMetalDevice (Sync): see RgfxMetalDevice+Sync.h. The device's
  * sync-object factories. Our own ObjC++; the only Apple-private name is
  * RgfxMetalDevice's base (RgfxMetalPrivate.h).
  */
@@ -8,6 +8,7 @@
 
 #import "RgfxEvent.h"
 #import "RgfxFence.h"
+#import "RgfxInterop.h"
 #import "RgfxSharedEvent.h"
 #import "RgfxUnsupported.h"
 
@@ -15,15 +16,8 @@
 
 @implementation RgfxMetalDevice (Sync)
 
-- (id<MTLEvent>)newEvent
-{
-	return [RgfxEvent eventWithDevice:self serializer:[self serializer]];
-}
-
-- (id<MTLFence>)newFence
-{
-	return [RgfxFence fenceWithDevice:self serializer:[self serializer]];
-}
+RGFX_ANSWERS(id<MTLEvent>, newEvent, [RgfxEvent eventWithDevice:self serializer:[self serializer]])
+RGFX_ANSWERS(id<MTLFence>, newFence, [RgfxFence fenceWithDevice:self serializer:[self serializer]])
 
 - (id<MTLSharedEvent>)newSharedEvent
 {
@@ -57,13 +51,11 @@
 		                 "carry them");
 		return nil;
 	}
-	RgfxSharedEvent *event = [RgfxSharedEvent sharedEventFromPort:port
-	                                                        label:label
-	                                                       device:self
-	                                                   serializer:serializer];
-	if (event != nil && !event.rgfxIsAlias)
-		[event rgfxRegisterWithReplyReader:[self replyReader]];
-	return event;
+	return [RgfxSharedEvent sharedEventFromPort:port
+	                                      label:label
+	                                     device:self
+	                                 serializer:serializer
+	                                     reader:[self replyReader]];
 }
 
 // The creators with options (measured: _MTLDevice's on macOS 27's x86-64 slice, `@24@0:8q16`

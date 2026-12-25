@@ -1,6 +1,7 @@
 // Pure decisions of RgfxGate's install pass (RgfxGateInstall.cpp), shared with
-// the native tests: what a pass does where it runs, and when the watch that
-// follows a pass in arm64's BaseSystem passes again.
+// the native tests: how the first pass waits for the Data volume, what a pass
+// does where it runs, and when the watch that follows a pass in arm64's
+// BaseSystem passes again.
 //
 // A base system is one with /System/Installation. On x86-64 that is Recovery
 // and the installer, whose base system ships no IOGPU.framework, so the bundle
@@ -20,6 +21,44 @@
 // of its MetalPluginName on any other root.
 #pragma once
 #include <stdint.h>
+
+// How often the wait for the first Data volume looks for it: in the boot's first
+// 60 s, and after them.
+static constexpr uint32_t kRgfxDataLookMs = 100;
+static constexpr uint32_t kRgfxDataLateLookMs = 250;
+// The look at which those 60 s are over.
+static constexpr uint64_t kRgfxDataLooks = 600;
+
+// What the wait for the first Data volume does after a look.
+enum RgfxDataWait : int {
+	// It looks again.
+	kRgfxDataWaitOn,
+	// The 60 s are over: it publishes the pass as ended with no Data volume
+	// (RGFX_GATE_NO_DATA_VOLUME), and looks again.
+	kRgfxDataWaitEndedForNow,
+	// The volume is there: the pass runs, published as under way again where the
+	// 60 s were over.
+	kRgfxDataWaitOver,
+};
+
+// After look number `look`, from 1, which found the Data volume (`have`) or not.
+//
+// The accelerator registers only for a bundle the pass has ended with, and
+// WindowServer's first connection waits for a pass under way (up to 5 s). So a
+// system that never mounts a Data volume is told after 60 s that no pass runs,
+// and its WindowServer waits for none. The wait still goes on: a volume that
+// mounts later, on a slow host, in an update's long first boot or as single-user
+// mode is left, gets its pass before launchd starts WindowServer, and the boot is
+// not drawn in software with the right bundle on its disk.
+static inline RgfxDataWait rgfx_data_wait(bool have, uint64_t look) {
+	return have ? kRgfxDataWaitOver
+	            : look == kRgfxDataLooks ? kRgfxDataWaitEndedForNow : kRgfxDataWaitOn;
+}
+
+// How long the wait sleeps before look number `look`, from 1.
+static inline uint32_t rgfx_data_look_ms(uint64_t look) {
+	return look <= kRgfxDataLooks ? kRgfxDataLookMs : kRgfxDataLateLookMs;
+}
 
 enum RgfxPassKind : int {
 	// A base system where the bundle is not installed: nothing is written.

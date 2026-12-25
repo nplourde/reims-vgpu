@@ -1,7 +1,6 @@
 //! HTTPS to Apple's hosts for files: the client every such request goes through ([`Client`]),
 //! and a file on Apple's CDN read at offsets by ranged requests ([`HttpRange`]): the parts of an
-//! IPSW the tool needs without downloading it, such as AVPBooter from 14.6.1's system image
-//! (avpbooter.rs). Apple's catalog of IPSWs (catalog.rs) and whole IPSWs (download.rs) come
+//! IPSW the tool needs without downloading it, its BuildManifest (signed.rs). Apple's catalog of IPSWs (catalog.rs) and whole IPSWs (download.rs) come
 //! through the same client.
 //!
 //! A request goes only to one of Apple's hosts ([`check_url`]), over HTTPS, with the fixed
@@ -47,7 +46,9 @@ pub fn check_url(url: &str) -> Result<()> {
     let rest = url
         .strip_prefix("https://")
         .with_context(|| format!("{url} is not HTTPS"))?;
-    let host = rest.split(['/', ':', '?', '#']).next().unwrap_or_default();
+    // All before the path is the host: with a port, or a name and password before an `@`, which
+    // would put another host after them, it is none of Apple's.
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
     ensure!(
         HOSTS.contains(&host),
         "{url} is not on Apple's hosts for IPSWs ({})",
@@ -118,7 +119,7 @@ impl Client {
     }
 
     /// GETs `url`, with a `Range` header where `range` is given (`bytes=0-99`), following up to
-    /// [`REDIRECTS`] redirects, each only to a URL this client allows. Answers with any status
+    /// `REDIRECTS` redirects, each only to a URL this client allows. Answers with any status
     /// but a redirect; the URL that answered, and the answer.
     pub fn get(
         &self,
@@ -191,7 +192,8 @@ impl HttpRange {
         Self::open_with(url, Client::apple())
     }
 
-    fn open_with(url: &str, client: Client) -> Result<Self> {
+    /// [`HttpRange::open`], through `client`.
+    pub(crate) fn open_with(url: &str, client: Client) -> Result<Self> {
         (client.allow)(url)?;
         let mut s = Self {
             client,
@@ -327,6 +329,8 @@ mod tests {
         assert!(check_url("https://updates.cdn-apple.com.example.net/b.ipsw").is_err());
         assert!(check_url("https://example.com/updates.cdn-apple.com/b.ipsw").is_err());
         assert!(check_url("https://example.com#updates.cdn-apple.com").is_err());
+        assert!(check_url("https://updates.cdn-apple.com:x@example.com/b.ipsw").is_err());
+        assert!(check_url("https://updates.cdn-apple.com@example.com/b.ipsw").is_err());
     }
 
     #[test]

@@ -28,7 +28,8 @@
 //! `COMPOSITE_WIDTH` and `COMPOSITE_HEIGHT` (3840 x 2400), `COMPOSITE_FRAMES` (200, after 20
 //! not counted) and `COMPOSITE_SPLIT_US`, how long a part of the command buffer is walked before
 //! the walk commits it (the decoder's own `SPLIT_AFTER` where unset; one longer than the walk
-//! keeps it whole, [`super::split`]).
+//! keeps it whole, [`super::split`]), and `COMPOSITE_DEAL_BYTES` the ops of a chunk of a buffer
+//! dealt to two threads at once (the decoder's own `DEAL_CHUNK_BYTES` where unset).
 
 use std::sync::Arc;
 use std::sync::mpsc;
@@ -37,10 +38,9 @@ use std::time::{Duration, Instant};
 use reims_vgpu_graphics::ops::render::{
     RGFX_OP_RENDER_DRAW_PRIMITIVES, RGFX_OP_RENDER_MEMORY_BARRIER_WITH_SCOPE,
     RGFX_OP_RENDER_SET_FRAGMENT_SAMPLER_STATES, RGFX_OP_RENDER_SET_FRAGMENT_TEXTURE,
-    RGFX_OP_RENDER_SET_RENDER_PIPELINE_STATE, RGFX_OP_RENDER_SET_VERTEX_BUFFER,
-    RgfxOpDrawPrimitives, RgfxOpMemoryBarrierWithScope, RgfxOpSetFragmentSamplerStates,
-    RgfxOpSetFragmentTexture, RgfxOpSetRenderPipelineState, RgfxOpSetVertexBuffer,
-    RgfxSamplerBinding,
+    RGFX_OP_RENDER_SET_RENDER_PIPELINE_STATE, RGFX_OP_RENDER_SET_VERTEX_BUFFER, RgfxOpBindRange,
+    RgfxOpDrawPrimitives, RgfxOpMemoryBarrierWithScope, RgfxOpSetBuffer, RgfxOpSetPipelineState,
+    RgfxOpSetTexture, RgfxSamplerBinding,
 };
 use reims_vgpu_graphics::ops::{
     RGFX_COMMAND_BUFFER_OPS_OFFSET, RGFX_OP_ENCODER_BEGIN_RENDER, RGFX_OP_ENCODER_END,
@@ -53,8 +53,9 @@ use reims_vgpu_graphics::wire::{
     RgfxMsgHeader, RgfxQueueCreate,
 };
 use reims_vgpu_vulkan::core::platform::device::GpuDevice as _;
-use reims_vgpu_vulkan::core::platform::values::{FullRenderPipelineDesc, SamplerDesc, TextureDesc};
-use reims_vgpu_vulkan::core::raise::OnFault;
+use reims_vgpu_vulkan::core::platform::values::{
+    FullRenderPipelineDesc, RenderFields, SamplerDesc, TextureDesc,
+};
 use zerocopy::IntoBytes;
 
 use super::draw_cost::{counts, fixture, over, spread};
@@ -73,6 +74,7 @@ struct Shape {
     height: u32,
     frames: usize,
     split_us: Option<u64>,
+    deal_bytes: Option<usize>,
 }
 
 impl Shape {
@@ -93,6 +95,7 @@ impl Shape {
             height: var("COMPOSITE_HEIGHT", 2400),
             frames: var("COMPOSITE_FRAMES", 200),
             split_us: (std::env::var("COMPOSITE_SPLIT_US").ok()).and_then(|v| v.parse().ok()),
+            deal_bytes: (std::env::var("COMPOSITE_DEAL_BYTES").ok()).and_then(|v| v.parse().ok()),
         }
     }
 
@@ -153,7 +156,7 @@ fn op(tag: u16, body: &[u8]) -> Vec<u8> {
 fn quad_ops(texture: u64, quad: u64) -> Vec<u8> {
     let mut ops = op(
         RGFX_OP_RENDER_SET_FRAGMENT_TEXTURE,
-        RgfxOpSetFragmentTexture {
+        RgfxOpSetTexture {
             texture_obj_id: texture,
             index: 0,
         }
@@ -161,7 +164,7 @@ fn quad_ops(texture: u64, quad: u64) -> Vec<u8> {
     );
     ops.extend(op(
         RGFX_OP_RENDER_SET_VERTEX_BUFFER,
-        RgfxOpSetVertexBuffer {
+        RgfxOpSetBuffer {
             buffer_obj_id: CHUNK_ID,
             offset: quad * QUAD,
             index: 0,
@@ -209,23 +212,23 @@ fn frame(shape: Shape, cb_obj_id: u64) -> Vec<u8> {
         ops.extend(op(RGFX_OP_ENCODER_BEGIN_RENDER, &begin));
         ops.extend(op(
             RGFX_OP_RENDER_SET_RENDER_PIPELINE_STATE,
-            RgfxOpSetRenderPipelineState {
+            RgfxOpSetPipelineState {
                 pipeline_obj_id: PIPELINE_ID,
             }
             .as_bytes(),
         ));
         ops.extend(op(
             RGFX_OP_RENDER_SET_VERTEX_BUFFER,
-            RgfxOpSetVertexBuffer {
+            RgfxOpSetBuffer {
                 buffer_obj_id: CONSTANTS_ID,
                 offset: 0,
                 index: 1,
             }
             .as_bytes(),
         ));
-        let mut samplers = RgfxOpSetFragmentSamplerStates {
-            range_location: 0,
-            range_length: 1,
+        let mut samplers = RgfxOpBindRange {
+            location: 0,
+            length: 1,
         }
         .as_bytes()
         .to_vec();
@@ -263,11 +266,11 @@ fn frame(shape: Shape, cb_obj_id: u64) -> Vec<u8> {
         ops.extend(op(RGFX_OP_ENCODER_END, &[]));
     }
     let m = RgfxCommandBuffer {
-        header: RgfxMsgHeader {
-            r#type: RGFX_CMD_COMMAND_BUFFER,
-            size: u32::try_from(RGFX_COMMAND_BUFFER_OPS_OFFSET as usize + ops.len()).unwrap(),
-            seqno: cb_obj_id,
-        },
+        header: RgfxMsgHeader::of(
+            RGFX_CMD_COMMAND_BUFFER,
+            RGFX_COMMAND_BUFFER_OPS_OFFSET as usize + ops.len(),
+            cb_obj_id,
+        ),
         queue_obj_id: QUEUE_ID,
         cb_obj_id,
         op_bytes: ops.len() as u64,
@@ -318,21 +321,17 @@ impl<P: ApiPlatform> Bench<P> {
             let _ = tx.lock().send((m, Instant::now()));
         }));
         let queue = RgfxQueueCreate {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_QUEUE_CREATE,
-                size: size_of::<RgfxQueueCreate>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(RGFX_CMD_QUEUE_CREATE, size_of::<RgfxQueueCreate>(), 0),
             obj_id: QUEUE_ID,
             ..RgfxQueueCreate::default()
         };
         assert_eq!(decoder.decode(&device, queue.as_bytes()).unwrap(), Ok(()));
         let upload = RgfxBufferOverHostMemory {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_BUFFER_OVER_HOST_MEMORY,
-                size: size_of::<RgfxBufferOverHostMemory>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(
+                RGFX_CMD_BUFFER_OVER_HOST_MEMORY,
+                size_of::<RgfxBufferOverHostMemory>(),
+                0,
+            ),
             obj_id: CHUNK_ID,
             region_offset: RGFX_CONTEXT_ALLOCATIONS_OFFSET,
             length: chunk,
@@ -346,14 +345,17 @@ impl<P: ApiPlatform> Bench<P> {
             usage: TARGET_USAGE,
             ..TextureDesc::default()
         });
-        let target = device.new_texture(OnFault::Die, &target).unwrap().unwrap();
+        let target = device.new_texture(&target).unwrap();
         let (vertex, fragment) = (
             fixture::<P>(&device, "render_vbuf"),
             fixture::<P>(&device, "render_ftex"),
         );
         let pipeline = device
             .new_render_pipeline_state_full(&FullRenderPipelineDesc {
-                colors: vec![(0, over(BGRA8))],
+                fields: RenderFields {
+                    colors: vec![(0, over(BGRA8))],
+                    ..RenderFields::default()
+                },
                 ..FullRenderPipelineDesc::new(&vertex, Some(&fragment))
             })
             .unwrap()
@@ -366,25 +368,19 @@ impl<P: ApiPlatform> Bench<P> {
             ..TextureDesc::default()
         });
         for n in 0..TEXTURES {
-            let texture = device.new_texture(OnFault::Die, &sampled).unwrap().unwrap();
+            let texture = device.new_texture(&sampled).unwrap();
             let handle = ObjHandle::Texture(texture);
-            assert_eq!(decoder.insert(TEXTURE_ID + n, handle).unwrap(), Ok(()));
+            decoder.insert(TEXTURE_ID + n, handle).unwrap();
         }
-        let sampler = device
-            .new_sampler_state(&SamplerDesc::default())
-            .unwrap()
-            .unwrap();
-        let constants = device
-            .new_buffer_of_length(OnFault::Die, 4096, 0)
-            .unwrap()
-            .unwrap();
+        let sampler = device.new_sampler_state(&SamplerDesc::default()).unwrap();
+        let constants = device.new_buffer_of_length(4096, 0).unwrap();
         for (id, handle) in [
             (TARGET_ID, ObjHandle::Texture(target)),
             (PIPELINE_ID, ObjHandle::RenderPipeline(pipeline)),
             (SAMPLER_ID, ObjHandle::Sampler(sampler)),
             (CONSTANTS_ID, ObjHandle::Buffer(constants)),
         ] {
-            assert_eq!(decoder.insert(id, handle).unwrap(), Ok(()));
+            decoder.insert(id, handle).unwrap();
         }
         // Its frames are a process's, as a queue's ring hands them, in context 0, whose objects
         // the ids above are.
@@ -394,6 +390,7 @@ impl<P: ApiPlatform> Bench<P> {
         if let Some(us) = shape.split_us {
             decoder.set_split_after(Some(Duration::from_micros(us)));
         }
+        decoder.set_deal_chunk_bytes(shape.deal_bytes);
         Bench {
             shape,
             device,
@@ -408,7 +405,7 @@ impl<P: ApiPlatform> Bench<P> {
 #[allow(clippy::disallowed_methods)] // a measurement: real time is what it measures
 fn measure<P: ApiPlatform>(name: &str, mut bench: Bench<P>) {
     let shape = bench.shape;
-    let _pool = reims_vgpu_vulkan::core::rt::Pool::here();
+    let _pool = reims_vgpu_vulkan::core::work::Pool::here();
     // On a Mac, the thread asks for the performance cores, as a lane's thread is mostly on one.
     #[cfg(target_os = "macos")]
     // SAFETY: sets this thread's own class, which takes no pointer.

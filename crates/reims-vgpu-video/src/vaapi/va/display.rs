@@ -137,9 +137,6 @@ impl From<crate::codec::av1::Error> for Error {
 
 /// `Ok` for `VA_STATUS_SUCCESS`, else the error with libva's text.
 pub(crate) fn check(call: &'static str, status: ffi::VAStatus) -> Result<(), Error> {
-    // The session-start probe's timeline of the calls (`crate::probes::timeline`).
-    #[cfg(all(test, target_os = "linux"))]
-    crate::probes::timeline::stamp(call);
     if status == ffi::VA_STATUS_SUCCESS {
         return Ok(());
     }
@@ -568,10 +565,10 @@ impl Display {
     /// its surfaces and the config, but rounds of 1, 2 and 4 decoders on one display, each
     /// decoding the whole stream at once with each picture waited for and not read back, so that
     /// a decoder of a round is let go while the others decode, failed in every run of 6
-    /// (potluck jobs m3-max-61922, 61930 and 61939): in the round of 2 or of 4, a decoder's
+    /// (potluck jobs 61922, 61930 and 61939): in the round of 2 or of 4, a decoder's
     /// `vaEndPicture` failed ("operation failed"). With the pool's surfaces' teardown held as
-    /// well, 2 runs of 2 passed (m3-max-61948), as 4 of 4 did with every teardown held
-    /// (m3-max-61878 and 61926). So every teardown is held, and a decoder's context is kept
+    /// well, 2 runs of 2 passed (job 61948), as 4 of 4 did with every teardown held
+    /// (jobs 61878 and 61926). So every teardown is held, and a decoder's context is kept
     /// with its pool and its config (`super::caps::Context::new_decoder`), so that a decoder of
     /// its shape takes them back rather than holding more. `super::held` counts the live
     /// contexts and keeps what is held. While a decoder cache is held (`Display::cache_decoders`),
@@ -756,7 +753,7 @@ mod tests {
     #[test]
     #[ignore = "needs a VA-API GPU: run on the VA-API host"]
     fn a_display_let_go_once_its_drivers_exit_time_destructors_ran_calls_nothing() {
-        let node = std::env::var("RVG_VAAPI_NODE").unwrap_or_else(|_| "/dev/dri/renderD128".into());
+        let node = crate::vaapi::tested_node::render_node();
         if std::env::var_os(LATE_CHILD).is_some() {
             // SAFETY: a plain function that never unwinds.
             assert_eq!(unsafe { libc::atexit(let_go_late) }, 0);

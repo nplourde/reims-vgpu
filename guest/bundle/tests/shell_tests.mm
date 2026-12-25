@@ -44,6 +44,7 @@
 #import "RgfxArgumentEncoder.h"
 #import "RgfxBinaryArchive.h"
 #import "RgfxBlockCall.h"
+#include "RgfxPipelineAwaits.hpp"
 #import "RgfxComputePipelineState.h"
 #import "RgfxDynamicLibrary.h"
 #import "RgfxFunction.h"
@@ -53,8 +54,6 @@
 #import "RgfxLibraryFile.h"
 #import "RgfxMetalError.h"
 #import "RgfxPipelineReflection.h"
-#import "RgfxProtectionAsks.h"
-#import "RgfxUnverifiedQueries.h"
 #import "RgfxRasterizationRateMap.h"
 #import "RgfxRenderPipelineState.h"
 #include <set>
@@ -68,6 +67,7 @@
 #import "RgfxUploads.h"
 
 #include "RgfxCommitOrder.hpp"
+#include "RgfxTextureUploads.hpp"
 #include "RgfxHeapSizes.hpp"
 #include "RgfxSlabs.hpp"
 #include "../../kext/src/RgfxSurfaceRefill.hpp"
@@ -96,6 +96,7 @@
 #include <string>
 #include <thread>
 
+#include "RgfxCaps.hpp"
 #include "RgfxCompletionThread.hpp"
 #include "RgfxEncoder.hpp"
 #include "RgfxFunctionConstants.hpp"
@@ -107,11 +108,18 @@
 #include "RgfxRingWriter.hpp"
 #include "RgfxSerializer.hpp"
 #include "RgfxSubmittedWaits.hpp"
+#include "RgfxTextureWord.hpp"
 #include "reims_graphics_wire.h"
 #include "rgfx_argument_reply.hpp"
 #include "rgfx_test_ring.hpp" // CHECK, g_checks, TestRing, expectMessage
+#include "texture_words.hpp"
 #import "rgfx_test_sdk_compat.hpp" // the macOS 27 SDK's names on an older SDK
 
+
+// The queue's buffers for its command buffers' messages (RgfxCommandObjects.mm).
+@interface RgfxCommandQueue (TestMessageStores)
+- (std::shared_ptr<RgfxMessageStores>)rgfxMessageStores;
+@end
 
 @interface TestHandle : RgfxResource <MTLBuffer, MTLTexture, MTLRenderPipelineState,
                                       MTLComputePipelineState, MTLDepthStencilState,
@@ -136,6 +144,15 @@
 @protocol RgfxTestCommandBufferAsyncSPI
 - (void)__waitUntilScheduledAsync:(void (^)(id<MTLCommandBuffer>))block;
 - (void)__waitUntilCompletedAsync:(void (^)(id<MTLCommandBuffer>))block;
+@end
+
+// MTLLinkedFunctions as macOS 11 has it, with no privateFunctions, which came in macOS 12.
+@interface RgfxLinkedFunctions11 : NSObject
+@property(nonatomic, copy) NSArray<id<MTLFunction>> *functions;
+@property(nonatomic, copy) NSArray<id<MTLFunction>> *binaryFunctions;
+@property(nonatomic, copy) NSDictionary<NSString *, NSArray<id<MTLFunction>> *> *groups;
+@end
+@implementation RgfxLinkedFunctions11
 @end
 
 // A drawable that records how it was presented: "now", "at T" or "after D", in order. It keeps
@@ -307,8 +324,8 @@ void syncAsCommitted(std::initializer_list<id> textures);
 // The device of a texture over a buffer as the host's platform answers the CPU's copies the
 // bundle routes through it: a blit between a staging buffer of its own and a slice-0 region of
 // level 0 reads and writes the buffer's bytes inside its length in place, and those past it in
-// `tail`, from the length on, as metal2vulkan's runtime keeps them in a tail of the texture's own
-// (linear_plan.rs, "Length"). Texels are `texelBytes` long; `blits` counts its blits and `lastY`
+// `tail`, from the length on, as metal2vulkan's runtime keeps them in a tail of the texture's own.
+// Texels are `texelBytes` long; `blits` counts its blits and `lastY`
 // and `lastRows` give the last one's first row and rows.
 @class RgfxTailDevice;
 @interface RgfxTailStage : NSObject
@@ -680,10 +697,15 @@ void test_device_buffers_answer_as_metal()
 		CHECK(managed != nil && managed.storageMode == MTLStorageModeManaged);
 		CHECK(static_cast<uint8_t *>([managed contents])[0] == 0 &&
 		      static_cast<uint8_t *>([managed contents])[0xfff] == 0);
-		auto over = expectMessage<RgfxBufferOverHostMemory>(fx.ring, RGFX_CMD_BUFFER_OVER_HOST_MEMORY);
-		CHECK(over.obj_id == managed.rgfxObjId &&
-		      over.region_offset ==
+		// Its CPU copy is a Shared buffer beside the first, in the same heap.
+		auto copy = expectMessage<RgfxBufferAtOffset>(fx.ring, RGFX_CMD_BUFFER_AT_OFFSET);
+		CHECK(copy.heap_obj_id == heap.obj_id && copy.length == 0x1000 &&
+		      heap.region_offset + copy.offset ==
 		          static_cast<uint64_t>(static_cast<uint8_t *>([managed contents]) - mem.data()));
+		auto over =
+		    expectMessage<RgfxManagedBufferCreateWhole>(fx.ring, RGFX_CMD_MANAGED_BUFFER_CREATE);
+		CHECK(over.create.obj_id == managed.rgfxObjId &&
+		      over.create.cpu_buffer_obj_id == copy.obj_id);
 
 		RgfxBuffer *priv = make(0x1000, MTLResourceStorageModePrivate, nullptr, 0x2000, &slabs);
 		CHECK(priv != nil && [priv contents] == nullptr);
@@ -761,7 +783,7 @@ void test_upload_chunks_of_the_pool_alone()
 	RgfxRegion region(mem.data(), mem.size());
 	TestPoolKext kext;
 	kext.refuse = true;
-	RgfxPoolSlabSource pool(region, fx.ser, kext.calls(), 1ull << 30, false, true);
+	RgfxPoolSlabSource pool(region, fx.ser, kext.calls(), 1ull << 30);
 	RgfxSlabs slabs(pool);
 	CHECK(!slabs.inRegion());
 	auto nothingPosted = [&]() {
@@ -807,6 +829,88 @@ void test_upload_chunks_of_the_pool_alone()
 	}
 }
 
+// An upload pool with no slabs makes its chunks over blocks of the region, and the blocks go back
+// to it once the pool has gone and each chunk's buffer has been destroyed (RgfxUploads.h).
+void test_upload_chunks_give_their_blocks_back()
+{
+	Fixture fx;
+	struct Blocks {
+		uint64_t next = RGFX_ALLOCATIONS_OFFSET;
+		std::set<uint64_t> live;
+	} blocks;
+	std::vector<uint8_t> mem(RGFX_ALLOCATIONS_OFFSET + 0x80000, 0);
+	RgfxRegion region(mem.data(), mem.size());
+	region.setBlockSource(
+	    [](void *c, uint64_t size, uint64_t align, uint64_t *offset) {
+		    Blocks *b = static_cast<Blocks *>(c);
+		    *offset = (b->next + align - 1) & ~(align - 1);
+		    b->next = *offset + size;
+		    b->live.insert(*offset);
+		    return true;
+	    },
+	    [](void *c, uint64_t offset) { CHECK(static_cast<Blocks *>(c)->live.erase(offset) == 1); },
+	    &blocks);
+	for (const bool managed : {false, true}) {
+		@autoreleasepool {
+			RgfxUploadPool uploads(&region, &fx.ser, nil, nullptr, managed);
+			std::vector<RgfxUploadChunk> chunks(2);
+			CHECK(uploads.take(0x100, &chunks[0]) && uploads.take(0x20000, &chunks[1]));
+			CHECK(blocks.live.size() == 2);
+			uploads.giveBack(chunks);
+			CHECK(blocks.live.size() == 2); // the pool's still, for its queue's next buffer
+		}
+		CHECK(blocks.live.empty());
+	}
+	std::vector<uint8_t> drain;
+	RgfxMsgHeader h;
+	while (fx.ring.next(&h, &drain)) {
+	}
+}
+
+// A pool gives out the chunk it took back last, whose pages the CPU wrote most recently, of those
+// that hold the size asked; the others stay for later takes, none is lost or given twice, and none
+// is made while one that holds the size is free.
+void test_upload_chunks_are_reused_last_first()
+{
+	Fixture fx;
+	std::vector<uint8_t> mem(RGFX_ALLOCATIONS_OFFSET + 0x200000, 0);
+	RgfxRegion region(mem.data(), mem.size());
+	@autoreleasepool {
+		RgfxUploadPool uploads(&region, &fx.ser, nil);
+		const uint64_t small = 0x100, large = RgfxUploadArena::kUploadChunkSize * 2;
+		std::vector<RgfxUploadChunk> chunks(4);
+		CHECK(uploads.take(small, &chunks[0]) && uploads.take(large, &chunks[1]) &&
+		      uploads.take(small, &chunks[2]) && uploads.take(small, &chunks[3]));
+		CHECK(uploads.made() == 4);
+		std::vector<uint8_t *> at;
+		for (RgfxUploadChunk &c : chunks) {
+			at.push_back(c.bytes);
+			c.written = 0x40;
+		}
+		CHECK(std::set<uint8_t *>(at.begin(), at.end()).size() == 4);
+		uploads.giveBack(chunks);
+		CHECK(chunks.empty());
+		RgfxUploadChunk got[4];
+		// The large one from between the others, then the rest, last given back first.
+		CHECK(uploads.take(large, &got[0]) && got[0].bytes == at[1] && got[0].size >= large);
+		CHECK(uploads.take(small, &got[1]) && got[1].bytes == at[3]);
+		// One given back again is the next one out.
+		chunks.push_back(got[1]);
+		uploads.giveBack(chunks);
+		CHECK(uploads.take(small, &got[1]) && got[1].bytes == at[3]);
+		CHECK(uploads.take(small, &got[2]) && got[2].bytes == at[2]);
+		CHECK(uploads.take(small, &got[3]) && got[3].bytes == at[0]);
+		for (const RgfxUploadChunk &c : got)
+			CHECK(c.buffer != nil && c.written == 0);
+		CHECK(uploads.made() == 4);
+		CHECK(uploads.take(small, &got[0]) && uploads.made() == 5); // none was free
+	}
+	std::vector<uint8_t> drain;
+	RgfxMsgHeader h;
+	while (fx.ring.next(&h, &drain)) {
+	}
+}
+
 // A Managed device buffer over a Shared copy in a slab (MANAGED_BUFFER_SLABS) says in its create
 // which bytes of its CPU copy read zero (RgfxManagedBufferZero), so the host's GPU copy takes
 // them as zeros: one made with no bytes, from its first byte, over a slab whose memory held other
@@ -817,7 +921,7 @@ void test_managed_device_buffers_say_their_zero_bytes()
 	Fixture fx;
 	std::vector<uint8_t> mem(RGFX_ALLOCATIONS_OFFSET + 0x80000, 0xee);
 	RgfxRegion region(mem.data(), mem.size());
-	RgfxRegionSlabSource source(region, fx.ser, false, true);
+	RgfxRegionSlabSource source(region, fx.ser);
 	RgfxSlabs slabs(source);
 	auto make = [&](NSUInteger length, const void *bytes) {
 		return [RgfxBuffer bufferForDeviceWithLength:length
@@ -974,86 +1078,6 @@ void test_device_buffers_take_pages_of_slabs()
 	drainRing(fx.ring);
 }
 
-// Where the device took RGFX_FEATURE_MANAGED_AT_OFFSET, a Managed buffer's slab is a Shared heap
-// over its block, of the buffers' cache mode and hazard tracking, and each buffer a
-// BUFFER_MANAGED_AT_OFFSET at an address of its own, its CPU copy its pages of the heap: the host
-// imports no memory per buffer. Its ranges post as before; its free destroys it and gives its
-// address back, and the pages go back to the slab.
-void test_managed_buffers_place_their_cpu_copies_in_heaps()
-{
-	Fixture fx;
-	std::vector<uint8_t> mem(RGFX_ALLOCATIONS_OFFSET + 0x400000, 0xee);
-	RgfxRegion region(mem.data(), mem.size());
-	RgfxRegionSlabSource source(region, fx.ser, true);
-	RgfxSlabs slabs(source);
-	auto make = [&](NSUInteger length, MTLResourceOptions options) {
-		return [RgfxBuffer bufferForDeviceWithLength:length
-		                                     options:options
-		                                       bytes:nullptr
-		                                   maxLength:0
-		                                       slabs:&slabs
-		                                      device:nil
-		                                  serializer:&fx.ser];
-	};
-	uint64_t firstId = 0;
-	@autoreleasepool {
-		const MTLResourceOptions managed = MTLResourceStorageModeManaged;
-		RgfxBuffer *a = make(256, managed);
-		RgfxBuffer *b = make(0x1800, managed | MTLResourceCPUCacheModeWriteCombined);
-		RgfxBuffer *c = make(0x1000, managed);
-		CHECK(a != nil && b != nil && c != nil);
-		CHECK(a.storageMode == MTLStorageModeManaged && a.allocatedSize == 0x1000);
-		auto heap = expectMessage<RgfxHeapOverHostMemory>(fx.ring, RGFX_CMD_HEAP_OVER_HOST_MEMORY);
-		CHECK(heap.options == static_cast<uint32_t>(MTLResourceHazardTrackingModeTracked) &&
-		      heap.heap_type == 1);
-		auto ma = expectMessage<RgfxBufferManagedAtOffset>(fx.ring, RGFX_CMD_BUFFER_MANAGED_AT_OFFSET);
-		CHECK(ma.obj_id == a.rgfxObjId && ma.heap_obj_id == heap.obj_id && ma.offset == 0 &&
-		      ma.length == 256 && ma.options == static_cast<uint32_t>(managed));
-		CHECK(ma.gpu_address == a.gpuAddress && ma.gpu_address != 0);
-		CHECK(heap.region_offset + ma.offset ==
-		      static_cast<uint64_t>(static_cast<uint8_t *>([a contents]) - mem.data()));
-		// Another cache mode is another class, with a heap of its own.
-		auto wcHeap =
-		    expectMessage<RgfxHeapOverHostMemory>(fx.ring, RGFX_CMD_HEAP_OVER_HOST_MEMORY);
-		CHECK(wcHeap.options == static_cast<uint32_t>(MTLResourceCPUCacheModeWriteCombined |
-		                                              MTLResourceHazardTrackingModeTracked));
-		auto mb = expectMessage<RgfxBufferManagedAtOffset>(fx.ring, RGFX_CMD_BUFFER_MANAGED_AT_OFFSET);
-		CHECK(mb.heap_obj_id == wcHeap.obj_id && mb.offset == 0 && mb.length == 0x1800);
-		auto mc = expectMessage<RgfxBufferManagedAtOffset>(fx.ring, RGFX_CMD_BUFFER_MANAGED_AT_OFFSET);
-		CHECK(mc.heap_obj_id == heap.obj_id && mc.offset == 0x1000 && mc.length == 0x1000);
-		CHECK(c.gpuAddress != a.gpuAddress && c.gpuAddress != heap.gpu_address + 0x1000);
-		// A range the CPU wrote posts as for any Managed buffer.
-		static_cast<uint8_t *>([c contents])[8] = 0x5a;
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-		[c didModifyRange:NSMakeRange(8, 1)];
-#pragma clang diagnostic pop
-		auto range =
-		    expectMessage<RgfxBufferDidModifyRange>(fx.ring, RGFX_CMD_BUFFER_DID_MODIFY_RANGE);
-		CHECK(range.obj_id == c.rgfxObjId && range.location == 8 && range.length == 1);
-		firstId = a.rgfxObjId;
-		drainRing(fx.ring);
-	}
-	// All three went: their destroys, and their pages back in the slabs.
-	RgfxMsgHeader h = {};
-	std::vector<uint8_t> bytes;
-	bool destroyed = false;
-	while (fx.ring.next(&h, &bytes)) {
-		RgfxObjectDestroy d = {};
-		if (h.type == RGFX_CMD_OBJECT_DESTROY && bytes.size() == sizeof(d)) {
-			std::memcpy(&d, bytes.data(), sizeof(d));
-			destroyed = destroyed || d.obj_id == firstId;
-		}
-	}
-	CHECK(destroyed && slabs.stats().usedBytes == 0);
-	// Without the feature, a Managed buffer is a BUFFER_OVER_HOST_MEMORY over its range.
-	RgfxRegionSlabSource plain(region, fx.ser);
-	CHECK(!plain.heaped(MTLResourceStorageModeManaged) &&
-	      plain.heaped(MTLResourceStorageModeShared) &&
-	      source.heaped(MTLResourceStorageModeManaged) &&
-	      !source.heaped(MTLResourceStorageModePrivate));
-}
-
 // A heap the device makes is the host's, in Private storage, of any type. None of 0 bytes (plain
 // Metal's nil; its validation stops one) or past maxBufferLength, in any type. A refusal posts
 // nothing. A Shared one ends the process
@@ -1093,11 +1117,10 @@ void test_device_heaps_answer_as_metal()
 	drainRing(fx.ring);
 }
 
-// A make whose descriptor asks for protection options is noted, a diagnostic
-// (RgfxProtectionAsks.h): each ask counted by its kind of make, none where the descriptor asks for
-// none, and the make answering as it does without them: a heap made and created on the wire as one
-// without them, and a texture placed in an automatic heap nil, as without them.
-static void test_protection_asks_are_noted_and_change_nothing()
+// A make whose descriptor asks for protection options answers as it does without them: a heap made
+// and created on the wire as one without them, and a texture placed in an automatic heap nil, as
+// without them.
+static void test_protection_asks_change_nothing()
 {
 	Fixture fx;
 	const SEL set = NSSelectorFromString(@"setProtectionOptions:");
@@ -1106,9 +1129,6 @@ static void test_protection_asks_are_noted_and_change_nothing()
 		if ([d respondsToSelector:set])
 			((void (*)(id, SEL, uint64_t))objc_msgSend)(d, set, options);
 	};
-	const uint64_t textures = rgfxProtectionAsks(RgfxProtectionMake::texture);
-	const uint64_t heaps = rgfxProtectionAsks(RgfxProtectionMake::heap);
-	const uint64_t surfaces = rgfxProtectionAsks(RgfxProtectionMake::surfaceTexture);
 	@autoreleasepool {
 		MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
 		hd.size = 0x1000;
@@ -1127,7 +1147,6 @@ static void test_protection_asks_are_noted_and_change_nothing()
 		const RgfxHeapCreate plainCreate =
 		    expectMessage<RgfxHeapCreate>(fx.ring, RGFX_CMD_HEAP_CREATE);
 		CHECK(rgfxProtectionAskedOf(hd) == 0);
-		CHECK(rgfxProtectionAsks(RgfxProtectionMake::heap) == heaps);
 		protect(hd, 2);
 		CHECK(rgfxProtectionAskedOf(hd) == 2);
 		RgfxHeap *asked = make();
@@ -1137,11 +1156,6 @@ static void test_protection_asks_are_noted_and_change_nothing()
 		CHECK(askedCreate.size_bytes == plainCreate.size_bytes);
 		CHECK(askedCreate.options == plainCreate.options);
 		CHECK(askedCreate.heap_type == plainCreate.heap_type);
-		CHECK(rgfxProtectionAsks(RgfxProtectionMake::heap) == heaps + 1);
-		RgfxHeap *again = make();
-		CHECK(again != nil);
-		(void)expectMessage<RgfxHeapCreate>(fx.ring, RGFX_CMD_HEAP_CREATE);
-		CHECK(rgfxProtectionAsks(RgfxProtectionMake::heap) == heaps + 2);
 
 		MTLTextureDescriptor *td =
 		    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
@@ -1150,135 +1164,11 @@ static void test_protection_asks_are_noted_and_change_nothing()
 		                                                   mipmapped:NO];
 		td.storageMode = MTLStorageModePrivate;
 		CHECK([plain newTextureWithDescriptor:td offset:0] == nil);
-		CHECK(rgfxProtectionAsks(RgfxProtectionMake::texture) == textures);
 		protect(td, 0x10);
 		CHECK([plain newTextureWithDescriptor:td offset:0] == nil);
-		CHECK(rgfxProtectionAsks(RgfxProtectionMake::texture) == textures + 1);
-		CHECK(rgfxProtectionAsks(RgfxProtectionMake::heap) == heaps + 2);
-		CHECK(rgfxProtectionAsks(RgfxProtectionMake::surfaceTexture) == surfaces);
 		CHECK(ringEmpty(fx.ring));
 	}
 	drainRing(fx.ring);
-}
-
-static BOOL unverifiedYes(id, SEL)
-{
-	return YES;
-}
-
-static BOOL unverifiedNo(id, SEL)
-{
-	return NO;
-}
-
-static NSUInteger unverifiedSeven(id, SEL)
-{
-	return 7;
-}
-
-static BOOL unverifiedOfCount(id, SEL, NSUInteger)
-{
-	return YES;
-}
-
-// The %spi-unverified queries are noted, a diagnostic (RgfxUnverifiedQueries.h): over a base class
-// standing for the device's IOGPU base, each of the 21 the base answers with no argument and a
-// BOOL joins the class it is installed on, with the base's type encoding, answering the base's
-// answer and counted at each ask, a subclass's ask too; a query the base answers otherwise (a
-// count, an argument), one the class answers itself, one the base lacks and a name outside the 21
-// are left as they were, answering, responding and counting nothing as before; a second install
-// adds nothing.
-static void test_unverified_queries_are_noted_and_change_nothing()
-{
-	CHECK(kRgfxUnverifiedQueryCount == 21);
-	std::set<std::string> names(std::begin(kRgfxUnverifiedQueryNames),
-	                            std::end(kRgfxUnverifiedQueryNames));
-	CHECK(names.size() == kRgfxUnverifiedQueryCount);
-
-	const std::string boolType = std::string(@encode(BOOL)) + "@:";
-	const std::string countType = std::string(@encode(NSUInteger)) + "@:";
-	const std::string ofCountType = boolType + @encode(NSUInteger);
-	Class base = objc_allocateClassPair([NSObject class], "UnverifiedQueriesTestBase", 0);
-	CHECK(base != Nil);
-	if (base == Nil)
-		return;
-	const SEL quad = sel_registerName("supportsQuadReduction");
-	const SEL binary = sel_registerName("supportsBinaryLibraries");
-	const SEL bfloat = sel_registerName("supportsBfloat16Buffers");
-	const SEL indirect = sel_registerName("supportsIndirectTextures");
-	const SEL outOfBounds = sel_registerName("supportsTextureOutOfBoundsReads");
-	const SEL seams = sel_registerName("supportsForceSeamsOnCubemaps");
-	const SEL other = sel_registerName("supportsRaytracing");
-	class_addMethod(base, quad, (IMP)unverifiedYes, boolType.c_str());
-	class_addMethod(base, binary, (IMP)unverifiedNo, boolType.c_str());
-	class_addMethod(base, bfloat, (IMP)unverifiedYes, boolType.c_str());
-	class_addMethod(base, indirect, (IMP)unverifiedSeven, countType.c_str());
-	class_addMethod(base, outOfBounds, (IMP)unverifiedOfCount, ofCountType.c_str());
-	class_addMethod(base, other, (IMP)unverifiedYes, boolType.c_str());
-	objc_registerClassPair(base);
-	Class device = objc_allocateClassPair(base, "UnverifiedQueriesTestDevice", 0);
-	CHECK(device != Nil);
-	if (device == Nil)
-		return;
-	// The class's own answer, which stays.
-	class_addMethod(device, bfloat, (IMP)unverifiedNo, boolType.c_str());
-	objc_registerClassPair(device);
-	Class sub = objc_allocateClassPair(device, "UnverifiedQueriesTestSub", 0);
-	CHECK(sub != Nil);
-	if (sub == Nil)
-		return;
-	objc_registerClassPair(sub);
-
-	auto asks = [](SEL sel) { return rgfxUnverifiedQueryAsks(sel_getName(sel)); };
-	auto ownMethod = [](Class cls, SEL sel) {
-		unsigned n = 0;
-		Method *ms = class_copyMethodList(cls, &n);
-		bool found = false;
-		for (unsigned i = 0; i < n && !found; i++)
-			found = method_getName(ms[i]) == sel;
-		free(ms);
-		return found;
-	};
-	const uint64_t quadAsks = asks(quad);
-	const uint64_t binaryAsks = asks(binary);
-	const uint64_t bfloatAsks = asks(bfloat);
-	const uint64_t indirectAsks = asks(indirect);
-	const uint64_t outOfBoundsAsks = asks(outOfBounds);
-	CHECK(rgfxUnverifiedQueryAsks("supportsRaytracing") == 0);
-
-	CHECK(rgfxInstallUnverifiedQueries(device) == 2);
-	CHECK(rgfxInstallUnverifiedQueries(device) == 0);
-	CHECK(ownMethod(device, quad) && ownMethod(device, binary) && ownMethod(device, bfloat));
-	CHECK(!ownMethod(device, indirect) && !ownMethod(device, outOfBounds));
-	CHECK(!ownMethod(device, seams) && !ownMethod(device, other));
-	CHECK(strcmp(method_getTypeEncoding(class_getInstanceMethod(device, quad)),
-	             method_getTypeEncoding(class_getInstanceMethod(base, quad))) == 0);
-	CHECK(class_getMethodImplementation(device, bfloat) == (IMP)unverifiedNo);
-
-	@autoreleasepool {
-		id obj = [device new];
-		id subObj = [sub new];
-		auto answer = [](id o, SEL sel) { return ((BOOL(*)(id, SEL))objc_msgSend)(o, sel); };
-		CHECK([obj respondsToSelector:quad] && [obj respondsToSelector:binary]);
-		CHECK(![obj respondsToSelector:seams]);
-		CHECK(answer(obj, quad) == YES);
-		CHECK(asks(quad) == quadAsks + 1);
-		CHECK(answer(obj, quad) == YES);
-		CHECK(asks(quad) == quadAsks + 2);
-		CHECK(answer(subObj, quad) == YES);
-		CHECK(asks(quad) == quadAsks + 3);
-		CHECK(answer(obj, binary) == NO);
-		CHECK(asks(binary) == binaryAsks + 1);
-		CHECK(answer(obj, bfloat) == NO);
-		CHECK(asks(bfloat) == bfloatAsks);
-		CHECK(((NSUInteger(*)(id, SEL))objc_msgSend)(obj, indirect) == 7);
-		CHECK(asks(indirect) == indirectAsks);
-		CHECK(((BOOL(*)(id, SEL, NSUInteger))objc_msgSend)(obj, outOfBounds, 4) == YES);
-		CHECK(asks(outOfBounds) == outOfBoundsAsks);
-		CHECK(answer(obj, other) == YES);
-		CHECK(rgfxUnverifiedQueryAsks("supportsRaytracing") == 0);
-		CHECK(asks(quad) == quadAsks + 3);
-	}
 }
 
 // The device's newTextureWithDescriptor: makes no texture of more bytes than maxBufferLength,
@@ -1491,7 +1381,7 @@ void test_shared_event_routing()
 }
 
 
-// The kext's shared event ports, as the bundle sees them (RgfxSerializer::setEventSharer): each
+// The kext's naming of shared events, as the bundle sees it (RgfxSerializer::setEventSharer): each
 // export a port of a kernel object of its own (a semaphore's, which this task only sends to, as
 // it only sends to the kext's), and each import of a port another process gave answered `value`.
 struct FakeEventSharer {
@@ -1687,6 +1577,355 @@ void test_shared_event_ports_and_handles()
 	                                                            serializer:&fx.ser];
 	CHECK([refused eventPort] == MACH_PORT_NULL);
 	CHECK([refused newSharedEventHandle] == nil);
+	// A port refused once is asked again, and given once: the same name from then on.
+	const size_t before = sharer.exported.size();
+	sharer.refuse = false;
+	const mach_port_t given = [refused eventPort];
+	CHECK(given != MACH_PORT_NULL);
+	CHECK([refused newSharedEventHandle] != nil);
+	CHECK([refused eventPort] == given);
+	CHECK(sharer.exported.size() == before + 1);
+	refused = nil;
+	semaphore_destroy(mach_task_self(), given);
+}
+
+// A shared event's token's port, which the event's handle carries where the kext names events by
+// token (RgfxNewSharedEventToken), crosses a Mach message, as an XPC message carries it, and the
+// side it reaches finds the token by it. A connection's send right, which the kernel makes
+// immovable, ends its sender with EXC_GUARD (kGUARD_EXC_IMMOVABLE) at the same send: measured on a
+// macOS 26.7.2 guest with the kext's connections (oracle_events' spawn and xpc.service, and its
+// xpc in one process, whose message goes to a port its own task receives, as this one does).
+void test_shared_event_token_port_crosses_a_mach_message()
+{
+	IOSurfaceRef token = RgfxNewSharedEventToken();
+	CHECK(token != nullptr);
+	if (token == nullptr)
+		return;
+	const IOSurfaceID tokenId = IOSurfaceGetID(token);
+	mach_port_t port = IOSurfaceCreateMachPort(token);
+	CHECK(MACH_PORT_VALID(port));
+	// The port holds the token, as the event's does once the device made it.
+	CFRelease(token);
+	CHECK(sendRefs(port) == 1);
+	mach_port_t rx = MACH_PORT_NULL;
+	CHECK(mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &rx) == KERN_SUCCESS);
+	struct Message {
+		mach_msg_header_t header;
+		mach_msg_body_t body;
+		mach_msg_port_descriptor_t port;
+	};
+	struct Received {
+		Message m;
+		mach_msg_trailer_t trailer;
+	};
+	Message m = {};
+	m.header.msgh_bits = MACH_MSGH_BITS_SET(MACH_MSG_TYPE_MAKE_SEND, 0, 0, MACH_MSGH_BITS_COMPLEX);
+	m.header.msgh_size = sizeof m;
+	m.header.msgh_remote_port = rx;
+	m.body.msgh_descriptor_count = 1;
+	m.port.name = port;
+	m.port.disposition = MACH_MSG_TYPE_COPY_SEND;
+	m.port.type = MACH_MSG_PORT_DESCRIPTOR;
+	CHECK(mach_msg(&m.header, MACH_SEND_MSG | MACH_SEND_TIMEOUT, sizeof m, 0, MACH_PORT_NULL, 1000,
+	               MACH_PORT_NULL) == MACH_MSG_SUCCESS);
+	Received r = {};
+	CHECK(mach_msg(&r.m.header, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, sizeof r, rx, 1000,
+	               MACH_PORT_NULL) == MACH_MSG_SUCCESS);
+	// The same task: the same name, with the message's reference.
+	const mach_port_t received = r.m.port.name;
+	CHECK(received == port);
+	CHECK(sendRefs(port) == 2);
+	IOSurfaceRef found = IOSurfaceLookupFromMachPort(received);
+	CHECK(found != nullptr);
+	if (found != nullptr) {
+		CHECK(IOSurfaceGetID(found) == tokenId);
+		CFRelease(found);
+	}
+	mach_port_deallocate(mach_task_self(), received);
+	mach_port_deallocate(mach_task_self(), port);
+	mach_port_mod_refs(mach_task_self(), rx, MACH_PORT_RIGHT_RECEIVE, -1);
+}
+
+// A kext that names events by token, faked at its calls (RgfxEventTokenCalls): what each export
+// and import asked, and what it answers; the serializer's sharer over them, as RgfxMetalDevice's
+// link is (RgfxShareEventByToken, RgfxTakeEventByToken).
+struct FakeTokenKext {
+	struct Call {
+		uint64_t event;
+		uint64_t listen;
+		uint32_t surfaceId;
+	};
+	std::vector<Call> exported;
+	std::vector<Call> imported;
+	uint64_t listen = 77;
+	uint64_t value = 0;
+	uint64_t status = RGFX_STATUS_OK;
+	kern_return_t kr = KERN_SUCCESS;
+	int listenAsks = 0;
+
+	RgfxEventTokenCalls calls() { return {this, &exportToken, &importToken, &listenQueue}; }
+	static kern_return_t exportToken(void *context, uint64_t event, uint64_t listen,
+	                                 uint32_t surfaceId, uint64_t *status)
+	{
+		auto *self = static_cast<FakeTokenKext *>(context);
+		self->exported.push_back({event, listen, surfaceId});
+		*status = self->status;
+		return self->kr;
+	}
+	static kern_return_t importToken(void *context, uint64_t event, uint64_t listen,
+	                                 uint32_t surfaceId, uint64_t *status, uint64_t *value)
+	{
+		auto *self = static_cast<FakeTokenKext *>(context);
+		self->imported.push_back({event, listen, surfaceId});
+		*status = self->status;
+		*value = self->value;
+		return self->kr;
+	}
+	static uint64_t listenQueue(void *context)
+	{
+		auto *self = static_cast<FakeTokenKext *>(context);
+		self->listenAsks++;
+		return self->listen;
+	}
+	static uint32_t share(void *context, RgfxObjId event)
+	{
+		auto *self = static_cast<FakeTokenKext *>(context);
+		const RgfxEventTokenCalls c = self->calls();
+		return RgfxShareEventByToken(&c, event, self->listen);
+	}
+	static bool take(void *context, uint32_t port, RgfxObjId event, uint64_t *value)
+	{
+		auto *self = static_cast<FakeTokenKext *>(context);
+		const RgfxEventTokenCalls c = self->calls();
+		return RgfxTakeEventByToken(&c, port, event, value);
+	}
+};
+
+// The IOSurfaceID of the token behind `port`, 0 where the port is no IOSurface's.
+uint32_t tokenIdOfPort(mach_port_t port)
+{
+	IOSurfaceRef found = IOSurfaceLookupFromMachPort(port);
+	if (found == nullptr)
+		return 0;
+	const uint32_t id = IOSurfaceGetID(found);
+	CFRelease(found);
+	return id;
+}
+
+// Where the kext names events by token, each event holds its token until it goes: the export
+// names the event by a token of its own, whose port is the event's, and the token stays the
+// process's while the event lives, its handles' going aside; an event made of another process's
+// token's port holds the token found by it in the same way. The event's going lets go of its port
+// reference and of the token, so the kext, told as the token's last client goes, finds no port of
+// it left where nothing else holds one, and lets the name go then (a connection's port, the old
+// form, posted its unname at its last send right). The order, the port before the token, is
+// dealloc's; this process cannot see the kernel's references between the two.
+void test_shared_event_tokens_held_by_events()
+{
+	Fixture fx;
+	FakeTokenKext kext;
+	fx.ser.setEventSharer(&FakeTokenKext::share, &FakeTokenKext::take, &kext);
+	mach_port_t port = MACH_PORT_NULL;
+	RgfxObjId exported = 0;
+	@autoreleasepool {
+		RgfxSharedEvent *ev = [RgfxSharedEvent sharedEventWithInitialValue:3
+		                                                           device:nil
+		                                                       serializer:&fx.ser];
+		CHECK(ev != nil);
+		expectMessage<RgfxSharedEventCreate>(fx.ring, RGFX_CMD_SHARED_EVENT_CREATE);
+		exported = ev.rgfxObjId;
+		port = [ev eventPort];
+		CHECK(MACH_PORT_VALID(port));
+		CHECK([ev eventPort] == port);
+		const uint32_t tokenId = tokenIdOfPort(port);
+		CHECK(tokenId != 0);
+		CHECK(kext.exported.size() == 1 && kext.exported[0].event == exported &&
+		      kext.exported[0].listen == 77 && kext.exported[0].surfaceId == tokenId);
+		CHECK(RgfxHoldsSharedEventToken(port));
+		CHECK(sendRefs(port) == 1);
+		// A handle takes a port reference of its own and goes; the token stays the event's.
+		@autoreleasepool {
+			MTLSharedEventHandle *handle = [ev newSharedEventHandle];
+			CHECK(handle != nil && [handle eventPort] == port);
+			CHECK(sendRefs(port) == 2);
+			handle = nil;
+		}
+		CHECK(sendRefs(port) == 1 && RgfxHoldsSharedEventToken(port));
+		ev = nil;
+	}
+	// Its going: its port and its token both let go of, and its host event.
+	CHECK(sendRefs(port) == -1);
+	CHECK(!RgfxHoldsSharedEventToken(port));
+	auto gone = expectMessage<RgfxObjectDestroy>(fx.ring, RGFX_CMD_OBJECT_DESTROY);
+	CHECK(gone.obj_id == exported);
+
+	// Another process's token's port: the event made of it holds the token found by it.
+	IOSurfaceRef theirs = RgfxNewSharedEventToken();
+	CHECK(theirs != nullptr);
+	if (theirs == nullptr)
+		return;
+	const uint32_t theirId = IOSurfaceGetID(theirs);
+	const mach_port_t theirPort = IOSurfaceCreateMachPort(theirs);
+	CFRelease(theirs);
+	CHECK(sendRefs(theirPort) == 1);
+	kext.value = 12;
+	RgfxObjId imported = 0;
+	@autoreleasepool {
+		RgfxSharedEvent *ev = [RgfxSharedEvent sharedEventFromPort:theirPort
+		                                                    label:@"theirs"
+		                                                   device:nil
+		                                               serializer:&fx.ser];
+		CHECK(ev != nil && !ev.rgfxIsAlias);
+		imported = ev.rgfxObjId;
+		CHECK(ev.signaledValue == 12);
+		CHECK(kext.imported.size() == 1 && kext.imported[0].event == imported &&
+		      kext.imported[0].listen == 77 && kext.imported[0].surfaceId == theirId);
+		CHECK(kext.listenAsks == 1);
+		CHECK(RgfxHoldsSharedEventToken(theirPort));
+		CHECK(sendRefs(theirPort) == 2);
+		// Made again of the port it was made of: its alias, which takes nothing more.
+		RgfxSharedEvent *again = [RgfxSharedEvent sharedEventFromPort:theirPort
+		                                                       label:nil
+		                                                      device:nil
+		                                                  serializer:&fx.ser];
+		CHECK(again.rgfxIsAlias && again.rgfxObjId == imported);
+		CHECK(kext.imported.size() == 1);
+		again = nil;
+		CHECK(RgfxHoldsSharedEventToken(theirPort));
+		ev = nil;
+	}
+	CHECK(!RgfxHoldsSharedEventToken(theirPort));
+	CHECK(sendRefs(theirPort) == 1);
+	gone = expectMessage<RgfxObjectDestroy>(fx.ring, RGFX_CMD_OBJECT_DESTROY);
+	CHECK(gone.obj_id == imported);
+	mach_port_deallocate(mach_task_self(), theirPort);
+}
+
+// Another process signals its event while this one imports it: the host answers the import with the
+// value it had and posts each later signal for the id at once, before the event made of it can
+// listen. The event still reaches the highest value signalled. A signal of an id with no event,
+// and none being imported, is kept for no one.
+void test_shared_event_signalled_while_imported()
+{
+	Fixture fx;
+	RgfxReplyReader reader;
+	struct SignallingKext : FakeTokenKext {
+		RgfxReplyReader *reader = nullptr;
+		static bool take(void *context, uint32_t port, RgfxObjId event, uint64_t *value)
+		{
+			auto *self = static_cast<SignallingKext *>(static_cast<FakeTokenKext *>(context));
+			if (!FakeTokenKext::take(context, port, event, value))
+				return false;
+			for (uint64_t signal : {14, 15, 13})
+				self->reader->signalled(signalOf(event, signal));
+			return true;
+		}
+		static RgfxEventSignalled signalOf(uint64_t event, uint64_t value)
+		{
+			RgfxEventSignalled m = {};
+			m.header.type = RGFX_EVT_EVENT_SIGNALLED;
+			m.obj_id = event;
+			m.value = value;
+			return m;
+		}
+	} kext;
+	kext.reader = &reader;
+	kext.value = 12;
+	fx.ser.setEventSharer(&FakeTokenKext::share, &SignallingKext::take, static_cast<FakeTokenKext *>(&kext));
+	IOSurfaceRef theirs = RgfxNewSharedEventToken();
+	CHECK(theirs != nullptr);
+	const mach_port_t port = IOSurfaceCreateMachPort(theirs);
+	CFRelease(theirs);
+	RgfxObjId imported = 0;
+	@autoreleasepool {
+		RgfxSharedEvent *ev = [RgfxSharedEvent sharedEventFromPort:port
+		                                                    label:nil
+		                                                   device:nil
+		                                               serializer:&fx.ser
+		                                                   reader:&reader];
+		CHECK(ev != nil && ev.signaledValue == 15);
+		CHECK([ev waitUntilSignaledValue:15 timeoutMS:0]);
+		imported = ev.rgfxObjId;
+		reader.signalled(SignallingKext::signalOf(imported, 16));
+		CHECK(ev.signaledValue == 16);
+	}
+	reader.signalled(SignallingKext::signalOf(imported, 17));
+	uint64_t heard = 0;
+	reader.removeEventListener(
+	    reader.addEventListener(imported, [&heard](const RgfxEventSignalled &m) { heard = m.value; }));
+	CHECK(heard == 0);
+	(void)expectMessage<RgfxObjectDestroy>(fx.ring, RGFX_CMD_OBJECT_DESTROY);
+	mach_port_deallocate(mach_task_self(), port);
+}
+
+// The token calls' refusals and the ports that are no token's: with no token form (no calls, as
+// RgfxMetalDevice's link gives where the kext sets no SharedEventTokens) a token's port is taken by
+// nothing and nothing is asked; a port that is no IOSurface's (a semaphore's, this task's own
+// port, as oracle_events machport.task hands Metal) finds no token, asks no listen queue, so none
+// is made, and imports nothing; an import with no listen queue, or one the kext or the device
+// refused, makes nothing and holds nothing; an export the kext refused, or failed, gives no port,
+// so the event has none and no handle, and holds nothing.
+void test_shared_event_token_refusals()
+{
+	FakeTokenKext kext;
+	const RgfxEventTokenCalls calls = kext.calls();
+	IOSurfaceRef token = RgfxNewSharedEventToken();
+	CHECK(token != nullptr);
+	if (token == nullptr)
+		return;
+	const mach_port_t port = IOSurfaceCreateMachPort(token);
+	CFRelease(token);
+	uint64_t value = 99;
+
+	// No IOSurface's port: no token, no listen queue asked, nothing imported.
+	semaphore_t sem = MACH_PORT_NULL;
+	CHECK(semaphore_create(mach_task_self(), &sem, SYNC_POLICY_FIFO, 0) == KERN_SUCCESS);
+	for (mach_port_t other : {(mach_port_t)sem, mach_task_self()}) {
+		CHECK(!RgfxTakeEventByToken(&calls, other, 5, &value));
+		CHECK(!RgfxHoldsSharedEventToken(other));
+	}
+	CHECK(kext.imported.empty() && kext.listenAsks == 0);
+	semaphore_destroy(mach_task_self(), sem);
+
+	// No listen queue: nothing imported, nothing held.
+	kext.listen = 0;
+	CHECK(!RgfxTakeEventByToken(&calls, port, 5, &value));
+	CHECK(kext.listenAsks == 1 && kext.imported.empty() && !RgfxHoldsSharedEventToken(port));
+	kext.listen = 77;
+
+	// The device refused the import, or the call failed: nothing held.
+	kext.status = RGFX_STATUS_REFUSED;
+	CHECK(!RgfxTakeEventByToken(&calls, port, 6, &value));
+	CHECK(kext.imported.size() == 1 && kext.imported[0].event == 6 &&
+	      kext.imported[0].surfaceId == tokenIdOfPort(port));
+	CHECK(!RgfxHoldsSharedEventToken(port));
+	kext.status = RGFX_STATUS_OK;
+	kext.kr = kIOReturnNotPermitted;
+	CHECK(!RgfxTakeEventByToken(&calls, port, 7, &value));
+	CHECK(kext.imported.size() == 2 && !RgfxHoldsSharedEventToken(port));
+	CHECK(value == 99);
+	CHECK(sendRefs(port) == 1);
+	mach_port_deallocate(mach_task_self(), port);
+
+	// An export the kext refused or failed: no port, no handle, nothing held, and each ask asks the
+	// kext again.
+	Fixture fx;
+	fx.ser.setEventSharer(&FakeTokenKext::share, &FakeTokenKext::take, &kext);
+	for (int refused = 0; refused < 2; refused++) {
+		kext.kr = refused ? KERN_SUCCESS : kIOReturnNotPermitted;
+		kext.status = refused ? RGFX_STATUS_REFUSED : RGFX_STATUS_OK;
+		@autoreleasepool {
+			RgfxSharedEvent *ev = [RgfxSharedEvent sharedEventWithInitialValue:0
+			                                                           device:nil
+			                                                       serializer:&fx.ser];
+			CHECK(ev != nil);
+			const size_t before = kext.exported.size();
+			CHECK([ev eventPort] == MACH_PORT_NULL);
+			CHECK([ev newSharedEventHandle] == nil);
+			CHECK(kext.exported.size() == before + 2);
+			ev = nil;
+		}
+	}
 }
 
 
@@ -1740,6 +1979,14 @@ void test_texture_cpu_copies()
 	[tex replaceRegion:MTLRegionMake2D(3, 0, 2, 1) mipmapLevel:0 withBytes:in bytesPerRow:8];
 	[tex replaceRegion:MTLRegionMake2D(0, 0, 2, 1) mipmapLevel:0 withBytes:in bytesPerRow:4];
 	CHECK(memory[16] == 0xee && memory[16 + 12] == 0xee);
+	// One row at a stride of 0, as a 1D texture's copies give it, is copied whole; two are not.
+	[tex replaceRegion:MTLRegionMake2D(0, 0, 2, 2) mipmapLevel:0 withBytes:in bytesPerRow:0];
+	CHECK(memory[16] == 0xee);
+	[tex replaceRegion:MTLRegionMake2D(0, 0, 2, 1) mipmapLevel:0 withBytes:in bytesPerRow:0];
+	CHECK(std::memcmp(&memory[16], in, 8) == 0 && memory[16 + 8] == 0xee);
+	std::memset(out, 0, sizeof out);
+	[tex getBytes:out bytesPerRow:0 fromRegion:MTLRegionMake2D(0, 0, 2, 1) mipmapLevel:0];
+	CHECK(std::memcmp(out, in, 8) == 0 && out[8] == 0);
 
 	// A Private texture: refused, nothing posted. A Shared device texture with no device:
 	// no queue to blit on, nothing posted.
@@ -1913,14 +2160,9 @@ void test_tiled_texture_over_backing()
 	[levels getBytes:out bytesPerRow:12 fromRegion:MTLRegionMake2D(0, 0, 3, 2) mipmapLevel:0];
 	CHECK(std::memcmp(&out[0], &memory[tileOffset], 12) == 0);
 	CHECK(std::memcmp(&out[12], &memory[tileOffset + pitch], 12) == 0);
-	// Its didModifyData tells the host where the host carries the message
-	// (TEXTURE_DID_MODIFY_DATA), so the host's copy of the bytes takes them again at its next use,
-	// as Metal's does (dgpu-oracle.md, Q11); where the host does not carry it it posts nothing, and
-	// so does the didModifyData of the one of one level, which reads the Shared buffer's bytes in
-	// place.
-	[(id<RgfxMetalTextureInternals>)levels didModifyData];
-	CHECK(ringEmpty(fx.ring));
-	fx.ser.setCarriesTextureDidModifyData(true);
+	// Its didModifyData tells the host (TEXTURE_DID_MODIFY_DATA), so the host's copy of the bytes
+	// takes them again at its next use, as Metal's does (dgpu-oracle.md, Q11); the didModifyData of
+	// the one of one level, which reads the Shared buffer's bytes in place, posts nothing.
 	[(id<RgfxMetalTextureInternals>)levels didModifyData];
 	CHECK(expectMessage<RgfxTextureDidModifyData>(fx.ring, RGFX_CMD_TEXTURE_DID_MODIFY_DATA)
 	          .obj_id == [(RgfxTexture *)levels rgfxObjId]);
@@ -1935,9 +2177,6 @@ void test_tiled_texture_over_backing()
 	          .obj_id == [(RgfxTexture *)levels rgfxObjId]);
 	CHECK(ringEmpty(fx.ring));
 	[tex replaceRegion:MTLRegionMake2D(1, 1, 2, 1) mipmapLevel:0 withBytes:in bytesPerRow:8];
-	CHECK(ringEmpty(fx.ring));
-	fx.ser.setCarriesTextureDidModifyData(false);
-	[levels replaceRegion:MTLRegionMake2D(0, 0, 2, 1) mipmapLevel:0 withBytes:in bytesPerRow:8];
 	CHECK(ringEmpty(fx.ring));
 	desc.mipmapLevelCount = 1;
 	// So does a type other than 2D, which the AMD and the Intel GPU make and the host does not
@@ -2032,7 +2271,6 @@ void test_tiled_texture_over_backing()
 void test_texture_over_buffer_names_its_creator()
 {
 	Fixture fx;
-	fx.ser.setCarriesTextureDidModifyData(true);
 	fx.ser.setCarriesTextureCreator(true);
 	auto created = [&](uint32_t creator, uint16_t asked, uint16_t flags) {
 		auto m = expectMessage<RgfxCreatorTextureMessage>(fx.ring, RGFX_CMD_TEXTURE_FROM_BUFFER);
@@ -2121,12 +2359,6 @@ void test_texture_over_buffer_names_its_creator()
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 	desc.storageMode = MTLStorageModeManaged;
 #pragma clang diagnostic pop
-	// Where the host does not carry TEXTURE_DID_MODIFY_DATA, neither tells it.
-	fx.ser.setCarriesTextureDidModifyData(false);
-	[(id<RgfxMetalTextureInternals>)one didModifyData];
-	[one replaceRegion:MTLRegionMake2D(1, 1, 2, 1) mipmapLevel:0 withBytes:in bytesPerRow:8];
-	CHECK(ringEmpty(fx.ring));
-	fx.ser.setCarriesTextureDidModifyData(true);
 
 	// A mipmapped one tells the host as without the record, now with the cause.
 	desc.mipmapLevelCount = 2;
@@ -4743,7 +4975,7 @@ void test_shared_heaps_of_the_pool_on_an_apple_gpu()
 	std::vector<uint8_t> mem(RGFX_ALLOCATIONS_OFFSET + 0x20000, 0xee);
 	RgfxRegion region(mem.data(), mem.size());
 	TestPoolKext kext;
-	RgfxPoolSlabSource pool(region, ser, kext.calls(), 1ull << 30, false, true);
+	RgfxPoolSlabSource pool(region, ser, kext.calls(), 1ull << 30);
 	auto make = [&](uint64_t size, id device) {
 		MTLHeapDescriptor *d = [MTLHeapDescriptor new];
 		d.size = size;
@@ -5180,6 +5412,132 @@ void test_surface_textures_as_an_apple_gpu()
 	CHECK(!rgfxSurfaceMakesNoTextureOf(nil, apple));
 }
 
+// `word` where shaders read border texels, else 0: the word of a texture that reads the same
+// without it.
+uint64_t wordHere(uint64_t word)
+{
+	return rgfxShadersReadBorders() ? word : 0;
+}
+
+// The word of every pixel format's texture under three swizzles, of its texture buffers, and of a
+// two-plane format over every surface it is converted from, is the runtime's (texture_words.hpp),
+// or 0 where shaders read no border texels and the texture reads the same without it.
+void test_texture_words()
+{
+	for (const FormatWords &w : kFormatWords) {
+		RgfxTextureDescriptor d = {};
+		d.pixel_format = w.format;
+		d.texture_type = MTLTextureType2D;
+		const uint32_t swizzles[] = {0x05040302, 0x02030405, 0x03020001};
+		for (size_t i = 0; i < 3; i++)
+			CHECK(rgfxTextureWord(d, swizzles[i], true) == w.texture[i] &&
+			      rgfxTextureWord(d, swizzles[i], false) == (w.mapped ? w.texture[i] : 0));
+		d.texture_type = MTLTextureTypeTextureBuffer;
+		const uint32_t buffers[][2] = {{1, 1}, {2, 1}, {3, 1}, {4, 1}, {1, 2}, {1, 3}, {1, 0}};
+		for (size_t i = 0; i < 7; i++) {
+			d.width = buffers[i][0];
+			d.usage = buffers[i][1];
+			CHECK(rgfxTextureWord(d, 0x05040302, true) == w.buffer[i] &&
+			      rgfxTextureWord(d, 0x05040302, false) == (w.checked ? w.buffer[i] : 0));
+		}
+	}
+	for (const SurfaceWord &w : kSurfaceWords) {
+		RgfxTextureDescriptor d = {};
+		d.pixel_format = w.format;
+		d.texture_type = MTLTextureType2D;
+		RgfxSurfaceFacts facts = {};
+		facts.surface_pixel_format = w.osType;
+		facts.ycbcr_matrix = w.matrix;
+		CHECK((rgfxTextureWord(d, 0x05040302, false) | rgfxSurfaceWord(w.format, facts)) == w.word);
+		CHECK(rgfxSurfaceWord(70, facts) == 0);
+	}
+}
+
+// The two linear 10-bit planes keep their low six bits on CPU copies. A texture and
+// a view each give an argument buffer their own index and the format word the shader
+// needs; an RGBA8 one gives its index alone where shaders read no border texels
+// (rgfxShadersReadBorders). The host always receives only the index.
+void test_padded_plane_arguments()
+{
+	for (uint32_t format : {576, 578, 70}) {
+		Fixture fx;
+		@autoreleasepool {
+		const uint32_t bytes = format == 576 ? 2 : 4;
+		const uint64_t word = format == 576 ? 0x02401e04 : format == 578 ? 0x02421e24 : wordHere(0x00460d24);
+		const auto pf = static_cast<MTLPixelFormat>(format);
+		MTLTextureDescriptor *d =
+		    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf width:65 height:3 mipmapped:NO];
+		d.storageMode = MTLStorageModePrivate;
+		d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+		RgfxTexture *t = [RgfxTexture textureWithDescriptor:d
+		                                              heap:RGFX_OBJ_NONE
+		                                        heapOffset:0
+		                                            device:nil
+		                                        serializer:&fx.ser];
+		auto made = expectMessage<RgfxTextureCreate>(fx.ring, RGFX_CMD_TEXTURE_CREATE);
+		CHECK(t != nil && made.desc.pixel_format == format && made.resource_id != 0);
+		id<MTLTexture> view = [t newTextureViewWithPixelFormat:pf];
+		auto viewed = expectMessage<RgfxTextureView>(fx.ring, RGFX_CMD_TEXTURE_VIEW);
+		CHECK(view != nil && viewed.pixel_format == format && viewed.parent_obj_id == made.obj_id);
+		CHECK(viewed.resource_id != 0 && viewed.resource_id != made.resource_id);
+
+		ArgReply reply;
+		reply.layout(8, 8).member(0, RGFX_ARGUMENT_TEXTURE, 0, 8);
+		auto layout = reply.bytes();
+		RgfxArgumentEncoder *enc =
+		    [[RgfxArgumentEncoder alloc] initWithLayout:RgfxArgLayout::parse(layout.data(), layout.size())
+		                                         device:nil
+		                                     serializer:nullptr];
+		const auto shared = MTLResourceStorageModeShared;
+		RgfxBuffer *buf = [RgfxBuffer bufferWithLength:4096 options:shared device:nil serializer:&fx.ser];
+		CHECK(enc != nil && buf != nil);
+		drainRing(fx.ring);
+		[enc setArgumentBuffer:buf offset:0];
+		auto argument = [&](id<MTLTexture> image, uint64_t index) {
+			CHECK(index <= UINT32_MAX);
+			CHECK(((uint64_t (*)(id, SEL))objc_msgSend)(image, NSSelectorFromString(@"resourceIndex")) ==
+			      index);
+			CHECK(image.gpuResourceID._impl == ((word << 32) | index));
+			[enc setTexture:image atIndex:0];
+			uint64_t bits = 0;
+			std::memcpy(&bits, buf.contents, sizeof(bits));
+			CHECK(bits == image.gpuResourceID._impl && ringEmpty(fx.ring));
+		};
+		argument(t, made.resource_id);
+		argument(view, viewed.resource_id);
+		[enc setTexture:nil atIndex:0];
+		uint64_t empty = 1;
+		std::memcpy(&empty, buf.contents, sizeof(empty));
+		CHECK(empty == 0);
+		CHECK(t.allocatedSize == 65 * 3 * bytes && view.allocatedSize == t.allocatedSize);
+
+		// A Managed copy's pitch, and a subregion of two rows over a Shared buffer.
+		RgfxFormatBlock block = {};
+		CHECK(rgfxPixelFormatBlock(format, &block) && block.bytes == bytes &&
+		      block.width == 1 && block.height == 1 && block.linear);
+		RgfxManagedLayout managed;
+		CHECK(managed.init(made.desc, block) && managed.level(0).bytesPerRow == 128 * bytes);
+		d.storageMode = MTLStorageModeShared;
+		id<MTLTexture> rows = [buf newTextureWithDescriptor:d offset:0 bytesPerRow:512];
+		CHECK(rows != nil);
+		uint8_t in[32], out[32] = {};
+		for (size_t i = 0; i < sizeof in; ++i)
+			in[i] = static_cast<uint8_t>(i + 1);
+		std::memset(buf.contents, 0x55, buf.length);
+		MTLRegion region = MTLRegionMake2D(62, 1, 3, 2);
+		[rows replaceRegion:region mipmapLevel:0 withBytes:in bytesPerRow:16];
+		[rows getBytes:out bytesPerRow:16 fromRegion:region mipmapLevel:0];
+		for (size_t row : {0, 1}) {
+			auto *at = static_cast<uint8_t *>(buf.contents) + (1 + row) * 512 + 62 * bytes;
+			CHECK(at[-1] == 0x55 && at[3 * bytes] == 0x55);
+			CHECK(std::memcmp(at, in + 16 * row, 3 * bytes) == 0);
+			CHECK(std::memcmp(out + 16 * row, in + 16 * row, 3 * bytes) == 0);
+			CHECK(out[16 * row + 3 * bytes] == 0);
+		}
+		}
+	}
+}
+
 // A texture wrapper's create routes an RGFX_CMD_TEXTURE_CREATE onto the ring
 // (device-placed: a GPU address and a resource id are picked, heap_obj_id 0), and
 // its getters answer the mapped descriptor. The RgfxBuffer routing pattern, for
@@ -5225,7 +5583,7 @@ void test_texture_routing()
 	auto msg = expectMessage<RgfxTextureCreate>(fx.ring, RGFX_CMD_TEXTURE_CREATE);
 	CHECK(msg.header.seqno == 1);
 	CHECK(msg.obj_id == tex.rgfxObjId);
-	CHECK(msg.resource_id == [tex gpuResourceID]._impl);
+	CHECK([tex gpuResourceID]._impl == (wordHere(0x00500d24) << 32 | msg.resource_id));
 	CHECK(msg.gpu_address != 0 && msg.heap_obj_id == 0); // device-placed
 	CHECK(msg.desc.pixel_format == MTLPixelFormatBGRA8Unorm);
 	CHECK(msg.desc.texture_type == MTLTextureType2D);
@@ -5235,14 +5593,18 @@ void test_texture_routing()
 	}
 }
 
-// One chunk of texture resource ids (ids 1 + 4 * 64 to 64 + 4 * 64), as the kext would hand
-// it, and none after it.
-bool oneChunk(void *context, uint64_t *first_id, uint64_t *ids)
+// The first texture resource id fourChunks hands out, and how many it does.
+constexpr uint64_t kFirstChunkId = 1 + 16 * RGFX_RESOURCE_ID_SMALL_CHUNK;
+constexpr uint64_t kChunkIds = 4 * RGFX_RESOURCE_ID_SMALL_CHUNK;
+
+// Four chunks of texture resource ids in turn, as the kext would hand them, and none after them.
+bool fourChunks(void *context, uint64_t *first_id)
 {
 	int *calls = static_cast<int *>(context);
-	if ((*calls)++ != 0)
+	const int n = (*calls)++;
+	if (n >= 4)
 		return false;
-	*first_id = 1 + 4 * RGFX_RESOURCE_ID_CHUNK;
+	*first_id = kFirstChunkId + static_cast<uint64_t>(n) * RGFX_RESOURCE_ID_SMALL_CHUNK;
 	return true;
 }
 
@@ -5255,15 +5617,15 @@ void test_texture_resource_ids()
 	// Drained while fx lives: a texture's dealloc posts its destroy through fx.
 	@autoreleasepool {
 	int calls = 0;
-	fx.ids.setResourceIdSource(&oneChunk, &calls);
+	fx.ids.setResourceIdSource(&fourChunks, &calls);
 	MTLTextureDescriptor *desc =
 	    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
 	                                                       width:16
 	                                                      height:16
 	                                                   mipmapped:NO];
-	const uint64_t first = 1 + 4 * RGFX_RESOURCE_ID_CHUNK;
+	const uint64_t first = kFirstChunkId;
 	NSMutableArray<RgfxTexture *> *held = [NSMutableArray array];
-	for (uint64_t i = 0; i < RGFX_RESOURCE_ID_CHUNK; i++) {
+	for (uint64_t i = 0; i < kChunkIds; i++) {
 		// Each texture's autoreleased return drains here, so `held` alone keeps it.
 		@autoreleasepool {
 			RgfxTexture *tex = [RgfxTexture textureWithDescriptor:desc
@@ -5271,13 +5633,13 @@ void test_texture_resource_ids()
 			                                           heapOffset:0
 			                                               device:nil
 			                                           serializer:&fx.ser];
-			CHECK(tex != nil && [tex gpuResourceID]._impl == first + i);
+			CHECK(tex != nil && static_cast<uint32_t>([tex gpuResourceID]._impl) == first + i);
 			auto msg = expectMessage<RgfxTextureCreate>(fx.ring, RGFX_CMD_TEXTURE_CREATE);
 			CHECK(msg.resource_id == first + i);
 			[held addObject:tex];
 		}
 	}
-	CHECK(calls == 1);
+	CHECK(calls == 4);
 	RgfxTexture *none = [RgfxTexture textureWithDescriptor:desc
 	                                                  heap:RGFX_OBJ_NONE
 	                                            heapOffset:0
@@ -5301,7 +5663,7 @@ void test_texture_resource_ids()
 	                                             heapOffset:0
 	                                                 device:nil
 	                                             serializer:&fx.ser];
-	CHECK(again != nil && [again gpuResourceID]._impl == first + 10);
+	CHECK(again != nil && static_cast<uint32_t>([again gpuResourceID]._impl) == first + 10);
 	auto msg = expectMessage<RgfxTextureCreate>(fx.ring, RGFX_CMD_TEXTURE_CREATE);
 	CHECK(msg.resource_id == first + 10 && msg.obj_id == again.rgfxObjId);
 	}
@@ -6774,10 +7136,10 @@ void test_metallib_linkage()
 	CHECK(!rgfxReadMetallibLinkage(bytes.data(), 0x20, linkage));
 }
 
-// A dynamic library is made only where the host makes them, of the library a
-// DYNAMIC_LIBRARY_CREATE names, nil where the host refuses it; it answers its library's install
-// name and, as airData, its library's bytes, and writes them to a file URL in a directory that is
-// there, and nothing to any other URL, with Metal's "Invalid URL".
+// A dynamic library is made of the library a DYNAMIC_LIBRARY_CREATE names, nil where the host
+// refuses it; it answers its library's install name and, as airData, its library's bytes, and
+// writes them to a file URL in a directory that is there, and nothing to any other URL, with
+// Metal's "Invalid URL".
 void test_dynamic_library_routing()
 {
 	Answering &a = *new Answering();
@@ -6786,12 +7148,6 @@ void test_dynamic_library_routing()
 	CHECK(lib.type == MTLLibraryTypeDynamic);
 	CHECK([lib.installName isEqualToString:@"@executable_path/liba.metallib"]);
 	uint32_t status = 0;
-	const size_t before = a.messages.size();
-	CHECK([RgfxDynamicLibrary dynamicLibraryOfLibrary:lib device:nil serializer:&a.ser
-	                                           status:&status] == nil);
-	CHECK(status == kRgfxNoAnswer && a.messages.size() == before);
-
-	a.ser.setCarriesDynamicLibraries(true);
 	RgfxDynamicLibrary *dylib = [RgfxDynamicLibrary dynamicLibraryOfLibrary:lib
 	                                                                 device:nil
 	                                                             serializer:&a.ser
@@ -6924,7 +7280,6 @@ void test_dynamic_library_routing()
 void test_dynamic_library_spi()
 {
 	Answering &a = *new Answering();
-	a.ser.setCarriesDynamicLibraries(true);
 	const std::vector<uint8_t> bytes = linkedMetallib("@executable_path/liba.metallib", {});
 	uint32_t status = 0;
 	RgfxDynamicLibrary *made = [RgfxDynamicLibrary dynamicLibraryOfLibrary:linkedLibrary(a.ser, bytes)
@@ -6993,7 +7348,6 @@ void test_dynamic_library_spi()
 void test_compute_pipeline_libraries()
 {
 	Answering &a = *new Answering();
-	a.ser.setCarriesDynamicLibraries(true);
 	const std::vector<uint8_t> kernelBytes = {9, 9, 9};
 	uint32_t status = 0;
 	RgfxLibrary *kernelLib = [RgfxLibrary libraryWithData:kernelBytes.data()
@@ -7426,6 +7780,20 @@ void test_stitch_over_specialised_functions()
 	if (scaled == nil || bias == nil || add1 == nil)
 		return;
 	CHECK([scaled.name isEqualToString:@"scaled_k2"] && [add1.name isEqualToString:@"add1_named"]);
+	// The shadow of the one with a specialized name alone is asked for with no constant values set:
+	// macOS 11's setter ends the process on nil.
+	Method setValues = class_getInstanceMethod([MTLFunctionDescriptor class], @selector(setConstantValues:));
+	__block bool setNil = false;
+	const IMP genuine = method_getImplementation(setValues);
+	const IMP watching = imp_implementationWithBlock(^(id self, MTLFunctionConstantValues *values) {
+		setNil |= values == nil;
+		((void (*)(id, SEL, MTLFunctionConstantValues *))genuine)(self, @selector(setConstantValues:), values);
+	});
+	method_setImplementation(setValues, watching);
+	CHECK([(RgfxFunction *)add1 rgfxShadowOrMake] != nil);
+	method_setImplementation(setValues, genuine);
+	imp_removeBlock(watching);
+	CHECK(setValues != nullptr && !setNil);
 	for (id<MTLFunction> fn in @[ scaled, bias, add1 ]) {
 		id<MTLFunction> shadow = [(RgfxFunction *)fn rgfxShadowOrMake];
 		CHECK(shadow != nil && ![(id)shadow isKindOfClass:[RgfxFunction class]]);
@@ -7891,7 +8259,100 @@ void test_package_libraries_answer_metals_refusals()
 }
 @end
 
+// A stitched library's descriptor as macOS 12 to 14 have it, with neither options nor archives,
+// which came in macOS 15.
+@interface RgfxTestsStitchedDescriptor12 : NSObject <NSCopying>
+@property(nonatomic, copy) NSArray<MTLFunctionStitchingGraph *> *functionGraphs;
+@property(nonatomic, copy) NSArray<id<MTLFunction>> *functions;
+@end
+
+@implementation RgfxTestsStitchedDescriptor12
+- (id)copyWithZone:(NSZone *)zone
+{
+	RgfxTestsStitchedDescriptor12 *copy = [[RgfxTestsStitchedDescriptor12 allocWithZone:zone] init];
+	copy.functionGraphs = _functionGraphs;
+	copy.functions = _functions;
+	return copy;
+}
+@end
+
 namespace {
+
+// Before macOS 15 a stitched library's and a mesh pipeline's descriptor answer no binaryArchives
+// (nor the first any options): the stitch is made over the shadows all the same, and the mesh
+// pipeline misses in no archive.
+void test_descriptors_before_macos_15()
+{
+	Fixture fx(0x10000);
+	const char *path = getenv("RGFX_STITCHABLE");
+	CHECK(path != nullptr);
+	NSData *bytes = [NSData dataWithContentsOfFile:@(path)];
+	id<MTLDevice> metal = MTLCreateSystemDefaultDevice();
+	auto make = [&](const void *p, size_t n) {
+		uint32_t status = 0;
+		return [RgfxLibrary libraryWithData:p
+		                             length:n
+		                                key:nullptr
+		                             device:nil
+		                         serializer:&fx.ser
+		                             status:&status];
+	};
+	RgfxLibrary *lib = make(bytes.bytes, bytes.length);
+	[lib rgfxSetSource:dispatch_data_create(bytes.bytes, bytes.length, nil, ^{
+		     (void)bytes;
+	     })
+	       shadowMaker:^id<MTLLibrary>(dispatch_data_t d) {
+		       return [metal newLibraryWithData:d error:nil];
+	       }];
+	MTLFunctionStitchingInputNode *a = [[MTLFunctionStitchingInputNode alloc] initWithArgumentIndex:0];
+	MTLFunctionStitchingInputNode *b = [[MTLFunctionStitchingInputNode alloc] initWithArgumentIndex:1];
+	MTLFunctionStitchingFunctionNode *sum =
+	    [[MTLFunctionStitchingFunctionNode alloc] initWithName:@"stitch_add"
+	                                                 arguments:@[ a, b ]
+	                                       controlDependencies:@[]];
+	RgfxTestsStitchedDescriptor12 *d = [RgfxTestsStitchedDescriptor12 new];
+	d.functions = @[ [lib newFunctionWithName:@"stitch_add"] ];
+	d.functionGraphs = @[ [[MTLFunctionStitchingGraph alloc] initWithFunctionName:@"summed"
+	                                                                        nodes:@[]
+	                                                                   outputNode:sum
+	                                                                   attributes:@[]] ];
+	NSError *err = nil;
+	id<MTLLibrary> ours = nil;
+	bool raised = false;
+	@try {
+		ours = RgfxStitchOverShadows(
+		    (MTLStitchedLibraryDescriptor *)d, nil,
+		    ^id<MTLLibrary>(MTLStitchedLibraryDescriptor *shadowed, NSError **e) {
+			    MTLStitchedLibraryDescriptor *whole = [MTLStitchedLibraryDescriptor new];
+			    whole.functions = shadowed.functions;
+			    whole.functionGraphs = shadowed.functionGraphs;
+			    return [metal newLibraryWithStitchedDescriptor:whole error:e];
+		    },
+		    ^id<MTLLibrary>(dispatch_data_t data, NSError **e) {
+			    const void *p = nullptr;
+			    size_t n = 0;
+			    dispatch_data_t map = dispatch_data_create_map(data, &p, &n);
+			    (void)map;
+			    return make(p, n);
+		    },
+		    &err);
+	} @catch (NSException *) {
+		raised = true;
+	}
+	CHECK(!raised);
+	CHECK(err == nil && [[ours functionNames] isEqualToArray:@[ @"summed" ]]);
+	@try {
+		CHECK([RgfxBinaryArchive
+		          rgfxMissOfMeshRenderPipeline:(MTLMeshRenderPipelineDescriptor *)[NSObject new]] == nil);
+	} @catch (NSException *) {
+		raised = true;
+	}
+	CHECK(!raised);
+	std::vector<uint8_t> drain;
+	RgfxMsgHeader h;
+	while (fx.ring.next(&h, &drain)) {
+	}
+}
 
 // A library keeps each entry point's arguments as its AIR module declares them, read once from the
 // bytes it was made from (RgfxAirArguments.hpp, over the .metallib built from
@@ -8400,6 +8861,76 @@ void test_pipeline_reflection_from_air()
 			CHECK([ask(appleMore[6], @"name") isEqualToString:@"oneChar"] &&
 			      number(appleMore[6], @"bufferAlignment") == 4 && number(appleMore[7], @"bufferAlignment") == 4 &&
 			      number(appleMore[8], @"bufferAlignment") == 8);
+		// A buffer of void is of no type, 0 bytes aligned to 0, a constant one to the device's least,
+		// as the M3 Max answers (tools/pipeline_reflection_check Apple's c_void), and so is an
+		// argument buffer's member of one (c_ab_void).
+		NSArray *voids = ask(RgfxComputePipelineReflectionOf([appleLib newFunctionWithName:@"k_void"], nil, both),
+		                     @"bindings");
+		CHECK(shape(voids) == "raw:0 fixed:0 unread:0- out:0 ");
+		if (voids.count == 4) {
+			for (NSUInteger i = 0; i < 3; i++)
+				CHECK(number(voids[i], @"bufferDataType") == MTLDataTypeNone &&
+				      number(voids[i], @"bufferDataSize") == 0 &&
+				      number(voids[i], @"bufferAlignment") == (i == 1 ? 4u : 0u) &&
+				      number(ask(voids[i], @"bufferPointerType"), @"elementType") == MTLDataTypeNone);
+			CHECK(number(voids[3], @"bufferDataType") == MTLDataTypeFloat);
+		}
+		id voidMembers = [ask(RgfxComputePipelineReflectionOf([appleLib newFunctionWithName:@"k_ab_void"], nil, both),
+		                      @"bindings") firstObject];
+		NSArray *members = [ask(voidMembers, @"bufferStructType") members];
+		CHECK(members.count == 3 && number(voidMembers, @"bufferDataSize") == 24);
+		if (members.count == 3)
+			CHECK(number(members[0], @"dataType") == MTLDataTypePointer && [members[0] pointerType].alignment == 0 &&
+			      [members[1] pointerType].alignment == 4 && [members[1] pointerType].dataSize == 0);
+		// Its command buffer and pipeline states, each a plain binding of its own type
+		// (c_ab_render_commands, c_ab_compute_commands).
+		for (NSString *kernel in @[ @"k_ab_render_commands", @"k_ab_compute_commands" ]) {
+			id commands = [ask(RgfxComputePipelineReflectionOf([appleLib newFunctionWithName:kernel], nil, both),
+			                   @"bindings") firstObject];
+			NSArray *held = [ask(commands, @"bufferStructType") members];
+			CHECK(held.count == 3);
+			if (held.count != 3)
+				continue;
+			const bool render = [kernel isEqualToString:@"k_ab_render_commands"];
+			CHECK(number(held[0], @"dataType") == MTLDataTypeIndirectCommandBuffer &&
+			      number(held[1], @"dataType") == (render ? MTLDataTypeRenderPipeline : MTLDataTypeComputePipeline) &&
+			      number(held[2], @"dataType") == MTLDataTypePointer);
+			CHECK(number(ask(held[0], @"indirectArgumentType"), @"type") == 21 &&
+			      number(ask(held[1], @"indirectArgumentType"), @"type") == (render ? 19u : 20u) &&
+			      number(ask(held[1], @"indirectArgumentType"), @"index") == 1);
+		}
+		// An array of buffers, which only the system's own kernels declare (c_void_system): a binding
+		// for each of its buffers, at the indices from its first.
+		{
+			const uint8_t *slice = static_cast<const uint8_t *>(bytes.bytes), *bitcode = nullptr;
+			size_t sliceSize = bytes.length, bitcodeSize = 0;
+			rgfxMetallibAirSlice(slice, sliceSize);
+			RgfxAirEntries all, module;
+			CHECK(rgfxMetallibBitcode(slice, sliceSize, "k_void", &bitcode, &bitcodeSize) &&
+			      rgfxReadAirEntries(bitcode, bitcodeSize, all));
+			for (const RgfxAirEntry &e : all.entries)
+				if (e.name == "k_void")
+					module.entries = {e};
+			module.constants = all.constants;
+			module.code = all.code;
+			CHECK(module.entries.size() == 1 && module.entries[0].arguments.size() >= 4);
+			for (RgfxAirEntry &e : module.entries)
+				for (RgfxAirNode &n : e.arguments)
+					if (n.name == "unread") {
+						n.typeName = "array_ref<void>";
+						n.index = 4;
+						n.count = 2;
+					}
+			NSString *why = nil;
+			RgfxStageReflection stage;
+			CHECK(!module.entries.empty() && RgfxStageReflectionOfEntry(module, module.entries[0], nullptr, 0,
+			                                                            @"stageInBuffer", {}, stage, &why, true));
+			NSArray *each = ask(RgfxComputePipelineReflectionMake(stage, &why), @"bindings");
+			CHECK(shape(each) == "raw:0 fixed:0 unread.0:0- unread.1:0- out:0 ");
+			if (each.count == 5)
+				CHECK(number(each[2], @"index") == 4 && number(each[3], @"index") == 5 &&
+				      number(each[3], @"arrayLength") == 1 && number(each[3], @"bufferDataType") == MTLDataTypeNone);
+		}
 		// A kernel's explicit imageblock is a binding in its place, of binding type 17, kind 1, its
 		// data's size and its struct, at index 0 wherever it is (the M3 Max's answer,
 		// tools/pipeline_reflection_check Apple's c_imageblock_explicit and c_imageblock_late); a false
@@ -9401,6 +9932,19 @@ static int gKindGettersFailed11;
 }
 @end
 
+// A render pipeline's reflection that keeps no GL shader's return data.
+@interface RgfxTestsRenderReflectionNoReturnData : NSObject {
+	NSArray *_vertexBuiltInArguments;
+	NSUInteger _postVertexDumpStride;
+	NSArray *_vertexArguments;
+	NSArray *_fragmentArguments;
+	uint32_t _traceBufferIndex;
+}
+@end
+
+@implementation RgfxTestsRenderReflectionNoReturnData
+@end
+
 @interface RgfxTestsRenderReflection11 : NSObject {
 	uint64_t _flags;
 	NSArray *_vertexBuiltInArguments;
@@ -9501,7 +10045,7 @@ namespace {
 // stages' plugin return data are kept; and a mesh pipeline, which Metal before macOS 13 has not,
 // answers none. Over a library built for macOS 11 (tests/air_arguments_11.metal), whose AIR names
 // no buffer's address space, a kernel's device and constant buffers and its threadgroup memory are
-// each of its kind. Metal's own classes answer again after.
+// each of its kind, and an argument buffer's members are of theirs. Metal's own classes answer again after.
 void test_pipeline_reflection_before_macos13()
 {
 	Fixture fx(0x80000); // the libraries' bytes fit
@@ -9731,18 +10275,53 @@ void test_pipeline_reflection_before_macos13()
 			      number(arguments11[1], @"bufferAlignment") == 32 && number(arguments11[2], @"index") == 0 &&
 			      number(arguments11[2], @"threadgroupMemoryDataSize") == 4 &&
 			      number(arguments11[0], @"access") == MTLArgumentAccessReadWrite);
+		// A built-in of a kind not measured is left out of the built-ins, and of nothing else.
+		id width11 = RgfxComputePipelineReflectionOf([lib11 newFunctionWithName:@"k_width_11"], nil, both);
+		CHECK(shape(ask(width11, @"arguments")) == "out:0 scale:0 ");
+		NSArray *widthBuiltIns = ask(width11, @"builtInArguments");
+		CHECK(widthBuiltIns.count == 1 && [ask(widthBuiltIns[0], @"name") isEqualToString:@"gid"]);
 		id v11 = RgfxRenderPipelineReflectionOf([lib11 newFunctionWithName:@"v_11"], nil,
 		                                        [lib11 newFunctionWithName:@"f_11"], both);
 		CHECK(shape(ask(v11, @"vertexArguments")) == "mvp:0 " && shape(ask(v11, @"fragmentArguments")) == "color:2 smp:3 tint:0 " &&
 		      classes(ask(v11, @"fragmentArguments")) == "TAB");
+		// Of argument buffers, whose members' nodes name none either.
+		id args11 = RgfxComputePipelineReflectionOf([lib11 newFunctionWithName:@"args_11"], nil, both);
+		CHECK(shape(ask(args11, @"arguments")) == "a:0 plain:0 " && classes(ask(args11, @"arguments")) == "BB");
+		id stages11 = RgfxRenderPipelineReflectionOf([lib11 newFunctionWithName:@"args_v_11"], nil,
+		                                             [lib11 newFunctionWithName:@"args_f_11"], both);
+		CHECK(shape(ask(stages11, @"vertexArguments")) == "a:0 " &&
+		      shape(ask(stages11, @"fragmentArguments")) == "a:0 ");
 
 		// No getter that fails on the release was asked.
 		CHECK(gKindGettersFailed11 == 0);
+
+		// A class that keeps no return data makes the GL variant's reflection without it.
+		standIns[@"MTLRenderPipelineReflectionInternal"] = [RgfxTestsRenderReflectionNoReturnData class];
+		RgfxPipelineReflectionUseClassesForTests(standIns);
+		id without = RgfxRenderPipelineReflectionMake(&v, &f, nullptr, nullptr, &why);
+		CHECK([without class] == [RgfxTestsRenderReflectionNoReturnData class]);
 	}
 	RgfxPipelineReflectionUseClassesForTests(nil);
 	id own = RgfxComputePipelineReflectionOf(fn(@"k_basic"), nil, both);
 	CHECK([NSStringFromClass([own class]) isEqualToString:@"MTLComputePipelineReflectionInternal"] &&
 	      [ask(own, @"bindings") count] == 9);
+	// The argument buffer's members built for macOS 11, in this Mac's classes: a constant buffer's
+	// alignment is 32, a device buffer's its pointee's, in the argument buffer, in a struct of
+	// members and in an argument buffer it points to.
+	id<MTLBufferBinding> a11 = (id<MTLBufferBinding>)[ask(
+	    RgfxComputePipelineReflectionOf([lib11 newFunctionWithName:@"args_11"], nil, both), @"bindings") firstObject];
+	auto alignment = [](MTLStructType *st, NSString *name) { return [st memberByName:name].pointerType.alignment; };
+	MTLStructType *args = a11.bufferStructType;
+	MTLStructType *inner = [args memberByName:@"inner"].pointerType.elementStructType;
+	MTLStructType *leaf = [inner memberByName:@"leaf"].pointerType.elementStructType;
+	MTLStructType *subs = [args memberByName:@"subs"].arrayType.elementStructType;
+	CHECK(args.members.count == 16 && alignment(args, @"out") == 4 && alignment(args, @"in") == 32 &&
+	      alignment(args, @"read") == 4 && alignment(args, @"last") == 1);
+	CHECK(alignment(inner, @"innerIn") == 32 && alignment(leaf, @"leafOut") == 4 && alignment(leaf, @"leafIn") == 32);
+	CHECK(alignment(subs, @"subOut") == 4 && alignment(subs, @"subIn") == 32 &&
+	      [args memberByName:@"outs"].arrayType.elementPointerType.alignment == 4);
+	CHECK(alignment([args memberByName:@"readsDevice"].pointerType.elementStructType, @"same") == 4 &&
+	      alignment([args memberByName:@"readsConstant"].pointerType.elementStructType, @"same") == 32);
 }
 
 // A visible function answers its reflection from its signature in its AIR module
@@ -10242,6 +10821,22 @@ void test_constants_carried_where_air_constants_do_not_read()
 	}
 }
 
+// The linked functions of a pipeline are read on macOS 11, whose MTLLinkedFunctions has no
+// privateFunctions: they have none, and nothing raises.
+void test_linked_functions_of_macos_11()
+{
+	MTLLinkedFunctions *linked = (MTLLinkedFunctions *)[RgfxLinkedFunctions11 new];
+	RgfxLinkedFunctionList list;
+	bool raised = false;
+	@try {
+		CHECK(RgfxCollectLinkedFunctions(linked, list) == nil && list.refs.empty());
+		CHECK(RgfxUnspecialisedLinkedError(linked, nil) == nil);
+	} @catch (NSException *) {
+		raised = true;
+	}
+	CHECK(!raised);
+}
+
 // A library made from bytes answers nil for its bitcode, as Metal's, and is written by its shadow
 // as the bytes it was made from, with Foundation's error for a URL it cannot write; one made from
 // a URL is refused with Metal's error, and one with no shadow is refused, logged. (Metal's answers
@@ -10582,6 +11177,50 @@ void test_overlapping_arguments_refused_as_metal()
 		CHECK(make(ours, name, true, true, 0, 0, &e) == nil && [e.localizedDescription isEqual:line]);
 	}
 	CHECK(refused > 0);
+}
+
+// An argument buffer's depth/stencil state (tools/oracle/oracle_bundle_ds.metal, whose language is
+// the first to have one) is reflected as a plain binding of its own type, 36, and a member of its
+// data type, as the M3 Max answers (pipeline_reflection_check's c_ab_depth, macOS 27.0.1). Before,
+// the kernel's pipeline had no reflection.
+void test_depth_stencil_member_reflected()
+{
+	auto ask = [](id object, NSString *member) -> id {
+		return ((id (*)(id, SEL))objc_msgSend)(object, NSSelectorFromString(member));
+	};
+	auto number = [](id object, NSString *member) {
+		return ((NSUInteger(*)(id, SEL))objc_msgSend)(object, NSSelectorFromString(member));
+	};
+	Fixture fx(0x20000); // the library's bytes fit
+	const char *path = getenv("RGFX_ORACLE_BUNDLE_DS");
+	CHECK(path != nullptr);
+	if (path == nullptr)
+		return;
+	NSData *bytes = [NSData dataWithContentsOfFile:@(path)];
+	CHECK(bytes.length > 0);
+	uint32_t status = 0;
+	RgfxLibrary *lib = [RgfxLibrary libraryWithData:bytes.bytes
+	                                         length:bytes.length
+	                                            key:nullptr
+	                                         device:nil
+	                                     serializer:&fx.ser
+	                                         status:&status];
+	CHECK(lib != nil);
+	[lib rgfxSetSource:dispatch_data_create(bytes.bytes, bytes.length, nil, ^{
+		     (void)bytes;
+	     })
+	       shadowMaker:^id<MTLLibrary>(dispatch_data_t) {
+		       return nil;
+	       }];
+	id reflection = RgfxComputePipelineReflectionOf([lib newFunctionWithName:@"div_ds"], nil,
+	                                                MTLPipelineOptionBindingInfo | MTLPipelineOptionBufferTypeInfo);
+	NSArray *held = [ask([ask(reflection, @"bindings") firstObject], @"bufferStructType") members];
+	CHECK(held.count == 2);
+	if (held.count != 2)
+		return;
+	CHECK(number(held[0], @"dataType") == MTLDataTypeDepthStencilState && number(held[1], @"dataType") == MTLDataTypePointer);
+	id state = ask(held[0], @"indirectArgumentType");
+	CHECK(number(state, @"type") == 36 && number(state, @"index") == 0);
 }
 
 // What making a function of tests/undecided_locations.metal answers, for each of the oracle probe's
@@ -11495,6 +12134,27 @@ void test_core_image_extern_functions()
 	}
 }
 
+// A .metallib whose function list holds a name that is no UTF-8 lists the others.
+void test_function_names_leave_out_no_utf8()
+{
+	Fixture fx;
+	const std::vector<uint8_t> bytes = metallibOf({ { "first", 2, {} }, { "\xff\xfe", 2, {} }, { "last", 2, {} } });
+	uint32_t status = 0;
+	RgfxLibrary *lib = [RgfxLibrary libraryWithData:bytes.data()
+	                                         length:bytes.size()
+	                                            key:nullptr
+	                                         device:nil
+	                                     serializer:&fx.ser
+	                                         status:&status];
+	CHECK(lib != nil);
+	NSArray *names = nil;
+	@try {
+		names = lib.functionNames;
+	} @catch (NSException *) {
+	}
+	CHECK([names isEqualToArray:(@[ @"first", @"last" ])]);
+}
+
 // A pipeline links a function of another library made with constant values under a specialized
 // name, as RenderBox's custom effects link theirs to the `custom_fn` their fragment calls (Metal
 // refuses one linked under its own name, "unresolved visible function reference: custom_fn";
@@ -11687,6 +12347,82 @@ void test_async_creates_keep_what_they_use()
 	CHECK(alive);
 	CHECK(handed.code == MTLLibraryErrorCompileFailure);
 	CHECK(weak == nil);
+}
+
+// A kext that answers one await, as the test says: the pipeline it was asked for, and the wake of
+// the thread that waits.
+struct OneAwait {
+	uint64_t asked = 0;
+	dispatch_semaphore_t answer = dispatch_semaphore_create(0);
+	std::atomic<bool> open{false};
+	RgfxPipelineAwaits awaits;
+
+	OneAwait() : awaits(RgfxAwaitRoute{&post, &wait, &take, this}) {}
+
+	static RgfxAwaitPost post(void *context, uint64_t obj_id, uint64_t *out_seqno)
+	{
+		OneAwait *k = static_cast<OneAwait *>(context);
+		k->asked = obj_id;
+		*out_seqno = 41;
+		k->open = true;
+		return RgfxAwaitPost::kPosted;
+	}
+	static RgfxAwaitWait wait(void *context)
+	{
+		dispatch_semaphore_wait(static_cast<OneAwait *>(context)->answer, DISPATCH_TIME_FOREVER);
+		return RgfxAwaitWait::kAnswered;
+	}
+	static void take(void *context)
+	{
+		OneAwait *k = static_cast<OneAwait *>(context);
+		if (k->open.exchange(false))
+			k->awaits.answered(41);
+	}
+};
+
+// An asynchronous pipeline create's handler is called once the device has compiled the pipeline
+// (RgfxOnceCompiled): not before the answer, then where Metal calls it, with the device that owns
+// the awaits alive until it has run. Where no pipeline was made, or the kext takes no await, it is
+// called at once, on the create's own thread, as the create's answer is all there is.
+void test_a_pipeline_s_handler_waits_for_its_compile()
+{
+	dispatch_time_t (^after)(int64_t) = ^(int64_t ms) {
+		return dispatch_time(DISPATCH_TIME_NOW, ms * static_cast<int64_t>(NSEC_PER_MSEC));
+	};
+	OneAwait kext;
+	__block NSString *queue = nil;
+	__block BOOL alive = NO;
+	__weak NSObject *weak = nil;
+	@autoreleasepool {
+		NSObject *device = [NSObject new];
+		weak = device;
+		RgfxOnceCompiled(&kext.awaits, device, 0x100000007, ^{
+			queue = @(dispatch_queue_get_label(DISPATCH_CURRENT_QUEUE_LABEL));
+			alive = weak != nil;
+		});
+	}
+	CHECK(kext.asked == 0x100000007);
+	CHECK(!RgfxWaitForCreations(after(50)));
+	CHECK(queue == nil && weak != nil);
+	dispatch_semaphore_signal(kext.answer);
+	CHECK(RgfxWaitForCreations(after(10000)));
+	CHECK([queue isEqualToString:@"com.apple.root.default-qos"]);
+	CHECK(alive);
+	// The thread that waited lets go of the device as it ends.
+	for (int i = 0; i < 10000 && weak != nil; i++)
+		usleep(1000);
+	CHECK(weak == nil && kext.awaits.pending() == 0);
+
+	__block int called = 0;
+	kext.asked = 0;
+	RgfxOnceCompiled(&kext.awaits, nil, 0, ^{
+		called++;
+	});
+	CHECK(called == 1 && kext.asked == 0);
+	RgfxOnceCompiled(nullptr, nil, 0x100000007, ^{
+		called++;
+	});
+	CHECK(called == 2);
 }
 
 // pipeline-unspecialised-KIND: a pipeline of a function made by name that declares a required
@@ -12130,12 +12866,11 @@ void test_command_graph()
 	CHECK(qc.obj_id == 1);
 	CHECK(qc.submit_data_size == submit.dataSize);
 
-	// A command buffer: the next objId after the queue's eight barrier fences (10), bound to
-	// the queue, not yet enqueued.
+	// A command buffer: the next objId, bound to the queue, not yet enqueued.
 	id<MTLCommandBuffer> cb = [queue commandBuffer];
 	CHECK(cb != nil);
 	CHECK([cb conformsToProtocol:@protocol(MTLCommandBuffer)]);
-	CHECK(((RgfxResource *)cb).rgfxObjId == 10);
+	CHECK(((RgfxResource *)cb).rgfxObjId == 2);
 	CHECK(cb.commandQueue == queue);
 	CHECK(cb.retainedReferences == YES);
 	CHECK(cb.status == MTLCommandBufferStatusNotEnqueued);
@@ -12214,7 +12949,7 @@ void test_command_graph()
 	RgfxCommandBuffer cbh = {};
 	std::memcpy(&cbh, bytes.data(), sizeof(cbh));
 	CHECK(cbh.queue_obj_id == 1);
-	CHECK(cbh.cb_obj_id == 10);
+	CHECK(cbh.cb_obj_id == 2);
 	CHECK(cbh.op_bytes == bytes.size() - RGFX_COMMAND_BUFFER_OPS_OFFSET);
 
 	// The exact op sequence the three encoders produced.
@@ -12231,7 +12966,6 @@ void test_command_graph()
 		RGFX_OP_RENDER_USE_RESOURCES,
 		RGFX_OP_RENDER_DRAW_PRIMITIVES,
 		RGFX_OP_RENDER_DRAW_INDEXED_PRIMITIVES_INSTANCES,
-		RGFX_OP_RENDER_UPDATE_FENCE, // the queue barrier fence (QUEUE BARRIERS)
 		RGFX_OP_ENCODER_END,
 		RGFX_OP_ENCODER_BEGIN_COMPUTE,
 		RGFX_OP_COMPUTE_SET_COMPUTE_PIPELINE_STATE,
@@ -12240,7 +12974,6 @@ void test_command_graph()
 		RGFX_OP_COMPUTE_DISPATCH_THREADGROUPS,
 		RGFX_OP_COMPUTE_MEMORY_BARRIER_SCOPE,
 		RGFX_OP_COMPUTE_UPDATE_FENCE,
-		RGFX_OP_COMPUTE_UPDATE_FENCE, // the queue barrier fence
 		RGFX_OP_ENCODER_END,
 		RGFX_OP_ENCODER_BEGIN_BLIT,
 		RGFX_OP_BLIT_COPY_BUFFER_TO_BUFFER,
@@ -12248,7 +12981,6 @@ void test_command_graph()
 		RGFX_OP_BLIT_GENERATE_MIPMAPS,
 		RGFX_OP_BLIT_SYNCHRONIZE_TEXTURE,
 		RGFX_OP_BLIT_WAIT_FOR_FENCE,
-		RGFX_OP_BLIT_UPDATE_FENCE, // the queue barrier fence
 		RGFX_OP_ENCODER_END,
 	};
 	const size_t want_n = sizeof(want) / sizeof(want[0]);
@@ -12304,21 +13036,21 @@ void test_command_graph()
 			std::memcpy(&a, &col.clear_color_bits[3], 8);
 			CHECK(a == 1.0);
 		} else if (tag == RGFX_OP_RENDER_SET_VERTEX_BUFFER) {
-			RgfxOpSetVertexBuffer b;
+			RgfxOpSetBuffer b;
 			std::memcpy(&b, body, sizeof(b));
 			CHECK(b.buffer_obj_id == 10 && b.offset == 16 && b.index == 0);
 		} else if (tag == RGFX_OP_RENDER_SET_VERTEX_BUFFERS) {
-			CHECK(len == 8 + sizeof(RgfxOpSetVertexBuffers) + 2 * sizeof(RgfxBufferBinding));
-			RgfxOpSetVertexBuffers head;
+			CHECK(len == 8 + sizeof(RgfxOpBindRange) + 2 * sizeof(RgfxBufferBinding));
+			RgfxOpBindRange head;
 			std::memcpy(&head, body, sizeof(head));
-			CHECK(head.range_location == 0 && head.range_length == 2);
+			CHECK(head.location == 0 && head.length == 2);
 			RgfxBufferBinding e0, e1;
 			std::memcpy(&e0, body + sizeof(head), sizeof(e0));
 			std::memcpy(&e1, body + sizeof(head) + sizeof(e0), sizeof(e1));
 			CHECK(e0.buffer_obj_id == 10 && e0.offset == 0);
 			CHECK(e1.buffer_obj_id == 11 && e1.offset == 256);
 		} else if (tag == RGFX_OP_RENDER_SET_FRAGMENT_TEXTURE) {
-			RgfxOpSetFragmentTexture b;
+			RgfxOpSetTexture b;
 			std::memcpy(&b, body, sizeof(b));
 			CHECK(b.texture_obj_id == 42 && b.index == 3);
 		} else if (tag == RGFX_OP_RENDER_USE_RESOURCES) {
@@ -12338,14 +13070,14 @@ void test_command_graph()
 			std::memcpy(&b, body, sizeof(b));
 			CHECK(b.index_count == 6 && b.index_buffer_obj_id == 12 && b.instance_count == 2);
 		} else if (tag == RGFX_OP_COMPUTE_SET_BUFFERS) {
-			RgfxComputeOpSetBuffers head;
+			RgfxOpBindRange head;
 			std::memcpy(&head, body, sizeof(head));
 			CHECK(head.location == 0 && head.length == 1);
-			RgfxComputeBufferBinding e;
+			RgfxBufferBinding e;
 			std::memcpy(&e, body + sizeof(head), sizeof(e));
 			CHECK(e.buffer_obj_id == 21 && e.offset == 64);
 		} else if (tag == RGFX_OP_COMPUTE_SET_TEXTURE) {
-			RgfxComputeOpSetTexture b;
+			RgfxOpSetTexture b;
 			std::memcpy(&b, body, sizeof(b));
 			CHECK(b.texture_obj_id == 22 && b.index == 1);
 		} else if (tag == RGFX_OP_COMPUTE_DISPATCH_THREADGROUPS) {
@@ -12354,10 +13086,9 @@ void test_command_graph()
 			CHECK(b.threadgroups_width == 16 && b.threadgroups_height == 8);
 			CHECK(b.threads_width == 32);
 		} else if (tag == RGFX_OP_COMPUTE_UPDATE_FENCE) {
-			// The app's fence, then the queue's barrier fence at the encoder's end.
-			RgfxComputeOpUpdateFence b;
+			RgfxOpFence b;
 			std::memcpy(&b, body, sizeof(b));
-			CHECK(b.fence_obj_id == 30 || (i + 1 < want_n && want[i + 1] == RGFX_OP_ENCODER_END));
+			CHECK(b.fence_obj_id == 30);
 		} else if (tag == RGFX_OP_BLIT_COPY_BUFFER_TO_BUFFER) {
 			RgfxBlitOpCopyBufferToBuffer b;
 			std::memcpy(&b, body, sizeof(b));
@@ -12372,7 +13103,7 @@ void test_command_graph()
 			std::memcpy(&b, body, sizeof(b));
 			CHECK(b.texture_obj_id == 51 && b.slice == 0 && b.level == 1);
 		} else if (tag == RGFX_OP_BLIT_WAIT_FOR_FENCE) {
-			RgfxBlitOpWaitForFence b;
+			RgfxOpFence b;
 			std::memcpy(&b, body, sizeof(b));
 			CHECK(b.fence_obj_id == 60);
 		}
@@ -12440,7 +13171,6 @@ void test_parallel_render_encoder()
 	const uint16_t want[] = {
 		RGFX_OP_ENCODER_BEGIN_RENDER,     RGFX_OP_RENDER_SET_RENDER_PIPELINE_STATE,
 		RGFX_OP_RENDER_DRAW_PRIMITIVES,   RGFX_OP_RENDER_DRAW_PRIMITIVES,
-		RGFX_OP_RENDER_UPDATE_FENCE, // the pass's queue barrier fence (QUEUE BARRIERS)
 		RGFX_OP_ENCODER_END,
 	};
 	const size_t want_n = sizeof(want) / sizeof(want[0]);
@@ -12521,7 +13251,7 @@ void test_parallel_sub_encoders_run_in_creation_order()
 		size_t body_len = 0;
 		CHECK(walk.next(&tag, &len, &body, &body_len));
 		if (tag == RGFX_OP_RENDER_SET_SCISSOR_RECT) {
-			RgfxOpSetScissorRect r = {};
+			RgfxOpScissorRect r = {};
 			std::memcpy(&r, body, sizeof(r));
 			scissored = r.width == 1 && r.height == 1;
 		}
@@ -12845,6 +13575,51 @@ void test_reply_reader_completion()
 	id<MTLCommandBuffer> unknown = failWith(RGFX_CB_INTERNAL, 0);
 	CHECK(unknown.error.code == 0 && unknown.error.userInfo.count == 0);
 
+	// Where its descriptor asks for them, a failed buffer's error names its encoders in the order
+	// they were made, by the label each had last and its signposts: one alone is affected, and
+	// which of several failed is not known. A buffer that did not ask names none (above).
+	auto encodersOf = [&](NSArray<NSString *> *labels) -> NSArray<id<MTLCommandBufferEncoderInfo>> * {
+		MTLCommandBufferDescriptor *asks = [[MTLCommandBufferDescriptor alloc] init];
+		asks.errorOptions = MTLCommandBufferErrorOptionEncoderExecutionStatus;
+		id<MTLCommandBuffer> b = [queue commandBufferWithDescriptor:asks];
+		uint64_t objId = ((RgfxResource *)b).rgfxObjId;
+		for (NSString *label in labels) {
+			id<MTLCommandEncoder> e = labels.firstObject == label ? (id<MTLCommandEncoder>)[b computeCommandEncoder]
+			                                                      : (id<MTLCommandEncoder>)[b blitCommandEncoder];
+			e.label = @"replaced";
+			[e insertDebugSignpost:label];
+			e.label = label;
+			[e endEncoding];
+		}
+		[b commit];
+		RgfxMsgHeader hdr = {};
+		std::vector<uint8_t> bytes;
+		CHECK(submit.next(&hdr, &bytes));
+		RgfxCbComplete msg = {};
+		msg.header.type = RGFX_EVT_CB_COMPLETE;
+		msg.header.size = sizeof(msg);
+		msg.header.seqno = hdr.seqno;
+		msg.cb_obj_id = objId;
+		msg.status = RGFX_CB_TIMEOUT;
+		msg.error_code = MTLCommandBufferErrorTimeout;
+		CHECK(completion.postFromHost(&msg, sizeof(msg)));
+		[b waitUntilCompleted];
+		CHECK(b.error.code == MTLCommandBufferErrorTimeout && b.error.userInfo[NSLocalizedDescriptionKey] != nil);
+		return b.error.userInfo[MTLCommandBufferEncoderInfoErrorKey];
+	};
+	NSArray<id<MTLCommandBufferEncoderInfo>> *alone = encodersOf(@[ @"skin" ]);
+	CHECK(alone.count == 1 && [alone[0].label isEqualToString:@"skin"] &&
+	      [alone[0].debugSignposts isEqualToArray:@[ @"skin" ]] &&
+	      alone[0].errorState == MTLCommandEncoderErrorStateAffected);
+	NSArray<id<MTLCommandBufferEncoderInfo>> *several = encodersOf(@[ @"skin", @"copy" ]);
+	CHECK(several.count == 2 && [several[0].label isEqualToString:@"skin"] &&
+	      [several[1].label isEqualToString:@"copy"] &&
+	      several[0].errorState == MTLCommandEncoderErrorStateUnknown &&
+	      several[1].errorState == MTLCommandEncoderErrorStateUnknown);
+	NSArray *none = encodersOf(@[]);
+	CHECK(none != nil && none.count == 0);
+	CHECK(cb2.error.userInfo[MTLCommandBufferEncoderInfoErrorKey] == nil);
+
 	// A descriptor's error options are kept for the buffer to answer, and no buffer has logs.
 	MTLCommandBufferDescriptor *desc = [[MTLCommandBufferDescriptor alloc] init];
 	desc.errorOptions = MTLCommandBufferErrorOptionEncoderExecutionStatus;
@@ -12948,7 +13723,7 @@ void test_reply_reader_reflection()
 // registered at, as Metal's do (measured on the M3 Max). The host posts it on the queue's
 // completion ring, whose reader hands it to the device's, where the event listens. A lower
 // value leaves the value; a block registered at a value reached fires at once, on its queue.
-void test_reply_reader_event()
+void test_reply_reader_event(Class listenerClass)
 {
 	// The readers are declared before the inner pool so they outlive the autoreleased
 	// event, whose dealloc deregisters its listener from the device's reader (as the
@@ -12974,7 +13749,11 @@ void test_reply_reader_event()
 	dispatch_queue_t lq = dispatch_queue_create("rgfx.test.listener", DISPATCH_QUEUE_SERIAL);
 	static char onListener;
 	dispatch_queue_set_specific(lq, &onListener, &onListener, nullptr);
-	MTLSharedEventListener *listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:lq];
+	// IOSurface clients register their own listener on the event returned by Metal.
+	if (listenerClass != [MTLSharedEventListener class])
+		CHECK([(id<RgfxMetalSharedEventInternals>)ev IOSurfaceSharedEvent] == ev);
+	id listener = [[listenerClass alloc] initWithDispatchQueue:lq];
+	CHECK(listener != nil);
 	dispatch_semaphore_t fired = dispatch_semaphore_create(0);
 	__block uint64_t notified = 0;
 	__block bool onItsQueue = false;
@@ -13028,19 +13807,39 @@ void test_reply_reader_event()
 	CHECK(notified == 10);
 	CHECK(onItsQueue);
 
-	// A CPU set reaches a listener too.
-	[ev notifyListener:listener
-	           atValue:60
-	             block:^(id<MTLSharedEvent> e, uint64_t v) {
-		             (void)e;
-		             notified = v;
-		             dispatch_semaphore_signal(fired);
-	             }];
+	dispatch_sync(lq, ^{
+	});
+
+	// A CPU set reaches the listener after the caller lets go of both it and its
+	// queue (measured on an M4 Pro with both kinds of listener). Use a fresh queue
+	// so the previous asynchronous deliveries cannot be what keeps it alive.
+	onItsQueue = false;
+	static char onPending;
+	__weak dispatch_queue_t pending = nil;
+	@autoreleasepool {
+		dispatch_queue_t fresh = dispatch_queue_create("rgfx.test.pending", DISPATCH_QUEUE_SERIAL);
+		dispatch_queue_set_specific(fresh, &onPending, &onPending, nullptr);
+		pending = fresh;
+		id other = [[listenerClass alloc] initWithDispatchQueue:fresh];
+		CHECK(other != nil);
+		[ev notifyListener:other
+		           atValue:60
+		             block:^(id<MTLSharedEvent> e, uint64_t v) {
+			             (void)e;
+			             notified = v;
+			             onItsQueue = dispatch_get_specific(&onPending) == &onPending;
+			             dispatch_semaphore_signal(fired);
+		             }];
+	}
+	// Take a reference for the drain only after the caller has dropped its own.
+	dispatch_queue_t drain = pending;
+	CHECK(drain != nil);
 	ev.signaledValue = 61;
 	CHECK(dispatch_semaphore_wait(fired, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0);
 	CHECK(notified == 60);
+	CHECK(onItsQueue);
 	(void)expectMessage<RgfxSharedEventSetValue>(fx.ring, RGFX_CMD_SHARED_EVENT_SET_VALUE);
-	dispatch_sync(lq, ^{
+	dispatch_sync(drain, ^{
 	});
 	} // @autoreleasepool: ev drains here, while the readers still live
 }
@@ -13266,7 +14065,10 @@ struct QueueFixture {
 	{
 		RgfxMsgHeader h = {};
 		std::vector<uint8_t> bytes;
-		CHECK(submit.next(&h, &bytes));
+		// Past the asks of the threads that waited for a buffer's scheduling.
+		do {
+			CHECK(submit.next(&h, &bytes));
+		} while (h.type == RGFX_CMD_SCHEDULED_ASK);
 		CHECK(h.type == RGFX_CMD_COMMAND_BUFFER);
 		return h.seqno;
 	}
@@ -13319,8 +14121,6 @@ void test_command_buffer_event_ops()
 			const uint8_t *body = nullptr;
 			size_t bodyLen = 0;
 			CHECK(walk.next(&tag, &len, &body, &bodyLen));
-			if (opGroup(tag) != RGFX_OP_GROUP_FRAMING)
-				continue; // the queue's barrier fence
 			CHECK(i < sizeof(want) / sizeof(want[0]));
 			CHECK(tag == want[i].tag);
 			if (tag == RGFX_OP_SIGNAL_EVENT || tag == RGFX_OP_WAIT_EVENT) {
@@ -13438,7 +14238,7 @@ void test_gl_renderer_spi()
 	QueueFixture f;
 	@autoreleasepool {
 		int calls = 0;
-		f.ids.setResourceIdSource(&oneChunk, &calls);
+		f.ids.setResourceIdSource(&fourChunks, &calls);
 		MTLTextureDescriptor *td =
 		    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
 		                                                       width:16
@@ -13492,16 +14292,6 @@ void test_gl_renderer_spi()
 			drainRing(f.control);
 			return postedOps(f.submit);
 		};
-		// Each pass's encoder takes the queue's next barrier fence, which its ENCODER_BEGIN_RENDER
-		// and its fence ops name; every other op's bytes, and the ops' tags and sizes, are
-		// compared whole.
-		auto shape = [](std::vector<std::pair<uint16_t, std::vector<uint8_t>>> ops) {
-			for (auto &op : ops)
-				if (op.first == RGFX_OP_ENCODER_BEGIN_RENDER || op.first == RGFX_OP_RENDER_UPDATE_FENCE ||
-				    op.first == RGFX_OP_RENDER_WAIT_FOR_FENCE)
-					op.second.assign(op.second.size(), 0);
-			return ops;
-		};
 		// Where two differ, the first op that does is printed.
 		auto same = [](const std::vector<std::pair<uint16_t, std::vector<uint8_t>>> &a,
 		               const std::vector<std::pair<uint16_t, std::vector<uint8_t>>> &b) {
@@ -13513,10 +14303,10 @@ void test_gl_renderer_spi()
 				}
 			return a == b;
 		};
-		const auto plainOps = shape(pass(false, false));
+		const auto plainOps = pass(false, false);
 		CHECK(!plainOps.empty());
-		CHECK(same(shape(pass(true, false)), plainOps));
-		CHECK(same(shape(pass(false, true)), plainOps));
+		CHECK(same(pass(true, false), plainOps));
+		CHECK(same(pass(false, true), plainOps));
 		// A depth/stencil state answers YES to the renderer's four queries, a state that tests
 		// and writes nothing among them.
 		MTLDepthStencilDescriptor *none = [MTLDepthStencilDescriptor new];
@@ -13593,6 +14383,195 @@ void test_gl_renderer_spi()
 	}
 }
 
+// A queue's command buffer is built in the buffer its last posted one was (RgfxMessageStores), which
+// is the queue's from the commit that posts it until the next command buffer takes it.
+void test_command_buffers_share_their_queues_stores()
+{
+	QueueFixture f;
+	const std::shared_ptr<RgfxMessageStores> stores = [f.queue rgfxMessageStores];
+	CHECK(stores != nullptr);
+	size_t size = 0;
+	CHECK(stores->take(1, &size) == nullptr);
+	@autoreleasepool {
+		// The first posted has the queue ask room for its size, which the second's buffer has.
+		for (int i = 0; i < 2; i++) {
+			id<MTLCommandBuffer> cb = [f.queue commandBuffer];
+			[[cb blitCommandEncoder] endEncoding];
+			[cb commit];
+			(void)postedOps(f.submit);
+		}
+		uint8_t *built = stores->take(1, &size);
+		CHECK(built != nullptr);
+		size_t spare = 0;
+		while (uint8_t *first = stores->take(1, &spare))
+			free(first);
+		stores->giveBack(built, size);
+		id<MTLCommandBuffer> next = [f.queue commandBuffer];
+		size_t other = 0;
+		CHECK(stores->take(1, &other) == nullptr); // the next one's now
+		[[next blitCommandEncoder] endEncoding];
+		[next commit];
+		(void)postedOps(f.submit);
+		uint8_t *again = stores->take(1, &other);
+		CHECK(again == built && other == size);
+		stores->giveBack(again, other);
+	}
+	drainRing(f.control);
+}
+
+// A render pass's record carries its descriptor whole: the attachments set, the gaps between them
+// as absent ones, the resolve targets, the depth and the stencil attachment and the target's size;
+// and making its encoder, a render or a parallel one, asks each attachment for its texture and its
+// resolve target once.
+void test_render_pass_record_and_its_reads()
+{
+	QueueFixture f;
+	@autoreleasepool {
+		MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+		MTLRenderPassColorAttachmentDescriptor *second = rp.colorAttachments[1];
+		second.texture = handle(42);
+		second.resolveTexture = handle(43);
+		second.clearColor = MTLClearColorMake(0.25, 0.5, 0.75, 1.0);
+		second.loadAction = MTLLoadActionClear;
+		second.storeAction = MTLStoreActionStoreAndMultisampleResolve;
+		second.level = 1;
+		second.slice = 2;
+		second.resolveLevel = 3;
+		second.resolveSlice = 4;
+		MTLRenderPassColorAttachmentDescriptor *fourth = rp.colorAttachments[3];
+		fourth.texture = handle(44);
+		fourth.loadAction = MTLLoadActionLoad;
+		fourth.storeAction = MTLStoreActionStore;
+		fourth.depthPlane = 5;
+		rp.colorAttachments[6].resolveTexture = handle(45); // of no attachment: not carried
+		rp.depthAttachment.texture = handle(46);
+		rp.depthAttachment.resolveTexture = handle(47);
+		rp.depthAttachment.clearDepth = 0.5;
+		rp.depthAttachment.loadAction = MTLLoadActionClear;
+		rp.depthAttachment.storeAction = MTLStoreActionMultisampleResolve;
+		rp.depthAttachment.depthResolveFilter = MTLMultisampleDepthResolveFilterMax;
+		rp.depthAttachment.resolveLevel = 6;
+		rp.stencilAttachment.texture = handle(48);
+		rp.stencilAttachment.clearStencil = 0x7f;
+		rp.stencilAttachment.loadAction = MTLLoadActionClear;
+		rp.stencilAttachment.storeAction = MTLStoreActionStore;
+		rp.stencilAttachment.slice = 7;
+		rp.renderTargetWidth = 640;
+		rp.renderTargetHeight = 480;
+		rp.renderTargetArrayLength = 2;
+		rp.defaultRasterSampleCount = 4;
+
+		// The record, field by field; an absent attachment's other fields are its descriptor's.
+		auto bits = [](double v) {
+			uint64_t b = 0;
+			std::memcpy(&b, &v, sizeof(b));
+			return b;
+		};
+		RgfxRenderPassDesc pass = {};
+		pass.color_count = 4;
+		pass.flags = RGFX_PASS_FLAG_RT_SIZE | RGFX_PASS_FLAG_RT_ARRAY_LENGTH |
+		             RGFX_PASS_FLAG_DEFAULT_RASTER_SAMPLE_COUNT;
+		pass.render_target_array_length = 2;
+		pass.render_target_width = 640;
+		pass.render_target_height = 480;
+		pass.default_raster_sample_count = 4;
+		pass.depth.texture_obj_id = 46;
+		pass.depth.resolve_texture_obj_id = 47;
+		pass.depth.clear_depth_bits = bits(0.5);
+		pass.depth.load_action = MTLLoadActionClear;
+		pass.depth.store_action = MTLStoreActionMultisampleResolve;
+		pass.depth.resolve_level = 6;
+		pass.depth.depth_resolve_filter = MTLMultisampleDepthResolveFilterMax;
+		pass.stencil.texture_obj_id = 48;
+		pass.stencil.load_action = MTLLoadActionClear;
+		pass.stencil.store_action = MTLStoreActionStore;
+		pass.stencil.slice = 7;
+		pass.stencil.clear_stencil = 0x7f;
+		RgfxRenderPassColorAttachment colors[4] = {};
+		for (NSUInteger i = 0; i < 4; i++) {
+			MTLRenderPassColorAttachmentDescriptor *a = rp.colorAttachments[i];
+			colors[i].clear_color_bits[0] = bits(a.clearColor.red);
+			colors[i].clear_color_bits[1] = bits(a.clearColor.green);
+			colors[i].clear_color_bits[2] = bits(a.clearColor.blue);
+			colors[i].clear_color_bits[3] = bits(a.clearColor.alpha);
+			colors[i].load_action = static_cast<uint32_t>(a.loadAction);
+			colors[i].store_action = static_cast<uint32_t>(a.storeAction);
+		}
+		colors[1].texture_obj_id = 42;
+		colors[1].resolve_texture_obj_id = 43;
+		colors[1].level = 1;
+		colors[1].slice = 2;
+		colors[1].resolve_level = 3;
+		colors[1].resolve_slice = 4;
+		colors[3].texture_obj_id = 44;
+		colors[3].depth_plane = 5;
+		std::vector<uint8_t> want(sizeof(pass) + sizeof(colors));
+		std::memcpy(want.data(), &pass, sizeof(pass));
+		std::memcpy(want.data() + RGFX_RENDER_PASS_COLOR_OFFSET, colors, sizeof(colors));
+
+		// Each attachment's reads of a getter, counted while an encoder is made. A class that takes
+		// the getter from another's is watched once.
+		using Reads = std::map<const void *, int>;
+		auto readsOf = [&](SEL getter, void (^make)()) {
+			__block Reads counts;
+			std::map<Method, std::pair<IMP, IMP>> watched;
+			for (id a in @[ rp.colorAttachments[0], rp.depthAttachment, rp.stencilAttachment ]) {
+				Method m = class_getInstanceMethod(object_getClass(a), getter);
+				CHECK(m != nullptr);
+				if (m == nullptr || watched.count(m) != 0)
+					continue;
+				const IMP genuine = method_getImplementation(m);
+				const IMP counting = imp_implementationWithBlock(^id(id self) {
+					counts[(__bridge const void *)self]++;
+					return ((id(*)(id, SEL))genuine)(self, getter);
+				});
+				watched[m] = {genuine, counting};
+				method_setImplementation(m, counting);
+			}
+			make();
+			for (const auto &w : watched) {
+				method_setImplementation(w.first, w.second.first);
+				imp_removeBlock(w.second.second);
+			}
+			return counts;
+		};
+		Reads once;
+		for (NSUInteger i = 0; i < 8; i++)
+			once[(__bridge const void *)rp.colorAttachments[i]] = 1;
+		once[(__bridge const void *)rp.depthAttachment] = 1;
+		once[(__bridge const void *)rp.stencilAttachment] = 1;
+		CHECK(once.size() == 10);
+
+		std::vector<std::pair<Reads, Reads>> compared; // each encoder's, and what they are to be
+		for (const bool parallel : {false, true}) {
+			for (const SEL getter : {@selector(texture), @selector(resolveTexture)}) {
+				// A parallel encoder copies the descriptor for its sub-encoders, whose own reads,
+				// where Metal's copy makes any, are not the record's.
+				Reads expected = once;
+				if (parallel)
+					for (const auto &r : readsOf(getter, ^{ (void)[rp copy]; }))
+						expected[r.first] += r.second;
+				id<MTLCommandBuffer> cb = [f.queue commandBuffer];
+				__block id<MTLCommandEncoder> e = nil;
+				const Reads reads = readsOf(getter, ^{
+					e = parallel ? (id<MTLCommandEncoder>)[cb parallelRenderCommandEncoderWithDescriptor:rp]
+					             : (id<MTLCommandEncoder>)[cb renderCommandEncoderWithDescriptor:rp];
+				});
+				CHECK(e != nil);
+				compared.push_back({reads, expected});
+				[e endEncoding];
+				[cb commit];
+				drainRing(f.control);
+				const auto ops = postedOps(f.submit);
+				CHECK(!ops.empty() && ops[0].first == RGFX_OP_ENCODER_BEGIN_RENDER);
+				CHECK(!ops.empty() && ops[0].second == want);
+			}
+		}
+		for (const auto &c : compared)
+			CHECK(c.first == c.second);
+	}
+}
+
 // A render encoder sends the object and mesh stages' commands and the mesh draws where the host
 // makes mesh pipelines, and drops them elsewhere (an encoder of no device, a unit test's, makes
 // none until told).
@@ -13659,7 +14638,7 @@ void test_parallel_sub_encoders_start_from_defaults()
 	QueueFixture f;
 	@autoreleasepool {
 		int calls = 0;
-		f.ids.setResourceIdSource(&oneChunk, &calls);
+		f.ids.setResourceIdSource(&fourChunks, &calls);
 		MTLTextureDescriptor *td =
 		    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
 		                                                       width:64
@@ -13719,16 +14698,16 @@ void test_parallel_sub_encoders_start_from_defaults()
 		RgfxOpSetCullMode cull = {};
 		RgfxOpSetFrontFacingWinding winding = {};
 		RgfxOpSetTriangleFillMode fill = {};
-		RgfxOpSetDepthClipModeSpi clip = {};
+		RgfxOpSetMode clip = {};
 		RgfxOpSetDepthBias bias = {};
 		RgfxOpSetBlendColorRed blend = {};
 		RgfxOpSetStencilFrontReferenceValue stencil = {};
-		RgfxOpSetViewport viewport = {};
+		RgfxOpViewport viewport = {};
 		const double w = 32, h = 16, one = 1;
 		std::memcpy(&viewport.width_bits, &w, 8);
 		std::memcpy(&viewport.height_bits, &h, 8);
 		std::memcpy(&viewport.zfar_bits, &one, 8);
-		RgfxOpSetScissorRect scissor = {};
+		RgfxOpScissorRect scissor = {};
 		scissor.width = 32;
 		scissor.height = 16;
 		RgfxOpSetDepthStencilState depthStencil = {};
@@ -13738,7 +14717,7 @@ void test_parallel_sub_encoders_start_from_defaults()
 		std::memcpy(&scale, &fone, 4);
 		RgfxOpSetPrimitiveRestartEnabled restart = {};
 		restart.index = 0xffffffffu; // kRgfxRestartAtAllOnes: as before any call
-		RgfxOpSetProvokingVertexMode provoking = {};
+		RgfxOpSetMode provoking = {};
 		const std::vector<std::pair<uint16_t, std::vector<uint8_t>>> defaults = {
 		    {RGFX_OP_RENDER_SET_CULL_MODE, bytesOf(cull)},
 		    {RGFX_OP_RENDER_SET_FRONT_FACING_WINDING, bytesOf(winding)},
@@ -13766,10 +14745,8 @@ void test_parallel_sub_encoders_start_from_defaults()
 		CHECK(ops[at].first == RGFX_OP_RENDER_SET_RENDER_PIPELINE_STATE);
 		CHECK(ops[at + 1].first == RGFX_OP_RENDER_DRAW_PRIMITIVES && body(at + 1)[8] == 3);
 		CHECK(ops[at + 2].first == RGFX_OP_RENDER_DRAW_PRIMITIVES && body(at + 2)[8] == 6);
-		// Then the pass's end (after its queue barrier fence's update).
+		// Then the pass's end.
 		at += 3;
-		while (at < ops.size() && ops[at].first == RGFX_OP_RENDER_UPDATE_FENCE)
-			at++;
 		CHECK(at + 1 == ops.size() && ops[at].first == RGFX_OP_ENCODER_END);
 		CHECK(f.queue != nil);
 	}
@@ -14280,6 +15257,65 @@ void test_a_present_holds_the_queue_s_later_buffers_until_it_is_scheduled()
 	}
 }
 
+// What a present held is posted at its report however many of the app's own blocks fill the global
+// queues, each here on a thread that waits: libdispatch gives those queues' blocks no more threads
+// then, and an app whose blocks wait for the held buffer lets none go before it has run.
+void test_a_held_buffer_is_posted_though_the_app_s_blocks_fill_the_global_queues()
+{
+	@autoreleasepool {
+	QueueFixture f;
+	FakeKext *kext = new FakeKext();
+	RgfxCompletionThread thread(&FakeKext::wait, kext);
+	CHECK(thread.start());
+	thread.add([f.queue sharedReplyReader]);
+	TestDrawable *d = [TestDrawable new];
+	id<MTLCommandBuffer> a = [f.queue commandBuffer];
+	[a presentDrawable:d];
+	[a commit];
+	uint64_t sa = postedWithin(f, 1000);
+	id<MTLCommandBuffer> b = [f.queue commandBuffer];
+	[b commit];
+	CHECK(sa != 0 && postedWithin(f, 20) == 0);
+
+	const int count = 512; // far more than the global queues' blocks get threads for, 64
+	dispatch_queue_t global = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+	dispatch_semaphore_t gate = dispatch_semaphore_create(0);
+	dispatch_group_t blocks = dispatch_group_create();
+	auto waiting = std::make_shared<std::atomic<int>>(0);
+	for (int i = 0; i < count; i++) {
+		dispatch_group_async(blocks, global, ^{
+			waiting->fetch_add(1);
+			dispatch_semaphore_wait(gate, DISPATCH_TIME_FOREVER);
+		});
+	}
+	// As full as they get: no more of the blocks start.
+	int had = -1;
+	CHECK(eventually([&] {
+		const int now = waiting->load();
+		const bool full = now > 0 && now == had;
+		had = now;
+		std::this_thread::sleep_for(std::chrono::milliseconds(200));
+		return full;
+	}));
+
+	[d reportPresentScheduled];
+	CHECK(postedWithin(f, 1000) == sa + 1);
+	CHECK(waiting->load() < count); // blocks still without a thread, which a post there would be behind
+	for (int i = 0; i < count; i++)
+		dispatch_semaphore_signal(gate);
+	dispatch_group_wait(blocks, DISPATCH_TIME_FOREVER);
+
+	RgfxCbComplete da = cbComplete(sa, ((RgfxResource *)a).rgfxObjId);
+	hostPost(f.completion, *kext, &da, sizeof(da));
+	RgfxCbComplete db = cbComplete(sa + 1, ((RgfxResource *)b).rgfxObjId);
+	hostPost(f.completion, *kext, &db, sizeof(db));
+	[a waitUntilCompleted];
+	[b waitUntilCompleted];
+	kext->close();
+	CHECK(eventually([&] { return !thread.running(); }));
+	}
+}
+
 // The next command buffer message `f`'s queue posts, waiting up to `ms` for it (past the other
 // messages of its ring): its seqno and how many RGFX_OP_SUBMITTED ops it holds; 0 and -1 where
 // none comes.
@@ -14368,8 +15404,6 @@ void test_a_quiet_queue_asks_for_its_scheduled_records_where_something_waits()
 		QueueFixture f(0x8000, 0, TestRing::doorbell, nullptr, quiet ? quietOpener : nullptr,
 		               nullptr);
 		CHECK(f.queue.quiet == (quiet == 1));
-		f.queue.asksScheduled = YES;
-		f.queue.asksSubmitted = YES;
 
 		id<MTLCommandBuffer> plain = [f.queue commandBuffer];
 		[plain commit];
@@ -14385,8 +15419,6 @@ void test_a_quiet_queue_asks_for_its_scheduled_records_where_something_waits()
 	}
 
 	QueueFixture f(0x8000, 0, TestRing::doorbell, nullptr, quietOpener, nullptr);
-	f.queue.asksScheduled = YES;
-	f.queue.asksSubmitted = YES;
 	FakeKext *kext = new FakeKext();
 	RgfxCompletionThread thread(&FakeKext::wait, kext);
 	CHECK(thread.start());
@@ -14466,8 +15498,6 @@ void test_a_quiet_queue_s_waiter_given_after_the_commit_runs_by_the_completion()
 	for (int raisesAtTheAsk = 1; raisesAtTheAsk >= 0; raisesAtTheAsk--) {
 		QueueFixture f(0x8000, 0, TestRing::doorbell, nullptr, quietOpener, nullptr);
 		CHECK(f.queue.quiet);
-		f.queue.asksScheduled = YES;
-		f.queue.asksSubmitted = YES;
 		FakeKext *kext = new FakeKext();
 		RgfxCompletionThread thread(&FakeKext::wait, kext);
 		CHECK(thread.start());
@@ -14556,60 +15586,56 @@ void test_a_quiet_queue_s_waiter_given_after_the_commit_runs_by_the_completion()
 }
 
 // Once a buffer of a queue presents a drawable, that buffer and every buffer the queue commits
-// after it ask for their submission (RGFX_OP_SUBMITTED, once each) where the device answers it,
-// so the host schedules them at their take where they wait for nothing, as Metal schedules such a
-// buffer at its commit (PRESENT HOLD, RgfxCommandObjects.mm). A buffer the queue committed before
-// asks nothing, and no buffer of a queue whose device does not answer it asks. One that asks and
-// gets no CB_SUBMITTED is submitted at its CB_SCHEDULED, which runs its present.
+// after it ask for their submission (RGFX_OP_SUBMITTED, once each), so the host schedules them at
+// their take where they wait for nothing, as Metal schedules such a buffer at its commit (PRESENT
+// HOLD, RgfxCommandObjects.mm). A buffer the queue committed before asks nothing. One that asks
+// and gets no CB_SUBMITTED is submitted at its CB_SCHEDULED, which runs its present.
 void test_a_queue_that_presents_asks_for_its_buffers_submission()
 {
 	@autoreleasepool {
-	for (int answers = 0; answers < 2; answers++) {
-		QueueFixture f;
-		f.queue.asksSubmitted = answers == 1;
-		FakeKext *kext = new FakeKext();
-		RgfxCompletionThread thread(&FakeKext::wait, kext);
-		CHECK(thread.start());
-		thread.add([f.queue sharedReplyReader]);
-		auto finish = [&](uint64_t seqno, id<MTLCommandBuffer> cb) {
-			uint64_t cbObjId = ((RgfxResource *)cb).rgfxObjId;
-			RgfxCbScheduled scheduled = cbScheduled(seqno, cbObjId);
-			hostPost(f.completion, *kext, &scheduled, sizeof(scheduled));
-			[cb waitUntilScheduled];
-			CHECK(cb.status == MTLCommandBufferStatusScheduled);
-			RgfxCbComplete done = cbComplete(seqno, cbObjId);
-			hostPost(f.completion, *kext, &done, sizeof(done));
-			[cb waitUntilCompleted];
-			CHECK(cb.status == MTLCommandBufferStatusCompleted);
-		};
+	QueueFixture f;
+	FakeKext *kext = new FakeKext();
+	RgfxCompletionThread thread(&FakeKext::wait, kext);
+	CHECK(thread.start());
+	thread.add([f.queue sharedReplyReader]);
+	auto finish = [&](uint64_t seqno, id<MTLCommandBuffer> cb) {
+		uint64_t cbObjId = ((RgfxResource *)cb).rgfxObjId;
+		RgfxCbScheduled scheduled = cbScheduled(seqno, cbObjId);
+		hostPost(f.completion, *kext, &scheduled, sizeof(scheduled));
+		[cb waitUntilScheduled];
+		CHECK(cb.status == MTLCommandBufferStatusScheduled);
+		RgfxCbComplete done = cbComplete(seqno, cbObjId);
+		hostPost(f.completion, *kext, &done, sizeof(done));
+		[cb waitUntilCompleted];
+		CHECK(cb.status == MTLCommandBufferStatusCompleted);
+	};
 
-		id<MTLCommandBuffer> before = [f.queue commandBuffer];
-		[before commit];
-		std::pair<uint64_t, int> first = postedAsks(f, 1000);
-		CHECK(first.first != 0 && first.second == 0);
-		finish(first.first, before);
+	id<MTLCommandBuffer> before = [f.queue commandBuffer];
+	[before commit];
+	std::pair<uint64_t, int> first = postedAsks(f, 1000);
+	CHECK(first.first != 0 && first.second == 0);
+	finish(first.first, before);
 
-		TestDrawable *d = [TestDrawable new];
-		d.reports = TestDrawableReportsAtAdd; // reported before the post: holds nothing
-		id<MTLCommandBuffer> presenting = [f.queue commandBuffer];
-		[presenting presentDrawable:d];
-		[presenting commit];
-		std::pair<uint64_t, int> posted = postedAsks(f, 1000);
-		CHECK(posted.first > first.first && posted.second == answers);
-		finish(posted.first, presenting);
-		CHECK(d.seen.count == 1);
+	TestDrawable *d = [TestDrawable new];
+	d.reports = TestDrawableReportsAtAdd; // reported before the post: holds nothing
+	id<MTLCommandBuffer> presenting = [f.queue commandBuffer];
+	[presenting presentDrawable:d];
+	[presenting commit];
+	std::pair<uint64_t, int> posted = postedAsks(f, 1000);
+	CHECK(posted.first > first.first && posted.second == 1);
+	finish(posted.first, presenting);
+	CHECK(d.seen.count == 1);
 
-		for (int i = 0; i < 2; i++) {
-			id<MTLCommandBuffer> later = [f.queue commandBuffer];
-			[later commit];
-			std::pair<uint64_t, int> next = postedAsks(f, 1000);
-			CHECK(next.first > posted.first && next.second == answers);
-			finish(next.first, later);
-			posted = next;
-		}
-		kext->close();
-		CHECK(eventually([&] { return !thread.running(); }));
+	for (int i = 0; i < 2; i++) {
+		id<MTLCommandBuffer> later = [f.queue commandBuffer];
+		[later commit];
+		std::pair<uint64_t, int> next = postedAsks(f, 1000);
+		CHECK(next.first > posted.first && next.second == 1);
+		finish(next.first, later);
+		posted = next;
 	}
+	kext->close();
+	CHECK(eventually([&] { return !thread.running(); }));
 	}
 }
 
@@ -14637,17 +15663,15 @@ std::thread hostAnswers(TestRing *ring, TestRing *completion, FakeKext *kext, ui
 	});
 }
 
-// A queue whose device answers CB_SUBMITTED: a buffer commitAndWaitUntilSubmitted commits asks
-// for its submission once, and the call returns at its CB_SUBMITTED, the buffer still Committed
-// and its scheduled handlers not run, which its CB_SCHEDULED then runs. A buffer committed
-// otherwise asks nothing. One the host posts no CB_SUBMITTED for is submitted at its
-// CB_SCHEDULED, which drops the reader's registration. A queue whose device does not answer it
-// asks nothing.
+// A buffer commitAndWaitUntilSubmitted commits asks for its submission once, and the call returns
+// at its CB_SUBMITTED, the buffer still Committed and its scheduled handlers not run, which its
+// CB_SCHEDULED then runs. A buffer committed otherwise asks nothing. One the host posts no
+// CB_SUBMITTED for is submitted at its CB_SCHEDULED, which drops the reader's registration; so
+// is one whose waiting thread takes the ring itself, no completion thread driving it.
 void test_submitted_before_scheduled()
 {
 	@autoreleasepool {
 	QueueFixture f;
-	f.queue.asksSubmitted = YES;
 	FakeKext *kext = new FakeKext();
 	RgfxCompletionThread thread(&FakeKext::wait, kext);
 	CHECK(thread.start());
@@ -14692,7 +15716,7 @@ void test_submitted_before_scheduled()
 	[cb waitUntilCompleted];
 	CHECK(cb.status == MTLCommandBufferStatusCompleted);
 
-	// A plain commit asks nothing, though the device answers it.
+	// A plain commit asks nothing.
 	id<MTLCommandBuffer> plain = [f.queue commandBuffer];
 	[plain commit];
 	RgfxMsgHeader h = {};
@@ -14728,8 +15752,8 @@ void test_submitted_before_scheduled()
 	CHECK(eventually([&] { return !thread.running(); }));
 	}
 
-	// A queue whose device does not answer it: the call returns at the CB_SCHEDULED, the ring
-	// taken by the waiting thread itself.
+	// With no completion thread the call returns at the CB_SCHEDULED too, the ring taken by the
+	// waiting thread itself.
 	@autoreleasepool {
 	QueueFixture f;
 	FakeKext kext;
@@ -14741,7 +15765,7 @@ void test_submitted_before_scheduled()
 	    hostAnswers(&f.submit, &f.completion, &kext, cbObjId, RGFX_EVT_CB_SCHEDULED, &taken, &asked);
 	CHECK([(id<MTLCommandBufferSPI>)cb commitAndWaitUntilSubmitted]);
 	host.join();
-	CHECK(asked.load() == 0);
+	CHECK(asked.load() == 1);
 	CHECK(cb.status == MTLCommandBufferStatusScheduled);
 	CHECK(![f.queue sharedReplyReader]->awaitingSubmitted(taken.load()));
 	RgfxCbComplete done = cbComplete(taken.load(), cbObjId);
@@ -14750,80 +15774,75 @@ void test_submitted_before_scheduled()
 	}
 }
 
-// A queue whose device answers RGFX_CMD_SCHEDULED_ASK: a thread's waitUntilScheduled of a
-// committed buffer posts one ask on the queue's ring after the buffer's message, naming its id and
-// seqno, and returns at the CB_SCHEDULED the host posts for it, the buffer Scheduled. A second wait,
-// and a wait of a buffer already scheduled, ask nothing more; nor does a wait of a buffer
-// committed by commitAndWaitUntilSubmitted, whose records the host posts at its take where it
-// may. A queue whose device does not answer the ask asks nothing.
+// A thread's waitUntilScheduled of a committed buffer posts one ask (RGFX_CMD_SCHEDULED_ASK) on the
+// queue's ring after the buffer's message, naming its id and seqno, and returns at the CB_SCHEDULED
+// the host posts for it, the buffer Scheduled. A second wait, and a wait of a buffer already
+// scheduled, ask nothing more; nor does a wait of a buffer committed by
+// commitAndWaitUntilSubmitted, whose records the host posts at its take where it may.
 void test_waiting_asks_for_its_scheduling()
 {
-	for (bool answers : {true, false}) {
-		@autoreleasepool {
-		QueueFixture f;
-		f.queue.asksScheduled = answers;
-		f.queue.asksSubmitted = YES;
-		FakeKext *kext = new FakeKext();
-		RgfxCompletionThread thread(&FakeKext::wait, kext);
-		CHECK(thread.start());
-		thread.add([f.queue sharedReplyReader]);
+	@autoreleasepool {
+	QueueFixture f;
+	FakeKext *kext = new FakeKext();
+	RgfxCompletionThread thread(&FakeKext::wait, kext);
+	CHECK(thread.start());
+	thread.add([f.queue sharedReplyReader]);
 
-		id<MTLCommandBuffer> cb = [f.queue commandBuffer];
-		const uint64_t cbObjId = ((RgfxResource *)cb).rgfxObjId;
-		[cb commit];
-		const uint64_t seqno = f.nextSeqno();
-		// The host's side: the ask, then the record; or, with no ask, the record after 30 ms.
-		std::atomic<int> asks{0};
-		std::thread host([&] {
-			RgfxMsgHeader h = {};
-			std::vector<uint8_t> bytes;
-			for (int i = 0; i < (answers ? 5000 : 30) && !f.submit.next(&h, &bytes); i++)
-				std::this_thread::sleep_for(std::chrono::milliseconds(1));
-			if (h.type == RGFX_CMD_SCHEDULED_ASK) {
-				asks.fetch_add(1);
-				RgfxScheduledAsk ask = {};
-				CHECK(bytes.size() == sizeof(ask));
-				memcpy(&ask, bytes.data(), sizeof(ask));
-				CHECK(ask.cb_obj_id == cbObjId && ask.cb_seqno == seqno);
-				CHECK(h.seqno > seqno);
-			}
-			RgfxCbScheduled scheduled = cbScheduled(seqno, cbObjId);
-			hostPost(f.completion, *kext, &scheduled, sizeof(scheduled));
-		});
-		[cb waitUntilScheduled];
-		host.join();
-		CHECK(cb.status == MTLCommandBufferStatusScheduled);
-		CHECK(asks.load() == (answers ? 1 : 0));
-		[cb waitUntilScheduled];
+	id<MTLCommandBuffer> cb = [f.queue commandBuffer];
+	const uint64_t cbObjId = ((RgfxResource *)cb).rgfxObjId;
+	[cb commit];
+	const uint64_t seqno = f.nextSeqno();
+	// The host's side: the ask, then the record.
+	std::atomic<int> asks{0};
+	std::thread host([&] {
 		RgfxMsgHeader h = {};
 		std::vector<uint8_t> bytes;
-		CHECK(!f.submit.next(&h, &bytes));
-		RgfxCbComplete done = cbComplete(seqno, cbObjId);
-		hostPost(f.completion, *kext, &done, sizeof(done));
-		[cb waitUntilCompleted];
-		[cb waitUntilScheduled];
-		CHECK(!f.submit.next(&h, &bytes));
-
-		// One committed by commitAndWaitUntilSubmitted asks for its submission alone.
-		id<MTLCommandBuffer> asking = [f.queue commandBuffer];
-		const uint64_t askingId = ((RgfxResource *)asking).rgfxObjId;
-		std::atomic<uint64_t> taken{0};
-		std::atomic<int> asked{-1};
-		std::thread answer = hostAnswers(&f.submit, &f.completion, kext, askingId,
-		                                 RGFX_EVT_CB_SUBMITTED, &taken, &asked);
-		CHECK([(id<MTLCommandBufferSPI>)asking commitAndWaitUntilSubmitted]);
-		answer.join();
-		CHECK(asked.load() == 1);
-		RgfxCbScheduled scheduled = cbScheduled(taken.load(), askingId);
-		hostPost(f.completion, *kext, &scheduled, sizeof(scheduled));
-		[asking waitUntilScheduled];
-		CHECK(!f.submit.next(&h, &bytes));
-		RgfxCbComplete askingDone = cbComplete(taken.load(), askingId);
-		hostPost(f.completion, *kext, &askingDone, sizeof(askingDone));
-		[asking waitUntilCompleted];
-		kext->close();
-		CHECK(eventually([&] { return !thread.running(); }));
+		for (int i = 0; i < 5000 && !f.submit.next(&h, &bytes); i++)
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		if (h.type == RGFX_CMD_SCHEDULED_ASK) {
+			asks.fetch_add(1);
+			RgfxScheduledAsk ask = {};
+			CHECK(bytes.size() == sizeof(ask));
+			memcpy(&ask, bytes.data(), sizeof(ask));
+			CHECK(ask.cb_obj_id == cbObjId && ask.cb_seqno == seqno);
+			CHECK(h.seqno > seqno);
 		}
+		RgfxCbScheduled scheduled = cbScheduled(seqno, cbObjId);
+		hostPost(f.completion, *kext, &scheduled, sizeof(scheduled));
+	});
+	[cb waitUntilScheduled];
+	host.join();
+	CHECK(cb.status == MTLCommandBufferStatusScheduled);
+	CHECK(asks.load() == 1);
+	[cb waitUntilScheduled];
+	RgfxMsgHeader h = {};
+	std::vector<uint8_t> bytes;
+	CHECK(!f.submit.next(&h, &bytes));
+	RgfxCbComplete done = cbComplete(seqno, cbObjId);
+	hostPost(f.completion, *kext, &done, sizeof(done));
+	[cb waitUntilCompleted];
+	[cb waitUntilScheduled];
+	CHECK(!f.submit.next(&h, &bytes));
+
+	// One committed by commitAndWaitUntilSubmitted asks for its submission alone.
+	id<MTLCommandBuffer> asking = [f.queue commandBuffer];
+	const uint64_t askingId = ((RgfxResource *)asking).rgfxObjId;
+	std::atomic<uint64_t> taken{0};
+	std::atomic<int> asked{-1};
+	std::thread answer = hostAnswers(&f.submit, &f.completion, kext, askingId,
+	                                 RGFX_EVT_CB_SUBMITTED, &taken, &asked);
+	CHECK([(id<MTLCommandBufferSPI>)asking commitAndWaitUntilSubmitted]);
+	answer.join();
+	CHECK(asked.load() == 1);
+	RgfxCbScheduled scheduled = cbScheduled(taken.load(), askingId);
+	hostPost(f.completion, *kext, &scheduled, sizeof(scheduled));
+	[asking waitUntilScheduled];
+	CHECK(!f.submit.next(&h, &bytes));
+	RgfxCbComplete askingDone = cbComplete(taken.load(), askingId);
+	hostPost(f.completion, *kext, &askingDone, sizeof(askingDone));
+	[asking waitUntilCompleted];
+	kext->close();
+	CHECK(eventually([&] { return !thread.running(); }));
 	}
 }
 
@@ -14885,7 +15904,6 @@ void test_submitted_at_the_doorbell_wakes_no_thread()
 	@autoreleasepool {
 	DoorbellAnswer *door = new DoorbellAnswer();
 	QueueFixture f(0x8000, 0, &DoorbellAnswer::ring, door);
-	f.queue.asksSubmitted = YES;
 	FakeKext *kext = new FakeKext();
 	door->completion = &f.completion;
 	door->kext = kext;
@@ -14959,7 +15977,6 @@ void test_a_submitted_wait_returns_before_the_completion_thread_runs()
 {
 	@autoreleasepool {
 	QueueFixture f;
-	f.queue.asksSubmitted = YES;
 	FakeKext *kext = new FakeKext();
 	RgfxCompletionThread thread(&FakeKext::wait, kext);
 	CHECK(thread.start());
@@ -15022,7 +16039,6 @@ void test_a_submitted_wait_beside_an_awake_thread_waits_for_its_take()
 {
 	@autoreleasepool {
 	QueueFixture f;
-	f.queue.asksSubmitted = YES;
 	FakeKext kext;
 	auto asleepAt = std::make_shared<std::atomic<uint64_t>>(RgfxCompletionThread::kAwake);
 	std::shared_ptr<RgfxReplyReader> reader = [f.queue sharedReplyReader];
@@ -15107,7 +16123,6 @@ void test_a_submitted_wait_returns_when_a_signal_wakes_the_thread_alone()
 {
 	@autoreleasepool {
 	QueueFixture f;
-	f.queue.asksSubmitted = YES;
 	FakeKext *kext = new FakeKext(); // outlives the thread, which may sleep in it
 	RgfxCompletionThread thread(&FakeKext::wait, kext);
 	CHECK(thread.start());
@@ -15184,7 +16199,6 @@ void test_a_submitted_wait_for_a_buffer_not_yet_on_its_ring_waits_on_its_group()
 {
 	@autoreleasepool {
 	QueueFixture f(0x1000);
-	f.queue.asksSubmitted = YES;
 	FakeKext *kext = new FakeKext(); // outlives the thread, which may sleep in it
 	RgfxCompletionThread thread(&FakeKext::wait, kext);
 	CHECK(thread.start());
@@ -15232,6 +16246,134 @@ void test_a_submitted_wait_for_a_buffer_not_yet_on_its_ring_waits_on_its_group()
 	}
 }
 
+// A command buffer too large for its ring that finds no region block fails with OutOfMemory, and
+// its event waits and signals go on the ring in its place, in their order, with nothing of its
+// encoders: what waits for the events runs, where it waited for ever, its queue stopped behind
+// it. It fails only as the host completes them, in the ring's order, and its plain event is known
+// to be at its value then.
+void test_a_buffer_with_no_region_block_still_signals_its_events()
+{
+	QueueFixture f(0x1000);
+	@autoreleasepool {
+		RgfxEvent *ev = [RgfxEvent eventWithDevice:nil serializer:&f.ser];
+		RgfxSharedEvent *sev = [RgfxSharedEvent sharedEventWithInitialValue:0
+		                                                             device:nil
+		                                                         serializer:&f.ser];
+		CHECK(ev != nil && sev != nil);
+		id<MTLCommandBuffer> large = [f.queue commandBuffer];
+		[large encodeWaitForEvent:sev value:3];
+		id<MTLBlitCommandEncoder> blit = [large blitCommandEncoder];
+		for (int i = 0; i < 200; i++)
+			[blit fillBuffer:handle(40) range:NSMakeRange(4 * i, 4) value:1];
+		[blit endEncoding];
+		[large encodeSignalEvent:ev value:4];
+		[large encodeSignalEvent:sev value:5];
+		[large commit];
+		CHECK(large.status != MTLCommandBufferStatusError); // not before its place on the ring
+
+		RgfxMsgHeader h = {};
+		std::vector<uint8_t> bytes;
+		CHECK(f.submit.next(&h, &bytes));
+		CHECK(h.type == RGFX_CMD_COMMAND_BUFFER);
+		RgfxCommandBuffer cbh = {};
+		std::memcpy(&cbh, bytes.data(), sizeof(cbh));
+		CHECK(cbh.cb_obj_id == ((RgfxResource *)large).rgfxObjId);
+		struct Want {
+			uint16_t tag;
+			uint64_t event;
+			uint64_t value;
+		};
+		const Want want[] = {
+			{ RGFX_OP_WAIT_EVENT, sev.rgfxObjId, 3 },
+			{ RGFX_OP_SIGNAL_EVENT, ev.rgfxObjId, 4 },
+			{ RGFX_OP_SIGNAL_EVENT, sev.rgfxObjId, 5 },
+		};
+		size_t i = 0;
+		OpWalk walk(bytes.data() + RGFX_COMMAND_BUFFER_OPS_OFFSET, cbh.op_bytes);
+		while (!walk.done()) {
+			uint16_t tag = 0;
+			uint32_t len = 0;
+			const uint8_t *body = nullptr;
+			size_t bodyLen = 0;
+			CHECK(walk.next(&tag, &len, &body, &bodyLen));
+			if (tag == RGFX_OP_SUBMITTED || tag == RGFX_OP_SCHEDULED_WANTED)
+				continue;
+			CHECK(i < sizeof(want) / sizeof(want[0]) && tag == want[i].tag);
+			RgfxOpEvent op = {};
+			CHECK(bodyLen == sizeof(op));
+			std::memcpy(&op, body, sizeof(op));
+			CHECK(op.event_obj_id == want[i].event && op.value == want[i].value);
+			i++;
+		}
+		CHECK(i == sizeof(want) / sizeof(want[0]));
+		RgfxCbComplete done = cbComplete(h.seqno, ((RgfxResource *)large).rgfxObjId);
+		CHECK(f.completion.postFromHost(&done, sizeof(done)));
+		[large waitUntilCompleted];
+		CHECK(large.status == MTLCommandBufferStatusError);
+		CHECK(large.error.code == MTLCommandBufferErrorOutOfMemory);
+		CHECK([ev rgfxSignalledValue] == 4);
+	}
+}
+
+// Such a buffer goes on its ring without the orders it named, the other queues' buffers its queue
+// is committed after and the texture upload it runs after: the queue's next buffer names both, and
+// the one after that neither, as after a buffer that carried them.
+void test_the_buffer_after_one_with_no_region_block_names_its_orders()
+{
+	QueueFixture f(0x1000);
+	@autoreleasepool {
+		auto order = std::make_shared<RgfxCommitOrder>();
+		[f.queue rgfxJoinCommitOrder:order];
+		order->posted(order->join(1001), 9);
+		auto uploads = std::make_shared<RgfxTextureUploads>();
+		[f.queue rgfxSetTextureUploads:uploads];
+		CHECK(uploads->begin(16));
+		uploads->posted(1002, 6);
+		// The queue and seqno each order op of the next buffer on the ring names, by its tag.
+		using Named = std::map<uint16_t, std::pair<uint64_t, uint64_t>>;
+		auto named = [&] {
+			RgfxMsgHeader h = {};
+			std::vector<uint8_t> bytes;
+			CHECK(f.submit.next(&h, &bytes) && h.type == RGFX_CMD_COMMAND_BUFFER);
+			RgfxCommandBuffer cbh = {};
+			std::memcpy(&cbh, bytes.data(), sizeof(cbh));
+			Named out;
+			OpWalk walk(bytes.data() + RGFX_COMMAND_BUFFER_OPS_OFFSET, cbh.op_bytes);
+			while (!walk.done()) {
+				uint16_t tag = 0;
+				uint32_t len = 0;
+				const uint8_t *body = nullptr;
+				size_t bodyLen = 0;
+				CHECK(walk.next(&tag, &len, &body, &bodyLen));
+				if (tag != RGFX_OP_COMMIT_ORDER && tag != RGFX_OP_SURFACE_ORDER)
+					continue;
+				RgfxSurfaceOrderWait w = {};
+				CHECK(bodyLen == sizeof(w));
+				std::memcpy(&w, body, sizeof(w));
+				out[tag] = {w.queue_obj_id, w.seqno};
+			}
+			RgfxCbComplete done = cbComplete(h.seqno, cbh.cb_obj_id);
+			CHECK(f.completion.postFromHost(&done, sizeof(done)));
+			[f.queue replyReader]->pump();
+			return out;
+		};
+		RgfxEvent *ev = [RgfxEvent eventWithDevice:nil serializer:&f.ser];
+		id<MTLCommandBuffer> large = [f.queue commandBuffer];
+		id<MTLBlitCommandEncoder> blit = [large blitCommandEncoder];
+		for (int i = 0; i < 200; i++)
+			[blit fillBuffer:handle(40) range:NSMakeRange(4 * i, 4) value:1];
+		[blit endEncoding];
+		[large encodeSignalEvent:ev value:1];
+		[large commit];
+		CHECK(named().empty());
+		[[f.queue commandBuffer] commit];
+		CHECK((named() == Named{{RGFX_OP_COMMIT_ORDER, {1001, 9}}, {RGFX_OP_SURFACE_ORDER, {1002, 6}}}));
+		[[f.queue commandBuffer] commit];
+		CHECK(named().empty());
+		uploads->finished(16);
+	}
+}
+
 // A submitted wait asleep in the kext beside the completion thread at the device's stop: the
 // kext's close of the process's completions wakes every waiter at the count, the thread stops the
 // reader, which fails the buffers it awaits, and the wait returns at once, the buffer failed.
@@ -15239,7 +16381,6 @@ void test_a_submitted_wait_in_the_kext_ends_at_the_device_stop()
 {
 	@autoreleasepool {
 	QueueFixture f;
-	f.queue.asksSubmitted = YES;
 	FakeKext *kext = new FakeKext(); // outlives the thread, which may sleep in it
 	RgfxCompletionThread thread(&FakeKext::wait, kext);
 	CHECK(thread.start());
@@ -15277,7 +16418,6 @@ void test_a_submitted_wait_pumps_once_its_thread_ends()
 {
 	@autoreleasepool {
 	QueueFixture f;
-	f.queue.asksSubmitted = YES;
 	FakeKext *kext = new FakeKext(); // outlives the thread, which may sleep in it
 	auto thread = std::make_unique<RgfxCompletionThread>(&FakeKext::wait, kext);
 	CHECK(thread->start());
@@ -15328,44 +16468,6 @@ void test_a_submitted_wait_pumps_once_its_thread_ends()
 	}
 }
 
-// The process's counts of its submitted waits (RgfxSubmittedWaits): every wait counted, its wakes
-// and whether it found its record summed, and a line due at the first wait, then once a minute
-// (kLogNs) has passed since the last, to one caller.
-void test_submitted_waits_count_and_say_so_once_a_minute()
-{
-	RgfxSubmittedWaits waits;
-	RgfxSubmittedWaitCounts c;
-	const uint64_t t0 = 5ull * 1000 * 1000 * 1000;
-	CHECK(waits.note(2, true, t0, &c));
-	CHECK(c.waits == 1 && c.wakes == 2 && c.found == 1);
-	c = RgfxSubmittedWaitCounts();
-	CHECK(!waits.note(1, false, t0 + 1, &c));
-	CHECK(c.waits == 0); // untouched where no line is due
-	CHECK(!waits.note(0, true, t0 + RgfxSubmittedWaits::kLogNs - 1, &c));
-	CHECK(waits.note(3, false, t0 + RgfxSubmittedWaits::kLogNs, &c));
-	CHECK(c.waits == 4 && c.wakes == 6 && c.found == 2);
-	CHECK(!waits.note(0, false, t0 + RgfxSubmittedWaits::kLogNs + 1, &c));
-	// From many threads at once: every wait counted, and one line among them.
-	RgfxSubmittedWaits shared;
-	std::atomic<int> lines{0};
-	std::vector<std::thread> threads;
-	for (int t = 0; t < 8; t++) {
-		threads.emplace_back([&shared, &lines] {
-			for (int i = 0; i < 1000; i++) {
-				RgfxSubmittedWaitCounts out;
-				if (shared.note(1, (i & 1) == 0, t0, &out))
-					lines.fetch_add(1);
-			}
-		});
-	}
-	for (std::thread &t : threads)
-		t.join();
-	CHECK(lines.load() == 1);
-	RgfxSubmittedWaitCounts last;
-	CHECK(shared.note(0, false, t0 + RgfxSubmittedWaits::kLogNs, &last));
-	CHECK(last.waits == 8001 && last.wakes == 8000 && last.found == 4000);
-}
-
 // A submitted wait reads where the completion thread sleeps before its look for the record, never
 // after it (rgfxWaitSubmitted), so it never sleeps in the kext with its buffer submitted. The
 // order such a sleep needs: the wait and the thread woken together at count M by another record,
@@ -15389,7 +16491,7 @@ void test_a_submitted_wait_reads_the_threads_count_before_its_look()
 		bool sleptSubmitted = false;
 		int looks = 0;
 		std::vector<uint64_t> waitsAt;
-		const RgfxSubmittedWaitEnd end = rgfxWaitSubmitted(
+		const bool found = rgfxWaitSubmitted(
 		    asleepAt, kAwake, [&] { return submitted; },
 		    [&] {
 			    if (++looks == 2) {
@@ -15415,14 +16517,14 @@ void test_a_submitted_wait_reads_the_threads_count_before_its_look()
 		CHECK(!sleptSubmitted);
 		CHECK(waitsAt.size() == 1 && waitsAt[0] == kC);
 		CHECK(looks == 2);
-		CHECK(end.wakes == 1 && !end.found);
+		CHECK(!found);
 	}
 	{
 		std::atomic<uint64_t> asleepAt{kC};
 		bool published = false;
 		int looks = 0;
 		std::vector<uint64_t> waitsAt;
-		const RgfxSubmittedWaitEnd end = rgfxWaitSubmitted(
+		const bool found = rgfxWaitSubmitted(
 		    asleepAt, kAwake, [] { return false; },
 		    [&] {
 			    looks++;
@@ -15448,7 +16550,7 @@ void test_a_submitted_wait_reads_the_threads_count_before_its_look()
 		    });
 		CHECK(waitsAt.size() == 2 && waitsAt[0] == kC && waitsAt[1] == kM);
 		CHECK(looks == 3);
-		CHECK(end.wakes == 2 && end.found);
+		CHECK(found);
 	}
 }
 
@@ -15618,7 +16720,7 @@ void test_body_pool_keeps_every_block()
 		for (int pass = 0; pass < 2; pass++) {
 			std::vector<RgfxBodyBlock> out(kDeep);
 			for (RgfxBodyBlock &b : out)
-				CHECK(pool.take(RgfxBodyPool::kGranule, &b) && b.size == RgfxBodyPool::kGranule);
+				CHECK(pool.take(RgfxBodyPool::kGranule, true, &b) && b.size == RgfxBodyPool::kGranule);
 			for (const RgfxBodyBlock &b : out)
 				pool.giveBack(b);
 			CHECK(pool.made() == kDeep);
@@ -15626,19 +16728,80 @@ void test_body_pool_keeps_every_block()
 		}
 		// A larger block, then a take of the granule: the smallest that holds it is reused.
 		RgfxBodyBlock big = {};
-		CHECK(pool.take(2 * RgfxBodyPool::kGranule, &big) && big.size == 2 * RgfxBodyPool::kGranule);
+		CHECK(pool.take(2 * RgfxBodyPool::kGranule, true, &big) && big.size == 2 * RgfxBodyPool::kGranule);
 		CHECK(pool.made() == kDeep + 1);
 		pool.giveBack(big);
 		RgfxBodyBlock small = {};
-		CHECK(pool.take(RgfxBodyPool::kGranule, &small) && small.size == RgfxBodyPool::kGranule);
+		CHECK(pool.take(RgfxBodyPool::kGranule, true, &small) && small.size == RgfxBodyPool::kGranule);
 		pool.giveBack(small);
 		// With only the large one free of its size, a large take finds it.
 		RgfxBodyBlock again = {};
-		CHECK(pool.take(2 * RgfxBodyPool::kGranule, &again) && again.offset == big.offset);
+		CHECK(pool.take(2 * RgfxBodyPool::kGranule, true, &again) && again.offset == big.offset);
 		pool.giveBack(again);
 		CHECK(pool.made() == kDeep + 1 && blocks.released.empty());
 	}
 	CHECK(blocks.released.size() == kDeep + 1);
+}
+
+// The pool keeps its two kinds of block apart: one for a message copied whole at the commit is
+// asked of the region write-combined from its first byte, one for a message built there a piece at
+// a time write-back, and each goes back to its own kind: a take never answers a free block of the
+// other, however well it fits. The pool gives back both as it goes.
+void test_body_pool_keeps_two_kinds()
+{
+	std::vector<uint8_t> mem(RGFX_ALLOCATIONS_OFFSET + 0x1000000, 0);
+	RgfxRegion region(mem.data(), mem.size());
+	struct Source : BlockLog {
+		std::vector<uint64_t> combined; // the blocks asked write-combined from their first byte
+		static bool allocCombined(void *c, uint64_t size, uint64_t align, uint64_t from,
+		                          uint64_t *offset)
+		{
+			Source *s = static_cast<Source *>(static_cast<BlockLog *>(c));
+			CHECK(from == 0);
+			if (!BlockLog::alloc(c, size, align, offset))
+				return false;
+			s->combined.push_back(*offset);
+			return true;
+		}
+	};
+	Source source;
+	region.setBlockSource(&BlockLog::alloc, &BlockLog::release, static_cast<BlockLog *>(&source));
+	region.setWriteCombinedSource(&Source::allocCombined);
+	constexpr uint64_t kSize = RgfxBodyPool::kGranule;
+	{
+		RgfxBodyPool pool(&region);
+		RgfxBodyBlock written = {}, back = {};
+		CHECK(pool.take(kSize, false, &written) && !written.writeBack);
+		CHECK(source.combined == std::vector<uint64_t>({written.offset}));
+		CHECK(pool.take(4 * kSize, true, &back) && back.writeBack);
+		CHECK(source.combined.size() == 1 && source.allocated.size() == 2);
+		// Only the write-back one is free: a message to be copied whole takes a new one.
+		pool.giveBack(back);
+		RgfxBodyBlock other = {};
+		CHECK(pool.take(kSize, false, &other) && !other.writeBack && other.offset != back.offset);
+		CHECK(source.combined == std::vector<uint64_t>({written.offset, other.offset}));
+		// Only write-combined ones are free: one to be built in pieces takes a new one.
+		RgfxBodyBlock again = {};
+		CHECK(pool.take(4 * kSize, true, &again) && again.offset == back.offset);
+		pool.giveBack(written);
+		pool.giveBack(other);
+		RgfxBodyBlock more = {};
+		CHECK(pool.take(kSize, true, &more) && more.writeBack && more.offset != written.offset &&
+		      more.offset != other.offset);
+		CHECK(pool.made() == 4 && source.combined.size() == 2);
+		pool.giveBack(again);
+		pool.giveBack(more);
+		// Each kind is reused, and nothing more is made.
+		RgfxBodyBlock a = {}, b = {}, c = {};
+		CHECK(pool.take(kSize, false, &a) && pool.take(kSize, false, &b) && !a.writeBack &&
+		      !b.writeBack);
+		CHECK(pool.take(kSize, true, &c) && c.offset == more.offset);
+		CHECK(pool.made() == 4 && source.released.empty());
+		pool.giveBack(a);
+		pool.giveBack(b);
+		pool.giveBack(c);
+	}
+	CHECK(source.released.size() == 4);
 }
 
 void test_command_buffer_out_of_line()
@@ -15953,7 +17116,7 @@ void test_texture_destroy_waits_for_buffers()
 	QueueFixture f;
 	(void)expectQueueCreate(f.control);
 	int calls = 0;
-	f.ids.setResourceIdSource(&oneChunk, &calls);
+	f.ids.setResourceIdSource(&fourChunks, &calls);
 	MTLTextureDescriptor *desc =
 	    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
 	                                                       width:8
@@ -16287,12 +17450,12 @@ void test_buffer_texture_replace_region_tells_the_host()
 		                                                device:nil
 		                                            serializer:&fx.ser];
 		CHECK(noCopy != nil && [noCopy contents] == p && [noCopy rgfxShadow] != nullptr);
-		auto made =
-		    expectMessage<RgfxBufferOverHostMemory>(fx.ring, RGFX_CMD_BUFFER_OVER_HOST_MEMORY);
+		auto heap = expectMessage<RgfxHeapOverHostMemory>(fx.ring, RGFX_CMD_HEAP_OVER_HOST_MEMORY);
+		auto made = expectMessage<RgfxBufferAtOffset>(fx.ring, RGFX_CMD_BUFFER_AT_OFFSET);
 		drainRing(fx.ring);
 		id<MTLTexture> tex = overBuffer(noCopy, false);
 		[tex replaceRegion:written mipmapLevel:0 withBytes:in bytesPerRow:12];
-		CHECK(rowsLanded(p) && rowsLanded(&mem[made.region_offset]));
+		CHECK(rowsLanded(p) && rowsLanded(&mem[heap.region_offset + made.offset]));
 		auto range =
 		    expectMessage<RgfxBufferDidModifyRange>(fx.ring, RGFX_CMD_BUFFER_DID_MODIFY_RANGE);
 		CHECK(range.obj_id == noCopy.rgfxObjId && range.location == first && range.length == span);
@@ -16674,13 +17837,13 @@ void test_buffer_texture_did_modify_data_tells_the_host()
 		                                                device:nil
 		                                            serializer:&fx.ser];
 		CHECK(noCopy != nil && [noCopy contents] == p);
-		auto made =
-		    expectMessage<RgfxBufferOverHostMemory>(fx.ring, RGFX_CMD_BUFFER_OVER_HOST_MEMORY);
+		auto heap = expectMessage<RgfxHeapOverHostMemory>(fx.ring, RGFX_CMD_HEAP_OVER_HOST_MEMORY);
+		auto made = expectMessage<RgfxBufferAtOffset>(fx.ring, RGFX_CMD_BUFFER_AT_OFFSET);
 		drainRing(fx.ring);
 		id<MTLTexture> tex = overBuffer(noCopy, true);
 		p[offset + 5] = 0xd7;
 		modified(tex);
-		CHECK(mem[made.region_offset + offset + 5] == 0xd7);
+		CHECK(mem[heap.region_offset + made.offset + offset + 5] == 0xd7);
 		expectWhole(noCopy);
 	}
 	drainRing(fx.ring);
@@ -16716,7 +17879,8 @@ void test_managed_texture_cpu_copy()
 		auto create = expectMessage<RgfxManagedTextureCreate>(fx.ring,
 		                                                      RGFX_CMD_MANAGED_TEXTURE_CREATE);
 		CHECK(create.obj_id == tex.rgfxObjId && create.cpu_buffer_obj_id == cpu.obj_id);
-		CHECK(create.resource_id == [tex gpuResourceID]._impl && create.gpu_address != 0);
+		CHECK(create.resource_id == static_cast<uint32_t>([tex gpuResourceID]._impl) &&
+		      create.gpu_address != 0);
 		CHECK(create.bytes_per_block == 4 && create.block_width == 1 &&
 		      create.block_height == 1 && create.flags == RGFX_MANAGED_TEXTURE_LINEAR);
 		CHECK(create.desc.mipmap_level_count == 3 &&
@@ -16821,10 +17985,19 @@ void test_managed_texture_reads_on_unified_memory()
 		NSUInteger levels;
 		NSUInteger arrayLength;
 		bool readsGpuCopy;
+		NSUInteger width = 64;
 	};
 	const Case cases[] = {
-	    {YES, 3, 1, true},  {YES, 3, 2, true}, {YES, 1, 2, false}, {YES, 1, 1, false},
-	    {NO, 3, 1, false},  {NO, 1, 2, false}, {NO, 1, 1, false},
+	    {YES, 3, 1, true},
+	    {YES, 3, 2, true},
+	    {YES, 1, 2, false},
+	    {YES, 1, 1, false},
+	    {NO, 3, 1, false},
+	    {NO, 1, 2, false},
+	    {NO, 1, 1, false},
+	    {YES, 1, 1, false, 100}, // 400 bytes of texels, 512 at the copy's rows
+	    {YES, 3, 1, true, 100},
+	    {YES, 1, 2, false, 100},
 	};
 	for (const Case &c : cases) {
 		drainRing(fx.ring); // the last case's destroys
@@ -16833,7 +18006,7 @@ void test_managed_texture_reads_on_unified_memory()
 			device.unified = c.unified;
 			MTLTextureDescriptor *desc =
 			    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
-			                                                       width:64
+			                                                       width:c.width
 			                                                      height:16
 			                                                   mipmapped:c.levels > 1];
 			desc.mipmapLevelCount = c.levels;
@@ -16850,8 +18023,11 @@ void test_managed_texture_reads_on_unified_memory()
 			CHECK(tex != nil);
 			auto cpu =
 			    expectMessage<RgfxBufferOverHostMemory>(fx.ring, RGFX_CMD_BUFFER_OVER_HOST_MEMORY);
-			(void)expectMessage<RgfxManagedTextureCreate>(fx.ring,
-			                                              RGFX_CMD_MANAGED_TEXTURE_CREATE);
+			auto create = expectMessage<RgfxManagedTextureCreate>(fx.ring,
+			                                                      RGFX_CMD_MANAGED_TEXTURE_CREATE);
+			CHECK(create.flags == RGFX_MANAGED_TEXTURE_LINEAR);
+			if (c.levels == 1 && c.arrayLength == 1) // the copy's rows are at 256 either way
+				CHECK(cpu.length == (c.width == 64 ? 256 : 512) * 16);
 			uint8_t *copy = mem.data() + cpu.region_offset;
 
 			// replaceRegion: writes the CPU copy and posts its region, on every GPU.
@@ -16896,6 +18072,154 @@ void test_managed_texture_reads_on_unified_memory()
 			CHECK(!fx.ring.next(&extra, &extraBytes)); // neither read posts a message
 		}
 	}
+	drainRing(fx.ring);
+}
+
+// Where the host picks which Managed textures are two copies (RgfxSerializer::asksManagedPlace), on
+// a GPU that shares the CPU's memory: a create asks for none, and the first CPU read of one the
+// host may have laid over its CPU copy, a getBytes: or a virtualAddress, of a view of it too, asks
+// the host (MANAGED_TEXTURE_PLACE, naming the texture), whose answer every later read keeps. Over
+// its copy, both reads are the CPU copy; two copies, a getBytes: is the GPU's copy, on the device,
+// and virtualAddress NULL; with no answer they are as for two copies, and the next read asks
+// again. The create and replaceRegion: ask nothing, and neither does any read of a texture of
+// another shape or on a GPU of its own memory.
+void test_managed_texture_asks_the_host_its_place()
+{
+	Fixture fx;
+	std::vector<uint8_t> mem(0x800000, 0xff);
+	RgfxRegion region(mem.data(), mem.size());
+	struct Host {
+		uint32_t status = RGFX_STATUS_OK;
+		bool answers = true;
+		std::vector<RgfxObjId> asked;
+		static bool ask(void *c, const void *message, uint32_t size, void *reply,
+		                uint32_t capacity, uint32_t *replySize)
+		{
+			Host *h = static_cast<Host *>(c);
+			RgfxManagedTexturePlace m = {};
+			CHECK(size == sizeof(m));
+			std::memcpy(&m, message, sizeof(m));
+			CHECK(m.header.type == RGFX_CMD_MANAGED_TEXTURE_PLACE && m.header.size == sizeof(m));
+			h->asked.push_back(m.obj_id);
+			if (!h->answers)
+				return false;
+			RgfxComplete answer = {};
+			answer.header = {RGFX_EVT_COMPLETE, sizeof(answer), 7};
+			answer.status = h->status;
+			CHECK(capacity >= sizeof(answer));
+			std::memcpy(reply, &answer, sizeof(answer));
+			*replySize = sizeof(answer);
+			return true;
+		}
+	} host;
+	fx.ser.setAsker(&Host::ask, &host);
+	CHECK(!fx.ser.asksManagedPlace());
+	fx.ser.setAsksManagedPlace(true);
+	const uint8_t pixel[4] = {1, 2, 3, 4};
+	enum Answer { Over, Two, None };
+	struct Case {
+		BOOL unified;
+		NSUInteger levels;
+		NSUInteger arrayLength;
+		Answer answer;
+		bool asks;
+	};
+	const Case cases[] = {
+	    {YES, 1, 1, Over, true}, {YES, 1, 1, Two, true},   {YES, 1, 1, None, true},
+	    {YES, 1, 2, Over, true}, {YES, 1, 2, Two, true},   {YES, 3, 1, Over, false},
+	    {NO, 1, 1, Two, false},  {NO, 3, 1, Over, false},
+	};
+	for (const Case &c : cases) {
+		for (bool addressFirst : {false, true}) {
+			@autoreleasepool {
+				RgfxUnifiedAnswerDevice *device = [RgfxUnifiedAnswerDevice new];
+				device.unified = c.unified;
+				MTLTextureDescriptor *desc = [MTLTextureDescriptor
+				    texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+				                                 width:100
+				                                height:16
+				                             mipmapped:c.levels > 1];
+				desc.mipmapLevelCount = c.levels;
+				if (c.arrayLength > 1) {
+					desc.textureType = MTLTextureType2DArray;
+					desc.arrayLength = c.arrayLength;
+				}
+				desc.storageMode = MTLStorageModeManaged;
+				host.asked.clear();
+				host.answers = c.answer != None;
+				host.status = c.answer == Over ? RGFX_STATUS_OK : RGFX_STATUS_NOT_FOUND;
+				RgfxTexture *tex = [RgfxTexture managedTextureWithDescriptor:desc
+				                                                      region:&region
+				                                                       slabs:nullptr
+				                                                      device:(id<MTLDevice>)device
+				                                                  serializer:&fx.ser];
+				CHECK(tex != nil);
+				auto cpu = expectMessage<RgfxBufferOverHostMemory>(
+				    fx.ring, RGFX_CMD_BUFFER_OVER_HOST_MEMORY);
+				auto create = expectMessage<RgfxManagedTextureCreate>(
+				    fx.ring, RGFX_CMD_MANAGED_TEXTURE_CREATE);
+				CHECK(create.flags == RGFX_MANAGED_TEXTURE_LINEAR);
+				uint8_t *copy = mem.data() + cpu.region_offset;
+				[tex replaceRegion:MTLRegionMake2D(0, 0, 1, 1)
+				       mipmapLevel:0
+				         withBytes:pixel
+				       bytesPerRow:4];
+				CHECK(std::memcmp(copy, pixel, 4) == 0);
+				drainRing(fx.ring);
+				CHECK(host.asked.empty());
+
+				const bool readsGpuCopy =
+				    c.asks ? c.answer != Over : c.unified && (c.levels > 1 || c.arrayLength > 1);
+				uint8_t back[4] = {};
+				auto bytes = [&](id<MTLTexture> of) {
+					std::memset(back, 0, sizeof(back));
+					const NSUInteger queues = device.queuesAsked;
+					[of getBytes:back
+					    bytesPerRow:4
+					     fromRegion:MTLRegionMake2D(0, 0, 1, 1)
+					    mipmapLevel:0];
+					// The device's copy copies nothing here.
+					CHECK(device.queuesAsked == queues + (readsGpuCopy ? 1 : 0));
+					if (readsGpuCopy)
+						CHECK(back[0] == 0 && back[3] == 0);
+					else
+						CHECK(std::memcmp(back, pixel, 4) == 0);
+				};
+				auto address = [&](id of) {
+					CHECK([(id<RgfxMetalTextureInternals>)of virtualAddress] ==
+					      (readsGpuCopy ? nullptr : copy));
+				};
+				// Of a view first, which asks for its texture.
+				id<MTLTexture> view = [tex newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm];
+				CHECK(view != nil);
+				drainRing(fx.ring);
+				addressFirst ? address(view) : bytes(view);
+				CHECK(host.asked.size() == (c.asks ? 1 : 0));
+				addressFirst ? bytes(tex) : address(tex);
+				CHECK(host.asked.size() == (!c.asks ? 0 : c.answer == None ? 2 : 1));
+				if (c.answer == None) {
+					// Answered at last, over its copy: every read from then on.
+					host.answers = true;
+					host.status = RGFX_STATUS_OK;
+					CHECK([(id<RgfxMetalTextureInternals>)tex virtualAddress] == copy);
+					host.status = RGFX_STATUS_NOT_FOUND;
+					[tex getBytes:back
+					    bytesPerRow:4
+					     fromRegion:MTLRegionMake2D(0, 0, 1, 1)
+					    mipmapLevel:0];
+					CHECK(std::memcmp(back, pixel, 4) == 0 && host.asked.size() == 3);
+				}
+				for (RgfxObjId asked : host.asked)
+					CHECK(asked == tex.rgfxObjId);
+				RgfxMsgHeader extra = {};
+				std::vector<uint8_t> extraBytes;
+				CHECK(!fx.ring.next(&extra, &extraBytes)); // the asks go by the kext's call
+			}
+			drainRing(fx.ring); // the destroys
+		}
+	}
+	fx.ser.setAsksManagedPlace(false);
+	fx.ser.setAsker(nullptr, nullptr);
 	drainRing(fx.ring);
 }
 
@@ -17033,6 +18357,7 @@ void test_no_copy_buffers()
 		CHECK(cb.status == MTLCommandBufferStatusCompleted);
 	};
 	uint8_t *block = nullptr;
+	RgfxHeapOverHostMemory heap = {};
 	@autoreleasepool {
 		RgfxBuffer *b = [RgfxBuffer bufferWithBytesNoCopy:p
 		                                           length:0x14000
@@ -17056,8 +18381,7 @@ void test_no_copy_buffers()
 		CHECK([b setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateNonVolatile);
 		CHECK(!b.rgfxIsPurgeable);
 		// Its GPU copy is a range of a slab: a heap over a block, the buffer placed in it.
-		auto heap =
-		    expectMessage<RgfxHeapOverHostMemory>(f.control, RGFX_CMD_HEAP_OVER_HOST_MEMORY);
+		heap = expectMessage<RgfxHeapOverHostMemory>(f.control, RGFX_CMD_HEAP_OVER_HOST_MEMORY);
 		auto create = expectMessage<RgfxBufferAtOffset>(f.control, RGFX_CMD_BUFFER_AT_OFFSET);
 		CHECK(create.obj_id == b.rgfxObjId && create.length == 0x14000 &&
 		      create.heap_obj_id == heap.obj_id && b.gpuAddress == heap.gpu_address + create.offset);
@@ -17157,13 +18481,16 @@ void test_no_copy_buffers()
 		RgfxBuffer *odd = noCopy(reinterpret_cast<void *>(holed + 0x13), 0x100,
 		                         MTLResourceStorageModeManaged);
 		CHECK(odd != nil && [odd contents] == reinterpret_cast<void *>(holed + 0x13));
-		auto c = expectMessage<RgfxBufferOverHostMemory>(f.control, RGFX_CMD_BUFFER_OVER_HOST_MEMORY);
+		// Its copy lies in the first buffer's slab, kept once that buffer went.
+		auto c = expectMessage<RgfxBufferAtOffset>(f.control, RGFX_CMD_BUFFER_AT_OFFSET);
+		CHECK(c.heap_obj_id == heap.obj_id);
+		(void)expectMessage<RgfxManagedBufferCreateWhole>(f.control, RGFX_CMD_MANAGED_BUFFER_CREATE);
 		reinterpret_cast<uint8_t *>(holed)[0x14] = 0xd1;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 		[odd didModifyRange:NSMakeRange(1, 1)];
 #pragma clang diagnostic pop
-		CHECK(mem[c.region_offset + 1] == 0xd1);
+		CHECK(mem[heap.region_offset + c.offset + 1] == 0xd1);
 		auto range =
 		    expectMessage<RgfxBufferDidModifyRange>(f.control, RGFX_CMD_BUFFER_DID_MODIFY_RANGE);
 		CHECK(range.obj_id == odd.rgfxObjId && range.location == 1 && range.length == 1);
@@ -17263,6 +18590,14 @@ void test_no_copy_buffers_past_max_buffer_length_are_nil()
 	CHECK(!RgfxMemoryShadow::anyLive());
 }
 
+// `buffer`'s note that the app read its gpuAddress, which it posts once for its life
+// (RgfxEscapes), next on `ring`.
+static void expectAddressNote(TestRing &ring, RgfxBuffer *buffer)
+{
+	auto note = expectMessage<RgfxBufferEscaped>(ring, RGFX_CMD_BUFFER_ESCAPED);
+	CHECK(note.obj_id == buffer.rgfxObjId && note.kind == RGFX_BUFFER_ESCAPED_GPU_ADDRESS);
+}
+
 // newBufferWithBytesNoCopy: over writable Shared app memory where the region has pages blocks
 // (RgfxBuffer.h): the buffer lies over the app's own pages, no block or shadow of its own, its
 // create a BUFFER_OVER_PAGES over the block the kext gave for exactly the app's bytes, at the
@@ -17295,10 +18630,8 @@ void test_no_copy_buffers_in_place()
 	RgfxRegion region(mem.data(), mem.size());
 	BlockLog blocks;
 	region.setBlockSource(&BlockLog::alloc, &BlockLog::release, &blocks);
-	RgfxRegionSlabSource slabSource(region, f.ser, false, true);
+	RgfxRegionSlabSource slabSource(region, f.ser);
 	RgfxSlabs slabs(slabSource);
-	RgfxRegionSlabSource plainSource(region, f.ser);
-	RgfxSlabs plainSlabs(plainSource);
 	struct Pages {
 		std::vector<std::tuple<const void *, uint64_t, bool>> asked;
 		uint64_t offset = RGFX_ALLOCATIONS_OFFSET + 0x100000;
@@ -17352,6 +18685,7 @@ void test_no_copy_buffers_in_place()
 		CHECK(create.block_offset == pages.offset && create.block_size == pages.size);
 		CHECK(create.offset == 0x123 && create.gpu_address == b.gpuAddress);
 		CHECK(b.gpuAddress % 0x1000 == 0x123 && b.gpuAddress >= RGFX_CONTEXT_VA_BASE);
+		expectAddressNote(f.control, b);
 		releasedBefore = blocks.released.size();
 	}
 	CHECK(eventually([&] { return freedState.load() == 1; }));
@@ -17547,21 +18881,6 @@ void test_no_copy_buffers_in_place()
 		CHECK(expectMessage<RgfxObjectDestroy>(f.control, RGFX_CMD_OBJECT_DESTROY).obj_id == copy);
 		drainRing(f.control);
 		f.ser.setManagedAtCopy(false);
-		// Where the device makes no Managed buffer over a Shared one: the shadow, no block asked.
-		@autoreleasepool {
-			RgfxBuffer *shadowed = [RgfxBuffer bufferWithBytesNoCopy:p
-			                                                  length:0x1000
-			                                                 options:MTLResourceStorageModeManaged
-			                                             deallocator:nil
-			                                               maxLength:0
-			                                                  region:&region
-			                                                   slabs:&plainSlabs
-			                                                  device:nil
-			                                              serializer:&f.ser];
-			CHECK(shadowed != nil && [shadowed rgfxShadow] != nullptr && pages.asked.size() == 1);
-			CHECK(![shadowed rgfxOverPagesItself]);
-			drainRing(f.control);
-		}
 		drainRing(f.control);
 	}
 	@autoreleasepool {
@@ -17641,7 +18960,7 @@ void test_a_texture_over_pages_the_device_refuses_is_nil()
 	RgfxRegion region(mem.data(), mem.size());
 	BlockLog blocks;
 	region.setBlockSource(&BlockLog::alloc, &BlockLog::release, &blocks);
-	RgfxRegionSlabSource slabSource(region, a.ser, false, true);
+	RgfxRegionSlabSource slabSource(region, a.ser);
 	RgfxSlabs slabs(slabSource);
 	struct Pages {
 		static bool block(void *, const void *, uint64_t, uint32_t, uint64_t *offset,
@@ -17726,7 +19045,7 @@ void test_no_copy_buffers_over_the_same_bytes_share_a_block()
 	RgfxRegion region(mem.data(), mem.size());
 	BlockLog blocks;
 	region.setBlockSource(&BlockLog::alloc, &BlockLog::release, &blocks);
-	RgfxRegionSlabSource slabSource(region, f.ser, false, true);
+	RgfxRegionSlabSource slabSource(region, f.ser);
 	RgfxSlabs slabs(slabSource);
 	struct Pages {
 		int asked = 0;
@@ -17781,6 +19100,7 @@ void test_no_copy_buffers_over_the_same_bytes_share_a_block()
 			CHECK(one.obj_id == shared.rgfxObjId && over.obj_id == managed.rgfxObjId &&
 			      over.cpu_buffer_obj_id == two.obj_id);
 			CHECK(one.obj_id != two.obj_id && shared.gpuAddress != managed.gpuAddress);
+			expectAddressNote(f.control, shared);
 			CHECK((two.options & MTLResourceStorageModeMask) == MTLResourceStorageModeShared);
 			// Bit 24, and fewer bytes: blocks of their own.
 			RgfxBuffer *bit24 = noCopy(p, 0x4000, MTLResourceStorageModeShared | (1u << 24));
@@ -17838,7 +19158,7 @@ void test_no_copy_buffers_lie_at_the_host_s_address()
 	RgfxRegion region(mem.data(), mem.size());
 	BlockLog blocks;
 	region.setBlockSource(&BlockLog::alloc, &BlockLog::release, &blocks);
-	RgfxRegionSlabSource slabSource(region, f.ser, false, true);
+	RgfxRegionSlabSource slabSource(region, f.ser);
 	RgfxSlabs slabs(slabSource);
 	struct Pages {
 		int asked = 0;
@@ -17880,11 +19200,13 @@ void test_no_copy_buffers_lie_at_the_host_s_address()
 		auto one = expectMessage<RgfxBufferOverPages>(f.control, RGFX_CMD_BUFFER_OVER_PAGES);
 		CHECK(one.obj_id == shared.rgfxObjId && one.offset == 0x123);
 		CHECK(one.gpu_address == view + 0x123 && shared.gpuAddress == view + 0x123);
+		expectAddressNote(f.control, shared);
 		RgfxBuffer *again = noCopy(p, 0x3000, MTLResourceStorageModeShared);
 		auto two = expectMessage<RgfxBufferOverPages>(f.control, RGFX_CMD_BUFFER_OVER_PAGES);
 		CHECK(again != nil && pages.asked == 1 && two.block_offset == one.block_offset);
 		CHECK(two.obj_id == again.rgfxObjId && again.gpuAddress == shared.gpuAddress &&
 		      two.gpu_address == one.gpu_address);
+		expectAddressNote(f.control, again);
 		RgfxBuffer *managed = noCopy(p, 0x3000, MTLResourceStorageModeManaged);
 		auto three = expectMessage<RgfxBufferOverPages>(f.control, RGFX_CMD_BUFFER_OVER_PAGES);
 		auto over =
@@ -17925,7 +19247,7 @@ void test_no_copy_buffers_ask_the_host_s_address_where_their_block_is_answered_f
 	RgfxRegion region(mem.data(), mem.size());
 	BlockLog blocks;
 	region.setBlockSource(&BlockLog::alloc, &BlockLog::release, &blocks);
-	RgfxRegionSlabSource slabSource(region, f.ser, false, true);
+	RgfxRegionSlabSource slabSource(region, f.ser);
 	RgfxSlabs slabs(slabSource);
 	struct Pages {
 		int asked = 0;
@@ -18027,6 +19349,7 @@ void test_no_copy_buffers_ask_the_host_s_address_where_their_block_is_answered_f
 		host.at[again.rgfxObjId] = view + 0x123;
 		CHECK(again.gpuAddress == view + 0x123 && host.asked.size() == 3 &&
 		      host.asked[2] == again.rgfxObjId);
+		expectAddressNote(f.control, again);
 		// Managed: its copy at 0, its address asked as the Managed buffer is made there.
 		host.fallback = view + 0x123;
 		RgfxBuffer *managed = noCopy(p, 0x3000, MTLResourceStorageModeManaged);
@@ -18044,6 +19367,110 @@ void test_no_copy_buffers_ask_the_host_s_address_where_their_block_is_answered_f
 	vm_deallocate(mach_task_self(), app, 0x10000);
 	}
 	CHECK(!RgfxMemoryShadow::anyLive());
+}
+
+// Where the host has no Private block for a Private buffer, or for a Private heap, it makes the
+// object at an address of its own, or refuses it, which the create asks (PAGES_BUFFER_ADDRESS)
+// before it answers. One the host made lies at the host's address from the start, and a buffer
+// placed in such a heap at the heap's plus its offset, nothing asked later; one it refused is nil,
+// as Metal answers where memory runs out, destroyed on the host, its pick given back. A host that
+// knows no such ask leaves the pick, and an object in a block the host gave asks nothing.
+void test_private_objects_with_no_block_lie_at_the_host_s_address()
+{
+	struct Host {
+		bool gives = false;
+		uint32_t status = RGFX_STATUS_OK;
+		uint64_t at = 0;
+		std::vector<RgfxObjId> asked;
+		static bool take(void *c, uint64_t size, uint64_t *gpuAddress, uint64_t *length)
+		{
+			*gpuAddress = uint64_t{1} << 44;
+			*length = size;
+			return static_cast<Host *>(c)->gives;
+		}
+		static void give(void *, uint64_t, uint64_t) {}
+		static bool ask(void *c, const void *message, uint32_t size, void *reply, uint32_t capacity,
+		                uint32_t *replySize)
+		{
+			Host *h = static_cast<Host *>(c);
+			RgfxPagesBufferAddress m = {};
+			CHECK(size == sizeof(m) && capacity >= sizeof(RgfxPagesAnswer));
+			std::memcpy(&m, message, sizeof(m));
+			CHECK(m.header.type == RGFX_CMD_PAGES_BUFFER_ADDRESS);
+			h->asked.push_back(m.obj_id);
+			RgfxPagesAnswer answer = {};
+			answer.header = {RGFX_EVT_COMPLETE, sizeof(answer), 7};
+			answer.status = h->status;
+			answer.gpu_address = h->status == RGFX_STATUS_OK ? h->at : 0;
+			std::memcpy(reply, &answer, sizeof(answer));
+			*replySize = sizeof(answer);
+			return true;
+		}
+	} host;
+	QueueFixture f;
+	(void)expectQueueCreate(f.control);
+	// The process's own range has room for one heap's span and no more, so a pick not given back
+	// leaves none for the next.
+	const uint64_t base = RGFX_CONTEXT_VA_BASE, span = RgfxIdSpace::addressSpan(0x10000);
+	f.ids.setBases(uint64_t{4} << RGFX_CONTEXT_OBJ_ID_SHIFT, base, span);
+	auto picked = [&](uint64_t at) { return at >= base && at < base + span; };
+	f.ids.setPrivateBlockSource(&Host::take, &Host::give, &host);
+	f.ser.setAsker(&Host::ask, &host);
+	const uint64_t lies = uint64_t{3} << 40;
+	auto buffer = [&] {
+		return [RgfxBuffer bufferWithLength:0x1000
+		                            options:MTLResourceStorageModePrivate
+		                             device:nil
+		                         serializer:&f.ser];
+	};
+	auto heap = [&] {
+		MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+		hd.size = 0x10000;
+		hd.type = MTLHeapTypePlacement;
+		return [RgfxHeap heapWithDescriptor:hd device:nil serializer:&f.ser];
+	};
+	@autoreleasepool {
+		// Made elsewhere: asked once, by the create.
+		host.at = lies;
+		RgfxBuffer *made = buffer();
+		const auto create = expectMessage<RgfxBufferCreate>(f.control, RGFX_CMD_BUFFER_CREATE);
+		CHECK(made != nil && create.obj_id == made.rgfxObjId && picked(create.gpu_address));
+		CHECK(host.asked.size() == 1 && host.asked[0] == made.rgfxObjId);
+		CHECK(made.gpuAddress == lies && host.asked.size() == 1);
+		// Refused: no buffer, and the host drops its id.
+		host.status = RGFX_STATUS_REFUSED;
+		CHECK(buffer() == nil && host.asked.size() == 2);
+		const auto lost = expectMessage<RgfxBufferCreate>(f.control, RGFX_CMD_BUFFER_CREATE);
+		CHECK(picked(lost.gpu_address) && lost.obj_id == host.asked[1]);
+		CHECK(expectMessage<RgfxObjectDestroy>(f.control, RGFX_CMD_OBJECT_DESTROY).obj_id ==
+		      lost.obj_id);
+		// A heap the same, every pick before it given back, and a buffer placed in it asks nothing.
+		CHECK(heap() == nil && host.asked.size() == 3);
+		const auto lostHeap = expectMessage<RgfxHeapCreate>(f.control, RGFX_CMD_HEAP_CREATE);
+		CHECK(lostHeap.gpu_address == base);
+		CHECK(expectMessage<RgfxObjectDestroy>(f.control, RGFX_CMD_OBJECT_DESTROY).obj_id ==
+		      lostHeap.obj_id);
+		host.status = RGFX_STATUS_OK;
+		host.at = 2 * lies;
+		RgfxHeap *over = heap();
+		CHECK(over != nil && [(id<RgfxMetalHeapInternals>)over gpuAddress] == 2 * lies);
+		CHECK(host.asked.size() == 4);
+		RgfxBuffer *placed =
+		    (RgfxBuffer *)[over newBufferWithLength:0x1000
+		                                    options:MTLResourceStorageModePrivate
+		                                     offset:0x8000];
+		CHECK(placed.gpuAddress == 2 * lies + 0x8000 && host.asked.size() == 4);
+		drainRing(f.control);
+		// A host that answers the ask of no such buffer: at the pick.
+		host.status = RGFX_STATUS_NOT_FOUND;
+		CHECK(picked(buffer().gpuAddress) && host.asked.size() == 5);
+		// In a block: at the pick, nothing asked.
+		host.gives = true;
+		CHECK(buffer().gpuAddress == uint64_t{1} << 44 && host.asked.size() == 5);
+	}
+	drainRing(f.control);
+	// Every pick went back.
+	CHECK(f.ids.allocAddress(0x10000, 1) == base);
 }
 
 // The references the VM object under `address` has, mapping and memory entries alike
@@ -18144,7 +19571,7 @@ void test_no_copy_buffer_over_remapped_memory_takes_its_own_block()
 	} pages;
 	BlockLog &blocks = pages.blocks;
 	region.setBlockSource(&Pages::alloc, &Pages::release, &pages);
-	RgfxRegionSlabSource slabSource(region, f.ser, false, true);
+	RgfxRegionSlabSource slabSource(region, f.ser);
 	RgfxSlabs slabs(slabSource);
 	region.setPagesBlockSource(&Pages::block, &pages);
 	vm_address_t app = 0;
@@ -18213,13 +19640,11 @@ void test_no_copy_buffer_over_remapped_memory_takes_its_own_block()
 // a texture's or view's gpuResourceID, or it or such a texture joining a residency set. A
 // texture's or view's act names the buffer, and threads racing to the first act post one note.
 // No act of a buffer the note does not cover posts one (a device buffer, a no-copy one over
-// Managed bytes, whether over the region or in a slab's copy), nor of one made where the device
-// takes no note (RGFX_FEATURE_BUFFER_ESCAPED).
+// Managed bytes, whether over the region or in a slab's copy).
 void test_no_copy_buffer_escape_notes()
 {
 	@autoreleasepool {
 	Fixture fx;
-	fx.ser.setCarriesBufferEscaped(true);
 	std::vector<uint8_t> mem(RGFX_ALLOCATIONS_OFFSET + 0x200000, 0xff);
 	RgfxRegion region(mem.data(), mem.size());
 	BlockLog blocks;
@@ -18382,15 +19807,15 @@ void test_no_copy_buffer_escape_notes()
 	noted(raced, RGFX_BUFFER_ESCAPED_GPU_ADDRESS);
 
 	// Buffers the note does not cover post none: a device buffer, a no-copy one over Managed
-	// bytes in a block of the process's, and one over Managed app memory, whose copy lies in a
-	// slab.
+	// bytes in a block of the process's, and one over Managed app memory, whose CPU copy is a
+	// buffer over its pages.
 	RgfxRegion::Block managedBlock = region.allocate(0x1000);
 	RgfxBuffer *uncovered[3] = {
 	    [RgfxBuffer bufferWithLength:0x100 options:shared device:nil serializer:&fx.ser],
 	    noCopy(const_cast<uint8_t *>(managedBlock.ptr), 0x1000, managedOptions),
 	    noCopy(bytes + 0x14000, 0x2000, managedOptions),
 	};
-	CHECK([uncovered[2] rgfxShadow] != nullptr);
+	CHECK([uncovered[2] rgfxShadow] == nullptr);
 	drainRing(fx.ring);
 	for (RgfxBuffer *b : uncovered) {
 		CHECK(b != nil);
@@ -18404,15 +19829,6 @@ void test_no_copy_buffer_escape_notes()
 		CHECK(ringEmpty(fx.ring));
 	}
 
-	// Made where the device takes no note: none, ever.
-	fx.ser.setCarriesBufferEscaped(false);
-	RgfxBuffer *quiet = noCopy(bytes + 0x18000, 0x2000, shared);
-	(void)quiet.gpuAddress;
-	CHECK(ringEmpty(fx.ring));
-	fx.ser.setCarriesBufferEscaped(true);
-	(void)quiet.gpuAddress;
-	[enc setBuffer:quiet offset:0 atIndex:0];
-	CHECK(ringEmpty(fx.ring));
 	drainRing(fx.ring);
 	}
 	vm_deallocate(mach_task_self(), app, 0x40000);
@@ -18420,117 +19836,11 @@ void test_no_copy_buffer_escape_notes()
 	CHECK(!RgfxMemoryShadow::anyLive());
 }
 
-// A slab's buffer made over pages of its own (BUFFER_OVER_PAGES, a Shared one past 2 MiB over a slab
-// of the process's own pages), whose message the host takes as any no-copy buffer's, is one the
-// escape note covers: a device buffer's, and a no-copy one's shadow over memory the kext makes no
-// block of. The app's read of its gpuAddress posts the note, once. A buffer placed in a slab's heap
-// (BUFFER_AT_OFFSET) posts none, nor does a Managed one past 2 MiB (the region's slab).
-void test_slab_buffers_over_pages_escape_notes()
-{
-	@autoreleasepool {
-	Fixture fx;
-	fx.ser.setCarriesBufferEscaped(true);
-	std::vector<uint8_t> mem(RGFX_ALLOCATIONS_OFFSET + 0x1000000, 0xff);
-	RgfxRegion region(mem.data(), mem.size());
-	BlockLog blocks;
-	region.setBlockSource(&BlockLog::alloc, &BlockLog::release, &blocks);
-	// The kernel's plain pages, and the kext's pages blocks of writable memory alone.
-	struct Vm {
-		std::map<uint8_t *, std::unique_ptr<uint8_t[]>> held;
-		BlockLog *blocks = nullptr;
-		static int pages(void *c, uint64_t size, uint8_t **bytes)
-		{
-			std::unique_ptr<uint8_t[]> memory(new uint8_t[size]());
-			*bytes = memory.get();
-			static_cast<Vm *>(c)->held[*bytes] = std::move(memory);
-			return KERN_SUCCESS;
-		}
-		static void unmap(void *c, uint8_t *bytes, uint64_t) { static_cast<Vm *>(c)->held.erase(bytes); }
-		static bool block(void *c, const void *, uint64_t, uint32_t how, uint64_t *offset,
-		                  uint64_t *size, uint64_t *gpuAddress)
-		{
-			const bool writable = (how & RgfxRegion::kPagesWritable) != 0;
-			*gpuAddress = 0;
-			if (!writable)
-				return false;
-			*size = 0x1000;
-			return BlockLog::alloc(static_cast<Vm *>(c)->blocks, 0x1000, 0x1000, offset);
-		}
-	} vm;
-	vm.blocks = &blocks;
-	region.setPagesBlockSource(&Vm::block, &vm);
-	RgfxPagesMemory calls;
-	calls.context = &vm;
-	calls.pages = &Vm::pages;
-	calls.unmap = &Vm::unmap;
-	RgfxRegionSlabSource regionSource(region, fx.ser);
-	RgfxPagesSlabSource pagesSource(region, fx.ser, calls, 16ull << 30);
-	RgfxSlabs slabs(regionSource);
-	slabs.setFirst(&pagesSource);
-	const NSUInteger big = 3ull << 20;
-	vm_address_t app = 0;
-	CHECK(vm_allocate(mach_task_self(), &app, big, VM_FLAGS_ANYWHERE) == KERN_SUCCESS);
-	CHECK(vm_protect(mach_task_self(), app, big, false, VM_PROT_READ) == KERN_SUCCESS);
-	@autoreleasepool {
-	auto device = [&](NSUInteger length, MTLResourceOptions options) {
-		RgfxBuffer *b = [RgfxBuffer bufferForDeviceWithLength:length
-		                                              options:options
-		                                                bytes:nullptr
-		                                            maxLength:0
-		                                                slabs:&slabs
-		                                               device:nil
-		                                           serializer:&fx.ser];
-		CHECK(b != nil);
-		return b;
-	};
-	auto readOnce = [&](RgfxBuffer *buffer) {
-		const uint64_t address = buffer.gpuAddress;
-		auto note = expectMessage<RgfxBufferEscaped>(fx.ring, RGFX_CMD_BUFFER_ESCAPED);
-		CHECK(note.obj_id == buffer.rgfxObjId && note.kind == RGFX_BUFFER_ESCAPED_GPU_ADDRESS);
-		CHECK(ringEmpty(fx.ring));
-		CHECK(buffer.gpuAddress == address);
-		CHECK(ringEmpty(fx.ring));
-	};
-	RgfxBuffer *large = device(big, MTLResourceStorageModeShared);
-	auto over = expectMessage<RgfxBufferOverPages>(fx.ring, RGFX_CMD_BUFFER_OVER_PAGES);
-	CHECK(over.obj_id == large.rgfxObjId && over.length == big);
-	drainRing(fx.ring);
-	readOnce(large);
-
-	RgfxBuffer *shadowed = [RgfxBuffer bufferWithBytesNoCopy:reinterpret_cast<void *>(app)
-	                                                  length:big
-	                                                 options:MTLResourceStorageModeShared
-	                                             deallocator:nil
-	                                               maxLength:0
-	                                                  region:&region
-	                                                   slabs:&slabs
-	                                                  device:nil
-	                                              serializer:&fx.ser];
-	CHECK(shadowed != nil && [shadowed rgfxShadow] != nullptr);
-	over = expectMessage<RgfxBufferOverPages>(fx.ring, RGFX_CMD_BUFFER_OVER_PAGES);
-	CHECK(over.obj_id == shadowed.rgfxObjId);
-	drainRing(fx.ring);
-	readOnce(shadowed);
-
-	RgfxBuffer *placed = device(0x1000, MTLResourceStorageModeShared);
-	RgfxBuffer *managed = device(big, MTLResourceStorageModeManaged);
-	drainRing(fx.ring);
-	(void)placed.gpuAddress;
-	(void)managed.gpuAddress;
-	CHECK(ringEmpty(fx.ring));
-	}
-	drainRing(fx.ring);
-	vm_deallocate(mach_task_self(), app, big);
-	}
-	CHECK(!RgfxMemoryShadow::anyLive());
-}
-
 // A no-copy buffer's GPU copy (its shadow) is a range of a slab of its options, as a device
-// buffer's is (RgfxBuffer.h): with the process's own pages as the slabs' first source, the
-// copies of read-only memory, Shared and Managed, where the kext makes no block of it (a host
-// without READ_ONLY_PAGES), lie in them, seeded from the memory, eight 4 KiB
-// copies a page apart in one heap over one pages block, and the region gives none of them a block
-// of its own (each took one before: the region held every app-sized copy).
+// buffer's is (RgfxBuffer.h): the copies of read-only memory, Shared and Managed, where the kext
+// makes no block of it (a host without READ_ONLY_PAGES), lie in one slab, seeded from the memory,
+// eight 4 KiB copies a page apart in its heap, and the region gives none of them a block of its
+// own.
 void test_no_copy_shadows_lie_in_slabs()
 {
 	@autoreleasepool {
@@ -18540,45 +19850,8 @@ void test_no_copy_shadows_lie_in_slabs()
 	RgfxRegion region(mem.data(), mem.size());
 	BlockLog blocks;
 	region.setBlockSource(&BlockLog::alloc, &BlockLog::release, &blocks);
-	// The kernel's plain pages, zero-filled, and the kext's pages blocks of them, each a block of
-	// the region's a page long.
-	struct Vm {
-		std::map<uint8_t *, std::unique_ptr<uint8_t[]>> held;
-		std::vector<const void *> wired;
-		BlockLog *blocks = nullptr;
-		static int pages(void *c, uint64_t size, uint8_t **bytes)
-		{
-			std::unique_ptr<uint8_t[]> memory(new uint8_t[size]());
-			*bytes = memory.get();
-			static_cast<Vm *>(c)->held[*bytes] = std::move(memory);
-			return KERN_SUCCESS;
-		}
-		static void unmap(void *c, uint8_t *bytes, uint64_t) { static_cast<Vm *>(c)->held.erase(bytes); }
-		static bool block(void *c, const void *address, uint64_t, uint32_t how, uint64_t *offset,
-		                  uint64_t *size, uint64_t *gpuAddress)
-		{
-			const bool writable = (how & RgfxRegion::kPagesWritable) != 0;
-			*gpuAddress = 0;
-			// No block of read-only memory, as a kext on a host without READ_ONLY_PAGES.
-			if (!writable)
-				return false;
-			Vm *vm = static_cast<Vm *>(c);
-			vm->wired.push_back(address);
-			*size = 0x1000;
-			return BlockLog::alloc(vm->blocks, 0x1000, 0x1000, offset);
-		}
-	} vm;
-	vm.blocks = &blocks;
-	region.setPagesBlockSource(&Vm::block, &vm);
-	RgfxPagesMemory calls;
-	calls.context = &vm;
-	calls.pages = &Vm::pages;
-	calls.unmap = &Vm::unmap;
-	// As a device that took MANAGED_AT_OFFSET and HEAP_OVER_PAGES makes them.
-	RgfxRegionSlabSource regionSource(region, f.ser, true);
-	RgfxPagesSlabSource pagesSource(region, f.ser, calls, 16ull << 30, true);
-	RgfxSlabs slabs(regionSource);
-	slabs.setFirst(&pagesSource);
+	RgfxRegionSlabSource source(region, f.ser);
+	RgfxSlabs slabs(source);
 	vm_address_t app = 0;
 	CHECK(vm_allocate(mach_task_self(), &app, 0x10000, VM_FLAGS_ANYWHERE) == KERN_SUCCESS);
 	uint8_t *p = reinterpret_cast<uint8_t *>(app);
@@ -18604,33 +19877,29 @@ void test_no_copy_shadows_lie_in_slabs()
 			      ![b rgfxShadow]->writable());
 			[held addObject:b];
 		}
-		CHECK(vm.held.size() == 1 && vm.wired.size() == 1 && blocks.allocated.size() == 1);
-		uint8_t *slab = vm.held.begin()->first;
-		auto heap = expectMessage<RgfxHeapOverPages>(f.control, RGFX_CMD_HEAP_OVER_PAGES);
-		CHECK(heap.block_offset == blocks.allocated[0] && heap.size_bytes == 2ull << 20);
+		CHECK(blocks.allocated.size() == 1);
+		auto heap = expectMessage<RgfxHeapOverHostMemory>(f.control, RGFX_CMD_HEAP_OVER_HOST_MEMORY);
+		CHECK(heap.region_offset == blocks.allocated[0] &&
+		      heap.size_bytes == RgfxSlabs::kSlabFirst);
+		uint8_t *slab = mem.data() + heap.region_offset;
 		for (int i = 0; i < 8; i++) {
 			auto at = expectMessage<RgfxBufferAtOffset>(f.control, RGFX_CMD_BUFFER_AT_OFFSET);
 			CHECK(at.obj_id == held[i].rgfxObjId && at.heap_obj_id == heap.obj_id &&
 			      at.offset == static_cast<uint64_t>(i) * 0x1000 && at.length == 0x1000);
 			CHECK(std::memcmp(slab + at.offset, p + i * 0x1000, 0x1000) == 0);
 		}
-		// A Managed one's CPU copy lies in a slab of its own class, placed in its heap.
+		// A Managed one's CPU copy lies beside them, a Shared buffer in the same heap.
 		RgfxBuffer *managed = noCopy(p + 0x8000, 0x2000, MTLResourceStorageModeManaged);
 		CHECK(managed != nil && [managed rgfxShadow] != nullptr &&
 		      ![managed rgfxShadow]->writable());
-		CHECK(vm.held.size() == 2 && blocks.allocated.size() == 2);
-		auto mheap = expectMessage<RgfxHeapOverPages>(f.control, RGFX_CMD_HEAP_OVER_PAGES);
-		auto mat =
-		    expectMessage<RgfxBufferManagedAtOffset>(f.control, RGFX_CMD_BUFFER_MANAGED_AT_OFFSET);
-		CHECK(mat.obj_id == managed.rgfxObjId && mat.heap_obj_id == mheap.obj_id &&
-		      mat.offset == 0 && mat.length == 0x2000);
-		uint8_t *copy = nullptr;
-		for (auto &h : vm.held)
-			if (h.first != slab)
-				copy = h.first;
-		CHECK(copy != nullptr && std::memcmp(copy, p + 0x8000, 0x2000) == 0);
-		// The region's only blocks are the two pages blocks.
-		CHECK(blocks.allocated.size() == vm.wired.size());
+		CHECK(blocks.allocated.size() == 1);
+		auto copy = expectMessage<RgfxBufferAtOffset>(f.control, RGFX_CMD_BUFFER_AT_OFFSET);
+		CHECK(copy.heap_obj_id == heap.obj_id && copy.offset == 0x8000 && copy.length == 0x2000);
+		auto over =
+		    expectMessage<RgfxManagedBufferCreateWhole>(f.control, RGFX_CMD_MANAGED_BUFFER_CREATE);
+		CHECK(over.create.obj_id == managed.rgfxObjId &&
+		      over.create.cpu_buffer_obj_id == copy.obj_id);
+		CHECK(std::memcmp(slab + copy.offset, p + 0x8000, 0x2000) == 0);
 	}
 	drainRing(f.control);
 	vm_deallocate(mach_task_self(), app, 0x10000);
@@ -18782,6 +20051,31 @@ void test_binds_note_shadow_writes()
 	CHECK(!RgfxMemoryShadow::anyLive());
 }
 
+// A block log that notes the objects destroyed on `ring` by the time a block is let go.
+struct DestroysAtRelease {
+	BlockLog blocks;
+	TestRing *ring;
+	std::vector<uint64_t> seenAtRelease; // the objects destroyed on the ring by each release
+	static bool alloc(void *c, uint64_t size, uint64_t align, uint64_t *offset)
+	{
+		return BlockLog::alloc(&static_cast<DestroysAtRelease *>(c)->blocks, size, align, offset);
+	}
+	static void release(void *c, uint64_t offset)
+	{
+		DestroysAtRelease *log = static_cast<DestroysAtRelease *>(c);
+		BlockLog::release(&log->blocks, offset);
+		RgfxMsgHeader h = {};
+		std::vector<uint8_t> bytes;
+		while (log->ring->next(&h, &bytes)) {
+			RgfxObjectDestroy d = {};
+			if (h.type == RGFX_CMD_OBJECT_DESTROY && bytes.size() >= sizeof(d)) {
+				std::memcpy(&d, bytes.data(), sizeof(d));
+				log->seenAtRelease.push_back(d.obj_id);
+			}
+		}
+	}
+};
+
 // A Managed texture's CPU copy goes with it: the texture's destroy, then its copy's buffer's,
 // then the copy's block goes back.
 void test_managed_texture_copy_block_after_destroys()
@@ -18789,31 +20083,9 @@ void test_managed_texture_copy_block_after_destroys()
 	Fixture fx;
 	std::vector<uint8_t> mem(RGFX_ALLOCATIONS_OFFSET + 0x100000, 0);
 	RgfxRegion region(mem.data(), mem.size());
-	struct Log {
-		BlockLog blocks;
-		TestRing *ring;
-		std::vector<uint64_t> seenAtRelease; // the objects destroyed on the ring by each release
-		static bool alloc(void *c, uint64_t size, uint64_t align, uint64_t *offset)
-		{
-			return BlockLog::alloc(&static_cast<Log *>(c)->blocks, size, align, offset);
-		}
-		static void release(void *c, uint64_t offset)
-		{
-			Log *log = static_cast<Log *>(c);
-			BlockLog::release(&log->blocks, offset);
-			RgfxMsgHeader h = {};
-			std::vector<uint8_t> bytes;
-			while (log->ring->next(&h, &bytes)) {
-				RgfxObjectDestroy d = {};
-				if (h.type == RGFX_CMD_OBJECT_DESTROY && bytes.size() >= sizeof(d)) {
-					std::memcpy(&d, bytes.data(), sizeof(d));
-					log->seenAtRelease.push_back(d.obj_id);
-				}
-			}
-		}
-	} log;
+	DestroysAtRelease log;
 	log.ring = &fx.ring;
-	region.setBlockSource(&Log::alloc, &Log::release, &log);
+	region.setBlockSource(&DestroysAtRelease::alloc, &DestroysAtRelease::release, &log);
 	uint64_t texId = 0, bufId = 0;
 	@autoreleasepool {
 		MTLTextureDescriptor *td =
@@ -18847,7 +20119,7 @@ void test_queue_ring_carries_only_command_buffers()
 {
 	QueueFixture f;
 	int calls = 0;
-	f.ids.setResourceIdSource(&oneChunk, &calls);
+	f.ids.setResourceIdSource(&fourChunks, &calls);
 	id<MTLCommandBuffer> cb = nil;
 	@autoreleasepool {
 		MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
@@ -19064,6 +20336,7 @@ void test_placed_resources_past_their_heap_are_nil()
 		CHECK(buffer(0x110000, 0) == nil);
 		CHECK(buffer(1, 0x100000) == nil);
 		CHECK(buffer(1, 0x100001) == nil);
+		CHECK(buffer(0, 0) == nil); // no bytes: the host refuses it as well
 		CHECK(ringEmpty(fx.ring));
 
 		// askTextureSize's 264192 bytes at 128: the last offset that holds it, and one on.
@@ -19111,7 +20384,7 @@ struct FunctionPointerDevice {
 	}
 };
 
-// A compute pipeline's handles and tables are the host's, where the host makes them: a handle of
+// A compute pipeline's handles and tables are the host's: a handle of
 // a function asks the host once and is the same object each time after; a function the kernel
 // does not link (the host's not found) is nil, asked once too. A table answers the host's
 // resource id, size and options; its sets go on the ring (FUNCTION_TABLE_SET), a nil handle as
@@ -19119,8 +20392,7 @@ struct FunctionPointerDevice {
 // functionHandleWithName: raise an unrecognized selector, as the AMD 5300M's do, but on an Apple GPU
 // a handle's gpuResourceID is 0, as the M3 Max's. A table stays NonVolatile whatever purgeable
 // state it is told, as the M3 Max's and the Intel 630's do. More binary functions answer the
-// pipeline itself, as the AMD 5300M's does. Where the host makes none, each is nil and asks
-// nothing.
+// pipeline itself, as the AMD 5300M's does.
 void test_function_pointers()
 {
 	Fixture fx;
@@ -19150,18 +20422,17 @@ void test_function_pointers()
 	(void)nextMessage(fx.ring, RGFX_CMD_COMPUTE_PIPELINE_CREATE);
 	MTLVisibleFunctionTableDescriptor *td = [MTLVisibleFunctionTableDescriptor new];
 	td.functionCount = 3;
-	CHECK([cs functionHandleWithFunction:add1] == nil);
-	CHECK([cs newVisibleFunctionTableWithDescriptor:td] == nil && device.calls == 0);
-	CHECK([cs newComputePipelineStateWithAdditionalBinaryFunctions:@[ neg ] error:&err] == nil &&
-	      err.code == RgfxMetalErrorUnsupported);
-
-	fx.ser.setCarriesFunctionPointers(true);
 	// More binary functions answer the pipeline itself and ask the host nothing, as the AMD
 	// 5300M's pipeline answers (oracle_binfn, macOS 26.7.1).
 	err = nil;
 	CHECK([cs newComputePipelineStateWithAdditionalBinaryFunctions:@[ neg ] error:&err] == cs &&
 	      err == nil && device.calls == 0);
 	CHECK([cs newComputePipelineStateWithAdditionalBinaryFunctions:@[] error:&err] == cs && err == nil);
+	// The SPI form with resource indices answers as the public one.
+	CHECK(((id (*)(id, SEL, id, uintptr_t, NSError **))objc_msgSend)(
+	          cs, NSSelectorFromString(@"newComputePipelineStateWithAdditionalBinaryFunctions:resourceIndices:error:"),
+	          @[ neg ], 0, &err) == cs &&
+	      err == nil && device.calls == 0);
 	id<MTLFunctionHandle> h = [cs functionHandleWithFunction:add1];
 	CHECK(h != nil && device.calls == 1);
 	if (h == nil)
@@ -19502,6 +20773,50 @@ bool askTextureSizeCounted(void *context, const void *message, uint32_t size, vo
 	return askTextureSize(context, message, size, reply, capacity, reply_size);
 }
 
+// A view of a Memoryless texture is nil and posts nothing, as on the M3 Max under macOS 27.0.1
+// (metal2vulkan's probe memoryless_uses.m): in its own format alone, and of its type, levels and
+// slices. A Private texture of the same shape has both.
+void test_a_view_of_a_memoryless_texture_is_nil()
+{
+	id apple = [RgfxAppleFamilyDevice new];
+	Fixture fx;
+	@autoreleasepool {
+	for (const MTLStorageMode storage : {MTLStorageModeMemoryless, MTLStorageModePrivate}) {
+		drainRing(fx.ring); // the last one's destroy
+		MTLTextureDescriptor *desc =
+		    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+		                                                       width:64
+		                                                      height:64
+		                                                   mipmapped:NO];
+		desc.storageMode = storage;
+		desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView;
+		RgfxTexture *tex = [RgfxTexture textureWithDescriptor:desc
+		                                                 heap:RGFX_OBJ_NONE
+		                                           heapOffset:0
+		                                               device:apple
+		                                           serializer:&fx.ser];
+		(void)expectMessage<RgfxTextureCreate>(fx.ring, RGFX_CMD_TEXTURE_CREATE);
+		CHECK(tex != nil && tex.storageMode == storage);
+		const bool made = storage == MTLStorageModePrivate;
+		id<MTLTexture> whole = [tex newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm];
+		CHECK((whole != nil) == made);
+		if (made)
+			(void)expectMessage<RgfxTextureView>(fx.ring, RGFX_CMD_TEXTURE_VIEW);
+		id<MTLTexture> part = [tex newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm
+		                                             textureType:MTLTextureType2D
+		                                                  levels:NSMakeRange(0, 1)
+		                                                  slices:NSMakeRange(0, 1)];
+		CHECK((part != nil) == made);
+		if (made)
+			(void)expectMessage<RgfxTextureView>(fx.ring, RGFX_CMD_TEXTURE_VIEW);
+		RgfxMsgHeader h;
+		std::vector<uint8_t> bytes;
+		CHECK(!fx.ring.next(&h, &bytes));
+	}
+	}
+	drainRing(fx.ring);
+}
+
 // A Memoryless texture, which an Apple GPU's rules let a heap make, takes none of the heap, as the
 // M3 Max under macOS 27.0.1 answers (metal2vulkan's probe memoryless_load_heap.m): an Automatic
 // heap, Private or Shared, makes it with no range taken, routed at offset 0, its usedSize and
@@ -19817,7 +21132,7 @@ void test_heap_outlives_its_resources()
 {
 	Fixture fx;
 	int calls = 0;
-	fx.ids.setResourceIdSource(&oneChunk, &calls);
+	fx.ids.setResourceIdSource(&fourChunks, &calls);
 	RgfxHeap *heap = nil;
 	id<MTLBuffer> buf = nil;
 	id<MTLTexture> tex = nil;
@@ -19892,6 +21207,19 @@ void test_texture_framebuffer_only()
 	}
 }
 
+// The Apple GPU's texture answers NO even with a full mip chain. The x86 Macs' textures
+// lack the selector. A view and a texture over an IOSurface give the same answer.
+void checkMipGenerationQuery(id<MTLTexture> texture)
+{
+	SEL query = NSSelectorFromString(@"canGenerateMipmapLevels");
+#if defined(__arm64__)
+	CHECK([texture respondsToSelector:query]);
+	CHECK(!((BOOL (*)(id, SEL))objc_msgSend)(texture, query));
+#else
+	CHECK(![texture respondsToSelector:query]);
+#endif
+}
+
 // A texture answers isDrawable from the private isDrawable of the descriptor it was made from, which
 // a CAMetalLayer sets on its drawables' descriptors: YES for a drawable's texture, NO for every
 // texture an app makes, over an IOSurface and over none; and a view answers its texture's. Metal's
@@ -19906,7 +21234,7 @@ void test_texture_is_drawable()
 {
 	Fixture fx;
 	int calls = 0;
-	fx.ids.setResourceIdSource(&oneChunk, &calls);
+	fx.ids.setResourceIdSource(&fourChunks, &calls);
 	std::vector<uint8_t> mem(RGFX_ALLOCATIONS_OFFSET + 0x100000, 0);
 	RgfxRegion region(mem.data(), mem.size());
 	BlockLog blocks;
@@ -19959,6 +21287,8 @@ void test_texture_is_drawable()
 		RgfxIOSurfaceTexture *plainSurface = overSurface();
 		CHECK(plain != nil && !drawable(plain));
 		CHECK(plainSurface != nil && !drawable(plainSurface));
+		checkMipGenerationQuery(plain);
+		checkMipGenerationQuery(plainSurface);
 		viewsAnswer(plain, false);
 		viewsAnswer(plainSurface, false);
 		drainRing(fx.ring);
@@ -20054,7 +21384,7 @@ void test_texture_usage_leaves_out_atomic()
 {
 	Fixture fx;
 	int calls = 0;
-	fx.ids.setResourceIdSource(&oneChunk, &calls);
+	fx.ids.setResourceIdSource(&fourChunks, &calls);
 	std::vector<uint8_t> mem(RGFX_ALLOCATIONS_OFFSET + 0x100000, 0);
 	RgfxRegion region(mem.data(), mem.size());
 	BlockLog blocks;
@@ -20166,6 +21496,7 @@ void test_texture_views()
 	                                               device:nil
 	                                           serializer:&fx.ser];
 	CHECK(tex != nil && tex.mipmapLevelCount == 7);
+	checkMipGenerationQuery(tex);
 	drainRing(fx.ring);
 
 	// In a format alone: the whole texture in its type.
@@ -20174,12 +21505,14 @@ void test_texture_views()
 	CHECK(srgb.pixelFormat == MTLPixelFormatRGBA8Unorm_sRGB);
 	CHECK(srgb.textureType == MTLTextureType2DArray && srgb.width == 64 && srgb.height == 32);
 	CHECK(srgb.mipmapLevelCount == 7 && srgb.arrayLength == 4 && srgb.usage == 0x17);
+	checkMipGenerationQuery(srgb);
 	CHECK(srgb.parentRelativeLevel == 0 && srgb.parentRelativeSlice == 0);
 	CHECK(srgb.storageMode == MTLStorageModePrivate);
 	CHECK(srgb.gpuResourceID._impl != 0 && srgb.gpuResourceID._impl != tex.gpuResourceID._impl);
 	auto m = expectMessage<RgfxTextureView>(fx.ring, RGFX_CMD_TEXTURE_VIEW);
 	CHECK(m.obj_id == ((RgfxResource *)srgb).rgfxObjId && m.parent_obj_id == tex.rgfxObjId);
-	CHECK(m.resource_id == srgb.gpuResourceID._impl && m.pixel_format == 71 && m.flags == 0);
+	CHECK(m.resource_id == static_cast<uint32_t>(srgb.gpuResourceID._impl) && m.pixel_format == 71 &&
+	      m.flags == 0);
 	CHECK(m.texture_type == 0 && m.level_count == 0 && m.slice_count == 0 && m.swizzle == 0);
 
 	// Of a type, levels and slices: the texture's size at the view's first level.
@@ -20189,6 +21522,7 @@ void test_texture_views()
 	                                                  slices:NSMakeRange(2, 1)];
 	CHECK(face != nil && face.textureType == MTLTextureType2D);
 	CHECK(face.width == 32 && face.height == 16 && face.mipmapLevelCount == 2);
+	checkMipGenerationQuery(face);
 	CHECK(face.arrayLength == 1 && face.parentRelativeLevel == 1 && face.parentRelativeSlice == 2);
 	m = expectMessage<RgfxTextureView>(fx.ring, RGFX_CMD_TEXTURE_VIEW);
 	CHECK(m.flags == RGFX_TEXTURE_VIEW_SUBRANGE && m.texture_type == MTLTextureType2D);
@@ -20251,6 +21585,21 @@ void test_texture_views()
 	CHECK(inner.swizzle.alpha == MTLTextureSwizzleOne);
 	m = expectMessage<RgfxTextureView>(fx.ring, RGFX_CMD_TEXTURE_VIEW);
 	CHECK(m.parent_obj_id == ((RgfxResource *)red).rgfxObjId);
+	// An argument buffer's reads of each take the border texel through the swizzles above it: red,
+	// red, red and one of `red` and of `inner`, and one, zero, red and red of a view of alpha, zero,
+	// green and blue over it.
+	CHECK(red.gpuResourceID._impl >> 32 == wordHere(0x00460f24) &&
+	      inner.gpuResourceID._impl >> 32 == wordHere(0x00460f24));
+	id<MTLTexture> crossed = [red
+	    newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm
+	                      textureType:MTLTextureType2DArray
+	                           levels:NSMakeRange(0, 7)
+	                           slices:NSMakeRange(0, 3)
+	                          swizzle:MTLTextureSwizzleChannelsMake(
+	                                      MTLTextureSwizzleAlpha, MTLTextureSwizzleZero,
+	                                      MTLTextureSwizzleGreen, MTLTextureSwizzleBlue)];
+	m = expectMessage<RgfxTextureView>(fx.ring, RGFX_CMD_TEXTURE_VIEW);
+	CHECK(crossed.gpuResourceID._impl == (wordHere(0x00460907) << 32 | m.resource_id));
 
 	// Views Metal asserts at where no oracle measured whether it does: nil, and nothing posted
 	// (those every x86 Mac's Metal ends the process at are test_metal_ended_views_end_the_process).
@@ -20454,34 +21803,12 @@ void test_iosurface_copy_block_after_destroys()
 {
 	Fixture fx;
 	int calls = 0;
-	fx.ids.setResourceIdSource(&oneChunk, &calls);
+	fx.ids.setResourceIdSource(&fourChunks, &calls);
 	std::vector<uint8_t> mem(RGFX_ALLOCATIONS_OFFSET + 0x100000, 0);
 	RgfxRegion region(mem.data(), mem.size());
-	struct Log {
-		BlockLog blocks;
-		TestRing *ring;
-		std::vector<uint64_t> seenAtRelease; // the objects destroyed on the ring by each release
-		static bool alloc(void *c, uint64_t size, uint64_t align, uint64_t *offset)
-		{
-			return BlockLog::alloc(&static_cast<Log *>(c)->blocks, size, align, offset);
-		}
-		static void release(void *c, uint64_t offset)
-		{
-			Log *log = static_cast<Log *>(c);
-			BlockLog::release(&log->blocks, offset);
-			RgfxMsgHeader h = {};
-			std::vector<uint8_t> bytes;
-			while (log->ring->next(&h, &bytes)) {
-				RgfxObjectDestroy d = {};
-				if (h.type == RGFX_CMD_OBJECT_DESTROY && bytes.size() >= sizeof(d)) {
-					std::memcpy(&d, bytes.data(), sizeof(d));
-					log->seenAtRelease.push_back(d.obj_id);
-				}
-			}
-		}
-	} log;
+	DestroysAtRelease log;
 	log.ring = &fx.ring;
-	region.setBlockSource(&Log::alloc, &Log::release, &log);
+	region.setBlockSource(&DestroysAtRelease::alloc, &DestroysAtRelease::release, &log);
 	NSDictionary *props = @{
 		(id)kIOSurfaceWidth : @16,
 		(id)kIOSurfaceHeight : @16,
@@ -20524,7 +21851,7 @@ void test_iosurface_shared_block()
 {
 	Fixture fx;
 	int calls = 0;
-	fx.ids.setResourceIdSource(&oneChunk, &calls);
+	fx.ids.setResourceIdSource(&fourChunks, &calls);
 	std::vector<uint8_t> mem(RGFX_ALLOCATIONS_OFFSET + 0x100000, 0);
 	RgfxRegion region(mem.data(), mem.size());
 	BlockLog blocks;
@@ -20682,7 +22009,7 @@ void test_iosurface_copy_waits_for_the_cpu_unlock()
 {
 	Fixture fx;
 	int calls = 0;
-	fx.ids.setResourceIdSource(&oneChunk, &calls);
+	fx.ids.setResourceIdSource(&fourChunks, &calls);
 	std::vector<uint8_t> mem(RGFX_ALLOCATIONS_OFFSET + 0x100000, 0);
 	RgfxRegion region(mem.data(), mem.size());
 	BlockLog blocks;
@@ -20858,7 +22185,7 @@ void test_iosurface_planes()
 {
 	Fixture fx;
 	int calls = 0;
-	fx.ids.setResourceIdSource(&oneChunk, &calls);
+	fx.ids.setResourceIdSource(&fourChunks, &calls);
 	std::vector<uint8_t> mem(RGFX_ALLOCATIONS_OFFSET + 0x100000, 0);
 	RgfxRegion region(mem.data(), mem.size());
 	BlockLog blocks;
@@ -20978,8 +22305,11 @@ void test_iosurface_planes()
 		      second.texture.plane == 1 &&
 		      std::memcmp(&second.facts, &first.facts, sizeof(first.facts)) == 0);
 		CHECK(chroma.iosurfacePlane == 1 && luma.iosurfacePlane == 0);
-		CHECK([(id<RgfxMetalTextureInternals>)chroma gpuAddress] ==
-		      [(id<RgfxMetalTextureInternals>)luma gpuAddress] + kChroma);
+		// The host keeps no address for a buffer over a copy: its create names none, and its
+		// textures answer none, as those over a surface in place.
+		CHECK(buffer.gpu_address == 0 &&
+		      [(id<RgfxMetalTextureInternals>)chroma gpuAddress] == 0 &&
+		      [(id<RgfxMetalTextureInternals>)luma gpuAddress] == 0);
 		CHECK(chroma.allocatedSize == kSize && luma.allocatedSize == kSize);
 
 		// The CPU's access to plane 1 reads and writes its rows in the copy and in the surface.
@@ -20997,14 +22327,59 @@ void test_iosurface_planes()
 		CHECK(std::memcmp(plane1 + 2 * 128 + 4, &written, 4) == 0);
 		IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, nullptr);
 
+		// The planes in the 10-bit formats Photos reads them in, R10Unorm_X6 (576) and
+		// RG10Unorm_X12 (578): in the same buffer at the plane's offset, the ID an argument
+		// buffer takes holding the format's word above the index, and the CPU's bytes copied
+		// whole, their low six bits too.
+		const struct {
+			NSUInteger format, width, height, plane;
+			uint64_t word, at;
+			uint32_t bytes;
+		} photo[] = {
+			{576, 64, 48, 0, 0x02401e04, 0, 2},
+			{578, 32, 24, 1, 0x02421e24, kChroma, 4},
+		};
+		for (const auto &p : photo) {
+			@autoreleasepool {
+			RgfxIOSurfaceTexture *t = overPlane(surface, static_cast<MTLPixelFormat>(p.format), p.width,
+			                                    p.height, p.plane);
+			CHECK(t != nil && src.acquired == 1 && blocks.allocated.empty());
+			auto made = expectMessage<RgfxSurfaceTextureMessage>(fx.ring,
+			                                                     RGFX_CMD_TEXTURE_FROM_IOSURFACE);
+			CHECK(made.texture.buffer_obj_id == buffer.obj_id && made.texture.offset == p.at &&
+			      made.texture.desc.pixel_format == p.format && made.texture.plane == p.plane);
+			CHECK(made.texture.resource_id != 0 && made.texture.resource_id <= UINT32_MAX);
+			CHECK(t.gpuResourceID._impl == (p.word << 32 | made.texture.resource_id));
+			const uint32_t put = 0xffc1807f;
+			uint32_t got = 0;
+			const MTLRegion one = MTLRegionMake2D(3, 5, 1, 1);
+			[t replaceRegion:one mipmapLevel:0 withBytes:&put bytesPerRow:p.bytes];
+			CHECK(std::memcmp(block + p.at + 5 * kPitch + 3 * p.bytes, &put, p.bytes) == 0);
+			[t getBytes:&got bytesPerRow:p.bytes fromRegion:one mipmapLevel:0];
+			CHECK(std::memcmp(&got, &put, p.bytes) == 0);
+			}
+			drainRing(fx.ring); // the texture's destroy
+		}
+
+		// Both planes as one converted texture, YCBCR10_420_2P (505): its ID also holds the
+		// surface's range, video, and its matrix, BT.2020.
+		@autoreleasepool {
+			RgfxIOSurfaceTexture *t = overPlane(surface, static_cast<MTLPixelFormat>(505), 64, 48, 0);
+			auto made = expectMessage<RgfxSurfaceTextureMessage>(fx.ring,
+			                                                     RGFX_CMD_TEXTURE_FROM_IOSURFACE);
+			CHECK(t != nil &&
+			      t.gpuResourceID._impl == (0x01f99f24ull << 32 | made.texture.resource_id));
+		}
+		drainRing(fx.ring); // the texture's destroy
+
 		// A plane the surface lacks: no texture, nothing sent.
 		CHECK(overPlane(surface, MTLPixelFormatR16Unorm, 64, 48, 2) == nil);
 		CHECK(ringEmpty(fx.ring));
 
 		// Textures inside each plane, from an origin of its elements (a tile's place in its
 		// canvas): in the same buffer at the plane's offset and the origin's rows and elements in
-		// the copy, the GPU address there too; the CPU's access reads and writes nothing. One that
-		// would reach past its plane's rows or elements: none, nothing sent.
+		// the copy; the CPU's access reads and writes nothing. One that would reach past its plane's
+		// rows or elements: none, nothing sent.
 		auto inside = [&](MTLPixelFormat format, NSUInteger x, NSUInteger y, NSUInteger w, NSUInteger h,
 		                  NSUInteger plane) {
 			MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
@@ -21019,22 +22394,81 @@ void test_iosurface_planes()
 			                                           device:nil
 			                                       serializer:&fx.ser];
 		};
+		// The next texture takes the matrix now on the surface, even over the same copy.
+		IOSurfaceSetValue(surface, CFSTR("IOSurfaceYCbCrMatrix"), CFSTR("YCbCrMatrix#5"));
 		RgfxIOSurfaceTexture *tile = inside(MTLPixelFormatR16Unorm, 32, 16, 32, 32, 0);
 		CHECK(tile != nil && src.acquired == 1 && blocks.allocated.empty());
 		auto third = expectMessage<RgfxSurfaceTextureMessage>(fx.ring, RGFX_CMD_TEXTURE_FROM_IOSURFACE);
+		CHECK(third.facts.ycbcr_matrix == RGFX_YCBCR_MATRIX_ITU_R_601_4);
+		CHECK(third.facts.surface_pixel_format == kX420);
 		CHECK(third.texture.buffer_obj_id == buffer.obj_id &&
 		      third.texture.offset == 16 * kPitch + 32 * 2 && third.texture.bytes_per_row == kPitch &&
 		      third.texture.plane == 0);
-		CHECK([(id<RgfxMetalTextureInternals>)tile gpuAddress] ==
-		      [(id<RgfxMetalTextureInternals>)luma gpuAddress] + 16 * kPitch + 32 * 2);
+		CHECK([(id<RgfxMetalTextureInternals>)tile gpuAddress] == 0);
+		IOSurfaceSetValue(surface, CFSTR("IOSurfaceYCbCrMatrix"), CFSTR("YCbCrMatrix#50"));
 		RgfxIOSurfaceTexture *tileChroma = inside(MTLPixelFormatRG16Unorm, 16, 8, 16, 16, 1);
 		CHECK(tileChroma != nil);
 		auto fourth = expectMessage<RgfxSurfaceTextureMessage>(fx.ring, RGFX_CMD_TEXTURE_FROM_IOSURFACE);
+		CHECK(fourth.facts.ycbcr_matrix == RGFX_YCBCR_MATRIX_ITU_R_601_4);
 		CHECK(fourth.texture.buffer_obj_id == buffer.obj_id &&
 		      fourth.texture.offset == kChroma + 8 * kPitch + 16 * 4 &&
 		      fourth.texture.bytes_per_row == kPitch && fourth.texture.plane == 1);
-		CHECK([(id<RgfxMetalTextureInternals>)tileChroma gpuAddress] ==
-		      [(id<RgfxMetalTextureInternals>)luma gpuAddress] + kChroma + 8 * kPitch + 16 * 4);
+		CHECK([(id<RgfxMetalTextureInternals>)tileChroma gpuAddress] == 0);
+		// Another numeric name whose texels differ from BT.601 keeps its own refusal.
+		IOSurfaceSetValue(surface, CFSTR("IOSurfaceYCbCrMatrix"), CFSTR("YCbCrMatrix#250"));
+		RgfxIOSurfaceTexture *other = inside(MTLPixelFormatR16Unorm, 32, 16, 32, 32, 0);
+		CHECK(other != nil);
+		auto fifth = expectMessage<RgfxSurfaceTextureMessage>(fx.ring, RGFX_CMD_TEXTURE_FROM_IOSURFACE);
+		CHECK(fifth.facts.ycbcr_matrix == RGFX_YCBCR_MATRIX_OTHER);
+		// Every value as Metal reads it (ycbcrMatrix's doc): each number's name, CoreVideo's
+		// names, texts no one names, and values that are no text. IOSurface may give a number
+		// back as the name CoreVideo has for it, or as no value (on the M3 Max under macOS 27.0.1,
+		// for a pixel buffer's attachment, #7 is SMPTE_240M_1995 and #0 and #2 are none), so those
+		// compare by their texels: none is BT.601's, and SMPTE_240M_1995 is BT.709's.
+		auto texelsOf = [](uint32_t code) -> uint32_t {
+			return code == RGFX_YCBCR_MATRIX_NONE              ? RGFX_YCBCR_MATRIX_ITU_R_601_4
+			       : code == RGFX_YCBCR_MATRIX_SMPTE_240M_1995 ? RGFX_YCBCR_MATRIX_ITU_R_709_2
+			                                                   : code;
+		};
+		auto sent = [&](id value) {
+			uint32_t code = ~0u;
+			@autoreleasepool {
+				IOSurfaceSetValue(surface, CFSTR("IOSurfaceYCbCrMatrix"), (__bridge CFTypeRef)value);
+				CHECK(inside(MTLPixelFormatR16Unorm, 32, 16, 32, 32, 0) != nil);
+				code = expectMessage<RgfxSurfaceTextureMessage>(fx.ring, RGFX_CMD_TEXTURE_FROM_IOSURFACE)
+				           .facts.ycbcr_matrix;
+			}
+			drainRing(fx.ring); // the texture's destroy
+			return code;
+		};
+		for (int n = 0; n < 256; n++) {
+			const uint32_t want = n == 1 || n == 7     ? RGFX_YCBCR_MATRIX_ITU_R_709_2
+			                      : n == 9             ? RGFX_YCBCR_MATRIX_ITU_R_2020
+			                      : n == 11            ? RGFX_YCBCR_MATRIX_DCI_P3
+			                      : n == 12            ? RGFX_YCBCR_MATRIX_P3_D65
+			                      : n == 250           ? RGFX_YCBCR_MATRIX_OTHER
+			                                           : RGFX_YCBCR_MATRIX_ITU_R_601_4;
+			const uint32_t code = sent([NSString stringWithFormat:@"YCbCrMatrix#%d", n]);
+			if (texelsOf(code) != want)
+				std::fprintf(stderr, "YCbCrMatrix#%d: sent %u, expected %u\n", n, code, want);
+			CHECK(texelsOf(code) == want);
+		}
+		CHECK(sent(@"ITU_R_601_4") == RGFX_YCBCR_MATRIX_ITU_R_601_4);
+		CHECK(sent(@"ITU_R_709_2") == RGFX_YCBCR_MATRIX_ITU_R_709_2);
+		CHECK(sent(@"ITU_R_2020") == RGFX_YCBCR_MATRIX_ITU_R_2020);
+		CHECK(sent(@"SMPTE_240M_1995") == RGFX_YCBCR_MATRIX_SMPTE_240M_1995);
+		CHECK(sent(@"DCI_P3") == RGFX_YCBCR_MATRIX_DCI_P3);
+		CHECK(sent(@"P3_D65") == RGFX_YCBCR_MATRIX_P3_D65);
+		// The number is the text's from its start, of which Metal takes the low byte.
+		for (NSString *text in @[@"YCbCrMatrix#265", @"YCbCrMatrix#65545", @"YCbCrMatrix#09", @"YCbCrMatrix# 9",
+		                         @"YCbCrMatrix#9x", @"YCbCrMatrix#+9"])
+			CHECK(texelsOf(sent(text)) == RGFX_YCBCR_MATRIX_ITU_R_2020);
+		CHECK(texelsOf(sent(@"YCbCrMatrix#257")) == RGFX_YCBCR_MATRIX_ITU_R_709_2);
+		CHECK(sent(@"YCbCrMatrix#0250") == RGFX_YCBCR_MATRIX_OTHER);
+		for (id value in @[@"YCbCrMatrix#256", @"YCbCrMatrix#-1", @"YCbCrMatrix#", @"YCbCrMatrix", @"yCbCrMatrix#9",
+		                   @"ITU_R_2100_ICtCp", @"IPT", @"IPT_C2", @"Identity", @"", @"itu_r_709_2", @"ITU_R_709_2 ",
+		                   @"\u00e9", @1, @9, @250, [NSData dataWithBytes:"9" length:1]])
+			CHECK(texelsOf(sent(value)) == RGFX_YCBCR_MATRIX_ITU_R_601_4);
 		const uint8_t before = block[16 * kPitch + 32 * 2];
 		const uint16_t sample = 0xbeef;
 		[tile replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:&sample bytesPerRow:2];
@@ -21050,7 +22484,8 @@ void test_iosurface_planes()
 	}
 	drainRing(fx.ring); // the textures' and the buffer's destroys
 
-	// A surface without planes: its plane at the copy's start, no chroma, no matrix value.
+	// A surface without planes: its plane at the copy's start, no chroma, and no matrix, which
+	// nothing converts with, whatever its value.
 	NSDictionary *flat = @{
 		(id)kIOSurfaceWidth : @16,
 		(id)kIOSurfaceHeight : @16,
@@ -21059,6 +22494,7 @@ void test_iosurface_planes()
 	};
 	IOSurfaceRef plain = IOSurfaceCreate((__bridge CFDictionaryRef)flat);
 	CHECK(plain != nullptr);
+	IOSurfaceSetValue(plain, CFSTR("IOSurfaceYCbCrMatrix"), CFSTR("ITU_R_709_2"));
 	@autoreleasepool {
 		RgfxIOSurfaceTexture *t = overPlane(plain, MTLPixelFormatBGRA8Unorm, 16, 16, 0);
 		CHECK(t != nil && src.length == IOSurfaceGetBytesPerRow(plain) * 16 && src.size == 8192);
@@ -21088,7 +22524,7 @@ void test_iosurface_texture_over_a_view_not_of_its_surface()
 {
 	Fixture fx;
 	int calls = 0;
-	fx.ids.setResourceIdSource(&oneChunk, &calls);
+	fx.ids.setResourceIdSource(&fourChunks, &calls);
 	std::vector<uint8_t> mem(RGFX_ALLOCATIONS_OFFSET + 0x100000, 0);
 	RgfxRegion region(mem.data(), mem.size());
 	BlockLog blocks;
@@ -21218,7 +22654,7 @@ void test_iosurface_texture_waits_for_a_view_being_made()
 	RgfxSerializer &ser = *new RgfxSerializer(writer, ids);
 	ring.setConsumerIdle(1); // host idle, so each post rings the doorbell
 	int calls = 0;
-	ids.setResourceIdSource(&oneChunk, &calls);
+	ids.setResourceIdSource(&fourChunks, &calls);
 	std::vector<uint8_t> mem(RGFX_ALLOCATIONS_OFFSET + 0x100000, 0);
 	RgfxRegion region(mem.data(), mem.size());
 	BlockLog blocks;
@@ -21276,6 +22712,82 @@ void test_iosurface_texture_waits_for_a_view_being_made()
 	CFRelease(surface);
 }
 
+// While the kext is asked for one surface's block, which wires its pages and waits for the host, a
+// texture over another surface, whose view stands, is made: the ask holds up only the threads that
+// want the view it is for.
+void test_iosurface_texture_made_during_another_view_s_ask()
+{
+	Fixture fx;
+	int calls = 0;
+	fx.ids.setResourceIdSource(&fourChunks, &calls);
+	std::vector<uint8_t> mem(RGFX_ALLOCATIONS_OFFSET + 0x100000, 0);
+	RgfxRegion region(mem.data(), mem.size());
+	struct Source {
+		int acquired = 0;
+		std::function<void()> during; // run in the next ask
+		static bool acquire(void *c, const void *, uint64_t, uint64_t, uint64_t *offset,
+		                    uint64_t *serial, bool *fresh)
+		{
+			Source *src = static_cast<Source *>(c);
+			*offset = RGFX_ALLOCATIONS_OFFSET + 0x10000 * static_cast<uint64_t>(++src->acquired);
+			*serial = 0;
+			*fresh = true;
+			if (src->during)
+				src->during();
+			return true;
+		}
+		static void release(void *, uint64_t) {}
+	} src;
+	region.setSurfaceSource(&Source::acquire, &Source::release, &src);
+	NSDictionary *props = @{
+		(id)kIOSurfaceWidth : @16,
+		(id)kIOSurfaceHeight : @16,
+		(id)kIOSurfaceBytesPerElement : @4,
+		(id)kIOSurfacePixelFormat : @(static_cast<uint32_t>('BGRA')),
+	};
+	IOSurfaceRef standing = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+	IOSurfaceRef asked = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+	CHECK(standing != nullptr && asked != nullptr);
+	auto over = [&](IOSurfaceRef surface) {
+		MTLTextureDescriptor *td =
+		    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+		                                                       width:16
+		                                                      height:16
+		                                                   mipmapped:NO];
+		return [RgfxIOSurfaceTexture textureWithDescriptor:td
+		                                        iosurface:surface
+		                                            plane:0
+		                                           region:&region
+		                                           device:nil
+		                                       serializer:&fx.ser];
+	};
+	@autoreleasepool {
+		RgfxIOSurfaceTexture *held = over(standing);
+		CHECK(held != nil && src.acquired == 1);
+		RgfxIOSurfaceTexture *beside = nil;
+		std::atomic<bool> besideMade{false};
+		std::thread other;
+		src.during = [&] {
+			other = std::thread([&] {
+				@autoreleasepool {
+					beside = over(standing);
+				}
+				besideMade = true;
+			});
+			for (int ms = 0; ms < 10000 && !besideMade; ms++)
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			CHECK(besideMade);
+		};
+		RgfxIOSurfaceTexture *made = over(asked);
+		other.join();
+		CHECK(made != nil && beside != nil && src.acquired == 2);
+		src.during = nullptr;
+	}
+	drainRing(fx.ring);
+	CFRelease(standing);
+	CFRelease(asked);
+}
+
 // The shared copy block a texture over a surface takes in these tests, at `offset` in the region.
 struct SurfaceBlockAt {
 	uint64_t offset;
@@ -21320,7 +22832,7 @@ void test_iosurface_cpu_access_in_the_texture_s_format()
 {
 	Fixture fx;
 	int calls = 0;
-	fx.ids.setResourceIdSource(&oneChunk, &calls);
+	fx.ids.setResourceIdSource(&fourChunks, &calls);
 	std::vector<uint8_t> mem(RGFX_ALLOCATIONS_OFFSET + 0x100000, 0);
 	RgfxRegion region(mem.data(), mem.size());
 	BlockLog blocks;
@@ -21393,7 +22905,7 @@ void test_iosurface_block_compressed_textures_are_made()
 {
 	Fixture fx;
 	int calls = 0;
-	fx.ids.setResourceIdSource(&oneChunk, &calls);
+	fx.ids.setResourceIdSource(&fourChunks, &calls);
 	std::vector<uint8_t> mem(RGFX_ALLOCATIONS_OFFSET + 0x100000, 0);
 	RgfxRegion region(mem.data(), mem.size());
 	BlockLog blocks;
@@ -21498,42 +23010,31 @@ void test_iosurface_block_compressed_textures_are_made()
 	CFRelease(planar);
 }
 
-// A surface copy's writers (RgfxIOSurface.h): a block made for this process starts with none
-// whatever it held, and its texture names them to the host; each commit of a buffer that draws
-// the copy names its queue and seqno there, in the queue's own slot, raised; another queue takes
-// an empty slot, never one another process holds, or one of ours whose queue is gone; with none
-// left, nothing is named; and the slots of ours go empty as the copy goes.
-void test_iosurface_writers()
-{
-	// Never freed, as Fixture's: the queues and their buffers may go after the test.
-	TestRing &control = *new TestRing(0x8000);
-	control.setConsumerIdle(1);
-	RgfxRingWriter &controlWriter = *new RgfxRingWriter(
-	    control.base(), control.dataSize, RGFX_CONTROL_RING_ID, TestRing::doorbell, nullptr);
-	RgfxIdSpace &ids = *new RgfxIdSpace();
-	int &calls = *new int(0);
-	ids.setResourceIdSource(&oneChunk, &calls);
-	RgfxSerializer &ser = *new RgfxSerializer(controlWriter, ids);
-	TestRing &submit = *new TestRing(0x8000);
-	submit.setConsumerIdle(1);
-	RgfxRingWriter &submitWriter =
-	    *new RgfxRingWriter(submit.base(), submit.dataSize, 1, TestRing::doorbell, nullptr);
-	std::vector<uint8_t> &mem = *new std::vector<uint8_t>(RGFX_ALLOCATIONS_OFFSET + 0x100000, 0);
-	RgfxRegion &region = *new RgfxRegion(mem.data(), mem.size());
-	struct Source {
-		uint64_t offset = RGFX_ALLOCATIONS_OFFSET + 0x40000;
-		static bool acquire(void *c, const void *, uint64_t, uint64_t, uint64_t *offset,
-		                    uint64_t *serial, bool *fresh)
-		{
-			*offset = static_cast<Source *>(c)->offset;
-			*serial = 7;
-			*fresh = true;
-			return true;
-		}
-		static void release(void *, uint64_t) {}
-	} &src = *new Source();
-	region.setSurfaceSource(&Source::acquire, &Source::release, &src);
-	auto queueMade = [&]() {
+// A context's control ring and a queue's, with the serializer, the ids and the region over them:
+// what a test of a queue's buffers, or of its surfaces, runs over. Never freed, as Fixture's: the
+// queues and their buffers may go after the test.
+struct QueueRig {
+	TestRing control{0x8000}, submit{0x8000}, completion{0x8000};
+	RgfxRingWriter controlWriter{control.base(), control.dataSize, RGFX_CONTROL_RING_ID,
+	                             TestRing::doorbell, nullptr};
+	RgfxRingWriter submitWriter{submit.base(), submit.dataSize, 1, TestRing::doorbell, nullptr};
+	RgfxIdSpace ids;
+	int calls = 0;
+	RgfxSerializer ser{controlWriter, ids};
+	RgfxReplyReader reader{completion.base(), completion.dataSize};
+	std::vector<uint8_t> mem = std::vector<uint8_t>(RGFX_ALLOCATIONS_OFFSET + 0x100000, 0);
+	RgfxRegion region{mem.data(), mem.size()};
+
+	QueueRig()
+	{
+		control.setConsumerIdle(1);
+		submit.setConsumerIdle(1);
+		ids.setResourceIdSource(&fourChunks, &calls);
+	}
+	// A queue over the submit ring, its create taken off the control ring, whose completions the
+	// reader takes where `replies`.
+	RgfxCommandQueue *queueMade(bool replies = false)
+	{
 		drainRing(control); // a queue let go before has its destroys there
 		RgfxCommandQueue *q = [RgfxCommandQueue queueWithSubmitRing:&submitWriter
 		                                              submitOffset:0
@@ -21544,9 +23045,76 @@ void test_iosurface_writers()
 		                                                    device:nil
 		                                                serializer:&ser];
 		CHECK(q != nil);
+		if (replies)
+			q.replyReader = &reader;
 		(void)expectQueueCreate(control);
 		return q;
-	};
+	}
+};
+
+// A region's surfaces, each given the one block at `offset`, new.
+struct OneBlock {
+	uint64_t offset = RGFX_ALLOCATIONS_OFFSET + 0x40000;
+	static bool acquire(void *c, const void *, uint64_t, uint64_t, uint64_t *offset,
+	                    uint64_t *serial, bool *fresh)
+	{
+		*offset = static_cast<OneBlock *>(c)->offset;
+		*serial = 7;
+		*fresh = true;
+		return true;
+	}
+	static void release(void *, uint64_t) {}
+};
+
+// A buffer of `q` that reads `t`, 16 x 16 of 4 bytes, by a blit from it into `to`.
+id<MTLCommandBuffer> readingBuffer(RgfxCommandQueue *q, id<MTLTexture> t, id<MTLBuffer> to)
+{
+	id<MTLCommandBuffer> cb = [q commandBuffer];
+	id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+	[be copyFromTexture:t
+	             sourceSlice:0
+	             sourceLevel:0
+	            sourceOrigin:MTLOriginMake(0, 0, 0)
+	              sourceSize:MTLSizeMake(16, 16, 1)
+	                toBuffer:to
+	       destinationOffset:0
+	  destinationBytesPerRow:64
+	destinationBytesPerImage:64 * 16];
+	[be endEncoding];
+	return cb;
+}
+
+// A buffer of `q` that writes `t`, an attachment of it, waiting first on `event` at `value` where
+// one is given.
+id<MTLCommandBuffer> writingBuffer(RgfxCommandQueue *q, id<MTLTexture> t,
+                                   id<MTLEvent> event = nil, uint64_t value = 0)
+{
+	id<MTLCommandBuffer> cb = [q commandBuffer];
+	if (event != nil)
+		[cb encodeWaitForEvent:event value:value];
+	MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+	rp.colorAttachments[0].texture = t;
+	rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
+	rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+	[[cb renderCommandEncoderWithDescriptor:rp] endEncoding];
+	return cb;
+}
+
+// A surface copy's writers (RgfxIOSurface.h): a block made for this process starts with none
+// whatever it held, and its texture names them to the host; each commit of a buffer that draws
+// the copy names its queue and seqno there, in the queue's own slot, raised; another queue takes
+// an empty slot, never one another process holds, or one of ours whose queue is gone; with none
+// left, it takes one of ours whose buffer it runs after; and the slots of ours go empty as the
+// copy goes.
+void test_iosurface_writers()
+{
+	QueueRig &rig = *new QueueRig();
+	TestRing &control = rig.control, &submit = rig.submit;
+	RgfxSerializer &ser = rig.ser;
+	std::vector<uint8_t> &mem = rig.mem;
+	RgfxRegion &region = rig.region;
+	OneBlock &src = *new OneBlock();
+	region.setSurfaceSource(&OneBlock::acquire, &OneBlock::release, &src);
 	// 16 x 16 BGRA: rows 256 bytes apart, the header at 4096, the writers after it.
 	const uint64_t kWriters = 4096 + kSurfaceHeader;
 	auto *writers = reinterpret_cast<RgfxSurfaceWriters *>(mem.data() + src.offset + kWriters);
@@ -21580,7 +23148,7 @@ void test_iosurface_writers()
 	};
 	using Slot = std::pair<uint64_t, uint64_t>;
 	const Slot kEmpty = {0, 0}, kOther = {0x6000000000 + 3, 12};
-	RgfxCommandQueue *first = queueMade();
+	RgfxCommandQueue *first = rig.queueMade();
 	@autoreleasepool {
 		MTLTextureDescriptor *td =
 		    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
@@ -21611,20 +23179,21 @@ void test_iosurface_writers()
 		// Another process holds slot 1: a second queue takes slot 2.
 		writers->writers[1] = {kOther.first, kOther.second};
 		@autoreleasepool {
-			RgfxCommandQueue *second = queueMade();
+			RgfxCommandQueue *second = rig.queueMade();
 			uint64_t c = draw(second, t);
 			CHECK(slot(1) == kOther && slot(2) == Slot(second.rgfxObjId, c));
 			second = nil;
 		}
 		// Once the second queue is gone, a third takes its slot again.
-		RgfxCommandQueue *third = queueMade();
+		RgfxCommandQueue *third = rig.queueMade();
 		uint64_t d = draw(third, t);
 		CHECK(slot(2) == Slot(third.rgfxObjId, d) && slot(3) == kEmpty);
-		// Another process takes the last; a fourth queue finds none, and names nothing.
+		// Another process takes the last; a fourth queue finds none, and takes the first queue's,
+		// whose buffer its own runs after.
 		writers->writers[3] = {kOther.first + 1, kOther.second};
-		RgfxCommandQueue *fourth = queueMade();
-		(void)draw(fourth, t);
-		CHECK(slot(0) == Slot(first.rgfxObjId, b) && slot(1) == kOther &&
+		RgfxCommandQueue *fourth = rig.queueMade();
+		uint64_t e = draw(fourth, t);
+		CHECK(slot(0) == Slot(fourth.rgfxObjId, e) && slot(1) == kOther &&
 		      slot(2) == Slot(third.rgfxObjId, d) && slot(3) == Slot(kOther.first + 1, 12));
 		drainRing(control);
 	}
@@ -21642,32 +23211,11 @@ void test_iosurface_writers()
 // none.
 void test_guest_times_where_the_queue_stamps()
 {
-	// Never freed, as Fixture's: the queues and their buffers may go after the test.
-	TestRing &control = *new TestRing(0x8000);
-	control.setConsumerIdle(1);
-	RgfxRingWriter &controlWriter = *new RgfxRingWriter(
-	    control.base(), control.dataSize, RGFX_CONTROL_RING_ID, TestRing::doorbell, nullptr);
-	RgfxIdSpace &ids = *new RgfxIdSpace();
-	int &calls = *new int(0);
-	ids.setResourceIdSource(&oneChunk, &calls);
-	RgfxSerializer &ser = *new RgfxSerializer(controlWriter, ids);
-	TestRing &submit = *new TestRing(0x8000);
-	submit.setConsumerIdle(1);
-	RgfxRingWriter &submitWriter =
-	    *new RgfxRingWriter(submit.base(), submit.dataSize, 1, TestRing::doorbell, nullptr);
+	QueueRig &rig = *new QueueRig();
+	TestRing &control = rig.control, &submit = rig.submit;
 	auto order = std::make_shared<RgfxCommitOrder>();
 	auto queueMade = [&](bool stamps) {
-		drainRing(control);
-		RgfxCommandQueue *q = [RgfxCommandQueue queueWithSubmitRing:&submitWriter
-		                                              submitOffset:0
-		                                            completeOffset:0
-		                                          completeDataSize:0
-		                                                       ids:&ids
-		                                                  maxCount:0
-		                                                    device:nil
-		                                                serializer:&ser];
-		CHECK(q != nil);
-		(void)expectQueueCreate(control);
+		RgfxCommandQueue *q = rig.queueMade();
 		[q rgfxJoinCommitOrder:order];
 		q.stampsGuestTimes = stamps ? YES : NO;
 		return q;
@@ -21727,32 +23275,11 @@ void test_guest_times_where_the_queue_stamps()
 // that put nothing on its ring since. A buffer that finds nothing new carries no op.
 void test_commit_order()
 {
-	// Never freed, as Fixture's: the queues and their buffers may go after the test.
-	TestRing &control = *new TestRing(0x8000);
-	control.setConsumerIdle(1);
-	RgfxRingWriter &controlWriter = *new RgfxRingWriter(
-	    control.base(), control.dataSize, RGFX_CONTROL_RING_ID, TestRing::doorbell, nullptr);
-	RgfxIdSpace &ids = *new RgfxIdSpace();
-	int &calls = *new int(0);
-	ids.setResourceIdSource(&oneChunk, &calls);
-	RgfxSerializer &ser = *new RgfxSerializer(controlWriter, ids);
-	TestRing &submit = *new TestRing(0x8000);
-	submit.setConsumerIdle(1);
-	RgfxRingWriter &submitWriter =
-	    *new RgfxRingWriter(submit.base(), submit.dataSize, 1, TestRing::doorbell, nullptr);
+	QueueRig &rig = *new QueueRig();
+	TestRing &control = rig.control, &submit = rig.submit;
 	auto order = std::make_shared<RgfxCommitOrder>();
 	auto queueMade = [&](bool joins) {
-		drainRing(control);
-		RgfxCommandQueue *q = [RgfxCommandQueue queueWithSubmitRing:&submitWriter
-		                                              submitOffset:0
-		                                            completeOffset:0
-		                                          completeDataSize:0
-		                                                       ids:&ids
-		                                                  maxCount:0
-		                                                    device:nil
-		                                                serializer:&ser];
-		CHECK(q != nil);
-		(void)expectQueueCreate(control);
+		RgfxCommandQueue *q = rig.queueMade();
 		if (joins)
 			[q rgfxJoinCommitOrder:order];
 		return q;
@@ -21827,75 +23354,137 @@ void test_commit_order()
 		CHECK(b3.order &&
 		      b3.named == sorted({{a.rgfxObjId, a2.seqno}, {c.rgfxObjId, c1.seqno}}));
 		CHECK(!commit(apart).order);
+
+		// c names b3, then runs out of room: the buffer has no region and never
+		// reaches the ring. The next one must name b3, but not a2 a second time.
+		auto failPost = [&] {
+			id<MTLCommandBuffer> lost = [c commandBuffer];
+			id<MTLBlitCommandEncoder> blit = [lost blitCommandEncoder];
+			TestHandle *buffer = handle(40);
+			for (int i = 0; i < 1000; i++)
+				[blit fillBuffer:buffer range:NSMakeRange(4 * i, 4) value:1];
+			[blit endEncoding];
+			[lost commit];
+			RgfxMsgHeader h = {};
+			std::vector<uint8_t> bytes;
+			CHECK(!submit.next(&h, &bytes));
+		};
+		failPost();
+		CHECK(commit(c).named == Named({{b.rgfxObjId, b3.seqno}}));
+		// The failed post now has no new waits. It must not undo the successful retry's wait.
+		failPost();
+		CHECK(!commit(c).order);
 	}
 	drainRing(control);
+}
+
+// Two waits lost to a failed post. One writer advances, the other gives up its slot.
+// The retry names each slot as it stands now, leaving a successful wait in between alone.
+void test_commit_order_retry()
+{
+	RgfxCommitOrder order;
+	const size_t a = order.join(1), b = order.join(2), c = order.join(3), reader = order.join(4);
+	RgfxCommitNamed named;
+	std::vector<RgfxSurfaceOrderWait> waits;
+	order.posted(b, 3);
+	order.name(reader, named, waits);
+	CHECK(waits.size() == 1 && waits[0].queue_obj_id == 2);
+	waits.clear();
+
+	order.posted(a, 7);
+	order.posted(c, 1);
+	order.name(reader, named, waits);
+	CHECK(waits.size() == 2);
+	named.unposted(waits);
+	waits.clear();
+
+	order.posted(a, 8);
+	order.leave(c);
+	CHECK(order.join(5) == c);
+	order.posted(c, 1);
+	order.name(reader, named, waits);
+	CHECK(waits.size() == 2 && waits[0].queue_obj_id == 1 && waits[0].seqno == 8 &&
+	      waits[1].queue_obj_id == 5 && waits[1].seqno == 1);
+	named.unposted(waits);
+	waits.clear();
+	order.name(reader, named, waits);
+	CHECK(waits.size() == 2 && waits[0].queue_obj_id == 1 && waits[0].seqno == 8 &&
+	      waits[1].queue_obj_id == 5 && waits[1].seqno == 1);
+	waits.clear();
+	order.name(reader, named, waits);
+	CHECK(waits.empty());
 }
 
 // Two queues posting at once never name each other's buffers both ways: a post reads the other
 // queue's latest before its buffer goes on its ring and raises its own after, so where one waits
 // for the other, the other was on its ring before the read, and its own read came before this
-// one's raise. Only a run whose posts interleave, each queue naming the other, checks that: the
-// two threads start together, and a run where one finished before the other started, naming
-// nothing, runs again, up to 50 runs.
+// one's raise. Only posts that interleave, each queue naming the other, check that. So the two
+// threads meet twice at every kMeet-th post, and run free between: once within the post, between
+// its read and its raise, so that each reads while the other's is not raised yet (and, were the
+// raise first, each would name the other's: a cycle), and once after it, so that each one's next
+// post names the other's.
 void test_commit_order_names_no_cycle()
 {
-	constexpr int kPosts = 20000;
+	constexpr uint64_t kPosts = 20000, kMeet = 1000;
 	struct Post {
 		uint64_t seqno;
 		uint64_t named; // the other queue's seqno it names, 0 for none
 	};
-	bool interleaved = false;
-	for (int attempt = 0; attempt < 50 && !interleaved; attempt++) {
-		RgfxCommitOrder order;
-		std::vector<Post> posts[2];
-		std::atomic<int> ready{0};
-		auto run = [&](int me) {
-			const size_t slot = order.join(0x100 + static_cast<uint64_t>(me));
-			CHECK(slot != RgfxCommitOrder::kNoSlot);
-			ready++;
-			while (ready.load() < 2)
-				std::this_thread::yield();
-			RgfxCommitNamed named;
-			uint64_t last = 0;
-			for (int i = 1; i <= kPosts; i++) {
-				std::vector<RgfxSurfaceOrderWait> waits;
-				order.name(slot, named, waits);
-				CHECK(waits.size() <= 1);
-				// What it names is cumulative: the latest named stands for every one before it.
-				if (!waits.empty())
-					last = waits[0].seqno;
-				posts[me].push_back({static_cast<uint64_t>(i), last});
-				order.posted(slot, static_cast<uint64_t>(i));
-			}
-		};
-		std::thread t0(run, 0), t1(run, 1);
-		t0.join();
-		t1.join();
-		bool names[2] = {false, false};
-		for (int q = 0; q < 2; q++)
-			for (const Post &p : posts[q])
-				names[q] = names[q] || p.named != 0;
-		interleaved = names[0] && names[1];
-		// Post p of queue 0 waits for queue 1 through p.named; post q of queue 1 waits for queue
-		// 0 through q.named. A cycle: q.seqno <= p.named and p.seqno <= q.named.
-		size_t j = 0;
-		for (const Post &p : posts[0]) {
-			// The posts of queue 1 that p waits for are 1..p.named; any of them that waits for p
-			// names queue 0 at p.seqno or past. The named seqnos only rise, so the first of them
-			// that can is the one to check: queue 1's posts up to p.named, the last of which
-			// names most.
-			if (p.named == 0)
-				continue;
-			while (j + 1 < posts[1].size() && posts[1][j + 1].seqno <= p.named)
-				j++;
-			CHECK(posts[1][j].seqno <= p.named);
-			CHECK(posts[1][j].named < p.seqno);
+	RgfxCommitOrder order;
+	std::vector<Post> posts[2];
+	std::atomic<uint64_t> met[2] = {};
+	// Returns once both threads came to it as often as this one.
+	auto meet = [&](int me) {
+		const uint64_t times = ++met[me];
+		while (met[1 - me].load() < times)
+			std::this_thread::yield();
+	};
+	auto run = [&](int me) {
+		const size_t slot = order.join(0x100 + static_cast<uint64_t>(me));
+		CHECK(slot != RgfxCommitOrder::kNoSlot);
+		meet(me);
+		RgfxCommitNamed named;
+		uint64_t last = 0;
+		for (uint64_t i = 1; i <= kPosts; i++) {
+			std::vector<RgfxSurfaceOrderWait> waits;
+			order.name(slot, named, waits);
+			if (i % kMeet == 0)
+				meet(me);
+			order.posted(slot, i);
+			if (i % kMeet == 0)
+				meet(me);
+			CHECK(waits.size() <= 1);
+			// What it names is cumulative: the latest named stands for every one before it.
+			if (!waits.empty())
+				last = waits[0].seqno;
+			posts[me].push_back({i, last});
 		}
+	};
+	std::thread t0(run, 0), t1(run, 1);
+	t0.join();
+	t1.join();
+	// Post p of queue 0 waits for queue 1 through p.named; post q of queue 1 waits for queue 0
+	// through q.named. A cycle: q.seqno <= p.named and p.seqno <= q.named.
+	size_t j = 0;
+	for (const Post &p : posts[0]) {
+		// The posts of queue 1 that p waits for are 1..p.named; any of them that waits for p names
+		// queue 0 at p.seqno or past. The named seqnos only rise, so the first of them that can is
+		// the one to check: queue 1's posts up to p.named, the last of which names most.
+		if (p.named == 0)
+			continue;
+		while (j + 1 < posts[1].size() && posts[1][j + 1].seqno <= p.named)
+			j++;
+		CHECK(posts[1][j].seqno <= p.named);
+		CHECK(posts[1][j].named < p.seqno);
 	}
-	CHECK(interleaved);
+	// The posts did interleave: each queue's first post after a meeting names the other's post of
+	// that meeting, or a later one.
+	for (const std::vector<Post> &queue : posts)
+		for (uint64_t i = kMeet; i < kPosts; i += kMeet)
+			CHECK(queue[i].seqno == i + 1 && queue[i].named >= i);
 }
 
-// A process that names its command buffers' order (rgfxIOSurfaceSetOrder; RgfxIOSurface.h): the
+// The process names its command buffers' order (rgfxIOSurfaceNameOrder; RgfxIOSurface.h): the
 // post of a buffer that uses a surface names, once and before its first other op
 // (RGFX_OP_SURFACE_ORDER), the buffers of other queues it runs after, as the surface's block names
 // them at the post: of a surface it only reads, the writers; of one it writes, the writers and
@@ -21903,26 +23492,16 @@ void test_commit_order_names_no_cycle()
 // is 0. Once posted, a buffer that only reads the surface raises its queue's reader slot, and one
 // that writes it its writer slot. A surface named by no other queue gives the op with no wait; a
 // surface no buffer of another queue used names nothing of the other's; a buffer that uses no
-// surface carries no op, and nor does any buffer without the order, whose reads raise no slot.
+// surface carries no op.
 // A buffer committed behind one not yet committed names them as it is posted, after that one.
 // A block made for this process starts with no readers, whatever it held.
 void test_iosurface_order()
 {
-	// Never freed, as Fixture's: the queues and their buffers may go after the test.
-	TestRing &control = *new TestRing(0x8000);
-	control.setConsumerIdle(1);
-	RgfxRingWriter &controlWriter = *new RgfxRingWriter(
-	    control.base(), control.dataSize, RGFX_CONTROL_RING_ID, TestRing::doorbell, nullptr);
-	RgfxIdSpace &ids = *new RgfxIdSpace();
-	int &calls = *new int(0);
-	ids.setResourceIdSource(&oneChunk, &calls);
-	RgfxSerializer &ser = *new RgfxSerializer(controlWriter, ids);
-	TestRing &submit = *new TestRing(0x8000);
-	submit.setConsumerIdle(1);
-	RgfxRingWriter &submitWriter =
-	    *new RgfxRingWriter(submit.base(), submit.dataSize, 1, TestRing::doorbell, nullptr);
-	std::vector<uint8_t> &mem = *new std::vector<uint8_t>(RGFX_ALLOCATIONS_OFFSET + 0x100000, 0);
-	RgfxRegion &region = *new RgfxRegion(mem.data(), mem.size());
+	QueueRig &rig = *new QueueRig();
+	TestRing &control = rig.control, &submit = rig.submit;
+	RgfxSerializer &ser = rig.ser;
+	std::vector<uint8_t> &mem = rig.mem;
+	RgfxRegion &region = rig.region;
 	struct Source {
 		uint64_t next = RGFX_ALLOCATIONS_OFFSET + 0x40000;
 		static bool acquire(void *c, const void *, uint64_t, uint64_t size, uint64_t *offset,
@@ -21938,20 +23517,6 @@ void test_iosurface_order()
 		static void release(void *, uint64_t) {}
 	} &src = *new Source();
 	region.setSurfaceSource(&Source::acquire, &Source::release, &src);
-	auto queueMade = [&]() {
-		drainRing(control);
-		RgfxCommandQueue *q = [RgfxCommandQueue queueWithSubmitRing:&submitWriter
-		                                              submitOffset:0
-		                                            completeOffset:0
-		                                          completeDataSize:0
-		                                                       ids:&ids
-		                                                  maxCount:0
-		                                                    device:nil
-		                                                serializer:&ser];
-		CHECK(q != nil);
-		(void)expectQueueCreate(control);
-		return q;
-	};
 	using Slot = std::pair<uint64_t, uint64_t>;
 	using Waits = std::vector<Slot>;
 	// What a commit carried: its seqno, whether it named its order, and the waits it named.
@@ -22048,33 +23613,10 @@ void test_iosurface_order()
 	CHECK(buffer != nil);
 	drainRing(control);
 	// A buffer of `q` that reads `t` (a blit from it), and one that writes it (an attachment).
-	auto reading = [&](RgfxCommandQueue *q, id<MTLTexture> t) {
-		id<MTLCommandBuffer> cb = [q commandBuffer];
-		id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
-		[be copyFromTexture:t
-		             sourceSlice:0
-		             sourceLevel:0
-		            sourceOrigin:MTLOriginMake(0, 0, 0)
-		              sourceSize:MTLSizeMake(16, 16, 1)
-		                toBuffer:buffer
-		       destinationOffset:0
-		  destinationBytesPerRow:64
-		destinationBytesPerImage:64 * 16];
-		[be endEncoding];
-		return cb;
-	};
+	auto reading = [&](RgfxCommandQueue *q, id<MTLTexture> t) { return readingBuffer(q, t, buffer); };
 	auto read = [&](RgfxCommandQueue *q, id<MTLTexture> t) { return commit(reading(q, t)); };
-	auto write = [&](RgfxCommandQueue *q, id<MTLTexture> t) {
-		id<MTLCommandBuffer> cb = [q commandBuffer];
-		MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
-		rp.colorAttachments[0].texture = t;
-		rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
-		rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-		[[cb renderCommandEncoderWithDescriptor:rp] endEncoding];
-		return commit(cb);
-	};
-	rgfxIOSurfaceSetOrder(true);
-	RgfxCommandQueue *a = queueMade(), *b = queueMade();
+	auto write = [&](RgfxCommandQueue *q, id<MTLTexture> t) { return commit(writingBuffer(q, t)); };
+	RgfxCommandQueue *a = rig.queueMade(), *b = rig.queueMade();
 	@autoreleasepool {
 		RgfxIOSurfaceTexture *t = texture(surface);
 		RgfxIOSurfaceTexture *u = texture(unrelated);
@@ -22154,18 +23696,10 @@ void test_iosurface_order()
 		CHECK(r7.order && r7.waits == sorted({Slot(kOtherWriter.first, 15),
 		                                       Slot(b.rgfxObjId, w4.seqno)}));
 		CHECK(slot(readers, 0) == Slot(a.rgfxObjId, r7.seqno));
-
-		// Without the order: no op, and a read raises no reader slot.
-		rgfxIOSurfaceSetOrder(false);
-		Committed r6 = read(a, t);
-		CHECK(!r6.order && slot(readers, 0) == Slot(a.rgfxObjId, r7.seqno));
-		CHECK(!write(b, t).order);
-		rgfxIOSurfaceSetOrder(true);
 		drainRing(control);
 	}
 	// The copies go: our slots empty, the other processes' kept.
 	CHECK(slot(readers, 0) == kEmpty && slot(readers, 1) == kOtherReader);
-	rgfxIOSurfaceSetOrder(false);
 	drainRing(control);
 	CFRelease(surface);
 	CFRelease(unrelated);
@@ -22181,51 +23715,14 @@ void test_iosurface_order()
 // it finishes; its next read takes the reader slot the first leaves.
 void test_iosurface_slots_free_at_completion()
 {
-	// Never freed, as Fixture's: the queues and their buffers may go after the test.
-	TestRing &control = *new TestRing(0x8000);
-	control.setConsumerIdle(1);
-	RgfxRingWriter &controlWriter = *new RgfxRingWriter(
-	    control.base(), control.dataSize, RGFX_CONTROL_RING_ID, TestRing::doorbell, nullptr);
-	RgfxIdSpace &ids = *new RgfxIdSpace();
-	int &calls = *new int(0);
-	ids.setResourceIdSource(&oneChunk, &calls);
-	RgfxSerializer &ser = *new RgfxSerializer(controlWriter, ids);
-	TestRing &submit = *new TestRing(0x8000);
-	submit.setConsumerIdle(1);
-	RgfxRingWriter &submitWriter =
-	    *new RgfxRingWriter(submit.base(), submit.dataSize, 1, TestRing::doorbell, nullptr);
-	TestRing &completion = *new TestRing(0x8000);
-	RgfxReplyReader &reader = *new RgfxReplyReader(completion.base(), completion.dataSize);
-	std::vector<uint8_t> &mem = *new std::vector<uint8_t>(RGFX_ALLOCATIONS_OFFSET + 0x100000, 0);
-	RgfxRegion &region = *new RgfxRegion(mem.data(), mem.size());
-	struct Source {
-		uint64_t offset = RGFX_ALLOCATIONS_OFFSET + 0x40000;
-		static bool acquire(void *c, const void *, uint64_t, uint64_t, uint64_t *offset,
-		                    uint64_t *serial, bool *fresh)
-		{
-			*offset = static_cast<Source *>(c)->offset;
-			*serial = 7;
-			*fresh = true;
-			return true;
-		}
-		static void release(void *, uint64_t) {}
-	} &src = *new Source();
-	region.setSurfaceSource(&Source::acquire, &Source::release, &src);
-	auto queueMade = [&]() {
-		drainRing(control);
-		RgfxCommandQueue *q = [RgfxCommandQueue queueWithSubmitRing:&submitWriter
-		                                              submitOffset:0
-		                                            completeOffset:0
-		                                          completeDataSize:0
-		                                                       ids:&ids
-		                                                  maxCount:0
-		                                                    device:nil
-		                                                serializer:&ser];
-		CHECK(q != nil);
-		q.replyReader = &reader;
-		(void)expectQueueCreate(control);
-		return q;
-	};
+	QueueRig &rig = *new QueueRig();
+	TestRing &control = rig.control, &submit = rig.submit, &completion = rig.completion;
+	RgfxSerializer &ser = rig.ser;
+	RgfxReplyReader &reader = rig.reader;
+	std::vector<uint8_t> &mem = rig.mem;
+	RgfxRegion &region = rig.region;
+	OneBlock &src = *new OneBlock();
+	region.setSurfaceSource(&OneBlock::acquire, &OneBlock::release, &src);
 	using Slot = std::pair<uint64_t, uint64_t>;
 	using Waits = std::vector<Slot>;
 	struct Committed {
@@ -22297,32 +23794,9 @@ void test_iosurface_slots_free_at_completion()
 	CHECK(buffer != nil);
 	drainRing(control);
 	// A buffer of `q` that reads `t` (a blit from it), and one that writes it (an attachment).
-	auto reading = [&](RgfxCommandQueue *q, id<MTLTexture> t) {
-		id<MTLCommandBuffer> cb = [q commandBuffer];
-		id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
-		[be copyFromTexture:t
-		             sourceSlice:0
-		             sourceLevel:0
-		            sourceOrigin:MTLOriginMake(0, 0, 0)
-		              sourceSize:MTLSizeMake(16, 16, 1)
-		                toBuffer:buffer
-		       destinationOffset:0
-		  destinationBytesPerRow:64
-		destinationBytesPerImage:64 * 16];
-		[be endEncoding];
-		return cb;
-	};
-	auto writing = [&](RgfxCommandQueue *q, id<MTLTexture> t) {
-		id<MTLCommandBuffer> cb = [q commandBuffer];
-		MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
-		rp.colorAttachments[0].texture = t;
-		rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
-		rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-		[[cb renderCommandEncoderWithDescriptor:rp] endEncoding];
-		return cb;
-	};
-	rgfxIOSurfaceSetOrder(true);
-	RgfxCommandQueue *a = queueMade(), *b = queueMade(), *c = queueMade();
+	auto reading = [&](RgfxCommandQueue *q, id<MTLTexture> t) { return readingBuffer(q, t, buffer); };
+	auto writing = [&](RgfxCommandQueue *q, id<MTLTexture> t) { return writingBuffer(q, t); };
+	RgfxCommandQueue *a = rig.queueMade(true), *b = rig.queueMade(true), *c = rig.queueMade(true);
 	@autoreleasepool {
 		MTLTextureDescriptor *td =
 		    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
@@ -22401,7 +23875,6 @@ void test_iosurface_slots_free_at_completion()
 			CHECK(slot(readers, i + 1) == kOtherReaders[i]);
 		drainRing(control);
 	}
-	rgfxIOSurfaceSetOrder(false);
 	drainRing(control);
 	CFRelease(surface);
 }
@@ -22414,51 +23887,14 @@ void test_iosurface_slots_free_at_completion()
 // another process's is an access not named.
 void test_iosurface_full_records_take_this_process_s_slots()
 {
-	// Never freed, as Fixture's: the queues and their buffers may go after the test.
-	TestRing &control = *new TestRing(0x8000);
-	control.setConsumerIdle(1);
-	RgfxRingWriter &controlWriter = *new RgfxRingWriter(
-	    control.base(), control.dataSize, RGFX_CONTROL_RING_ID, TestRing::doorbell, nullptr);
-	RgfxIdSpace &ids = *new RgfxIdSpace();
-	int &calls = *new int(0);
-	ids.setResourceIdSource(&oneChunk, &calls);
-	RgfxSerializer &ser = *new RgfxSerializer(controlWriter, ids);
-	TestRing &submit = *new TestRing(0x8000);
-	submit.setConsumerIdle(1);
-	RgfxRingWriter &submitWriter =
-	    *new RgfxRingWriter(submit.base(), submit.dataSize, 1, TestRing::doorbell, nullptr);
-	TestRing &completion = *new TestRing(0x8000);
-	RgfxReplyReader &reader = *new RgfxReplyReader(completion.base(), completion.dataSize);
-	std::vector<uint8_t> &mem = *new std::vector<uint8_t>(RGFX_ALLOCATIONS_OFFSET + 0x100000, 0);
-	RgfxRegion &region = *new RgfxRegion(mem.data(), mem.size());
-	struct Source {
-		uint64_t offset = RGFX_ALLOCATIONS_OFFSET + 0x40000;
-		static bool acquire(void *c, const void *, uint64_t, uint64_t, uint64_t *offset,
-		                    uint64_t *serial, bool *fresh)
-		{
-			*offset = static_cast<Source *>(c)->offset;
-			*serial = 7;
-			*fresh = true;
-			return true;
-		}
-		static void release(void *, uint64_t) {}
-	} &src = *new Source();
-	region.setSurfaceSource(&Source::acquire, &Source::release, &src);
-	auto queueMade = [&]() {
-		drainRing(control);
-		RgfxCommandQueue *q = [RgfxCommandQueue queueWithSubmitRing:&submitWriter
-		                                              submitOffset:0
-		                                            completeOffset:0
-		                                          completeDataSize:0
-		                                                       ids:&ids
-		                                                  maxCount:0
-		                                                    device:nil
-		                                                serializer:&ser];
-		CHECK(q != nil);
-		q.replyReader = &reader;
-		(void)expectQueueCreate(control);
-		return q;
-	};
+	QueueRig &rig = *new QueueRig();
+	TestRing &control = rig.control, &submit = rig.submit, &completion = rig.completion;
+	RgfxSerializer &ser = rig.ser;
+	RgfxReplyReader &reader = rig.reader;
+	std::vector<uint8_t> &mem = rig.mem;
+	RgfxRegion &region = rig.region;
+	OneBlock &src = *new OneBlock();
+	region.setSurfaceSource(&OneBlock::acquire, &OneBlock::release, &src);
 	using Slot = std::pair<uint64_t, uint64_t>;
 	using Waits = std::vector<Slot>;
 	struct Committed {
@@ -22534,35 +23970,13 @@ void test_iosurface_full_records_take_this_process_s_slots()
 	CHECK(buffer != nil);
 	drainRing(control);
 	// A buffer of `q` that reads `t` (a blit from it), and one that writes it (an attachment).
-	auto reading = [&](RgfxCommandQueue *q, id<MTLTexture> t) {
-		id<MTLCommandBuffer> cb = [q commandBuffer];
-		id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
-		[be copyFromTexture:t
-		             sourceSlice:0
-		             sourceLevel:0
-		            sourceOrigin:MTLOriginMake(0, 0, 0)
-		              sourceSize:MTLSizeMake(16, 16, 1)
-		                toBuffer:buffer
-		       destinationOffset:0
-		  destinationBytesPerRow:64
-		destinationBytesPerImage:64 * 16];
-		[be endEncoding];
-		return cb;
-	};
-	auto writing = [&](RgfxCommandQueue *q, id<MTLTexture> t) {
-		id<MTLCommandBuffer> cb = [q commandBuffer];
-		MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
-		rp.colorAttachments[0].texture = t;
-		rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
-		rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-		[[cb renderCommandEncoderWithDescriptor:rp] endEncoding];
-		return cb;
-	};
+	auto reading = [&](RgfxCommandQueue *q, id<MTLTexture> t) { return readingBuffer(q, t, buffer); };
+	auto writing = [&](RgfxCommandQueue *q, id<MTLTexture> t) { return writingBuffer(q, t); };
 	auto named = [](const Committed &c, Slot s) {
 		return std::find(c.waits.begin(), c.waits.end(), s) != c.waits.end();
 	};
-	rgfxIOSurfaceSetOrder(true);
-	RgfxCommandQueue *a = queueMade(), *b = queueMade(), *c = queueMade(), *d = queueMade();
+	RgfxCommandQueue *a = rig.queueMade(true), *b = rig.queueMade(true),
+	                 *c = rig.queueMade(true), *d = rig.queueMade(true);
 	@autoreleasepool {
 		MTLTextureDescriptor *td =
 		    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
@@ -22657,7 +24071,6 @@ void test_iosurface_full_records_take_this_process_s_slots()
 		completed(ra3, r5.seqno);
 		drainRing(control);
 	}
-	rgfxIOSurfaceSetOrder(false);
 	drainRing(control);
 	CFRelease(surface);
 }
@@ -22672,58 +24085,23 @@ void test_iosurface_full_records_take_this_process_s_slots()
 // signalled, a shared event at its value) holds nothing.
 void test_iosurface_held_buffer_names_at_scheduling()
 {
-	// Never freed, as Fixture's: the queues and their buffers may go after the test.
-	TestRing &control = *new TestRing(0x8000);
-	control.setConsumerIdle(1);
-	RgfxRingWriter &controlWriter = *new RgfxRingWriter(
-	    control.base(), control.dataSize, RGFX_CONTROL_RING_ID, TestRing::doorbell, nullptr);
-	RgfxIdSpace &ids = *new RgfxIdSpace();
-	int &calls = *new int(0);
-	ids.setResourceIdSource(&oneChunk, &calls);
-	RgfxSerializer &ser = *new RgfxSerializer(controlWriter, ids);
-	TestRing &submit = *new TestRing(0x8000);
-	submit.setConsumerIdle(1);
-	RgfxRingWriter &submitWriter =
-	    *new RgfxRingWriter(submit.base(), submit.dataSize, 1, TestRing::doorbell, nullptr);
-	TestRing &completion = *new TestRing(0x8000);
-	RgfxReplyReader &reader = *new RgfxReplyReader(completion.base(), completion.dataSize);
-	std::vector<uint8_t> &mem = *new std::vector<uint8_t>(RGFX_ALLOCATIONS_OFFSET + 0x100000, 0);
-	RgfxRegion &region = *new RgfxRegion(mem.data(), mem.size());
-	struct Source {
-		uint64_t offset = RGFX_ALLOCATIONS_OFFSET + 0x40000;
+	QueueRig &rig = *new QueueRig();
+	TestRing &control = rig.control, &submit = rig.submit, &completion = rig.completion;
+	RgfxSerializer &ser = rig.ser;
+	RgfxReplyReader &reader = rig.reader;
+	std::vector<uint8_t> &mem = rig.mem;
+	RgfxRegion &region = rig.region;
+	struct Source : OneBlock {
 		std::vector<std::pair<uint64_t, uint64_t>> named; // the writes named to the kext
-		static bool acquire(void *c, const void *, uint64_t, uint64_t, uint64_t *offset,
-		                    uint64_t *serial, bool *fresh)
-		{
-			*offset = static_cast<Source *>(c)->offset;
-			*serial = 7;
-			*fresh = true;
-			return true;
-		}
-		static void release(void *, uint64_t) {}
 		static void writes(void *c, uint64_t queue, uint64_t seqno, const uint64_t *, uint32_t)
 		{
 			static_cast<Source *>(c)->named.emplace_back(queue, seqno);
 		}
 		static void retire(void *, uint64_t, uint64_t) {}
 	} &src = *new Source();
-	region.setSurfaceSource(&Source::acquire, &Source::release, &src);
+	region.setSurfaceSource(&OneBlock::acquire, &OneBlock::release,
+	                        static_cast<OneBlock *>(&src));
 	region.setSurfaceWriteSource(&Source::writes, &Source::retire, &src);
-	auto queueMade = [&]() {
-		drainRing(control);
-		RgfxCommandQueue *q = [RgfxCommandQueue queueWithSubmitRing:&submitWriter
-		                                              submitOffset:0
-		                                            completeOffset:0
-		                                          completeDataSize:0
-		                                                       ids:&ids
-		                                                  maxCount:0
-		                                                    device:nil
-		                                                serializer:&ser];
-		CHECK(q != nil);
-		q.replyReader = &reader;
-		(void)expectQueueCreate(control);
-		return q;
-	};
 	using Slot = std::pair<uint64_t, uint64_t>;
 	using Waits = std::vector<Slot>;
 	struct Committed {
@@ -22796,34 +24174,8 @@ void test_iosurface_held_buffer_names_at_scheduling()
 	drainRing(control);
 	// A buffer of `q` that reads `t` (a blit from it), and one that writes it (an attachment),
 	// each waiting first on `event` at `value` where one is given.
-	auto reading = [&](RgfxCommandQueue *q, id<MTLTexture> t) {
-		id<MTLCommandBuffer> cb = [q commandBuffer];
-		id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
-		[be copyFromTexture:t
-		             sourceSlice:0
-		             sourceLevel:0
-		            sourceOrigin:MTLOriginMake(0, 0, 0)
-		              sourceSize:MTLSizeMake(16, 16, 1)
-		                toBuffer:buffer
-		       destinationOffset:0
-		  destinationBytesPerRow:64
-		destinationBytesPerImage:64 * 16];
-		[be endEncoding];
-		return cb;
-	};
-	auto writing = [&](RgfxCommandQueue *q, id<MTLTexture> t, id<MTLEvent> event, uint64_t value) {
-		id<MTLCommandBuffer> cb = [q commandBuffer];
-		if (event != nil)
-			[cb encodeWaitForEvent:event value:value];
-		MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
-		rp.colorAttachments[0].texture = t;
-		rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
-		rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-		[[cb renderCommandEncoderWithDescriptor:rp] endEncoding];
-		return cb;
-	};
-	rgfxIOSurfaceSetOrder(true);
-	RgfxCommandQueue *a = queueMade(), *b = queueMade();
+	auto reading = [&](RgfxCommandQueue *q, id<MTLTexture> t) { return readingBuffer(q, t, buffer); };
+	RgfxCommandQueue *a = rig.queueMade(true), *b = rig.queueMade(true);
 	@autoreleasepool {
 		RgfxEvent *event = [RgfxEvent eventWithDevice:nil serializer:&ser];
 		RgfxSharedEvent *shared = [RgfxSharedEvent sharedEventWithInitialValue:5
@@ -22850,13 +24202,13 @@ void test_iosurface_held_buffer_names_at_scheduling()
 		// slot and the kext's writes naming none of it, so a read of another queue waits for
 		// nothing; a write posted behind it on its queue, which waits for nothing itself, is held
 		// as well.
-		id<MTLCommandBuffer> w1 = writing(a, t, event, 1);
+		id<MTLCommandBuffer> w1 = writingBuffer(a, t, event, 1);
 		Committed c1 = commit(w1);
 		CHECK(slot(writers, 0) == kEmpty && src.named.empty());
 		id<MTLCommandBuffer> r1 = reading(b, t);
 		Committed c2 = commit(r1);
 		CHECK(c2.waits.empty());
-		id<MTLCommandBuffer> w2 = writing(a, t, nil, 0);
+		id<MTLCommandBuffer> w2 = writingBuffer(a, t, nil, 0);
 		Committed c3 = commit(w2);
 		CHECK(slot(writers, 0) == kEmpty && src.named.empty());
 
@@ -22883,10 +24235,10 @@ void test_iosurface_held_buffer_names_at_scheduling()
 		[signal encodeSignalEvent:event value:2];
 		Committed c5 = commit(signal);
 		completed(signal, c5.seqno);
-		id<MTLCommandBuffer> w3 = writing(a, t, event, 2);
+		id<MTLCommandBuffer> w3 = writingBuffer(a, t, event, 2);
 		Committed c6 = commit(w3);
 		CHECK(slot(writers, 0) == Slot(a.rgfxObjId, c6.seqno));
-		id<MTLCommandBuffer> w4 = writing(a, t, shared, 5);
+		id<MTLCommandBuffer> w4 = writingBuffer(a, t, shared, 5);
 		Committed c7 = commit(w4);
 		CHECK(slot(writers, 0) == Slot(a.rgfxObjId, c7.seqno));
 		completed(w3, c6.seqno);
@@ -22894,7 +24246,7 @@ void test_iosurface_held_buffer_names_at_scheduling()
 
 		// A shared event below its value holds the write until it is scheduled, though the CPU
 		// sets the value meanwhile; then a write that waits for nothing names at its post.
-		id<MTLCommandBuffer> w5 = writing(a, t, shared, 6);
+		id<MTLCommandBuffer> w5 = writingBuffer(a, t, shared, 6);
 		Committed c8 = commit(w5);
 		CHECK(slot(writers, 0) == kEmpty);
 		shared.signaledValue = 6;
@@ -22903,13 +24255,12 @@ void test_iosurface_held_buffer_names_at_scheduling()
 		scheduled(w5, c8.seqno);
 		CHECK(slot(writers, 0) == Slot(a.rgfxObjId, c8.seqno));
 		completed(w5, c8.seqno);
-		id<MTLCommandBuffer> w6 = writing(a, t, nil, 0);
+		id<MTLCommandBuffer> w6 = writingBuffer(a, t, nil, 0);
 		Committed c9 = commit(w6);
 		CHECK(slot(writers, 0) == Slot(a.rgfxObjId, c9.seqno));
 		completed(w6, c9.seqno);
 		drainRing(control);
 	}
-	rgfxIOSurfaceSetOrder(false);
 	drainRing(control);
 	CFRelease(surface);
 }
@@ -23024,40 +24375,19 @@ void test_plain_signals_noted_where_the_host_ran_them()
 // stays), and then retires the queue's writes up to its seqno.
 void test_iosurface_writes_named()
 {
-	// Never freed, as Fixture's: the queue and its buffers may go after the test.
-	TestRing &control = *new TestRing(0x8000);
-	control.setConsumerIdle(1);
-	RgfxRingWriter &controlWriter = *new RgfxRingWriter(
-	    control.base(), control.dataSize, RGFX_CONTROL_RING_ID, TestRing::doorbell, nullptr);
-	RgfxIdSpace &ids = *new RgfxIdSpace();
-	int &calls = *new int(0);
-	ids.setResourceIdSource(&oneChunk, &calls);
-	RgfxSerializer &ser = *new RgfxSerializer(controlWriter, ids);
-	TestRing &submit = *new TestRing(0x8000);
-	submit.setConsumerIdle(1);
-	RgfxRingWriter &submitWriter =
-	    *new RgfxRingWriter(submit.base(), submit.dataSize, 1, TestRing::doorbell, nullptr);
-	TestRing &completion = *new TestRing(0x8000);
-	RgfxReplyReader &reader = *new RgfxReplyReader(completion.base(), completion.dataSize);
-	std::vector<uint8_t> &mem = *new std::vector<uint8_t>(RGFX_ALLOCATIONS_OFFSET + 0x100000, 0);
-	RgfxRegion &region = *new RgfxRegion(mem.data(), mem.size());
+	QueueRig &rig = *new QueueRig();
+	TestRing &control = rig.control, &submit = rig.submit, &completion = rig.completion;
+	RgfxSerializer &ser = rig.ser;
+	RgfxReplyReader &reader = rig.reader;
+	std::vector<uint8_t> &mem = rig.mem;
+	RgfxRegion &region = rig.region;
 	struct Named {
 		uint64_t queue, seqno;
 		std::vector<uint64_t> words;
 	};
-	struct Source {
-		uint64_t offset = RGFX_ALLOCATIONS_OFFSET + 0x40000;
+	struct Source : OneBlock {
 		std::vector<Named> named;
 		std::vector<std::pair<uint64_t, uint64_t>> retired;
-		static bool acquire(void *c, const void *, uint64_t, uint64_t, uint64_t *offset,
-		                    uint64_t *serial, bool *fresh)
-		{
-			*offset = static_cast<Source *>(c)->offset;
-			*serial = 7;
-			*fresh = true;
-			return true;
-		}
-		static void release(void *, uint64_t) {}
 		static void writes(void *c, uint64_t queue, uint64_t seqno, const uint64_t *words,
 		                   uint32_t count)
 		{
@@ -23069,19 +24399,10 @@ void test_iosurface_writes_named()
 			static_cast<Source *>(c)->retired.emplace_back(queue, seqno);
 		}
 	} &src = *new Source();
-	region.setSurfaceSource(&Source::acquire, &Source::release, &src);
+	region.setSurfaceSource(&OneBlock::acquire, &OneBlock::release,
+	                        static_cast<OneBlock *>(&src));
 	region.setSurfaceWriteSource(&Source::writes, &Source::retire, &src);
-	RgfxCommandQueue *queue = [RgfxCommandQueue queueWithSubmitRing:&submitWriter
-	                                                  submitOffset:0
-	                                                completeOffset:0
-	                                              completeDataSize:0
-	                                                           ids:&ids
-	                                                      maxCount:0
-	                                                        device:nil
-	                                                    serializer:&ser];
-	CHECK(queue != nil);
-	queue.replyReader = &reader;
-	(void)expectQueueCreate(control);
+	RgfxCommandQueue *queue = rig.queueMade(true);
 	// 16 x 16 BGRA: rows 256 bytes apart, the header at 4096: its serial, then its seed.
 	const uint8_t *header = mem.data() + src.offset + 4096;
 	auto headerSerial = [&]() { return *reinterpret_cast<const uint64_t *>(header); };
@@ -23172,54 +24493,23 @@ void test_iosurface_writes_named()
 // for them.
 void test_iosurface_writes_by_function()
 {
-	// Never freed, as Fixture's: the queue and its buffers may go after the test.
-	TestRing &control = *new TestRing(0x8000);
-	control.setConsumerIdle(1);
-	RgfxRingWriter &controlWriter = *new RgfxRingWriter(
-	    control.base(), control.dataSize, RGFX_CONTROL_RING_ID, TestRing::doorbell, nullptr);
-	RgfxIdSpace &ids = *new RgfxIdSpace();
-	int &calls = *new int(0);
-	ids.setResourceIdSource(&oneChunk, &calls);
-	RgfxSerializer &ser = *new RgfxSerializer(controlWriter, ids);
-	TestRing &submit = *new TestRing(0x8000);
-	submit.setConsumerIdle(1);
-	RgfxRingWriter &submitWriter =
-	    *new RgfxRingWriter(submit.base(), submit.dataSize, 1, TestRing::doorbell, nullptr);
-	TestRing &completion = *new TestRing(0x8000);
-	RgfxReplyReader &reader = *new RgfxReplyReader(completion.base(), completion.dataSize);
-	std::vector<uint8_t> &mem = *new std::vector<uint8_t>(RGFX_ALLOCATIONS_OFFSET + 0x100000, 0);
-	RgfxRegion &region = *new RgfxRegion(mem.data(), mem.size());
-	struct Source {
-		uint64_t offset = RGFX_ALLOCATIONS_OFFSET + 0x40000;
+	QueueRig &rig = *new QueueRig();
+	TestRing &control = rig.control, &submit = rig.submit, &completion = rig.completion;
+	RgfxSerializer &ser = rig.ser;
+	RgfxReplyReader &reader = rig.reader;
+	RgfxRegion &region = rig.region;
+	struct Source : OneBlock {
 		int named = 0;
-		static bool acquire(void *c, const void *, uint64_t, uint64_t, uint64_t *offset,
-		                    uint64_t *serial, bool *fresh)
-		{
-			*offset = static_cast<Source *>(c)->offset;
-			*serial = 7;
-			*fresh = true;
-			return true;
-		}
-		static void release(void *, uint64_t) {}
 		static void writes(void *c, uint64_t, uint64_t, const uint64_t *, uint32_t count)
 		{
 			static_cast<Source *>(c)->named += static_cast<int>(count);
 		}
 		static void retire(void *, uint64_t, uint64_t) {}
 	} &src = *new Source();
-	region.setSurfaceSource(&Source::acquire, &Source::release, &src);
+	region.setSurfaceSource(&OneBlock::acquire, &OneBlock::release,
+	                        static_cast<OneBlock *>(&src));
 	region.setSurfaceWriteSource(&Source::writes, &Source::retire, &src);
-	RgfxCommandQueue *queue = [RgfxCommandQueue queueWithSubmitRing:&submitWriter
-	                                                  submitOffset:0
-	                                                completeOffset:0
-	                                              completeDataSize:0
-	                                                           ids:&ids
-	                                                      maxCount:0
-	                                                        device:nil
-	                                                    serializer:&ser];
-	CHECK(queue != nil);
-	queue.replyReader = &reader;
-	(void)expectQueueCreate(control);
+	RgfxCommandQueue *queue = rig.queueMade(true);
 	NSDictionary *props = @{
 		(id)kIOSurfaceWidth : @16,
 		(id)kIOSurfaceHeight : @16,
@@ -23519,6 +24809,47 @@ void test_iosurface_writes_by_function()
 			[re endEncoding];
 			CHECK(named(cb) == want);
 		}
+
+		// An indirect command buffer's functions, which the encoder does not know, reach a
+		// texture through an argument buffer alone. One used to read whose usage has ShaderWrite
+		// is named at an execute, one whose usage has not is not, and neither is one only bound,
+		// which no indirect command uses.
+		id<MTLIndirectCommandBuffer> icb = handle(901);
+		id<MTLBuffer> range = handle(902);
+		for (const bool indirect : {false, true}) {
+			for (const auto &[used, bound, want] :
+			     {std::tuple<id<MTLTexture>, id<MTLTexture>, int>{t, nil, 1},
+			      {readOnly, nil, 0},
+			      {nil, t, 0}}) {
+				cb = [queue commandBuffer];
+				ce = [cb computeCommandEncoder];
+				[ce setComputePipelineState:samples];
+				if (used != nil)
+					[ce useResource:used usage:MTLResourceUsageRead];
+				[ce setTexture:bound atIndex:0];
+				if (indirect)
+					[ce executeCommandsInBuffer:icb indirectBuffer:range indirectBufferOffset:0];
+				else
+					[ce executeCommandsInBuffer:icb withRange:NSMakeRange(0, 1)];
+				[ce endEncoding];
+				CHECK(named(cb) == want);
+
+				cb = [queue commandBuffer];
+				re = [cb renderCommandEncoderWithDescriptor:rp];
+				[re setRenderPipelineState:sampling];
+				if (used != nil)
+					[re useResource:used
+					          usage:MTLResourceUsageRead
+					         stages:MTLRenderStageFragment];
+				[re setFragmentTexture:bound atIndex:0];
+				if (indirect)
+					[re executeCommandsInBuffer:icb indirectBuffer:range indirectBufferOffset:0];
+				else
+					[re executeCommandsInBuffer:icb withRange:NSMakeRange(0, 1)];
+				[re endEncoding];
+				CHECK(named(cb) == want);
+			}
+		}
 	}
 	drainRing(control);
 	CFRelease(surface);
@@ -23537,7 +24868,7 @@ void test_iosurface_in_place()
 {
 	Fixture fx;
 	int calls = 0;
-	fx.ids.setResourceIdSource(&oneChunk, &calls);
+	fx.ids.setResourceIdSource(&fourChunks, &calls);
 	std::vector<uint8_t> mem(RGFX_ALLOCATIONS_OFFSET + 0x100000, 0);
 	RgfxRegion region(mem.data(), mem.size());
 	BlockLog blocks;
@@ -23806,7 +25137,7 @@ void test_iosurface_keep()
 {
 	Fixture fx;
 	int calls = 0;
-	fx.ids.setResourceIdSource(&oneChunk, &calls);
+	fx.ids.setResourceIdSource(&fourChunks, &calls);
 	std::vector<uint8_t> mem(RGFX_ALLOCATIONS_OFFSET + 0x100000, 0);
 	RgfxRegion region(mem.data(), mem.size());
 	BlockLog blocks;
@@ -24094,7 +25425,7 @@ void test_iosurface_in_place_fallback()
 {
 	Fixture fx;
 	int calls = 0;
-	fx.ids.setResourceIdSource(&oneChunk, &calls);
+	fx.ids.setResourceIdSource(&fourChunks, &calls);
 	std::vector<uint8_t> mem(RGFX_ALLOCATIONS_OFFSET + 0x100000, 0);
 	RgfxRegion region(mem.data(), mem.size());
 	BlockLog blocks;
@@ -24210,14 +25541,15 @@ void test_iosurface_in_place_fallback()
 			      blocks.allocated.empty());
 			auto create =
 			    expectMessage<RgfxBufferOverHostMemory>(fx.ring, RGFX_CMD_BUFFER_OVER_HOST_MEMORY);
-			CHECK(create.region_offset == src.offset && create.length == 8192);
+			CHECK(create.region_offset == src.offset && create.length == 8192 &&
+			      create.gpu_address == 0);
 			auto made = expectMessage<RgfxSurfaceTextureMessage>(fx.ring,
 			                                                     RGFX_CMD_TEXTURE_FROM_IOSURFACE);
 			CHECK(made.texture.buffer_obj_id == create.obj_id && made.texture.offset == 0 &&
 			      made.texture.bytes_per_row == kPitch &&
 			      made.texture.writers_offset == 4096 + kSurfaceHeader);
 			CHECK(blockIs(0x2468ace0 + answer) && ringEmpty(fx.ring));
-			CHECK([(id<RgfxMetalTextureInternals>)t gpuAddress] != 0 && t.allocatedSize == 8192);
+			CHECK([(id<RgfxMetalTextureInternals>)t gpuAddress] == 0 && t.allocatedSize == 8192);
 			for (uint32_t k = 0; k < kRgfxSurfaceCopyReasons; k++)
 				CHECK(rgfxIOSurfaceCopiedViews(static_cast<RgfxSurfaceCopyReason>(k)) ==
 				      before[k] + (k == c.reason ? 1 : 0));
@@ -24234,17 +25566,17 @@ void test_iosurface_in_place_fallback()
 }
 
 // Where the device caches every surface in place (SURFACE_CACHE_EVERY), no host texture lies over
-// a surface's pages: a plane's place and rows need only be multiples of 16 bytes, the largest
-// texel a view's copies address (kShapeCopyAlign), not of the host's linear texture alignment.
+// a surface's pages: a plane's place and rows need only be multiples of 4 bytes and of the
+// texels its views' copies address (copyMultiple), not of the host's linear texture alignment.
 // An 'x420' surface laid out as a 3840 x 2160 video output a guest boot met (plane 0 at 568256
 // bytes, its rows 8000 bytes apart, neither a multiple of 256) is a copy for alignment where the
 // device does not cache every surface, and in place, at its planes' own places and rows, where
-// it does; plane 0 at 8 bytes more is still a copy for alignment.
+// it does; plane 0 at 2 bytes more is still a copy for alignment.
 void test_iosurface_cache_every_alignment()
 {
 	Fixture fx;
 	int calls = 0;
-	fx.ids.setResourceIdSource(&oneChunk, &calls);
+	fx.ids.setResourceIdSource(&fourChunks, &calls);
 	// Room for a copy of the whole surface, at 8192 bytes a row.
 	std::vector<uint8_t> mem(RGFX_ALLOCATIONS_OFFSET + 0x2000000, 0);
 	RgfxRegion region(mem.data(), mem.size());
@@ -24399,8 +25731,8 @@ void test_iosurface_cache_every_alignment()
 	drainRing(fx.ring);
 	CHECK(src.released == std::vector<uint64_t>({src.copyOffset, src.offset}));
 
-	// Plane 0 at 8 bytes more, no multiple of 16: a copy, though every surface is cached.
-	IOSurfaceRef odd = x420(kLuma + 8);
+	// Plane 0 at 2 bytes more, no multiple of 4: a copy, though every surface is cached.
+	IOSurfaceRef odd = x420(kLuma + 2);
 	before = copied();
 	@autoreleasepool {
 		isCopy(luma(odd), 1, 2, before);
@@ -24411,6 +25743,344 @@ void test_iosurface_cache_every_alignment()
 		if (s != nullptr)
 			CFRelease(s);
 	rgfxIOSurfaceSetCacheEvery(false);
+	rgfxIOSurfaceKeepFlush(); // nothing kept outlives the test's region
+}
+
+// Rows with no padding, as ImageIO has the pictures of a HEIC decoded: a '420v' surface of 356 x
+// 356 whose rows are 356 bytes apart, a multiple of 4 and of each plane's elements but not of 16,
+// lies in place where the device caches every surface, both planes at their own places and rows,
+// with no copy made and no address of the context's named. A texture of a texel its rows are no
+// whole number of (RGBA32Float's 16 bytes) is over a copy for alignment: the surface's shared one
+// where it is the first over a surface, as before, and one of the process's own beside a view in
+// place, which stays so. What the GPU writes in that one goes into the pages under a read-write
+// lock, which moves the surface's seed.
+void test_iosurface_unpadded_rows_in_place()
+{
+	Fixture fx;
+	int calls = 0;
+	fx.ids.setResourceIdSource(&fourChunks, &calls);
+	std::vector<uint8_t> mem(RGFX_ALLOCATIONS_OFFSET + 0x200000, 0);
+	RgfxRegion region(mem.data(), mem.size());
+	BlockLog blocks;
+	blocks.next = RGFX_ALLOCATIONS_OFFSET + 0x100000; // past the blocks of `src`
+	region.setBlockSource(&BlockLog::alloc, &BlockLog::release, &blocks);
+	struct Source {
+		uint64_t offset = RGFX_ALLOCATIONS_OFFSET + 0x20000;
+		uint64_t copyOffset = RGFX_ALLOCATIONS_OFFSET + 0x40000;
+		int asked = 0, copies = 0;
+		static RgfxRegion::PagesAnswer pages(void *c, const void *, uint64_t, uint64_t, uint32_t,
+		                                     bool, const RgfxSurfacePagesLayout *,
+		                                     uint64_t *offset, uint64_t *serial, bool *fresh,
+		                                     bool *cached)
+		{
+			Source *src = static_cast<Source *>(c);
+			*serial = static_cast<uint64_t>(++src->asked);
+			*offset = src->offset;
+			*fresh = *cached = true;
+			return RgfxRegion::kPagesGiven;
+		}
+		static bool acquire(void *c, const void *, uint64_t, uint64_t, uint64_t *offset,
+		                    uint64_t *serial, bool *fresh)
+		{
+			Source *src = static_cast<Source *>(c);
+			*serial = 10 + static_cast<uint64_t>(++src->copies);
+			*offset = src->copyOffset;
+			*fresh = true;
+			return true;
+		}
+		static void release(void *, uint64_t) {}
+	} src;
+	region.setSurfaceSource(&Source::acquire, &Source::release, &src);
+	region.setSurfacePagesSource(&Source::pages, 256, &src);
+	const uint64_t kSide = 356, kChroma = kSide * kSide;
+	auto unpadded = [&] {
+		NSDictionary *props = @{
+			(id)kIOSurfaceWidth : @(kSide),
+			(id)kIOSurfaceHeight : @(kSide),
+			(id)kIOSurfacePixelFormat : @(static_cast<uint32_t>('420v')),
+			(id)kIOSurfaceAllocSize : @(kChroma + kChroma / 2),
+			(id)kIOSurfacePlaneInfo : @[
+				@{
+					(id)kIOSurfacePlaneWidth : @(kSide),
+					(id)kIOSurfacePlaneHeight : @(kSide),
+					(id)kIOSurfacePlaneBytesPerElement : @1,
+					(id)kIOSurfacePlaneBytesPerRow : @(kSide),
+					(id)kIOSurfacePlaneOffset : @0,
+					(id)kIOSurfacePlaneSize : @(kChroma),
+				},
+				@{
+					(id)kIOSurfacePlaneWidth : @(kSide / 2),
+					(id)kIOSurfacePlaneHeight : @(kSide / 2),
+					(id)kIOSurfacePlaneBytesPerElement : @2,
+					(id)kIOSurfacePlaneBytesPerRow : @(kSide),
+					(id)kIOSurfacePlaneOffset : @(kChroma),
+					(id)kIOSurfacePlaneSize : @(kChroma / 2),
+				},
+			],
+		};
+		IOSurfaceRef s = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+		CHECK(s != nullptr && IOSurfaceGetBytesPerRowOfPlane(s, 0) == kSide &&
+		      IOSurfaceGetBytesPerRowOfPlane(s, 1) == kSide);
+		return s;
+	};
+	auto over = [&](IOSurfaceRef s, NSUInteger plane, MTLPixelFormat format, NSUInteger w,
+	                NSUInteger h) {
+		MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
+		                                                                              width:w
+		                                                                             height:h
+		                                                                          mipmapped:NO];
+		return [RgfxIOSurfaceTexture textureWithDescriptor:td
+		                                         iosurface:s
+		                                             plane:plane
+		                                            region:&region
+		                                            device:nil
+		                                        serializer:&fx.ser];
+	};
+	auto copied = [] { return rgfxIOSurfaceCopiedViews(kRgfxSurfaceCopiedAlignment); };
+	rgfxIOSurfaceSetCacheEvery(true);
+	const uint64_t before = copied();
+
+	// Both planes in place, and then a texture of 16-byte texels over a copy beside them.
+	IOSurfaceRef s = unpadded();
+	@autoreleasepool {
+		RgfxIOSurfaceTexture *luma = over(s, 0, MTLPixelFormatR8Unorm, kSide, kSide);
+		RgfxIOSurfaceTexture *chroma = over(s, 1, MTLPixelFormatRG8Unorm, kSide / 2, kSide / 2);
+		CHECK(luma != nil && chroma != nil && src.asked == 1 && src.copies == 0 &&
+		      copied() == before);
+		auto buffer =
+		    expectMessage<RgfxBufferOverSurfacePages>(fx.ring, RGFX_CMD_BUFFER_OVER_SURFACE_PAGES);
+		CHECK(buffer.block_offset == src.offset);
+		for (uint64_t plane = 0; plane < 2; plane++) {
+			auto made =
+			    expectMessage<RgfxSurfaceTextureMessage>(fx.ring, RGFX_CMD_TEXTURE_FROM_IOSURFACE);
+			CHECK(made.texture.buffer_obj_id == buffer.obj_id && made.texture.plane == plane &&
+			      made.texture.offset == plane * kChroma && made.texture.bytes_per_row == kSide);
+		}
+		auto *pages = static_cast<uint8_t *>(IOSurfaceGetBaseAddress(s));
+		IOSurfaceLock(s, 0, nullptr);
+		for (uint64_t i = 0; i < kChroma; i++)
+			pages[i] = static_cast<uint8_t>(i % 251);
+		IOSurfaceUnlock(s, 0, nullptr);
+		RgfxIOSurfaceTexture *wide = over(s, 0, MTLPixelFormatRGBA32Float, 16, 16);
+		CHECK(wide != nil && src.asked == 1 && src.copies == 0 && blocks.allocated.size() == 1 &&
+		      copied() == before + 1);
+		auto beside =
+		    expectMessage<RgfxBufferOverHostMemory>(fx.ring, RGFX_CMD_BUFFER_OVER_HOST_MEMORY);
+		CHECK(beside.region_offset == blocks.allocated.back() && beside.gpu_address == 0);
+		auto made =
+		    expectMessage<RgfxSurfaceTextureMessage>(fx.ring, RGFX_CMD_TEXTURE_FROM_IOSURFACE);
+		const uint64_t kPitch = 512;
+		CHECK(made.texture.buffer_obj_id == beside.obj_id && made.texture.offset == 0 &&
+		      made.texture.bytes_per_row == kPitch);
+		uint8_t *copy = mem.data() + beside.region_offset;
+		CHECK(std::memcmp(copy + 3 * kPitch, pages + 3 * kSide, kSide) == 0);
+		// The GPU writes the copy, and its command buffer completes.
+		const uint32_t seed = IOSurfaceGetSeed(s);
+		std::memset(copy + 3 * kPitch, 0xc3, 16);
+		RgfxEncoder enc(fx.writer, 1, 2);
+		rgfxIOSurfaceNoteWrite(&enc, wide);
+		rgfxIOSurfaceWriteBack(enc.takeSurfaceWrites());
+		CHECK(pages[3 * kSide] == 0xc3 && pages[3 * kSide + 15] == 0xc3 &&
+		      pages[3 * kSide + 16] == (3 * kSide + 16) % 251 && IOSurfaceGetSeed(s) != seed);
+		// A later texture its rows fit is over the view in place still.
+		CHECK(over(s, 0, MTLPixelFormatR8Unorm, kSide, kSide) != nil && src.asked == 1 &&
+		      blocks.allocated.size() == 1);
+		made = expectMessage<RgfxSurfaceTextureMessage>(fx.ring, RGFX_CMD_TEXTURE_FROM_IOSURFACE);
+		CHECK(made.texture.buffer_obj_id == buffer.obj_id);
+	}
+	rgfxIOSurfaceKeepFlush(); // the views kept past their textures go too
+	drainRing(fx.ring);
+	CFRelease(s);
+
+	// The texture of 16-byte texels first: a copy, asked nothing in place, and with no address.
+	s = unpadded();
+	@autoreleasepool {
+		CHECK(over(s, 0, MTLPixelFormatRGBA32Float, 16, 16) != nil);
+		CHECK(src.asked == 1 && src.copies == 1 && copied() == before + 2);
+		auto buffer =
+		    expectMessage<RgfxBufferOverHostMemory>(fx.ring, RGFX_CMD_BUFFER_OVER_HOST_MEMORY);
+		CHECK(buffer.region_offset == src.copyOffset && buffer.gpu_address == 0);
+	}
+	rgfxIOSurfaceKeepFlush(); // the views kept past their textures go too
+	drainRing(fx.ring);
+	CFRelease(s);
+	rgfxIOSurfaceSetCacheEvery(false);
+	rgfxIOSurfaceKeepFlush(); // nothing kept outlives the test's region
+}
+
+// An encode's source surface asks a device cache, as every surface does (RgfxIOSurface.h), so
+// its view lies over its pages in place. Where the device caches every surface
+// (SURFACE_CACHE_EVERY) the kext refuses a block in place asked none (`uncacheable`), and a view
+// asked none is then a copy in a region block. The textures the video driver makes over a '420v'
+// source's planes (NV12) and an 'x420' one's (P010), made as it makes them
+// (rgfxVideoSourceTextures), lie over the surface's pages, its one block asked cached, with no
+// copy. A source whose plane 0 misses the 4 bytes a view's copies address (kShapeCopyAlign) is
+// asked nothing in place and stays a copy, counted for alignment.
+void test_video_encode_sources_ask_a_device_cache()
+{
+	Fixture fx;
+	int calls = 0;
+	fx.ids.setResourceIdSource(&fourChunks, &calls);
+	std::vector<uint8_t> mem(RGFX_ALLOCATIONS_OFFSET + 0x100000, 0);
+	RgfxRegion region(mem.data(), mem.size());
+	BlockLog blocks;
+	region.setBlockSource(&BlockLog::alloc, &BlockLog::release, &blocks);
+	struct Source {
+		uint64_t next = RGFX_ALLOCATIONS_OFFSET + 0x40000;
+		uint64_t copyOffset = RGFX_ALLOCATIONS_OFFSET + 0x80000;
+		int asked = 0, uncached = 0, copies = 0;
+		// As the kext answers where the device caches every surface: a block in place asked no
+		// device cache is refused (`uncacheable`), any other given, cached.
+		static RgfxRegion::PagesAnswer pages(void *c, const void *, uint64_t, uint64_t size,
+		                                     uint32_t, bool cacheable,
+		                                     const RgfxSurfacePagesLayout *, uint64_t *offset,
+		                                     uint64_t *serial, bool *fresh, bool *cached)
+		{
+			Source *src = static_cast<Source *>(c);
+			src->asked++;
+			if (!cacheable) {
+				src->uncached++;
+				return RgfxRegion::kPagesUnsupported;
+			}
+			*offset = src->next;
+			src->next += size;
+			*serial = 5;
+			*fresh = true;
+			*cached = true;
+			return RgfxRegion::kPagesGiven;
+		}
+		static bool acquire(void *c, const void *, uint64_t, uint64_t, uint64_t *offset,
+		                    uint64_t *serial, bool *fresh)
+		{
+			Source *src = static_cast<Source *>(c);
+			*serial = 10 + ++src->copies;
+			*offset = src->copyOffset;
+			*fresh = true;
+			return true;
+		}
+		static void release(void *, uint64_t) {}
+	} src;
+	region.setSurfaceSource(&Source::acquire, &Source::release, &src);
+	region.setSurfacePagesSource(&Source::pages, 256, &src);
+	rgfxIOSurfaceSetCacheEvery(true);
+	rgfxIOSurfaceSetPagesTaken(true);
+	// The source's textures, as the video driver makes them, over this test's region.
+	RgfxRegion *at = &region;
+	RgfxSerializer *ser = &fx.ser;
+	auto texturesOf = [&](IOSurfaceRef s, bool deep, id<MTLTexture> __strong *luma,
+	                      id<MTLTexture> __strong *chroma) {
+		return rgfxVideoSourceTextures(
+		    s, deep,
+		    ^id<MTLTexture>(MTLTextureDescriptor *desc, NSUInteger plane) {
+			    return [RgfxIOSurfaceTexture textureWithDescriptor:desc
+			                                             iosurface:s
+			                                                 plane:plane
+			                                                region:at
+			                                                device:nil
+			                                            serializer:ser];
+		    },
+		    luma, chroma);
+	};
+	// The messages on the ring, by type, read off it.
+	auto posted = [&] {
+		std::map<uint32_t, int> n;
+		RgfxMsgHeader h = {};
+		std::vector<uint8_t> bytes;
+		while (fx.ring.next(&h, &bytes))
+			n[h.type]++;
+		return n;
+	};
+	auto pixelBuffer = [](OSType format) {
+		CVPixelBufferRef pb = nullptr;
+		NSDictionary *attrs = @{(id)kCVPixelBufferIOSurfacePropertiesKey : @{}};
+		CHECK(CVPixelBufferCreate(nullptr, 64, 64, format, (__bridge CFDictionaryRef)attrs, &pb) ==
+		          kCVReturnSuccess &&
+		      pb != nullptr && CVPixelBufferGetIOSurface(pb) != nullptr);
+		return pb;
+	};
+
+	// A '420v' source of NV12 and an 'x420' one of P010: each surface asked once in place,
+	// cached, no ask refused and no copy, the planes' textures over its one buffer in place.
+	struct Kind {
+		OSType format;
+		bool deep;
+		MTLPixelFormat luma, chroma;
+	};
+	for (const Kind &k : {Kind{'420v', false, MTLPixelFormatR8Unorm, MTLPixelFormatRG8Unorm},
+	                      Kind{'x420', true, MTLPixelFormatR16Unorm, MTLPixelFormatRG16Unorm}}) {
+		CVPixelBufferRef pb = pixelBuffer(k.format);
+		IOSurfaceRef s = CVPixelBufferGetIOSurface(pb);
+		CHECK(rgfxVideoSourceTaken(s, k.deep) && !rgfxVideoSourceTaken(s, !k.deep));
+		const int asked = src.asked, copies = src.copies;
+		const uint64_t uncachedBefore = rgfxIOSurfaceCopiedViews(kRgfxSurfaceCopiedUncached);
+		@autoreleasepool {
+			id<MTLTexture> luma = nil, chroma = nil;
+			CHECK(texturesOf(s, k.deep, &luma, &chroma) && luma != nil && chroma != nil);
+			CHECK(src.asked == asked + 1 && src.uncached == 0 && src.copies == copies);
+			CHECK(rgfxIOSurfaceCopiedViews(kRgfxSurfaceCopiedUncached) == uncachedBefore);
+			CHECK(luma.pixelFormat == k.luma && luma.width == 64 && luma.height == 64 &&
+			      luma.usage == MTLTextureUsageShaderRead);
+			CHECK(chroma.pixelFormat == k.chroma && chroma.width == 32 && chroma.height == 32 &&
+			      chroma.usage == MTLTextureUsageShaderRead);
+			std::map<uint32_t, int> n = posted();
+			CHECK(n[RGFX_CMD_BUFFER_OVER_SURFACE_PAGES] == 1 &&
+			      n[RGFX_CMD_BUFFER_OVER_HOST_MEMORY] == 0 &&
+			      n[RGFX_CMD_TEXTURE_FROM_IOSURFACE] == 2);
+		}
+		rgfxIOSurfaceKeepFlush(); // the views kept past their textures go too
+		drainRing(fx.ring);
+		CVPixelBufferRelease(pb);
+	}
+
+	// An 'x420' source whose plane 0 lies 2 bytes past the surface's base: asked nothing in place,
+	// a copy in a region block, counted for alignment.
+	const uint64_t kRows = 128, kLuma = 2, kChroma = kLuma + kRows * 64;
+	NSDictionary *props = @{
+		(id)kIOSurfaceWidth : @64,
+		(id)kIOSurfaceHeight : @64,
+		(id)kIOSurfacePixelFormat : @(static_cast<uint32_t>('x420')),
+		(id)kIOSurfaceAllocSize : @(kChroma + kRows * 32),
+		(id)kIOSurfacePlaneInfo : @[
+			@{
+				(id)kIOSurfacePlaneWidth : @64,
+				(id)kIOSurfacePlaneHeight : @64,
+				(id)kIOSurfacePlaneBytesPerElement : @2,
+				(id)kIOSurfacePlaneBytesPerRow : @(kRows),
+				(id)kIOSurfacePlaneOffset : @(kLuma),
+				(id)kIOSurfacePlaneSize : @(kRows * 64),
+			},
+			@{
+				(id)kIOSurfacePlaneWidth : @32,
+				(id)kIOSurfacePlaneHeight : @32,
+				(id)kIOSurfacePlaneBytesPerElement : @4,
+				(id)kIOSurfacePlaneBytesPerRow : @(kRows),
+				(id)kIOSurfacePlaneOffset : @(kChroma),
+				(id)kIOSurfacePlaneSize : @(kRows * 32),
+			},
+		],
+	};
+	IOSurfaceRef odd = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+	CHECK(odd != nullptr && IOSurfaceGetPlaneCount(odd) == 2);
+	CHECK(static_cast<uint8_t *>(IOSurfaceGetBaseAddressOfPlane(odd, 0)) -
+	          static_cast<uint8_t *>(IOSurfaceGetBaseAddress(odd)) ==
+	      static_cast<ptrdiff_t>(kLuma));
+	const int asked = src.asked, copies = src.copies;
+	const uint64_t alignedBefore = rgfxIOSurfaceCopiedViews(kRgfxSurfaceCopiedAlignment);
+	@autoreleasepool {
+		id<MTLTexture> luma = nil, chroma = nil;
+		CHECK(texturesOf(odd, true, &luma, &chroma) && luma != nil && chroma != nil);
+		CHECK(src.asked == asked && src.copies == copies + 1);
+		CHECK(rgfxIOSurfaceCopiedViews(kRgfxSurfaceCopiedAlignment) == alignedBefore + 1);
+		std::map<uint32_t, int> n = posted();
+		CHECK(n[RGFX_CMD_BUFFER_OVER_HOST_MEMORY] == 1 &&
+		      n[RGFX_CMD_BUFFER_OVER_SURFACE_PAGES] == 0 &&
+		      n[RGFX_CMD_TEXTURE_FROM_IOSURFACE] == 2);
+	}
+	rgfxIOSurfaceKeepFlush(); // the views kept past their textures go too
+	drainRing(fx.ring);
+	CFRelease(odd);
+	rgfxIOSurfaceSetCacheEvery(false);
+	rgfxIOSurfaceSetPagesTaken(false);
 	rgfxIOSurfaceKeepFlush(); // nothing kept outlives the test's region
 }
 
@@ -24426,7 +26096,7 @@ void test_iosurface_in_place_core_image_set()
 {
 	Fixture fx;
 	int calls = 0;
-	fx.ids.setResourceIdSource(&oneChunk, &calls);
+	fx.ids.setResourceIdSource(&fourChunks, &calls);
 	std::vector<uint8_t> mem(RGFX_ALLOCATIONS_OFFSET + 0x100000, 0);
 	RgfxRegion region(mem.data(), mem.size());
 	struct Source {
@@ -24610,23 +26280,12 @@ void test_iosurface_in_place_core_image_set()
 // surface committed to a residency set the buffer uses or its queue holds is named as one it uses.
 void test_iosurface_cached()
 {
-	// Never freed, as Fixture's: the queue and its buffers may go after the test.
-	TestRing &control = *new TestRing(0x8000);
-	control.setConsumerIdle(1);
-	RgfxRingWriter &controlWriter = *new RgfxRingWriter(
-	    control.base(), control.dataSize, RGFX_CONTROL_RING_ID, TestRing::doorbell, nullptr);
-	RgfxIdSpace &ids = *new RgfxIdSpace();
-	int &calls = *new int(0);
-	ids.setResourceIdSource(&oneChunk, &calls);
-	RgfxSerializer &ser = *new RgfxSerializer(controlWriter, ids);
-	TestRing &submit = *new TestRing(0x8000);
-	submit.setConsumerIdle(1);
-	RgfxRingWriter &submitWriter =
-	    *new RgfxRingWriter(submit.base(), submit.dataSize, 1, TestRing::doorbell, nullptr);
-	TestRing &completion = *new TestRing(0x8000);
-	RgfxReplyReader &reader = *new RgfxReplyReader(completion.base(), completion.dataSize);
-	std::vector<uint8_t> &mem = *new std::vector<uint8_t>(RGFX_ALLOCATIONS_OFFSET + 0x100000, 0);
-	RgfxRegion &region = *new RgfxRegion(mem.data(), mem.size());
+	QueueRig &rig = *new QueueRig();
+	TestRing &control = rig.control, &submit = rig.submit, &completion = rig.completion;
+	RgfxSerializer &ser = rig.ser;
+	RgfxReplyReader &reader = rig.reader;
+	std::vector<uint8_t> &mem = rig.mem;
+	RgfxRegion &region = rig.region;
 	struct Source {
 		uint64_t next = RGFX_ALLOCATIONS_OFFSET + 0x40000;
 		bool answerCached = true;
@@ -24662,19 +26321,9 @@ void test_iosurface_cached()
 	} &src = *new Source();
 	region.setSurfaceSource(nullptr, &Source::release, &src);
 	region.setSurfacePagesSource(&Source::pages, 16, &src);
-	RgfxCommandQueue *queue = [RgfxCommandQueue queueWithSubmitRing:&submitWriter
-	                                                  submitOffset:0
-	                                                completeOffset:0
-	                                              completeDataSize:0
-	                                                           ids:&ids
-	                                                      maxCount:0
-	                                                        device:nil
-	                                                    serializer:&ser];
-	CHECK(queue != nil);
-	queue.replyReader = &reader;
-	(void)expectQueueCreate(control);
+	RgfxCommandQueue *queue = rig.queueMade(true);
 	// Commits `cb`, completes it, and answers its SURFACE_USE ops, which must all come before its
-	// first other op.
+	// first other op but its order's (RGFX_OP_SURFACE_ORDER), which its post puts first.
 	auto uses = [&](id<MTLCommandBuffer> cb) {
 		[cb commit];
 		RgfxMsgHeader h = {};
@@ -24693,7 +26342,7 @@ void test_iosurface_cached()
 				std::memcpy(&u, bytes.data() + at + RGFX_OP_BODY_OFFSET, sizeof(u));
 				CHECK(u.reserved_14 == 0);
 				out.push_back(u);
-			} else {
+			} else if (op.tag != RGFX_OP_SURFACE_ORDER) {
 				before = false;
 			}
 			at += op.len;
@@ -24827,6 +26476,43 @@ void test_iosurface_cached()
 		cb = [queue commandBuffer];
 		[[cb renderCommandEncoderWithDescriptor:rp] endEncoding];
 		CHECK(is(uses(cb), block, 8, RGFX_SURFACE_USE_WRITES));
+
+		// A pass's surfaces are named in its attachments' order, each one's resolve target after
+		// it, the depth and stencil attachments last: a resolve target of no attachment too.
+		CVPixelBufferRef bgra2 = pixelBuffer(kCVPixelFormatType_32BGRA);
+		@autoreleasepool {
+			RgfxIOSurfaceTexture *t2 =
+			    overSurface(CVPixelBufferGetIOSurface(bgra2), MTLTextureUsageRenderTarget);
+			CHECK(t2 != nil);
+			const uint64_t block2 = src.next - 0x1000;
+			CHECK(block2 != block);
+			drainRing(control);
+			auto namesInOrder = [&](MTLRenderPassDescriptor *d, uint64_t first, uint64_t second) {
+				id<MTLCommandBuffer> pass = [queue commandBuffer];
+				[[pass renderCommandEncoderWithDescriptor:d] endEncoding];
+				const std::vector<RgfxOpSurfaceUse> got = uses(pass);
+				return got.size() == 2 && got[0].block_offset == first && got[1].block_offset == second &&
+				       got[0].flags == RGFX_SURFACE_USE_WRITES && got[1].flags == RGFX_SURFACE_USE_WRITES;
+			};
+			MTLRenderPassDescriptor *two = [MTLRenderPassDescriptor renderPassDescriptor];
+			two.colorAttachments[0].texture = t;
+			two.colorAttachments[2].texture = t2;
+			CHECK(namesInOrder(two, block, block2));
+			two.colorAttachments[0].texture = t2;
+			two.colorAttachments[0].resolveTexture = t;
+			CHECK(namesInOrder(two, block2, block));
+			two = [MTLRenderPassDescriptor renderPassDescriptor];
+			two.colorAttachments[5].resolveTexture = t2;
+			two.depthAttachment.texture = t;
+			CHECK(namesInOrder(two, block2, block));
+			two = [MTLRenderPassDescriptor renderPassDescriptor];
+			two.depthAttachment.resolveTexture = t2;
+			two.stencilAttachment.texture = t;
+			CHECK(namesInOrder(two, block2, block));
+		}
+		CVPixelBufferRelease(bgra2);
+		rgfxIOSurfaceKeepFlush(); // the views kept past their textures go too
+		drainRing(control);
 
 		// A blit's source, and a resource used with Write usage.
 		id<MTLBuffer> buffer = [RgfxBuffer bufferWithLength:16 * 16 * 4
@@ -24983,7 +26669,32 @@ void test_iosurface_cached()
 		CHECK(is(read(), block, 16, 0) && kext.asked == 11);
 		CHECK(is(read(), block, 16, 0) && kext.asked == 12);
 		CHECK(is(read(), block, 16, 0) && kext.asked == 12);
+		// A buffer that asked the refill and never went, too large for its ring with no region
+		// block for its message: the record is owed again, so the next buffer asks it, once.
+		otherLock();
+		otherUnlock();
+		cb = [queue commandBuffer];
+		be = [cb blitCommandEncoder];
+		[be copyFromTexture:t
+		             sourceSlice:0
+		             sourceLevel:0
+		            sourceOrigin:MTLOriginMake(0, 0, 0)
+		              sourceSize:MTLSizeMake(16, 16, 1)
+		                toBuffer:buffer
+		       destinationOffset:0
+		  destinationBytesPerRow:64
+		destinationBytesPerImage:64 * 16];
+		for (NSUInteger i = 0; i < 2000; i++)
+			[be fillBuffer:buffer range:NSMakeRange(4 * (i % 256), 4) value:1];
+		[be endEncoding];
+		[cb commit];
+		[cb waitUntilCompleted];
+		CHECK(cb.error.code == MTLCommandBufferErrorOutOfMemory && kext.asked == 13);
+		CHECK(is(read(), block, 17, refill) && kext.asked == 14);
+		CHECK(is(read(), block, 17, 0) && kext.asked == 14);
 		// Where the kext answers no seeds, the record settles at its first commit.
+		header[2] = 16;
+		kext.asked = 12;
 		kext.surface = nullptr;
 		otherLock();
 		CHECK(is(read(), block, 17, 0) && kext.asked == 13);
@@ -25056,6 +26767,13 @@ void test_iosurface_cached()
 		[set commit];
 		CHECK(is(throughSet(), block, 18, 0));
 		CHECK(is(dispatchesThroughSet(), block, 18, RGFX_SURFACE_USE_WRITES));
+		// An indirect command buffer's kernel reaches it the same way.
+		cb = [queue commandBuffer];
+		[cb useResidencySet:set];
+		ce = [cb computeCommandEncoder];
+		[ce executeCommandsInBuffer:handle(901) withRange:NSMakeRange(0, 1)];
+		[ce endEncoding];
+		CHECK(is(uses(cb), block, 18, RGFX_SURFACE_USE_WRITES));
 		// One a shader may not write is read only, the dispatch's all the same.
 		[set removeAllocation:w];
 		[set addAllocation:view];
@@ -25107,7 +26825,7 @@ void test_iosurface_nil_is_logged()
 {
 	Fixture fx;
 	int calls = 0;
-	fx.ids.setResourceIdSource(&oneChunk, &calls);
+	fx.ids.setResourceIdSource(&fourChunks, &calls);
 	std::vector<uint8_t> mem(RGFX_ALLOCATIONS_OFFSET + 0x100000, 0);
 	RgfxRegion region(mem.data(), mem.size());
 	struct Source {
@@ -25480,12 +27198,12 @@ int main(int argc, char **argv)
 		test_private_buffer_has_no_contents();
 		test_device_buffers_answer_as_metal();
 		test_upload_chunks_of_the_pool_alone();
+		test_upload_chunks_give_their_blocks_back();
+		test_upload_chunks_are_reused_last_first();
 		test_managed_device_buffers_say_their_zero_bytes();
 		test_device_buffers_take_pages_of_slabs();
-		test_managed_buffers_place_their_cpu_copies_in_heaps();
 		test_device_heaps_answer_as_metal();
-		test_protection_asks_are_noted_and_change_nothing();
-		test_unverified_queries_are_noted_and_change_nothing();
+		test_protection_asks_change_nothing();
 		test_textures_past_max_buffer_length_are_nil();
 		test_shared_heaps_and_cpu_depth_textures_end_the_process();
 		test_shared_heaps_on_an_apple_gpu();
@@ -25497,7 +27215,13 @@ int main(int argc, char **argv)
 		test_fence_routing();
 		test_shared_event_routing();
 		test_shared_event_ports_and_handles();
+		test_shared_event_token_port_crosses_a_mach_message();
+		test_shared_event_tokens_held_by_events();
+		test_shared_event_signalled_while_imported();
+		test_shared_event_token_refusals();
 		test_texture_routing();
+		test_texture_words();
+		test_padded_plane_arguments();
 		test_texture_cpu_copies();
 		test_tiled_texture_over_backing();
 		test_texture_over_buffer_names_its_creator();
@@ -25552,6 +27276,8 @@ int main(int argc, char **argv)
 		test_unspecialised_linked_functions_refuse_the_pipeline();
 		test_async_creators_return_before_their_handlers();
 		test_async_creates_keep_what_they_use();
+		test_a_pipeline_s_handler_waits_for_its_compile();
+		test_function_names_leave_out_no_utf8();
 		test_linked_function_specialised_on_the_wire();
 		test_core_image_extern_functions();
 		test_function_patch_answers();
@@ -25559,6 +27285,7 @@ int main(int argc, char **argv)
 		test_function_stage_attributes_from_the_shadow();
 		test_imageblock_sample_length_on_apple_gpus_alone();
 		test_overlapping_arguments_refused_as_metal();
+		test_depth_stencil_member_reflected();
 		test_undecided_locations_refused_as_metal();
 		test_function_constants_make_follows_no_body();
 		test_stitched_library_over_shadows();
@@ -25571,6 +27298,7 @@ int main(int argc, char **argv)
 		test_library_file_urls_as_metal();
 		test_package_libraries_answer_metals_refusals();
 		test_stitched_libraries_in_archives();
+		test_descriptors_before_macos_15();
 		test_function_members_from_shadow();
 		test_unread_function_list_answers_from_shadow();
 		test_constants_without_cnst_resolve_from_air();
@@ -25579,6 +27307,7 @@ int main(int argc, char **argv)
 		test_pipeline_reflection_from_air();
 		test_function_reflection_of_predicated_arguments();
 		test_pipeline_reflection_before_macos13();
+		test_linked_functions_of_macos_11();
 		test_library_members_as_metal();
 		test_library_type_and_install_name();
 		test_command_graph();
@@ -25590,11 +27319,15 @@ int main(int argc, char **argv)
 		test_queue_carries_allocated_offsets();
 		test_reply_reader_completion();
 		test_reply_reader_reflection();
-		test_reply_reader_event();
+		test_reply_reader_event([MTLSharedEventListener class]);
+		if (Class listener = NSClassFromString(@"IOSurfaceSharedEventListener"))
+			test_reply_reader_event(listener);
 		test_command_buffer_event_ops();
 		test_message_reserve();
 		test_parallel_sub_encoders_start_from_defaults();
 		test_gl_renderer_spi();
+		test_command_buffers_share_their_queues_stores();
+		test_render_pass_record_and_its_reads();
 		test_mesh_commands_follow_the_host();
 		test_parallel_sub_encoders_on_threads();
 		test_command_buffer_keeps_once();
@@ -25607,6 +27340,7 @@ int main(int argc, char **argv)
 		test_scheduled_before_completion();
 		test_present_drawable();
 		test_a_present_holds_the_queue_s_later_buffers_until_it_is_scheduled();
+		test_a_held_buffer_is_posted_though_the_app_s_blocks_fill_the_global_queues();
 		test_a_queue_that_presents_asks_for_its_buffers_submission();
 		test_a_quiet_queue_asks_for_its_scheduled_records_where_something_waits();
 		test_a_quiet_queue_s_waiter_given_after_the_commit_runs_by_the_completion();
@@ -25617,15 +27351,17 @@ int main(int argc, char **argv)
 		test_a_submitted_wait_beside_an_awake_thread_waits_for_its_take();
 		test_a_submitted_wait_returns_when_a_signal_wakes_the_thread_alone();
 		test_a_submitted_wait_for_a_buffer_not_yet_on_its_ring_waits_on_its_group();
+		test_a_buffer_with_no_region_block_still_signals_its_events();
+		test_the_buffer_after_one_with_no_region_block_names_its_orders();
 		test_a_submitted_wait_in_the_kext_ends_at_the_device_stop();
 		test_a_submitted_wait_pumps_once_its_thread_ends();
-		test_submitted_waits_count_and_say_so_once_a_minute();
 		test_a_submitted_wait_reads_the_threads_count_before_its_look();
 		test_wait_until_scheduled_pumps();
 		test_completion_thread_stops();
 		test_uncompleted_buffer_releases();
 		test_command_buffer_out_of_line();
 		test_body_pool_keeps_every_block();
+		test_body_pool_keeps_two_kinds();
 		test_completion_expected_before_publish();
 		test_command_buffer_back_pressure();
 		test_queue_count_goes_with_its_create_and_only_command_buffer_waits();
@@ -25639,6 +27375,7 @@ int main(int argc, char **argv)
 		test_buffer_texture_linear_alignment();
 		test_managed_texture_cpu_copy();
 		test_managed_texture_reads_on_unified_memory();
+		test_managed_texture_asks_the_host_its_place();
 		test_managed_texture_cpu_copy_in_slabs();
 		test_objects_destroyed_as_let_go();
 		test_function_keeps_its_library();
@@ -25650,6 +27387,7 @@ int main(int argc, char **argv)
 		test_iosurface_planes();
 		test_iosurface_texture_over_a_view_not_of_its_surface();
 		test_iosurface_texture_waits_for_a_view_being_made();
+		test_iosurface_texture_made_during_another_view_s_ask();
 		test_iosurface_cpu_access_in_the_texture_s_format();
 		test_iosurface_block_compressed_textures_are_made();
 		test_iosurface_writers();
@@ -25659,6 +27397,7 @@ int main(int argc, char **argv)
 		test_iosurface_held_buffer_names_at_scheduling();
 		test_plain_signals_noted_where_the_host_ran_them();
 		test_commit_order();
+		test_commit_order_retry();
 		test_guest_times_where_the_queue_stamps();
 		test_commit_order_names_no_cycle();
 		test_iosurface_writes_named();
@@ -25667,6 +27406,8 @@ int main(int argc, char **argv)
 		test_iosurface_keep();
 		test_iosurface_in_place_fallback();
 		test_iosurface_cache_every_alignment();
+		test_iosurface_unpadded_rows_in_place();
+		test_video_encode_sources_ask_a_device_cache();
 		test_iosurface_in_place_core_image_set();
 		test_iosurface_cached();
 		test_iosurface_nil_is_logged();
@@ -25685,7 +27426,8 @@ int main(int argc, char **argv)
 		test_rasterization_rate_map_deaths();
 		test_copy_reserve_refused_twice_ends_the_process();
 		test_automatic_shared_heap_buffers_are_its_bytes();
-		test_memoryless_heap_textures_take_none_of_the_heap();
+		test_a_view_of_a_memoryless_texture_is_nil();
+	test_memoryless_heap_textures_take_none_of_the_heap();
 		test_managed_texture_copy_block_after_destroys();
 		test_no_copy_buffers();
 		test_no_copy_buffers_past_max_buffer_length_are_nil();
@@ -25694,10 +27436,10 @@ int main(int argc, char **argv)
 		test_no_copy_buffers_over_the_same_bytes_share_a_block();
 		test_no_copy_buffers_lie_at_the_host_s_address();
 		test_no_copy_buffers_ask_the_host_s_address_where_their_block_is_answered_first();
+		test_private_objects_with_no_block_lie_at_the_host_s_address();
 		test_no_copy_buffer_over_remapped_memory_takes_its_own_block();
 		test_no_copy_buffer_escape_notes();
-		test_slab_buffers_over_pages_escape_notes();
-		test_no_copy_shadows_lie_in_slabs();
+			test_no_copy_shadows_lie_in_slabs();
 		test_binds_note_shadow_writes();
 		test_block_call();
 		test_log_lines_stay_off_stderr();

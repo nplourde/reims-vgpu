@@ -2,10 +2,7 @@
 //! window's opening, changes and end on the OS's UI thread, the
 //! host's screens, and the keyboard's kind.
 //!
-//! - **macOS** (`native/macos.rs`): AppKit, on the main thread but for the render thread; or,
-//!   built with the `macos-sdl` feature and run with `REIMS_VGPU_WINDOW_IMPL=sdl`, SDL3 in
-//!   AppKit's application there, with AppKit's window's extensions over SDL's `NSWindow`
-//!   (`native/macos/sdl.rs`).
+//! - **macOS** (`native/macos.rs`): AppKit, on the main thread but for the render thread.
 //! - **Linux and Windows** (`native/sdl_thread.rs`): SDL3, on Wayland or X11, or Win32, on the
 //!   library's UI thread (`reims-vgpu.ui`) but for the render thread, which draws into the
 //!   window's Vulkan swapchain; the window's shell and cursor are SDL's shared ones (`sdl`), with
@@ -27,22 +24,26 @@ mod windows;
 // the rates a screen's DRM connector lists and an X11 window's resize steps.
 #[cfg(target_os = "linux")]
 use linux::{
-    HOST_OS, ask_x11_steps, compositor_device, connector_rates, direct_plane, window_system,
+    HOST_OS, ask_x11_steps, compositor_device, connector_rates, direct_plane, fingers_lifted,
+    fingers_scrolled, listen_to_fingers, window_system, x11_fingers_event,
 };
 #[cfg(target_os = "windows")]
 use windows::{HOST_OS, compositor_device, window_system};
 
-#[cfg(all(target_os = "macos", feature = "macos-sdl"))]
-pub(crate) use macos::sdl as sdl_os;
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use macos::a_target;
 #[cfg(target_os = "macos")]
 pub(crate) use macos::shape_checks;
 #[cfg(target_os = "macos")]
 pub(crate) use macos::{
-    Surface, close, cursor_changed, guest_mode_changed, host_screens, input_takes, is_iso_keyboard,
-    launched, monitored_events, now, open, pointer_dropped, quit_requested, screens_changed,
+    Surface, close, cursor_changed, follow_video, guest_mode_changed, host_screens, input_takes,
+    is_iso_keyboard, monitored_events, now, open, pointer_dropped, quit_requested, screens_changed,
+    standing_changed,
 };
+#[cfg(all(test, any(target_os = "linux", target_os = "windows")))]
+pub(crate) use sdl_thread::a_target;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub(crate) use sdl_thread::{
-    Surface, close, cursor_changed, guest_mode_changed, host_screens, now, open, pointer_dropped,
-    sdl as sdl_os,
+    Surface, close, cursor_changed, follow_video, guest_mode_changed, host_screens, now, open,
+    pointer_dropped, sdl as sdl_os, standing_changed,
 };

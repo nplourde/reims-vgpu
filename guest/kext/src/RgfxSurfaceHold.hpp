@@ -27,6 +27,7 @@
 #define RGFX_SURFACE_HOLD_HPP_
 
 #include "RgfxAskGate.hpp"
+#include "RgfxResumed.hpp"
 #include "RgfxStopRequest.hpp"
 #include "RgfxUserClientABI.hpp"
 #include "reims_graphics_wire.h"
@@ -48,22 +49,26 @@ constexpr uint32_t kRgfxHoldWaitMs = 1;
 // kext alone, where BAR 5 maps `scanoutsBar` bytes, RGFX_SCANOUTS_SPAN or more: the device then
 // lists every display, each connected or not, and the displays after display 0 scan out in BAR 5
 // (RgfxDisplayTable.hpp, rgfxDisplayRoom); the arm64e kext never takes it, as an arm64 guest's
-// processes count its displays once (design.md, "Multiple displays"); and, the x86-64 kext
-// alone, STOP_REQUEST (bit 5, kRgfxStopRequestTaken), by which the host asks the guest to shut
-// down (RgfxStopRequest.hpp); QUEUE_COUNT (bit 6), both kexts, with which each queue's
+// processes count its displays once (design.md, "Multiple displays"); STOP_REQUEST (bit 5), both
+// kexts, by which the host asks the guest to shut down (RgfxStopRequest.hpp); QUEUE_COUNT (bit 6), both kexts, with which each queue's
 // QUEUE_CREATE carries the count of command buffers the bundle holds it to (rgfxQueueTail,
-// RgfxFeatures.hpp); and TEXTURE_CREATOR (bit 7), both kexts, with which the bundle names each
+// RgfxFeatures.hpp); TEXTURE_CREATOR (bit 7), both kexts, with which the bundle names each
 // texture over a buffer's creator and tells the host every tiled texture's changes
-// (rgfxCreatorKextWord). Bit 1, the hold with its word in the block's header, which hosts
-// built before the word moved offer, is never taken, so such a host gives this kext no hold. A
-// host that offers no DISPLAY_RATE lists its screen's rate alone, and is told none; one that
-// offers no QUEUE_COUNT is sent no count, and makes each queue as it did before the bit; one that
-// offers no TEXTURE_CREATOR is sent the messages as before the bit.
+// (rgfxCreatorKextWord); RESUMED (bit 8, kRgfxResumedTaken), the x86-64 kext alone, by which the
+// host says the VM came back from a suspend (RgfxResumed.hpp); and MANAGED_PLACE (bit 10), both
+// kexts, with which the host picks which Managed textures are two copies and the bundle asks it
+// which a texture is (rgfxManagedPlaceKextWord). Bit 1, the hold with its word in
+// the block's header, which hosts built before the word moved offer, is never taken, so such a host
+// gives this kext no hold. A host that offers no DISPLAY_RATE lists its screen's rate alone, and is
+// told none; one that offers no QUEUE_COUNT is sent no count, and makes each queue as it did before
+// the bit; one that offers no TEXTURE_CREATOR is sent the messages as before the bit; and one that
+// offers no MANAGED_PLACE is asked nothing of a Managed texture's place.
 inline uint32_t rgfxDriverFeaturesExt(uint32_t offered, uint64_t scanoutsBar = 0)
 {
 	uint32_t carried = RGFX_FEATURE_EXT_SURFACE_HOLD | RGFX_FEATURE_EXT_DISPLAY_RATE |
-	                   kRgfxStopRequestTaken | RGFX_FEATURE_EXT_QUEUE_COUNT |
-	                   RGFX_FEATURE_EXT_TEXTURE_CREATOR;
+	                   RGFX_FEATURE_EXT_STOP_REQUEST | RGFX_FEATURE_EXT_QUEUE_COUNT |
+	                   RGFX_FEATURE_EXT_TEXTURE_CREATOR | kRgfxResumedTaken |
+	                   RGFX_FEATURE_EXT_MANAGED_PLACE;
 	if (!RGFX_GUEST_ARM64 && scanoutsBar >= RGFX_SCANOUTS_SPAN)
 		carried |= RGFX_FEATURE_EXT_DISPLAY_CONNECT;
 	return offered & carried;
@@ -89,6 +94,17 @@ inline uint64_t rgfxCreatorKextWord(uint64_t kext, uint32_t takenExt)
 	return (takenExt & RGFX_FEATURE_EXT_TEXTURE_CREATOR) != 0
 	           ? kext | kRgfxKextFeatureTextureCreator
 	           : kext & ~static_cast<uint64_t>(kRgfxKextFeatureTextureCreator);
+}
+
+// The kext's word the Features call answers (`kext`) with kRgfxKextFeatureManagedPlace where the
+// kext took MANAGED_PLACE (`takenExt`, DRIVER_FEATURES_EXT as it reads), and without it otherwise:
+// the host then picks which Managed textures are two copies, and the bundle asks it which one is
+// where a CPU read needs to know; a host that does not offer it is asked nothing.
+inline uint64_t rgfxManagedPlaceKextWord(uint64_t kext, uint32_t takenExt)
+{
+	return (takenExt & RGFX_FEATURE_EXT_MANAGED_PLACE) != 0
+	           ? kext | kRgfxKextFeatureManagedPlace
+	           : kext & ~static_cast<uint64_t>(kRgfxKextFeatureManagedPlace);
 }
 
 // Whether a Submit (kRgfxAccelMethodSubmit) of message type `type` with kRgfxSubmitAnswered may

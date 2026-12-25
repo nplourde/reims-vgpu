@@ -7,19 +7,23 @@
 //!   and the `avcC` and `hvcC` configuration records built from them;
 //! - each picture's type, references and order counts ([`gop`]), and so
 //!   the decode order, decode time stamps and sync flags of its samples;
-//! - the level, from the size, rate and bitrate, where none is asked for.
+//! - the level, from the size, rate and bitrate, where none is asked for or
+//!   the one asked for does not hold the stream.
 //!
 //! The slice data is the hardware's: the VA-API backend's encoder hands
 //! the driver these headers packed ([`encoder`]), and turns its output
 //! into [`EncodedSample`]s. NVENC writes its own headers, and takes the B
 //! pictures' limits, the key frames ([`gop::KeyFrames`]), the decode
 //! times ([`gop::DecodeTimes`]) and its samples' configuration records
-//! ([`record::Record`]) from here.
+//! ([`record::Record`]) from here. Media Foundation's encoders write their
+//! own too, and their access units are read and their VUI made ours here
+//! ([`h264_written`]).
 
 pub(crate) mod bits;
 pub mod encoder;
 pub mod gop;
 pub mod h264;
+pub mod h264_written;
 pub mod hevc;
 pub mod limit_rate;
 pub mod nal;
@@ -191,7 +195,7 @@ impl FrameRate {
     }
 }
 
-const fn gcd(mut a: u32, mut b: u32) -> u32 {
+pub(crate) const fn gcd(mut a: u32, mut b: u32) -> u32 {
     while let Some(t) = a.checked_rem(b) {
         a = b;
         b = t;
@@ -255,6 +259,47 @@ impl RateControl {
     }
 }
 
+/// Whether `level`, as the bitstream numbers it, holds a stream of `profile`
+/// at `size` in luma samples whose pictures predict from `references` others,
+/// for an encoder that writes its own parameter sets and is asked for no
+/// level where this one does not.
+pub fn level_holds(
+    level: u8,
+    profile: Profile,
+    size: [u32; 2],
+    frame_rate: FrameRate,
+    rate_control: RateControl,
+    references: u32,
+) -> bool {
+    let [width, height] = size;
+    let frames_per_second = frame_rate.as_f64();
+    let bits_per_second = rate_control.peak_bits_per_second();
+    match profile.codec() {
+        Codec::H264 => h264::level_fits(
+            level,
+            &h264::LevelNeeds {
+                profile,
+                width_in_mbs: width.div_ceil(16),
+                height_in_mbs: height.div_ceil(16),
+                frames_per_second,
+                bits_per_second,
+                dpb_frames: references,
+            },
+        ),
+        Codec::Hevc => hevc::level_fits(
+            level,
+            &hevc::LevelNeeds {
+                profile,
+                width,
+                height,
+                frames_per_second,
+                bits_per_second,
+                dpb_pictures: references.saturating_add(1),
+            },
+        ),
+    }
+}
+
 /// The colour code points of ITU-T H.273, as the VUI carries them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ColourDescription {
@@ -264,6 +309,44 @@ pub struct ColourDescription {
     pub transfer: u8,
     /// `matrix_coefficients`: 1 BT.709, 6 BT.601, 9 BT.2020 NCL, ...
     pub matrix: u8,
+}
+
+/// Writes the elements H.264's VUI and HEVC's both begin with (E.1.1, E.2.1), `aspect_ratio_info`
+/// to `chroma_loc_info`: a sample aspect ratio's width and height, the range and the colours, where
+/// the encoder has them.
+fn write_vui_start(
+    w: &mut bits::BitWriter,
+    sample_aspect_ratio: Option<(u16, u16)>,
+    full_range: bool,
+    colour: Option<ColourDescription>,
+) {
+    match sample_aspect_ratio {
+        Some((h, v)) => {
+            w.flag(true);
+            if h == v {
+                w.u(8, 1); // aspect_ratio_idc 1: square
+            } else {
+                w.u(8, 255); // Extended_SAR
+                w.u(16, u32::from(h));
+                w.u(16, u32::from(v));
+            }
+        }
+        None => w.flag(false),
+    }
+    w.flag(false); // overscan_info_present_flag
+    let signal = full_range || colour.is_some();
+    w.flag(signal); // video_signal_type_present_flag
+    if signal {
+        w.u(3, 5); // video_format: unspecified
+        w.flag(full_range);
+        w.flag(colour.is_some());
+        if let Some(colour) = colour {
+            w.u(8, u32::from(colour.primaries));
+            w.u(8, u32::from(colour.transfer));
+            w.u(8, u32::from(colour.matrix));
+        }
+    }
+    w.flag(false); // chroma_loc_info_present_flag
 }
 
 /// H.264's entropy coder.
@@ -311,9 +394,8 @@ pub struct EncoderSettings {
     pub buffer_milliseconds: u32,
     /// Whether the peak and the buffer are a hard limit, as
     /// `DataRateLimits` is: no second of the stream may hold more than the
-    /// buffer and a second at the peak. Where the driver's own rate control
-    /// does not keep the buffer ([`encoder::DriverLimits::keeps_buffer`]),
-    /// the encoder picks each picture's QP itself ([`limit_rate`]).
+    /// buffer and a second at the peak. The encoder picks each picture's QP
+    /// itself then, where the driver takes one ([`limit_rate`]).
     pub(crate) hard_limit: bool,
     /// At most this many frames from one key frame to the next; none for
     /// no limit (a key frame only at the start and when one is forced).
@@ -326,9 +408,6 @@ pub struct EncoderSettings {
     /// At most this many frames held back before a sample comes out; none
     /// for no limit. B pictures hold frames back, so 0 forbids them.
     pub max_frame_delay: Option<u32>,
-    /// Consecutive B pictures between references when reordering is
-    /// allowed: none for the encoder's choice.
-    pub b_frames: Option<u32>,
     /// Whether frames come in the order they are coded, each at its own
     /// place in display order, their PTS that many durations from 0, as an
     /// encoder above this one plans its own B pictures and sends each
@@ -337,7 +416,8 @@ pub struct EncoderSettings {
     /// frame may come out of display order.
     pub coding_order: bool,
     /// The level as the bitstream numbers it (`level_idc`, or HEVC's
-    /// `general_level_idc`); none to choose the lowest that fits.
+    /// `general_level_idc`); none, or one that does not hold the stream, to
+    /// choose the lowest that does.
     pub level: Option<u8>,
     /// H.264's entropy coder; none for the profile's default.
     pub entropy: Option<Entropy>,
@@ -370,7 +450,6 @@ impl EncoderSettings {
             key_frame_interval_duration: None,
             allow_frame_reordering: true,
             max_frame_delay: None,
-            b_frames: None,
             coding_order: false,
             level: None,
             entropy: None,
@@ -491,7 +570,7 @@ pub struct FailedSample<E> {
 
 /// What an encoder gives back for each frame it took, in decode order: its
 /// sample, or why it has none. Each frame's result is its own, so one
-/// failure loses no sample coded with it (core's `EncodedFrame::error`).
+/// failure loses no sample coded with it ([`FailedSample::error`]).
 pub type Coded<E> = Result<EncodedSample, FailedSample<E>>;
 
 /// Why settings cannot be encoded: what is out of range or missing, in

@@ -24,7 +24,7 @@
 //! clock, beside its device's timed waits and polls). A real sleep in their place only hopes the
 //! thread got there, and a check made behind it passes untested when that thread is late.
 
-#![allow(unsafe_code)] // architecture 17.3: fake/clock.rs (a timed wait's registered condvar and mutex)
+#![allow(unsafe_code)] // architecture 17.3: testkit/clock.rs (a timed wait's registered condvar and mutex)
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -128,18 +128,6 @@ impl VirtualClock {
         {
             let mut n = self.now.lock();
             *n = n.saturating_add(u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
-        }
-        self.tick.notify_all();
-        self.deliver_timeouts();
-    }
-
-    /// Moves time to `mono` if it is later.
-    pub fn advance_to(&self, mono: MonoTime) {
-        {
-            let mut n = self.now.lock();
-            if mono.as_nanos() > *n {
-                *n = mono.as_nanos();
-            }
         }
         self.tick.notify_all();
         self.deliver_timeouts();
@@ -385,10 +373,7 @@ mod tests {
         c.advance(Duration::from_secs(2));
         assert_eq!(c.now_mono().as_nanos(), 2_000_000_000);
         assert_eq!(c.now_wall().as_nanos(), WALL_EPOCH_NANOS + 2_000_000_000);
-        c.advance_to(MonoTime::from_nanos(1));
         assert_eq!(c.elapsed_nanos(), 2_000_000_000);
-        c.advance_to(MonoTime::from_nanos(3_000_000_000));
-        assert_eq!(c.elapsed_nanos(), 3_000_000_000);
     }
 
     /// A 2 s wait times out only once virtual time passes 2 s

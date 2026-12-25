@@ -2,11 +2,11 @@
 //!
 //! On Linux and Windows the library runs on Vulkan. Of the host's GPUs it opens the one the host's
 //! user picked, else the only one, else the first in the runtime's order of kinds, discrete
-//! before integrated; it times none (reims-vgpu-vulkan's `device_choice`, `chosen_untimed`). The
+//! before integrated; it times none (reims-vgpu-vulkan's `device_choice`). The
 //! list comes from asking each driver's manifest (an ICD JSON file) in a child process
 //! (`reims-ctl __vulkan-probe`), so a driver that hangs or crashes costs only that one. The
-//! manifests are the loader's: on Linux in its search paths, on Windows in the registry
-//! ([`icd_files`]).
+//! manifests are the loader's: on Linux in its search paths, on Windows in the registry, and those
+//! alone that the user's `VK_DRIVER_FILES` names, where it is set ([`icd_files`]).
 //!
 //! **A VM's GPU.** A GPU picked from the list is named by its vendor and device IDs, in
 //! `MESA_VK_DEVICE_SELECT` and `VK_LOADER_DEVICE_SELECT` ([`crate::vm::Gpu::select`]): both list
@@ -20,6 +20,33 @@
 //! loader's variable alone listed the 780M first, the layer's variable or both the 3090, and
 //! both `10005:0` lavapipe. **Read** in the loader's v1.3.204 source: it reads
 //! `VK_LOADER_DEVICE_SELECT`.
+//!
+//! **Its driver alone is loaded.** Which GPU is picked stays those variables' work, and the loader
+//! is told to load that GPU's driver and no other (`VK_DRIVER_FILES`), as it would otherwise start
+//! every driver installed on the host before QEMU makes its device, and a driver installed for a
+//! GPU that is not there, or asleep, can take seconds to say so. The library opens one device, the
+//! pick, and makes none on the desktop's GPU, so no other driver is of use to it. Each start asks
+//! the manifest again first, in a child process as the list does ([`own_driver`]): only where the
+//! loader, given it alone, finds the picked GPU and no other driver's is it limited. So a manifest
+//! that moved, one the GPU was found past, and a loader that ignores the variable all start as
+//! before, with every driver, as does a VM whose own variables, or the user's, name drivers or a
+//! GPU ([`names_drivers`]). A GPU the library cannot use, which the list does not tell, is passed
+//! over for another only where every driver is loaded, so a start on which the library opened none
+//! runs once more so (`crate::runtime::every_driver_after`).
+//! A driver can take longer to answer than the rest of a start takes before QEMU, so the start
+//! asks first of all and works on meanwhile (`crate::runtime::AskedDriver`). **Measured**
+//! (2026-12-22, five runs each): the child process took 105 to 117 ms for an RTX 2080, 24 ms for a
+//! Radeon 780M and 13 ms for an Iris Xe. A warm start then took 1.27 s, against 1.31 s with every
+//! driver, on the RTX 2080, 0.94 against 1.04 s on the 780M, and 0.65 against 3.1 s on the Iris Xe
+//! (2026-12-23, medians of eight each).
+//! A window on a desktop another vendor's GPU draws presents from the pick too, and the window
+//! system carries each image across. Measured with the pick's driver alone: an RTX 3090's window
+//! under a Wayland compositor on a Radeon 780M (docs/graphics-kext/design.md, 2026-11-14). Read
+//! from the library's code and not run: X11 there, and a Mesa GPU's window on an NVIDIA GPU's
+//! desktop.
+//! **Measured** from the lab's logs (2026-12-22): on a host with an Iris Xe and NVIDIA's driver
+//! installed with no such GPU, the library's list of devices took 0.00 to 0.02 s with Intel's
+//! manifest alone (33 starts) and 1.49 to 2.46 s with every driver (19 starts).
 //!
 //! The loader is limited to the GPU's driver's manifest instead (`VK_DRIVER_FILES`, and, where
 //! that driver drives several GPUs, the PCI device ID, `VK_LOADER_DEVICE_ID_FILTER`) where IDs
@@ -55,6 +82,16 @@
 //! wherever the loader runs. A VM an older reims-ctl gave a GPU so, under a manifest whose probe
 //! now goes past it, is named by that GPU's IDs once ([`crate::migrate`], migration 6).
 //!
+//! **Honeykrisp's option.** Mesa's Vulkan driver for Apple's GPUs reports
+//! `vertexPipelineStoresAndAtomics`, which the library's GPU check asks for, only with an option
+//! of its own on, off by default. Mesa reads its drivers' options from the environment too, by
+//! their names, as a Vulkan instance is made. So on arm64 Linux, where that driver runs, QEMU and
+//! the probe are given it, whatever the host's driver ([`driver_option`]): a driver without the
+//! option reads no variable of its name. **Read** in Mesa 26.2.7's source (`hk_drirc_gen.py`,
+//! `hk_physical_device.c`, `xmlconfig.c`'s `driParseOptionInfo`). **Measured** by a contributor
+//! on an M1 Pro (Mesa 26.2.7, 2026-11-24): `vulkaninfo` gives the feature false, and true with
+//! the option set.
+//!
 //! **A VM's driver at its start.** The manifest a VM's settings name is a remembered answer, not
 //! the host's: a driver update can move it. On Windows a GPU driver's manifest is in the
 //! DriverStore, in a directory whose name carries a hash, which an update replaces, removing the
@@ -73,8 +110,9 @@
 //! and 6 match a manifest by its whole path, once, at an update; they do not see a path that
 //! moved.
 
+use crate::host::{Arch, Host, Os};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GpuInfo {
@@ -117,6 +155,25 @@ pub struct GpuInfo {
     pub twin: bool,
 }
 
+/// The option, and its value, with which Honeykrisp reports `vertexPipelineStoresAndAtomics`.
+const HONEYKRISP_VERTEX_STORES: (&str, &str) = ("hk_enable_vertex_pipeline_stores_atomics", "true");
+
+/// The variable, and its value, that a process opening the GPUs of `host` is given for a driver of
+/// theirs (the module doc, "Honeykrisp's option"): QEMU and the probe, on arm64 Linux. None where
+/// `named` says the environment it inherits has the variable, whose value then stands.
+pub fn driver_option(
+    host: Host,
+    named: impl Fn(&str) -> bool,
+) -> Option<(&'static str, &'static str)> {
+    let arm64_linux = host.os == Os::Linux && host.arch == Arch::Aarch64;
+    (arm64_linux && !named(HONEYKRISP_VERTEX_STORES.0)).then_some(HONEYKRISP_VERTEX_STORES)
+}
+
+/// Whether this process's environment, which QEMU and the probe inherit, has the variable `name`.
+pub fn in_environment(name: &str) -> bool {
+    std::env::var_os(name).is_some()
+}
+
 impl GpuInfo {
     pub fn label(&self) -> String {
         if self.past_manifest {
@@ -149,17 +206,74 @@ impl GpuInfo {
     }
 }
 
-/// The Vulkan driver manifests the loader would read, in its search order (the Khronos loader's
+/// The loader's variable that names the drivers it reads alone, and its older name, which a loader
+/// from 1.3.207 on reads where the first is not set.
+const DRIVER_FILES: [&str; 2] = ["VK_DRIVER_FILES", "VK_ICD_FILENAMES"];
+
+/// Which of [`DRIVER_FILES`] is set in the user's environment, and what it names: manifests, and
+/// directories of them. A VM's own variables, and the driver a start limits QEMU to, are in QEMU's
+/// environment, not in this one.
+fn named_by_user() -> Option<(&'static str, std::ffi::OsString)> {
+    let set = |v| Some((v, std::env::var_os(v).filter(|named| !named.is_empty())?));
+    DRIVER_FILES.into_iter().find_map(set)
+}
+
+/// The Vulkan driver manifests the loader would read, in its order: those the user's environment
+/// names, and no other, or those installed.
+pub fn icd_files() -> Vec<PathBuf> {
+    let Some((_, named)) = named_by_user() else {
+        return installed_icd_files();
+    };
+    std::env::split_paths(&named)
+        .filter(|p| !p.as_os_str().is_empty())
+        .flat_map(|p| {
+            if p.is_dir() {
+                manifests_in(&p)
+            } else {
+                vec![p]
+            }
+        })
+        .collect()
+}
+
+/// What to say where no GPU was found and the user's environment names the drivers to look at.
+pub fn named_note() -> Option<String> {
+    let (variable, named) = named_by_user()?;
+    Some(format!(
+        "{variable} is set, so only the Vulkan drivers it names are looked at: {}. Unset it to \
+         look at every driver installed",
+        named.to_string_lossy()
+    ))
+}
+
+/// Why no GPU was found where a driver may have one: this account may not open it
+/// ([`crate::runtime::closed_render_node`]), or the user's environment leaves its driver out
+/// ([`named_note`]).
+pub fn why_none() -> Option<String> {
+    crate::runtime::closed_render_node().or_else(named_note)
+}
+
+/// The manifests in `dir`, by name.
+fn manifests_in(dir: &Path) -> Vec<PathBuf> {
+    let mut here: Vec<PathBuf> = (std::fs::read_dir(dir).into_iter().flatten().flatten())
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "json"))
+        .collect();
+    here.sort();
+    here
+}
+
+/// The Vulkan driver manifests installed, in the loader's search order (the Khronos loader's
 /// Windows registry keys, [`crate::os::vulkan_driver_files`]).
 #[cfg(windows)]
-pub fn icd_files() -> Vec<PathBuf> {
+fn installed_icd_files() -> Vec<PathBuf> {
     crate::os::vulkan_driver_files()
 }
 
-/// The Vulkan driver manifests the loader would read, in its search order (the Khronos loader's
-/// Linux search paths).
+/// The Vulkan driver manifests installed, in the loader's search order (the Khronos loader's Linux
+/// search paths).
 #[cfg(not(windows))]
-pub fn icd_files() -> Vec<PathBuf> {
+fn installed_icd_files() -> Vec<PathBuf> {
     let home = crate::paths::home();
     let env_list = |var: &str, default: &str| -> Vec<PathBuf> {
         std::env::var(var)
@@ -187,16 +301,7 @@ pub fn icd_files() -> Vec<PathBuf> {
     dirs.extend(env_list("XDG_DATA_DIRS", "/usr/local/share:/usr/share"));
     let mut files = Vec::new();
     for d in dirs {
-        let Ok(rd) = std::fs::read_dir(d.join("vulkan/icd.d")) else {
-            continue;
-        };
-        let mut here: Vec<PathBuf> = rd
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|e| e == "json"))
-            .collect();
-        here.sort();
-        for p in here {
+        for p in manifests_in(&d.join("vulkan/icd.d")) {
             if !files.contains(&p) {
                 files.push(p);
             }
@@ -213,13 +318,31 @@ pub fn list() -> Vec<GpuInfo> {
 /// What each driver's manifest's probe found, in the loader's order of manifests: the GPUs, each
 /// with that manifest as its [`GpuInfo::driver_file`].
 pub fn probes() -> Vec<Vec<GpuInfo>> {
+    probes_of(icd_files())
+}
+
+/// [`probes`], with that of `kept`, the manifest a VM's settings name its GPU by, where the user's
+/// environment names others alone: the VM's own pick goes before those, in QEMU too
+/// ([`crate::qemu`]).
+pub fn probes_with(kept: Option<&Path>) -> Vec<Vec<GpuInfo>> {
+    let mut files = icd_files();
+    if let Some(kept) = kept.filter(|k| named_by_user().is_some() && k.is_file())
+        && !files.iter().any(|f| fold(f) == fold(kept))
+    {
+        files.push(kept.to_path_buf());
+    }
+    probes_of(files)
+}
+
+/// What each of `files`' probe found, in their order.
+fn probes_of(files: Vec<PathBuf>) -> Vec<Vec<GpuInfo>> {
     if !cfg!(any(target_os = "linux", windows)) {
         return Vec::new();
     }
     let Ok(exe) = std::env::current_exe() else {
         return Vec::new();
     };
-    let handles: Vec<_> = icd_files()
+    let handles: Vec<_> = files
         .into_iter()
         .map(|file| {
             let exe = exe.clone();
@@ -310,7 +433,151 @@ fn mark_shared(gpus: &mut [GpuInfo]) {
     }
 }
 
-fn probe(exe: &std::path::Path, file: &std::path::Path) -> Vec<GpuInfo> {
+/// The program of the library's beside QEMU, its argument that lists the host's Vulkan devices by
+/// the library's own check, and the line that ends a whole list. They are the library's names
+/// (reims-vgpu-vulkan's `rt_platform::device::device_lines`), whose tests hold these to them.
+const HELPER: &str = "reims-vgpu-compile";
+const LIST_DEVICES: &str = "devices";
+const LISTED: &str = "listed";
+
+/// How long the library's check may take: a driver that hangs costs no more of what asks it.
+const CHECK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A Vulkan device of the host's as the library's check has it ([`checked`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Checked {
+    pub name: String,
+    /// Whether it is a CPU implementation, such as llvmpipe.
+    pub cpu: bool,
+    /// What it lacks of what the library asks of a device: nothing where a VM can run on it.
+    pub lacks: Vec<String>,
+}
+
+/// The host's Vulkan devices by the check the library makes as it opens one, asked of its program
+/// beside `qemu`, which makes no device. None off Linux and Windows, and where the program is not
+/// there, is of a build without the list, fails or takes longer than [`CHECK_WAIT`].
+pub fn checked(qemu: &Path) -> Option<Vec<Checked>> {
+    use std::process::{Command, Stdio};
+    if !cfg!(any(target_os = "linux", windows)) {
+        return None;
+    }
+    let program = qemu.with_file_name(format!("{HELPER}{}", std::env::consts::EXE_SUFFIX));
+    let child = Command::new(program)
+        .arg(LIST_DEVICES)
+        .envs(driver_option(Host::current(), in_environment))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    checked_in(&said_by(child, CHECK_WAIT)?)
+}
+
+/// The devices `said`, the library's program's list, names; None where it is not whole.
+fn checked_in(said: &str) -> Option<Vec<Checked>> {
+    let list = said.strip_suffix('\n')?.strip_suffix(LISTED)?;
+    if !list.is_empty() && !list.ends_with('\n') {
+        return None;
+    }
+    let device = |line: &str| {
+        let mut parts = line.split('\t').map(str::to_string);
+        Some(Checked {
+            cpu: parts.next()? == "cpu",
+            name: parts.next()?,
+            lacks: parts.collect(),
+        })
+    };
+    list.lines().map(device).collect()
+}
+
+/// Why no VM can run on a GPU of the host's as it is, where `devices` ([`checked`]) hold none that
+/// can, with the CPU implementation a VM runs on instead, if there is one. `closed` says so of a
+/// GPU that `devices` lack though it may be there ([`why_none`]).
+pub fn no_usable_gpu(
+    devices: &[Checked],
+    closed: fn() -> Option<String>,
+) -> Option<(String, Option<&str>)> {
+    let usable = |cpu| devices.iter().find(|d| d.cpu == cpu && d.lacks.is_empty());
+    if usable(false).is_some() {
+        return None;
+    }
+    let lacking: Vec<String> = (devices.iter().filter(|d| !d.cpu))
+        .map(|d| {
+            let more = match d.lacks.len().saturating_sub(MOST_NAMED) {
+                0 => String::new(),
+                n => format!(" and {n} more"),
+            };
+            let named = d.lacks.iter().take(MOST_NAMED).cloned();
+            let named = named.collect::<Vec<_>>().join(", ");
+            format!("{} lacks what VMs need ({named}{more})", d.name)
+        })
+        .collect();
+    let why = if lacking.is_empty() {
+        closed().unwrap_or_else(|| {
+            format!(
+                "no GPU with a Vulkan driver was found. Install your GPU's own driver{}, or restart \
+                 if you have just updated it",
+                crate::install::vulkan_driver_note()
+            )
+        })
+    } else {
+        format!("{}. A newer driver may have it", lacking.join("; "))
+    };
+    Some((why, usable(true).map(|d| d.name.as_str())))
+}
+
+/// How many of the things a GPU lacks [`no_usable_gpu`] names.
+const MOST_NAMED: usize = 3;
+
+/// What a create says of `name` before its download, which can be 25 GB, where no GPU of `devices`
+/// ([`checked`]) can run it; `closed` as in [`no_usable_gpu`].
+pub fn no_gpu_note(
+    name: &str,
+    devices: &[Checked],
+    closed: fn() -> Option<String>,
+) -> Option<String> {
+    Some(match no_usable_gpu(devices, closed)? {
+        (why, None) => format!("{name} won't start on this computer as it is: {why}"),
+        (mut why, Some(cpu)) => {
+            if let Some(first) = why.get_mut(..1) {
+                first.make_ascii_uppercase();
+            }
+            // llvmpipe's name goes on with its version, in parentheses of its own.
+            let cpu = cpu.split(" (").next().unwrap_or(cpu);
+            format!(
+                "{name} will be very slow on this computer as it is: no GPU can be used, so the \
+                 CPU draws its picture ({cpu}). {why}"
+            )
+        }
+    })
+}
+
+/// How long a probe of one driver may take.
+const PROBE_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// What `child` writes to its piped output up to an empty line, or until it closes it; None where
+/// it takes longer than `wait`, and is killed. A child that has written the empty line is not
+/// waited for, as [`probe_main`]'s then only lets go of its driver: a thread takes its end.
+fn said_by(mut child: std::process::Child, wait: std::time::Duration) -> Option<String> {
+    use std::io::BufRead;
+    let out = child.stdout.take()?;
+    let (tell, told) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let lines = std::io::BufReader::new(out).lines().map_while(Result::ok);
+        let said: String = (lines.take_while(|l| !l.is_empty()))
+            .flat_map(|l| [l, "\n".to_string()])
+            .collect();
+        let _ = tell.send(said);
+    });
+    let said = told.recv_timeout(wait).ok();
+    if said.is_none() {
+        let _ = child.kill();
+    }
+    std::thread::spawn(move || child.wait());
+    said
+}
+
+fn probe(exe: &Path, file: &Path) -> Vec<GpuInfo> {
     use std::process::{Command, Stdio};
     let child = Command::new(exe)
         .arg("__vulkan-probe")
@@ -318,30 +585,13 @@ fn probe(exe: &std::path::Path, file: &std::path::Path) -> Vec<GpuInfo> {
         .env("VK_ICD_FILENAMES", file)
         .env("VK_LOADER_LAYERS_DISABLE", "~all~")
         .env_remove("VK_LOADER_DEVICE_ID_FILTER")
+        .envs(driver_option(Host::current(), in_environment))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn();
-    let Ok(mut child) = child else {
-        return Vec::new();
-    };
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(50))
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Vec::new();
-            }
-        }
-    }
-    let mut out = String::new();
-    use std::io::Read;
-    let _ = child.stdout.take().map(|mut s| s.read_to_string(&mut out));
+    let said = child.ok().and_then(|child| said_by(child, PROBE_WAIT));
+    let out = said.unwrap_or_default();
     out.lines()
         .filter_map(|l| serde_json::from_str::<GpuInfo>(l).ok())
         .map(|mut g| {
@@ -349,6 +599,83 @@ fn probe(exe: &std::path::Path, file: &std::path::Path) -> Vec<GpuInfo> {
             g
         })
         .collect()
+}
+
+/// `p` as one path to compare: Windows' paths are the same file whatever their case and
+/// separators.
+fn fold(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    if cfg!(windows) {
+        s.replace('/', "\\").to_lowercase()
+    } else {
+        s.into_owned()
+    }
+}
+
+/// The file name of `p`, as [`fold`] gives it.
+fn file_name(p: &Path) -> Option<String> {
+    p.file_name().map(|n| fold(Path::new(n)))
+}
+
+/// Whether a VM's own variables or this process's environment say which Vulkan drivers QEMU's
+/// loader loads, or the VM's own say which GPU the library opens: each then stands, and the
+/// loader is not limited to the driver of the GPU the VM's settings name, which may not be that
+/// GPU's.
+pub fn names_drivers(vms: impl Fn(&str) -> bool, inherited: impl Fn(&str) -> bool) -> bool {
+    const DRIVERS: [&str; 5] = [
+        "VK_DRIVER_FILES",
+        "VK_ICD_FILENAMES",
+        "VK_ADD_DRIVER_FILES",
+        "VK_LOADER_DRIVERS_SELECT",
+        "VK_LOADER_DRIVERS_DISABLE",
+    ];
+    const PICKS: [&str; 3] = [
+        "MESA_VK_DEVICE_SELECT",
+        "DRI_PRIME",
+        "VK_LOADER_DEVICE_SELECT",
+    ];
+    DRIVERS.iter().any(|v| vms(v) || inherited(v)) || PICKS.iter().any(|v| vms(v))
+}
+
+/// The manifest, of the host's `manifests`, that QEMU's loader is limited to for `g`, a VM's GPU
+/// named by its IDs (the module doc, "Its driver alone is loaded"): the one `g`'s settings keep, or
+/// another of its file name where that one moved, that finds that GPU and no other driver's when
+/// `probe` asks it alone. None where none does, where `g` is not named by its IDs, and on a host
+/// with one manifest, which has no other driver to leave out.
+pub fn own_driver(
+    g: &crate::vm::Gpu,
+    manifests: &[PathBuf],
+    probe: &dyn Fn(&Path) -> Vec<GpuInfo>,
+) -> Option<PathBuf> {
+    let ids = g.selected().ok()??;
+    let kept = g.driver_file.as_deref()?;
+    if manifests.len() < 2 {
+        return None;
+    }
+    let mut named: Vec<&PathBuf> = (manifests.iter())
+        .filter(|m| file_name(m) == file_name(kept))
+        .collect();
+    named.sort_by_key(|m| fold(m) != fold(kept));
+    let finds = |m: &Path| {
+        let found = probe(m);
+        // Two GPUs of its IDs are told apart by their addresses, where the settings keep one.
+        let it =
+            |f: &GpuInfo| (f.vendor_id, f.device_id) == ids && (g.pci.is_none() || f.pci == g.pci);
+        found.iter().any(it) && !went_past(&found)
+    };
+    named.into_iter().find(|m| finds(m)).cloned()
+}
+
+/// [`own_driver`] of `vm` as it starts on `host`, from the host's own manifests; none for a VM the
+/// library gives no GPU, and where its variables or the user's name drivers ([`names_drivers`]).
+pub fn driver_at_start(vm: &crate::vm::Vm, host: Host) -> Option<PathBuf> {
+    let c = &vm.config;
+    let named = names_drivers(|v| c.extra_env.contains_key(v), in_environment);
+    if !c.graphics().library() || !c.profile.gpu_choice(host) || named {
+        return None;
+    }
+    let exe = std::env::current_exe().ok()?;
+    own_driver(&c.gpu, &icd_files(), &|m| probe(&exe, m))
 }
 
 /// Where the driver of a VM's GPU named by its manifest alone ([`crate::vm::Gpu::select`] none)
@@ -374,16 +701,6 @@ pub fn refind(g: &crate::vm::Gpu, probes: &[Vec<GpuInfo>]) -> Driver {
     let (Some(file), Some(name)) = (&g.driver_file, &g.name) else {
         return Driver::Kept;
     };
-    // Windows' paths are the same file whatever their case and separators.
-    let fold = |p: &std::path::Path| {
-        let s = p.to_string_lossy();
-        if cfg!(windows) {
-            s.replace('/', "\\").to_lowercase()
-        } else {
-            s.into_owned()
-        }
-    };
-    let file_name = |p: &std::path::Path| p.file_name().map(|n| fold(std::path::Path::new(n)));
     let offering: Vec<&GpuInfo> = (probes.iter().flatten())
         .filter(|f| {
             &f.name == name
@@ -400,7 +717,8 @@ pub fn refind(g: &crate::vm::Gpu, probes: &[Vec<GpuInfo>]) -> Driver {
     }
 }
 
-/// `reims-ctl __vulkan-probe`: one JSON line per physical device the loader finds.
+/// `reims-ctl __vulkan-probe`: one JSON line per physical device the loader finds, then an empty
+/// line, before it lets go of the drivers, which its reader does not wait for ([`said_by`]).
 #[cfg(any(target_os = "linux", windows))]
 pub fn probe_main() -> i32 {
     use ash::vk;
@@ -463,6 +781,7 @@ pub fn probe_main() -> i32 {
                 println!("{}", serde_json::to_string(&info).unwrap());
             }
         }
+        println!();
         instance.destroy_instance(None);
     }
     0
@@ -521,6 +840,119 @@ mod tests {
         }
     }
 
+    /// The library's list says why no GPU can run a VM, and what a VM runs on instead: the words of
+    /// a create for a GPU that lacks something, one or many, for no GPU at all, and for a CPU
+    /// implementation beside either. A usable GPU gives none, whatever is beside it; and a list
+    /// cut short, one with a line of another form, and an older build's answer give no devices.
+    #[test]
+    fn a_host_whose_gpus_cannot_run_a_vm_is_told_why() {
+        let note = |said: &str| no_gpu_note("mac", &checked_in(said).unwrap(), || None);
+        let old = "gpu\tOld card\tVulkan 1.3; it has 1.1.7\n";
+        assert_eq!(
+            note(&format!("{old}listed\n")).unwrap(),
+            "mac won't start on this computer as it is: Old card lacks what VMs need (Vulkan \
+             1.3; it has 1.1.7). A newer driver may have it"
+        );
+        let many = note("gpu\tCard\ta\tb\tc\td\te\nlisted\n").unwrap();
+        assert!(
+            many.contains("Card lacks what VMs need (a, b, c and 2 more). "),
+            "{many}"
+        );
+        assert_eq!(
+            note("listed\n").unwrap(),
+            "mac won't start on this computer as it is: no GPU with a Vulkan driver was found. \
+             Install your GPU's own driver, or restart if you have just updated it"
+        );
+        assert_eq!(
+            note(&format!("{old}cpu\tllvmpipe\nlisted\n")).unwrap(),
+            "mac will be very slow on this computer as it is: no GPU can be used, so the CPU draws \
+             its picture (llvmpipe). Old card lacks what VMs need (Vulkan 1.3; it has 1.1.7). A \
+             newer driver may have it"
+        );
+        let alone = note("cpu\tllvmpipe (LLVM 23.1.7, 256 bits)\nlisted\n").unwrap();
+        assert!(
+            alone.contains("(llvmpipe). No GPU with a Vulkan driver was found. "),
+            "{alone}"
+        );
+        assert_eq!(
+            note(&format!("{old}cpu\tllvmpipe\ngpu\tNew\nlisted\n")),
+            None
+        );
+        // One this account may not open is not in the list, and its driver is there.
+        let closed = |said: &str| {
+            let closed = || Some("you can't open it. Add yourself to its group".to_string());
+            no_gpu_note("mac", &checked_in(said).unwrap(), closed).unwrap()
+        };
+        assert_eq!(
+            closed("listed\n"),
+            "mac won't start on this computer as it is: you can't open it. Add yourself \
+             to its group"
+        );
+        assert!(
+            closed("cpu\tllvmpipe\nlisted\n")
+                .ends_with("(llvmpipe). You can't open it. Add yourself to its group")
+        );
+        for not_whole in ["", old, "gpu\nlisted\n", "gpu\tCard listed\n"] {
+            assert_eq!(checked_in(not_whole), None, "{not_whole:?}");
+        }
+    }
+
+    /// The library's program is asked beside QEMU, by its name and argument; where it is not there,
+    /// fails or hangs, nothing is known, and what asked goes on.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_library_s_check_is_asked_beside_qemu_and_may_be_absent() {
+        let env = crate::testenv::Env::new("gpu-checked");
+        let qemu = env.root.join("qemu-system-x86_64");
+        assert_eq!(checked(&qemu), None);
+        let answers = |script: &str| {
+            crate::testenv::program(&env.root.join(HELPER), script);
+            checked(&qemu)
+        };
+        let lists = "#!/bin/sh\n[ \"$1\" = devices ] && printf 'gpu\\tCard\\nlisted\\n\\n'\n";
+        let card = Checked {
+            name: "Card".into(),
+            cpu: false,
+            lacks: Vec::new(),
+        };
+        assert_eq!(answers(lists), Some(vec![card]));
+        assert_eq!(answers("#!/bin/sh\nexit 3\n"), None);
+        let from = std::time::Instant::now();
+        assert_eq!(answers("#!/bin/sh\nexec sleep 60\n"), None);
+        assert!(
+            from.elapsed() < CHECK_WAIT * 4,
+            "it took {:?}",
+            from.elapsed()
+        );
+    }
+
+    /// A probe's answer is taken as soon as it is written: its process, which then lets go of its
+    /// driver, is not waited for. One that ends with no empty line is read to its end, and one
+    /// that says nothing in time is killed, and gives none.
+    #[cfg(unix)]
+    #[test]
+    fn a_probes_answer_does_not_wait_for_its_process_to_end() {
+        use std::time::{Duration, Instant};
+        let said = |script: &str, wait| {
+            let child = std::process::Command::new("sh")
+                .args(["-c", script])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let from = Instant::now();
+            (said_by(child, wait), from.elapsed())
+        };
+        let (answer, took) = said("echo a; echo b; echo; sleep 20", Duration::from_secs(15));
+        assert_eq!(answer.as_deref(), Some("a\nb\n"));
+        assert!(took < Duration::from_secs(10), "it took {took:?}");
+        let (answer, _) = said("echo a", Duration::from_secs(15));
+        assert_eq!(answer.as_deref(), Some("a\n"));
+        let (answer, took) = said("sleep 20", Duration::from_millis(200));
+        assert_eq!(answer, None);
+        assert!(took < Duration::from_secs(10), "it took {took:?}");
+    }
+
     /// A VM's GPU named by its manifest alone finds its driver again by its name, device ID and
     /// manifest's file name: where it is, kept; in another directory, as a driver update on
     /// Windows moves it, moved; nowhere, gone. Another GPU of the manifest, or another manifest
@@ -567,6 +999,141 @@ mod tests {
             ..vm.clone()
         };
         assert_eq!(refind(&typed, &[]), Driver::Kept);
+    }
+
+    /// A start limits the loader to the manifest that, asked alone, finds the VM's GPU and no
+    /// other driver's: the one its settings keep, or one of its file name in another directory
+    /// where that one is gone. On hybrid hosts each pick gets its own driver, whichever vendor's,
+    /// with the driver's other GPUs. It asks no manifest of another file name, which is another
+    /// driver, slow or not.
+    #[test]
+    fn a_start_loads_the_picked_gpus_driver_alone() {
+        let (nv, amd, lvp) = ("/icd/nvidia.json", "/icd/radeon.json", "/icd/lvp.json");
+        let files: Vec<PathBuf> = [amd, lvp, nv].map(PathBuf::from).into();
+        let host = |file: &Path| -> Vec<GpuInfo> {
+            let driver = |n: &str, ids, kind, id| GpuInfo {
+                driver_id: id,
+                ..gpu(n, ids, kind, file.to_str().unwrap())
+            };
+            match file.to_str().unwrap() {
+                "/icd/nvidia.json" => vec![driver("RTX 3090", (0x10de, 0x2204), "discrete", 4)],
+                "/icd/radeon.json" => vec![
+                    driver("XTX", (0x1002, 0x744c), "discrete", 3),
+                    driver("780M", (0x1002, 0x15bf), "integrated", 3),
+                ],
+                other => panic!("{other} was asked"),
+            }
+        };
+        let pick = |file: &str, ids: &str| crate::vm::Gpu {
+            driver_file: Some(file.into()),
+            select: Some(ids.into()),
+            ..Default::default()
+        };
+        for (file, ids) in [(nv, "10de:2204"), (amd, "1002:744c"), (amd, "1002:15bf")] {
+            assert_eq!(
+                own_driver(&pick(file, ids), &files, &host),
+                Some(file.into()),
+                "{ids}"
+            );
+        }
+        // The manifest moved: found again by its file name.
+        let old = pick("/old/nvidia.json", "10de:2204");
+        assert_eq!(own_driver(&old, &files, &host), Some(nv.into()));
+    }
+
+    /// The loader stays unlimited, so that the VM starts with every driver as before, wherever its
+    /// GPU's driver is not known to be enough: the GPU gone from the driver, or never the
+    /// driver's; a loader that goes past the manifest it is given; one of two GPUs of the same IDs
+    /// that the driver no longer has at its address; a manifest gone; a GPU named by no IDs; a host
+    /// with one manifest.
+    #[test]
+    fn a_start_loads_every_driver_where_the_gpus_own_is_not_enough() {
+        let files: Vec<PathBuf> = ["/icd/a.json", "/icd/b.json"].map(PathBuf::from).into();
+        let vm = crate::vm::Gpu {
+            driver_file: Some("/icd/a.json".into()),
+            select: Some("8086:a7a0".into()),
+            ..Default::default()
+        };
+        let own = || GpuInfo {
+            driver_id: 5,
+            pci: Some("0000:00:02.0".into()),
+            ..gpu("Iris", (0x8086, 0xa7a0), "integrated", "/icd/a.json")
+        };
+        let other = || gpu("RTX", (0x10de, 0x2204), "discrete", "/icd/a.json");
+        assert_eq!(
+            own_driver(&vm, &files, &|_| vec![own()]),
+            Some("/icd/a.json".into())
+        );
+        assert_eq!(own_driver(&vm, &files, &|_| Vec::new()), None);
+        assert_eq!(own_driver(&vm, &files, &|_| vec![other()]), None);
+        assert_eq!(own_driver(&vm, &files, &|_| vec![own(), other()]), None);
+        assert_eq!(own_driver(&vm, &files[..1], &|_| vec![own()]), None);
+        assert_eq!(own_driver(&vm, &files[1..], &|_| vec![own()]), None);
+        let at = |pci: &str| crate::vm::Gpu {
+            pci: Some(pci.into()),
+            ..vm.clone()
+        };
+        assert!(own_driver(&at("0000:00:02.0"), &files, &|_| vec![own()]).is_some());
+        assert_eq!(
+            own_driver(&at("0000:03:00.0"), &files, &|_| vec![own()]),
+            None
+        );
+        let by_file = crate::vm::Gpu {
+            select: None,
+            ..vm.clone()
+        };
+        assert_eq!(own_driver(&by_file, &files, &|_| vec![own()]), None);
+    }
+
+    /// Where the user's environment names the drivers the loader reads, no other is looked at,
+    /// though the host has them installed: files, the manifests of a directory, and, where only the
+    /// older variable is set, its own. Finding no GPU then says so, and with neither set, or set
+    /// to nothing, says nothing.
+    #[test]
+    fn only_the_drivers_the_user_names_are_looked_at() {
+        let env = crate::testenv::Env::new("named-drivers");
+        let dir = env.root.join("icd.d");
+        std::fs::create_dir(&dir).unwrap();
+        for f in ["b.json", "a.json", "readme"] {
+            std::fs::write(dir.join(f), "{}").unwrap();
+        }
+        let one = env.root.join("one.json");
+        for v in DRIVER_FILES {
+            env.set(v, "");
+        }
+        assert_eq!(icd_files(), installed_icd_files());
+        assert_eq!(named_note(), None);
+        env.set("VK_ICD_FILENAMES", &one);
+        assert_eq!(icd_files(), std::slice::from_ref(&one));
+        let named = std::env::join_paths([&one, &dir]).unwrap();
+        env.set("VK_DRIVER_FILES", &named);
+        let both = [one, dir.join("a.json"), dir.join("b.json")];
+        assert_eq!(icd_files(), both);
+        let said = named_note().unwrap();
+        let begins = "VK_DRIVER_FILES is set, so only the Vulkan drivers it names are looked at: ";
+        assert!(said.starts_with(begins), "{said}");
+        assert!(said.contains(&*named.to_string_lossy()), "{said}");
+    }
+
+    /// Drivers a VM's variables or the user's environment name are the ones loaded, and a GPU a
+    /// VM's variables pick is found whatever its driver. A pick in the user's environment is not
+    /// QEMU's, which gets the VM's.
+    #[test]
+    fn variables_that_name_drivers_stand() {
+        let is = |name: &'static str| move |v: &str| v == name;
+        for v in ["VK_DRIVER_FILES", "VK_ICD_FILENAMES", "VK_ADD_DRIVER_FILES"] {
+            assert!(
+                names_drivers(is(v), is("")) && names_drivers(is(""), is(v)),
+                "{v}"
+            );
+        }
+        for v in ["MESA_VK_DEVICE_SELECT", "DRI_PRIME"] {
+            assert!(
+                names_drivers(is(v), is("")) && !names_drivers(is(""), is(v)),
+                "{v}"
+            );
+        }
+        assert!(!names_drivers(is("REIMS_VGPU_LOG"), is("PATH")));
     }
 
     /// RADV drives two GPUs, and AMDVLK reaches one of them too; NVIDIA's driver and lavapipe

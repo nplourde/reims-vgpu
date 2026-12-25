@@ -7,7 +7,10 @@
 //!   results and Inquiry Complete are that stack's. Where R's inquiry runs for the other stack
 //!   already, the stack's is answered here with Command Status of success, and R's serves both:
 //!   each stack gets R's results while its inquiry lasts, and its Inquiry Complete at its own
-//!   length (Inquiry_Length units of 1.28 s) or once it has its Num_Responses, here. Where R's
+//!   length (Inquiry_Length units of 1.28 s) or once it has its Num_Responses, here. A stack whose
+//!   inquiry joins R's running one hears first of the devices R told of since that one started, as
+//!   R may tell of each once an inquiry (INFERRED: the controllers' own filter, which the
+//!   specification leaves to them). Where R's
 //!   inquiry ends before a stack's has, R runs again as the arbiter's own for the time left,
 //!   with no limit on its responses, and with GIAC where the stacks ask for different access
 //!   codes; a stack that asked only for LIAC then gets only the results whose class of device
@@ -25,8 +28,12 @@
 //!   one running with no Inquiry Complete.
 //! - **A create pauses R's inquiry.** Ahead of a classic Create Connection, R's inquiry is
 //!   cancelled, as the Linux host stack cancels its own inquiry before each create, since many
-//!   controllers refuse a create while they inquire (net/bluetooth/hci_sync.c); it runs again
-//!   for the time left once the create ends. Neither stack is told.
+//!   controllers refuse a create while they inquire (net/bluetooth/hci_sync.c), and one a stack
+//!   asks for while the create runs waits; it runs again for the time left once the create ends.
+//!   Where the guest's create made a link, the pause goes on over the guest's pairing on it, as
+//!   BlueZ keeps its searches off until a pairing of its own ends (src/adapter.c): until R's
+//!   Authentication Complete or Encryption Change for the link goes to the guest, the link ends,
+//!   or [`PAIRING_MS`] pass. Neither stack is told.
 //! - **Remote names.** A stack's Remote Name Request (7.1.19) goes to R where R reads no name of
 //!   that peer; where it does, the stack is answered here with Command Status of success. R's
 //!   Remote Name Request Complete goes to each stack that asked, as do the remote host's
@@ -89,6 +96,9 @@ const LIMITED: u8 = 0x20;
 const NAME_LEN: usize = 248;
 /// The most peers whose names are read at once.
 const NAMES_MOST: usize = 8;
+/// The most devices kept that R's inquiry told of: past them, the first is forgotten, and a stack
+/// that joins R's inquiry hears of it at its next one.
+const HEARD_MOST: usize = 64;
 /// The most creates pausing R's inquiry at once.
 const PAUSES_MOST: usize = 4;
 
@@ -104,6 +114,14 @@ pub(super) const NAMES_FULL: &str = "a remote name request past the ones kept, r
 /// The kind counted for each create past the ones kept that pause R's inquiry: R's inquiry may
 /// start again before it ends.
 pub(super) const PAUSES_FULL: &str = "a create past the ones pausing R's inquiry, not kept";
+
+/// How long after the host's search it is still taken to look for devices: BlueZ, asked to look for
+/// them, waits 5 s between two searches (INFERRED).
+const SEARCH_GAP_MS: u64 = 10_000;
+/// How long the guest's new link pauses R's inquiry at most, where nothing ends its pairing: 30 s,
+/// in which a person compares and confirms a number (INFERRED: the time a link's two ends give
+/// each other for an answer in a pairing, the LMP response timeout).
+pub(super) const PAIRING_MS: u64 = 30_000;
 
 /// The stacks, in the order the module serves them.
 const STACKS: [Stack; 2] = [Stack::Host, Stack::Guest];
@@ -241,6 +259,16 @@ struct Name {
     asked: PerStack<bool>,
 }
 
+/// A create, or the guest's pairing on the link it made, that pauses R's inquiry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Pause {
+    /// The create's peer.
+    peer: [u8; 6],
+    /// The link the guest's create made and when its pause ends at the latest; none while the
+    /// create runs.
+    pairing: Option<(u16, u64)>,
+}
+
 /// What the module keeps of the stacks' inquiries and name requests.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Inquiry {
@@ -250,10 +278,15 @@ pub(super) struct Inquiry {
     periodic: PerStack<Option<Periodic>>,
     /// R's inquiry, where it has one.
     r: Option<OnR>,
+    /// What R's inquiry told of, for a stack whose own joins it: the last response of each device,
+    /// with its event's form, at most [`HEARD_MOST`].
+    heard: Vec<(u8, Vec<u8>)>,
     /// The earliest R is asked for an inquiry of the arbiter's own again, after it refused one.
     retry_at: u64,
-    /// The peers of the creates that pause R's inquiry.
-    pauses: Vec<[u8; 6]>,
+    /// Until when the host is taken to look for devices.
+    host_until: u64,
+    /// What pauses R's inquiry, at most [`PAUSES_MOST`].
+    pauses: Vec<Pause>,
     /// The peers whose names R reads.
     names: Vec<Name>,
 }
@@ -264,7 +297,9 @@ impl Default for Inquiry {
             asks: PerStack::both(None),
             periodic: PerStack::both(None),
             r: None,
+            heard: Vec::new(),
             retry_at: 0,
+            host_until: 0,
             pauses: Vec::new(),
             names: Vec::new(),
         }
@@ -272,8 +307,8 @@ impl Default for Inquiry {
 }
 
 impl Inquiry {
-    /// When the module next needs the time: a stack's inquiry ending here, or its periodic
-    /// inquiry's next start.
+    /// When the module next needs the time: a stack's inquiry ending here, its periodic
+    /// inquiry's next start, or a pause's end while a stack inquires.
     fn deadline(&self) -> Option<u64> {
         let ends = STACKS.iter().filter_map(|&s| {
             let a = self.asks.get(s).as_ref()?;
@@ -283,7 +318,9 @@ impl Inquiry {
             let p = self.periodic.get(s).as_ref()?;
             self.asks.get(s).is_none().then_some(p.next)
         });
-        ends.chain(starts).min()
+        let pauses = self.pauses.iter().filter(|_| self.live());
+        let resumes = pauses.filter_map(|p| p.pairing.map(|(_, until)| until));
+        ends.chain(starts).chain(resumes).min()
     }
 
     /// Whether either stack's inquiry lasts.
@@ -301,6 +338,24 @@ impl Inquiry {
             first
         } else {
             GIAC
+        }
+    }
+
+    /// R is asked for the inquiry `on`, which has told of no device yet.
+    fn start(&mut self, on: OnR) {
+        self.r = Some(on);
+        self.heard.clear();
+    }
+
+    /// Keeps the devices R's inquiry result `event` tells of.
+    fn hear(&mut self, event: &Event) {
+        for response in responses(event) {
+            let device = response.get(..6);
+            self.heard.retain(|(_, r)| r.get(..6) != device);
+            if self.heard.len() >= HEARD_MOST {
+                self.heard.remove(0);
+            }
+            self.heard.push((event.code, response.to_vec()));
         }
     }
 
@@ -375,6 +430,13 @@ fn cut(code: u8, response: &[u8], to: u8) -> (u8, Vec<u8>) {
     (RESULT, out)
 }
 
+/// The responses R's inquiry result `event` carries.
+fn responses(event: &Event) -> impl Iterator<Item = &[u8]> {
+    let n = usize::from(u8_at(&event.params, 0));
+    let body = event.params.get(1..).unwrap_or(&[]);
+    body.chunks_exact(response_len(event.code)).take(n)
+}
+
 /// R's inquiry result `event` as a stack hears it: whole where it takes the form and needs no
 /// sorting; else a response at a time, each cut to the form `mode` takes (no cutting for None),
 /// and only the limited-discoverable ones where `limited`. Each with its responses' count.
@@ -385,10 +447,8 @@ fn results_for(event: &Event, limited: bool, mode: Option<u8>) -> Vec<(Vec<u8>, 
     if !limited && rank(code) <= to {
         return vec![(event.h4(), n)];
     }
-    let len = response_len(code);
-    let body = event.params.get(1..).unwrap_or(&[]);
     let mut out = Vec::new();
-    for response in body.chunks_exact(len).take(usize::from(n)) {
+    for response in responses(event) {
         let second = u8_at(response, class_at(code).saturating_add(1));
         if limited && second & LIMITED == 0 {
             continue;
@@ -430,12 +490,16 @@ impl Arbiter {
             self.reply(stack, INQUIRY, hci::INVALID_PARAMETERS);
             return true;
         };
+        if stack == Stack::Host {
+            self.inquiry.host_until = ask.until.saturating_add(SEARCH_GAP_MS);
+        }
         let alone = self.inquiry.r.is_none()
             && self.inquiry.pauses.is_empty()
             && self.inquiry.asks.get(other(stack)).is_none();
         if !alone {
             *self.inquiry.asks.get_mut(stack) = Some(ask);
             self.reply(stack, INQUIRY, hci::SUCCESS);
+            self.inquiry_joined(stack);
             return true;
         }
         if !self.script(stack, vec![Step::new(c.clone(), Then::Answer(stack))]) {
@@ -444,7 +508,7 @@ impl Arbiter {
         }
         ask.r_ends = true;
         *self.inquiry.asks.get_mut(stack) = Some(ask);
-        self.inquiry.r = Some(OnR {
+        self.inquiry.start(OnR {
             state: State::Starting,
             lap: ask.lap,
             for_one: Some(stack),
@@ -457,6 +521,9 @@ impl Arbiter {
     /// R's is being cancelled or paused, or the stack's own ended here; else it goes to R as it
     /// did before the arbiter shared BR/EDR's inquiry.
     fn inquiry_cancelled(&mut self, stack: Stack, c: &Command) -> bool {
+        if stack == Stack::Host {
+            self.inquiry.host_until = 0;
+        }
         let mine = self.inquiry.asks.get_mut(stack).take();
         let others = self.inquiry.asks.get(other(stack)).is_some();
         if let Some(on) = self.inquiry.r.as_mut()
@@ -696,33 +763,53 @@ impl Arbiter {
         if !self.inquiry.live() {
             return self.inquiry.r.is_some();
         }
-        let r_lap = self.inquiry.r.map_or(GIAC, |on| on.lap);
+        self.inquiry.hear(event);
         for s in STACKS {
-            let Some(ask) = *self.inquiry.asks.get(s) else {
-                continue;
-            };
-            let limited = ask.lap == LIAC && r_lap != LIAC;
-            let mode = match s {
-                Stack::Host => None,
-                Stack::Guest => Some(self.bredr.inquiry_mode(s).unwrap_or(0)),
-            };
-            let mut heard = ask.heard;
-            for (packet, n) in results_for(event, limited, mode) {
-                if ask.most != 0 && heard >= ask.most {
-                    break;
-                }
-                self.send(s.end(), packet);
-                heard = heard.saturating_add(n);
-            }
-            if let Some(a) = self.inquiry.asks.get_mut(s).as_mut() {
-                a.heard = heard;
-            }
-            if ask.most != 0 && heard >= ask.most && !ask.r_ends {
-                *self.inquiry.asks.get_mut(s) = None;
-                self.send(s.end(), inquiry_complete(hci::SUCCESS));
-            }
+            self.inquiry_told(s, event);
         }
         true
+    }
+
+    /// `stack`'s inquiry joined R's running one: it hears of the devices R told of since that one
+    /// started. One R is asked for only now, or is to run again, tells of them itself.
+    fn inquiry_joined(&mut self, stack: Stack) {
+        if self.inquiry.r.is_none_or(|on| on.state != State::Running) {
+            return;
+        }
+        for (code, response) in self.inquiry.heard.clone() {
+            let mut params = vec![1];
+            params.extend(response);
+            self.inquiry_told(stack, &Event { code, params });
+        }
+    }
+
+    /// The inquiry result `event` to `s`, where its inquiry lasts, in its form; its inquiry ends
+    /// here where it then has its responses.
+    fn inquiry_told(&mut self, s: Stack, event: &Event) {
+        let Some(ask) = *self.inquiry.asks.get(s) else {
+            return;
+        };
+        let r_lap = self.inquiry.r.map_or(GIAC, |on| on.lap);
+        let limited = ask.lap == LIAC && r_lap != LIAC;
+        let mode = match s {
+            Stack::Host => None,
+            Stack::Guest => Some(self.bredr.inquiry_mode(s).unwrap_or(0)),
+        };
+        let mut heard = ask.heard;
+        for (packet, n) in results_for(event, limited, mode) {
+            if ask.most != 0 && heard >= ask.most {
+                break;
+            }
+            self.send(s.end(), packet);
+            heard = heard.saturating_add(n);
+        }
+        if let Some(a) = self.inquiry.asks.get_mut(s).as_mut() {
+            a.heard = heard;
+        }
+        if ask.most != 0 && heard >= ask.most && !ask.r_ends {
+            *self.inquiry.asks.get_mut(s) = None;
+            self.send(s.end(), inquiry_complete(hci::SUCCESS));
+        }
     }
 
     /// R's Inquiry Complete: R's inquiry ended. The stack whose inquiry R ran as it sent it
@@ -770,6 +857,8 @@ impl Arbiter {
     /// where it serves no stack, or scans a narrower access code than the stacks ask for.
     pub(super) fn inquiry_timers(&mut self) -> bool {
         let now = self.now;
+        let pauses = &mut self.inquiry.pauses;
+        pauses.retain(|p| p.pairing.is_none_or(|(_, until)| now < until));
         for s in STACKS {
             if let Some(a) = *self.inquiry.asks.get(s)
                 && !a.r_ends
@@ -798,6 +887,7 @@ impl Arbiter {
                 periodic: true,
             };
             *self.inquiry.asks.get_mut(s) = Some(ask);
+            self.inquiry_joined(s);
             return true;
         }
         if self.own.len() >= self.own.capacity() {
@@ -819,7 +909,7 @@ impl Arbiter {
                     opcode: INQUIRY,
                     params: vec![a, b, c, length, 0],
                 };
-                self.inquiry.r = Some(OnR {
+                self.inquiry.start(OnR {
                     state: State::Starting,
                     lap,
                     for_one: None,
@@ -849,20 +939,20 @@ impl Arbiter {
     }
 
     /// The steps that go onto R ahead of `stack`'s classic create or accept, `opcode`, toward
-    /// `peer`: ahead of a create, while a stack inquires, R's inquiry is paused until the create
-    /// ends ([`Arbiter::inquiry_link_completed`]), cancelled where R runs it.
+    /// `peer`: from ahead of a create on, R's inquiry is paused, cancelled where R runs it, until
+    /// the create ends, or the guest's pairing on its link ([`Arbiter::inquiry_link_completed`]).
     pub(super) fn inquiry_before_link(
         &mut self,
         _stack: Stack,
         opcode: u16,
         peer: [u8; 6],
     ) -> Vec<Step> {
-        let inquiring = self.inquiry.live() || self.inquiry.r.is_some();
-        if opcode != CREATE_CONNECTION || !inquiring {
+        if opcode != CREATE_CONNECTION {
             return Vec::new();
         }
         if self.inquiry.pauses.len() < PAUSES_MOST {
-            self.inquiry.pauses.push(peer);
+            let pairing = None;
+            self.inquiry.pauses.push(Pause { peer, pairing });
         } else {
             self.counts.note(PAUSES_FULL);
         }
@@ -885,22 +975,57 @@ impl Arbiter {
     }
 
     /// A classic create or accept toward `peer` ended: with a link on `handle` where R made
-    /// one, of `stack`, or of neither stack where its stack's Reset ended it. A create that
-    /// paused R's inquiry no longer does.
+    /// one, of `stack`, or of neither stack where its stack's Reset ended it. The pause of the
+    /// guest's create goes on over the guest's pairing on its link; any other's ends.
     pub(super) fn inquiry_link_completed(
         &mut self,
-        _stack: Option<Stack>,
+        stack: Option<Stack>,
         peer: [u8; 6],
-        _handle: Option<u16>,
+        handle: Option<u16>,
     ) {
-        if let Some(i) = self.inquiry.pauses.iter().position(|p| *p == peer) {
-            self.inquiry.pauses.swap_remove(i);
+        let until = self.now.saturating_add(PAIRING_MS);
+        let pauses = &mut self.inquiry.pauses;
+        let creates = |p: &Pause| p.peer == peer && p.pairing.is_none();
+        let Some(i) = pauses.iter().position(creates) else {
+            return;
+        };
+        let link = handle.filter(|_| stack == Some(Stack::Guest));
+        if let Some(handle) = link {
+            let pairing = Some((handle, until));
+            pauses.push(Pause { peer, pairing });
         }
+        pauses.swap_remove(i);
+    }
+
+    /// Whether the host looks for devices, by its last search.
+    pub(super) fn host_searches(&self) -> bool {
+        self.now < self.inquiry.host_until
+    }
+
+    /// Whether R reads a name for a stack.
+    pub(super) fn reads_names(&self) -> bool {
+        !self.inquiry.names.is_empty()
+    }
+
+    /// Whether the guest's create made the link `handle`, and no authentication on it ended yet
+    /// nor its time.
+    pub(super) fn guest_pairs(&self, handle: u16) -> bool {
+        let of = |p: &Pause| p.pairing.is_some_and(|(h, _)| h == handle);
+        self.inquiry.pauses.iter().any(of)
+    }
+
+    /// The guest's pairing on the link `handle` ended, well or not, for the guest: it pauses R's
+    /// inquiry no longer.
+    pub(super) fn inquiry_pairing_ended(&mut self, handle: Option<u16>) {
+        let of = |p: &Pause| p.pairing.is_some_and(|(h, _)| Some(h) == handle);
+        self.inquiry.pauses.retain(|p| !of(p));
     }
 
     /// R's link on `handle` ended (its Disconnection Complete of success), whichever kind it
     /// was.
-    pub(super) fn inquiry_link_closed(&mut self, _handle: u16) {}
+    pub(super) fn inquiry_link_closed(&mut self, handle: u16) {
+        self.inquiry_pairing_ended(Some(handle));
+    }
 
     /// `stack`'s Reset, as it starts: its inquiry, periodic inquiry and name requests end,
     /// unheard. R's inquiry, where it ran for the guest as the guest sent it, now ends here;

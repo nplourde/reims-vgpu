@@ -73,6 +73,8 @@ pub(crate) const GUEST_CLOCK_OFFSET: u64 = 0x18;
 pub(crate) const GUEST_CLOCK_BOUND: u64 = 0x20;
 const CONSUMER: u64 = 0x40;
 const CONSUMER_IDLE: u64 = 0x80;
+/// [`RgfxRingHeader::memory_room`](crate::wire::RgfxRingHeader::memory_room)'s.
+const MEMORY_ROOM: u64 = 0x84;
 const ARMED: u64 = 0xc0;
 const RAISE_ALL: u64 = 0xc4;
 /// Where the byte ring starts, after the header.
@@ -117,8 +119,10 @@ impl std::fmt::Display for Broken {
 
 impl RingAt {
     /// Writes the header of a ring nothing has passed through: both counts 0, `armed`,
-    /// `producer_waiting` and the guest's clock offset and its bound 0, and `consumer_idle`
-    /// [`RGFX_CONSUMER_ASLEEP`] where `consumer_idle`, else 0.
+    /// `producer_waiting`, the guest's clock offset and its bound and the host's `memory_room` 0,
+    /// and `consumer_idle`
+    /// [`RGFX_CONSUMER_ASLEEP`] where `consumer_idle`, else 0. A quiet ring's `raise_all`, the
+    /// guest's word, stays as it is: one left nonzero costs raises alone.
     pub(crate) fn initialize(&self, region: &Region, consumer_idle: bool) {
         region
             .atomic_u64(self.header + PRODUCER)
@@ -146,6 +150,9 @@ impl RingAt {
             },
             Ordering::Release,
         );
+        region
+            .atomic_u32(self.header + MEMORY_ROOM)
+            .store(0, Ordering::Release);
         region
             .atomic_u32(self.header + ARMED)
             .store(0, Ordering::Release);
@@ -306,6 +313,8 @@ impl Consumer {
 
     /// The header of the next message, with the pads before it skipped (taken), the message
     /// itself left on the ring; its `size` checked against the ring and what the guest published.
+    /// The header is read once and answered as it was checked: a guest that rewrites a published
+    /// message changes nothing of the size the host goes by.
     fn peek_header(&mut self, region: &Region) -> Result<Option<RgfxMsgHeader>, Broken> {
         loop {
             let ahead = self.published(region)?;
@@ -318,33 +327,29 @@ impl Consumer {
                 size,
             };
             // A published message has at least its `type` and `size`, which fit before the end:
-            // the bytes left there are a multiple of 8.
-            let Some(start) = region.read_array::<8>(self.at.data_at(self.count)) else {
+            // the bytes left there are a multiple of 8. A pad may be those 8 bytes alone, its
+            // `seqno` then left 0 here.
+            let mut header = RgfxMsgHeader::default();
+            let held = left.min(HEADER_SIZE) as usize;
+            if !region.read_into(
+                self.at.data_at(self.count),
+                &mut header.as_mut_bytes()[..held],
+            ) {
                 return Err(broken(0));
-            };
-            let r#type = u32::from_le_bytes([start[0], start[1], start[2], start[3]]);
-            let size = u32::from_le_bytes([start[4], start[5], start[6], start[7]]);
-            let least = if r#type == RGFX_MSG_PAD {
+            }
+            let least = if header.r#type == RGFX_MSG_PAD {
                 8
             } else {
                 HEADER_SIZE
             };
-            let size64 = u64::from(size);
-            if size % 8 != 0 || size64 < least || size64 > left || size64 > ahead {
-                return Err(broken(size));
+            let size = u64::from(header.size);
+            if size % 8 != 0 || size < least || size > left || size > ahead {
+                return Err(broken(header.size));
             }
-            if r#type == RGFX_MSG_PAD {
-                self.consume(region, size64);
+            if header.r#type == RGFX_MSG_PAD {
+                self.consume(region, size);
                 continue;
             }
-            let Some(head) =
-                region.read_array::<{ HEADER_SIZE as usize }>(self.at.data_at(self.count))
-            else {
-                return Err(broken(size));
-            };
-            let Ok(header) = RgfxMsgHeader::read_from_bytes(&head) else {
-                return Err(broken(size));
-            };
             return Ok(Some(header));
         }
     }
@@ -472,7 +477,18 @@ impl Consumer {
         pending
     }
 
-    /// After a take, where the guest took `SUBMIT_ROOM`: a full fence, then whether the guest's
+    /// Tells the guest the memory left for its GPU objects (`memory_room`): `room` bytes in whole
+    /// MiB, plus 1, and 0 for no limit.
+    pub(crate) fn tell_memory_room(&self, region: &Region, room: Option<u64>) {
+        let told = room.map_or(0, |bytes| {
+            u32::try_from(bytes >> 20).map_or(u32::MAX, |mib| mib.saturating_add(1))
+        });
+        region
+            .atomic_u32(self.at.header + MEMORY_ROOM)
+            .store(told, Ordering::Release);
+    }
+
+    /// After a take: a full fence, then whether the guest's
     /// producer waits for room (`producer_waiting` 1), the flag cleared. The guest stores the flag,
     /// fences and looks for room once more, so either its look sees the take or this sees the
     /// flag, and the caller posts the ring's `SUBMIT_ROOM` record.
@@ -727,7 +743,7 @@ impl Producer {
         (self.quiet.as_ref()).map(|quiet| (quiet.begun.len(), quiet.wanted.len()))
     }
 
-    /// Returns the host's published byte count.
+    /// The host's count: the bytes it has published.
     pub(crate) fn produced(&self) -> u64 {
         self.count
     }
@@ -741,11 +757,6 @@ impl Producer {
     pub(crate) fn reset(&mut self, region: &Region) {
         self.count = 0;
         self.at.initialize(region, false);
-    }
-
-    /// The host's count: what it has published.
-    pub(crate) fn count(&self) -> u64 {
-        self.count
     }
 
     /// Whether [`Self::post`] of a message of `len` bytes would find room now, a pad to the
@@ -944,15 +955,49 @@ mod tests {
 
     fn message(r#type: u32, seqno: u64, len: usize) -> Vec<u8> {
         let mut bytes = vec![0xab; len];
-        bytes[..16].copy_from_slice(
-            RgfxMsgHeader {
-                r#type,
-                size: len as u32,
-                seqno,
-            }
-            .as_bytes(),
-        );
+        bytes[..16].copy_from_slice(RgfxMsgHeader::of(r#type, len, seqno).as_bytes());
         bytes
+    }
+
+    /// The size the host goes by is the one it checked: while a guest rewrites a published
+    /// message's size, each look at the ring answers the size it published or refuses the message,
+    /// never a size past the ring's bytes.
+    #[test]
+    fn a_size_rewritten_on_the_ring_is_never_taken_unchecked() {
+        use std::sync::atomic::AtomicBool;
+
+        /// The message's size, and what the guest rewrites it to.
+        const SIZE: u32 = 32;
+        const PAST: u32 = 0x10000;
+        let region = Region::new(4096).unwrap();
+        let mut consumer = Consumer::new(AT);
+        consumer.reset(&region);
+        Guest { count: 0 }.write(&region, &message(7, 1, SIZE as usize));
+        let word = |size: u32| (u64::from(size) << 32) | 7;
+        let done = AtomicBool::new(false);
+        let (mut whole, mut refused) = (0u32, 0u32);
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                let first = region.atomic_u64(AT.data_at(0));
+                while !done.load(Ordering::Relaxed) {
+                    first.store(word(PAST), Ordering::Relaxed);
+                    first.store(word(SIZE), Ordering::Relaxed);
+                }
+            });
+            let mut out = [0u8; SIZE as usize];
+            let mut unchecked = None;
+            for _ in 0..1_000_000 {
+                match consumer.peek_into(&region, &mut out) {
+                    Ok(Some(header)) if header.size == SIZE => whole += 1,
+                    Err(Broken::Size { .. }) => refused += 1,
+                    other => unchecked = Some(format!("{other:?}")),
+                }
+            }
+            // Before the assertion, which would leave the scope waiting for the guest's thread.
+            done.store(true, Ordering::Relaxed);
+            assert_eq!(unchecked, None);
+        });
+        assert_eq!(whole + refused, 1_000_000);
     }
 
     /// Messages come out in order, the pads before the ring's end skipped, and the host's count
@@ -1144,6 +1189,28 @@ mod tests {
         assert_eq!(region.atomic_u32(CONSUMER_IDLE).load(Ordering::Acquire), 0);
     }
 
+    /// The memory left goes to the guest in whole MiB, plus 1: 1 for less than one, 0 for no
+    /// limit, and the most a word holds past it; a ring set up anew tells none
+    #[test]
+    fn the_memory_left_is_told_in_mib_plus_one() {
+        let region = Region::new(4096).unwrap();
+        let mut consumer = Consumer::new(AT);
+        let told = || region.atomic_u32(MEMORY_ROOM).load(Ordering::Acquire);
+        for (room, word) in [
+            (Some(0), 1),
+            (Some((1 << 20) - 1), 1),
+            (Some(5 << 30), 5121),
+            (Some(u64::MAX), u32::MAX),
+            (None, 0),
+            (Some(1 << 20), 2),
+        ] {
+            consumer.tell_memory_room(&region, room);
+            assert_eq!(told(), word, "{room:?}");
+        }
+        consumer.reset(&region);
+        assert_eq!(told(), 0);
+    }
+
     /// A walk marks the ring walking, not asleep, so the guest rings only for what asks to be
     /// answered at the doorbell; the take after it clears the mark
     #[test]
@@ -1175,11 +1242,7 @@ mod tests {
         producer.reset(&region);
         let complete = |seqno| {
             sized(&RgfxComplete {
-                header: RgfxMsgHeader {
-                    r#type: crate::wire::RGFX_EVT_COMPLETE,
-                    size: 0,
-                    seqno,
-                },
+                header: RgfxMsgHeader::of(crate::wire::RGFX_EVT_COMPLETE, 0, seqno),
                 status: 0,
                 reserved_14: 0,
             })
@@ -1233,11 +1296,7 @@ mod tests {
         assert_eq!(completed(), 0);
         let done = |seqno, status| {
             sized(&RgfxCbComplete {
-                header: RgfxMsgHeader {
-                    r#type: RGFX_EVT_CB_COMPLETE,
-                    size: 0,
-                    seqno,
-                },
+                header: RgfxMsgHeader::of(RGFX_EVT_CB_COMPLETE, 0, seqno),
                 cb_obj_id: 0x100 + seqno,
                 status,
                 ..Default::default()
@@ -1257,11 +1316,7 @@ mod tests {
         posted(&mut producer, &done(2, RGFX_CB_OK));
         assert_eq!(completed(), 3, "an earlier seqno leaves it");
         let other = sized(&RgfxComplete {
-            header: RgfxMsgHeader {
-                r#type: crate::wire::RGFX_EVT_COMPLETE,
-                size: 0,
-                seqno: 9,
-            },
+            header: RgfxMsgHeader::of(crate::wire::RGFX_EVT_COMPLETE, 0, 9),
             status: 0,
             reserved_14: 0,
         });
@@ -1295,11 +1350,7 @@ mod tests {
         let mut producer = Producer::new(AT);
         producer.reset(&region);
         let complete = sized(&RgfxComplete {
-            header: RgfxMsgHeader {
-                r#type: crate::wire::RGFX_EVT_COMPLETE,
-                size: 0,
-                seqno: 1,
-            },
+            header: RgfxMsgHeader::of(crate::wire::RGFX_EVT_COMPLETE, 0, 1),
             status: 0,
             reserved_14: 0,
         });
@@ -1347,11 +1398,7 @@ mod tests {
         producer.reset(&region);
         let scheduled = |seqno| {
             sized(&crate::wire::RgfxCbScheduled {
-                header: RgfxMsgHeader {
-                    r#type: RGFX_EVT_CB_SCHEDULED,
-                    size: 0,
-                    seqno,
-                },
+                header: RgfxMsgHeader::of(RGFX_EVT_CB_SCHEDULED, 0, seqno),
                 cb_obj_id: 0x10 + seqno,
             })
         };
@@ -1400,11 +1447,7 @@ mod tests {
         region.atomic_u32(RAISE_ALL).store(0, Ordering::SeqCst);
         arm();
         let complete = sized(&RgfxCbComplete {
-            header: RgfxMsgHeader {
-                r#type: RGFX_EVT_CB_COMPLETE,
-                size: 0,
-                seqno: 5,
-            },
+            header: RgfxMsgHeader::of(RGFX_EVT_CB_COMPLETE, 0, 5),
             ..Default::default()
         });
         assert_eq!(
@@ -1427,27 +1470,19 @@ mod tests {
         producer.set_quiet();
         let scheduled = |seqno| {
             sized(&crate::wire::RgfxCbScheduled {
-                header: RgfxMsgHeader {
-                    r#type: RGFX_EVT_CB_SCHEDULED,
-                    size: 0,
-                    seqno,
-                },
+                header: RgfxMsgHeader::of(RGFX_EVT_CB_SCHEDULED, 0, seqno),
                 cb_obj_id: 0x10,
             })
         };
         let complete = |seqno| {
             sized(&RgfxCbComplete {
-                header: RgfxMsgHeader {
-                    r#type: RGFX_EVT_CB_COMPLETE,
-                    size: 0,
-                    seqno,
-                },
+                header: RgfxMsgHeader::of(RGFX_EVT_CB_COMPLETE, 0, seqno),
                 ..Default::default()
             })
         };
         let arm = || region.atomic_u32(ARMED).store(1, Ordering::SeqCst);
         let take_all = |producer: &Producer| {
-            (region.atomic_u64(AT.header + CONSUMER)).store(producer.count(), Ordering::SeqCst)
+            (region.atomic_u64(AT.header + CONSUMER)).store(producer.produced(), Ordering::SeqCst)
         };
 
         arm();
@@ -1501,11 +1536,7 @@ mod tests {
         producer.set_quiet();
         let scheduled = |seqno| {
             sized(&crate::wire::RgfxCbScheduled {
-                header: RgfxMsgHeader {
-                    r#type: RGFX_EVT_CB_SCHEDULED,
-                    size: 0,
-                    seqno,
-                },
+                header: RgfxMsgHeader::of(RGFX_EVT_CB_SCHEDULED, 0, seqno),
                 cb_obj_id: 0x10,
             })
         };
@@ -1553,21 +1584,13 @@ mod tests {
         }
         let scheduled = |seqno| {
             sized(&RgfxCbScheduled {
-                header: RgfxMsgHeader {
-                    r#type: RGFX_EVT_CB_SCHEDULED,
-                    size: 0,
-                    seqno,
-                },
+                header: RgfxMsgHeader::of(RGFX_EVT_CB_SCHEDULED, 0, seqno),
                 cb_obj_id: 0x10,
             })
         };
         let complete = |seqno| {
             sized(&RgfxCbComplete {
-                header: RgfxMsgHeader {
-                    r#type: RGFX_EVT_CB_COMPLETE,
-                    size: 0,
-                    seqno,
-                },
+                header: RgfxMsgHeader::of(RGFX_EVT_CB_COMPLETE, 0, seqno),
                 ..Default::default()
             })
         };
@@ -1583,7 +1606,7 @@ mod tests {
             // The guest takes every record but the last, so an armed ring raises.
             let post = |producer: &mut Producer, message: &[u8]| {
                 let posted = producer.post(&region, message);
-                let last = producer.count() - message.len() as u64;
+                let last = producer.produced() - message.len() as u64;
                 consumer.store(last, Ordering::SeqCst);
                 posted
             };
@@ -1676,7 +1699,7 @@ mod tests {
                             continue;
                         };
                         let taken = consumer.load(Ordering::SeqCst);
-                        let broken = producer.count().wrapping_sub(AT.data_size + 8);
+                        let broken = producer.produced().wrapping_sub(AT.data_size + 8);
                         consumer.store(broken, Ordering::SeqCst);
                         let message = if rng.below(2) == 0 {
                             scheduled(seqno)

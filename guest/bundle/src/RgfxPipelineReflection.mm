@@ -137,7 +137,8 @@ constexpr NSUInteger kMeshGridPropertiesDataType = 156;
 // constant buffer's alignment is its pointee's, but at least 4 (measured:
 // tools/pipeline_reflection_check Apple on the M3 Max under macOS 27.0.1: 16 for a struct of
 // float4x4 members, 8 for a half3 and for structs of 8, 4 for a float, a half and a char, where an
-// x86 Mac answers 32).
+// x86 Mac answers 32). A constant buffer of void takes the same rule: 4 is measured on an Apple GPU
+// (c_void), 32 is not measured on an x86 Mac.
 constexpr NSUInteger kConstantBufferAlignment = 32;
 constexpr NSUInteger kAppleConstantBufferMinAlignment = 4;
 constexpr NSUInteger kDescriptorBufferAlignment = 4;
@@ -183,7 +184,7 @@ const struct {
     // A kernel's stage input region (measured: a kernel of air.stage_in_grid_origin and
     // air.stage_in_grid_size, both uint2, its pipeline made with no stage input descriptor, on the
     // M3 Max under macOS 27.0.1 and the AMD Radeon Pro 5300M and the Intel UHD Graphics 630 under
-    // macOS 26.7.1: data type 34, m3-max-30339, m3-max-30340 and m3-max-30341).
+    // macOS 26.7.1: data type 34, jobs 30339, 30340 and 30341).
     {"air.stage_in_grid_origin", 15},
     {"air.stage_in_grid_size", 16},
     {"air.simdgroup_index_in_threadgroup", 0},
@@ -192,7 +193,7 @@ const struct {
     {"air.quadgroups_per_threadgroup", 0},
     {"air.dispatch_threads_per_threadgroup", 0},
     // A kernel's (measured: tools/pipeline_reflection_check's c_dispatch_groups on the AMD Radeon Pro
-    // 5300M under macOS 26.7.1, m3-max-37031; its thread_execution_width is threads_per_simdgroup).
+    // 5300M under macOS 26.7.1, job 37031; its thread_execution_width is threads_per_simdgroup).
     {"air.dispatch_simdgroups_per_threadgroup", 0},
     {"air.dispatch_quadgroups_per_threadgroup", 0},
     // Vertex amplification's, of uint (measured: r_amplification, as c_dispatch_groups).
@@ -500,10 +501,12 @@ bool textureType(const std::string &name, NSUInteger &type, NSUInteger &dataType
 	        dataType == MTLDataTypeULong);
 }
 
-// The binding type of a function table or an acceleration structure the AIR names `kind`, and an
-// argument buffer member's data type of one; false for another kind (measured: k_tables, f_tables
-// and k_ab_tables, both x86 Macs; the AMD Radeon Pro 5300M makes no render pipeline of a fragment
-// function of either).
+// The binding type of a function table, an acceleration structure, an indirect command buffer, a
+// pipeline state or a depth/stencil state the AIR names `kind`, and an argument buffer member's data
+// type of one; false for another kind (measured: k_tables, f_tables and k_ab_tables, both x86 Macs;
+// the AMD Radeon Pro 5300M makes no render pipeline of a fragment function of either;
+// k_ab_render_commands, k_ab_compute_commands and oracle_bundle_ds.metal's div_ds, the M3 Max, whose
+// binding types have no name in Metal's headers).
 bool tableType(const std::string &kind, NSUInteger *binding = nullptr, NSUInteger *dataType = nullptr)
 {
 	static const struct {
@@ -518,6 +521,10 @@ bool tableType(const std::string &kind, NSUInteger *binding = nullptr, NSUIntege
 	     MTLDataTypePrimitiveAccelerationStructure},
 	    {"air.instance_acceleration_structure", MTLBindingTypeInstanceAccelerationStructure,
 	     MTLDataTypeInstanceAccelerationStructure},
+	    {"air.render_pipeline_state", static_cast<MTLBindingType>(19), MTLDataTypeRenderPipeline},
+	    {"air.compute_pipeline_state", static_cast<MTLBindingType>(20), MTLDataTypeComputePipeline},
+	    {"air.command_buffer", static_cast<MTLBindingType>(21), MTLDataTypeIndirectCommandBuffer},
+	    {"air.depth_stencil_state", static_cast<MTLBindingType>(36), MTLDataTypeDepthStencilState},
 	};
 	for (const auto &t : kTables) {
 		if (kind == t.kind) {
@@ -546,6 +553,7 @@ struct Maker {
 	const Classes &c;
 	bool appleGPU = false; // an Apple GPU's answers where they differ (RgfxStageReflectionOfEntry)
 	NSString *why = nil;
+	NSString *leftOut = nil; // the first built-in left out (RgfxStageReflection)
 
 	bool fail(NSString *w)
 	{
@@ -730,8 +738,8 @@ struct Maker {
 	// An argument buffer's member, as Metal answers each kind (measured: k_argument_buffer,
 	// k_nested, k_nested_more and k_ab_tables, both x86 Macs):
 	// - a texture, a buffer, a sampler, a constant, a pointer to an argument buffer of its own, a
-	//   function table or an acceleration structure: its binding its details, of the binding's data
-	//   type and type object (a texture's an object of its own);
+	//   function table, an acceleration structure, a command buffer or a pipeline state: its binding
+	//   its details, of the binding's data type and type object (a texture's an object of its own);
 	// - a metal::array of textures or samplers (one node of a count): an array of the element's data
 	//   type, of stride 0 and index stride 1, the binding its member's details;
 	// - a C array of any of those (a member of an array length): an argument buffer's array, the
@@ -957,14 +965,20 @@ struct Maker {
 			fail([NSString stringWithFormat:@"a binding of %s was not measured", n.kind.c_str()]);
 			return nil;
 		}
-		if (!n.hasAddressSpace || !n.hasTypeSize || !n.hasTypeAlign) {
+		// A buffer of void, for which the compiler writes no size and no alignment: of
+		// MTLDataTypeNone, of 0 bytes aligned to 0 (measured: the M3 Max, macOS 27.0.1, c_void and
+		// c_ab_void; a constant one's alignment is the device's least, as any other's).
+		const bool ofVoid = !argumentBuffer && n.layout == nullptr && n.typeName == "void";
+		if (!n.hasAddressSpace || (!ofVoid && (!n.hasTypeSize || !n.hasTypeAlign))) {
 			fail(@"a buffer of no address space or pointee");
 			return nil;
 		}
 		NSUInteger type = MTLDataTypeStruct;
 		uint32_t align = 0;
 		id st = nil;
-		if (n.layout != nullptr) {
+		if (ofVoid) {
+			type = MTLDataTypeNone;
+		} else if (n.layout != nullptr) {
 			st = structType(*n.layout, argumentBuffer);
 			if (st == nil)
 				return nil;
@@ -1173,8 +1187,15 @@ struct Maker {
 				known = true;
 			}
 		}
+		// A node at a location is a binding, which the public lists answer: none is left out.
+		if (!known && n.hasLocation) {
+			fail([NSString stringWithFormat:@"a binding of %s was not measured", n.kind.c_str()]);
+			return nil;
+		}
 		if (!known) {
-			fail([NSString stringWithFormat:@"a built-in %s was not measured", n.kind.c_str()]);
+			if (leftOut == nil)
+				leftOut = [NSString stringWithFormat:@"a built-in %s was not measured", n.kind.c_str()];
+			*listed = false;
 			return nil;
 		}
 		if (type == 0) {
@@ -1354,14 +1375,17 @@ void RgfxPipelineReflectionUseClassesForTests(NSDictionary<NSString *, id> *stan
 	gTestStandIns = [standIns copy];
 }
 
-std::vector<RgfxDescriptorBuffer> RgfxVertexDescriptorBuffers(MTLVertexDescriptor *descriptor)
+// The buffers the attributes of `descriptor`, a vertex or a stage input one, lie in, by their index,
+// each with the attributes there.
+template <typename Descriptor>
+static std::vector<RgfxDescriptorBuffer> descriptorBuffers(Descriptor *descriptor)
 {
 	std::vector<RgfxDescriptorBuffer> out;
 	if (descriptor == nil)
 		return out;
 	for (NSUInteger i = 0; i < kMaxAttributes; i++) {
-		MTLVertexAttributeDescriptor *a = descriptor.attributes[i];
-		if (a.format == MTLVertexFormatInvalid)
+		auto *a = descriptor.attributes[i];
+		if (a.format == 0) // MTLVertexFormatInvalid, MTLAttributeFormatInvalid
 			continue;
 		auto at = out.begin();
 		while (at != out.end() && at->index < a.bufferIndex)
@@ -1377,27 +1401,14 @@ std::vector<RgfxDescriptorBuffer> RgfxVertexDescriptorBuffers(MTLVertexDescripto
 	return out;
 }
 
+std::vector<RgfxDescriptorBuffer> RgfxVertexDescriptorBuffers(MTLVertexDescriptor *descriptor)
+{
+	return descriptorBuffers(descriptor);
+}
+
 std::vector<RgfxDescriptorBuffer> RgfxStageInputBuffers(MTLStageInputOutputDescriptor *descriptor)
 {
-	std::vector<RgfxDescriptorBuffer> out;
-	if (descriptor == nil)
-		return out;
-	for (NSUInteger i = 0; i < kMaxAttributes; i++) {
-		MTLAttributeDescriptor *a = descriptor.attributes[i];
-		if (a.format == MTLAttributeFormatInvalid)
-			continue;
-		auto at = out.begin();
-		while (at != out.end() && at->index < a.bufferIndex)
-			++at;
-		if (at == out.end() || at->index != a.bufferIndex) {
-			RgfxDescriptorBuffer b;
-			b.index = static_cast<uint32_t>(a.bufferIndex);
-			b.stride = descriptor.layouts[a.bufferIndex].stride;
-			at = out.insert(at, b);
-		}
-		at->attributes.push_back(static_cast<uint32_t>(i));
-	}
-	return out;
+	return descriptorBuffers(descriptor);
 }
 
 NSError *RgfxInvalidLocationError(const RgfxAirEntries &module, const RgfxAirEntry &entry,
@@ -1528,6 +1539,25 @@ NSError *RgfxInvalidLocationError(const RgfxAirEntries &module, const RgfxAirEnt
 	                       userInfo:@{NSLocalizedDescriptionKey : [what copy]}];
 }
 
+// The bindings Metal lists for a resource argument: `n` itself, or for an array of buffers
+// (`array_ref<T>`, which Metal Performance Shaders' kernels bind) one of each, at the indices from
+// the array's first, named `name.0`, `name.1` and so on (measured: the M3 Max, macOS 27.0.1, a
+// kernel of the system's of two void buffers).
+static std::vector<RgfxAirNode> eachBuffer(const RgfxAirNode &n)
+{
+	static constexpr std::string_view kArray = "array_ref<";
+	if (n.kind != "air.buffer" || n.typeName.compare(0, kArray.size(), kArray) != 0 || n.typeName.back() != '>')
+		return {n};
+	std::vector<RgfxAirNode> each(n.count, n);
+	for (uint32_t i = 0; i < n.count; i++) {
+		each[i].typeName = n.typeName.substr(kArray.size(), n.typeName.size() - kArray.size() - 1);
+		each[i].name = n.name + "." + std::to_string(i);
+		each[i].index = n.index + i;
+		each[i].count = 1;
+	}
+	return each;
+}
+
 bool RgfxStageReflectionOfEntry(const RgfxAirEntries &module, const RgfxAirEntry &entry,
                                 const RgfxFunctionConstant *values, uint32_t count, NSString *prefix,
                                 const std::vector<RgfxDescriptorBuffer> &buffers, RgfxStageReflection &out,
@@ -1593,13 +1623,15 @@ bool RgfxStageReflectionOfEntry(const RgfxAirEntries &module, const RgfxAirEntry
 		                      n.kind == "air.sampler" || n.kind == "air.payload" || n.kind == "air.constant" ||
 		                      tableType(n.kind);
 		if (resource) {
-			id info = nil;
-			id b = m.resource(n, entry.stage, &info, nullptr);
-			if (b == nil) {
-				*why = m.why ?: [NSString stringWithFormat:@"Metal's binding of %s was not made", n.kind.c_str()];
-				return false;
+			for (const RgfxAirNode &one : eachBuffer(n)) {
+				id info = nil;
+				id b = m.resource(one, entry.stage, &info, nullptr);
+				if (b == nil) {
+					*why = m.why ?: [NSString stringWithFormat:@"Metal's binding of %s was not made", n.kind.c_str()];
+					return false;
+				}
+				[bindings addObject:b];
 			}
-			[bindings addObject:b];
 			continue;
 		}
 		// A fragment function's built-ins and inputs Metal lists nowhere, the colour attachments it
@@ -1634,6 +1666,7 @@ bool RgfxStageReflectionOfEntry(const RgfxAirEntries &module, const RgfxAirEntry
 		bytes += entry.patch == RgfxAirPatch::Triangle ? 12 : entry.patch == RgfxAirPatch::Quad ? 8 : 0;
 	out.bindings = listOf(bindings);
 	out.builtIns = listOf(builtIns);
+	out.leftOut = m.leftOut;
 	out.outputBytes = bytes;
 	return true;
 }
@@ -1794,9 +1827,11 @@ id RgfxRenderPipelineReflectionMake(const RgfxStageReflection *vertex, const Rgf
 			ok = m.setObject(r, s.builtIns, s.stage->builtIns);
 	}
 	// A GL shader variant's return data, which Metal's own device answers from its compiler's
-	// run of the GL code generator (measured: macOS 26.7.1, the bytes the generator gives).
+	// run of the GL code generator (measured: macOS 26.7.1, the bytes the generator gives), where
+	// Metal's class keeps one, as the compute pipeline's.
 	for (const auto &s : kStages) {
-		if (ok && s.stage != nullptr && s.stage->pluginReturnData != nil)
+		if (ok && s.stage != nullptr && s.stage->pluginReturnData != nil &&
+		    class_getInstanceVariable(c.render, s.pluginReturnData) != nullptr)
 			ok = m.setObject(r, s.pluginReturnData, s.stage->pluginReturnData);
 	}
 	const uint64_t stride = vertex != nullptr ? vertex->outputBytes + kPostVertexDumpPadding : 0;

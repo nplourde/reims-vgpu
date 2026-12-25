@@ -28,7 +28,7 @@
 %absent-as-metal none of Metal's own devices answers it either (measured with respondsToSelector:, M3 Max on macOS 27 and the AMD 5300M and Intel 630 on macOS 26.7.1), so a caller that sends it to any device checks first
 %base-creator left to the base, as tests/inherited_tests.mm lists, with why
 %base-spi an MTLDeviceSPI query, setter or tool hook the IOGPU base answers from its own state; the device answers every member of MTLDevice itself. tools/base_answers_probe.m compares what the base answers on this device with Metal's own devices (aud-tests-04)
-%spi-unverified an MTLDeviceSPI feature query the M3 Max, the AMD 5300M and the Intel UHD 630 all answer YES (measured, tools/base_answers_probe.m), and the IOGPU base answers NO here: what it gates, and whether the lane carries that, is not established, so the device answers as the base does, the base's NO, until it is, and notes each ask: the first in a process logged with the process's name, every one counted (src/RgfxUnverifiedQueries.h, a diagnostic) (aud-tests-04)
+%spi-unverified an MTLDeviceSPI feature query the M3 Max, the AMD 5300M and the Intel UHD 630 all answer YES (measured, tools/base_answers_probe.m), and the IOGPU base answers NO here: what it gates, and whether the lane carries that, is not established, so the device leaves them to the base's NO until it is; Metal itself asks 20 of them of every device it makes, and WindowServer alone the other, supportPriorityBand (measured over 2,884 processes of 61 programs in guests) (aud-tests-04)
 %spi-no-ray-tracing the IOGPU base answers NO, the lane's answer: it makes no acceleration structures (ray tracing is RGFX_UNSUPPORTED, and supportsRaytracing answers the host's NO), where Metal's devices answer YES
 %icb-render-states the macOS 26 render states of an indirect command: the AMD 5300M and the Intel 630 raise an unrecognized selector for each, answering respondsToSelector: YES (measured, tools/oracle/oracle_icb.m), and so does the command (the M3 Max raises an API-not-supported exception)
 %spi-no-counters the IOGPU base answers NO, the lane's answer: it samples no counters (counter sampling is RGFX_UNSUPPORTED, and counterSets is nil), where Metal's devices answer YES
@@ -37,7 +37,7 @@
 %gl-function Metal's own function of GL IR answers it, the same for every shader (measured: macOS 26.7.1, the Intel 630's device: the name __main, MTLPatchTypeNone, a control point count of 0, no vertex or stage input attributes, no function constants, no options)
 %gl-spi Metal's function of GL IR answers it, the same for both shaders asked (measured: macOS 26.7.1, the Intel 630's device, tools/gl_probe.m -s, the functions of a vertex and a fragment shader; each is a function of a library, _MTLFunctionInternal)
 %fnptr-spi the x86 Macs' answer is not measured: oracle_spi_members makes no function handle or visible function table, and no class of ours answers it
-%dylib-spi both x86 Macs' dynamic libraries answer it, from Metal's own base class, _MTLDynamicLibrary, not their drivers' (measured with respondsToSelector:, macOS 26.7.1, the AMD 5300M and the Intel 630, tools/oracle/oracle_spi_members.m ask, job m3-max-81768), and no class of ours answers it yet: what it answers there, and whether the device answers it, is not yet decided
+%dylib-spi both x86 Macs' dynamic libraries answer it, from Metal's own base class, _MTLDynamicLibrary, not their drivers' (measured with respondsToSelector:, macOS 26.7.1, the AMD 5300M and the Intel 630, tools/oracle/oracle_spi_members.m ask, job 81768), and no class of ours answers it yet: what it answers there, and whether the device answers it, is not yet decided
 %spi-neither an SPI member neither the AMD 5300M's nor the Intel 630's objects of the kind answer (measured with respondsToSelector:, macOS 26.7.1, tools/oracle/oracle_spi_members.m), so a caller that sends it to an x86 Mac's object asks first
 %spi-differ an SPI member one of the AMD 5300M's and the Intel 630's objects of the kind answers and the other does not (measured with respondsToSelector:, macOS 26.7.1, tools/oracle/oracle_spi_members.m), so a caller that sends it to an x86 Mac's object asks first
 %cb-base Metal's base command buffer, _MTLCommandBuffer, and its IOAccel subclass, MTLIOAccelCommandBuffer (unmeasured: macOS 27.0.1's Metal on the M3 Max; src/RgfxCommandObjects.mm, MTLCommandBufferSPI); that the AMD 5300M's and the Intel 630's buffers answer from these classes, not from their own, is to be measured with oracle_spi_members' answering class
@@ -94,7 +94,6 @@ serializeToURL:error: implemented
 setLabel: implemented
 
 [RgfxBlitCommandEncoder]
-barrierAfterQueueStages:beforeStages: implemented
 copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin: implemented
 copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:options: implemented
 copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size: implemented
@@ -106,25 +105,19 @@ copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destin
 copyFromTexture:sourceSlice:sourceLevel:toTexture:destinationSlice:destinationLevel:sliceCount:levelCount: implemented
 copyFromTexture:toTexture: implemented
 copyIndirectCommandBuffer:sourceRange:destination:destinationIndex: implemented
-device implemented
 endEncoding implemented
 fillBuffer:range:value: implemented
 generateMipmapsForTexture: implemented
 getTextureAccessCounters:region:mipLevel:slice:resetCounters:countersBuffer:countersBufferOffset: absent the access counters of a sparse texture's tiles: the device makes no sparse textures
-insertDebugSignpost: metal %debug
-label implemented
-optimizeContentsForCPUAccess: implemented
-optimizeContentsForCPUAccess:slice:level: implemented
-optimizeContentsForGPUAccess: implemented
-optimizeContentsForGPUAccess:slice:level: implemented
+optimizeContentsForCPUAccess: metal the host lays a texture out one way, and Metal's optimize changes no texel: nothing to carry out
+optimizeContentsForCPUAccess:slice:level: metal the host lays a texture out one way, and Metal's optimize changes no texel: nothing to carry out
+optimizeContentsForGPUAccess: metal the host lays a texture out one way, and Metal's optimize changes no texel: nothing to carry out
+optimizeContentsForGPUAccess:slice:level: metal the host lays a texture out one way, and Metal's optimize changes no texel: nothing to carry out
 optimizeIndirectCommandBuffer:withRange: implemented
-popDebugGroup metal %debug
-pushDebugGroup: metal %debug
 resetCommandsInBuffer:withRange: implemented
 resetTextureAccessCounters:region:mipLevel:slice: absent the access counters of a sparse texture's tiles: the device makes no sparse textures
 resolveCounters:inRange:destinationBuffer:destinationOffset: unsupported counter sampling
 sampleCountersInBuffer:atSampleIndex:withBarrier: unsupported counter sampling
-setLabel: implemented
 synchronizeResource: implemented
 synchronizeTexture:slice:level: implemented
 updateFence: implemented
@@ -201,9 +194,16 @@ removeResidencySet: partial %x86-residency
 removeResidencySets:count: partial %x86-residency
 setLabel: implemented
 
-[RgfxComputeCommandEncoder]
+[RgfxCommandEncoder]
 barrierAfterQueueStages:beforeStages: implemented
 device implemented
+insertDebugSignpost: metal %debug
+label implemented
+popDebugGroup metal %debug
+pushDebugGroup: metal %debug
+setLabel: implemented
+
+[RgfxComputeCommandEncoder]
 dispatchThreadgroups:threadsPerThreadgroup: implemented
 dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup: implemented
 dispatchThreads:threadsPerThreadgroup: implemented
@@ -211,12 +211,8 @@ dispatchType implemented
 endEncoding implemented
 executeCommandsInBuffer:indirectBuffer:indirectBufferOffset: implemented
 executeCommandsInBuffer:withRange: implemented
-insertDebugSignpost: metal %debug
-label implemented
 memoryBarrierWithResources:count: implemented
 memoryBarrierWithScope: implemented
-popDebugGroup metal %debug
-pushDebugGroup: metal %debug
 sampleCountersInBuffer:atSampleIndex:withBarrier: unsupported counter sampling
 setAccelerationStructure:atBufferIndex: partial ray tracing
 setBuffer:offset:atIndex: implemented
@@ -231,7 +227,6 @@ setComputePipelineState: implemented
 setImageblockWidth:height: implemented
 setIntersectionFunctionTable:atBufferIndex: partial ray tracing
 setIntersectionFunctionTables:withBufferRange: partial ray tracing
-setLabel: implemented
 setSamplerState:atIndex: implemented
 setSamplerState:lodMinClamp:lodMaxClamp:atIndex: implemented
 setSamplerStates:lodMinClamps:lodMaxClamps:withRange: implemented
@@ -251,24 +246,18 @@ useResources:count:usage: implemented
 waitForFence: implemented
 
 [RgfxComputePipelineState]
-allocatedSize unsupported a pipeline's allocated size (not in the host's reflection)
 forwardProgressUsage implemented
 functionHandleWithBinaryFunction: unsupported function pointers
-functionHandleWithFunction: partial function pointers, where the host makes none
+functionHandleWithFunction: implemented
 functionHandleWithName: metal raises an unrecognized selector, as the AMD 5300M's pipeline does, though it answers respondsToSelector: YES (measured: macOS 26.7.1, tools/oracle/oracle_fnptr.m)
-gpuResourceID implemented
-imageblockMemoryLengthForDimensions: unsupported imageblock memory queries (not in the host's reflection)
 maxTotalThreadsPerThreadgroup implemented
-newComputePipelineStateWithAdditionalBinaryFunctions:error: partial binary functions, where the host makes no function pointers
+newComputePipelineStateWithAdditionalBinaryFunctions:error: implemented
 newComputePipelineStateWithBinaryFunctions:error: unsupported binary functions
 newIntersectionFunctionTableWithDescriptor: unsupported ray tracing
-newVisibleFunctionTableWithDescriptor: partial function pointers, where the host makes none
+newVisibleFunctionTableWithDescriptor: implemented
 recommendedPersistentThreadgroupsPerGridForThreadsPerThreadgroup: unsupported persistent threadgroup queries (not in the host's reflection)
-reflection metal %pipeline-reflection
 requiredThreadsPerThreadgroup implemented
-shaderValidation metal %no-validation
 staticThreadgroupMemoryLength implemented
-supportIndirectCommandBuffers implemented
 threadExecutionWidth implemented
 
 [RgfxDepthStencilState]
@@ -277,6 +266,11 @@ gpuResourceID metal no x86 Mac's depth/stencil state has a resource id: the AMD 
 [RgfxDynamicLibrary]
 installName implemented
 serializeToURL:error: implemented
+
+[RgfxEncoderInfo]
+debugSignposts implemented
+errorState implemented
+label implemented
 
 [RgfxFunction]
 functionConstantsDictionary implemented
@@ -470,7 +464,7 @@ functionHandleWithFunction:resourceIndex: metal raises an unrecognized selector,
 genericAddressSpaceDispatchInfo base %base-spi
 getBVHBuilderLock base %base-spi
 getCompilerConnectionManager: base %base-spi
-getDefaultSamplePositions:count: base %base-spi
+getDefaultSamplePositions:count: implemented
 getMostCompatibleArchitecture: base %base-spi
 getRawBVHBuilderPtr base %base-spi
 getShaderCacheKeys base %base-spi
@@ -643,10 +637,10 @@ newDefaultLibrary implemented
 newDefaultLibraryWithBundle:error: implemented
 newDepthStencilStateWithDescriptor: implemented
 newDynamicLibrary:computeDescriptor:error: unsupported dynamic libraries
-newDynamicLibrary:error: partial dynamic libraries on a host that makes none
+newDynamicLibrary:error: implemented
 newDynamicLibraryFromURL:error: unsupported dynamic libraries
 newDynamicLibraryWithDescriptor:error: unsupported dynamic libraries
-newDynamicLibraryWithURL:error: partial dynamic libraries on a host that makes none
+newDynamicLibraryWithURL:error: implemented
 newDynamicLibraryWithURL:options:error: unsupported dynamic libraries
 newEvent implemented
 newEventWithOptions: implemented
@@ -667,7 +661,7 @@ newIOHandleWithURL:error: implemented
 newIndirectArgumentBufferLayoutWithStructType: unsupported argument buffers of a layout object
 newIndirectArgumentEncoderWithArguments: absent %absent-as-metal
 newIndirectArgumentEncoderWithLayout: unsupported argument buffers of a layout object
-newIndirectCommandBufferWithDescriptor:maxCommandCount:options: partial indirect command buffers where the host offers none (INDIRECT_COMMAND_BUFFERS)
+newIndirectCommandBufferWithDescriptor:maxCommandCount:options: implemented
 newIndirectCommandBufferWithDescriptor:maxCount:options: implemented
 newIndirectComputeCommandEncoderWithBuffer: unsupported indirect command encoders (the bundle answers nil, as Metal's device does)
 newIndirectRenderCommandEncoderWithBuffer: unsupported indirect command encoders (the bundle answers nil, as Metal's device does)
@@ -730,11 +724,11 @@ newTensorWithDescriptor:attachments:error: unsupported tensors
 newTensorWithDescriptor:error: unsupported tensors
 newTextureLayoutWithDescriptor:isHeapOrBufferBacked: unsupported texture layouts
 newTextureViewPoolWithDescriptor:error: unsupported the Metal 4 API
-newTextureWithBytesNoCopy:length:descriptor:deallocator: absent the M3 answers it and raises (the effort's selector-sweep.md row 47); the AMD and Intel devices do not answer it (measured, respondsToSelector:)
+newTextureWithBytesNoCopy:length:descriptor:deallocator: absent the M3 answers it and raises; the AMD and Intel devices do not answer it (measured, respondsToSelector:)
 newTextureWithDescriptor: implemented
 newTextureWithDescriptor:iosurface:plane: implemented
 newTextureWithDescriptor:iosurface:plane:slice: implemented
-newTextureWithSurface:buffer: implemented
+newTextureWithSurface:buffer: metal nil: the accelerator makes no IOAccel surface, so no id names one (what Metal's own devices answer for such an id is unmeasured)
 newTileRenderPipelineDescriptorWithSerializedData:deserializationContext: base %base-creator
 newTiledTextureWithBytesNoCopy:length:deallocator:descriptor:offset:bytesPerRow: partial tiled textures with a deallocator of another type
 newTiledTextureWithBytesNoCopy:length:descriptor:offset:bytesPerRow: implemented
@@ -757,7 +751,7 @@ requiresLegacyCompilerProcessesCount base %base-spi
 requiresMeshShaderEmulation base the IOGPU base answers NO, as the M3 Max does (the AMD 5300M and the Intel 630 answer YES; measured, tools/base_answers_probe.m): the host's GPU draws mesh shaders, and the device emulates none
 requiresRaytracingEmulation base %base-spi
 reserveGPUAddressRange: absent %absent-as-metal
-reserveResourceIndicesForResourceType:indices:indexCount: metal Metal's writes nothing to indices (types 0, 1 and 2 tried; measured, the effort's selector-sweep.md row 49)
+reserveResourceIndicesForResourceType:indices:indexCount: metal Metal's writes nothing to indices (types 0, 1 and 2 tried; measured)
 resourcePatchingTypeForResourceType: implemented
 sampleTimestamps:gpuTimestamp: implemented
 samplerReductionModeSupport base %base-spi
@@ -790,7 +784,7 @@ sparseTileSizeWithTextureType:pixelFormat:sampleCount: implemented
 sparseTileSizeWithTextureType:pixelFormat:sampleCount:sparsePageSize: implemented
 startCollectingPipelineDescriptors base %base-spi
 startCollectingPipelineDescriptorsUsingPrefixForNames: base %base-spi
-supportPriorityBand gap %spi-unverified
+supportPriorityBand base %spi-unverified
 supports2DLinearTexArraySPI base %base-spi
 supports32BitFloatFiltering implemented
 supports32BitMSAA implemented
@@ -814,17 +808,17 @@ supportsAtomicWaitNotify base %base-spi
 supportsBCTextureCompression implemented
 supportsBGR10A2 base %base-spi
 supportsBaseVertexInstanceDrawing implemented
-supportsBfloat16Buffers gap %spi-unverified
+supportsBfloat16Buffers base %spi-unverified
 supportsBfloat16Format base %base-spi
 supportsBinaryArchives implemented
-supportsBinaryLibraries gap %spi-unverified
+supportsBinaryLibraries base %spi-unverified
 supportsBlackOrWhiteSamplerBorderColors implemented
 supportsBufferBoundsChecking base %base-spi
 supportsBufferPrefetchStatistics base %base-spi
 supportsBufferWithAddressRanges base %base-spi
 supportsBufferWithIOSurface base %base-spi
 supportsBufferlessClientStorageTexture base %base-spi
-supportsCMPIndirectCommandBuffers implemented
+supportsCMPIndirectCommandBuffers metal YES, as Metal's devices answer (measured: M3 Max, AMD 5300M, Intel 630): the host makes them
 supportsColorSpaceConversionMatrixSelection base %base-spi
 supportsCombinedMSAAStoreAndResolveAction implemented
 supportsCommandBufferJump base the IOGPU base answers NO, which stands, though the M3 Max, the AMD 5300M and the Intel 630 answer YES (measured, tools/base_answers_probe.m): it gates GPU-side control flow, MPSGraph's if and while ops and MPSImage's while loops, which encode encodeStartIf: and encodeStartWhile: only on YES, MPSImage looping on the CPU otherwise (unmeasured: MPSGraph and MPSCore, arm64e macOS 27.0.1); the device's compute encoder refuses GPU-side control flow
@@ -841,7 +835,7 @@ supportsCustomBorderColor base %base-spi
 supportsDeadlineProfile base %base-spi
 supportsDepthBoundsTesting base %base-spi
 supportsDepthClipMode implemented
-supportsDepthClipModeClampExtended gap %spi-unverified
+supportsDepthClipModeClampExtended base %spi-unverified
 supportsDeviceCoherency base %base-spi
 supportsDevicePartitioning base %base-spi
 supportsDynamicAttributeStride implemented
@@ -850,26 +844,26 @@ supportsDynamicLibraries implemented
 supportsExplicitVisibilityGroups base %base-spi
 supportsExtendedIndirectRenderCommand base %base-spi
 supportsExtendedSamplerLODBiasRange base %base-spi
-supportsExtendedVertexFormats gap %spi-unverified
+supportsExtendedVertexFormats base %spi-unverified
 supportsExtendedXR10Formats base %base-spi
 supportsExtendedYUVFormats base %base-spi
 supportsFP32TessFactors base %base-spi
 supportsFP8 base %base-spi
 supportsFamily: implemented
-supportsFastMathInfNaNPropagation gap %spi-unverified
+supportsFastMathInfNaNPropagation base %spi-unverified
 supportsFeatureSet: implemented
 supportsFillTexture base %base-spi
 supportsFixedLinePointFillDepthGradient base %base-spi
 supportsFloat16BCubicFiltering base %base-spi
-supportsFloat16InfNanFiltering gap %spi-unverified
-supportsForceSeamsOnCubemaps gap %spi-unverified
+supportsFloat16InfNanFiltering base %spi-unverified
+supportsForceSeamsOnCubemaps base %spi-unverified
 supportsForkJoin base %base-spi
 supportsFragmentBufferWrites implemented
 supportsFragmentOnlyEncoders base %base-spi
 supportsFunctionPointers implemented
 supportsFunctionPointersFromMesh base %base-spi
 supportsFunctionPointersFromRender metal NO, as the AMD 5300M answers (measured: macOS 26.7.1, tools/oracle/oracle_fnptr.m): the bundle carries no render stage's handles or tables
-supportsGFXIndirectCommandBuffers implemented
+supportsGFXIndirectCommandBuffers metal YES, as Metal's devices answer (measured: M3 Max, AMD 5300M, Intel 630): the host makes them
 supportsGPUStatistics base %spi-no-counters
 supportsGlobalVariableBindingInDylibs base %spi-no-dylibs
 supportsGlobalVariableBindings base %base-spi
@@ -884,8 +878,8 @@ supportsImageBlocks implemented
 supportsIndirectDrawAndDispatch implemented
 supportsIndirectStageInRegion implemented
 supportsIndirectTessellation implemented
-supportsIndirectTextures gap %spi-unverified
-supportsIndirectWritableTextures gap %spi-unverified
+supportsIndirectTextures base %spi-unverified
+supportsIndirectWritableTextures base %spi-unverified
 supportsInt64 implemented
 supportsInterchangeTiled base %base-spi
 supportsIntersectionFunctionBuffers base %base-spi
@@ -919,10 +913,10 @@ supportsMemorylessRenderTargets base %base-spi
 supportsMeshRenderDynamicLibraries base %base-spi
 supportsMeshShaders implemented
 supportsMeshShadersInICB base the IOGPU base answers NO, as the AMD 5300M and the Intel 630 do (the M3 Max answers YES; measured, tools/base_answers_probe.m): no mesh pipeline of the device supports indirect command buffers
-supportsMipLevelsSmallerThanBlockSize gap %spi-unverified
+supportsMipLevelsSmallerThanBlockSize base %spi-unverified
 supportsMirrorClampToEdgeSamplerMode implemented
 supportsMultiPlaneTensors base %base-spi
-supportsMutableTier1ArgumentBuffers gap %spi-unverified
+supportsMutableTier1ArgumentBuffers base %spi-unverified
 supportsNativeHardwareFP16 base %base-spi
 supportsNonPrivateDepthStencilTextures base %base-spi
 supportsNonPrivateMSAATextures base %base-spi
@@ -930,11 +924,11 @@ supportsNonSquareTileShaders implemented
 supportsNonUniformThreadgroupSize implemented
 supportsNonZeroTextureWriteLOD base %base-spi
 supportsNorm16BCubicFiltering base %base-spi
-supportsOpenCLTextureWriteSwizzles gap %spi-unverified
+supportsOpenCLTextureWriteSwizzles base %spi-unverified
 supportsPVRTC base %base-spi
 supportsPackUnpackSmallInteger base %base-spi
-supportsPacked32TextureBufferWrites gap %spi-unverified
-supportsPartialRenderMemoryBarrier gap %spi-unverified
+supportsPacked32TextureBufferWrites base %spi-unverified
+supportsPartialRenderMemoryBarrier base %spi-unverified
 supportsPerPlaneCompression base %base-spi
 supportsPerformanceStateAssertion base %base-spi
 supportsPipelineLibraries base %spi-no-pipeline-libraries
@@ -949,7 +943,7 @@ supportsProgrammableSamplePositions base %base-spi
 supportsPublicXR10Formats base %base-spi
 supportsPullModelInterpolation implemented
 supportsQuadGroup implemented
-supportsQuadReduction gap %spi-unverified
+supportsQuadReduction base %spi-unverified
 supportsQuadShufflesAndBroadcast implemented
 supportsQueryTextureLOD implemented
 supportsRGBA10A2Gamma base %base-spi
@@ -973,11 +967,11 @@ supportsRayTracingPerPrimitiveData base %spi-no-ray-tracing
 supportsRayTracingTraversalMetrics base %base-spi
 supportsRaytracing implemented
 supportsRaytracingFromRender implemented
-supportsReadWriteBufferArguments gap %spi-unverified
+supportsReadWriteBufferArguments base %spi-unverified
 supportsReadWriteTextureArguments implemented
 supportsReadWriteTextureArgumentsTier2 base %base-spi
-supportsReadWriteTextureCubeArguments gap %spi-unverified
-supportsRelaxedTextureViewRequirements gap %spi-unverified
+supportsReadWriteTextureCubeArguments base %spi-unverified
+supportsRelaxedTextureViewRequirements base %spi-unverified
 supportsRenderDynamicLibraries implemented
 supportsRenderMemoryBarrier base %base-spi
 supportsRenderPassWithoutRenderTarget implemented
@@ -1021,7 +1015,7 @@ supportsTexture2DMultisampleArray implemented
 supportsTextureAccessPatterns base %base-spi
 supportsTextureCubeArray implemented
 supportsTextureMultifetch base %base-spi
-supportsTextureOutOfBoundsReads gap %spi-unverified
+supportsTextureOutOfBoundsReads base %spi-unverified
 supportsTextureSampleCount: implemented
 supportsTextureSwizzle implemented
 supportsTextureViewMinLOD base %base-spi
@@ -1033,7 +1027,7 @@ supportsVertexAmplification base %base-spi
 supportsVertexAmplificationCount: implemented
 supportsViewportAndScissorArray implemented
 supportsVirtualSubstreams base %base-spi
-supportsWritableArrayOfTextures gap %spi-unverified
+supportsWritableArrayOfTextures base %spi-unverified
 supportsYCBCRFormats base %base-spi
 supportsYCBCRFormats12 base %base-spi
 supportsYCBCRFormatsPQ base %base-spi
@@ -1055,21 +1049,23 @@ vendorName implemented class 2 (the Macs diverge): the host GPU's vendor, from t
 writeMeshShaderEmulatorDataStructureHeader:meshShaderPSO:scalingFactor: base %base-spi
 
 [RgfxParallelRenderCommandEncoder]
-barrierAfterQueueStages:beforeStages: implemented
-device implemented
 endEncoding implemented
-insertDebugSignpost: metal %debug
-label implemented
-popDebugGroup metal %debug
-pushDebugGroup: metal %debug
 renderCommandEncoder implemented
 setColorStoreAction:atIndex: implemented
-setColorStoreActionOptions:atIndex: implemented
+setColorStoreActionOptions:atIndex: gap the one option, the pass's custom sample positions kept with what it stores, which the host's stores never keep: nothing is sent
 setDepthStoreAction: implemented
-setDepthStoreActionOptions: implemented
-setLabel: implemented
+setDepthStoreActionOptions: gap the one option, the pass's custom sample positions kept with what it stores, which the host's stores never keep: nothing is sent
 setStencilStoreAction: implemented
-setStencilStoreActionOptions: implemented
+setStencilStoreActionOptions: gap the one option, the pass's custom sample positions kept with what it stores, which the host's stores never keep: nothing is sent
+
+[RgfxPipelineState]
+allocatedSize unsupported a pipeline's allocated size (not in the host's reflection)
+gpuResourceID implemented
+imageblockMemoryLengthForDimensions: unsupported imageblock memory queries (not in the host's reflection)
+maxTotalThreadsPerThreadgroup implemented
+reflection metal %pipeline-reflection
+shaderValidation metal %no-validation
+supportIndirectCommandBuffers implemented
 
 [RgfxRasterizationRateMap]
 copyParameterDataToBuffer:offset: implemented
@@ -1082,8 +1078,6 @@ physicalSizeForLayer: implemented
 screenSize implemented
 
 [RgfxRenderCommandEncoder]
-barrierAfterQueueStages:beforeStages: implemented
-device implemented
 dispatchThreadsPerTile: implemented
 drawIndexedPatches:patchIndexBuffer:patchIndexBufferOffset:controlPointIndexBuffer:controlPointIndexBufferOffset:indirectBuffer:indirectBufferOffset: implemented
 drawIndexedPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:controlPointIndexBuffer:controlPointIndexBufferOffset:instanceCount:baseInstance: implemented
@@ -1103,23 +1097,19 @@ drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance: implemented
 endEncoding implemented
 executeCommandsInBuffer:indirectBuffer:indirectBufferOffset: implemented
 executeCommandsInBuffer:withRange: implemented
-insertDebugSignpost: metal %debug
-label implemented
 memoryBarrierWithResources:count:afterStages:beforeStages: implemented
 memoryBarrierWithScope:afterStages:beforeStages: implemented
-popDebugGroup metal %debug
-pushDebugGroup: metal %debug
 sampleCountersInBuffer:atSampleIndex:withBarrier: unsupported counter sampling
 setBlendColorRed:green:blue:alpha: implemented
 setColorAttachmentMap: partial color attachment mapping (no op on the wire)
 setColorStoreAction:atIndex: implemented
-setColorStoreActionOptions:atIndex: implemented
+setColorStoreActionOptions:atIndex: gap the one option, the pass's custom sample positions kept with what it stores, which the host's stores never keep: nothing is sent
 setCullMode: implemented
 setDepthBias:slopeScale:clamp: implemented
 setDepthClipMode: implemented
 setDepthStencilState: implemented
 setDepthStoreAction: implemented
-setDepthStoreActionOptions: implemented
+setDepthStoreActionOptions: gap the one option, the pass's custom sample positions kept with what it stores, which the host's stores never keep: nothing is sent
 setDepthTestMinBound:maxBound: partial depth bounds testing (no op on the wire)
 setFragmentAccelerationStructure:atBufferIndex: partial ray tracing
 setFragmentBuffer:offset:atIndex: implemented
@@ -1137,7 +1127,6 @@ setFragmentTextures:withRange: implemented
 setFragmentVisibleFunctionTable:atBufferIndex: partial function pointers
 setFragmentVisibleFunctionTables:withBufferRange: partial function pointers
 setFrontFacingWinding: implemented
-setLabel: implemented
 setMeshBuffer:offset:atIndex: partial mesh shading (the host makes no mesh pipeline)
 setMeshBufferOffset:atIndex: partial mesh shading (the host makes no mesh pipeline)
 setMeshBuffers:offsets:withRange: partial mesh shading (the host makes no mesh pipeline)
@@ -1165,7 +1154,7 @@ setScissorRects:count: implemented
 setStencilFrontReferenceValue:backReferenceValue: implemented
 setStencilReferenceValue: implemented
 setStencilStoreAction: implemented
-setStencilStoreActionOptions: implemented
+setStencilStoreActionOptions: gap the one option, the pass's custom sample positions kept with what it stores, which the host's stores never keep: nothing is sent
 setTessellationFactorBuffer:offset:instanceStride: implemented
 setTessellationFactorScale: implemented
 setThreadgroupMemoryLength:offset:atIndex: implemented
@@ -1223,17 +1212,13 @@ useResources:count:usage:stages: implemented
 waitForFence:beforeStages: implemented
 
 [RgfxRenderPipelineState]
-allocatedSize unsupported a pipeline's allocated size (not in the host's reflection)
 functionHandleWithBinaryFunction:stage: unsupported function pointers
 functionHandleWithFunction:stage: unsupported function pointers
 functionHandleWithName:stage: unsupported function pointers
-gpuResourceID implemented
-imageblockMemoryLengthForDimensions: unsupported imageblock memory queries (not in the host's reflection)
 imageblockSampleLength implemented
 maxTotalThreadgroupsPerMeshGrid implemented
 maxTotalThreadsPerMeshThreadgroup implemented
 maxTotalThreadsPerObjectThreadgroup implemented
-maxTotalThreadsPerThreadgroup implemented
 meshThreadExecutionWidth implemented
 newIntersectionFunctionTableWithDescriptor:stage: unsupported ray tracing
 newRenderPipelineDescriptorForSpecialization unsupported Metal 4 pipeline specialization
@@ -1241,12 +1226,9 @@ newRenderPipelineStateWithAdditionalBinaryFunctions:error: unsupported binary fu
 newRenderPipelineStateWithBinaryFunctions:error: unsupported binary functions
 newVisibleFunctionTableWithDescriptor:stage: unsupported function pointers
 objectThreadExecutionWidth implemented
-reflection metal %pipeline-reflection
 requiredThreadsPerMeshThreadgroup implemented
 requiredThreadsPerObjectThreadgroup implemented
 requiredThreadsPerTileThreadgroup metal the device makes no tile pipelines (their creators are RGFX_UNSUPPORTED); Metal answers 0, 0, 0 for a render pipeline with no tile function (measured: M3 Max)
-shaderValidation metal %no-validation
-supportIndirectCommandBuffers implemented
 threadgroupSizeMatchesTileSize implemented
 
 [RgfxResidencySet]
@@ -1377,12 +1359,10 @@ storeTileRenderPipelineDescriptor: unsupported Metal's archive pipeline collecti
 [RgfxBlitCommandEncoder]
 copyFromTensor:sourceSlice:toTensor:destinationSlice: unsupported tensors
 copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:options: absent %spi-differ (the Intel 630 answers it)
-endEncodingAndRetrieveProgramAddressTable implemented
 fillBuffer:range:pattern4: metal raises an unrecognized selector, as Metal's IOAccel blit encoder does: it sends itself doesNotRecognizeSelector: (unmeasured: MTLIOAccelBlitCommandEncoder, macOS 27.0.1)
 fillTexture:level:slice:region:bytes:length: metal raises an unrecognized selector, as Metal's IOAccel blit encoder does: it sends itself doesNotRecognizeSelector: (unmeasured: MTLIOAccelBlitCommandEncoder, macOS 27.0.1)
 fillTexture:level:slice:region:color: metal fills from the color in the texture's own format, as Metal's IOAccel blit encoder does (unmeasured: MTLIOAccelBlitCommandEncoder, macOS 27.0.1), which raises, as the fill from bytes does
 fillTexture:level:slice:region:color:pixelFormat: metal fills from the color packed as bytes, as Metal's IOAccel blit encoder does (unmeasured: MTLIOAccelBlitCommandEncoder, macOS 27.0.1), which raises, as the fill from bytes does
-insertSplit metal raises an unrecognized selector, as Metal's base encoder does: it sends itself doesNotRecognizeSelector: (unmeasured, %enc-base)
 invalidateCompressedTexture: metal raises an unrecognized selector, as Metal's base encoder does: it sends itself doesNotRecognizeSelector: (unmeasured, %enc-base)
 invalidateCompressedTexture:slice:level: metal raises an unrecognized selector, as Metal's base encoder does: it sends itself doesNotRecognizeSelector: (unmeasured, %enc-base)
 optimizeContentsForTexture:readAccessPattern:readAccessor: metal raises an unrecognized selector, as Metal's base encoder does: it sends itself doesNotRecognizeSelector: (unmeasured, %enc-base)
@@ -1514,6 +1494,9 @@ setStatOptions: implemented
 setSubmissionQueue: implemented
 skipRender implemented
 subdivideCounterList: implemented
+[RgfxCommandEncoder]
+endEncodingAndRetrieveProgramAddressTable implemented
+insertSplit metal raises an unrecognized selector, as Metal's base encoders do: they send themselves doesNotRecognizeSelector: (unmeasured, %enc-base)
 [RgfxComputeCommandEncoder]
 beginVirtualSubstream absent %spi-neither
 dispatchThreadsWithIndirectBuffer:indirectBufferOffset: absent %spi-neither
@@ -1525,10 +1508,8 @@ encodeStartDoWhile unsupported GPU-side loops (the host's runtime has no command
 encodeStartElse unsupported GPU-side conditionals (the host's runtime has no command predication)
 encodeStartIf:offset:comparison:referenceValue: unsupported GPU-side conditionals (the host's runtime has no command predication)
 encodeStartWhile:offset:comparison:referenceValue: unsupported GPU-side loops (the host's runtime has no command predication)
-endEncodingAndRetrieveProgramAddressTable implemented
 endVirtualSubstream absent %spi-neither
 insertCompressedTextureReinterpretationFlush absent %spi-neither
-insertSplit metal raises an unrecognized selector, as Metal's base encoder does: it sends itself doesNotRecognizeSelector: (unmeasured, %enc-base)
 insertUncompressedToCompressedFlush absent %spi-neither
 newKernelDebugInfo unsupported a shader's debug info
 nextVirtualSubstream absent %spi-neither
@@ -1549,14 +1530,7 @@ functionReflectionWithFunctionDescriptor: metal raises an unrecognized selector,
 getComputeKernelTelemetryID metal the low 32 bits of uniqueIdentifier, as Metal's base pipeline and the AMD 5300M's answer (unmeasured, %pipe-base; %spi-answers; the Intel 630's answers 0)
 globalConstantsBase metal 0, as Metal's base pipeline answers for every pipeline (unmeasured, %pipe-base; %spi-answers)
 globalConstantsSize metal 0, as Metal's base pipeline answers for every pipeline (unmeasured, %pipe-base; %spi-answers)
-gpuAddress metal 0 for every pipeline, one that supports indirect command buffers too, as Metal's answer (measured: M3 Max, macOS 27)
-gpuHandle metal resourceIndex, as Metal's base pipeline answers (unmeasured, %pipe-base; %spi-answers)
-newComputePipelineStateWithAdditionalBinaryFunctions:resourceIndices:error: unsupported  binary functions
-pipelineBinaries metal an empty dictionary, as Metal's base pipeline answers for every pipeline (unmeasured, %pipe-base; %spi-answers)
-resourceIndex metal gpuResourceID's value: Metal's base pipeline answers gpuResourceID with gpuHandle, and gpuHandle with resourceIndex (unmeasured, %pipe-base)
-shaderValidationState metal MTLShaderValidationDisabled, as Metal's base pipeline answers for every pipeline (unmeasured, %pipe-base; %spi-answers) and shaderValidation answers (%no-validation)
-textureWriteRoundingMode implemented
-uniqueIdentifier implemented
+newComputePipelineStateWithAdditionalBinaryFunctions:resourceIndices:error: implemented
 [RgfxDepthStencilState]
 readsDepth metal YES for every descriptor, as the AMD 5300M's and the Intel 630's states answer (measured: macOS 26.7.1)
 readsStencil metal YES for every descriptor, as the AMD 5300M's and the Intel 630's states answer (measured: macOS 26.7.1)
@@ -1663,10 +1637,10 @@ newAccelerationStructureWithSize:resourceIndex: unsupported  ray tracing
 replaceBackingWithRanges:readOnly: metal raises an unrecognized selector, as Metal's base heap does: it sends itself doesNotRecognizeSelector: (unmeasured: _MTLHeap, macOS 27.0.1)
 unfilteredResourceOptions implemented
 [RgfxIOSurfaceTexture]
-canGenerateMipmapLevels absent %spi-neither
+@x86_64 canGenerateMipmapLevels absent %spi-neither
 compressionMetadata absent %spi-neither (asked, tools/oracle/oracle_spi_members.m ask)
 generateMipmapLevel:slice: absent %spi-neither
-gpuAddress implemented
+gpuAddress gap 0: the host picks where a surface's bytes lie on the GPU, in place or in a copy, and tells the guest no address of them; the M3 Max answers one, the same for every texture over the surface (measured: macOS 27)
 newCompressedTextureViewWithPixelFormat:textureType:level:slice: absent %spi-neither
 sparseSurfaceDefaultValue absent %spi-neither
 writeAccessPattern absent %spi-neither
@@ -1675,7 +1649,7 @@ allocationID implemented
 doesAliasAllResources:count: implemented
 doesAliasAnyResources:count: implemented
 doesAliasResource: implemented
-getHeader:headerSize: unsupported an indirect command buffer's driver header
+getHeader:headerSize: partial where the release's IOGPU gives the header's layout, as macOS 27.0.1's does (measured); none elsewhere
 gpuAddress gap 0: the buffer's commands live on the host, so the guest sees no GPU address of them; both x86 Macs answer their buffer's (%spi-answers)
 gpuHandle implemented
 isComplete implemented %in-flight (the M3 Max answers the same, macOS 27)
@@ -1755,11 +1729,17 @@ setOverrideTriple: implemented
 setShaderValidationEnabled: implemented
 shaderValidationEnabled implemented
 [RgfxParallelRenderCommandEncoder]
-endEncodingAndRetrieveProgramAddressTable implemented
-insertSplit metal raises an unrecognized selector, as Metal's base parallel encoder does: it sends itself doesNotRecognizeSelector: (unmeasured, %enc-base)
 sampledRenderCommandEncoderWithProgramInfoBuffer:capacity: metal nil, as the buffer's sampledRenderCommandEncoderWithDescriptor:programInfoBuffer:capacity: answers: Metal's base parallel encoder makes its sampled sub-encoder with that (unmeasured, %enc-base); the device samples no counters
 separateCommits metal NO, as Metal's IOAccel parallel encoder answers (unmeasured: MTLIOAccelParallelRenderCommandEncoder, macOS 27.0.1)
 setSeparateCommits: metal does nothing, as Metal's IOAccel parallel encoder does (unmeasured: MTLIOAccelParallelRenderCommandEncoder, macOS 27.0.1)
+[RgfxPipelineState]
+gpuAddress metal 0 for every pipeline, one that supports indirect command buffers too, as Metal's answer (measured: M3 Max, macOS 27)
+gpuHandle metal resourceIndex, as Metal's base pipeline answers (unmeasured, %pipe-base; %spi-answers)
+pipelineBinaries metal an empty dictionary, as Metal's base pipeline answers for every pipeline (unmeasured, %pipe-base; %spi-answers)
+resourceIndex metal gpuResourceID's value: Metal's base pipeline answers gpuResourceID with gpuHandle, and gpuHandle with resourceIndex (unmeasured, %pipe-base); both x86 Macs' fresh pipeline answers its uniqueIdentifier (%spi-answers)
+shaderValidationState metal MTLShaderValidationDisabled, as Metal's base pipeline answers for every pipeline (unmeasured, %pipe-base; %spi-answers) and shaderValidation answers (%no-validation)
+textureWriteRoundingMode implemented
+uniqueIdentifier implemented
 [RgfxRasterizationRateMap]
 formattedDescription: implemented
 minFactor implemented
@@ -1773,8 +1753,6 @@ dispatchThreadsPerTile:inRegion:withRenderTargetArrayIndex: absent %spi-neither
 dispatchThreadsPerTile:inRegion:withRenderTargetArrayIndex:withCondition: absent %spi-neither
 dispatchThreadsPerTile:withCondition: absent %spi-neither
 enableNullBufferBinds: absent %spi-neither
-endEncodingAndRetrieveProgramAddressTable implemented
-insertSplit metal raises an unrecognized selector, as Metal's base encoder does: it sends itself doesNotRecognizeSelector: (unmeasured, %enc-base)
 isMemorylessRender metal NO, as Metal's IOAccel render encoder, MTLIOAccelRenderCommandEncoder, answers (unmeasured: macOS 27.0.1's Metal on the M3 Max)
 resetTileCondition absent %spi-neither
 setAlphaTestReferenceValue: absent %spi-neither
@@ -1839,8 +1817,6 @@ fragmentGlobalConstantsSize metal 0, as Metal's base pipeline answers for every 
 functionReflectionWithFunctionDescriptor:stage: metal raises an unrecognized selector, as Metal's base pipeline does: it sends itself doesNotRecognizeSelector: (unmeasured, %pipe-base)
 getFragmentShaderTelemetryID metal the low 32 bits of uniqueIdentifier, as Metal's base pipeline and the AMD 5300M's answer (unmeasured, %pipe-base; %spi-answers; the Intel 630's answers 0)
 getVertexShaderTelemetryID metal the low 32 bits of uniqueIdentifier, as Metal's base pipeline and the AMD 5300M's answer (unmeasured, %pipe-base; %spi-answers; the Intel 630's answers 0)
-gpuAddress metal 0 for every pipeline, one that supports indirect command buffers too, as Metal's answer (measured: M3 Max, macOS 27)
-gpuHandle metal resourceIndex, as Metal's base pipeline answers (unmeasured, %pipe-base; %spi-answers)
 meshDebugInstrumentationData metal nil, as Metal's base pipeline answers for one made without debug instrumentation (unmeasured, %pipe-base; %spi-answers): the device instruments no shader
 meshFunctionHandleWithFunction: unsupported function pointers
 meshGlobalConstantsBase metal 0, as Metal's base pipeline answers for every pipeline (unmeasured, %pipe-base; %spi-answers)
@@ -1863,9 +1839,7 @@ objectDebugInstrumentationData metal nil, as Metal's base pipeline answers for o
 objectFunctionHandleWithFunction: unsupported function pointers
 objectGlobalConstantsBase metal 0, as Metal's base pipeline answers for every pipeline (unmeasured, %pipe-base; %spi-answers)
 objectGlobalConstantsSize metal 0, as Metal's base pipeline answers for every pipeline (unmeasured, %pipe-base; %spi-answers)
-pipelineBinaries metal an empty dictionary, as Metal's base pipeline answers for every pipeline (unmeasured, %pipe-base; %spi-answers)
 reflectionForFunctionDescriptor: metal raises an unrecognized selector, as Metal's base pipeline does: it sends itself doesNotRecognizeSelector: (unmeasured, %pipe-base)
-resourceIndex metal gpuResourceID's value: Metal's base pipeline answers gpuResourceID with gpuHandle, and gpuHandle with resourceIndex (unmeasured, %pipe-base); both x86 Macs' fresh pipeline answers its uniqueIdentifier (%spi-answers)
 setEmulationMeshMaxPrimitiveCount: unsupported Metal's mesh shader emulation (the host draws mesh pipelines)
 setEmulationMeshMaxVertexCount: unsupported Metal's mesh shader emulation (the host draws mesh pipelines)
 setEmulationMeshShaderIntermediateBufferSlot: unsupported Metal's mesh shader emulation (the host draws mesh pipelines)
@@ -1877,13 +1851,10 @@ setEmulationPayloadMemoryLength: unsupported Metal's mesh shader emulation (the 
 setEmulationPrimitiveTopology: unsupported Metal's mesh shader emulation (the host draws mesh pipelines)
 setEmulationVertexShaderIntermediateBufferSlot: unsupported Metal's mesh shader emulation (the host draws mesh pipelines)
 setUsesMeshShaderEmulation: metal does nothing: Metal's base pipeline stores a flag its usesMeshShaderEmulation does not read, answering from its emulation properties instead (unmeasured, %pipe-base)
-shaderValidationState metal MTLShaderValidationDisabled, as Metal's base pipeline answers for every pipeline (unmeasured, %pipe-base; %spi-answers) and shaderValidation answers (%no-validation)
-textureWriteRoundingMode implemented
 tileDebugInstrumentationData metal nil, as Metal's base pipeline answers for one made without debug instrumentation (unmeasured, %pipe-base; %spi-answers): the device instruments no shader
 tileFunctionHandleWithFunction: unsupported function pointers
 tileGlobalConstantsBase metal 0, as Metal's base pipeline answers for every pipeline (unmeasured, %pipe-base; %spi-answers)
 tileGlobalConstantsSize metal 0, as Metal's base pipeline answers for every pipeline (unmeasured, %pipe-base; %spi-answers)
-uniqueIdentifier implemented
 usesMeshShaderEmulation metal NO, as both x86 Macs' fresh pipeline answers (%spi-answers): the device carries mesh draws to the host, so no pipeline of it emulates mesh shaders
 vertexDebugInstrumentationData metal nil, as Metal's base pipeline answers for one made without debug instrumentation (unmeasured, %pipe-base; %spi-answers): the device instruments no shader
 vertexFunctionHandleWithFunction: unsupported function pointers
@@ -1913,7 +1884,8 @@ setEnableBarrier: absent %spi-neither (asked, tools/oracle/oracle_spi_members.m 
 supportsRollback metal NO, as Metal's base shared event answers (unmeasured: _MTLSharedEvent, macOS 27.0.1; %spi-answers)
 [RgfxTexture]
 allocationID implemented
-canGenerateMipmapLevels absent %spi-neither
+@arm64 canGenerateMipmapLevels metal NO even for mipmapped RGBA8 render targets, as on the M4 Pro (measured, macOS 27.2.1), including after an explicit generateMipmapsForTexture:
+@x86_64 canGenerateMipmapLevels absent %spi-neither
 colorSpaceConversionMatrix metal 0, as Metal's base resource answers (unmeasured: _MTLResource, macOS 27.0.1) and both x86 Macs' textures answer (%spi-answers): the device converts no colour space
 compressionFeedback metal 0, as Metal's IOAccel texture answers (unmeasured: MTLIOAccelTexture, macOS 27.0.1) and both x86 Macs' textures answer (%spi-answers): the device compresses no texture
 compressionFootprint metal 0, as Metal's base resource answers (unmeasured: _MTLResource, macOS 27.0.1) and both x86 Macs' textures answer (%spi-answers): the device compresses no texture
@@ -1922,6 +1894,7 @@ didModifyData implemented
 doesAliasAllResources:count: implemented
 doesAliasAnyResources:count: implemented
 doesAliasResource: implemented
+formattedDescription: implemented
 generateMipmapLevel:slice: absent %spi-neither
 gpuAddress implemented
 gpuHandle implemented

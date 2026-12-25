@@ -1,9 +1,12 @@
-use super::{CANCEL_REFUSED, INQUIRY_REFUSED, NAMES_MOST, guest_may};
-use crate::arbiter::{Arbiter, End};
+use super::{CANCEL_REFUSED, INQUIRY_REFUSED, NAMES_MOST, PAIRING_MS, guest_may};
+use crate::arbiter::{Arbiter, End, Stack};
 use crate::claims::GUEST_INQUIRY;
 use crate::hci;
-use crate::rig::Rig;
+use crate::rig::{
+    Rig, answer_r, command, complete, connection_complete, create_connection, drain, event, status,
+};
 use crate::virt::Caps;
+use crate::virt::bredr::Classic;
 
 /// Inquiry, Inquiry Cancel, Periodic Inquiry Mode and Exit Periodic Inquiry Mode.
 const INQUIRY: u16 = 0x0401;
@@ -37,58 +40,6 @@ fn raw() -> Arbiter {
     rig.settle();
     assert!(rig.a.ready());
     rig.a
-}
-
-/// The H4 bytes of a command.
-fn command(opcode: u16, params: &[u8]) -> Vec<u8> {
-    hci::Command {
-        opcode,
-        params: params.to_vec(),
-    }
-    .h4()
-}
-
-/// The H4 bytes of an event.
-fn event(code: u8, params: &[u8]) -> Vec<u8> {
-    hci::Event {
-        code,
-        params: params.to_vec(),
-    }
-    .h4()
-}
-
-/// The H4 bytes of a Command Status for `opcode` with `status`, allowing one command.
-fn status(opcode: u16, status: u8) -> Vec<u8> {
-    hci::command_status(opcode, status)
-}
-
-/// The H4 bytes of a Command Complete for `opcode` with `returns`.
-fn complete(opcode: u16, returns: &[u8]) -> Vec<u8> {
-    hci::command_complete(opcode, returns)
-}
-
-/// Every packet waiting for `end`.
-fn drain(a: &mut Arbiter, end: End) -> Vec<Vec<u8>> {
-    std::iter::from_fn(|| a.next_packet(end)).collect()
-}
-
-/// R, scripted: answers each command waiting for it with success, by Command Status where a
-/// controller answers it so, and gives back the commands in order.
-fn answer_r(a: &mut Arbiter) -> Vec<Vec<u8>> {
-    let mut sent = Vec::new();
-    while let Some(p) = a.next_packet(End::Real) {
-        assert_eq!(p[0], hci::COMMAND, "a command: {p:02x?}");
-        let [lo, hi] = [p[1], p[2]];
-        let op = u16::from_le_bytes([lo, hi]);
-        let answer = if hci::answered_by_status(op) {
-            event(hci::COMMAND_STATUS, &[0, 1, lo, hi])
-        } else {
-            event(hci::COMMAND_COMPLETE, &[1, lo, hi, 0])
-        };
-        a.input(End::Real, &answer);
-        sent.push(p);
-    }
-    sent
 }
 
 /// Inquiry's parameters: `lap`, `length` units, at most `most` responses (0: no limit).
@@ -152,23 +103,6 @@ fn name_request(peer: [u8; 6]) -> Vec<u8> {
     p
 }
 
-/// Create Connection's parameters toward `peer`.
-fn create_connection(peer: [u8; 6]) -> Vec<u8> {
-    let mut p = peer.to_vec();
-    p.extend_from_slice(&[0x18, 0xcc, 0x01, 0x00, 0x00, 0x00, 0x01]);
-    p
-}
-
-/// The H4 bytes of R's Connection Complete with `status` for an ACL link to `peer` on
-/// `handle`.
-fn connection_complete(status: u8, handle: u16, peer: [u8; 6]) -> Vec<u8> {
-    let mut p = vec![status];
-    p.extend_from_slice(&handle.to_le_bytes());
-    p.extend_from_slice(&peer);
-    p.extend_from_slice(&[0x01, 0x00]);
-    event(hci::CONNECTION_COMPLETE, &p)
-}
-
 /// [`raw`] where the host's inquiry of `length` units went to R as it was and R took it.
 fn host_inquiring(length: u8) -> Arbiter {
     let mut a = raw();
@@ -220,6 +154,57 @@ fn one_inquiry_on_r_serves_both_stacks() {
     );
     assert!(drain(&mut a, End::Guest).is_empty());
     assert!(a.next_packet(End::Real).is_none());
+}
+
+/// A stack that searches while the other's search runs hears of the devices R told of before, as R
+/// tells of each once a search: the headset, already found by the host, is in the guest's list at
+/// once, and neither stack hears of it twice.
+#[test]
+fn a_stack_that_joins_an_inquiry_hears_what_r_told_before() {
+    let mut rig = Rig::new(Caps::default());
+    let mut headset = Classic::sink(PEER);
+    headset.pairing_mode();
+    rig.r.air.classic = vec![headset];
+    rig.settle();
+    let found = |rig: &mut Rig, stack| -> Vec<[u8; 6]> {
+        let results = rig.events(stack).into_iter();
+        let results = results.filter(|e| matches!(e.code, 0x02 | 0x22 | 0x2f));
+        results.map(|e| hci::peer_at(&e.params, 1)).collect()
+    };
+    assert_eq!(rig.host(INQUIRY, &inquiry(GIAC, 8, 0)), [0]);
+    rig.tick();
+    assert_eq!(found(&mut rig, Stack::Host), [PEER]);
+    assert_eq!(rig.send(Stack::Guest, INQUIRY, &inquiry(GIAC, 8, 0)), [0]);
+    assert_eq!(found(&mut rig, Stack::Guest), [PEER]);
+    rig.tick();
+    assert!(found(&mut rig, Stack::Guest).is_empty());
+    assert!(found(&mut rig, Stack::Host).is_empty());
+}
+
+/// What a stack hears as it joins counts to its Num_Responses, and ends its inquiry there; the
+/// other's goes on. An inquiry R runs anew tells of everything itself.
+#[test]
+fn what_a_stack_hears_as_it_joins_counts_as_its_responses() {
+    let mut a = host_inquiring(4);
+    a.input(End::Real, &extended(PEER, PHONE));
+    a.input(End::Real, &extended(PEER, LIMITED_PHONE));
+    a.input(End::Real, &extended(PEER_2, PHONE));
+    assert_eq!(drain(&mut a, End::Host).len(), 3);
+    a.input(End::Guest, &command(INQUIRY, &inquiry(GIAC, 4, 1)));
+    let heard = [
+        status(INQUIRY, 0),
+        standard(PEER, LIMITED_PHONE),
+        inquiry_complete(0),
+    ];
+    assert_eq!(drain(&mut a, End::Guest), heard);
+    assert!(drain(&mut a, End::Host).is_empty());
+    a.input(End::Real, &inquiry_complete(0));
+    assert_eq!(drain(&mut a, End::Host), [inquiry_complete(0)]);
+    let asked = command(INQUIRY, &inquiry(GIAC, 4, 0));
+    a.input(End::Host, &asked);
+    assert_eq!(answer_r(&mut a), [asked]);
+    a.input(End::Guest, &command(INQUIRY, &inquiry(GIAC, 4, 0)));
+    assert_eq!(drain(&mut a, End::Guest), [status(INQUIRY, 0)]);
 }
 
 /// The guest hears each result in the form its inquiry mode takes: standard where it wrote
@@ -394,9 +379,10 @@ fn a_create_pauses_rs_inquiry_and_it_runs_again_after() {
         a.next_packet(End::Real).is_none(),
         "paused while the create runs"
     );
-    let link = connection_complete(0, 0x0041, PEER);
-    a.input(End::Real, &link);
-    assert_eq!(drain(&mut a, End::Guest), vec![link]);
+    // Page Timeout.
+    let failed = connection_complete(0x04, 0, PEER);
+    a.input(End::Real, &failed);
+    assert_eq!(drain(&mut a, End::Guest), vec![failed]);
     assert_eq!(
         answer_r(&mut a),
         vec![command(INQUIRY, &inquiry(GIAC, 7, 0))]
@@ -404,6 +390,100 @@ fn a_create_pauses_rs_inquiry_and_it_runs_again_after() {
     a.at(t0 + 8 * UNIT);
     assert_eq!(drain(&mut a, End::Host), vec![inquiry_complete(0)]);
     assert_eq!(a.count(INQUIRY_REFUSED), 0);
+}
+
+/// The host's search waits from the guest's create until its pairing ended, one the host starts
+/// meanwhile too: the adapter does not search while a guest pairs a headset, and searches again
+/// after, the host told nothing of it.
+#[test]
+fn a_search_waits_until_the_guests_pairing_ended() {
+    let mut rig = Rig::new(Caps::default());
+    let mut headset = Classic::sink(PEER);
+    headset.pairing_mode();
+    rig.r.air.classic = vec![headset];
+    rig.settle();
+    assert_eq!(rig.send(Stack::Guest, 0x0c56, &[1]), [0]);
+    let create = create_connection(PEER);
+    assert_eq!(rig.send(Stack::Guest, 0x0405, &create), [0]);
+    assert_eq!(rig.host(INQUIRY, &inquiry(GIAC, 8, 0)), [0]);
+    assert!(!rig.r.inquires(), "the create runs");
+    let heard = |rig: &mut Rig| -> Vec<u8> {
+        rig.tick();
+        rig.events(Stack::Guest).iter().map(|e| e.code).collect()
+    };
+    assert_eq!(heard(&mut rig), [hci::CONNECTION_COMPLETE]);
+    let [lo, hi] = rig.r.classic_link(PEER).unwrap().to_le_bytes();
+    let peer_and = |more: &[u8]| [&PEER[..], more].concat();
+    let steps = [
+        (0x0411, vec![lo, hi], hci::LINK_KEY_REQUEST),
+        (0x040c, peer_and(&[]), hci::IO_CAPABILITY_REQUEST),
+        (0x042b, peer_and(&[1, 0, 3]), hci::USER_CONFIRMATION_REQUEST),
+        (0x042c, peer_and(&[]), hci::AUTHENTICATION_COMPLETE),
+    ];
+    for (opcode, params, brings) in steps {
+        assert!(!rig.r.inquires(), "before {opcode:#06x}");
+        assert_eq!(rig.send(Stack::Guest, opcode, &params)[0], 0);
+        assert_eq!(heard(&mut rig).last(), Some(&brings), "{opcode:#06x}");
+    }
+    assert!(rig.r.inquires(), "the pairing ended");
+    assert!(rig.events(Stack::Host).is_empty());
+    rig.tick();
+    let found = rig.events(Stack::Host);
+    assert_eq!(hci::peer_at(&found[0].params, 1), PEER);
+}
+
+/// While the guest's new link is not authenticated, no inquiry runs on R, so its next create has
+/// none to cancel; once it is and one runs, the next create cancels it first.
+#[test]
+fn a_create_cancels_an_inquiry_where_one_runs() {
+    let mut a = raw();
+    let toward = |peer| command(0x0405, &create_connection(peer));
+    let searches = command(INQUIRY, &inquiry(GIAC, 8, 0));
+    a.input(End::Guest, &toward(PEER));
+    answer_r(&mut a);
+    a.input(End::Real, &connection_complete(0, 0x0041, PEER));
+    a.input(End::Guest, &searches);
+    assert!(a.next_packet(End::Real).is_none(), "the guest may pair");
+    a.input(End::Guest, &toward(PEER_2));
+    assert_eq!(answer_r(&mut a), [toward(PEER_2)]);
+    // Page Timeout; the first link still holds the inquiry back.
+    a.input(End::Real, &connection_complete(0x04, 0, PEER_2));
+    assert!(a.next_packet(End::Real).is_none());
+    let paired = event(hci::AUTHENTICATION_COMPLETE, &[0, 0x41, 0]);
+    a.input(End::Real, &paired);
+    assert_eq!(answer_r(&mut a), [searches]);
+    a.input(End::Guest, &toward(PEER_2));
+    let cancel = command(INQUIRY_CANCEL, &[]);
+    assert_eq!(answer_r(&mut a), [cancel, toward(PEER_2)]);
+}
+
+/// The guest's link holds the host's search back no longer than its pairing may take: it goes on
+/// where the link ends, and at the latest once the time for a pairing is over.
+#[test]
+fn a_pairing_that_never_ends_holds_no_search_for_good() {
+    for ends in [true, false] {
+        let mut a = host_inquiring(48);
+        let t0 = a.now;
+        let create = command(0x0405, &create_connection(PEER));
+        a.input(End::Guest, &create);
+        assert_eq!(answer_r(&mut a), [command(INQUIRY_CANCEL, &[]), create]);
+        a.input(End::Real, &connection_complete(0, 0x0041, PEER));
+        a.at(t0 + PAIRING_MS - 1);
+        assert!(a.next_packet(End::Real).is_none(), "the guest may pair");
+        if ends {
+            a.input(
+                End::Real,
+                &event(hci::DISCONNECTION_COMPLETE, &[0, 0x41, 0, 0x13]),
+            );
+        } else {
+            assert_eq!(a.deadline(), Some(t0 + PAIRING_MS));
+            a.at(t0 + PAIRING_MS);
+        }
+        // 61.44 s less 30 s, in whole units.
+        let left = command(INQUIRY, &inquiry(GIAC, 25, 0));
+        assert_eq!(answer_r(&mut a), [left]);
+        assert_eq!(drain(&mut a, End::Host), Vec::<Vec<u8>>::new());
+    }
 }
 
 /// Periodic Inquiry Mode is answered here and carried as timed inquiries, one each

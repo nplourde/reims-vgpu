@@ -19,9 +19,8 @@
 //! `Surface::external_writes_done`, which records nothing for a Direct3D 11 surface: each
 //! submission whose command buffers or uploads use a plane acquires it from
 //! `VK_QUEUE_FAMILY_EXTERNAL` at its start and releases it to that family at its end, so Direct3D
-//! 11 owns the planes' memory between rt's submissions (`super::device`, "Its Direct3D 11 planes'
-//! hand-overs"). rt takes no keyed mutex, and the writer's textures have none. The writer waits
-//! for its write to be done on the GPU, and only then calls it.
+//! 11 owns the planes' memory between rt's submissions (`rt-d3d11-plane-submissions`). rt takes no
+//! keyed mutex, and the writer's textures have none. The writer waits for its write to be done on the GPU, and only then calls it.
 //!
 //! **Refusals.** Where rt makes no surface, the call answers `None`, counted
 //! ([`D3D11_SURFACE_REFUSED_CODE`]). The first of each kind of rt's error also writes a line
@@ -55,7 +54,7 @@
 //! Measured on another open, `ID3D12Device::OpenSharedHandle` of a texture's NT handle on its
 //! own device, the counter's charge stays past the device's last release, and DXGI's
 //! `QueryVideoMemoryInfo` does not count it (Intel UHD 630 and WARP, 2026-11-26, potluck job
-//! m3-max-75692; reims-vgpu-video's `vaapi::va::d3d12`).
+//! 75692; reims-vgpu-video's `vaapi::va::d3d12`).
 //!
 //! **The import's answers.** rt makes each plane's image as the driver's import query answers
 //! it (`vkGetPhysicalDeviceImageFormatProperties2` with `VkPhysicalDeviceExternalImageFormatInfo`),
@@ -153,13 +152,11 @@ fn plane_spec<'a>(
 /// Counts rt's refusal `why` of a surface of `planes` ([`D3D11_SURFACE_REFUSED_CODE`]). The
 /// first of each kind of `why` also writes its line, the rest at debug (docs/conventions.md).
 fn refused(planes: &[D3d11PlaneDesc<'_>], why: &dyn std::fmt::Display) {
-    crate::answer::count_kind(D3D11_SURFACE_REFUSED_CODE);
-    log::warn!(
-        target: TARGET,
-        kind:% = why;
+    crate::counted_warn!(
+        D3D11_SURFACE_REFUSED_CODE, target: TARGET, kind: why,
         "a surface over Direct3D 11 textures of {planes:?}: metal2vulkan-runtime makes none \
-         ({why}); its planes stay in images of their own, and the host's video lands its \
-         pictures another way ({D3D11_SURFACE_REFUSED_CODE}), counted from here"
+         ({why}); its planes stay in images of their own, and the host's video lands its pictures \
+         another way"
     );
 }
 
@@ -197,7 +194,7 @@ pub(super) fn imported_surface(
             return None;
         }
     };
-    crate::answer::count_kind(D3D11_SURFACES_CODE);
+    crate::answer::count_measure(D3D11_SURFACES_CODE);
     let made = (surface.planes().iter().zip(&textures))
         .map(|(plane, texture)| texture::surface_plane(device, sel, texture, plane.clone()))
         .collect::<Option<Vec<_>>>()?;
@@ -427,56 +424,14 @@ mod tests {
     use std::os::windows::io::BorrowedHandle;
 
     use super::*;
+    use crate::answer::counted;
     use crate::core::platform::device::GpuDevice as _;
-    use crate::core::raise::OnFault;
-
-    fn counted(code: &str) -> u64 {
-        (crate::answer::degradation_counts().into_iter())
-            .find(|(c, _)| c == code)
-            .map_or(0, |(_, n)| n)
-    }
-
-    /// Each refused surface is counted ([`D3D11_SURFACE_REFUSED_CODE`]), and the first of each
-    /// kind of rt's why is logged at WARN, the rest at debug (docs/conventions.md): two whys of
-    /// two kinds twice each make two lines.
-    #[test]
-    fn each_refused_surface_is_counted_and_logged_once_a_kind() {
-        use crate::core::logging;
-        use crate::core::sync::Mutex;
-
-        let lines = Arc::new(Mutex::new(Vec::new()));
-        let seen = Arc::clone(&lines);
-        assert!(logging::set_hook(
-            log::LevelFilter::Warn,
-            Box::new(move |_, _, message| seen.lock().push(message.to_owned())),
-        ));
-        let before = counted(D3D11_SURFACE_REFUSED_CODE);
-        for _ in 0..2 {
-            refused(&[], &"the device imports no Direct3D 11 texture");
-            refused(&[], &"the plane's usage is not one its import takes");
-        }
-        logging::clear_hook();
-        assert_eq!(counted(D3D11_SURFACE_REFUSED_CODE) - before, 4);
-        let lines = lines.lock().clone();
-        let said = (lines.iter())
-            .filter(|line| line.contains("metal2vulkan-runtime makes none ("))
-            .count();
-        assert_eq!(said, 2, "{lines:?}");
-    }
 
     /// rt's refusals of one class that differ by a value, a pixel format, are one kind: the
     /// first logged at WARN, the next at debug, both counted
     #[test]
     fn rt_s_refusals_of_one_class_are_one_kind() {
-        use crate::core::logging;
-        use crate::core::sync::Mutex;
-
-        let lines = Arc::new(Mutex::new(Vec::new()));
-        let seen = Arc::clone(&lines);
-        assert!(logging::set_hook(
-            log::LevelFilter::Warn,
-            Box::new(move |_, _, message| seen.lock().push(message.to_owned())),
-        ));
+        let lines = crate::core::testkit::logs::written(log::LevelFilter::Warn);
         let before = counted(D3D11_SURFACE_REFUSED_CODE);
         let format = |pixel_format| {
             rt::Error::Unsupported(rt::Gap::TextureFormat {
@@ -486,9 +441,8 @@ mod tests {
         };
         refused_by_rt(&[], &format(rt::PixelFormat::BGRA8Unorm));
         refused_by_rt(&[], &format(rt::PixelFormat::Depth32Float));
-        logging::clear_hook();
+        let lines = lines.end();
         assert_eq!(counted(D3D11_SURFACE_REFUSED_CODE) - before, 2);
-        let lines = lines.lock().clone();
         let said: Vec<_> = (lines.iter())
             .filter(|line| line.contains("metal2vulkan-runtime makes none ("))
             .collect();
@@ -524,8 +478,8 @@ mod tests {
         };
         let planes = [plane(20, 10, 64, 64), plane(23, 30, 32, 32)];
         let before = counted(D3D11_SURFACE_REFUSED_CODE);
-        let made = device.import_d3d11_surface(OnFault::Return, &planes);
-        assert!(matches!(made, Ok(None)));
+        let made = device.import_d3d11_surface(&planes);
+        assert!(made.is_none());
         assert_eq!(counted(D3D11_SURFACE_REFUSED_CODE), before + 1);
     }
 

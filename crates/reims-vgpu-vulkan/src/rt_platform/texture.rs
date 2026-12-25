@@ -85,7 +85,7 @@
 //! reservation.
 //!
 //! **Answers.** A texture's descriptor values are rt's descriptor of it. Its usage is Metal's
-//! answer (measured on the M3 Max, `crate::gpu::desc`'s docs): the usage set without 0x8, which
+//! answer (measured on the M3 Max): the usage set without 0x8, which
 //! Metal's texture drops (a texture of 0x8 alone is rt's of `ShaderRead`, which answers 0, and
 //! Metal asserts at a swizzled view of it, refused as Metal's refusal), `Unknown` as
 //! `ShaderRead | ShaderWrite | RenderTarget | PixelFormatView`, and a view of a swizzle other than
@@ -95,10 +95,9 @@
 //! runtime answers them.
 //!
 //! **Refusals.** A texture rt refuses is nil, counted under rt's kind
-//! ([`super::unbuilt::rt_refused_texture_create`]), a texture of a format rt makes none of under
-//! the format's own code; a value rt's descriptor has no value of is Metal's refusal
-//! (`rt-refused-metal`), where Metal aborts. A `replaceRegion:` rt refuses changes nothing, counted
-//! likewise.
+//! ([`super::unbuilt::rt_refused`]), a texture of a format rt makes none of under the format's own
+//! code; a value rt's descriptor has no value of is Metal's refusal (`rt-refused-metal`), where
+//! Metal aborts. A `replaceRegion:` rt refuses changes nothing, counted likewise.
 //!
 //! **The bytes.** `replaceRegion:`'s bytes are guest memory, which the guest writes while they are
 //! read, so no shared slice may cover them. rt reads them in place through their pointer
@@ -108,33 +107,33 @@
 //! ([`COPY_CODE`]) and by bytes ([`COPY_BYTES_CODE`]): it may lie over the very bytes it is
 //! given, where rt's write into it is a nonoverlapping copy.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
+use ash::vk;
 use metal2vulkan_runtime as rt;
 
 use crate::core::num::{ToU64 as _, ToUsize as _};
-use crate::core::platform::Handle as _;
-use crate::core::platform::Platform;
 use crate::core::platform::host_range::HostRange;
 use crate::core::platform::resource::{GpuResource, Texture};
+use crate::core::platform::texture_contents::{Contents, ContentsInfo};
 use crate::core::platform::types::{MtlRegion, NsRange, Swizzle};
 use crate::core::platform::values::{NilCause, TextureDesc};
-use crate::core::raise::RaiseResult;
+use crate::core::platform::{Encoded, Handle as _};
 use crate::core::sync::Mutex;
+use crate::recorder::recorded;
+use crate::{counted, first_time};
 
 use super::buffer::RtBuffer;
-use super::copied::Copied;
+use super::copied::{Copied, TiledOver};
 use super::descriptor::rt_texture_descriptor;
 use super::device::RtDevice;
 use super::diag::{Call, Made, Shape};
 use super::fault::Flights;
 use super::tiled::Tiled;
-use super::unbuilt::{
-    RtRefusal, Unbuilt, refuse_create, refused_as, rt_refused, rt_refused_texture_create,
-};
+use super::unbuilt::{RtRefusal, refused_as, rt_refused};
 use super::{RtObj, RtPlatform};
 
 /// The code of a `replaceRegion:` whose bytes the platform copied first (the module's docs),
@@ -162,7 +161,7 @@ pub const UNPLACED_REFUSED_CODE: &str = "rt-placed-shape-images-refused";
 const REPLACE: &str = "replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:";
 
 /// `MTLTextureUsageShaderRead | ShaderWrite | RenderTarget | PixelFormatView`: the usage a texture
-/// made of `Unknown` usage answers (measured, `crate::gpu::desc`'s docs).
+/// made of `Unknown` usage answers (this module's docs, "Answers").
 const UNKNOWN_ANSWERS: u64 = 0x17;
 
 /// The usage bit Metal's descriptor takes and its texture drops.
@@ -175,7 +174,7 @@ const USAGE_SHADER_WRITE: u64 = 0x2;
 const USAGE_SHADER_ATOMIC: u64 = 0x20;
 
 /// The usage bits a view of a swizzle other than the default keeps of its texture's:
-/// `ShaderRead`, `PixelFormatView`, 0x4000 and 0x10000 (measured, `crate::gpu::desc`'s docs).
+/// `ShaderRead`, `PixelFormatView`, 0x4000 and 0x10000 (this module's docs, "Answers").
 const SWIZZLED_VIEW_KEEPS: u64 = 0x1 | 0x10 | 0x4000 | 0x10000;
 
 /// `MTLTextureSwizzleChannels`' default: each channel from itself (red 2, green 3, blue 4,
@@ -272,15 +271,6 @@ impl std::fmt::Display for ViewDetail<'_> {
     }
 }
 
-/// `MTLPurgeableStateKeepCurrent`.
-const KEEP_CURRENT: u64 = 1;
-
-/// `MTLPurgeableStateNonVolatile`, a new texture's state.
-pub(super) const NON_VOLATILE: u64 = 2;
-
-/// `MTLPurgeableStateEmpty`, the last state.
-const EMPTY: u64 = 4;
-
 /// `id<MTLTexture>` on metal2vulkan-runtime: rt's texture and what the platform answers of it
 /// beyond rt's descriptor.
 pub struct RtTexture {
@@ -292,18 +282,17 @@ pub struct RtTexture {
     options: u64,
     /// The usage it answers (the module's docs).
     usage: u64,
-    /// The descriptor's `protectionOptions`, 0 where none was set.
-    protection_options: u64,
     /// Its index where it is one of the platform's own ([`OwnIndices`]), which its drop gives
     /// back.
     own: Option<u32>,
-    /// Its purgeable state, as Metal keeps it ([`GpuResource::set_purgeable_state`]).
-    purgeable: AtomicU64,
     /// What it is, for the boot diagnostics (`super::diag`).
     made: Arc<Made>,
     /// What a tiled texture the platform takes itself takes its bytes from, and a view's of one
     /// (`super::tiled`); unset for any other, rt's tiled form among them.
     tiled: OnceLock<Arc<Tiled>>,
+    /// Whether its next use takes the bytes of the copy it lies over, where it is a tiled texture
+    /// over one, and a view's of one (`super::copied`); unset for any other.
+    tiled_over: OnceLock<Arc<TiledOver>>,
     /// The copy of host pages it lies over, a buffer's or a heap's, and a view's of one
     /// (`super::copied`); unset for any other.
     copied: OnceLock<Arc<Copied>>,
@@ -441,6 +430,37 @@ impl Drop for RtTexture {
 }
 
 impl RtTexture {
+    /// The handle of rt's `texture` on `device`, answering `options`, their hazard tracking
+    /// resolved, and `usage`, at the platform's own index `own`, `made` what the boot diagnostics
+    /// know it as; over no memory of a buffer's or a copy's and no view: what every maker starts
+    /// from.
+    fn of(
+        device: &RtObj<RtDevice>,
+        texture: rt::Texture,
+        options: u64,
+        usage: u64,
+        own: Option<u32>,
+        made: Arc<Made>,
+    ) -> RtTexture {
+        RtTexture {
+            rt: Current::new(texture),
+            device: device.clone_ref(),
+            options: tracked(options),
+            usage,
+            own,
+            made,
+            tiled: OnceLock::new(),
+            tiled_over: OnceLock::new(),
+            copied: OnceLock::new(),
+            over: OnceLock::new(),
+            two_plane: OnceLock::new(),
+            held: OnceLock::new(),
+            named: super::fault::Named::default(),
+            viewed: None,
+            views: OnceLock::new(),
+        }
+    }
+
     /// rt's texture: a retarget's where one was made (the module's docs, "Retargets"), read by
     /// one plain atomic load.
     pub fn rt(&self) -> &rt::Texture {
@@ -466,15 +486,39 @@ impl RtTexture {
 
     /// Whether a shader can write it, bound to a slot: of shader-write or shader-atomic usage,
     /// which `Unknown` answers too (the module's docs, "Answers"). rt makes a texture of no
-    /// such usage with no storage usage, so no shader writes it (`super::copied`'s docs).
+    /// such usage with no storage usage. A YCbCr texture over both planes has no storage
+    /// element at its index even where it answers ShaderWrite. A pass may still store into
+    /// the planes, through attachments or the store kernel's own elements.
     pub(super) fn shader_writes(&self) -> bool {
         self.usage & (USAGE_SHADER_WRITE | USAGE_SHADER_ATOMIC) != 0
+            && !(self.is_two_plane()
+                && metal2vulkan::metal::format::ycbcr(self.rt().descriptor().pixel_format))
     }
 
     /// Makes it a tiled texture the platform takes itself, taking its bytes as `tiled` says
     /// (`super::tiled`): once, as the buffers' piece makes it.
     pub(super) fn set_tiled(&self, tiled: Arc<Tiled>) {
         let _ = self.tiled.set(tiled);
+    }
+
+    /// Whether its next use takes the bytes of the copy it lies over, where it is a tiled texture
+    /// over one or a view of one (`super::copied`).
+    pub(super) fn tiled_over(&self) -> Option<&Arc<TiledOver>> {
+        self.tiled_over.get()
+    }
+
+    /// Notes that it is a tiled texture over a copy, once, as it is made (`super::copied`).
+    pub(super) fn set_tiled_over(&self) {
+        let over = TiledOver::new(self.rt(), self.tiled());
+        let _ = self.tiled_over.set(over);
+    }
+
+    /// Its next use may take the bytes of the copy it lies over again, where it is a tiled texture
+    /// over one: rt was told so.
+    fn take_asked(&self) {
+        if let Some(over) = self.tiled_over() {
+            over.asked();
+        }
     }
 
     /// The buffer it lies over and which bytes of it, where it lies over one, a view's of one
@@ -575,13 +619,13 @@ impl RtObj<RtTexture> {
         };
         if swizzle.is_some_and(|s| s != DEFAULT_SWIZZLE) && self.usage == 0 {
             // Metal asserts `_usage != MTLTextureUsageUnknown` here: a texture of 0x8 alone, which
-            // rt makes as one of `ShaderRead`, answers no usage (`crate::gpu::desc`'s docs).
+            // rt makes as one of `ShaderRead`, answers no usage (this module's docs, "Answers").
             return refused_metal(sel, &"a swizzled view of a texture of no usage");
         }
         let (index, own) = self
             .device
             .index_for(sel, reaches(d.usage, format), resource_index)?;
-        let first = (levels.start, slices.start);
+        let first = levels.start;
         let format_raw = u32::try_from(pixel_format).unwrap_or(u32::MAX);
         let asked = ViewDetail {
             format: format_raw,
@@ -629,34 +673,26 @@ impl RtObj<RtTexture> {
         if let Err(error) = &made {
             super::unbuilt::refusal_detail(sel, error, Some(&asked));
         }
-        super::diag::plane_view(&self.made, format_raw, made.is_ok());
         let usage = match swizzle {
             Some(s) if s != DEFAULT_SWIZZLE => self.usage & SWIZZLED_VIEW_KEEPS,
             _ => self.usage,
         };
-        let view = self.device.made(sel, made, own, |texture| RtTexture {
-            named: super::fault::Named::default(),
-            rt: Current::new(texture),
-            viewed,
-            views: match &views {
-                Some(views) => OnceLock::from(Arc::clone(views)),
-                None => OnceLock::new(),
-            },
-            device: self.device.clone_ref(),
-            options: self.options,
-            usage,
-            protection_options: self.protection_options,
-            own,
-            purgeable: purgeable_state(),
-            made: Made::view(&self.made, format_raw, first),
-            tiled: self.tiled.clone(),
-            copied: self.copied.clone(),
-            over: self.over.clone(),
-            two_plane: self.two_plane.clone(),
-            held: match self.held.get() {
-                Some(buffer) => OnceLock::from(buffer.clone_ref()),
-                None => OnceLock::new(),
-            },
+        let view = self.device.made(sel, made, own, |texture| {
+            let of = Made::view(&self.made, first);
+            let mut view = RtTexture::of(&self.device, texture, self.options, usage, own, of);
+            view.viewed = viewed;
+            view.tiled = self.tiled.clone();
+            view.tiled_over = self.tiled_over.clone();
+            view.copied = self.copied.clone();
+            view.over = self.over.clone();
+            view.two_plane = self.two_plane.clone();
+            if let Some(views) = &views {
+                view.views = OnceLock::from(Arc::clone(views));
+            }
+            if let Some(buffer) = self.held.get() {
+                view.held = OnceLock::from(buffer.clone_ref());
+            }
+            view
         });
         if let (Some(state), Some(view)) = (&mut state, &view) {
             state.made.retain(|made| made.strong_count() > 0);
@@ -753,7 +789,7 @@ impl RtObj<RtTexture> {
         onto_state.made.append(&mut state.made);
         drop(onto_state);
         drop(state);
-        crate::answer::count_kind_by(RETARGETED_CODE, count);
+        crate::answer::count_measure_by(RETARGETED_CODE, count);
         Some(count)
     }
 }
@@ -834,7 +870,7 @@ pub fn make_or_cause(
         }
         made
     };
-    let diag = |shape: &Shape| Made::new(Call::Plain, shape);
+    let diag = |_: &Shape| Made::new(Call::Plain);
     made_of(device, sel, desc, options, make, diag).ok_or_else(|| cause.get())
 }
 
@@ -921,7 +957,7 @@ pub(super) fn make_texture_buffer_in(
         Ok(row) => row,
         Err(error) => {
             let options = desc.resource_options.unwrap_or(0);
-            let diag = |shape: &Shape| Made::new(call, shape);
+            let diag = |_: &Shape| Made::new(call);
             return answered(device, sel, &desc, options, None, Err(error), diag);
         }
     };
@@ -1002,23 +1038,8 @@ fn answered(
         let what = TextureDetail { desc, options };
         super::unbuilt::refusal_detail(sel, error, Some(&what));
     }
-    device.made(sel, made, own, |texture| RtTexture {
-        named: super::fault::Named::default(),
-        rt: Current::new(texture),
-        viewed: None,
-        views: OnceLock::new(),
-        device: device.clone_ref(),
-        options: tracked(options),
-        usage,
-        protection_options: desc.protection_options.unwrap_or(0),
-        own,
-        purgeable: purgeable_state(),
-        made: diag(&shape),
-        tiled: OnceLock::new(),
-        copied: OnceLock::new(),
-        over: OnceLock::new(),
-        two_plane: OnceLock::new(),
-        held: OnceLock::new(),
+    device.made(sel, made, own, |texture| {
+        RtTexture::of(device, texture, options, usage, own, diag(&shape))
     })
 }
 
@@ -1032,7 +1053,7 @@ pub(super) fn in_place_for_views(
     options: u64,
     made: Result<rt::Texture, rt::Error>,
 ) -> Option<RtObj<RtTexture>> {
-    let diag = |shape: &Shape| Made::new(Call::SurfaceImage, shape);
+    let diag = |_: &Shape| Made::new(Call::SurfaceImage);
     for_views(answered(device, sel, desc, options, None, made, diag))
 }
 
@@ -1060,49 +1081,29 @@ pub(super) fn drawable(
     texture: rt::Texture,
     own: Option<u32>,
 ) -> RtObj<RtTexture> {
-    let d = texture.descriptor();
-    let shape = Shape {
-        format: d.pixel_format.as_raw(),
-        width: d.width,
-        height: d.height,
-        storage: STORAGE_PRIVATE >> 4,
-        usage: USAGE_RENDER_TARGET,
-    };
-    let made = Made::new(Call::Drawable, &shape);
-    let drawable = RtObj::new(RtTexture {
-        named: super::fault::Named::default(),
-        rt: Current::new(texture),
-        viewed: None,
-        views: OnceLock::new(),
-        device: device.clone_ref(),
-        options: tracked(STORAGE_PRIVATE),
-        usage: USAGE_RENDER_TARGET,
-        protection_options: 0,
-        own,
-        purgeable: purgeable_state(),
-        made,
-        tiled: OnceLock::new(),
-        copied: OnceLock::new(),
-        over: OnceLock::new(),
-        two_plane: OnceLock::new(),
-        held: OnceLock::new(),
-    });
+    let made = Made::new(Call::Drawable);
+    let (options, usage) = (STORAGE_PRIVATE, USAGE_RENDER_TARGET);
+    let drawable = RtObj::new(RtTexture::of(device, texture, options, usage, own, made));
     super::fault::name_role_texture(&drawable, super::fault::Role::SwapchainImage);
     drawable
 }
 
 /// The descriptor of a drawable's texture over a swapchain's image of `width` x `height` pixels:
-/// a `Private` `BGRA8Unorm` render target of one level, which rt holds in `B8G8R8A8_UNORM`, the
-/// swapchain's format. A colour target, shaders reach it ([`reaches`]), so it takes one of the
-/// platform's own indices, which no texture the guest places at its own index takes: such a
-/// texture's `gpuResourceID` is the same whether or not a window is open.
-pub(super) fn drawable_descriptor(width: u32, height: u32) -> rt::TextureDescriptor {
-    let mut d = rt::TextureDescriptor::new(
-        rt::TextureType::Type2D,
-        rt::PixelFormat::BGRA8Unorm,
-        width,
-        height,
-    );
+/// a `Private` render target of one level, of the pixel format rt holds in the swapchain's
+/// `format`, one of `crate::swapchain::FORMATS`. A colour target, shaders reach it ([`reaches`]),
+/// so it takes one of the platform's own indices, which no texture the guest places at its own
+/// index takes: such a texture's `gpuResourceID` is the same whether or not a window is open.
+pub(super) fn drawable_descriptor(
+    format: vk::Format,
+    width: u32,
+    height: u32,
+) -> rt::TextureDescriptor {
+    let pixel_format = match format {
+        vk::Format::A2R10G10B10_UNORM_PACK32 => rt::PixelFormat::BGR10A2Unorm,
+        vk::Format::A2B10G10R10_UNORM_PACK32 => rt::PixelFormat::RGB10A2Unorm,
+        _ => rt::PixelFormat::BGRA8Unorm,
+    };
+    let mut d = rt::TextureDescriptor::new(rt::TextureType::Type2D, pixel_format, width, height);
     d.usage = rt::TextureUsage::RENDER_TARGET;
     d.storage_mode = rt::StorageMode::Private;
     d
@@ -1114,28 +1115,6 @@ pub(super) fn tracked(options: u64) -> u64 {
     match (options >> 8) & 0x3 {
         0 => options | HAZARD_TRACKED,
         _ => options,
-    }
-}
-
-/// A new resource's purgeable state: `NonVolatile`.
-pub(super) fn purgeable_state() -> AtomicU64 {
-    AtomicU64::new(NON_VOLATILE)
-}
-
-/// `setPurgeableState:` of a resource whose state `held` holds: the state before the change, kept
-/// as Metal keeps it. `KeepCurrent` changes nothing, and `NonVolatile`, `Volatile` and `Empty`
-/// take its place. Nothing is discarded at `Empty`, whose contents Metal leaves undefined. A raw
-/// state no `MTLPurgeableState` is is refused, as Metal's validation refuses it
-/// (`rt-refused-metal`), changing nothing.
-pub(super) fn set_purgeable(held: &AtomicU64, state: u64) -> u64 {
-    match state {
-        KEEP_CURRENT => held.load(Ordering::Relaxed),
-        NON_VOLATILE..=EMPTY => held.swap(state, Ordering::Relaxed),
-        _ => {
-            let why = format!("purgeable state {state}");
-            refused_as("setPurgeableState:", RtRefusal::Refused, &why);
-            held.load(Ordering::Relaxed)
-        }
     }
 }
 
@@ -1154,7 +1133,7 @@ pub(super) fn surface_plane(
     plane: rt::Texture,
 ) -> Option<RtObj<RtTexture>> {
     let options = desc.resource_options.unwrap_or(0);
-    let diag = |shape: &Shape| Made::new(Call::SurfaceImage, shape);
+    let diag = |_: &Shape| Made::new(Call::SurfaceImage);
     recorded_image(device, desc, || {
         answered(device, sel, desc, options, None, Ok(plane), diag)
     })
@@ -1174,12 +1153,16 @@ pub(super) fn exported_plane<S: Send + Sync + 'static>(
     plane: rt::Texture,
 ) -> Option<RtObj<RtTexture>> {
     let options = desc.resource_options.unwrap_or(0);
-    let diag = |shape: &Shape| Made::new(Call::SurfaceImage, shape);
-    let recorded_call = crate::recorder::rec_call!(crate::recorder::SURFACE_PLANE, surface, at);
-    let recorded_answer =
-        crate::recorder::run(|| answered(device, sel, desc, options, None, Ok(plane), diag));
-    crate::recorder::rec_done!(recorded_call, recorded_answer);
-    recorded_answer
+    let diag = |_: &Shape| Made::new(Call::SurfaceImage);
+    recorded!((crate::recorder::SURFACE_PLANE, surface, at), || answered(
+        device,
+        sel,
+        desc,
+        options,
+        None,
+        Ok(plane),
+        diag
+    ))
 }
 
 /// An image for views, or a surface's plane (`surface_plane`), as a recording holds it: the
@@ -1197,11 +1180,7 @@ fn recorded_image(
     }
     let descriptor = RtObj::new(super::TextureFields::new(*desc));
     crate::recorder::outside_descriptor(&descriptor, desc);
-    let recorded_call =
-        crate::recorder::rec_call!("newTextureWithDescriptor:", device, &descriptor);
-    let recorded_answer = crate::recorder::run(make);
-    crate::recorder::rec_done!(recorded_call, recorded_answer);
-    recorded_answer
+    recorded!(("newTextureWithDescriptor:", device, &descriptor), make)
 }
 
 impl RtObj<RtDevice> {
@@ -1233,7 +1212,7 @@ impl RtObj<RtDevice> {
         };
         let options = desc.resource_options.unwrap_or(0);
         let made = self.rt().new_texture_for_views(&d);
-        let diag = |shape: &Shape| Made::new(Call::SurfaceImage, shape);
+        let diag = |_: &Shape| Made::new(Call::SurfaceImage);
         for_views(answered(self, sel, desc, options, None, made, diag))
     }
 
@@ -1263,23 +1242,23 @@ impl RtObj<RtDevice> {
                     rt::Error::Unsupported(rt::Gap::HeapTexture { .. }) => UNPLACED_OWN_CODE,
                     _ => UNPLACED_REFUSED_CODE,
                 };
-                crate::answer::count_kind(code);
-                if !UNPLACED_LOGGED.swap(true, Ordering::Relaxed) {
-                    log::info!(
-                        kind:% = code;
-                        "a shape's image of format {} and {}x{}: rt places none in a block of its \
-                         own ({error:?}); it takes rt's image as before ({code}; the rest are \
-                         counted)",
-                        desc.pixel_format, desc.width, desc.height
-                    );
-                }
+                counted!(
+                    info,
+                    code,
+                    "a shape's image of format {} and {}x{}: rt places none in a block of its \
+                     own ({error:?}); it takes rt's image as before ({code}; the rest are \
+                     counted)",
+                    desc.pixel_format,
+                    desc.width,
+                    desc.height
+                );
                 return None;
             }
         };
-        crate::answer::count_kind(PLACED_IMAGES_CODE);
-        crate::answer::count_kind_by(PLACED_IMAGE_BYTES_CODE, len);
+        crate::answer::count_measure(PLACED_IMAGES_CODE);
+        crate::answer::count_measure_by(PLACED_IMAGE_BYTES_CODE, len);
         let options = desc.resource_options.unwrap_or(0);
-        let diag = |shape: &Shape| Made::new(Call::SurfaceImage, shape);
+        let diag = |_: &Shape| Made::new(Call::SurfaceImage);
         for_views(answered(self, sel, desc, options, None, Ok(texture), diag))
     }
 
@@ -1305,13 +1284,12 @@ impl RtObj<RtDevice> {
         match self.indices().take(self.rt()) {
             Ok(Some(index)) => Some((Some(index), Some(index))),
             Ok(None) => {
-                crate::core::platform::device::note_relayed_gap();
                 let why = "no texture index of the platform's own is left";
                 refused_as(sel, RtRefusal::Limit, &why);
                 None
             }
             Err(error) => {
-                rt_refused_texture_create(sel, &error);
+                rt_refused(sel, &error);
                 None
             }
         }
@@ -1335,7 +1313,7 @@ impl RtObj<RtDevice> {
                 if let Some(index) = own {
                     self.indices().give_back(index);
                 }
-                rt_refused_texture_create(sel, &error);
+                rt_refused(sel, &error);
                 None
             }
         }
@@ -1385,10 +1363,9 @@ fn rt_region(r: MtlRegion) -> Option<rt::Region> {
     })
 }
 
-/// A creator's refusal of a value rt has none of, as Metal's validation refuses it: noted as a gap
-/// of the platform's own and counted (`rt-refused-metal`). Nil.
+/// A creator's refusal of a value rt has none of, as Metal's validation refuses it, counted
+/// (`rt-refused-metal`). Nil.
 pub(super) fn refused_metal<T>(sel: &'static str, why: &dyn std::fmt::Display) -> Option<T> {
-    crate::core::platform::device::note_relayed_gap();
     refused_as(sel, RtRefusal::Refused, why);
     None
 }
@@ -1427,6 +1404,10 @@ struct Own {
     /// buffer its device had committed at the give-back ([`Flights::last`]), which it waits for
     /// with every one before it; one reserved since goes as a take reaches it.
     free: VecDeque<(u32, u64)>,
+    /// The indices held for objects made again at them ([`OwnIndices::hold`]), not taken yet.
+    held: BTreeSet<u32>,
+    /// Every index held so far that `fresh` has not come down to, which passes it over.
+    ahead: BTreeSet<u32>,
 }
 
 impl OwnIndices {
@@ -1499,6 +1480,28 @@ impl OwnIndices {
         Ok(Some(index))
     }
 
+    /// Holds `indices`, none taken yet, for objects a suspended guest had at them
+    /// ([`OwnIndices::take_held`]): no other take has one meanwhile. False, with none held, where
+    /// one is reserved, taken before or none of the class's.
+    pub fn hold(&self, indices: &[u32]) -> bool {
+        self.own.lock().hold(indices)
+    }
+
+    /// Index `index`, which [`OwnIndices::hold`] holds, granted on `device`: once, for the object
+    /// that had it. `None` where it is not held. Its give-back is any other's.
+    pub fn take_held(&self, device: &rt::Device, index: u32) -> Result<Option<u32>, rt::Error> {
+        let mut own = self.own.lock();
+        if !own.held.contains(&index) {
+            return Ok(None);
+        }
+        match device.grant_indices(self.class, index, 1) {
+            Ok(_) | Err(rt::Error::Refused(rt::Refusal::IndicesGranted { .. })) => {}
+            Err(error) => return Err(error),
+        }
+        own.held.remove(&index);
+        Ok(Some(index))
+    }
+
     /// Gives `index` back, counted ([`OwnIndices::given_back`]): it is taken again after those
     /// given back before it whose waits are over, once every command buffer its device has
     /// committed by now, on any of its queues, has completed, its first completed handler run, or
@@ -1534,7 +1537,26 @@ impl Own {
             first: range.start,
             fresh: (range.end.checked_sub(1)).filter(|&last| last >= range.start),
             free: VecDeque::new(),
+            held: BTreeSet::new(),
+            ahead: BTreeSet::new(),
         }
+    }
+
+    /// Holds `indices` where each is one of the class's, not taken yet and not reserved
+    /// ([`OwnIndices::hold`]).
+    fn hold(&mut self, indices: &[u32]) -> bool {
+        let untaken = |index: u32| self.fresh.is_some_and(|next| index <= next);
+        let holds = (indices.iter()).all(|&index| {
+            index >= self.first
+                && untaken(index)
+                && !self.is_reserved(index)
+                && !self.ahead.contains(&index)
+        });
+        if holds {
+            self.held.extend(indices);
+            self.ahead.extend(indices);
+        }
+        holds
     }
 
     /// Notes `index` as reserved: one past the class's last is none of its.
@@ -1551,14 +1573,14 @@ impl Own {
     }
 
     /// The next index to take, and whether it is new (not given back before): the highest not
-    /// taken yet and not reserved, else the one given back longest ago that is not reserved since
-    /// and whose wait is over, every command buffer up to the one it waits for done (`done`, its
+    /// taken yet, not reserved and not held for an object made again, else the one given back
+    /// longest ago that is not reserved since and whose wait is over, every command buffer up to the one it waits for done (`done`, its
     /// device's [`Flights::done_through`]); one still waiting stays in its place. `None` where
     /// neither is left.
     fn next(&mut self, done: u64) -> Option<(u32, bool)> {
         while let Some(index) = self.fresh {
             self.fresh = (index.checked_sub(1)).filter(|&next| next >= self.first);
-            if !self.is_reserved(index) {
+            if !self.ahead.remove(&index) && !self.is_reserved(index) {
                 return Some((index, true));
             }
         }
@@ -1595,19 +1617,8 @@ impl GpuResource<RtPlatform> for RtObj<RtTexture> {
     }
 
     /// Labels are diagnostics: none is kept.
-    fn set_label(&self, label: &str) -> RaiseResult<()> {
+    fn set_label(&self, label: &str) {
         let _ = label;
-        Ok(())
-    }
-
-    /// [`set_purgeable`]'s.
-    fn set_purgeable_state(&self, state: u64) -> RaiseResult<u64> {
-        let recorded_call = crate::recorder::rec_call!("setPurgeableState:", self, state);
-        let recorded_answer = crate::recorder::run(|| -> RaiseResult<u64> {
-            Ok(set_purgeable(&self.purgeable, state))
-        });
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
     }
 
     /// Bits 4 to 7 of its resource options.
@@ -1621,6 +1632,53 @@ impl Texture<RtPlatform> for RtObj<RtTexture> {
         u64::from(self.rt().descriptor().array_length)
     }
 
+    /// rt's `Texture::contents_info`. A tiled texture the platform takes itself holds nothing
+    /// where its next use takes its buffer's bytes (`super::tiled`), as one of rt's does.
+    fn contents(&self) -> Result<Contents, String> {
+        use rt::TextureContentsCause as Cause;
+        match self.rt().contents_info() {
+            Ok(Some(_)) if self.tiled().is_some_and(|tiled| tiled.is_stale()) => {
+                Ok(Contents::Nothing)
+            }
+            Ok(Some(info)) => Ok(Contents::Own(ContentsInfo {
+                form: info.form,
+                len: info.len,
+                pieces: info.pieces,
+                largest_piece: info.largest_piece,
+            })),
+            Ok(None) => Ok(Contents::Nothing),
+            Err(rt::Error::Refused(rt::Refusal::NoTextureContents {
+                cause: Cause::View | Cause::OverBuffer,
+            })) => Ok(Contents::Anothers),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    fn export_contents(&self, piece: u32, into: &mut [u8]) -> Result<u64, String> {
+        (self.rt().export_contents(piece, into)).map_err(|error| error.to_string())
+    }
+
+    fn import_contents(&self, info: &ContentsInfo, piece: u32, from: &[u8]) -> Result<(), String> {
+        let info = rt::TextureContentsInfo {
+            form: info.form,
+            len: info.len,
+            pieces: info.pieces,
+            largest_piece: info.largest_piece,
+        };
+        (self.rt().import_contents(&info, piece, from.into()))
+            .map_err(|error| error.to_string())?;
+        if let Some(tiled) = self.tiled() {
+            tiled.given();
+        }
+        Ok(())
+    }
+
+    fn import_nothing(&self) -> Result<(), String> {
+        let told = (self.rt().import_nothing()).map_err(|error| error.to_string());
+        self.take_asked();
+        told
+    }
+
     fn depth(&self) -> u64 {
         u64::from(self.rt().descriptor().depth)
     }
@@ -1632,145 +1690,56 @@ impl Texture<RtPlatform> for RtObj<RtTexture> {
     /// the platform takes itself, or a view of one, takes its level 0 again at its next use
     /// instead (`super::tiled`).
     fn did_modify_data(&self) {
-        let recorded_call = crate::recorder::rec_call!("didModifyData", self);
-        crate::recorder::run(|| {
+        recorded!(("didModifyData", self), || {
             if let Some(tiled) = self.tiled() {
                 tiled.modified();
             } else if let Err(error) = self.rt().did_modify_data() {
                 super::unbuilt::rt_refused("didModifyData", &error);
             }
+            self.take_asked();
         });
-        crate::recorder::rec_done!(recorded_call, ());
     }
 
     /// rt's: its index and the translator's word of its format and swizzle.
     fn gpu_resource_id(&self) -> u64 {
-        crate::recorder::plain_resource_id(self, || self.rt().gpu_resource_id().to_bits())
+        crate::recorder::resource_id(self, || self.rt().gpu_resource_id().to_bits())
     }
 
     fn height(&self) -> u64 {
         u64::from(self.rt().descriptor().height)
     }
 
-    /// No: the platform makes no shareable texture yet ([`Unbuilt::SharedTexture`]).
-    fn is_shareable(&self) -> bool {
-        false
-    }
-
     fn mipmap_level_count(&self) -> u64 {
         u64::from(self.rt().descriptor().mipmap_level_count)
     }
 
-    /// Unbuilt: nil ([`Unbuilt::SharedTexture`]), as Metal answers for a texture not shareable.
-    fn new_shared_texture_handle(
-        &self,
-    ) -> RaiseResult<Option<<RtPlatform as Platform>::SharedTextureHandle>> {
-        let recorded_call = crate::recorder::rec_call!("newSharedTextureHandle", self);
-        let recorded_answer = crate::recorder::run(
-            || -> RaiseResult<Option<<RtPlatform as Platform>::SharedTextureHandle>> {
-                refuse_create(Unbuilt::SharedTexture, "newSharedTextureHandle");
-                Ok(None)
-            },
-        );
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
-    }
-
-    fn new_texture_view(&self, pixel_format: u64) -> RaiseResult<Option<RtObj<RtTexture>>> {
-        let recorded_call =
-            crate::recorder::rec_call!("newTextureViewWithPixelFormat:", self, pixel_format);
-        let recorded_answer = crate::recorder::run(|| -> RaiseResult<Option<RtObj<RtTexture>>> {
-            let sel = "newTextureViewWithPixelFormat:";
-            Ok(self.view(sel, pixel_format, None, None, None, None, 0))
-        });
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
+    fn new_texture_view(&self, pixel_format: u64) -> Option<RtObj<RtTexture>> {
+        recorded!(
+            ("newTextureViewWithPixelFormat:", self, pixel_format),
+            || -> Option<RtObj<RtTexture>> {
+                let sel = "newTextureViewWithPixelFormat:";
+                self.view(sel, pixel_format, None, None, None, None, 0)
+            }
+        )
     }
 
     fn new_texture_view_at_index(
         &self,
         pixel_format: u64,
         resource_index: u64,
-    ) -> RaiseResult<Option<RtObj<RtTexture>>> {
-        let recorded_call = crate::recorder::rec_call!(
-            "newTextureViewWithPixelFormat:resourceIndex:",
-            self,
-            pixel_format,
-            resource_index
-        );
-        let recorded_answer = crate::recorder::run(|| -> RaiseResult<Option<RtObj<RtTexture>>> {
-            let sel = "newTextureViewWithPixelFormat:resourceIndex:";
-            Ok(self.view(sel, pixel_format, None, None, None, None, resource_index))
-        });
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
-    }
-
-    fn new_texture_subview(
-        &self,
-        pixel_format: u64,
-        texture_type: u64,
-        level_range: NsRange,
-        slice_range: NsRange,
-    ) -> RaiseResult<Option<RtObj<RtTexture>>> {
-        let recorded_call = crate::recorder::rec_call!(
-            "newTextureViewWithPixelFormat:textureType:levels:slices:",
-            self,
-            pixel_format,
-            texture_type,
-            level_range,
-            slice_range
-        );
-        let recorded_answer = crate::recorder::run(|| -> RaiseResult<Option<RtObj<RtTexture>>> {
-            let sel = "newTextureViewWithPixelFormat:textureType:levels:slices:";
-            let (levels, slices) = (Some(level_range), Some(slice_range));
-            Ok(self.view(
-                sel,
+    ) -> Option<RtObj<RtTexture>> {
+        recorded!(
+            (
+                "newTextureViewWithPixelFormat:resourceIndex:",
+                self,
                 pixel_format,
-                Some(texture_type),
-                levels,
-                slices,
-                None,
-                0,
-            ))
-        });
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
-    }
-
-    fn new_swizzled_texture_subview(
-        &self,
-        pixel_format: u64,
-        texture_type: u64,
-        level_range: NsRange,
-        slice_range: NsRange,
-        swizzle: Swizzle,
-    ) -> RaiseResult<Option<RtObj<RtTexture>>> {
-        let recorded_call = crate::recorder::rec_call!(
-            "newTextureViewWithPixelFormat:textureType:levels:slices:swizzle:",
-            self,
-            pixel_format,
-            texture_type,
-            level_range,
-            slice_range,
-            swizzle
-        );
-        let recorded_answer = crate::recorder::run(|| -> RaiseResult<Option<RtObj<RtTexture>>> {
-            let sel = "newTextureViewWithPixelFormat:textureType:levels:slices:swizzle:";
-            let (levels, slices) = (Some(level_range), Some(slice_range));
-            let texture_type = Some(texture_type);
-            Ok(self.view(
-                sel,
-                pixel_format,
-                texture_type,
-                levels,
-                slices,
-                Some(swizzle),
-                0,
-            ))
-        });
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
+                resource_index
+            ),
+            || -> Option<RtObj<RtTexture>> {
+                let sel = "newTextureViewWithPixelFormat:resourceIndex:";
+                self.view(sel, pixel_format, None, None, None, None, resource_index)
+            }
+        )
     }
 
     fn new_swizzled_texture_subview_at_index(
@@ -1781,34 +1750,33 @@ impl Texture<RtPlatform> for RtObj<RtTexture> {
         slices: NsRange,
         swizzle: Swizzle,
         resource_index: u64,
-    ) -> RaiseResult<Option<RtObj<RtTexture>>> {
-        let recorded_call = crate::recorder::rec_call!(
-            "newTextureViewWithPixelFormat:textureType:levels:slices:swizzle:resourceIndex:",
-            self,
-            pixel_format,
-            texture_type,
-            levels,
-            slices,
-            swizzle,
-            resource_index
-        );
-        let recorded_answer = crate::recorder::run(|| -> RaiseResult<Option<RtObj<RtTexture>>> {
-            let sel =
-                "newTextureViewWithPixelFormat:textureType:levels:slices:swizzle:resourceIndex:";
-            let (levels, slices) = (Some(levels), Some(slices));
-            let (texture_type, swizzle) = (Some(texture_type), Some(swizzle));
-            Ok(self.view(
-                sel,
+    ) -> Option<RtObj<RtTexture>> {
+        recorded!(
+            (
+                "newTextureViewWithPixelFormat:textureType:levels:slices:swizzle:resourceIndex:",
+                self,
                 pixel_format,
                 texture_type,
                 levels,
                 slices,
                 swizzle,
-                resource_index,
-            ))
-        });
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
+                resource_index
+            ),
+            || -> Option<RtObj<RtTexture>> {
+                let sel = "newTextureViewWithPixelFormat:textureType:levels:slices:swizzle:resourceIndex:";
+                let (levels, slices) = (Some(levels), Some(slices));
+                let (texture_type, swizzle) = (Some(texture_type), Some(swizzle));
+                self.view(
+                    sel,
+                    pixel_format,
+                    texture_type,
+                    levels,
+                    slices,
+                    swizzle,
+                    resource_index,
+                )
+            }
+        )
     }
 
     fn new_texture_subview_at_index(
@@ -1818,50 +1786,46 @@ impl Texture<RtPlatform> for RtObj<RtTexture> {
         levels: NsRange,
         slices: NsRange,
         resource_index: u64,
-    ) -> RaiseResult<Option<RtObj<RtTexture>>> {
-        let recorded_call = crate::recorder::rec_call!(
-            "newTextureViewWithPixelFormat:textureType:levels:slices:resourceIndex:",
-            self,
-            pixel_format,
-            texture_type,
-            levels,
-            slices,
-            resource_index
-        );
-        let recorded_answer = crate::recorder::run(|| -> RaiseResult<Option<RtObj<RtTexture>>> {
-            let sel = "newTextureViewWithPixelFormat:textureType:levels:slices:resourceIndex:";
-            let (levels, slices) = (Some(levels), Some(slices));
-            let texture_type = Some(texture_type);
-            Ok(self.view(
-                sel,
+    ) -> Option<RtObj<RtTexture>> {
+        recorded!(
+            (
+                "newTextureViewWithPixelFormat:textureType:levels:slices:resourceIndex:",
+                self,
                 pixel_format,
                 texture_type,
                 levels,
                 slices,
-                None,
-                resource_index,
-            ))
-        });
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
+                resource_index
+            ),
+            || -> Option<RtObj<RtTexture>> {
+                let sel = "newTextureViewWithPixelFormat:textureType:levels:slices:resourceIndex:";
+                let (levels, slices) = (Some(levels), Some(slices));
+                let texture_type = Some(texture_type);
+                self.view(
+                    sel,
+                    pixel_format,
+                    texture_type,
+                    levels,
+                    slices,
+                    None,
+                    resource_index,
+                )
+            }
+        )
     }
 
     fn pixel_format(&self) -> u64 {
         u64::from(self.rt().descriptor().pixel_format.as_raw())
     }
 
-    /// The descriptor's, 0 where none was set.
-    fn protection_options(&self) -> u64 {
-        self.protection_options
-    }
-
     /// rt's, of the bytes in place or of a copy of them (the module's docs, "The bytes"): a range
     /// at or near NULL dies, as Metal's read of it faults (`crate::gpu::resource::guest_bytes` and
     /// `first_bytes`). What rt refuses (a Private
     /// texture, a region outside the level or off its format's block grid, rows that do not cover
-    /// it) changes nothing, counted, where Metal's validation aborts. Of a tiled texture's level 0
-    /// rt writes its buffer's bytes, which its next use takes again whole (rt's tiled form); of one
-    /// the platform takes itself it writes the image, as at any level (`super::tiled`).
+    /// it) changes nothing, counted and answered refused, where Metal's validation aborts. Of a
+    /// tiled texture's level 0 rt writes its buffer's bytes, which its next use takes again whole
+    /// (rt's tiled form); of one the platform takes itself it writes the image, as at any level
+    /// (`super::tiled`).
     fn replace_region(
         &self,
         region: MtlRegion,
@@ -1870,51 +1834,53 @@ impl Texture<RtPlatform> for RtObj<RtTexture> {
         pixel_bytes: HostRange<'_>,
         bytes_per_row: u64,
         bytes_per_image: u64,
-    ) -> RaiseResult<()> {
-        let recorded_call = crate::recorder::rec_call!(
-            "replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:",
-            self,
-            region,
-            level,
-            slice,
-            pixel_bytes,
-            bytes_per_row,
-            bytes_per_image
-        );
-        let recorded_answer = crate::recorder::run(|| -> RaiseResult<()> {
-            let (Some(r), Ok(level), Ok(slice)) = (
-                rt_region(region),
-                u32::try_from(level),
-                u32::try_from(slice),
-            ) else {
-                let why = format!("the region {region:?} of level {level} and slice {slice}");
-                refused_as(REPLACE, RtRefusal::Refused, &why);
-                return Ok(());
-            };
-            // A texture over a buffer may lie over the very bytes it is given, and rt writes it
-            // with a nonoverlapping copy: those bytes are copied first, as before (the module's
-            // docs, "The bytes"); any other texture's rt reads in place.
-            let copied;
-            let bytes = if self.over().is_some() {
-                copied = crate::gpu::resource::first_bytes(REPLACE, pixel_bytes, usize::MAX);
-                counted_copy(copied.len());
-                rt::HostBytes::from(copied.as_slice())
-            } else {
-                crate::gpu::resource::guest_bytes(REPLACE, pixel_bytes)
-            };
-            // Over a copy of host pages rt writes the copy: the chunks the texture lies over take
-            // their bases first (`super::copied`'s docs, "Written on the CPU through rt").
-            super::copied::before_cpu_write(self);
-            if let Err(error) =
-                self.rt()
-                    .replace_region(r, level, slice, bytes, bytes_per_row, bytes_per_image)
-            {
-                rt_refused(REPLACE, &error);
+    ) -> Encoded {
+        recorded!(
+            (
+                "replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:",
+                self,
+                region,
+                level,
+                slice,
+                pixel_bytes,
+                bytes_per_row,
+                bytes_per_image
+            ),
+            || -> Encoded {
+                let (Some(r), Ok(level), Ok(slice)) = (
+                    rt_region(region),
+                    u32::try_from(level),
+                    u32::try_from(slice),
+                ) else {
+                    let why = format!("the region {region:?} of level {level} and slice {slice}");
+                    refused_as(REPLACE, RtRefusal::Refused, &why);
+                    return Encoded::REFUSED;
+                };
+                // A texture over a buffer may lie over the very bytes it is given, and rt writes it
+                // with a nonoverlapping copy: those bytes are copied first, as before (the module's
+                // docs, "The bytes"); any other texture's rt reads in place.
+                let copied;
+                let bytes = if self.over().is_some() {
+                    copied = crate::gpu::resource::first_bytes(REPLACE, pixel_bytes, usize::MAX);
+                    counted_copy(copied.len());
+                    rt::HostBytes::from(copied.as_slice())
+                } else {
+                    crate::gpu::resource::guest_bytes(REPLACE, pixel_bytes)
+                };
+                // Over a copy of host pages rt writes the copy: the chunks the texture lies over take
+                // their bases first (`super::copied`'s docs, "Written on the CPU through rt").
+                super::copied::before_cpu_write(self);
+                if let Err(error) =
+                    self.rt()
+                        .replace_region(r, level, slice, bytes, bytes_per_row, bytes_per_image)
+                {
+                    rt_refused(REPLACE, &error);
+                    return Encoded::REFUSED;
+                }
+                self.take_asked();
+                Encoded::RECORDED
             }
-            Ok(())
-        });
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
+        )
     }
 
     /// Its index (the module's docs): 0 for a texture no shader reaches.
@@ -1950,21 +1916,13 @@ impl Texture<RtPlatform> for RtObj<RtTexture> {
     }
 }
 
-/// Whether the process copied a `replaceRegion:`'s bytes yet.
-static COPIED: AtomicBool = AtomicBool::new(false);
-
-/// Whether an image for views rt placed none of was logged
-/// ([`RtObj::new_placed_texture_for_views`]).
-static UNPLACED_LOGGED: AtomicBool = AtomicBool::new(false);
-
 /// Counts a `replaceRegion:` copy of `bytes` bytes ([`COPY_CODE`], [`COPY_BYTES_CODE`]); the
 /// process's first writes its line.
 fn counted_copy(bytes: usize) {
-    crate::answer::count_kind(COPY_CODE);
-    crate::answer::count_kind_by(COPY_BYTES_CODE, u64::try_from(bytes).unwrap_or(u64::MAX));
-    if !COPIED.swap(true, Ordering::Relaxed) {
+    crate::answer::count_measure(COPY_CODE);
+    crate::answer::count_measure_by(COPY_BYTES_CODE, u64::try_from(bytes).unwrap_or(u64::MAX));
+    if first_time!() {
         log::warn!(
-            target: "reims_vgpu_vulkan::rt_platform",
             "{REPLACE}: the guest's bytes are copied before metal2vulkan-runtime takes them, a \
              copy Metal does not make ({COPY_CODE}), counted from here"
         );
@@ -1974,6 +1932,8 @@ fn counted_copy(bytes: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::answer::counted;
+    use crate::core::platform::Platform as _;
 
     /// A refused texture's detail names its descriptor's pixel format, size, levels, array
     /// length, sample count, texture type and usage, as Metal numbers them, and the storage mode
@@ -2027,6 +1987,27 @@ mod tests {
         assert_eq!(next(&mut own), Some((2, false)));
     }
 
+    /// An index held for an object made again is none of the takes', which pass it over on their
+    /// way down, and comes back as any other once it was given back; one taken before, or held
+    /// twice, holds none of its call's
+    #[test]
+    fn an_index_held_for_an_object_made_again_is_passed_over() {
+        let mut own = Own::new(1..8);
+        assert_eq!(own.next(0), Some((7, true)));
+        assert!(!own.hold(&[5, 7]), "7 is taken");
+        assert!(own.hold(&[5, 3]));
+        assert!(!own.hold(&[5]), "held already");
+        assert!(!own.hold(&[0]) && !own.hold(&[8]), "none of the class's");
+        assert_eq!(own.next(0), Some((6, true)));
+        assert_eq!(own.next(0), Some((4, true)));
+        // The object at 3 goes before the takes come down to it.
+        own.give_back(3, 0);
+        assert_eq!(own.next(0), Some((2, true)));
+        assert_eq!(own.next(0), Some((1, true)));
+        assert_eq!(own.next(0), Some((3, false)));
+        assert_eq!(own.next(0), None);
+    }
+
     /// A texture and a sampler state of the platform's own indices on `device`, made with
     /// `platform`'s descriptor of a small texture, each `None` where no index is left for it.
     fn own_pair(
@@ -2038,19 +2019,15 @@ mod tests {
     ) {
         use crate::core::platform::device::GpuDevice as _;
         use crate::core::platform::values::SamplerDesc;
-        use crate::core::raise::OnFault;
         let small = TextureDesc {
             width: 4,
             height: 4,
             ..TextureDesc::default()
         };
         let descriptor = platform.texture_descriptor(&small);
-        let texture = device.new_texture(OnFault::Return, &descriptor);
+        let texture = device.new_texture(&descriptor);
         let sampler = device.new_sampler_state(&SamplerDesc::default());
-        (
-            texture.expect("never a raise"),
-            sampler.expect("never a raise"),
-        )
+        (texture, sampler)
     }
 
     /// Each class's (textures', then sampler states') takes of indices given back and give-backs
@@ -2088,8 +2065,6 @@ mod tests {
         use crate::core::platform::device::GpuDevice as _;
         use crate::core::platform::event::{EventRef, SharedEvent as _};
         use crate::core::platform::resource::SamplerState as _;
-        use crate::core::raise::OnFault;
-        let on = OnFault::Return;
         let platform = RtPlatform::new();
         let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
         let made = || {
@@ -2114,13 +2089,13 @@ mod tests {
         let shared = device.new_shared_event().expect("a shared event");
         let queue = device.new_command_queue().expect("a command queue");
         let bound = |t: &RtObj<RtTexture>, s: &RtObj<super::super::state::RtSampler>, wait| {
-            let commands = queue.command_buffer(on).expect("never a raise");
+            let commands = queue.command_buffer();
             let commands = commands.expect("a command buffer");
             if wait {
                 let wait = commands.encode_wait(Some(EventRef::Shared(&shared)), 1);
                 assert_eq!(wait, Ok(()));
             }
-            let encoder = commands.compute_encoder(on).expect("never a raise");
+            let encoder = commands.compute_encoder();
             let encoder = encoder.expect("a compute encoder");
             let binds = [
                 ComputeCmd::SetTextures {
@@ -2134,12 +2109,7 @@ mod tests {
                 ComputeCmd::EndEncoding,
             ];
             for bind in binds {
-                assert_eq!(
-                    encoder
-                        .encode(on, bind)
-                        .map(crate::core::platform::Encoded::go_on),
-                    Ok(())
-                );
+                encoder.encode(bind).go_on();
             }
             drop(encoder);
             commands
@@ -2172,14 +2142,14 @@ mod tests {
         // Committed and in flight, held by the wait: the second of each, given back, is passed
         // over, and none is left.
         let second = bound(&t1, &s1, true);
-        assert_eq!(second.commit(on), Ok(()));
+        assert_eq!(second.commit(), Ok(()));
         let committed = device.loss().flights().last();
         drop((t1, s1));
         none_left();
         assert_eq!(since(), [[2, 3]; 2]);
         // Completed, its completed handlers run: the second of each is taken again.
-        assert_eq!(shared.set_signaled_value(1), Ok(()));
-        assert_eq!(second.wait_until_completed(on), Ok(()));
+        shared.set_signaled_value(1);
+        second.wait_until_completed();
         assert!(
             done_through(&device, committed),
             "the command buffer never completed"
@@ -2207,8 +2177,6 @@ mod tests {
         use crate::core::platform::device::GpuDevice as _;
         use crate::core::platform::event::{EventRef, SharedEvent as _};
         use crate::core::platform::resource::{Buffer as _, SamplerState as _, Texture as _};
-        use crate::core::raise::OnFault;
-        let on = OnFault::Return;
         let platform = RtPlatform::new();
         let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
         let (texture, sampler) = own_pair(&platform, &device);
@@ -2227,8 +2195,8 @@ mod tests {
 
         // The argument buffer: the two's IDs, as a guest's argument buffer holds them.
         let ids = [texture.gpu_resource_id(), sampler.gpu_resource_id()];
-        let arguments = device.new_buffer_of_length(on, 16, 0);
-        let arguments = arguments.expect("never a raise").expect("a buffer");
+        let arguments = device.new_buffer_of_length(16, 0);
+        let arguments = arguments.expect("a buffer");
         // SAFETY: a Shared buffer's contents are mapped, 16 bytes long, and no work reads them yet.
         unsafe {
             let bytes = ids.map(u64::to_le_bytes).concat();
@@ -2239,13 +2207,13 @@ mod tests {
         // behind a wait for the shared event's `wait` where one is given, committed.
         let shared = device.new_shared_event().expect("a shared event");
         let committed = |queue: &RtObj<super::super::RtQueue>, wait: Option<u64>| {
-            let commands = queue.command_buffer(on).expect("never a raise");
+            let commands = queue.command_buffer();
             let commands = commands.expect("a command buffer");
             if let Some(value) = wait {
                 let wait = commands.encode_wait(Some(EventRef::Shared(&shared)), value);
                 assert_eq!(wait, Ok(()));
             }
-            let encoder = commands.compute_encoder(on).expect("never a raise");
+            let encoder = commands.compute_encoder();
             let encoder = encoder.expect("a compute encoder");
             let bind = ComputeCmd::SetBuffers {
                 buffers: &[Some(&arguments)],
@@ -2253,35 +2221,31 @@ mod tests {
                 range: NsRange::new(0, 1),
             };
             assert_eq!(
-                encoder.encode(on, bind),
-                Ok(crate::core::platform::Encoded::RECORDED)
+                encoder.encode(bind),
+                crate::core::platform::Encoded::RECORDED
             );
             assert_eq!(
-                encoder.encode(on, ComputeCmd::EndEncoding),
-                Ok(crate::core::platform::Encoded::RECORDED)
+                encoder.encode(ComputeCmd::EndEncoding),
+                crate::core::platform::Encoded::RECORDED
             );
             drop(encoder);
-            assert_eq!(commands.commit(on), Ok(()));
+            assert_eq!(commands.commit(), Ok(()));
             commands
         };
         let none_left = || {
             let (t, s) = own_pair(&platform, &device);
             assert!(t.is_none() && s.is_none(), "an index taken that work reads");
         };
-        // Two queues that share no GPU queue, so the second's work runs past the first's wait.
-        let first_queue = device
-            .new_command_queue_unshared()
-            .expect("a command queue");
-        let other_queue = device
-            .new_command_queue_unshared()
-            .expect("a command queue");
+        // Two queues, so the second's work runs past the first's wait.
+        let first_queue = device.new_command_queue().expect("a command queue");
+        let other_queue = device.new_command_queue().expect("a command queue");
 
         // Committed before the two go: the first, held by the wait, and a later one on the other
         // queue, which completes.
         let reading = committed(&first_queue, Some(1));
         let earlier = device.loss().flights().last();
         let later = committed(&other_queue, None);
-        assert_eq!(later.wait_until_completed(on), Ok(()));
+        later.wait_until_completed();
         let mut ended = device.loss().flights().last();
         assert!(ended > earlier);
         assert!(device.loss().flights().done_through() < earlier);
@@ -2293,8 +2257,8 @@ mod tests {
         none_left();
         assert!(device.loss().flights().done_through() < earlier);
         // The first completes: each index is taken again, while the last still waits.
-        assert_eq!(shared.set_signaled_value(1), Ok(()));
-        assert_eq!(reading.wait_until_completed(on), Ok(()));
+        shared.set_signaled_value(1);
+        reading.wait_until_completed();
         assert!(
             done_through(&device, ended),
             "the command buffers never completed"
@@ -2312,8 +2276,8 @@ mod tests {
         assert_eq!(since(), [[1, 1]; 2]);
         ended = device.loss().flights().last();
         assert!(device.loss().flights().done_through() < ended);
-        assert_eq!(shared.set_signaled_value(2), Ok(()));
-        assert_eq!(after.wait_until_completed(on), Ok(()));
+        shared.set_signaled_value(2);
+        after.wait_until_completed();
         assert!(
             done_through(&device, ended),
             "the last command buffer never completed"
@@ -2477,18 +2441,9 @@ mod tests {
     fn textures_and_their_indices_on_vulkan() {
         use crate::core::platform::device::GpuDevice as _;
         use crate::core::platform::types::{MtlOrigin, MtlSize};
-        use crate::core::raise::OnFault;
         let platform = RtPlatform::new();
         let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
-        let counted = |code: &str| {
-            (crate::answer::degradation_counts().into_iter())
-                .find(|(c, _)| c == code)
-                .map_or(0, |(_, n)| n)
-        };
-        let make = |desc: &TextureDesc| {
-            let made = device.new_texture(OnFault::Return, &platform.texture_descriptor(desc));
-            made.expect("never a raise")
-        };
+        let make = |desc: &TextureDesc| device.new_texture(&platform.texture_descriptor(desc));
         let index = |t: &RtObj<RtTexture>| t.resource_index();
         let small = TextureDesc {
             width: 4,
@@ -2496,7 +2451,7 @@ mod tests {
             ..TextureDesc::default()
         };
         let guests: Vec<u64> = (1..=16320).collect();
-        assert_eq!(device.reserve_resource_indices(0, &guests), Ok(()));
+        device.reserve_resource_indices(0, &guests);
 
         let own: Vec<_> = (0..16).map(|_| make(&small).expect("a texture")).collect();
         let top: Vec<u64> = (0..16).map(|i| 65535 - i).collect();
@@ -2554,7 +2509,7 @@ mod tests {
         assert_eq!(alone.usage(), 0);
         assert_ne!(index(&alone), 0);
         assert_eq!(alone.rt().descriptor().usage, rt::TextureUsage::SHADER_READ);
-        let view = alone.new_texture_view(71).expect("never a raise");
+        let view = alone.new_texture_view(71);
         assert_eq!(view.expect("a format view").usage(), 0);
         // The private bit `BlockWritesOnly` alone, which rt takes as a shader write: shaders reach
         // the texture, so it takes the guest's index, where one made without an index is rt's
@@ -2574,20 +2529,16 @@ mod tests {
             ..small
         };
         let array = make(&array).expect("a 2D array");
-        let srgb = array.new_texture_view(71).expect("never a raise");
+        let srgb = array.new_texture_view(71);
         let srgb = srgb.expect("an sRGB view");
         assert_eq!(
             (srgb.pixel_format(), srgb.array_length(), srgb.usage()),
             (71, 4, 0x15)
         );
-        let at = array
-            .new_texture_view_at_index(70, 8)
-            .expect("never a raise");
+        let at = array.new_texture_view_at_index(70, 8);
         assert_eq!(at.as_ref().map(index), Some(8));
         let (level, slice) = (NsRange::new(0, 1), NsRange::new(2, 1));
-        let one = array
-            .new_texture_subview(70, 2, level, slice)
-            .expect("never a raise");
+        let one = array.new_texture_subview_at_index(70, 2, level, slice, 0);
         let one = one.expect("a slice's 2D view");
         assert_eq!((one.texture_type(), one.array_length()), (2, 1));
         let swizzle = Swizzle {
@@ -2595,8 +2546,8 @@ mod tests {
             ..DEFAULT_SWIZZLE
         };
         let every = NsRange::new(0, 4);
-        let swizzled = array.new_swizzled_texture_subview(70, 3, level, every, swizzle);
-        let swizzled = swizzled.expect("never a raise").expect("a swizzled view");
+        let swizzled = array.new_swizzled_texture_subview_at_index(70, 3, level, every, swizzle, 0);
+        let swizzled = swizzled.expect("a swizzled view");
         assert_eq!(swizzled.usage(), 0x11);
 
         let region = MtlRegion {
@@ -2611,7 +2562,8 @@ mod tests {
         let (copies, metal) = (counted(COPY_CODE), counted(RtRefusal::Refused.code()));
         let shared = make(&small).expect("a Shared texture");
         let pixels = HostRange::of_slice(&bytes);
-        assert_eq!(shared.replace_region(region, 0, 0, pixels, 16, 0), Ok(()));
+        let replaced = shared.replace_region(region, 0, 0, pixels, 16, 0);
+        assert_eq!(replaced, Encoded::RECORDED);
         // A texture over no buffer: rt reads the bytes in place, with no copy counted.
         assert_eq!(counted(COPY_CODE), copies);
         assert_eq!(counted(RtRefusal::Refused.code()), metal);
@@ -2625,11 +2577,10 @@ mod tests {
             (index(&image), image.gpu_resource_id() & 0xffff_ffff),
             (0, 0)
         );
-        assert_eq!(image.replace_region(region, 0, 0, pixels, 16, 0), Ok(()));
+        let replaced = image.replace_region(region, 0, 0, pixels, 16, 0);
+        assert_eq!(replaced, Encoded::RECORDED);
         let view = image.new_texture_view_at_index(70, 10);
-        let view = view
-            .expect("never a raise")
-            .expect("a view at the guest's index");
+        let view = view.expect("a view at the guest's index");
         assert_eq!(index(&view), 10);
         let mut texels = [0_u8; 64];
         view.read_pixels(&mut texels, 16);
@@ -2641,7 +2592,8 @@ mod tests {
         };
         let private = make(&private).expect("a Private texture");
         assert_eq!(private.storage_mode(), 2);
-        assert_eq!(private.replace_region(region, 0, 0, pixels, 16, 0), Ok(()));
+        let replaced = private.replace_region(region, 0, 0, pixels, 16, 0);
+        assert_eq!(replaced, Encoded::REFUSED);
         assert_eq!(counted(RtRefusal::Refused.code()), metal + 1);
         assert!(
             make(&TextureDesc {
@@ -2651,8 +2603,8 @@ mod tests {
             .is_none()
         );
         assert_eq!(counted(RtRefusal::Refused.code()), metal + 2);
-        let refused = alone.new_swizzled_texture_subview(70, 2, level, level, swizzle);
-        assert!(refused.expect("never a raise").is_none());
+        let refused = alone.new_swizzled_texture_subview_at_index(70, 2, level, level, swizzle, 0);
+        assert!(refused.is_none());
         assert_eq!(counted(RtRefusal::Refused.code()), metal + 3);
     }
 
@@ -2688,7 +2640,8 @@ mod tests {
                 .expect("an image for views");
             let bytes = [byte; 64];
             let pixels = HostRange::of_slice(&bytes);
-            assert_eq!(made.replace_region(region, 0, 0, pixels, 16, 0), Ok(()));
+            let replaced = made.replace_region(region, 0, 0, pixels, 16, 0);
+            assert_eq!(replaced, Encoded::RECORDED);
             made
         };
         let read = |texture: &RtObj<RtTexture>| {
@@ -2697,11 +2650,9 @@ mod tests {
             texels
         };
         let (plain, storage) = (image(0x5, 0x11), image(0, 0x77));
-        let view = plain
-            .new_texture_view_at_index(70, 0)
-            .expect("never a raise");
+        let view = plain.new_texture_view_at_index(70, 0);
         let view = view.expect("a view");
-        let of_view = view.new_texture_view(71).expect("never a raise");
+        let of_view = view.new_texture_view(71);
         let of_view = of_view.expect("a view of the view");
         let named = |t: &RtObj<RtTexture>| (t.id(), t.resource_index(), t.gpu_resource_id());
         let before = (named(&view), named(&of_view));
@@ -2711,9 +2662,7 @@ mod tests {
         assert_eq!((named(&view), named(&of_view)), before);
         assert_eq!((read(&view), read(&of_view)), ([0x77; 64], [0x77; 64]));
         assert_eq!(of_view.pixel_format(), 71);
-        let later = plain
-            .new_texture_view_at_index(70, 0)
-            .expect("never a raise");
+        let later = plain.new_texture_view_at_index(70, 0);
         assert_eq!(read(&later.expect("a view")), [0x77; 64]);
         assert_eq!(plain.retarget_views(&storage), None, "once");
         assert_eq!(view.retarget_views(&storage), None, "no image for views");
@@ -2752,7 +2701,8 @@ mod tests {
                 .expect("an image for views");
             let bytes = [byte; 64];
             let pixels = HostRange::of_slice(&bytes);
-            assert_eq!(made.replace_region(region, 0, 0, pixels, 16, 0), Ok(()));
+            let replaced = made.replace_region(region, 0, 0, pixels, 16, 0);
+            assert_eq!(replaced, Encoded::RECORDED);
             made
         };
         let read = |texture: &RtObj<RtTexture>| {
@@ -2768,75 +2718,19 @@ mod tests {
         );
     }
 
-    /// On the GPU the test holds: a view of a guest surface texture, and a view of that view, is
-    /// counted by its pixel format, and a view of a texture no surface's is not; the surface
-    /// texture, declared with `PixelFormatView` usage, is counted for it.
-    #[test]
-    fn plane_views_count_on_vulkan() {
-        use crate::core::platform::device::GpuDevice as _;
-        use crate::core::raise::OnFault;
-        let platform = RtPlatform::new();
-        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
-        let counted = |code: &str| {
-            (crate::answer::degradation_counts().into_iter())
-                .find(|(c, _)| c == code)
-                .map_or(0, |(_, n)| n)
-        };
-        let make = |pixel_format| {
-            let desc = TextureDesc {
-                pixel_format,
-                width: 4,
-                height: 4,
-                usage: 0x11,
-                ..TextureDesc::default()
-            };
-            let made = device.new_texture(OnFault::Return, &platform.texture_descriptor(&desc));
-            made.expect("never a raise").expect("a texture")
-        };
-        let view = |of: &RtObj<RtTexture>, pixel_format| {
-            let made = of.new_texture_view(pixel_format).expect("never a raise");
-            made.expect("a view")
-        };
-        let (srgb, plain_srgb) = ("rt-plane-views-format-81", "rt-plane-views-format-71");
-        let pfv = super::super::diag::PLANE_PIXEL_FORMAT_VIEW_CODE;
-        let before = (counted(srgb), counted("rt-plane-views-format-80"));
-        let (pfv_before, plain_before) = (counted(pfv), counted(plain_srgb));
-
-        let surface = make(80);
-        let form = "over-buffer: no cache";
-        super::super::diag::surface_texture(Some(&surface), 7, (0x5d5d_0000, 0), (0x11, 64), form);
-        assert_eq!(counted(pfv), pfv_before + 1);
-        let of_surface = view(&surface, 81);
-        let _of_view = view(&of_surface, 80);
-        assert_eq!(
-            (counted(srgb), counted("rt-plane-views-format-80")),
-            (before.0 + 1, before.1 + 1)
-        );
-
-        let plain = make(70);
-        let _of_plain = view(&plain, 71);
-        assert_eq!(counted(plain_srgb), plain_before);
-    }
-
     /// On the GPU the test holds: the device's texture buffer (`newTextureWithDescriptor:` of
     /// `MTLTextureTypeTextureBuffer`), which rt makes only over a buffer, lies over a buffer of the
     /// platform's own ([`make_texture_buffer`]) of the descriptor's storage mode, Shared and
     /// Private, its bytes the row rounded up to rt's texture-buffer alignment, which the texture
     /// holds and lies over whole (one row, `bytesPerRow` long: on KosmicKrisp 1001 RGBA8 texels
-    /// lie over 4016 bytes, m3-max-64400; where rt answers 4, as on RADV, ANV and NVIDIA, 4004);
+    /// lie over 4016 bytes, job 64400; where rt answers 4, as on RADV, ANV and NVIDIA, 4004);
     /// none is rt's own refusal (`rt-refused-ours`). A format rt makes no texture buffer of is
     /// nil, counted, and not under that code.
     #[test]
     fn the_device_s_texture_buffer_lies_over_a_buffer_of_its_own_on_vulkan() {
         use crate::core::platform::device::GpuDevice as _;
-        use crate::core::raise::OnFault;
         let platform = RtPlatform::new();
         let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
-        let counted = |code: &str| {
-            (crate::answer::degradation_counts().into_iter())
-                .find(|(c, _)| c == code)
-                .map_or(0, |(_, n)| n)
-        };
         let ours = counted(RtRefusal::Ours.code());
         let rgba8 = rt::PixelFormat::RGBA8Unorm;
         let alignment = (device.rt().minimum_texture_buffer_alignment(rgba8))
@@ -2850,8 +2744,7 @@ mod tests {
                 resource_options: Some(resource_options),
                 ..TextureDesc::default()
             };
-            let made = device.new_texture(OnFault::Return, &platform.texture_descriptor(&desc));
-            made.expect("never a raise")
+            device.new_texture(&platform.texture_descriptor(&desc))
         };
         let row = 4004_u64.next_multiple_of(alignment);
         for storage in [0, STORAGE_PRIVATE] {
@@ -2883,7 +2776,6 @@ mod tests {
     #[test]
     fn a_refused_view_s_detail_names_the_texture_s_usage_on_vulkan() {
         use crate::core::platform::device::GpuDevice as _;
-        use crate::core::raise::OnFault;
         let platform = RtPlatform::new();
         let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
         let desc = TextureDesc {
@@ -2894,8 +2786,8 @@ mod tests {
             resource_options: Some(STORAGE_PRIVATE),
             ..TextureDesc::default()
         };
-        let made = device.new_texture(OnFault::Return, &platform.texture_descriptor(&desc));
-        let texture = made.expect("never a raise").expect("a texture");
+        let made = device.new_texture(&platform.texture_descriptor(&desc));
+        let texture = made.expect("a texture");
         let what = ViewDetail {
             format: 81,
             view_type: 2,
@@ -2915,7 +2807,7 @@ mod tests {
     /// On the GPU the test holds: an image for views (a shape's image of the platform's own,
     /// `reims_vgpu`'s `ApiPlatform::shape_image`) reads zero before any write, through a blit and
     /// through a view at a guest's index that a kernel samples, though an image of its descriptor
-    /// held other bytes just before it, read back so and let go of: the per-shape form takes such
+    /// held other bytes just before it, read back so and let go of: a surface's cache takes such
     /// an image's fill from a buffer with no memory as made (`shapes`, "Zeros"), which a runtime
     /// that left a new image's bytes as its memory held them would break here, not in a guest
     #[test]
@@ -2928,12 +2820,10 @@ mod tests {
         use crate::core::platform::resource::{Buffer as _, Library as _};
         use crate::core::platform::types::{MtlOrigin, MtlSize};
         use crate::core::platform::values::SamplerDesc;
-        use crate::core::raise::OnFault;
         const SAMPLE: &[u8] = include_bytes!("../../../../tests/shaders/compute_sample.metallib");
         const SIDE: u64 = 64;
         const BYTES: u64 = SIDE * SIDE * 4;
         const INDEX: u64 = 4000;
-        let on = OnFault::Return;
         let platform = RtPlatform::new();
         let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
         let queue = device.new_command_queue().expect("a command queue");
@@ -2946,8 +2836,8 @@ mod tests {
             ..TextureDesc::default()
         };
         let shared = |length: u64, byte: u8| {
-            let made = device.new_buffer_of_length(on, length, 0);
-            let made = made.expect("never a raise").expect("a buffer");
+            let made = device.new_buffer_of_length(length, 0);
+            let made = made.expect("a buffer");
             // SAFETY: a Shared buffer of `length` bytes, which no command uses yet.
             unsafe {
                 std::ptr::write_bytes(made.contents().as_ptr::<u8>(), byte, length.to_usize())
@@ -2955,33 +2845,34 @@ mod tests {
             made
         };
         let blit = |cmd: BlitCmd<'_, RtPlatform>| {
-            let cb = queue.command_buffer(on).expect("never a raise");
+            let cb = queue.command_buffer();
             let cb = cb.expect("a command buffer");
-            let encoder = cb.blit_encoder(on).expect("never a raise");
+            let encoder = cb.blit_encoder();
             let encoder = encoder.expect("a blit encoder");
             assert_eq!(
-                encoder.encode(on, cmd),
-                Ok(crate::core::platform::Encoded::RECORDED)
+                encoder.encode(cmd),
+                crate::core::platform::Encoded::RECORDED
             );
             assert_eq!(
-                encoder.encode(on, BlitCmd::EndEncoding),
-                Ok(crate::core::platform::Encoded::RECORDED)
+                encoder.encode(BlitCmd::EndEncoding),
+                crate::core::platform::Encoded::RECORDED
             );
-            assert_eq!(cb.commit(on), Ok(()));
-            assert_eq!(cb.wait_until_completed(on), Ok(()));
+            assert_eq!(cb.commit(), Ok(()));
+            cb.wait_until_completed();
         };
         let read = |texture: &RtObj<RtTexture>| -> Vec<u8> {
             let out = shared(BYTES, 0x5a);
             blit(BlitCmd::CopyTextureToBuffer {
-                source_texture: texture,
+                source_texture: Some(texture),
                 source_slice: 0,
                 source_level: 0,
                 source_origin: MtlOrigin::default(),
                 source_size: MtlSize::new(SIDE, SIDE, 1),
-                destination_buffer: &out,
+                destination_buffer: Some(&out),
                 destination_offset: 0,
                 destination_bytes_per_row: SIDE * 4,
                 destination_bytes_per_image: BYTES,
+                options: None,
             });
             // SAFETY: the Shared buffer's bytes, which no command writes any more.
             let bytes = unsafe {
@@ -2995,15 +2886,16 @@ mod tests {
             .expect("an image for views");
         let bytes = shared(BYTES, 0xa5);
         blit(BlitCmd::CopyBufferToTexture {
-            source_buffer: &bytes,
+            source_buffer: Some(&bytes),
             source_offset: 0,
             source_bytes_per_row: SIDE * 4,
             source_bytes_per_image: BYTES,
             source_size: MtlSize::new(SIDE, SIDE, 1),
-            destination_texture: &dirty,
+            destination_texture: Some(&dirty),
             destination_slice: 0,
             destination_level: 0,
             destination_origin: MtlOrigin::default(),
+            options: None,
         });
         assert!(
             read(&dirty).iter().all(|&b| b == 0xa5),
@@ -3016,23 +2908,21 @@ mod tests {
             .expect("an image for views");
         assert!(read(&fresh).iter().all(|&b| b == 0), "zero through a blit");
 
-        assert_eq!(device.reserve_resource_indices(0, &[INDEX]), Ok(()));
+        device.reserve_resource_indices(0, &[INDEX]);
         let view = fresh.new_texture_view_at_index(80, INDEX);
-        let view = view
-            .expect("never a raise")
-            .expect("a view at the guest's index");
-        let library = device.new_library(SAMPLE).expect("never a raise");
+        let view = view.expect("a view at the guest's index");
+        let library = device.new_library(SAMPLE);
         let library = library.expect("a metallib").expect("a library");
-        let function = library.new_function(on, "sample_k").expect("never a raise");
+        let function = library.new_function("sample_k");
         let function = function.expect("a function of the table");
         let state = device.new_compute_pipeline_state_for_function(Some(&function));
         let state = state.expect("a compute state").expect("a compute state");
         let sampler = device.new_sampler_state(&SamplerDesc::default());
-        let sampler = sampler.expect("never a raise").expect("a sampler state");
+        let sampler = sampler.expect("a sampler state");
         let sampled = shared(16, 0xa5);
-        let cb = queue.command_buffer(on).expect("never a raise");
+        let cb = queue.command_buffer();
         let cb = cb.expect("a command buffer");
-        let encoder = cb.compute_encoder(on).expect("never a raise");
+        let encoder = cb.compute_encoder();
         let encoder = encoder.expect("a compute encoder");
         let cmds = [
             ComputeCmd::SetComputePipelineState {
@@ -3058,15 +2948,10 @@ mod tests {
             ComputeCmd::EndEncoding,
         ];
         for cmd in cmds {
-            assert_eq!(
-                encoder
-                    .encode(on, cmd)
-                    .map(crate::core::platform::Encoded::go_on),
-                Ok(())
-            );
+            encoder.encode(cmd).go_on();
         }
-        assert_eq!(cb.commit(on), Ok(()));
-        assert_eq!(cb.wait_until_completed(on), Ok(()));
+        assert_eq!(cb.commit(), Ok(()));
+        cb.wait_until_completed();
         // SAFETY: the Shared buffer's 4 words, which no command writes any more.
         let words = unsafe { std::slice::from_raw_parts(sampled.contents().as_ptr::<u32>(), 4) };
         assert_eq!(words.to_vec(), vec![0u32; 4], "zero through a sample");
@@ -3090,7 +2975,6 @@ mod tests {
         use crate::core::platform::command::{CommandBuffer as _, CommandQueue as _};
         use crate::core::platform::device::GpuDevice as _;
         use crate::core::platform::types::CommandBufferStatus;
-        use crate::core::raise::OnFault;
         use crate::rt_platform::RtCommandBuffer;
         // Command buffers in flight, textures released after each commit, and commits.
         const DEPTH: usize = 3;
@@ -3099,7 +2983,6 @@ mod tests {
         // Each command buffer fills a Private buffer of `FILL` bytes `FILLS` times: a GiB.
         const FILL: u64 = 32 << 20;
         const FILLS: usize = 32;
-        let on = OnFault::Return;
         let platform = RtPlatform::new();
         let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
         // Whether the driver reports rt's physical device as a CPU device.
@@ -3114,8 +2997,8 @@ mod tests {
             let gauges = device.rt().counters().gauges();
             (gauges.textures, gauges.releases_waiting)
         };
-        let filled = device.new_buffer_of_length(on, FILL, STORAGE_PRIVATE);
-        let filled = filled.expect("never a raise").expect("a buffer");
+        let filled = device.new_buffer_of_length(FILL, STORAGE_PRIVATE);
+        let filled = filled.expect("a buffer");
         let desc = platform.texture_descriptor(&TextureDesc {
             width: 64,
             height: 64,
@@ -3124,7 +3007,7 @@ mod tests {
         });
         let start = gauges();
         let made = |_| {
-            let made = device.new_texture(on, &desc).expect("never a raise");
+            let made = device.new_texture(&desc);
             made.expect("a texture")
         };
         let mut textures: Vec<RtObj<RtTexture>> = (0..ROUNDS * PER).map(made).collect();
@@ -3132,16 +3015,16 @@ mod tests {
         let each = (gauges().0 - start.0) / (ROUNDS * PER).to_u64();
         assert!(each >= 1, "rt counts the textures made");
         let waited = |commands: &RtObj<RtCommandBuffer>| {
-            assert_eq!(commands.wait_until_completed(on), Ok(()));
+            commands.wait_until_completed();
             assert_eq!(commands.status(), CommandBufferStatus::COMPLETED);
         };
         let mut flight = VecDeque::new();
         // The most textures rt kept after the test released them, at a commit.
         let mut most = 0;
         for _ in 0..ROUNDS {
-            let commands = queue.command_buffer(on).expect("never a raise");
+            let commands = queue.command_buffer();
             let commands = commands.expect("a command buffer");
-            let encoder = commands.blit_encoder(on).expect("never a raise");
+            let encoder = commands.blit_encoder();
             let encoder = encoder.expect("a blit encoder");
             for _ in 0..FILLS {
                 let fill = BlitCmd::FillBuffer {
@@ -3150,15 +3033,15 @@ mod tests {
                     value: 0x5a,
                 };
                 assert_eq!(
-                    encoder.encode(on, fill),
-                    Ok(crate::core::platform::Encoded::RECORDED)
+                    encoder.encode(fill),
+                    crate::core::platform::Encoded::RECORDED
                 );
             }
             assert_eq!(
-                encoder.encode(on, BlitCmd::EndEncoding),
-                Ok(crate::core::platform::Encoded::RECORDED)
+                encoder.encode(BlitCmd::EndEncoding),
+                crate::core::platform::Encoded::RECORDED
             );
-            assert_eq!(commands.commit(on), Ok(()));
+            assert_eq!(commands.commit(), Ok(()));
             flight.push_back(commands);
             textures.truncate(textures.len() - PER);
             if flight.len() == DEPTH {

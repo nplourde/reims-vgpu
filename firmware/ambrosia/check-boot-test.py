@@ -1,17 +1,24 @@
 #!/usr/bin/env python3
-"""Tests the end of firmware/ambrosia/check-boot.sh, the guest's own power-off, with no VM:
+"""Tests firmware/ambrosia/check-boot.sh's end, the guest's own power-off, its readings of logs and
+of a picture's colours, and the bundle it gives a restored VM, with no VM:
 
     python3 -I firmware/ambrosia/check-boot-test.py
 
-Each case runs the script's `poweroff_guest` function in bash, as the script defines it, against
-a QMP server of the test's own on a socket in a new directory, which acts as QEMU does for a guest
-that powers off, reboots, never powers off, or whose QEMU ends. The guest's shutdown is a command
-that marks a file, which the server reads as the guest's shutdown starting. It also checks that
-the script's end runs the power-off before it stops QEMU. It prints a line for each case and exits
-1 where one fails.
+Each reading, a function of the script's, is given lines it is to know and lines it is not, as a
+check whose pattern matches nothing must not pass for that. The lines it knows are made from the
+strings the library's and the kext's sources log, so a change of one of those fails here until the
+script reads it.
+
+Each case of the power-off runs the script's `poweroff_guest` function in bash, as the script
+defines it, against a QMP server of the test's own on a socket in a new directory, which acts as
+QEMU does for a guest that powers off, reboots, never powers off, or whose QEMU ends. The guest's
+shutdown is a command that marks a file, which the server reads as the guest's shutdown starting. It
+also checks that the script's end runs the power-off before it stops QEMU. It prints a line for each
+case and exits 1 where one fails.
 """
 import json
 import os
+import plistlib
 import re
 import socket
 import subprocess
@@ -26,9 +33,9 @@ BASH = "/bin/bash"  # the script's own, bash 3.2 on macOS
 BOUND = 2  # the cases' bound in seconds, in place of the script's 60 (300 under TCG)
 
 
-def function(text):
-    """poweroff_guest's definition in check-boot.sh, or None."""
-    m = re.search(r"^poweroff_guest\(\) \{\n.*?^\}\n", text, re.S | re.M)
+def function(text, name="poweroff_guest"):
+    """NAME's definition in check-boot.sh, or None."""
+    m = re.search(rf"^{name}\(\) \{{\n.*?^\}}\n", text, re.S | re.M)
     return m.group(0) if m else None
 
 
@@ -148,7 +155,7 @@ for title, args, want_rc, want in CASES:
           + ("" if ok else f" ({said}; wanted exit {want_rc}, /{want}/)"))
 
 # The script's end: the power-off, its verdict and only then stop_qemu; and the check is named.
-end = text[text.index("# --- the checks"):text.index("# The screendump's colours")]
+end = text[text.index("# --- the checks"):text.index("# What the host's log says of the display")]
 call = end.find('poweroff_guest "$poweroff_wait"')
 stop = end.find("\nstop_qemu\n")
 names = re.search(r"^names=\((.*?)\)", text, re.S | re.M)
@@ -159,5 +166,169 @@ print(f"check-boot-test: {'ok' if ok else 'FAIL'}: the end powers the guest off 
                                                      " or no poweroff in names)"))
 
 total = len(CASES) + 1
+
+
+def newc(members):
+    """A "newc" archive of MEMBERS, each a name and its bytes, with its trailer."""
+    out = b""
+    for name, body in [*members, ("TRAILER!!!", b"")]:
+        fields = [0] * 13
+        fields[6], fields[11] = len(body), len(name) + 1
+        out += b"070701" + b"".join(b"%08X" % f for f in fields) + name.encode() + b"\0"
+        out += bytes(-len(out) % 4) + body
+        out += bytes(-len(out) % 4)
+    return out
+
+
+def bundled(ours, vms):
+    """vm_bundle's exit status, what it says, and the bundle it writes from a bundle whose
+    config.plist is OURS and a VM's configuration whose is VMS."""
+    kext = ("Kexts/A.kext/A", b"kext")
+    with tempfile.TemporaryDirectory(prefix="cbt.") as d:
+        paths = [os.path.join(d, n) for n in ("ours", "vms", "out")]
+        for path, members in zip(paths, ([("config.plist", plistlib.dumps(ours)), kext],
+                                         [("config.plist", plistlib.dumps(vms))])):
+            with open(path, "wb") as f:
+                f.write(newc(members))
+        script = (function(text, "vm_bundle") or "") + "vm_bundle " + " ".join(paths)
+        p = subprocess.run([BASH, "-c", script], capture_output=True, text=True)
+        out = open(paths[2], "rb").read() if os.path.exists(paths[2]) else None
+    return p.returncode, p.stderr.strip(), out, kext
+
+
+# A restored VM's own kernel patches follow the bundle's, once each, and the rest stays as it is; a
+# configuration with anything else is refused.
+P1, P2, P3 = ({"Identifier": "k", "Find": bytes([i]), "Replace": b"\0"} for i in (1, 2, 3))
+rc, said, out, kext = bundled({"Kernel": {"Add": ["a"], "Patch": [P1, P2]}, "Graphics": {}},
+                              {"Kernel": {"Patch": [P2, P3]}})
+want = {"Kernel": {"Add": ["a"], "Patch": [P1, P2, P3]}, "Graphics": {}}
+bundles = [("a restored VM's own kernel patches follow the bundle's",
+            rc == 0 and out == newc([("config.plist", plistlib.dumps(want)), kext]), said)]
+rc, said, out, _ = bundled({"Kernel": {"Patch": [P1]}}, {"Kernel": {"Patch": [P2]}, "BootArgs": "-v"})
+bundles.append(("a VM's configuration with more than its patches is refused",
+                rc != 0 and out is None and "holds more than Kernel > Patch" in said, said))
+for title, ok, said in bundles:
+    failed += not ok
+    print(f"check-boot-test: {'ok' if ok else 'FAIL'}: {title}" + ("" if ok else f" ({said})"))
+total += len(bundles)
+
+
+def logged(path, starts):
+    """The string literal of the source PATH that starts with STARTS, as the source logs it: C's and
+    Rust's pieces and line ends joined, each value in it 7 and each text "GPU"."""
+    with open(os.path.join(HERE, "../..", path)) as f:
+        source = f.read()
+    at = source.index('"' + starts) + 1
+    literal = re.match(r'(?:[^"\\]|\\.)*(?:"\s*"(?:[^"\\]|\\.)*)*', source[at:], re.S).group(0)
+    literal = re.sub(r'"\s*"|\\\n\s*|\\n', "", literal)
+    return re.sub(r"%s", "GPU", re.sub(r"\{\w*\}|%llu", "7", literal))
+
+
+def reading(name, *args):
+    """What the script's function NAME prints for ARGS and its exit status. An argument given as a
+    list is a log of those lines, whose path the function takes."""
+    with tempfile.TemporaryDirectory(prefix="cbt.") as d:
+        log = os.path.join(d, "log")
+        for i, a in enumerate(args):
+            if isinstance(a, list):
+                with open(log, "w") as f:
+                    f.write("".join(line + "\n" for line in a))
+                args = args[:i] + (log,) + args[i + 1:]
+        p = subprocess.run([BASH, "-c", f'{function(text, name) or "false; "}\n{name} "$@"', name, *args],
+                           capture_output=True, text=True, timeout=30)
+    return p.stdout.strip() + p.stderr.strip(), p.returncode
+
+
+STAMP = "2026-01-02T03:04:05.678901Z reims-vgpu INFO reims_vgpu::graphics: "
+budget = STAMP + logged("crates/reims-vgpu/src/graphics.rs", "IOSurface device caches: {} MiB at most")
+made = STAMP + logged("crates/reims-vgpu/src/graphics/decode/mod.rs", "IOSurface device caches: {} made;")
+old = (STAMP + "IOSurface device caches: 1206 made; 101 fills of 51 MiB; 1108 deferred (3 carrying pages), 2"
+       " refused, 1 refused as they might lie in place, 250 named their pages (0 copied)")
+broken = STAMP + "IOSurface device caches: 1206 made; 1108 put off, 2 refused"
+copies = (STAMP + "copies so far: rt none; IOSurface device caches: 3 made, 0 fills of 0 bytes")
+count = logged("guest/kext/src/RgfxAcceleratorLocks.cpp", "RgfxAccelerator: counting an IOSurface's")
+counted, not_counted = (count.replace("usGPU: GPU,", f"us: {w},") for w in ("counted", "not counted"))
+shown = logged("crates/reims-vgpu/src/graphics.rs", "the display shows IOSurface {id}")
+fatal = logged("crates/reims-vgpu-vulkan/src/core/raise/death.rs", "reims-vgpu: fatal: {id}")
+probe = "present_probe: OK mode=fullscreen presented=601 dropped={} unanswered={} seconds=10"
+READINGS = [
+    ("the host's count of its caches, as the source logs it", ("caches_count", [budget, made]), "7 7 7 7", 0),
+    ("the host's count with its older words", ("caches_count", [budget, old]), "1206 1108 3 2", 0),
+    ("the last of two counts", ("caches_count", [budget, old, made]), "7 7 7 7", 0),
+    ("a count in another form", ("caches_count", [budget, broken]),
+     "unknown: " + broken[len(STAMP) + 25:], 0),
+    ("a count in another form before one that is known", ("caches_count", [broken, made]),
+     "unknown: " + broken[len(STAMP) + 25:], 0),
+    ("the budget alone, and a debug line of copies: no cache made", ("caches_count", [budget, copies]),
+     "none", 0),
+    ("a log that never names the caches", ("caches_count", [STAMP + "pool: 7 MiB"]),
+     "unknown: no line on them", 0),
+    ("the kext's counts, as the source logs them", ("kext_counts", f"{counted}\n{not_counted}\n{counted}"),
+     "2 1 0", 0),
+    ("a kext's count in another form", ("kext_counts", counted.replace("counted", "tallied")), "0 0 1", 0),
+    ("the guest's log read, no line found", ("log_lines", "check-boot-read 1"), "", 0),
+    ("the guest's log read, one line found", ("log_lines", "a denial\ncheck-boot-read 1"), "a denial", 0),
+    ("the guest's log not read", ("log_lines", "check-boot-read 0"), "", 1),
+    ("no answer from the guest", ("log_lines", ""), "", 1),
+    ("a probe that dropped nothing", ("probe_passes", probe.format(0, 0), "0"), "", 0),
+    ("a probe that dropped a fifth", ("probe_passes", probe.format(150, 0), "0"), "", 1),
+    ("a probe that dropped a fifth under TCG", ("probe_passes", probe.format(150, 0), "1"), "", 0),
+    ("a probe's line without its drops", ("probe_passes", probe.format(0, 0).replace("dropped", "lost"), "0"),
+     "", 1),
+    ("a log with the library's lines", ("library_lines", [budget, made]), "2", 0),
+    ("a log with none of the library's lines", ("library_lines", ["qemu: no device", "reims-vgpu: x"]),
+     "0", 1),
+    ("a desktop's picture", ("desktop_colours", "245310 0.0412"), "", 0),
+    ("a picture before the Dock and the wallpaper", ("desktop_colours", "10211 0.9460"), "", 1),
+    ("a picture before the wallpaper", ("desktop_colours", "20733 0.8700"), "", 1),
+    ("a picture of few colours", ("desktop_colours", "1023 0.0412"), "", 1),
+    ("a picture not read", ("desktop_colours", "unread: no pixels"), "", 1),
+]
+for title, call, want, want_rc in READINGS:
+    said, rc = reading(*call)
+    ok = (said, rc) == (want, want_rc)
+    failed += not ok
+    print(f"check-boot-test: {'ok' if ok else 'FAIL'}: {title}"
+          + ("" if ok else f" ({call[0]} printed {said!r}, exit {rc}; wanted {want!r}, exit {want_rc})"))
+total += len(READINGS)
+
+# The port the guest's SSH takes: free after a boot whose connections were closed at the host's end
+# just before, which hold the port a while yet, and taken while something listens on it. It listens
+# with SO_REUSEADDR as QEMU's forward does: Linux lets a new listener past the connections only of one
+# that had it too.
+listener = socket.socket()
+listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+listener.bind(("127.0.0.1", 0))
+listener.listen(1)
+port = listener.getsockname()[1]
+listening = reading("port_free", str(port))[1]
+client = socket.create_connection(("127.0.0.1", port))
+served, _ = listener.accept()
+listener.close()
+served.close()
+client.close()
+for title, rc, want_rc in [("a port something listens on", listening, 1),
+                           ("a port a closed boot's connections still hold",
+                            reading("port_free", str(port))[1], 0)]:
+    ok = rc == want_rc
+    failed += not ok
+    total += 1
+    print(f"check-boot-test: {'ok' if ok else 'FAIL'}: {title}"
+          + ("" if ok else f" (port_free's exit {rc}; wanted {want_rc})"))
+
+# The lines of the library's that the script counts in place, as the sources log them.
+with open(os.path.join(HERE, "../../crates/reims-vgpu-vulkan/src/rt_platform/command.rs")) as f:
+    command = f.read()
+code = re.search(r'^const DEVICE_LOST: &str = "(.*)";$', command, re.M)
+lost = f"({code.group(1)})" if code and "makes the device again ({DEVICE_LOST})" in command else "none"
+for what, line, pattern in [("the display's flips", shown, "the display shows IOSurface [1-9]"),
+                            ("a death", fatal, "reims-vgpu: fatal"),
+                            ("the GPU's loss", lost, "(rt-device-lost)")]:
+    ok = f"'{pattern}'" in text and (pattern in line or re.search(pattern, line) is not None)
+    failed += not ok
+    total += 1
+    print(f"check-boot-test: {'ok' if ok else 'FAIL'}: {what}, as the source logs it"
+          + ("" if ok else f" ({line!r} is not what the script counts, /{pattern}/)"))
+
 print(f"check-boot-test: {'FAIL' if failed else 'PASS'} ({total - failed} of {total} cases)")
 sys.exit(1 if failed else 0)

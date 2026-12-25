@@ -4,6 +4,8 @@
 //! the displays after display 0 in the scanouts' tail (BAR 5), a plug's and an unplug's
 //! `DISPLAY_CHANGED`, and the reset.
 
+use std::sync::Barrier;
+
 use super::*;
 
 /// The guest's driver takes `MULTI_DISPLAY`, before it starts the device.
@@ -155,9 +157,9 @@ fn the_scanouts_open_with_the_take_and_keep_their_pages_across_a_reset() {
 /// count, two displays or more, and a region of `REGION_SIZE` bytes with the scanouts' tail
 #[test]
 fn a_connected_state_needs_display_0_plugged_in_and_the_tail() {
-    let screens = |n: usize| -> Vec<Box<dyn Screen>> {
+    let screens = |n: usize| -> Vec<Arc<dyn Screen>> {
         (0..n)
-            .map(|_| Box::new(crate::display::FixedScreen(MODE)) as Box<dyn Screen>)
+            .map(|_| Arc::new(crate::display::FixedScreen(MODE)) as Arc<dyn Screen>)
             .collect()
     };
     struct Quiet;
@@ -278,6 +280,51 @@ fn later_displays_scan_out_in_their_rooms_of_bar_5() {
         rig.complete(),
         (s, RGFX_STATUS_INVALID_ARGUMENT),
         "display 0 in the tail"
+    );
+}
+
+/// A host whose next interrupt, once `hold` is set, holds the thread that raises it between two
+/// waits at the barrier.
+struct HoldingHost(Arc<(AtomicBool, Barrier)>);
+
+impl Host for HoldingHost {
+    fn raise_interrupt(&self, _vector: u32) {
+        let (hold, barrier) = &*self.0;
+        if hold.swap(false, Ordering::SeqCst) {
+            barrier.wait();
+            barrier.wait();
+        }
+    }
+}
+
+/// An unplug that comes as a refresh tells of the plug before it, once the guest can read that
+/// `DISPLAY_CHANGED` and before the refresh is done with it, is told at the next refresh
+#[test]
+fn an_unplug_as_the_plug_is_told_is_told_next() {
+    let held = Arc::new((AtomicBool::new(false), Barrier::new(2)));
+    let host = Box::new(HoldingHost(Arc::clone(&held)));
+    let mut rig = Rig::made(host, Lanes::default(), 4, Some(0b0001));
+    take_multi_display(&rig);
+    take_ext(&rig);
+    rig.start();
+    rig.send(get_displays());
+    rig.event().unwrap();
+    rig.arm();
+    held.0.store(true, Ordering::SeqCst);
+    assert_eq!(rig.device.set_connected(1, true), Ok(true));
+    let shared = Arc::clone(&rig.device.shared);
+    std::thread::scope(|scope| {
+        scope.spawn(|| shared.refresh(1, 99));
+        held.1.wait();
+        while rig.event_now().is_some() {}
+        assert_eq!(rig.device.set_connected(1, false), Ok(true));
+        held.1.wait();
+    });
+    shared.refresh(1, 100);
+    let changed = RgfxDisplayChanged::read_from_bytes(&rig.event().unwrap()).unwrap();
+    assert_eq!(
+        (changed.header.r#type, changed.display),
+        (RGFX_EVT_DISPLAY_CHANGED, 1)
     );
 }
 
@@ -534,58 +581,89 @@ fn a_reset_keeps_the_connected_state() {
     assert_eq!(states, [Some(true), Some(true), Some(false), Some(true)]);
 }
 
-/// A snapshot carries neither the displays' connected state nor BAR 5's bytes, so one is refused
-/// while a display after display 0 is plugged in, and for the device's life once one was plugged
-/// in while the guest held the scanouts' tail, whose room may then hold the guest's writes, across
-/// an unplug and a reset; a device without a connected state, or whose later displays the guest's
-/// tail never held plugged in, is not refused
+/// A snapshot holds which displays are plugged in, and says that the scanouts' tail may hold the
+/// guest's bytes from the first time a display after display 0 was plugged in while the guest held
+/// it, across an unplug and a reset; a tail the guest took alone, or that a display was plugged in
+/// beside before any take, holds none
 #[test]
-fn a_snapshot_is_refused_while_a_later_display_is_plugged_in_or_its_room_was_used() {
-    assert_eq!(
-        Rig::of_displays(4).device.snapshot_refusal(),
-        None,
-        "no connected state"
-    );
+fn a_snapshot_holds_the_connected_state_and_whether_the_tail_was_used() {
+    let states = |rig: &Rig| {
+        let snap = rig.device.export_snapshot();
+        let connected: Vec<bool> = snap.displays.iter().map(|d| d.connected).collect();
+        (snap.connect, connected, snap.scanouts_used)
+    };
+    let all = Rig::of_displays(4);
+    assert_eq!(states(&all), (false, vec![true; 4], false));
     let rig = connected_rig(0b0001);
-    assert_eq!(rig.device.snapshot_refusal(), None);
+    let first = vec![true, false, false, false];
+    assert_eq!(states(&rig), (true, first.clone(), false));
     take_ext(&rig);
-    assert_eq!(rig.device.snapshot_refusal(), None, "the take alone");
+    assert_eq!(states(&rig), (true, first.clone(), false), "the take alone");
     assert_eq!(rig.device.set_connected(2, true), Ok(true));
-    assert_eq!(
-        rig.device.snapshot_refusal(),
-        Some(SnapshotRefusal::Plugged(2))
-    );
+    assert_eq!(states(&rig), (true, vec![true, false, true, false], true));
     assert_eq!(rig.device.set_connected(2, false), Ok(true));
-    assert_eq!(
-        rig.device.snapshot_refusal(),
-        Some(SnapshotRefusal::TailWritten),
-        "unplugged, its room used"
-    );
+    assert_eq!(states(&rig), (true, first.clone(), true), "unplugged");
     rig.device
         .mmio_write(RGFX_REG_STATUS.into(), RGFX_STATUS_RESET);
-    assert_eq!(
-        rig.device.snapshot_refusal(),
-        Some(SnapshotRefusal::TailWritten),
-        "across a reset"
-    );
-    // Plugged in at the make: refused while plugged in; unplugged before any take, its room unused.
+    assert_eq!(states(&rig), (true, first.clone(), true), "reset");
+    // Plugged in at the make, and out before any take.
     let rig = connected_rig(0b0011);
-    assert_eq!(
-        rig.device.snapshot_refusal(),
-        Some(SnapshotRefusal::Plugged(1))
-    );
+    assert!(!states(&rig).2);
     assert_eq!(rig.device.set_connected(1, false), Ok(true));
-    assert_eq!(
-        rig.device.snapshot_refusal(),
-        None,
-        "never held by the guest"
-    );
+    assert!(!states(&rig).2, "never held by the guest");
     // A take with display 1 plugged in uses its room.
     let rig = connected_rig(0b0011);
     take_ext(&rig);
     assert_eq!(rig.device.set_connected(1, false), Ok(true));
-    assert_eq!(
-        rig.device.snapshot_refusal(),
-        Some(SnapshotRefusal::TailWritten)
-    );
+    assert!(states(&rig).2);
+}
+
+/// A load plugs each display in or out as the snapshot's was, whatever the device was made with,
+/// and opens the scanouts' tail its guest held, so the guest goes on plugging displays; the tail's
+/// use goes on being known
+#[test]
+fn a_load_plugs_the_displays_as_they_were_and_opens_the_tail() {
+    let saver = connected_rig(0b0001);
+    take_ext(&saver);
+    assert_eq!(saver.device.set_connected(2, true), Ok(true));
+    saver.device.quiesce().unwrap();
+    let snap = saver.device.export_snapshot();
+
+    let loader = connected_rig(0b1011);
+    assert_eq!(loader.device.snapshot_other_displays(&snap), None);
+    assert!(!loader.device.scanouts_open());
+    assert_eq!(loader.device.import_snapshot(&snap), Ok(()));
+    let states: Vec<_> = (0..4).map(|i| loader.device.connected(i)).collect();
+    assert_eq!(states, [Some(true), Some(false), Some(true), Some(false)]);
+    assert!(loader.device.scanouts_open());
+    let again = loader.device.export_snapshot();
+    assert_eq!(again.displays, snap.displays);
+    assert!(again.connect && again.scanouts_used);
+    loader.device.unquiesce();
+    assert_eq!(loader.device.set_connected(3, true), Ok(true));
+}
+
+/// A snapshot of a device with another count of displays, or whose displays have a connected state
+/// where the loading device's have none, is refused, in words that say both, the device as it was
+#[test]
+fn a_snapshot_of_other_displays_is_refused() {
+    let snap = connected_rig(0b0011).device.export_snapshot();
+    for (loader, here) in [
+        (Rig::of_displays(4), "this one has 4 display(s)"),
+        (
+            Rig::of_displays_connected(3, Some(0b001)),
+            "this one has 3 display(s), which can be plugged in and out",
+        ),
+    ] {
+        let why = loader.device.snapshot_other_displays(&snap).unwrap();
+        assert_eq!(
+            why,
+            format!(
+                "the VM was saved with 4 display(s), which can be plugged in and out, and {here}"
+            )
+        );
+        assert!(loader.device.import_snapshot(&snap).is_err());
+        assert!(!loader.device.is_quiesced());
+        assert!(!loader.device.scanouts_open());
+    }
 }

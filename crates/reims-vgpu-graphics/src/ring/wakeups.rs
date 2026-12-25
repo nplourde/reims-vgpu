@@ -40,7 +40,7 @@
 //! The controls (`#[ignore]`, run with `--run-ignored only`) race the same with one side's fence
 //! dropped, its store release and its load acquire: the guest's, as the guest driver of issue
 //! #158 published, and the host's. Wakes lost per million messages, the guest's fence dropped /
-//! the host's, one run each on 2026-11-15 (jobs m3-max-34985, -34986 and -34987):
+//! the host's, one run each on 2026-11-15 (jobs 34985, -34986 and -34987):
 //!
 //! | CPU | the doorbell | the room |
 //! |---|---|---|
@@ -274,11 +274,7 @@ fn race_the_sleep(
             wait_for_take(region, BELL_AT, produced);
             lead.spin();
             out.published += 1;
-            let header = RgfxMsgHeader {
-                r#type: 1,
-                size: size_of::<RgfxMsgHeader>() as u32,
-                seqno: out.published,
-            };
+            let header = RgfxMsgHeader::of(1, size_of::<RgfxMsgHeader>(), out.published);
             std::hint::black_box(
                 region
                     .atomic_u32(BELL_AT.header + CONSUMER_IDLE)
@@ -383,14 +379,8 @@ fn race_the_take(ask: fn(&Region), room: fn(&Consumer, &Region) -> bool) -> Race
                 }
             }
             out.published += 1;
-            message[..16].copy_from_slice(
-                RgfxMsgHeader {
-                    r#type: 1,
-                    size: len as u32,
-                    seqno: out.published,
-                }
-                .as_bytes(),
-            );
+            message[..16]
+                .copy_from_slice(RgfxMsgHeader::of(1, len as usize, out.published).as_bytes());
             region.write(ROOM_AT.data_at(produced), &message);
             produced += len;
             region

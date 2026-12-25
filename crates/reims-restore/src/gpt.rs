@@ -5,6 +5,7 @@
 use std::io::{Seek, SeekFrom, Write};
 
 use anyhow::{Result, ensure};
+use reims_apfs::ondisk::part;
 use uuid::Uuid;
 
 /// The sector size of the table.
@@ -15,13 +16,6 @@ const ENTRY_LEN: usize = 128;
 const ENTRY_SECTORS: u64 = (ENTRIES * ENTRY_LEN) as u64 / SECTOR;
 /// The first LBA a partition may use.
 const FIRST_USABLE: u64 = 2 + ENTRY_SECTORS;
-
-/// The iBoot system container's type, `Apple_APFS_ISC`.
-pub const ISC_TYPE: Uuid = Uuid::from_u128(0x69646961_6700_11aa_aa11_00306543ecac);
-/// The main container's type, `Apple_APFS`.
-pub const APFS_TYPE: Uuid = Uuid::from_u128(0x7c3457ef_0000_11aa_aa11_00306543ecac);
-/// The recoveryOS container's type, `Apple_APFS_Recovery`.
-pub const RECOVERY_TYPE: Uuid = Uuid::from_u128(0x52637672_7900_11aa_aa11_00306543ecac);
 
 /// The iBoot system container: 500 MiB from LBA 40.
 const ISC_FIRST: u64 = 40;
@@ -75,7 +69,7 @@ pub struct Table {
 
 impl Table {
     /// The table of a disk of `size` bytes, with random GUIDs. The layout is that of a 64 GiB
-    /// disk Virtualization.framework restored (14.6.1 to 27.2.1, all alike) **[vz]**; on other
+    /// disk Virtualization.framework restored (14.6.1 to 27.2.1, all alike) **\[vz\]**; on other
     /// sizes the first and last partitions keep their places from each end.
     pub fn layout(size: u64) -> Result<Self> {
         let g = || Uuid::new_v4();
@@ -102,21 +96,21 @@ impl Table {
             sectors,
             parts: [
                 Partition {
-                    kind: ISC_TYPE,
+                    kind: part::APFS_ISC,
                     guid: guids[0],
                     name: "iBootSystemContainer",
                     first: ISC_FIRST,
                     last: main_first - 1,
                 },
                 Partition {
-                    kind: APFS_TYPE,
+                    kind: part::APFS,
                     guid: guids[1],
                     name: "Container",
                     first: main_first,
                     last: recovery_first - 1,
                 },
                 Partition {
-                    kind: RECOVERY_TYPE,
+                    kind: part::APFS_RECOVERY,
                     guid: guids[2],
                     name: "RecoveryOSContainer",
                     first: recovery_first,
@@ -224,7 +218,7 @@ pub fn guid_bytes(u: Uuid) -> [u8; 16] {
 mod tests {
     use super::*;
 
-    /// The 64 GiB layout every reference guest has **[vz]**, with GUIDs of the tests' own.
+    /// The 64 GiB layout every reference guest has **\[vz\]**, with GUIDs of the tests' own.
     #[test]
     fn a_64_gib_disk_is_laid_out_as_vzs() {
         let t = Table::layout(64 << 30).unwrap();
@@ -254,11 +248,10 @@ mod tests {
         t.write(&mut disk).unwrap();
         let read = reims_apfs::gpt::read(&disk).unwrap();
         assert_eq!(read.sector_size, SECTOR);
-        assert_eq!(read.disk_guid, "00000000-0000-0000-0000-00000000D15C");
+        assert_eq!(read.disk_guid, t.disk);
         assert_eq!(read.partitions.len(), 3);
         for (r, p) in read.partitions.iter().zip(&t.parts) {
-            assert_eq!(r.type_guid, p.kind.to_string().to_uppercase());
-            assert_eq!(r.unique_guid, p.guid.to_string().to_uppercase());
+            assert_eq!((r.type_guid, r.unique_guid), (p.kind, p.guid));
             assert_eq!(r.name, p.name);
             assert_eq!((r.first_lba, r.last_lba), (p.first, p.last));
         }
@@ -334,10 +327,10 @@ mod tests {
         }
     }
 
-    impl reims_apfs::dev::Source for Sparse {
-        fn read_at(&self, off: u64, buf: &mut [u8]) -> std::io::Result<()> {
+    impl reims_apfs::source::ReadAt for Sparse {
+        fn read_at(&self, off: u64, buf: &mut [u8]) -> std::io::Result<usize> {
             buf.copy_from_slice(&self.bytes_at(off, buf.len()));
-            Ok(())
+            Ok(buf.len())
         }
         fn len(&self) -> u64 {
             self.len

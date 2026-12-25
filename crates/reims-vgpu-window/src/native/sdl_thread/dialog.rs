@@ -5,15 +5,16 @@
 //! - **On Windows** it is the system's message box, which the window owns
 //!   (`super::super::windows`, `ask_in_a_message_box`), for every close.
 //! - **On Linux** it is zenity's question (`zenity`), where the window draws no question of its
-//!   own (`super::sdl`, `overlay_unshown`) and zenity is installed. zenity is a process of its
-//!   own, which the window does not own; it is run as SDL 3.4.18 runs it for a message box
+//!   own (`super::sdl`, `overlay_unshown`), or nobody would see it there (`out_of_sight`), and
+//!   zenity is installed. zenity is a process of its
+//!   own, which the window does not own; it is run as SDL 3.4.22 runs it for a message box
 //!   (`SDL_Zenity_ShowMessageBox`, read from its code), with the same arguments.
 //!
 //! The answer goes back to the UI thread, posted ([`ask`]). Where the dialog does not show
 //! (zenity not installed, or failing; the message box failing), the question goes to SDL's message
 //! box on the UI thread instead (`super::sdl`, `ask_in_sdls_box`), which holds that thread until it
 //! is answered: on Linux SDL's own X11 dialog, and on Wayland nothing, where the close keeps the VM
-//! running.
+//! running. One asked first for a window that nobody sees goes to the window instead.
 //!
 //! **The display's end** while the dialog is up ([`end_of`], on the thread that ends the display)
 //! ends the dialog, its answer Cancel: zenity's process is sent SIGTERM, and Windows' message box
@@ -23,14 +24,14 @@
 #[cfg(target_os = "linux")]
 use std::ffi::OsStr;
 
-use reims_vgpu_vulkan::core::rt::spawn_named;
 use reims_vgpu_vulkan::core::sync::Mutex;
+use reims_vgpu_vulkan::core::work::spawn_named;
 use reims_vgpu_vulkan::os::OsThreads;
 use sdl3_sys::everything::SDL_Window;
 
 use crate::close::Answer;
 #[cfg(target_os = "linux")]
-use crate::close::{CANCEL, DETAIL, QUESTION, TURN_OFF};
+use crate::close::{self, TURN_OFF, Topic};
 
 /// The question thread's stack.
 const STACK: usize = 1024 * 1024;
@@ -150,33 +151,27 @@ static DIALOGS: Mutex<Dialogs<Ender>> = Mutex::new(Dialogs::new());
 /// Asks the question for windows `ids` in the OS's dialog over window `id`, whose SDL window is
 /// `parent`, on the question thread (the module doc), from the UI thread. The answer is posted
 /// back to the UI thread for [`super::sdl::finish`], Cancel where the display's end ended the
-/// dialog; a dialog that did not show hands the question to SDL's message box there
-/// ([`super::sdl::ask_in_sdls_box`]).
-pub(super) fn ask(id: u64, parent: *mut SDL_Window, ids: Vec<u64>) {
+/// dialog; a dialog that did not show hands the question to `unshown` there, SDL's message box
+/// ([`super::sdl::ask_in_sdls_box`]) or the window.
+pub(super) fn ask(id: u64, parent: *mut SDL_Window, ids: Vec<u64>, unshown: fn(u64, Vec<u64>)) {
     // SAFETY: SDL's window, open, on the UI thread, which made it (the caller's).
     #[cfg(target_os = "windows")]
     let owner = unsafe { super::super::windows::handle_of(parent) } as usize;
     #[cfg(target_os = "linux")]
     let _ = parent;
     DIALOGS.lock().opened(id);
-    spawn_named(
-        &OsThreads::new(),
-        "reims-vgpu.question",
-        STACK,
-        Box::new(()),
-        move || {
-            #[cfg(target_os = "linux")]
-            let answer = zenity(OsStr::new("zenity"), id);
-            #[cfg(target_os = "windows")]
-            let answer = super::super::windows::ask_in_a_message_box(owner, id);
-            let ended = DIALOGS.lock().done(id);
-            super::ui::post(move || match (ended, answer) {
-                (true, _) => super::sdl::finish(id, &ids, Answer::Cancel),
-                (false, Some(answer)) => super::sdl::finish(id, &ids, answer),
-                (false, None) => super::sdl::ask_in_sdls_box(id, ids),
-            });
-        },
-    );
+    spawn_named(&OsThreads::new(), "reims-vgpu.question", STACK, move || {
+        #[cfg(target_os = "linux")]
+        let answer = zenity(OsStr::new("zenity"), id);
+        #[cfg(target_os = "windows")]
+        let answer = super::super::windows::ask_in_a_message_box(owner, id);
+        let ended = DIALOGS.lock().done(id);
+        super::ui::post(move || match (ended, answer) {
+            (true, _) => super::sdl::finish(id, &ids, Answer::Cancel),
+            (false, Some(answer)) => super::sdl::finish(id, &ids, answer),
+            (false, None) => unshown(id, ids),
+        });
+    });
 }
 
 /// Window `window`'s dialog shows, and `end` ends it (the OS's side, on the question thread):
@@ -199,7 +194,6 @@ pub(crate) fn end_of(id: u64) {
     let end = DIALOGS.lock().ended(id);
     if let Some(end) = end {
         log::info!(
-            target: "reims_vgpu_window",
             "the display ended with the question before turning the VM off up: its dialog ends"
         );
         end.end();
@@ -215,6 +209,7 @@ pub(crate) fn end_of(id: u64) {
 #[cfg(target_os = "linux")]
 fn zenity(program: &OsStr, window: u64) -> Option<Answer> {
     use std::io::Read as _;
+    use std::os::unix::process::CommandExt as _;
     use std::process::{Command, Stdio};
 
     let version = Command::new(program)
@@ -223,12 +218,32 @@ fn zenity(program: &OsStr, window: u64) -> Option<Answer> {
         .output()
         .ok()?;
     let icon = zenity_icon_flag(&String::from_utf8_lossy(&version.stdout))?;
-    let mut child = Command::new(program)
-        .args(zenity_args(icon))
+    let mut question = Command::new(program);
+    question
+        .args(zenity_args(icon, close::topic()))
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .spawn()
-        .ok()?;
+        .stdout(Stdio::piped());
+    // The question ends with this process, killed or crashed: left up, it would keep the VM's
+    // systemd scope, which the next start waits on and then takes for a QEMU that still runs.
+    // Linux sends the signal as the thread that started zenity ends, not the process: that is this
+    // one, which reaps zenity below before it returns, so only the process's end comes first.
+    let parent = libc::pid_t::try_from(std::process::id()).unwrap_or(0);
+    let signal = libc::c_ulong::from(libc::SIGTERM.unsigned_abs());
+    // SAFETY: the closure runs in the child between its fork and its exec, and calls only prctl
+    // and getppid, which are async-signal-safe; its errors allocate nothing.
+    unsafe {
+        question.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, signal) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // The process ended before the signal was asked for, so it never comes.
+            if libc::getppid() != parent {
+                return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            Ok(())
+        });
+    }
+    let mut child = question.spawn().ok()?;
     shown(window, Ender::Process(child.id()));
     let mut said = Vec::new();
     if let Some(mut stdout) = child.stdout.take() {
@@ -261,10 +276,11 @@ fn zenity_icon_flag(version: &str) -> Option<&'static str> {
 }
 
 /// zenity's arguments for the question, SDL's for its message box: a question with the buttons
-/// given (`--switch`), Cancel, then Turn Off, unwrapped and unmarked, under a warning's icon.
+/// given (`--switch`), Cancel, then Turn Off, or OK alone for the notice of a save (`topic`),
+/// unwrapped and unmarked, under a warning's icon.
 #[cfg(target_os = "linux")]
-fn zenity_args(icon: &'static str) -> [&'static str; 14] {
-    [
+fn zenity_args(icon: &'static str, topic: Topic) -> Vec<&'static str> {
+    let mut args = vec![
         "--question",
         "--switch",
         "--no-wrap",
@@ -272,14 +288,16 @@ fn zenity_args(icon: &'static str) -> [&'static str; 14] {
         icon,
         "dialog-warning",
         "--title",
-        QUESTION,
+        topic.title(),
         "--text",
-        DETAIL,
+        topic.detail(),
         "--extra-button",
-        CANCEL,
-        "--extra-button",
-        TURN_OFF,
-    ]
+        topic.keep(),
+    ];
+    if topic.turns_off() {
+        args.extend(["--extra-button", TURN_OFF]);
+    }
+    args
 }
 
 /// The answer of zenity's question, which exited with `code` (`None`: ended by a signal) and wrote
@@ -446,12 +464,23 @@ mod tests {
         );
         assert!(!DIALOGS.lock().done(1));
         let args: Vec<String> = turn_off.args().lines().map(str::to_owned).collect();
-        let expected: Vec<String> = zenity_args("--icon")
+        let expected: Vec<String> = zenity_args("--icon", Topic::TurnOff)
             .iter()
             .flat_map(|a| a.split('\n'))
             .map(str::to_owned)
             .collect();
         assert_eq!(args, expected);
+        assert_eq!(
+            zenity_args("--icon", Topic::Saving)[6..],
+            [
+                "--title",
+                close::SAVING,
+                "--text",
+                close::SAVING_DETAIL,
+                "--extra-button",
+                close::OK
+            ]
+        );
 
         let dismissed = FakeZenity::new("dismissed", "exit 1");
         DIALOGS.lock().opened(2);
@@ -501,6 +530,89 @@ mod tests {
         );
         assert_eq!(answer, None, "zenity ended by a signal");
         assert!(DIALOGS.lock().done(9), "the display ended it");
+    }
+
+    /// zenity's question stays up until it is answered once the thread that opened it is gone: it
+    /// ends with the question thread, which waits for it, and no other. The stand-in for zenity
+    /// waits to be let answer until well after that thread's end.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_question_outlives_the_thread_that_opened_it() {
+        use std::time::Duration;
+
+        let _serial = SERIAL.lock();
+        let patient = FakeZenity::new(
+            "patient",
+            "while [ ! -e \"${0%/*}/answer\" ]; do sleep 0.05; done; echo 'Turn Off'",
+        );
+        let program = patient.program();
+        DIALOGS.lock().opened(12);
+        let opener = std::thread::Builder::new()
+            .name("zenity-opener".into())
+            .spawn(move || {
+                let asked = std::thread::Builder::new()
+                    .name("zenity-asks".into())
+                    .spawn(move || zenity(program.as_os_str(), 12))
+                    .unwrap();
+                shown_end(12);
+                asked
+            })
+            .unwrap();
+        let asked = opener.join().unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!asked.is_finished(), "the question stays");
+        std::fs::write(patient.dir.join("answer"), "").unwrap();
+        assert_eq!(asked.join().unwrap(), Some(Answer::TurnOff));
+        assert!(!DIALOGS.lock().done(12));
+    }
+
+    /// zenity's question ends with the process that asked it, killed with the question up. That
+    /// process is this test run again; the stand-in for zenity says its pid.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_question_ends_with_the_process_that_asked_it() {
+        use std::io::{BufRead as _, BufReader};
+        use std::process::{Command, Stdio};
+
+        const TEST: &str = "native::sdl_thread::dialog::tests::\
+                            a_question_ends_with_the_process_that_asked_it";
+        const CHILD: &str = "RVG_QUESTION_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let waiting = FakeZenity::new("orphan", "echo $$ >&2; exec sleep 30");
+            DIALOGS.lock().opened(11);
+            zenity(waiting.program().as_os_str(), 11);
+            return;
+        }
+        let mut asker = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let question: Option<u32> = BufReader::new(asker.stderr.take().unwrap())
+            .lines()
+            .map_while(Result::ok)
+            .find_map(|line| line.trim().parse().ok());
+        asker.kill().unwrap();
+        asker.wait().unwrap();
+        let left = format!("reims-vgpu-window-zenity-orphan-{}", asker.id());
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join(left));
+        let question = question.expect("the question's pid");
+        // Gone, or a zombie its new parent has not reaped: state Z, after the name in brackets.
+        let up = || {
+            std::fs::read_to_string(format!("/proc/{question}/stat"))
+                .is_ok_and(|stat| !stat.rsplit(')').next().unwrap_or("").starts_with(" Z"))
+        };
+        let start = super::super::now();
+        while up() {
+            assert!(
+                super::super::now().saturating_duration_since(start)
+                    < std::time::Duration::from_secs(10),
+                "the question outlived the process that asked it"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 
     /// Windows' message box, shown on a thread of its own: its OK says Turn Off, left of Cancel,

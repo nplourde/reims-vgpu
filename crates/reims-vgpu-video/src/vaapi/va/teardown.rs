@@ -4,7 +4,7 @@
 //! teardown is asked for while the other decodes, as a guest's session ends while its next one
 //! decodes (`super::display::Display::release_teardown`). Run on a VA-API host, holding its GPU:
 //! on Windows on the adapter libva-win32 opens first, elsewhere on the render node
-//! `RVG_VAAPI_NODE` names (`/dev/dri/renderD128` where it is unset). The stream is the Annex B
+//! `RVG_VAAPI_NODE` names (`crate::vaapi::tested_node`). The stream is the Annex B
 //! file `RVG_VA_H264` names, or else 4K noise the driver's own encoder makes; vaon12 on the UHD
 //! Graphics 630 has no H.264 encoder, so there `RVG_VA_H264` names a stream. Where it names none
 //! and the driver lists no H.264 encoder, one that decodes alone, each test says so on stderr and
@@ -25,7 +25,7 @@
 //! On Windows these tests pass by the teardowns held and the contexts kept
 //! (`super::display::Display::release_teardown` and `context_let_go`), one decode queue on the
 //! device or not. Measured on the UHD Graphics 630 under vaon12, with that one queue (potluck job
-//! m3-max-65641, 2026-11-21): the same build with every teardown made at once and no context kept
+//! 65641, 2026-11-21): the same build with every teardown made at once and no context kept
 //! failed every run of the three tests that let a decoder go beside another, each of which passed
 //! with the holds. The full-pace test failed 3 of 3 (`vaEndPicture` failed, or an access
 //! violation, 0xc0000005); the churn test 3 of 3, an access violation 3 to 4 s in, after the first
@@ -61,7 +61,7 @@ pub(super) fn display() -> Display {
     let display = Display::open_adapter(None, crate::core::runtime::StdRuntime::shared());
     #[cfg(unix)]
     let display = Display::open(
-        std::env::var("RVG_VAAPI_NODE").unwrap_or_else(|_| "/dev/dri/renderD128".into()),
+        crate::vaapi::tested_node::render_node(),
         std::sync::Arc::new(super::gated::GatedRuntime),
     );
     display.expect("a VA display")
@@ -394,7 +394,7 @@ fn pictures(decoder: &mut H264Decoder, samples: &[Vec<u8>]) -> Vec<u64> {
 /// UHD Graphics 630 with its context held, its pool's surfaces and its config destroyed at once,
 /// beside a long decoder: the mean step over this test's last nine short decoders, **measured**
 /// with those teardowns so (vaon12 of Mesa 26.2.7 over Intel's Direct3D 12 video driver,
-/// 2026-11-20, potluck job m3-max-61642, 651,022,336 - 336,875,520 bytes over nine). The count is
+/// 2026-11-20, potluck job 61642, 651,022,336 - 336,875,520 bytes over nine). The count is
 /// to grow by less than one such context over those nine.
 #[cfg(windows)]
 const HELD_CONTEXT_LOCAL: u64 = 34_905_201;
@@ -602,12 +602,12 @@ const LET_GO_PICTURES: usize = 16;
 /// has no reference but ours, within 5 s of the display's drop (its `vaTerminate` may be made on
 /// its call thread). Run holding the GPU, on vaon12 on the default adapter.
 ///
-/// **Measured** to fail on vaon12 of Mesa 26.2.7 over an Intel UHD Graphics 630, 2026-11-20: one
-/// reference beside ours, as the driver leaves one of every decode session (docs/video/bugs.md,
-/// U31).
+/// **Measured** to fail on vaon12 over an Intel UHD Graphics 630, of Mesa 26.2.7 on 2026-11-20 and
+/// of Mesa 26.3.2 on 2026-12-24: one reference beside ours, as the driver leaves one of every
+/// decode session (docs/video/bugs.md, U31).
 #[cfg(windows)]
 #[test]
-#[ignore = "vaon12 of Mesa 26.2.7 fails it (docs/video/bugs.md, U31); needs RVG_VA_H264: run on \
+#[ignore = "vaon12 of Mesa 26.3.2 fails it (docs/video/bugs.md, U31); needs RVG_VA_H264: run on \
             the Windows host"]
 fn a_display_let_go_after_its_decodes_leaves_no_reference_on_the_adapters_device() {
     use super::d3d12::{

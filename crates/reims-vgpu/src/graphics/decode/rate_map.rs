@@ -18,11 +18,10 @@
 //! Metal's copy ends the process at too, is refused here before the platform is called.
 
 use reims_vgpu_graphics::wire::{
-    RGFX_EVT_RATE_MAP_ANSWER, RGFX_EVT_RATE_MAP_STATE, RGFX_RATE_MAP_MUTABILITY_SET,
-    RGFX_RATE_MAP_QUERY_COPY_PARAMETER_DATA, RGFX_RATE_MAP_QUERY_PHYSICAL_SIZE,
-    RGFX_RATE_MAP_QUERY_PHYSICAL_TO_SCREEN, RGFX_RATE_MAP_QUERY_SCREEN_TO_PHYSICAL,
-    RGFX_STATUS_INVALID_ARGUMENT, RGFX_STATUS_NOT_FOUND, RGFX_STATUS_OK, RGFX_STATUS_REFUSED,
-    RgfxMsgHeader, RgfxRateMapAnswer, RgfxRateMapCreate, RgfxRateMapLayer, RgfxRateMapQuery,
+    RGFX_RATE_MAP_MUTABILITY_SET, RGFX_RATE_MAP_QUERY_COPY_PARAMETER_DATA,
+    RGFX_RATE_MAP_QUERY_PHYSICAL_SIZE, RGFX_RATE_MAP_QUERY_PHYSICAL_TO_SCREEN,
+    RGFX_RATE_MAP_QUERY_SCREEN_TO_PHYSICAL, RGFX_STATUS_INVALID_ARGUMENT, RGFX_STATUS_NOT_FOUND,
+    RGFX_STATUS_REFUSED, RgfxRateMapAnswer, RgfxRateMapCreate, RgfxRateMapLayer, RgfxRateMapQuery,
     RgfxRateMapState,
 };
 use reims_vgpu_vulkan::core::platform::Platform;
@@ -33,12 +32,10 @@ use reims_vgpu_vulkan::core::platform::rate_map::{
 use reims_vgpu_vulkan::core::platform::resource::{Buffer, GpuResource};
 use reims_vgpu_vulkan::core::platform::types::{MtlCoordinate2D, MtlSize};
 use reims_vgpu_vulkan::core::platform::values::RateMapDesc;
-use reims_vgpu_vulkan::core::raise::{OnFault, RaiseResult};
+use reims_vgpu_vulkan::core::raise::RaiseResult;
 
+use super::answers::answered;
 use super::{GraphicsDecoder, ObjHandle, read, read_at};
-
-/// The raises of the calls here are the op's, which its handler answers.
-const ON: OnFault = OnFault::Return;
 
 /// `MTLStorageModePrivate`: a buffer the CPU cannot write, which Metal's copy of parameter data
 /// ends the process at.
@@ -79,12 +76,11 @@ impl<P: Platform> GraphicsDecoder<P> {
         &self,
         message: &[u8],
         m: &RgfxRateMapCreate,
-    ) -> RaiseResult<Result<P::RateMapDescriptor, u32>> {
+    ) -> Result<P::RateMapDescriptor, u32> {
         let desc = self.platform.rate_map_descriptor(&RateMapDesc {
             screen_size: MtlSize::new(m.screen_width, m.screen_height, m.screen_depth),
             mutability: (m.flags & RGFX_RATE_MAP_MUTABILITY_SET != 0)
                 .then_some(u64::from(m.mutability)),
-            min_factor: None,
         });
         let stride = size_of::<RgfxRateMapLayer>() as u64;
         let mut layers = Vec::new();
@@ -93,14 +89,14 @@ impl<P: Platform> GraphicsDecoder<P> {
                 .ok()
                 .and_then(|at| read_at::<RgfxRateMapLayer>(message, at))
             else {
-                return Ok(Err(RGFX_STATUS_INVALID_ARGUMENT));
+                return Err(RGFX_STATUS_INVALID_ARGUMENT);
             };
             let h = layer.horizontal_count as usize;
             let Some(bits) = h
                 .checked_add(layer.vertical_count as usize)
                 .and_then(|n| samples(message, layer.samples_offset as usize, n))
             else {
-                return Ok(Err(RGFX_STATUS_INVALID_ARGUMENT));
+                return Err(RGFX_STATUS_INVALID_ARGUMENT);
             };
             layers.push((layer, bits));
         }
@@ -108,20 +104,20 @@ impl<P: Platform> GraphicsDecoder<P> {
             let (h, v) = (layer.horizontal_count, layer.vertical_count);
             let Some(made) = self
                 .platform
-                .new_rate_map_layer(ON, MtlSize::new(h.into(), v.into(), 0))?
+                .new_rate_map_layer(MtlSize::new(h.into(), v.into(), 0))
             else {
-                return Ok(Err(RGFX_STATUS_REFUSED));
+                return Err(RGFX_STATUS_REFUSED);
             };
             let counts = made.sample_count();
             if counts.width != u64::from(h) || counts.height != u64::from(v) {
-                return Ok(Err(RGFX_STATUS_REFUSED));
+                return Err(RGFX_STATUS_REFUSED);
             }
             let (horizontal, vertical) = bits.split_at(h as usize);
             write_samples(made.horizontal_sample_storage().as_ptr(), horizontal);
             write_samples(made.vertical_sample_storage().as_ptr(), vertical);
-            desc.set_layer(ON, &made, index)?;
+            desc.set_layer(&made, index);
         }
-        Ok(Ok(desc))
+        Ok(desc)
     }
 
     /// `RATE_MAP_CREATE` or `RATE_MAP_RESET` (`reset`): the map made under the message's id, or
@@ -136,124 +132,101 @@ impl<P: Platform> GraphicsDecoder<P> {
         message: &[u8],
         reset: bool,
     ) -> RaiseResult<Option<RgfxRateMapState>> {
-        let Some(header) = read::<RgfxMsgHeader>(message) else {
-            return Ok(None);
-        };
-        let answer = |status| RgfxRateMapState {
-            header: RgfxMsgHeader {
-                r#type: RGFX_EVT_RATE_MAP_STATE,
-                size: size_of::<RgfxRateMapState>() as u32,
-                seqno: header.seqno,
-            },
-            status,
-            ..RgfxRateMapState::default()
-        };
-        let Some(m) = read::<RgfxRateMapCreate>(message) else {
-            return Ok(Some(answer(RGFX_STATUS_INVALID_ARGUMENT)));
-        };
-        if !reset && !self.owned(m.obj_id) {
-            return Ok(Some(answer(RGFX_STATUS_INVALID_ARGUMENT)));
-        }
-        let held = if reset {
-            match self.named(m.obj_id) {
-                Some(ObjHandle::RateMap(map)) => Some(map),
-                _ => return Ok(Some(answer(RGFX_STATUS_NOT_FOUND))),
+        answered(message, |ok| {
+            let m = read::<RgfxRateMapCreate>(message).ok_or(RGFX_STATUS_INVALID_ARGUMENT)?;
+            if !reset && !self.owned(m.obj_id) {
+                return Err(RGFX_STATUS_INVALID_ARGUMENT.into());
             }
-        } else {
-            None
-        };
-        let desc = match self.rate_map_descriptor(message, &m)? {
-            Ok(desc) => desc,
-            Err(status) => return Ok(Some(answer(status))),
-        };
-        let state = |map: &P::RateMap| {
-            let screen = map.screen_size();
-            let granularity = map.physical_granularity();
-            let parameters = map.parameter_buffer_size_and_align();
-            RgfxRateMapState {
-                screen_width: screen.width,
-                screen_height: screen.height,
-                screen_depth: screen.depth,
-                granularity_width: granularity.width,
-                granularity_height: granularity.height,
-                granularity_depth: granularity.depth,
-                layer_count: map.layer_count(),
-                mutability: map.mutability(),
-                parameter_size: parameters.size,
-                parameter_align: parameters.align,
-                ..answer(RGFX_STATUS_OK)
+            let held = if reset {
+                match self.named(m.obj_id) {
+                    Some(ObjHandle::RateMap(map)) => Some(map),
+                    _ => return Err(RGFX_STATUS_NOT_FOUND.into()),
+                }
+            } else {
+                None
+            };
+            let desc = self.rate_map_descriptor(message, &m)?;
+            let state = |map: &P::RateMap| {
+                let screen = map.screen_size();
+                let granularity = map.physical_granularity();
+                let parameters = map.parameter_buffer_size_and_align();
+                RgfxRateMapState {
+                    screen_width: screen.width,
+                    screen_height: screen.height,
+                    screen_depth: screen.depth,
+                    granularity_width: granularity.width,
+                    granularity_height: granularity.height,
+                    granularity_depth: granularity.depth,
+                    layer_count: map.layer_count(),
+                    mutability: map.mutability(),
+                    parameter_size: parameters.size,
+                    parameter_align: parameters.align,
+                    ..ok
+                }
+            };
+            if let Some(map) = held {
+                map.reset(&desc);
+                if let Some(record) = self.entry(m.obj_id).and_then(|e| e.record.as_ref()) {
+                    record.change(message);
+                }
+                return Ok(state(map));
             }
-        };
-        if let Some(map) = held {
-            map.reset(&desc);
-            return Ok(Some(state(map)));
-        }
-        let Some(map) = device.new_rate_map(&desc)? else {
-            return Ok(Some(answer(RGFX_STATUS_REFUSED)));
-        };
-        let made = state(&map);
-        self.store(m.obj_id, super::Entry::of(ObjHandle::RateMap(map)));
-        Ok(Some(made))
+            let map = device.new_rate_map(&desc).ok_or(RGFX_STATUS_REFUSED)?;
+            let made = state(&map);
+            self.record_create(message);
+            self.store(m.obj_id, super::Entry::of(ObjHandle::RateMap(map)));
+            Ok(made)
+        })
     }
 
     /// `RATE_MAP_QUERY`: the platform's answer of the map the message names, for the query it
     /// asks; `None` for a message too short to carry its seqno. A map or buffer the sender does
     /// not hold is not found, a query the wire does not define invalid, and a copy Metal ends the
-    /// process at (into a `Private` buffer, or past the buffer's end) refused before the platform
-    /// is called.
+    /// process at (into a `Private` buffer, or past the buffer's end), or one into pages the
+    /// sender's process maps read-only, refused before the platform is called.
     pub(crate) fn rate_map_answer(&self, message: &[u8]) -> RaiseResult<Option<RgfxRateMapAnswer>> {
-        let Some(header) = read::<RgfxMsgHeader>(message) else {
-            return Ok(None);
-        };
-        let answer = |status, values| RgfxRateMapAnswer {
-            header: RgfxMsgHeader {
-                r#type: RGFX_EVT_RATE_MAP_ANSWER,
-                size: size_of::<RgfxRateMapAnswer>() as u32,
-                seqno: header.seqno,
-            },
-            status,
-            reserved_14: 0,
-            values,
-        };
-        let Some(m) = read::<RgfxRateMapQuery>(message) else {
-            return Ok(Some(answer(RGFX_STATUS_INVALID_ARGUMENT, [0; 3])));
-        };
-        let Some(ObjHandle::RateMap(map)) = self.named(m.obj_id) else {
-            return Ok(Some(answer(RGFX_STATUS_NOT_FOUND, [0; 3])));
-        };
-        let coordinate = MtlCoordinate2D {
-            x: f32::from_bits(m.x_bits),
-            y: f32::from_bits(m.y_bits),
-        };
-        let bits = |c: MtlCoordinate2D| [c.x.to_bits().into(), c.y.to_bits().into(), 0];
-        let values = match m.query {
-            RGFX_RATE_MAP_QUERY_PHYSICAL_SIZE => {
-                let size = map.physical_size(m.at)?;
-                [size.width, size.height, size.depth]
-            }
-            RGFX_RATE_MAP_QUERY_SCREEN_TO_PHYSICAL => {
-                bits(map.screen_to_physical(coordinate, m.at)?)
-            }
-            RGFX_RATE_MAP_QUERY_PHYSICAL_TO_SCREEN => {
-                bits(map.physical_to_screen(coordinate, m.at)?)
-            }
-            RGFX_RATE_MAP_QUERY_COPY_PARAMETER_DATA => {
-                let Some(ObjHandle::Buffer(buffer)) = self.named(m.buffer_obj_id) else {
-                    return Ok(Some(answer(RGFX_STATUS_NOT_FOUND, [0; 3])));
-                };
-                let size = map.parameter_buffer_size_and_align().size;
-                let fits =
-                    m.at.checked_add(size)
-                        .is_some_and(|end| end <= buffer.length());
-                if !fits || buffer.storage_mode() == PRIVATE {
-                    return Ok(Some(answer(RGFX_STATUS_REFUSED, [0; 3])));
+        answered(message, |ok| {
+            let m = read::<RgfxRateMapQuery>(message).ok_or(RGFX_STATUS_INVALID_ARGUMENT)?;
+            let Some(ObjHandle::RateMap(map)) = self.named(m.obj_id) else {
+                return Err(RGFX_STATUS_NOT_FOUND.into());
+            };
+            let coordinate = MtlCoordinate2D {
+                x: f32::from_bits(m.x_bits),
+                y: f32::from_bits(m.y_bits),
+            };
+            let bits = |c: MtlCoordinate2D| [c.x.to_bits().into(), c.y.to_bits().into(), 0];
+            let values = match m.query {
+                RGFX_RATE_MAP_QUERY_PHYSICAL_SIZE => {
+                    let size = map.physical_size(m.at);
+                    [size.width, size.height, size.depth]
                 }
-                map.copy_parameter_data(buffer, m.at)?;
-                [0; 3]
-            }
-            _ => return Ok(Some(answer(RGFX_STATUS_INVALID_ARGUMENT, [0; 3]))),
-        };
-        Ok(Some(answer(RGFX_STATUS_OK, values)))
+                RGFX_RATE_MAP_QUERY_SCREEN_TO_PHYSICAL => {
+                    bits(map.screen_to_physical(coordinate, m.at))
+                }
+                RGFX_RATE_MAP_QUERY_PHYSICAL_TO_SCREEN => {
+                    bits(map.physical_to_screen(coordinate, m.at))
+                }
+                RGFX_RATE_MAP_QUERY_COPY_PARAMETER_DATA => {
+                    let Some(ObjHandle::Buffer(buffer)) = self.named(m.buffer_obj_id) else {
+                        return Err(RGFX_STATUS_NOT_FOUND.into());
+                    };
+                    let size = map.parameter_buffer_size_and_align().size;
+                    let fits =
+                        m.at.checked_add(size)
+                            .is_some_and(|end| end <= buffer.length());
+                    if !fits
+                        || buffer.storage_mode() == PRIVATE
+                        || !self.host_writes_admitted("RATE_MAP_QUERY", m.buffer_obj_id)
+                    {
+                        return Err(RGFX_STATUS_REFUSED.into());
+                    }
+                    map.copy_parameter_data(buffer, m.at);
+                    [0; 3]
+                }
+                _ => return Err(RGFX_STATUS_INVALID_ARGUMENT.into()),
+            };
+            Ok(RgfxRateMapAnswer { values, ..ok })
+        })
     }
 }
 
@@ -264,7 +237,8 @@ mod tests {
     use reims_vgpu_graphics::region::Region;
     use reims_vgpu_graphics::wire::{
         RGFX_CMD_RATE_MAP_CREATE, RGFX_CMD_RATE_MAP_QUERY, RGFX_CMD_RATE_MAP_RESET,
-        RGFX_CONTEXT_ALLOCATIONS_OFFSET, RGFX_CURSOR_SPAN,
+        RGFX_CONTEXT_ALLOCATIONS_OFFSET, RGFX_CURSOR_SPAN, RGFX_EVT_RATE_MAP_ANSWER,
+        RGFX_EVT_RATE_MAP_STATE, RGFX_STATUS_OK, RgfxMsgHeader,
     };
     use reims_vgpu_vulkan::core::platform::rate_map::RateMap;
     use reims_vgpu_vulkan::core::testkit::FakePlatform;
@@ -315,11 +289,7 @@ mod tests {
             samples_bytes.push(0);
         }
         let m = RgfxRateMapCreate {
-            header: RgfxMsgHeader {
-                r#type: ty,
-                size: (head + records + samples_bytes.len()) as u32,
-                seqno: 7,
-            },
+            header: RgfxMsgHeader::of(ty, head + records + samples_bytes.len(), 7),
             obj_id: MAP,
             screen_width: width,
             screen_height: height,
@@ -341,11 +311,7 @@ mod tests {
 
     fn query(query: u32, at: u64, buffer: u64, x: f32, y: f32) -> Vec<u8> {
         RgfxRateMapQuery {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_RATE_MAP_QUERY,
-                size: size_of::<RgfxRateMapQuery>() as u32,
-                seqno: 8,
-            },
+            header: RgfxMsgHeader::of(RGFX_CMD_RATE_MAP_QUERY, size_of::<RgfxRateMapQuery>(), 8),
             obj_id: MAP,
             at,
             buffer_obj_id: buffer,
@@ -413,8 +379,8 @@ mod tests {
             &[(&[1.0, 0.5], &[0.25])],
         );
         let desc = RgfxRateMapCreate::read_from_prefix(&message).unwrap().0;
-        let made = dec.rate_map_descriptor(&message, &desc).unwrap().unwrap();
-        let layer = made.layer(ON, 0).unwrap().unwrap();
+        let made = dec.rate_map_descriptor(&message, &desc).unwrap();
+        let layer = made.layer(0).unwrap();
         let read = |at: *mut u32, n: usize| {
             // SAFETY: the layer holds `n` samples at its storage.
             (0..n)
@@ -579,11 +545,8 @@ mod tests {
                 deallocator: None,
                 zero_from: None,
             })
-            .unwrap()
             .unwrap();
-        dec.insert(BUFFER, ObjHandle::Buffer(buffer))
-            .unwrap()
-            .unwrap();
+        dec.insert(BUFFER, ObjHandle::Buffer(buffer)).unwrap();
         let copy = |at, buffer| {
             dec.rate_map_answer(&query(
                 RGFX_RATE_MAP_QUERY_COPY_PARAMETER_DATA,
@@ -601,6 +564,47 @@ mod tests {
         assert_eq!(copy(0x101, BUFFER), RGFX_STATUS_REFUSED);
         assert_eq!(copy(0, 0x33), RGFX_STATUS_NOT_FOUND);
         let sels = p.call_log().sels_since(m);
+        assert_eq!(sels, ["copyParameterDataToBuffer:offset:"]);
+    }
+
+    /// The host copies the parameter data by its own hand, so a copy into a buffer over pages the
+    /// sender's process maps read-only is refused, and one into its writable pages carried out.
+    #[test]
+    fn a_rate_map_copies_no_parameter_data_into_read_only_pages() {
+        use super::super::surface_pages::READ_ONLY_OPTION;
+        use super::super::surface_pages::tests::{BLOCK, rig};
+        use reims_vgpu_graphics::wire::{RGFX_SURFACE_PAGES_PRIVATE, RGFX_SURFACE_PAGES_READ_ONLY};
+
+        let mut r = rig(8);
+        let page = r.page;
+        let made = create(RGFX_CMD_RATE_MAP_CREATE, 8, 8, None, &[(&[1.0], &[1.0])]);
+        r.dec
+            .rate_map_state(&r.device, &made, false)
+            .unwrap()
+            .unwrap();
+        let writable = BLOCK + 0x8000;
+        let read_only = RGFX_SURFACE_PAGES_PRIVATE | RGFX_SURFACE_PAGES_READ_ONLY;
+        for (id, block, at, flags) in [
+            (0x32, BLOCK, 0, read_only),
+            (0x33, writable, 4, RGFX_SURFACE_PAGES_PRIVATE),
+        ] {
+            assert_eq!(
+                r.pages_flagged(block, 0, &[(at, 1)], page, flags),
+                RGFX_STATUS_OK
+            );
+            assert_eq!(
+                r.pages_buffer_of(id, 0, block, 0, page, READ_ONLY_OPTION),
+                Ok(())
+            );
+        }
+        let copy = |buffer| {
+            let query = query(RGFX_RATE_MAP_QUERY_COPY_PARAMETER_DATA, 0, buffer, 0.0, 0.0);
+            r.dec.rate_map_answer(&query).unwrap().unwrap().status
+        };
+        let m = r.p.call_log().mark();
+        assert_eq!(copy(0x32), RGFX_STATUS_REFUSED);
+        assert_eq!(copy(0x33), RGFX_STATUS_OK);
+        let sels = r.p.call_log().sels_since(m);
         assert_eq!(sels, ["copyParameterDataToBuffer:offset:"]);
     }
 

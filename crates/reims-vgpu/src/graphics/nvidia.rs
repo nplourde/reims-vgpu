@@ -40,7 +40,7 @@
 //!     ([`PlanePages`]): their view registered with CUDA, once a mapping, and
 //!     written by DMA.
 //!
-//!   Elsewhere, and where CUDA refuses the import or the view (logged once a session with why),
+//!   Elsewhere, and where CUDA refuses the import or the view (logged once a process with why),
 //!   the picture is read back into the decoder's staging memory and copied by the CPU.
 //! - **An encode's frame** is copied by the GPU into an exportable buffer CUDA imported, which
 //!   NVENC reads, where CUDA imports the device's exportable buffers (`encode`'s module doc).
@@ -60,7 +60,7 @@
 //!   `nMaxWidth` by `nMaxHeight` and `nMaxMBCount`, as the decoder's make checks them) is refused
 //!   at its start ([`declines`]), and the guest decodes the stream in software.
 //!   - **VP9** decodes there alone, profile 0 where NVDEC decodes VP9 at 8 bits and profile 2
-//!     where it does at 10 ([`vp9_caps`]), and profile 2 at 12 bits where NVDEC's caps of VP9 at
+//!     where it does at 10 ([`vp9_entry`]), and profile 2 at 12 bits where NVDEC's caps of VP9 at
 //!     12 bits say it decodes the stream at its size, as HEVC's range extensions are checked
 //!     ([`declines_vp9`]). Each sample, a frame or a superframe whole, decodes and lands as H.264's
 //!     and HEVC's 4:2:0 pictures do, a 12-bit one as P016 into `tv20`/`tf20`. Its caps entry,
@@ -85,35 +85,27 @@
 //!     the surface's two planes from it, through a Shared buffer over the surface's pages
 //!     (`super::gather`, counted as `video-pictures-gpu-gathered`). Where that is refused, and
 //!     past 8 bits, which the kernel does not take, the picture is read back and interleaved by
-//!     the CPU (counted as `video-pictures-cpu-converted`), the reason logged once a decoder: a
+//!     the CPU (counted as `video-pictures-cpu-converted`), the reason logged once a process: a
 //!     scratch the device or CUDA does not make, which the decoder does not ask again, no buffer
 //!     over the surface, a plane off a 32-bit word, the kernel's pipeline refused, a command of
 //!     the pass or of a new scratch's zero fill that the platform refused (`gather::zero_fill`),
 //!     which keeps no scratch, for the next picture to make one again. A pass that fails once
-//!     submitted fails the picture, with no copy of the CPU's into the surface the GPU may write
-//!     still. Where its wait returned and it ended in an error, the GPU is done with it, and the
-//!     next 4:4:4 picture takes the same scratch (`gather::Ungathered::Failed`). Where its wait
-//!     failed, its scratch, which the GPU may read still, is kept out of use while the decoder
-//!     lives, the next 4:4:4 picture making another (`gather::Ungathered::Running`); at a second
-//!     such pass the decoder's GPU writes end, as at the scratch's refusal, its scratches kept
-//!     while it lives and its later 4:4:4 pictures copied by the CPU (`video_host::OutOfUse`),
-//!     counted as [`GATHERS_ENDED_CODE`].
+//!     submitted fails the picture, with no copy of the CPU's, and the next 4:4:4 picture takes
+//!     the same scratch.
 //! - **VideoToolbox's paravirtual encoders** (`encode`'s `guest`): an arm64 guest's encode, of
 //!   each codec NVENC encodes a profile of, on an NVENC encoder of its own, each source frame read
 //!   from the IOSurface its kext lent: copied by the GPU into memory NVENC reads, as an x86
 //!   guest's frame is, else read by the CPU.
 
-use std::any::Any;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Weak};
 
 use reims_vgpu_graphics::wire::{
     RGFX_VIDEO_CODEC_H264, RGFX_VIDEO_CODEC_HEVC, RGFX_VIDEO_CODEC_VP9, RGFX_VIDEO_DECODE,
-    RGFX_VIDEO_ENCODE, RGFX_VIDEO_FORMAT_NV12, RGFX_VIDEO_FORMAT_P010, RGFX_VIDEO_H264_BASELINE,
-    RGFX_VIDEO_H264_HIGH, RGFX_VIDEO_H264_MAIN, RGFX_VIDEO_HEVC_MAIN, RGFX_VIDEO_HEVC_MAIN_10,
-    RGFX_VIDEO_VP9_PROFILE_0, RGFX_VIDEO_VP9_PROFILE_2, RgfxVideoCodecCaps, RgfxVideoEncodeCaps,
+    RGFX_VIDEO_ENCODE, RGFX_VIDEO_HEVC_MAIN_10, RGFX_VIDEO_VP9_PROFILE_0, RGFX_VIDEO_VP9_PROFILE_2,
+    RgfxVideoCodecCaps, RgfxVideoEncodeCaps,
 };
-use reims_vgpu_video::codec::{PictureStart, vp9};
+use reims_vgpu_video::codec::PictureStart;
 use reims_vgpu_video::core::backend::BackendError as VideoError;
 use reims_vgpu_video::core::device_memory::{
     DeviceImports, DeviceMemory, GuestTarget, MemoryIdentity, TargetPlane,
@@ -130,20 +122,22 @@ use reims_vgpu_video::paravirt::{Decoded, Encoder, EncoderConfig, LandedBy, Stre
 use reims_vgpu_vulkan::core::platform::Handle as _;
 use reims_vgpu_vulkan::core::platform::Platform;
 use reims_vgpu_vulkan::core::platform::device::GpuDevice as _;
-use reims_vgpu_vulkan::core::platform::resource::{Buffer as _, ExportedMemory};
-use reims_vgpu_vulkan::core::raise::OnFault;
-use reims_vgpu_vulkan::core::sync::Mutex;
+use reims_vgpu_vulkan::core::platform::resource::{Buffer as _, ExportedMemory, SurfaceHandle};
 
 use super::av1::{GuestAv1, HOST_VIDEO_CODEC_AV1};
 use super::decode::{
     GraphicsVideo, GraphicsVideoSession, GuestDecoder, GuestEncoder, GuestOutput, PlanePages,
 };
 use super::decode_sizes::DecodeSizes;
-use super::gather::{GatherPipeline, Gatherer, Planar, Ungathered, Unzeroed, gathers};
+use super::gather::{Gatherer, Planar, Ungathered, gather_pipeline, gathers};
+use super::video_blit::Unblitted;
 use super::video_host::{
     BackendError, CONVERTED_CODE, DecodeOutput, Extent, Failed, HostDecoder, HostEncodeSession,
-    HostPicture, HostVideoSession, Landing, OutOfUse, OutputPlane, SourcePlane, picture_error,
+    HostPicture, HostVideoSession, Landing, OutputPlane, SourcePlane, h264_entry, hevc_entry,
+    once_a_device, picture_error, vp9_entry,
 };
+use super::video_pass::{Pipeline, STORAGE_PRIVATE, exportable};
+use super::vt::surface_view;
 
 mod encode;
 
@@ -156,15 +150,6 @@ const NAME: &str = "NVDEC";
 /// What the log calls its encode.
 const ENCODE_NAME: &str = "NVENC";
 
-/// H.264's top level, 6.2 (`level_idc`).
-const H264_TOP_LEVEL: u32 = 62;
-
-/// HEVC's top level, 6.2 (`general_level_idc`, 30 times the level).
-const HEVC_TOP_LEVEL: u32 = 186;
-
-/// `MTLResourceStorageModePrivate`, in `MTLResourceOptions`: a device cache's storage.
-const STORAGE_PRIVATE: u64 = 2 << 4;
-
 /// The bytes of the buffer the open makes exportable and imports, to learn whether caches can
 /// be so: a 4K NV12 picture's, 3840 by 2160 luma samples and half as many chroma.
 const PROBE_BYTES: u64 = 3840 * 2160 * 3 / 2;
@@ -176,12 +161,6 @@ const MOST_IMPORTS: usize = 64;
 /// width rounded up to a multiple of this, as a cache's rows are where the driver writes them.
 const SCRATCH_PITCH: u64 = 256;
 
-/// The code of a VideoToolbox decoder whose 4:4:4 writes by the GPU ended at a second pass whose
-/// wait failed (module doc; none on the rt platform: `video_host::OutOfUse`), its later 4:4:4
-/// pictures copied by the CPU. A failure path: counted, its first logged (docs/conventions.md,
-/// "Each degradation is logged once per boot, then counted").
-pub(crate) const GATHERS_ENDED_CODE: &str = "video-nvdec-gathers-ended";
-
 /// The code of a picture whose plane ran past the bytes CUDA's registration kept for its memory's
 /// identity pinned (`Unwritten::past_registration`): a registration of an earlier mapping of the
 /// identity, of another length, which the GPU's copy would have written past. Never written by
@@ -189,10 +168,6 @@ pub(crate) const GATHERS_ENDED_CODE: &str = "video-nvdec-gathers-ended";
 /// the region's blocks, whose offsets the kext grants afresh): counted, its first logged
 /// (docs/conventions.md, "Each degradation is logged once per boot, then counted").
 pub(crate) const PAST_REGISTRATION_CODE: &str = "video-pictures-past-registration";
-
-/// The video of each platform device, by its registry ID, while one lives: an `NvidiaVideo` of
-/// the device's platform.
-type MadeVideos = Vec<(u64, Weak<dyn Any + Send + Sync>)>;
 
 /// What the arm reads of a platform device's GPU ([`open`]).
 #[derive(Debug, Clone, Copy)]
@@ -217,21 +192,8 @@ pub(crate) fn open<P: Platform>(
     gpu: NvidiaGpu,
     runtime: &Arc<dyn Runtime>,
 ) -> Option<Arc<dyn GraphicsVideo<P>>> {
-    static MADE: LazyLock<Mutex<MadeVideos>> = LazyLock::new(|| Mutex::new(Vec::new()));
-    let mut made = MADE.lock();
-    made.retain(|(_, video)| video.strong_count() > 0);
-    let kept = (made.iter())
-        .filter(|(id, _)| *id == gpu.registry_id)
-        .find_map(|(_, video)| video.upgrade()?.downcast::<NvidiaVideo<P>>().ok());
-    let video = match kept {
-        Some(video) => video,
-        None => {
-            let video = Arc::new(NvidiaVideo::<P>::new(device, gpu, runtime)?);
-            let any: Arc<dyn Any + Send + Sync> = Arc::<NvidiaVideo<P>>::clone(&video);
-            made.push((gpu.registry_id, Arc::downgrade(&any)));
-            video
-        }
-    };
+    let id = gpu.registry_id;
+    let video = once_a_device(id, || NvidiaVideo::<P>::new(device, gpu, runtime))?;
     Some(Arc::new(Shared(video)))
 }
 
@@ -264,7 +226,7 @@ struct NvidiaVideo<P: Platform> {
     imports: Option<DeviceImports<ImportedBuffer>>,
     /// The kernel that writes VideoToolbox's 4:4:4 pictures into their surfaces' two planes, for
     /// the device's decoders (module doc).
-    gathers: Arc<GatherPipeline<P>>,
+    gathers: Arc<Pipeline<P>>,
 }
 
 impl<P: Platform> NvidiaVideo<P> {
@@ -325,48 +287,16 @@ impl<P: Platform> NvidiaVideo<P> {
             }
         };
         let asked = |codec, bit_depth| supported(&gpu, codec, bit_depth);
-        let h264 = asked(NvdecCodec::H264, 8).map(|caps| RgfxVideoCodecCaps {
-            profiles: RGFX_VIDEO_H264_BASELINE | RGFX_VIDEO_H264_MAIN | RGFX_VIDEO_H264_HIGH,
-            formats: RGFX_VIDEO_FORMAT_NV12,
-            max_level: H264_TOP_LEVEL,
-            max_dpb_pictures: 17,
-            max_references: 16,
-            ..decode_caps(RGFX_VIDEO_CODEC_H264, &[caps])
-        });
-        let hevc = {
-            let profiles = [
-                (
-                    asked(NvdecCodec::Hevc, 8),
-                    RGFX_VIDEO_HEVC_MAIN,
-                    RGFX_VIDEO_FORMAT_NV12,
-                ),
-                (
-                    asked(NvdecCodec::Hevc, 10),
-                    RGFX_VIDEO_HEVC_MAIN_10,
-                    RGFX_VIDEO_FORMAT_P010,
-                ),
-            ];
-            let answered: Vec<DecodeCapabilities> = (profiles.iter())
-                .filter_map(|(caps, ..)| caps.clone())
-                .collect();
-            (!answered.is_empty()).then(|| {
-                let (mut profile_bits, mut formats) = (0, 0);
-                for (_, profile, format) in profiles.iter().filter(|(caps, ..)| caps.is_some()) {
-                    profile_bits |= profile;
-                    formats |= format;
-                }
-                RgfxVideoCodecCaps {
-                    profiles: profile_bits,
-                    formats,
-                    max_level: HEVC_TOP_LEVEL,
-                    max_dpb_pictures: 16,
-                    max_references: 8,
-                    ..decode_caps(RGFX_VIDEO_CODEC_HEVC, &answered)
-                }
-            })
-        };
+        let h264 = asked(NvdecCodec::H264, 8)
+            .map(|caps| h264_entry(decode_caps(RGFX_VIDEO_CODEC_H264, &[caps]), true, true));
+        let hevc = depths_caps(
+            RGFX_VIDEO_CODEC_HEVC,
+            asked(NvdecCodec::Hevc, 8),
+            asked(NvdecCodec::Hevc, 10),
+            hevc_entry,
+        );
         // NVDEC decodes AV1 from its caps' smallest frame (128x128 on the RTX 3090: **measured**,
-        // 2026-11-27, m3-max-77421): a smaller stream is declined at its session's start
+        // 2026-11-27, job 77421): a smaller stream is declined at its session's start
         // (`super::av1::declines`). A picture
         // NVDEC answers Error or Error_Concealed fails to the guest as a decode error, as every
         // codec's does on VideoToolbox's route (`NvGuestDecoder`, which copies no failed
@@ -378,7 +308,12 @@ impl<P: Platform> NvidiaVideo<P> {
             min_width: caps.min_width,
             min_height: caps.min_height,
         });
-        let vp9 = vp9_caps(asked(NvdecCodec::Vp9, 8), asked(NvdecCodec::Vp9, 10));
+        let vp9 = depths_caps(
+            RGFX_VIDEO_CODEC_VP9,
+            asked(NvdecCodec::Vp9, 8),
+            asked(NvdecCodec::Vp9, 10),
+            vp9_entry,
+        );
         let encoders = match encode_profiles(Arc::clone(&gpu)) {
             Ok(encoders) => encode::checked_in_place(&gpu, encoders),
             Err(error) => {
@@ -426,19 +361,7 @@ impl<P: Platform> NvidiaVideo<P> {
             encodes(RGFX_VIDEO_CODEC_H264),
             encodes(RGFX_VIDEO_CODEC_HEVC),
         );
-        if let Some(av1) = av1 {
-            log::info!(
-                "hardware video: {NAME} at {address}: AV1 for VideoToolbox's decoders, Main at \
-                 {} up to {}x{}",
-                if av1.ten_bit {
-                    "8 and 10 bits"
-                } else {
-                    "8 bits"
-                },
-                av1.max_width,
-                av1.max_height,
-            );
-        }
+        super::av1::said(NAME, &address, av1);
         let imports = imports_caches::<P>(device, &gpu, runtime);
         Some(Self {
             gpu,
@@ -451,7 +374,7 @@ impl<P: Platform> NvidiaVideo<P> {
             encode,
             runtime: Arc::clone(runtime),
             imports,
-            gathers: Arc::new(GatherPipeline::new(device)),
+            gathers: gather_pipeline(device),
         })
     }
 }
@@ -483,16 +406,14 @@ fn imports_caches<P: Platform>(
         None
     };
     let start = runtime.now();
-    let made =
-        device.new_exportable_buffer_of_length(OnFault::Return, PROBE_BYTES, STORAGE_PRIVATE, None);
+    let made = exportable::<P>(device, PROBE_BYTES, None, SurfaceHandle::Opaque);
     let make = runtime.elapsed_since(start);
     let buffer = match made {
-        Ok(Some(buffer)) => buffer,
-        Ok(None) => return declined("the device makes no exportable buffer"),
-        Err(raise) => return declined(&format!("an exportable buffer's make: {raise}")),
+        Ok(buffer) => buffer,
+        Err(why) => return declined(&why),
     };
     let start = runtime.now();
-    let plain = device.new_buffer_of_length(OnFault::Return, PROBE_BYTES, STORAGE_PRIVATE);
+    let plain = device.new_buffer_of_length(PROBE_BYTES, STORAGE_PRIVATE);
     let plain_make = runtime.elapsed_since(start);
     drop(plain);
     let start = runtime.now();
@@ -652,39 +573,24 @@ fn declines_by(
     }
 }
 
-/// VP9's decode, for VideoToolbox's paravirtual decoders alone (module doc): profile 0 where
-/// NVDEC decodes VP9 at 8 bits (`eight`), into NV12, and profile 2 where it does at 10 (`ten`),
-/// into P010, at the least of their sizes and the codec crate's bound (`vp9::MAX_SIDE`). NVDEC
-/// answers no level, so VP9's top one. A frame references three of the eight slots, which with
-/// the frame itself the DPB holds.
-fn vp9_caps(
+/// `codec`'s decode, HEVC's ([`hevc_entry`]) or VP9's ([`vp9_entry`]), as `entry` says what NVDEC
+/// decodes of it: whether at 8 bits (`eight`), and at 10 (`ten`), at the least of their sizes.
+fn depths_caps(
+    codec: u32,
     eight: Option<DecodeCapabilities>,
     ten: Option<DecodeCapabilities>,
+    entry: fn(RgfxVideoCodecCaps, bool, bool) -> RgfxVideoCodecCaps,
 ) -> Option<RgfxVideoCodecCaps> {
     let answered: Vec<DecodeCapabilities> = [&eight, &ten].into_iter().flatten().cloned().collect();
     if answered.is_empty() {
         return None;
     }
-    let mut entry = RgfxVideoCodecCaps {
-        max_level: vp9::TOP_LEVEL,
-        max_dpb_pictures: 9,
-        max_references: 3,
-        ..decode_caps(RGFX_VIDEO_CODEC_VP9, &answered)
-    };
-    if eight.is_some() {
-        entry.profiles |= RGFX_VIDEO_VP9_PROFILE_0;
-        entry.formats |= RGFX_VIDEO_FORMAT_NV12;
-    }
-    if ten.is_some() {
-        entry.profiles |= RGFX_VIDEO_VP9_PROFILE_2;
-        entry.formats |= RGFX_VIDEO_FORMAT_P010;
-    }
-    entry.max_size = entry.max_size.map(|side| side.min(vp9::MAX_SIDE));
-    Some(entry)
+    let caps = decode_caps(codec, &answered);
+    Some(entry(caps, eight.is_some(), ten.is_some()))
 }
 
 /// Why NVDEC's decoders take none of `stream`'s pictures, a VP9 stream: where the arm lists a VP9
-/// decoder (`caps`, [`vp9_caps`], which list profile 0 and profile 2 at 10 bits, 4:2:0), a profile
+/// decoder (`caps`, [`vp9_entry`], which list profile 0 and profile 2 at 10 bits, 4:2:0), a profile
 /// 2 stream at 12 bits, 4:2:0, by `nvdec`, NVDEC's caps of VP9 at 12 bits, which are to say it
 /// decodes it into P016 at its size ([`declines_by`]); any other by `caps`: a profile, depth or
 /// chroma format they lack, as profiles 1 and 3 are, or a size outside theirs; `None` where they
@@ -770,8 +676,13 @@ impl<P: Platform> GraphicsVideo<P> for Shared<P> {
                 &caps,
                 video.filler(),
             );
-            let session =
-                HostEncodeSession::new(&video.device, codec, ENCODE_NAME, Box::new(encoder))?;
+            let session = HostEncodeSession::new(
+                &video.device,
+                Arc::clone(&video.runtime),
+                codec,
+                ENCODE_NAME,
+                Box::new(encoder),
+            )?;
             return Some(Arc::new(session));
         }
         let annex_b = match codec {
@@ -794,10 +705,6 @@ impl<P: Platform> GraphicsVideo<P> for Shared<P> {
         let clock = Arc::clone(&video.runtime);
         let session = HostVideoSession::new(&video.device, clock, codec, NAME, Box::new(decoder))?;
         Some(Arc::new(session))
-    }
-
-    fn lands_in_device_caches(&self) -> bool {
-        self.0.imports.is_some()
     }
 
     fn imports_device_caches(&self) -> bool {
@@ -847,13 +754,12 @@ impl<P: Platform> GraphicsVideo<P> for Shared<P> {
                 gpu: Arc::clone(&video.gpu),
                 gatherer: Gatherer::new(Arc::clone(&video.gathers)),
                 scratch: None,
-                out_of_use: OutOfUse::new(),
+                ended: None,
             }),
             None => Err("CUDA imports no exportable buffer of the device".to_owned()),
         };
         Some(Box::new(NvGuestDecoder {
             decoder,
-            said: Vec::new(),
             gathers,
             gathered: 0,
         }))
@@ -1190,11 +1096,9 @@ impl<P: Platform> HostPicture<P> for NvdecPicture<P> {
 /// by the CPU.
 struct NvGuestDecoder<P: Platform> {
     decoder: AnnexBDecoder,
-    /// The reasons its pictures were copied by the CPU, each logged once.
-    said: Vec<String>,
-    /// Its GPU writes of 4:4:4 pictures, which end where its scratch is refused or a second pass's
-    /// wait fails (`Gathers::out_of_use`); `Err` says why it has none: CUDA imports no
-    /// exportable buffer of the device.
+    /// Its GPU writes of 4:4:4 pictures, which end where its scratch is refused
+    /// ([`Gathers::ended`]); `Err` says why it has none: CUDA imports no exportable buffer of the
+    /// device.
     gathers: Result<Gathers<P>, String>,
     /// Its 4:4:4 pictures the GPU wrote so.
     gathered: u64,
@@ -1206,10 +1110,8 @@ struct Gathers<P: Platform> {
     gpu: Arc<Gpu>,
     gatherer: Gatherer<P>,
     scratch: Option<Scratch<P>>,
-    /// The scratch of a picture whose pass's wait failed, which the GPU may read still, kept out
-    /// of use while the decoder lives, and why its GPU writes ended, if they did: at the
-    /// scratch's refusal, or at a second such pass (module doc).
-    out_of_use: OutOfUse<Scratch<P>>,
+    /// Why its GPU writes ended, if they did: the scratch's refusal (module doc).
+    ended: Option<String>,
 }
 
 /// A decoder's scratch of 4:4:4 pictures (module doc): an exportable buffer of the device's that
@@ -1235,52 +1137,21 @@ impl<P: Platform> Scratch<P> {
     }
 }
 
-/// Counts a decoder's GPU writes of 4:4:4 pictures ended for `why`, a second pass whose wait
-/// failed ([`GATHERS_ENDED_CODE`]): the first of each kind of `why` logged, the rest at debug
-/// (docs/conventions.md).
-fn gathers_ended(why: &str) {
-    reims_vgpu_vulkan::answer::count_kind(GATHERS_ENDED_CODE);
-    log::warn!(
-        kind:% = why;
-        "hardware video: {NAME}: a second 4:4:4 pass whose wait failed: a VideoToolbox decoder's \
-         4:4:4 pictures are copied by the CPU from now on ({GATHERS_ENDED_CODE}; the rest are \
-         counted): {why}"
-    );
-}
-
 /// Why `unwritten` left a picture to the CPU's copy, counted as [`PAST_REGISTRATION_CODE`] where a
 /// plane ran past its registration, the first such logged, the rest at debug (docs/conventions.md).
 fn unwritten_why(unwritten: Unwritten) -> String {
     if unwritten.past_registration {
-        reims_vgpu_vulkan::answer::count_kind(PAST_REGISTRATION_CODE);
-        log::warn!(
-            kind = PAST_REGISTRATION_CODE;
+        reims_vgpu_vulkan::counted_warn!(
+            PAST_REGISTRATION_CODE,
             "hardware video: {NAME}: a picture copied by the CPU, not by the GPU past what CUDA \
-             pinned ({PAST_REGISTRATION_CODE}; the rest are counted): {}",
-            unwritten.why
+             pinned: {}",
+            unwritten.why,
         );
     }
     unwritten.why
 }
 
 impl<P: Platform> Gathers<P> {
-    /// Keeps the scratch out of use for `why`, a pass whose wait failed, which the GPU may run
-    /// still; or, where one is kept already or the gatherer `ended`, ends the decoder's GPU
-    /// writes, the scratch kept where it lies (module doc), counted ([`gathers_ended`]). Ended
-    /// writes keep and end nothing more.
-    fn park(&mut self, why: &str, ended: bool) {
-        if self.out_of_use.ended().is_some() {
-            return;
-        }
-        let parked = match ended {
-            true => Err(self.out_of_use.end(why.to_owned()).to_owned()),
-            false => self.out_of_use.park(&mut self.scratch, why),
-        };
-        if let Err(why) = parked {
-            gathers_ended(&why);
-        }
-    }
-
     /// Makes the decoder's scratch for a picture of `width` by `height`, where it has none as
     /// large (module doc): `Ok(Some)` says why the platform refused its zeros, none kept, for the
     /// next picture's ask to make one again; `Err` says why none is made.
@@ -1299,21 +1170,12 @@ impl<P: Platform> Gathers<P> {
         let length = (pitch.checked_mul(rows))
             .and_then(|plane| plane.checked_mul(3))
             .ok_or("a scratch past 2^64 bytes")?;
-        let made = self.gatherer.device().new_exportable_buffer_of_length(
-            OnFault::Return,
-            length,
-            STORAGE_PRIVATE,
-            None,
-        );
-        let buffer = match made {
-            Ok(Some(buffer)) => buffer,
-            Ok(None) => return Err("the device makes no exportable scratch".to_owned()),
-            Err(raise) => return Err(format!("an exportable scratch's make: {raise}")),
-        };
+        let device = self.gatherer.device();
+        let buffer = exportable::<P>(device, length, None, SurfaceHandle::Opaque)?;
         match self.gatherer.zero(&buffer, length) {
             Ok(()) => {}
-            Err(Unzeroed::Refused(why)) => return Ok(Some(format!("the scratch's {why}"))),
-            Err(Unzeroed::Failed(why)) => return Err(format!("the scratch's {why}")),
+            Err(Unblitted::Refused(why)) => return Ok(Some(format!("the scratch's {why}"))),
+            Err(why) => return Err(format!("the scratch's {why}")),
         }
         let import = Arc::new(import::<P>(&buffer, &self.gpu)?);
         self.scratch = Some(Scratch {
@@ -1327,54 +1189,18 @@ impl<P: Platform> Gathers<P> {
 }
 
 impl<P: Platform> NvGuestDecoder<P> {
-    /// Logs, once a decoder, why a picture was copied by the CPU.
-    fn copied_because(&mut self, why: String) {
-        if !self.said.contains(&why) {
-            log::info!(
-                kind:% = why;
-                "hardware video: {NAME}: a VideoToolbox picture copied by the CPU: {why}"
-            );
-            self.said.push(why);
-        }
+    /// Logs, at info once per process (`kind`), why a picture was copied by the CPU.
+    fn copied_because(why: &str) {
+        log::info!(
+            kind:% = why;
+            "hardware video: {NAME}: a VideoToolbox picture copied by the CPU: {why}"
+        );
     }
 }
 
 impl<P: Platform> GuestDecoder<P> for NvGuestDecoder<P> {
+    /// The decoded picture's crop narrows to a region, which then lands as a whole picture does.
     fn decode(
-        &mut self,
-        parameter_sets: &[u8],
-        au: &[u8],
-        output: &GuestOutput<'_, P>,
-    ) -> Result<Decoded, VideoError> {
-        self.land(parameter_sets, au, output, None)
-    }
-
-    /// Where CUDA imports the device's exportable buffers, and its GPU writes have not ended.
-    fn lands_4_4_4_by_gpu(&self) -> bool {
-        (self.gathers.as_ref()).is_ok_and(|route| route.out_of_use.ended().is_none())
-    }
-
-    /// The picture's crop narrows to the region, which then lands as a whole picture does, by
-    /// the GPU's copy into the registered pages or the CPU's.
-    fn decodes_regions(&self) -> bool {
-        true
-    }
-
-    fn decode_region(
-        &mut self,
-        parameter_sets: &[u8],
-        au: &[u8],
-        output: &GuestOutput<'_, P>,
-        region: [u32; 4],
-    ) -> Result<Decoded, VideoError> {
-        self.land(parameter_sets, au, output, Some(region))
-    }
-}
-
-impl<P: Platform> NvGuestDecoder<P> {
-    /// Decodes `au` after `parameter_sets`, and lands its picture, or `region` of it (`x`, `y`,
-    /// `width`, `height`), in `output`.
-    fn land(
         &mut self,
         parameter_sets: &[u8],
         au: &[u8],
@@ -1384,6 +1210,7 @@ impl<P: Platform> NvGuestDecoder<P> {
         if !parameter_sets.is_empty() {
             (self.decoder.parameter_sets(parameter_sets)).map_err(video_error)?;
         }
+        (self.decoder).make_room_for((output.layout.width, output.layout.height));
         let Some(mut picture) = self.decoder.decode(au).map_err(video_error)? else {
             return Ok(Decoded::Skipped);
         };
@@ -1436,20 +1263,14 @@ impl<P: Platform> NvGuestDecoder<P> {
         };
         match written {
             Ok(()) => return Ok(Decoded::Landed(by)),
-            Err(why) => self.copied_because(why),
+            Err(why) => Self::copied_because(&why),
         }
         let read = picture.read_back(size).map_err(video_error)?;
-        let view = (output.memory.host_view())
-            .map_err(|error| VideoError::Malfunction(error.to_string()))?;
+        let view = surface_view(output.memory)?;
         let length = output.memory.length();
-        if (view.offset.checked_add(length)).is_none_or(|end| end > view.size) {
-            return Err(VideoError::Malfunction(
-                "the host's view is shorter than the surface".to_owned(),
-            ));
-        }
         // SAFETY: the view's `size` bytes from `first` are the host's mapping of the surface's
         // pages, which `view.hold` keeps mapped until it drops after the copy, and the surface's
-        // `length` bytes from `offset` lie inside them (checked above); the guest's kext holds
+        // `length` bytes from `offset` lie inside them ([`surface_view`]); the guest's kext holds
         // the surface lent, its pages wired, until the host's `rels`, sent once this returns.
         let surface =
             unsafe { std::slice::from_raw_parts_mut(view.first.as_ptr().add(view.offset), length) };
@@ -1464,13 +1285,23 @@ impl<P: Platform> NvGuestDecoder<P> {
         Ok(Decoded::Landed(LandedBy::Cpu))
     }
 
+    /// Where CUDA imports the device's exportable buffers, and its GPU writes have not ended.
+    fn lands_4_4_4_by_gpu(&self) -> bool {
+        (self.gathers.as_ref()).is_ok_and(|route| route.ended.is_none())
+    }
+
+    fn decodes_regions(&self) -> bool {
+        true
+    }
+}
+
+impl<P: Platform> NvGuestDecoder<P> {
     /// Writes `picture`, a 4:4:4 one, into `planes` of the surface `buffer` lies over, by the GPU
     /// (module doc): `size` of its crop copied within the GPU into the decoder's scratch, then
     /// the kernel's pass from there into the surface. The outer `Err` is the picture's:
-    /// `AnnexBPicture::write_4_4_4_into_device`'s, or a pass that failed once submitted, whose
-    /// scratch is then kept out of use where its wait failed, or the GPU writes end at a second
-    /// (module doc). The inner says why it was not written so, for the CPU to copy it: a refusal
-    /// before the pass was submitted, or the GPU writes' end.
+    /// `AnnexBPicture::write_4_4_4_into_device`'s, or a pass that failed once submitted. The inner
+    /// says why it was not written so, for the CPU to copy it: a refusal before the pass was
+    /// submitted, or the GPU writes' end.
     fn gather(
         &mut self,
         picture: &AnnexBPicture,
@@ -1482,7 +1313,7 @@ impl<P: Platform> NvGuestDecoder<P> {
             Ok(route) => route,
             Err(why) => return Ok(Err(why.clone())),
         };
-        if let Some(why) = route.out_of_use.ended() {
+        if let Some(why) = &route.ended {
             return Ok(Err(format!("the GPU's writes ended: {why}")));
         }
         let Some(surface) = buffer else {
@@ -1499,7 +1330,7 @@ impl<P: Platform> NvGuestDecoder<P> {
             Ok(None) => {}
             Ok(Some(refused)) => return Ok(Err(refused)),
             Err(why) => {
-                route.out_of_use.end(why.clone());
+                route.ended = Some(why.clone());
                 return Ok(Err(why));
             }
         }
@@ -1526,9 +1357,8 @@ impl<P: Platform> NvGuestDecoder<P> {
         };
         // SAFETY: the scratch's planes lie apart, `pitch` times `rows` bytes each, in the
         // decoder's own buffer, which nothing else writes: no guest message names it, and the
-        // kernel's last pass that read it was waited for or ended in an error (one whose wait
-        // failed took it out of use, or ended the GPU writes); the import, which a late copy
-        // keeps, holds its memory.
+        // kernel's last pass that read it was waited for; the import, which a late copy keeps,
+        // holds its memory.
         let written = unsafe { picture.write_4_4_4_into_device(size, [y, cb, cr], Box::new(())) }
             .map_err(video_error)?;
         if let Err(why) = written {
@@ -1538,24 +1368,14 @@ impl<P: Platform> NvGuestDecoder<P> {
             return Ok(Err(format!("the scratch's acquire: {why}")));
         }
         let source = scratch.buffer.clone_ref();
-        let failed = match route.gatherer.gather(&source, surface, &passes) {
-            Ok(()) => None,
+        match route.gatherer.gather(&source, surface, &passes) {
+            Ok(()) => {}
             Err(Ungathered::Declined(why)) => return Ok(Err(why)),
-            // The GPU is done with the pass: the next picture takes the scratch.
-            Err(Ungathered::Failed(why)) => Some(why),
-            Err(Ungathered::Running(why)) => {
-                route.park(&why, false);
-                Some(why)
+            Err(Ungathered::Failed(why)) => {
+                return Err(VideoError::Malfunction(format!(
+                    "the GPU's write of a 4:4:4 picture into its surface: {why}"
+                )));
             }
-            Err(Ungathered::Ended(why)) => {
-                route.park(&why, true);
-                Some(why)
-            }
-        };
-        if let Some(why) = failed {
-            return Err(VideoError::Malfunction(format!(
-                "the GPU's write of a 4:4:4 picture into its surface: {why}"
-            )));
         }
         self.gathered += 1;
         Ok(Ok(()))

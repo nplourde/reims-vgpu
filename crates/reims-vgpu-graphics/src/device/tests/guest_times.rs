@@ -32,7 +32,7 @@ impl Host for TimesHost {
     fn trace(&self, kind: &'static str, values: &[u64]) {
         self.0.events.lock().push((kind, values.to_vec()));
     }
-    fn stage3_message(&self, completion: &crate::device::CompletionPoster, message: &[u8]) {
+    fn metal_message(&self, completion: &crate::device::CompletionPoster, message: &[u8]) {
         let (header, _) = RgfxMsgHeader::read_from_prefix(message).unwrap();
         if header.r#type != RGFX_CMD_COMMAND_BUFFER {
             return;
@@ -43,11 +43,11 @@ impl Host for TimesHost {
         }
         self.0.buffers.lock().push(cb.cb_obj_id);
         let done = RgfxCbComplete {
-            header: RgfxMsgHeader {
-                r#type: RGFX_EVT_CB_COMPLETE,
-                size: size_of::<RgfxCbComplete>() as u32,
-                seqno: header.seqno,
-            },
+            header: RgfxMsgHeader::of(
+                RGFX_EVT_CB_COMPLETE,
+                size_of::<RgfxCbComplete>(),
+                header.seqno,
+            ),
             cb_obj_id: cb.cb_obj_id,
             gpu_start_ns: 0,
             gpu_end_ns: 0,

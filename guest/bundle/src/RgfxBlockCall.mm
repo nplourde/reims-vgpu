@@ -4,6 +4,7 @@
 
 #import "RgfxBlockCall.h"
 #include "RgfxLog.hpp"
+#include "RgfxPipelineAwaits.hpp"
 
 #include <cstdint>
 #include <mutex>
@@ -146,6 +147,46 @@ void RgfxRunCreation(dispatch_block_t creation)
 			creation();
 		}
 	});
+}
+
+void RgfxCreateLater(void (^handler)(id, NSError *), id (^creation)(NSError *__autoreleasing *))
+{
+	handler = [handler copy];
+	RgfxRunCreation(^{
+		NSError *error = nil;
+		id made = creation(&error);
+		if (handler)
+			handler(made, error);
+	});
+}
+
+void RgfxOnceCompiled(RgfxPipelineAwaits *awaits, id device, uint64_t obj_id, dispatch_block_t call)
+{
+	if (awaits == nullptr || obj_id == 0) {
+		call();
+		return;
+	}
+	// The creations' group holds from here until the call has run and is released.
+	dispatch_group_enter(creations());
+	__block dispatch_block_t held = [call copy];
+	dispatch_block_t then = ^{
+		dispatch_block_t run = held;
+		held = nil;
+		RgfxRunCreation(^{
+			run();
+			(void)device;
+		});
+		dispatch_group_leave(creations());
+	};
+	awaits->await(
+	    obj_id, [then] { then(); },
+	    [device](RgfxPipelineAwaits::Run run) {
+		    dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+			    run();
+			    // `awaits`, which `run` uses, goes with the device.
+			    (void)device;
+		    });
+	    });
 }
 
 BOOL RgfxWaitForCreations(dispatch_time_t timeout)

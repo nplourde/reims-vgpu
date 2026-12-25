@@ -4,8 +4,8 @@
 //! [`accelerator::VaAccelerator`].
 //!
 //! A dropped encoder's session stays open until a later encoder on the
-//! render node has coded a picture and is about to code its next
-//! (`accelerator`'s docs). On radeonsi, an encode session begun on the VCN
+//! render node has coded a picture and is about to code its next, or that
+//! picture again (`kept`'s docs). On radeonsi, an encode session begun on the VCN
 //! after the last one was closed, with none open between, hangs the VCN at
 //! its first picture, faulting on a write to an address not mapped, and the
 //! kernel resets the ring, or the whole GPU where that fails. A pause of 3 s
@@ -53,6 +53,7 @@
 
 mod accelerator;
 mod caps;
+mod kept;
 mod params;
 mod surfaces;
 
@@ -61,11 +62,9 @@ use std::os::fd::BorrowedFd;
 use std::sync::Arc;
 
 pub use caps::{EncoderCapabilities, Feature, HevcBlockSizes, HevcFeatures};
-pub use surfaces::UploadMethod;
 
 use super::caps::{Entrypoint, Profile};
 use super::display::{Display, Error};
-use super::export::SurfaceExport;
 use super::ffi::{self, encode as enc};
 #[cfg(unix)]
 use super::target::TargetPlane;
@@ -228,10 +227,6 @@ fn limits(
         constant_bit_rate: rc & enc::VA_RC_CBR != 0,
         variable_bit_rate: rc & enc::VA_RC_VBR != 0,
         quality_variable_bit_rate: rc & enc::VA_RC_QVBR != 0,
-        // Ours: VA-API has no way to ask. radeonsi passes the HRD buffer it
-        // is given, and our rate control holds it on any driver that takes
-        // a constant QP.
-        keeps_buffer: false,
         max_l0,
         max_l1,
         min_width: surfaces.min_width.unwrap_or(1),
@@ -347,6 +342,12 @@ impl VideoEncoder {
         self.inner.set_key_frame_interval(frames, duration);
     }
 
+    /// Says whether the P pictures from the next frame on are pictures no other
+    /// predicts from ([`Encoder::set_disposable`]).
+    pub fn set_disposable(&mut self, disposable: bool) {
+        self.inner.set_disposable(disposable);
+    }
+
     /// The size the hardware encodes before the SPS crops it.
     pub fn coded_size(&self) -> (u32, u32) {
         self.inner.coded_size()
@@ -378,38 +379,6 @@ impl VideoEncoder {
     /// it takes (`accelerator`'s docs, "The quality level").
     pub fn quality_level(&self) -> Option<QualityLevel> {
         self.inner.accelerator().quality_level()
-    }
-
-    /// How frames reach the driver, once the first has.
-    pub fn upload_method(&self) -> Option<UploadMethod> {
-        self.inner.accelerator().upload_method()
-    }
-
-    /// Uploads frames by `method` from now on.
-    pub fn force_upload_method(&mut self, method: UploadMethod) {
-        self.inner.accelerator_mut().force_upload_method(method);
-    }
-
-    /// A free input surface of the coded size, for another device to write the next frame into
-    /// through its memory as dma-bufs ([`InputSurface::export`]), then encoded by
-    /// [`Self::encode_surface`]. It goes back to its pool where it is dropped instead.
-    pub fn input_surface(&mut self) -> Result<InputSurface, Error> {
-        let (lent, export) = self.inner.accelerator_mut().lend_input()?;
-        Ok(InputSurface { lent, export })
-    }
-
-    /// [`Self::encode`] of the frame written into `surface`, whose whole coded size holds it:
-    /// the picture's rows and columns, and the margin to the coded size filled as an upload
-    /// fills it, its last column and row repeated. `frame`'s times, key-frame demand and tag are
-    /// taken, and its planes are not read.
-    pub fn encode_surface(
-        &mut self,
-        surface: InputSurface,
-        frame: &InputFrame<'_>,
-    ) -> Result<Vec<Coded<Error>>, Error> {
-        wait::by(&Deadline::default(), || {
-            self.inner.encode_input(Input::Lent(surface.lent), frame)
-        })
     }
 
     /// The shape of the encoder's input: its format, NV12, P010 or Y210 (of a P210 stream's), and
@@ -575,9 +544,7 @@ fn driver_layout(
     let pool = surfaces::Pool::new(display, format, width, height, 1).ok()?;
     let id = *pool.ids().first()?;
     let planes = shape.format.planes();
-    let export = super::export::export_for_write(display, id, shape.coded, planes).ok()?;
-    let (luma, chroma) = (export.plane(0), export.plane(1));
-    drop(export);
+    let [luma, chroma] = super::dma_buf::exported_planes(display, id, planes).ok()?;
     drop(pool);
     let pitch = luma.pitch;
     if planes == 1 {
@@ -614,26 +581,11 @@ fn driver_layout(
     })
 }
 
-/// An input surface of an encoder's, lent for another device to write a frame into
-/// ([`VideoEncoder::input_surface`]).
-pub struct InputSurface {
-    lent: surfaces::Lent,
-    export: Arc<SurfaceExport>,
-}
-
-impl InputSurface {
-    /// The surface's memory as dma-bufs, exported for writing: the encoder's coded size, its
-    /// planes where the export says, kept while the encoder's pool lives.
-    pub fn export(&self) -> &Arc<SurfaceExport> {
-        &self.export
-    }
-}
-
 #[cfg(test)]
 #[cfg(unix)]
 mod tests {
     use super::*;
-    use crate::codec::encode::Plane;
+    use crate::codec::encode::{EncodedSample, Plane};
     use crate::vaapi::va::gated::GatedRuntime;
 
     /// The profiles the driver encodes whose frames are uploaded: all but 4:2:2's (`surfaces`).
@@ -652,7 +604,7 @@ mod tests {
     #[test]
     #[ignore = "needs a VA-API GPU: run on the VA-API host"]
     fn encoders_made_one_after_another_from_one_display_code_every_frame() {
-        let node = std::env::var("RVG_VAAPI_NODE").unwrap_or_else(|_| "/dev/dri/renderD128".into());
+        let node = crate::vaapi::tested_node::render_node();
         let display = Display::open(&node, Arc::new(GatedRuntime)).expect("a VA display");
         let profiles = uploaded_profiles(&display);
         if profiles.is_empty() {
@@ -661,43 +613,107 @@ mod tests {
             );
             return;
         }
-        let (width, height) = (320, 192);
         for made in 0..24 {
             let profile = profiles[made % profiles.len()];
-            let settings = EncoderSettings::new(profile, width, height);
-            let mut encoder = VideoEncoder::new(&display, settings)
+            let samples = one_encoder(&display, profile, 4)
                 .unwrap_or_else(|e| panic!("encoder {made} ({profile:?}): {e}"));
-            let row = width as usize * profile.input_format().bytes_per_sample();
-            let luma = vec![0x40; row * height as usize];
-            let chroma = vec![0x80; row * height as usize / 2];
-            let mut coded = Vec::new();
-            for id in 0..4 {
-                let frame = InputFrame {
-                    planes: [
-                        Plane {
-                            data: &luma,
-                            bytes_per_row: row,
-                        },
-                        Plane {
-                            data: &chroma,
-                            bytes_per_row: row,
-                        },
-                    ],
-                    pts: 3000 * id as i64,
-                    duration: 3000,
-                    force_key_frame: false,
-                    id,
-                };
-                let out = (encoder.encode(&frame))
-                    .unwrap_or_else(|e| panic!("encoder {made} ({profile:?}) frame {id}: {e}"));
-                coded.extend(out);
-            }
-            coded.extend(encoder.flush());
-            let samples = (coded.into_iter())
-                .map(|c| c.map_err(|f| (f.id, f.error.map(|e| e.to_string()))))
-                .collect::<Result<Vec<_>, _>>()
-                .unwrap_or_else(|e| panic!("encoder {made} ({profile:?}): {e:?}"));
             assert_eq!(samples.len(), 4, "encoder {made} ({profile:?})");
+        }
+    }
+
+    /// The samples of `frames` frames, each a ramp, coded by an encoder of `profile` made for
+    /// them on `display`, 320x192, and dropped after them.
+    fn one_encoder(
+        display: &Display,
+        profile: encode::Profile,
+        frames: u64,
+    ) -> Result<Vec<EncodedSample>, String> {
+        let (width, height) = (320, 192);
+        let settings = EncoderSettings::new(profile, width, height);
+        let mut encoder = VideoEncoder::new(display, settings).map_err(|e| e.to_string())?;
+        let row = width as usize * profile.input_format().bytes_per_sample();
+        let luma: Vec<u8> = (0..row * height as usize).map(|i| (i / 7) as u8).collect();
+        let chroma = vec![0x80; row * height as usize / 2];
+        let mut coded = Vec::new();
+        for id in 0..frames {
+            let plane = |data| Plane {
+                data,
+                bytes_per_row: row,
+            };
+            let frame = InputFrame {
+                planes: [plane(&luma), plane(&chroma)],
+                pts: 3000 * id as i64,
+                duration: 3000,
+                force_key_frame: false,
+                id,
+            };
+            let out = encoder.encode(&frame);
+            coded.extend(out.map_err(|e| format!("frame {id}: {e}"))?);
+        }
+        coded.extend(encoder.flush());
+        (coded.into_iter())
+            .map(|c| c.map_err(|f| format!("frame {}: {:?}", f.id, f.error.map(|e| e.to_string()))))
+            .collect()
+    }
+
+    /// `encoders` encoders of `profile` made one after another from `display`, each coding one
+    /// frame and dropped: each codes its frame, and the sessions kept open stay within `kept`'s
+    /// bound. An encoder whose first picture closed the kept ones coded it twice: the sizes,
+    /// printed, show whether that changed it.
+    fn one_picture_each(display: &Display, profile: encode::Profile, encoders: usize) {
+        let mut sizes = Vec::new();
+        for made in 0..encoders {
+            let samples = one_encoder(display, profile, 1)
+                .unwrap_or_else(|e| panic!("encoder {made} ({profile:?}): {e}"));
+            assert_eq!(samples.len(), 1, "encoder {made} ({profile:?})");
+            sizes.push(samples[0].data.len());
+            let kept = accelerator::kept(display.path());
+            assert!(kept <= kept::MOST_KEPT, "encoder {made}: {kept} kept open");
+        }
+        eprintln!("{profile:?}: the frame's bytes, by encoder: {sizes:?}");
+    }
+
+    /// The display of the next two tests, where RVG_ENCODE_SESSIONS asks for them: they pass with
+    /// a note without it, as an engine that hangs takes the host's GPU with it, so the VA-API
+    /// host's run of every ignored test leaves them out.
+    fn asked_for_sessions() -> Option<Display> {
+        if std::env::var_os("RVG_ENCODE_SESSIONS").is_none() {
+            eprintln!("not run: may hang the video engine; RVG_ENCODE_SESSIONS=1 asks for it");
+            return None;
+        }
+        let node = crate::vaapi::tested_node::render_node();
+        let display = Display::open(&node, Arc::new(GatedRuntime)).expect("a VA display");
+        if uploaded_profiles(&display).is_empty() {
+            eprintln!("{node}: not run: the driver encodes no uploaded profile");
+        }
+        Some(display)
+    }
+
+    /// On the driver, 10 encoders of one picture each, of the first profile it encodes from
+    /// uploads: one more than closes the kept sessions the first time, the least that shows
+    /// whether an engine hangs after it (docs/video/bugs.md, U27), to run before the 60 of the
+    /// next test.
+    #[test]
+    #[ignore = "may hang the GPU's video engine: run alone on a VA-API host with RVG_ENCODE_SESSIONS=1"]
+    fn ten_encoders_of_one_picture_each_code_it() {
+        let Some(display) = asked_for_sessions() else {
+            return;
+        };
+        if let Some(&profile) = uploaded_profiles(&display).first() {
+            one_picture_each(&display, profile, 10);
+        }
+    }
+
+    /// On the driver, 60 encoders of one picture each, one after another from one display, of
+    /// each profile it encodes from uploads, as an app's that makes one for each still.
+    #[test]
+    #[ignore = "may hang the GPU's video engine: run alone on a VA-API host with RVG_ENCODE_SESSIONS=1"]
+    fn encoders_of_one_picture_each_code_it_and_do_not_pile_up() {
+        let Some(display) = asked_for_sessions() else {
+            return;
+        };
+        for profile in uploaded_profiles(&display) {
+            one_picture_each(&display, profile, 60);
         }
     }
 
@@ -711,7 +727,7 @@ mod tests {
     #[test]
     #[ignore = "needs a VA-API GPU: run on the VA-API host"]
     fn the_sps_the_driver_writes_shows_the_asked_rectangle() {
-        let node = std::env::var("RVG_VAAPI_NODE").unwrap_or_else(|_| "/dev/dri/renderD128".into());
+        let node = crate::vaapi::tested_node::render_node();
         let display = Display::open(&node, Arc::new(GatedRuntime)).expect("a VA display");
         let profiles = uploaded_profiles(&display);
         if profiles.is_empty() {
@@ -840,7 +856,7 @@ mod tests {
     fn a_frame_in_an_imported_input_codes_as_its_upload_byte_for_byte() {
         use super::super::host_memory::HostMemory;
 
-        let node = std::env::var("RVG_VAAPI_NODE").unwrap_or_else(|_| "/dev/dri/renderD128".into());
+        let node = crate::vaapi::tested_node::render_node();
         let display = Display::open(&node, Arc::new(GatedRuntime)).expect("a VA display");
         let profiles = uploaded_profiles(&display);
         if profiles.is_empty() {
@@ -993,7 +1009,7 @@ mod tests {
         use super::super::host_memory::HostMemory;
         use super::super::{HevcDecoder, PlaneRows};
 
-        let node = std::env::var("RVG_VAAPI_NODE").unwrap_or_else(|_| "/dev/dri/renderD128".into());
+        let node = crate::vaapi::tested_node::render_node();
         let display = Display::open(&node, Arc::new(GatedRuntime)).expect("a VA display");
         let profile = encode::Profile::HevcMain42210;
         if !(encoder_support(&display).iter()).any(|s| s.profile == profile) {
@@ -1185,7 +1201,7 @@ mod tests {
     fn an_hevc_stream_asked_at_a_refused_quality_level_codes_at_the_nearest_taken() {
         use super::super::{HevcDecoder, PlaneRows};
 
-        let node = std::env::var("RVG_VAAPI_NODE").unwrap_or_else(|_| "/dev/dri/renderD128".into());
+        let node = crate::vaapi::tested_node::render_node();
         let display = Display::open(&node, Arc::new(GatedRuntime)).expect("a VA display");
         let profile = encode::Profile::HevcMain;
         if !(encoder_support(&display).iter()).any(|s| s.profile == profile) {
@@ -1334,7 +1350,7 @@ mod tests {
     fn an_input_of_another_shape_is_refused() {
         use super::super::host_memory::HostMemory;
 
-        let node = std::env::var("RVG_VAAPI_NODE").unwrap_or_else(|_| "/dev/dri/renderD128".into());
+        let node = crate::vaapi::tested_node::render_node();
         let display = Display::open(&node, Arc::new(GatedRuntime)).expect("a VA display");
         let support = (encoder_support(&display).into_iter())
             .find(|s| s.profile.input_format() == InputFormat::Nv12);

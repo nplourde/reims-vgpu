@@ -52,6 +52,7 @@ use crate::core::platform::resource::{
     ExportedMemory, ExportedSurface, SurfaceDesc, SurfaceHandle, SurfaceMemory, SurfacePlaneLayout,
 };
 use crate::core::platform::values::TextureDesc;
+use crate::recorder::recorded;
 
 use super::descriptor::rt_texture_descriptor;
 use super::device::RtDevice;
@@ -117,13 +118,10 @@ fn plane_texture(desc: &SurfaceDesc<'_>, plane: usize) -> Option<TextureDesc> {
 /// Counts rt's refusal `why` of the surface `desc` ([`SURFACE_REFUSED_CODE`]); the first of each
 /// kind of `why` writes its line, the rest at debug (docs/conventions.md).
 fn refused(desc: &SurfaceDesc<'_>, why: &dyn std::fmt::Display) {
-    crate::answer::count_kind(SURFACE_REFUSED_CODE);
-    log::warn!(
-        target: TARGET,
-        kind:% = why;
-        "an exported surface of {desc:?}: metal2vulkan-runtime makes none ({why}); its planes \
-         stay in images of their own, and the host's video lands its pictures another way \
-         ({SURFACE_REFUSED_CODE}), counted from here"
+    crate::counted_warn!(
+        SURFACE_REFUSED_CODE, target: TARGET, kind: why,
+        "an exported surface of {desc:?}: metal2vulkan-runtime makes none ({why}); its planes stay \
+         in images of their own, and the host's video lands its pictures another way"
     );
 }
 
@@ -137,12 +135,10 @@ fn refused_by_rt(desc: &SurfaceDesc<'_>, error: &rt::Error) {
 /// Counts the surface `desc` rt made in the copy form for `reason` ([`SURFACES_COPIED_CODE`]);
 /// the first of each reason writes its line, the rest at debug (docs/conventions.md).
 fn copied(desc: &SurfaceDesc<'_>, reason: rt::SurfaceCopy) {
-    crate::answer::count_kind(SURFACES_COPIED_CODE);
-    log::warn!(
-        target: TARGET,
-        kind:? = reason;
+    crate::counted_warn!(
+        SURFACES_COPIED_CODE, target: TARGET, kind: format_args!("{reason:?}"),
         "an exported surface of {desc:?}: metal2vulkan-runtime made it in the copy form \
-         ({reason:?}), its planes copied into and back ({SURFACES_COPIED_CODE}), counted from here"
+         ({reason:?}), its planes copied into and back"
     );
 }
 
@@ -153,17 +149,17 @@ pub(super) fn exported_surface(
     device: &RtObj<RtDevice>,
     desc: &SurfaceDesc<'_>,
 ) -> Option<ExportedSurface<RtPlatform>> {
-    let recorded_call = crate::recorder::rec_call!(
-        crate::recorder::NEW_EXPORTED_SURFACE,
-        device,
-        desc.handle,
-        desc.pitch_multiple,
-        desc.start_multiple,
-        desc.planes
-    );
-    let recorded_answer = crate::recorder::run(|| surface_memory(device, desc));
-    crate::recorder::rec_done!(recorded_call, recorded_answer);
-    let memory = recorded_answer?;
+    let memory = recorded!(
+        (
+            crate::recorder::NEW_EXPORTED_SURFACE,
+            device,
+            desc.handle,
+            desc.pitch_multiple,
+            desc.start_multiple,
+            desc.planes
+        ),
+        || surface_memory(device, desc)
+    )?;
     let sel = "newExportedSurface (a plane)";
     let planes = (memory.surface.planes().iter().enumerate())
         .map(|(at, plane)| {
@@ -215,7 +211,7 @@ fn surface_memory(
     };
     let in_place = match export.form {
         rt::SurfaceForm::InPlace => {
-            crate::answer::count_kind(SURFACES_IN_PLACE_CODE);
+            crate::answer::count_measure(SURFACES_IN_PLACE_CODE);
             true
         }
         rt::SurfaceForm::Copy(reason) => {
@@ -246,25 +242,25 @@ impl SurfaceMemory for RtObj<RtSurfaceMemory> {
     /// (`Surface::wait_until_ready`, at once for the copy form). Recorded as the surface's
     /// [`EXPORT_SURFACE`](crate::recorder::EXPORT_SURFACE).
     fn export(&self) -> Result<ExportedMemory, String> {
-        let recorded_call = crate::recorder::rec_call!(crate::recorder::EXPORT_SURFACE, self);
-        let recorded_answer = crate::recorder::run(|| -> Result<ExportedMemory, String> {
-            (self.surface.wait_until_ready())
-                .map_err(|error| format!("the surface's ready wait: {}", classed(&error)))?;
-            let native = (self.native.try_clone())
-                .map_err(|error| format!("a new handle of the surface: {error}"))?;
-            Ok(ExportedMemory {
-                #[cfg(unix)]
-                fd: native,
-                #[cfg(windows)]
-                handle: native,
-                allocation_size: self.size,
-                offset: 0,
-                length: self.size,
-                dedicated: !(self.in_place && self.handle == SurfaceHandle::Opaque),
-            })
-        });
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
+        recorded!(
+            (crate::recorder::EXPORT_SURFACE, self),
+            || -> Result<ExportedMemory, String> {
+                (self.surface.wait_until_ready())
+                    .map_err(|error| format!("the surface's ready wait: {}", classed(&error)))?;
+                let native = (self.native.try_clone())
+                    .map_err(|error| format!("a new handle of the surface: {error}"))?;
+                Ok(ExportedMemory {
+                    #[cfg(unix)]
+                    fd: native,
+                    #[cfg(windows)]
+                    handle: native,
+                    allocation_size: self.size,
+                    offset: 0,
+                    length: self.size,
+                    dedicated: !(self.in_place && self.handle == SurfaceHandle::Opaque),
+                })
+            }
+        )
     }
 
     /// rt's acquire of the planes (the module's docs, "The acquire"). Recorded as the surface's
@@ -272,13 +268,12 @@ impl SurfaceMemory for RtObj<RtSurfaceMemory> {
     /// picture.
     fn external_writes_done(&self) -> Result<(), String> {
         let no_bytes: Option<&[u8]> = None;
-        let recorded_call =
-            crate::recorder::rec_call!(crate::recorder::SURFACE_WRITES_DONE, self, no_bytes);
-        let recorded_answer = crate::recorder::run(|| -> Result<(), String> {
-            (self.surface.external_writes_done()).map_err(|error| error.to_string())
-        });
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
+        recorded!(
+            (crate::recorder::SURFACE_WRITES_DONE, self, no_bytes),
+            || -> Result<(), String> {
+                (self.surface.external_writes_done()).map_err(|error| error.to_string())
+            }
+        )
     }
 
     fn handle(&self) -> SurfaceHandle {
@@ -297,68 +292,16 @@ impl SurfaceMemory for RtObj<RtSurfaceMemory> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::answer::counted;
     use crate::core::platform::device::GpuDevice as _;
     use crate::core::platform::resource::{Buffer as _, SurfacePlaneDesc, Texture as _};
-    use crate::core::raise::OnFault;
     use crate::rt_platform::RtPlatform;
-
-    fn counted(code: &str) -> u64 {
-        (crate::answer::degradation_counts().into_iter())
-            .find(|(c, _)| c == code)
-            .map_or(0, |(_, n)| n)
-    }
-
-    /// Each refused surface and each made in the copy form is counted by its code, and the first
-    /// of each kind of rt's why, or of each reason, is logged at WARN, the rest at debug
-    /// (docs/conventions.md): two whys of two kinds twice each, and two reasons twice each, make
-    /// two lines of each.
-    #[test]
-    fn each_refusal_and_copy_form_is_counted_and_logged_once_a_kind() {
-        use crate::core::logging;
-        use crate::core::sync::Mutex;
-
-        let lines = Arc::new(Mutex::new(Vec::new()));
-        let seen = Arc::clone(&lines);
-        assert!(logging::set_hook(
-            log::LevelFilter::Warn,
-            Box::new(move |_, _, message| seen.lock().push(message.to_owned())),
-        ));
-        let before = [SURFACE_REFUSED_CODE, SURFACES_COPIED_CODE].map(counted);
-        let desc = SurfaceDesc {
-            handle: SurfaceHandle::DmaBuf,
-            pitch_multiple: 1,
-            start_multiple: 1,
-            planes: &[],
-        };
-        for _ in 0..2 {
-            refused(&desc, &"no memory type holds the planes");
-            refused(&desc, &"the device answers no dma-buf export");
-            copied(&desc, rt::SurfaceCopy::NoModifier);
-            copied(&desc, rt::SurfaceCopy::MemoryType);
-        }
-        logging::clear_hook();
-        let after = [SURFACE_REFUSED_CODE, SURFACES_COPIED_CODE].map(counted);
-        assert_eq!([after[0] - before[0], after[1] - before[1]], [4, 4]);
-        let lines = lines.lock().clone();
-        let said = |what: &str| (lines.iter()).filter(|line| line.contains(what)).count();
-        let refusals = said("metal2vulkan-runtime makes none (");
-        let copies = said("metal2vulkan-runtime made it in the copy form (");
-        assert_eq!((refusals, copies), (2, 2), "{lines:?}");
-    }
 
     /// rt's refusals of one class that differ by a value, a pixel format, are one kind: the
     /// first logged at WARN, the next at debug, both counted
     #[test]
     fn rt_s_refusals_of_one_class_are_one_kind() {
-        use crate::core::logging;
-        use crate::core::sync::Mutex;
-
-        let lines = Arc::new(Mutex::new(Vec::new()));
-        let seen = Arc::clone(&lines);
-        assert!(logging::set_hook(
-            log::LevelFilter::Warn,
-            Box::new(move |_, _, message| seen.lock().push(message.to_owned())),
-        ));
+        let lines = crate::core::testkit::logs::written(log::LevelFilter::Warn);
         let before = counted(SURFACE_REFUSED_CODE);
         let desc = SurfaceDesc {
             handle: SurfaceHandle::DmaBuf,
@@ -374,9 +317,8 @@ mod tests {
         };
         refused_by_rt(&desc, &format(rt::PixelFormat::BGRA8Unorm));
         refused_by_rt(&desc, &format(rt::PixelFormat::Depth32Float));
-        logging::clear_hook();
+        let lines = lines.end();
         assert_eq!(counted(SURFACE_REFUSED_CODE) - before, 2);
-        let lines = lines.lock().clone();
         let said: Vec<_> = (lines.iter())
             .filter(|line| line.contains("metal2vulkan-runtime makes none ("))
             .collect();
@@ -413,14 +355,7 @@ mod tests {
         device: &RtObj<RtDevice>,
         handle: SurfaceHandle,
     ) -> Option<RtObj<crate::rt_platform::RtBuffer>> {
-        let on = OnFault::Return;
-        let made = match handle {
-            SurfaceHandle::Opaque => device.new_exportable_buffer_of_length(on, 4096, 0x20, None),
-            SurfaceHandle::DmaBuf => {
-                device.new_dma_buf_buffer_of_length_padding_unobserved(on, 4096, 0x20, None)
-            }
-        };
-        made.expect("never a raise")
+        device.new_exportable_buffer_of_length(4096, 0x20, None, handle, false)
     }
 
     /// Exported surfaces of a 1080p NV12 picture's planes and a 2160p P010 picture's on the GPU
@@ -498,8 +433,7 @@ mod tests {
                     SURFACE_REFUSED_CODE,
                 ]
                 .map(counted);
-                let made =
-                    (device.new_exported_surface(OnFault::Return, &desc)).expect("never a raise");
+                let made = device.new_exported_surface(&desc);
                 let Some(surface) = made else {
                     assert!(
                         !exported,
@@ -552,16 +486,8 @@ mod tests {
                 if memory.in_place() {
                     let luma_view = luma.new_texture_view_at_index(views[0], 0);
                     let chroma_view = chroma.new_texture_view_at_index(views[1], 0);
-                    assert!(
-                        luma_view.expect("never a raise").is_some(),
-                        "a luma view in {}",
-                        views[0]
-                    );
-                    assert!(
-                        chroma_view.expect("never a raise").is_some(),
-                        "a chroma view in {}",
-                        views[1]
-                    );
+                    assert!(luma_view.is_some(), "a luma view in {}", views[0]);
+                    assert!(chroma_view.is_some(), "a chroma view in {}", views[1]);
                 }
                 let in_place = memory.in_place();
                 drop(surface);

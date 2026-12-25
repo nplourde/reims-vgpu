@@ -1,11 +1,36 @@
-// Native tests of the install pass's decisions (src/rgfx_pass.h): what a pass
-// does where it runs, and when the watch that follows a pass in arm64's
-// BaseSystem passes again and ends. Build and run with `make test`.
+// Native tests of the install pass's decisions (src/rgfx_pass.h): how the first
+// pass waits for the Data volume, what a pass does where it runs, and when the
+// watch that follows a pass in arm64's BaseSystem passes again and ends. Build
+// and run with `make test`.
 #include "rgfx_pass.h"
 #include <cassert>
 #include <cstdio>
 
 int main() {
+	// --- the wait for the first Data volume ---------------------------------
+	assert(rgfx_data_wait(true, 1) == kRgfxDataWaitOver);
+	assert(rgfx_data_wait(false, 1) == kRgfxDataWaitOn);
+	// A system that never mounts one: the pass is said ended once, 60 s after its
+	// start and no later, so no WindowServer waits for it past them; and the wait
+	// goes on, at a look every quarter of a second.
+	int ended = 0;
+	uint64_t ms = 0, ended_ms = 0;
+	for (uint64_t look = 1; look <= 20000; look++) {
+		ms += rgfx_data_look_ms(look);
+		const RgfxDataWait w = rgfx_data_wait(false, look);
+		assert(w != kRgfxDataWaitOver);
+		if (w == kRgfxDataWaitEndedForNow) {
+			ended++;
+			ended_ms = ms;
+		}
+	}
+	assert(ended == 1 && ended_ms == 60000 && rgfx_data_look_ms(601) == 250);
+	// A volume that mounts after them still gets its pass, however late, as at
+	// the very look that ends them.
+	assert(rgfx_data_wait(true, 600) == kRgfxDataWaitOver);
+	assert(rgfx_data_wait(true, 601) == kRgfxDataWaitOver);
+	assert(rgfx_data_wait(true, 20000) == kRgfxDataWaitOver);
+
 	// --- what a pass does ---------------------------------------------------
 	// A full system's Data volume gets the install on either architecture.
 	assert(rgfx_pass_kind(false, false) == kRgfxPassInstall);

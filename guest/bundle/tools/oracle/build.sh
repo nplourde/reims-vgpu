@@ -8,7 +8,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 out=${1:-/tmp/rgk-oracle/x86}
 arch=${2:-x86_64}
 mkdir -p "$out"
-for p in oracle_iosurface oracle_storage oracle_passes oracle_cmdbuf oracle_caps oracle_errors oracle_source oracle_ycbcr oracle_ca_ycbcr oracle_sampler oracle_icb oracle_order oracle_names oracle_surftex oracle_texdesc oracle_nilbind oracle_reflection oracle_mesh oracle_spi_members oracle_complete oracle_urls oracle_rows oracle_ratemap oracle_fnptr oracle_binfn oracle_residency oracle_threads oracle_overlap oracle_profile oracle_waits oracle_archtype oracle_pastlen oracle_backlog oracle_prio oracle_locks oracle_shtex; do
+for p in oracle_iosurface oracle_storage oracle_passes oracle_cmdbuf oracle_caps oracle_errors oracle_source oracle_ycbcr oracle_ca_ycbcr oracle_sampler oracle_icb oracle_order oracle_names oracle_surftex oracle_texdesc oracle_nilbind oracle_reflection oracle_mesh oracle_spi_members oracle_complete oracle_urls oracle_rows oracle_ratemap oracle_fnptr oracle_binfn oracle_residency oracle_threads oracle_overlap oracle_profile oracle_waits oracle_archtype oracle_pastlen oracle_backlog oracle_prio oracle_locks oracle_shtex oracle_byteoffset; do
 	xcrun clang -arch "$arch" -mmacosx-version-min=26.0 -fobjc-arc -Wall \
 		-framework Metal -framework IOSurface -framework CoreVideo -framework QuartzCore \
 		-framework VideoToolbox -framework CoreGraphics -framework Foundation \
@@ -50,6 +50,8 @@ xcrun clang -arch "$arch" -mmacosx-version-min=26.0 -fobjc-arc -Wall -framework 
 	-framework Foundation -framework IOSurface "$here/oracle_bundle.m" -o "$out/oracle_bundle"
 xcrun clang -arch "$arch" -mmacosx-version-min=26.0 -fobjc-arc -Wall -framework Metal \
 	-framework Foundation -framework IOKit "$here/oracle_events.m" -o "$out/oracle_events"
+# oracle_events again as an app bundle with its XPC service, which its xpc.service case needs.
+"$here/oracle_events_app.sh" "$out" "$arch"
 xcrun clang -arch "$arch" -mmacosx-version-min=26.0 -fobjc-arc -Wall -framework Metal \
 	-framework Foundation "$here/oracle_readonly.m" -o "$out/oracle_readonly"
 cp "$here/oracle_readonly.sh" "$out/"

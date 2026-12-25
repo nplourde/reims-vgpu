@@ -22,7 +22,7 @@
 # and prints nothing (a UEFI application that loops forever) stalls the attempt right after
 # OVMF's line for starting it, with the VM's CPU running; unset, nothing changes.
 #
-# The UEFI boots' VM is the lab's (os/check-iso.sh): UEFI through OVMF, the ISO as a disc, and
+# The UEFI boots' VM: UEFI through OVMF, the ISO as a disc, and
 # virtio-vga, which the guest's Mesa draws on with its CPU. Each boot, one at a time:
 #   1. "Reims OS installer", systemd-boot's default, which it boots after its 5 s timeout;
 #   2. "Reims OS installer (safe graphics)", chosen in systemd-boot's menu once it shows on the
@@ -44,15 +44,23 @@
 #   3. the command line has vga=0x318 and module_blacklist=nouveau; nouveau is not loaded, and
 #      the kernel refuses to load it; each DRM card is driven by simpledrm, on the mode the
 #      video BIOS set;
-#   each: the session reaches sway; and, once the reads are done, the guest powers itself off.
-# The power-off: liveuser's shell runs `sudo -n systemctl poweroff`, and QMP's SHUTDOWN event with
-# the reason guest-shutdown must come on the waiter's connection within 60 s, after which QEMU
-# exits. Under -no-reboot a reboot is a SHUTDOWN with the reason guest-reset, which fails, as do
-# QEMU's exit with no SHUTDOWN and no SHUTDOWN in the 60 s. A boot ended by QMP's quit alone would
-# pass a guest that never powers off (docs/lessons.md). The 60 s are over 5 times the slowest
-# power-off measured of our own guests, macOS's `shutdown -h now` in 6 to 11 s (docs/qemu.md,
-# docs/lessons.md); the live session's own has not been measured. QEMU is quit through QMP only
-# after that, or after a boot that missed a step, and its pid is killed 15 s later.
+#   each: the session reaches sway; the installer's window shows within 120 s of that (its REIMSOS
+#   line), and where it does not, the installer's last log lines are printed; and, once the reads
+#   are done, the guest powers itself off.
+# The power-off: liveuser's shell asks for it with `exec sudo ... systemctl poweroff`, and QMP's
+# SHUTDOWN event with the reason guest-shutdown must come on the waiter's connection within 60 s,
+# after which QEMU exits. The shell execs it so that no shell waits at the console's prompt while
+# the guest shuts down: on a release's runner one was still there 60 s later, redrawing its prompt,
+# and the guest had not powered off. What held it is not known. Where the power-off fails, a
+# screendump is kept as entryN-poweroff.ppm, and the kernel's list of its tasks, by SysRq keys that
+# QEMU sends, in entryN.serial; `poweroff_held_by=` names the programs that still ran. The same
+# shell command lets every SysRq key through first, which the live system's kernel may not. Under
+# -no-reboot a reboot is a SHUTDOWN with the reason guest-reset, which fails, as do QEMU's exit with
+# no SHUTDOWN and no SHUTDOWN in the 60 s. A boot ended by QMP's quit alone would pass a guest that
+# never powers off (docs/lessons.md). The 60 s are over 5 times the slowest power-off measured of
+# our own guests, macOS's `shutdown -h now` in 6 to 11 s (docs/qemu.md, docs/lessons.md); the live
+# session's own has not been measured. A QEMU that is there still after that, or after a boot that
+# missed a step, gets SIGTERM, and SIGKILL 15 s later.
 # A UEFI boot whose serial console holds nothing past OVMF's first line for starting a boot
 # loader (`BdsDxe: starting Boot...`), that line or none, and has not grown for 60 s, is stopped
 # and booted once more, with new UEFI variables: OVMF stalled on a release's runner, and on the
@@ -163,6 +171,8 @@ entry, qemu_pid = int(sys.argv[4]), int(sys.argv[5])
 restarts, test_disk = int(sys.argv[6]), sys.argv[7] != "0"
 start = time.monotonic()
 SESSION_TIMEOUT = 240
+# The installer's window, after the session is up: reimsos-live-installer starts it at once.
+INSTALLER_TIMEOUT = 120
 LOGIN_TIMEOUT = 90
 READ_TIMEOUT = 120
 # A UEFI boot's first attempt whose serial log (QEMU's) holds nothing past OVMF's first line for
@@ -415,7 +425,8 @@ def power_off():
     # The guest's own power-off: its shell runs the shutdown, and QEMU's SHUTDOWN event must come
     # with the reason guest-shutdown within POWEROFF_TIMEOUT. Under -no-reboot a reboot is a
     # SHUTDOWN too, with the reason guest-reset. Returns whether it passed, and its line's words.
-    send("sudo -n systemctl poweroff\r")
+    # The shell execs it, and lets every SysRq key through first (the header says why).
+    send("exec sudo -n sh -c 'echo 1 > /proc/sys/kernel/sysrq; exec systemctl poweroff'\r")
     began, got, seen = elapsed(), bytearray(), []
     while True:
         msg = qmp_next(got, began + POWEROFF_TIMEOUT)
@@ -429,6 +440,14 @@ def power_off():
             status = (msg["return"].get("status", "unknown")
                       if isinstance(msg, dict) and isinstance(msg.get("return"), dict)
                       else "unread")
+            # That was QEMU's first QMP command since the shutdown. A SHUTDOWN right after it,
+            # with the kernel's `reboot: Power down` long on the console, is a power-off that
+            # QEMU's main loop slept on, not a guest that was late.
+            asked = elapsed()
+            while isinstance(msg := qmp_next(got, asked + 5), dict):
+                if msg.get("event") == "SHUTDOWN":
+                    seen.append(f"SHUTDOWN {elapsed() - asked:.0f} s after query-status")
+                    break
             return False, (f"poweroff_s=none result=fail: guest did not power off within"
                            f" {POWEROFF_TIMEOUT} s of its shutdown (QMP status: {status})"
                            + (f"; events: {','.join(seen)}" if seen else ""))
@@ -443,6 +462,35 @@ def power_off():
                            f" guest's shutdown for {reason}, not the guest's power-off")
         if "event" in msg:
             seen.append(msg["event"])
+
+
+def held_by(text):
+    # The words for what the kernel printed at SysRq l, w and t: the programs that still ran, each
+    # by its state (D, blocked in the kernel; S, waiting; R, running), kernel threads left out.
+    if "sysrq:" not in text:
+        return "unknown: the guest's kernel answered no SysRq key"
+    tasks = {(state, f"{task}({pid})") for task, state, pid in re.findall(
+        r"task:(\S.*?) +state:(\S+) .*?\bpid:(\d+) .*?\bppid:(?!2 )\d+", text)}
+    return "; ".join(f"{state} {', '.join(sorted(t for s, t in tasks if s == state))}"
+                     for state in sorted({s for s, _ in tasks})) or "no program"
+
+
+def dump_tasks():
+    # A guest that did not power off: its kernel's own answer to SysRq, on the serial console,
+    # which entryN.serial keeps whole. 9 sends every kernel message there, l prints the running
+    # CPUs' stacks, w the blocked tasks and t every task. Each has 20 s, and ends once the console
+    # has been quiet for 2 s.
+    mark = len(buf)
+    for key in "9lwt":
+        qmp("send-key", {"keys": [{"type": "qcode", "data": k} for k in ("alt", "sysrq", key)]})
+        began, size, quiet = elapsed(), len(buf), elapsed()
+        while elapsed() - quiet < 2 and elapsed() - began < 20:
+            time.sleep(0.25)
+            if len(buf) != size:
+                size, quiet = len(buf), elapsed()
+    with lock:
+        text = bytes(buf[mark:]).decode(errors="replace").replace("\r", "")
+    say(f"poweroff_held_by={held_by(text)}")
 
 
 kernel = rb"\[ *[0-9]+\.[0-9]{6}\] "
@@ -502,6 +550,7 @@ if up is None:
         f"{'' if qemu_alive() else ' (QEMU ended)'}")
     qmp("screendump", {"filename": os.path.join(out, f"{name}-end.ppm")})
     sys.exit(1)
+installer = wait(rb"REIMSOS installer-window-shown", INSTALLER_TIMEOUT)
 qmp("screendump", {"filename": os.path.join(out, f"{name}-session.ppm")})
 
 # liveuser on the serial console's getty, then the reads, each line prefixed with its tag.
@@ -540,6 +589,7 @@ reads = [
     ("sway", "pgrep -ax sway"),
     ("outputs", 'SWAYSOCK=$(ls /run/user/"$(id -u)"/sway-ipc.*.sock | head -n 1) '
                 "swaymsg -p -t get_outputs | head -n 4"),
+    ("installer", "pgrep -ax calamares || echo 'not running'; tail -n 5 /tmp/calamares.log"),
     ("state", "systemctl is-system-running; systemctl --failed --no-legend --plain"),
     ("errors", "sudo -n journalctl -b -p err --no-pager -o short-monotonic | tail -n 40"),
 ]
@@ -565,13 +615,22 @@ with open(os.path.join(out, f"{name}-reads.txt"), "w") as f:
 qmp("screendump", {"filename": os.path.join(out, f"{name}-end.ppm")})
 powered_off, poweroff_words = power_off()
 say(poweroff_words)
+if not powered_off and qemu_alive():
+    try:
+        qmp("screendump", {"filename": os.path.join(out, f"{name}-poweroff.ppm")})
+        dump_tasks()
+    except OSError:
+        say("poweroff_held_by=unknown: QEMU ended meanwhile")
 
 args = " ".join(got["cmdline"]).split()
 drivers = [line.split()[1] for line in got["drm"] if len(line.split()) == 2]
 refused = (any(line.startswith("exit=") and line != "exit=0" for line in got["modprobe"])
            and got["lsmod-after"] == ["none"]
            and any(re.search(r"nouveau.*blacklisted", line, re.I) for line in got["dmesg"]))
-checks = [("session reaches sway", True)]
+checks = [("session reaches sway", True), ("the installer's window shows", installer is not None)]
+if installer is None:
+    for line in got["installer"]:
+        say(f"installer: {line}")
 if entry == 1:
     checks += [
         ("cmdline has module_blacklist=nouveau", "module_blacklist=nouveau" in args),
@@ -611,25 +670,14 @@ PY
                 echo "check-boot: $name: QEMU's log: $(< "$out/$name.qemu.log")"
             fi
         fi
-        # QEMU's quit, which a boot whose guest powered off does not need, as QEMU exited then:
-        # one that missed a step or whose guest did not power off has failed already.
-        python3 -I - "$sock/$name.qmp" <<'PY' 2> /dev/null || true
-import json, socket, sys
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-s.settimeout(10)
-s.connect(sys.argv[1])
-f = s.makefile("rw")
-f.readline()
-for execute in ("qmp_capabilities", "quit"):
-    f.write(json.dumps({"execute": execute}) + "\n")
-    f.flush()
-    f.readline()
-PY
+        # A QEMU that is still there, as a boot that missed a step leaves it, is asked to end, and
+        # killed 15 s later. After a guest's own power-off it has exited.
+        kill "$pid" 2> /dev/null || true
         for _ in $(seq 15); do
             kill -0 "$pid" 2> /dev/null || break
             sleep 1
         done
-        kill "$pid" 2> /dev/null || true
+        kill -KILL "$pid" 2> /dev/null || true
         wait "$pid" 2> /dev/null || true
         rm -f "$sock/$name.serial" "$sock/$name.qmp" "$sock/$name-poll.ppm" "$out/$name-vars.fd"
         ((rc == 3)) || break

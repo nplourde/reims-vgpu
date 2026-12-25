@@ -7,6 +7,8 @@
  *   texels are a power of two of bytes, and the BC, EAC/ETC2 and ASTC block formats. Depth,
  *   stencil, PVRTC and the three-component 8/16/32-bit formats have none: their textures keep
  *   no CPU copy.
+ * - rgfxManagedLiesOverCopy(): whether the host may lay a texture over its CPU copy where the GPU
+ *   shares the CPU's memory.
  * - RgfxManagedLayout: where each level and slice lies in the copy. The host computes the same
  *   layout from the create's fields (crates/reims-vgpu-graphics/src/managed.rs, whose test holds the
  *   cases tests/shell_tests.mm does): every level in order; each level its slices (the array's
@@ -34,6 +36,10 @@ struct RgfxFormatBlock {
 	bool linear;
 };
 
+// The two linear photo planes. The high ten bits of each 16-bit lane carry its value.
+inline constexpr uint32_t kRgfxR10UnormX6 = 576;
+inline constexpr uint32_t kRgfxRG10UnormX12 = 578;
+
 /// The block of `MTLPixelFormat` `format`, where a CPU copy holds the format.
 inline bool rgfxPixelFormatBlock(uint32_t format, RgfxFormatBlock *out)
 {
@@ -52,6 +58,7 @@ inline bool rgfxPixelFormatBlock(uint32_t format, RgfxFormatBlock *out)
 	case 20: case 22: case 23: case 24: case 25: // R16
 	case 30: case 31: case 32: case 33: case 34: // RG8
 	case 40: case 41: case 42: case 43:          // B5G6R5, A1BGR5, ABGR4, BGR5A1
+	case kRgfxR10UnormX6:
 		return texel(2);
 	case 53: case 54: case 55:                   // R32
 	case 60: case 62: case 63: case 64: case 65: // RG16
@@ -59,6 +66,7 @@ inline bool rgfxPixelFormatBlock(uint32_t format, RgfxFormatBlock *out)
 	case 80: case 81:                            // BGRA8
 	case 90: case 91: case 92: case 93: case 94: // RGB10A2, RG11B10, RGB9E5, BGR10A2
 	case 554: case 555:                          // BGR10_XR
+	case kRgfxRG10UnormX12:
 		return texel(4);
 	case 103: case 104: case 105:                     // RG32
 	case 110: case 112: case 113: case 114: case 115: // RGBA16
@@ -99,8 +107,9 @@ inline bool rgfxPixelFormatBlock(uint32_t format, RgfxFormatBlock *out)
 /// Whether the host lays a Managed texture of `desc`, of a format of block `block`, over its CPU
 /// copy on a GPU that shares the CPU's memory: a one-level, one-sample 2D texture or 2D array of a
 /// format a texture over a buffer can have, the shapes a texture over a buffer takes, as the
-/// host's in_place_shape asks (crates/reims-vgpu/src/graphics/decode/managed.rs). Any other shape
-/// is two copies there too.
+/// host's in_place_shape asks (crates/reims-vgpu/src/graphics/decode/managed.rs), but for one the
+/// host picks to keep in two copies (it is asked: RgfxSerializer::managedTexturePlace). Any other
+/// shape is two copies there too.
 inline bool rgfxManagedLiesOverCopy(const RgfxTextureDescriptor &desc,
                                     const RgfxFormatBlock &block)
 {

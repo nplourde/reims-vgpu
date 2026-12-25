@@ -33,14 +33,14 @@ impl Rec {
 unsafe extern "C-unwind" fn t_pointer(ctx: *mut c_void, x: u16, y: u16, w: u16, h: u16, b: u32) {
     Rec::push(ctx, format!("pointer {x},{y} in {w}x{h} buttons {b:#x}"));
 }
-unsafe extern "C-unwind" fn t_wheel(ctx: *mut c_void, dy: i32, dx: i32) {
-    Rec::push(ctx, format!("wheel {dy},{dx}"));
-}
 unsafe extern "C-unwind" fn t_key(ctx: *mut c_void, usage: u16, down: bool) {
     Rec::push(ctx, format!("key {usage:#x} {down}"));
 }
 unsafe extern "C-unwind" fn t_close(ctx: *mut c_void) {
     Rec::push(ctx, "close".to_owned());
+}
+unsafe extern "C-unwind" fn t_resume(ctx: *mut c_void) {
+    Rec::push(ctx, "resume".to_owned());
 }
 unsafe extern "C-unwind" fn t_scroll(ctx: *mut c_void, scroll: *const RvgWindowScroll) {
     // SAFETY: the library's event, live for the call.
@@ -58,12 +58,11 @@ fn window_table(rec: &Arc<Rec>) -> RvgWindowCallbacks {
     RvgWindowCallbacks {
         struct_size: sized::size_u32::<RvgWindowCallbacks>(),
         ctx: rec.ctx(),
-        destroy: None,
         pointer: Some(t_pointer),
-        wheel: Some(t_wheel),
         key: Some(t_key),
         close: Some(t_close),
         scroll: Some(t_scroll),
+        resume: Some(t_resume),
     }
 }
 
@@ -121,8 +120,7 @@ fn the_window_config_s_ratio() {
 #[test]
 fn window_callbacks_forward() {
     let rec = Rec::new();
-    let t = Table::new(rec.ctx(), None);
-    let cb = window_callbacks(&t, &window_table(&rec));
+    let cb = window_callbacks(&window_table(&rec));
     (cb.pointer.unwrap())(
         10,
         20,
@@ -130,10 +128,10 @@ fn window_callbacks_forward() {
         480,
         RVG_WINDOW_BUTTON_LEFT | RVG_WINDOW_BUTTON_EXTRA,
     );
-    (cb.wheel.unwrap())(-2, 1);
     (cb.key.as_ref().unwrap())(0x04, true);
     (cb.key.unwrap())(0x04, false);
     (cb.close.unwrap())();
+    (cb.resume.unwrap())();
     let scroll = cb.scroll.unwrap();
     let event = |dy, dx, phase, momentum, notches| ScrollEvent {
         dy,
@@ -161,10 +159,10 @@ fn window_callbacks_forward() {
         rec.lines(),
         [
             "pointer 10,20 in 640x480 buttons 0x11",
-            "wheel -2,1",
             "key 0x4 true",
             "key 0x4 false",
             "close",
+            "resume",
             "scroll 28 bytes 1536,-256 phase 2 momentum 0 notches 0,0",
             "scroll 28 bytes 0,0 phase 4 momentum 0 notches 0,0",
             "scroll 28 bytes 10240,0 phase 0 momentum 2 notches 1,-2",
@@ -172,14 +170,14 @@ fn window_callbacks_forward() {
     );
     let none = RvgWindowCallbacks {
         pointer: None,
-        wheel: None,
         key: None,
         close: None,
         scroll: None,
+        resume: None,
         ..window_table(&rec)
     };
-    let cb = window_callbacks(&t, &none);
-    assert!(cb.pointer.is_none() && cb.wheel.is_none() && cb.key.is_none());
+    let cb = window_callbacks(&none);
+    assert!(cb.pointer.is_none() && cb.key.is_none());
     assert!(cb.close.is_none() && cb.scroll.is_none());
 }
 

@@ -18,20 +18,26 @@
 //!   LE state, BR/EDR's settings that it keeps in a view of its own, its classic links' creates,
 //!   accepts and pairing replies, its inquiries and remote name requests, its synchronous
 //!   links' setups and accepts where it has a share of R's SCO buffers, and the commands on a
-//!   link of its own.
+//!   link of its own; and only of the features whose commands it is told, LE's
+//!   (`GUEST_LE_FEATURES`) and BR/EDR's (`GUEST_LMP_FEATURES`). LE Extended Advertising it is
+//!   told of only where its model named it as a guest that uses it ([`Claims::uses_sets`]).
 //!
 //! Everything here has a fixed size: three feature pages and the specification's 64 octets of
 //! supported commands.
 
 use crate::arbiter::Stack;
 use crate::bits;
-use crate::buffers::Shares;
+use crate::buffers::{Share, Shares};
 use crate::hci::{self, Command, u8_at, u16_at};
 
 /// The LMP feature pages the arbiter reads and keeps: page 0 and the extended pages 1 and 2, as
 /// many as the Linux host stack keeps (HCI_MAX_PAGES). A controller that names a higher page has
 /// 2 told as its highest.
 pub const PAGES: usize = 3;
+
+/// The longest LE packet the guest is told of an R whose LE names none of its own: the most one
+/// packet on the air carries.
+const LE_LONGEST: u16 = 251;
 
 /// Invalid HCI Command Parameters, the answer to a feature page past the highest.
 const INVALID_PARAMETERS: u8 = 0x12;
@@ -138,8 +144,10 @@ pub fn company(id: u16) -> Option<&'static Company> {
     COMPANIES.iter().find(|c| c.id == id)
 }
 
-/// The reads the arbiter answers the host from its claims.
-const HOST_READS: [u16; 12] = [
+/// The reads the arbiter answers either stack from its claims. R's address is the guest's too:
+/// its links, BR/EDR's and LE's, go on the air under it, and the guest's own host makes an LE
+/// pairing's check values from it.
+const READS: [u16; 12] = [
     0x1001, // Read Local Version Information
     0x1002, // Read Local Supported Commands
     0x1003, // Read Local Supported Features
@@ -154,27 +162,21 @@ const HOST_READS: [u16; 12] = [
     0x203b, // LE Read Number of Supported Advertising Sets
 ];
 
-/// The reads the arbiter answers the guest: the host's but R's address, which is never the
-/// guest's (the guest has an identity of its own).
-const GUEST_READS: [u16; 11] = [
-    0x1001, 0x1002, 0x1003, 0x1004, 0x1005, 0x2002, 0x2003, 0x200f, 0x202a, 0x203a, 0x203b,
-];
-
 /// The commands the guest is told R has, where R has them and their bits are known
 /// ([`bits`]): the reads answered here, its LE event mask and random address, its connections'
 /// creation, scanning, its entries in the filter accept list and the resolving list with
-/// address resolution, and the commands on a link of its own. Each later share of LE state with
-/// the guest adds its commands here.
-const GUEST_COMMANDS: [u16; 34] = [
+/// address resolution, the reads and sums that change nothing in R, and the commands on a link
+/// of its own. The arbiter takes more from the guest than these, those of the LE features it is
+/// not told of ([`GUEST_LE_FEATURES`]) among them. A macOS guest leaves its adapter off where LE
+/// Read Supported States is not among them (measured on macOS 26.7.2). Each later share of LE
+/// state with the guest adds its commands here.
+const GUEST_COMMANDS: [u16; 35] = [
     0x2001, // LE Set Event Mask
     0x2005, // LE Set Random Address
     0x200d, // LE Create Connection
     0x200e, // LE Create Connection Cancel
-    0x2043, // LE Extended Create Connection
     0x200b, // LE Set Scan Parameters
     0x200c, // LE Set Scan Enable
-    0x2041, // LE Set Extended Scan Parameters
-    0x2042, // LE Set Extended Scan Enable
     0x2010, // LE Clear Filter Accept List
     0x2011, // LE Add Device To Filter Accept List
     0x2012, // LE Remove Device From Filter Accept List
@@ -189,8 +191,14 @@ const GUEST_COMMANDS: [u16; 34] = [
     0x2003, // LE Read Local Supported Features
     0x200f, // LE Read Filter Accept List Size
     0x202a, // LE Read Resolving List Size
+    0x2017, // LE Encrypt
+    0x2018, // LE Rand
+    0x201c, // LE Read Supported States
+    0x204b, // LE Read Transmit Power
     0x0406, // Disconnect
     0x041d, // Read Remote Version Information
+    0x0c2d, // Read Transmit Power Level
+    0x1405, // Read RSSI
     0x1408, // Read Encryption Key Size
     0x2013, // LE Connection Update
     0x2015, // LE Read Channel Map
@@ -198,8 +206,6 @@ const GUEST_COMMANDS: [u16; 34] = [
     0x2019, // LE Enable Encryption
     0x201a, // LE Long Term Key Request Reply
     0x201b, // LE Long Term Key Request Negative Reply
-    0x2030, // LE Read PHY
-    0x2032, // LE Set PHY
 ];
 
 /// BR/EDR's settings the guest writes and reads in a view of its own, which the arbiter answers
@@ -339,12 +345,131 @@ pub(crate) const GUEST_SCO: [u16; 5] = [
     0x043e, // Enhanced Accept Synchronous Connection Request
 ];
 
-/// The advertising commands the guest is told R has where it shares R's advertising sets: the
-/// extended sets' own, and legacy advertising's, which the arbiter carries on a set of the
-/// guest's.
-const GUEST_ADVERTISING: [u16; 13] = [
-    0x2006, 0x2008, 0x2009, 0x200a, 0x2035, 0x2036, 0x2037, 0x2038, 0x2039, 0x203a, 0x203b, 0x203c,
-    0x203d,
+/// The advertising commands the guest is told R has where it shares R's advertising sets: legacy
+/// advertising's, which the arbiter carries on a set of the guest's. A guest that uses the sets
+/// itself is told [`EXTENDED`] too; the arbiter takes those from any guest all the same.
+const GUEST_ADVERTISING: [u16; 4] = [0x2006, 0x2008, 0x2009, 0x200a];
+
+/// The commands of LE Extended Advertising ([`GUEST_LE_FEATURES`]), its scan and its connections
+/// among them, which a guest is told all together with the feature or not at all
+/// ([`Claims::guest_sets`]).
+const EXTENDED: [u16; 12] = [
+    0x2035, 0x2036, 0x2037, 0x2038, 0x2039, 0x203a, 0x203b, 0x203c, 0x203d, 0x2041, 0x2042, 0x2043,
+];
+
+/// The LE features the guest is told where R has them, each by its bit (volume 6, part B, 4.6)
+/// with the commands it is told with: it is told a feature only where it is told every one of
+/// them, and no other feature at all. A stack goes by the features to choose its commands, and
+/// macOS leaves the adapter off where one it chose so is not named: it reads the LE buffers with
+/// `LE Read Buffer Size [v2]` where the isochronous channels are there, which the guest has not.
+///
+/// None is here whose events a macOS guest does not ask for: its LE event mask is that of
+/// Bluetooth 4.0, the subevents 1 to 5 (measured on macOS 11.7.11 to 26.7.2), and it goes by the
+/// features all the same. A link has states that wait for the data length and for the PHY (read
+/// from their names), by LE Data Length Change and LE PHY Update Complete, for the data packet
+/// length extension (bit 5) and the 2M and Coded PHYs (bits 8 and 11). macOS 26.7.2 sent nothing
+/// more on a link once it had the features, both ends having the length extension (measured; the
+/// guest was told an LE pool of no packets then too, so which of the two held it is not known).
+/// The others left out are the connection parameters request (bit 1, LE Remote Connection Parameter
+/// Request), the extended scanning filter policies (bit 7, LE Directed Advertising Report) and
+/// channel selection algorithm #2 (bit 14, LE Channel Selection Algorithm). Extended advertising's
+/// reports and ends (bit 12) go to a guest that uses it whatever its mask. Link-layer privacy stays:
+/// a connection's completion comes in the form the mask asks for ([`crate::conn::for_mask`]). The
+/// guest's links are so at 1M, 27 bytes a packet on the air, as an adapter of Bluetooth 4.0 has
+/// them.
+const GUEST_LE_FEATURES: [(u8, &[u16]); 10] = [
+    (0, &[0x2019, 0x201a, 0x201b]), // LE Encryption
+    (2, &[]),                       // Extended Reject Indication
+    (3, &[0x2016]),                 // Peripheral-initiated Features Exchange
+    // LL Privacy. The timeout of R's own resolvable addresses (0x202e) is the arbiter's alone.
+    (6, &[0x2027, 0x2028, 0x2029, 0x202a, 0x202d, 0x204e]),
+    (9, &[]),  // Stable Modulation Index, transmitter
+    (10, &[]), // Stable Modulation Index, receiver
+    // LE Extended Advertising, of a guest that uses it alone. macOS 26 does with a boot argument;
+    // without the feature it then neither advertises nor scans (measured on macOS 26.7.2).
+    (12, &EXTENDED),
+    (15, &[]), // LE Power Class 1
+    (16, &[]), // Minimum Number of Used Channels Procedure
+    (27, &[]), // Remote Public Key Validation
+];
+
+/// The commands of a synchronous link, which the guest is told together where it may have one.
+const SCO: &[u16] = &[0x0428, 0x0429, 0x042a];
+
+/// The link manager's features the guest is told where R has them, each by its page and its bit
+/// (volume 2, part C, 3.3), with the commands it is told with, as [`GUEST_LE_FEATURES`] has LE's.
+/// Page 1 is a stack's own settings, not R's, and is not here: the guest's model answers it.
+/// What is not here, the guest is not told:
+/// - park state, which the specification no longer has;
+/// - the variable inquiry transmit power and the enhanced power control, whose commands (0x0c59,
+///   0x0c68) the arbiter does not carry for the guest;
+/// - page 2's connectionless peripheral broadcast and its synchronization train, its slot
+///   availability and its ping, whose commands the guest is not told either.
+///
+/// Simple pairing brings one more command, the read of R's out-of-band data (0x0c57), which the
+/// arbiter refuses the guest: a pairing without that data needs none of it.
+const GUEST_LMP_FEATURES: [(usize, u8, &[u16]); 54] = [
+    (0, 0, &[]),                // 3-slot packets
+    (0, 1, &[]),                // 5-slot packets
+    (0, 2, &[0x0413]),          // Encryption
+    (0, 3, &[]),                // Slot offset
+    (0, 4, &[]),                // Timing accuracy
+    (0, 5, &[0x080b]),          // Role switch
+    (0, 6, &[0x0801]),          // Hold mode
+    (0, 7, &[0x0803, 0x0804]),  // Sniff mode
+    (0, 9, &[]),                // Power control requests
+    (0, 10, &[]),               // Channel quality driven data rate
+    (0, 11, SCO),               // SCO link
+    (0, 12, SCO),               // HV2 packets
+    (0, 13, SCO),               // HV3 packets
+    (0, 14, SCO),               // u-law log synchronous data
+    (0, 15, SCO),               // A-law log synchronous data
+    (0, 16, SCO),               // CVSD synchronous data
+    (0, 17, &[]),               // Paging parameter negotiation
+    (0, 18, &[]),               // Power control
+    (0, 19, SCO),               // Transparent synchronous data
+    (0, 20, &[]),               // Flow control lag, its lowest bit
+    (0, 21, &[]),               // Flow control lag, its middle bit
+    (0, 22, &[]),               // Flow control lag, its highest bit
+    (0, 23, &[]),               // Broadcast encryption
+    (0, 25, &[]),               // Enhanced Data Rate ACL 2 Mb/s mode
+    (0, 26, &[]),               // Enhanced Data Rate ACL 3 Mb/s mode
+    (0, 27, &[]),               // Enhanced inquiry scan
+    (0, 28, &[0x0c42, 0x0c43]), // Interlaced inquiry scan
+    (0, 29, &[0x0c46, 0x0c47]), // Interlaced page scan
+    (0, 30, &[0x0c44, 0x0c45]), // RSSI with inquiry results
+    (0, 31, SCO),               // Extended SCO link (EV3 packets)
+    (0, 32, SCO),               // EV4 packets
+    (0, 33, SCO),               // EV5 packets
+    (0, 35, &[]),               // AFH capable peripheral
+    (0, 36, &[0x0c48, 0x0c49]), // AFH classification peripheral
+    (0, 37, &[]),               // BR/EDR not supported
+    (0, 38, &[]),               // LE supported (controller)
+    (0, 39, &[]),               // 3-slot Enhanced Data Rate ACL packets
+    (0, 40, &[]),               // 5-slot Enhanced Data Rate ACL packets
+    (0, 41, &[0x0811]),         // Sniff subrating
+    (0, 42, &[0x0c53]),         // Pause encryption
+    (0, 43, &[0x0c3f, 0x1406]), // AFH capable central
+    (0, 44, &[0x0c48, 0x0c49]), // AFH classification central
+    (0, 45, SCO),               // Enhanced Data Rate eSCO 2 Mb/s mode
+    (0, 46, SCO),               // Enhanced Data Rate eSCO 3 Mb/s mode
+    (0, 47, SCO),               // 3-slot Enhanced Data Rate eSCO packets
+    (0, 48, &[0x0c51, 0x0c52]), // Extended inquiry response
+    (0, 49, &[]),               // Simultaneous LE and BR/EDR to the same device
+    // Secure Simple Pairing (controller)
+    (
+        0,
+        51,
+        &[
+            0x0c55, 0x0c56, 0x042b, 0x042c, 0x042d, 0x042e, 0x042f, 0x0430, 0x0433, 0x0434,
+        ],
+    ),
+    (0, 52, &[]),                      // Encapsulated PDU
+    (0, 53, &[0x0c5a, 0x0c5b]),        // Erroneous data reporting
+    (0, 54, &[0x0c5f]),                // Non-flushable packet boundary flag
+    (0, 56, &[]),                      // The link supervision timeout's changed event
+    (0, 63, &[0x041c]),                // Extended features
+    (2, 8, &[0x0c79, 0x0c7a, 0x0445]), // Secure Connections (controller)
 ];
 
 /// LE Coded's bit (bit 11) in the second octet of the LE features.
@@ -430,6 +555,9 @@ pub struct Claims {
     /// that claim them, the arbiter scans with the legacy commands, which such a chip takes
     /// beside its extended advertising.
     pub(crate) ext_scan: bool,
+    /// Whether the guest here now uses advertising sets, as its model said, which is not R's to
+    /// say: no other guest is told of LE Extended Advertising.
+    pub(crate) uses_sets: bool,
 }
 
 impl Default for Claims {
@@ -449,6 +577,7 @@ impl Default for Claims {
             sets: 0,
             max_advertising_data: [0; 2],
             ext_scan: false,
+            uses_sets: false,
         }
     }
 }
@@ -494,6 +623,16 @@ impl Claims {
         match stack {
             Stack::Host => self.sets.min(1),
             Stack::Guest => self.sets.saturating_sub(1),
+        }
+    }
+
+    /// The advertising sets a guest that uses them gets: its share of R's, and none where it is not
+    /// told of LE Extended Advertising all the same, as R lacks one of its commands ([`EXTENDED`]).
+    pub fn guest_sets(&self) -> u8 {
+        if EXTENDED.iter().all(|op| self.has(*op)) {
+            self.sets_for(Stack::Guest)
+        } else {
+            0
         }
     }
 
@@ -560,11 +699,20 @@ impl Claims {
         self.sco_share(Stack::Guest) > 0
     }
 
+    /// The packets `stack` is told.
+    fn told_packets(&self, stack: Stack) -> Share {
+        let shares = self.shares();
+        match stack {
+            Stack::Host => shares.host,
+            Stack::Guest => shares.guest_told(),
+        }
+    }
+
     /// Read Buffer Size's return parameters for `stack`: R's, but for the ACL and SCO packets,
     /// which are `stack`'s shares of R's BR/EDR pool and of its SCO packets.
     fn buffers_for(&self, stack: Stack) -> [u8; 7] {
         let mut out = self.buffers;
-        let [lo, hi] = self.shares().of(stack).acl.to_le_bytes();
+        let [lo, hi] = self.told_packets(stack).acl.to_le_bytes();
         let [sco_lo, sco_hi] = self.sco_share(stack).to_le_bytes();
         for (at, byte) in [(3, lo), (4, hi), (5, sco_lo), (6, sco_hi)] {
             if let Some(o) = out.get_mut(at) {
@@ -575,14 +723,21 @@ impl Claims {
     }
 
     /// LE Read Buffer Size's return parameters for `stack`: R's, but for the packets of LE's own
-    /// pool, which are `stack`'s share.
+    /// pool, which are `stack`'s share. Where LE shares the BR/EDR pool, the host is told R's 0,
+    /// and the guest its LE packets of that pool, as long as R's LE ones where R names a length,
+    /// and else as BR/EDR's, at most [`LE_LONGEST`].
     fn le_buffers_for(&self, stack: Stack) -> [u8; 3] {
-        let mut out = self.le_buffers;
-        let shares = self.shares();
-        if let Some(o) = out.get_mut(2).filter(|_| shares.own_le) {
-            *o = u8::try_from(shares.of(stack).le).unwrap_or(u8::MAX);
+        let own = self.shares().own_le;
+        if !self.has_le() || (stack == Stack::Host && !own) {
+            return self.le_buffers;
         }
-        out
+        let mut len = u16_at(&self.le_buffers, 0);
+        if len == 0 {
+            len = u16_at(&self.buffers, 0).min(LE_LONGEST);
+        }
+        let [lo, hi] = len.to_le_bytes();
+        let packets = self.told_packets(stack).le;
+        [lo, hi, u8::try_from(packets).unwrap_or(u8::MAX)]
     }
 
     /// Whether R has `opcode`, as the arbiter now knows: R said so and has not failed it.
@@ -611,6 +766,11 @@ impl Claims {
                 } else {
                     &[]
                 };
+                let extended: &[u16] = if self.uses_sets && self.guest_sets() > 0 {
+                    EXTENDED.as_slice()
+                } else {
+                    &[]
+                };
                 let sco: &[u16] = if self.guest_sco() {
                     GUEST_SCO.as_slice()
                 } else {
@@ -620,7 +780,8 @@ impl Claims {
                     .iter()
                     .chain(&GUEST_CLASSIC)
                     .chain(&GUEST_INQUIRY)
-                    .chain(sco);
+                    .chain(sco)
+                    .chain(extended);
                 for &op in GUEST_COMMANDS.iter().chain(bredr).chain(advertising) {
                     if self.has(op) {
                         bits::set(&mut out, op);
@@ -631,12 +792,44 @@ impl Claims {
         }
     }
 
-    /// Whether the arbiter answers `stack`'s `opcode` itself, from its claims, once it has them.
-    pub fn reads(stack: Stack, opcode: u16) -> bool {
-        match stack {
-            Stack::Host => HOST_READS.contains(&opcode),
-            Stack::Guest => GUEST_READS.contains(&opcode),
+    /// The LE features `stack` is told: the guest's are those of [`GUEST_LE_FEATURES`] whose
+    /// commands it is told.
+    fn le_features_for(&self, stack: Stack) -> [u8; 8] {
+        if stack == Stack::Host {
+            return self.le_features;
         }
+        let has = u64::from_le_bytes(self.le_features);
+        let commands = self.commands_for(stack);
+        let mut out = 0u64;
+        for (bit, needs) in GUEST_LE_FEATURES {
+            let mask = 1u64.checked_shl(u32::from(bit)).unwrap_or(0);
+            if needs.iter().all(|op| bits::has(&commands, *op)) {
+                out |= has & mask;
+            }
+        }
+        out.to_le_bytes()
+    }
+
+    /// The link manager's features of page `page` that `stack` is told: the guest's are those of
+    /// [`GUEST_LMP_FEATURES`] whose commands it is told, but for page 1.
+    fn features_for(&self, stack: Stack, page: usize) -> [u8; 8] {
+        let own = self.features.get(page).copied().unwrap_or_default();
+        if stack == Stack::Host || page == 1 {
+            return own;
+        }
+        let commands = self.commands_for(stack);
+        let mut out = 0u64;
+        for (_, bit, needs) in GUEST_LMP_FEATURES.iter().filter(|(p, ..)| *p == page) {
+            if needs.iter().all(|op| bits::has(&commands, *op)) {
+                out |= 1u64.checked_shl(u32::from(*bit)).unwrap_or(0);
+            }
+        }
+        (out & u64::from_le_bytes(own)).to_le_bytes()
+    }
+
+    /// Whether the arbiter answers a stack's `opcode` itself, from its claims, once it has them.
+    pub fn reads(opcode: u16) -> bool {
+        READS.contains(&opcode)
     }
 
     /// The arbiter's own answer to `stack`'s `command`, its status first, where it answers it
@@ -652,19 +845,18 @@ impl Claims {
             let [lo, hi] = hci::handle_at(&command.params, 0).to_le_bytes();
             return with(&[lo, hi]);
         }
-        if !Claims::reads(stack, command.opcode) {
+        if !Claims::reads(command.opcode) {
             return None;
         }
         match command.opcode {
             0x1001 => with(&self.version),
             0x1002 => with(&self.commands_for(stack)),
-            0x1003 => with(self.features.first().unwrap_or(&[0; 8])),
+            0x1003 => with(&self.features_for(stack, 0)),
             0x1004 => {
                 let page = u8_at(&command.params, 0);
-                let kept = self
-                    .features
-                    .get(usize::from(page))
-                    .filter(|_| page <= self.max_page);
+                let at = usize::from(page);
+                let kept =
+                    (at < PAGES && page <= self.max_page).then(|| self.features_for(stack, at));
                 let mut out = vec![
                     if kept.is_some() {
                         hci::SUCCESS
@@ -674,13 +866,13 @@ impl Claims {
                     page,
                     self.max_page,
                 ];
-                out.extend_from_slice(kept.unwrap_or(&[0; 8]));
+                out.extend_from_slice(&kept.unwrap_or_default());
                 Some(out)
             }
             0x1005 => with(&self.buffers_for(stack)),
             0x1009 => with(&self.address),
             0x2002 => with(&self.le_buffers_for(stack)),
-            0x2003 => with(&self.le_features),
+            0x2003 => with(&self.le_features_for(stack)),
             0x200f => self.accept_list.and_then(|n| with(&[n])),
             0x202a => self.resolving_list.and_then(|n| with(&[n])),
             0x203a if self.extended_advertising() => with(&self.max_advertising_data),

@@ -21,15 +21,9 @@
 
 use reims_vgpu_graphics::icb::*;
 use reims_vgpu_graphics::wire::{
-    RGFX_EVT_ICB_STATE, RGFX_ICB_INHERIT_BLEND_COLOR, RGFX_ICB_INHERIT_BUFFERS,
-    RGFX_ICB_INHERIT_CULL_MODE, RGFX_ICB_INHERIT_DEPTH_BIAS, RGFX_ICB_INHERIT_DEPTH_CLIP_MODE,
-    RGFX_ICB_INHERIT_DEPTH_STENCIL_STATE, RGFX_ICB_INHERIT_DEPTH_TEST_BOUNDS,
-    RGFX_ICB_INHERIT_FRONT_FACING_WINDING, RGFX_ICB_INHERIT_PIPELINE_STATE,
-    RGFX_ICB_INHERIT_SCISSOR_RECTS, RGFX_ICB_INHERIT_STENCIL_REFERENCE_VALUES,
-    RGFX_ICB_INHERIT_TRIANGLE_FILL_MODE, RGFX_ICB_INHERIT_VIEWPORTS, RGFX_ICB_SLOTS_RENDER,
-    RGFX_ICB_SUPPORT_DYNAMIC_ATTRIBUTE_STRIDE, RGFX_ICB_SUPPORT_RAY_TRACING,
-    RGFX_STATUS_INVALID_ARGUMENT, RGFX_STATUS_OK, RGFX_STATUS_REFUSED, RgfxIcbCreate,
-    RgfxIcbSlotPagesRun, RgfxIcbSlotRun, RgfxIcbSlots, RgfxIcbState, RgfxIcbWrite, RgfxMsgHeader,
+    RGFX_ICB_INHERIT_BUFFERS, RGFX_ICB_INHERIT_PIPELINE_STATE, RGFX_ICB_SLOTS_RENDER,
+    RGFX_ICB_SUPPORT_DYNAMIC_ATTRIBUTE_STRIDE, RgfxIcbCreate, RgfxIcbSlotPagesRun, RgfxIcbSlotRun,
+    RgfxIcbSlots, RgfxIcbState, RgfxIcbWrite,
 };
 use reims_vgpu_vulkan::core::host::HostPtr;
 use reims_vgpu_vulkan::core::platform::Platform;
@@ -41,7 +35,7 @@ use reims_vgpu_vulkan::core::platform::icb::{
 use reims_vgpu_vulkan::core::platform::types::{MtlOrigin, MtlRegion, MtlSize};
 use reims_vgpu_vulkan::core::platform::values::IcbDesc;
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::mem::offset_of;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -49,43 +43,123 @@ use reims_vgpu_vulkan::core::raise::{Raise, RaiseResult};
 use reims_vgpu_vulkan::core::sync::Mutex;
 use zerocopy::FromBytes;
 
+use super::answers::{answered, create_refused};
 use super::refused::Cause;
 use super::{
-    DecodeError, Entry, GraphicsDecoder, ObjHandle, op_fault, read, refused, refused_raise,
-    refusing,
+    DecodeError, Entry, GraphicsDecoder, Handled, ObjHandle, message_of, op_fault, read, refused,
+    refused_raise, refusing,
 };
+use crate::pool::MemoryClass;
 use reims_vgpu_vulkan::core::raise::refusals;
 
-/// The platform's descriptor of an `ICB_CREATE`: every field the guest's descriptor answered.
+/// A run of an `ICB_SLOTS_IN_PAGES` as the `ICB_SLOTS` run of its shape: its slots' offset in its
+/// block's pages stands for theirs in the region.
+fn in_region(run: &RgfxIcbSlotPagesRun) -> RgfxIcbSlotRun {
+    RgfxIcbSlotRun {
+        icb_obj_id: run.icb_obj_id,
+        region_offset: run.pages_offset,
+        first_command: run.first_command,
+        command_count: run.command_count,
+        slot_bytes: run.slot_bytes,
+        kind: run.kind,
+        bindings_a: run.bindings_a,
+        bindings_b: run.bindings_b,
+    }
+}
+/// The runs of an `ICB_SLOTS` or an `ICB_SLOTS_IN_PAGES` `message`, `m` its head, each an `R`:
+/// [`DecodeError::Malformed`] in place of the first past the message's end, and none after it.
+fn slot_runs<'m, R: FromBytes>(
+    message: &'m [u8],
+    m: &RgfxIcbSlots,
+) -> impl Iterator<Item = Result<R, DecodeError>> + use<'m, R> {
+    let end = (m.header.size as usize).min(message.len());
+    let runs = message.get(size_of::<RgfxIcbSlots>()..end);
+    let mut runs = runs.unwrap_or_default().chunks(size_of::<R>());
+    let mut left = m.run_count;
+    std::iter::from_fn(move || {
+        left = left.checked_sub(1)?;
+        let run = runs.next().and_then(read::<R>);
+        if run.is_none() {
+            left = 0;
+        }
+        Some(run.ok_or(DecodeError::Malformed))
+    })
+}
+
+/// Takes each run of a message of runs of slots, named `name`, by `take`, which counts it in the
+/// tally, and warns once of what was not carried out ([`GraphicsDecoder::icb_slots`]).
+fn slots_taken<R: FromBytes>(
+    name: &str,
+    message: &[u8],
+    mut take: impl FnMut(&R, &mut Tally),
+) -> Handled {
+    let m = message_of::<RgfxIcbSlots>(message)?;
+    let mut tally = Tally::default();
+    let framing = slot_runs(message, &m).try_for_each(|run| {
+        take(&run?, &mut tally);
+        Ok::<(), DecodeError>(())
+    });
+    if let Some((icb, index, why)) = &tally.first {
+        log::warn!(
+            kind:% = why;
+            "{name} of {} runs (the first on buffer {:#x}): {} of {} runs and fields not carried \
+             out; the first, buffer {icb:#x} at command {index}: {why}",
+            m.run_count,
+            m.obj_id,
+            tally.skipped,
+            tally.tried
+        );
+    }
+    Ok(framing?)
+}
+
+/// The pipelines among those `pending` that the slots a message of runs of slots names set, each
+/// once ([`GraphicsDecoder::icb_slots_pipelines`]): `slots` answers a run's slots' bytes, a slot's,
+/// and what reads the word at a byte of them, none for a run that names none.
+fn slots_pipelines<R: FromBytes, W: Fn(u64) -> u64>(
+    message: &[u8],
+    mut pending: HashSet<u64>,
+    slots: impl Fn(&R) -> Option<(u64, u32, W)>,
+) -> Vec<u64> {
+    let mut named = Vec::new();
+    let Some(m) = read::<RgfxIcbSlots>(message) else {
+        return named;
+    };
+    for run in slot_runs(message, &m).map_while(Result::ok) {
+        let Some((len, slot_bytes, word)) = slots(&run) else {
+            continue;
+        };
+        for slot in (0..len).step_by(slot_bytes as usize) {
+            // The mask and the pipeline, the slot's first and third words.
+            note_pipeline((word(slot), word(slot + 16)), &mut pending, &mut named);
+            if pending.is_empty() {
+                return named;
+            }
+        }
+    }
+    named
+}
+
+/// The pipeline a slot of the mask and pipeline words `(mask, pipeline)` sets, nil left out: moved
+/// from `pending` to `named` where it is among those pending.
+fn note_pipeline((mask, pipeline): (u64, u64), pending: &mut HashSet<u64>, named: &mut Vec<u64>) {
+    if mask & RGFX_ICB_SLOT_PIPELINE != 0 && pipeline != 0 && pending.remove(&pipeline) {
+        named.push(pipeline);
+    }
+}
+
+/// The platform's descriptor of an `ICB_CREATE`, of the fields the platform makes a buffer from.
+/// The rest (the object, mesh, threadgroup memory, scissor and viewport counts, the other inherits
+/// and supports) is of commands and states no buffer of the platform's holds.
 pub(super) fn icb_desc(m: &RgfxIcbCreate) -> IcbDesc {
-    let flag = |bit: u32| m.flags & bit != 0;
     IcbDesc {
         command_types: m.command_types.into(),
         max_vertex_buffer_bind_count: m.max_vertex_buffer_bind_count.into(),
         max_fragment_buffer_bind_count: m.max_fragment_buffer_bind_count.into(),
         max_kernel_buffer_bind_count: m.max_kernel_buffer_bind_count.into(),
-        max_object_buffer_bind_count: m.max_object_buffer_bind_count.into(),
-        max_mesh_buffer_bind_count: m.max_mesh_buffer_bind_count.into(),
-        max_kernel_threadgroup_memory_bind_count: m.max_kernel_threadgroup_memory_bind_count.into(),
-        max_object_threadgroup_memory_bind_count: m.max_object_threadgroup_memory_bind_count.into(),
-        inherit_pipeline_state: flag(RGFX_ICB_INHERIT_PIPELINE_STATE),
-        inherit_buffers: flag(RGFX_ICB_INHERIT_BUFFERS),
-        support_ray_tracing: flag(RGFX_ICB_SUPPORT_RAY_TRACING),
-        support_dynamic_attribute_stride: flag(RGFX_ICB_SUPPORT_DYNAMIC_ATTRIBUTE_STRIDE),
-        max_scissor_rect_count: m.max_scissor_rect_count.into(),
-        max_viewport_count: m.max_viewport_count.into(),
-        inherit_stencil_reference_values: flag(RGFX_ICB_INHERIT_STENCIL_REFERENCE_VALUES),
-        inherit_depth_test_bounds: flag(RGFX_ICB_INHERIT_DEPTH_TEST_BOUNDS),
-        inherit_scissor_rects: flag(RGFX_ICB_INHERIT_SCISSOR_RECTS),
-        inherit_viewports: flag(RGFX_ICB_INHERIT_VIEWPORTS),
-        inherit_blend_color: flag(RGFX_ICB_INHERIT_BLEND_COLOR),
-        allow_override_render_states: m.allow_override_render_states.into(),
-        inherit_depth_stencil_state: flag(RGFX_ICB_INHERIT_DEPTH_STENCIL_STATE),
-        inherit_depth_bias: flag(RGFX_ICB_INHERIT_DEPTH_BIAS),
-        inherit_depth_clip_mode: flag(RGFX_ICB_INHERIT_DEPTH_CLIP_MODE),
-        inherit_cull_mode: flag(RGFX_ICB_INHERIT_CULL_MODE),
-        inherit_front_facing_winding: flag(RGFX_ICB_INHERIT_FRONT_FACING_WINDING),
-        inherit_triangle_fill_mode: flag(RGFX_ICB_INHERIT_TRIANGLE_FILL_MODE),
+        inherit_pipeline_state: m.flags & RGFX_ICB_INHERIT_PIPELINE_STATE != 0,
+        inherit_buffers: m.flags & RGFX_ICB_INHERIT_BUFFERS != 0,
+        support_dynamic_attribute_stride: m.flags & RGFX_ICB_SUPPORT_DYNAMIC_ATTRIBUTE_STRIDE != 0,
         // The host's device numbers its buffers itself, which the answer gives the guest.
         resource_index: None,
     }
@@ -207,6 +281,18 @@ impl Dropped {
         commands.range(start..end).map(|(&i, &c)| (i, c)).collect()
     }
 
+    /// Every dropped command, and whether what its encode named was refused for memory, for a save.
+    pub(super) fn saved(&self) -> Vec<(u64, bool)> {
+        let all = self.of(0, u64::MAX).into_iter();
+        all.map(|(index, cause)| (index, cause == Cause::Memory))
+            .collect()
+    }
+
+    /// Command `index` is dropped, as [`Self::saved`] said, for a load.
+    pub(super) fn drop_again(&self, index: u64, memory: bool) {
+        self.mark(index, if memory { Cause::Memory } else { Cause::Other });
+    }
+
     /// `len` commands of `source` from `from` are copied over `self`'s from `to`: each copied
     /// command is dropped where its source is, with its cause, and carried out where it is not.
     pub(crate) fn copied(&self, source: &Dropped, from: u64, to: u64, len: u64) {
@@ -221,33 +307,22 @@ impl Dropped {
 impl<P: Platform> GraphicsDecoder<P> {
     /// An `ICB_CREATE`'s answer (`ICB_STATE`): the buffer made, stored under the message's id
     /// before the answer, so an `ICB_WRITE` or a command buffer of its process, which names it
-    /// only after the answer, finds it; with its `gpuResourceID`. [`RGFX_STATUS_REFUSED`] with
-    /// 0 where the platform makes none, and
-    /// [`RGFX_STATUS_INVALID_ARGUMENT`] for a short create. `None` for a message too short to
-    /// carry its seqno, which no one can be answered by.
+    /// only after the answer, finds it; with its `gpuResourceID`. Refused with 0 where the
+    /// platform makes none, and an invalid argument for a short create. `None` as [`answered`]
+    /// says.
     pub(crate) fn icb_state(
         &self,
         device: &P::Device,
         message: &[u8],
     ) -> RaiseResult<Option<RgfxIcbState>> {
-        let Some(header) = read::<RgfxMsgHeader>(message) else {
-            return Ok(None);
-        };
-        let answer = |status, gpu_resource_id| RgfxIcbState {
-            header: RgfxMsgHeader {
-                r#type: RGFX_EVT_ICB_STATE,
-                size: size_of::<RgfxIcbState>() as u32,
-                seqno: header.seqno,
-            },
-            status,
-            reserved_14: 0,
-            gpu_resource_id,
-        };
-        Ok(Some(match self.new_icb(device, message, true)? {
-            Ok(id) => answer(RGFX_STATUS_OK, id),
-            Err(DecodeError::Malformed) => answer(RGFX_STATUS_INVALID_ARGUMENT, 0),
-            Err(_) => answer(RGFX_STATUS_REFUSED, 0),
-        }))
+        answered(message, |ok| {
+            let made = self.new_icb(device, message, true)?;
+            let gpu_resource_id = made.map_err(create_refused)?;
+            Ok(RgfxIcbState {
+                gpu_resource_id,
+                ..ok
+            })
+        })
     }
 
     /// The buffer of an `ICB_CREATE`, stored under its id; its `gpuResourceID`. `late` for one
@@ -262,11 +337,13 @@ impl<P: Platform> GraphicsDecoder<P> {
         let Some(m) = read::<RgfxIcbCreate>(message) else {
             return Ok(Err(DecodeError::Malformed));
         };
-        let made =
-            device.new_indirect_command_buffer(&icb_desc(&m), m.max_command_count, m.options)?;
+        let desc = icb_desc(&m);
+        let length = device.indirect_command_buffer_length(&desc, m.max_command_count);
+        let (own_block, made) = self.in_a_block(m.obj_id, MemoryClass::Private, length, || {
+            device.new_indirect_command_buffer(&desc, m.max_command_count, m.options)
+        });
         let Some(icb) = made else {
             log::warn!(
-                target: "reims_vgpu::graphics",
                 "indirect command buffer {:#x} not made: the platform answered nil for {} \
                  commands of types {:#x}, options {:#x}",
                 m.obj_id,
@@ -278,7 +355,9 @@ impl<P: Platform> GraphicsDecoder<P> {
         };
         let id = icb.gpu_resource_id();
         let mut entry = Entry::of(ObjHandle::Icb(icb));
+        entry.own_block = own_block;
         entry.icb_dropped = Some(Box::default());
+        self.record_create(message);
         if late {
             self.store_late(m.obj_id, entry);
         } else {
@@ -341,13 +420,9 @@ impl<P: Platform> GraphicsDecoder<P> {
     /// An `ICB_WRITE`: each record carried out on the buffer, in order, each refused alone.
     /// Refused as a whole where it names no indirect command buffer of the sender's, and
     /// malformed where a record's framing is broken, after the records before it.
-    pub(super) fn icb_write(&self, message: &[u8]) -> RaiseResult<Result<(), DecodeError>> {
-        let Some(m) = read::<RgfxIcbWrite>(message) else {
-            return Ok(Err(DecodeError::Malformed));
-        };
-        let Some((icb, dropped)) = self.icb_of(m.obj_id) else {
-            return Ok(Err(DecodeError::BadReference));
-        };
+    pub(super) fn icb_write(&self, message: &[u8]) -> Handled {
+        let m = message_of::<RgfxIcbWrite>(message)?;
+        let (icb, dropped) = self.icb_of(m.obj_id).ok_or(DecodeError::BadReference)?;
         let size = icb.size();
         let end = (m.header.size as usize).min(message.len());
         let mut at = size_of::<RgfxIcbWrite>();
@@ -389,13 +464,13 @@ impl<P: Platform> GraphicsDecoder<P> {
         }
         if let Some((op, index, why)) = first {
             log::warn!(
-                target: "reims_vgpu::graphics", kind:% = why;
+                kind:% = why;
                 "indirect command buffer {:#x}: {refused} of {records} records not carried out; \
                  the first, op {op:#04x} at command {index}: {why}",
                 m.obj_id
             );
         }
-        Ok(framing)
+        Ok(framing?)
     }
 
     /// An `ICB_SLOTS`: each run's slots taken from the region and carried out on its buffer, each
@@ -404,35 +479,11 @@ impl<P: Platform> GraphicsDecoder<P> {
     /// shape the host does not know is skipped alone, taking nothing; a field the platform
     /// refuses is skipped alone. One warning names how many were skipped. Malformed where the
     /// runs do not fit the message, after the runs before.
-    pub(super) fn icb_slots(&self, message: &[u8]) -> RaiseResult<Result<(), DecodeError>> {
-        let Some(m) = read::<RgfxIcbSlots>(message) else {
-            return Ok(Err(DecodeError::Malformed));
-        };
-        let end = (m.header.size as usize).min(message.len());
-        let mut tally = Tally::default();
-        let mut framing = Ok(());
-        let mut at = size_of::<RgfxIcbSlots>();
-        for _ in 0..m.run_count {
-            let Some(run) = message.get(at..end).and_then(read::<RgfxIcbSlotRun>) else {
-                framing = Err(DecodeError::Malformed);
-                break;
-            };
-            at += size_of::<RgfxIcbSlotRun>();
-            let done = self.slot_run(&run, &mut tally);
+    pub(super) fn icb_slots(&self, message: &[u8]) -> Handled {
+        slots_taken("ICB_SLOTS", message, |run: &RgfxIcbSlotRun, tally| {
+            let done = self.slot_run(run, tally);
             tally.count(run.icb_obj_id, run.first_command.into(), carried(Ok(done)));
-        }
-        if let Some((icb, index, why)) = &tally.first {
-            log::warn!(
-                target: "reims_vgpu::graphics", kind:% = why;
-                "ICB_SLOTS of {} runs (the first on buffer {:#x}): {} of {} runs and fields not \
-                 carried out; the first, buffer {icb:#x} at command {index}: {why}",
-                m.run_count,
-                m.obj_id,
-                tally.skipped,
-                tally.tried
-            );
-        }
-        Ok(framing)
+        })
     }
 
     /// An `ICB_SLOTS_IN_PAGES`: as [`Self::icb_slots`], each run's slots taken in place from the
@@ -440,91 +491,76 @@ impl<P: Platform> GraphicsDecoder<P> {
     /// through its own cached mapping. A run whose block is no pages block of the sender's, or
     /// whose slots pass its pages, is skipped alone, taking nothing, as is one whose block's view
     /// the platform could not make.
-    pub(super) fn icb_slots_in_pages(
-        &self,
-        device: &P::Device,
-        message: &[u8],
-    ) -> RaiseResult<Result<(), DecodeError>> {
-        let Some(m) = read::<RgfxIcbSlots>(message) else {
-            return Ok(Err(DecodeError::Malformed));
-        };
-        let end = (m.header.size as usize).min(message.len());
-        let mut tally = Tally::default();
-        let mut framing = Ok(());
-        let mut at = size_of::<RgfxIcbSlots>();
-        for _ in 0..m.run_count {
-            let Some(run) = message.get(at..end).and_then(read::<RgfxIcbSlotPagesRun>) else {
-                framing = Err(DecodeError::Malformed);
-                break;
-            };
-            at += size_of::<RgfxIcbSlotPagesRun>();
-            let done = self.pages_slot_run(device, &run, &mut tally);
-            tally.count(run.icb_obj_id, run.first_command.into(), carried(done));
-        }
-        if let Some((icb, index, why)) = &tally.first {
-            log::warn!(
-                target: "reims_vgpu::graphics", kind:% = why;
-                "ICB_SLOTS_IN_PAGES of {} runs (the first on buffer {:#x}): {} of {} runs and \
-                 fields not carried out; the first, buffer {icb:#x} at command {index}: {why}",
-                m.run_count,
-                m.obj_id,
-                tally.skipped,
-                tally.tried
-            );
-        }
-        Ok(framing)
+    pub(super) fn icb_slots_in_pages(&self, device: &P::Device, message: &[u8]) -> Handled {
+        slots_taken(
+            "ICB_SLOTS_IN_PAGES",
+            message,
+            |run: &RgfxIcbSlotPagesRun, tally| {
+                let done = self.pages_slot_run(device, run, tally);
+                tally.count(run.icb_obj_id, run.first_command.into(), carried(Ok(done)));
+            },
+        )
     }
 
-    /// The pipelines the slots an `ICB_SLOTS_IN_PAGES` `message` names set (their pipeline bit
-    /// set), nil left out, read in place as they stand, as
-    /// [`crate::graphics::compile::icb_slots_pipelines`] reads an `ICB_SLOTS`'s: whom the message
+    /// The pipelines among those `pending` that the slots an `ICB_SLOTS` `message` names set
+    /// (their pipeline bit set), each once, read in place as they stand: whom the message waits
+    /// for. A pipeline the guest sets in a slot after this read, racing its own post, and that is
+    /// still being compiled as the decoder takes the slot, is refused alone there. A run
+    /// [`Self::slots_of`] refuses whole names none, so the read takes no longer than the
+    /// message's own work would: as many slots a run as its buffer holds commands. It ends early
+    /// once every pipeline pending is named.
+    pub(crate) fn icb_slots_pipelines(&self, message: &[u8], pending: HashSet<u64>) -> Vec<u64> {
+        slots_pipelines(message, pending, |run: &RgfxIcbSlotRun| {
+            let len = self.slots_len(run)?;
+            let first = run.region_offset;
+            let word = move |at: u64| self.region.load_u64(first + at).unwrap_or(0);
+            (self.in_own_block(first, len)).then_some((len, run.slot_bytes, word))
+        })
+    }
+
+    /// The pipelines among those `pending` that the slots an `ICB_SLOTS_IN_PAGES` `message` names
+    /// set, each once, as [`Self::icb_slots_pipelines`] reads an `ICB_SLOTS`'s: whom the message
     /// waits for. A run whose block is no pages block of the sender's, whose view the platform
-    /// could not make, whose slots pass its pages, or of a shape the decoder does not take, names
-    /// none.
+    /// could not make, or whose slots pass its pages names none, nor does one
+    /// [`Self::slots_of`] refuses whole.
     pub(crate) fn icb_slots_in_pages_pipelines(
         &self,
         device: &P::Device,
         message: &[u8],
+        pending: HashSet<u64>,
     ) -> Vec<u64> {
-        let mut named = Vec::new();
-        let Some(m) = read::<RgfxIcbSlots>(message) else {
-            return named;
-        };
-        let end = (m.header.size as usize).min(message.len());
-        let mut at = size_of::<RgfxIcbSlots>();
-        for _ in 0..m.run_count {
-            let Some(run) = message.get(at..end).and_then(read::<RgfxIcbSlotPagesRun>) else {
-                break;
-            };
-            at += size_of::<RgfxIcbSlotPagesRun>();
-            let stride = u64::from(run.slot_bytes);
-            let (a, b) = (u32::from(run.bindings_a), u32::from(run.bindings_b));
-            let shaped = slot_bytes(run.kind, a, b)
-                .is_some_and(|least| stride >= least && stride.is_multiple_of(8));
-            let Ok(Ok(pages)) = self.own_pages(device, run.block_offset, run.block_size) else {
-                continue;
-            };
-            let Some(len) = (stride.checked_mul(u64::from(run.command_count)))
-                .filter(|&len| shaped && pages.holds(run.pages_offset, len))
-            else {
-                continue;
-            };
-            let first = pages.at().wrapping_add(run.pages_offset);
-            for slot in (0..len).step_by(stride as usize) {
-                // The mask and the pipeline, the slot's first and third words.
-                let word = |k: u64| {
-                    // SAFETY: an 8-aligned word of a slot in the block's pages (checked above),
-                    // which `pages` keeps mapped; the guest writes it only through atomics.
-                    unsafe { AtomicU64::from_ptr(first.wrapping_add(slot + k * 8).as_ptr()) }
-                        .load(Ordering::Acquire)
-                };
-                let (mask, pipeline) = (word(0), word(2));
-                if mask & RGFX_ICB_SLOT_PIPELINE != 0 && pipeline != 0 {
-                    named.push(pipeline);
-                }
+        slots_pipelines(message, pending, |run: &RgfxIcbSlotPagesRun| {
+            let len = self.slots_len(&in_region(run))?;
+            let pages = self.own_pages(device, run.block_offset, run.block_size);
+            let pages = pages.ok()?;
+            if !pages.holds(run.pages_offset, len) {
+                return None;
             }
-        }
-        named
+            let first = pages.at().wrapping_add(run.pages_offset);
+            let word = move |at: u64| {
+                let _mapped = &pages;
+                // SAFETY: an 8-aligned word of a slot in the block's pages (checked above),
+                // which `pages` keeps mapped; the guest writes it only through atomics.
+                unsafe { AtomicU64::from_ptr(first.wrapping_add(at).as_ptr()) }
+                    .load(Ordering::Acquire)
+            };
+            Some((len, run.slot_bytes, word))
+        })
+    }
+
+    /// The bytes of the slots of `run`'s commands, where [`Self::slots_of`] would read them: its
+    /// buffer is one the sender may name, its shape one the host knows, and its commands within
+    /// the buffer's size.
+    fn slots_len(&self, run: &RgfxIcbSlotRun) -> Option<u64> {
+        let (icb, _) = self.icb_of(run.icb_obj_id)?;
+        let (a, b) = (u32::from(run.bindings_a), u32::from(run.bindings_b));
+        let stride = u64::from(run.slot_bytes);
+        let (first, count) = (u64::from(run.first_command), u64::from(run.command_count));
+        let shaped = stride >= slot_bytes(run.kind, a, b)? && stride.is_multiple_of(8);
+        let within = first
+            .checked_add(count)
+            .is_some_and(|end| end <= icb.size());
+        (shaped && within).then(|| stride.checked_mul(count))?
     }
 
     /// One run of an `ICB_SLOTS_IN_PAGES`, as [`Self::slot_run`]: refused whole, taking nothing,
@@ -534,24 +570,12 @@ impl<P: Platform> GraphicsDecoder<P> {
         device: &P::Device,
         run: &RgfxIcbSlotPagesRun,
         tally: &mut Tally,
-    ) -> RaiseResult<Result<(), DecodeError>> {
-        let pages = match self.own_pages(device, run.block_offset, run.block_size)? {
-            Ok(pages) => pages,
-            Err(why) => return Ok(Err(why)),
-        };
-        let shape = RgfxIcbSlotRun {
-            icb_obj_id: run.icb_obj_id,
-            region_offset: run.pages_offset,
-            first_command: run.first_command,
-            command_count: run.command_count,
-            slot_bytes: run.slot_bytes,
-            kind: run.kind,
-            bindings_a: run.bindings_a,
-            bindings_b: run.bindings_b,
-        };
+    ) -> Result<(), DecodeError> {
+        let pages = self.own_pages(device, run.block_offset, run.block_size)?;
+        let shape = in_region(run);
         let (offset, stride) = (run.pages_offset, u64::from(run.slot_bytes));
         let first = pages.at().wrapping_add(offset);
-        Ok(self.slots_of(
+        self.slots_of(
             &shape,
             |len| pages.holds(offset, len),
             // SAFETY: the run's slots lie in the block's pages (`holds`, which `slots_of` checks
@@ -559,7 +583,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             // long as the device, or the block's view, which it holds.
             |start, n| unsafe { take_records_at(first.wrapping_add(start * stride), stride, n, 2) },
             tally,
-        ))
+        )
     }
 
     /// One run of an `ICB_SLOTS`, refused whole, taking nothing, where its span cannot be read.
@@ -678,10 +702,6 @@ impl<P: Platform> GraphicsDecoder<P> {
                 },
                 || IcbRenderCmd::Reset,
                 |cmds| icb.encode_render_command(index, cmds),
-                || {
-                    let reset = std::iter::once(IcbRenderCmd::Reset);
-                    icb.encode_render_command(index, reset).map(drop)
-                },
                 dropped,
                 (obj, index),
                 tally,
@@ -697,10 +717,6 @@ impl<P: Platform> GraphicsDecoder<P> {
                 },
                 || IcbComputeCmd::Reset,
                 |cmds| icb.encode_compute_command(index, cmds),
-                || {
-                    let reset = std::iter::once(IcbComputeCmd::Reset);
-                    icb.encode_compute_command(index, reset).map(drop)
-                },
                 dropped,
                 (obj, index),
                 tally,
@@ -717,7 +733,7 @@ impl<P: Platform> GraphicsDecoder<P> {
                 pipeline_state: raised(self.get_render_pipeline(obj_id))?,
             },
             Set::Binding(index, s, strided) => {
-                let buffer = raised(self.get_buffer(s.obj_id))?;
+                let buffer = raised(self.icb_buffer(s.obj_id))?;
                 match strided {
                     true => IcbRenderCmd::SetVertexBufferAttributeStride {
                         buffer,
@@ -733,7 +749,7 @@ impl<P: Platform> GraphicsDecoder<P> {
                 }
             }
             Set::Second(index, s) => IcbRenderCmd::SetFragmentBuffer {
-                buffer: raised(self.get_buffer(s.obj_id))?,
+                buffer: raised(self.icb_buffer(s.obj_id))?,
                 offset: s.offset,
                 index: index.into(),
             },
@@ -749,7 +765,7 @@ impl<P: Platform> GraphicsDecoder<P> {
                 pipeline_state: raised(self.get_compute_pipeline(obj_id))?,
             },
             Set::Binding(index, s, strided) => {
-                let buffer = raised(self.get_buffer(s.obj_id))?;
+                let buffer = raised(self.icb_buffer(s.obj_id))?;
                 match strided {
                     true => IcbComputeCmd::SetKernelBufferAttributeStride {
                         buffer,
@@ -793,7 +809,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             let stop = index.saturating_add(r.length.into()).min(size);
             *command = Command::None;
             if index < stop {
-                icb.reset_with_range(index, stop - index)?;
+                icb.reset_with_range(index, stop - index);
                 dropped.clear(index, stop - index);
             }
             return Ok(Ok(()));
@@ -803,7 +819,7 @@ impl<P: Platform> GraphicsDecoder<P> {
         }
         if renders(op) {
             if !matches!(command, Command::Render(i, _) if *i == index) {
-                let Some(c) = icb.render_command(index)? else {
+                let Some(c) = icb.render_command(index) else {
                     return Ok(Err(DecodeError::Refused));
                 };
                 *command = Command::Render(index, c);
@@ -821,7 +837,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             ))
         } else if computes(op) {
             if !matches!(command, Command::Compute(i, _) if *i == index) {
-                let Some(c) = icb.compute_command(index)? else {
+                let Some(c) = icb.compute_command(index) else {
                     return Ok(Err(DecodeError::Refused));
                 };
                 *command = Command::Compute(index, c);
@@ -850,7 +866,10 @@ impl<P: Platform> GraphicsDecoder<P> {
         bytes: &[u8],
     ) -> RaiseResult<Result<(), DecodeError>> {
         match self.render_cmd(op, bytes)? {
-            Ok(cmd) => c.encode(cmd).map(Ok),
+            Ok(cmd) => {
+                c.encode(cmd);
+                Ok(Ok(()))
+            }
             Err(e) => Ok(Err(e)),
         }
     }
@@ -872,7 +891,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             }
             RGFX_ICB_OP_VERTEX_BUFFER | RGFX_ICB_OP_FRAGMENT_BUFFER => {
                 let m: RgfxIcbBuffer = body(op, bytes)?;
-                let buffer = self.get_buffer(m.obj_id)?;
+                let buffer = self.icb_buffer(m.obj_id)?;
                 let (offset, index) = (m.offset, m.index.into());
                 if op == RGFX_ICB_OP_VERTEX_BUFFER {
                     IcbRenderCmd::SetVertexBuffer {
@@ -891,7 +910,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             RGFX_ICB_OP_VERTEX_BUFFER_STRIDE => {
                 let m: RgfxIcbBufferStride = body(op, bytes)?;
                 IcbRenderCmd::SetVertexBufferAttributeStride {
-                    buffer: self.get_buffer(m.obj_id)?,
+                    buffer: self.icb_buffer(m.obj_id)?,
                     offset: m.offset,
                     stride: m.stride,
                     index: m.index.into(),
@@ -913,7 +932,7 @@ impl<P: Platform> GraphicsDecoder<P> {
                     primitive_type: m.primitive_type.into(),
                     index_count: m.index_count.into(),
                     index_type: m.index_type.into(),
-                    index_buffer: self.get_buffer(m.index_buffer_obj_id)?,
+                    index_buffer: self.icb_buffer(m.index_buffer_obj_id)?,
                     index_buffer_offset: m.index_buffer_offset,
                     instance_count: m.instance_count.into(),
                     base_vertex: m.base_vertex.into(),
@@ -926,11 +945,11 @@ impl<P: Platform> GraphicsDecoder<P> {
                     number_of_patch_control_points: m.number_of_patch_control_points.into(),
                     patch_start: m.patch_start.into(),
                     patch_count: m.patch_count.into(),
-                    patch_index_buffer: self.get_buffer(m.patch_index_buffer_obj_id)?,
+                    patch_index_buffer: self.icb_buffer(m.patch_index_buffer_obj_id)?,
                     patch_index_buffer_offset: m.patch_index_buffer_offset,
                     instance_count: m.instance_count.into(),
                     base_instance: m.base_instance.into(),
-                    buffer: self.get_buffer(m.tessellation_factor_buffer_obj_id)?,
+                    buffer: self.icb_buffer(m.tessellation_factor_buffer_obj_id)?,
                     offset: m.tessellation_factor_buffer_offset,
                     instance_stride: m.instance_stride.into(),
                 }
@@ -942,14 +961,14 @@ impl<P: Platform> GraphicsDecoder<P> {
                     number_of_patch_control_points: p.number_of_patch_control_points.into(),
                     patch_start: p.patch_start.into(),
                     patch_count: p.patch_count.into(),
-                    patch_index_buffer: self.get_buffer(p.patch_index_buffer_obj_id)?,
+                    patch_index_buffer: self.icb_buffer(p.patch_index_buffer_obj_id)?,
                     patch_index_buffer_offset: p.patch_index_buffer_offset,
                     control_point_index_buffer: self
-                        .get_buffer(m.control_point_index_buffer_obj_id)?,
+                        .icb_buffer(m.control_point_index_buffer_obj_id)?,
                     control_point_index_buffer_offset: m.control_point_index_buffer_offset,
                     instance_count: p.instance_count.into(),
                     base_instance: p.base_instance.into(),
-                    buffer: self.get_buffer(p.tessellation_factor_buffer_obj_id)?,
+                    buffer: self.icb_buffer(p.tessellation_factor_buffer_obj_id)?,
                     offset: p.tessellation_factor_buffer_offset,
                     instance_stride: p.instance_stride.into(),
                 }
@@ -970,7 +989,10 @@ impl<P: Platform> GraphicsDecoder<P> {
         bytes: &[u8],
     ) -> RaiseResult<Result<(), DecodeError>> {
         match self.compute_cmd(op, bytes)? {
-            Ok(cmd) => c.encode(cmd).map(Ok),
+            Ok(cmd) => {
+                c.encode(cmd);
+                Ok(Ok(()))
+            }
             Err(e) => Ok(Err(e)),
         }
     }
@@ -993,7 +1015,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             RGFX_ICB_OP_KERNEL_BUFFER => {
                 let m: RgfxIcbBuffer = body(op, bytes)?;
                 IcbComputeCmd::SetKernelBuffer {
-                    buffer: self.get_buffer(m.obj_id)?,
+                    buffer: self.icb_buffer(m.obj_id)?,
                     offset: m.offset,
                     index: m.index.into(),
                 }
@@ -1001,7 +1023,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             RGFX_ICB_OP_KERNEL_BUFFER_STRIDE => {
                 let m: RgfxIcbBufferStride = body(op, bytes)?;
                 IcbComputeCmd::SetKernelBufferAttributeStride {
-                    buffer: self.get_buffer(m.obj_id)?,
+                    buffer: self.icb_buffer(m.obj_id)?,
                     offset: m.offset,
                     stride: m.stride,
                     index: m.index.into(),
@@ -1181,7 +1203,10 @@ fn reset_run<I: IndirectCommandBuffer<P>, P: Platform>(
         tally.count(
             obj,
             at,
-            carried(refusing(|| icb.reset_with_range(at, len).map(Ok))),
+            raised(refusing(|| {
+                icb.reset_with_range(at, len);
+                Ok(())
+            })),
         );
         dropped.clear(at, len);
     }
@@ -1192,11 +1217,10 @@ fn reset_run<I: IndirectCommandBuffer<P>, P: Platform>(
 /// for each field would refuse them: the fields from the first not yet counted, each made into
 /// its command by `make` as it is taken ([`Walk`]), handed to `send`, one platform call
 /// ([`IndirectCommandBuffer::encode_render_command`]) that takes the command and sends them, in
-/// one refusal scope. A field `make` cannot make is settled in the call ([`Walk`]). The field that
-/// stopped the call is the one being made or sent then ([`Walk`]): the platform's raise at its
-/// send is settled ([`settle`], `reset` resetting the command); a death refuses it alone. The
-/// fields after it are carried out in another call, in a scope of its own. A take that answers
-/// no command, raises or dies refuses the slot.
+/// one refusal scope. A field `make` cannot make is settled in the call ([`Walk`]). A death stops
+/// the call and refuses alone the field being made or sent then ([`Walk`]). The fields after it
+/// are carried out in another call, in a scope of its own. A take that answers no command or dies
+/// refuses the slot.
 ///
 /// Inlined always, into its one caller of each kind ([`GraphicsDecoder::slot`]): handed over in
 /// a call, its closures and the slot's fields were copied into its frame in loads wider than the
@@ -1207,25 +1231,15 @@ fn command_fields<'s, Cmd, M: Fn(Place<'s>) -> Made<Cmd>, R: Fn() -> Cmd>(
     fields: Fields<'s>,
     make: M,
     reset_cmd: R,
-    send: impl Fn(Walk<'_, 's, M, R>) -> RaiseResult<bool>,
-    reset: impl Fn() -> RaiseResult<()>,
+    send: impl Fn(Walk<'_, 's, M, R>) -> bool,
     dropped: &Dropped,
     (obj, index): (u64, u64),
     tally: &mut Tally,
 ) {
-    /// Where a call stopped, short of a death.
-    enum Stop {
-        /// Every field was carried out.
-        Done,
-        /// The command's take: no command, or its raise.
-        Take(Box<Failure>),
-        /// The field at a place, and its carrying out.
-        At(usize, Carried),
-    }
     let total = fields.len();
     // The fields counted so far, from which a call goes on; the place of the field being made
-    // or sent, none before the first; the place whose reset a refused object's field sends; and
-    // how many fields a call's walk counted as not carried out.
+    // or sent, none before the first; the cause of the field naming a refused object whose reset
+    // is sent; and how many fields a call's walk counted as not carried out.
     let mut counted = 0usize;
     let at = Cell::new(None);
     let resetting = Cell::new(None);
@@ -1247,44 +1261,23 @@ fn command_fields<'s, Cmd, M: Fn(Place<'s>) -> Made<Cmd>, R: Fn() -> Cmd>(
                 command: (obj, index),
                 tally: &mut *tally,
             };
-            match send(walk) {
-                Ok(true) => {
-                    if let Some((_, cause)) = resetting.take() {
-                        dropped.mark(index, cause);
-                    }
-                    Stop::Done
-                }
-                Ok(false) => Stop::Take(Box::new(DecodeError::Refused.into())),
-                Err(raise) => match at.get() {
-                    None => Stop::Take(Box::new(raise.into())),
-                    // The reset of a field naming a refused object raised: that field's.
-                    Some(place) if resetting.get().map(|(at, _)| at) == Some(place) => {
-                        Stop::At(place, Err(Box::new(raise.into())))
-                    }
-                    Some(place) => {
-                        let done = settle(dropped, index, Err(Box::new(raise.into())), &reset);
-                        Stop::At(place, done)
-                    }
-                },
+            let taken = send(walk);
+            if let Some(cause) = resetting.take() {
+                dropped.mark(index, cause);
             }
+            taken
         });
-        let place = match ran {
-            Ok(Stop::Done) => return tally.carried(total - counted - failed.get()),
-            Ok(Stop::Take(failure)) => return tally.count(obj, index, Err(failure)),
-            Ok(Stop::At(place, done)) => {
-                tally.carried(place - counted - failed.get());
-                tally.count(obj, index, done);
-                place
-            }
-            Err(refusal) => {
-                tally.count(obj, index, Err(Box::new(refused_raise(&refusal).into())));
-                let Some(place) = at.get() else {
-                    return;
-                };
-                tally.carried(place - counted - failed.get());
-                place
-            }
+        let failure: Failure = match ran {
+            Ok(true) => return tally.carried(total - counted - failed.get()),
+            Ok(false) => DecodeError::Refused.into(),
+            Err(refusal) => refused_raise(&refusal).into(),
         };
+        tally.count(obj, index, Err(Box::new(failure)));
+        // The take's, where no field was made.
+        let Some(place) = at.get() else {
+            return;
+        };
+        tally.carried(place - counted - failed.get());
         counted = place + 1;
         if counted >= total {
             return;
@@ -1345,7 +1338,7 @@ struct Walk<'w, 's, M, R> {
     make: &'w M,
     reset: &'w R,
     at: &'w Cell<Option<usize>>,
-    resetting: &'w Cell<Option<(usize, Cause)>>,
+    resetting: &'w Cell<Option<Cause>>,
     failed: &'w Cell<usize>,
     dropped: &'w Dropped,
     /// The buffer's id and the command's index.
@@ -1359,7 +1352,7 @@ impl<'s, Cmd, M: Fn(Place<'s>) -> Made<Cmd>, R: Fn() -> Cmd> Iterator for Walk<'
     #[inline(always)]
     fn next(&mut self) -> Option<Cmd> {
         let (obj, index) = self.command;
-        if let Some((_, cause)) = self.resetting.take() {
+        if let Some(cause) = self.resetting.take() {
             self.dropped.mark(index, cause);
         }
         loop {
@@ -1372,7 +1365,7 @@ impl<'s, Cmd, M: Fn(Place<'s>) -> Made<Cmd>, R: Fn() -> Cmd> Iterator for Walk<'
                 Made::Skip => {}
                 Made::Fail(failure) => match failure.refused() {
                     Some(cause) => {
-                        self.resetting.set(Some((place, cause)));
+                        self.resetting.set(Some(cause));
                         return Some((self.reset)());
                     }
                     None => {
@@ -1395,7 +1388,7 @@ fn contain(
     index: u64,
     op: u16,
     record: impl FnOnce() -> Carried,
-    reset: impl FnOnce() -> RaiseResult<()>,
+    reset: impl FnOnce(),
 ) -> Carried {
     if resets(op) {
         dropped.clear(index, 1);
@@ -1408,16 +1401,11 @@ fn contain(
 /// `done`, an encode of command `index` carried out, as [`Dropped`] holds it: one that named an
 /// object whose create the host refused is dropped, the command reset (`reset`) and dropped.
 #[inline]
-fn settle(
-    dropped: &Dropped,
-    index: u64,
-    done: Carried,
-    reset: impl FnOnce() -> RaiseResult<()>,
-) -> Carried {
+fn settle(dropped: &Dropped, index: u64, done: Carried, reset: impl FnOnce()) -> Carried {
     match done {
         Err(failure) => match failure.refused() {
             Some(cause) => {
-                raised(reset())?;
+                reset();
                 dropped.mark(index, cause);
                 Ok(())
             }
@@ -1825,7 +1813,9 @@ mod tests {
     use std::sync::Arc;
 
     use reims_vgpu_graphics::wire::{
-        RGFX_CMD_BUFFER_CREATE, RGFX_CMD_ICB_CREATE, RGFX_CMD_ICB_WRITE, RgfxBufferCreate,
+        RGFX_CMD_BUFFER_CREATE, RGFX_CMD_ICB_CREATE, RGFX_CMD_ICB_WRITE, RGFX_EVT_ICB_STATE,
+        RGFX_STATUS_INVALID_ARGUMENT, RGFX_STATUS_OK, RGFX_STATUS_REFUSED, RgfxBufferCreate,
+        RgfxMsgHeader,
     };
     use reims_vgpu_vulkan::core::platform::Handle;
     use reims_vgpu_vulkan::core::testkit::{Arg, FakePlatform, Step};
@@ -1835,7 +1825,8 @@ mod tests {
     use reims_vgpu_graphics::wire::{
         RGFX_CMD_ICB_SLOTS, RGFX_CMD_ICB_SLOTS_IN_PAGES, RGFX_CMD_SURFACE_PAGES,
         RGFX_CONTEXT_ALLOCATIONS_OFFSET, RGFX_CONTEXT_OBJ_ID_SHIFT, RGFX_CURSOR_SPAN,
-        RGFX_ICB_SLOTS_COMPUTE, RGFX_SURFACE_PAGES_PRIVATE, RgfxPageRun, RgfxSurfacePages,
+        RGFX_ICB_INHERIT_CULL_MODE, RGFX_ICB_INHERIT_DEPTH_STENCIL_STATE, RGFX_ICB_SLOTS_COMPUTE,
+        RGFX_SURFACE_PAGES_PRIVATE, RgfxPageRun, RgfxSurfacePages,
     };
     use reims_vgpu_vulkan::core::memory::descriptor::{GuestPhysicalRange, MemoryMapDescriptor};
     use reims_vgpu_vulkan::core::memory::map::MemoryMap;
@@ -1843,10 +1834,9 @@ mod tests {
 
     use reims_vgpu_graphics::ops::blit::{
         RGFX_OP_BLIT_COPY_INDIRECT_COMMAND_BUFFER, RGFX_OP_BLIT_RESET_COMMANDS_IN_BUFFER,
-        RgfxBlitOpCopyIndirectCommandBuffer, RgfxBlitOpResetCommandsInBuffer,
+        RgfxBlitOpCopyIndirectCommandBuffer, RgfxBlitOpIcbRange,
     };
     use reims_vgpu_vulkan::core::platform::command::{CommandBuffer, CommandQueue};
-    use reims_vgpu_vulkan::core::raise::OnFault;
 
     use super::super::blit::decode_op;
     use super::super::tests::{
@@ -1872,20 +1862,22 @@ mod tests {
         p.script().push(MAKE, Step::value(()));
     }
 
-    /// The CPU's takes of a render and a compute command, which the Vulkan platform answers nil.
+    /// What a command's `map` holds at `index`: 0 for nothing.
+    fn held_at(map: &BTreeMap<u64, u64>, index: u64) -> u64 {
+        map.get(&index).copied().unwrap_or(0)
+    }
+
+    /// The CPU's takes of a render and a compute command.
     const RENDER_AT: &str = "indirectRenderCommandAtIndex:";
     const COMPUTE_AT: &str = "indirectComputeCommandAtIndex:";
-    /// The CPU's reset of a range, which the Vulkan platform carries out nowhere.
-    const RESET_RANGE: &str = "resetWithRange:";
 
-    /// Scripts every CPU take of a command, and every reset of a range, to be carried out, though
-    /// the Vulkan platform answers each take nil and resets nothing, so the decoder's records and
-    /// slots stay covered. A test that scripts one of them otherwise clears the script first.
-    fn cpu_encodes(p: &FakePlatform) {
-        for sel in [RENDER_AT, COMPUTE_AT, RESET_RANGE] {
-            p.script().always(sel, Step::value(()));
-        }
+    /// Scripts every CPU take of a compute command to be answered, though the Vulkan platform
+    /// answers each nil, its buffers holding draws alone, so the decoder's records and slots of
+    /// one stay covered.
+    fn compute_commands(p: &FakePlatform) {
+        p.script().always(COMPUTE_AT, Step::value(()));
     }
+
     const RENDER_PIPELINE: u64 = 100;
     const COMPUTE_PIPELINE: u64 = 101;
     const RENDER_ICB: u64 = 50;
@@ -1893,11 +1885,7 @@ mod tests {
 
     fn create(obj_id: u64, seqno: u64, command_types: u32, count: u64) -> RgfxIcbCreate {
         RgfxIcbCreate {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_ICB_CREATE,
-                size: size_of::<RgfxIcbCreate>() as u32,
-                seqno,
-            },
+            header: RgfxMsgHeader::of(RGFX_CMD_ICB_CREATE, size_of::<RgfxIcbCreate>(), seqno),
             obj_id,
             max_command_count: count,
             options: 0x200,
@@ -1938,11 +1926,7 @@ mod tests {
     fn write(icb: u64, records: &[Vec<u8>]) -> Vec<u8> {
         let len = size_of::<RgfxIcbWrite>() + records.iter().map(Vec::len).sum::<usize>();
         let mut m = RgfxIcbWrite {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_ICB_WRITE,
-                size: len as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(RGFX_CMD_ICB_WRITE, len, 0),
             obj_id: icb,
         }
         .as_bytes()
@@ -1975,11 +1959,7 @@ mod tests {
         );
         for id in [2, 3] {
             let b = RgfxBufferCreate {
-                header: RgfxMsgHeader {
-                    r#type: RGFX_CMD_BUFFER_CREATE,
-                    size: size_of::<RgfxBufferCreate>() as u32,
-                    seqno: 0,
-                },
+                header: RgfxMsgHeader::of(RGFX_CMD_BUFFER_CREATE, size_of::<RgfxBufferCreate>(), 0),
                 obj_id: id,
                 length: 65536,
                 ..RgfxBufferCreate::default()
@@ -1994,7 +1974,7 @@ mod tests {
             assert_eq!(dec.decode(&device, m.as_bytes()).unwrap(), Ok(()));
         }
         dec.end_message();
-        cpu_encodes(&p);
+        compute_commands(&p);
         (p, dec)
     }
 
@@ -2011,7 +1991,7 @@ mod tests {
             .collect()
     }
 
-    /// A create carries the guest's whole descriptor to the platform's creator and is answered
+    /// A create carries the guest's descriptor to the platform's creator and is answered
     /// with the buffer's `gpuResourceID`, the buffer stored before the answer; a refused one with
     /// 0, and a short one invalid, storing nothing.
     #[test]
@@ -2030,12 +2010,7 @@ mod tests {
             max_vertex_buffer_bind_count: 2,
             max_fragment_buffer_bind_count: 1,
             max_kernel_buffer_bind_count: 3,
-            max_kernel_threadgroup_memory_bind_count: 31,
-            max_scissor_rect_count: 1,
-            max_viewport_count: 1,
             inherit_pipeline_state: true,
-            inherit_depth_stencil_state: true,
-            inherit_cull_mode: true,
             ..IcbDesc::default()
         };
         assert_eq!(
@@ -2045,6 +2020,15 @@ mod tests {
                 vec![Arg::val(&expected), Arg::U64(16), Arg::U64(0x200)]
             )]
         );
+        let strided = RgfxIcbCreate {
+            flags: m.flags | RGFX_ICB_SUPPORT_DYNAMIC_ATTRIBUTE_STRIDE,
+            ..m
+        };
+        let expected = IcbDesc {
+            support_dynamic_attribute_stride: true,
+            ..expected
+        };
+        assert_eq!(icb_desc(&strided), expected);
         let Some(ObjHandle::Icb(stored)) = dec.named(21) else {
             panic!("no indirect command buffer under 21");
         };
@@ -2093,7 +2077,10 @@ mod tests {
         let (p, mut dec) = setup();
         let device = p.device();
         let pipeline = Arg::Obj(Some(
-            dec.require_render_pipeline(RENDER_PIPELINE).unwrap().id(),
+            dec.get_render_pipeline(RENDER_PIPELINE)
+                .unwrap()
+                .unwrap()
+                .id(),
         ));
         let (b2, b3) = (buffer(&dec, 2), buffer(&dec, 3));
         let patches = RgfxIcbDrawPatches {
@@ -2295,7 +2282,10 @@ mod tests {
         let (p, mut dec) = setup();
         let device = p.device();
         let pipeline = Arg::Obj(Some(
-            dec.require_compute_pipeline(COMPUTE_PIPELINE).unwrap().id(),
+            dec.get_compute_pipeline(COMPUTE_PIPELINE)
+                .unwrap()
+                .unwrap()
+                .id(),
         ));
         let size = |w, h, d| {
             Arg::val(&MtlSize {
@@ -2483,7 +2473,7 @@ mod tests {
             panic!("no indirect command buffer under {BIG}");
         };
         for i in [5, u64::from(COUNT - 1)] {
-            assert!(!icb.render_command(i).unwrap().unwrap().has_barrier());
+            assert!(!icb.render_command(i).unwrap().recorded().barrier);
         }
     }
 
@@ -2500,10 +2490,8 @@ mod tests {
             instance_count: 1,
             ..RgfxIcbDraw::default()
         };
-        p.script().push(
-            "setFragmentBuffer:offset:atIndex:",
-            Step::raise("NSInvalidArgumentException", "refused"),
-        );
+        p.script()
+            .push("setFragmentBuffer:offset:atIndex:", Step::crash());
         let records = vec![
             record(
                 RGFX_ICB_OP_VERTEX_BUFFER,
@@ -2737,9 +2725,8 @@ mod tests {
     }
 
     /// A blit's copy or reset of commands carries their dropped draws ([`Dropped`]) only where
-    /// the platform records it: a copy the platform refuses (the Vulkan platform refuses every
-    /// copy between indirect command buffers, and the fake does unless scripted) leaves the
-    /// destination's command drawing, and a reset it refuses leaves a dropped command dropped.
+    /// the platform records it: a copy the platform refuses leaves the destination's command
+    /// drawing, and a reset it refuses leaves a dropped command dropped.
     #[test]
     fn a_blit_carries_dropped_draws_only_where_the_platform_records_it() {
         let (p, mut dec) = setup();
@@ -2764,10 +2751,10 @@ mod tests {
         };
         let device = p.device();
         let queue = device.new_command_queue().unwrap();
-        let cb = queue.command_buffer(OnFault::Return).unwrap().unwrap();
-        let enc = cb.blit_encoder(OnFault::Return).unwrap().unwrap();
+        let cb = queue.command_buffer().unwrap();
+        let enc = cb.blit_encoder().unwrap();
         let blit = |dec: &Dec, tag, body: &[u8]| {
-            assert!(decode_op(tag, body, dec, &enc, OnFault::Return).unwrap());
+            assert!(decode_op(tag, body, dec, &enc).unwrap());
         };
         let copy = RgfxBlitOpCopyIndirectCommandBuffer {
             source_obj_id: RENDER_ICB,
@@ -2776,7 +2763,7 @@ mod tests {
             source_range_length: 1,
             destination_index: 5,
         };
-        let reset = RgfxBlitOpResetCommandsInBuffer {
+        let reset = RgfxBlitOpIcbRange {
             icb_obj_id: RENDER_ICB,
             range_location: 2,
             range_length: 1,
@@ -2786,6 +2773,10 @@ mod tests {
             ["reset"]
         );
         // Refused, the copy leaves command 5 drawing.
+        p.script().push(
+            "copyIndirectCommandBuffer:sourceRange:destination:destinationIndex:",
+            Step::Nil,
+        );
         blit(
             &dec,
             RGFX_OP_BLIT_COPY_INDIRECT_COMMAND_BUFFER,
@@ -2796,10 +2787,6 @@ mod tests {
             [DRAW]
         );
         // Recorded, it drops command 5's draws.
-        p.script().push(
-            "copyIndirectCommandBuffer:sourceRange:destination:destinationIndex:",
-            Step::value(()),
-        );
         blit(
             &dec,
             RGFX_OP_BLIT_COPY_INDIRECT_COMMAND_BUFFER,
@@ -2907,10 +2894,10 @@ mod tests {
             panic!("no indirect command buffer");
         };
         for i in 0..3 {
-            let c = icb.render_command(i).unwrap().unwrap();
-            assert_eq!(c.draw_args().unwrap().vertex_count, 3, "command {i}");
-            assert_ne!(c.vertex_buffer_address(0).unwrap(), 0, "command {i}");
-            let fragment = c.fragment_buffer_address(0).unwrap();
+            let c = icb.render_command(i).unwrap().recorded();
+            assert_eq!(c.draw.unwrap().vertex_count, 3, "command {i}");
+            assert_ne!(held_at(&c.vertex_buffers, 0), 0, "command {i}");
+            let fragment = held_at(&c.fragment_buffers, 0);
             assert_eq!(fragment == 0, i == 0, "command {i}");
         }
         dec.end_message();
@@ -2923,7 +2910,6 @@ mod tests {
         p.script().clear();
         p.script().push(at, Step::value(()));
         p.script().push(at, Step::crash());
-        cpu_encodes(&p);
         let mark = p.call_log().mark();
         assert_eq!(dec.decode(&device, &message).unwrap(), Ok(()));
         let taken: Vec<_> = calls(&p, mark).into_iter().map(|(sel, _)| sel).collect();
@@ -2931,8 +2917,8 @@ mod tests {
     }
 
     /// A slot's setters go to the platform in one call, and the one that stops it is refused
-    /// alone, as its record would be: a raise, a death, a buffer the sender holds none of, and
-    /// a buffer whose create the host refused, which resets the command and drops its draw. The
+    /// alone, as its record would be: a death, a buffer the sender holds none of, and a buffer
+    /// whose create the host refused, which resets the command and drops its draw. The
     /// setters before it stay set, and those after it are sent.
     #[test]
     fn a_slot_setter_that_stops_its_call_is_refused_alone() {
@@ -2967,9 +2953,14 @@ mod tests {
             &'a [&'a str],
             [bool; 4],
         );
-        let raise = || Step::raise("NSInvalidArgumentException", "refused");
         let cases: [Case<'_>; 4] = [
-            (0, held, Some((0, raise())), &set, [false, true, true, true]),
+            (
+                0,
+                held,
+                Some((0, Step::crash())),
+                &set,
+                [false, true, true, true],
+            ),
             (
                 1,
                 held,
@@ -3011,19 +3002,19 @@ mod tests {
             let Some(ObjHandle::Icb(icb)) = dec.named(RENDER_ICB_2) else {
                 panic!("no indirect command buffer");
             };
-            let c = icb.render_command(index).unwrap().unwrap();
+            let c = icb.render_command(index).unwrap().recorded();
             let standing = [
-                c.vertex_buffer_address(0).unwrap() != 0,
-                c.vertex_buffer_address(1).unwrap() != 0,
-                c.fragment_buffer_address(0).unwrap() != 0,
-                c.draw_args().is_some_and(|d| d.vertex_count == 3),
+                held_at(&c.vertex_buffers, 0) != 0,
+                held_at(&c.vertex_buffers, 1) != 0,
+                held_at(&c.fragment_buffers, 0) != 0,
+                c.draw.is_some_and(|d| d.vertex_count == 3),
             ];
             assert_eq!(standing, stand, "command {index}");
         }
     }
 
-    /// A slot's field the platform refuses, by a raise or by a death (a refusal of the Vulkan
-    /// platform's), is refused alone wherever it lies in the slot, as its record would be: its
+    /// A slot's field the platform refuses, by a death (a refusal of the Vulkan platform's), is
+    /// refused alone wherever it lies in the slot, as its record would be: its
     /// first field, a middle one or its last, of a render slot and of a compute slot. The fields
     /// before and after it stand. The slot goes to the platform in one call, which takes the
     /// command and sends its fields, and the fields after the refused one in one more.
@@ -3033,12 +3024,6 @@ mod tests {
         let device = p.device();
         let b0 = RGFX_ICB_SLOT_BUFFER_0;
         let held = [bound(2, 16, 0), bound(2, 32, 0), bound(3, 64, 0)];
-        let steps = || {
-            [
-                Step::raise("NSInvalidArgumentException", "refused"),
-                Step::crash(),
-            ]
-        };
         // The calls one slot of `fields` drives where the field at `place` is refused.
         let sent = |take: &'static str, fields: &[&'static str], place: usize| {
             let mut sent = vec![take];
@@ -3068,35 +3053,31 @@ mod tests {
         // Each case: the refused field's place, its selector, and how many of its sends to let
         // run before it.
         let cases = [(0, pipeline, 0), (2, VB, 1), (5, barrier, 0)];
-        let mut index = 0u32;
-        for (place, sel, skip) in cases {
-            for step in steps() {
-                assert!(region.write(SLOTS, &render_slot(&render, held)));
-                let message = slots(&[run(RENDER_ICB_2, RGFX_ICB_SLOTS_RENDER, SLOTS, index, 1)]);
-                p.script().after(sel, skip, step);
-                let mark = p.call_log().mark();
-                assert_eq!(dec.decode(&device, &message).unwrap(), Ok(()));
-                dec.end_message();
-                let got: Vec<_> = calls(&p, mark).into_iter().map(|(sel, _)| sel).collect();
-                let take = "indirectRenderCommandAtIndex:";
-                assert_eq!(got, sent(take, &fields, place), "place {place}");
-                let Some(ObjHandle::Icb(icb)) = dec.named(RENDER_ICB_2) else {
-                    panic!("no indirect command buffer");
-                };
-                let c = icb.render_command(index.into()).unwrap().unwrap();
-                let standing = [
-                    c.pipeline_state_unique_identifier() != 0,
-                    c.vertex_buffer_address(0).unwrap() != 0,
-                    c.vertex_buffer_address(1).unwrap() != 0,
-                    c.fragment_buffer_address(0).unwrap() != 0,
-                    c.draw_args().is_some_and(|d| d.vertex_count == 3),
-                    c.has_barrier(),
-                ];
-                let mut stand = [true; 6];
-                stand[place] = false;
-                assert_eq!(standing, stand, "place {place}");
-                index += 1;
-            }
+        for (index, (place, sel, skip)) in (0u32..).zip(cases) {
+            assert!(region.write(SLOTS, &render_slot(&render, held)));
+            let message = slots(&[run(RENDER_ICB_2, RGFX_ICB_SLOTS_RENDER, SLOTS, index, 1)]);
+            p.script().after(sel, skip, Step::crash());
+            let mark = p.call_log().mark();
+            assert_eq!(dec.decode(&device, &message).unwrap(), Ok(()));
+            dec.end_message();
+            let got: Vec<_> = calls(&p, mark).into_iter().map(|(sel, _)| sel).collect();
+            let take = "indirectRenderCommandAtIndex:";
+            assert_eq!(got, sent(take, &fields, place), "place {place}");
+            let Some(ObjHandle::Icb(icb)) = dec.named(RENDER_ICB_2) else {
+                panic!("no indirect command buffer");
+            };
+            let c = icb.render_command(index.into()).unwrap().recorded();
+            let standing = [
+                c.pipeline != 0,
+                held_at(&c.vertex_buffers, 0) != 0,
+                held_at(&c.vertex_buffers, 1) != 0,
+                held_at(&c.fragment_buffers, 0) != 0,
+                c.draw.is_some_and(|d| d.vertex_count == 3),
+                c.barrier,
+            ];
+            let mut stand = [true; 6];
+            stand[place] = false;
+            assert_eq!(standing, stand, "place {place}");
         }
 
         let compute = RgfxIcbComputeSlot {
@@ -3139,38 +3120,34 @@ mod tests {
             barrier,
         ];
         let cases = [(0, pipeline, 0), (3, length, 0), (7, barrier, 0)];
-        let mut index = 0u32;
-        for (place, sel, skip) in cases {
-            for step in steps() {
-                let slot = compute_slot(&compute, held, &[(0, 512)]);
-                assert!(region.write(SLOTS, &slot));
-                let message = slots(&[run(COMPUTE_ICB_2, RGFX_ICB_SLOTS_COMPUTE, SLOTS, index, 1)]);
-                p.script().after(sel, skip, step);
-                let mark = p.call_log().mark();
-                assert_eq!(dec.decode(&device, &message).unwrap(), Ok(()));
-                dec.end_message();
-                let got: Vec<_> = calls(&p, mark).into_iter().map(|(sel, _)| sel).collect();
-                let take = "indirectComputeCommandAtIndex:";
-                assert_eq!(got, sent(take, &fields, place), "place {place}");
-                let Some(ObjHandle::Icb(icb)) = dec.named(COMPUTE_ICB_2) else {
-                    panic!("no indirect command buffer");
-                };
-                let c = icb.compute_command(index.into()).unwrap().unwrap();
-                let standing = [
-                    c.pipeline_state_unique_identifier() != 0,
-                    c.kernel_buffer_address(0).unwrap() != 0,
-                    c.kernel_buffer_address(1).unwrap() != 0,
-                    c.threadgroup_memory_length(0).unwrap() == 512,
-                    c.stage_in_region().size.depth == 6,
-                    c.image_block_args().is_some_and(|b| b.width == 16),
-                    c.dispatch_threadgroups_args().is_some(),
-                    c.has_barrier(),
-                ];
-                let mut stand = [true; 8];
-                stand[place] = false;
-                assert_eq!(standing, stand, "place {place}");
-                index += 1;
-            }
+        for (index, (place, sel, skip)) in (0u32..).zip(cases) {
+            let slot = compute_slot(&compute, held, &[(0, 512)]);
+            assert!(region.write(SLOTS, &slot));
+            let message = slots(&[run(COMPUTE_ICB_2, RGFX_ICB_SLOTS_COMPUTE, SLOTS, index, 1)]);
+            p.script().after(sel, skip, Step::crash());
+            let mark = p.call_log().mark();
+            assert_eq!(dec.decode(&device, &message).unwrap(), Ok(()));
+            dec.end_message();
+            let got: Vec<_> = calls(&p, mark).into_iter().map(|(sel, _)| sel).collect();
+            let take = "indirectComputeCommandAtIndex:";
+            assert_eq!(got, sent(take, &fields, place), "place {place}");
+            let Some(ObjHandle::Icb(icb)) = dec.named(COMPUTE_ICB_2) else {
+                panic!("no indirect command buffer");
+            };
+            let c = icb.compute_command(index.into()).unwrap().recorded();
+            let standing = [
+                c.pipeline != 0,
+                held_at(&c.kernel_buffers, 0) != 0,
+                held_at(&c.kernel_buffers, 1) != 0,
+                held_at(&c.threadgroup_memory, 0) == 512,
+                c.stage_in_region.size.depth == 6,
+                c.imageblock[0] == 16,
+                c.dispatch.is_some(),
+                c.barrier,
+            ];
+            let mut stand = [true; 8];
+            stand[place] = false;
+            assert_eq!(standing, stand, "place {place}");
         }
     }
 
@@ -3337,11 +3314,7 @@ mod tests {
     fn slots(runs: &[RgfxIcbSlotRun]) -> Vec<u8> {
         let len = size_of::<RgfxIcbSlots>() + size_of_val(runs);
         let mut m = RgfxIcbSlots {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_ICB_SLOTS,
-                size: len as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(RGFX_CMD_ICB_SLOTS, len, 0),
             obj_id: runs.first().map_or(0, |r| r.icb_obj_id),
             run_count: runs.len() as u32,
             reserved_1c: 0,
@@ -3598,8 +3571,8 @@ mod tests {
             run(COMPUTE_ICB_2, RGFX_ICB_SLOTS_COMPUTE, c, 0, 4),
         ]);
         assert_eq!(
-            crate::graphics::compile::icb_slots_pipelines(&region, &message),
-            vec![RENDER_PIPELINE, RENDER_PIPELINE, COMPUTE_PIPELINE]
+            dec.icb_slots_pipelines(&message, HashSet::from([RENDER_PIPELINE, COMPUTE_PIPELINE])),
+            vec![RENDER_PIPELINE, COMPUTE_PIPELINE]
         );
         let mark = p.call_log().mark();
         assert_eq!(dec.decode(&device, &message).unwrap(), Ok(()));
@@ -3617,9 +3590,44 @@ mod tests {
         assert_eq!(dec.decode(&device, &message).unwrap(), Ok(()));
         assert_eq!(calls(&p, mark), vec![]);
         assert_eq!(
-            crate::graphics::compile::icb_slots_pipelines(&region, &message),
+            dec.icb_slots_pipelines(&message, HashSet::from([RENDER_PIPELINE, COMPUTE_PIPELINE])),
             Vec::<u64>::new()
         );
+    }
+
+    /// What an `ICB_SLOTS` waits for: of the pipelines its slots set, those pending, each once
+    /// however many slots and runs name it; and none of a run whose commands pass its buffer's
+    /// size or that names no buffer, which the decoder refuses whole
+    #[test]
+    fn a_slots_message_names_each_pending_pipeline_once() {
+        let (_p, dec, region) = slot_setup();
+        let slot = RgfxIcbRenderSlot {
+            mask: RGFX_ICB_SLOT_PIPELINE,
+            pipeline: RENDER_PIPELINE,
+            ..RgfxIcbRenderSlot::default()
+        };
+        // One slot more than the buffer's 8 commands, each setting the pipeline.
+        for n in 0..9 {
+            let bytes = render_slot(&slot, [RgfxIcbSlotBuffer::default(); 3]);
+            assert!(region.write(SLOTS + n * RENDER_STRIDE, &bytes));
+        }
+        let of = |icb, count| run(icb, RGFX_ICB_SLOTS_RENDER, SLOTS, 0, count);
+        let pending = || HashSet::from([RENDER_PIPELINE, COMPUTE_PIPELINE]);
+        let whole = slots(&[
+            of(RENDER_ICB_2, 8),
+            of(RENDER_ICB_2, 8),
+            of(RENDER_ICB_2, 8),
+        ]);
+        assert_eq!(
+            dec.icb_slots_pipelines(&whole, pending()),
+            [RENDER_PIPELINE]
+        );
+        let other = HashSet::from([COMPUTE_PIPELINE]);
+        assert!(dec.icb_slots_pipelines(&whole, other).is_empty());
+        for refused in [of(RENDER_ICB_2, 9), of(999, 1)] {
+            let named = dec.icb_slots_pipelines(&slots(&[refused]), pending());
+            assert!(named.is_empty(), "{named:?}");
+        }
     }
 
     /// A run is refused whole, taking nothing, where its span lies in another process's block,
@@ -3680,7 +3688,10 @@ mod tests {
         assert_eq!(dec.decode(&device, &message).unwrap(), Ok(()));
         let at = |i| ("indirectRenderCommandAtIndex:", vec![Arg::U64(i)]);
         let pipeline_arg = Arg::Obj(Some(
-            dec.require_render_pipeline(RENDER_PIPELINE).unwrap().id(),
+            dec.get_render_pipeline(RENDER_PIPELINE)
+                .unwrap()
+                .unwrap()
+                .id(),
         ));
         assert_eq!(
             calls(&p, mark),
@@ -3758,7 +3769,10 @@ mod tests {
         let set = (
             "setRenderPipelineState:",
             vec![Arg::Obj(Some(
-                dec.require_render_pipeline(RENDER_PIPELINE).unwrap().id(),
+                dec.get_render_pipeline(RENDER_PIPELINE)
+                    .unwrap()
+                    .unwrap()
+                    .id(),
             ))],
         );
         assert_eq!(
@@ -3780,8 +3794,8 @@ mod tests {
             panic!("no indirect command buffer");
         };
         for i in [0, 1] {
-            let c = icb.render_command(i).unwrap().unwrap();
-            assert_ne!(c.pipeline_state_unique_identifier(), 0, "command {i}");
+            let c = icb.render_command(i).unwrap().recorded();
+            assert_ne!(c.pipeline, 0, "command {i}");
         }
     }
 
@@ -3812,9 +3826,9 @@ mod tests {
         let Some(ObjHandle::Icb(icb)) = dec.named(RENDER_ICB) else {
             panic!("no indirect command buffer");
         };
-        let c = icb.render_command(0).unwrap().unwrap();
-        assert_eq!(c.draw_args().unwrap().vertex_count, 9);
-        assert_ne!(c.pipeline_state_unique_identifier(), 0);
+        let c = icb.render_command(0).unwrap().recorded();
+        assert_eq!(c.draw.unwrap().vertex_count, 9);
+        assert_ne!(c.pipeline, 0);
     }
 
     /// The guest RAM's first byte in the tests whose slots lie in a pages block.
@@ -3860,11 +3874,7 @@ mod tests {
             })
             .collect();
         let m = RgfxSurfacePages {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_SURFACE_PAGES,
-                size: 0,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(RGFX_CMD_SURFACE_PAGES, 0, 0),
             context: 0,
             run_count: runs.len() as u32,
             block_offset: block,
@@ -3941,11 +3951,7 @@ mod tests {
         let mut m = slots(&[]);
         let len = m.len() + size_of_val(runs);
         let head = RgfxIcbSlots {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_ICB_SLOTS_IN_PAGES,
-                size: len as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(RGFX_CMD_ICB_SLOTS_IN_PAGES, len, 0),
             obj_id: runs.first().map_or(0, |r| r.icb_obj_id),
             run_count: runs.len() as u32,
             reserved_1c: 0,
@@ -4025,6 +4031,7 @@ mod tests {
         let (p, mut dec, region, ram, page) = pages_slot_setup(8);
         let device = p.device();
         let (render, compute) = slot_bytes_of_each_kind();
+        let pending = || HashSet::from([RENDER_PIPELINE, COMPUTE_PIPELINE]);
         // One run of two pages, and two runs out of order, the second render slot across them.
         let one = (PAGES_BLOCK, vec![(0, 2)]);
         let two = (PAGES_BLOCK + 0x4000, vec![(5, 1), (3, 2)]);
@@ -4067,8 +4074,8 @@ mod tests {
                 pages_run(COMPUTE_ICB_2, RGFX_ICB_SLOTS_COMPUTE, *block, c_at, 0, 1),
             ]);
             assert_eq!(
-                dec.icb_slots_in_pages_pipelines(&device, &message),
-                vec![RENDER_PIPELINE, RENDER_PIPELINE, COMPUTE_PIPELINE]
+                dec.icb_slots_in_pages_pipelines(&device, &message, pending()),
+                vec![RENDER_PIPELINE, COMPUTE_PIPELINE]
             );
             let mark = p.call_log().mark();
             assert_eq!(dec.decode(&device, &message).unwrap(), Ok(()));
@@ -4087,7 +4094,7 @@ mod tests {
             assert_eq!(dec.decode(&device, &message).unwrap(), Ok(()));
             assert_eq!(calls(&p, mark), vec![]);
             assert_eq!(
-                dec.icb_slots_in_pages_pipelines(&device, &message),
+                dec.icb_slots_in_pages_pipelines(&device, &message, pending()),
                 Vec::<u64>::new()
             );
         }
@@ -4144,7 +4151,10 @@ mod tests {
         assert_eq!(dec.decode(&device, &message).unwrap(), Ok(()));
         let at = |i| ("indirectRenderCommandAtIndex:", vec![Arg::U64(i)]);
         let pipeline_arg = Arg::Obj(Some(
-            dec.require_render_pipeline(RENDER_PIPELINE).unwrap().id(),
+            dec.get_render_pipeline(RENDER_PIPELINE)
+                .unwrap()
+                .unwrap()
+                .id(),
         ));
         assert_eq!(
             calls(&p, mark),
@@ -4192,15 +4202,14 @@ mod tests {
             let Some(ObjHandle::Icb(icb)) = dec.named(RENDER_ICB) else {
                 panic!("no indirect command buffer");
             };
-            let c = icb.render_command(0).unwrap().unwrap();
+            let c = icb.render_command(0).unwrap();
             c.encode(IcbRenderCmd::DrawPrimitives {
                 primitive_type: 3,
                 vertex_start: 0,
                 vertex_count: 7,
                 instance_count: 1,
                 base_instance: 0,
-            })
-            .unwrap();
+            });
         }
         // The guest then sets vertex buffer 0 alone: the slot still holds the first draw's
         // fields, but not their bits.
@@ -4224,8 +4233,8 @@ mod tests {
         let Some(ObjHandle::Icb(icb)) = dec.named(RENDER_ICB) else {
             panic!("no indirect command buffer");
         };
-        let c = icb.render_command(0).unwrap().unwrap();
-        assert_eq!(c.draw_args().unwrap().vertex_count, 7);
+        let c = icb.render_command(0).unwrap().recorded();
+        assert_eq!(c.draw.unwrap().vertex_count, 7);
     }
 
     /// On the rt platform, through the decoder: a command buffer whose first work is a render pass
@@ -4240,8 +4249,8 @@ mod tests {
     /// point bound without set 1, and each dispatch after it in the command buffer read its
     /// textures and samplers through an unbound set (at metal2vulkan 5a04298008 the rendering
     /// sample's indirect path lost the device on an RTX 3090 and an RX 7900 XTX, and rt's own test
-    /// of the pattern crashed lavapipe). On a device without `VK_EXT_device_generated_commands` the
-    /// make answers nil, rt's gap, which the test prints and stops at.
+    /// of the pattern crashed lavapipe). Where rt runs no commands on the device the make
+    /// answers nil, rt's gap, which the test prints and stops at.
     #[test]
     fn on_vulkan_a_dispatch_after_a_held_range_execution_reads_its_texture_and_sampler() {
         use reims_vgpu_graphics::ops::blit::{
@@ -4250,15 +4259,13 @@ mod tests {
         use reims_vgpu_graphics::ops::compute::{
             RGFX_OP_COMPUTE_DISPATCH_THREADS, RGFX_OP_COMPUTE_SET_BUFFERS,
             RGFX_OP_COMPUTE_SET_COMPUTE_PIPELINE_STATE, RGFX_OP_COMPUTE_SET_SAMPLER_STATES,
-            RGFX_OP_COMPUTE_SET_TEXTURES, RGFX_OP_COMPUTE_USE_RESOURCES, RgfxComputeBufferBinding,
-            RgfxComputeOpDispatchThreads, RgfxComputeOpSetBuffers,
-            RgfxComputeOpSetComputePipelineState, RgfxComputeOpSetSamplerStates,
-            RgfxComputeOpSetTextures, RgfxComputeOpUseResources, RgfxComputeResourceRef,
-            RgfxComputeSamplerBinding, RgfxComputeTextureBinding,
+            RGFX_OP_COMPUTE_SET_TEXTURES, RGFX_OP_COMPUTE_USE_RESOURCES, RgfxBufferBinding,
+            RgfxComputeOpDispatchThreads, RgfxComputeOpUseResources, RgfxComputeResourceRef,
+            RgfxOpBindRange, RgfxOpSetPipelineState, RgfxSamplerBinding, RgfxTextureBinding,
         };
         use reims_vgpu_graphics::ops::render::{
             RGFX_OP_RENDER_EXECUTE_COMMANDS_INDIRECT, RGFX_OP_RENDER_SET_RENDER_PIPELINE_STATE,
-            RgfxOpExecuteCommandsIndirect, RgfxOpSetRenderPipelineState,
+            RgfxOpExecuteCommandsIndirect,
         };
         use reims_vgpu_graphics::ops::{
             RGFX_COMMAND_BUFFER_OPS_OFFSET, RGFX_OP_ENCODER_BEGIN_BLIT,
@@ -4278,7 +4285,6 @@ mod tests {
         use reims_vgpu_vulkan::core::platform::values::{
             ColorAttachmentDesc, FullRenderPipelineDesc, SamplerDesc, TextureDesc,
         };
-        use reims_vgpu_vulkan::core::raise::OnFault;
 
         use crate::platform::ApiPlatform as _;
 
@@ -4326,21 +4332,21 @@ mod tests {
 
         /// `setComputePipelineState:` of `pipeline_obj_id`.
         fn pipeline(pipeline_obj_id: u64) -> Vec<u8> {
-            let set = RgfxComputeOpSetComputePipelineState { pipeline_obj_id };
+            let set = RgfxOpSetPipelineState { pipeline_obj_id };
             op(RGFX_OP_COMPUTE_SET_COMPUTE_PIPELINE_STATE, set.as_bytes())
         }
 
         /// A buffer's binding at offset 0.
-        fn binding(buffer_obj_id: u64) -> RgfxComputeBufferBinding {
-            RgfxComputeBufferBinding {
+        fn binding(buffer_obj_id: u64) -> RgfxBufferBinding {
+            RgfxBufferBinding {
                 buffer_obj_id,
                 offset: 0,
             }
         }
 
         /// `setBuffers:offsets:withRange:` from index 0: its head, then `bindings`.
-        fn buffers(bindings: &[RgfxComputeBufferBinding]) -> Vec<u8> {
-            let head = RgfxComputeOpSetBuffers {
+        fn buffers(bindings: &[RgfxBufferBinding]) -> Vec<u8> {
+            let head = RgfxOpBindRange {
                 location: 0,
                 length: bindings.len() as u64,
             };
@@ -4361,8 +4367,7 @@ mod tests {
             op(RGFX_OP_COMPUTE_DISPATCH_THREADS, dispatch.as_bytes())
         }
 
-        let _pool = reims_vgpu_vulkan::core::rt::Pool::here();
-        let on = OnFault::Return;
+        let _pool = reims_vgpu_vulkan::core::work::Pool::here();
         // A platform of the test's own, whose device goes before the process exits.
         let platform = crate::rt_test_end::platform();
         let device = platform.metal_device(None).unwrap();
@@ -4375,20 +4380,20 @@ mod tests {
             ..IcbDesc::default()
         };
         let made = device.new_indirect_command_buffer(&indexed, 2, 0);
-        let Some(icb) = made.expect("never a raise") else {
+        let Some(icb) = made else {
             assert_eq!(
                 device.facts().indirect_tokens,
                 None,
                 "a device of the extension made no buffer"
             );
-            println!("no VK_EXT_device_generated_commands: the make answers nil, rt's gap");
+            println!("rt makes no indirect command buffer on this device: nil, its gap");
             return;
         };
 
         // A Shared buffer that holds `bytes`.
         let shared = |bytes: &[u8]| {
-            let made = device.new_buffer_of_length(on, bytes.len() as u64, 0);
-            let made = made.expect("never a raise").expect("a buffer");
+            let made = device.new_buffer_of_length(bytes.len() as u64, 0);
+            let made = made.expect("a buffer");
             // SAFETY: the Shared buffer's contents are mapped, `bytes` long, and no command uses
             // the buffer yet.
             unsafe {
@@ -4409,8 +4414,8 @@ mod tests {
         let colours = floats(&[0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0]);
 
         let texture = |desc: TextureDesc| {
-            let made = device.new_texture(on, &platform.texture_descriptor(&desc));
-            made.expect("never a raise").expect("a texture")
+            let made = device.new_texture(&platform.texture_descriptor(&desc));
+            made.expect("a texture")
         };
         let target = texture(TextureDesc {
             width: 4,
@@ -4432,22 +4437,22 @@ mod tests {
         let row = MtlRegion::new(MtlOrigin::new(0, 0, 0), MtlSize::new(4, 1, 1));
         let bytes = HostRange::of_slice(texels.as_flattened());
         let replaced = sampled.replace_region(row, 0, 0, bytes, 16, 0);
-        replaced.expect("never a raise");
+        replaced.go_on();
         // `sample_k` reads left of the texture, at `(i + 0.5) / 4 - 1`: repeated, texel `i`.
         let sampler = device.new_sampler_state(&SamplerDesc {
             s_address_mode: Some(2), // MTLSamplerAddressModeRepeat
             ..SamplerDesc::default()
         });
-        let sampler = sampler.expect("never a raise").expect("a sampler state");
+        let sampler = sampler.expect("a sampler state");
 
         let library = |bytes: &[u8]| {
-            let made = device.new_library(bytes).expect("never a raise");
+            let made = device.new_library(bytes);
             made.expect("a library").expect("a library")
         };
         let icbs = library(ICB_LIBRARY);
         let samples = library(SAMPLE_LIBRARY);
         let function = |library: &<RtPlatform as Platform>::Library, name: &str| {
-            let made = library.new_function(on, name).expect("never a raise");
+            let made = library.new_function(name);
             made.expect("a function")
         };
         let kernel = |function: &<RtPlatform as Platform>::Function| {
@@ -4459,14 +4464,14 @@ mod tests {
         let vertex = function(&icbs, "icb_vertex");
         let fragment = function(&icbs, "icb_fragment");
         let mut desc = FullRenderPipelineDesc::<RtPlatform>::new(&vertex, Some(&fragment));
-        desc.colors = vec![(
+        desc.fields.colors = vec![(
             0,
             ColorAttachmentDesc {
                 pixel_format: 70, // RGBA8Unorm
                 ..ColorAttachmentDesc::default()
             },
         )];
-        desc.support_indirect_command_buffers = true;
+        desc.fields.support_indirect_command_buffers = true;
         let draw = device.new_render_pipeline_state_full(&desc);
         let draw = draw.expect("a render state").expect("a render state");
 
@@ -4482,11 +4487,7 @@ mod tests {
         let record = move |m: RgfxCbComplete| sink.lock().push((m.cb_obj_id, m.status));
         dec.set_completion_sink(Arc::new(record));
         let queue = RgfxQueueCreate {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_QUEUE_CREATE,
-                size: size_of::<RgfxQueueCreate>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(RGFX_CMD_QUEUE_CREATE, size_of::<RgfxQueueCreate>(), 0),
             obj_id: QUEUE,
             ..RgfxQueueCreate::default()
         };
@@ -4510,7 +4511,7 @@ mod tests {
             (SAMPLER, ObjHandle::Sampler(sampler)),
         ];
         for (obj_id, handle) in handles {
-            assert_eq!(dec.insert(obj_id, handle).unwrap(), Ok(()));
+            dec.insert(obj_id, handle).unwrap();
         }
 
         // Decodes the `COMMAND_BUFFER` message of the queue's command buffer `cb_obj_id`, which
@@ -4518,11 +4519,11 @@ mod tests {
         let commit = |dec: &mut GraphicsDecoder<RtPlatform>, cb_obj_id: u64, ops: &[Vec<u8>]| {
             let ops = ops.concat();
             let m = RgfxCommandBuffer {
-                header: RgfxMsgHeader {
-                    r#type: RGFX_CMD_COMMAND_BUFFER,
-                    size: (RGFX_COMMAND_BUFFER_OPS_OFFSET as usize + ops.len()) as u32,
-                    seqno: cb_obj_id,
-                },
+                header: RgfxMsgHeader::of(
+                    RGFX_CMD_COMMAND_BUFFER,
+                    RGFX_COMMAND_BUFFER_OPS_OFFSET as usize + ops.len(),
+                    cb_obj_id,
+                ),
                 queue_obj_id: QUEUE,
                 cb_obj_id,
                 op_bytes: ops.len() as u64,
@@ -4587,7 +4588,7 @@ mod tests {
             ..RgfxRenderPassColorAttachment::default()
         };
         let begin = [pass.as_bytes(), colour.as_bytes()].concat();
-        let state = RgfxOpSetRenderPipelineState {
+        let state = RgfxOpSetPipelineState {
             pipeline_obj_id: DRAW,
         };
         let held = RgfxOpExecuteCommandsIndirect {
@@ -4596,21 +4597,21 @@ mod tests {
             indirect_buffer_offset: 0,
         };
         let textures = {
-            let head = RgfxComputeOpSetTextures {
+            let head = RgfxOpBindRange {
                 location: 0,
                 length: 1,
             };
-            let record = RgfxComputeTextureBinding {
+            let record = RgfxTextureBinding {
                 texture_obj_id: SAMPLED,
             };
             [head.as_bytes(), record.as_bytes()].concat()
         };
         let samplers = {
-            let head = RgfxComputeOpSetSamplerStates {
+            let head = RgfxOpBindRange {
                 location: 0,
                 length: 1,
             };
-            let record = RgfxComputeSamplerBinding {
+            let record = RgfxSamplerBinding {
                 sampler_obj_id: SAMPLER,
             };
             [head.as_bytes(), record.as_bytes()].concat()

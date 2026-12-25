@@ -1,104 +1,37 @@
 //! Fake: the `platform/blit.rs` traits over the fake models (architecture 13.2).
 //!
-//! Every blit command is ordered: each logs its selector and arguments (`fake::calllog`) and
-//! consults the script (`fake::script`); see `fake::impls` for the outcome channels. A copy or
-//! fill the Vulkan platform refuses for where it reaches (`outside`) is refused, recording
+//! Every blit command is ordered: each logs its selector and arguments (`testkit::calllog`) and
+//! consults the script (`testkit::script`); see `testkit::impls` for the outcome channels. A copy
+//! or fill the Vulkan platform refuses for where it reaches (`outside`) is refused, recording
 //! nothing, as the platform refuses it.
-
-use std::ops::Range;
 
 use super::super::calllog::Arg;
 use super::super::objects::{AnyHandle, Fk, Model, TexDesc, TextureLies, kind};
 use super::super::platform::FakePlatform;
+use super::encoders::scripted;
 use super::res_id;
 use super::resource::{level_extent, slice_count, texel_unit};
 use crate::core::platform::blit::*;
 use crate::core::platform::types::{MtlOrigin, MtlSize};
 use crate::core::platform::{Encoded, Handle as _, ObjId};
-use crate::core::raise::{OnFault, RaiseResult};
-use crate::core::testkit::script::{Policy, Step};
-
-/// The name the fake logs and scripts [`BlitEncoder::copy_from_guest_ram`] under, with the runs
-/// (each run's start and end, in order), the destination and its offset: no selector of Metal's
-/// names it. It copies where the device copies the guest's RAM
-/// ([`World::copy_guest_ram`](super::super::objects::World::copy_guest_ram)), unless a scripted
-/// value says otherwise.
-pub const GUEST_RAM_TO_BUFFER: &str = "copyFromGuestRam:toBuffer:destinationOffset: (no Metal)";
-
-/// The name the fake logs and scripts [`BlitEncoder::copy_from_guest_ram_at`] under, with the
-/// destination, each run's byte of it, in order, and the runs, as [`GUEST_RAM_TO_BUFFER`] logs
-/// them.
-pub const GUEST_RAM_RUNS_TO_BUFFER: &str = "copyFromGuestRamRuns:toBuffer: (no Metal)";
-
-/// The name the fake logs and scripts [`BlitEncoder::copy_to_guest_ram`] under, with the source,
-/// each run's byte of it, in order, and the runs, as [`GUEST_RAM_TO_BUFFER`] logs them.
-pub const BUFFER_TO_GUEST_RAM: &str = "copyFromBuffer:toGuestRamRuns: (no Metal)";
-
-/// The runs as the fake logs them: each run's start and end, in order.
-fn runs_arg(runs: &[Range<u64>]) -> Arg {
-    Arg::U64s(runs.iter().flat_map(|r| [r.start, r.end]).collect())
-}
 
 impl Fk<kind::BlitEncoder> {
     /// A blit command: logged, with the script's death or raise answered as [`Fk::act`] answers
     /// them; refused, recording nothing, where the script answers nil for it ([`Step::Nil`], the
-    /// platform's refusal of the command), else recorded. A copy between indirect command
-    /// buffers is the exception: refused unless the script answers a value ([`Step::Value`]), as
-    /// the Vulkan platform refuses every one.
-    fn blit_act(&self, policy: Policy, sel: &'static str, args: Vec<Arg>) -> RaiseResult<Encoded> {
+    /// platform's refusal of the command), as an [`Encoded`] the script answers with says, else
+    /// recorded.
+    ///
+    /// [`Step::Nil`]: crate::core::testkit::Step::Nil
+    fn blit_act(&self, sel: &'static str, args: Vec<Arg>) -> Encoded {
         let step = self.call(sel, args);
-        step.throws(policy, sel)?;
-        Ok(if step.is_nil() {
-            Encoded::REFUSED
-        } else {
-            Encoded::RECORDED
-        })
+        step.getter(sel);
+        scripted(&step)
     }
 }
 
 impl BlitEncoder<FakePlatform> for Fk<kind::BlitEncoder> {
-    fn copy_from_guest_ram(
-        &self,
-        on: OnFault,
-        runs: &[Range<u64>],
-        destination: &<FakePlatform as crate::core::platform::Platform>::Buffer,
-        destination_offset: u64,
-    ) -> RaiseResult<bool> {
-        let copies = self.world().copies_guest_ram();
-        let args = vec![
-            runs_arg(runs),
-            Arg::obj(destination),
-            Arg::U64(destination_offset),
-        ];
-        self.thr(Policy::On(on), GUEST_RAM_TO_BUFFER, args, || copies)
-    }
-
-    fn copy_from_guest_ram_at(
-        &self,
-        on: OnFault,
-        runs: &[(u64, Range<u64>)],
-        destination: &<FakePlatform as crate::core::platform::Platform>::Buffer,
-    ) -> RaiseResult<bool> {
-        let copies = self.world().copies_guest_ram();
-        let (at, runs): (Vec<u64>, Vec<Range<u64>>) = runs.iter().cloned().unzip();
-        let args = vec![Arg::obj(destination), Arg::U64s(at), runs_arg(&runs)];
-        self.thr(Policy::On(on), GUEST_RAM_RUNS_TO_BUFFER, args, || copies)
-    }
-
-    fn copy_to_guest_ram(
-        &self,
-        on: OnFault,
-        source: &<FakePlatform as crate::core::platform::Platform>::Buffer,
-        runs: &[(u64, Range<u64>)],
-    ) -> RaiseResult<bool> {
-        let copies = self.world().copies_guest_ram();
-        let (at, runs): (Vec<u64>, Vec<Range<u64>>) = runs.iter().cloned().unzip();
-        let args = vec![Arg::obj(source), Arg::U64s(at), runs_arg(&runs)];
-        self.thr(Policy::On(on), BUFFER_TO_GUEST_RAM, args, || copies)
-    }
-
     /// Each command is logged, then answered as the script says ([`Self::blit_act`]).
-    fn encode(&self, on: OnFault, cmd: BlitCmd<'_, FakePlatform>) -> RaiseResult<Encoded> {
+    fn encode(&self, cmd: BlitCmd<'_, FakePlatform>) -> Encoded {
         let sel = cmd.selector();
         // A copy or fill the Vulkan platform refuses for where it reaches is refused, once the
         // call is logged and its script answered.
@@ -108,7 +41,6 @@ impl BlitEncoder<FakePlatform> for Fk<kind::BlitEncoder> {
                 after_queue_stages,
                 before_stages,
             } => self.blit_act(
-                Policy::Caught,
                 sel,
                 vec![Arg::U64(after_queue_stages), Arg::U64(before_stages)],
             ),
@@ -122,36 +54,9 @@ impl BlitEncoder<FakePlatform> for Fk<kind::BlitEncoder> {
                 destination_slice,
                 destination_level,
                 destination_origin,
-            } => self.blit_act(
-                Policy::Caught,
-                sel,
-                vec![
-                    Arg::obj(source_buffer),
-                    Arg::U64(source_offset),
-                    Arg::U64(source_bytes_per_row),
-                    Arg::U64(source_bytes_per_image),
-                    Arg::val(&source_size),
-                    Arg::obj(destination_texture),
-                    Arg::U64(destination_slice),
-                    Arg::U64(destination_level),
-                    Arg::val(&destination_origin),
-                ],
-            ),
-            BlitCmd::CopyBufferToTextureOptions {
-                source_buffer,
-                source_offset,
-                source_bytes_per_row,
-                source_bytes_per_image,
-                source_size,
-                destination_texture,
-                destination_slice,
-                destination_level,
-                destination_origin,
                 options,
-            } => self.blit_act(
-                Policy::Caught,
-                sel,
-                vec![
+            } => {
+                let mut args = vec![
                     Arg::opt(source_buffer),
                     Arg::U64(source_offset),
                     Arg::U64(source_bytes_per_row),
@@ -161,9 +66,10 @@ impl BlitEncoder<FakePlatform> for Fk<kind::BlitEncoder> {
                     Arg::U64(destination_slice),
                     Arg::U64(destination_level),
                     Arg::val(&destination_origin),
-                    Arg::U64(options),
-                ],
-            ),
+                ];
+                args.extend(options.map(Arg::U64));
+                self.blit_act(sel, args)
+            }
             BlitCmd::CopyBufferToBuffer {
                 source_buffer,
                 source_offset,
@@ -171,7 +77,6 @@ impl BlitEncoder<FakePlatform> for Fk<kind::BlitEncoder> {
                 destination_offset,
                 size,
             } => self.blit_act(
-                Policy::Caught,
                 sel,
                 vec![
                     Arg::opt(source_buffer),
@@ -191,36 +96,9 @@ impl BlitEncoder<FakePlatform> for Fk<kind::BlitEncoder> {
                 destination_offset,
                 destination_bytes_per_row,
                 destination_bytes_per_image,
-            } => self.blit_act(
-                Policy::Caught,
-                sel,
-                vec![
-                    Arg::obj(source_texture),
-                    Arg::U64(source_slice),
-                    Arg::U64(source_level),
-                    Arg::val(&source_origin),
-                    Arg::val(&source_size),
-                    Arg::obj(destination_buffer),
-                    Arg::U64(destination_offset),
-                    Arg::U64(destination_bytes_per_row),
-                    Arg::U64(destination_bytes_per_image),
-                ],
-            ),
-            BlitCmd::CopyTextureToBufferOptions {
-                source_texture,
-                source_slice,
-                source_level,
-                source_origin,
-                source_size,
-                destination_buffer,
-                destination_offset,
-                destination_bytes_per_row,
-                destination_bytes_per_image,
                 options,
-            } => self.blit_act(
-                Policy::Caught,
-                sel,
-                vec![
+            } => {
+                let mut args = vec![
                     Arg::opt(source_texture),
                     Arg::U64(source_slice),
                     Arg::U64(source_level),
@@ -230,9 +108,10 @@ impl BlitEncoder<FakePlatform> for Fk<kind::BlitEncoder> {
                     Arg::U64(destination_offset),
                     Arg::U64(destination_bytes_per_row),
                     Arg::U64(destination_bytes_per_image),
-                    Arg::U64(options),
-                ],
-            ),
+                ];
+                args.extend(options.map(Arg::U64));
+                self.blit_act(sel, args)
+            }
             BlitCmd::CopyTextureRegion {
                 source_texture,
                 source_slice,
@@ -244,7 +123,6 @@ impl BlitEncoder<FakePlatform> for Fk<kind::BlitEncoder> {
                 destination_level,
                 destination_origin,
             } => self.blit_act(
-                Policy::Caught,
                 sel,
                 vec![
                     Arg::obj(source_texture),
@@ -256,33 +134,6 @@ impl BlitEncoder<FakePlatform> for Fk<kind::BlitEncoder> {
                     Arg::U64(destination_slice),
                     Arg::U64(destination_level),
                     Arg::val(&destination_origin),
-                ],
-            ),
-            BlitCmd::CopyTextureRegionOptions {
-                source_texture,
-                source_slice,
-                source_level,
-                source_origin,
-                source_size,
-                destination_texture,
-                destination_slice,
-                destination_level,
-                destination_origin,
-                options,
-            } => self.blit_act(
-                Policy::Caught,
-                sel,
-                vec![
-                    Arg::obj(source_texture),
-                    Arg::U64(source_slice),
-                    Arg::U64(source_level),
-                    Arg::val(&source_origin),
-                    Arg::val(&source_size),
-                    Arg::obj(destination_texture),
-                    Arg::U64(destination_slice),
-                    Arg::U64(destination_level),
-                    Arg::val(&destination_origin),
-                    Arg::U64(options),
                 ],
             ),
             BlitCmd::CopyTextureSlices {
@@ -295,7 +146,6 @@ impl BlitEncoder<FakePlatform> for Fk<kind::BlitEncoder> {
                 slice_count,
                 level_count,
             } => self.blit_act(
-                Policy::Caught,
                 sel,
                 vec![
                     Arg::obj(source_texture),
@@ -313,160 +163,57 @@ impl BlitEncoder<FakePlatform> for Fk<kind::BlitEncoder> {
                 source_range,
                 destination,
                 destination_index,
-            } => {
-                // Refused, as the Vulkan platform refuses it (it builds no copy between indirect
-                // command buffers, `rt-unbuilt-icb`), unless the script answers a value for it.
-                let step = self.call(
-                    sel,
-                    vec![
-                        Arg::obj(source),
-                        Arg::val(&source_range),
-                        Arg::obj(destination),
-                        Arg::U64(destination_index),
-                    ],
-                );
-                step.throws(Policy::Caught, sel)?;
-                Ok(if matches!(step, Step::Value(_)) {
-                    Encoded::RECORDED
-                } else {
-                    Encoded::REFUSED
-                })
-            }
+            } => self.blit_act(
+                sel,
+                vec![
+                    Arg::obj(source),
+                    Arg::val(&source_range),
+                    Arg::obj(destination),
+                    Arg::U64(destination_index),
+                ],
+            ),
             BlitCmd::EndEncoding => {
                 // Ended whatever it answers, so its command buffer may make another encoder.
-                let encoded = self.blit_act(Policy::On(on), sel, vec![]);
+                let encoded = self.blit_act(sel, vec![]);
                 super::encoders::with_encoder(self, |m| m.ended = true);
                 encoded
             }
-            BlitCmd::FillBufferPattern4 {
-                buffer,
-                range,
-                pattern,
-            } => self.blit_act(
-                Policy::Caught,
-                sel,
-                vec![Arg::obj(buffer), Arg::val(&range), Arg::U32(pattern)],
-            ),
             BlitCmd::FillBuffer {
                 buffer,
                 range,
                 value,
             } => self.blit_act(
-                Policy::Caught,
                 sel,
                 vec![Arg::obj(buffer), Arg::val(&range), Arg::U8(value)],
             ),
-            BlitCmd::FillTexture {
-                texture,
-                level,
-                slice,
-                region,
-                bytes,
-            } => self.blit_act(
-                Policy::Caught,
-                sel,
-                vec![
-                    Arg::obj(texture),
-                    Arg::U64(level),
-                    Arg::U64(slice),
-                    Arg::val(&region),
-                    Arg::Ptr(bytes.ptr().addr()),
-                    Arg::U64(bytes.len()),
-                ],
-            ),
-            BlitCmd::FillTextureColor {
-                texture,
-                level,
-                slice,
-                region,
-                color,
-                pixel_format,
-            } => self.blit_act(
-                Policy::Caught,
-                sel,
-                vec![
-                    Arg::obj(texture),
-                    Arg::U64(level),
-                    Arg::U64(slice),
-                    Arg::val(&region),
-                    Arg::val(&color),
-                    Arg::U64(pixel_format),
-                ],
-            ),
-            BlitCmd::GenerateMipmaps { texture } => {
-                self.blit_act(Policy::Caught, sel, vec![Arg::opt(texture)])
-            }
-            BlitCmd::InvalidateCompressedTexture { texture } => {
-                self.blit_act(Policy::Caught, sel, vec![Arg::obj(texture)])
-            }
-            BlitCmd::InvalidateCompressedTextureSlice {
-                texture,
-                slice,
-                level,
-            } => self.blit_act(
-                Policy::Caught,
-                sel,
-                vec![Arg::obj(texture), Arg::U64(slice), Arg::U64(level)],
-            ),
-            BlitCmd::OptimizeForCpu { texture } => {
-                self.blit_act(Policy::Caught, sel, vec![Arg::obj(texture)])
-            }
-            BlitCmd::OptimizeForCpuSlice {
-                texture,
-                slice,
-                level,
-            } => self.blit_act(
-                Policy::Caught,
-                sel,
-                vec![Arg::obj(texture), Arg::U64(slice), Arg::U64(level)],
-            ),
-            BlitCmd::OptimizeForGpu { texture } => {
-                self.blit_act(Policy::Caught, sel, vec![Arg::obj(texture)])
-            }
-            BlitCmd::OptimizeForGpuSlice {
-                texture,
-                slice,
-                level,
-            } => self.blit_act(
-                Policy::Caught,
-                sel,
-                vec![Arg::obj(texture), Arg::U64(slice), Arg::U64(level)],
-            ),
+            BlitCmd::GenerateMipmaps { texture } => self.blit_act(sel, vec![Arg::opt(texture)]),
             BlitCmd::OptimizeIndirectCommandBuffer {
                 indirect_command_buffer,
                 range,
             } => self.blit_act(
-                Policy::Caught,
                 sel,
                 vec![Arg::obj(indirect_command_buffer), Arg::val(&range)],
             ),
-            BlitCmd::ResetCommandsInBuffer { buffer, range } => self.blit_act(
-                Policy::Caught,
-                sel,
-                vec![Arg::obj(buffer), Arg::val(&range)],
-            ),
-            BlitCmd::SynchronizeResource { resource } => self.blit_act(
-                Policy::Caught,
-                sel,
-                vec![Arg::Obj(resource.as_ref().map(res_id))],
-            ),
+            BlitCmd::ResetCommandsInBuffer { buffer, range } => {
+                self.blit_act(sel, vec![Arg::obj(buffer), Arg::val(&range)])
+            }
+            BlitCmd::SynchronizeResource { resource } => {
+                self.blit_act(sel, vec![Arg::Obj(resource.as_ref().map(res_id))])
+            }
             BlitCmd::SynchronizeTexture {
                 texture,
                 slice,
                 level,
             } => self.blit_act(
-                Policy::Caught,
                 sel,
                 vec![Arg::obj(texture), Arg::U64(slice), Arg::U64(level)],
             ),
-            BlitCmd::UpdateFence { fence } => {
-                self.blit_act(Policy::Caught, "updateFence:", vec![Arg::obj(fence)])
-            }
+            BlitCmd::UpdateFence { fence } => self.blit_act("updateFence:", vec![Arg::obj(fence)]),
             BlitCmd::WaitForFence { fence } => {
-                self.blit_act(Policy::Caught, "waitForFence:", vec![Arg::obj(fence)])
+                self.blit_act("waitForFence:", vec![Arg::obj(fence)])
             }
-        }?;
-        Ok(if outside { Encoded::REFUSED } else { encoded })
+        };
+        if outside { Encoded::REFUSED } else { encoded }
     }
 }
 
@@ -498,31 +245,11 @@ fn outside(cmd: &BlitCmd<'_, FakePlatform>) -> bool {
                 && destination_offset < source_offset.saturating_add(size);
             past(source, source_offset) || past(destination, destination_offset) || meets
         }
-        BlitCmd::FillBuffer { buffer, range, .. }
-        | BlitCmd::FillBufferPattern4 { buffer, range, .. } => {
-            buffer.modelled_length().is_some_and(|len| {
-                range.length == 0
-                    || (range.location.checked_add(range.length)).is_none_or(|end| end > len)
-            })
-        }
+        BlitCmd::FillBuffer { buffer, range, .. } => buffer.modelled_length().is_some_and(|len| {
+            range.length == 0
+                || (range.location.checked_add(range.length)).is_none_or(|end| end > len)
+        }),
         BlitCmd::CopyBufferToTexture {
-            source_buffer,
-            source_offset,
-            source_bytes_per_row,
-            source_bytes_per_image,
-            source_size,
-            destination_texture,
-            destination_slice,
-            destination_level,
-            destination_origin,
-        } => bytes_copy(
-            (destination_texture, destination_slice, destination_level),
-            destination_origin,
-            source_size,
-            source_buffer,
-            Some((source_offset, source_bytes_per_row, source_bytes_per_image)),
-        ),
-        BlitCmd::CopyBufferToTextureOptions {
             source_buffer: Some(buffer),
             source_offset,
             source_bytes_per_row,
@@ -538,30 +265,13 @@ fn outside(cmd: &BlitCmd<'_, FakePlatform>) -> bool {
             destination_origin,
             source_size,
             buffer,
-            (options == 0).then_some((source_offset, source_bytes_per_row, source_bytes_per_image)),
-        ),
-        BlitCmd::CopyTextureToBuffer {
-            source_texture,
-            source_slice,
-            source_level,
-            source_origin,
-            source_size,
-            destination_buffer,
-            destination_offset,
-            destination_bytes_per_row,
-            destination_bytes_per_image,
-        } => bytes_copy(
-            (source_texture, source_slice, source_level),
-            source_origin,
-            source_size,
-            destination_buffer,
-            Some((
-                destination_offset,
-                destination_bytes_per_row,
-                destination_bytes_per_image,
+            matches!(options, None | Some(0)).then_some((
+                source_offset,
+                source_bytes_per_row,
+                source_bytes_per_image,
             )),
         ),
-        BlitCmd::CopyTextureToBufferOptions {
+        BlitCmd::CopyTextureToBuffer {
             source_texture: Some(texture),
             source_slice,
             source_level,
@@ -577,7 +287,7 @@ fn outside(cmd: &BlitCmd<'_, FakePlatform>) -> bool {
             source_origin,
             source_size,
             buffer,
-            (options == 0).then_some((
+            matches!(options, None | Some(0)).then_some((
                 destination_offset,
                 destination_bytes_per_row,
                 destination_bytes_per_image,
@@ -593,18 +303,6 @@ fn outside(cmd: &BlitCmd<'_, FakePlatform>) -> bool {
             destination_slice,
             destination_level,
             destination_origin,
-        }
-        | BlitCmd::CopyTextureRegionOptions {
-            source_texture,
-            source_slice,
-            source_level,
-            source_origin,
-            source_size,
-            destination_texture,
-            destination_slice,
-            destination_level,
-            destination_origin,
-            options: 0,
         } => {
             let size = [source_size.width, source_size.height, source_size.depth];
             let off = |t: &Fk<kind::Texture>, slice: u64, level: u64, origin: MtlOrigin| {

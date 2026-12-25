@@ -5,6 +5,12 @@
 #   .github/release.sh version
 #       HEAD's version: its committer date in UTC and the first 7 characters of its hash,
 #       2026-12-05.c5bc54c, as reims-ctl's build reads it (crates/reims-ctl/src/build_version.rs).
+#   .github/release.sh install
+#       scripts/install-ctl.sh --yes, as a user installs reims-vgpu, into the directories the
+#       environment names, with a stand-in for sudo first on the PATH that tells what it is asked:
+#       the install may have sudo install its packages, which it says first, and nothing else. On
+#       Windows then scripts/install.ps1's dry run, where symbolic links can be made and where
+#       they cannot (Developer Mode off).
 #   .github/release.sh package PLATFORM VERSION STAGE OUT
 #       The archive of what scripts/install-ctl.sh installed into STAGE (its XDG_DATA_HOME is
 #       STAGE/data, its CARGO_INSTALL_ROOT STAGE/cargo), written into OUT as
@@ -15,40 +21,47 @@
 #   .github/release.sh check ARCHIVE PLATFORM VERSION
 #       Unpacks ARCHIVE into an empty directory and checks it there, with no install and no
 #       checkout. First what it holds: on Linux, that each of its ELF files loads on this host,
-#       every library, version and symbol it names bound (ldd -r), and needs no glibc newer than
-#       GLIBC_FLOOR; on every platform, that the guest's files are the bytes its reims-ctl
-#       embeds. Then it runs it: each program's version, QEMU's, and a VM's QEMU command (on
-#       x86-64 hosts) or doctor's QEMU line (on arm64 hosts, whose VMs are made from an IPSW).
+#       every library, version and symbol it names bound (ldd -r), needs no glibc newer than
+#       GLIBC_FLOOR and no glib newer than GLIB_FLOOR, and names only libraries that every distribution has (LINUX_LIBRARIES); on
+#       every platform, that the guest's files are the bytes its reims-ctl embeds, and that the
+#       list of Rust crates names each its programs were compiled from. Then it runs it: each
+#       program's version, QEMU's, and a VM's QEMU command (on x86-64 hosts) or doctor's QEMU line
+#       (on arm64 hosts, whose VMs are made from an IPSW).
 #   .github/release.sh routes ARCHIVE PLATFORM VERSION STAGE
 #       This commit built as a user builds it, with no version given, so each build reads it from
 #       git: by scripts/install-ctl.sh --skip-qemu, keeping the QEMU STAGE holds, and then by that
-#       install's `reims-ctl update`. Their reims-ctl and reims-restore must print ARCHIVE's
-#       version lines, VERSION's.
-#   .github/release.sh notes weekly|nightly VERSION COMMIT DIR
-#       A release's notes, for the files in DIR: with Reims OS's ISO and package list, a word on
-#       them; without them, that Reims OS's jobs failed in the run that made the release.
-#   .github/release.sh last-weekly < LISTING
-#       The tag of the newest weekly release in LISTING, `gh release list --json
-#       tagName,isPrerelease,isDraft,publishedAt`; nothing where there is none.
+#       install's `reims-ctl update`, in folders whose name has a space, an apostrophe and a letter
+#       outside ASCII, as a user's name can bring them. Their reims-ctl must print ARCHIVE's
+#       version line, VERSION's, and neither may run sudo.
+#   .github/release.sh repository REPO DIR
+#       Copies into DIR what a release carries of Reims OS's packages, from REPO,
+#       os/build-pkgs.sh's repository, checked against its SHA256SUMS: the three packages, and the
+#       database that names them, reimsos.db with reimsos.files, by which installed systems update
+#       (os/pkg/reimsos-settings/reimsos-channel). Stops where one has a name GitHub would change:
+#       pacman asks for the name the database gives.
 #   .github/release.sh weekly-due NOW < LISTING
-#       Whether a weekly release is due at NOW (seconds since the epoch), true or false: on a
-#       Monday in UTC, and on any day once the newest weekly in LISTING was published more than 7
-#       days before, so a week whose Monday run failed still gets one. Whether master's head has
-#       it already is the workflow's check, by its tag.
-#   .github/release.sh prune-select NOW KEEP < LISTING
-#       The nightly releases in LISTING to delete at NOW (seconds since the epoch), a tag a line:
-#       those published more than 7 days before NOW, but KEEP, the nightly of master's head.
+#       Whether a weekly release is due at NOW (seconds since the epoch), true or false: on a Monday
+#       in UTC, and on any day once the newest weekly in LISTING, `gh release list --json
+#       tagName,isPrerelease,isDraft,publishedAt`, was published more than 7 days before, so a week
+#       whose Monday run failed still gets one. Whether master's head has it already is the
+#       workflow's check, by its tag.
+#   .github/release.sh nightly-out NOW < LISTING
+#       Whether LISTING has a nightly published on NOW's day in UTC (seconds since the epoch), true
+#       or false: whether the day's second scheduled run has nothing to make up for.
 #   .github/release.sh prune-selftest
-#       prune-select, last-weekly and weekly-due on listings of weeklies and nightlies of every
-#       kind, against their answers.
+#       The nightlies prune deletes, the last weekly, weekly-due and nightly-out on listings of
+#       weeklies and nightlies of every kind, against their answers, and what publish says of
+#       GitHub's refusal on a repository whose workflow files moved and on one where they did not.
 #   .github/release.sh publish nightly|weekly VERSION COMMIT DIR [--dry-run]
-#       Publishes the release of COMMIT with the files in DIR (the four archives, Reims OS's ISO
-#       and package list where its jobs passed, and SHA256SUMS over them): the nightly, tagged
-#       nightly-VERSION and marked as a pre-release, or the weekly, tagged VERSION, marked as the
-#       latest release, with GitHub's notes since the last weekly after its own. With --dry-run,
-#       prints the command instead.
+#       Publishes the release of COMMIT with the files in DIR (the four archives, Reims OS's ISO,
+#       package list and packages where its jobs passed, and SHA256SUMS over them): the nightly,
+#       tagged nightly-VERSION and marked as a pre-release, or the weekly, tagged VERSION, marked as
+#       the latest release, with GitHub's notes since the last weekly after its own. Its own have a
+#       word on Reims OS's files or, without them, that its jobs failed. Where GitHub refuses it
+#       because master's workflow files changed since the run began, says so. With --dry-run, prints
+#       the command instead.
 #   .github/release.sh prune VERSION [--dry-run]
-#       Deletes, with their tags, the nightly releases prune-select picks at this moment, keeping
+#       Deletes, with their tags, the nightly releases published more than 7 days before, keeping
 #       nightly-VERSION, the nightly of master's head. With --dry-run, prints them instead.
 #   .github/release.sh rehearse VERSION COMMIT DIR
 #       A publish done for real and read back, only in the workflow's run on a push to
@@ -65,17 +78,33 @@
 # master (GITHUB_EVENT_NAME and GITHUB_REF, which GitHub sets), whose steps alone run them without
 # --dry-run; anywhere else they stop before any change. rehearse and rehearsal-cleanup change them
 # only in its run on a push to steelbrain/release-rehearsal, and stop anywhere else. A rehearsal's
-# tag, rehearsal-VERSION, is neither a weekly's nor a nightly's, so prune and last-weekly never
-# take it.
+# tag, rehearsal-VERSION, is neither a weekly's nor a nightly's, so prune and the weekly's notes
+# never take it.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # A weekly's tag is the version; a nightly's is the version after `nightly-`.
 VERSION_RE='[0-9]{4}-[0-9]{2}-[0-9]{2}\.[0-9a-f]{7}'
-# The newest glibc a Linux archive may need: Debian 13's, the system release.yml builds the Linux
-# archives on, so that they run there and on the distributions with a newer glibc. release.yml
-# names Debian 13's image by its digest, which moves with this and only with it.
-GLIBC_FLOOR=2.41
+# The newest glibc a Linux archive may need: Ubuntu 24.04's, the oldest system the archives are
+# known to run on. release.yml builds them on Debian 13, whose glibc is 2.41, and names its image by
+# its digest: the programs take no symbol of glibc newer than this.
+GLIBC_FLOOR=2.39
+# The newest glib whose functions a Linux archive may call: Ubuntu 24.04's. glib gives its symbols no
+# versions, so a program that calls a newer one loads nowhere older, and only its start says so.
+GLIB_FLOOR=2.80
+# The libraries a Linux archive's programs may name, which a user's distribution gives them: Debian
+# 13, Arch Linux and Fedora 44 each have every one, under this name (their package lists of
+# 2026-12-23), and so do openSUSE (Tumbleweed and Leap 16.0) and Ubuntu 24.04 (2026-12-24). A name
+# goes in only once a program built on Debian 13 is seen to load it on all of them. The archive's
+# QEMU named libbz2.so.1.0, which Fedora calls libbz2.so.1, and libncursesw.so.6, whose symbols have
+# other versions on openSUSE, and did not start there.
+LINUX_LIBRARIES=(ld-linux-x86-64.so.2 ld-linux-aarch64.so.1 libX11.so.6 libasound.so.2 libc.so.6
+  libcairo.so.2 libepoxy.so.0 libfdt.so.1 libgbm.so.1 libgcc_s.so.1 libgdk-3.so.0
+  libgdk_pixbuf-2.0.so.0 libgio-2.0.so.0 libglib-2.0.so.0 libgmodule-2.0.so.0 libgnutls.so.30
+  libgobject-2.0.so.0 libgtk-3.so.0 libm.so.6 libpipewire-0.3.so.0
+  libpixman-1.so.0 libpng16.so.16 libpulse.so.0 libseccomp.so.2 libslirp.so.0
+  libspice-server.so.1 libudev.so.1 libusb-1.0.so.0 libxkbcommon.so.0 libz.so.1
+  libzstd.so.1)
 # What an archive carries of the guest's side, at its path in the checkout: the kext sets
 # reims-ctl adds to an x86-64 VM's OpenCore image and to an arm64 VM's Ambrosia bundle, and the
 # device's option ROM, each with the record of what it was built from. reims-ctl embeds each
@@ -176,6 +205,121 @@ msys2_licences() {
   echo "    Licence texts, the package's own: ${names[*]}."
 }
 
+# rust_licences PLATFORM ROOT UTIL: writes into ROOT/third-party/rust the notices of the Rust code
+# in ROOT's programs: crates.txt, each crate of a registry or a git repository that this checkout's
+# workspaces, and reims-util's in UTIL where that is given, are built with on PLATFORM, by the
+# versions their Cargo.lock name, with the texts it ships, SDL3's and other C code's inside it among
+# them; and the standard library's own, as Rust's toolchain has them. A crate that ships no text gets
+# the toolchain's of a licence it can be had under, with the authors it names, and one under none
+# that the toolchain has a text of stops the packing. A crate a build alone runs, a build script's or a
+# macro's, is listed too: a build script's can hold C that is linked.
+rust_licences() {
+  local platform=$1 dir=$2/third-party/rust util=$3 target dirs m notices files=()
+  case $platform in
+    linux-x86_64) target=x86_64-unknown-linux-gnu ;;
+    linux-arm64) target=aarch64-unknown-linux-gnu ;;
+    macos-arm64) target=aarch64-apple-darwin ;;
+    windows-x86_64) target=x86_64-pc-windows-gnullvm ;;
+    *) die "no Rust target for $platform" ;;
+  esac
+  mkdir -p "$dir"
+  dirs=$(mktemp -d "$(unix "${RUNNER_TEMP:-/tmp}")/crates.XXXXXX")
+  # The toolchain install-ctl.sh built with (its RUSTUP_TOOLCHAIN on Windows), run from here.
+  notices=$(
+    cd "$ROOT"
+    PATH="$(unix "${CARGO_HOME:-${USERPROFILE:-$HOME}/.cargo}")/bin:$PATH"
+    if [[ $platform == windows-* ]]; then
+      RUSTUP_TOOLCHAIN=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml)-$target
+      export RUSTUP_TOOLCHAIN
+    fi
+    for m in . crates/reims-ctl crates/reims-ctl-gui ${util:+"$util"}; do
+      # cargo writes the git sources the committed Cargo.lock leaves out into it, as a build does:
+      # it is put back.
+      cp "$m/Cargo.lock" "$dirs/lock"
+      cargo metadata --format-version 1 --filter-platform "$target" \
+        --manifest-path "$(native "$m/Cargo.toml")" >"$dirs/$(basename "$(cd "$m" && pwd)").json" ||
+        { cp "$dirs/lock" "$m/Cargo.lock"; exit 1; }
+      # Its metadata names the GPU renderers iced can have as well, which it is built without: a
+      # crate that is off, and that a feature names as `crate?/feature`, is in it. cargo tree has
+      # the crates of the build.
+      if [[ $m == crates/reims-ctl-gui ]]; then
+        cargo tree --edges normal,build --prefix none --no-dedupe --format '{p}' --target "$target" \
+          --manifest-path "$(native "$m/Cargo.toml")" >"$dirs/reims-ctl-gui.built" ||
+          { cp "$dirs/lock" "$m/Cargo.lock"; exit 1; }
+      fi
+      cp "$dirs/lock" "$m/Cargo.lock"
+    done
+    echo "$(unix "$(rustc --print sysroot)")/share/doc/rust"
+  ) || die "cargo or rustc could not say what the programs are built with"
+  cp "$notices/COPYRIGHT-library.html" "$dir/"
+  for m in "$dirs"/*.json; do files+=("$(native "$m")"); done
+  python3 -I - "$(native "$dir/crates.txt")" "$(native "$notices/licenses")" "$(native "$ROOT/.github/third-party/clipboard-win")" "${files[@]}" <<'EOF' || die "a crate has no licence text"
+import json, os, re, sys
+NAMED = re.compile(r"licen[cs]e|^(copying|copyright|notice|unlicense)", re.I)
+CODE = re.compile(r"\.(rs|c|cc|cpp|h|hpp|m|py|sh|js|json|toml|ya?ml|html?|cmake)$", re.I)
+# The licences whose text stands for a crate that ships none, in Rust's own copies, and one that
+# Rust has no copy of, in ours.
+COMMON = ("MIT", "Apache-2.0", "BSD-2-Clause", "ISC", "BSL-1.0")
+crates, texts, bad = {}, {}, []
+for path in sys.argv[4:]:
+    with open(path, encoding="utf-8") as f:
+        d = json.load(f)
+    package = {p["id"]: p for p in d["packages"]}
+    node = {n["id"]: n for n in d["resolve"]["nodes"]}
+    built = None
+    if os.path.exists(path[: -len("json")] + "built"):
+        with open(path[: -len("json")] + "built", encoding="utf-8") as f:
+            built = {tuple(l.split()[:2]) for l in f if l.strip()}
+    todo, seen = [i for i in d["workspace_members"] if package[i]["name"] != "xtask"], set()
+    while todo:
+        i = todo.pop()
+        if i in seen or built is not None and (package[i]["name"], "v" + package[i]["version"]) not in built:
+            continue
+        seen.add(i)
+        todo += [e["pkg"] for e in node[i]["deps"] if any(k["kind"] != "dev" for k in e["dep_kinds"])]
+        if package[i]["source"]:
+            crates[package[i]["name"], package[i]["version"], package[i]["source"]] = package[i]
+lines = []
+for (name, version, source), p in sorted(crates.items()):
+    base, found = os.path.dirname(p["manifest_path"]), []
+    for at, dirs, files in os.walk(base):
+        dirs[:] = sorted(d for d in dirs if d not in (".git", "target"))
+        found += [os.path.join(at, f) for f in sorted(files) if NAMED.search(f) and not CODE.search(f)]
+    if p["license_file"]:
+        own = os.path.join(base, p["license_file"])
+        found += [own] if own not in found else []
+    numbers = []
+    for f in found:
+        with open(f, encoding="utf-8", errors="replace") as t:
+            text = "\n".join(l.rstrip() for l in t.read().splitlines()).strip("\n") + "\n"
+        numbers.append(texts.setdefault(text, len(texts) + 1))
+    if not found:
+        choice = next((c for c in re.split(r" OR | ?/ ?", p["license"] or "") if c in COMMON), None)
+        if not choice:
+            bad.append(f"{name} {version} ({p['license']}) ships no licence text")
+            continue
+        who = ", ".join(re.sub(r" *<[^>]*>", "", a) for a in p["authors"]) or f"the authors of {name}"
+        folder = sys.argv[3] if choice == "BSL-1.0" else sys.argv[2]
+        with open(os.path.join(folder, choice + ".txt"), encoding="utf-8") as t:
+            text = f"Copyright holders, by the crates that ship no text of their own: {who}\n\n{t.read()}"
+        numbers.append(texts.setdefault(text, len(texts) + 1))
+    lines.append(f"{name} {version}\n    {p['license'] or 'the licence of its text'}; "
+                 f"{p['repository'] or source}\n    texts: {', '.join(map(str, sorted(set(numbers))))}\n")
+for b in bad:
+    print(f"package: {b}", file=sys.stderr)
+if bad or not lines:
+    sys.exit(1)
+with open(sys.argv[1], "w", encoding="utf-8", newline="\n") as f:
+    f.write("The Rust crates that reims-vgpu's programs are built with, each with its licence, where it comes\n"
+            "from, and the texts below that it ships. Where it ships none, the text is that of a licence it can\n"
+            "be had under, with the authors it names.\n\n")
+    f.write("".join(lines))
+    for text, n in texts.items():
+        f.write(f"\n======== text {n} ========\n\n{text}")
+print(f"package: {len(lines)} crates, {len(texts)} licence texts", file=sys.stderr)
+EOF
+}
+
 # What the archive holds that is not ours, and what its programs need from the system, written
 # into THIRD-PARTY.txt by `package`.
 third_party() { # PLATFORM ARCHIVE-ROOT
@@ -193,6 +337,18 @@ third_party() { # PLATFORM ARCHIVE-ROOT
     echo "- reims-util, bin/: https://github.com/steelbrain/reims-util at $util_rev, the commit"
     echo "  reims-ctl pins. Its licence: third-party/reims-util/."
   fi
+  if [[ -d $root/third-party/bzip2 ]]; then
+    echo "- bzip2's libbz2 $(dpkg-query -W -f '${Version}' libbz2-dev), Debian's, linked into QEMU's programs."
+    echo "  Its licence: third-party/bzip2/."
+  fi
+  echo "- Rust crates, linked into the programs in bin/ and qemu/bin/: each with its version, licence"
+  echo "  and licence texts in third-party/rust/crates.txt. On Linux and Windows SDL3 is among them,"
+  echo "  in sdl3-src."
+  echo "- Rust's standard library, in the same programs: third-party/rust/COPYRIGHT-library.html."
+  echo "- IBM Plex Sans and IBM Plex Mono, fonts in bin/reims-ctl-gui, from"
+  echo "  https://github.com/IBM/plex. Their licence: third-party/ibm-plex/."
+  echo "- Graft $(sed -n 's/^version = "\(.*\)"$/\1/p' "$ROOT/guest/graft/source.toml"), guest/prebuilt/Graft.kext and guest/prebuilt-arm64e/Graft-arm64e.kext:"
+  echo "  a kext of a project of its own. Its licence: third-party/graft/."
   case $platform in
     windows-*)
       echo "- MSYS2's CLANG64 packages whose DLLs QEMU, qemu-img and reims-vgpu-compile load, copied"
@@ -228,11 +384,18 @@ third_party() { # PLATFORM ARCHIVE-ROOT
         path=$(awk -v l="$lib" '$1 == l { print $NF; exit }' <<<"$cache")
         echo "  - $lib [$(deb_of "$path")]"
       done <<<"$needed"
-      # The floor, not the newest glibc symbol the programs name: they were linked against Debian
-      # 13's releases of the libraries above, which a system older than Debian 13 may not have,
-      # whatever glibc it has. check fails where a program needs a glibc newer than the floor.
-      echo "- glibc $GLIBC_FLOOR or later, Debian 13's: the programs were built there, against"
-      echo "  its glibc and its releases of the libraries above."
+      desktop_lacks
+      echo "- To find the package of a library NAME above: on Fedora, \`sudo dnf install 'NAME()(64bit)'\`"
+      echo "  installs it, and on openSUSE \`sudo zypper install 'NAME()(64bit)'\`; on Arch Linux,"
+      echo "  \`pacman -F NAME\` names it, after \`sudo pacman -Fy\`."
+      # The floor, not the newest glibc symbol the programs name: a system older than that has
+      # libraries above, glib among them, that lack what the programs take of Debian 13's. check
+      # fails where a program needs a glibc newer than the floor.
+      echo "- glibc $GLIBC_FLOOR or later, Ubuntu 24.04's. The programs were built on Debian 13, against"
+      echo "  its releases of the libraries above."
+      echo "- For reims-ctl-gui, which opens them as it runs: on Wayland libwayland-client.so.0 and"
+      echo "  libxkbcommon.so.0; on X11 libX11.so.6, libX11-xcb.so.1, libxcb.so.1, libXcursor.so.1,"
+      echo "  libXi.so.6, libxkbcommon.so.0 and libxkbcommon-x11.so.0. A desktop has its own of these."
       echo "- A Vulkan loader and driver, and for the guest's video VA-API's libva or NVIDIA's"
       echo "  driver: the library opens them as it runs."
       ;;
@@ -269,7 +432,7 @@ third_party() { # PLATFORM ARCHIVE-ROOT
 }
 
 package() { # PLATFORM VERSION STAGE OUT
-  local platform=$1 version=$2 stage out exe='' builds name root b f util_rev util_src
+  local platform=$1 version=$2 stage out exe='' builds name root b f util_rev util_src=''
   stage=$(unix "$3") out=$(unix "$4")
   [[ $platform == windows-* ]] && exe=.exe
   builds=()
@@ -278,15 +441,17 @@ package() { # PLATFORM VERSION STAGE OUT
   name=reims-vgpu-$version-$platform
   root=$out/$name
   [[ ! -e $root ]] || die "$root exists"
-  mkdir -p "$root/bin" "$root/third-party/qemu"
+  mkdir -p "$root/bin" "$root/third-party/qemu" "$root/third-party/graft"
   cp -R "${builds[0]}" "$root/qemu"
   # What QEMU's install holds for a build to link against, which nothing in the archive runs:
   # headers, static libraries and pkg-config files (libfdt's, from QEMU's dtc subproject).
   [[ ! -d $root/qemu/include ]] || find "$root/qemu/include" -delete
   [[ ! -d $root/qemu/lib/pkgconfig ]] || find "$root/qemu/lib/pkgconfig" -delete
   find "$root/qemu" -name '*.a' -type f -delete
+  # Nothing of ours runs qemu-nbd, which on Debian names libselinux, a library Arch Linux lacks.
+  rm -f "$root/qemu/bin/qemu-nbd$exe"
   [[ ! -d $root/qemu/lib ]] || rmdir "$root/qemu/lib" 2>/dev/null || true
-  for b in reims-ctl reims-restore reims-util; do
+  for b in reims-ctl reims-ctl-gui reims-util; do
     f=$stage/cargo/bin/$b$exe
     if [[ -f $f ]]; then
       cp "$f" "$root/bin/"
@@ -297,6 +462,14 @@ package() { # PLATFORM VERSION STAGE OUT
   cp "$ROOT/LICENSE" "$root/"
   cp -R "$ROOT/LICENSES" "$root/"
   cp "$ROOT/vendor/qemu/COPYING" "$ROOT/vendor/qemu/LICENSE" "$root/third-party/qemu/"
+  # The static libbz2 of user_install.
+  if [[ $platform == linux-* && -f /usr/share/doc/libbz2-dev/copyright ]]; then
+    mkdir -p "$root/third-party/bzip2"
+    cp /usr/share/doc/libbz2-dev/copyright "$root/third-party/bzip2/"
+  fi
+  cp -R "$ROOT/guest/graft/LICENSE" "$ROOT/guest/graft/LICENSES" "$root/third-party/graft/"
+  mkdir -p "$root/third-party/ibm-plex"
+  cp "$ROOT/crates/reims-ctl-gui/fonts/LICENSE.txt" "$root/third-party/ibm-plex/"
   for f in "${GUEST_FILES[@]}"; do
     [[ -e $ROOT/$f ]] || die "the checkout has no $f"
     mkdir -p "$(dirname "$root/$f")"
@@ -312,9 +485,13 @@ package() { # PLATFORM VERSION STAGE OUT
     cp "$util_src/LICENSE" "$root/third-party/reims-util/"
     [[ ! -d $util_src/LICENSES ]] || cp -R "$util_src/LICENSES" "$root/third-party/reims-util/"
   fi
+  rust_licences "$platform" "$root" "$util_src"
   {
     echo "reims-vgpu $version"
     echo "commit $(git -C "$ROOT" rev-parse HEAD)"
+    # By which reims-ctl's update tells two commits of one day apart (release/archive.rs).
+    echo "committed $(TZ=UTC0 git -C "$ROOT" show -s --no-show-signature \
+      --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd HEAD)"
     echo "vendor/qemu $(git -C "$ROOT" rev-parse HEAD:vendor/qemu) $(git -C "$ROOT" config -f .gitmodules submodule.vendor/qemu.url)"
     echo "platform $platform"
   } >"$root/VERSION"
@@ -398,6 +575,54 @@ glibc_need() {
   return "$bad"
 }
 
+# glib_need ROOT: whether each ELF file below ROOT calls only functions glib GLIB_FLOOR has, by
+# what the headers of this system's glib, the one the programs were built with, say of each
+# function's first release. Names each that calls a newer one, and the functions.
+glib_need() {
+  local headers
+  headers=$(pkg-config --variable=includedir glib-2.0)/glib-2.0
+  [[ -f $headers/glib.h ]] || { echo "check: no glib headers here, which say how old a glib the programs run with" >&2; return 1; }
+  elf_files "$1" | python3 -c '
+import os, re, subprocess, sys
+root, headers, floor = sys.argv[1], sys.argv[2], tuple(map(int, sys.argv[3].split(".")))
+since = {}
+declared = re.compile(r"\bG[A-Z]*_AVAILABLE_IN_(\d+)_(\d+)\s([^;{(]*)\(")
+for folder, _, names in os.walk(headers):
+    for name in names:
+        with open(os.path.join(folder, name), encoding="utf-8", errors="replace") as f:
+            for major, minor, before in declared.findall(f.read()):
+                since[re.findall(r"\w+", before)[-1]] = (int(major), int(minor))
+if not since:
+    sys.exit("check: glib'"'"'s headers name no release of a function")
+bad = False
+for f in filter(None, sys.stdin.read().split("\0")):
+    table = subprocess.run(["objdump", "-T", f], capture_output=True, text=True).stdout
+    calls = {l.split()[-1] for l in table.splitlines() if "*UND*" in l}
+    newer = sorted(c for c in calls if since.get(c, floor) > floor)
+    if newer:
+        bad = True
+        print("check: %s calls functions newer than glib %s: %s" % (os.path.relpath(f, root), sys.argv[3], " ".join(newer)), file=sys.stderr)
+if bad:
+    sys.exit(1)
+print("check: no ELF file calls a function newer than glib %s" % sys.argv[3])
+' "$1" "$headers" "$GLIB_FLOOR"
+}
+
+# known_libraries ROOT: whether each library that an ELF file below ROOT names is one of
+# LINUX_LIBRARIES. Names each file and library that is not.
+known_libraries() {
+  local root=$1 f lib bad=0
+  while IFS= read -r -d '' f; do
+    while read -r lib; do
+      [[ -z $lib || " ${LINUX_LIBRARIES[*]} " == *" $lib "* ]] && continue
+      echo "check: ${f#"$root"/} needs $lib, which release.sh does not know every distribution to have (LINUX_LIBRARIES)" >&2
+      bad=1
+    done < <(objdump -p "$f" 2>/dev/null | awk '$1 == "NEEDED" { print $2 }')
+  done < <(elf_files "$root")
+  ((bad == 1)) || echo "check: every library the programs name is one of the ${#LINUX_LIBRARIES[@]} known to be in Debian, Arch Linux, Fedora and openSUSE"
+  return "$bad"
+}
+
 # embedded ROOT EXE: whether the guest's files below ROOT (GUEST_FILES) are the ones its
 # reims-ctl, ROOT/bin/EXE, embeds: each file's bytes are in reims-ctl's, but the records
 # (.toml), which reims-ctl's build reads and does not embed; each kext of a set.toml has its
@@ -439,6 +664,31 @@ sys.exit(1 if bad else 0)
 EOF
 }
 
+# crates_named ROOT: whether ROOT's third-party/rust/crates.txt names each crate of a registry that
+# the programs below ROOT were compiled from: rustc puts a crate's folder in cargo's registry,
+# NAME-VERSION, into a program, in the places its panics name.
+crates_named() {
+  python3 -I - "$(native "$1")" <<'EOF'
+import os, re, sys
+root, seen, read = sys.argv[1], {}, 0
+with open(os.path.join(root, "third-party", "rust", "crates.txt"), encoding="utf-8") as f:
+    listed = {"-".join(l.split()) for l in f.read().split("\n======== text ")[0].splitlines() if re.match(r"\S+ \d\S*$", l)}
+for d in ("bin", os.path.join("qemu", "bin")):
+    for name in sorted(os.listdir(os.path.join(root, d))):
+        with open(os.path.join(root, d, name), "rb") as f:
+            for c in re.findall(rb"registry[/\\]+src[/\\]+[^/\\]+[/\\]+([A-Za-z0-9_.+-]+)[/\\]", f.read()):
+                seen.setdefault(c.decode(), name)
+missing = sorted(set(seen) - listed)
+for c in missing:
+    print(f"check: {seen[c]} holds the crate {c}, which third-party/rust/crates.txt does not name", file=sys.stderr)
+if not seen:
+    print("check: no program names a crate it was compiled from", file=sys.stderr)
+if missing or not seen:
+    sys.exit(1)
+print(f"check: third-party/rust/crates.txt names {len(listed)} crates, the {len(seen)} its programs name among them")
+EOF
+}
+
 check() { # ARCHIVE PLATFORM VERSION
   local platform=$2 version=$3 dir root exe='' out q bad=0
   [[ $platform == windows-* ]] && exe=.exe
@@ -448,8 +698,11 @@ check() { # ARCHIVE PLATFORM VERSION
   if [[ $platform == linux-* ]]; then
     loads "$root" || bad=1
     glibc_need "$root" || bad=1
+    glib_need "$root" || bad=1
+    known_libraries "$root" || bad=1
   fi
   embedded "$root" "reims-ctl$exe" || bad=1
+  crates_named "$root" || bad=1
   ((bad == 0)) || die "the archive is not one a release takes: its misses are above"
   # No install and no checkout: reims-ctl's directories empty, and no QEMU named.
   mkdir -p "$dir/home/data" "$dir/home/config" "$dir/home/cache"
@@ -462,9 +715,9 @@ check() { # ARCHIVE PLATFORM VERSION
   out=$("$root/bin/reims-ctl$exe" --version)
   echo "$out"
   [[ $out == "reims-ctl $version ("* ]] || die "reims-ctl --version says $out, not $version"
-  out=$("$root/bin/reims-restore$exe" --version)
+  out=$("$root/bin/reims-ctl-gui$exe" --version)
   echo "$out"
-  [[ $out == "reims-restore $version" ]] || die "reims-restore --version says $out, not $version"
+  [[ $out == "reims-ctl-gui $version" ]] || die "reims-ctl-gui --version says $out, not $version"
   if [[ -f $root/bin/reims-util$exe ]]; then "$root/bin/reims-util$exe" --version; fi
   for q in "$root"/qemu/bin/qemu-system-*; do
     # On Windows with no PATH, as reims-ctl starts QEMU outside MSYS2: its DLLs are its own.
@@ -498,57 +751,136 @@ check() { # ARCHIVE PLATFORM VERSION
   echo "check: $root is usable as unpacked"
 }
 
-# versions DIR EXE: the --version lines of DIR's reims-ctl and reims-restore.
-versions() {
-  "$1/reims-ctl$2" --version
-  "$1/reims-restore$2" --version
+# sudo_told LOG COMMAND...: runs COMMAND with a sudo first on the PATH that adds a line to LOG for
+# each call, its arguments, and then runs the host's sudo.
+sudo_told() {
+  local log=$1 dir real
+  shift
+  dir=$(mktemp -d "$(unix "${RUNNER_TEMP:-/tmp}")/sudo.XXXXXX")
+  real=$(command -v sudo || true)
+  : >"$log"
+  {
+    printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >>%q\n' "$log"
+    if [[ -n $real ]]; then printf 'exec %q "$@"\n' "$real"; else printf 'exit 127\n'; fi
+  } >"$dir/sudo"
+  chmod +x "$dir/sudo"
+  PATH="$dir:$PATH" "$@"
+}
+
+# sudo_only LOG REGEX: stops where a line of LOG (sudo_told's) is not one REGEX takes whole.
+sudo_only() {
+  local other
+  other=$(grep -vxE "$2" "$1" || true)
+  [[ -z $other ]] || die "the install ran sudo for more than it may, which a user is not told of: ${other//$'\n'/; }"
+}
+
+user_install() {
+  local log out missing want
+  # QEMU reads DMGs compressed with bzip2 by libbz2, which not every distribution has under one
+  # name (LINUX_LIBRARIES): with the link of the shared one gone, QEMU's build links Debian's static
+  # libbz2.a into its programs.
+  if [[ $(uname -s) == Linux ]]; then
+    sudo apt-get install -y libbz2-dev
+    sudo rm "$(dpkg -L libbz2-dev | grep '/libbz2\.so$')"
+  fi
+  log=$(mktemp "$(unix "${RUNNER_TEMP:-/tmp}")/sudo-log.XXXXXX")
+  sudo_told "$log" bash "$ROOT/scripts/install-ctl.sh" --yes
+  # apt's lists and packages, in the one sudo that offer_missing runs.
+  sudo_only "$log" 'sh -c apt-get update && apt-get install -y "\$@" sh .+'
+  echo "install: sudo ran $(wc -l <"$log" | tr -d ' ') times, for the packages alone"
+  [[ $(uname -s) == MINGW* || $(uname -s) == MSYS* ]] || return 0
+  # The runner's account may make symbolic links, so the second run is told that it may not.
+  for missing in '' devmode; do
+    out=$(REIMS_INSTALL_PRETEND_MISSING=$missing powershell.exe -NoProfile -ExecutionPolicy Bypass \
+      -File "$(native "$ROOT/scripts/install.ps1")" -Yes -DryRun | tr -d '\r')
+    echo "$out"
+    want='Symbolic links can be created'
+    [[ -z $missing ]] || want='would turn on Developer Mode'
+    grep -qF "$want" <<<"$out" || die "install.ps1's dry run does not say: $want"
+  done
 }
 
 routes() { # ARCHIVE PLATFORM VERSION STAGE
-  local platform=$2 version=$3 stage dir exe='' root archive install update label lines line v
+  local platform=$2 version=$3 stage dir folder exe='' root archive install update label line v log
   stage=$(unix "$4")
-  [[ $platform == windows-* ]] && exe=.exe
-  dir=$(mktemp -d "$(unix "${RUNNER_TEMP:-/tmp}")/routes.XXXXXX")
+  # A user's folder can hold a space, a letter outside ASCII and an apostrophe. On Windows it has
+  # no apostrophe here: rustc gives the linker its arguments in a file there, and escapes no
+  # apostrophe in it, so no Rust program links where a path of the build holds one.
+  folder="routes José's"
+  if [[ $platform == windows-* ]]; then exe=.exe folder="routes José"; fi
+  dir=$(mktemp -d "$(unix "${RUNNER_TEMP:-/tmp}")/$folder.XXXXXX")
+  log=$dir/sudo-log
   mkdir -p "$dir/unpacked"
   root=$(unpack "$1" "$platform" "$version" "$dir/unpacked")
-  archive=$(versions "$root/bin" "$exe")
+  archive=$("$root/bin/reims-ctl$exe" --version)
   # A user's builds, in this checkout: no version given, the host's checks skipped as the
   # staged install skipped them, and the staged install's QEMU, which install-ctl.sh records.
   unset REIMS_VGPU_VERSION
   export REIMS_INSTALL_SKIP_HOST_CHECKS=1 XDG_DATA_HOME CARGO_INSTALL_ROOT XDG_CACHE_HOME
   XDG_DATA_HOME=$(native "$stage/data")
   CARGO_INSTALL_ROOT=$(native "$dir/cargo")
-  # install-ctl.sh with a cache of its own, so it builds reims-ctl and reims-restore from nothing.
+  # install-ctl.sh with a cache of its own, so it builds reims-ctl from nothing.
   XDG_CACHE_HOME=$(native "$dir/cache")
   echo "::group::scripts/install-ctl.sh --yes --skip-qemu"
-  bash "$ROOT/scripts/install-ctl.sh" --yes --skip-qemu
+  sudo_told "$log" bash "$ROOT/scripts/install-ctl.sh" --yes --skip-qemu
+  sudo_only "$log" 'none'
   echo "::endgroup::"
-  install=$(versions "$dir/cargo/bin" "$exe")
+  install=$("$dir/cargo/bin/reims-ctl$exe" --version)
   # That install's update, which runs install-ctl.sh --update here, on the staged install's cache,
-  # whose reims-ctl and reims-restore were built with the version given: built again without it.
+  # whose reims-ctl was built with the version given: built again without it.
   XDG_CACHE_HOME=$(native "$stage/cache")
   touch "$dir/before-update"
   echo "::group::reims-ctl update"
-  "$dir/cargo/bin/reims-ctl$exe" update
+  sudo_told "$log" "$dir/cargo/bin/reims-ctl$exe" update
+  sudo_only "$log" 'none'
   echo "::endgroup::"
   [[ $dir/cargo/bin/reims-ctl$exe -nt $dir/before-update ]] || die "reims-ctl update installed no new reims-ctl"
-  update=$(versions "$dir/cargo/bin" "$exe")
+  update=$("$dir/cargo/bin/reims-ctl$exe" --version)
   for label in "the release archive" "scripts/install-ctl.sh" "reims-ctl update"; do
     case $label in
-      "the release archive") lines=$archive ;;
-      scripts/*) lines=$install ;;
-      *) lines=$update ;;
+      "the release archive") line=$archive ;;
+      scripts/*) line=$install ;;
+      *) line=$update ;;
     esac
-    echo "$label:"
-    while read -r line; do
-      echo "  $line"
-      read -r _ v _ <<<"$line"
-      [[ $v == "$version" ]] || die "$label's build prints the version $v, not $version"
-    done <<<"$lines"
+    echo "$label: $line"
+    read -r _ v _ <<<"$line"
+    [[ $v == "$version" ]] || die "$label's build prints the version $v, not $version"
   done
   [[ $install == "$archive" && $update == "$archive" ]] ||
     die "the three builds print different version lines"
-  echo "routes: the three builds print the same version lines, the release archive's"
+  echo "routes: the three builds print the same version line, the release archive's"
+}
+
+# The files of a release that Reims OS's packages are, REPO's.
+repository() { # REPO DIR
+  local repo=$1 dir=$2 f files=()
+  (cd "$repo" && sha256sum --quiet -c SHA256SUMS) || die "$repo is not what its SHA256SUMS says"
+  while read -r _ f; do files+=("${f#\*}"); done <"$repo/SHA256SUMS"
+  [[ ${#files[@]} == 5 && -f $repo/reimsos.db && -f $repo/reimsos.files ]] ||
+    die "$repo holds ${files[*]}, not three packages, reimsos.db and reimsos.files"
+  for f in "${files[@]}"; do
+    # GitHub puts a dot for any other character in a file's name.
+    [[ $f =~ ^[A-Za-z0-9._-]+$ ]] || die "GitHub would rename $f"
+    # reimsos.db is a link to the database's file.
+    cp -L "$repo/$f" "$dir/"
+  done
+  echo "repository: ${files[*]}"
+}
+
+# The libraries of THIRD-PARTY.txt's list that a new desktop lacks: read from the distributions'
+# package lists, on 2026-12-23 for Arch Linux's plasma-meta and gnome and for Fedora 44's KDE and
+# Workstation environments, and on 2026-12-24 for Debian 13's GNOME and KDE tasks, Ubuntu 24.04's
+# and 26.04's ubuntu-desktop-minimal and kubuntu-desktop, and openSUSE Tumbleweed's and Leap 16.0's
+# GNOME and KDE patterns. Fedora Workstation has them all.
+desktop_lacks() {
+  cat <<'EOF'
+- A new Debian, Ubuntu, Arch Linux or openSUSE with GNOME or KDE Plasma, and a new Fedora KDE, have
+  all of those libraries but libfdt, libslirp and libspice-server. To install them:
+  Debian, Ubuntu: sudo apt install libfdt1 libslirp0 libspice-server1
+  Arch Linux: sudo pacman -S --needed dtc libslirp spice
+  Fedora: sudo dnf install libfdt libslirp spice-server
+  openSUSE: sudo zypper install libfdt1 libslirp0 libspice-server1
+EOF
 }
 
 notes() { # weekly|nightly VERSION COMMIT DIR
@@ -566,14 +898,15 @@ notes() { # weekly|nightly VERSION COMMIT DIR
   esac
   cat <<EOF
 
-Each archive holds reims-ctl, reims-restore, reims-util on x86-64 hosts, and the QEMU they run,
-with reims-vgpu's device built in. SHA256SUMS lists the archives' SHA-256 hashes. In each
-archive, VERSION names the commit and vendor/qemu's commit, THIRD-PARTY.txt lists what in it is
-not ours and what its programs need from the system, and guest/ and firmware/prebuilt/ hold the
-guest's kexts and the device's option ROM that its reims-ctl carries, with their records.
+Each archive holds reims-ctl, reims-util on x86-64 hosts, and the QEMU they run, with
+reims-vgpu's device built in. SHA256SUMS lists the archives' SHA-256 hashes. In each archive,
+VERSION names the commit and vendor/qemu's commit, THIRD-PARTY.txt lists what in it is not ours
+and what its programs need from the system, and guest/ and firmware/prebuilt/ hold the guest's
+kexts and the device's option ROM that its reims-ctl carries, with their records.
 
-- Linux binaries are built on Debian 13. They need glibc $GLIBC_FLOOR or later, Debian 13's, the
+- Linux binaries are built on Debian 13. They need glibc $GLIBC_FLOOR or later, Ubuntu 24.04's, the
   shared libraries THIRD-PARTY.txt lists, and a Vulkan driver from your distribution.
+$(desktop_lacks)
 - macOS binaries are ad-hoc signed, not notarized. They need Homebrew's packages that
   THIRD-PARTY.txt lists, which include glib, pixman, libslirp, gnutls, vulkan-loader and mesa.
   A browser marks a download as quarantined, and macOS then refuses to run the programs; after
@@ -582,9 +915,11 @@ guest's kexts and the device's option ROM that its reims-ctl carries, with their
 - Windows binaries come with the MSYS2 libraries QEMU loads, which THIRD-PARTY.txt lists with
   their versions and licences. The source of each of those MSYS2 packages is MSYS2's own source
   package, at the version THIRD-PARTY.txt lists.
+  They are not signed, so Windows can warn before it runs one of them, or refuse to. See "Windows
+  can stop a prebuilt archive's programs" in docs/known-issues.md.
 - These are built on GitHub's runners, which don't boot them on a GPU.
-- Building from source with scripts/install-ctl.sh, or scripts/install.ps1 on Windows, remains
-  the supported install, and the one reims-ctl update updates.
+- reims-ctl update, run from an unpacked archive, puts the newest weekly release in its place, or
+  with --channel nightly the newest nightly.
 EOF
   # Reims OS's files, which its jobs give the release only where they passed: the ISO and its
   # package list, or a plain word that they failed.
@@ -598,7 +933,14 @@ packages it holds. It is built on CachyOS's and Arch Linux's repositories as the
 day, with Reims OS's own packages built from this commit against them: its reims-vgpu is a build
 of its own, not the Linux archive above. It boots to a live session that starts the installer,
 CachyOS's Calamares, which installs CachyOS's base system and Reims OS's own packages from the
-ISO: reims-ctl with its QEMU, and Reims OS's settings. SHA256SUMS lists its SHA-256 hash too.
+ISO: reims-ctl with its QEMU, and Reims OS's settings. An installed Reims OS updates from these
+releases, by sudo pacman -Syu or reims-ctl update: the files named .pkg.tar.zst, reimsos.db and
+reimsos.files are what pacman takes, and nothing to download by hand. SHA256SUMS lists the SHA-256
+hashes of all of these too.
+
+Anyone at the keyboard of an installed Reims OS has the whole machine: it starts into its user's
+session, and neither that nor sudo asks for a password. No password logs in to it from the
+network. A disk the installer encrypts still asks for its passphrase at each start.
 
 Source: the source of the archives' binaries and of Reims OS's own packages is this tag of
 https://github.com/steelbrain/reims-vgpu, with its submodule vendor/qemu at the commit the tag
@@ -633,6 +975,13 @@ weekly_due() { # NOW
     | (sort_by(.publishedAt) | last) as $last
     | ($now | gmtime | .[6]) == 1
       or ($last != null and ($last.publishedAt | fromdateiso8601) < $now - 7 * 86400)'
+}
+
+nightly_out() { # NOW
+  jq -r --argjson now "$1" --arg re "^nightly-$VERSION_RE\$" '
+    ($now | strftime("%Y-%m-%d")) as $day
+    | any(.[]; .isPrerelease and (.isDraft | not) and (.tagName | test($re))
+        and (.publishedAt | startswith($day)))'
 }
 
 prune_select() { # NOW KEEP
@@ -698,19 +1047,77 @@ empty 1797321600 false
 nightlies 1797321600 false
 nightlies 1796630400 true
 CASES
+  # Whether the day's nightly is out, for the second run of the day. On 2026-12-14 the listing has
+  # one, on 2026-12-20 none; on 2026-11-15 and 2026-11-20 only a pre-release with a weekly's name
+  # and a release that is no pre-release, on 2026-12-10 only a rehearsal.
+  while read -r at want; do
+    got=$(nightly_out "$at" <<<"$listing")
+    echo "  nightly out at $(date -u -d "@$at" '+%F %R' 2>/dev/null || date -u -r "$at" '+%F %R'): $got"
+    [[ $got == "$want" ]] || die "prune-selftest: a nightly out at $at is $got, not $want"
+  done <<'CASES'
+1797249600 true
+1797292799 true
+1797292800 false
+1797206399 false
+1797768000 false
+1794744000 false
+1795176000 false
+1796904000 false
+CASES
+  refused_selftest
   echo "prune-selftest: ok"
 }
 
-# scheduled: stops unless this runs in the workflow's run on its schedule, on master.
 # rehearsing WHAT: stops WHAT unless this is the release workflow's run on a push to
 # steelbrain/release-rehearsal, the one run that makes and deletes a rehearsal release.
 rehearsing() {
   [[ ${GITHUB_EVENT_NAME:-} == push && ${GITHUB_REF:-} == refs/heads/steelbrain/release-rehearsal ]] ||
     die "$1 makes and deletes a rehearsal release only in the release workflow's run on a push to steelbrain/release-rehearsal; this is ${GITHUB_EVENT_NAME:-no workflow run} on ${GITHUB_REF:-no ref}"
 }
+# scheduled WHAT: stops WHAT unless this runs in the workflow's run on its schedule, on master.
 scheduled() {
   [[ ${GITHUB_EVENT_NAME:-} == schedule && ${GITHUB_REF:-} == refs/heads/master ]] ||
     die "$1 changes releases only in the release workflow's run on its schedule, on master; this is ${GITHUB_EVENT_NAME:-no workflow run} on ${GITHUB_REF:-no ref}: give --dry-run"
+}
+
+# refused COMMIT SAID: why GitHub refused a release of COMMIT with SAID, gh's error, where it is that
+# master's workflow files changed since the run began; nothing where it is not that. GitHub lets
+# only a token with the permission "workflows" make a release, and so a tag, of a commit whose files
+# under .github/workflows differ from the default branch's, and a run's own token never has it. It
+# answers 404, or 403.
+refused() { # COMMIT SAID
+  local dir=.github/workflows
+  grep -qE 'HTTP 40[34]' <<<"$2" || return 0
+  git -C "$ROOT" fetch -q --depth 1 origin refs/heads/master || return 0
+  [[ $(git -C "$ROOT" rev-parse "$1:$dir") != "$(git -C "$ROOT" rev-parse "FETCH_HEAD:$dir")" ]] || return 0
+  echo "GitHub refused the release because $dir changed on master while this run built ${1:0:10}: a run's own token may not tag a commit whose workflow files differ from master's. Running this again fails the same way. The next scheduled run, 08:00 or 12:00 UTC, makes the release from master's new commit."
+}
+
+# refused on a repository of its own: master's workflow files as they were at the commit, then
+# changed, and another error of GitHub's.
+refused_selftest() {
+  local tmp first got git
+  tmp=$(mktemp -d)
+  git=(git -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false -C "$tmp/master")
+  git init -q -b master "$tmp/master"
+  mkdir -p "$tmp/master/.github/workflows"
+  echo one >"$tmp/master/.github/workflows/release.yml"
+  "${git[@]}" add .github && "${git[@]}" commit -q -m one
+  first=$("${git[@]}" rev-parse HEAD)
+  git clone -q "$tmp/master" "$tmp/run"
+  echo other >"$tmp/master/file"
+  "${git[@]}" add file && "${git[@]}" commit -q -m two
+  got=$(ROOT=$tmp/run refused "$first" "HTTP 403: Resource not accessible by integration")
+  [[ -z $got ]] || die "prune-selftest: with master's workflow files as they were, publish says: $got"
+  echo two >"$tmp/master/.github/workflows/release.yml"
+  "${git[@]}" commit -q -a -m three
+  got=$(ROOT=$tmp/run refused "$first" "HTTP 502: Bad Gateway")
+  [[ -z $got ]] || die "prune-selftest: of an error that is no refusal, publish says: $got"
+  got=$(ROOT=$tmp/run refused "$first" "HTTP 403: Resource not accessible by integration")
+  [[ $got == *"changed on master while this run built ${first:0:10}"* ]] ||
+    die "prune-selftest: with master's workflow files changed, publish says: ${got:-nothing}"
+  rm -rf "$tmp"
+  echo "  of a refusal after master's workflow files changed: $got"
 }
 
 # run DRY COMMAND...: COMMAND, or with DRY set, the command printed as a shell would read it.
@@ -727,7 +1134,7 @@ run() {
 }
 
 publish() { # nightly|weekly VERSION COMMIT DIR [--dry-run]
-  local kind=$1 version=$2 commit=$3 dir=$4 dry='' tag files notes args last
+  local kind=$1 version=$2 commit=$3 dir=$4 dry='' tag files notes args last said why
   [[ ${5:-} == --dry-run ]] && dry=1
   [[ -n $dry ]] || scheduled publish
   files=("$dir"/*)
@@ -753,8 +1160,14 @@ publish() { # nightly|weekly VERSION COMMIT DIR [--dry-run]
   esac
   echo "== the $kind release's notes, before GitHub's"
   cat "$notes"
-  run "$dry" gh release create "$tag" "${files[@]}" --target "$commit" "${args[@]}"
-  rm -f "$notes"
+  said=$(mktemp)
+  if ! run "$dry" gh release create "$tag" "${files[@]}" --target "$commit" "${args[@]}" 2>"$said"; then
+    cat "$said" >&2
+    why=$(refused "$commit" "$(<"$said")")
+    die "the $kind release $tag was not made. ${why:-What gh says is above}"
+  fi
+  cat "$said" >&2
+  rm -f "$notes" "$said"
   [[ -z $dry ]] || return 0
   # Read back: a nightly is a pre-release and a weekly is not.
   local pre
@@ -783,8 +1196,8 @@ rehearse() { # VERSION COMMIT DIR
   rehearsing rehearse
   tag=rehearsal-$version
   files=("$dir"/*)
-  [[ -f $dir/SHA256SUMS && (${#files[@]} == 5 || ${#files[@]} == 7) ]] ||
-    die "rehearse: $dir holds ${#files[@]} files, not the four archives, Reims OS's two where its jobs passed, and SHA256SUMS"
+  [[ -f $dir/SHA256SUMS && (${#files[@]} == 5 || ${#files[@]} == 12) ]] ||
+    die "rehearse: $dir holds ${#files[@]} files, not the four archives, Reims OS's seven where its jobs passed, and SHA256SUMS"
   notes=$(mktemp)
   notes nightly "$version" "$commit" "$dir" >"$notes"
   gh release create "$tag" "${files[@]}" --target "$commit" --prerelease --latest=false \
@@ -835,13 +1248,13 @@ rehearsal_cleanup() { # VERSION
 
 case $cmd in
   version) [[ $# == 0 ]] || die "usage: version"; version ;;
+  install) [[ $# == 0 ]] || die "usage: install"; user_install ;;
   package) [[ $# == 4 ]] || die "usage: package PLATFORM VERSION STAGE OUT"; package "$@" ;;
   check) [[ $# == 3 ]] || die "usage: check ARCHIVE PLATFORM VERSION"; check "$@" ;;
   routes) [[ $# == 4 ]] || die "usage: routes ARCHIVE PLATFORM VERSION STAGE"; routes "$@" ;;
-  notes) [[ $# == 4 ]] || die "usage: notes weekly|nightly VERSION COMMIT DIR"; notes "$@" ;;
-  last-weekly) [[ $# == 0 ]] || die "usage: last-weekly < LISTING"; last_weekly ;;
+  repository) [[ $# == 2 ]] || die "usage: repository REPO DIR"; repository "$@" ;;
   weekly-due) [[ $# == 1 ]] || die "usage: weekly-due NOW < LISTING"; weekly_due "$@" ;;
-  prune-select) [[ $# == 2 ]] || die "usage: prune-select NOW KEEP < LISTING"; prune_select "$@" ;;
+  nightly-out) [[ $# == 1 ]] || die "usage: nightly-out NOW < LISTING"; nightly_out "$@" ;;
   prune-selftest) [[ $# == 0 ]] || die "usage: prune-selftest"; prune_selftest ;;
   publish)
     [[ $# == 4 || ($# == 5 && $5 == --dry-run) ]] || die "usage: publish nightly|weekly VERSION COMMIT DIR [--dry-run]"

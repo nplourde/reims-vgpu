@@ -24,8 +24,10 @@
 //!   - where the peer's key is shared, to the side that last held a link to it, with no probe
 //!     ([`super::bridge`]);
 //!   - where a guest claims the peer's key ([`crate::records`]) and H's key for the peer is
-//!     absent or the one it had at the claim: to that guest, where it is here, and else it is
-//!     rejected;
+//!     absent or the one it had at the claim: to that guest, where it is here; where it is
+//!     away, to the host where H holds that key, the peer being one the host's user paired
+//!     too, or where the host is the discoverable stack, its user waiting for a device to come
+//!     in; and else it is rejected, the peer being a VM's alone;
 //!   - where a guest claims the key and H holds another now: to the host, whose newer pairing
 //!     ends the claim;
 //!   - where a guest claims the key and H, under mgmt, does not answer, or H is down and was
@@ -38,6 +40,12 @@
 //!   arbiter's own Reject Connection Request with reason Limited Resources, so that the peer
 //!   sees a computer that is away and never lands on a stack without its key; its retry is
 //!   decided again, and the reject's Connection Complete goes to no stack.
+//! - **A guest gone for good.** No one tells the arbiter that a VM was deleted, and it needs no
+//!   word: a guest that never comes back is one that is away. The host has the peers its user
+//!   paired too, as above, by the host's own key: a peer that took a guest's key since refuses
+//!   it, and its user pairs it again. The host's own create to a peer it holds no key for, by
+//!   its user's connect or pairing, ends the claim, with the guest's key given to it
+//!   ([`super::bridge`]) or with its own new one.
 //! - **A guest's pairing.** R's Link Key Request for a guest's link waits on a probe of H. It
 //!   then goes to the guest, but where H, under mgmt, did not answer, or H is down and was seen
 //!   to hold a key for the peer: there the pairing is refused, the arbiter answering R's request
@@ -60,6 +68,7 @@ use reims_vgpu_wireless::bluetooth::h4;
 use super::classic::REJECT_CONNECTION;
 use super::{Arbiter, End, Stack, Step, Then};
 use crate::bounded::Table;
+use crate::connects::Ending;
 use crate::hci::{self, Command, Event};
 use crate::records::{Claim, LinkKey, Records, Shared};
 
@@ -118,7 +127,7 @@ const REJECT_REFUSED: &str = "the arbiter's reject of a connection request, refu
 const NEGATIVE_REFUSED: &str = "the arbiter's negative reply for a refused pairing, refused by R";
 
 /// The link key `params` carry at `at`, where they are long enough.
-pub(super) fn key_at(params: &[u8], at: usize) -> Option<LinkKey> {
+fn key_at(params: &[u8], at: usize) -> Option<LinkKey> {
     let key = params.get(at..).and_then(|k| k.first_chunk::<16>());
     key.map(|k| LinkKey(*k))
 }
@@ -249,12 +258,6 @@ impl Arbiter {
     /// The records of whose each peer's key is.
     pub fn records(&self) -> &Records {
         &self.pairing.records
-    }
-
-    /// The guest named `identity` went for good, its VM deleted: its claims end, so that its
-    /// peers are no longer rejected for it.
-    pub fn forget_guest(&mut self, identity: [u8; 6]) {
-        self.pairing.records.forget(identity);
     }
 
     /// A write to H failed because H is down (its index neither up nor initialising): every
@@ -436,8 +439,10 @@ impl Arbiter {
                 }
                 Answer::Unanswered => return self.reject(peer, UNANSWERED),
                 Answer::Down if self.rekeyed(peer, claim) => return self.reject(peer, UNANSWERED),
-                _ if !self.guest_is(id) => return self.reject(peer, GUEST_AWAY),
-                _ => Stack::Guest,
+                _ if self.guest_is(id) => Stack::Guest,
+                Answer::Key(..) => Stack::Host,
+                Answer::NoKey if self.discoverable() == Some(Stack::Host) => Stack::Host,
+                _ => return self.reject(peer, GUEST_AWAY),
             },
             None => match answer {
                 Answer::Key(..) | Answer::Unanswered => Stack::Host,
@@ -512,7 +517,7 @@ impl Arbiter {
             host_key,
             host,
             refuse,
-            bridge: self.guest_created(peer) && !unbridged,
+            bridge: self.created_by(peer, Stack::Guest) && !unbridged,
         };
         self.keep_pending(peer, Pending::Let(probed));
         self.send(End::Guest, event.h4());
@@ -536,7 +541,8 @@ impl Arbiter {
     /// Notification, or an Authentication Complete of success, updates the records; and the
     /// bridge hears a guest's Link Key Notification, Authentication Complete and Encryption
     /// Change first, and the host's Authentication Complete and Encryption Change
-    /// ([`super::bridge`]). True where the event was taken, going to no stack.
+    /// ([`super::bridge`]). The guest's Authentication Complete and Encryption Change end what its
+    /// pairing pauses ([`super::inquiry`]). True where the event was taken, going to no stack.
     pub(super) fn pairing_event(
         &mut self,
         event: &Event,
@@ -580,10 +586,12 @@ impl Arbiter {
                     return true;
                 }
                 self.authenticated(event, handle);
+                self.inquiry_pairing_ended(handle);
                 false
             }
             hci::ENCRYPTION_CHANGE | hci::ENCRYPTION_CHANGE_V2 if guests => {
                 self.bridge_encrypted(event, handle);
+                self.inquiry_pairing_ended(handle);
                 false
             }
             hci::AUTHENTICATION_COMPLETE if hosts => self.given_authenticated(event, handle),
@@ -628,7 +636,9 @@ impl Arbiter {
             return;
         };
         let pending = self.pairing.pending.remove(&peer);
-        if hci::u8_at(&event.params, 0) != hci::SUCCESS {
+        let status = hci::u8_at(&event.params, 0);
+        if status != hci::SUCCESS {
+            self.guest_ended(Ending::PairingFailed, status);
             return;
         }
         if let Some(Pending::Replied(host_key, key)) = pending {

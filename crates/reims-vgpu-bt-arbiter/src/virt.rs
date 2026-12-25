@@ -195,6 +195,20 @@ pub struct Peer {
     pub rssi: u8,
     /// Whether it advertises with extended PDUs, which only an extended scan reports.
     pub extended_pdu: bool,
+    /// Whether it knows its keys: a link to it is encrypted once the controller's caller has
+    /// judged the key ([`Virt::encrypting`]), and with any key where it does not.
+    pub keyed: bool,
+}
+
+/// A key the host gave with LE Enable Encryption for a link to a peer that knows its keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Encrypting {
+    /// The link's handle.
+    pub handle: u16,
+    /// What names the key: its random number, then its diversifier.
+    pub name: [u8; 10],
+    /// The key.
+    pub key: aes::Block,
 }
 
 impl Peer {
@@ -209,6 +223,7 @@ impl Peer {
             response: None,
             rssi: 0xc4,
             extended_pdu: false,
+            keyed: false,
         }
     }
 
@@ -223,6 +238,7 @@ impl Peer {
             response: None,
             rssi: 0xc4,
             extended_pdu: false,
+            keyed: false,
         }
     }
 }
@@ -255,6 +271,26 @@ struct Set {
     random: Option<[u8; 6]>,
     enabled: bool,
     filter: u8,
+    data: Vec<u8>,
+    response: Vec<u8>,
+}
+
+impl Set {
+    /// Takes LE Set Extended Advertising Data's (or Scan Response Data's) parameters `p` into its
+    /// data or, for `response`, its scan response (7.8.54, 7.8.55).
+    fn take_data(&mut self, response: bool, p: &[u8]) {
+        let kept = if response {
+            &mut self.response
+        } else {
+            &mut self.data
+        };
+        // The first fragment and complete data replace what it had; the others go on.
+        if matches!(u8_at(p, 1), 0x01 | 0x03) {
+            kept.clear();
+        }
+        let len = usize::from(u8_at(p, 3));
+        kept.extend(p.iter().skip(4).take(len));
+    }
 }
 
 /// A resolving list entry.
@@ -330,6 +366,8 @@ pub struct Virt {
     /// payload (the L2CAP frame), where it answers a kernel's stack ([`Caps::kernel`]): its
     /// caller takes them as they come.
     pub data: VecDeque<(u16, Vec<u8>)>,
+    /// The keys that wait for its caller's judgement ([`Virt::encrypts`]), oldest first.
+    pub encrypting: VecDeque<Encrypting>,
     /// Its BR/EDR state ([`bredr`]).
     bredr: bredr::Bredr,
     /// The SCO data its peers received, oldest first, each with its synchronous link's handle
@@ -373,6 +411,7 @@ impl Virt {
             later: Vec::new(),
             unknown: BTreeSet::new(),
             data: VecDeque::new(),
+            encrypting: VecDeque::new(),
             bredr: bredr::Bredr::default(),
             sco_data: VecDeque::new(),
         }
@@ -445,6 +484,23 @@ impl Virt {
         }
     }
 
+    /// What its enabled sets put on the air, as the peers another controller hears them as, in
+    /// the order of their handles.
+    pub fn on_air(&self) -> Vec<Peer> {
+        let enabled = self.sets.values().filter(|s| s.enabled);
+        enabled
+            .map(|s| {
+                let address = self.set_address(s);
+                let mut peer =
+                    Peer::beacon(u8::from(address != self.caps.public), address, &s.data);
+                peer.connectable = s.properties & 0x01 != 0;
+                peer.response = (s.properties & 0x02 != 0).then(|| s.response.clone());
+                peer.extended_pdu = s.properties & 0x10 == 0;
+                peer
+            })
+            .collect()
+    }
+
     /// A peer central connects to the advertising set `set`, from `peer`: the connection's event
     /// and the set's end, in the order the controller sends them. Nothing when the set is not
     /// advertising connectably.
@@ -515,6 +571,13 @@ impl Virt {
         p.extend_from_slice(payload);
         self.out.push_back(h4::packet(hci::ACL, &p));
         true
+    }
+
+    /// Link `handle` is encrypted, or not, the peer having no such key (PIN or Key Missing).
+    pub fn encrypts(&mut self, handle: u16, right: bool) {
+        let [lo, hi] = handle.to_le_bytes();
+        let status = if right { 0 } else { 0x06 };
+        self.event(hci::ENCRYPTION_CHANGE, &[status, lo, hi, u8::from(right)]);
     }
 
     /// How many of link `handle`'s ACL packets it holds now, not yet completed.
@@ -978,15 +1041,30 @@ impl Virt {
                 };
                 self.complete(op, &[st]);
             }
-            0x2017 => self.complete(op, &[0; 17]),
+            0x2017 => {
+                let block = |from: usize| -> aes::Block {
+                    std::array::from_fn(|i| u8_at(p, from.saturating_add(i)))
+                };
+                let mut r = vec![0];
+                r.extend_from_slice(&aes::encrypt(&block(0), &block(16)));
+                self.complete(op, &r);
+            }
             0x2018 => self.complete(op, &[0, 1, 2, 3, 4, 5, 6, 7, 8]),
             0x2019 => {
                 let handle = hci::handle_at(p, 0);
-                if !self.links.contains_key(&handle) {
+                let Some(peer) = self.links.get(&handle).map(|l| l.peer) else {
                     self.status(op, hci::UNKNOWN_CONNECTION);
                     return;
-                }
+                };
                 self.status(op, 0);
+                if self.air.peers.iter().any(|x| x.keyed && x.address == peer) {
+                    self.encrypting.push_back(Encrypting {
+                        handle,
+                        name: std::array::from_fn(|i| u8_at(p, i.saturating_add(2))),
+                        key: std::array::from_fn(|i| u8_at(p, i.saturating_add(12))),
+                    });
+                    return;
+                }
                 let [lo, hi] = handle.to_le_bytes();
                 self.later
                     .push(h4::event(hci::ENCRYPTION_CHANGE, &[0, lo, hi, 1]));
@@ -1215,10 +1293,12 @@ impl Virt {
                 self.complete(op, &[st, 0x00]);
             }
             0x2037 | 0x2038 => {
-                let st = if self.sets.contains_key(&handle) {
-                    0
-                } else {
-                    UNKNOWN_SET
+                let st = match self.sets.get_mut(&handle) {
+                    Some(s) => {
+                        s.take_data(op == 0x2038, p);
+                        0
+                    }
+                    None => UNKNOWN_SET,
                 };
                 self.complete(op, &[st]);
             }
@@ -1450,6 +1530,7 @@ pub fn rpa(irk: &[u8; 16]) -> [u8; 6] {
     a
 }
 
+pub mod aes;
 pub mod bredr;
 pub mod kernel;
 

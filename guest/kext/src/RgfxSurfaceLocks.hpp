@@ -2,14 +2,14 @@
 // waits for them.
 //
 // A CPU lock of a surface waits for the GPU's pending writes to it, in any process, the one that
-// committed them included, and a read-write lock waits for nothing more: a pending buffer that
-// only reads the surface holds no lock (measured on a MacBook Pro's AMD Radeon Pro 5300M and Intel
-// UHD 630 under macOS 26.7, guest/bundle/tools/lock_probe.m; the M3 Max differs, its read-write
-// lock waiting for pending reads too). The bundle names each command buffer's written surfaces to
-// the kext as it commits it, with the buffer's queue and seqno. A queue's command buffers complete
-// in order, so once its buffer at seqno n has finished with its results in the surface's pages,
-// so have all of the queue's before it, and a write is kept per surface and queue as the queue's
-// last seqno that writes the surface.
+// committed them included. A pending buffer that only reads the surface holds no lock (measured on
+// a MacBook Pro's AMD Radeon Pro 5300M and Intel UHD 630 under macOS 26.7,
+// guest/bundle/tools/lock_probe.m), but an arm64 guest's read-write lock, which waits for it as an
+// Apple GPU's does (RgfxSurfaceReads.hpp). The bundle names each command buffer's written surfaces
+// to the kext as it commits it, with the buffer's queue and seqno. A queue's command buffers
+// complete in order, so once its buffer at seqno n has finished with its results in the surface's
+// pages, so have all of the queue's before it, and a write is kept per surface and queue as the
+// queue's last seqno that writes the surface.
 //
 // A write retires one of two ways. The bundle's retire call, once the buffer's completion is
 // delivered and a copy of the surface written back to its pages, retires the queue's writes up to
@@ -168,6 +168,15 @@ inline bool rgfxLockForgetQueue(RgfxLockTable &t, uint64_t queue)
 	return any;
 }
 
+// What a waiting lock found of queue `queue`: the seqno the device completed up to, or, where not
+// `lives`, that the queue is gone. A thread may note a write as its process is killed, behind the
+// forget of the process's queues, so nothing would ever retire it. Its marks go too: a later
+// process's queue may have the id. True where any use went.
+inline bool rgfxLockLook(RgfxLockTable &t, uint64_t queue, bool lives, uint64_t completed)
+{
+	return lives ? rgfxLockCompleted(t, queue, completed) : rgfxLockForgetQueue(t, queue);
+}
+
 // The block at `block` of surface `key` goes (its device cache's reference is no longer the
 // block's): the writes named through it go, and the writes named through the surface's other
 // blocks, which hold the same key, stay pending, their locks waiting for them. True where any
@@ -240,11 +249,10 @@ inline bool rgfxLockGivesUp(const RgfxLockTable &t, uint64_t key, uint64_t now,
 	return now - *deviceDoneAt >= retireBound;
 }
 
-// The queues whose writes of surface `key` are pending, up to `capacity` of them in `queues`, of
-// those drawn in place only where `inPlace` (the ones the device's completion can retire): how
+// The queues whose writes of surface `key` are pending, up to `capacity` of them in `queues`: how
 // many. `*surfaceId` is the surface's IOSurfaceID where any is pending.
-inline uint32_t rgfxLockPendingQueues(const RgfxLockTable &t, uint64_t key, bool inPlace,
-                                      uint64_t *queues, uint32_t capacity, uint32_t *surfaceId)
+inline uint32_t rgfxLockPendingQueues(const RgfxLockTable &t, uint64_t key, uint64_t *queues,
+                                      uint32_t capacity, uint32_t *surfaceId)
 {
 	uint32_t n = 0;
 	for (uint32_t i = 0; i < t.useCount; i++) {
@@ -252,7 +260,7 @@ inline uint32_t rgfxLockPendingQueues(const RgfxLockTable &t, uint64_t key, bool
 		if (u.key != key)
 			continue;
 		*surfaceId = u.surfaceId;
-		if ((inPlace && !u.inPlace) || n == capacity)
+		if (n == capacity)
 			continue;
 		bool seen = false;
 		for (uint32_t q = 0; q < n && !seen; q++)

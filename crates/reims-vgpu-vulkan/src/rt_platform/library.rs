@@ -30,10 +30,10 @@ use metal2vulkan_runtime as rt;
 use crate::core::platform::Handle;
 use crate::core::platform::resource::{FunctionConstant, Library};
 use crate::core::platform::types::NsErrorText;
-use crate::core::raise::{OnFault, RaiseResult};
+use crate::recorder::recorded;
 
 use super::texture::refused_metal;
-use super::unbuilt::{rt_refused_create, rt_refused_error, translation};
+use super::unbuilt::{rt_refused, rt_refused_error, translation};
 use super::{RtObj, RtPlatform};
 
 /// `newLibraryWithData:error:`.
@@ -87,7 +87,11 @@ impl RtFunction {
 pub fn new_library(bytes: &[u8]) -> Result<RtObj<RtLibrary>, NsErrorText> {
     match rt::Library::from_metallib(bytes) {
         Ok(rt) => Ok(RtObj::new(RtLibrary { rt })),
-        Err(error) => Err(rt_refused_error(LIBRARY, &translation(error))),
+        Err(error) => {
+            let error = translation(error);
+            super::diag::keep_refused_library(LIBRARY, &error, bytes);
+            Err(rt_refused_error(LIBRARY, &error))
+        }
     }
 }
 
@@ -124,7 +128,7 @@ impl RtObj<RtLibrary> {
             })),
             Err(TranslatorError::InvalidDescriptor(DescriptorError::EntryNotFound { .. })) => None,
             Err(error) => {
-                rt_refused_create(sel, &translation(error));
+                rt_refused(sel, &translation(error));
                 None
             }
         }
@@ -132,93 +136,82 @@ impl RtObj<RtLibrary> {
 }
 
 impl Library<RtPlatform> for RtObj<RtLibrary> {
-    /// Every function of the table, in its order.
-    fn function_names(&self) -> Vec<String> {
-        (self.rt.functions())
-            .map(|info| info.name.to_owned())
-            .collect()
+    /// The translator's, made as it read the library.
+    fn content_hash(&self) -> Option<[u8; 32]> {
+        Some(*self.rt.content_hash())
+    }
+
+    fn bytes(&self) -> Option<Vec<u8>> {
+        Some(self.rt.bytes())
     }
 
     /// The function unspecialized, as `newFunctionWithName:` makes it.
-    fn new_function(
-        &self,
-        on: OnFault,
-        function_name: &str,
-    ) -> RaiseResult<Option<RtObj<RtFunction>>> {
-        let recorded_call = crate::recorder::rec_call!("newFunctionWithName:", self, function_name);
-        let recorded_answer = crate::recorder::run(|| -> RaiseResult<Option<RtObj<RtFunction>>> {
-            let _ = on;
-            Ok(self.made("newFunctionWithName:", function_name, |f| f))
-        });
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
+    fn new_function(&self, function_name: &str) -> Option<RtObj<RtFunction>> {
+        recorded!(
+            ("newFunctionWithName:", self, function_name),
+            || -> Option<RtObj<RtFunction>> {
+                self.made("newFunctionWithName:", function_name, |f| f)
+            }
+        )
     }
 
     /// The function specialized with `constants` (the module's docs).
     fn new_function_with_constants(
         &self,
-        on: OnFault,
         function_name: &str,
         constants: &[FunctionConstant],
-    ) -> RaiseResult<Option<RtObj<RtFunction>>> {
-        let recorded_call = crate::recorder::rec_call!(
-            "newFunctionWithName:constantValues:error:",
-            self,
-            function_name,
-            constants
-        );
-        let recorded_answer = crate::recorder::run(|| -> RaiseResult<Option<RtObj<RtFunction>>> {
-            let _ = on;
-            let sel = "newFunctionWithName:constantValues:error:";
-            let Some(values) = constant_values(sel, constants) else {
-                return Ok(None);
-            };
-            Ok(self.made(sel, function_name, |f| f.with_constants(values)))
-        });
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
+    ) -> Option<RtObj<RtFunction>> {
+        recorded!(
+            (
+                "newFunctionWithName:constantValues:error:",
+                self,
+                function_name,
+                constants
+            ),
+            || -> Option<RtObj<RtFunction>> {
+                let sel = "newFunctionWithName:constantValues:error:";
+                let values = constant_values(sel, constants)?;
+                self.made(sel, function_name, |f| f.with_constants(values))
+            }
+        )
     }
 
     /// The function specialized, with `constants` where there are any, under `specialized_name`
     /// where there is one, and compiled to a binary where `options` says so (the module's docs).
     fn new_function_with_options(
         &self,
-        on: OnFault,
         function_name: &str,
         constants: &[FunctionConstant],
         options: u64,
         specialized_name: Option<&str>,
-    ) -> RaiseResult<Option<RtObj<RtFunction>>> {
-        let recorded_call = crate::recorder::rec_call!(
-            "newFunctionWithDescriptor:error:",
-            self,
-            function_name,
-            constants,
-            options,
-            specialized_name
-        );
-        let recorded_answer = crate::recorder::run(|| -> RaiseResult<Option<RtObj<RtFunction>>> {
-            let _ = on;
-            let sel = "newFunctionWithDescriptor:error:";
-            let options = u32::try_from(options).ok().map(FunctionOptions::try_from);
-            let Some(Ok(options)) = options else {
-                return Ok(refused_metal(sel, &"function options Metal names none of"));
-            };
-            let Some(values) = constant_values(sel, constants) else {
-                return Ok(None);
-            };
-            Ok(self.made(sel, function_name, |f| {
-                let f = f
-                    .with_constants(values)
-                    .with_precompiled(options.contains(FunctionOptions::COMPILE_TO_BINARY));
-                match specialized_name {
-                    Some(name) => f.with_specialized_name(name),
-                    None => f.with_specialized(true),
-                }
-            }))
-        });
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
+    ) -> Option<RtObj<RtFunction>> {
+        recorded!(
+            (
+                "newFunctionWithDescriptor:error:",
+                self,
+                function_name,
+                constants,
+                options,
+                specialized_name
+            ),
+            || -> Option<RtObj<RtFunction>> {
+                let sel = "newFunctionWithDescriptor:error:";
+                let options = u32::try_from(options).ok().map(FunctionOptions::try_from);
+                let Some(Ok(options)) = options else {
+                    return refused_metal(sel, &"function options Metal names none of");
+                };
+                let values = constant_values(sel, constants)?;
+                self.made(sel, function_name, |f| {
+                    let f = f
+                        .with_constants(values)
+                        .with_precompiled(options.contains(FunctionOptions::COMPILE_TO_BINARY));
+                    match specialized_name {
+                        Some(name) => f.with_specialized_name(name),
+                        None => f.with_specialized(true),
+                    }
+                })
+            }
+        )
     }
 }
 

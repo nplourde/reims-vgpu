@@ -1,7 +1,7 @@
 //! A display's SDL window, on SDL's thread: its opening, size, title and layout, its events, and
 //! its end. The windows open are kept here, by the [`Window`]'s id, for SDL's thread alone. What
-//! each OS does its own way (where the window opens and how it follows the guest's mode, its
-//! surface, its input, its end) is its [`os`]'s.
+//! each OS does its own way (where the window opens, its surface, its
+//! input, its end) is its [`os`]'s.
 //!
 //! **Opening.** A window opens on the screen [`crate::screens::screen_for_port`] picks for the
 //! display's port, else on the main screen. Windowed (the default), its content is the guest's
@@ -13,18 +13,22 @@
 //! screen SDL has it on, titled or borderless (a borderless one at its opening too), and its
 //! display offers that screen's rate (`tell_screen`).
 //!
-//! **Following the guest's mode.** Until the person resizes it (an edge, tiling, maximizing or
-//! zooming, full screen), a windowed window follows the guest's mode: each mode change resizes its
-//! content as it would open. A resize the library did not ask for, more than a point off the size
-//! it asked for ([`is_asked`]), is the person's, which ends the following; from then on a mode
-//! change re-fits the image and the window keeps its size.
+//! **Full screen** on Linux and Windows is what borderless is there: SDL's full screen, entered and
+//! left at the full-screen chord ([`grab::full_screen_chord`]) or as the window system does it on
+//! its own. The window follows SDL's word of it (`SDL_EVENT_WINDOW_ENTER_FULLSCREEN` and
+//! `SDL_EVENT_WINDOW_LEAVE_FULLSCREEN`): full screen, it fills its screen, whose rates its display
+//! offers, and out of it, it is a titled window on that screen, at the size it had before.
+//!
+//! **The size.** From its opening on a window keeps its size, or takes the one the person or the
+//! window system gives it: the display offers its guest the window's pixels as its mode, and a mode
+//! change re-fits the image.
 //!
 //! **The layout.** Whenever the window's size, its scale or the guest's mode changes, the image is
 //! laid out again ([`geometry::layout`]) over the window's points at its pixels per point
-//! ([`os::metrics`]), inside the room the OS keeps clear ([`os::insets`]), on a screen of the scale
-//! the guest is told ([`os::screen_scale`]: the window's pixels a point where SDL's sizes are
-//! points, else its screen's content scale), and the render thread draws a changed one: the
-//! drawable is the window's size in pixels, one pixel per screen pixel at any scale.
+//! ([`os::metrics`]), on a screen of the scale the guest is told ([`os::screen_scale`]: the
+//! window's pixels a point where SDL's sizes are points, else its screen's content scale), and the
+//! render thread draws a changed one: the drawable is the window's size in pixels, one pixel per
+//! screen pixel at any scale.
 //!
 //! **Events.** Closing the window (its close button, or the keyboard's or the window system's
 //! close) lets its input go and asks the person, in the OS's own dialog over the window
@@ -61,10 +65,12 @@ use super::cursor::CursorCache;
 use super::os::{self, Input};
 use super::{c_string, sdl_error};
 use crate::close::{self, Answer, Step};
-use crate::geometry::{self, Layout, Shape};
+use crate::geometry::{self, Insets, Layout, Shape};
 use crate::grab::{self, KeyboardChange};
 use crate::handle::Window;
-use crate::host_drop::{DropBatch, DropPayload};
+use crate::host_drop::DropBatch;
+use crate::input::ToHost;
+use crate::keys::CAPS_LOCK;
 
 /// The guest's mode a window is sized for before the guest sets one or the display offers one.
 pub(crate) const DEFAULT_MODE: (u16, u16) = (1920, 1080);
@@ -80,10 +86,9 @@ pub(crate) struct Shell {
     pub(crate) sdl: *mut SDL_Window,
     /// SDL's ID of it, which its events name.
     sdl_id: u32,
-    /// Whether it follows the guest's mode (the module doc).
-    pub(crate) follows_guest: bool,
-    /// The size in points the library last asked for: a resize to another is the person's.
-    pub(crate) asked: (i32, i32),
+    /// Whether it fills its screen: opened borderless, or on Linux and Windows full screen, as SDL
+    /// last said.
+    pub(crate) fills: bool,
     /// The layout, once laid out.
     pub(crate) layout: Layout,
     /// The window's pixels per point.
@@ -158,26 +163,25 @@ fn window_of(sdl_id: u32) -> Option<u64> {
         .copied()
 }
 
-/// Whether a window resized to `size` points is at the size the library asked for, `asked`:
-/// within a point each way, which a compositor's rounding at a fractional scale takes (KWin gives
-/// 1920×1199 points for 1920×1200 at 190%).
-fn is_asked(size: (i32, i32), asked: (i32, i32)) -> bool {
-    (size.0 - asked.0).abs() <= 1 && (size.1 - asked.1).abs() <= 1
-}
-
-/// The layout of a window of `bounds` points at `density` pixels a point, inside `insets`, for
-/// the guest's `mode` ([`geometry::layout`]), on a screen of the scale `screen_scale` answers for
-/// that density ([`os::screen_scale`]), which the guest is told.
+/// The layout of a window of `bounds` points at `density` pixels a point, for the guest's `mode`
+/// ([`geometry::layout`]), on a screen of the scale `screen_scale` answers for that density
+/// ([`os::screen_scale`]), which the guest is told. A window that `fills` its screen, with no
+/// shape, cuts a mode a point's pixels larger than it instead of scaling it ([`Layout::filling`]).
 pub(crate) fn window_layout(
     bounds: (f64, f64),
     density: f64,
-    insets: geometry::Insets,
     mode: Option<(u16, u16)>,
     shape: Option<Shape>,
+    fills: bool,
     screen_scale: impl FnOnce(f64) -> f64,
 ) -> Layout {
-    geometry::layout_shaped(bounds, density, insets, mode, shape)
-        .on_screen_of(screen_scale(density))
+    let layout = geometry::layout_shaped(bounds, density, Insets::default(), mode, shape)
+        .on_screen_of(screen_scale(density));
+    if fills && shape.is_none() {
+        layout.filling(mode)
+    } else {
+        layout
+    }
 }
 
 /// Opens `window`'s SDL window (the module doc), unless the window has ended.
@@ -187,9 +191,14 @@ pub(crate) fn open(window: &Arc<Window>) {
     }
     let borderless = crate::env::settings().borderless;
     let taken = each_open(os::frame_of);
-    let Some(opened) = os::open(window, borderless, &taken) else {
-        return;
-    };
+    if let Some(opened) = os::open(window, borderless, &taken) {
+        keep(window, borderless, opened);
+    }
+}
+
+/// Keeps `window`, whose SDL window its OS opened as `opened`, `borderless` or titled, among the
+/// windows open, lays it out and asks for the keyboard's grab.
+pub(crate) fn keep(window: &Arc<Window>, borderless: bool, opened: Opened) {
     // SAFETY: SDL's window, just made on this thread.
     let sdl_id = unsafe { SDL_GetWindowID(opened.sdl).0 };
     OPEN.with(|open| {
@@ -197,8 +206,7 @@ pub(crate) fn open(window: &Arc<Window>) {
             window: Arc::clone(window),
             sdl: opened.sdl,
             sdl_id,
-            follows_guest: !borderless && !window.keeps_its_size(),
-            asked: opened.asked,
+            fills: borderless,
             layout: Layout::default(),
             density: 1.0,
             input: opened.input,
@@ -213,14 +221,20 @@ pub(crate) fn open(window: &Arc<Window>) {
         });
     });
     with_shell(window.id(), |shell| {
-        shell.relayout();
-        shell.held_changed();
+        // Before the layout, which lets the render thread draw: once the window has drawn, the
+        // display tells a resumed VM's guest the modes it offers (`Screen::settled`), and without
+        // the screen's rates it would tell a list cut short, then the whole one.
         if borderless {
             shell.tell_screen();
+        } else if let Some(screen) = crate::screens::screen_for_port(window.port()) {
+            // The display was made at this screen's rate, or, where no screen was known yet, at
+            // 60 Hz: SDL says nothing of a window that stays on the screen it opens on.
+            shell.window.is_on(Some(screen));
         }
+        shell.relayout();
+        shell.stood();
     });
     log::info!(
-        target: "reims_vgpu_window",
         "window {:?} open: {}, {}x{} points",
         window.title(),
         if borderless { "borderless" } else { "windowed" },
@@ -240,16 +254,20 @@ pub(crate) fn close(id: u64) {
     if gone == Some(true) {
         destroy(id);
     }
+    follow_video();
+}
+
+/// Keeps the host's screen on while the guest plays a video and a window shows it, and lets it go
+/// otherwise (`crate::awake`).
+pub(crate) fn follow_video() {
+    let shows = |shell: &Shell| !shell.closed && shell.window.surface().is_visible();
+    crate::awake::follow(
+        || !each_open(|shell| shows(shell).then_some(())).is_empty(),
+        crate::sdl::keep_screen_on,
+    );
 }
 
 /// Window `id`'s render thread let its surface go: SDL's window goes where the display has ended.
-#[cfg_attr(
-    not(any(target_os = "linux", target_os = "windows")),
-    expect(
-        dead_code,
-        reason = "only the SDL thread's render thread holds SDL's window (Linux, Windows)"
-    )
-)]
 pub(crate) fn released(id: u64) {
     let gone = with_shell(id, |shell| {
         shell.released = true;
@@ -273,23 +291,13 @@ fn destroy(id: u64) {
         os::destroy(shell);
         // SAFETY: the window is SDL's, on this thread; its OS and render thread have let go.
         unsafe { SDL_DestroyWindow(sdl) };
-        log::info!(target: "reims_vgpu_window", "window {title:?} closed");
+        log::info!("window {title:?} closed");
     }
 }
 
-/// The guest of window `id` set a mode: a window following the guest's mode is resized for it
-/// (the module doc), and the image is laid out again.
+/// The guest of window `id` set a mode: the image is laid out again.
 pub(crate) fn guest_mode_changed(id: u64) {
-    let taken = each_open(|s| (s.window.id() != id).then(|| os::frame_of(s)).flatten());
-    with_shell(id, |shell| {
-        if shell.follows_guest
-            && !shell.closed
-            && let Some(mode) = shell.window.mode()
-        {
-            os::follow(shell, mode, &taken);
-        }
-        shell.relayout();
-    });
+    with_shell(id, Shell::relayout);
 }
 
 /// The guest of window `id` changed its cursor or showed or hid it.
@@ -313,15 +321,11 @@ pub(crate) fn pointer_dropped(id: u64, at: (u16, u16), mode: (u16, u16)) {
     });
 }
 
-/// The screens changed: every window takes its OS's say ([`os::screens_changed`]) and lays out
-/// again.
+/// The screens changed: every window lays out again.
 pub(crate) fn screens_changed() {
     let ids = each_open(|s| Some(s.window.id()));
     for id in ids {
         with_shell(id, |shell| {
-            if !shell.closed {
-                os::screens_changed(shell);
-            }
             shell.relayout();
             shell.tell_screen();
         });
@@ -334,15 +338,24 @@ pub(crate) fn screens_changed() {
 /// present into a surface the compositor does not show, which under FIFO blocks the present
 /// until it shows again.
 pub(crate) fn batch_over() {
+    let mut told = false;
     OPEN.with(|open| {
         for shell in open.borrow_mut().iter_mut() {
             if let Some(shown) = shell.shown.take()
                 && !shell.closed
             {
-                shell.window.surface().set_visible(shown);
+                told = true;
+                if shown {
+                    shell.window.surface().exposed();
+                } else {
+                    shell.window.surface().set_visible(false);
+                }
             }
         }
     });
+    if told {
+        follow_video();
+    }
 }
 
 /// Whether the window shows after an event of type `kind`, where `before` is what the batch's
@@ -393,22 +406,10 @@ impl Shell {
             k if k == SDL_EVENT_WINDOW_RESIZED.0 => {
                 // SAFETY: a window event.
                 let size = unsafe { (event.window.data1, event.window.data2) };
-                if self.follows_guest && !is_asked(size, self.asked) {
-                    self.follows_guest = false;
-                    log::debug!(
-                        target: "reims_vgpu_window",
-                        "window {:?} sized by the person: it keeps its size",
-                        self.window.title()
-                    );
-                }
                 // On Windows a size of the person's becomes the next the guest is offered whole
                 // first, and on Linux and Windows a window that keeps a shape takes whole steps
                 // of it: the window is laid out at that size, as SDL tells it.
-                #[cfg(any(target_os = "linux", target_os = "windows"))]
-                let refitted = os::resized(self, size);
-                #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-                let refitted = false;
-                if !refitted {
+                if !os::resized(self, size) {
                     self.relayout();
                 }
                 false
@@ -429,8 +430,15 @@ impl Shell {
                 }
                 false
             }
-            k if k == SDL_EVENT_WINDOW_MAXIMIZED.0 || k == SDL_EVENT_WINDOW_ENTER_FULLSCREEN.0 => {
-                self.follows_guest = false;
+            k if k == SDL_EVENT_WINDOW_ENTER_FULLSCREEN.0
+                || k == SDL_EVENT_WINDOW_LEAVE_FULLSCREEN.0 =>
+            {
+                let entered = k == SDL_EVENT_WINDOW_ENTER_FULLSCREEN.0;
+                #[cfg(windows)]
+                os::full_screen_changed(self, entered);
+                self.fills = entered;
+                self.relayout();
+                self.tell_screen();
                 false
             }
             k if shows(k).is_some() => {
@@ -441,16 +449,26 @@ impl Shell {
                 self.close_requested();
                 false
             }
-            k if k == SDL_EVENT_WINDOW_FOCUS_GAINED.0 => self.input.focus_gained(),
-            k if k == SDL_EVENT_WINDOW_FOCUS_LOST.0 => self.input.focus_lost(),
+            k if k == SDL_EVENT_WINDOW_FOCUS_GAINED.0 => {
+                let held_changed = self.input.focus_gained().held_changed;
+                self.input.host_caps_lock(os::caps_lock());
+                held_changed
+            }
+            k if k == SDL_EVENT_WINDOW_FOCUS_LOST.0 => {
+                CAPS_LOCK.left(os::caps_lock());
+                self.input.focus_lost().held_changed
+            }
             k if k == SDL_EVENT_WINDOW_MOUSE_ENTER.0 || k == SDL_EVENT_WINDOW_MOUSE_LEAVE.0 => {
+                if kind == SDL_EVENT_WINDOW_MOUSE_LEAVE.0 {
+                    self.input.pointer_left();
+                }
                 // SDL's cursor is the process's: another window may have hidden it.
                 self.over_image = false;
                 self.refresh_cursor();
                 false
             }
             k if k == SDL_EVENT_DROP_BEGIN.0 => {
-                self.drop_begin();
+                self.batch.begin();
                 false
             }
             k if k == SDL_EVENT_DROP_FILE.0 => {
@@ -475,34 +493,22 @@ impl Shell {
     /// Logs at info that the window gained the keyboard (`gained`) or lost it, with whether SDL
     /// holds its keyboard grab then (`crate::grab::keyboard_line`): SDL takes the grab of a
     /// window that asks for it as the window gains the keyboard, and lets it go as it loses it,
-    /// before it hands the event over (read from SDL 3.4.18's code, `SDL_SendWindowEvent`).
+    /// before it hands the event over (read from SDL 3.4.22's code, `SDL_SendWindowEvent`).
     fn log_focus(&self, gained: bool) {
         // SAFETY: the window is SDL's, on this thread.
         let grabbed = unsafe { SDL_GetWindowKeyboardGrab(self.sdl) };
         let change = KeyboardChange::Focus { gained, grabbed };
         let (id, title) = (self.window.id(), self.window.title());
         log::info!(
-            target: "reims_vgpu_window",
             "{}",
             grab::keyboard_line(id, title, crate::native::now(), change)
         );
-    }
-
-    /// A drop of files onto this window begins: the batch starts empty (`crate::host_drop`),
-    /// where host-drop has an endpoint; without one the drop is ignored, as it was before.
-    fn drop_begin(&mut self) {
-        if crate::env::settings().host_drop_url.is_some() {
-            self.batch.begin();
-        }
     }
 
     /// A file fell on this window at the event's point: its path joins the batch. SDL owns the
     /// event's string only until the next event (`event.drop.data`), so it is copied here, at
     /// once; a path that is not UTF-8 is taken lossily.
     fn drop_file(&mut self, event: &SDL_Event) {
-        if crate::env::settings().host_drop_url.is_none() {
-            return;
-        }
         // SAFETY: a DROP_FILE event; its point and its path are SDL's, valid for this call.
         let (x, y, data) = unsafe {
             (
@@ -521,68 +527,82 @@ impl Shell {
         self.batch.file(x, y, path);
     }
 
-    /// A drop of files onto this window completed at the event's point: where the batch holds
-    /// files and host-drop has an endpoint, they are queued for host-drop's one worker to post
-    /// (`crate::host_drop::post`, which neither connects nor writes here), at their place over
-    /// this window's image now. A failed post is logged with the endpoint's status or I/O fault
-    /// alone: no token, no path.
+    /// A drop of files onto this window completed at the event's point: where the batch holds files
+    /// and host-drop's endpoint can be read, they are queued for host-drop's one worker to post
+    /// (`crate::host_drop::post`, which neither connects nor writes here), at their place over this
+    /// window's image now. A failed post is logged with the endpoint's status or I/O fault alone:
+    /// no token, no path.
     fn drop_complete(&mut self, event: &SDL_Event) {
-        let settings = crate::env::settings();
-        let Some(url) = settings.host_drop_url.clone() else {
-            return;
-        };
         // SAFETY: a DROP_COMPLETE event; its point is SDL's, valid for this call.
         let (x, y) = unsafe { (f64::from(event.drop.x), f64::from(event.drop.y)) };
         let Some(completed) = self.batch.complete(x, y) else {
             return;
         };
-        let Some(url) = crate::host_drop::parse_host_drop_url(&url) else {
+        let settings = crate::env::settings();
+        let url = settings.host_drop_url.as_deref();
+        let Some(url) = url.and_then(crate::host_drop::parse_host_drop_url) else {
             return;
         };
-        let payload = DropPayload::at(completed, &self.layout.image);
+        let payload = os::drop_at(self, completed);
         crate::host_drop::post(url, settings.host_drop_token.clone(), payload);
     }
 
-    /// The person closed the window: the input lets go ([`os::Input::close_requested`]), and the
-    /// person is asked whether to turn the VM off ([`close_asked`]), where the host would hear of
-    /// it; Turn Off tells the host, which ends the VM ([`answered`]). The window stays until the
-    /// display's release closes it.
+    /// The person closed the window: the input lets go ([`Input::closing`]), and the person is
+    /// asked whether to turn the VM off ([`close_asked`]), where the host would hear of it; Turn
+    /// Off tells the host, which ends the VM ([`answered`]). The window stays until the display's
+    /// release closes it.
     pub(crate) fn close_requested(&mut self) {
-        log::info!(
-            target: "reims_vgpu_window",
-            "window {:?}: closed by the person",
-            self.window.title()
-        );
+        log::info!("window {:?}: closed by the person", self.window.title());
         close_asked(self, close::request);
     }
 
-    /// Sends what the input queued to the host's callbacks, while the window has them, and has
-    /// the OS hold the host's pointer as the input asks (`os::apply_hold`).
+    /// Sends what the input queued to the host's callbacks, while the window has them
+    /// ([`Window::send_each`]), each pointer event telling the window first
+    /// ([`Window::pointer_sent`]), and has the OS hold the host's pointer as the input asks
+    /// (`os::apply_hold`).
     pub(crate) fn flush(&mut self) {
-        self.input.flush(&self.window);
+        self.window
+            .send_each(self.input.take(), |callbacks, event| {
+                if matches!(event, ToHost::Pointer(_)) {
+                    self.window.pointer_sent();
+                }
+                crate::input::send(callbacks, event);
+            });
         os::apply_hold(self);
     }
 
     /// The keyboard's grab or the window's focus changed: the OS asks for the grab or lets it go
     /// where the input's ask changed ([`os::grab_keyboard`]: as the window opens, at the release
-    /// chord, and as the window next gains the keyboard), the keys the OS's side acts on itself
-    /// follow ([`os::keys_follow`]), and the title follows.
+    /// chord, as the window next gains the keyboard, and as the VM stands and goes on), the keys
+    /// the OS's side acts on itself follow (Windows' Alt+F4, `os::keys_follow`), and the title
+    /// follows.
     pub(crate) fn held_changed(&mut self) {
         let wanted = self.input.holds_keyboard();
         if wanted != self.grab_asked {
             self.grab_asked = wanted;
             os::grab_keyboard(self, wanted);
         }
+        #[cfg(windows)]
         os::keys_follow(self);
         self.refresh_title();
     }
 
-    /// Sets the title: the window's, then the release chord while something holds
+    /// Whether the VM or its picture stands may have changed: the window holds neither the keyboard
+    /// nor the host's pointer while one does ([`Window::stands`]), and the title follows.
+    fn stood(&mut self) {
+        self.input.stands(self.window.stands());
+        self.flush();
+        self.held_changed();
+    }
+
+    /// Sets the title: the window's, then why the VM or its picture stands, where it does
+    /// ([`Window::title_note`]), then the release chord while something holds
     /// ([`Input::title_suffix`]).
     pub(crate) fn refresh_title(&self) {
         let title = c_string(&format!(
-            "{}{}",
+            "{}{}{}",
             self.window.title(),
+            self.window.title_note(),
             self.input.title_suffix()
         ));
         // SAFETY: the window is SDL's, on this thread; the title is copied.
@@ -590,19 +610,24 @@ impl Shell {
     }
 
     /// Tells the window the host screen it is on now, as its OS places it, where SDL says it moved
-    /// to another screen (`SDL_EVENT_WINDOW_DISPLAY_CHANGED`) and where the screens change, and
-    /// a borderless window at its opening too; at no other time. A borderless window is told the
-    /// screen it fills ([`Window::fills`], [`os::filled_screen`]), whose rates its display
-    /// offers; a titled one the screen it is on ([`Window::is_on`], [`os::screen_of`]), whose
-    /// rate alone its display offers. Until SDL first says the window moved, a titled window's
-    /// display offers the rate of the screen it opens on ([`crate::screens::screen_for_port`]).
+    /// to another screen (`SDL_EVENT_WINDOW_DISPLAY_CHANGED`), where the screens change and where
+    /// it goes full screen or leaves it, and a borderless window at its opening too; at no other
+    /// time. A window that fills its screen, borderless or full screen, is told that screen
+    /// ([`Window::fills`], [`os::filled_screen`]), whose rates its display offers; a titled one
+    /// the screen it is on ([`Window::is_on`], [`os::screen_of`]), whose rate alone its display
+    /// offers. A titled window's opening tells it the screen it opens for ([`keep`],
+    /// [`crate::screens::screen_for_port`]), whose rate its display offers until SDL first says
+    /// the window moved: SDL's own answer can be another screen until the compositor shows it.
     /// On Wayland, SDL's answer is the output the compositor last said the window's surface
-    /// entered (SDL 3.4.18's `Wayland_GetDisplayForWindow`, read from its code).
+    /// entered (SDL 3.4.22's `Wayland_GetDisplayForWindow`, read from its code). While the host
+    /// has no screen ([`os::no_screens`]), as while its last one sleeps with its link dropped, the
+    /// window keeps the one it was told: the display would tell its guest a shorter list of modes,
+    /// and the old one again as the screen wakes, and the guest would lose a rate the person set.
     fn tell_screen(&self) {
-        if self.closed {
+        if self.closed || os::no_screens() {
             return;
         }
-        if crate::env::settings().borderless {
+        if self.fills {
             self.window.fills(os::filled_screen(self));
         } else {
             self.window.is_on(os::screen_of(self));
@@ -610,27 +635,28 @@ impl Shell {
     }
 
     /// Lays the image out again over the window's size and scale (the module doc), and tells the
-    /// render thread.
+    /// render thread. A window laid out keeps its layout while the host has no screen
+    /// ([`Shell::tell_screen`]), as a size the window system gives it then is no screen's: the
+    /// next change of the screens lays it out again.
     pub(crate) fn relayout(&mut self) {
+        if self.layout != Layout::default() && os::no_screens() {
+            return;
+        }
         let Some((bounds, density)) = os::metrics(self) else {
             return;
         };
-        let insets = os::insets(self);
         let (mode, shape) = (self.window.mode(), self.window.shape());
-        let layout = window_layout(bounds, density, insets, mode, shape, |density| {
+        let layout = window_layout(bounds, density, mode, shape, self.fills, |density| {
             os::screen_scale(self, density)
         });
         if layout != self.layout || density.to_bits() != self.density.to_bits() {
-            log::debug!(
-                target: "reims_vgpu_window",
-                "layout: {bounds:?} points at {density} pixels a point, insets {insets:?}: \
-                 {layout:?}"
-            );
+            log::debug!("layout: {bounds:?} points at {density} pixels a point: {layout:?}");
             self.layout = layout;
             self.density = density;
             self.refresh_cursor();
         }
         self.window.surface().set_layout(layout);
+        #[cfg(target_os = "linux")]
         os::laid_out(self);
     }
 
@@ -709,7 +735,7 @@ fn cursor_step(has_pointer: bool, over_image: bool, hidden: bool) -> CursorStep 
 /// Logs that SDL refused `what` for the window titled `title`.
 pub(crate) fn refused(what: &str, title: &str) {
     log::warn!(
-        target: "reims_vgpu_window", kind:% = what;
+        kind:% = what;
         "window {title:?}: {what}: {}",
         sdl_error()
     );
@@ -727,7 +753,8 @@ fn focus_of(kind: u32) -> Option<bool> {
 
 /// Whether a window event of type `kind` shows the window to the person, or hides it: shown,
 /// exposed or restored; hidden, minimized or covered (`SDL_EVENT_WINDOW_OCCLUDED`, which SDL
-/// sends on Wayland for a window the compositor suspends, and on macOS for one fully covered).
+/// sends on Wayland for a window the compositor suspends, and on X11 for one its window manager
+/// hides without closing).
 /// `None` for any other event.
 fn shows(kind: u32) -> Option<bool> {
     match kind {
@@ -750,10 +777,8 @@ fn shows(kind: u32) -> Option<bool> {
 /// The steps of a close the person asks for ([`close_asked`]) and of the display's end
 /// ([`ended`]).
 trait Closing {
-    /// The person closed the window: the input lets go, every key and button held going up.
+    /// The input lets go, every key and button held going up.
     fn let_go(&mut self);
-    /// The display ended: the input lets go as for [`Closing::let_go`].
-    fn let_go_at_the_end(&mut self);
     /// What the input queued goes to the host.
     fn flush(&mut self);
     /// The keyboard's grab goes, where the window asked for it.
@@ -769,10 +794,6 @@ trait Closing {
 
 impl Closing for Shell {
     fn let_go(&mut self) {
-        self.input.close_requested();
-    }
-
-    fn let_go_at_the_end(&mut self) {
         self.input.closing();
     }
 
@@ -812,7 +833,7 @@ impl Closing for Shell {
 fn close_asked(c: &mut impl Closing, request: impl FnOnce(bool) -> Step) {
     let_go_for_close(c);
     match request(c.host_hears()) {
-        Step::Nothing => {}
+        Step::Nothing | Step::Resume => {}
         Step::Ask => c.ask(),
         Step::Tell => c.tell_host(),
     }
@@ -826,34 +847,45 @@ fn let_go_for_close(c: &mut impl Closing) {
     c.flush();
 }
 
+/// The GPU's device of window `id`, which showed frames, is lost and its picture stands still: the
+/// person is told as a close asks ([`close_asked`], `crate::close`), the title says so, and the
+/// window holds neither the keyboard nor the host's pointer from then on ([`Shell::stood`]).
+pub(crate) fn gpu_lost(id: u64) {
+    with_shell(id, |shell| {
+        if !shell.closed {
+            close_asked(shell, close::gpu_lost);
+            shell.stood();
+        }
+    });
+}
+
+/// Why the VM stands changed: window `id`'s title and its hold of the keyboard and the host's
+/// pointer follow ([`Shell::stood`]), and while the VM is stopped the person is told as a close asks
+/// ([`close_asked`], `crate::close`).
+pub(crate) fn standing_changed(id: u64) {
+    with_shell(id, |shell| {
+        if !shell.closed {
+            if close::stands() {
+                close_asked(shell, close::standing_changed);
+            }
+            shell.stood();
+        }
+    });
+}
+
 /// The person answered the question a close asked ([`close_asked`]) for windows `ids`: Turn Off
-/// tells each one's host, which ends the VM; Cancel, or a question that could not show, tells
+/// tells each one's host, which ends the VM; Resume has the first one's run it again; Cancel, or a question that could not show, tells
 /// none, and the VM runs on (`crate::close::answered`). A window whose display has ended tells
 /// nothing: its host's callbacks are gone.
 pub(crate) fn answered(ids: &[u64], answer: Answer) {
-    if close::answered(answer) {
-        for &id in ids {
-            with_shell(id, |shell| shell.tell_host());
-        }
-    }
+    follow(close::answered(answer), ids);
 }
 
-/// Quit (macOS), for windows `ids`, the key window's first: each window's input lets go
-/// ([`let_go_for_close`]), and one question, over the first window, asks for them all, where any
-/// host would hear of it; Turn Off tells each one's host ([`answered`]).
-#[cfg_attr(
-    not(target_os = "macos"),
-    expect(dead_code, reason = "Quit is the macOS application's")
-)]
-pub(crate) fn quit_asked(ids: &[u64]) {
-    let mut hears = false;
-    for &id in ids {
-        with_shell(id, |shell| {
-            let_go_for_close(shell);
-            hears |= shell.host_hears();
-        });
-    }
-    match close::request(hears) {
+/// Does `step` for windows `ids`: Ask over the first window for them all, cancelled where it is
+/// gone; Tell tells each one's host; Resume has the first one's run the VM again, as they are one
+/// VM's.
+fn follow(step: Step, ids: &[u64]) {
+    match step {
         Step::Nothing => {}
         Step::Ask => {
             let asked = ids
@@ -868,6 +900,15 @@ pub(crate) fn quit_asked(ids: &[u64]) {
                 with_shell(id, |shell| shell.tell_host());
             }
         }
+        Step::Resume => {
+            let resume = (ids.first())
+                .and_then(|&id| with_shell(id, |shell| shell.window.callbacks()))
+                .flatten()
+                .and_then(|callbacks| callbacks.resume);
+            if let Some(resume) = resume {
+                resume();
+            }
+        }
     }
 }
 
@@ -876,7 +917,7 @@ pub(crate) fn quit_asked(ids: &[u64]) {
 /// the window as it hides. The title and the cursor are left: the window no longer shows, and
 /// SDL's cursor is the process's, which another window sets as the pointer enters it.
 fn ended(c: &mut impl Closing) {
-    c.let_go_at_the_end();
+    c.let_go();
     c.flush();
     c.ungrab();
 }
@@ -898,6 +939,25 @@ pub(crate) fn settle() {
     }
 }
 
+/// How long the UI thread may wait at `now`, in ms, while a touchpad's gesture is under way in a
+/// window's guest: none where none is.
+#[cfg(target_os = "linux")]
+pub(crate) fn swipe_wait(now: u64) -> Option<i32> {
+    each_open(|s| s.input.swipe_wait(now)).into_iter().min()
+}
+
+/// A touchpad's fingers lifted, at `at` in ns: the gesture under way in a window's guest ends.
+#[cfg(target_os = "linux")]
+pub(crate) fn fingers_lifted(at: u64) {
+    let ids = each_open(|s| (!s.closed).then(|| s.window.id()));
+    for id in ids {
+        with_shell(id, |shell| {
+            shell.input.fingers_lifted(at);
+            shell.flush();
+        });
+    }
+}
+
 /// The compositor took the keyboard from the window that has it with no focus change SDL reports
 /// (on X11 another client's grab, `super::os`'s module doc): its input lifts every key and button
 /// held, and what that queued goes to the host.
@@ -915,6 +975,7 @@ pub(crate) fn keyboard_taken() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::close::Topic;
 
     /// Only the window the pointer is in sets SDL's cursor, which is the process's: another
     /// window's refresh leaves it as it is, whatever it shows
@@ -958,10 +1019,6 @@ mod tests {
             self.steps.push("let go");
         }
 
-        fn let_go_at_the_end(&mut self) {
-            self.steps.push("let go at the end");
-        }
-
         fn flush(&mut self) {
             self.steps.push("flush");
         }
@@ -989,7 +1046,7 @@ mod tests {
     fn a_close_sends_the_key_ups_before_it_asks_and_keeps_the_grab() {
         let mut asks = close::Asks::default();
         let mut window = Recorded::new();
-        close_asked(&mut window, |hears| asks.request(hears));
+        close_asked(&mut window, |hears| asks.request(hears, Topic::TurnOff));
         assert_eq!(window.steps, ["let go", "flush", "ask"]);
     }
 
@@ -1001,19 +1058,19 @@ mod tests {
         let mut asks = close::Asks::default();
         let mut unheard = Recorded::new();
         unheard.hears = false;
-        close_asked(&mut unheard, |hears| asks.request(hears));
+        close_asked(&mut unheard, |hears| asks.request(hears, Topic::TurnOff));
         assert_eq!(unheard.steps, ["let go", "flush"]);
 
         let mut first = Recorded::new();
-        close_asked(&mut first, |hears| asks.request(hears));
+        close_asked(&mut first, |hears| asks.request(hears, Topic::TurnOff));
         assert_eq!(first.steps, ["let go", "flush", "ask"]);
-        assert!(!asks.answered(Answer::Cancel));
+        assert_eq!(asks.answered(Answer::Cancel, Topic::TurnOff), Step::Nothing);
         let mut again = Recorded::new();
-        close_asked(&mut again, |hears| asks.request(hears));
+        close_asked(&mut again, |hears| asks.request(hears, Topic::TurnOff));
         assert_eq!(again.steps, ["let go", "flush", "ask"]);
-        assert!(asks.answered(Answer::TurnOff));
+        assert_eq!(asks.answered(Answer::TurnOff, Topic::TurnOff), Step::Tell);
         let mut later = Recorded::new();
-        close_asked(&mut later, |hears| asks.request(hears));
+        close_asked(&mut later, |hears| asks.request(hears, Topic::TurnOff));
         assert_eq!(later.steps, ["let go", "flush", "tell host"]);
     }
 
@@ -1023,7 +1080,7 @@ mod tests {
     fn the_end_lets_go_of_the_grab() {
         let mut window = Recorded::new();
         ended(&mut window);
-        assert_eq!(window.steps, ["let go at the end", "flush", "ungrab"]);
+        assert_eq!(window.steps, ["let go", "flush", "ungrab"]);
     }
 
     /// A window hidden, minimized or covered (a Wayland compositor's suspended one) stops
@@ -1069,16 +1126,5 @@ mod tests {
             Some(true)
         );
         assert_eq!(batch(&[resized, SDL_EVENT_WINDOW_FOCUS_LOST]), None);
-    }
-
-    /// A resize to the size asked for, or within a point of it, keeps the window following the
-    /// guest's mode; any other is the person's
-    #[test]
-    fn a_resize_within_a_point_of_the_asked_size_is_the_library_s() {
-        assert!(is_asked((1920, 1200), (1920, 1200)));
-        assert!(is_asked((1920, 1199), (1920, 1200)));
-        assert!(is_asked((1921, 1201), (1920, 1200)));
-        assert!(!is_asked((1918, 1200), (1920, 1200)));
-        assert!(!is_asked((1920, 1100), (1920, 1200)));
     }
 }

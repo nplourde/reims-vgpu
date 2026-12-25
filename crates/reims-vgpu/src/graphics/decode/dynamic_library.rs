@@ -54,12 +54,11 @@ impl<P: Platform> GraphicsDecoder<P> {
         let Some(library) = library.resolve() else {
             return answer(RGFX_STATUS_REFUSED);
         };
-        let made = match device.new_dynamic_library(&library)? {
+        let made = match device.new_dynamic_library(&library) {
             Ok(Some(made)) => made,
             Ok(None) => return answer(RGFX_STATUS_REFUSED),
             Err(e) => {
                 log::info!(
-                    target: "reims_vgpu::graphics",
                     "a dynamic library create (seqno {}, object {:#x}) of library {:#x} was \
                      refused: {}",
                     header.seqno,
@@ -70,6 +69,7 @@ impl<P: Platform> GraphicsDecoder<P> {
                 return answer(RGFX_STATUS_REFUSED);
             }
         };
+        self.record_create(message);
         self.store(m.obj_id, super::Entry::of(ObjHandle::DynamicLibrary(made)));
         answer(RGFX_STATUS_OK)
     }
@@ -110,8 +110,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             if record.name_len == 0 {
                 out.preloaded.push(library);
             } else {
-                let name = str_tail(message, record.name_offset, record.name_len)
-                    .ok_or(DecodeError::Malformed)?;
+                let name = str_tail(message, record.name_offset, record.name_len)?;
                 out.loaded.push((name.to_owned(), library));
             }
         }
@@ -135,11 +134,11 @@ mod tests {
     /// A `DYNAMIC_LIBRARY_CREATE` under `obj_id` of library `library`.
     fn create(obj_id: u64, library: u64) -> Vec<u8> {
         RgfxDynamicLibraryCreate {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_DYNAMIC_LIBRARY_CREATE,
-                size: size_of::<RgfxDynamicLibraryCreate>() as u32,
-                seqno: 7,
-            },
+            header: RgfxMsgHeader::of(
+                RGFX_CMD_DYNAMIC_LIBRARY_CREATE,
+                size_of::<RgfxDynamicLibraryCreate>(),
+                7,
+            ),
             obj_id,
             library_obj_id: library,
         }

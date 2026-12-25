@@ -1,4 +1,4 @@
-//! Each context's objects (docs/graphics-kext/design.md, "The host's decoder"): the table of a
+//! Each context's objects (docs/graphics-kext/design.md, "Where the decoder lives"): the table of a
 //! process's objects, by id, with what each lies over, and the views through which a message
 //! names them. No lock of the device's is held while a message of one context is carried out, so
 //! a command buffer's walk and commit never hold up another context's, nor ring 0.
@@ -16,9 +16,9 @@
 //!
 //! **What an entry is.** An object's handle, the region span it lies over, the CPU copy of a
 //! `Managed` one, where a texture over an IOSurface plane lies in its buffer, and a queue's counts:
-//! all set when it is made, and never changed while it is in the table. Each entry is boxed, so
-//! it stays where it is while the table changes, and a view lends it out without a count taken or
-//! a lock held.
+//! all set when it is made, and never changed while it is in the table, but for a compute state's
+//! note that it ran ([`Entry::dispatched`]). Each entry is boxed, so it stays where it is while the
+//! table changes, and a view lends it out without a count taken or a lock held.
 //!
 //! **When an entry goes.** An entry removed (a destroy, an id made again, the context's close or
 //! the device's reset) while a view that names it is open is kept on the table's gone list, where
@@ -54,18 +54,17 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::ptr::NonNull;
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use parking_lot::RwLock;
-use reims_vgpu_vulkan::core::collections::hasher::KeyBuild;
+use reims_vgpu_vulkan::core::collections::KeyBuild;
 use reims_vgpu_vulkan::core::host::HostPtr;
 use reims_vgpu_vulkan::core::platform::Platform;
 use reims_vgpu_vulkan::core::platform::command::EscapedCopies;
 use reims_vgpu_vulkan::core::sync::Mutex;
 
 use super::lane::Lane;
-use super::managed::ManagedCopy;
-use super::surface_cache::Repitched;
+use super::managed::{ManagedCopy, ManagedPart};
 use super::surface_cache::Unshaped;
 use super::surface_cache::shapes::ShapeUse;
 use super::surface_order::Marks;
@@ -76,8 +75,17 @@ use super::{Drain, ObjHandle, TableObject, drop_refused};
 /// lane ([`super::lane`]), which closes as the queue's entry goes.
 pub(crate) struct QueueCounts {
     /// How many of its command buffers that wait for an event are begun and not yet scheduled. A
-    /// buffer committed behind one is not submitted until it is, as Metal's is not.
+    /// buffer committed behind one is not submitted until it is, as Metal's is not. Those that
+    /// wait for a pipeline's compile alone are among them ([`Self::compiles`]).
     pub(crate) held: Arc<AtomicUsize>,
+    /// How many of those wait for more than a compile: an event, or a deferred copy of a device
+    /// cache. Such a buffer, and one behind it, is not committed in parts ([`super::split`],
+    /// "Which buffers").
+    pub(crate) held_whole: Arc<AtomicUsize>,
+    /// Cloned for each of its command buffers that waits, or is to wait, for a pipeline's compile
+    /// before its walk, until that wait ends, or at a dispatch, until its work here ends
+    /// ([`Self::compiles`]).
+    pub(crate) compiling: Arc<()>,
     /// How many command buffers the host made on it have not completed (a take on a doorbell's
     /// thread).
     pub(crate) in_flight: Arc<AtomicUsize>,
@@ -85,6 +93,9 @@ pub(crate) struct QueueCounts {
     /// completion is not yet seen. A walk behind one cuts its buffer's parts by their estimated
     /// GPU time ([`super::split`], "How many parts").
     pub(crate) out: Arc<AtomicUsize>,
+    /// How many of the copies of upload chunks the host committed on it ahead of a command buffer's
+    /// walk have not completed ([`super::early_copy`]): in flight, and not among `out`.
+    pub(crate) copies: Arc<AtomicUsize>,
     /// Its last rate of GPU time to walk time, as a walk in parts of one of its buffers measured
     /// it ([`super::split`], "How far ahead of the GPU").
     pub(crate) rate: Arc<super::split::QueueRate>,
@@ -112,8 +123,11 @@ impl QueueCounts {
     pub(crate) fn on(lane: Arc<Lane>, order: Arc<super::surface_order::Marks>) -> QueueCounts {
         QueueCounts {
             held: Arc::default(),
+            held_whole: Arc::default(),
+            compiling: Arc::default(),
             in_flight: Arc::default(),
             out: Arc::default(),
+            copies: Arc::default(),
             rate: Arc::default(),
             order,
             line: Arc::default(),
@@ -121,6 +135,12 @@ impl QueueCounts {
             lane,
             answered: Mutex::default(),
         }
+    }
+
+    /// Whether a command buffer of it waits for a pipeline's compile, so those begun after it
+    /// wait for the compile too.
+    pub(crate) fn compiles(&self) -> bool {
+        Arc::strong_count(&self.compiling) > 1
     }
 }
 
@@ -130,15 +150,10 @@ impl Drop for QueueCounts {
     }
 }
 
-/// What keeps bytes the platform imports mapped (a lease on the guest's RAM, a pages block's view,
-/// a keep of a pool piece's block): a deallocator over them holds it, so they are unmapped only
-/// once the platform let go of its import of them, wherever the last of its holds goes.
-pub(crate) type BytesKeep = Arc<dyn std::any::Any + Send + Sync>;
-
 /// Where a buffer over the guest's memory has its contents, as the host reaches them: `length`
-/// bytes from `at`, past `ram` where it has one (a byte of the guest's RAM mapping, which lives as
-/// long as the device, or of a pages block's view, which the buffer keeps mapped), else at region
-/// offset `at`. What a `Managed` texture's CPU copy is read through ([`super::managed`]).
+/// bytes from `at`, past `ram` where it has one (a byte of a block of the guest's Shared pool,
+/// which the buffer's heap keeps, or of a pages block's view, which the buffer keeps mapped), else
+/// at region offset `at`. What a `Managed` texture's CPU copy is read through ([`super::managed`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct GuestBytes {
     /// The first byte `at` counts from; `None` for the region's.
@@ -154,8 +169,15 @@ pub(crate) struct GuestBytes {
 pub(crate) struct Entry<P: Platform> {
     /// The CPU copy of a `Managed` buffer or texture ([`super::managed`]).
     pub(crate) managed: Option<ManagedCopy<P>>,
+    /// A view of a `Managed` texture of two copies: the levels and slices of the texture it shows
+    /// ([`ManagedPart`]); `None` for any other object.
+    pub(crate) managed_part: Option<Box<ManagedPart>>,
     /// The object.
     pub(crate) handle: ObjHandle<P>,
+    /// The block of the host's an indirect command buffer or a visible function table lies in
+    /// ([`super::object_blocks`]), given back after it; `None` for any other object, and for one
+    /// the platform placed itself.
+    pub(crate) own_block: Option<Arc<crate::pool::ObjectBlock>>,
     /// The region span (offset, length) it lies over, for an object over the region's memory: a
     /// buffer or heap over host memory, and what is placed in one (a buffer at an offset, a texture
     /// in the heap or over the buffer), with its parent's span. A block is not given out again
@@ -166,15 +188,9 @@ pub(crate) struct Entry<P: Platform> {
     pub(crate) place: Option<PlanePlace>,
     /// A command queue's counts.
     pub(crate) queue: Option<QueueCounts>,
-    /// A heap over a pages block's pages (`HEAP_OVER_PAGES`): the host bytes it lies in, in the
-    /// guest's RAM or the block's view, its first byte and length, which `span`, the block's, does
-    /// not name.
+    /// A heap over a block of the guest's Shared pool (`HEAP_OVER_POOL`): the host bytes it lies
+    /// in, its first byte and length, which `span`, its place in the pool, does not name.
     pub(crate) ram: Option<(HostPtr, u64)>,
-    /// What keeps `ram`'s bytes mapped, which the heap's deallocator holds too: the lease on the
-    /// guest's RAM for a pages block of one run, the block's view for one of more, or a keep of
-    /// the pool piece's block for a heap over the pool. What a no-copy buffer over them holds
-    /// (`BUFFER_MANAGED_AT_OFFSET`).
-    pub(crate) ram_kept: Option<BytesKeep>,
     /// A buffer whose contents are the guest's bytes: where they lie, which `span` names only for
     /// a buffer over its own block (`BUFFER_OVER_HOST_MEMORY`); `None` for any other object.
     pub(crate) bytes: Option<GuestBytes>,
@@ -186,20 +202,13 @@ pub(crate) struct Entry<P: Platform> {
     /// An indirect command buffer's commands whose draws and dispatches are dropped
     /// ([`super::icb::Dropped`]); `None` for any other object.
     pub(crate) icb_dropped: Option<Box<super::icb::Dropped>>,
-    /// A buffer over a block's device cache that lays its surface's planes out at the GPU's
-    /// pitch: that layout, by which each texture over the buffer is placed in it
-    /// ([`Repitched`]); `None` for any other object.
-    pub(crate) laid_out: Option<Arc<Repitched>>,
-    /// A texture over a plane of a device cache laid out at the GPU's pitch: its block, and
-    /// whether it lies in the cache or in the block's wide home ([`LaidUse`]); `None` for any
-    /// other object.
-    pub(crate) laid_use: Option<LaidUse>,
-    /// A texture, or a view of one, that is a view of a shape's image over a device cache in the
-    /// per-shape form, and the reference it holds to the shape ([`ShapeUse`]); in the default
-    /// form, one over a cache's buffer, and its reference to the shape the per-shape form would
-    /// give it, in the cache's shadow, for the counts alone. `None` for any other object.
+    /// A compute state named by a command buffer whose pre-pass found no dispatch to make
+    /// ([`super::prepass`], "Before the buffer is answered"); unset for any other object.
+    pub(crate) dispatched: AtomicBool,
+    /// A texture, or a view of one, that is a view of a shape's image over a device cache, and
+    /// the reference it holds to the shape ([`ShapeUse`]). `None` for any other object.
     pub(crate) shape: Option<ShapeUse>,
-    /// An object over a device cache's buffer itself, in the per-shape form not through a
+    /// An object over a device cache's buffer itself, not through a
     /// shape's image: the buffer over a block's surface pages that is its cache, and each
     /// texture or view over it that is no view of a shape's image. The GPU's work through it
     /// writes the cache's buffer, which the cache's record of its written bytes holds none of: a
@@ -208,20 +217,20 @@ pub(crate) struct Entry<P: Platform> {
     ///
     /// [`GraphicsDecoder::note_over_cache`]: super::GraphicsDecoder::note_over_cache
     pub(crate) over_cache: bool,
-    /// In the per-shape form, a texture or view over a device cache's buffer itself: its hold on
+    /// A texture or view over a device cache's buffer itself: its hold on
     /// the cache, which keeps the buffer as current as the shapes while it lives, and what an
     /// encoder's use of it may write ([`Unshaped`]); `None` for any other object.
     pub(crate) unshaped: Option<Unshaped>,
     /// A no-copy buffer whose identity the guest may hand on with no message naming it, and
     /// whether it did ([`super::escape`]); `None` for any other object.
     pub(crate) escape: Option<super::escape::Escape>,
-    /// A heap over a copy of its pages on its process's escaped copies, which it leaves at its drop
-    /// ([`super::escape::Listed`]); `None` for any other object.
-    pub(crate) listed: Option<super::escape::Listed>,
     /// A texture over an IOSurface's plane 0, which a present shows: the display's view of it
     /// ([`crate::graphics::ShownView`]), kept while the entry lives and while the display shows
     /// the texture; `None` for any other object.
     pub(crate) shown_view: Option<Arc<crate::graphics::ShownView<P>>>,
+    /// What makes the object again in another process ([`super::record`]); `None` where no records
+    /// are kept, and for an object whose make none holds.
+    pub(crate) record: Option<Arc<super::record::Record<P>>>,
     /// The table's clock at its make.
     made: u64,
     /// The first clock of a view that names it: its make's, or the making message's view's where
@@ -233,27 +242,38 @@ pub(crate) struct Entry<P: Platform> {
 }
 
 impl<P: Platform> Entry<P> {
+    /// The kind of make the object was counted as ([`super::unkept`]); `None` where none is.
+    pub(crate) fn made_as(&self) -> Option<super::unkept::Kind> {
+        self.live.as_ref().map(super::unkept::Live::kind)
+    }
+
+    /// Whether it is a texture whose texels lie in a block's device cache: in one of the cache's
+    /// images or in its buffer.
+    pub(crate) fn texels_in_cache(&self) -> bool {
+        matches!(self.handle, ObjHandle::Texture(_)) && (self.over_cache || self.shape.is_some())
+    }
+
     /// An entry of `handle` alone.
     pub(crate) fn of(handle: ObjHandle<P>) -> Self {
         Entry {
             managed: None,
+            managed_part: None,
             handle,
+            own_block: None,
             span: None,
             place: None,
             queue: None,
             ram: None,
-            ram_kept: None,
             bytes: None,
             over_view: false,
             icb_dropped: None,
-            laid_out: None,
-            laid_use: None,
+            dispatched: AtomicBool::new(false),
             shape: None,
             over_cache: false,
             unshaped: None,
             escape: None,
-            listed: None,
             shown_view: None,
+            record: None,
             made: 0,
             seen: 0,
             live: None,
@@ -276,13 +296,6 @@ impl<P: Platform> Entry<P> {
     /// The entry, a buffer over a block's surface view (the field `over_view`).
     pub(crate) fn over_view(mut self) -> Self {
         self.over_view = true;
-        self
-    }
-
-    /// The entry, a buffer over a device cache laid out as `laid_out` says (the field
-    /// `laid_out`).
-    pub(crate) fn laid_out(mut self, laid_out: Option<Arc<Repitched>>) -> Self {
-        self.laid_out = laid_out;
         self
     }
 
@@ -371,18 +384,6 @@ impl TableCounts {
         self.heaps += other.heaps;
         self.managed_copies += other.managed_copies;
     }
-}
-
-/// A texture over a plane of a surface whose device cache lays its planes out at the GPU's pitch
-/// ([`Repitched`]), as a command buffer's walk notes each use of it
-/// ([`super::surface_cache::Caches::reconcile`]): the block, whether the texture lies in the
-/// block's wide home rather than in the cache (`super::surface_cache`, "Wider than the plane"), and
-/// whether the use may write it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct LaidUse {
-    pub(crate) block: u64,
-    pub(crate) wide: bool,
-    pub(crate) writes: bool,
 }
 
 /// An entry the table owns: boxed, and freed only by its drop, so a view's pointer to it stays
@@ -534,12 +535,16 @@ pub(crate) fn let_go<P: Platform>(removed: Vec<Removed<P>>) {
     for r in removed {
         let id = r.id;
         let Entry {
-            managed, handle, ..
+            managed,
+            handle,
+            own_block,
+            ..
         } = r.into_entry();
         if let Some(copy) = managed {
             drop_refused(id, copy);
         }
         drop_refused(id, handle);
+        drop(own_block);
     }
 }
 
@@ -664,7 +669,7 @@ impl<P: Platform> Tables<P> {
 /// on its queue's thread and closed after its walk on its lane's, holds up neither the lanes'
 /// lookups of the table nor ring 0's makes: as the write lock, the view's taking was 1.2 µs of a
 /// Super Resolution buffer's begin on the Iris Xe host, up to 9.8 µs in one of a hundred
-/// (**measured** 2026-11-14, laps of the begin, gpre m3-max-31335).
+/// (**measured** 2026-11-14, laps of the begin, gpre job 31335).
 #[derive(Default)]
 struct Views {
     /// How many views are open at each clock.
@@ -818,11 +823,39 @@ impl<P: Platform> Context<P> {
     pub(crate) fn insert_after(
         &self,
         id: u64,
+        entry: Entry<P>,
+        seen_from: Option<u64>,
+        pending: Vec<Pending>,
+    ) -> Made<P> {
+        self.insert_in(&mut self.tables.write(), id, entry, seen_from, pending)
+    }
+
+    /// [`Self::insert_after`], where `live` answers, under the table's lock, that the entry is
+    /// still to be stored; `None` where it is not.
+    pub(crate) fn insert_if(
+        &self,
+        id: u64,
+        entry: Entry<P>,
+        seen_from: Option<u64>,
+        pending: Vec<Pending>,
+        live: impl FnOnce() -> bool,
+    ) -> Option<Made<P>> {
+        let mut t = self.tables.write();
+        if !live() {
+            return None;
+        }
+        Some(self.insert_in(&mut t, id, entry, seen_from, pending))
+    }
+
+    /// [`Self::insert_after`], in the table `t`, whose lock the caller holds.
+    fn insert_in(
+        &self,
+        t: &mut Tables<P>,
+        id: u64,
         mut entry: Entry<P>,
         seen_from: Option<u64>,
         pending: Vec<Pending>,
     ) -> Made<P> {
-        let mut t = self.tables.write();
         name_for_loss(id, &entry);
         t.clock += 1;
         entry.made = t.clock;
@@ -833,32 +866,6 @@ impl<P: Platform> Context<P> {
         let replaced = (t.live.insert(id, owned))
             .and_then(|old| t.retire(id, old, &mut self.views.lock(), pending));
         (at, replaced)
-    }
-
-    /// [`Self::insert_after`], where `live` answers, under the table's lock, that the entry is
-    /// still to be stored; `None` where it is not.
-    pub(crate) fn insert_if(
-        &self,
-        id: u64,
-        mut entry: Entry<P>,
-        seen_from: Option<u64>,
-        pending: Vec<Pending>,
-        live: impl FnOnce() -> bool,
-    ) -> Option<Made<P>> {
-        let mut t = self.tables.write();
-        if !live() {
-            return None;
-        }
-        name_for_loss(id, &entry);
-        t.clock += 1;
-        entry.made = t.clock;
-        entry.seen = seen_from.map_or(t.clock, |at| at.min(t.clock));
-        t.count_span(entry.span);
-        let owned = Owned::new(entry);
-        let at = owned.0;
-        let replaced = (t.live.insert(id, owned))
-            .and_then(|old| t.retire(id, old, &mut self.views.lock(), pending));
-        Some((at, replaced))
     }
 
     /// The table's clock now: a view taken now is taken at it ([`View::take`]).
@@ -987,6 +994,19 @@ impl<P: Platform> Context<P> {
     /// view is taken. `None` where the table is busy or holds no entry of `id`.
     pub(crate) fn try_with_live<R>(&self, id: u64, f: impl FnOnce(&Entry<P>) -> R) -> Option<R> {
         self.tables.try_read()?.live.get(&id).map(|o| f(o.entry()))
+    }
+
+    /// Whether each compute state of `states` in the table now is one a command buffer ran with
+    /// nothing to make ([`Entry::dispatched`]), taking no view; `None` where a thread holds the
+    /// table.
+    pub(crate) fn try_all_dispatched(&self, mut states: impl Iterator<Item = u64>) -> Option<bool> {
+        let tables = self.tables.try_read()?;
+        Some(states.all(|id| {
+            (tables.live.get(&id).map(|o| o.entry())).is_none_or(|e| {
+                !matches!(e.handle, super::ObjHandle::ComputePipeline(_))
+                    || e.dispatched.load(Ordering::Relaxed)
+            })
+        }))
     }
 
     /// The ids of the objects in the table, not those that stand for a refused create (for the
@@ -1192,6 +1212,16 @@ impl<P: Platform> View<P> {
         false
     }
 
+    /// Gives `f` each entry the message found or made so far, with its id.
+    pub(crate) fn each_found(&self, mut f: impl FnMut(u64, &Entry<P>)) {
+        for (&id, at) in self.seen.borrow().iter() {
+            if let Some(at) = at {
+                // SAFETY: as in `get`: the view names the entry, so it outlives the view's borrow.
+                f(id, unsafe { at.as_ref() });
+            }
+        }
+    }
+
     /// The message made `id`'s entry at `at`: the view sees it from now on.
     pub(crate) fn made(&self, id: u64, at: NonNull<Entry<P>>) {
         self.seen.borrow_mut().insert(id, Some(at));
@@ -1269,7 +1299,7 @@ mod tests {
     fn fence(p: &FakePlatform) -> ObjHandle<FakePlatform> {
         use reims_vgpu_vulkan::core::platform::device::GpuDevice as _;
         let device = p.device();
-        ObjHandle::Fence(device.new_fence().unwrap().unwrap())
+        ObjHandle::Fence(device.new_fence().unwrap())
     }
 
     /// A view sees the table as of its taking: an entry removed after it is still found, one made
@@ -1307,12 +1337,11 @@ mod tests {
     fn the_counts_tell_live_textures_and_buffers_apart_from_the_kept() {
         use reims_vgpu_vulkan::core::platform::device::GpuDevice as _;
         use reims_vgpu_vulkan::core::platform::values::TextureDesc;
-        use reims_vgpu_vulkan::core::raise::OnFault;
         let p = FakePlatform::new();
         let device = p.device();
         let buffer = || {
-            let made = device.new_buffer_of_length(OnFault::Die, 64, 0);
-            ObjHandle::Buffer(made.unwrap().unwrap())
+            let made = device.new_buffer_of_length(64, 0);
+            ObjHandle::Buffer(made.unwrap())
         };
         let desc = p.texture_descriptor(&TextureDesc {
             width: 4,
@@ -1320,8 +1349,8 @@ mod tests {
             ..TextureDesc::default()
         });
         let texture = || {
-            let made = device.new_texture(OnFault::Die, &desc);
-            ObjHandle::Texture(made.unwrap().unwrap())
+            let made = device.new_texture(&desc);
+            ObjHandle::Texture(made.unwrap())
         };
         let ctx = Arc::new(Context::<FakePlatform>::new(1));
         drop(ctx.insert(1, Entry::of(texture()), None));
@@ -1619,267 +1648,6 @@ mod tests {
         assert_eq!(ctx.gone_len(), 0);
     }
 
-    /// What frames of messages cost while one old view stays open, over time (a CPU bench, run by
-    /// name with `--ignored`): each frame takes a view, removes the 8 objects the frame before
-    /// made and makes 8, and drops its view; each 2,000 frames, how many removed entries the
-    /// table keeps, a frame's cost, and a lookup's of an id the table never held (a miss looks
-    /// through every kept entry).
-    #[test]
-    #[ignore = "a bench: run it by name"]
-    #[allow(clippy::disallowed_methods)] // a measurement: the wall clock's time
-    fn gone_cost_with_an_old_view_open() {
-        let p = FakePlatform::new();
-        let ctx = Arc::new(Context::<FakePlatform>::new(1));
-        let old = View::take(Arc::clone(&ctx));
-        let mut next = 1_000_000;
-        for round in 1..=10 {
-            let t = std::time::Instant::now();
-            for _ in 0..2000 {
-                let frame = View::take(Arc::clone(&ctx));
-                for id in next - 8..next {
-                    ctx.remove(id);
-                }
-                for id in next..next + 8 {
-                    ctx.insert(id, Entry::of(fence(&p)), None);
-                }
-                next += 8;
-                drop(frame);
-            }
-            let per_frame = t.elapsed() / 2000;
-            let t = std::time::Instant::now();
-            for i in 0..1000u64 {
-                let miss = View::take(Arc::clone(&ctx));
-                assert!(miss.get(5_000_000_000 + i).is_none());
-            }
-            let per_miss = t.elapsed() / 1000;
-            eprintln!(
-                "frames {:6}: gone {:6}, a frame {:9.1?}, a missed lookup in a new view {:9.1?}",
-                round * 2000,
-                ctx.gone_len(),
-                per_frame,
-                per_miss
-            );
-        }
-        drop(old);
-    }
-
-    /// What a command buffer's view of its table costs, a command buffer (a measurement, not a
-    /// check; run it by name with `--run-ignored only --no-capture` in a release build): Super
-    /// Resolution's 6,847 command buffers of about 6 dispatches each, each binding buffers that
-    /// lie in heaps. Over a table of `TABLES_COST_LIVE` objects (default 4,096), each of
-    /// `TABLES_COST_CBS` command buffers (default 2,000) takes a view, names `TABLES_COST_NAMED`
-    /// objects of the table (default 64, picked at random) for the first time, then
-    /// `TABLES_COST_AGAIN` more times each (default 3: the names a dispatch's binds take again
-    /// that the decoder's cache of recent entries misses), and drops the view. Prints the
-    /// thread's user-space instructions and cycles a command buffer and a name, the median of 9
-    /// runs.
-    #[test]
-    #[ignore = "a measurement: run it by name"]
-    fn a_command_buffer_s_view_costs() {
-        use crate::graphics::decode::draw_cost::{counts, spread};
-        let env = |name: &str, default: u64| {
-            std::env::var(name)
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(default)
-        };
-        let live = env("TABLES_COST_LIVE", 4096);
-        let cbs = env("TABLES_COST_CBS", 2000);
-        let named = env("TABLES_COST_NAMED", 64);
-        let again = env("TABLES_COST_AGAIN", 3);
-        let p = FakePlatform::new();
-        let ctx = Arc::new(Context::<FakePlatform>::new(1));
-        for id in 0..live {
-            ctx.insert(0x1000 + id, Entry::of(fence(&p)), None);
-        }
-        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
-        let mut next = move |n: u64| {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed % n
-        };
-        let ids: Vec<Vec<u64>> = (0..cbs)
-            .map(|_| (0..named).map(|_| 0x1000 + next(live)).collect())
-            .collect();
-        let mut figures: [Vec<f64>; 2] = Default::default();
-        for _ in 0..9 {
-            let before = counts();
-            for cb in &ids {
-                let view = View::take(Arc::clone(&ctx));
-                for _ in 0..=again {
-                    for &id in cb {
-                        assert!(view.get(std::hint::black_box(id)).is_some());
-                    }
-                }
-                drop(view);
-            }
-            let spent = counts() - before;
-            for (f, figure) in figures.iter_mut().enumerate() {
-                figure.push(spent.0[f + 1] as f64 / cbs as f64);
-            }
-        }
-        eprintln!(
-            "{cbs} views over {live} objects, each naming {named} objects {} times: user-space \
-             instructions and cycles a command buffer, then a name (median, lowest, highest of 9)",
-            again + 1
-        );
-        for (figure, name) in figures.iter_mut().zip(["instructions", "cycles"]) {
-            let [median, low, high] = spread(figure);
-            let names = (named * (again + 1)) as f64;
-            eprintln!(
-                "  {name:<12} {median:9.0} ({low:.0} to {high:.0}) a command buffer, {:6.1} a \
-                 name",
-                median / names
-            );
-        }
-    }
-
-    /// What a command buffer's view of its table costs beside the threads that share the table
-    /// (a measurement, not a check; run it by name with `--run-ignored only --no-capture` in a
-    /// release build): [`a_command_buffer_s_view_costs`]'s command buffers, while ring 0's thread
-    /// makes an object and removes one made `TABLES_COST_KEEP` makes before (default 64) every
-    /// `TABLES_COST_SPIN` spins (default 2,000; 0 makes none), and `TABLES_COST_LANES` more lanes
-    /// (default 1) walk command buffers of their own. Each command buffer names
-    /// `TABLES_COST_FRESH` of ring 0's latest makes (default 4) among its `TABLES_COST_NAMED`
-    /// (default 26), as Super Resolution's name the buffers made in its heaps for them; with
-    /// `TABLES_COST_AT_ONCE=1`, each view finds its names at once ([`View::find_all`]). Prints
-    /// the measured lane's user-space instructions and cycles a command buffer and a first
-    /// lookup, the median of 9 runs.
-    #[test]
-    #[ignore = "a measurement: run it by name"]
-    #[allow(clippy::disallowed_methods)] // a measurement: real threads contend for the view's lock
-    fn a_command_buffer_s_view_costs_beside_ring_0() {
-        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-
-        use reims_vgpu_vulkan::core::platform::Handle as _;
-        use reims_vgpu_vulkan::core::platform::device::GpuDevice as _;
-
-        use crate::graphics::decode::draw_cost::{counts, spread};
-        // Ring 0's latest makes, as ids from `FIRST` on.
-        const FIRST: u64 = 1 << 32;
-        let env = |name: &str, default: u64| {
-            std::env::var(name)
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(default)
-        };
-        let live = env("TABLES_COST_LIVE", 4096);
-        let cbs = env("TABLES_COST_CBS", 2000);
-        let named = env("TABLES_COST_NAMED", 26);
-        let fresh = env("TABLES_COST_FRESH", 4).min(named);
-        let again = env("TABLES_COST_AGAIN", 3);
-        let keep = env("TABLES_COST_KEEP", 64).max(fresh + 1);
-        let spin = env("TABLES_COST_SPIN", 2000);
-        let lanes = env("TABLES_COST_LANES", 1);
-        let at_once = env("TABLES_COST_AT_ONCE", 0) == 1;
-        let p = FakePlatform::new();
-        let fence = p.device().new_fence().unwrap().unwrap();
-        let of = |f: &<FakePlatform as Platform>::Fence| Entry::of(ObjHandle::Fence(f.clone_ref()));
-        let ctx = Arc::new(Context::<FakePlatform>::new(1));
-        for id in 0..live {
-            ctx.insert(0x1000 + id, of(&fence), None);
-        }
-        for id in FIRST..FIRST + keep {
-            ctx.insert(id, of(&fence), None);
-        }
-        // The newest of ring 0's makes.
-        let latest = Arc::new(AtomicU64::new(FIRST + keep - 1));
-        let stop = Arc::new(AtomicBool::new(false));
-        let mut threads = Vec::new();
-        if spin > 0 {
-            let (ctx, latest, stop) = (Arc::clone(&ctx), Arc::clone(&latest), Arc::clone(&stop));
-            let fence = fence.clone_ref();
-            threads.push(std::thread::spawn(move || {
-                while !stop.load(Ordering::Relaxed) {
-                    let next = latest.load(Ordering::Relaxed) + 1;
-                    let (_, replaced) = ctx.insert(next, of(&fence), None);
-                    let_go(replaced.into_iter().collect());
-                    latest.store(next, Ordering::Release);
-                    if let Some((_, Some(removed))) = ctx.remove(next - keep) {
-                        let_go(vec![removed]);
-                    }
-                    for _ in 0..spin {
-                        std::hint::spin_loop();
-                    }
-                }
-            }));
-        }
-        let rng = |mut seed: u64| {
-            move |n: u64| {
-                seed ^= seed << 13;
-                seed ^= seed >> 7;
-                seed ^= seed << 17;
-                seed % n
-            }
-        };
-        // A command buffer: a view, its names looked up `again` + 1 times, the view dropped.
-        let walk = move |ctx: &Arc<Context<FakePlatform>>,
-                         latest: u64,
-                         next: &mut dyn FnMut(u64) -> u64| {
-            let ids: Vec<u64> = (0..named)
-                .map(|i| {
-                    if i < fresh {
-                        latest - i
-                    } else {
-                        0x1000 + next(live)
-                    }
-                })
-                .collect();
-            let view = View::take(Arc::clone(ctx));
-            if at_once {
-                view.find_all(ids.iter().copied());
-            }
-            for _ in 0..=again {
-                for &id in &ids {
-                    std::hint::black_box(view.get(std::hint::black_box(id)));
-                }
-            }
-            drop(view);
-        };
-        for lane in 0..lanes {
-            let (ctx, latest, stop) = (Arc::clone(&ctx), Arc::clone(&latest), Arc::clone(&stop));
-            threads.push(std::thread::spawn(move || {
-                let mut next = rng(0x2545_f491_4f6c_dd1d ^ (lane + 1));
-                while !stop.load(Ordering::Relaxed) {
-                    walk(&ctx, latest.load(Ordering::Acquire), &mut next);
-                }
-            }));
-        }
-        let mut next = rng(0x9e37_79b9_7f4a_7c15);
-        let mut figures: [Vec<f64>; 2] = Default::default();
-        for _ in 0..9 {
-            let before = counts();
-            for _ in 0..cbs {
-                walk(&ctx, latest.load(Ordering::Acquire), &mut next);
-            }
-            let spent = counts() - before;
-            for (f, figure) in figures.iter_mut().enumerate() {
-                figure.push(spent.0[f + 1] as f64 / cbs as f64);
-            }
-        }
-        stop.store(true, Ordering::Relaxed);
-        for t in threads {
-            t.join().unwrap();
-        }
-        eprintln!(
-            "{cbs} views over {live} objects, each naming {named} objects ({fresh} of ring 0's \
-             latest) {} times{}, ring 0 making and removing every {spin} spins, {lanes} more \
-             lanes: user-space instructions and cycles a command buffer, then a first lookup \
-             (median, lowest, highest of 9)",
-            again + 1,
-            if at_once { ", found at once" } else { "" }
-        );
-        for (figure, name) in figures.iter_mut().zip(["instructions", "cycles"]) {
-            let [median, low, high] = spread(figure);
-            eprintln!(
-                "  {name:<12} {median:9.0} ({low:.0} to {high:.0}) a command buffer, {:7.1} a \
-                 first lookup",
-                median / named as f64
-            );
-        }
-    }
-
     /// Through random makes, makes over an id again, removes and a close's removal of every
     /// entry, with views open over some of them, whether an entry lies in a range answers what a
     /// look at every live entry's span answers: spans of blocks apart, of one block shared by the
@@ -1950,57 +1718,6 @@ mod tests {
         }
     }
 
-    /// What a block's release's check that no object lies in it costs ([`Context::span_in`];
-    /// a measurement, not a check; run it by name with `--run-ignored only --no-capture` in a
-    /// release build): Particle Physics' 106 releases spent 2.31 us a dispatch there on gbp-iris,
-    /// about 0.5 ms each. A table of `TABLES_COST_LIVE` objects (default 8,192), each over a
-    /// block of its own of 64 KiB, one in four over the block of the object before (a buffer
-    /// placed in a heap), and 2,000 checks of blocks among them and past them. Prints the
-    /// thread's user-space instructions and cycles a check, the median of 9 runs.
-    #[test]
-    #[ignore = "a measurement: run it by name"]
-    fn a_block_release_s_check_costs() {
-        use crate::graphics::decode::draw_cost::{counts, spread};
-        let live: u64 = std::env::var("TABLES_COST_LIVE")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(8192);
-        let p = FakePlatform::new();
-        let ctx = Arc::new(Context::<FakePlatform>::new(1));
-        let block = |i: u64| (0x10_0000 + i * 0x1_0000, 0x1_0000);
-        let mut at = 0;
-        for id in 0..live {
-            if id % 4 != 3 {
-                at += 1;
-            }
-            ctx.insert(id, Entry::of(fence(&p)).over(Some(block(at))), None);
-        }
-        let checks: Vec<(u64, u64)> = (0..2000u64)
-            .map(|i| block((i * 7919) % (at + at / 8)))
-            .collect();
-        let mut figures: [Vec<f64>; 2] = Default::default();
-        let mut held = 0;
-        for _ in 0..9 {
-            let before = counts();
-            for &(offset, size) in &checks {
-                held += usize::from(ctx.span_in(std::hint::black_box(offset), size));
-            }
-            let spent = counts() - before;
-            for (f, figure) in figures.iter_mut().enumerate() {
-                figure.push(spent.0[f + 1] as f64 / checks.len() as f64);
-            }
-        }
-        assert!(held > 0);
-        eprintln!(
-            "span_in over {live} objects: user-space instructions and cycles a check (median, \
-             lowest, highest of 9)"
-        );
-        for (figure, name) in figures.iter_mut().zip(["instructions", "cycles"]) {
-            let [median, low, high] = spread(figure);
-            eprintln!("  {name:<12} {median:9.0} ({low:.0} to {high:.0})");
-        }
-    }
-
     /// An entry removed with no view open is handed back at once, and a view taken after a
     /// removal never keeps it.
     #[test]
@@ -2038,7 +1755,7 @@ mod tests {
         use super::super::draw_cost::fixture;
         use crate::platform::ApiPlatform as _;
 
-        let _pool = reims_vgpu_vulkan::core::rt::Pool::here();
+        let _pool = reims_vgpu_vulkan::core::work::Pool::here();
         let platform = RtPlatform::process();
         let device = (platform.metal_device(None)).expect("an rt device on the GPU it holds");
         let kernel = fixture::<RtPlatform>(&device, "rel");

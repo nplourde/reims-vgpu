@@ -20,6 +20,10 @@ reims-ctl set mac --gpu 2      # the second GPU on the list
 reims-ctl set mac --gpu auto   # back to the default
 ```
 
+If the GPU you picked isn't there when the VM starts, such as an external one you left at home, the
+VM runs on the one it would get without a pick. The start says so and names the one it runs on, and
+so do `reims-ctl show` and the interface while the VM runs.
+
 You can also set the variable yourself, in QEMU's environment. On that host, this gives the VM the
 780M, whose vendor and device IDs are `1002:15bf`:
 
@@ -28,9 +32,20 @@ reims-ctl set mac --env MESA_VK_DEVICE_SELECT=1002:15bf
 ```
 
 `DRI_PRIME` and `VK_LOADER_DEVICE_SELECT` work too, with the same `vendor:device` in hex, and
-`DRI_PRIME` also takes a PCI address, such as `pci-0000_03_00_0`. If what you set doesn't name a
-GPU on your host, the VM gets the first GPU Vulkan lists. A Mac has one GPU, so there's nothing to
-pick there.
+`DRI_PRIME` also takes a PCI address, such as `pci-0000_03_00_0`. If what you set doesn't name a GPU
+on your host, the VM gets the GPU it would without it. A Mac has one GPU, so there's nothing to pick
+there.
+
+## A kill or a power cut can cost an x86-64 VM its startup disk choice
+
+About once in 50 starts, the VM's firmware rewrites its settings file, which takes a few seconds.
+It also holds what macOS keeps in NVRAM. If QEMU is killed or your computer loses power in those
+seconds, the file is left half written. The next start repairs it, and says so:
+
+- "they are repaired from the firmware's own copy, and nothing is lost": there's nothing to do.
+- "they are lost, so the VM starts with new ones": choose your startup disk again in System
+  Settings, and set your boot arguments again if you had any. Nothing on the VM's disk changed. The
+  old file stays in the VM's folder as `OVMF_VARS.fd.broken`, and you can delete it.
 
 ## About This Mac can say "Unknown" for the processor
 
@@ -118,7 +133,9 @@ Intel UHD 630.
 
 - **Wrong pictures.** In 2 of 78 runs of our playback check, the guest got wrong pictures. Once
   it was a single bad picture in an otherwise good run. The other time a whole run was wrong,
-  right after a run that had failed to decode.
+  right after a run that had failed to decode. We've since fixed one cause: the guest could read
+  a picture before it was drawn, and see an earlier one. In 16 runs of a newer check after that
+  fix, every picture was right. We don't know yet whether both bad runs came from it.
 - **"Cannot Decode".** A video can stop at about frame 85 with "Cannot Decode". Before a recent
   fix that happened in 2 of 28 runs, and since then in 1 of 63.
 - **A slow first frame.** When a video starts, its first frame can take 0.1 to 0.5 s to show up.
@@ -137,9 +154,9 @@ NVIDIA or AMD card on a Windows host.
 With Mesa 26.2 on a Windows host, a VP9 video whose picture gets smaller partway through, on a
 frame that isn't a key frame, shows old pictures from that frame on, most likely until its next
 key frame. Mesa's Direct3D 12 video driver turns that frame down and still reports it decoded, so
-nothing tells the guest. Mesa 26.3 changes the code that turns it down; we haven't tried 26.3 yet.
-We've seen this on an Intel UHD 630 with Mesa 26.2.7. VP9 videos that keep one size aren't
-affected.
+nothing tells the guest. We've seen this on an Intel UHD 630 with Mesa 26.2.7, and it's gone there
+with Mesa 26.3.2. To get the newer Mesa, run the installer, `scripts/install.ps1`, again:
+`reims-ctl update` keeps the Mesa you have. VP9 videos that keep one size aren't affected.
 
 ## Some video formats don't use your GPU
 
@@ -147,25 +164,42 @@ Your GPU may decode or encode video formats that the guest doesn't get from it. 
 we found no way in macOS to hand the work to our virtual GPU, so the guest uses its own software,
 or has no player for them at all:
 
-- **VP9 and AV1 decoding on Intel Mac guests.** macOS 26.7.2 sends VP9 to a GPU driver like
-  ours, but never tells it where to put each decoded picture, and it has no AV1 decoder that a GPU
-  driver can serve. Intel macOS 26 also has the route arm64 guests use for these. We tried it on
-  an NVIDIA and an AMD GPU: it took H.264 decoding and encoding off your GPU, and every video it
-  took failed to decode. So our virtual GPU doesn't offer that route to Intel Mac guests: macOS
-  there has no AV1 decoder of its own, and Safari decodes VP9 in its own software
-  ([video/devices.md](video/devices.md), "VideoToolbox's paravirtual path on x86-64 guests").
-  Safari would use the route only where macOS knows it runs in a virtual machine, and the
-  virtual machines reims-ctl makes hide that from macOS for now.
-- **AV1 at 4:4:4, 4:2:2 or 12 bits on arm64 guests.** Arm64 guests decode AV1 on your GPU in its
-  common form: 4:2:0 colour at 8 or 10 bits. Other AV1 videos have no player in the guest. Your
-  GPU's AV1 decoder doesn't decode 4:4:4 or 4:2:2, its 12-bit pictures would lose two bits on
-  the way to the guest, and macOS in a virtual machine has no AV1 decoder of its own.
-- **HEVC encoding on Intel Mac guests, on some GPUs.** On a Linux host, an Intel Mac guest
-  encodes HEVC on your GPU if your GPU encodes HEVC at both 8 and 10 bits, at the sizes your GPU
-  encodes, and can encode a frame over again in its place. GPUs that encode through VA-API can;
-  NVIDIA GPUs can where their driver allows it. With any other GPU, the guest encodes HEVC in
-  software. Encoding doesn't use your GPU on Windows yet, whichever GPU you have, so the guest
-  encodes video in software there.
+- **VP9 and AV1 decoding on Intel Mac guests.** macOS 26.7.2 sends VP9 to a GPU driver like ours,
+  but never tells it where to put each decoded picture, and it asks no GPU driver to decode AV1.
+  Intel macOS 26 also has the route arm64 guests use for these. We tried it on an NVIDIA and an
+  AMD GPU: it took H.264 decoding and encoding off your GPU, and every video it took failed to
+  decode. So our virtual GPU doesn't offer that route to Intel Mac guests: macOS there has a
+  software AV1 decoder but gives it only to its own programs, and Safari decodes VP9 in its own
+  software ([video/devices.md](video/devices.md), "VideoToolbox's paravirtual path on x86-64
+  guests"). Safari would use the route only where macOS knows it runs in a virtual machine, and
+  the virtual machines reims-ctl makes hide that from macOS for now.
+- **AV1 on arm64 guests on a Mac whose chip doesn't decode it.** macOS in a virtual
+  machine gives apps no AV1 decoder of its own. So on a Mac with an M1 or M2, which has none in
+  hardware, AV1 videos have no player in the guest.
+- **AV1 at 4:4:4, 4:2:2 or 12 bits on arm64 guests.** Arm64 guests decode AV1 on your GPU
+  in its common form: 4:2:0 colour at 8 or 10 bits. Other AV1 videos have no player in
+  the guest: your GPU's AV1 decoder doesn't decode 4:4:4 or 4:2:2, and its 12-bit pictures would
+  lose two bits on the way to the guest.
+- **HEVC encoding on Intel Mac guests, on some GPUs.** An Intel Mac guest encodes HEVC on your
+  GPU if your GPU encodes HEVC at both 8 and 10 bits, at the sizes your GPU encodes, and can
+  encode a frame over again in its place. On a Linux host, GPUs that encode through VA-API can.
+  On a Linux or a Windows host, NVIDIA GPUs can where their driver allows it. With any other GPU,
+  the guest encodes HEVC in software.
+- **HEVC encoding on a Windows host with an Intel or AMD GPU.** There the guest encodes HEVC in
+  software. Your GPU decodes it, and encodes H.264 where its driver does what macOS asks of it. We
+  haven't tried that on an AMD GPU.
+- **H.264 encoding at 4K on a Windows host with an Intel GPU.** On the one we tried, a UHD 630, a
+  3840x2160 recording was encoded at about 17 frames a second, and low-latency video, which apps
+  that share your screen may ask for, at about 27. At 1920x1080 a recording ran at 34 to 46.
+- **Low-latency H.264 encoding on macOS 11.** An app that asks macOS 11 for H.264 at low latency
+  gets an error on every host, and one that doesn't then ask again without low latency can't send
+  its video. macOS 12 to 26 do encode it, where your GPU encodes H.264
+  ([video/bugs.md](video/bugs.md), B106).
+- **Low-latency H.264 encoding of `2vuy` pictures on Intel Mac guests.** macOS gives a webcam's
+  pictures as `2vuy`, a 4:2:2 format, to an app that names no format. An app that asks for H.264 at
+  low latency and hands such pictures on as they are gets an error for every frame if your GPU
+  encodes the guest's H.264. It can encode them without low latency, and `yuvs`, `420v` and BGRA
+  pictures either way.
 - **HEVC at 4:2:2, 4:4:4 or 12 bits on Intel Mac guests.** macOS 26.7.2 would only take these
   from a GPU as 4:2:0 at 10 bits, which loses colour detail, so the guest keeps decoding them in
   software at full quality.
@@ -183,13 +217,12 @@ or has no player for them at all:
   asked directly, but no app's route asks it. Intel Mac guests decode and encode JPEG in
   software too: macOS sends JPEG only to Apple's own JPEG hardware there as well, and the Intel
   Mac we checked, a 2019 MacBook Pro, doesn't have it either.
-- **Some VP9 formats on arm64 guests.** arm64 guests decode VP9 on the host's GPU in the formats
-  its driver decodes. On an Intel Iris Xe that's 4:2:0 at 8, 10 and 12 bits and 4:4:4 at 8, 10
-  and 12 bits, but no 4:2:2. On an NVIDIA RTX 3090 it's 4:2:0 at 8, 10 and 12 bits, and on the
-  AMD GPUs we tested 4:2:0 at 8 and 10 bits.
-  arm64 macOS has no VP9 decoding of its own, so a stream in a format the host's GPU doesn't
-  decode has no player in the guest. Our virtual GPU doesn't take two formats on any host: 4:4:0,
-  and VP9's RGB colour space.
+- **Some VP9 formats on arm64 guests.** On a Linux host, arm64 guests decode VP9 on the GPU in the
+  formats its driver decodes. On an Intel Iris Xe that's 4:2:0 at 8, 10 and 12 bits and 4:4:4 at
+  8, 10 and 12 bits, but no 4:2:2. On an NVIDIA RTX 3090 it's 4:2:0 at 8, 10 and 12 bits, and on
+  the AMD GPUs we tested 4:2:0 at 8 and 10 bits. On a Mac host it's 4:2:0 at 8 and 10 bits too.
+  A stream in a format the host's GPU doesn't decode has no player in the guest. Our virtual GPU
+  doesn't take two formats on any host: 4:4:0, and VP9's RGB colour space.
 - **MPEG-1, MPEG-2, MPEG-4 Part 2, VC-1 and VP8 decoding, and VP9 and AV1 encoding.** We found no
   way in macOS for a GPU to take these.
 
@@ -256,40 +289,332 @@ When a picture sits only in the guest's memory, the host waits only for the earl
 queues that the guest says comes first. If the same app's earlier work on the same queue is still
 reading the picture, it can read part of the next one.
 
-## Sound comes after video on Windows
+## Sound comes after video
 
-On a Windows host, a VM's sound reaches your speakers about 0.07 s after the guest sends it, and
-macOS in the VM is told it plays within about 2 ms. So a video player in the guest shows each
-frame about 0.07 s before you hear the sound that goes with it. On a Linux host the same wait is
-about 0.03 to 0.05 s. We measured these on our Windows and Linux test hosts, and haven't measured
-other hosts yet.
+On a Linux host you hear a VM's sound about 0.12 s after the moment macOS in the VM says it plays,
+so a video player in the guest shows each frame about 0.12 s before its sound. That is 20 clicks
+measured in one VM on one host, before the delay of the host's own speakers or headset. On a Windows
+host it should be about 0.16 s: we haven't measured it whole, only that sound waits about 0.04 s
+longer in QEMU there.
 
-macOS gets that 2 ms from its own driver for the VM's sound device, which reports the same figure
-whatever the host does. Telling it the real delay needs a driver of ours in the guest, which we
-don't have yet. We don't know of a workaround.
+On a host that is often late, with a game or a build beside the VM, QEMU keeps more of the sound in
+hand after each time it ran out, and the wait grows with it: by up to 0.09 s on a Linux host, until
+that sound stops, and by up to 0.06 s on a Windows host, until the VM's next start.
 
-## On a Windows host, deleting files in macOS doesn't make the VM's disk file smaller
+Most of the 0.12 s is macOS's own driver for the VM's sound device, which hands its sound over in
+blocks of 0.085 s. That driver tells macOS a delay of about 2 ms, whatever the host does. Telling
+macOS the real one needs a driver of ours in the guest, which we don't have yet. We don't know of a
+workaround.
 
-A VM's disk file grows as macOS writes to it. On a Linux host, space you free in an Intel Mac VM
-goes back to the host: in our test, a 4 GiB file deleted in macOS gave the host back 4 GiB. The
-file's size as listed stays the same; what it takes on your disk (`du`) shrinks.
+## A recording made in a VM on a busy computer has short gaps
 
-On a Windows host the file keeps the space: QEMU on Windows can't give a file's space back while
-the VM runs, and we haven't tested the option that marks freed space on a Windows host yet.
-macOS writes new files over the space it freed, so the file grows to about the most the guest
-has held at once, and no further. In our test, a new 4 GiB file took only 0.1 GiB more on the
-host, written over space macOS had freed. The same holds on a Linux host for a disk image in
-qcow2's older version 2 format, which reims-ctl never makes but you may have brought in.
+When all of your computer's processors are busy, as during a large build, what an app in a macOS VM
+records can have gaps of about 0.01 s, more so while the VM also plays sound.
 
-When you start a VM, reims-ctl checks whether its disk file takes at least twice the space its
-data needs. If it does, the start copies the disk into a new, smaller file and puts it in place
-of the old one before macOS boots. While it copies, the start says so and shows how far it has
+## Windows can stop a prebuilt archive's programs
+
+The programs in our Windows archive aren't signed, and Windows checks unsigned programs in two ways:
+
+- **SmartScreen** looks at files you downloaded with a browser, and can show "Windows protected your
+  PC" when you start one. If you trust the download, choose **Run anyway**. To avoid the question,
+  clear Windows' mark on the zip before you unpack it, in PowerShell:
+
+  ```powershell
+  Unblock-File .\reims-vgpu-<version>-windows-x86_64.zip
+  ```
+
+- **Smart App Control**, which is on in some installs of Windows 11, blocks an unsigned program that
+  Microsoft doesn't know, wherever it came from. It has no exception for a single program, so
+  the archive can't run there unless you turn Smart App Control off for the whole PC, in the Windows
+  Security app. That lowers your protection against other programs too.
+
+An administrator can also take "Run anyway" away on a work PC. This is what Microsoft says of
+[SmartScreen](https://learn.microsoft.com/windows/apps/package-and-deploy/smartscreen-reputation) and
+[Smart App Control](https://support.microsoft.com/topic/what-is-smart-app-control-285ea03d-fa88-4d56-882e-6698afdb7003);
+we haven't seen either one stop the archive ourselves. If one stops it for you, please tell us which.
+
+## Restarting Windows turns a VM off as if its power were cut
+
+When you restart Windows, sign out or shut it down with a VM's window open, the VM holds Windows
+back, and Windows' own screen says "macOS is running in this VM. Cancel, and shut macOS down
+first." Cancel there, shut macOS down in its window, then restart Windows. If you go on anyway, the
+VM turns off at once, and what was unsaved in it is lost.
+
+A VM without a window (`reims-ctl start NAME --headless`) can't hold Windows back, since Windows
+lets only a program with a window do that: it turns off with Windows. Shut it down first with
+`reims-ctl stop NAME`. We don't know whether a restart that Windows Update makes by itself waits for
+a VM's window, so shut your VMs down before you leave one to install.
+
+## Logging out of Linux, or shutting it down, gives macOS half a minute to shut down
+
+When your Linux session ends with a VM running, reims-ctl asks macOS to shut down, and turns the VM
+off if it hasn't after 30 s. Nobody can answer macOS by then, so a document it asks about loses its
+unsaved changes. A VM that is paused is turned off at once. So shut macOS down first, or run
+`reims-ctl stop NAME`, which waits for it. How much Linux asks before it goes depends on your
+session:
+
+- On Reims OS, the menu and the power button name the running VMs and ask you first.
+- On sway and other sessions without a desktop of their own, and for a VM started at the computer
+  with no desktop, `systemctl poweroff` and `systemctl reboot` are refused while macOS runs. With
+  `-i` (`systemctl reboot -i`) they go on. This needs systemd 257 or later.
+- On GNOME and MATE, the dialog that logs out, restarts or shuts down says which VM macOS is running
+  in. GNOME's goes on by itself when its countdown ends.
+- On KDE Plasma's Wayland session, the VM's window asks whether to turn the VM off. Nothing asks for
+  a VM with no window (`--headless`).
+- On the other desktops, and for a VM you started over SSH while you aren't also logged in at the
+  computer, nothing asks you.
+
+A VM that runs in no systemd user scope of its own gets no half minute: a shutdown cuts it off at
+once, as if its power were cut. That is a VM started from an SSH login, from a console or from a
+desktop started there, as sway often is and as Reims OS's is, unless your user lingers
+(`loginctl enable-linger`), and one on a Linux with no systemd user session. `reims-ctl start`
+says so as it starts one.
+
+## macOS asks whether a VM may use the Mac's microphone
+
+On a Mac, an Apple silicon VM plays its sound on the Mac's sound output, in stereo, and records from
+the Mac's microphone. The first time an app in the VM records, macOS asks whether the program you
+started the VM from, such as Terminal, may use the microphone. For a VM that starts at login, the
+question names `qemu-system-aarch64`. No VM asks as it starts. Until you answer, and after a No, the
+app in the VM records silence and doesn't say so. macOS doesn't ask again. To allow it after a No,
+turn on the program that the question named, in System Settings, Privacy & Security, Microphone.
+`reims-ctl show` says where a No is the reason. A VM you started over ssh records silence, and macOS
+doesn't ask.
+
+macOS can also ask at a VM's first sound, though the VM isn't recording. Some headsets and audio
+interfaces are one device to macOS, with a sound output and a microphone, and macOS asks this of other
+programs that play to such a device too. You can answer Don't Allow: the VM's sound isn't heard until
+you answer, and then it plays either way. With the Mac's own speakers it doesn't ask.
+
+A VM you made before it had sound or a microphone gets them at its next start, unless you turned its
+audio off (`reims-ctl set mac --audio false`). We tested the VM's part with macOS 27.3, its sound in
+a file and a made-up microphone, and the Mac's part through macOS 26's sound service on virtual
+devices, sample by sample. We haven't listened to it on speakers or headphones, nor spoken into a
+microphone.
+
+## An Apple silicon VM has no sound on an x86-64 host
+
+Emulated on an x86-64 host, an Apple silicon VM has neither a speaker nor a microphone. On an arm64
+Linux host it has both, and we haven't tried to record there. `reims-ctl show` says what a VM has.
+
+## Safari pages can hang in an Apple silicon VM on an x86-64 host
+
+Safari draws and plays media in a separate process, and stops that process when it hasn't answered
+for three seconds. An x86-64 host emulates an Apple silicon VM's CPU, and there the process can take
+longer than that to start. Safari then stops it, sometimes twice in a row, and the page stays empty
+or its video never plays.
+
+In one macOS 26 VM this happened on each of the four video pages we opened. On another computer,
+Safari played video to the end in such a VM. The time goes to macOS's own work, setting up sound and
+starting the process: our driver's part was at most a quarter of a second of the three. Safari has no
+setting for the limit. Loading the page again starts the process anew, but Safari can stop it again,
+and we haven't measured how often that helps. Keeping other heavy work off the host's CPU may help
+too.
+
+## An online macOS install can fail while your host can't look up names
+
+The online macOS installer looks up Apple's servers again and again: when it opens, when you click
+Continue, and about three times a minute while it downloads. In one report, on a Linux host where
+Tailscale manages the DNS settings, it stopped with "The recovery server could not be contacted.",
+and later with "Failed to download required installer asset."
+
+We got both messages by letting lookups on the host fail. One failed lookup in the middle of
+the download made the installer give up and start again from zero, and so did 12 seconds without a
+network. A VM now holds such a failure back for up to 30 seconds, so macOS asks again. In our test
+the installer then got through 10 to 16 seconds of failed lookups at each of these moments, and
+through a minute without a route to Apple's servers. We don't know what made the lookups fail on the
+host in the report.
+
+The installer still stops if lookups fail for longer than 30 seconds. A VM asks one DNS server: on a
+Linux host, the first IPv4 one listed in `/etc/resolv.conf`, and never the others on the list. With
+Tailscale's DNS on, that is Tailscale's, `100.100.100.100`. A VPN or a filter that always refuses a
+name still refuses it to the VM, up to 30 seconds later the first time.
+
+If an online install fails this way, make the VM with the offline installer. Your host downloads
+all of macOS first, and the install then needs no network:
+
+```sh
+reims-ctl create mac --macos 26.6.2 --offline
+```
+
+## A VM has no shared folder, and your network can't see it
+
+There's no folder that your host and a VM share. To copy files between them, turn on Remote Login
+in the guest's Sharing settings and give the VM an SSH port, which works from its next start:
+
+```sh
+reims-ctl set mac --ssh-port 2222
+scp -P 2222 notes.txt you@127.0.0.1:       # into the VM
+scp -P 2222 you@127.0.0.1:notes.txt .      # out of it
+```
+
+A VM is behind your host, the way your computers are behind your router. It reaches the internet
+and the machines on your network, but they can't reach it, except at a port you forward to it. It
+also can't find them by itself, so printers and file servers don't show up in its lists, and names
+that end in `.local` don't work. Use their IP addresses instead. AirPlay, Handoff, Sidecar and
+Continuity Camera don't work either, because they find your other devices the same way. An iPhone's
+Screen Mirroring to the VM is AirPlay too, so it doesn't work. AirDrop works only in some VMs with
+wireless on ([AirDrop](wireless.md#airdrop)).
+
+## Apple's iPhone Mirroring doesn't work in a VM
+
+The iPhone Mirroring app opens in an Intel Mac VM, but it says "Unable to Connect to iPhone". Apple
+allows it only on Macs with Apple silicon or a T2 chip. The app opens because the VM has the model
+of an iMac with a T2 chip, but the VM has no such chip. A user told us of this; we haven't tried to
+pair an iPhone with the app ourselves.
+
+## An Intel Mac VM's disk can still pause for a moment while macOS writes a lot of new data
+
+While macOS writes several gigabytes, as it does when it installs or downloads something large, the
+VM saves what is written to your computer's drive now and then. Reads normally go on meanwhile: on a
+VM's disk alone, without macOS, on a Linux host's NVMe SSD, none waited longer than 0.08 seconds in
+four runs of 8 GB each. Seldom, where macOS writes very much at just the wrong moment, a read can
+still wait until a save is done, which took up to 1.6 seconds there. Nothing is lost, and the VM goes
+on by itself.
+
+## Your Wi-Fi and Bluetooth in a VM have limits
+
+With wireless on, a VM uses your computer's own Wi-Fi and Bluetooth ([Wi-Fi and Bluetooth in a
+VM](wireless.md)):
+
+- It works on Linux hosts. On Windows hosts, Intel Mac guests can have Wi-Fi but no Bluetooth, and
+  we've tried it on [one real network with one card](wireless.md#on-a-windows-host). On a Mac, a VM
+  has no Wi-Fi card.
+- On a Windows host, a failed Wi-Fi join from macOS once left the PC's own Wi-Fi unable to find
+  networks, on a Broadcom card with a driver from 2022. Turning Wi-Fi off and on in Settings didn't
+  help; disabling the Wi-Fi adapter in Device Manager and enabling it again did.
+- On a Windows host whose location setting is off, the guest finds no Wi-Fi networks and can't join
+  one ([what to turn on](wireless.md#on-a-windows-host)).
+- Wi-Fi works in [certain macOS releases](wireless.md#which-macos-has-wi-fi) only. In any other,
+  macOS 27 among them, the guest shows no Wi-Fi, and stays online over its wired network. If you
+  update macOS to a release this reims-vgpu doesn't know yet, the guest has Wi-Fi again once you
+  update reims-vgpu and restart the VM.
+- If you give an Intel Mac VM to someone else, the Wi-Fi networks it knows go with it. macOS keeps
+  them on the VM's disk and also in its firmware's variables, the file `OVMF_VARS.fd` in the VM's
+  folder. So a VM that gets a new disk can still know them, and join them by itself.
+- Apple silicon guests have no Bluetooth, for now. Their Wi-Fi has been tried on an emulated
+  processor only, not yet on an arm64 computer.
+- The Bluetooth sharing service of an earlier reims-vgpu could leave your computer without its own
+  Bluetooth adapter when it ended, about 5 minutes after the last VM with wireless was off: your
+  Bluetooth settings then show none. `reims-ctl bluetooth-sharing install` renews the service, which
+  no longer does that, and brings the adapter back.
+- The VM shares your computer's Wi-Fi connection. When you join another network in the guest, your
+  computer moves to it too, and when you disconnect from it in the guest, your computer does too. A
+  network your computer joined stays when the guest leaves it.
+- macOS leaves your computer's network by itself at times: as you log in or wake the guest, when you
+  save another network, and 3 seconds after sound on Bluetooth headphones ends. Wi-Fi comes back by
+  itself, mostly within 1 to 3 seconds, but connections can break. When macOS leaves several times in
+  a row, each wait is longer, up to 30 seconds. After a usual login that makes about 10 seconds in
+  all, and more on a busy or slow computer. The guest uses its wired network meanwhile. When you
+  disconnect from that network yourself, it comes back in the same way. To stay off it, turn Wi-Fi off
+  in the guest.
+- When you disconnect from Wi-Fi on your computer, the guest's Wi-Fi disconnects too, and the guest
+  can't join any network. Join one on your computer again, or turn Wi-Fi off and on in the guest. A
+  connection that was only lost comes back by itself.
+- When you switch your computer to another network, the guest follows. It can't join a different one
+  for about half a minute. If you try sooner, wait half a minute before you try again.
+- Your computer saves a network you join in the guest, and may join it by itself later.
+- Networks that ask for a user name and password aren't in the guest's list. Join one on your
+  computer, and the guest uses it too.
+- In macOS 15 and older the guest can't join a network that uses WPA3 only. Networks that offer WPA2
+  and WPA3 work. Join a WPA3-only one on your computer instead, and the guest uses it too. The same
+  goes for networks on 6 GHz alone, which don't offer WPA2. These releases show them as 5 GHz ones.
+- On a Linux host whose NetworkManager runs its Wi-Fi on iwd, macOS 15 and older can't join a new
+  network that offers WPA3, also beside WPA2 ([why](wireless.md)). Join it on your computer instead.
+  In a reims-vgpu from before December 25, 2026, the guest can join no new network there at all.
+- In macOS 11, System Information doesn't show the network's name and channel.
+- On some Wi-Fi cards your computer's connection drops for about 7 seconds when the guest looks for
+  networks. We saw it on a computer with a MediaTek MT7921 card. After such a drop, and as long as
+  your computer stays on Wi-Fi, the guest leaves the card alone for 10 minutes, and for longer after
+  each further drop, up to 4 hours. On other cards it looks once a minute at most. In between, the
+  guest shows the networks your computer already knew, so one that has just appeared can be missing
+  for that long. If even rare drops bother you, turn Wi-Fi off in the guest: it then looks for no
+  networks, and stays online over its wired network.
+- While the guest is on a Wi-Fi network, its wired network shows as unplugged. It comes back about
+  5 seconds after the guest leaves Wi-Fi.
+- For about 5 seconds after your computer moves between access points of one network, the guest can't
+  join a different network.
+- We've tried Wi-Fi in macOS 11 to 14 with simulated networks only, not with real ones, and without
+  your computer's 6 GHz connection. The same goes for some things in the later releases: in macOS 26
+  joining a WPA3-only network and one on 6 GHz, in macOS 15 using your computer's 6 GHz connection,
+  and in both staying connected while your computer moves between access points of one network.
+- Bluetooth turns on in macOS 11.7.11, 12.7.6, 13.7.8, 14.8.9, 14.8.10, 15.7.9, 15.8.2, 15.8.5 and
+  26.7.2, the releases we tried it in. We've paired devices only in macOS 13.7.8, 15.8.2 and 26.7.2,
+  and haven't tried a mouse or headset from a shop yet. In macOS 26.7.2, a second Linux computer
+  played a mouse over real Bluetooth: it moved the guest's pointer, and connected again by itself
+  after the Bluetooth sharing service had stopped and come back. In macOS 15.8.2 and 26.7.2 we've
+  also paired a simulated mouse and a simulated headset, without a radio, and in macOS 13.7.8 a
+  simulated mouse. In macOS 26.7.2 both connected again after the guest restarted, without pairing
+  them again. We haven't listened to sound over Bluetooth.
+- While Bluetooth is switched off on your computer, the guest finds no Bluetooth devices. Switch it
+  on there.
+- The guest can connect to Bluetooth devices you paired with your computer, such as headphones,
+  speakers or a phone, without asking you again. When you switch such a device on, it connects to
+  whichever of the two used it last, and to your computer while the VM is off. Turn wireless on only
+  for VMs you trust.
+- The guest can't connect to a Bluetooth device that your computer has connected. Disconnect it there
+  first.
+- You can't connect an iPhone from its own Bluetooth list. When you tap the VM there, it says that
+  the VM isn't supported. People report the same with real Macs.
+- The guest's Bluetooth devices stop working while your computer's Bluetooth adapter is off or
+  unplugged, and while you install the Bluetooth sharing service again. macOS shows Bluetooth as on
+  meanwhile. They come back by themselves, often within seconds and at most about 5 minutes after
+  the adapter or the service is back. To have them back sooner, turn Bluetooth off and on in the
+  guest. You don't have to pair them again.
+- If you put a Bluetooth device into pairing mode and pair it in the guest, you have to pair it with
+  your computer again before your computer can use it.
+- A Bluetooth device you paired only in the guest waits for that VM. To use it on your computer,
+  connect or pair it there.
+- The VM's Bluetooth adapter has your computer's Bluetooth address. When your computer gets another
+  Bluetooth adapter, macOS forgets the devices you paired in the VM, and you pair them again.
+- If your computer has two Bluetooth adapters and you unplug the one in use while a VM runs, the
+  VM's Bluetooth finds no devices until that adapter is back, which can take 6 minutes to show. To
+  use the other adapter, shut the VM down and start it again: macOS then forgets the devices you
+  paired in the VM.
+- AirDrop works only on Intel Mac guests, on Linux hosts whose Wi-Fi card can do it, and for one VM
+  at a time. In macOS 12.7.6, 13.7.8, 14.8.9 and 14.8.10, a VM received files from a macOS 26 VM,
+  but couldn't send it any ([AirDrop](wireless.md#airdrop)). `reims-ctl show` says whether a VM has
+  it. The guest has to be discoverable by Everyone, unless it has an Apple Account.
+- In macOS 14, another device can appear in the VM's AirDrop right after it sent the VM a file. If
+  you send a file to it then, macOS shows no error, but nothing arrives. To get a file out of such a
+  VM, run `reims-ctl receive mac ~/from-mac`: macOS gets an empty disk named OUTBOX. Copy the file to
+  it, eject it and run the command again, which saves the file on your computer. From there you can
+  send it to the other device.
+
+## Some disk files don't get smaller when you delete files in macOS
+
+A VM's disk file grows as macOS writes to it. Space you free in macOS goes back to the host while
+the VM runs: on Linux and Mac hosts, and on Windows hosts where the VM is on an NTFS or ReFS drive.
+In our tests, an Intel Mac VM gave a Linux host back 4 GiB for a 4 GiB file deleted in macOS, and a
+Windows host 8 GiB for an 8 GiB file, within a minute; the VM's disk was no slower meanwhile. An
+Apple silicon VM gave a Mac and a Linux host back 2 GiB for a 2 GiB file; we haven't tried one on a
+Windows host. The file's size as listed stays the same; what it takes on your disk
+shrinks (`du` on Linux and on a Mac, "Size on disk" in the file's properties on Windows).
+
+A VM you made with an older reims-ctl can still hold the space of all you had deleted in it. Once
+you've updated, shut the VM down and start it: macOS gives that space back by itself as it starts,
+and there is nothing to click. In our test on a Linux host, a disk file of 73.8 GiB took 22.5 GiB
+less by the time the desktop showed. On a Windows host, one of 4.6 GiB took 3.7 GiB less within a
+minute of the desktop showing.
+
+A disk with snapshots gives back less: a snapshot keeps the space of what it holds until you delete
+it. On macOS 11, a start stops giving space back after 10 seconds, so a large disk whose files are
+in many pieces can need a few starts.
+
+The file keeps the space where the drive it's on can't hold a file with holes in it, as an exFAT
+drive can't, and where the disk image is in qcow2's older version 2 format, which reims-ctl never
+makes but you may have brought in. macOS writes new files over the space it freed, so the file grows
+to about the most the guest has held at once, and no further. In our test, a new 4 GiB file took
+only 0.1 GiB more on the host, written over space macOS had freed.
+
+When you start an Intel Mac VM, reims-ctl checks whether its disk file takes at least twice the
+space its data needs. If it does, the start copies the disk into a new, smaller file and puts it in
+place of the old one before macOS boots. While it copies, the start says so and shows how far it has
 got; then it tells you how much space that gave back and starts the VM. It copies only where the
 drive with the VM has twice the disk's data free, so the drive never fills while it copies; with
-less, the start says how much it needs and goes on without copying. A disk with snapshots is left
-as it is, since the copy would lose them, and the start tells you that too. We haven't run this
-on a Windows host yet. There it can give back the space macOS freed on a disk on virtio, but not
-yet on one on NVMe, the default.
+less, the start says how much it needs and goes on without copying. A disk with snapshots is left as
+it is, since the copy would lose them, and the start tells you that too. We haven't run this on a
+Windows host yet.
 
 ## VMs made before NVMe became the default move their disk to NVMe
 
@@ -314,8 +639,15 @@ again at its next start with this one.
 Graphics memory that the guest and the GPU share comes from the host, on top of the VM's RAM.
 QEMU takes it as the guest's apps need it, and keeps 64 MiB of it spare so the guest doesn't wait
 when it asks for more. When the guest lets go of some, QEMU gives it back once it has gone unused
-for 5 seconds. On a Radeon 780M, a desktop with a browser and video used at most 73 MiB of it at
-a time, and 3D apps use more. So leave your host some memory beyond what you give the VM.
+for 5 seconds. On a computer with integrated graphics, the rest of the guest's graphics memory
+comes from the host's RAM too, and in our tests a VM used up to 2.5 GiB for graphics beyond its own
+RAM. An app that asks for more can take more, so leave your host at least that much beyond what you
+give the VM.
+
+The VM's own RAM isn't given back while the VM runs, even when macOS frees it. On a Linux host QEMU
+holds all of it from the start. On a Windows host it takes up to 8 GiB of it within seconds of the
+start, and beyond that what macOS has used so far; on a Mac it holds all that macOS has used so
+far. Shut the VM down to get it back.
 
 ## An app can pause when it asks for a lot of graphics memory at once
 
@@ -335,9 +667,159 @@ that reports an Apple GPU family. Our virtual GPU doesn't report one, because it
 only once it can do everything that family promises. Intel Mac guests aren't affected: Preview
 shows 3D models there.
 
+## Some OpenGL games could run very slowly
+
+Someone reported that RuneLite's 117 HD plugin doesn't draw properly in a VM. Their log shows our
+virtual GPU refusing two pairs of the plugin's shaders because their parts passed each other values
+of different types, such as a whole number that the next part reads as a fraction. OpenGL on a real
+Mac accepts that. When our GPU refused it, macOS drew the scene on the processor instead of your
+GPU.
+
+We drew a test scene of 540,000 vertices with such a mismatch on a Radeon 780M, in two versions. A
+frame took 0.6 to 0.7 seconds, and in one version the colours came out wrong. Builds from
+December 25 on draw both on the GPU, with the right colours, in about 1.5 ms a frame, as long as
+the same scene takes without the mismatch.
+
+Update reims-ctl, then shut the VM down and start it again. We haven't run the plugin itself, so if
+it's still slow or wrong with such a build, please tell us, with the log.
+
+A game that uses a tessellation shader and a geometry shader together still has its shapes worked
+out on the processor. macOS does that on a real Mac too.
+
+## In OpenGL, the corners of shapes drawn as points are one pixel wide
+
+Builds from December 25 on draw OpenGL apps in an Intel Mac guest with less work for your processor,
+where your GPU's driver can do it. An app that draws shapes as points with `glPolygonMode` and
+`GL_POINT` then gets one pixel for each corner, and `glPointSize` doesn't change that. Points an app
+draws as points keep their size.
+
+An app can turn on primitive restart, which ends a strip of triangles at a chosen index and starts
+the next. Strips and fans do that right. A plain list of triangles, lines or points with that index
+inside it doesn't: the index is drawn as a corner, so shapes after it come out wrong. We don't know
+of an app that does this, and we're working on it. If something looks wrong in an OpenGL app that
+older builds drew right, please tell us which app it is.
+
+With an AMD GPU on Linux, a shader that asks which side of a shape it draws (`gl_FrontFacing`) is
+told "the front" for both sides of shapes drawn as points or lines, because of a fault in the GPU's
+driver, Mesa.
+
+## LuxMark's heaviest scenes stop with an error
+
+LuxMark renders 3D scenes with very large OpenCL programs. Builds from December 25 on run the
+programs of most of its scenes, which older builds refused. We tried the scenes in macOS 26.7.2, on
+a Radeon 780M and an RTX 2080:
+
+- **LuxMark 3.1:** LuxBall HDR and Neumann TLM-102 SE run on both, and pass LuxMark's own check of
+  the picture. Hotel lobby runs on the 780M, but not on the RTX 2080: NVIDIA's driver needs more
+  memory to compile one of its programs than the 3 GB we let a compile take.
+- **LuxMark 4.0 alpha 0:** Wallpaper runs on both, and passes the same check. Hall Bench and Food
+  stop on both: translating or compiling one of their programs for the GPU takes more memory than
+  we allow for one program.
+
+Where a scene can't run, LuxMark says `OpenCL ERROR: clCreateKernel(-48)`. The VM and your other
+apps keep running. We're working on making these programs smaller. Until then, use the scenes that
+run.
+
+## Ray tracing and Apple GPU features are off in a VM
+
+Programs in a VM can't use Metal's ray tracing, or the features Metal has only on Apple's own GPUs,
+because our virtual GPU reports neither. So a 3D renderer or a game may leave such an option out, or
+say that it needs Apple silicon, even in an Apple silicon guest, and no setting of yours changes
+that.
+
+## An Apple silicon guest has no Night Shift and no True Tone
+
+macOS itself leaves both out in an Apple silicon VM. We checked that on macOS 27.0.1. An app that
+warms or dims the screen with the display's gamma works, tested on macOS 14.6.1, 15.6.1, 26.6.2 and
+27.3.
+
+## The VM's picture stands still
+
+The first time an app draws something new, your GPU's driver builds the programs for it, and the
+picture can stand still meanwhile while sound goes on. It comes back by itself, most often within
+seconds; after an update of your GPU's driver it can take longer. Where the VM can't go on by
+itself, its window says why: your disk is full, or the GPU has stopped.
+
+In release 2026-12-22.6f5b0c8 and older ones, an Intel Mac guest can also freeze for good when its
+display changes size, for example as you resize the window: turn the VM off with
+`reims-ctl stop NAME --force` and run `reims-ctl update`, or `reims-ctl update --channel nightly`
+if no newer weekly release is out yet.
+
+On Linux and Windows the window has the whole keyboard, so in full screen it can look as if your
+computer hangs. It doesn't: **Ctrl+Alt+Super** (**Ctrl+Alt+Win** on Windows) gives your computer its
+shortcuts back, so Alt+Tab works again, and **Ctrl+Alt+Enter** leaves full screen. Once the picture
+has waited for three seconds, or the VM can't go on, the window says so in its title and lets go of
+the keyboard and the mouse by itself, until the picture moves again.
+
+If the picture doesn't come back within a few minutes, run `reims-ctl report` with the VM's name
+before you stop the VM, and send us the zip it makes. Tell us whether sound went on, whether the
+pointer moved, and whether the VM was in full screen.
+
+## An Apple silicon guest looks frozen while its display sleeps
+
+When macOS turns the display off in an Apple silicon guest, after its idle time or for the power
+button, the VM's window keeps the last picture: nothing moves and the clock stands still. The guest
+itself still runs. macOS doesn't tell our virtual GPU of the sleep there, so the window can't go
+dark as an Intel Mac guest's does.
+
+Press a key or move the mouse in the window, as you would on a Mac. We haven't yet checked that this
+brings the picture back in an Apple silicon guest. To keep the display from sleeping, open System
+Settings in the guest, then Lock Screen, and set the time after which the display turns off to
+Never, or run `sudo pmset -a displaysleep 0` in its Terminal.
+
+## You can't add a display to a running Apple silicon VM
+
+An Apple silicon guest counts its displays once, as it starts. So `reims-ctl displays --connect` and
+`--disconnect` work only on an Intel Mac VM, and refuse on an Apple silicon one. To add or remove a
+display, stop the VM, change its number of displays in reims-ctl and start it again. Restarting
+macOS from its Apple menu isn't enough.
+
+## On macOS 12, a program that compiles an MPSGraph network can hang
+
+MPSGraph is Apple's framework for machine learning. A program can compile a network ahead with an
+optimization level, and at level 1, Apple's default, MPSGraph may also use the CPU and the Neural
+Engine. On a macOS 12.7.6 guest, one of our tests hung there: a small network of half-precision
+numbers. The same test with another name for the GPU stopped with "ANE compilation failed!", so we
+think MPSGraph looks for a Neural Engine, which our virtual machines don't have. The same network
+ran at level 0, when it was run without compiling it first, in full precision at level 1, and at
+level 1 on macOS 13.7.8. We haven't checked whether a real Mac without a Neural Engine does the same.
+
+If you write the program, compile with `MPSGraphOptimizationLevel0`, or use macOS 13 or later.
+
+## macOS 13 installed with the offline installer doesn't reach the desktop
+
+If you chose the offline installer for macOS 13 (`--macos 13.7.8 --offline`, or Offline in the
+create form), macOS installs, but it can't make your account's home folder. Setup Assistant takes
+your name and password and then stays on Select Your Time Zone. After a restart, the login window
+takes your password and shows only a spinner. macOS's own installer marks the top of the disk as
+protected, and macOS then refuses new folders in Users and in Volumes, so discs, disk images and
+files you send don't show up in Finder either. We saw all this on macOS 13.7.8. macOS 13 installed
+with the online installer, which is the default, doesn't have this problem.
+
+You can repair such a VM, and keep the account you made:
+
+1. Shut it down, with Shut Down in the login window or `reims-ctl stop NAME`.
+2. Run `reims-ctl update-opencore NAME --boot-selection`, and start the VM. A row of disks comes up
+   for a few seconds: pick Recovery 13.7.8 with the arrow keys and press Return.
+3. In Recovery, open Terminal from the Utilities menu, and run this, with your disk's name in place
+   of Macintosh HD if you gave it another:
+
+   ```sh
+   cd "/Volumes/Macintosh HD - Data" && chflags norestricted . Applications Library Users Volumes private cores home mnt opt sw
+   ```
+
+4. Run `reboot`, wait for the login window and log in. macOS makes your home folder now, asks the
+   rest of its questions and shows the desktop.
+
+To start without that row of disks again, shut the VM down and run
+`reims-ctl update-opencore NAME --boot-selection false`.
+
+Updating macOS doesn't repair it: the folders were still protected after an update to macOS 26.7.5.
+macOS 11, 12, 14, 15 and 26 don't have this problem when installed the same way.
+
 ## A macOS debug kernel may not start on an AMD host
 
-On a Linux host whose CPU has AVX-512, such as a Zen 4 Ryzen, `reims-ctl` turns on AVX-512's
+On a Linux or Windows host whose CPU has AVX-512, such as a Zen 4 Ryzen, `reims-ctl` turns on AVX-512's
 registers for the threads of a macOS VM's apps. Apps still see no AVX-512, but the CPU runs their
 code faster: on a Ryzen 7 8745H, a CPU benchmark's scores went up about 10%. macOS's usual kernels
 work with this. A DEVELOPMENT or DEBUG kernel, from a Kernel Debug Kit, checks at startup that the
@@ -353,30 +835,12 @@ To start such a kernel, turn this off for that VM. In its `vm.toml`
 cpu_flags = "+ssse3,+sse4.2,+popcnt,+avx,+aes,+xsave,+xsaveopt,check,x-avx512-xstate=off"
 ```
 
-## A borderless window can start an Intel Mac guest at 60 Hz
+## A guest rate that doesn't divide your screen's rate judders
 
 When a VM's window is borderless, the Mac inside it can run at your screen's refresh rate or at
-lower rates your screen offers. The first time an Intel Mac guest's disk starts on a screen it
-hasn't seen, macOS starts it at 60 Hz whenever 60 Hz is one of those rates, even on a faster
-screen. In our tests on a 120 Hz screen, a fresh guest disk started at 60 Hz in all four boots,
-and the next start of one of those disks ran at 120 Hz; that second part rests on one pair of
-boots. Switching the guest's display to 120 Hz takes effect at once. To have it start at your
-screen's rate, set the VM's refresh rate to it (`reims-ctl set NAME --refresh-rate 120`), and
-the guest is offered that one rate alone.
-
-On a screen 3840 pixels or more wide or tall, offering only rates above 119 Hz also changes the
-size the guest starts at, since macOS picks the starting size. The first time such a guest's disk
-starts, macOS starts it one size down, in HiDPI, and doesn't list the screen's full size at 1:1.
-In our tests with a macOS 26 guest on a 3840x2400 screen, with the VM's refresh rate set to 120,
-a fresh guest disk started at 1680x1050 HiDPI (drawn at 3360x2100 pixels and scaled up to fill
-the window) in all three boots, and 3840x2400 at 1:1 wasn't listed. You can still pick 1920x1200
-HiDPI at 120 Hz in Displays settings, which draws with all of the screen's 3840x2400 pixels. With
-the refresh rate set to 60 on the same screen, a fresh guest disk started at 1920x1200 HiDPI, and
-3840x2400 at 1:1 was listed.
-
-A rate that doesn't divide your screen's rate evenly also judders a little: at 50 Hz on a 120 Hz
-screen, each frame stays up for two or three of the screen's refreshes in turn. Rates that divide
-it, such as 60 Hz on a 120 Hz screen, don't.
+lower rates your screen offers. A rate that doesn't divide your screen's rate evenly judders a
+little: at 50 Hz on a 120 Hz screen, each frame stays up for two or three of the screen's
+refreshes in turn. Rates that divide it, such as 60 Hz on a 120 Hz screen, don't.
 
 ## Animations can run late on an Intel integrated GPU
 
@@ -385,35 +849,75 @@ display refresh shows about 30% of its frames a refresh late, because under the 
 power policy its CPU runs the guest's and the host's graphics work at about 1.3 GHz, too slow to
 finish each frame within one refresh.
 
+## macOS's own screen recording misses some frames of a 60 fps animation
+
+In a VM with a 60 Hz display, a recording made with macOS's own screen recorder leaves out about 3%
+of the frames of a 60 fps animation. They go missing one at a time, about twice a second, so smooth
+motion in the file makes a small jump there. The VM's window shows every frame. macOS takes a
+picture for the recording every 17.2 ms on average, while the display shows a new one every 16.7 ms.
+We measured this on macOS 26.7.2 in an Intel Mac VM, on an AMD Radeon 780M under Linux.
+
 ## The pointer can move differently while the guest shares its screen
 
 When a game hides the mouse cursor while its window has the keyboard and your pointer is over the
 guest's picture, the window hands the game your mouse's own movement instead of your host's
 pointer. Some apps hide the cursor too when they
-record or share the screen, and draw it into the picture themselves. We've checked two of them, on
-an Intel (x86-64) macOS guest only: macOS's own screen recording, whose hidden cursor the window
+record or share the screen, and draw it into the picture themselves. On an Intel (x86-64) macOS
+guest we've checked two of them: macOS's own screen recording, whose hidden cursor the window
 tells apart from a game's, so the pointer stays normal, and Screen Sharing, which doesn't hide the
 cursor. A game you play while macOS records the screen gets the normal pointer too, so it may not
-turn its camera with your mouse until the recording stops. We haven't checked other apps that
-record or share the screen. On an Apple silicon (arm64) guest we haven't checked whether macOS
-hides the cursor while it records or shares the screen, and the window can't tell such a hide from
-a game's yet. If one hides it there, the pointer switches to the way it works for games: it then
-moves by your mouse's own movement and the guest's mouse settings, and can't move on to another of
-the VM's displays.
+turn its camera with your mouse until the recording stops. On an Apple silicon (arm64) guest,
+macOS's own screen recording hides the cursor and draws it into the picture (checked on macOS 26),
+and the window can't tell that hide from a game's: while it records, the pointer works the way it
+does for games. It moves by your mouse's own movement and the guest's mouse settings, and can't
+move on to another of the VM's displays. We haven't checked other apps that record or share the
+screen.
 
 If the pointer switches while the guest's screen is shared or recorded, press the release chord
 once (Ctrl+Alt+Super, Ctrl+Alt+Win on Windows, or ⌃⌥⌘ on a Mac). The pointer then stays normal
 until macOS shows its cursor again, which it does when the recording or share stops, even if you
 switch to another window and back meanwhile.
 
-## Touchpad scrolling moves in steps of 10 points on Intel Mac guests
+## A very large pointer stops growing on an Intel Mac guest at a 2x size
 
-In an x86-64 macOS guest, a touchpad on your host scrolls the way a touchpad does, by as far as
-your fingers move, but in steps of 10 points: movement shorter than that waits until more of it
-adds up. macOS's own driver counts scrolling in whole steps, and nothing a device can tell it makes
-a step smaller. The guest also gets the distance only, not the gesture: macOS doesn't see a swipe
-begin or end. arm64 guests scroll through their own virtual tablet instead, which gets the
-gesture too.
+On an Intel (x86-64) macOS guest at a 2x (HiDPI) display size, macOS's pointer grows to about twice
+its normal size and no further, however large you set it in macOS's Accessibility settings: past
+that it keeps the last size it had. macOS's published display code takes no pointer image larger
+than 256 pixels, and at 2x the larger sizes need more. If you need a larger pointer, choose a 1x
+display size in macOS's Displays settings: there it grew to four times its size. We checked this on
+macOS 26.7.2, at 3840x2160 for 2x and at 1920x1080 for 1x.
+
+On an Apple silicon guest the pointer grows to its full size at 2x too, as macOS draws a large one
+itself. We checked that on macOS 27.3, at 3840x2160.
+
+## Touchpad gestures don't reach Intel Mac guests from every host
+
+In an x86-64 macOS guest, a touchpad on your host scrolls by as far as your fingers move. On Linux
+under Wayland, and in an X11 session whose touchpad uses the libinput driver, the guest also learns
+when a swipe begins and ends, so pages stretch past their edge and spring back, and they coast on
+when you lift your fingers. We haven't tried the X11 part with a real touchpad yet. With another X11
+touchpad driver, and where the VM's window goes through XWayland, scrolling stops as you lift your
+fingers. Windows coasts by itself, but the guest sees that as more scrolling. In those three cases,
+pages stop at their edge.
+
+An Apple silicon (arm64) guest on a Linux host, Wayland included, learns only how far your fingers
+move: when you lift them, scrolling stops at once, and pages don't stretch past their edge. On a Mac
+host it coasts and stretches.
+
+In the same three cases, the VM's window tells a touchpad from a mouse wheel by its steps: a wheel
+turns by whole lines, and fingers move by parts of one. If every step of a swipe is a whole number
+of lines, the guest takes it for a wheel and speeds it up, so the page goes much further than your
+fingers. Most swipes have a step that isn't, and scroll as they should.
+
+On any host, swiping sideways scrolls sideways, but doesn't go back or forward in Safari or Chrome.
+Both ask macOS how far a swipe has come, and for the guest's scrolling device macOS doesn't follow
+the fingers as it does on a real trackpad. Use the browser's buttons, or Command-[ and Command-].
+
+## Boot arguments and `csrutil` changes don't last on an Intel Mac guest
+
+`sudo nvram boot-args=...` in macOS and `csrutil disable` in Recovery are undone at the next
+start. The VM's boot loader, OpenCore, sets both values again each time: boot arguments of its
+own, and System Integrity Protection on. No `reims-ctl` setting changes them.
 
 ## Text your host composes doesn't reach the guest
 
@@ -427,25 +931,79 @@ To type Chinese, Japanese or Korean, add an input source in the guest's keyboard
 it from the input menu in the guest's menu bar. The guest then composes the text itself, with its
 own candidate window.
 
-## Bluetooth's service restarts every 32 seconds on Intel Mac guests
+## Capturing a program's Metal work can ask for a password
 
-An Intel Mac guest has no Bluetooth, because the VM has no Bluetooth controller. macOS's Bluetooth
-service, bluetoothd, starts anyway. It looks for a controller for about 30 seconds, gives up and
-quits, and macOS starts it again right away. That repeats every 32 seconds for as long as the guest
-runs, and each round starts a process and writes about 1,600 lines to the guest's log, about 50 a
-second (seen on macOS 26.7.2). We don't know of a way to turn it off. The guest accepts
-`sudo launchctl disable system/com.apple.bluetoothd`, but once the guest restarts, macOS no longer
-lists the service as disabled and starts it again. Apple silicon guests don't have this problem:
-their bluetoothd starts once and stays running.
+The first time you capture a program's Metal work to a `.gputrace` file in a macOS 26 guest, macOS
+can show a window titled "Developer Tools Access", which asks for an administrator's password. We
+saw it on macOS 26.7.2, and not on 15.8.2 or 11.7.11. It comes from macOS, not from your VM. Apple's
+manual page for `DevToolsSecurity` describes the same question on a Mac, the first time in a login
+session that a developer tool examines a program.
+
+Answer it before you go on. Until you do, the captured program can wait, and so can other programs
+you built yourself: in our tests they didn't start at all while the window was open. Once it was
+answered, they started and the capture was saved.
+
+To stop macOS from asking, run this once in the guest, from an administrator's account:
+
+```sh
+sudo DevToolsSecurity -enable
+```
+
+macOS didn't ask for a program signed with the `com.apple.security.get-task-allow` entitlement, which
+Xcode adds to debug builds.
+
+## A Metal capture can miss indirect draws
+
+When you open a `.gputrace` captured in a guest, draws from an indirect command buffer can be
+missing, if its commands were encoded before the capture started. The capture copies those commands
+and asks the guest's GPU driver what each copy holds, which the driver can't tell it yet. What your
+program shows on the screen isn't affected. To get those draws in the capture, encode the indirect
+commands again in the frames you capture.
+
+## Without wireless, Bluetooth's service restarts every 32 seconds on Intel Mac guests
+
+An Intel Mac VM has no Bluetooth adapter unless you turn wireless on for it ([Wi-Fi and Bluetooth in
+a VM](wireless.md)), which works on Linux hosts for now. macOS's Bluetooth service, bluetoothd,
+starts anyway. It looks for a controller for about 30 seconds, gives up and quits, and macOS starts
+it again right away. That repeats every 32 seconds for as long as the guest runs, and each round
+starts a process and writes about 1,600 lines to the guest's log, about 50 a second (seen on macOS
+26.7.2). We don't know of a way to turn it off. The guest accepts `sudo launchctl disable
+system/com.apple.bluetoothd`, but once the guest restarts, macOS no longer lists the service as
+disabled and starts it again. Apple silicon guests don't have this problem: their bluetoothd starts
+once and stays running.
 
 On a Linux host with a USB Bluetooth adapter, `reims-ctl set VM --bluetooth host` gives the guest
 the host's adapter while the VM runs, with nothing installed on the host for it, and bluetoothd then finds it ([qemu.md](qemu.md),
 "x86-64 macOS guests: Bluetooth"). It has been checked with a MediaTek MT7921K only.
 
-## Bluetooth
+## The GPU has stopped
 
-With wireless on, a VM can connect to the classic Bluetooth devices your host has paired, as if it
-were your host.
+If the VM's picture stands still and its window's title says "the GPU has stopped, the VM runs on",
+the host's GPU driver gave up on the GPU's work and took the GPU away from the VM. Drivers do this
+when a piece of work runs too long, after 2 seconds on AMD and on Windows, or when the GPU has a
+fault. One very long shader in the guest can cause it, on a web page for example, and so can a
+fault in our own work or in another program on the host.
+
+macOS runs on without a picture: its disk, network and sound still work, but nothing is drawn in
+the VM any more. `reims-ctl stop NAME` shuts macOS down, and `reims-ctl start NAME` brings the
+picture back. If macOS restarts instead, the VM stops at that moment, because it would come up with
+no picture: reims-ctl shows `stopped: reims-vgpu: fatal: platform call the device's reset: the
+host's GPU stopped before macOS restarted, ...`. Start it again. Nothing is lost by that stop, as
+macOS had already shut down.
+
+If it happens again, send us QEMU's log and tell us what the VM was doing.
+
+If it happens at every start, you can still reach macOS and your files without your GPU. Stop the VM
+and move it to QEMU's own VMware SVGA display:
+
+```sh
+reims-ctl set NAME --graphics vmware-svga
+```
+
+macOS then draws on the processor, so it's slow, and it has one display. It also isn't offered its
+own updates, from macOS 13 on (see "An Intel Mac VM on vmware-svga isn't offered macOS updates").
+`--graphics reims-vgpu` moves the VM back. This is for Intel Mac VMs only. We've started macOS 26.7.2
+on this display on Linux and Windows hosts.
 
 ## A stuck GPU closes the VM when it restarts
 
@@ -463,6 +1021,12 @@ GPU work that runs longer than 30 seconds, on a driver that never stops it, ends
 The drivers we test stop hung work well before that (AMD's after 2 seconds, Intel's within 25),
 so this only happens on a GPU no driver recovered. Start the VM again. If it happens again, send
 us QEMU's log.
+
+## Updating your graphics driver while a VM runs can make heavy GPU work in it fail
+
+A running VM keeps the graphics driver it started with. If you update the driver on your host in the
+meantime, heavy GPU work that a program in the VM asks for the first time can fail. Once that has
+happened, `reims-ctl show` usually tells you: shut the VM down and start it again.
 
 ## A write to a texture's memory can be lost in a rare case
 
@@ -498,8 +1062,150 @@ it can reach is the same VM's own, never the host's or another VM's.
 On Linux and macOS, a VM whose folder path is long enough that the folder's path plus
 `/qmp.sock` comes to 100 bytes or more (the default folders are far shorter) gets its control
 socket in a new place, so if such a VM is still running from before you update,
-`reims-ctl stop` can't ask it to shut down and powers it off when its timeout runs out: shut such
-a VM down before you update.
+`reims-ctl stop` can't ask it to shut down. It says so and leaves the VM running: shut macOS down
+from its Apple menu.
+
+## A VM on a network share must be used from one computer at a time
+
+If you keep a VM's folder on a network share that two computers reach, reims-ctl on one of them
+doesn't see that the VM runs on the other: it calls the VM stopped, and a start or a snapshot there
+can spoil the VM that runs. Shut the VM down on one computer before you use it on the other. This
+is about one VM's folder; different VMs on the same share are fine.
+
+## Deleting a VM can delete a disk that a VM on an unattached drive uses
+
+If a VM's folder is on a drive you mount at a path of your own, such as `/data`, attach that drive
+before you delete another VM with its files: without it, reims-ctl can't see that the VM may use a
+disk in the folder it deletes, and that disk would be lost.
+
+## Some VMs can't be suspended
+
+`reims-ctl suspend` works for Intel Mac guests on Linux, with KVM and an AMD or Intel GPU. Where it
+can't save a VM it says why, and the VM runs on as it was. These are the usual cases:
+
+- **An NVIDIA GPU.** Its driver can't give a VM its graphics memory back where it was.
+- **An app is recording or playing a video that a suspend can't save.** A video that plays or is
+  paused is saved with the VM and plays on when it comes back, and so is macOS 26's screen saver.
+  What we can't save yet is video that an app encodes on your GPU, as when it records the screen or
+  exports a movie: end that, or quit the app, and suspend again. A video can also run for more than
+  64 MiB without a picture that a player can start at. That's rare: close it, and suspend again.
+- **On an Intel GPU, an app lets the GPU work on its own memory.** Intel's driver puts that memory
+  at another address when the VM comes back. That's fine as long as only we know the address, but an
+  app can ask for it, or run a shader that keeps it. Quit that app and suspend again. If you don't
+  know which one it is, quit your apps one by one, or shut the VM down.
+- **An app keeps GPU commands that each choose their own shaders.** Metal calls them an indirect
+  command buffer, and a game or a 3D app can use one. reims-ctl then says that an app uses graphics
+  memory that a suspend can't save: quit that app and suspend again.
+- **The VM has one of your disks:** a whole disk of the host's, or a USB disk. Take it back first.
+- **The VM has your Wi-Fi or Bluetooth.** Their connections can't be saved. Shut the VM down instead,
+  or turn wireless off with `reims-ctl set mac --wireless false`, start it again and suspend it then.
+- **The VM still has its installer.** Once macOS is installed, eject it with `reims-ctl eject`, then
+  stop the VM and start it again: the installer goes at that start.
+- **The disc of files you sent it is in.** Eject the disc named Files in macOS, then suspend again.
+
+A VM set to `--disk-controller virtio` could be suspended but not brought back, up to the version of
+24 December 2026: QEMU ended at each start. A VM keeps the version it was suspended with, so an
+update doesn't bring back one you suspended before it. `reims-ctl start NAME --discard-suspended`
+boots it fresh, which loses what was unsaved in its open apps. Shut a running one down once after
+you update, and suspend it only then. New VMs have their disk on NVMe, which this didn't touch.
+
+A suspended VM comes back only on the GPU and graphics driver it was suspended on, so start it again
+before you update the driver. On an Intel GPU, another build of the same driver version can count as
+an update too.
+
+While a VM is suspended, its files have to stay as they are. If another of your VMs uses the same
+disk, OpenCore image or firmware variables, reims-ctl won't start that VM, or take, restore or
+delete a snapshot that changes them, and it says which VM to bring back first. If that VM's
+`vm.toml` can't be read, put it right first, or take the VM off the list with `reims-ctl delete NAME
+--keep-files`, which gives up what was unsaved in its open apps.
+
+## Intel apps don't run in an Apple silicon guest
+
+Rosetta is Apple's translator, which runs Intel apps on Apple silicon. In an Apple silicon (arm64)
+guest it can be installed, but it doesn't work: an Intel app is stopped as it opens, and macOS says
+that it can't be opened. Apps built for Apple silicon, or for both, run as usual. macOS offers
+Rosetta the first time you open an Intel app. You can choose "Not Now" there.
+
+While it runs a translated app, macOS keeps two of Intel's processor flags in a register that
+Apple's processors have and that a VM doesn't get. macOS doesn't check for it first, so Rosetta's
+own install used to crash the guest's kernel. reims-ctl now starts each such VM with a change that
+keeps the kernel from running Rosetta, so the guest stays up. Letting Intel apps run without the
+register would give them wrong results without a word. We checked this with macOS 27.0.1 in the
+guest, on an M3 Max.
+
+## An Apple silicon VM's disk can't be larger than 2840 GiB
+
+When you make an Apple silicon (arm64) VM, its disk can be at most 2840 GiB, about 2.8 TiB. If you
+ask for more, `reims-ctl create` refuses before it downloads anything. The part of reims-vgpu that
+writes macOS onto a new disk doesn't yet lay out a larger one the way macOS expects. The disk file
+takes only what macOS has written to it, whatever size you pick. Intel Mac VMs don't have this
+limit: macOS's own installer formats their disks.
+
+## An Intel Mac VM needs a reims-ctl update before macOS offers its own
+
+If an older reims-ctl made your Intel Mac VM, macOS gets offered its updates only after you run
+`reims-ctl update`, shut the VM down and start it again: a restart inside macOS isn't enough, nor is
+resuming a suspended VM. Before you install one, shut the VM down and run `reims-ctl snapshot take
+NAME`, as only a snapshot, not a suspend, lets you go back to the macOS you had.
+
+We've installed updates this way on macOS 14, 15 and 26, and gone from macOS 13.7.8 and 15.8.2 to
+26.7.5, which Software Update offers there as the next macOS. After the step to macOS 26, macOS
+restarts and shows a progress bar for about ten minutes, so leave the VM running until it's done.
+After an update, macOS may ask for your password and a few questions, among them your Apple Account,
+which you can skip: choose Other Sign-In Options, then Sign in Later in Settings.
+
+## An Intel Mac VM on vmware-svga isn't offered macOS updates
+
+On an x86-64 VM with `--graphics vmware-svga`, Software Update offers Safari's updates but none of
+macOS itself from macOS 13 on, and doesn't say that any are missing. VMs on reims-vgpu's own
+graphics get them, because the driver that reims-ctl adds to such a VM tells Software Update that
+it runs in a VM. We don't know of a way to update a vmware-svga VM in place, other than to switch
+it to reims-vgpu's graphics.
+
+## An Apple silicon VM can't update macOS from inside
+
+Software Update in an Apple silicon (arm64) VM offers newer releases of macOS, but doesn't install
+them. We tried macOS 26.7.5 and 27.3.1 in a macOS 26.6.2 VM: both stopped before their download with
+"Failed to personalize the software update. Please try again." Trying again doesn't help. The VM is
+not harmed: it stays on its macOS and starts as before. An update has to change the file that lets
+the VM start, and `reims-ctl create` sets the VM up to refuse that, because the change would leave a
+VM that no longer starts. Safari's updates do install.
+
+So that macOS doesn't try by itself, choose "Only Download Automatically" on Setup Assistant's
+"Update Mac Automatically" page, because "Continue" there turns automatic updates on. In a VM that
+is already set up, open System Settings, then General, Software Update and Automatic Updates, and
+turn all of them off.
+
+To move to a newer macOS, shut the VM down and run `reims-ctl upgrade NAME`. It downloads the new
+macOS from Apple, about 25 GB, and puts it around the VM's files, apps, users and settings. The VM
+as it was becomes a snapshot, such as "before macOS 27.3.1", and `reims-ctl snapshot restore` goes
+back to it. That deletes every file made since the upgrade, so first copy out of the VM those you
+want to keep. The first start after the upgrade takes about a minute longer, as macOS brings its own
+files on the disk to the new version. An upgrade that fails or is stopped leaves the VM as it was.
+
+It needs about 58 GB free, the download among them, and says so before it downloads where there is
+less; a disk that can't copy a file without writing it again, such as one with ext4, needs the VM's
+own size more. We have upgraded VMs to 27.3.1 from macOS 26.6.2 on a Mac, and from 15.6.1 on Linux,
+where we have not started the upgraded VM: we did that on a Mac. We have not tried it on Windows. For
+any other pair of versions it says that we have not tried it, and asks. It refuses, before the
+download:
+
+- a VM with FileVault on. Turn it off in System Settings, under Privacy & Security, wait until the
+  disk is decrypted, and shut the VM down.
+- a macOS 14 VM: upgrades from macOS 14 don't work yet, as macOS 14 lays its disk out in a way the
+  upgrade doesn't know. Make a new VM with `reims-ctl create`, and copy your files over to it.
+- a VM whose macOS was not shut down, but ended with the VM. Start it, and shut macOS down from its
+  Apple menu.
+- a VM whose macOS keeps snapshots of its own disk, as Time Machine does. Delete them in Terminal
+  with `tmutil deletelocalsnapshots /`.
+
+It takes the releases that Apple offers as an IPSW, which are fewer than Software Update's: of macOS
+26, the last is 26.6.2, so 26.7.5 is out of its reach.
+
+Our display driver shows a picture only on releases it knows, macOS 14 to 27.3, so `reims-ctl
+create` and `reims-ctl upgrade` refuse a newer one. For a macOS newer than 27.3, run `reims-ctl
+update` first: until then `--ipsw latest` takes the newest one it knows, and tells you that a newer
+one is out.
 
 ## On a Mac
 
@@ -510,6 +1216,13 @@ Homebrew builds KosmicKrisp only on macOS 26 and later, so on a Mac running macO
 VMs don't start: QEMU finds no GPU it can use and stops. `scripts/install-ctl.sh` installs `mesa`
 for you on macOS 26 and later, and tells you when your Mac's macOS is too old. We've booted arm64
 macOS 27.0.1 to its desktop this way on an M3 Max.
+
+### macOS may ask whether the VM can reach your local network
+
+A guest reaches the machines on your network through QEMU, so your Mac may ask whether QEMU, or the
+app you started the VM from, can find devices on your local network. If you don't allow it, the
+guest may reach the internet but not your file server or your router's page. You can change the
+answer in System Settings, under Privacy & Security, then Local Network. We haven't tried this yet.
 
 ### Opening apps copies more than on Linux
 

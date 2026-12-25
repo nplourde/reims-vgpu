@@ -6,8 +6,9 @@
 //! `ambrosia-<version>.zip`, is downloaded once and checked against [`ZIP_SHA256`], and its
 //! `ambrosia-<version>/ambrosia.bin`, checked against [`IMAGE_SHA256`], is kept in the data
 //! directory's `ambrosia` ([`image`]). An image there whose bytes are not the pinned ones is
-//! downloaded again. `reims-ctl __record-install` downloads it on a host that runs arm64 VMs, so a
-//! VM's start needs no network, and a start downloads it where it is missing.
+//! downloaded again. `reims-ctl __record-install` downloads it on a host that runs arm64 VMs, and an
+//! update of a prebuilt release where there is such a VM (`__fetch-ambrosia`), so a VM's start
+//! needs no network, and a start downloads it where it is missing.
 //!
 //! A release's zip is the same bytes on any host that builds it (Ambrosia's docs/building.md), so
 //! its SHA-256 pins the release: a new Ambrosia is a new [`VERSION`] and both hashes, together.
@@ -20,13 +21,13 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// The release reims-ctl runs.
-pub const VERSION: &str = "0.1.3";
+pub const VERSION: &str = "0.1.5";
 /// The SHA-256 of the release's zip, `ambrosia-<VERSION>.zip`.
-pub const ZIP_SHA256: &str = "72e5d354e295e86652b7bdd799b389625aa6e3fdbf704fd43cf4d2dd4865ef55";
+pub const ZIP_SHA256: &str = "46eebb6dd82b0a7890480590c6c3fddbfff159c303aaf64ddc3c5e6709f9491a";
 /// The SHA-256 of its image, `ambrosia.bin`, as the zip's `SHA256SUMS` gives it.
-pub const IMAGE_SHA256: &str = "617ac54c841c8f2a7342ae064d58c9b9f306fba89760dabb39cd1b8ce775985b";
+pub const IMAGE_SHA256: &str = "c3ea1295e50c8d700fc277dbb307c67817c4bb7ef07b27b759c45cf12d29444d";
 
-/// The most a download of the zip reads: the 0.1.3 zip is 304,700 bytes.
+/// The most a download of the zip reads: the 0.1.5 zip is 352,252 bytes.
 const ZIP_LIMIT: u64 = 16 << 20;
 
 /// Where the release's zip is: its GitHub release page's asset.
@@ -55,7 +56,9 @@ pub fn image() -> Result<PathBuf> {
         "the tests download nothing: Ambrosia {VERSION} is not at {}",
         file.display()
     );
-    let zip = download().with_context(|| format!("download Ambrosia {VERSION} from {}", url()))?;
+    let zip = download()
+        .map_err(crate::downloads::with_clock)
+        .with_context(|| format!("download Ambrosia {VERSION} from {}", url()))?;
     let image = image_from_zip(&zip)?;
     write(&file, &image)?;
     Ok(file)
@@ -160,7 +163,7 @@ mod tests {
     fn the_url_names_the_release() {
         assert_eq!(
             url(),
-            "https://github.com/steelbrain/ambrosia/releases/download/v0.1.3/ambrosia-0.1.3.zip"
+            "https://github.com/steelbrain/ambrosia/releases/download/v0.1.5/ambrosia-0.1.5.zip"
         );
         assert_eq!(
             sha256(b"abc"),

@@ -12,11 +12,11 @@
 // posts anything: PRIVATE_TAKE's PRIVATE_BLOCK was missing, and every Private take failed in the
 // kext with only an IOLog, the host never seeing one.
 #include "RgfxLifecycleAnswers.hpp"
+#include "check.hpp"
 
 #include <dirent.h>
 
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <regex>
@@ -30,17 +30,6 @@
 #endif
 
 namespace {
-int checks = 0;
-
-void check(bool ok, const char *what)
-{
-	checks++;
-	if (!ok) {
-		std::fprintf(stderr, "lifecycle_answers_test: FAILED: %s\n", what);
-		std::exit(1);
-	}
-}
-
 // The answer types the kext's postLifecycle callers wait for.
 struct Waited {
 	const char *name;
@@ -119,9 +108,11 @@ std::set<std::string> waitedInSources(int *calls)
 		std::stringstream bytes;
 		bytes << in.rdbuf();
 		const std::string text = bytes.str();
-		static const char kCall[] = "postLifecycle(";
-		for (size_t at = text.find(kCall); at != std::string::npos;
-		     at = text.find(kCall, at + 1)) {
+		// And those of the shared events' and textures' exchange(), a pass-through whose reply type
+		// is the same argument (RgfxAcceleratorUserClientContexts.cpp).
+		static const std::regex call("\\b(postLifecycle|exchange)\\(");
+		for (std::sregex_iterator c(text.begin(), text.end(), call), none; c != none; ++c) {
+			const size_t at = static_cast<size_t>(c->position());
 			const size_t lineStart = text.rfind('\n', at) == std::string::npos
 			                             ? 0
 			                             : text.rfind('\n', at) + 1;
@@ -132,7 +123,7 @@ std::set<std::string> waitedInSources(int *calls)
 			    endsWith(before, "IOReturn") || endsWith(before, "::"))
 				continue;
 			(*calls)++;
-			const std::string reply = argument(text, at + std::strlen(kCall) - 1, 3);
+			const std::string reply = argument(text, at + static_cast<size_t>(c->length()) - 1, 3);
 			if (reply == "0")
 				continue;
 			if (std::regex_match(reply, constant)) {

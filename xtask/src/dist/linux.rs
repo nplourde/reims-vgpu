@@ -1,11 +1,8 @@
 //! `cargo xtask dist` on Linux: the library on the Vulkan platform, its only one.
-//! The shared library is `lib/libreims_vgpu.so`, whose soname is its own name; nothing is signed
-//! and nothing has an install name. `Libs.private` is what rustc prints for linking the archive
-//! (`--print native-static-libs`).
+//! `Libs.private` is what rustc prints for linking the archive (`--print native-static-libs`).
 //!
 //! The library's shaders are metallibs that only a Mac compiles: the build copies those the
-//! repository holds (`crates/reims-vgpu-vulkan/metallibs`), or those in the directory
-//! `RVG_METALLIB_DIR` names, which `cargo xtask metallibs <dir>` wrote on a Mac.
+//! repository holds (`crates/reims-vgpu-vulkan/metallibs`).
 //!
 //! **The archive's symbols.** The archive bundles what the library links statically: Rust's
 //! standard library and SDL3, which draws a display's window. A host that links the archive
@@ -14,120 +11,57 @@
 //! the two. So the archive installed is one object, the built archive's members linked into it
 //! (`ld -r`), whose global symbols are the C API's `rvg_*` functions alone: `objcopy` makes every
 //! other one local ([`localize`]). `dist` then checks the archive installed: any other global it
-//! defines fails the build. The shared library needs none of this: rustc's version script
-//! exports the C API's functions alone.
+//! defines fails the build.
 //!
 //! **The archive's order.** The same `objcopy` renames the section of each function the
 //! link order lists (`crates/reims-vgpu-c/link-order.txt`, [`order`]) to `.text.sorted.NNNNNN`
 //! in the list's order, which GNU ld lays out ahead of the rest of `.text` when QEMU links the
 //! archive. `dist` prints how many of the list's functions it placed; one the archive no longer
-//! has is skipped. The shared library keeps rustc's order.
+//! has is skipped, and a list too many of whose functions are gone is said to be stale
+//! ([`order::stale`]).
 
 use std::path::{Path, PathBuf};
 
-use super::archive::{
-    LOCALIZED, api_functions, check_globals, defined_globals, native_static_libs, nm_args,
-};
+use super::archive::{api_functions, check_globals, defined_globals, nm_args};
 use super::order;
-use super::{
-    LIB, Options, c_api_args, helper_args, install, install_helper, layout, pc_file, strs,
-    strs_with, write,
-};
+use super::{LIB, Options, install, strs, strs_with, write};
 use crate::tools::Tools;
 use crate::util::Res;
 
-/// The shared library's extension: `lib/libreims_vgpu.so`.
-pub const SHARED_LIBRARY_EXTENSION: &str = "so";
-
-/// The shared library's soname: its file name in the tree, which a host that links it records.
-fn soname() -> String {
-    format!("lib{LIB}.so")
+/// Cargo's arguments of this OS's own for the library's build and the helper's: none.
+pub fn cargo_args() -> Vec<String> {
+    Vec::new()
 }
 
-/// The `cargo rustc` arguments that build `reims-vgpu-c`'s libraries (cdylib and staticlib) in
-/// the profile, on the platform. Cargo names the cdylib after the crate, so the link gives it the
-/// library's own soname.
-pub fn cargo_args(o: &Options) -> Vec<String> {
-    let mut args = vec!["rustc".to_owned()];
-    args.extend(c_api_args(o));
-    args.extend(strs(&["--", "-C"]));
-    args.push(format!("link-arg=-Wl,-soname,{}", soname()));
-    args
-}
-
-/// The `cargo rustc` arguments that make rustc print the native libraries a static link of the
-/// archive needs, in a note among Cargo's JSON messages on stdout.
-pub fn static_libs_args(o: &Options) -> Vec<String> {
-    let mut args = vec!["rustc".to_owned()];
-    args.extend(c_api_args(o));
-    args.extend(strs(&[
-        "--crate-type",
-        "staticlib",
-        "--message-format",
-        "json",
-        "--",
-        "--print",
-        "native-static-libs",
-    ]));
-    args
-}
-
-/// Builds and writes the tree with `tools`; `header` is the committed header. Returns the output
-/// directory.
-pub fn dist(tools: &mut dyn Tools, o: &Options, target_dir: &Path, header: &Path) -> Res<PathBuf> {
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
-    tools.run(&cargo, &cargo_args(o))?;
-    let built = target_dir.join(o.profile.dir());
-    let [archive, shared, pc, include, helper] = layout().map(|p| o.out.join(p));
-
-    localize(
-        tools,
-        &built.join("libreims_vgpu_c.a"),
-        &target_dir.join(LOCALIZED),
-        &archive,
-        &o.link_order,
-    )?;
-    install(&built.join("libreims_vgpu_c.so"), &shared, 0o755)?;
-    install(header, &include, 0o644)?;
-    // Asked after the tree has its libraries: this build of the archive alone replaces the one
-    // in the target dir, not the one installed.
-    let libs = native_static_libs(&tools.output(&cargo, &static_libs_args(o))?)?;
-    write(&pc, &pc_file(env!("CARGO_PKG_VERSION"), &libs))?;
-    install_helper(tools, &helper_build_args(o), &built, &helper)?;
-    Ok(o.out.clone())
-}
-
-/// The `cargo build` arguments that build the helper ([`super::HELPER`]) in the profile.
-pub fn helper_build_args(o: &Options) -> Vec<String> {
-    let mut args = vec!["build".to_owned()];
-    args.extend(helper_args(o));
-    args
+/// The directory Cargo's profiles write in.
+pub fn build_dir(target_dir: &Path) -> PathBuf {
+    target_dir.to_owned()
 }
 
 /// Writes `archive`, the archive installed, from `built`, Cargo's, in `work` (module doc): its
 /// members linked into one object, every global symbol but the C API's made local and the
-/// functions `link_order` lists laid out first ([`order_renames`]), archived alone in `work`
+/// functions `o`'s link order lists laid out first ([`order_renames`]), archived alone in `work`
 /// with zero dates (`ar`'s `D`), and installed with mode 0644, so the same build gives the
 /// same bytes and leaves the installed archive as it was. Fails where the object defines no
 /// `rvg_` function, or where the archive written still defines another global.
-fn localize(
+pub fn localize(
     tools: &mut dyn Tools,
+    o: &Options,
     built: &Path,
     work: &Path,
     archive: &Path,
-    link_order: &Path,
 ) -> Res<()> {
-    std::fs::create_dir_all(work).map_err(|e| format!("{}: {e}", work.display()))?;
     let object = work.join(format!("{LIB}.o"));
     let mut link = strs(&["-r", "--whole-archive"]);
     link.push(built.to_string_lossy().into_owned());
     link.extend(strs_with(&["-o"], &object));
     tools.run("ld", &link)?;
-    let api = api_functions(&tools.output("nm", &nm_args(&object))?, &object)?;
+    let globals = defined_globals(&tools.output("nm", &nm_args(&object))?);
+    let api = api_functions(&globals, &object)?;
     let keep = work.join("keep-global-symbols");
     write(&keep, &(api.join("\n") + "\n"))?;
     let mut strip = vec![format!("--keep-global-symbols={}", keep.display())];
-    if let Some(renames) = order_renames(tools, &object, link_order, work)? {
+    if let Some(renames) = order_renames(tools, &object, &o.link_order, work)? {
         strip.push(format!("@{}", renames.display()));
     }
     strip.push(object.to_string_lossy().into_owned());
@@ -173,6 +107,12 @@ fn order_renames(
         wanted.len(),
         link_order.display()
     );
+    if order::stale(placed, wanted.len()) {
+        println!(
+            "dist: warning: the link order is stale: write it again (docs/development.md, \"The \
+             link order\")"
+        );
+    }
     if args.is_empty() {
         return Ok(None);
     }
@@ -182,12 +122,11 @@ fn order_renames(
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::super::archive::tests::CARGO;
-    use super::super::parse_args;
-    use super::super::testing::{LONG_AGO, Log, age, mode, mtime, put, tmp};
+    use super::super::testing::{Log, built, mode, put};
+    use super::super::{dist, library_args, parse_args};
     use super::*;
-    use crate::tools::Profile;
 
     /// The options of `args`, with no link order: `target`'s `link-order.txt`, which a test
     /// writes where it wants one.
@@ -199,45 +138,17 @@ mod tests {
     }
 
     #[test]
-    fn parse_args_defaults() {
-        let o = parse_args(&[], Path::new("/t")).unwrap();
-        assert_eq!(o.profile, Profile("release".into()));
-        assert_eq!(o.out, PathBuf::from("/t/dist-vulkan"));
-    }
-
-    #[test]
-    fn cargo_args_build_the_c_api_crate_with_its_soname() {
+    fn library_args_build_the_archive_alone() {
         assert_eq!(
-            cargo_args(&options(&[], Path::new("/t"))).join(" "),
-            "rustc --profile release -p reims-vgpu-c --lib \
-             -- -C link-arg=-Wl,-soname,libreims_vgpu.so"
+            library_args(&options(&[], Path::new("/t")), &[]).join(" "),
+            "rustc --profile release -p reims-vgpu-c --lib --crate-type staticlib \
+             -- --print native-static-libs"
         );
     }
 
-    #[test]
-    fn static_libs_args_build_the_archive_alone_and_print_its_libraries() {
-        assert_eq!(
-            static_libs_args(&options(&["--profile", "dev"], Path::new("/t"))).join(" "),
-            "rustc --profile dev -p reims-vgpu-c --lib \
-             --crate-type staticlib --message-format json -- --print native-static-libs"
-        );
-    }
-
-    #[test]
-    fn layout_names_the_shared_object() {
-        assert_eq!(layout()[1], "lib/libreims_vgpu.so");
-    }
-
-    /// A tree the build would write: the libraries Cargo built and the header.
-    fn built(name: &str) -> (PathBuf, PathBuf, PathBuf) {
-        let root = tmp(name);
-        let target = root.join("target");
-        put(&target.join("release/libreims_vgpu_c.a"), "archive");
-        put(&target.join("release/libreims_vgpu_c.so"), "shared");
-        put(&target.join("release/reims-vgpu-compile"), "helper");
-        let header = root.join("reims_vgpu.h");
-        put(&header, "header");
-        (root.clone(), target, header)
+    /// The programs of a dist that succeeds.
+    pub fn programs() -> impl Tools {
+        Programs::new(OBJECT, LOCALIZED_ARCHIVE)
     }
 
     /// The programs as `dist` runs them: each call recorded; `ar` writes the archive it names,
@@ -297,23 +208,25 @@ mod tests {
         let (root, target, header) = built("tree");
         let o = options(&[], &target);
         // A previous tree's files are replaced.
-        put(&o.out.join("lib/libreims_vgpu.so"), "old");
         put(&o.out.join("lib/libreims_vgpu.a"), "old");
         let mut tools = Programs::new(OBJECT, LOCALIZED_ARCHIVE);
         let out = dist(&mut tools, &o, &target, &header).unwrap();
         assert_eq!(out, target.join("dist-vulkan"));
         let read = |p: &str| std::fs::read_to_string(out.join(p)).unwrap();
         assert_eq!(read("lib/libreims_vgpu.a"), "localized");
-        assert_eq!(read("lib/libreims_vgpu.so"), "shared");
         assert_eq!(read("include/reims_vgpu.h"), "header");
         assert!(
             read("lib/pkgconfig/reims-vgpu.pc")
                 .contains("Libs.private: -lgcc_s -lutil -lrt -lpthread -lm -ldl -lc\n")
         );
         assert_eq!(read("bin/reims-vgpu-compile"), "helper");
-        assert_eq!(mode(&out.join("lib/libreims_vgpu.so")), 0o755);
         assert_eq!(mode(&out.join("lib/libreims_vgpu.a")), 0o644);
         assert_eq!(mode(&out.join("bin/reims-vgpu-compile")), 0o755);
+        for service in ["reims-vgpu-bt-arbiter", "reims-vgpu-awdl-radio"] {
+            let program = format!("bin/{service}");
+            assert_eq!(read(&program), service);
+            assert_eq!(mode(&out.join(&program)), 0o755);
+        }
         let work = target.join("dist-localized");
         let keep = work.join("keep-global-symbols");
         assert_eq!(
@@ -324,13 +237,15 @@ mod tests {
         let packed = work.join("libreims_vgpu.a");
         let archive = out.join("lib/libreims_vgpu.a");
         let calls = tools.log.lines();
+        // The archive is built once: the second call is the first, asked for rustc's note.
         assert!(
-            calls[0].ends_with(" -- -C link-arg=-Wl,-soname,libreims_vgpu.so"),
+            calls[0].ends_with(&format!(" {}", library_args(&o, &[]).join(" "))),
             "{}",
             calls[0]
         );
+        assert_eq!(calls[1].replacen(" --message-format json", "", 1), calls[0]);
         assert_eq!(
-            calls[1..6],
+            calls[2..7],
             [
                 format!(
                     "ld -r --whole-archive {} -o {}",
@@ -348,40 +263,15 @@ mod tests {
             ]
         );
         assert!(
-            calls[6].ends_with(" -- --print native-static-libs"),
-            "{}",
-            calls[6]
-        );
-        assert!(
             calls[7].ends_with(
                 " build --profile release -p reims-vgpu-c -p reims-vgpu-vulkan \
-                 --bin reims-vgpu-compile"
+                 --bin reims-vgpu-compile -p reims-vgpu-bt-arbiter --bin reims-vgpu-bt-arbiter \
+                 -p reims-vgpu-awdl-radio --bin reims-vgpu-awdl-radio"
             ),
             "{}",
             calls[7]
         );
         assert_eq!(calls.len(), 8, "{calls:?}");
-        std::fs::remove_dir_all(&root).unwrap();
-    }
-
-    /// A dist of the same build again leaves every file of the tree as it was, mtime included,
-    /// so what is built from the tree is not built again
-    #[test]
-    fn dist_again_keeps_the_tree() {
-        let (root, target, header) = built("again");
-        let o = options(&[], &target);
-        let run = || {
-            let mut tools = Programs::new(OBJECT, LOCALIZED_ARCHIVE);
-            dist(&mut tools, &o, &target, &header).unwrap();
-        };
-        run();
-        for p in layout() {
-            age(&o.out.join(p));
-        }
-        run();
-        for p in layout() {
-            assert_eq!(mtime(&o.out.join(&p)), LONG_AGO, "{p}");
-        }
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -418,7 +308,7 @@ mod tests {
         let object = work.join("reims_vgpu.o");
         let calls = tools.log.lines();
         assert_eq!(
-            calls[2..6],
+            calls[3..7],
             [
                 format!("nm -g --defined-only -P {}", object.display()),
                 format!("nm -p --defined-only {}", object.display()),
@@ -449,7 +339,7 @@ mod tests {
         let object = work.join("reims_vgpu.o");
         let calls = tools.log.lines();
         assert_eq!(
-            calls[5],
+            calls[6],
             format!(
                 "objcopy --keep-global-symbols={} {}",
                 work.join("keep-global-symbols").display(),

@@ -2,22 +2,9 @@
 // no work-loop pass came since its mark, a pass wakes the posts counted waiting and only where
 // one is, and a sleep ends at its backstop or the post's deadline, whichever comes first.
 #include "RgfxRingRoom.hpp"
+#include "check.hpp"
 
 #include <cstdio>
-#include <cstdlib>
-
-namespace {
-int checks = 0;
-
-void check(bool ok, const char *what)
-{
-	checks++;
-	if (!ok) {
-		std::fprintf(stderr, "ring_room_test: FAILED: %s\n", what);
-		std::exit(1);
-	}
-}
-} // namespace
 
 int main()
 {
@@ -74,10 +61,6 @@ int main()
 	check(rgfxRingRoomSleepUntil(UINT64_MAX - 5, 10, UINT64_MAX - 1) == UINT64_MAX - 1,
 	      "a backstop past the clock's end is the deadline");
 	check(rgfxRingRoomSleepUntil(1000, 10, 1000) == 1000, "at the deadline, the deadline");
-
-	// The backstop: 1 ms where the host posts no room record, 20 ms where it does.
-	check(rgfxRingRoomBackstopUs(false) == 1000, "the poll's backstop without SUBMIT_ROOM");
-	check(rgfxRingRoomBackstopUs(true) == 20000, "a longer backstop under SUBMIT_ROOM");
 
 	// The sleeps' counts: each sleep counted, a woken one apart, the time in all and at most;
 	// a line at the first sleep, then none until the interval passed.

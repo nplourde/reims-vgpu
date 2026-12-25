@@ -58,6 +58,19 @@ pub(crate) fn resize_size(frame: usize) -> (u32, u32) {
     *size
 }
 
+/// A profile 0 stream of spatial layers, as a video call's: 20 frames of
+/// ffmpeg's `testsrc2` at 640x360, coded by libvpx in one pass through its
+/// public API (`VP9E_SET_SVC`), one key frame, each sample a superframe of
+/// the picture at 160x90, 320x180 and 640x360, all three shown frames, each
+/// predicted from the one before it in the sample too, in IVF. From the third
+/// sample on the smallest names the largest's slot, four times its size, as a
+/// reference no block of it uses.
+pub(crate) const LAYERS_IVF: &[u8] = include_bytes!("tests/vp9svc.ivf");
+/// The MD5 of each sample's frame of [`LAYERS_IVF`] as libvpx's decoder
+/// answers it, the largest layer, over NV12 planes as [`PROFILE_0_MD5`] is.
+/// ffmpeg's own VP9 decoder gives the same frames of that size.
+pub(crate) const LAYERS_MD5: &str = include_str!("tests/vp9svc.md5");
+
 /// A libvpx stream of one of VP9's formats past profile 0 and profile 2 at 10
 /// bits: 352x288, 20 frames of ffmpeg's `testsrc2` coded by libvpx-vp9 (two
 /// passes, altref frames on, so hidden frames in superframes), in IVF, with
@@ -521,6 +534,8 @@ pub(crate) struct Recording {
     /// derived values.
     pub(crate) frames: Vec<Recorded>,
     pub(crate) fail_next: bool,
+    /// Whether its decoder's late work is done, and the decoder not renewed since.
+    late_work_done: bool,
 }
 
 impl Accelerator for Recording {
@@ -530,6 +545,10 @@ impl Accelerator for Recording {
     fn configure(&mut self, format: &Format) -> Result<(), Error> {
         self.configured.push(*format);
         Ok(())
+    }
+
+    fn renew(&mut self) -> bool {
+        std::mem::take(&mut self.late_work_done)
     }
 
     fn new_picture(&mut self) -> Result<u32, Error> {
@@ -955,6 +974,115 @@ fn a_superframe_decodes_its_hidden_frame_into_its_slot_and_shows_the_other() {
     assert_eq!(decoder.accelerator().frames.len(), 3, "nothing decoded");
 }
 
+/// A sample of spatial layers answers its largest alone. Its smallest names
+/// the slot that holds the largest of the sample before, four times its size,
+/// beside its own, and decodes; a frame none of whose references it scales
+/// from does not. The accelerator is asked, from the first and smallest
+/// frame on, for room for the size the session gives the stream.
+#[test]
+fn a_sample_of_spatial_layers_is_its_largest_picture() {
+    let mut decoder = Decoder::new(Recording::default());
+    decoder.make_room_for((1280, 720));
+    let layer = |width, height, refs, slot| {
+        let mut spec = FrameSpec::inter(width, height);
+        spec.size_from_ref = None;
+        spec.refs = refs;
+        spec.refresh = 1u32 << slot;
+        spec.write()
+    };
+    let larger = [
+        layer(640, 360, [1, 0, 2], 1),
+        layer(1280, 720, [2, 1, 2], 2),
+    ];
+    for id in 0..3 {
+        let smallest = match id {
+            0 => FrameSpec::key(320, 180).write(),
+            _ => layer(320, 180, [0, 0, 2], 0),
+        };
+        // The key frame's sample: its larger layers predict from it alone.
+        let larger = match id {
+            0 => [
+                layer(640, 360, [0, 0, 0], 1),
+                layer(1280, 720, [1, 1, 1], 2),
+            ],
+            _ => larger.clone(),
+        };
+        let sample = superframe(&[&[smallest][..], &larger[..]].concat(), 2);
+        let out = decoder.decode(&sample, id).unwrap();
+        assert_eq!(out.len(), 1, "sample {id} answers one frame");
+        assert_eq!(out[0].size, (1280, 720), "sample {id}");
+        assert_eq!(*out[0].picture, 3 * (id as u32 + 1), "sample {id}");
+    }
+    let configured = &decoder.accelerator().configured;
+    assert_eq!((configured[0].width, configured[0].height), (320, 180));
+    assert!(configured.iter().all(|format| format.room == (1280, 720)));
+    assert_eq!(decoder.accelerator().frames.len(), 9);
+    // Every reference four times the frame's size.
+    assert_eq!(
+        decoder.decode(&layer(320, 180, [2, 2, 2], 0), 3).err(),
+        Some(Error::BadReference)
+    );
+}
+
+/// A decoder that refuses spatial layers refuses each sample of them and
+/// decodes nothing of it. A frame that would predict from the refused ones
+/// misses its references, and from a key frame on the stream decodes, a
+/// superframe of a hidden frame and a shown one with it.
+#[test]
+fn a_decoder_that_refuses_layers_goes_on_at_a_key_frame() {
+    let mut decoder = Decoder::new(Recording::default());
+    decoder.refuse_layers();
+    let refused = Some(Error::Unsupported("a sample of spatial layers here"));
+    for (id, sample) in (0u64..).zip(&ivf_frames(LAYERS_IVF)[..3]) {
+        assert_eq!(decoder.decode(sample, id).err(), refused, "sample {id}");
+    }
+    assert_eq!(decoder.accelerator().frames.len(), 0, "nothing decoded");
+    let inter = FrameSpec::inter(320, 180).write();
+    assert_eq!(
+        decoder.decode(&inter, 3).err(),
+        Some(Error::MissingReference)
+    );
+    let key = FrameSpec::key(320, 180).write();
+    assert_eq!(decoder.decode(&key, 4).unwrap().len(), 1);
+    let hidden = FrameSpec {
+        show: false,
+        ..FrameSpec::inter(320, 180)
+    };
+    let sample = superframe(&[hidden.write(), inter], 2);
+    assert_eq!(decoder.decode(&sample, 5).unwrap().len(), 1);
+    // The stream's own first sample again: the slots go with it.
+    let layers = ivf_frames(LAYERS_IVF)[0];
+    assert_eq!(decoder.decode(layers, 6).err(), refused);
+    let inter = FrameSpec::inter(320, 180).write();
+    assert_eq!(
+        decoder.decode(&inter, 7).err(),
+        Some(Error::MissingReference)
+    );
+}
+
+/// Each sample of libvpx's stream of spatial layers is its largest picture,
+/// each of its three frames shown and decoded.
+#[test]
+fn a_libvpx_stream_of_spatial_layers_answers_a_picture_a_sample() {
+    let mut decoder = Decoder::new(Recording::default());
+    decoder.make_room_for((640, 360));
+    let samples = ivf_frames(LAYERS_IVF);
+    assert_eq!(samples.len(), LAYERS_MD5.lines().count());
+    for (id, sample) in (0u64..).zip(&samples) {
+        let out = decoder.decode(sample, id).unwrap();
+        assert_eq!(out.len(), 1, "sample {id}");
+        assert_eq!(out[0].size, (640, 360), "sample {id}");
+    }
+    let frames = &decoder.accelerator().frames;
+    assert_eq!(frames.len(), 3 * samples.len());
+    assert!(frames.iter().all(|(_, header, _, _)| header.show_frame));
+    // The smallest layer of the third sample names a slot it does not scale from.
+    let (_, header, slots, _) = &frames[6];
+    assert_eq!((header.width, header.height), (160, 90));
+    let sizes = header.ref_frame_idx.map(|slot| slots[usize::from(slot)]);
+    assert!(sizes.iter().any(|slot| slot.unwrap().1 == 640), "{sizes:?}");
+}
+
 #[test]
 fn a_stream_that_starts_without_a_key_frame_misses_its_references() {
     let mut decoder = Decoder::new(Recording::default());
@@ -1143,6 +1271,55 @@ fn an_inter_frame_whose_reference_has_another_chroma_format_is_refused() {
         Some(Error::BadReference)
     );
     assert_eq!(decoder.accelerator().frames.len(), decoded);
+}
+
+/// An inter frame codes no depth and takes the stream's: one of profile 2 in a stream of 8 bits, or
+/// of profile 0 in one of 10, is refused before the accelerator hears of a profile at a depth it
+/// does not code, and the stream's own next frame decodes.
+#[test]
+fn an_inter_frame_of_a_profile_of_another_depth_is_refused() {
+    for (profile, other) in [(0, 2), (2, 0)] {
+        let mut decoder = Decoder::new(Recording::default());
+        let mut key = key_of(profile, (true, true), false);
+        key.size = (64, 64);
+        decoder.decode(&key.write(), 0).unwrap();
+        let mut inter = FrameSpec::inter(64, 64);
+        inter.profile = other;
+        assert_eq!(
+            decoder.decode(&inter.write(), 1).err(),
+            Some(Error::Unsupported(
+                "VP9 of a depth its profile does not code"
+            ))
+        );
+        assert_eq!(decoder.accelerator().frames.len(), 1);
+        inter.profile = profile;
+        assert_eq!(decoder.decode(&inter.write(), 2).unwrap().len(), 1);
+    }
+}
+
+/// A decoder whose late work is done is made again at the next key frame, not before, and no slot
+/// holds a frame of the old one's after it, though the key frame fails.
+#[test]
+fn a_decoder_whose_late_work_is_done_is_made_again_at_the_next_key_frame() {
+    let mut decoder = Decoder::new(Recording::default());
+    let (key, inter) = (FrameSpec::key(64, 64), FrameSpec::inter(64, 64));
+    decoder.decode(&key.write(), 0).unwrap();
+    decoder.accelerator_mut().late_work_done = true;
+    decoder.decode(&inter.write(), 1).unwrap();
+    assert_eq!(
+        decoder.accelerator().configured.len(),
+        1,
+        "at an inter frame"
+    );
+    decoder.accelerator_mut().fail_next = true;
+    assert!(decoder.decode(&key.write(), 2).is_err());
+    assert_eq!(decoder.accelerator().configured.len(), 2, "at a key frame");
+    assert!(matches!(
+        decoder.decode(&inter.write(), 3),
+        Err(Error::MissingReference)
+    ));
+    assert_eq!(decoder.decode(&key.write(), 4).unwrap().len(), 1);
+    assert_eq!(decoder.decode(&inter.write(), 5).unwrap().len(), 1);
 }
 
 #[test]

@@ -6,6 +6,7 @@
     reason = "a wait's deadline is real time, which is what it bounds"
 )]
 
+use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -19,14 +20,20 @@ use std::time::{Duration, Instant};
 use reims_vgpu_wireless::bluetooth::h4::{Limits, Split, Splitter};
 use reims_vgpu_wireless::bluetooth::sharing;
 
+use super::saves::{HELD_LONG, HOLD_MS, Save, Saver, Writer};
 use super::{
-    Death, Ends, GUEST_CLOSED, GUEST_NOT_OWNER, GUEST_REFUSED, HOST_DOWN, RANDOM_UNREAD,
-    RECORDS_REPLACED, RECORDS_UNSAVED, load_records, run, save_records, socket_owner, write_out,
+    Death, Ends, GUEST_CLOSED, GUEST_NOT_OWNER, GUEST_REFUSED, HOST_DOWN, LINKS_LEFT, Loaded,
+    RANDOM_UNREAD, RECORDS_REPLACED, RECORDS_UNSAVED, SETS_UNSAVED, SWITCH_UNREAD, files,
+    load_records, run_saving, save_guest_sets, socket_owner, write_out,
 };
 use crate::arbiter::{Arbiter, Config, End, Stack};
+use crate::chosen;
+use crate::claims::Claims;
 use crate::hci::{self, Command, Event};
 use crate::records::{LinkKey, Records, Shared};
-use crate::rig::Rig;
+use crate::rig::{Rig, create_connection};
+use crate::switch::{self, Switch};
+use crate::virt::bredr::Classic;
 use crate::virt::{Caps, Peer, Virt};
 
 /// How long a test waits for what it waits on before it fails.
@@ -40,10 +47,12 @@ const GUEST: [u8; 6] = [0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0xcf];
 const HEADSET: [u8; 6] = [0x11, 0x12, 0x13, 0x14, 0x15, 0x16];
 const SPEAKER: [u8; 6] = [0x21, 0x22, 0x23, 0x24, 0x25, 0x26];
 
-/// A stack's side of its end: the stream, and the packets split from it.
+/// A stack's side of its end: the stream, the packets split from it, and the events among them
+/// that no wait took yet.
 struct Side {
     stream: UnixStream,
     split: Splitter,
+    heard: VecDeque<Event>,
 }
 
 impl Side {
@@ -55,6 +64,7 @@ impl Side {
         Side {
             stream,
             split: Splitter::new(Limits::SPEC),
+            heard: VecDeque::new(),
         }
     }
 
@@ -71,26 +81,40 @@ impl Side {
     /// the end closes.
     fn until(&mut self, what: &str, mut want: impl FnMut(&Event) -> bool) {
         let deadline = Instant::now() + PATIENCE;
-        let mut buf = [0u8; 4096];
-        while Instant::now() < deadline {
-            let n = match self.stream.read(&mut buf) {
-                Ok(0) => panic!("{what}: the end closed"),
-                Ok(n) => n,
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                    continue;
-                }
-                Err(e) => panic!("{what}: {e}"),
-            };
-            for split in self.split.feed(&buf[..n]) {
-                if let Split::Packet { kind, bytes } = split
-                    && kind == hci::EVENT
-                    && want(&Event::parse(&bytes))
-                {
+        loop {
+            while let Some(e) = self.heard.pop_front() {
+                if want(&e) {
                     return;
                 }
             }
+            assert!(
+                Instant::now() < deadline,
+                "{what}: none within {PATIENCE:?}"
+            );
+            self.hear(what);
         }
-        panic!("{what}: none within {PATIENCE:?}");
+    }
+
+    /// Reads the events that are there, or that one short wait brings: whether any bytes came.
+    /// Fails with `what` where the end closed.
+    fn hear(&mut self, what: &str) -> bool {
+        let mut buf = [0u8; 4096];
+        let n = match self.stream.read(&mut buf) {
+            Ok(0) => panic!("{what}: the end closed"),
+            Ok(n) => n,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                return false;
+            }
+            Err(e) => panic!("{what}: {e}"),
+        };
+        for split in self.split.feed(&buf[..n]) {
+            if let Split::Packet { kind, bytes } = split
+                && kind == hci::EVENT
+            {
+                self.heard.push_back(Event::parse(&bytes));
+            }
+        }
+        true
     }
 
     /// Waits for the answer to `opcode`.
@@ -131,6 +155,9 @@ impl Side {
     }
 }
 
+/// How A ended, and A.
+type Ran = (std::io::Result<Death>, Arbiter);
+
 /// A running in a thread of its own over socketpairs, R's side the virtual controller in
 /// another, and the test's sides of H's end, the guests' socket and the stop end.
 struct Running {
@@ -139,7 +166,7 @@ struct Running {
     stop: UnixStream,
     /// R's side, to close it.
     r: UnixStream,
-    runner: JoinHandle<(std::io::Result<Death>, Arbiter)>,
+    runner: JoinHandle<Ran>,
     /// Told, once R's side read its end's close, how many links R had then and how many once
     /// released.
     r_ended: mpsc::Receiver<(usize, usize)>,
@@ -220,8 +247,14 @@ impl Running {
 }
 
 /// R's side: `virt` over `stream`, its radio a round each read's wait, until R's end closes;
-/// R is then released, as the kernel releases it.
-fn r_side(mut stream: UnixStream, mut virt: Virt, ended: mpsc::Sender<(usize, usize)>) {
+/// R is then released, as the kernel releases it. A command of the opcode `deaf` never reaches
+/// it, where one is given.
+fn r_side(
+    mut stream: UnixStream,
+    mut virt: Virt,
+    ended: mpsc::Sender<(usize, usize)>,
+    deaf: Option<u16>,
+) {
     stream
         .set_read_timeout(Some(Duration::from_millis(5)))
         .unwrap();
@@ -229,6 +262,7 @@ fn r_side(mut stream: UnixStream, mut virt: Virt, ended: mpsc::Sender<(usize, us
     'run: loop {
         match stream.read(&mut buf) {
             Ok(0) => break,
+            Ok(n) if buf[0] == hci::COMMAND && deaf == Some(hci::u16_at(&buf[..n], 1)) => {}
             Ok(n) => virt.input(&buf[..n]),
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
             Err(_) => break,
@@ -250,9 +284,40 @@ fn start(virt: Virt) -> Running {
     start_with(virt, None, None)
 }
 
+/// How a test's A runs, beside what [`start`] gives it.
+#[derive(Default)]
+struct How {
+    /// The records' file.
+    records: Option<PathBuf>,
+    /// The file that says a guest's advertising sets.
+    guest_sets: Option<PathBuf>,
+    /// The user whose guests alone are taken.
+    guest_uid: Option<u32>,
+    /// The opcode of a command R never hears.
+    deaf: Option<u16>,
+    /// How long A goes on with no guest.
+    idle_ms: Option<u64>,
+    /// H's switch.
+    switch: Option<Switch>,
+    /// What makes the saves, where it is not what [`run`](super::run) has make them.
+    writer: Option<Writer>,
+    /// How long a guest's packets wait for a save at most, where it is not [`HOLD_MS`].
+    hold_ms: Option<u64>,
+}
+
 /// A over R, `virt`, running, its records kept in the file at `records` where one is given, and
 /// only the guests of the user `guest_uid` taken where one is given.
 fn start_with(virt: Virt, records: Option<PathBuf>, guest_uid: Option<u32>) -> Running {
+    let how = How {
+        records,
+        guest_uid,
+        ..How::default()
+    };
+    start_how(virt, how)
+}
+
+/// A over R, `virt`, running as `how` says.
+fn start_how(virt: Virt, how: How) -> Running {
     let (a_real, r_real) = UnixStream::pair().unwrap();
     let (a_host, host) = UnixStream::pair().unwrap();
     let guests = Socket::new();
@@ -262,7 +327,7 @@ fn start_with(virt: Virt, records: Option<PathBuf>, guest_uid: Option<u32>) -> R
     let r = r_real.try_clone().unwrap();
     Builder::new()
         .name("r".into())
-        .spawn(move || r_side(r_real, virt, ended))
+        .spawn(move || r_side(r_real, virt, ended, how.deaf))
         .unwrap();
     let runner = Builder::new()
         .name("a".into())
@@ -273,13 +338,20 @@ fn start_with(virt: Virt, records: Option<PathBuf>, guest_uid: Option<u32>) -> R
             };
             let mut a = Arbiter::new(config);
             let ends = Ends {
-                real: a_real.into(),
                 host: a_host.into(),
+                real: a_real.into(),
                 guests: listener,
-                guest_uid,
-                records,
+                guest_uid: how.guest_uid,
+                records: how.records,
+                guest_sets: how.guest_sets,
+                idle_ms: how.idle_ms,
+                switch: how.switch,
             };
-            let death = run(&mut a, ends, a_stop.into());
+            let writer = how.writer;
+            let writer =
+                writer.unwrap_or_else(|| files(ends.records.clone(), ends.guest_sets.clone()));
+            let hold_ms = how.hold_ms.unwrap_or(HOLD_MS);
+            let death = run_saving(&mut a, ends, a_stop.into(), writer, hold_ms);
             (death, a)
         })
         .unwrap();
@@ -310,28 +382,153 @@ fn ext_create(peer: [u8; 6]) -> Vec<u8> {
     p
 }
 
-/// R8, tier 1: A dies while the host has a link. H's end and G's end close, and R's end
-/// closes within a bounded wait, the kernel then releasing R, whose links end.
+/// A told to stop while the host has a link: the link is disconnected before R's end closes, so
+/// that its peer hears it end, and H's end and G's end close.
+#[test]
+fn a_told_to_stop_ends_its_links_first() {
+    let mut virt = r();
+    virt.air.peers.push(Peer::connectable(0, KEYBOARD));
+    let mut t = start(virt);
+    host_links(&mut t);
+    let mut guest = t.attached();
+    drop(t.stop);
+    let (death, a) = t.runner.join().unwrap();
+    assert_eq!(death.unwrap(), Death::Stopped);
+    assert_eq!(a.count(LINKS_LEFT), 0);
+    t.host.closes("H's end");
+    guest.closes("G's end");
+    let links = t.r_ended.recv_timeout(PATIENCE);
+    assert_eq!(links, Ok((0, 0)), "the link ended before R's end closed");
+}
+
+/// The host links to the keyboard: the link.
+fn host_links(t: &mut Running) -> u16 {
+    t.host.send(0x2001, &[0xff; 8]);
+    t.host.answer(0x2001);
+    t.host.send(0x2043, &ext_create(KEYBOARD));
+    let mut handle = 0;
+    t.host.until("the host's link", |e| {
+        let sub = hci::u8_at(&e.params, 0);
+        handle = hci::handle_at(&e.params, 2);
+        e.code == hci::LE_META && matches!(sub, 0x01 | 0x0a | 0x29) && e.params[1] == 0
+    });
+    handle
+}
+
+/// R8, tier 1: A dies while the host has a link that R does not end, its Disconnect unanswered.
+/// A's end is bounded all the same: R's end closes, counted, the kernel then releasing R, whose
+/// links end; and H's end and G's end close.
 #[test]
 fn r8_when_a_dies_its_ends_close_and_rs_links_end() {
     let mut virt = r();
     virt.air.peers.push(Peer::connectable(0, KEYBOARD));
-    let mut t = start(virt);
+    let how = How {
+        deaf: Some(0x0406),
+        ..How::default()
+    };
+    let mut t = start_how(virt, how);
+    host_links(&mut t);
     let mut guest = t.attached();
-    t.host.send(0x2001, &[0xff; 8]);
-    t.host.answer(0x2001);
-    t.host.send(0x2043, &ext_create(KEYBOARD));
-    t.host.until("the host's link", |e| {
-        let sub = hci::u8_at(&e.params, 0);
-        e.code == hci::LE_META && matches!(sub, 0x01 | 0x0a | 0x29) && e.params[1] == 0
-    });
     drop(t.stop);
-    let (death, _) = t.runner.join().unwrap();
+    let (death, a) = t.runner.join().unwrap();
     assert_eq!(death.unwrap(), Death::Stopped);
+    assert_eq!(a.count(LINKS_LEFT), 1);
     t.host.closes("H's end");
     guest.closes("G's end");
     let links = t.r_ended.recv_timeout(PATIENCE);
     assert_eq!(links, Ok((1, 0)), "R's end closed, its link ended");
+}
+
+/// How long the tests' A goes on with no guest, where it is to end.
+const IDLE: Duration = Duration::from_millis(400);
+
+/// [`r`] with the keyboard on its air, and an A that ends [`IDLE`] after the last guest left.
+fn start_idle() -> Running {
+    let mut virt = r();
+    virt.air.peers.push(Peer::connectable(0, KEYBOARD));
+    let how = How {
+        idle_ms: Some(400),
+        ..How::default()
+    };
+    start_how(virt, how)
+}
+
+/// A that is to end with no guest goes on while one is attached, and ends once it left and the
+/// time passed.
+#[test]
+fn a_ends_once_its_last_guest_left_and_the_time_passed() {
+    let t = start_idle();
+    let mut guest = t.attached();
+    std::thread::sleep(IDLE * 3);
+    guest.send(0x1001, &[]);
+    guest.answer(0x1001);
+    let left = Instant::now();
+    drop(guest);
+    let (death, a) = t.runner.join().unwrap();
+    assert_eq!(death.unwrap(), Death::Idle);
+    assert!(left.elapsed() >= IDLE, "{:?}", left.elapsed());
+    assert_eq!(a.count(LINKS_LEFT), 0);
+}
+
+/// A with no guest goes on past its time while the host has a link, whose device its end would
+/// drop, and ends as that link does.
+#[test]
+fn a_with_no_guest_goes_on_while_the_host_has_a_link() {
+    let mut t = start_idle();
+    let handle = host_links(&mut t);
+    std::thread::sleep(IDLE * 3);
+    assert!(!t.runner.is_finished());
+    let [lo, hi] = handle.to_le_bytes();
+    t.host.send(0x0406, &[lo, hi, 0x13]);
+    let (death, _) = t.runner.join().unwrap();
+    assert_eq!(death.unwrap(), Death::Idle);
+}
+
+/// A over R with the keyboard on its air, H's switch of index 7, and the switches' end.
+fn start_switched() -> (Running, UnixStream) {
+    let (switches, events) = UnixStream::pair().unwrap();
+    events.set_nonblocking(true).unwrap();
+    let mut virt = r();
+    virt.air.peers.push(Peer::connectable(0, KEYBOARD));
+    let how = How {
+        switch: Some(Switch::new(events.into(), 7)),
+        ..How::default()
+    };
+    (start_how(virt, how), switches)
+}
+
+/// The host switching its Bluetooth off ends A as a stop does, every link of R's first, whether a
+/// guest is attached or not; another controller's switch does not.
+#[test]
+fn a_ends_as_the_hosts_bluetooth_is_switched_off() {
+    let (mut t, mut switches) = start_switched();
+    host_links(&mut t);
+    let mut guest = t.attached();
+    switch::set(&mut switches, 6, true).unwrap();
+    guest.send(0x1001, &[]);
+    guest.answer(0x1001);
+    assert!(!t.runner.is_finished());
+    switch::set(&mut switches, 7, true).unwrap();
+    let (death, a) = t.runner.join().unwrap();
+    assert_eq!(death.unwrap(), Death::SwitchedOff);
+    assert_eq!(a.count(LINKS_LEFT), 0);
+    guest.closes("G's end");
+    let links = t.r_ended.recv_timeout(PATIENCE);
+    assert_eq!(links, Ok((0, 0)), "the link ended before R's end closed");
+}
+
+/// Where the switches can no longer be read, A goes on without them, counted once.
+#[test]
+fn a_goes_on_where_the_switch_cannot_be_read() {
+    let (t, switches) = start_switched();
+    drop(switches);
+    let mut guest = t.attached();
+    guest.send(0x1001, &[]);
+    guest.answer(0x1001);
+    drop(t.stop);
+    let (death, a) = t.runner.join().unwrap();
+    assert_eq!(death.unwrap(), Death::Stopped);
+    assert_eq!(a.count(SWITCH_UNREAD), 1);
 }
 
 /// R's end closing ends A, R being gone: H's and G's ends close.
@@ -346,6 +543,65 @@ fn when_rs_end_closes_a_dies() {
     assert_eq!(death.unwrap(), Death::RealGone);
     t.host.closes("H's end");
     guest.closes("G's end");
+}
+
+/// Which of `t`'s ends A closes first as `ends` has it end: its death, and whether H's was first.
+/// The rest of `t` stays as it is until A has ended.
+/// An epoll set gives the ends that hung up in the order they did (fs/eventpoll.c: each goes to
+/// its ready list's end as it does).
+#[cfg(target_os = "linux")]
+fn first_closed(mut t: Running, ends: impl FnOnce(&mut Running)) -> (Death, bool) {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    let sides = [t.host.stream.try_clone(), t.r.try_clone()].map(Result::unwrap);
+    // SAFETY: epoll_create1 takes flags alone, and gives a descriptor nothing else owns.
+    let set = unsafe { OwnedFd::from_raw_fd(libc::epoll_create1(libc::EPOLL_CLOEXEC)) };
+    for (n, side) in sides.iter().enumerate() {
+        let mut hung_up = libc::epoll_event {
+            events: u32::try_from(libc::EPOLLHUP).unwrap(),
+            u64: u64::try_from(n).unwrap(),
+        };
+        let (set, side) = (set.as_raw_fd(), side.as_raw_fd());
+        // SAFETY: both descriptors are open, and `hung_up` is live for the call, which reads it.
+        let added = unsafe { libc::epoll_ctl(set, libc::EPOLL_CTL_ADD, side, &raw mut hung_up) };
+        assert_eq!(added, 0);
+    }
+    ends(&mut t);
+    let (death, _) = t.runner.join().unwrap();
+    let mut first = libc::epoll_event { events: 0, u64: 9 };
+    // SAFETY: `set` is open, and `first` has room for the one event asked for.
+    let got = unsafe { libc::epoll_wait(set.as_raw_fd(), &raw mut first, 1, 0) };
+    assert_eq!(got, 1);
+    (death.unwrap(), first.u64 == 0)
+}
+
+/// Whatever ends A with R still there, H's end closes before R's: the host's Bluetooth service
+/// never sees R come back beside H, whose address is R's, and refuse it. An R that is gone does
+/// not come back.
+#[cfg(target_os = "linux")]
+#[test]
+fn hs_end_closes_before_rs_whatever_ends_a() {
+    let stop = |t: &mut Running| t.stop.shutdown(Shutdown::Both).unwrap();
+    assert_eq!(first_closed(start(r()), stop), (Death::Stopped, true));
+    let with_a_guest = |t: &mut Running| {
+        let _guest = t.attached();
+        stop(t);
+    };
+    let t = start(r());
+    assert_eq!(first_closed(t, with_a_guest), (Death::Stopped, true));
+    let by_itself = |_: &mut Running| {};
+    assert_eq!(first_closed(start_idle(), by_itself), (Death::Idle, true));
+    let (t, mut switches) = start_switched();
+    let off = |_: &mut Running| switch::set(&mut switches, 7, true).unwrap();
+    assert_eq!(first_closed(t, off), (Death::SwitchedOff, true));
+    let mut features = Caps::default().features;
+    features[4] &= !0x40;
+    let without_le = Virt::new(Caps {
+        features,
+        ..Caps::default()
+    });
+    let (death, host_first) = first_closed(start(without_le), by_itself);
+    assert_eq!(death, Death::Refused("R has no LE"));
+    assert!(host_first);
 }
 
 /// A guest that stops reading never stalls the host: its end holds one packet partly
@@ -447,7 +703,10 @@ fn the_next_guest_attaches_once_the_last_ones_view_reset() {
 fn a_guests_model_names_its_identity_first_unanswered() {
     let t = start(r());
     let mut guest = t.guest();
-    guest.stream.write_all(&sharing::hello(GUEST)).unwrap();
+    guest
+        .stream
+        .write_all(&sharing::hello(GUEST, false))
+        .unwrap();
     guest.send(0x1001, &[]);
     let heard = guest.next("the guest's first event");
     assert_eq!(heard.code, hci::COMMAND_COMPLETE, "{heard:02x?}");
@@ -551,6 +810,64 @@ fn the_records_file_is_made_at_start_and_read_back_at_the_next() {
     assert_eq!(held[1], held[0], "the second run loaded them");
 }
 
+/// How many advertising sets a guest that uses them gets on R is in the file once the arbiter knows
+/// R, readable by every user: all but the host's one, and 0 where R has no extended advertising.
+/// The next run's R is told over the last one's.
+#[test]
+fn a_guests_advertising_sets_are_written_down() {
+    let dir = Dir::new();
+    let file = dir.0.join(chosen::GUEST_SETS);
+    let without = Caps {
+        extended: false,
+        ..Caps::default()
+    };
+    for caps in [Caps::default(), without] {
+        let want = match caps.extended {
+            true => caps.sets - 1,
+            false => 0,
+        };
+        let public = caps.public;
+        let how = How {
+            guest_sets: Some(file.clone()),
+            ..How::default()
+        };
+        let t = start_how(Virt::new(caps), how);
+        // A guest's command is answered once the arbiter's init ended.
+        let guest = t.attached();
+        drop(guest);
+        drop(t.stop);
+        let (death, a) = t.runner.join().unwrap();
+        assert_eq!(death.unwrap(), Death::Stopped);
+        assert_eq!(a.count(SETS_UNSAVED), 0);
+        let says = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(says, chosen::guest_sets(public, want));
+    }
+    let meta = std::fs::metadata(&file).unwrap();
+    assert_eq!(meta.permissions().mode() & 0o777, 0o644);
+}
+
+/// The file says 0 of an R that has sets and lacks LE Extended Create Connection: a guest that uses
+/// sets is told of no extended advertising there, so its macOS is not to be given the boot argument
+/// for it.
+#[test]
+fn an_adapter_without_all_of_extended_advertising_is_written_down_with_no_sets() {
+    let dir = Dir::new();
+    let file = dir.0.join(chosen::GUEST_SETS);
+    let mut known = Claims {
+        address: [0x0a, 0x1b, 0x2c, 0x3d, 0x4e, 0x5f],
+        le_features: [0xff; 8],
+        commands: [0xff; 64],
+        sets: 12,
+        ..Claims::default()
+    };
+    for sets in [11, 0] {
+        save_guest_sets(&known, &file).unwrap();
+        let says = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(says, chosen::guest_sets(known.address, sets));
+        known.clear(0x2043);
+    }
+}
+
 /// The guests' keys outlive A: a guest's claim with its key, and a key the guest and the host
 /// share with its stand-in, saved after the turn that made them, are what the next run loads,
 /// so that no one pairs again.
@@ -559,7 +876,8 @@ fn the_guests_keys_survive_a_restart() {
     let dir = Dir::new();
     let mut a = Arbiter::new(Config::default());
     let mut random: &[u8] = &[0x5c; 16];
-    assert!(load_records(&mut a, &dir.records(), Some(&mut random)));
+    let new = load_records(&mut a, &dir.records(), Some(&mut random));
+    assert!(matches!(new, Loaded::New(_)), "{new:?}");
     let mut records = a.records().clone();
     records.guest_paired(GUEST, HEADSET, None);
     records.guest_key(GUEST, HEADSET, LinkKey([0x7c; 16]), Some(0x04));
@@ -573,11 +891,12 @@ fn the_guests_keys_survive_a_restart() {
     };
     records.share(GUEST, SPEAKER, shared);
     a.load_records(records);
-    save_records(&mut a, &dir.records());
-    assert_eq!(a.count(RECORDS_UNSAVED), 0);
+    let changed = a.records_to_save().unwrap();
+    files(Some(dir.records()), None)(Save::Records(changed)).unwrap();
     let mut b = Arbiter::new(Config::default());
     let mut none: &[u8] = &[];
-    assert!(load_records(&mut b, &dir.records(), Some(&mut none)));
+    let kept = load_records(&mut b, &dir.records(), Some(&mut none));
+    assert_eq!(kept, Loaded::Kept);
     let claim = b.records().claim(HEADSET).map(|(_, c)| c.key);
     assert_eq!(claim, Some(Some(LinkKey([0x7c; 16]))));
     let found = b.records().shared(GUEST, SPEAKER);
@@ -586,19 +905,240 @@ fn the_guests_keys_survive_a_restart() {
     assert_eq!(b.records(), a.records());
 }
 
-/// A records' file that holds no records is counted and replaced by new records, saved at
-/// once.
+/// A records' file that holds no records is counted and replaced by new records, saved in the
+/// run that made them.
 #[test]
 fn a_records_file_that_is_not_records_is_counted_and_replaced() {
     let dir = Dir::new();
     std::fs::write(dir.records(), b"not records").unwrap();
-    let mut a = Arbiter::new(Config::default());
-    let mut random: &[u8] = &[0x5c; 16];
-    assert!(load_records(&mut a, &dir.records(), Some(&mut random)));
+    let t = start_with(r(), Some(dir.records()), None);
+    drop(t.stop);
+    let (death, a) = t.runner.join().unwrap();
+    assert_eq!(death.unwrap(), Death::Stopped);
     assert_eq!(a.count(RECORDS_REPLACED), 1);
-    assert_eq!(a.records(), &Records::new([0x5c; 16]));
+    assert_eq!(a.count(RECORDS_UNSAVED), 0);
     let bytes = std::fs::read(dir.records()).unwrap();
     assert_eq!(Records::from_bytes(&bytes).as_ref(), Ok(a.records()));
+}
+
+/// `files`' saves on a disk that answers no sync: each save `stuck` picks says that it began and
+/// then waits until the sender given back is dropped.
+fn on_a_stuck_disk(
+    mut files: Writer,
+    stuck: impl Fn(&Save) -> bool + Send + 'static,
+) -> (Writer, mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let (begins, began) = mpsc::channel();
+    let (answers, answered) = mpsc::channel::<()>();
+    let writer = Box::new(move |save: Save| {
+        if stuck(&save) {
+            let _ = begins.send(());
+            let _ = answered.recv();
+        }
+        files(save)
+    });
+    (writer, began, answers)
+}
+
+/// While the disk answers no sync, the host's commands and the guest's are answered; as A dies it
+/// waits for the disk, and what was to be saved is in its files.
+#[test]
+fn a_disk_that_answers_no_sync_holds_up_neither_stack() {
+    let dir = Dir::new();
+    let sets = dir.0.join(chosen::GUEST_SETS);
+    let to = files(Some(dir.records()), Some(sets.clone()));
+    let (writer, began, disk) = on_a_stuck_disk(to, |_| true);
+    let how = How {
+        records: Some(dir.records()),
+        guest_sets: Some(sets.clone()),
+        writer: Some(writer),
+        ..How::default()
+    };
+    let mut t = start_how(r(), how);
+    began.recv_timeout(PATIENCE).unwrap();
+    t.host.send(0x1001, &[]);
+    t.host.answer(0x1001);
+    let mut guest = t.attached();
+    guest.send(0x1001, &[]);
+    guest.answer(0x1001);
+    assert!(!dir.records().exists() && !sets.exists(), "nothing saved");
+    drop(t.stop);
+    t.host.closes("H's end");
+    assert!(!t.runner.is_finished(), "A waits for the disk");
+    drop(disk);
+    let (death, a) = t.runner.join().unwrap();
+    assert_eq!(death.unwrap(), Death::Stopped);
+    assert_eq!(a.count(RECORDS_UNSAVED) + a.count(SETS_UNSAVED), 0);
+    let bytes = std::fs::read(dir.records()).unwrap();
+    assert_eq!(Records::from_bytes(&bytes).as_ref(), Ok(a.records()));
+    assert!(sets.exists());
+}
+
+/// The records of one file are saved in the order they were made, one save at a time: those that
+/// change while the disk is busy wait, the newest in place of the older, and as A ends the newest
+/// are written last, so they are what the file holds.
+#[test]
+fn the_newest_records_are_saved_last_as_a_ends() {
+    let dir = Dir::new();
+    let mut a = Arbiter::new(Config::default());
+    a.load_records(Records::new([0x5c; 16]));
+    let (writes, written) = mpsc::channel();
+    let mut to = files(Some(dir.records()), None);
+    let log: Writer = Box::new(move |save| {
+        if let Save::Records(bytes) = &save {
+            writes.send(bytes.clone()).unwrap();
+        }
+        to(save)
+    });
+    let (writer, began, disk) = on_a_stuck_disk(log, |_| true);
+    let mut saver = Saver::start(writer, true, None, false, HOLD_MS).unwrap();
+    let mut made = Vec::new();
+    for (now, peer) in (0..).zip([HEADSET, SPEAKER, KEYBOARD]) {
+        let mut records = a.records().clone();
+        records.guest_paired(GUEST, peer, None);
+        made.push(records.to_bytes());
+        a.load_records(records);
+        saver.turn(&mut a, now);
+        saver.ended(&mut a);
+    }
+    began.recv_timeout(PATIENCE).unwrap();
+    assert!(!dir.records().exists(), "the first save has not ended");
+    drop(disk);
+    saver.finish(&mut a);
+    let written: Vec<_> = written.iter().collect();
+    assert_eq!(written, [made[0].clone(), made[2].clone()]);
+    assert_eq!(std::fs::read(dir.records()).unwrap(), made[2]);
+    assert_eq!(a.count(RECORDS_UNSAVED), 0);
+}
+
+/// A save that fails is counted, and what waits after it is saved.
+#[test]
+fn a_save_that_fails_is_counted_and_the_next_is_made() {
+    let dir = Dir::new();
+    let sets = dir.0.join(chosen::GUEST_SETS);
+    let mut to = files(None, Some(sets.clone()));
+    let how = How {
+        records: Some(dir.records()),
+        guest_sets: Some(sets.clone()),
+        writer: Some(Box::new(move |save| match save {
+            Save::Records(_) => Err(ErrorKind::StorageFull.into()),
+            save => to(save),
+        })),
+        ..How::default()
+    };
+    let t = start_how(r(), how);
+    drop(t.attached());
+    drop(t.stop);
+    let (death, a) = t.runner.join().unwrap();
+    assert_eq!(death.unwrap(), Death::Stopped);
+    assert_eq!(a.count(RECORDS_UNSAVED), 1);
+    assert_eq!(a.count(SETS_UNSAVED), 0);
+    assert!(sets.exists());
+}
+
+/// The host's key for the headset.
+const HOST_KEY: [u8; 16] = [0x5a; 16];
+
+/// An A whose guest was given a stand-in for the host's key for the headset, by the bridge, on a
+/// disk that answers no sync of the records that keep it: A, the guest, and what has the disk
+/// answer. The guest's packets are held for `hold_ms` at most.
+fn stand_in_unsaved(dir: &Dir, hold_ms: u64) -> (Running, Side, mpsc::Sender<()>) {
+    let mut virt = r();
+    let mut headset = Classic::controller(HEADSET);
+    headset.keys.insert(Caps::default().public, HOST_KEY);
+    virt.air.classic.push(headset);
+    let to = files(Some(dir.records()), None);
+    let (writer, began, disk) = on_a_stuck_disk(to, |save| match save {
+        Save::Records(bytes) => {
+            let records = Records::from_bytes(bytes).unwrap();
+            records.shared(GUEST, HEADSET).is_some()
+        }
+        Save::Sets(_) => false,
+    });
+    let how = How {
+        records: Some(dir.records()),
+        writer: Some(writer),
+        hold_ms: Some(hold_ms),
+        ..How::default()
+    };
+    let mut t = start_how(virt, how);
+    // The host's stack resets its controller and answers the probe of the address nobody has.
+    t.host.send(hci::RESET, &[]);
+    t.host.answer(hci::RESET);
+    let asked = |peer: [u8; 6]| {
+        move |e: &Event| e.code == hci::LINK_KEY_REQUEST && hci::peer_at(&e.params, 0) == peer
+    };
+    t.host.until("the liveness probe", asked([0; 6]));
+    t.host.send(0x040c, &[0; 6]);
+    t.host.answer(0x040c);
+    // The guest links to the headset, for which it holds no key and the host holds one.
+    let mut guest = t.attached();
+    guest.send(0x0405, &create_connection(HEADSET));
+    let mut handle = 0;
+    guest.until("the guest's link", |e| {
+        handle = hci::handle_at(&e.params, 1);
+        e.code == hci::CONNECTION_COMPLETE && e.params[0] == 0
+    });
+    guest.send(0x0411, &handle.to_le_bytes());
+    t.host.until("the probe of the host's key", asked(HEADSET));
+    let mut reply = HEADSET.to_vec();
+    reply.extend_from_slice(&HOST_KEY);
+    t.host.send(0x040b, &reply);
+    guest.until("the request for the guest's key", asked(HEADSET));
+    guest.send(0x040c, &HEADSET);
+    began.recv_timeout(PATIENCE).unwrap();
+    (t, guest, disk)
+}
+
+/// The key of a Link Key Notification for the headset.
+fn notified(e: &Event) -> Option<LinkKey> {
+    let named = e.code == hci::LINK_KEY_NOTIFICATION && hci::peer_at(&e.params, 0) == HEADSET;
+    let key = e.params.get(6..)?.first_chunk::<16>()?;
+    named.then_some(LinkKey(*key))
+}
+
+/// A guest hears the stand-in the bridge gives it only once the records that say what it stands
+/// for are saved, and the host's commands are answered meanwhile.
+#[test]
+fn a_guest_hears_a_stand_in_once_it_is_saved() {
+    let dir = Dir::new();
+    let (mut t, mut guest, disk) = stand_in_unsaved(&dir, u64::MAX);
+    // Two answers to the host: the turn that gave the save, and one after it, wrote every packet
+    // they were to write.
+    for _ in 0..2 {
+        t.host.send(0x1001, &[]);
+        t.host.answer(0x1001);
+    }
+    while guest.hear("the guest's packets") {}
+    assert!(guest.heard.iter().all(|e| notified(e).is_none()));
+    drop(disk);
+    let mut key = None;
+    guest.until("the stand-in", |e| {
+        key = notified(e);
+        key.is_some()
+    });
+    let saved = Records::from_bytes(&std::fs::read(dir.records()).unwrap()).unwrap();
+    let shared = saved.shared(GUEST, HEADSET).unwrap();
+    assert_eq!((shared.stand_in, shared.key), (key, LinkKey(HOST_KEY)));
+    guest.send(0x1001, &[]);
+    guest.answer(0x1001);
+    drop(t.stop);
+    let (death, a) = t.runner.join().unwrap();
+    assert_eq!(death.unwrap(), Death::Stopped);
+    assert_eq!(a.count(HELD_LONG), 0);
+}
+
+/// Where the disk takes too long, the guest hears its stand-in all the same, counted.
+#[test]
+fn a_guest_hears_a_stand_in_in_time_where_the_disk_answers_no_sync() {
+    let dir = Dir::new();
+    let (t, mut guest, disk) = stand_in_unsaved(&dir, 50);
+    guest.until("the stand-in", |e| notified(e).is_some());
+    drop(disk);
+    drop(t.stop);
+    let (death, a) = t.runner.join().unwrap();
+    assert_eq!(death.unwrap(), Death::Stopped);
+    assert_eq!(a.count(HELD_LONG), 1);
+    assert_eq!(a.count(RECORDS_UNSAVED), 0);
 }
 
 /// The user this process runs as: the owner of a directory it made.

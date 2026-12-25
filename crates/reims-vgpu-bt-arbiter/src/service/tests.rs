@@ -9,7 +9,13 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use super::{BAD_COUNT, Listen, NAMES_UNLIKE, NO_GUESTS, READY, notify_ready, passed, take_guests};
+use reims_vgpu_wireless::bluetooth::sharing::OTHER_ADAPTER_WAIT;
+
+use super::{
+    BAD_COUNT, IDLE_MS, Listen, NAMES_UNLIKE, NO_GUESTS, READY, let_go_where_failed, notify_ready,
+    passed, refuse, take_guests,
+};
+use crate::runner::Death;
 
 /// The process the tests' variables are for.
 const PID: u32 = 4242;
@@ -25,6 +31,14 @@ fn listen<'a>(pid: &'a str, fds: &'a str, names: Option<&'a str>) -> Listen<'a> 
         fds: Some(OsStr::new(fds)),
         names: names.map(OsStr::new),
     }
+}
+
+/// A device whose guest has another adapter's address than the service's looks again only after
+/// the service has ended for want of a guest: the next start takes the recorded adapter, where it
+/// is back.
+#[test]
+fn a_service_with_another_adapter_ends_before_the_next_look() {
+    assert!(OTHER_ADAPTER_WAIT > Duration::from_millis(IDLE_MS));
 }
 
 /// A socket's path, the test's alone, removed with it.
@@ -115,6 +129,54 @@ fn a_names_count_unlike_listen_fds_is_refused() {
     assert_eq!(taken.err(), Some(NO_GUESTS));
 }
 
+/// A guest that connects to `at` and reads for [`PATIENCE`] at most. The limit is set before the
+/// service can let the guest go: macOS refuses it, EINVAL, on a stream whose other end is closed.
+fn guest(at: &Socket) -> UnixStream {
+    let guest = UnixStream::connect(&at.0).unwrap();
+    guest.set_read_timeout(Some(PATIENCE)).unwrap();
+    guest
+}
+
+/// Every guest that waits is let go, its stream closed, and none is left for systemd to start the
+/// service for again; with none waiting there is nothing to wait for.
+#[test]
+fn the_guests_that_wait_are_let_go_where_there_is_no_adapter() {
+    let at = Socket::new();
+    let listener = UnixListener::bind(&at.0).unwrap();
+    let mut guests = [guest(&at), guest(&at)];
+    assert_eq!(refuse(&listener).unwrap(), 2);
+    for guest in &mut guests {
+        assert_eq!(guest.read(&mut [0u8; 1]).unwrap(), 0);
+    }
+    assert_eq!(refuse(&listener).unwrap(), 0);
+}
+
+/// However the service fails, before it had its ends or later, no guest is left waiting in the
+/// socket, which would start it again at once, and the failure stays one. An end that is no
+/// failure leaves a guest that came meanwhile in the socket, which starts the service for it.
+#[test]
+fn a_failure_lets_the_waiting_guests_go() {
+    let failed = || Err(std::io::Error::other("no /dev/vhci"));
+    for death in [failed(), Ok(Death::RealGone), Ok(Death::Refused("why"))] {
+        let at = Socket::new();
+        let guests = UnixListener::bind(&at.0).unwrap();
+        let mut waiting = [guest(&at), guest(&at)];
+        let was = format!("{death:?}");
+        assert_eq!(format!("{:?}", let_go_where_failed(&guests, death)), was);
+        for guest in &mut waiting {
+            assert_eq!(guest.read(&mut [0u8; 1]).unwrap(), 0, "{was}: let go");
+        }
+    }
+    for death in [Death::Stopped, Death::Idle, Death::SwitchedOff] {
+        let at = Socket::new();
+        let guests = UnixListener::bind(&at.0).unwrap();
+        let _waiting = UnixStream::connect(&at.0).unwrap();
+        assert_eq!(let_go_where_failed(&guests, Ok(death)).unwrap(), death);
+        guests.set_nonblocking(true).unwrap();
+        assert!(guests.accept().is_ok(), "{death:?}: the guest still waits");
+    }
+}
+
 /// The ready datagram reaches the socket NOTIFY_SOCKET names by its path, and without
 /// NOTIFY_SOCKET nothing is sent.
 #[test]
@@ -144,4 +206,21 @@ fn the_ready_datagram_reaches_an_abstract_notify_socket() {
     let mut heard = [0u8; 64];
     let n = systemd.recv(&mut heard).unwrap();
     assert_eq!(&heard[..n], READY);
+}
+
+/// SIGTERM, as systemd stops a service, is read from the stop end and does not end the process.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_stop_signal_is_read_and_ends_nothing() {
+    let mut stop = std::fs::File::from(super::stop_signals().unwrap());
+    let mut told = [0u8; 128];
+    let none = stop.read(&mut told).unwrap_err();
+    assert_eq!(none.kind(), std::io::ErrorKind::WouldBlock);
+    // SAFETY: pthread_self is this thread, which lives; the signal is blocked in it, so it waits
+    // for the descriptor's read.
+    let sent = unsafe { libc::pthread_kill(libc::pthread_self(), libc::SIGTERM) };
+    assert_eq!(sent, 0);
+    assert_eq!(stop.read(&mut told).unwrap(), told.len());
+    // struct signalfd_siginfo begins with the signal's number.
+    assert_eq!(told[..4], libc::SIGTERM.to_ne_bytes());
 }

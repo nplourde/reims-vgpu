@@ -138,9 +138,8 @@ uint64_t RgfxCaps::linearTextureAlignment() const
 uint64_t RgfxCaps::minimumLinearTextureAlignment(uint64_t format) const
 {
 	const RgfxFormatAnswers *a = formatAnswers(m_info, format);
-	if (a != nullptr && a->linear_alignment != 0)
-		return a->linear_alignment;
-	return limit(kRgfxLimitLinearTextureAlignmentBytes);
+	return a != nullptr && a->linear_alignment != 0 ? a->linear_alignment
+	                                                : limit(kRgfxLimitLinearTextureAlignmentBytes);
 }
 
 bool RgfxCaps::sparseTile(uint64_t format, uint64_t samples, int64_t page, uint64_t out[3]) const
@@ -196,14 +195,6 @@ bool RgfxCaps::supportsPrimitiveType(uint32_t type) const
 	if (type >= sizeof(m_info.primitive_types))
 		return false;
 	return m_info.primitive_types[type] != 0;
-}
-
-bool RgfxCaps::supportsWriteRoundingMode(uint32_t mode) const
-{
-	// The blob carries modes 1 and 2 at indices 0 and 1.
-	if (mode == 1 || mode == 2)
-		return m_info.write_rounding_modes[mode - 1] != 0;
-	return false;
 }
 
 uint64_t RgfxCaps::limit(RgfxLimit which) const
@@ -330,6 +321,23 @@ std::string rgfxMetalNameOf(const char *hostName)
 	char out[kRgfxX86NameMax];
 	const size_t n = rgfxX86Name(reinterpret_cast<const uint8_t *>(hostName), strlen(hostName), out);
 	return std::string(out, n);
+}
+
+std::string rgfxMpsNameOf(const char *hostName)
+{
+	uint8_t name[RGFX_DEVICE_NAME_LEN];
+	size_t n = 0;
+	while (n < sizeof(name) && hostName[n] != '\0') {
+		name[n] = static_cast<uint8_t>(hostName[n]);
+		n++;
+	}
+	for (size_t before = n + 1; n != before;) {
+		before = n;
+		n = rgfxDropWordsOnce(name, n, {"amd", "intel", "nvidia"});
+	}
+	if (std::all_of(name, name + n, [](uint8_t c) { return c == ' '; }))
+		return kRgfxNoHostName;
+	return std::string(reinterpret_cast<const char *>(name), n);
 }
 
 std::string rgfxMetalVendorNameOf(const char *hostName)

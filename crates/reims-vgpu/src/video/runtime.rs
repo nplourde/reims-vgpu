@@ -1,15 +1,15 @@
 //! A platform as the video crates' runtime ([`Runtime`]): the threads the host sessions and the
 //! backends start, and the clock their bounds and their timings are on.
 //!
-//! - **A thread** is a worker of the platform's ([`Threads::spawn_worker`]), as a serial queue's
+//! - **A thread** is one of the platform's ([`Threads::spawn`]), as a serial queue's worker
 //!   is: a session's thread runs the messages of its queue one at a time, as a queue's worker
-//!   runs its blocks. It is named as the video crate asks, has a worker's 512 KiB of stack, and
-//!   takes the hints the platform gives a queue's worker (on Linux it drops those it inherited
-//!   from the thread that started it). Its body runs marked as the
-//!   library's ([`enter_ours`]), so that a panic on it ends the process before anything
-//!   unwinds, as on every thread of the library's (architecture 6.5). The platform starts every
-//!   thread it is asked for, or ends the process, so a video crate never meets the refusal it
-//!   handles from std's threads.
+//!   runs its blocks. It is named as the video crate asks, has a worker's stack, 8 MiB
+//!   ([`DRIVER_STACK`]), as a driver's calls run on it, and takes the hints the platform gives a
+//!   queue's worker (on Linux it drops those it inherited from the thread that started it). Its
+//!   body runs marked as the library's ([`enter_ours`]), so that a panic on it ends the process
+//!   before anything unwinds, as on every thread of the library's (architecture 6.5). The
+//!   platform starts every thread it is asked for, or ends the process, so a video crate never
+//!   meets the refusal it handles from std's threads.
 //! - **The clock** is the platform's monotonic clock, a wait is the platform's
 //!   [`Clock::wait_until`] on a deadline on it, and a poll's pause its [`Clock::sleep_until`]:
 //!   a bound counts the time the host sleeps, as the platform's own bounds do, and a test's
@@ -32,7 +32,7 @@ use reims_vgpu_vulkan::core::platform::Platform;
 use reims_vgpu_vulkan::core::platform::os::{Clock as _, Deadline, MonoTime as CoreTime};
 #[cfg(doc)]
 use reims_vgpu_vulkan::core::platform::os::{Clock, Threads};
-use reims_vgpu_vulkan::core::rt::enter_ours;
+use reims_vgpu_vulkan::core::work::{DRIVER_STACK, enter_ours};
 
 /// `P` as a video crate's runtime (module doc).
 pub(crate) struct PlatformRuntime<P: Platform>(Arc<P>);
@@ -46,8 +46,9 @@ impl<P: Platform> PlatformRuntime<P> {
 
 impl<P: Platform> Runtime for PlatformRuntime<P> {
     fn spawn(&self, name: &'static str, body: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
-        self.0.threads().spawn_worker(
+        self.0.threads().spawn(
             name,
+            DRIVER_STACK,
             Box::new(move || {
                 let _ours = enter_ours();
                 body();
@@ -92,8 +93,8 @@ mod tests {
     use reims_vgpu_video::core::device_wait::{QUICK_POLL, poll_until};
     use reims_vgpu_video::core::runtime::{Bell, StdRuntime, Unanswered, answer};
     use reims_vgpu_vulkan::RtPlatform;
-    use reims_vgpu_vulkan::core::rt::is_our_thread;
     use reims_vgpu_vulkan::core::testkit::FakePlatform;
+    use reims_vgpu_vulkan::core::work::is_our_thread;
 
     use super::*;
 
@@ -211,7 +212,10 @@ mod tests {
         let real = StdRuntime;
         let waited = ours.wait_until(&real, real.deadline_in(Duration::from_secs(10)));
         assert_eq!(waited, Ok(true));
-        assert_eq!(platform.fake_threads().queues(), ["reims-vgpu.video-test"]);
+        assert_eq!(
+            platform.fake_threads().spawned(),
+            [("reims-vgpu.video-test", DRIVER_STACK)]
+        );
         let start = runtime.now();
         platform.virtual_clock().advance(Duration::from_secs(3));
         assert_eq!(runtime.elapsed_since(start), Duration::from_secs(3));

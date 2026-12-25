@@ -145,6 +145,13 @@ impl<'a> Identity<'a> {
             .map(|dict| Component { dict })
             .with_context(|| format!("the build identity has no {name}"))
     }
+
+    /// The path in the IPSW of the component called `name`.
+    pub fn path(&self, name: &str) -> Result<&'a str> {
+        self.component(name)?
+            .path()
+            .with_context(|| format!("the manifest's {name} has no path"))
+    }
 }
 
 /// One component of a build identity.
@@ -167,14 +174,6 @@ impl<'a> Component<'a> {
     /// Its `Info`.
     pub fn info(&self) -> Option<&'a Dictionary> {
         self.dict.get("Info")?.as_dictionary()
-    }
-
-    /// A boolean of its `Info`, false where absent.
-    pub fn info_bool(&self, key: &str) -> bool {
-        self.info()
-            .and_then(|i| i.get(key))
-            .and_then(Value::as_boolean)
-            .unwrap_or(false)
     }
 
     /// Its digest.

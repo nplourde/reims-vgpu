@@ -196,6 +196,16 @@ impl AnnexBDecoder {
         }
     }
 
+    /// Has a VP9 stream's decoder made for frames of `size`, the size its
+    /// session gives it, where a first frame is smaller
+    /// ([`Vp9Decoder::make_room_for`]). Another codec's decoder, whose
+    /// parameter sets say its size, is left as it is.
+    pub fn make_room_for(&mut self, size: (u32, u32)) {
+        if let Codec::Vp9(decoder) = &mut self.codec {
+            decoder.make_room_for(size);
+        }
+    }
+
     /// Takes parameter sets (H.264's SPS and PPS, HEVC's VPS, SPS and PPS),
     /// units in Annex B form; AV1's sequence header OBUs, a record's
     /// `configOBUs`; units that make a picture are an error, as is any byte
@@ -306,8 +316,8 @@ impl AnnexBDecoder {
                     .collect::<Vec<_>>()
             }
             // A VP9 decoder decodes on after a frame NVDEC failed, from what
-            // NVDEC left, as an H.264 one does; a sample shows one frame at
-            // most, the whole of it.
+            // NVDEC left, as an H.264 one does; a sample answers one frame at
+            // most, the last it shows, the whole of it.
             Codec::Vp9(decoder) => (decoder.decode(sample, id)?.into_iter())
                 .map(|out| {
                     let (width, height) = out.size;
@@ -661,25 +671,12 @@ impl AnnexBPicture {
             });
             written.push(Box::new(registration));
         }
-        let deadline = Deadline::default();
         // SAFETY: each destination is a plane's rows alone, in a view its
         // registration keeps mapped and pinned, which the caller lets the
         // GPU write and nothing else, for as long as `written` (its hold and
         // the registrations) lives.
-        let copied = unsafe {
-            (self.picture).write_into(
-                self.crop_at(size),
-                destinations,
-                written,
-                &deadline,
-                self.on_failed,
-            )
-        };
-        match copied {
-            Ok(Ok(())) => Ok(Ok(())),
-            Ok(Err(error)) => Ok(Err(format!("the GPU's copy failed: {error}").into())),
-            Err(error) => Err(self.failures.noted(error)),
-        }
+        let copied = unsafe { self.copy(size, destinations, written) }?;
+        Ok(copied.map_err(Unwritten::from))
     }
 
     /// [`Self::write_into`] into the GPU's own memory: `size` of the crop into `luma` and
@@ -769,22 +766,32 @@ impl AnnexBPicture {
             });
             written.push(Box::new(Arc::clone(plane.buffer)));
         }
-        let deadline = Deadline::default();
         // SAFETY: each destination is a plane's rows alone, in a buffer imported on the
         // picture's GPU and mapped in its context, which the caller lets the GPU write and
         // nothing else, for as long as `written` (its hold and the imports) lives.
+        unsafe { self.copy(size, destinations, written) }
+    }
+
+    /// The copy of [`Self::write_into`] and [`Self::write_planes_into_device`]: `size` of the crop
+    /// into `destinations`, keeping `written` until the GPU is done.
+    ///
+    /// # Safety
+    ///
+    /// As `Picture::write_into`'s: each destination is a plane's rows alone, which the GPU may
+    /// write and nothing else does, for as long as `written` lives.
+    unsafe fn copy(
+        &self,
+        size: (u32, u32),
+        destinations: Vec<Destination>,
+        written: Vec<Box<dyn Any + Send>>,
+    ) -> Result<Result<(), String>, Error> {
+        let (crop, deadline) = (self.crop_at(size), Deadline::default());
+        // SAFETY: the caller's destinations and hold, as this function's contract says.
         let copied = unsafe {
-            (self.picture).write_into(
-                self.crop_at(size),
-                destinations,
-                written,
-                &deadline,
-                self.on_failed,
-            )
+            (self.picture).write_into(crop, destinations, written, &deadline, self.on_failed)
         };
         match copied {
-            Ok(Ok(())) => Ok(Ok(())),
-            Ok(Err(error)) => Ok(Err(format!("the GPU's copy failed: {error}"))),
+            Ok(copied) => Ok(copied.map_err(|error| format!("the GPU's copy failed: {error}"))),
             Err(error) => Err(self.failures.noted(error)),
         }
     }

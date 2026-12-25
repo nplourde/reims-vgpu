@@ -23,12 +23,12 @@
 //!   device-select layer sorts the devices after the loader and lists its own default first
 //!   unless its own variables name a device, so with `VK_LOADER_DEVICE_SELECT` alone naming
 //!   an RTX 3090, the loader's first device was the layer's default, the Radeon 780M beside it
-//!   (**measured**, 2026-11-14, m3-max-30538, Mesa 26.2.6 and the loader 1.4.363).
+//!   (**measured**, 2026-11-14, job 30538, Mesa 26.2.6 and the loader 1.4.363).
 //!   `DRI_PRIME`'s index (`DRI_PRIME=1`, with or without its `!`) selects the Nth GPU other than
 //!   the layer's default, which the library cannot tell, and the layer lists the GPU it selects
 //!   first, so there the pick is the loader's first candidate (read from Mesa's documentation of
-//!   `DRI_PRIME`). Where no variable set names a candidate, the pick is the loader's first
-//!   candidate, and the log line says that none names one.
+//!   `DRI_PRIME`). Where no variable set names a candidate, the pick is the one made with none
+//!   set, below, and the log line says that none names one.
 //! - A device the window cannot present on is passed over even where the user's variable names
 //!   it, as one below Vulkan 1.2 is.
 //! - Otherwise, where one candidate is a GPU (any kind but a CPU implementation such as
@@ -39,7 +39,9 @@
 //!
 //! No vendor or device ID takes part: what a device reports picks it. The choice is logged once,
 //! at info: every device seen, then the one picked and why, with each device passed over for the
-//! window and why ([`choice_line`]).
+//! window and why ([`choice_line`]). Where the user's variables name only GPUs that are not here, a
+//! warning says so and names the one picked ([`not_asked_for`]). Where the one picked is a CPU
+//! implementation, a warning says that ([`draws_on_cpu`]).
 
 use std::ffi::{CStr, OsString};
 use std::fmt;
@@ -276,7 +278,7 @@ pub(crate) enum Why {
     /// loader's first candidate, which Mesa's device-select layer lists first for it.
     UserIndex(&'static str),
     /// The host's user set selection variables, the first of them this one, and none names a
-    /// candidate: the loader's first candidate.
+    /// candidate: the device picked with none set.
     UserNamedNone(&'static str),
     /// It is the first of several GPUs by kind (discrete, integrated, virtual, CPU), then in
     /// the loader's order.
@@ -298,7 +300,7 @@ impl Why {
             ),
             Why::UserNamedNone(var) => format!(
                 "{var} is set, but no selection variable set names a candidate here, so the \
-                 loader's first candidate"
+                 one picked with none set"
             ),
             Why::KindOrder => "first of the candidates by kind (discrete, integrated, virtual, \
                                CPU), then in the loader's order"
@@ -310,9 +312,8 @@ impl Why {
 /// The device of `seen` (the loader's order) the library opens, and why: where `user` lists the
 /// selection variables the host's user set, with what each names ([`user_selection`]), the
 /// candidate the first of them to name one names, or the loader's first candidate where an index
-/// comes before it or none names one (the module doc); else the one candidate, or the one GPU
-/// among the candidates; else the first candidate by kind (the module doc). `None` where no
-/// device is a candidate.
+/// comes before it (the module doc); else the one candidate, or the one GPU among the candidates;
+/// else the first candidate by kind (the module doc). `None` where no device is a candidate.
 pub(crate) fn choose(
     seen: &[Seen],
     user: &[(&'static str, Option<Named>)],
@@ -335,7 +336,9 @@ pub(crate) fn choose(
                 None => {}
             }
         }
-        return loaders_first(Why::UserNamedNone(first));
+        // Not the loader's first: Mesa's layer lists its own default first where its variable names
+        // a device that is not here.
+        return choose(seen, &[]).map(|(at, _)| (at, Why::UserNamedNone(first)));
     }
     if let &[only] = candidates.as_slice() {
         return Some((only, Why::Only));
@@ -385,8 +388,15 @@ pub(crate) fn chosen(seen: &[Seen]) -> Option<usize> {
     for (at, device) in seen.iter().enumerate() {
         log::info!(target: TARGET, "Vulkan device {at}: {}", device.describe());
     }
-    let picked = choose(seen, &user_selection(|name| std::env::var_os(name)));
+    let user = user_selection(|name| std::env::var_os(name));
+    let picked = choose(seen, &user);
     log_choice(seen, picked);
+    if let Some(line) = not_asked_for(seen, &user, picked) {
+        log::warn!(target: TARGET, "{line}");
+    }
+    if let Some(line) = draws_on_cpu(seen, picked) {
+        log::warn!(target: TARGET, "{line}");
+    }
     picked.map(|(at, _)| at)
 }
 
@@ -395,8 +405,41 @@ fn log_choice(seen: &[Seen], picked: Option<(usize, Why)>) {
     log::info!(target: TARGET, "{}", choice_line(seen, picked));
 }
 
+/// How the warning starts that the GPU the user's variables name is not here, which reims-ctl reads
+/// in QEMU's log (docs/api.md, "The GPU's line").
+const NOT_ASKED_FOR: &str = "not the GPU asked for: ";
+
+/// The warning that the device of `seen` `picked` is not the one the variables `user` name, as
+/// none of them names a candidate; `None` where one does, or they name none by themselves.
+fn not_asked_for(
+    seen: &[Seen],
+    user: &[(&'static str, Option<Named>)],
+    picked: Option<(usize, Why)>,
+) -> Option<String> {
+    let (at, Why::UserNamedNone(_)) = picked? else {
+        return None;
+    };
+    let asked = user.iter().find_map(|&(_, named)| named)?;
+    let name = &seen.get(at)?.name;
+    Some(format!(
+        "{NOT_ASKED_FOR}{asked} was not found, so the VM runs on {name}"
+    ))
+}
+
+/// How the warning starts that the library draws on the CPU, which reims-ctl reads in QEMU's log
+/// (docs/api.md, "The GPU's line").
+const DRAWS_ON_CPU: &str = "drawing on the CPU, which is very slow: ";
+
+/// The warning that the device of `seen` `picked` is a CPU implementation, by the type it reports,
+/// which draws a guest's desktop far below its rate; `None` where it is a GPU.
+fn draws_on_cpu(seen: &[Seen], picked: Option<(usize, Why)>) -> Option<String> {
+    let device = seen.get(picked?.0).filter(|device| !device.gpu())?;
+    Some(format!("{DRAWS_ON_CPU}the VM runs on {}", device.name))
+}
+
 /// The log line of the device of `seen` `picked`, with why, and each device the runtime makes
-/// that was passed over as no candidate, with why (the module doc).
+/// that was passed over as no candidate, with why (the module doc). reims-ctl reads the GPU's name
+/// in it, in QEMU's log (docs/api.md, "The GPU's line").
 fn choice_line(seen: &[Seen], picked: Option<(usize, Why)>) -> String {
     let mut line = match picked.and_then(|(at, why)| Some((at, seen.get(at)?, why))) {
         Some((at, device, why)) => format!(
@@ -509,7 +552,7 @@ pub(crate) mod tests {
     }
 
     /// A host's devices in the order Mesa's device-select layer lists them with no variable of
-    /// its own set (m3-max-30538): a Radeon 780M, an RTX 3090, lavapipe.
+    /// its own set (job 30538): a Radeon 780M, an RTX 3090, lavapipe.
     fn a_780m_a_3090_and_lavapipe() -> [Seen; 3] {
         [
             with_ids(integrated(11, 1), (0x1002, 0x1900), 0xc5),
@@ -559,9 +602,9 @@ pub(crate) mod tests {
     }
 
     /// A variable that names no candidate is passed over for the next one set; where none names
-    /// one, the loader's first candidate, said so. An index names no device: the loader's first
-    /// candidate, which Mesa's layer lists first for it, even before a later variable that names
-    /// one
+    /// one, the device picked with none set, a discrete GPU before the integrated one the loader
+    /// lists first, said so. An index names no device: the loader's first candidate, which Mesa's
+    /// layer lists first for it, even before a later variable that names one
     #[test]
     fn a_variable_that_names_no_candidate_is_passed_over() {
         let list = a_780m_a_3090_and_lavapipe();
@@ -578,8 +621,9 @@ pub(crate) mod tests {
         ];
         assert_eq!(
             choose(&list, &user),
-            Some((0, Why::UserNamedNone("MESA_VK_DEVICE_SELECT")))
+            Some((1, Why::UserNamedNone("MESA_VK_DEVICE_SELECT")))
         );
+        assert_eq!(choose(&list, &[]), Some((1, Why::KindOrder)));
         let user = [
             ("DRI_PRIME", Some(Named::Index)),
             ("VK_LOADER_DEVICE_SELECT", Some(Named::Ids(0x10de, 0x2204))),
@@ -684,7 +728,7 @@ pub(crate) mod tests {
     }
 
     /// The M3 Max's devices with Mesa's KosmicKrisp beside MoltenVK, in the loader's order
-    /// (m3-max-57095): KosmicKrisp, which lists no `VK_EXT_metal_objects`, then MoltenVK, both
+    /// (job 57095): KosmicKrisp, which lists no `VK_EXT_metal_objects`, then MoltenVK, both
     /// integrated.
     fn kosmickrisp_then_moltenvk() -> [Seen; 2] {
         let metal_objects = ash::ext::metal_objects::NAME;
@@ -719,8 +763,8 @@ pub(crate) mod tests {
     }
 
     /// A selection variable that names a device the window cannot present on is passed over,
-    /// as one that names a device below Vulkan 1.2 is: the next variable's device, else the
-    /// loader's first candidate
+    /// as one that names a device below Vulkan 1.2 is: the next variable's device, else the one
+    /// picked with none set
     #[test]
     fn a_variable_naming_a_device_the_window_cannot_present_on_is_passed_over() {
         let list = kosmickrisp_then_moltenvk();
@@ -736,6 +780,64 @@ pub(crate) mod tests {
             Some((1, Why::UserChose("VK_LOADER_DEVICE_SELECT", moltenvk)))
         );
         assert_eq!(choose(&list[..1], &[kosmickrisp]), None);
+    }
+
+    /// A GPU the user's variables name that is not here is warned of, with the one the library runs
+    /// on, in the words reims-ctl looks for; one that is here, an index and no variable are not
+    #[test]
+    fn a_gpu_asked_for_that_is_not_here_is_warned_of() {
+        let mut card = seen(
+            "Radeon 780M",
+            vk::PhysicalDeviceType::INTEGRATED_GPU,
+            GIB,
+            1,
+        );
+        (card.vendor_id, card.device_id) = (0x1002, 0x15bf);
+        let list = [card];
+        let said = |user: &[(&'static str, Option<Named>)]| {
+            not_asked_for(&list, user, choose(&list, user))
+        };
+        let gone = Some(Named::Ids(0x10de, 0x2204));
+        let both = [
+            ("MESA_VK_DEVICE_SELECT", gone),
+            ("VK_LOADER_DEVICE_SELECT", gone),
+        ];
+        assert_eq!(
+            said(&both).as_deref(),
+            Some("not the GPU asked for: 10de:2204 was not found, so the VM runs on Radeon 780M")
+        );
+        let here = Some(Named::Ids(0x1002, 0x15bf));
+        assert_eq!(said(&[("MESA_VK_DEVICE_SELECT", here)]), None);
+        assert_eq!(said(&[("DRI_PRIME", Some(Named::Index))]), None);
+        assert_eq!(said(&[("DRI_PRIME", None)]), None);
+        assert_eq!(said(&[]), None);
+        let reims_ctl = include_str!("../../reims-ctl/src/runtime.rs");
+        let read = format!("const NOT_ASKED_FOR: &str = \"{NOT_ASKED_FOR}\";");
+        assert!(reims_ctl.contains(&read), "reims-ctl reads it by this name");
+    }
+
+    /// A VM whose one candidate is a CPU implementation, by its type and whatever its name, or
+    /// whose user picked one, is warned of in the words reims-ctl looks for; one on a GPU, with a
+    /// CPU implementation beside it or not, is not
+    #[test]
+    fn a_vm_drawn_on_the_cpu_is_warned_of() {
+        let card = |name: &str, kind| seen(name, kind, GIB, 1);
+        let cpu = card("Some driver", vk::PhysicalDeviceType::CPU);
+        let gpu = card("llvmpipe", vk::PhysicalDeviceType::INTEGRATED_GPU);
+        let said = |list: &[Seen]| draws_on_cpu(list, choose(list, &[]));
+        assert_eq!(
+            said(std::slice::from_ref(&cpu)).as_deref(),
+            Some("drawing on the CPU, which is very slow: the VM runs on Some driver")
+        );
+        assert_eq!(said(std::slice::from_ref(&gpu)), None);
+        let both = [cpu, gpu];
+        assert_eq!(said(&both), None);
+        let picked = Why::UserChose("MESA_VK_DEVICE_SELECT", Named::Index);
+        assert!(draws_on_cpu(&both, Some((0, picked))).is_some());
+        assert_eq!(draws_on_cpu(&[], None), None);
+        let reims_ctl = include_str!("../../reims-ctl/src/runtime.rs");
+        let read = format!("const DRAWS_ON_CPU: &str = \"{DRAWS_ON_CPU}\";");
+        assert!(reims_ctl.contains(&read), "reims-ctl reads it by this name");
     }
 
     /// The choice's line names the pick and why, then each device the runtime makes that was

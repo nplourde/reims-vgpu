@@ -8,6 +8,9 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 
+#if defined(__arm64e__)
+#include "ReimsGraphics.hpp"
+#endif
 #include "RgfxIOGPUReplies.hpp"
 #include "RgfxTrace.hpp"
 
@@ -46,8 +49,12 @@ bool RgfxAcceleratorUserClient::initWithTask(task_t owningTask, void *securityID
 		return false;
 	task = owningTask;
 	windowServer = rgfxIsWindowServer(owningTask);
-	if (windowServer)
+	if (windowServer) {
 		IOLog("RgfxAccelerator: WindowServer's client, whose blocks may take the reserve\n");
+#if defined(__arm64e__)
+		ReimsGraphics::windowServerOpened(proc_selfpid());
+#endif
+	}
 	owner = nullptr;
 	ucType = type;
 	asks = {};
@@ -220,28 +227,6 @@ IOReturn RgfxAcceleratorUserClient::externalMethod(uint32_t selector,
 		{ &RgfxAcceleratorUserClient::doorbellMethod, 1, 0, 0, 0 },
 	};
 
-#if RGFX_FB_TRACE
-	// A trace build logs the first calls of each (user-client type, selector): their shape,
-	// their first scalars and their caller.
-	{
-		static char site;
-		if (arguments && rgfxFirstCalls(&site, (static_cast<UInt64>(ucType) << 32) | selector, 6)) {
-			RgfxCaller caller;
-			UInt64 in[5] = {};
-			for (UInt32 i = 0; i < arguments->scalarInputCount && i < 5; i++)
-				in[i] = arguments->scalarInput[i];
-			IOLog("RGFX uc type %u sel 0x%x from %s[%d]: scalars %u/%u struct %u/%u%s%s, in "
-			      "0x%llx 0x%llx 0x%llx 0x%llx 0x%llx\n",
-			      ucType, selector, caller.name, caller.pid, arguments->scalarInputCount,
-			      arguments->scalarOutputCount, arguments->structureInputSize,
-			      arguments->structureOutputSize,
-			      arguments->structureInputDescriptor ? " inDesc" : "",
-			      arguments->structureOutputDescriptor ? " outDesc" : "", in[0], in[1], in[2],
-			      in[3], in[4]);
-		}
-	}
-#endif
-
 	// Our own protocol: the process's context (its ids, blocks and queues), and the features it
 	// works by, on our own user client alone.
 	if (ucType == kRgfxAccelUserClientType && arguments && rgfxAccelContextSelector(selector))
@@ -280,25 +265,4 @@ IOReturn RgfxAcceleratorUserClient::externalMethod(uint32_t selector,
 		      arguments ? arguments->structureOutputSize : 0);
 	}
 	return kIOReturnUnsupported;
-}
-
-// RGFX DIAG (Wall-2 trace; remove before merge): the legacy external-method and trap
-// dispatch paths. If the IOGPUMetalDevice base uses the old ABI instead of
-// externalMethod, these fire and name the index it wants; super returns none.
-IOExternalMethod *RgfxAcceleratorUserClient::getTargetAndMethodForIndex(IOService **targetP,
-                                                                        UInt32 index)
-{
-	static char site; // once a boot per index
-	if (rgfxFirstCalls(&site, index, 1))
-		IOLog("RGFX: getTargetAndMethodForIndex index=%u\n", index);
-	return super::getTargetAndMethodForIndex(targetP, index);
-}
-
-IOExternalTrap *RgfxAcceleratorUserClient::getTargetAndTrapForIndex(IOService **targetP,
-                                                                    UInt32 index)
-{
-	static char site; // once a boot per index
-	if (rgfxFirstCalls(&site, index, 1))
-		IOLog("RGFX: getTargetAndTrapForIndex index=%u\n", index);
-	return super::getTargetAndTrapForIndex(targetP, index);
 }

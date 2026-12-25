@@ -1,8 +1,9 @@
 use super::super::le::SCAN_TIMEOUT;
 use crate::arbiter::{Config, End, PREEMPTED, Stack};
 use crate::hci;
-use crate::rig::Rig;
+use crate::rig::{Rig, count, entry, ext_create, ext_scan, legacy_scan};
 use crate::virt::{Caps, Frame, Peer};
+use reims_vgpu_wireless::bluetooth::sharing;
 
 /// The guest's identity: a static random address.
 const GUEST: [u8; 6] = [0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0xcf];
@@ -31,39 +32,6 @@ fn rig_with(config: Config, caps: Caps) -> Rig {
 /// As [`rig_with`], with the default bounds.
 fn rig(caps: Caps) -> Rig {
     rig_with(Config::default(), caps)
-}
-
-/// LE Extended Create Connection's parameters: one PHY, the rest the specification's typical.
-fn ext_create(policy: u8, own: u8, kind: u8, peer: [u8; 6]) -> Vec<u8> {
-    let mut p = vec![policy, own, kind];
-    p.extend_from_slice(&peer);
-    p.push(0x01);
-    p.extend_from_slice(&[
-        0x60, 0, 0x60, 0, 0x18, 0, 0x28, 0, 0, 0, 0x48, 0, 0, 0, 0, 0,
-    ]);
-    p
-}
-
-/// LE Set Extended Scan Parameters' for LE 1M.
-fn ext_scan(own: u8, policy: u8, active: bool) -> Vec<u8> {
-    vec![own, policy, 0x01, u8::from(active), 0x60, 0, 0x30, 0]
-}
-
-/// LE Set Scan Parameters'.
-fn legacy_scan(own: u8, policy: u8, active: bool) -> Vec<u8> {
-    vec![u8::from(active), 0x60, 0, 0x30, 0, own, policy]
-}
-
-/// An accept list command's parameters for public address `address`.
-fn entry(address: [u8; 6]) -> Vec<u8> {
-    let mut p = vec![0x00];
-    p.extend_from_slice(&address);
-    p
-}
-
-/// How many of `opcode` R took.
-fn count(commands: &[u16], opcode: u16) -> usize {
-    commands.iter().filter(|&&c| c == opcode).count()
 }
 
 /// Takes the advertising reports `stack` received, each as its subevent and its address.
@@ -111,7 +79,7 @@ fn r1_the_hosts_keyboard_reconnects_while_the_guest_holds_a_create_open() {
     assert_eq!(rig.send(Stack::Guest, 0x2043, &toward_phone), vec![0]);
     assert!(
         rig.r.creating() && !rig.r.scanning(),
-        "R's scan off for the guest's address"
+        "R's scan off for the guest's create"
     );
     assert_eq!(rig.a.deadline(), Some(second));
     rig.r.air.peers.push(Peer::connectable(0, KEYBOARD));
@@ -171,7 +139,7 @@ fn r1_the_hosts_keyboard_reconnects_while_the_guest_holds_a_create_open() {
             peer: KEYBOARD,
         },
         Frame::Connect {
-            initiator: GUEST,
+            initiator: public,
             peer: PHONE,
         },
     ];
@@ -471,6 +439,38 @@ fn r_scans_with_the_legacy_commands_where_its_extended_ones_fail() {
     assert_eq!(heard(&mut rig, Stack::Host), vec![(0x0d, PHONE)]);
     assert_eq!(heard(&mut rig, Stack::Guest), vec![(0x02, PHONE)]);
     assert!(rig.r.violations.is_empty(), "{:?}", rig.r.violations);
+}
+
+/// A macOS guest that uses advertising sets scans with the extended commands and leaves its LE
+/// event mask at the subevents 1 to 5. It gets the extended reports all the same, as macOS relies
+/// on; the host, whose mask leaves them out, gets none. A guest that scans with the legacy
+/// commands gets the legacy form alone.
+#[test]
+fn a_guest_hears_in_the_form_it_scans_in_whatever_its_mask() {
+    for extended in [true, false] {
+        let mut rig = rig(Caps::default());
+        let mask = [0x1f, 0, 0, 0, 0, 0, 0, 0];
+        rig.a.attach_guest();
+        rig.put(Stack::Guest, &sharing::hello(GUEST, extended));
+        assert_eq!(rig.host(0x2001, &mask), vec![0]);
+        assert_eq!(rig.send(Stack::Guest, 0x2001, &mask), vec![0]);
+        assert_eq!(rig.host(0x2041, &ext_scan(0, 0, false)), vec![0]);
+        assert_eq!(rig.host(0x2042, &[1, 1, 0, 0, 0, 0]), vec![0]);
+        let (params, scan, enable, on): (u16, _, u16, &[u8]) = if extended {
+            (0x2041, ext_scan(1, 0, false), 0x2042, &[1, 1, 0, 0, 0, 0])
+        } else {
+            (0x200b, legacy_scan(1, 0, false), 0x200c, &[1, 1])
+        };
+        assert_eq!(rig.send(Stack::Guest, 0x2005, &GUEST_RANDOM), vec![0]);
+        assert_eq!(rig.send(Stack::Guest, params, &scan), vec![0]);
+        assert_eq!(rig.send(Stack::Guest, enable, on), vec![0]);
+        rig.r.air.peers.push(Peer::connectable(0, PHONE));
+        rig.tick();
+        let form = if extended { 0x0d } else { 0x02 };
+        assert_eq!(heard(&mut rig, Stack::Guest), vec![(form, PHONE)]);
+        assert!(heard(&mut rig, Stack::Host).is_empty());
+        assert!(rig.r.violations.is_empty(), "{:?}", rig.r.violations);
+    }
 }
 
 /// Each stack's duplicate filter is bounded by [`Config::seen`]: past it, the advertiser heard

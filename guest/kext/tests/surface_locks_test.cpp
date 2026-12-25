@@ -4,23 +4,12 @@
 // they go with their queue or the block they were named through, a surface's other blocks'
 // staying pending; and a surface's pending queues are found.
 #include "RgfxSurfaceLocks.hpp"
+#include "check.hpp"
 
 #include <cstdio>
-#include <cstdlib>
 #include <initializer_list>
 
 namespace {
-int checks = 0;
-
-void check(bool ok, const char *what)
-{
-	checks++;
-	if (!ok) {
-		std::fprintf(stderr, "surface_locks_test: FAILED: %s\n", what);
-		std::exit(1);
-	}
-}
-
 constexpr uint64_t kSurface = 0x1000, kOther = 0x2000;
 // Region offsets of a surface's blocks: one cached in place, and a copy of it.
 constexpr uint64_t kBlock = 0x40000, kCopyBlock = 0x80000;
@@ -81,16 +70,14 @@ int main()
 	{
 		uint64_t qs[2] = {};
 		uint32_t id = 0;
-		check(rgfxLockPendingQueues(t, kSurface, true, qs, 2, &id) == 2 && id == kId &&
+		check(rgfxLockPendingQueues(t, kSurface, qs, 2, &id) == 2 && id == kId &&
 		          ((qs[0] == kQueue && qs[1] == kQueue2) || (qs[0] == kQueue2 && qs[1] == kQueue)),
 		      "the surface's pending queues, once each");
-		check(rgfxLockPendingQueues(t, kSurface, true, qs, 1, &id) == 1,
+		check(rgfxLockPendingQueues(t, kSurface, qs, 1, &id) == 1,
 		      "no more queues than the room given");
 		check(rgfxLockNote(t, kOther, kQueue, 6, kId, kCopy, kBlock), "a copy's write on the same queue");
-		check(rgfxLockPendingQueues(t, kOther, true, qs, 2, &id) == 0 && id == kId,
-		      "a copy's queue is not one the device's completion retires");
-		check(rgfxLockPendingQueues(t, kOther, false, qs, 2, &id) == 1 && qs[0] == kQueue,
-		      "but it is pending");
+		check(rgfxLockPendingQueues(t, kOther, qs, 2, &id) == 1 && qs[0] == kQueue,
+		      "whose queue is pending too");
 		check(rgfxLockForgetBlock(t, kOther, kBlock), "and goes with its block");
 	}
 	check(rgfxLockRetire(t, kQueue, 6), "WindowServer's write retires");
@@ -138,7 +125,7 @@ int main()
 	{
 		uint64_t qs[1] = {};
 		uint32_t id = 0;
-		check(rgfxLockPendingQueues(t, kSurface, true, qs, 1, &id) == 1 && qs[0] == kQueue,
+		check(rgfxLockPendingQueues(t, kSurface, qs, 1, &id) == 1 && qs[0] == kQueue,
 		      "which the device's completion retires");
 	}
 	check(rgfxLockCompleted(t, kQueue, 10) && !rgfxLockWaits(t, kSurface), "and does");
@@ -241,6 +228,27 @@ int main()
 		          rgfxLockGivesUp(b, kSurface, 71000 * kMs + kBound, kBound, &deviceDoneAt),
 		      "completed, never retired: the lock goes on once the bound is past");
 		check(rgfxLockDeviceDone(b, kOther), "a surface with nothing pending waits for nothing");
+	}
+
+	// A process is killed while a thread of it names its buffer's writes: the note comes behind
+	// the forget of its queue. The lock's look finds no such queue, and the lock goes on.
+	for (const bool inPlace : {kInPlace, kCopy}) {
+		RgfxLockUse lateUses[2] = {};
+		RgfxLockQueue lateQueues[2] = {};
+		RgfxLockTable l = {lateUses, 0, 2, lateQueues, 0, 2};
+		rgfxLockForgetQueue(l, kQueue);
+		check(rgfxLockNote(l, kSurface, kQueue, 8, kId, inPlace, kBlock) &&
+		          rgfxLockNote(l, kSurface, kQueue2, 2, kId, kInPlace, kBlock),
+		      "a write noted behind its queue's end, and one of a queue that lives");
+		check(!rgfxLockLook(l, kQueue2, true, 1) && rgfxLockWaits(l, kSurface),
+		      "a look at the living queue waits for its buffer");
+		check(rgfxLockLook(l, kQueue, false, 0) && rgfxLockWaits(l, kSurface),
+		      "the one that is gone holds the lock no more, the other still does");
+		check(rgfxLockLook(l, kQueue2, true, 2) && !rgfxLockWaits(l, kSurface),
+		      "its buffer done, the lock goes on");
+		check(rgfxLockNote(l, kSurface, kQueue, 1, kId, kInPlace, kBlock) &&
+		          rgfxLockWaits(l, kSurface),
+		      "a later process's queue of the same id holds a lock from its first buffer");
 	}
 
 	std::printf("surface_locks_test: OK (%d checks)\n", checks);

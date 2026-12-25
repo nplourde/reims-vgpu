@@ -29,12 +29,14 @@
     clippy::mod_module_files
 )]
 
-pub mod atom;
+pub(crate) mod atom;
 mod counts;
 pub mod decoder;
 pub mod encoder;
+#[cfg(test)]
+mod fuzz;
 mod host;
-pub mod image_description;
+pub(crate) mod image_description;
 mod known_keys;
 mod lists;
 pub mod message;
@@ -44,7 +46,7 @@ pub mod message;
 pub mod names;
 #[cfg(not(any(test, feature = "testkit")))]
 mod names;
-pub mod plist;
+pub(crate) mod plist;
 pub mod sample_buffer;
 mod session;
 pub mod status;
@@ -55,7 +57,7 @@ pub use decoder::{
 };
 pub use encoder::{BackendEncoder, Encoder, EncoderBackend, EncoderConfig, SourceFrame};
 pub use host::{Answer, Codec, Decoder, Host};
-pub use session::{LentSurface, Link, surface_release};
+pub use session::{LentSurface, Link, Ready, surface_release};
 
 /// Why guest bytes could not be read.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]

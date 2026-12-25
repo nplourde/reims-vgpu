@@ -17,7 +17,7 @@
 //! playback with its pictures held: in a pass whose asks outran the spares' thread, 78 makes on
 //! the ring took 29.2 ms each and the spares' thread's 162 took 21.0 ms, where the same pass
 //! made all of its surfaces on the ring at 9.8 ms each before the spares). The wait is bounded
-//! ([`TAKE_WAIT_SLICES`] slices of [`TAKE_WAIT_SLICE`]), past which the ask makes its own.
+//! ([`TAKE_WAIT_NS`]), past which the ask makes its own.
 //!
 //! Each make runs under the device's reset gate held shared, so none runs while the device resets,
 //! and in a refusal scope: a death there makes no spare, is logged once, and ends the makes handed
@@ -33,10 +33,13 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use parking_lot::RwLock;
+use reims_vgpu_graphics::trip::now_ns;
 use reims_vgpu_vulkan::core::raise::refusals;
 use reims_vgpu_vulkan::core::sync::{Condvar, Mutex};
+use reims_vgpu_vulkan::first_time;
 
 use super::super::worker::Worker;
 use super::Now;
@@ -45,15 +48,12 @@ use super::Now;
 /// on the memory they hold, past any decodes in flight a player keeps.
 pub(super) const MOST_SPARES: usize = 8;
 
-/// A slice of an ask's wait for the make of its spare running (the module doc), woken at once
-/// as the make ends.
-const TAKE_WAIT_SLICE: std::time::Duration = std::time::Duration::from_millis(10);
+/// How long an ask waits at most, in nanoseconds, for the make of its spare running (the module
+/// doc), woken at once as the make ends, before it makes its own: a bound past any one make
+/// measured, so an ask never hangs on a make.
+const TAKE_WAIT_NS: u64 = 100_000_000;
 
-/// The most slices an ask waits for the make of its spare running before it makes its own: a
-/// bound past any one make measured, so an ask never hangs on a make.
-const TAKE_WAIT_SLICES: u32 = 10;
-
-/// The kinds a [`Spares`] counts (`reims_vgpu_vulkan::answer::count_kind`): the asks that used a
+/// The kinds a [`Spares`] counts (`reims_vgpu_vulkan::answer::count_measure`): the asks that used a
 /// spare and those that found none, those that waited for a make running, the nanoseconds they
 /// waited and the longest wait (a count that rises to it), the spares its thread made, and those
 /// dropped untaken.
@@ -165,37 +165,42 @@ where
     /// make made none or ran past the wait. Counted either way, and the wait.
     pub(super) fn take(&self, ask: &K) -> Option<T> {
         let mut state = self.kept.state.lock();
-        let (mut waited, mut slices) = (None, 0);
+        let (mut waited, mut by) = (None, u64::MAX);
         let taken = loop {
             if let Some(at) = state.ready.iter().position(|(k, _)| k == ask) {
                 break state.ready.remove(at).map(|(_, spare)| spare);
             }
-            if state.running.as_ref() != Some(ask) || slices == TAKE_WAIT_SLICES {
+            if state.running.as_ref() != Some(ask) {
                 break None;
             }
-            waited.get_or_insert_with(|| (self.now)());
-            if (self.kept.ended)
-                .wait_for(&mut state, TAKE_WAIT_SLICE)
-                .timed_out()
-            {
-                slices += 1;
+            if waited.is_none() {
+                waited = Some((self.now)());
+                by = now_ns().saturating_add(TAKE_WAIT_NS);
             }
+            let left = by.saturating_sub(now_ns());
+            if left == 0 {
+                break None;
+            }
+            (self.kept.ended).wait_for(&mut state, Duration::from_nanos(left));
         };
         drop(state);
         if let Some(begun) = waited {
             let took = (self.now)().saturating_duration_since(begun);
             let took = u64::try_from(took.as_nanos()).unwrap_or(u64::MAX);
             let codes = self.codes;
-            reims_vgpu_vulkan::answer::count_kind(codes.waited);
-            reims_vgpu_vulkan::answer::count_kind_by(codes.wait_ns, took);
+            reims_vgpu_vulkan::answer::count_measure(codes.waited);
+            reims_vgpu_vulkan::answer::count_measure_by(codes.wait_ns, took);
             let was = self.wait_most.fetch_max(took, Ordering::Relaxed);
-            reims_vgpu_vulkan::answer::count_kind_by(codes.wait_max_ns, took.saturating_sub(was));
+            reims_vgpu_vulkan::answer::count_measure_by(
+                codes.wait_max_ns,
+                took.saturating_sub(was),
+            );
         }
         let code = match taken {
             Some(_) => self.codes.used,
             None => self.codes.missed,
         };
-        reims_vgpu_vulkan::answer::count_kind(code);
+        reims_vgpu_vulkan::answer::count_measure(code);
         taken
     }
 
@@ -245,7 +250,7 @@ impl<K, T> Drop for Spares<K, T> {
         self.maker.flush();
         let ready = std::mem::take(&mut self.kept.state.lock().ready);
         for _ in &ready {
-            reims_vgpu_vulkan::answer::count_kind(self.codes.dropped);
+            reims_vgpu_vulkan::answer::count_measure(self.codes.dropped);
         }
         let_go_of(ready);
     }
@@ -282,7 +287,7 @@ impl<K: PartialEq + Clone, T> Kept<K, T> {
                 }
             };
             if made.is_some() {
-                reims_vgpu_vulkan::answer::count_kind(codes.made);
+                reims_vgpu_vulkan::answer::count_measure(codes.made);
             }
             let mut state = self.state.lock();
             state.running = None;
@@ -302,7 +307,7 @@ impl<K: PartialEq + Clone, T> Kept<K, T> {
             drop(state);
             self.ended.notify_all();
             if gone.is_some() {
-                reims_vgpu_vulkan::answer::count_kind(codes.dropped);
+                reims_vgpu_vulkan::answer::count_measure(codes.dropped);
             }
             let_go_of(gone);
             if ended {
@@ -316,7 +321,7 @@ impl<K: PartialEq + Clone, T> Kept<K, T> {
 fn let_go_of<G>(gone: G) {
     if let Err(refusal) = refusals::refusing(move || drop(gone)) {
         log::warn!(
-            target: "reims_vgpu::graphics", kind:% = refusal;
+            kind:% = refusal;
             "a spare made ahead and not taken was let go of, and a release was refused: {refusal}"
         );
     }
@@ -325,10 +330,9 @@ fn let_go_of<G>(gone: G) {
 /// A make on the spares' thread that died, `refusal`: logged the first time alone
 /// (docs/conventions.md); the asks then make their own until a make succeeds.
 fn make_refused(refusal: &refusals::Refusal) {
-    static LOGGED: AtomicBool = AtomicBool::new(false);
-    if !LOGGED.swap(true, Ordering::Relaxed) {
+    if first_time!() {
         log::warn!(
-            target: "reims_vgpu::graphics", kind:% = refusal;
+            kind:% = refusal;
             "a spare made ahead was refused: {refusal}; an ask that finds no spare makes its own"
         );
     }
@@ -337,6 +341,7 @@ fn make_refused(refusal: &refusals::Refusal) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::counted;
 
     static CODES: SpareCodes = SpareCodes {
         used: "test-spares-used",
@@ -384,13 +389,6 @@ mod tests {
             wait_max_ns: named("max-ns"),
             ..CODES
         }))
-    }
-
-    /// The count of `code`: asks that waited, or nanoseconds.
-    fn waits(code: &'static str) -> u64 {
-        (reims_vgpu_vulkan::answer::counted_kinds().into_iter())
-            .find(|(c, _)| *c == code)
-            .map_or(0, |(_, n)| n)
     }
 
     /// Spares counted by `codes`, the waits timed by the host's clock, whose one make, of ask 1,
@@ -533,7 +531,7 @@ mod tests {
             go.send(()).expect("the make running");
             assert_eq!(taker.join().expect("the taker"), Some(7));
         });
-        assert_eq!(waits(codes.waited), 1);
+        assert_eq!(counted(codes.waited), 1);
         spares.settle();
         assert!(spares.kept().is_empty());
     }
@@ -544,7 +542,7 @@ mod tests {
         let codes = waited_as("test-spares-waited-for-another");
         let (spares, go) = making(codes);
         assert!(spares.take(&2).is_none());
-        assert_eq!(waits(codes.waited), 0);
+        assert_eq!(counted(codes.waited), 0);
         go.send(()).expect("the make running");
         spares.settle();
         assert_eq!(spares.kept(), vec![1]);
@@ -557,13 +555,36 @@ mod tests {
         let codes = waited_as("test-spares-waited-past-the-bound");
         let (spares, go) = making(codes);
         assert!(spares.take(&1).is_none());
-        assert_eq!(waits(codes.waited), 1);
-        let bound = (TAKE_WAIT_SLICE * TAKE_WAIT_SLICES).as_nanos();
-        assert!(u128::from(waits(codes.wait_ns)) >= bound);
-        assert_eq!(waits(codes.wait_max_ns), waits(codes.wait_ns));
+        assert_eq!(counted(codes.waited), 1);
+        assert!(counted(codes.wait_ns) >= TAKE_WAIT_NS);
+        assert_eq!(counted(codes.wait_max_ns), counted(codes.wait_ns));
         go.send(()).expect("the make running");
         spares.settle();
         assert_eq!(spares.kept(), vec![1]);
+    }
+
+    /// Wakes that are not its make's end, as another ask's make gives, do not stretch the bound: an
+    /// ask woken every few milliseconds still makes its own once its time is over.
+    #[test]
+    fn wakes_do_not_stretch_a_takes_bound() {
+        let (spares, go) = making(waited_as("test-spares-woken-over-and-over"));
+        let done = AtomicBool::new(false);
+        let took = std::thread::scope(|s| {
+            s.spawn(|| {
+                let by = now_ns() + 20 * TAKE_WAIT_NS;
+                while !done.load(Ordering::SeqCst) && now_ns() < by {
+                    spares.kept.ended.notify_all();
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            });
+            let begun = now_ns();
+            assert!(spares.take(&1).is_none());
+            done.store(true, Ordering::SeqCst);
+            now_ns() - begun
+        });
+        assert!(took < 10 * TAKE_WAIT_NS, "{took} ns");
+        go.send(()).expect("the make running");
+        spares.settle();
     }
 
     /// No make runs while the device resets: a make handed over waits for the reset gate.
@@ -579,7 +600,7 @@ mod tests {
             m.store(true, Ordering::SeqCst);
             Some(1)
         });
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(50));
         assert!(!made.load(Ordering::SeqCst));
         drop(resetting);
         spares.settle();

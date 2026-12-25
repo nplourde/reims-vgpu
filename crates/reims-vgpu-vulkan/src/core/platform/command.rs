@@ -6,23 +6,21 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::event::EventRef;
 use super::types::{CommandBufferStatus, NsErrorText};
-use super::values::ComputePassDesc;
+use super::values::{ComputePassDesc, RenderPassDesc};
 use super::{Handle, Platform};
-use crate::core::raise::{OnFault, RaiseResult};
+use crate::core::raise::{Raise, RaiseResult};
 use crate::core::sync::Mutex;
 
-/// No Metal counterpart: a copy of host pages the platform keeps for a buffer or heap over them,
-/// as its `escaped_copy` answers it ([`Buffer::escaped_copy`](super::resource::Buffer::escaped_copy),
-/// [`Heap::escaped_copy`](super::resource::Heap::escaped_copy)): the platform's own, which only
-/// it reads.
+/// No Metal counterpart: a copy of host pages the platform keeps for a buffer over them, as
+/// [`Buffer::escaped_copy`](super::resource::Buffer::escaped_copy) answers it: the platform's own,
+/// which only it reads.
 pub type EscapedCopy = Arc<dyn Any + Send + Sync>;
 
 /// No Metal counterpart: a process's escaped copies, those under its objects whose identity left
 /// its Metal with no message naming them (`reims-vgpu`'s `decode/escape.rs`): a buffer whose
-/// `gpuAddress` the app read, that an argument encoder wrote, under a texture whose
-/// `gpuResourceID` the app read, or that joined a residency set, and a heap, whose address is the
-/// guest's own pick, from its make. The GPU may reach each through memory with no use naming it,
-/// so each commit of the process's command buffers brings each up to date
+/// `gpuAddress` the app read, that an argument encoder wrote, under a texture whose `gpuResourceID`
+/// the app read, or that joined a residency set. The GPU may reach each through memory with no use
+/// naming it, so each commit of the process's command buffers brings each up to date
 /// ([`CommandBuffer::reaches_escaped`]). A copy is held once however many of its objects escaped,
 /// until the last of them goes; the list is the process's, so a use costs no pass over the copies
 /// of others.
@@ -148,69 +146,54 @@ pub struct CompletedInfo {
     pub gpu_times_ns: Option<(u64, u64)>,
 }
 
-/// What [`CommandBuffer::commit_part`] made of a command buffer at the end of a range.
+/// Why an open render pass may not be cut ([`CommandBuffer::pass_kept_whole`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PartCut {
-    /// Committed as a part: the rest goes on in the command buffer [`CommandBuffer::part`] made.
-    Cut,
-    /// Not committed: it fails from one of its encoders on, every one after it running nothing.
-    Fails,
-    /// Not committed: it may not be cut, for the reason given, and runs every encoder encoded
-    /// into it.
-    Whole(KeptWhole),
+pub enum PassWhole {
+    /// The platform cuts no pass, or none now.
+    Unbuilt,
+    /// Its command buffer may not be cut (it was committed, or another of its encoders is open), or
+    /// has failed already.
+    CommandBuffer,
+    /// Its command buffer uses a copy of host pages, which each part would sync on its own.
+    Copies,
+    /// It resolves an attachment as it ends: each part would, where the last alone is to.
+    Resolves,
+    /// An attachment's contents last for one pass (`Memoryless`).
+    Memoryless,
+    /// It counts the samples of its draws now (`setVisibilityResultMode:offset:`).
+    Visibility,
+    /// A draw of it read one of its attachments.
+    AttachmentRead,
+    /// An attachment is rendered through another image, which it takes as the pass ends.
+    Planes,
 }
 
-/// Why a command buffer may not be cut into parts, but for how Metal's GPU fails it from an
-/// encoder on ([`PartCut::Fails`]), as the Vulkan platform keeps it whole ([`PartCut::Whole`];
-/// `gpu/command.rs`'s `CommandBufferObject::splits`): each set by the commands named, so a
-/// caller that walks a buffer's chunks on two threads at once takes none whose commands set one
-/// (`reims-vgpu`'s `decode/cmdbuf.rs`, `deal`, whose tests pin the two lists together).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KeptWhole {
-    /// An encoder is open.
-    OpenEncoder,
-    /// Protection options are set, or an encoder was made under them (`setProtectionOptions:`).
-    ProtectionOptions,
-    /// An indirect command buffer's execution, whose commands its commit reads
-    /// (`executeCommandsInBuffer:…`, render or compute).
-    Execution,
-    /// Its progress is kept to its completion: a pass of a rasterization rate map, and an
-    /// indirect command buffer's execution, reset or copy, or residency (`useResource:`), in a
-    /// render, compute or blit encoder.
-    Progress,
-    /// A block of command predication is open, or a unit's record emptied it (compute
-    /// encoders).
-    Predication,
-    /// An event is signalled as it is scheduled (`encodeSignalEventScheduled:value:`).
-    ScheduledSignal,
-    /// It was committed.
-    Committed,
-}
-
-impl KeptWhole {
-    /// Every reason, in the order the Vulkan platform asks them.
-    pub const ALL: [KeptWhole; 7] = [
-        KeptWhole::OpenEncoder,
-        KeptWhole::ProtectionOptions,
-        KeptWhole::Execution,
-        KeptWhole::Progress,
-        KeptWhole::Predication,
-        KeptWhole::ScheduledSignal,
-        KeptWhole::Committed,
-    ];
-
-    /// Its name in the log.
+impl PassWhole {
+    /// The code a pass that a walk would cut and that stays whole for this reason counts under
+    /// (docs/conventions.md).
     pub fn code(self) -> &'static str {
         match self {
-            KeptWhole::OpenEncoder => "open-encoder",
-            KeptWhole::ProtectionOptions => "protection-options",
-            KeptWhole::Execution => "execution",
-            KeptWhole::Progress => "progress",
-            KeptWhole::Predication => "predication",
-            KeptWhole::ScheduledSignal => "scheduled-signal",
-            KeptWhole::Committed => "committed",
+            PassWhole::Unbuilt => "pass-cut-kept-unbuilt",
+            PassWhole::CommandBuffer => "pass-cut-kept-command-buffer",
+            PassWhole::Copies => "pass-cut-kept-copies",
+            PassWhole::Resolves => "pass-cut-kept-resolves",
+            PassWhole::Memoryless => "pass-cut-kept-memoryless",
+            PassWhole::Visibility => "pass-cut-kept-visibility",
+            PassWhole::AttachmentRead => "pass-cut-kept-attachment-read",
+            PassWhole::Planes => "pass-cut-kept-planes",
         }
     }
+}
+
+/// What a cut of an open render pass has the GPU move ([`CommandBuffer::pass_moved`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PassMoved {
+    /// The bytes of its attachments, every sample's, which the earlier part stores and the later
+    /// one loads.
+    pub attachments: u64,
+    /// The bytes its resolves read and write: each part resolves as it ends, so a cut runs each
+    /// once more.
+    pub resolves: u64,
 }
 
 /// The domain of the error a command buffer completes with where the platform's read of it, as
@@ -221,37 +204,6 @@ pub const REFUSED_DOMAIN: &str = "reims-vgpu.refused";
 
 /// `MTLCommandBufferErrorInternal`, the code of a refused command buffer's error.
 const ERROR_INTERNAL: i64 = 1;
-
-thread_local! {
-    /// How deep this thread is in platform commits that may run submission handlers inside the
-    /// call ([`committing`]).
-    static COMMITTING: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-}
-
-/// Runs `commit`, a platform's commit that may run the submission handlers of any command buffer
-/// of the process inside the call, on this thread (the Vulkan platform's runtime submits there the
-/// ready batches committed before it, its own among them), marked so a handler run inside it can
-/// tell ([`inside_commit`]). A platform whose submission handlers run only on its own threads
-/// (Metal's) marks none.
-pub fn committing<R>(commit: impl FnOnce() -> R) -> R {
-    /// Leaves the mark on drop, an unwinding commit's included.
-    struct Leave;
-    impl Drop for Leave {
-        fn drop(&mut self) {
-            COMMITTING.with(|c| c.set(c.get() - 1));
-        }
-    }
-    COMMITTING.with(|c| c.set(c.get() + 1));
-    let _leave = Leave;
-    commit()
-}
-
-/// Whether this thread is inside a platform commit that may run submission handlers
-/// ([`committing`]): a submission handler that runs where this is false runs on the platform's
-/// own thread.
-pub fn inside_commit() -> bool {
-    COMMITTING.with(|c| c.get() > 0)
-}
 
 impl CompletedInfo {
     /// What a completed handler learns of a command buffer whose read the platform refused
@@ -327,16 +279,13 @@ pub type CompletedHandler = Box<dyn FnOnce(CompletedInfo) + Send>;
 /// its completed handlers.
 pub type ScheduledHandler = Box<dyn FnOnce() + Send>;
 
-/// `id<MTLCommandQueue>`: the device's `reims-vgpu.blit-up`, `reims-vgpu.blit-down` and
-/// `reims-vgpu.exec`, and the service's queues.
-/// Core never nil-checks one.
+/// `id<MTLCommandQueue>`. Core never nil-checks one.
 pub trait CommandQueue<P: Platform>: Handle {
     /// sel: commandBuffer — core never checks for nil; later sends
-    /// go to nil (`nil_send!`).
-    /// Reached both under a handler and with none: `on` says which this call is.
-    fn command_buffer(&self, on: OnFault) -> RaiseResult<Option<P::CommandBuffer>>;
-    /// sel: setLabel: — (`reims-vgpu.blit-up`, `reims-vgpu.blit-down`,
-    /// `reims-vgpu.exec`). No path reaches it under a handler: a raise inside it dies at the send.
+    /// go to nil.
+    fn command_buffer(&self) -> Option<P::CommandBuffer>;
+    /// sel: setLabel: — for the queues of the host's video. No path reaches it under a handler: a
+    /// raise inside it dies at the send.
     fn set_label(&self, label: &str);
 }
 
@@ -345,52 +294,45 @@ pub trait CommandBuffer<P: Platform>: Handle {
     /// sel: addCompletedHandler:
     /// The handler runs on a Metal thread after completion or error; a thread with no handler
     /// (6.2).
-    /// Reached both under a handler and with none: `on` says which this call is.
-    fn add_completed_handler(&self, on: OnFault, block: CompletedHandler) -> RaiseResult<()>;
+    fn add_completed_handler(&self, block: CompletedHandler);
     /// sel: addScheduledHandler:
     /// The handler runs on a platform thread once the buffer is scheduled, before its
-    /// completed handlers. Reached both under a handler and with none: `on` says which this
-    /// call is.
-    fn add_scheduled_handler(&self, on: OnFault, block: ScheduledHandler) -> RaiseResult<()>;
+    /// completed handlers.
+    fn add_scheduled_handler(&self, block: ScheduledHandler);
     /// The platform's submission point, no Metal call: the handler runs once the platform has
     /// taken the buffer's work for the GPU, its place in its queue's order fixed, on the thread
     /// that took it, before the buffer is scheduled and before it can complete; a buffer that
     /// fails before then may run none. It must be short, and wait for no GPU work. Metal tells of
-    /// no point before scheduling, so its scheduled handler stands for it there. Reached both
-    /// under a handler and with none: `on` says which this call is.
-    fn add_submission_handler(&self, on: OnFault, block: ScheduledHandler) -> RaiseResult<()>;
+    /// no point before scheduling, so its scheduled handler stands for it there.
+    fn add_submission_handler(&self, block: ScheduledHandler);
     /// The platform's completion as seen, no Metal call: the handler runs once the buffer
     /// completed or failed, with what a completed handler is given, on the platform's thread
     /// that saw it, before the buffer's completed handlers, in its queue's commit order; a buffer
     /// with such handlers and no completed handler wakes no handler thread. It must be short and
     /// never block. Metal tells of a completion only on its completed handlers' thread, so a
-    /// completed handler stands for it there. Reached both under a handler and with none: `on`
-    /// says which this call is.
-    fn add_completion_seen_handler(&self, on: OnFault, block: CompletedHandler) -> RaiseResult<()>;
+    /// completed handler stands for it there.
+    fn add_completion_seen_handler(&self, block: CompletedHandler);
     /// sel: blitCommandEncoder — May return nil, which core never
-    /// checks (the blit decoder's init); later sends to it are no-ops (`nil_send!`).
-    ///
-    /// Reached both under a handler and with none: `on` says which this call is.
-    fn blit_encoder(&self, on: OnFault) -> RaiseResult<Option<P::BlitEncoder>>;
+    /// checks (the blit decoder's init); later sends to it are no-ops.
+    fn blit_encoder(&self) -> Option<P::BlitEncoder>;
     /// sel: commit
-    /// Reached both under a handler and with none: `on` says which this call is.
-    fn commit(&self, on: OnFault) -> RaiseResult<()>;
+    fn commit(&self) -> RaiseResult<()>;
+    /// The platform's own, no Metal call: [`Self::commit`] for a command buffer whose handlers
+    /// or signals the caller's work waits for, with nothing to stand in for it. Metal ends one it
+    /// has no memory for in error; so does this, where the platform refuses the commit: none of
+    /// the work runs, and once the queue's earlier command buffers have ended, its signals are
+    /// made and its completion-seen and completed handlers run with the error, on the platform's
+    /// threads. Its waits hold nothing back then, and its submission and scheduled handlers never
+    /// run. The raise it was refused with, `None` where it was committed. Reached both under a
+    /// handler and with none.
+    fn commit_or_end(&self) -> Option<Raise>;
     /// sel: computeCommandEncoder
-    /// Reached both under a handler and with none: `on` says which this call is.
-    fn compute_encoder(&self, on: OnFault) -> RaiseResult<Option<P::ComputeEncoder>>;
+    fn compute_encoder(&self) -> Option<P::ComputeEncoder>;
     /// sel: device
     fn device(&self) -> Option<P::Device>;
     /// sel: encodeSignalEvent:value:
     /// Signals `value` when the buffer completes.
-    fn encode_signal(&self, event: Option<EventRef<'_, P>>, value: u64) -> RaiseResult<()>;
-    /// sel: encodeSignalEventScheduled:value: SPI
-    /// Undeclared anywhere; runtime encoding `v32@0:8@16Q24`, so `value` is `u64`
-    /// (`metal/tests/spi_encodings.rs`). Signals `value` when the buffer is scheduled.
-    fn encode_signal_when_scheduled(
-        &self,
-        signal_event_scheduled: Option<&P::SharedEvent>,
-        value: u64,
-    ) -> RaiseResult<()>;
+    fn encode_signal(&self, event: Option<EventRef<'_, P>>, value: u64);
     /// sel: encodeWaitForEvent:value:
     fn encode_wait(&self, event: Option<EventRef<'_, P>>, value: u64) -> RaiseResult<()>;
     /// sel: error — `None` for nil.
@@ -398,30 +340,15 @@ pub trait CommandBuffer<P: Platform>: Handle {
     /// sel: renderCommandEncoderWithDescriptor:
     /// Core throws on nil. aborts: Metal's validation on some descriptors (a pass with no render
     /// target, measured).
-    /// Reached both under a handler and with none: `on` says which this call is.
-    fn render_encoder(
-        &self,
-        on: OnFault,
-        render_pass_descriptor: &P::RenderPassDescriptor,
-    ) -> RaiseResult<Option<P::RenderEncoder>>;
-    /// sel: setProtectionOptions: SPI — (the type-5 envelope),
-    /// Declared on `MTLCommandBufferSPI` (`uint64_t`).
-    /// Reached both under a handler and with none: `on` says which this call is.
-    fn set_protection_options(&self, on: OnFault, options: u64) -> RaiseResult<()>;
+    fn render_encoder(&self, pass: &RenderPassDesc<'_, P>) -> Option<P::RenderEncoder>;
     /// sel: status — Raw `MTLCommandBufferStatus`.
     fn status(&self) -> CommandBufferStatus;
     /// sel: waitUntilCompleted
     /// Blocks.
-    /// Reached both under a handler and with none: `on` says which this call is.
-    fn wait_until_completed(&self, on: OnFault) -> RaiseResult<()>;
-    /// sel: waitUntilScheduled — Blocks.
-    fn wait_until_scheduled(&self) -> RaiseResult<()>;
+    fn wait_until_completed(&self);
     /// sel: computeCommandEncoderWithDescriptor: — from a compute pass descriptor made from
     /// `desc`.
-    fn compute_encoder_for_pass(
-        &self,
-        desc: &ComputePassDesc,
-    ) -> RaiseResult<Option<P::ComputeEncoder>>;
+    fn compute_encoder_for_pass(&self, desc: &ComputePassDesc) -> Option<P::ComputeEncoder>;
     /// The platform's own, no Metal call: hands the GPU the work encoded so far, with no encoder
     /// open, as a part of the command buffer committed on its queue now, and answers the command
     /// buffer of the same queue that goes on from it, which the caller encodes the rest into and
@@ -430,47 +357,44 @@ pub trait CommandBuffer<P: Platform>: Handle {
     /// one command buffer's outcome: its handlers go on the last part, every part's failure is
     /// the command buffer's. `None` where the platform keeps the command buffer whole, which it
     /// then is, unchanged: the default, as Metal's commit starts the GPU's work at once; and where
-    /// a part would answer otherwise than the whole, as the platform's docs list. Reached both under a handler and with none: `on`
-    /// says which this call is.
-    fn split(&self, on: OnFault) -> RaiseResult<Option<P::CommandBuffer>> {
-        let _ = on;
+    /// it cannot make the next part.
+    fn split(&self) -> RaiseResult<Option<P::CommandBuffer>> {
+        Ok(None)
+    }
+    /// The platform's own, no Metal call: why [`Self::split_pass`] would keep the pass of
+    /// `encoder`, open in this command buffer, whole now; `None` where it would cut it. By
+    /// default, a platform that cuts none.
+    fn pass_kept_whole(&self, encoder: &P::RenderEncoder) -> Option<PassWhole> {
+        let _ = encoder;
+        Some(PassWhole::Unbuilt)
+    }
+    /// The platform's own, no Metal call: what a cut of the pass of `encoder` has the GPU move.
+    /// Nothing by default, for a platform that cuts none.
+    fn pass_moved(&self, encoder: &P::RenderEncoder) -> PassMoved {
+        let _ = encoder;
+        PassMoved::default()
+    }
+    /// The platform's own, no Metal call: [`Self::split`] inside the render pass of `encoder`,
+    /// this command buffer's one open encoder. The pass ends in this one, its attachments stored,
+    /// and goes on in the command buffer answered, which loads them; `encoder` is the later one's
+    /// from then on, with everything set on it as it was, and every command sent it does what it
+    /// would have done in the pass whole. `None` where the platform keeps the pass whole
+    /// ([`Self::pass_kept_whole`]), nothing then changed. Its make waits as `split`'s does.
+    fn split_pass(&self, encoder: &P::RenderEncoder) -> RaiseResult<Option<P::CommandBuffer>> {
+        let _ = encoder;
         Ok(None)
     }
     /// The platform's own, no Metal call: a command buffer of the same queue, made now and not
     /// committed, for the caller to encode a later range of this one's work into, on this thread
     /// or another while this one's is encoded, and to commit after this one is committed as a
-    /// part ([`Self::commit_part`]), as a part itself or as the last. `None` where this one may not be cut
-    /// now ([`Self::split`]'s refusals). Its make waits as `split`'s does; the caller leaves
-    /// room.
-    fn part(&self, on: OnFault) -> RaiseResult<Option<P::CommandBuffer>>;
+    /// part ([`Self::commit_part`]), as a part itself or as the last. `None` where [`Self::split`]
+    /// answers it. Its make waits as `split`'s does; the caller leaves room.
+    fn part(&self) -> Option<P::CommandBuffer>;
     /// The platform's own, no Metal call, at the end of the range encoded into this one before
-    /// the one [`Self::part`] made, no encoder open: commits this one as a part, as
-    /// [`Self::split`] does, where it may be cut ([`PartCut::Cut`]); else commits nothing, and
-    /// answers [`PartCut::Fails`] where it fails from one of its encoders on, every encoder
-    /// after it running nothing, as Metal's GPU fails a command buffer for what its encoders did
-    /// (the caller then folds the later one into it, [`Self::fold`], and commits it as the
-    /// whole), and [`PartCut::Whole`] with its reason otherwise ([`KeptWhole`]).
-    fn commit_part(&self, on: OnFault) -> RaiseResult<PartCut>;
-    /// The platform's own, no Metal call: this command buffer, which fails from one of its
-    /// encoders on ([`PartCut::Fails`]), takes in what `later`, a command buffer [`Self::part`]
-    /// made for a later range and encoded, noted of how Metal's GPU fails it, as though its
-    /// encoders had been this one's, after this one's own; `later` is let go of uncommitted. Its
-    /// encoders run nothing in either: they follow the one this fails from.
-    fn fold(&self, later: P::CommandBuffer);
-    /// The platform's own, no Metal call, before the commit: `true` marks the buffer's completion
-    /// as joining the next one's of its queue, `false` takes the mark off. A marked buffer's work
-    /// may go to the GPU in one submission with the buffers of its queue committed right behind
-    /// it, the first one not marked closing it: its GPU work, its order on the queue and its GPU
-    /// times are unchanged, but it is seen complete, its handlers run and the events it signals
-    /// reach their values only once the last buffer of that submission completed. So a caller
-    /// marks only a buffer whose completion nothing observes before a later one's: a part of a
-    /// command buffer but its last that signals and waits for no event (`reims-vgpu`'s
-    /// `decode/cmdbuf.rs`). Whether the platform took the mark: `false`, the default, where it
-    /// sends each buffer on its own, as Metal sees each complete at its own end.
-    fn set_completion_joins_next(&self, joins: bool) -> bool {
-        let _ = joins;
-        false
-    }
+    /// the one [`Self::part`] made: commits this one as a part, as [`Self::split`] does. An
+    /// encoder open, or a commit before this one, is a fault of the caller's and raises: the
+    /// later ranges are in other command buffers, so this one cannot go on as the whole.
+    fn commit_part(&self) -> RaiseResult<()>;
     /// The platform's own, no Metal call, before the commit: the command buffer ends with
     /// Metal's `MTLCommandBufferErrorOutOfMemory` (8) in `MTLCommandBufferErrorDomain`, its status
     /// an error, whatever its work does, unless it ends with an error of its own: a command of it
@@ -481,17 +405,11 @@ pub trait CommandBuffer<P: Platform>: Handle {
     /// The platform's own, no Metal call, before the commit: the command buffer ends with
     /// Metal's `MTLCommandBufferErrorInternal` (1) in `MTLCommandBufferErrorDomain`, its status
     /// an error, whatever its work does, unless it ends with an error of its own, or was failed
-    /// already ([`Self::fail_out_of_memory`]), the first kept: a command the caller added to it
-    /// for itself, which its work relies on, was refused by the platform (`reims-vgpu`'s surface
+    /// already ([`Self::fail_out_of_memory`]), the first kept: the platform dropped a blit or
+    /// compute command of the guest's ([`Encoded::DROPPED`](super::Encoded::DROPPED)), or refused
+    /// one the caller added to it for itself, which its work relies on (`reims-vgpu`'s surface
     /// caches, "Refused copies"). Nothing by default.
     fn fail_internal(&self) {}
-    /// The platform's own, no Metal call: before any encoder, the caller's word that no
-    /// compute encoder of the buffer, nor of the parts cut from it ([`Self::split`],
-    /// [`Self::part`]), is sent a command predication record (`encodeStartIf:...`,
-    /// `encodeStartElse`, `encodeStartWhile:...`, `encodeStartDoWhile`, or an End of one), so the
-    /// platform keeps nothing for one. A record sent after it dies. Nothing by default: the
-    /// platform then keeps what a record would need, as before.
-    fn holds_no_predication(&self) {}
     /// The platform's own, no Metal call: before any encoder, the caller's word that the buffer
     /// is of the process whose escaped copies are `escapes`: each commit of it, and of each part
     /// cut from it ([`Self::split`], [`Self::part`]), brings up to date each copy `escapes`

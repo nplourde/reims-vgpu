@@ -6,15 +6,13 @@
 #import "RgfxBuffer.h"
 #import "RgfxCommandObjects.h"
 #import "RgfxIOSurface.h"
+#import "RgfxInterop.h"
 #import "RgfxMetalDevice.h"
 
-#if defined(__x86_64__)
 #include <sys/sysctl.h>
 
-#include <cstdlib>
-#endif
-
 #include <algorithm>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -22,6 +20,7 @@
 
 #include "RgfxSerializer.hpp"
 #include "RgfxVideoChannel.hpp"
+#include "RgfxVideoStatus.hpp"
 
 namespace {
 
@@ -85,10 +84,7 @@ struct EncodeOutputs {
 @end
 
 @implementation RgfxVideoEncodeWork
-- (MTLCommandBufferStatus)status
-{
-	return _commandBuffer.status;
-}
+RGFX_ANSWERS(MTLCommandBufferStatus, status, _commandBuffer.status)
 
 - (void)waitUntilCompleted
 {
@@ -137,11 +133,11 @@ struct rgfx::video::Session {
 	Bitstream bitstreams[kBitstreams];
 	size_t nextBitstream = 0;
 	// An encode session's: the textures over each source surface's two planes, by IOSurfaceID,
-	// the settings it last sent the host (none before its first encode), and its free output
-	// buffers.
+	// the settings it last sent the host, with the command buffer that carried them until it has
+	// completed or its failure has them sent again, and its free output buffers.
 	std::unordered_map<uint64_t, Output> sources;
-	bool settingsSent = false;
-	RgfxVideoEncodeSettings sentSettings = {};
+	SentSettings sentSettings;
+	id<MTLCommandBuffer> settingsWork;
 	std::shared_ptr<EncodeOutputs> encodeOutputs = std::make_shared<EncodeOutputs>();
 };
 
@@ -158,7 +154,6 @@ const RgfxVideoCodecCaps *rgfx::video::hostCodec(uint32_t codec, uint32_t direct
 	return nullptr;
 }
 
-#if defined(__x86_64__)
 int rgfx::video::darwinRelease()
 {
 	static const int release = [] {
@@ -168,7 +163,6 @@ int rgfx::video::darwinRelease()
 	}();
 	return release;
 }
-#endif
 
 RgfxVideoDecodeCaps rgfx::video::decodeCaps(uint32_t codec)
 {
@@ -484,23 +478,18 @@ void *rgfx::video::decode(Session *session, const Decode &decode)
 
 namespace {
 
-// The textures over `source`'s two planes an encode of `session`'s reads at `settings`' format,
-// made once per surface: a '420v' or '420f' surface's bytes for NV12, an 'x420' or 'xf20'
-// surface's 16-bit samples, the 10 bits high in each as P010 has them, for P010. False where the
-// surface is of another format or a texture is not made. Over the surface's pages where its block
-// is made here: the host reads a source's bytes on the CPU, so a device cache would only be one
-// more copy. The caller holds the session's lock. `luma` and `chroma` are the caller's strong
-// variables: an out-parameter left __autoreleasing parks both textures in the encoding thread's
-// autorelease pool each frame (tests/bundle_autorelease_check.py, --sources).
+// The textures over `source`'s two planes an encode of `session`'s reads at `settings`' format
+// (rgfxVideoSourceTextures), made once per surface by the session's device. False where the
+// surface is of another format or a texture is not made. The caller holds the session's lock.
+// `luma` and `chroma` are the caller's strong variables: an out-parameter left __autoreleasing
+// parks both textures in the encoding thread's autorelease pool each frame
+// (tests/bundle_autorelease_check.py, --sources).
 bool sourceTextures(rgfx::video::Session *session, IOSurfaceRef source,
                     const RgfxVideoEncodeSettings &settings, id<MTLTexture> __strong *luma,
                     id<MTLTexture> __strong *chroma)
 {
-	const OSType format = IOSurfaceGetPixelFormat(source);
 	const bool deep = settings.format == RGFX_VIDEO_FORMAT_P010;
-	const bool taken = deep ? format == 'x420' || format == 'xf20'
-	                        : format == '420v' || format == '420f';
-	if (!taken || IOSurfaceGetPlaneCount(source) != 2)
+	if (!rgfxVideoSourceTaken(source, deep))
 		return false;
 	const uint64_t key = IOSurfaceGetID(source);
 	auto it = session->sources.find(key);
@@ -513,26 +502,14 @@ bool sourceTextures(rgfx::video::Session *session, IOSurfaceRef source,
 			session->sources.erase(oldest);
 		}
 		rgfx::video::Session::Output textures;
-		{
-			RgfxAskUncachedScope ask;
-			for (size_t plane = 0; plane < 2; plane++) {
-				const MTLPixelFormat format =
-				    deep ? (plane == 0 ? MTLPixelFormatR16Unorm : MTLPixelFormatRG16Unorm)
-				         : (plane == 0 ? MTLPixelFormatR8Unorm : MTLPixelFormatRG8Unorm);
-				MTLTextureDescriptor *desc = [MTLTextureDescriptor
-				    texture2DDescriptorWithPixelFormat:format
-				                                 width:IOSurfaceGetWidthOfPlane(source, plane)
-				                                height:IOSurfaceGetHeightOfPlane(source, plane)
-				                             mipmapped:NO];
-				desc.usage = MTLTextureUsageShaderRead;
-				id<MTLTexture> t = [session->device newTextureWithDescriptor:desc
-				                                                   iosurface:source
-				                                                       plane:plane];
-				if (t == nil)
-					return false;
-				(plane == 0 ? textures.luma : textures.chroma) = t;
-			}
-		}
+		RgfxMetalDevice *device = session->device;
+		if (!rgfxVideoSourceTextures(
+		        source, deep,
+		        ^id<MTLTexture>(MTLTextureDescriptor *desc, NSUInteger plane) {
+			        return [device newTextureWithDescriptor:desc iosurface:source plane:plane];
+		        },
+		        &textures.luma, &textures.chroma))
+			return false;
 		it = session->sources.emplace(key, textures).first;
 	}
 	it->second.lastUse = ++session->uses;
@@ -576,8 +553,12 @@ void *rgfx::video::encode(Session *session, const Encode &encode)
 		std::lock_guard<std::mutex> hold(session->lock);
 		if (!sourceTextures(session, encode.source, encode.settings, &luma, &chroma))
 			return nullptr;
-		send = !session->settingsSent ||
-		       memcmp(&session->sentSettings, &encode.settings, sizeof encode.settings) != 0;
+		const int carrier = session->settingsWork == nil
+		                        ? 1
+		                        : tokenStatus((__bridge void *)session->settingsWork);
+		if (carrier != 0)
+			session->settingsWork = nil;
+		send = session->sentSettings.carries(encode.settings, carrier);
 	}
 	// The access unit from the buffer's first byte, its result after it, at a multiple of 8.
 	const uint64_t resultOffset = (encode.capacity + 7) & ~7ull;
@@ -611,8 +592,10 @@ void *rgfx::video::encode(Session *session, const Encode &encode)
 	{
 		std::lock_guard<std::mutex> hold(session->lock);
 		session->last = cb;
-		session->settingsSent = true;
-		session->sentSettings = encode.settings;
+		if (send) {
+			session->sentSettings.sent(encode.settings);
+			session->settingsWork = cb;
+		}
 	}
 	return (void *)CFBridgingRetain(work);
 }

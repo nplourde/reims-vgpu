@@ -56,8 +56,8 @@ fn r_is_initialised_before_any_stack_command() {
 }
 
 /// The stacks' reads of R's identity and capabilities are answered from what the init read,
-/// equal to R's own answers but for each stack's share of R's LE buffers, and none reaches R;
-/// R's address is never told to the guest.
+/// equal to R's own answers but for each stack's share of R's buffers and sets, and none
+/// reaches R. Both stacks are told R's address, which the links of both go under.
 #[test]
 fn stacks_reads_are_answered_from_r_without_reaching_it() {
     let mut rig = ready(Caps::default());
@@ -70,12 +70,17 @@ fn stacks_reads_are_answered_from_r_without_reaching_it() {
     };
     assert_eq!(rig.host(0x1001, &[]), with(&caps.version));
     assert_eq!(rig.host(0x1003, &[]), with(&caps.features));
-    assert_eq!(rig.send(Stack::Guest, 0x1003, &[]), with(&caps.features));
+    // The guest's lack the synchronous links', as R has one SCO packet and that is the host's.
+    assert_eq!(
+        rig.send(Stack::Guest, 0x1003, &[]),
+        with(&[0xff, 0x06, 0x86, 0x7e, 0xd8, 0x1f, 0x5b, 0x81])
+    );
     assert_eq!(
         rig.host(0x1004, &[1]),
         vec![0, 1, 2, 0x0f, 0, 0, 0, 0, 0, 0, 0]
     );
     assert_eq!(rig.host(0x1009, &[]), with(&caps.public));
+    assert_eq!(rig.send(Stack::Guest, 0x1009, &[]), with(&caps.public));
     // Of R's eight BR/EDR buffers, the guest is told two and the host six; of R's one SCO
     // buffer, the host is told it.
     assert_eq!(rig.host(0x1005, &[]), vec![0, 0xfd, 0x03, 64, 6, 0, 1, 0]);
@@ -91,19 +96,16 @@ fn stacks_reads_are_answered_from_r_without_reaching_it() {
     assert_eq!(rig.send(Stack::Guest, 0x203b, &[]), vec![0, 3]);
     assert_eq!(rig.send(Stack::Guest, 0x203a, &[]), vec![0, 0x72, 0x06]);
     assert_eq!(rig.r.commands.len(), before, "no read reached R");
-    assert_eq!(
-        rig.send(Stack::Guest, 0x1009, &[]),
-        vec![hci::COMMAND_DISALLOWED]
-    );
 }
 
 /// Neither stack is told of the stored link keys' commands, which the arbiter never sends R;
 /// the guest is told only of the commands it may send, where R has them: its event mask,
-/// random address, creates and advertising sets, legacy advertising, scanning, its entries in
-/// the accept and resolving lists with address resolution, its links' commands, BR/EDR's
-/// settings it keeps in a view of its own, its classic links' creates, accepts, pairing
-/// replies and commands, and its inquiries and remote name requests, where their bits are
-/// known; no periodic advertising, periodic advertiser list or host-owned command.
+/// random address, creates, legacy advertising, scanning, its entries in the accept and
+/// resolving lists with address resolution, the reads and sums that change nothing in R, its
+/// links' commands, BR/EDR's settings it keeps in a view of its own, its classic links' creates,
+/// accepts, pairing replies and commands, and its inquiries and remote name requests, where
+/// their bits are known; no periodic advertising, periodic advertiser list or host-owned
+/// command, and none of the LE features it is not told of.
 #[test]
 fn each_stack_is_told_only_what_it_may_send() {
     let mut rig = ready(Caps::default());
@@ -115,11 +117,10 @@ fn each_stack_is_told_only_what_it_may_send() {
     let guest = told(&mut rig, Stack::Guest);
     let mut want = [0u8; 64];
     for op in [
-        0x2001, 0x2005, 0x200d, 0x200e, 0x2043, 0x2002, 0x2003, 0x200f, 0x202a, 0x0406, 0x041d,
-        0x1408, 0x2013, 0x2015, 0x2016, 0x2019, 0x201a, 0x201b, 0x2030, 0x2032, 0x2006, 0x2008,
-        0x2009, 0x200a, 0x2035, 0x2036, 0x2037, 0x2038, 0x2039, 0x203a, 0x203b, 0x203c, 0x203d,
-        0x200b, 0x200c, 0x2041, 0x2042, 0x2010, 0x2011, 0x2012, 0x2027, 0x2028, 0x2029, 0x202b,
-        0x202c, 0x202d, 0x204e,
+        0x2001, 0x2005, 0x200d, 0x200e, 0x2002, 0x2003, 0x200f, 0x202a, 0x0406, 0x041d, 0x1408,
+        0x2013, 0x2015, 0x2016, 0x2019, 0x201a, 0x201b, 0x2006, 0x2008, 0x2009, 0x200a, 0x200b,
+        0x200c, 0x2010, 0x2011, 0x2012, 0x2027, 0x2028, 0x2029, 0x202b, 0x202c, 0x202d, 0x204e,
+        0x2017, 0x2018, 0x201c, 0x204b, 0x0c2d, 0x1405,
     ] {
         bits::set(&mut want, op);
     }
@@ -151,7 +152,7 @@ fn each_stack_is_told_only_what_it_may_send() {
     for op in [0x2007, 0x203e, 0x2047, 0x202e, 0x0c12] {
         assert!(!bits::has(&guest, op), "{op:#06x}");
     }
-    // On R with one set, the host's, the guest is told of no advertising.
+    // On R with one set, the host's, the guest is told of no advertising, but still connects.
     let mut one = ready(Caps {
         sets: 1,
         ..Caps::default()
@@ -160,7 +161,7 @@ fn each_stack_is_told_only_what_it_may_send() {
     for op in [0x2006, 0x2036, 0x2039] {
         assert!(!bits::has(&guest, op), "{op:#06x}");
     }
-    assert!(bits::has(&guest, 0x2043));
+    assert!(bits::has(&guest, 0x200d));
 }
 
 /// What R claims and then fails at the init is taken out of both stacks' claims, each probed

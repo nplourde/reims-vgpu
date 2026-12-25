@@ -3,6 +3,8 @@
 //! typed refusal there. A graphics device's start makes the process's rt device and answers the
 //! guest's device info from it; the guest's work is refused at each unbuilt piece it reaches.
 
+use std::sync::OnceLock;
+
 use reims_vgpu_vulkan::core::num::ToU64 as _;
 use reims_vgpu_vulkan::core::platform::{Handle as _, Platform};
 use reims_vgpu_vulkan::os::GuestRamFile;
@@ -34,10 +36,6 @@ fn host_memory_blocks(
 }
 
 impl ApiPlatform for RtPlatform {
-    /// rt keeps no texture over a device cache's buffer: each is a view of its shape's image
-    /// (`graphics::decode::surface_shapes`), and every surface is cached.
-    const SURFACE_SHAPES: bool = true;
-
     /// rt places a shape's image in a Private block of its own, whose bytes the shape's first
     /// fill writes before anything reads them, rather than clearing an image of its own
     /// ([`ApiPlatform::placed_shape_image`]).
@@ -48,18 +46,13 @@ impl ApiPlatform for RtPlatform {
     /// one (`rt-gpu-address-unpinned`), which the decoder counts again by kind.
     const PINS_IN_BLOCKS: bool = true;
 
-    /// Each of rt's imports of the host's memory is a Vulkan allocation of its own while it lives
-    /// (`reims_vgpu_vulkan::rt_platform::buffer`, "Imports"), which a driver may charge each
-    /// submission for: a surface's cache copies its pages through the host's CPU instead.
-    const STAGED_SURFACE_COPIES: bool = true;
-
-    /// rt keeps no view of an IOSurface's pages: a surface is a device image whose bytes the
-    /// device cache's copies move at the guest's events (lock, unlock and the GPU's work that
-    /// uses it), and the views and imports of guest RAM serve an app's own no-copy memory alone.
-    const SURFACE_VIEWS: bool = false;
-
     fn process() -> Arc<RtPlatform> {
         crate::singleton::platform()
+    }
+
+    fn display_thread(&self) -> SerialQueue {
+        static DISPLAY: OnceLock<SerialQueue> = OnceLock::new();
+        (DISPLAY.get_or_init(|| SerialQueue::new(self.threads(), DISPLAY_THREAD_LABEL))).clone()
     }
 
     /// The process's platform is the one [`crate::singleton::platform`] made: a platform of a
@@ -106,6 +99,18 @@ impl ApiPlatform for RtPlatform {
         Some(Arc::new(import_view))
     }
 
+    /// On Windows, whose kernel probes the pages a driver imports by their pointer: the first byte
+    /// of each is read and written back, at every import of them (**measured** on an Intel GPU;
+    /// `graphics::decode::surface_cache::shapes`, "The hold"), whichever driver asks, as far as
+    /// measured. So a second import of pages undoes the GPU's writes through the first too. Not on
+    /// Linux: with the GPU filling pages through one import while a second of them was made, none
+    /// of 18,419 rounds lost a byte on RADV (Radeon 780M) nor of 7,127 on NVIDIA's driver
+    /// (RTX 2080), nor did a CPU's write during the import on either (**measured**). Not run on
+    /// ANV, nor on macOS.
+    fn imports_write_pages(&self) -> bool {
+        cfg!(windows)
+    }
+
     /// The process's default device, or the device whose registry ID is `id`
     /// (`Platform::open_device`).
     fn metal_device(&self, registry_id: Option<u64>) -> Option<<Self as Platform>::Device> {
@@ -117,10 +122,15 @@ impl ApiPlatform for RtPlatform {
 
     /// The limit rt's device is opened with from now on (`RtPlatform::set_host_memory_limit`):
     /// rt refuses a Shared allocation of its pool, or a Private one spilling out of the GPU's
-    /// Private memory type, that would take the host memory it holds past it (rt's
+    /// Private memory type (any, where the GPU shares the host's memory), that would take the host memory it holds past it (rt's
     /// `DeviceOptions::host_memory_limit` and `Limit::HostMemory`).
     fn limit_host_memory(&self, bytes: Option<u64>) {
         self.set_host_memory_limit(bytes);
+    }
+
+    /// `RtDevice::memory_room`.
+    fn memory_room(device: &Self::Device) -> Option<u64> {
+        device.memory_room()
     }
 
     /// The platform's let-go of the process's rt device (`RtPlatform::let_go_of_device`): where
@@ -156,6 +166,7 @@ impl ApiPlatform for RtPlatform {
 
     /// The whole texture, through rt's `getBytes:` (`RtTexture::read_pixels`); `dst` is left as
     /// it was where rt refuses it, counted.
+    #[cfg(test)]
     fn read_pixels(
         &self,
         texture: &<Self as Platform>::Texture,
@@ -206,7 +217,8 @@ impl ApiPlatform for RtPlatform {
     /// rt's texture over the import's buffer in place alone, an image for views
     /// (`RtObj::<RtBuffer>::new_texture_in_place_for_views`): refused with rt's why where rt would
     /// make it any other way, and the kind of memory the refusal holds for where rt's cause comes
-    /// from the descriptor and that kind alone (`RtObj::<RtBuffer>::kind_only_memory`).
+    /// from the descriptor and that kind alone, or from the pitch beside them
+    /// (`RtObj::<RtBuffer>::kept_memory`, `rt_platform::holds_at_its_pitch`).
     fn shape_image_in_place(
         &self,
         device: &<Self as Platform>::Device,
@@ -216,12 +228,26 @@ impl ApiPlatform for RtPlatform {
         fence: &mut dyn RestoreFence,
     ) -> Result<<Self as Platform>::Texture, InPlaceRefused> {
         let _ = device;
-        (over.new_texture_in_place_for_views(desc, offset, bytes_per_row, fence)).map_err(|why| {
-            InPlaceRefused {
-                why,
-                memory: over.kind_only_memory(why),
-            }
-        })
+        (over.new_texture_in_place_for_views(desc, offset, bytes_per_row, fence))
+            .map_err(|why| in_place_refused(why, over.kept_memory(why), bytes_per_row))
+    }
+
+    /// rt's answer for a buffer over the import it has not made
+    /// (`RtObj::<RtDevice>::texture_over_pages_refused`), the make's own; and while the process
+    /// records, whose stream holds no make in place, `recording`, as the make itself is refused
+    /// (`RtObj::<RtBuffer>::new_texture_in_place_for_views`).
+    fn shape_image_refused(
+        &self,
+        device: &<Self as Platform>::Device,
+        length: u64,
+        desc: &TextureDesc,
+        (offset, bytes_per_row): (u64, u64),
+    ) -> Option<InPlaceRefused> {
+        if reims_vgpu_vulkan::recorder::on() {
+            return Some(InPlaceRefused::of("recording"));
+        }
+        let refused = device.texture_over_pages_refused(length, desc, offset, bytes_per_row);
+        refused.map(|(why, memory)| in_place_refused(why, memory, bytes_per_row))
     }
 
     /// The first of the host's video arms that takes the device (`graphics::video_choice`): on
@@ -284,6 +310,21 @@ fn import_view(
         }
     });
     Some((at, forget, switch))
+}
+
+/// rt's refusal of a shape's image in place for `why`, its rows `bytes_per_row` apart: kept for
+/// the kind of memory `memory` where given, and at that pitch alone where the why is its
+/// (`rt_platform::holds_at_its_pitch`).
+fn in_place_refused(
+    why: &'static str,
+    memory: Option<&'static str>,
+    bytes_per_row: u64,
+) -> InPlaceRefused {
+    InPlaceRefused {
+        why,
+        memory,
+        bytes_per_row: rt_platform::holds_at_its_pitch(why).then_some(bytes_per_row),
+    }
 }
 
 /// The files behind `map`'s ranges, registered while what this returns lives

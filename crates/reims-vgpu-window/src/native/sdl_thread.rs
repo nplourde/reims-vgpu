@@ -25,6 +25,8 @@ use reims_vgpu_vulkan::core::platform::os::{Clock as _, MonoTime};
 use reims_vgpu_vulkan::os::OsClock;
 
 pub(crate) use render::Surface;
+#[cfg(test)]
+pub(crate) use render::a_target;
 
 use crate::handle::Window;
 use crate::screens::HostScreen;
@@ -55,11 +57,28 @@ pub(crate) fn cursor_changed(id: u64) {
     ui::post(move || shell::cursor_changed(id));
 }
 
+/// Posts to the UI thread a look at whether the host's screen is kept on for a video the guest
+/// plays (`crate::awake`).
+pub(crate) fn follow_video() {
+    ui::post(shell::follow_video);
+}
+
 /// Posts to the UI thread that window `id` puts the host's pointer over the guest's pixel `at` of
 /// `mode`, where a drag gone past another window's image's edge ended
 /// ([`crate::Window::pointer_dropped_from_beyond`]).
 pub(crate) fn pointer_dropped(id: u64, at: (u16, u16), mode: (u16, u16)) {
     ui::post(move || shell::pointer_dropped(id, at, mode));
+}
+
+/// Posts to the UI thread that the GPU's device of window `id`, which showed frames, is lost, from
+/// its render thread.
+fn gpu_lost(id: u64) {
+    ui::post(move || shell::gpu_lost(id));
+}
+
+/// Posts to the UI thread that why the VM stands changed, for window `id`.
+pub(crate) fn standing_changed(id: u64) {
+    ui::post(move || shell::standing_changed(id));
 }
 
 /// Posts the close of window `id` to the UI thread, ending first a question of its that a dialog

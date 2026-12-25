@@ -34,7 +34,8 @@
  * then on. Where the kext maps part of a block write-combined (setWriteCombinedSource,
  * kRgfxKextFeatureWriteCombined), the bytes the process only writes take that part: a submission
  * ring's data (allocateRingPair, its header alone in the page before it), command buffers' bodies
- * and a library's staging chunks (allocate's `writeCombinedFrom`). Write-combined stores are weakly
+ * and a library's staging chunks (allocate's `writeCombinedFrom`). A body built there a piece at a
+ * time, which may be read back, is write-back (RgfxEncoder.hpp). Write-combined stores are weakly
  * ordered: the ring writer fences them (sfence) before it publishes a message that names them, and
  * a lock or a fence orders them for another thread, as for any store. The process never reads them
  * back, nor takes an atomic there: loads there are uncached, and a locked operation on
@@ -197,11 +198,10 @@ public:
 	/// device's GPU using those pages in place. Where `cacheable`, the block may be made cached,
 	/// its GPU copy kept in a device cache on the host; `*cached` says whether the block is,
 	/// whoever made it. `layout`, where not null, is the surface's planes as its memory holds
-	/// them, by which a host whose GPU shares the CPU's memory decides whether the block needs a
-	/// device cache (RGFX_FEATURE_SURFACE_CACHE_REFUSED). Its blocks go back through the surface
-	/// source's release (releaseSurface). `alignment` is what the host's textures over the pages
-	/// ask of each plane's offset and rows (0: none known). Called with `context`, from any
-	/// thread.
+	/// them, by which the host places the block's device cache. Its blocks go back through the
+	/// surface source's release (releaseSurface). `alignment` is what the host's textures over
+	/// the pages ask of each plane's offset and rows (0: none known). Called with `context`, from
+	/// any thread.
 	typedef PagesAnswer (*SurfacePagesFn)(void *context, const void *base, uint64_t length,
 	                                      uint64_t size, uint32_t surfaceId, bool cacheable,
 	                                      const RgfxSurfacePagesLayout *layout, uint64_t *offset,
@@ -355,7 +355,7 @@ public:
 	/// block of the app's own memory is asked named kPagesUnchanging (and kPagesCopyOnWrite, or
 	/// kPagesSoleHolder), which the host reads once; else, and where the kext refuses that, it is
 	/// asked read-only with why not (kPagesWhyShift; RGFX_PAGES_WHY_REFUSED for the kext's
-	/// refusal). Each classification is counted (rgfxFilePagesNote), and only it is timed.
+	/// refusal).
 	Block acquirePages(const void *address, uint64_t length, bool writable,
 	                   uint32_t join = kPagesOwn);
 

@@ -8,22 +8,11 @@
 #include "RgfxContextSlots.hpp"
 #include "RgfxIdChunks.hpp"
 #include "RgfxSurfaceBlocks.hpp"
+#include "check.hpp"
 
 #include <cstdio>
-#include <cstdlib>
 
 namespace {
-int checks = 0;
-
-void check(bool ok, const char *what)
-{
-	checks++;
-	if (!ok) {
-		std::fprintf(stderr, "close_table_test: FAILED: %s\n", what);
-		std::exit(1);
-	}
-}
-
 struct Closes {
 	RgfxCloseEntry entries[4] = {};
 	RgfxCloseTable t = {entries, 4};
@@ -76,7 +65,7 @@ void open(State &s, const void *owner, uint32_t *first, uint64_t blocks[3])
 	check(rgfxBlockFree(s.blocksTable, owner, blocks[1]) == kRgfxBlockOk, "a block freed");
 	check(rgfxBlockFree(s.blocksTable, owner, blocks[2]) == kRgfxBlockOk, "another freed");
 	RgfxBlock rel;
-	check(rgfxBlockNextRelease(s.blocksTable, &rel) && rel.offset == blocks[1], "posted");
+	check(rgfxBlockNextRelease(s.blocksTable, &rel, nullptr) && rel.offset == blocks[1], "posted");
 	rgfxBlockReleased(s.blocksTable, blocks[1], rel.serial, false);
 	check(s.blocksTable.blocks[rgfxBlockIndex(s.blocksTable, blocks[1])].refused,
 	      "and refused, to post again after a close");
@@ -148,7 +137,7 @@ int main()
 		      "the dead client's address names none of its blocks");
 		RgfxBlock rel;
 		check(rgfxBlockRetryRefused(s.blocksTable) == 0, "a later close posts none again");
-		check(!rgfxBlockNextRelease(s.blocksTable, &rel), "and none is released while it is late");
+		check(!rgfxBlockNextRelease(s.blocksTable, &rel, nullptr), "and none is released while it is late");
 		check(s.blocksTable.blocks[rgfxBlockIndex(s.blocksTable, blocks[0])].wired == &wiredPages,
 		      "the pages block keeps its wire");
 		// The shared block: the other holder's let-go leaves it held, so it is not released.
@@ -240,6 +229,31 @@ int main()
 		check(rgfxCloseReserve(c.t, 9, 9, 1) < 0, "the table is full");
 		rgfxCloseUnposted(c.t, 2);
 		check(rgfxCloseReserve(c.t, 9, 9, 1) == 2, "a close not posted frees its entry");
+	}
+	{
+		// A logout's closes, 100 at once and all late, each have an entry of the kext's table, and
+		// each goes at its answer.
+		RgfxCloseEntry entries[kRgfxMaxCloses] = {};
+		RgfxCloseTable t = {entries, kRgfxMaxCloses};
+		const uint32_t n = 100;
+		for (uint32_t i = 0; i < n; i++) {
+			const int32_t at = rgfxCloseReserve(t, i + 1, i, 1);
+			check(at >= 0, "a logout's close has an entry");
+			entries[at].seqno = i + 1;
+			uint32_t status = 0;
+			check(!rgfxCloseInTime(t, static_cast<uint32_t>(at), &status) &&
+			          !rgfxClosePark(t, static_cast<uint32_t>(at)),
+			      "late and parked");
+		}
+		check(rgfxCloseLateCount(t) == n, "every one is late");
+		for (uint32_t i = 0; i < n; i++) {
+			uint32_t at = 0;
+			check(rgfxCloseAnswer(t, i + 1, 0) && rgfxCloseTakeLate(t, &at) &&
+			          entries[at].context == i + 1,
+			      "its late answer lets the worker take it");
+			rgfxCloseRetired(t, at);
+		}
+		check(rgfxCloseLateCount(t) == 0, "none is left");
 	}
 	std::printf("close_table_test: OK (%d checks)\n", checks);
 	return 0;

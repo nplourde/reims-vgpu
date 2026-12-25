@@ -7,10 +7,7 @@
 //! relative timeout), and answers as libc++'s does on macOS: after the wait, `now < deadline ?
 //! no_timeout : timeout`, read on the deadline's own clock, where a host sleep counts.
 
-use std::time::Duration;
-
-use crate::core::platform::os::{Clock, Deadline, MonoTime, TimedOut, WallTime};
-use crate::core::sync::{Condvar, MutexGuard};
+use crate::core::platform::os::{Clock, MonoTime, WallTime};
 
 /// `clock_gettime(clock)` in nanoseconds.
 fn nanos(clock: libc::clockid_t) -> u64 {
@@ -18,11 +15,16 @@ fn nanos(clock: libc::clockid_t) -> u64 {
         tv_sec: 0,
         tv_nsec: 0,
     };
-    // SAFETY: a valid clock id and a live out-parameter; these two clocks cannot fail.
+    // SAFETY: a valid clock id and a live out-parameter; these three clocks cannot fail.
     let _ = unsafe { libc::clock_gettime(clock, &mut ts) };
     let secs = u64::try_from(ts.tv_sec).unwrap_or(0);
     let nanos = u64::try_from(ts.tv_nsec).unwrap_or(0);
     secs.saturating_mul(1_000_000_000).saturating_add(nanos)
+}
+
+/// The CPU time of the calling thread, in nanoseconds (`CLOCK_THREAD_CPUTIME_ID`).
+pub(crate) fn thread_cpu_ns() -> Option<u64> {
+    Some(nanos(libc::CLOCK_THREAD_CPUTIME_ID))
 }
 
 /// The host's clocks and timed waits.
@@ -33,14 +35,6 @@ impl LinuxClock {
     /// The process's Clock.
     pub fn new() -> LinuxClock {
         LinuxClock
-    }
-
-    /// How long until `deadline`, on its own clock; zero once reached.
-    fn remaining(&self, deadline: Deadline) -> Duration {
-        match deadline {
-            Deadline::Mono(t) => t.saturating_duration_since(self.now_mono()),
-            Deadline::Wall(t) => t.saturating_duration_since(self.now_wall()),
-        }
     }
 }
 
@@ -54,46 +48,15 @@ impl Clock for LinuxClock {
     fn now_wall(&self) -> WallTime {
         WallTime::from_nanos(nanos(libc::CLOCK_REALTIME))
     }
-
-    /// One wait, as libc++'s is on macOS: a notify or a spurious wakeup ends it; the answer is
-    /// whether the deadline has passed afterwards. A deadline already reached answers timeout
-    /// without releasing the lock.
-    fn wait_until<T>(
-        &self,
-        cv: &Condvar,
-        g: &mut MutexGuard<'_, T>,
-        deadline: Deadline,
-    ) -> TimedOut {
-        let d = self.remaining(deadline);
-        if d.is_zero() {
-            return TimedOut(true);
-        }
-        let _ = cv.wait_for(g, d);
-        TimedOut(deadline.reached(self))
-    }
-
-    /// One untimed wait; the caller loops.
-    fn wait<T>(&self, cv: &Condvar, g: &mut MutexGuard<'_, T>) {
-        cv.wait(g);
-    }
-
-    /// Sleeps until `deadline` is reached on its own clock.
-    fn sleep_until(&self, deadline: Deadline) {
-        loop {
-            let d = self.remaining(deadline);
-            if d.is_zero() {
-                return;
-            }
-            std::thread::sleep(d);
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::time::Duration;
 
-    use crate::core::sync::Mutex;
+    use crate::core::platform::os::{Deadline, TimedOut};
+    use crate::core::sync::{Condvar, Mutex};
 
     use super::*;
 

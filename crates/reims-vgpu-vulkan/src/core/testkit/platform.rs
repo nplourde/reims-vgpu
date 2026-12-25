@@ -7,51 +7,35 @@
 //! let p = Arc::new(FakePlatform::new());
 //! p.script().push("newBufferWithLength:options:", Step::Nil);  // Metal returns nil once
 //! // … run the code under test with `p` …
-//! assert!(p.call_log().contains_in_order(&["newCommandQueue", "setLabel:"]));
+//! assert_eq!(p.call_log().count("newCommandQueue"), 1);
 //! p.world().complete_all(CompleteOn::Thread);                   // the GPU finishes
 //! ```
 
-use crate::core::testkit::script::Policy;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use super::calllog::{Arg, CallLog};
 use super::clock::VirtualClock;
 use super::faults::Faults;
-use super::impls::descriptor::TextureDescriptorModel;
 use super::impls::device::DeviceModel;
-use super::objects::{FakeVariant, Fk, Model, TexDesc, World, kind};
+use super::objects::{FakeVariant, Fk, Model, World, kind};
 use super::script::Script;
 use super::threads::FakeThreads;
 use super::vm::FakeVm;
 use crate::core::platform::os::Threads;
 use crate::core::platform::os::vm::HostVm;
 use crate::core::platform::types::MtlSize;
-use crate::core::platform::values::{RateMapDesc, TextureDesc};
+use crate::core::platform::values::{RateMapDesc, RenderPassDesc, TextureDesc};
 use crate::core::platform::{Handle, ObjId, Platform};
-use crate::core::raise::{OnFault, RaiseResult};
+use crate::core::work::SerialQueue;
 
 /// The fake's device registry ID (`-[MTLDevice registryID]`).
 pub const FAKE_REGISTRY_ID: u64 = 0x1_0000_0f00;
 
-/// The fake's handle types, by `Platform` associated type.
+/// The fake's handle type that tests name.
 pub mod types {
     use super::super::objects::{Fk, kind};
-    /// `id<MTLDevice>`.
-    pub type FakeDevice = Fk<kind::Device>;
-    /// `id<MTLCommandQueue>`.
-    pub type FakeCommandQueue = Fk<kind::CommandQueue>;
-    /// `id<MTLCommandBuffer>`.
-    pub type FakeCommandBuffer = Fk<kind::CommandBuffer>;
     /// `id<MTLBuffer>`.
     pub type FakeBuffer = Fk<kind::Buffer>;
-    /// `id<MTLTexture>`.
-    pub type FakeTexture = Fk<kind::Texture>;
-    /// `id<MTLHeap>`.
-    pub type FakeHeap = Fk<kind::Heap>;
-    /// `id<MTLSharedEvent>`.
-    pub type FakeSharedEvent = Fk<kind::SharedEvent>;
-    /// `MTLTextureDescriptor *`.
-    pub type FakeTextureDescriptor = Fk<kind::TextureDescriptor>;
 }
 
 /// The fake platform: one fake process.
@@ -59,6 +43,8 @@ pub struct FakePlatform {
     world: Arc<World>,
     device: Fk<kind::Device>,
     threads: FakeThreads,
+    /// Its serial queue ([`Self::serial_queue`]).
+    queue: OnceLock<SerialQueue>,
     registry_id: u64,
 }
 
@@ -82,11 +68,20 @@ impl FakePlatform {
         let world = World::new();
         let device = world.new_obj(Model::Device(DeviceModel::default()));
         FakePlatform {
-            threads: FakeThreads::for_world(world.clone()),
+            threads: FakeThreads::default(),
+            queue: OnceLock::new(),
             registry_id: FAKE_REGISTRY_ID,
             device,
             world,
         }
+    }
+
+    /// The process's one serial queue, `label`, made at the first call: another handle to it.
+    pub fn serial_queue(&self, label: &'static str) -> SerialQueue {
+        (self
+            .queue
+            .get_or_init(|| SerialQueue::new(&self.threads, label)))
+        .clone()
     }
 
     /// The shared world (models, completion, lookups).
@@ -97,17 +92,6 @@ impl FakePlatform {
     /// The call log.
     pub fn call_log(&self) -> &CallLog {
         &self.world.log
-    }
-
-    /// Starts or stops recording this fake process's events: its objects' creations and last
-    /// releases with their release context ([`CallLog::record_events`]).
-    pub fn record_events(&self, on: bool) {
-        self.world.log.record_events(on);
-    }
-
-    /// The events recorded so far ([`CallLog::events`]).
-    pub fn events(&self) -> Vec<super::calllog::EventRecord> {
-        self.world.log.events()
     }
 
     /// The script.
@@ -140,21 +124,16 @@ impl FakePlatform {
         self.device.clone_ref()
     }
 
-    /// A render pass descriptor of no attachment that the Vulkan platform makes an encoder of,
-    /// for a test that is not about the pass: a render target of 64 by 64 pixels and one sample,
-    /// which the platform asks of a pass of no attachment (`impls::pass`). Neither logged nor
-    /// scripted, as [`Platform::new_render_pass_descriptor`].
-    pub fn new_sized_pass(&self) -> Fk<kind::RenderPassDescriptor> {
-        use crate::core::platform::descriptor::RenderPassDescriptor;
-        use crate::core::platform::values::PassSet;
-        let pass: Fk<kind::RenderPassDescriptor> = self.fresh();
-        pass.set_pass(&PassSet {
-            render_target_width: Some(64),
-            render_target_height: Some(64),
-            default_raster_sample_count: Some(1),
-            ..PassSet::default()
-        });
-        pass
+    /// A render pass of no attachment that the Vulkan platform makes an encoder of, for a test
+    /// that is not about the pass: a render target of 64 by 64 pixels and one sample, which the
+    /// platform asks of a pass of no attachment (`impls::pass`).
+    pub fn sized_pass<'a>() -> RenderPassDesc<'a, FakePlatform> {
+        RenderPassDesc {
+            render_target_width: 64,
+            render_target_height: 64,
+            default_raster_sample_count: 1,
+            ..RenderPassDesc::default()
+        }
     }
 
     /// A class method whose position is observable: logged, then its scripted step.
@@ -168,8 +147,8 @@ impl FakePlatform {
         self.world.script.next_for(ObjId(0), class, sel)
     }
 
-    /// A fresh descriptor from a class method no one observes the position of (`+new`,
-    /// `+renderPassDescriptor`): neither logged nor scripted.
+    /// A fresh descriptor from a class method no one observes the position of (`+new`): neither
+    /// logged nor scripted.
     fn fresh<K: super::objects::Kind>(&self) -> Fk<K> {
         self.world.new_obj(Model::None)
     }
@@ -191,7 +170,6 @@ impl Platform for FakePlatform {
     type Event = Fk<kind::Event>;
     type SharedEvent = Fk<kind::SharedEvent>;
     type SharedEventListener = Fk<kind::SharedEventListener>;
-    type SharedTextureHandle = Fk<kind::SharedTextureHandle>;
     type Library = Fk<kind::Library>;
     type Function = Fk<kind::Function>;
     type ComputePipeline = Fk<kind::ComputePipeline>;
@@ -204,15 +182,10 @@ impl Platform for FakePlatform {
     type IndirectRenderCommand<'a> = Fk<kind::IndirectRenderCommand>;
     type IndirectComputeCommand<'a> = Fk<kind::IndirectComputeCommand>;
     type TextureDescriptor = Fk<kind::TextureDescriptor>;
-    type RenderPassDescriptor = Fk<kind::RenderPassDescriptor>;
     type RateMapDescriptor = Fk<kind::RateMapDescriptor>;
     type RateMapLayerDescriptor = Fk<kind::RateMapLayerDescriptor>;
     type Clock = VirtualClock;
     type DispatchVariant = FakeVariant;
-
-    fn new_render_pass_descriptor(&self) -> Self::RenderPassDescriptor {
-        self.fresh()
-    }
 
     fn new_shared_event_listener(&self) -> Self::SharedEventListener {
         self.class_call("MTLSharedEventListener", "new", vec![])
@@ -220,63 +193,14 @@ impl Platform for FakePlatform {
         self.world.new_obj(Model::None)
     }
 
-    fn render_pass_descriptor(&self) -> Self::RenderPassDescriptor {
-        self.fresh()
-    }
-
-    fn texture_2d_descriptor(
-        &self,
-        on: OnFault,
-        pixel_format: u64,
-        width: u64,
-        height: u64,
-        mipmapped: bool,
-    ) -> RaiseResult<Self::TextureDescriptor> {
-        let sel = "texture2DDescriptorWithPixelFormat:width:height:mipmapped:";
-        let step = self.class_call(
-            "MTLTextureDescriptor",
-            sel,
-            vec![
-                Arg::U64(pixel_format),
-                Arg::U64(width),
-                Arg::U64(height),
-                Arg::Bool(mipmapped),
-            ],
-        );
-        step.throws(Policy::On(on), sel)?;
-        let levels = if mipmapped {
-            let m = width.max(height).max(1);
-            u64::from(64u32.wrapping_sub(m.leading_zeros()))
-        } else {
-            1
-        };
-        Ok(self
-            .world
-            .new_obj(Model::TextureDescriptor(TextureDescriptorModel {
-                desc: TexDesc {
-                    pixel_format,
-                    width,
-                    height,
-                    mipmap_level_count: levels,
-                    ..TexDesc::default()
-                },
-                reported_rotation: None,
-                options_set: false,
-            })))
-    }
-
-    fn new_rate_map_layer(
-        &self,
-        on: OnFault,
-        sample_count: MtlSize,
-    ) -> RaiseResult<Option<Self::RateMapLayerDescriptor>> {
+    fn new_rate_map_layer(&self, sample_count: MtlSize) -> Option<Self::RateMapLayerDescriptor> {
         let sel = "initWithSampleCount:";
         let step = self.class_call(
             "MTLRasterizationRateLayerDescriptor",
             sel,
             vec![Arg::val(&sample_count)],
         );
-        step.create(Policy::On(on), sel, || {
+        step.create(sel, || {
             super::impls::rate_map::new_layer(&self.world, sample_count)
         })
     }
@@ -326,7 +250,6 @@ impl Platform for FakePlatform {
 mod tests {
     use super::super::script::Step;
     use super::*;
-    use crate::core::platform::descriptor::TextureDescriptor;
     use crate::core::platform::device::GpuDevice;
     use crate::core::platform::rate_map::RateMapLayerDescriptor;
     use crate::core::platform::values::{RateMapDesc, TextureDesc};
@@ -339,31 +262,9 @@ mod tests {
         let b = p.texture_descriptor(&TextureDesc::default());
         assert_ne!(a.id(), b.id());
         let _ = p.rate_map_descriptor(&RateMapDesc::default());
-        let _ = p.new_render_pass_descriptor();
-        let _ = p.render_pass_descriptor();
         let m = p.call_log().mark();
         let _ = p.new_shared_event_listener();
         assert_eq!(p.call_log().sels_since(m), ["new"]);
-        assert_eq!(p.call_log().count("renderPassDescriptor"), 0);
-    }
-
-    /// The 2D descriptor factory sets its fields and mip count
-    #[test]
-    fn texture2d_descriptor() {
-        let p = FakePlatform::new();
-        let d = p
-            .texture_2d_descriptor(OnFault::Die, 80, 256, 64, true)
-            .unwrap();
-        assert_eq!(TextureDescriptor::pixel_format(&d), 80);
-        assert_eq!(d.desc().mipmap_level_count, 9);
-        let d = p
-            .texture_2d_descriptor(OnFault::Die, 80, 1, 1, true)
-            .unwrap();
-        assert_eq!(d.desc().mipmap_level_count, 1);
-        let d = p
-            .texture_2d_descriptor(OnFault::Die, 80, 5, 3, false)
-            .unwrap();
-        assert_eq!((d.desc().width, d.desc().height), (5, 3));
     }
 
     /// The registry lookup finds only the fake's device
@@ -380,52 +281,24 @@ mod tests {
     #[test]
     fn rate_map_layer_nil() {
         let p = FakePlatform::new();
+        assert!(p.new_rate_map_layer(MtlSize::new(0, 0, 0)).is_none());
+        assert!(p.new_rate_map_layer(MtlSize::new(3, 0, 0)).is_none());
+        assert!(p.new_rate_map_layer(MtlSize::new(0, 3, 0)).is_none());
         assert!(
-            p.new_rate_map_layer(OnFault::Die, MtlSize::new(0, 0, 0))
-                .unwrap()
+            p.new_rate_map_layer(MtlSize::new(u64::MAX, u64::MAX, 0))
                 .is_none()
         );
-        assert!(
-            p.new_rate_map_layer(OnFault::Die, MtlSize::new(3, 0, 0))
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            p.new_rate_map_layer(OnFault::Die, MtlSize::new(0, 3, 0))
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            p.new_rate_map_layer(OnFault::Die, MtlSize::new(u64::MAX, u64::MAX, 0))
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            p.new_rate_map_layer(OnFault::Die, MtlSize::new(2, 2, 0))
-                .unwrap()
-                .is_some()
-        );
+        assert!(p.new_rate_map_layer(MtlSize::new(2, 2, 0)).is_some());
         p.script().push("initWithSampleCount:", Step::Nil);
-        assert!(
-            p.new_rate_map_layer(OnFault::Die, MtlSize::new(2, 2, 0))
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            p.new_rate_map_layer(OnFault::Die, MtlSize::new(2, 2, 0))
-                .unwrap()
-                .is_some()
-        );
+        assert!(p.new_rate_map_layer(MtlSize::new(2, 2, 0)).is_none());
+        assert!(p.new_rate_map_layer(MtlSize::new(2, 2, 0)).is_some());
     }
 
     /// Layers; trace switch; services are reachable
     #[test]
     fn misc() {
         let p = FakePlatform::new();
-        let l = p
-            .new_rate_map_layer(OnFault::Die, MtlSize::new(3, 2, 1))
-            .unwrap()
-            .unwrap();
+        let l = p.new_rate_map_layer(MtlSize::new(3, 2, 1)).unwrap();
         assert_eq!(l.sample_count(), MtlSize::new(3, 2, 1));
         assert!(!l.horizontal_sample_storage().is_null());
         assert_eq!(

@@ -25,9 +25,7 @@ pub mod nal_type {
     pub const PPS: u8 = 8;
     /// Access unit delimiter.
     pub(crate) const AUD: u8 = 9;
-    /// End of sequence.
     pub(crate) const END_OF_SEQUENCE: u8 = 10;
-    /// End of stream.
     pub(crate) const END_OF_STREAM: u8 = 11;
 }
 
@@ -201,7 +199,7 @@ impl<'a> Iterator for AnnexB<'a> {
 
 /// `data` around its first `00 00 01` start code: what comes before it,
 /// and what comes after. The search is memchr's vectorized one, as it reads
-/// each picture's every byte: measured on the M3 Max over the lane gate's
+/// each picture's every byte: measured on the M3 Max over H.264
 /// streams, 32 to 37 GB/s against 2.6 for a byte-wise window, 1 us of a
 /// 1080p H.264 picture's 34 KB rather than 13.
 fn split_at_start_code(data: &[u8]) -> Option<(&[u8], &[u8])> {

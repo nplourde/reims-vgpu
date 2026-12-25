@@ -47,26 +47,28 @@ passed, but for the Windows host's checks ("Landing work").
 
 ```sh
 make                # the library in its dist tree (cargo xtask dist), target/dist-vulkan:
-                    # libreims_vgpu.a and the shared library, reims_vgpu.h and reims-vgpu.pc
+                    # libreims_vgpu.a, reims_vgpu.h and reims-vgpu.pc
 make qemu           # then QEMU's qemu-system-x86_64 with reims-graphics-pci, in build/qemu
 cargo xtask check   # lints, rustfmt, clippy and every test (Checking a change)
 ```
 
-The Makefile's header lists every target. README.md lists the requirements.
+The Makefile's header lists every target.
+[docs/development.md](docs/development.md) lists the requirements.
 
 ## Where things are
 
 | what | where |
 |---|---|
 | the Cargo workspace: nine crates and `xtask` | `Cargo.toml`, `crates/`, `xtask/` |
-| `reims-ctl`, the VM manager users run, and its installer | `crates/reims-ctl` (a workspace of its own, linking nothing of the library), `scripts/install-ctl.sh`, and on Windows `scripts/install.ps1`, which runs it in MSYS2's CLANG64 shell; reims-util, which it runs to make an x86-64 VM's OpenCore image and download its installer, is pinned in `crates/reims-ctl/src/reims_util.rs` |
+| `reims-ctl`, the VM manager users run, and its installer | `crates/reims-ctl` (a workspace of its own, linking nothing of the library), `scripts/install-ctl.sh`, and on Windows `scripts/install.ps1`, which runs it in MSYS2's CLANG64 shell; `scripts/get.sh` and `scripts/get.ps1` download a release instead; reims-util, which it runs to make an x86-64 VM's OpenCore image and download its installer, is pinned in `crates/reims-ctl/src/reims_util.rs` |
+| `reims-ctl-gui`, reims-ctl's desktop interface, drawn on the CPU | `crates/reims-ctl-gui` (a workspace of its own), which shows what `crates/reims-ctl/src/tui/desktop.rs` gives it: the terminal interface's own state, forms and questions |
 | the C API | `crates/reims-vgpu-c/include/reims_vgpu.h`, specified in [docs/api.md](docs/api.md) |
 | the device: its wire, rings and transport | `crates/reims-vgpu-graphics`, whose `include/reims_graphics_wire.h` the guest's kexts and the option ROM compile; its design and protocol are [docs/graphics-kext](docs/graphics-kext) |
 | the device over the platform: the Metal-call decoder, the display and its window, the host's read-back | `crates/reims-vgpu/src/graphics.rs` and `graphics/` |
 | the display's shaders | `crates/reims-vgpu-vulkan/src/gpu/shaders.metal` |
 | the Vulkan platform | `crates/reims-vgpu-vulkan`'s `RtPlatform` (`src/rt_platform.rs`, `src/rt_platform/`), over metal2vulkan's runtime, metal2vulkan-runtime, at the commit of its public repository `Cargo.toml` names; where its answers can differ from Metal's, and what it has not built or rt refuses, is [docs/accuracy-ledger.md](docs/accuracy-ledger.md) |
 | core: the platform traits, the runtime, raises and deaths, the guest's RAM, the testkit | `crates/reims-vgpu-vulkan/src/core.rs` and `core/`, the Vulkan crate's module `core`; the testkit is its `testkit` feature |
-| the Vulkan platform's metallibs, which a build off a Mac copies | `crates/reims-vgpu-vulkan/metallibs`, written on a Mac by `cargo xtask metallibs` (README.md, Building) |
+| the Vulkan platform's metallibs, which every build copies, but a Mac's where a shader's source changed since | `crates/reims-vgpu-vulkan/metallibs`, written on a Mac by `cargo xtask metallibs` (docs/development.md, "Building") |
 | a display's own window, and the register of what it does | `crates/reims-vgpu-window`, its `features.md` and its manual walk on macOS, `scripts/internal/walk_window_macos.sh`; the wiring is `crates/reims-vgpu/src/window.rs` |
 | the reims-graphics device's video on the host, on NVDEC or VA-API, and on a Mac on VideoToolbox | `crates/reims-vgpu-video`, in modules: `core` (what the arms share: their runtime, locks, a guest surface's memory and bounded waits), `codec` (the codecs above the hardware), and on Linux `vaapi` and `nvidia`, on Windows `vaapi` and on macOS `videotoolbox` (the hardware's); its subcrate `conformance` is the test streams' readers and writers; the arms are reims-vgpu's `crates/reims-vgpu/src/graphics/{nvidia,vaapi,videotoolbox,video_choice,video_host}.rs`, on the runtime in `crates/reims-vgpu/src/video/runtime.rs` |
 | the video docs | [docs/video](docs/video): `devices.md` is what the device answers and what a decode does, `backends.md` the arms, the crate and the conformance suite (`crates/reims-vgpu-video/tools/h264-check.sh` and `hevc-check.sh`), `core.md`, `vaapi.md` and `nvidia.md` its modules, `hand-overs.md` every point where one API writes a picture and another reads it, with its wait and test, `bugs.md` what is wrong or put off |
@@ -125,7 +127,7 @@ header --check` keeps the committed header equal to cbindgen's output.
 
 Run the checks a change can reach, and no others. Measured on the M3 Max on
 2026-11-20, the workspace's tests take 13 s of GPU time after their build
-(`cargo nextest run --workspace` with the tested features, 2260 tests).
+(`cargo nextest run --workspace`, 2260 tests).
 
 | the change touches | check it with |
 |---|---|
@@ -135,12 +137,13 @@ Run the checks a change can reach, and no others. Measured on the M3 Max on
 | the video crate (`crates/reims-vgpu-video`), or its arms in `reims-vgpu` | `cargo xtask check` on a Mac; the Linux tests on a VA-API host and on an NVIDIA host (2); where the `vaapi` module's decoders change, the conformance suite, `crates/reims-vgpu-video/tools/h264-check.sh` and `hevc-check.sh`, on a VA-API host (2); where the `videotoolbox` module or its arm changes, `crates/reims-vgpu-video/tools/vt-check.sh` on a Mac (3) |
 | Windows-only code (`cfg(windows)` files) | `cargo xtask check` on the Mac or Linux; `scripts/internal/windows-tests.sh -p <crate>` for the crate's tests on homelab-mac-mini-2018 (4) |
 | `xtask/` | `cargo test -p xtask`; `cargo fmt -p xtask --check`; `cargo clippy -p xtask --all-targets -- -D warnings` |
-| `crates/reims-ctl` or `crates/reims-restore` | `make check-ctl` on the Mac (5); where the change is to the QEMU command reims-ctl builds, or to `scripts/install-ctl.sh` or `scripts/install.ps1`, an install and a VM boot on each host it touches (6) |
+| `crates/reims-ctl`, `crates/reims-ctl-gui` or `crates/reims-restore` | `make check-ctl` on the Mac (5); where the change is to the QEMU command reims-ctl builds, or to `scripts/install-ctl.sh` or `scripts/install.ps1`, an install and a VM boot on each host it touches (6) |
 | `guest/` (kext, bundle, rgfxgate, loader) | `make -C guest test` on a Mac (7); where a source the sets are built from changes, `make -C guest prebuilt` and `make -C guest prebuilt-arm64e`, committing `guest/prebuilt` and `guest/prebuilt-arm64e` with it |
 | `firmware/`, the option ROM | `make -C firmware`; where what `ReimsGraphics.rom` is built from changes, `make -C firmware prebuilt` on a Mac, committing the ROM and record it writes (8) |
 | `firmware/ambrosia` | `make -C firmware/ambrosia bundle`; where what it does with the device changes, an arm64 guest's boot on Ambrosia with the device and the module ([docs/qemu.md](docs/qemu.md), "arm64 guests") |
 | `vendor/qemu` | `make qemu`, then the device realized paused (`-S`); where `hw/display/reims-graphics-pci.c` or what QEMU calls changes, a VM boot ([docs/lessons.md](docs/lessons.md), [docs/qemu.md](docs/qemu.md)) |
-| docs and comments | nothing |
+| `README.md` | `cargo test -p xtask readme` (its length, and its links) |
+| other docs and comments | nothing |
 
 The table's notes:
 1. "A boot is the only check", below, says why and how.
@@ -154,11 +157,11 @@ The table's notes:
    26 GiB).
 5. `make check-ctl` runs `cargo fmt --check`, `cargo clippy --all-targets`,
    `cargo clippy --all-targets --target x86_64-pc-windows-gnullvm` and
-   `cargo test` in each of the two workspaces, `crates/reims-ctl` and
-   `crates/reims-restore` (with reims-apfs), with `-D warnings` and
-   `--workspace`; `cargo xtask check` reaches neither. The Windows clippy is
-   the one check that sees a break of their Windows build, and needs a MinGW
-   C compiler for ring's build script: on the Mac, Homebrew's `mingw-w64`,
+   `cargo test` in each of the three workspaces, `crates/reims-ctl`,
+   `crates/reims-ctl-gui` and `crates/reims-restore` (with reims-apfs), with
+   `-D warnings` and `--workspace`; `cargo xtask check` reaches none of them.
+   The Windows clippy is the one check that sees a break of their Windows
+   build, and needs a MinGW C compiler for ring's build script: on the Mac, Homebrew's `mingw-w64`,
    which the target gives as
    `CC_x86_64_pc_windows_gnullvm=x86_64-w64-mingw32-gcc` and
    `AR_x86_64_pc_windows_gnullvm=x86_64-w64-mingw32-ar`; where
@@ -187,13 +190,12 @@ The video crates' checks:
   the death tests crash on purpose and systemd-coredump keeps each crash:
   ```sh
   ulimit -c 0
-  cargo nextest run --workspace --no-fail-fast \
-    --features reims-vgpu-vulkan/testkit,reims-vgpu/testkit,reims-vgpu/vulkan,reims-vgpu-c/vulkan
+  cargo nextest run --workspace --no-fail-fast
   # on the NVIDIA host, the same with --profile nvidia
   cargo nextest run -p reims-vgpu-video --run-ignored only -E 'test(/^vaapi::/)'   # the VA-API host
   cargo nextest run -p reims-vgpu-video --run-ignored only -E 'test(/^nvidia::/)'  # the NVIDIA host
   ```
-  The features are `cargo xtask check`'s on Linux. The ignored tests check
+  The first is `cargo xtask check`'s own run. The ignored tests check
   the bindings against libva's and NVIDIA's headers, and the hardware's own
   answers on the GPU. The NVIDIA host's `nvidia` profile runs at most three
   tests that make a Vulkan device at a time (`.config/nextest.toml`): each
@@ -236,7 +238,9 @@ Three tiers:
   on in the last good boot's logged degradation counts (its last
   `reims-vgpu: degradation counts:` line, [docs/conventions.md](docs/conventions.md)),
   which needs no GPU; then boot each guest cold and fail on any
-  `reims-vgpu: fatal` line. An
+  `reims-vgpu: fatal` line, and on a guest that restarts by itself, as macOS
+  does after a kernel panic ([docs/qemu.md](docs/qemu.md), "Booting a guest to
+  check a change"). An
   answer stays as it was until the guests boot with the new one, and each
   exact fix of a death lands with a test of its pattern in a shader of our
   own.
@@ -336,6 +340,14 @@ agents' and queues' included.
   the guest or host observes. They do not cite the earlier ports, which
   stay at their tags (`byte-exact-parity`, `rust-port-parity`,
   `native-parity`).
+- **README.md is an introduction, not a record.** It is one short page for
+  someone who visits the project for the first time: what it is, what it
+  runs on, how to start, and where to read on. A feature, a tested system, a
+  requirement, a workaround or a how-to goes into the doc it belongs to
+  under `docs/` (a user's into install.md, using-reims-ctl.md or
+  known-issues.md), never into README.md. The check refuses a README.md of
+  more than 400 words (`lint::readme`): shorten it, and do not raise the
+  limit without the owner's word.
 - **Linux, Windows and macOS hosts; the Mac builds arm64.** The library
   runs on Linux as `x86_64-unknown-linux-gnu` and on Windows as
   `x86_64-pc-windows-gnullvm`, each built on its own host, Windows' under
@@ -355,8 +367,9 @@ agents' and queues' included.
   - the metallibs of this repository's own `.metal` sources, which only
     Apple's compiler makes: the Vulkan platform's,
     `crates/reims-vgpu-vulkan/metallibs`, which `cargo xtask metallibs`
-    writes and a build off a Mac copies (a stale one fails the Mac's `cargo
-    xtask check` and the Linux build), and the tests', in `tests/shaders`;
+    writes and a build copies (a stale one fails the Mac's `cargo xtask
+    check` and the Linux build, and a Mac's build compiles its own in its
+    place), and the tests', in `tests/shaders`;
   - the device's option ROM, `firmware/prebuilt/ReimsGraphics.rom`, which
     reims-ctl embeds, with its record: `make -C firmware prebuilt` writes
     them, and `make -C firmware prebuilt-check`, which `cargo xtask check`

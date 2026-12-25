@@ -5,8 +5,11 @@
 # Graft (graft/, vendored from Graft's repository with its record),
 # ReimsGraphics (kext/), injected dormant for Graft to bind against the
 # System kernel collection's libraries, and RgfxGate (rgfxgate/), a Graft
-# client that carries the Metal bundle (bundle/). Builds on a Mac with Xcode
-# alone: no KDK and nothing fetched.
+# client that carries the Metal bundle (bundle/). Both sets hold
+# ReimsWlan (wlan/) too, the driver of QEMU's Wi-Fi device reims-wlan, dormant
+# as well: a kext for macOS 26, and one each for macOS 15 to 11, of which the
+# arm64e set has 15's and 14's; reims-ctl gives them to no VM without that device. Builds on a Mac
+# with Xcode alone: no KDK and nothing fetched.
 #
 #   make set [OUT=build/set]
 #       build each part in build/set-work/ and write OUT: the set's bundles
@@ -17,16 +20,18 @@
 #       record of the sources it was built from; commit prebuilt/ with the
 #       change to those sources
 #   make set-arm64e [OUT64=build/set-arm64e]
-#       the arm64e set: Graft's arm64e build, and ReimsGraphics and RgfxGate
-#       for arm64e, with the Metal bundle for arm64e and arm64 inside RgfxGate
+#       the arm64e set: Graft's arm64e build, and ReimsGraphics, RgfxGate and
+#       ReimsWlan for arm64e, with the Metal bundle for arm64e and arm64
+#       inside RgfxGate
 #   make prebuilt-arm64e
 #       that set built afresh into prebuilt-arm64e/ with its own sources.toml
 #   make prebuilt-check
 #       fail unless prebuilt/ and prebuilt-arm64e/ are each what their
 #       sources.toml records, the tree's sources are the ones they were built
-#       from, graft/ is the copy its source.toml records, and no kext leaves
-#       one of our own symbols undefined that no kext before it defines (which
-#       staging a set checks too); hashes and symbol tables only, on any host
+#       from, graft/ is the copy its source.toml records, no kext leaves
+#       one of our own symbols undefined that no kext before it defines, and
+#       no x86-64 kext imports a name weakly (both of which staging a set
+#       checks too); hashes and symbol tables only, on any host
 #   make set-check KEXTINJECT=<OpenCorePkg's TestKextInject binary>
 #               BOOT_KC=<the guest's x86_64 BootKernelExtensions.kc> [SET=prebuilt]
 #       link SET into BOOT_KC with OpenCore's linker, in user space, in
@@ -37,14 +42,17 @@
 #                 KC64=<an arm64 guest's kernelcache> [SET=prebuilt] [SET64=prebuilt-arm64e]
 #       check that a release's kernel collection defines every name the set
 #       it boots imports (tools/kc-imports.py): SET against KC, SET64 against
-#       KC64, each where it is given. After `make prebuilt` and `make
-#       prebuilt-arm64e`, run it against the oldest release of each set
-#       (x86-64 11.7.11, arm64 14.6.1) and the newest: the SDK's headers are
-#       the newest release's, and an import an older release lacks keeps the
-#       set off it (Ambrosia refuses the boot). The collections are the
-#       guests' own, copied out of a guest, kept local and never committed
-#       (docs/development.md, Testing)
-#   make test   the parts' own tests: kext/, rgfxgate/ and bundle/, and on an
+#       KC64, each where it is given; and that KC holds the scroll dispatch in
+#       the vtable slot the x86-64 kext calls it by (tools/kc-slot.py). After
+#       `make prebuilt` and `make prebuilt-arm64e`, run it against the oldest
+#       release of each set (x86-64 11.7.11, arm64 14.6.1) and the newest:
+#       the SDK's headers are the newest release's, and an import an older
+#       release lacks keeps the set off it (Ambrosia refuses the boot); a kext
+#       is checked between its own MinKernel and MaxKernel. The
+#       collections are the guests' own, copied out of a guest, kept local
+#       and never committed (docs/development.md, Testing)
+#   make test   the parts' own tests: kext/, rgfxgate/, wlan/ (for x86-64, and again
+#               for arm64) and bundle/, and on an
 #               Apple-silicon Mac bundle/'s again for arm64, natively, in a
 #               build of their own (bundle/build/arm64): the arm64 guest's
 #               bundle, with its 16 KiB pages and its own answers; then the
@@ -79,6 +87,7 @@ set:
 	$(MAKE) -C kext BUILD=$(WORK)/kext
 	$(MAKE) -C bundle BUILD=$(WORK)/bundle package
 	$(MAKE) -C rgfxgate BUILD=$(WORK)/rgfxgate BUNDLE_DIR=$(BUNDLE)
+	$(MAKE) -C wlan BUILD=$(WORK)/wlan
 	ditto graft/Graft.kext $(WORK)/Graft.kext
 	python3 -I -B tools/prebuilt.py stage $(OUT) $(WORK)
 
@@ -91,6 +100,7 @@ set-arm64e:
 	$(MAKE) -C kext ARCH_NAME=arm64e BUILD=$(WORK64)/kext
 	$(MAKE) -C bundle ARCH=arm64e PACKAGE_ARCHS="arm64e arm64" BUILD=$(WORK64)/bundle package
 	$(MAKE) -C rgfxgate ARCH_NAME=arm64e BUILD=$(WORK64)/rgfxgate BUNDLE_DIR=$(BUNDLE64)
+	$(MAKE) -C wlan ARCH_NAME=arm64e BUILD=$(WORK64)/wlan
 	ditto graft/Graft-arm64e.kext $(WORK64)/Graft-arm64e.kext
 	python3 -I -B tools/prebuilt.py stage-arm64e $(OUT64) $(WORK64)
 
@@ -109,6 +119,7 @@ set-check:
 kc-check:
 	@[ -n "$(KC)$(KC64)" ] || { echo "kc-check: give KC (an x86-64 guest's Boot KC), KC64 (an arm64 guest's kernelcache) or both" >&2; exit 2; }
 	$(if $(KC),python3 -I -B tools/kc-imports.py "$(KC)" $(SET))
+	$(if $(KC),python3 -I -B tools/kc-slot.py "$(KC)",@echo "kc-check: NOT RUN: the scroll dispatch's slot (tools/kc-slot.py): no KC given")
 	$(if $(KC64),python3 -I -B tools/kc-imports.py "$(KC64)" $(SET64))
 
 # An Apple-silicon Mac, which runs bundle/'s arm64 checks natively.
@@ -117,6 +128,8 @@ APPLE_SILICON := $(filter arm64,$(shell uname -m))
 test:
 	$(MAKE) -C kext test
 	$(MAKE) -C rgfxgate test
+	$(MAKE) -C wlan test
+	$(MAKE) -C wlan ARCH_NAME=arm64e BUILD=build/arm64e test
 	$(MAKE) -C bundle test
 	$(if $(APPLE_SILICON),$(MAKE) -C bundle ARCH=arm64 BUILD=build/arm64 test)
 	$(MAKE) -C bundle ARCH=arm64e BUILD=build/arm64e autorelease-check

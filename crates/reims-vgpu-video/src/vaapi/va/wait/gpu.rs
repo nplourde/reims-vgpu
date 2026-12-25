@@ -1,7 +1,7 @@
 //! The crate's waits past their deadlines on a GPU (`super`): a decode, a
 //! staged copy back's run and an encode, each asked after with no time to
 //! run at all, so that each is still running at its deadline. Run on the VA-API host, on the render node
-//! `RVG_VAAPI_NODE` names (`/dev/dri/renderD128` where it is unset).
+//! `RVG_VAAPI_NODE` names (`crate::vaapi::tested_node`).
 //!
 //! The tests' streams are the driver's own H.264 encodes ([`encoder`]): on a driver that lists no
 //! H.264 High encoder, one that decodes alone, each test says so on stderr and passes.
@@ -37,7 +37,7 @@ const TRIES: usize = 20;
 const ENCODE_WAIT: Duration = Duration::from_millis(4);
 
 pub(super) fn display() -> Display {
-    let node = std::env::var("RVG_VAAPI_NODE").unwrap_or_else(|_| "/dev/dri/renderD128".into());
+    let node = crate::vaapi::tested_node::render_node();
     Display::open(node, std::sync::Arc::new(GatedRuntime)).expect("a VA display")
 }
 
@@ -92,7 +92,7 @@ pub(super) fn input(bytes: &[u8], n: u64) -> InputFrame<'_> {
 pub(super) fn encoder(display: &Display) -> Option<VideoEncoder> {
     let listed = (encoder_support(display).iter()).any(|s| s.profile == Profile::H264High);
     if !listed {
-        let node = std::env::var("RVG_VAAPI_NODE").unwrap_or_else(|_| "/dev/dri/renderD128".into());
+        let node = crate::vaapi::tested_node::render_node();
         eprintln!("{node}: not run: the driver lists no encode entrypoint for H.264 High");
         return None;
     }
@@ -215,7 +215,9 @@ impl Run {
 
 /// A decode still running at its deadline fails as stalled; the frame's
 /// pool fails each later wait, and each surface asked of it, at once, and
-/// the pool, then the decoder's context, are kept until the GPU is done.
+/// the pool, then the decoder's context, are kept until the GPU is done. A
+/// try whose decode is found done before the next one, an IDR picture's,
+/// which then makes another decoder, is made again.
 #[test]
 #[ignore = "needs a VA-API GPU: run on the VA-API host"]
 fn a_decode_still_running_at_its_deadline_is_kept_until_it_is_done() {
@@ -239,6 +241,9 @@ fn a_decode_still_running_at_its_deadline_is_kept_until_it_is_done() {
         let again = frames[0].sync();
         let later = decoder.decode(&samples[0], 1);
         assert!(stalled(&again), "{again:?}");
+        if later.is_ok() {
+            continue;
+        }
         assert!(stalled(&later), "{:?}", later.map(|f| f.len()));
         assert!(StdRuntime.elapsed_since(start) < Duration::from_millis(5));
         drop(frames);
@@ -292,7 +297,8 @@ fn a_copy_back_still_running_at_its_deadline_is_kept_until_it_is_done() {
 /// is done with the picture's coded buffer. The frame's deadline starts at
 /// its upload's map of the input surface, made on the display's call
 /// thread ([`ENCODE_WAIT`]); a try whose map is not made by then is not
-/// taken, and the next try is made.
+/// taken, and the next try is made, as where the encode is found done
+/// before the next frame, which then starts a session again.
 #[test]
 #[ignore = "needs a VA-API GPU: run on the VA-API host"]
 fn an_encode_still_running_at_its_deadline_is_kept_until_it_is_done() {
@@ -316,6 +322,9 @@ fn an_encode_still_running_at_its_deadline_is_kept_until_it_is_done() {
         assert!(matches!(missed, Some(Error::Stalled(_))), "{missed:?}");
         let start = StdRuntime.now();
         let later = encoder.encode(&input(&second, 1));
+        if later.is_ok() {
+            continue;
+        }
         assert!(stalled(&later), "{:?}", later.map(|c| c.len()));
         assert!(StdRuntime.elapsed_since(start) < Duration::from_millis(5));
         let ever = KEPT_EVER.load(Ordering::SeqCst);

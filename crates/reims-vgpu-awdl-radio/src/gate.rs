@@ -1,0 +1,326 @@
+//! What a guest may put on the air. The service has rights its guests have not, so a guest that
+//! was taken over must get nothing out of it but the link's own frames.
+
+use reims_vgpu_awdl::Address;
+use reims_vgpu_awdl::frame::{self, Is, LONGEST_BODY};
+
+use crate::radiotap::GROUPS_RATE;
+
+/// An action frame's type, and a data frame's without a priority: the two kinds that ends send.
+const KINDS: [u8; 2] = [0xd0, 0x08];
+/// The most a guest's frames may be ahead of their share of the air, in microseconds.
+const AHEAD: u64 = 250_000;
+
+/// Whether an address is one a guest can be on the air with: one node's, made by software, and
+/// none of those `taken` by the host itself or by an access point in reach, whose place it would
+/// take for the devices around. A maker's address would be some other device's.
+pub fn is_guests(address: Address, taken: &[Address]) -> bool {
+    let [first, ..] = address.0;
+    address.is_one_node() && first & 2 != 0 && !taken.contains(&address)
+}
+
+/// How often something may be done.
+#[derive(Clone, Copy, Debug)]
+pub struct Often {
+    /// The microseconds between two in the long run, and how many may be so at once.
+    every: u64,
+    burst: u64,
+    /// When all so far are paid for.
+    paid: u64,
+}
+
+impl Often {
+    /// Once in `every` microseconds, and `burst` times at once.
+    pub fn new(every: u64, burst: u64) -> Often {
+        let paid = 0;
+        Often { every, burst, paid }
+    }
+
+    /// Whether it may be done at `now`. It counts then.
+    pub fn may(&mut self, now: u64) -> bool {
+        let paid = self.paid.max(now).saturating_add(self.every);
+        let may = paid <= now.saturating_add(self.every.saturating_mul(self.burst));
+        if may {
+            self.paid = paid;
+        }
+        may
+    }
+}
+
+/// Whom `bytes` is for, where the guest at `own` may send it: a whole frame of the link's, from
+/// that address, with none of the bits that would have the card or a node treat it as more.
+pub fn passes(bytes: &[u8], own: Address) -> Option<Address> {
+    let [kind, flags, ..] = bytes else {
+        return None;
+    };
+    if !KINDS.contains(kind) || *flags != 0 {
+        return None;
+    }
+    let (to, from) = match frame::read(bytes).ok()?.is {
+        Is::Action(a) => (a.to, a.from),
+        Is::Data(d) => (d.packets.first()?.0, d.from),
+    };
+    (from == own && to != own && to != Address([0; 6])).then_some(to)
+}
+
+/// `frame` with nothing in the two fields that are the card's to write: how long everyone on the
+/// channel is to stay silent for it, which a card may send as it stands, and its number.
+pub fn cleared(mut frame: Vec<u8>) -> Vec<u8> {
+    for field in [2..4, 22..24] {
+        if let Some(field) = frame.get_mut(field) {
+            field.fill(0);
+        }
+    }
+    frame
+}
+
+/// Whether a frame heard is short enough for the guest's end, which ends the stream at a message
+/// that is longer than its longest: an action frame's head and longest body. A longer one is an
+/// aggregate, which nothing sends a node that says nothing of taking them.
+pub fn carried(frame: &[u8]) -> bool {
+    frame.len() <= LONGEST_BODY.saturating_add(24)
+}
+
+/// The rate that is taken for a frame for one node before the card says, 12 Mbit/s in halves of one.
+const RATE: u8 = 24;
+/// How many times a card sends a frame that no node acknowledges, where it doesn't say: more than
+/// most do.
+const TRIES: u64 = 10;
+
+/// About how long a frame of `len` bytes keeps the air at `rate`, in halves of a Mbit/s, with its
+/// acknowledgement, in microseconds.
+fn once(len: usize, rate: u8) -> u64 {
+    let bits = u64::try_from(len).unwrap_or(u64::MAX).saturating_mul(8);
+    let bits = bits.saturating_mul(2);
+    let rate = u64::from(rate.max(2));
+    bits.checked_div(rate).unwrap_or(bits).saturating_add(150)
+}
+
+/// The same for a frame for one node that is still to go.
+pub fn airtime(len: usize) -> u64 {
+    once(len, RATE)
+}
+
+/// The same for a frame for a group, which goes out once.
+pub fn airtime_for_all(len: usize) -> u64 {
+    once(len, GROUPS_RATE)
+}
+
+/// How long a frame of `len` bytes kept the air once its outcome is there: every time that it was
+/// sent, at the rate the card says. Where a card gives no number for one that no node `heard`, or
+/// no outcome at all, it was sent as often as cards do.
+pub fn kept(len: usize, rate: Option<u8>, retries: Option<u8>, heard: bool) -> u64 {
+    let tries = match retries.unwrap_or(0) {
+        0 if !heard => TRIES,
+        more => u64::from(more).saturating_add(1),
+    };
+    once(len, rate.unwrap_or(RATE)).saturating_mul(tries)
+}
+
+/// A guest's share of the air: half of the time.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Share {
+    /// When the frames sent so far are paid for.
+    paid: u64,
+}
+
+impl Share {
+    /// Whether a frame that lasts `lasts` may go at `now`, both in microseconds. It is paid for
+    /// with twice its time.
+    pub fn take(&mut self, lasts: u64, now: u64) -> bool {
+        self.within(AHEAD, lasts, now)
+    }
+
+    /// The same for one that goes before others that wait: it may be as far ahead again.
+    pub fn take_ahead(&mut self, lasts: u64, now: u64) -> bool {
+        self.within(AHEAD.saturating_mul(2), lasts, now)
+    }
+
+    fn within(&mut self, ahead: u64, lasts: u64, now: u64) -> bool {
+        let paid = self.after(lasts, now);
+        let fits = paid <= now.saturating_add(ahead);
+        if fits {
+            self.paid = paid;
+        }
+        fits
+    }
+
+    /// When all is paid for once a frame that lasts `lasts` went at `now`.
+    fn after(&self, lasts: u64, now: u64) -> u64 {
+        let paid = self.paid.max(now);
+        paid.saturating_add(lasts.saturating_mul(2))
+    }
+
+    /// A frame that was taken for lasting `taken` lasted `kept`, as is known at `now`.
+    pub fn settle(&mut self, taken: u64, kept: u64, now: u64) {
+        let twice = |lasts: u64| lasts.saturating_mul(2);
+        self.paid = if kept >= taken {
+            let paid = self.paid.max(now);
+            paid.saturating_add(twice(kept.saturating_sub(taken)))
+        } else {
+            self.paid.saturating_sub(twice(taken.saturating_sub(kept)))
+        };
+    }
+
+    /// How long from `now` until a frame that lasts `lasts` may go.
+    pub fn wait(&self, lasts: u64, now: u64) -> u64 {
+        let until = now.saturating_add(AHEAD);
+        self.after(lasts, now).saturating_sub(until)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reims_vgpu_awdl::frame::{NETWORK, begin_body, write_action, write_data};
+    use reims_vgpu_awdl::service::{Inbox, LONGEST, Report};
+
+    const ME: Address = Address([2, 0, 0, 0, 0, 1]);
+    const PEER: Address = Address([2, 0, 0, 0, 0, 2]);
+
+    fn action(to: Address, from: Address) -> Vec<u8> {
+        write_action(to, from, &begin_body(0))
+    }
+
+    #[test]
+    fn the_link_s_own_frames_pass() {
+        assert_eq!(passes(&action(Address::ALL, ME), ME), Some(Address::ALL));
+        let data = write_data(PEER, ME, 7, &[0x60; 60]);
+        assert_eq!(passes(&data, ME), Some(PEER));
+    }
+
+    #[test]
+    fn nothing_else_passes() {
+        let good = action(PEER, ME);
+        assert_eq!(passes(&good, PEER), None, "from another address");
+        assert_eq!(passes(&action(ME, ME), ME), None, "for itself");
+        assert_eq!(passes(&action(Address([0; 6]), ME), ME), None);
+        for len in 0..good.len() {
+            assert_eq!(passes(&good[..len], ME), None);
+        }
+        let changed = |at: usize, value: u8| {
+            let mut b = good.clone();
+            b[at] = value;
+            passes(&b, ME)
+        };
+        // A deauthentication, a beacon, a control frame, one with a priority, and each flag.
+        for kind in [0xc0, 0x80, 0xb4, 0x88, 0x00] {
+            assert_eq!(changed(0, kind), None);
+        }
+        for bit in 0..8 {
+            assert_eq!(changed(1, 1 << bit), None);
+        }
+        assert_eq!(changed(16, NETWORK.0[0] ^ 1), None, "another network");
+        assert_eq!(changed(24, 4), None, "another vendor's or a public action");
+        assert_eq!(changed(28, 9), None, "Apple's, but not the link's");
+    }
+
+    #[test]
+    fn no_frame_silences_the_channel() {
+        for good in [action(PEER, ME), write_data(PEER, ME, 7, &[0x60; 60])] {
+            let mut bad = good.clone();
+            bad[2..4].copy_from_slice(&0x7fff_u16.to_le_bytes());
+            bad[22..24].copy_from_slice(&[0x31, 0x12]);
+            assert_eq!(passes(&bad, ME), Some(PEER));
+            let mut want = good;
+            want[2..4].fill(0);
+            want[22..24].fill(0);
+            assert_eq!(cleared(bad), want);
+        }
+        assert_eq!(cleared(vec![1; 3]), [1; 3]);
+    }
+
+    #[test]
+    fn no_frame_is_carried_that_the_guest_s_end_ends_the_stream_at() {
+        let taken = |bytes: Vec<u8>| {
+            let mut inbox = Inbox::default();
+            inbox.take(&bytes);
+            matches!(inbox.message(), Ok(Some(_)))
+        };
+        let message = |len: usize| {
+            let mut m = u32::try_from(len).unwrap().to_le_bytes().to_vec();
+            m.resize(len + 4, 0);
+            m
+        };
+        assert!(taken(message(LONGEST)) && !taken(message(LONGEST + 1)));
+        let heard = |len: usize| Report::Heard {
+            ago: u32::MAX,
+            exact: true,
+            signal: Some(-1),
+            bytes: vec![0; len],
+        };
+        let longest = (0..).take_while(|n| carried(&vec![0; *n])).last().unwrap();
+        assert_eq!(longest, 2328);
+        assert!(taken(heard(longest).bytes()));
+        for longer in [LONGEST, LONGEST + 1, 7935] {
+            assert!(!carried(&vec![0; longer]));
+        }
+    }
+
+    #[test]
+    fn a_guest_s_address_is_made_by_software_and_is_not_the_host_s() {
+        assert!(is_guests(ME, &[PEER]));
+        assert!(!is_guests(ME, &[PEER, ME]));
+        assert!(!is_guests(Address([0, 0x25, 0, 1, 2, 3]), &[]));
+        assert!(!is_guests(Address::ALL, &[]));
+        assert!(!is_guests(Address([0; 6]), &[]));
+    }
+
+    #[test]
+    fn what_is_limited_is_done_so_often() {
+        let mut often = Often::new(50_000, 16);
+        assert_eq!((0..100).filter(|_| often.may(5)).count(), 16);
+        let more = (5..10_000_000).step_by(100).filter(|now| often.may(*now));
+        assert!((199..=200).contains(&more.count()));
+        assert_eq!((0..100).filter(|_| often.may(60_000_000)).count(), 16);
+    }
+
+    #[test]
+    fn a_guest_that_sends_all_the_time_has_half_of_it() {
+        let mut share = Share::default();
+        let mut sent = 0;
+        for now in (0..10_000_000).step_by(100) {
+            while share.take(1_000, now) {
+                sent += 1_000;
+            }
+        }
+        assert!((5_000_000..5_200_000).contains(&sent), "{sent}");
+        // It saves nothing up in a quiet time but one burst.
+        let burst = (0..1_000).filter(|_| share.take(1_000, 60_000_000)).count();
+        assert_eq!(burst, 125);
+    }
+
+    #[test]
+    fn a_frame_costs_what_the_card_sent_for_it() {
+        assert_eq!(kept(1400, None, None, true), airtime(1400));
+        assert_eq!(kept(1400, Some(24), Some(2), true), 3 * airtime(1400));
+        assert_eq!(kept(1400, None, Some(6), false), 7 * airtime(1400));
+        for unsaid in [None, Some(0)] {
+            assert_eq!(kept(1400, None, unsaid, false), 10 * airtime(1400));
+        }
+        assert!(kept(1400, Some(108), None, true) < airtime(1400) / 2);
+        assert!(kept(1400, Some(0), None, true) > 0);
+    }
+
+    #[test]
+    fn frames_that_no_node_hears_have_half_of_the_time_too() {
+        // Each lasts ten times what it is taken for, and its outcome comes that much later.
+        let (mut share, mut free, mut sent) = (Share::default(), 0, 0);
+        let (taken, kept) = (airtime(1400), kept(1400, None, None, false));
+        for now in (0..20_000_000).step_by(100) {
+            if now >= free && share.take(taken, now) {
+                sent += kept;
+                free = now + kept;
+                share.settle(taken, kept, now);
+            }
+        }
+        assert!((10_000_000..10_400_000).contains(&sent), "{sent}");
+        // What cost less gives the rest back, and saves nothing up.
+        let mut share = Share::default();
+        assert!(share.take(100_000, 0));
+        share.settle(100_000, 10_000, 0);
+        assert_eq!(share.after(0, 0), 20_000);
+        share.settle(100_000, 0, 1_000_000);
+        assert_eq!(share.after(0, 1_000_000), 1_000_000);
+    }
+}

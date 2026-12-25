@@ -10,8 +10,8 @@
 #   scripts/internal/windows-tests.sh [-p PACKAGE]... [-- NEXTEST-ARGS...]
 #
 #   -p PACKAGE     a crate whose tests run (default: the library's crates, reims-vgpu-graphics,
-#                  reims-vgpu-vulkan, reims-vgpu-window, reims-vgpu and reims-vgpu-c), with the
-#                  features of `cargo xtask check`'s tests that are that crate's
+#                  reims-vgpu-vulkan, reims-vgpu-window, reims-vgpu, reims-vgpu-c,
+#                  reims-vgpu-video and reims-vgpu-wireless)
 #   NEXTEST-ARGS   more arguments for the tests' `cargo nextest run`, as a filter (`-E EXPR`)
 #
 # Both jobs build for x86_64-pc-windows-gnullvm in MSYS2 CLANG64, whose clang the gnullvm target
@@ -40,8 +40,8 @@
 # build's job.
 #
 # TEST_RAM's default is 1.25 times the largest commit charge the tests' job was measured at: runs
-# peaked at 14.7 to 18.1 GiB, then one at 20.7 GiB (potluck job m3-max-56017), and a job that
-# reserved 20 was ended over memory at 20.1 GiB (m3-max-61085).
+# peaked at 14.7 to 18.1 GiB, then one at 20.7 GiB (potluck job 56017), and a job that
+# reserved 20 was ended over memory at 20.1 GiB (job 61085).
 #
 # In a job, on Windows, it runs as `windows-tests.sh --job build|test [-p PACKAGE]... [-- ARGS]`.
 set -u
@@ -49,9 +49,7 @@ set -u
 node=homelab-mac-mini-2018
 gpu=8086:3e9b
 target=x86_64-pc-windows-gnullvm
-# `cargo xtask check`'s TESTED_FEATURES (xtask/src/main.rs).
-tested_features="reims-vgpu-vulkan/testkit reims-vgpu/testkit reims-vgpu/vulkan reims-vgpu-c/vulkan"
-default_packages="reims-vgpu-graphics reims-vgpu-vulkan reims-vgpu-window reims-vgpu reims-vgpu-c"
+default_packages="reims-vgpu-graphics reims-vgpu-vulkan reims-vgpu-window reims-vgpu reims-vgpu-c reims-vgpu-video reims-vgpu-wireless"
 
 job=
 if [ "${1:-}" = --job ]; then
@@ -76,19 +74,15 @@ if [ -n "$job" ]; then
   echo "== windows-tests $job on $(hostname) at $(git rev-parse --short HEAD), workspace $(basename "$PWD"), gpus ${POTLUCK_GPUS:-none}"
   rev=$(grep -E '^metal2vulkan(-runtime)? *=' Cargo.toml | grep -oE 'rev = "[0-9a-f]{40}"' | head -1 | cut -d'"' -f2)
   if [ -n "${POTLUCK_MIRROR_metal2vulkan:-}" ]; then
-    for db in "$HOME"/.cargo/git/db/metal2vulkan-*; do
-      [ -d "$db" ] && { git -C "$db" fetch -q "$POTLUCK_MIRROR_metal2vulkan" "$rev:refs/windows-tests/m2v" || true; }
+    # Cargo's own directory: a job may have no HOME, and MSYS then makes one of its own.
+    cargo_dir=$(cygpath -u "${CARGO_HOME:-$USERPROFILE\\.cargo}")
+    for db in "$cargo_dir"/git/db/metal2vulkan-*; do
+      # The +: a commit need not descend from the last run's, and git -q refuses such a one unsaid.
+      [ -d "$db" ] && { git -C "$db" fetch -q "$POTLUCK_MIRROR_metal2vulkan" "+$rev:refs/windows-tests/m2v" || true; }
     done
   fi
   args=()
   for p in "${packages[@]}"; do args+=(-p "$p"); done
-  features=
-  for f in $tested_features; do
-    for p in "${packages[@]}"; do
-      [ "${f%%/*}" = "$p" ] && features=${features:+$features,}$f
-    done
-  done
-  [ -n "$features" ] && args+=(--features "$features")
   # The build's mark, which the tests' job needs: it holds the GPU, and builds nothing.
   built=target/windows-tests.built
   start=$(date +%s)

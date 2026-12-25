@@ -1,10 +1,10 @@
-//! What the Linux and Windows dists share about the archive: rustc's note of the native libraries
+//! What the OSes' dists share about the archive: rustc's note of the native libraries
 //! a static link of it needs, `nm`'s listing of the global symbols a file defines, and the check
 //! that the archive installed keeps the C API's functions alone global.
 
 use std::path::Path;
 
-use super::strs_with;
+use super::{strs, strs_with};
 use crate::util::Res;
 
 /// The directory under the target dir the archive is localized in.
@@ -12,6 +12,15 @@ pub const LOCALIZED: &str = "dist-localized";
 
 /// The prefix of every symbol the archive keeps global: the C API's functions.
 pub const API_PREFIX: &str = "rvg_";
+
+/// `cargo rustc`'s arguments `args` with Cargo's JSON messages on stdout: the same build, which
+/// Cargo finds fresh and whose messages, rustc's note of the native libraries among them, it
+/// prints again.
+pub fn with_json_messages(mut args: Vec<String>) -> Vec<String> {
+    let rustc = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    args.splice(rustc..rustc, strs(&["--message-format", "json"]));
+    args
+}
 
 /// `Libs.private` from rustc's `native-static-libs: ...` note in `cargo`'s output, in rustc's
 /// order. A note that names none is refused: the archive always needs the C library.
@@ -52,12 +61,13 @@ pub fn defined_globals(nm: &str) -> Vec<String> {
         .collect()
 }
 
-/// The C API's functions among the globals `nm` lists ([`defined_globals`]) for `object`, in its
-/// order. Fails where it lists none: `object` holds no C API.
-pub fn api_functions(nm: &str, object: &Path) -> Res<Vec<String>> {
-    let api: Vec<String> = defined_globals(nm)
-        .into_iter()
+/// The C API's functions among `globals`, those `object` defines ([`defined_globals`]), in their
+/// order. Fails where there is none: `object` holds no C API.
+pub fn api_functions(globals: &[String], object: &Path) -> Res<Vec<String>> {
+    let api: Vec<String> = globals
+        .iter()
         .filter(|name| name.starts_with(API_PREFIX))
+        .cloned()
         .collect();
     if api.is_empty() {
         return Err(format!(
@@ -94,7 +104,6 @@ pub fn check_globals(archive: &Path, globals: impl IntoIterator<Item = String>) 
 
 #[cfg(test)]
 pub(super) mod tests {
-    use super::super::strs;
     use super::*;
 
     /// What `cargo rustc --message-format json -- --print native-static-libs` prints on Linux:

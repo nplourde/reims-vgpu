@@ -12,7 +12,7 @@
 
 use super::bits::BitWriter;
 use super::nal;
-use super::{ColourDescription, Profile, Unsupported};
+use super::{ColourDescription, Profile, Unsupported, write_vui_start};
 use crate::codec::hevc::bits::BitReader;
 
 /// `nal_unit_type`s the encoder writes or strips (Table 7-1).
@@ -269,33 +269,7 @@ impl Sps {
 
     fn write_vui(&self, w: &mut BitWriter) {
         let vui = &self.vui;
-        match vui.sample_aspect_ratio {
-            Some((h, v)) => {
-                w.flag(true);
-                if h == v {
-                    w.u(8, 1); // square
-                } else {
-                    w.u(8, 255); // EXTENDED_SAR
-                    w.u(16, u32::from(h));
-                    w.u(16, u32::from(v));
-                }
-            }
-            None => w.flag(false),
-        }
-        w.flag(false); // overscan_info_present_flag
-        let signal = vui.full_range || vui.colour.is_some();
-        w.flag(signal); // video_signal_type_present_flag
-        if signal {
-            w.u(3, 5); // video_format: unspecified
-            w.flag(vui.full_range);
-            w.flag(vui.colour.is_some());
-            if let Some(colour) = vui.colour {
-                w.u(8, u32::from(colour.primaries));
-                w.u(8, u32::from(colour.transfer));
-                w.u(8, u32::from(colour.matrix));
-            }
-        }
-        w.flag(false); // chroma_loc_info_present_flag
+        write_vui_start(w, vui.sample_aspect_ratio, vui.full_range, vui.colour);
         w.flag(false); // neutral_chroma_indication_flag
         w.flag(false); // field_seq_flag
         w.flag(false); // frame_field_info_present_flag
@@ -594,6 +568,9 @@ const LEVELS: [Level; 13] = [
     level(186, 35_651_584, 4_278_190_080, 240_000),
 ];
 
+/// The highest of them, 6.2.
+const TOP_LEVEL: u8 = 186;
+
 const fn level(level_idc: u8, max_luma_ps: u64, max_luma_sr: u64, max_br: u64) -> Level {
     Level {
         level_idc,
@@ -674,13 +651,18 @@ impl LevelNeeds {
     }
 }
 
-/// The lowest Main tier level that fits, or why none does.
-pub fn choose_level(needs: &LevelNeeds) -> Result<u8, Unsupported> {
-    LEVELS
-        .iter()
-        .find(|level| needs.fits(level))
-        .map(|level| level.level_idc)
-        .ok_or_else(|| Unsupported(format!("no HEVC level fits {needs:?}")))
+/// The Main tier level a stream asked for at `asked` says: that one where it
+/// fits, else the lowest that does, and the highest where none does.
+pub fn choose_level(asked: Option<u8>, needs: &LevelNeeds) -> u8 {
+    asked
+        .filter(|&asked| level_fits(asked, needs))
+        .or_else(|| {
+            LEVELS
+                .iter()
+                .find(|level| needs.fits(level))
+                .map(|level| level.level_idc)
+        })
+        .unwrap_or(TOP_LEVEL)
 }
 
 /// Whether `level_idc` is a Main tier level that fits.
@@ -905,7 +887,7 @@ mod tests {
     }
 
     #[test]
-    fn levels_come_from_tables_a_8_and_a_9() -> Result<(), Unsupported> {
+    fn levels_come_from_tables_a_8_and_a_9() {
         let needs = |width, height, fps, bps| LevelNeeds {
             profile: Profile::HevcMain,
             width,
@@ -915,29 +897,42 @@ mod tests {
             dpb_pictures: 2,
         };
         assert_eq!(
-            choose_level(&needs(1920, 1080, 30.0, Some(8_000_000)))?,
+            choose_level(None, &needs(1920, 1080, 30.0, Some(8_000_000))),
             120
         );
         assert_eq!(
-            choose_level(&needs(1920, 1080, 60.0, Some(8_000_000)))?,
+            choose_level(None, &needs(1920, 1080, 60.0, Some(8_000_000))),
             123
         );
         assert_eq!(
-            choose_level(&needs(1920, 1080, 30.0, Some(15_000_000)))?,
+            choose_level(None, &needs(1920, 1080, 30.0, Some(15_000_000))),
             123
         );
-        assert_eq!(choose_level(&needs(1280, 720, 30.0, None))?, 93);
-        assert_eq!(choose_level(&needs(3840, 2160, 60.0, None))?, 153);
-        assert_eq!(choose_level(&needs(136, 128, 30.0, None))?, 30);
-        assert!(choose_level(&needs(8192, 8192, 60.0, None)).is_err());
+        assert_eq!(choose_level(None, &needs(1280, 720, 30.0, None)), 93);
+        assert_eq!(choose_level(None, &needs(3840, 2160, 60.0, None)), 153);
+        assert_eq!(choose_level(None, &needs(136, 128, 30.0, None)), 30);
         // Main 4:2:2 10's bitrates are 1667 bit/s a unit of MaxBR: level 4's 20 Mbit/s.
         let main_422_10 = |bps| LevelNeeds {
             profile: Profile::HevcMain42210,
             ..needs(1920, 1080, 30.0, Some(bps))
         };
-        assert_eq!(choose_level(&main_422_10(15_000_000))?, 120);
-        assert_eq!(choose_level(&main_422_10(20_004_000))?, 120);
-        assert_eq!(choose_level(&main_422_10(20_004_001))?, 123);
-        Ok(())
+        assert_eq!(choose_level(None, &main_422_10(15_000_000)), 120);
+        assert_eq!(choose_level(None, &main_422_10(20_004_000)), 120);
+        assert_eq!(choose_level(None, &main_422_10(20_004_001)), 123);
+        // One too low for the size, the rate or the bitrate is raised, one that fits stays, and
+        // a stream past every level says the highest.
+        for (asked, needs, level) in [
+            (120, needs(2880, 1620, 30.0, None), 150),
+            (120, needs(1920, 1080, 60.0, None), 123),
+            (120, needs(1920, 1080, 30.0, Some(15_000_000)), 123),
+            (153, needs(1920, 1080, 30.0, None), 153),
+            (120, needs(8192, 8192, 60.0, None), 186),
+        ] {
+            assert_eq!(
+                choose_level(Some(asked), &needs),
+                level,
+                "{asked}, {needs:?}"
+            );
+        }
     }
 }

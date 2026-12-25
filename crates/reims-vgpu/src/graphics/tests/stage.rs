@@ -353,6 +353,117 @@ fn a_make_refused_for_its_stage_is_made_again_after_its_fill() {
     }
 }
 
+/// A create held for its stage's fill that a command buffer waits for is made again ahead of the
+/// pipeline compiles waiting for a thread, so the buffer waits for none of them.
+#[test]
+fn a_held_make_a_buffer_waits_for_goes_ahead_of_the_compiles_waiting() {
+    const OTHERS: u64 = 40;
+    let (device, platform, mut guest, mut ring) = with_states(&[]);
+    let pool = &device.control.pool;
+    create_refused_for_stage_7(&device, &platform, &mut guest);
+    ring.send(&device, dispatching(100));
+    let held = obj(CONTEXT, 11);
+    assert!(
+        eventually(|| pool.held_creates() == [(held, true)]),
+        "the buffer asked for nothing: {:x?}",
+        pool.held_creates()
+    );
+    // The threads each hold one of the others, and the rest wait.
+    pool.hold();
+    for n in 0..OTHERS {
+        guest.send(
+            &device,
+            compute_pipeline_create(obj(CONTEXT, 20 + n), obj(CONTEXT, 10)),
+        );
+    }
+    let queued = |id: u64| pool.place(id).starts_with("its translation's turn");
+    assert!(
+        eventually(|| queued(obj(CONTEXT, 20 + OTHERS - 1))),
+        "the others were not handed over"
+    );
+    // The held one's first make, and one of the others for each thread.
+    let taken = 1 + pool.driver_threads() + 1;
+    assert!(
+        eventually(|| pool.pipelines_taken().len() == taken),
+        "a thread took none of the others"
+    );
+    assert!(platform.world().stages().end(7, FillEnd::Filled));
+    assert!(eventually(|| queued(held)), "not made again");
+    pool.release();
+    assert_eq!(completed(&platform, &mut ring, 100), RGFX_CB_OK);
+    assert_eq!(pool.pipelines_taken().get(taken), Some(&held));
+}
+
+/// A quiesce while a compute state's create is held for its stage's fill is refused, with an error
+/// line that names it: the create's process waits for its reply, which a snapshot would not
+/// record, and the compile pool is idle meanwhile. Once the fill has ended the state is stored,
+/// its reply posted, and the device quiesces
+#[test]
+fn a_quiesce_is_refused_while_a_make_is_held_for_its_stage() {
+    let (device, platform, mut guest, _ring) = with_states(&[]);
+    create_refused_for_stage_7(&device, &platform, &mut guest);
+    let (refused, lines) = with_error_lines(|| kind(device.quiesce()));
+    assert_eq!(refused, Err(Error::HostResources));
+    assert!(!device.device.is_quiesced());
+    let said = "and 1 pipeline(s) of its apps are still being compiled";
+    assert_eq!(
+        lines.iter().filter(|line| line.contains(said)).count(),
+        1,
+        "{lines:?}"
+    );
+    assert!(platform.world().stages().end(7, FillEnd::Filled));
+    expect_reflection(&mut guest, obj(CONTEXT, 11), RGFX_PIPELINE_OK);
+    assert_eq!(kind(device.quiesce()), Ok(()));
+    assert!(!state_11_pending(&device), "the state is stored");
+    device.unquiesce();
+}
+
+/// A quiesce while a pipeline is being compiled on the compile pool waits 10 s for it on the
+/// platform's clock, then is refused, with an error line that says how many are, and leaves the
+/// device running: the user saves again later. Once the compile has ended the device quiesces
+#[test]
+fn a_quiesce_is_refused_while_a_compile_outlasts_its_bound() {
+    use reims_vgpu_vulkan::core::testkit::impls::resource::FINISH;
+
+    let (device, platform, mut guest, _ring) = with_states(&[]);
+    let world = platform.world();
+    let held = HeldCall::new();
+    world.script.push(FINISH, Step::Hold(held.clone()));
+    guest.send(
+        &device,
+        compute_pipeline_create(obj(CONTEXT, 11), obj(CONTEXT, 10)),
+    );
+    guest.event_unstored().expect("the create's reply");
+    assert!(
+        held.reached(Duration::from_secs(60)),
+        "the make was never finished"
+    );
+    let ended = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            // The quiesce reads its clock from where it begins, a moment not told here.
+            while !ended.load(Ordering::SeqCst) {
+                platform.virtual_clock().advance(Duration::from_secs(1));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let (refused, lines) = with_error_lines(|| kind(device.quiesce()));
+        ended.store(true, Ordering::SeqCst);
+        assert_eq!(refused, Err(Error::HostResources));
+        let said = "1 pipeline(s) of the VM's apps are still being compiled after 10 s; try again";
+        assert_eq!(
+            lines.iter().filter(|line| line.contains(said)).count(),
+            1,
+            "{lines:?}"
+        );
+    });
+    assert!(!device.device.is_quiesced());
+    held.open();
+    assert_eq!(kind(device.quiesce()), Ok(()));
+    assert!(!state_11_pending(&device), "the state is stored");
+    device.unquiesce();
+}
+
 /// A compute state's make whose stage's fill ends `end`, failed or breached, is answered its
 /// first refusal at the fill's end, and made no more; a command buffer that names the state
 /// meanwhile then runs with it refused, its dispatch dropped, and fails with Metal's

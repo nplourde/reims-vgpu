@@ -14,24 +14,13 @@
 // it is posted, so the device never ends a hold the kext gave after it. Each reason a copy block is
 // refused has its own name, logged once.
 #include "RgfxSurfaceBlocks.hpp"
+#include "check.hpp"
 
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 
 namespace {
-int checks = 0;
-
-void check(bool ok, const char *what)
-{
-	checks++;
-	if (!ok) {
-		std::fprintf(stderr, "surface_blocks_test: FAILED: %s\n", what);
-		std::exit(1);
-	}
-}
-
 const char kA = 0, kB = 0, kC = 0;
 const void *const a = &kA;
 const void *const b = &kB;
@@ -56,6 +45,28 @@ RgfxSurfaceEntry &cachedEntry(RgfxSurfaceTable &t, uint32_t i, RgfxPageRun *run,
 	e.cache = cache;
 	e.cached = true;
 	return e;
+}
+
+// A new block of either mode is found again by its pages, as the next process that asks the surface
+// finds it, and by no other length; the one in place is pending until the device answers.
+void filled()
+{
+	for (const bool inPlace : {false, true}) {
+		RgfxSurfaceEntry entries[2] = {};
+		RgfxSurfaceTable t = {entries, 2};
+		RgfxPageRun runs[2] = {{0x10000, 0x3000}, {0x40000, 0x1000}};
+		rgfxSurfaceFill(entries[1], 0x100000, 0x5000, 7, inPlace, 0x3e00, runs, 2);
+		const RgfxPageRun asked[2] = {{0x10000, 0x3000}, {0x40000, 0x1000}};
+		bool differs = true;
+		check(rgfxSurfaceFind(t, asked, 2, 0x3e00, 0x5000, inPlace, &differs) == 1 && !differs,
+		      "a new block is found by its pages");
+		check(rgfxSurfaceFind(t, asked, 2, 0x4000, 0x5000, inPlace, &differs) == -1 && !differs,
+		      "and by its length");
+		check(rgfxSurfaceFind(t, asked, 2, 0x3e00, 0x6000, inPlace, &differs) == -1 && differs,
+		      "one of another size differs");
+		check(entries[1].offset == 0x100000 && entries[1].serial == 7, "its place and serial");
+		check(rgfxSurfacePending(t, asked, 2) == inPlace, "one in place waits for the device");
+	}
 }
 
 void dormancy()
@@ -526,13 +537,13 @@ void unshareOrder()
 		check(rgfxBlockFree(x.table, &x.e, offset) == kRgfxBlockOk,
 		      "the block is freed for its release (letGoBlock)");
 		RgfxBlock next = {};
-		check(!rgfxBlockNextRelease(x.table, &next),
+		check(!rgfxBlockNextRelease(x.table, &next, nullptr),
 		      "its release is not posted ahead of a's unshare");
 		check(rgfxBlockUnsharing(x.table, offset), "the block still waits for it");
 		x.device.unshare(1, offset);
 		check(rgfxBlockEndUnshare(x.table, mark),
 		      "a's unshare posted: the release is due, and its poster runs the release worker");
-		check(rgfxBlockNextRelease(x.table, &next) && next.offset == offset,
+		check(rgfxBlockNextRelease(x.table, &next, nullptr) && next.offset == offset,
 		      "the release is posted");
 		x.device.release(offset);
 		rgfxBlockReleased(x.table, offset, next.serial, true);
@@ -673,6 +684,7 @@ int main()
 	cachedBySurface();
 	askNotMapping();
 	runsWalk();
+	filled();
 	dormancy();
 	sharing();
 	unshareOrder();

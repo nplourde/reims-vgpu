@@ -4,22 +4,11 @@
 // before IOFramebuffer registers its connect interrupt fires once it does, and the mode
 // configuration a WindowServer left goes at the next server connection after a change.
 #include "RgfxDisplayModes.hpp"
+#include "check.hpp"
 
 #include <cstdio>
-#include <cstdlib>
 
 namespace {
-int checks = 0;
-
-void check(bool ok, const char *what)
-{
-	checks++;
-	if (!ok) {
-		std::fprintf(stderr, "display_modes_test: FAILED: %s\n", what);
-		std::exit(1);
-	}
-}
-
 // The OS's timing, which the rules only keep.
 struct Timing {
 	uint32_t tag;
@@ -246,6 +235,91 @@ void aModeTheDeviceNoLongerShowsIsNeverShown()
 	check(p.take(&kResized, 1, 0) && p.stale(kProgrammed), "after the resize it is");
 }
 
+// A display's modes as the host lists them: each size at each rate, the first the preferred one.
+using Listed = RgfxDisplayModes<Timing, 8>;
+template <uint32_t N> Listed listed(const RgfxMode (&modes)[N])
+{
+	static_assert(N <= 8, "the list holds them");
+	Listed m;
+	m.reset();
+	check(m.take(modes, N, 0), "the list is taken");
+	return m;
+}
+// Whether, on a host screen of `scale120ths`, the guest may start on just the modes `startable`
+// has the bits of.
+template <uint32_t N>
+bool only(const RgfxMode (&modes)[N], uint32_t startable, uint32_t scale120ths = 120)
+{
+	const Listed m = listed(modes);
+	for (uint32_t i = 0; i < N; i++) {
+		if (m.starts(m.modes[i], scale120ths) != ((startable >> i) & 1))
+			return false;
+	}
+	return true;
+}
+
+// Of a display 3840 pixels or more either way and faster than 60 Hz, the guest may start only on
+// the modes at the screen's rate, at the screen's size or a larger one whose text is as large as
+// the host's; of any other display, on every mode.
+void aLargeFastDisplayStartsAtItsScreensRateAndSize()
+{
+	const RgfxMode fast[] = {{0, 3840, 2160, 180000}, {0, 3360, 1890, 180000},
+	                         {0, 3840, 2160, 60000},  {0, 3360, 1890, 60000},
+	                         {0, 5120, 2880, 180000}, {0, 5120, 2880, 60000}};
+	check(only(fast, 0x11, 180), "180 and 60 Hz at 1.5x: the two at 180 Hz");
+	const RgfxMode close[] = {{0, 3840, 2400, 180000}, {0, 1920, 1200, 180000},
+	                          {0, 3840, 2400, 144000}, {0, 3840, 2400, 120000}};
+	check(only(close, 0x1), "180, 144 and 120 Hz: the one at 180 Hz");
+	const RgfxMode alone[] = {{0, 3840, 2400, 119880}, {0, 3360, 2100, 119880}};
+	check(only(alone, 0x1), "119.88 Hz alone: the screen's size");
+	const RgfxMode hundred[] = {{0, 3840, 2160, 100000}, {0, 3840, 2160, 60000}};
+	check(only(hundred, 0x1), "100 and 60 Hz: the one at 100 Hz");
+	const RgfxMode tall[] = {{0, 2160, 3840, 144000}, {0, 2160, 3840, 60000}};
+	check(only(tall, 0x1), "a screen on its side counts by its height");
+	const RgfxMode larger[] = {{0, 2880, 1800, 120000}, {0, 1440, 900, 120000},
+	                           {0, 2880, 1800, 60000},  {0, 3840, 2400, 120000}};
+	check(only(larger, 0x9, 180), "the larger size alone 3840 wide, at 1.5x");
+	check(only(larger, 0x1, 240), "the same at 2x: the screen's size");
+
+	const RgfxMode slow[] = {{0, 3840, 2160, 60000}, {0, 3360, 1890, 60000},
+	                         {0, 3840, 2160, 50000}};
+	check(only(slow, 0x7), "60 Hz: every mode");
+	const RgfxMode small[] = {{0, 2560, 1440, 180000}, {0, 1920, 1080, 180000},
+	                          {0, 2560, 1440, 60000}};
+	check(only(small, 0x7), "2560 x 1440 at 180 Hz: every mode");
+	const RgfxMode slower[] = {{0, 3840, 2160, 60000}, {0, 3840, 2160, 120000}};
+	check(only(slower, 0x3), "a faster rate the screen is not at: every mode");
+}
+
+// The modes a 3840 x 2160 display lists on a host screen at 60 and at 144 Hz, at 1x, 1.5x and 2x
+// (the larger ones above 1x alone), and on which of them the guest may start.
+void aLargerSizeStartsOnlyWhereItsTextIsTheHosts()
+{
+	const RgfxMode plain60[] = {{0, 3840, 2160, 60000}, {0, 3360, 1890, 60000}};
+	check(only(plain60, 0x3, 120), "60 Hz at 1x: every mode");
+	const RgfxMode dense60[] = {{0, 3840, 2160, 60000}, {0, 3360, 1890, 60000},
+	                            {0, 5120, 2880, 60000}};
+	check(only(dense60, 0x7, 180), "60 Hz at 1.5x: every mode");
+	check(only(dense60, 0x7, 240), "60 Hz at 2x: every mode");
+	const RgfxMode plain144[] = {{0, 3840, 2160, 144000}, {0, 3360, 1890, 144000},
+	                             {0, 3840, 2160, 60000},  {0, 3360, 1890, 60000}};
+	check(only(plain144, 0x1, 120), "144 Hz at 1x: the screen's size");
+	const RgfxMode dense144[] = {{0, 3840, 2160, 144000}, {0, 3360, 1890, 144000},
+	                             {0, 3840, 2160, 60000},  {0, 3360, 1890, 60000},
+	                             {0, 5120, 2880, 144000}, {0, 5120, 2880, 60000}};
+	check(only(dense144, 0x11, 180), "144 Hz at 1.5x: 5120 x 2880, the host's points, too");
+	check(only(dense144, 0x1, 240), "144 Hz at 2x: the screen's size, the host's points");
+	check(only(dense144, 0x1, 210), "144 Hz at 1.75x: 5120 x 2880 is not the host's");
+	// At 1.75x and at 1.25x the device lists the size of the host's points besides. Below 1.5x it
+	// takes more than 1.78 times the screen's pixels, and is no start.
+	const RgfxMode by175[] = {{0, 3840, 2160, 144000}, {0, 5120, 2880, 144000},
+	                          {0, 4384, 2466, 144000}};
+	check(only(by175, 0x5, 210), "144 Hz at 1.75x: 4384 x 2466, the host's points, too");
+	const RgfxMode by125[] = {{0, 3840, 2160, 144000}, {0, 5120, 2880, 144000},
+	                          {0, 6144, 3456, 144000}};
+	check(only(by125, 0x1, 150), "144 Hz at 1.25x: the screen's size, not 6144 x 3456");
+}
+
 // A mode or depth the framebuffer does not hold is answered as Apple's paravirtual framebuffer
 // answers it: kIOReturnUnsupportedMode for the pixel information, kIOReturnError elsewhere.
 void anUnknownModeIsAnsweredAsApplesFramebufferDoes()
@@ -274,6 +348,8 @@ int main()
 	idsStayWithTheirModes();
 	hiDpiModesHalveExactly();
 	aModeTheDeviceNoLongerShowsIsNeverShown();
+	aLargeFastDisplayStartsAtItsScreensRateAndSize();
+	aLargerSizeStartsOnlyWhereItsTextIsTheHosts();
 	anUnknownModeIsAnsweredAsApplesFramebufferDoes();
 	std::printf("display_modes_test: OK (%d checks)\n", checks);
 	return 0;

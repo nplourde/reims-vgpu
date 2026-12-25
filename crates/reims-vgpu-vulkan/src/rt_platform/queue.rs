@@ -5,11 +5,11 @@ use metal2vulkan_runtime as rt;
 
 use crate::core::platform::command::CommandQueue;
 use crate::core::platform::{Handle, Platform};
-use crate::core::raise::{OnFault, RaiseResult};
+use crate::recorder::recorded;
 
 use super::command::RtCommandBuffer;
 use super::device::RtDevice;
-use super::unbuilt::rt_refused_create;
+use super::unbuilt::rt_refused;
 use super::{RtObj, RtPlatform};
 
 /// `id<MTLCommandQueue>` on metal2vulkan-runtime.
@@ -36,29 +36,23 @@ impl CommandQueue<RtPlatform> for RtObj<RtQueue> {
     /// rt's command buffer, which waits as Metal's does while the queue's most command buffers
     /// are made and not yet completed; nil where rt refuses it, counted under the refusal's kind
     /// (a wait for room on rt's own handler thread, a quiesced device).
-    fn command_buffer(
-        &self,
-        on: OnFault,
-    ) -> RaiseResult<Option<<RtPlatform as Platform>::CommandBuffer>> {
-        let recorded_call = crate::recorder::rec_call!("commandBuffer", self);
-        let recorded_answer = crate::recorder::run(
-            || -> RaiseResult<Option<<RtPlatform as Platform>::CommandBuffer>> {
-                let _ = on;
-                Ok(match self.rt.command_buffer() {
+    fn command_buffer(&self) -> Option<<RtPlatform as Platform>::CommandBuffer> {
+        recorded!(
+            ("commandBuffer", self),
+            || -> Option<<RtPlatform as Platform>::CommandBuffer> {
+                match self.rt.command_buffer() {
                     Ok(made) => Some(RtObj::new(RtCommandBuffer::new(
                         made,
                         self.rt.clone(),
                         self.device.clone_ref(),
                     ))),
                     Err(error) => {
-                        rt_refused_create("commandBuffer", &error);
+                        rt_refused("commandBuffer", &error);
                         None
                     }
-                })
-            },
-        );
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
+                }
+            }
+        )
     }
 
     /// Nothing: a label is a diagnostic, and nothing reads it back.

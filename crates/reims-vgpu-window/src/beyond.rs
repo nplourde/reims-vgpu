@@ -22,7 +22,7 @@
 //! through XWayland, whose warp moves XWayland's own pointer alone) the drag's end lets nothing
 //! go: the pointer stays away, its moves and buttons going on to the guest's desktop wherever the
 //! guest's cursor is, until it lands back over the window's own display, where it is let go over
-//! the cursor ([`Hold::Unlock`]; `native::sdl_thread::input`, `stays_away`). Let go where it was
+//! the cursor ([`Hold::Unlock`]; `crate::input`, `stays_away`). Let go where it was
 //! held instead, its next move was the window's, and took the guest's cursor back to the display
 //! the drag left. The release chord, the keyboard lost and the window's end let go of it too, the
 //! host's pointer where it was held; the guest's cursor stays where it is.
@@ -82,7 +82,7 @@ pub struct Beyond {
 /// for that display. Not a point: a compositor may hold a confined pointer short
 /// of the edge. KWin keeps it where it was when a move would take it out of the region, rather
 /// than sliding it to the region's edge, so a push stops short by up to one move's length:
-/// measured on KWin on Wayland at a scale of 1.9 (lane dragcross, potluck job m3-max-35056), a
+/// measured on KWin on Wayland at a scale of 1.9 (lane dragcross, potluck job 35056), a
 /// mouse pushed left at about 5 points a move stopped 2.6 points short of the image's left edge
 /// and stayed there, and a pointer that had to come within a point of the edge never left. A fast
 /// hand's moves are tens of points.

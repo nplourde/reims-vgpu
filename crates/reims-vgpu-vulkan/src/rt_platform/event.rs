@@ -13,22 +13,18 @@ use metal2vulkan_runtime as rt;
 
 use crate::core::platform::Platform;
 use crate::core::platform::event::{Notification, SharedEvent};
-use crate::core::raise::RaiseResult;
-use crate::core::rt::BlockEnv;
+use crate::core::work::enter_ours;
+use crate::recorder::recorded;
 
 use super::unbuilt::rt_refused;
 use super::{RtObj, RtPlatform};
 
 impl SharedEvent<RtPlatform> for RtObj<rt::SharedEvent> {
     /// rt's: raises the host's value; a value not above it changes nothing.
-    fn set_signaled_value(&self, signaled_value: u64) -> RaiseResult<()> {
-        let recorded_call = crate::recorder::rec_call!("setSignaledValue:", self, signaled_value);
-        let recorded_answer = crate::recorder::run(|| -> RaiseResult<()> {
+    fn set_signaled_value(&self, signaled_value: u64) {
+        recorded!(("setSignaledValue:", self, signaled_value), || {
             rt::SharedEvent::set_signaled_value(self, signaled_value);
-            Ok(())
-        });
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
+        })
     }
 
     /// rt's value. In a process that records, it is answered once the recorder compared what the
@@ -48,29 +44,29 @@ impl SharedEvent<RtPlatform> for RtObj<rt::SharedEvent> {
     /// the value reached returns once the recorder compared what the command buffers that signal
     /// the event could have written ([`crate::recorder::event_reached`]).
     fn wait_until_signaled_value(&self, value: u64, milliseconds: u64) -> bool {
-        let recorded_call = crate::recorder::rec_call!(
-            "waitUntilSignaledValue:timeoutMS:",
-            self,
-            value,
-            milliseconds
-        );
-        let recorded_answer = crate::recorder::run(|| -> bool {
-            let timeout = Duration::from_millis(milliseconds);
-            match rt::SharedEvent::wait_until_signaled_value(self, value, timeout) {
-                Ok(reached) => {
-                    if reached && let Some(id) = crate::recorder::event_key(self) {
-                        crate::recorder::event_reached(id, value);
+        recorded!(
+            (
+                "waitUntilSignaledValue:timeoutMS:",
+                self,
+                value,
+                milliseconds
+            ),
+            || -> bool {
+                let timeout = Duration::from_millis(milliseconds);
+                match rt::SharedEvent::wait_until_signaled_value(self, value, timeout) {
+                    Ok(reached) => {
+                        if reached && let Some(id) = crate::recorder::event_key(self) {
+                            crate::recorder::event_reached(id, value);
+                        }
+                        reached
                     }
-                    reached
-                }
-                Err(error) => {
-                    rt_refused("waitUntilSignaledValue:timeoutMS:", &error);
-                    false
+                    Err(error) => {
+                        rt_refused("waitUntilSignaledValue:timeoutMS:", &error);
+                        false
+                    }
                 }
             }
-        });
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
+        )
     }
 
     /// `block` runs once on rt's completion thread (the module's docs), once the value reaches
@@ -82,14 +78,18 @@ impl SharedEvent<RtPlatform> for RtObj<rt::SharedEvent> {
         listener: &<RtPlatform as Platform>::SharedEventListener,
         value: u64,
         block: Notification,
-    ) -> RaiseResult<()> {
+    ) {
         let _ = listener;
         #[cfg(test)]
         let slot = crate::core::testkit::capture::current_slot();
         let recorded = crate::recorder::event_key(self);
         let notification = move |_value: u64| {
+            // It posts the event's signal to the guest and raises its interrupt: on the guest's
+            // wake path (`crate::os::ask_wake_slice`), on a thread that may run no completed
+            // handler, which would have asked.
+            crate::os::ask_wake_slice();
             // A callout on rt's thread: marked ours, so a panic here aborts.
-            let _env = BlockEnv::foreign();
+            let _env = enter_ours();
             if let Some(id) = recorded {
                 crate::recorder::event_reached(id, value);
             }
@@ -101,7 +101,6 @@ impl SharedEvent<RtPlatform> for RtObj<rt::SharedEvent> {
         if let Err(error) = rt::SharedEvent::notify_listener(self, value, notification) {
             rt_refused("notifyListener:atValue:block:", &error);
         }
-        Ok(())
     }
 }
 
@@ -111,15 +110,10 @@ mod tests {
     use std::thread::{self, ThreadId};
 
     use super::*;
+    use crate::answer::counted;
     use crate::core::platform::Handle as _;
     use crate::core::platform::device::GpuDevice as _;
     use crate::rt_platform::RtRefusal;
-
-    fn counted(code: &str) -> u64 {
-        (crate::answer::degradation_counts().into_iter())
-            .find(|(c, _)| c == code)
-            .map_or(0, |(_, n)| n)
-    }
 
     /// A shared event on the GPU the test holds: set from the host, its value only rises; a wait
     /// answers true for a value reached and false at its timeout for one not; a notification
@@ -131,8 +125,8 @@ mod tests {
         let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
         let event = device.new_shared_event().expect("a shared event");
         assert_eq!(event.signaled_value(), 0);
-        assert_eq!(event.set_signaled_value(3), Ok(()));
-        assert_eq!(event.set_signaled_value(2), Ok(()));
+        event.set_signaled_value(3);
+        event.set_signaled_value(2);
         assert_eq!(event.signaled_value(), 3);
         assert!(event.wait_until_signaled_value(3, 0));
         assert!(!event.wait_until_signaled_value(4, 10));
@@ -145,15 +139,13 @@ mod tests {
                 let _ = tell.send(thread::current().id());
             })
         };
-        assert_eq!(
-            event.notify_listener(&listener, 5, notify(tell.clone())),
-            Ok(())
-        );
+
+        event.notify_listener(&listener, 5, notify(tell.clone()));
         assert!(told.recv_timeout(Duration::from_millis(50)).is_err());
-        assert_eq!(event.set_signaled_value(5), Ok(()));
+        event.set_signaled_value(5);
         let ran = told.recv_timeout(Duration::from_secs(10));
         assert_ne!(ran.expect("the notification ran"), asker);
-        assert_eq!(event.notify_listener(&listener, 4, notify(tell)), Ok(()));
+        event.notify_listener(&listener, 4, notify(tell));
         let ran = told.recv_timeout(Duration::from_secs(10));
         assert_ne!(ran.expect("the notification of a value reached ran"), asker);
 
@@ -165,10 +157,30 @@ mod tests {
         let wait = move || {
             let _ = tell.send(again.wait_until_signaled_value(100, 1000));
         };
-        assert_eq!(event.notify_listener(&listener, 5, Box::new(wait)), Ok(()));
+        event.notify_listener(&listener, 5, Box::new(wait));
         let waited = told.recv_timeout(Duration::from_secs(10));
         assert_eq!(waited, Ok(false));
         assert_eq!(counted(ours), before.1 + 1);
         assert_eq!(counted(metal), before.0);
+    }
+
+    /// On the GPU the test holds: a notification posts to the guest and raises its interrupt, so
+    /// it runs with the wake slice (`crate::os::ask_wake_slice`), here on a device that ran no
+    /// completed handler, whose first would ask for its thread.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_notification_runs_with_the_wake_slice_on_vulkan() {
+        let platform = RtPlatform::new();
+        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        let event = device.new_shared_event().expect("a shared event");
+        let listener = platform.new_shared_event_listener();
+        let (tell, told) = mpsc::channel::<u64>();
+        let block: Notification = Box::new(move || {
+            let _ = tell.send(crate::os::own_slice());
+        });
+        event.notify_listener(&listener, 1, block);
+        event.set_signaled_value(1);
+        let ran = told.recv_timeout(Duration::from_secs(10));
+        assert_eq!(ran, Ok(crate::os::WAKE_SLICE_NS));
     }
 }

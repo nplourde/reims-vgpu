@@ -25,6 +25,14 @@
 //! gains the keyboard ([`Grab::release`]), and ends a game's pointer lock. The title names it
 //! while the grab or a lock holds ([`Grab::title_suffix`]).
 //!
+//! While the VM or its picture stands (`crate::close`), the window holds nothing: the shell has its
+//! keys, and a game's lock ends, until it goes on ([`Grab::stands`]). A person before a full screen
+//! that answers nothing gets to the rest of the computer so, with no chord to know.
+//!
+//! The full-screen chord, Ctrl+Alt+Enter ([`full_screen_chord`]), takes the window into full
+//! screen and out of it on Linux and Windows, where the grab hands the guest the shell's own keys
+//! for that. macOS has the green button and ⌃⌘F.
+//!
 //! Each SDL window logs at info each gain and loss of the keyboard, with whether SDL then holds
 //! its keyboard grab, and each ask for the grab and each letting go, with what that left and,
 //! where the release chord let it go, the chord's keys as they went down ([`keyboard_line`]).
@@ -66,6 +74,21 @@ pub fn chord_name(host: HostOs) -> &'static str {
     }
 }
 
+/// Whether the key `usage`, going down while the guest was told the modifiers `held` are down, is
+/// the full-screen chord's: Enter, the keypad's too, with Ctrl and Alt of either side and neither
+/// Shift nor Super, whose chords stay the guest's.
+pub fn full_screen_chord(usage: u16, held: Modifiers) -> bool {
+    const ENTER: u16 = 0x28;
+    const KEYPAD_ENTER: u16 = 0x58;
+    let ctrl_alt = Modifiers {
+        control: true,
+        option: true,
+        command: false,
+        shift: false,
+    };
+    matches!(usage, ENTER | KEYPAD_ENTER) && held == ctrl_alt
+}
+
 /// What the title says on `host` while the keyboard grab holds (`keyboard`), a game's pointer
 /// lock holds (`pointer`), or both: the release chord, and what it lets go. Nothing while
 /// neither holds.
@@ -74,8 +97,8 @@ pub fn chord_name(host: HostOs) -> &'static str {
 /// (`handle::title`): SDL sets an X11 window's `WM_NAME` through `XmbTextListToTextProperty`, in
 /// the process's locale, which is C under QEMU, so a character past ASCII, an em dash among them,
 /// reaches the window manager as other bytes, or, where the locale has no such character, SDL
-/// sets neither `WM_NAME` nor `_NET_WM_NAME`. macOS's ⌃⌥⌘ stay: AppKit, and SDL's window on
-/// macOS, take the title as UTF-8.
+/// sets neither `WM_NAME` nor `_NET_WM_NAME`. macOS's ⌃⌥⌘ stay, as AppKit
+/// takes the title as UTF-8.
 pub fn held_suffix(host: HostOs, keyboard: bool, pointer: bool) -> &'static str {
     match (host, keyboard, pointer) {
         (_, false, false) => "",
@@ -171,6 +194,8 @@ pub fn pointer_outside_image(dragging: bool) -> bool {
 pub struct Grab {
     /// The release chord gave the shell its keys, until the window next gains the keyboard.
     released: bool,
+    /// The VM or its picture stands ([`Grab::stands`]).
+    stands: bool,
 }
 
 impl Grab {
@@ -180,9 +205,16 @@ impl Grab {
     }
 
     /// Whether the window on `host` asks for the keyboard grab: where its OS takes one, until the
-    /// release chord (the module doc). The OS holds it only while the window has the keyboard.
+    /// release chord, and not while the VM or its picture stands (the module doc). The OS holds it
+    /// only while the window has the keyboard.
     pub fn holds_keyboard(&self, host: HostOs) -> bool {
-        host.grabs_the_keyboard() && !self.released
+        host.grabs_the_keyboard() && !self.released && !self.stands
+    }
+
+    /// The VM or its picture stands (`stands`), or goes on: the grab is let go meanwhile, and a
+    /// release by the chord stays one after it. Whether that changed.
+    pub fn stands(&mut self, stands: bool) -> bool {
+        std::mem::replace(&mut self.stands, stands) != stands
     }
 
     /// The window gained the keyboard: the grab is held again after a release. Whether it was
@@ -277,6 +309,66 @@ mod tests {
             assert!(grab.focus_gained());
             assert!(grab.holds_keyboard(host));
             assert!(!grab.focus_gained());
+        }
+    }
+
+    /// While the VM or its picture stands the window holds no keyboard, though it gains it
+    /// meanwhile, and the title names no chord; it holds it again as the VM goes on, but where the
+    /// release chord let it go before
+    #[test]
+    fn a_vm_that_stands_leaves_the_shell_its_keys() {
+        for host in [HostOs::Linux, HostOs::Windows] {
+            for released in [false, true] {
+                let mut grab = Grab::new();
+                if released {
+                    grab.release();
+                }
+                assert!(grab.stands(true) && !grab.stands(true));
+                assert!(!grab.holds_keyboard(host));
+                assert_eq!(grab.title_suffix(host, false), "");
+                assert!(!grab.release_chord(CHORD, host, false), "nothing to let go");
+                assert!(grab.stands(false));
+                assert_eq!(grab.holds_keyboard(host), !released);
+                grab.stands(true);
+                grab.focus_gained();
+                assert!(
+                    !grab.holds_keyboard(host),
+                    "{host:?}: gained while it stands"
+                );
+                grab.stands(false);
+                assert!(grab.holds_keyboard(host));
+            }
+        }
+    }
+
+    /// Enter, the keypad's too, with Ctrl and Alt alone is the full-screen chord; with either
+    /// missing, or Shift or Super down too, and any other key, it is not
+    #[test]
+    fn ctrl_alt_enter_alone_is_the_full_screen_chord() {
+        let ctrl_alt = Modifiers {
+            command: false,
+            ..CHORD
+        };
+        assert!(full_screen_chord(0x28, ctrl_alt));
+        assert!(full_screen_chord(0x58, ctrl_alt));
+        assert!(!full_screen_chord(0x29, ctrl_alt), "Escape");
+        for held in [
+            Modifiers::default(),
+            Modifiers {
+                control: false,
+                ..ctrl_alt
+            },
+            Modifiers {
+                option: false,
+                ..ctrl_alt
+            },
+            Modifiers {
+                shift: true,
+                ..ctrl_alt
+            },
+            CHORD,
+        ] {
+            assert!(!full_screen_chord(0x28, held), "{held:?}");
         }
     }
 

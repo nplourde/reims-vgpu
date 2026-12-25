@@ -13,11 +13,19 @@
 //! records, counted ([`RECORDS_REPLACED`]), new records, hashing under a key of 16 random bytes,
 //! take their place and are saved at once; where no random bytes came for them, counted
 //! ([`RECORDS_UNKEPT`]), the records are kept for this run alone, in no file. After each turn
-//! that changed them, and as A dies, the runner saves them whole: to a new file beside the old,
-//! which only the service's user may read or write, synced, renamed over the old, and its
+//! that changed them, and as A dies, the runner has them saved whole: to a new file beside the
+//! old, which only the service's user may read or write, synced, renamed over the old, and its
 //! directory synced, so that a crash or a power cut leaves the old records or the new. A save
 //! that fails is counted ([`RECORDS_UNSAVED`]) and made again at their next change. The records
 //! hold the guests' and the shared link keys whole: none of the file's bytes is ever logged.
+//!
+//! A thread of its own makes the saves (the module `saves`), so that no stack waits for the disk
+//! but a guest that is given a stand-in key, for at most a second. The runner waits for every
+//! save only once its ends closed, as A dies.
+//!
+//! Once the arbiter's init of R ended, that thread also writes how many advertising sets a guest
+//! that uses them gets on R to the file [`Ends::guest_sets`] names, where one is given and it says
+//! otherwise ([`chosen::guest_sets`]); where that fails, counted ([`SETS_UNSAVED`]), A runs on.
 //!
 //! G's end is one guest's stream at a time, each taken from the guests' listening UNIX socket
 //! as the guest's controller model connects ([`Ends::guests`]), its model's first command
@@ -40,8 +48,17 @@
 //! whole and counted. One read takes at most [`READ_BYTES`].
 //!
 //! The runner ends, A dying, where:
-//! - the stop end closes or is written to ([`Death::Stopped`]): A was told to die, or whoever
-//!   held the stop end died;
+//! - the stop end closes or is written to ([`Death::Stopped`]): A was told to stop, or whoever
+//!   held the stop end died. A first ends every link R has and takes R off the air
+//!   ([`Arbiter::end`]), for at most [`END_MS`], so that each peer hears its link end; past it,
+//!   counted ([`LINKS_LEFT`]), the links left end with R's close, unannounced;
+//! - no guest has been attached for [`Ends::idle_ms`], where one is given, and the host has no
+//!   link on R ([`Death::Idle`]): the host's own stack can have R back without losing a device.
+//!   A's end is then as where it is told to stop. A guest that connects meanwhile waits in the
+//!   guests' socket, for the next A;
+//! - the host switched its Bluetooth off ([`Death::SwitchedOff`], [`crate::switch`]): A's end is
+//!   then as where it is told to stop, and the caller blocks R's own switch. Where H's switch can
+//!   no longer be read, counted ([`SWITCH_UNREAD`]), A goes on without it;
 //! - R's end closes or fails ([`Death::RealGone`]): R is gone;
 //! - the arbiter's init finds R cannot be shared ([`Death::Refused`]).
 //!
@@ -50,6 +67,16 @@
 //! closing R and handing it back to its own stack, whose init resets R (its links end:
 //! net/bluetooth/hci_sock.c:934-952, hci_sync.c:3873). H's end closing alone closes that end,
 //! counted, and the arbiter goes on, the packets for it going nowhere.
+//!
+//! **H's end closes before R's**, whatever ends the runner ([`Ends`], `Ports`). H has R's address,
+//! and the host's Bluetooth service, BlueZ, keeps one adapter of an address: where the kernel
+//! hands R back while BlueZ still has H, it refuses R as a second one, H then goes, and the host
+//! is left with no adapter until BlueZ starts again (read in BlueZ 5.87, src/adapter.c,
+//! read_info_complete; seen once on a real adapter). The close of /dev/vhci removes H before it
+//! returns (hci_vhci.c, vhci_release), so BlueZ is told of H's end before R's return, in that
+//! order. Where the process is killed the kernel closes its files, the highest descriptor first
+//! (fs/file.c, close_files; older kernels ran the puts it deferred in that order), so R's is
+//! opened before H's.
 //!
 //! A write to H failing with ENXIO is H down, not gone: the kernel takes no packet into a
 //! controller whose index is neither up nor initialising, as H's is while the host's stack has
@@ -70,7 +97,14 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::arbiter::{Arbiter, End};
+use crate::chosen;
+use crate::claims::Claims;
 use crate::records::Records;
+use crate::switch::Switch;
+
+mod saves;
+
+use saves::{HOLD_MS, Save, Saver, Writer};
 
 /// The most bytes one read takes from an end: one of the longest H4 packets (an ACL packet's
 /// kind byte, 4-byte header and 65535-byte payload: volume 4, part E, 5.4.2).
@@ -93,6 +127,18 @@ pub const GUEST_NOT_OWNER: &str = "a guest not of the socket's owner, refused: i
 /// The kind counted for each guest that connects while another is attached, its stream closed.
 pub const GUEST_REFUSED: &str = "a guest past the one attached, refused: its stream closed";
 
+/// The longest A's end waits for R to close its links, in milliseconds (INFERRED: a peer
+/// answers a disconnect within its latency, some tenths of a second; one out of range never
+/// does).
+pub const END_MS: u64 = 2000;
+
+/// The kind counted where A's end did not see every link of R's closed in time.
+pub const LINKS_LEFT: &str = "R's links not all ended in time: left to R's close";
+
+/// The kind counted where H's switch could not be read: the host's Bluetooth going off is no
+/// longer seen.
+pub const SWITCH_UNREAD: &str = "H's switch could not be read: not watched any more";
+
 /// The kernel's random source, which the runner reads the arbiter's random bytes from.
 pub const RANDOM_SOURCE: &str = "/dev/urandom";
 
@@ -111,11 +157,19 @@ pub const RECORDS_UNKEPT: &str = "no random bytes for new records: kept for this
 /// change.
 pub const RECORDS_UNSAVED: &str = "the records could not be saved: tried again at the next change";
 
+/// The kind counted where a guest's advertising sets could not be written down.
+pub const SETS_UNSAVED: &str = "how many advertising sets a guest gets is not written down";
+
 /// Why the runner ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Death {
     /// The stop end closed or was written to.
     Stopped,
+    /// No guest was attached for as long as [`Ends::idle_ms`] says, and the host had no link.
+    Idle,
+    /// The host switched its Bluetooth off, H's switch among them: the caller, once R is back
+    /// with the kernel, blocks R's.
+    SwitchedOff,
     /// R's end closed or failed.
     RealGone,
     /// The arbiter's init found R could not be shared, for this reason ([`Arbiter::refused`]):
@@ -123,13 +177,14 @@ pub enum Death {
     Refused(&'static str),
 }
 
-/// A's ends: R's user channel, H's controller, and the socket G's guests connect to.
+/// A's ends: R's user channel, H's controller, and the socket G's guests connect to. Dropped, H's
+/// closes before R's, as the fields are in that order: see the module's documentation.
 #[derive(Debug)]
 pub struct Ends {
-    /// R's.
-    pub real: OwnedFd,
     /// H's.
     pub host: OwnedFd,
+    /// R's.
+    pub real: OwnedFd,
     /// The guests' listening socket: each guest's stream is G's end in turn.
     pub guests: UnixListener,
     /// The user whose guests alone are taken, the socket's owner ([`socket_owner`]), where one
@@ -138,6 +193,13 @@ pub struct Ends {
     /// The file the arbiter's records are kept in from run to run, where one is given; else
     /// they are kept for this run alone.
     pub records: Option<PathBuf>,
+    /// The file that says how many of R's advertising sets a guest gets, where one is given.
+    pub guest_sets: Option<PathBuf>,
+    /// How long A goes on with no guest attached before it ends, in milliseconds, where it is to;
+    /// it goes on past that while the host has a link.
+    pub idle_ms: Option<u64>,
+    /// H's switch, where the host has one.
+    pub switch: Option<Switch>,
 }
 
 /// One end: its file while it is open, and the packet being written to it, with how much of it
@@ -150,26 +212,14 @@ struct Port {
 }
 
 impl Port {
-    /// `end`, open on `fd` where one is given.
-    fn new(end: End, fd: Option<OwnedFd>) -> io::Result<Port> {
-        let mut port = Port {
+    /// `end`, open on `fd`, which is non-blocking, where one is given.
+    fn new(end: End, fd: Option<OwnedFd>) -> Port {
+        Port {
             end,
-            file: None,
+            file: fd.map(File::from),
             pending: Vec::new(),
             sent: 0,
-        };
-        if let Some(fd) = fd {
-            port.open(fd)?;
         }
-        Ok(port)
-    }
-
-    /// The end opens on `fd`, made non-blocking.
-    fn open(&mut self, fd: OwnedFd) -> io::Result<()> {
-        let file = File::from(fd);
-        nonblocking(&file)?;
-        self.file = Some(file);
-        Ok(())
     }
 
     /// Whether a packet is partly written.
@@ -211,41 +261,90 @@ impl Port {
     }
 }
 
+/// The runner's ends. Dropped, H's closes before R's, as the fields are in that order: see the
+/// module's documentation.
+struct Ports {
+    host: Port,
+    real: Port,
+    guest: Port,
+}
+
+impl Ports {
+    /// The ends in the order a turn serves them.
+    fn each(&mut self) -> [&mut Port; 3] {
+        [&mut self.real, &mut self.host, &mut self.guest]
+    }
+}
+
 /// Runs `a` over `ends` until A dies: see the module's documentation. Err where poll itself
-/// failed, or the guests' socket did.
-pub fn run(a: &mut Arbiter, mut ends: Ends, stop: OwnedFd) -> io::Result<Death> {
+/// failed, or the guests' socket did, or the saves' thread could not be started.
+pub fn run(a: &mut Arbiter, ends: Ends, stop: OwnedFd) -> io::Result<Death> {
+    let writer = files(ends.records.clone(), ends.guest_sets.clone());
+    run_saving(a, ends, stop, writer, HOLD_MS)
+}
+
+/// [`run`], `writer` making the saves, and a guest's packets held for one for at most `hold_ms`.
+fn run_saving(
+    a: &mut Arbiter,
+    ends: Ends,
+    stop: OwnedFd,
+    writer: Writer,
+    hold_ms: u64,
+) -> io::Result<Death> {
     let mut random = File::open(RANDOM_SOURCE).ok();
     if random.is_none() {
         a.note(RANDOM_UNREAD);
     }
-    let records = ends.records.take();
-    let records = records.filter(|path| load_records(a, path, random.as_mut()));
-    let death = turns(a, ends, stop, &mut random, records.as_deref());
-    if let Some(path) = records.as_deref() {
-        save_records(a, path);
+    let loaded = match ends.records.as_deref() {
+        Some(path) => load_records(a, path, random.as_mut()),
+        None => Loaded::Unkept,
+    };
+    let (keeps, new) = match loaded {
+        Loaded::Unkept => (false, None),
+        Loaded::Kept => (true, None),
+        Loaded::New(bytes) => (true, Some(bytes)),
+    };
+    let sets = ends.guest_sets.is_some();
+    let mut saver = if keeps || sets {
+        Some(Saver::start(writer, keeps, new, sets, hold_ms)?)
+    } else {
+        None
+    };
+    let death = turns(a, ends, stop, &mut random, &mut saver);
+    if let Some(saver) = saver {
+        saver.finish(a);
     }
     death
 }
 
 /// The runner's turns over `ends` until A dies, `random` the random source while it can be
-/// read, and `records` the records' file where they are kept in one: see [`run`].
+/// read, and `saver` what makes its saves, where it makes any: see [`run`].
 fn turns(
     a: &mut Arbiter,
     ends: Ends,
     stop: OwnedFd,
     random: &mut Option<File>,
-    records: Option<&Path>,
+    saver: &mut Option<Saver>,
 ) -> io::Result<Death> {
     let start = origin();
+    // Before any end is taken out of `ends`, which closes them in their order where this fails.
+    ends.guests.set_nonblocking(true)?;
+    nonblocking(&ends.host)?;
+    nonblocking(&ends.real)?;
     let owner = ends.guest_uid;
+    let idle = ends.idle_ms;
+    let mut switch = ends.switch;
+    // Since when no guest is attached, while none is.
+    let mut alone: Option<u64> = None;
     let guests = ends.guests;
-    guests.set_nonblocking(true)?;
-    let mut ports = [
-        Port::new(End::Real, Some(ends.real))?,
-        Port::new(End::Host, Some(ends.host))?,
-        Port::new(End::Guest, None)?,
-    ];
+    let mut ports = Ports {
+        host: Port::new(End::Host, Some(ends.host)),
+        real: Port::new(End::Real, Some(ends.real)),
+        guest: Port::new(End::Guest, None),
+    };
     let mut buf = vec![0u8; READ_BYTES];
+    // Why A ends and until when it waits for its links' ends, once it was told to stop.
+    let mut ending: Option<(Death, u64)> = None;
     loop {
         if let Some(why) = a.refused() {
             return Ok(Death::Refused(why));
@@ -256,10 +355,14 @@ fn turns(
             a.note(RANDOM_UNREAD);
             *random = None;
         }
-        if let Some(path) = records {
-            save_records(a, path);
+        if let Some(saver) = saver.as_mut() {
+            saver.turn(a, millis(start));
         }
-        for port in &mut ports {
+        let held = saver.as_ref().and_then(Saver::held);
+        for port in ports.each() {
+            if port.end == End::Guest && port.file.is_some() && held.is_some() {
+                continue;
+            }
             if port.flush(a).is_err() {
                 if port.end == End::Real {
                     return Ok(Death::RealGone);
@@ -268,26 +371,73 @@ fn turns(
             }
         }
         let now = millis(start);
-        let timeout = a.deadline().map_or(-1, |at| {
+        if let Some((death, by)) = ending {
+            let all = a.ended();
+            if !all && now >= by {
+                a.note(LINKS_LEFT);
+            }
+            if all || now >= by {
+                return Ok(death);
+            }
+        }
+        let g = &ports.guest;
+        alone = g.file.is_none().then(|| alone.unwrap_or(now));
+        let leave = idle.zip(alone).map(|(ms, since)| since.saturating_add(ms));
+        if ending.is_none() && leave.is_some_and(|at| now >= at) && a.host_links() == 0 {
+            a.end();
+            ending = Some((Death::Idle, now.saturating_add(END_MS)));
+            continue;
+        }
+        // Past it, what R says next ends the host's last link: no time does.
+        let leave = leave.filter(|at| *at > now);
+        let times = [a.deadline(), ending.map(|(_, by)| by), leave, held];
+        let timeout = times.into_iter().flatten().min().map_or(-1, |at| {
             let ms = at.saturating_sub(now);
             libc::c_int::try_from(ms).unwrap_or(libc::c_int::MAX)
         });
-        let [r, h, g] = &ports;
         // A guest is taken where it may attach, or to be refused while another is attached.
-        let taking = g.file.is_some() || a.guest_may_attach();
+        let taking = ending.is_none() && (g.file.is_some() || a.guest_may_attach());
         let mut fds = [
-            readable(stop.as_raw_fd(), true),
-            poll_fd(r),
-            poll_fd(h),
-            poll_fd(g),
+            readable(stop.as_raw_fd(), ending.is_none()),
+            poll_fd(&ports.real),
+            poll_fd(&ports.host),
+            if held.is_some() {
+                listen_fd(g)
+            } else {
+                poll_fd(g)
+            },
+            saver
+                .as_ref()
+                .map_or(readable(-1, false), |s| readable(s.fd(), true)),
+            switch
+                .as_ref()
+                .map_or(readable(-1, false), |s| readable(s.as_raw_fd(), true)),
             readable(guests.as_raw_fd(), taking),
         ];
         wait(&mut fds, timeout)?;
-        let [stopped, ready @ .., arrived] = fds.map(|f| f.revents != 0);
+        let [stopped, ready @ .., saved, switched, arrived] = fds.map(|f| f.revents != 0);
         if stopped {
-            return Ok(Death::Stopped);
+            a.end();
+            ending = Some((Death::Stopped, millis(start).saturating_add(END_MS)));
         }
-        for (port, ready) in ports.iter_mut().zip(ready) {
+        if saved && let Some(saver) = saver.as_mut() {
+            saver.ended(a);
+        }
+        if switched && let Some(s) = switch.as_mut() {
+            match s.blocked() {
+                Ok(true) => {
+                    a.end();
+                    let by = ending.map_or(millis(start).saturating_add(END_MS), |(_, by)| by);
+                    ending = Some((Death::SwitchedOff, by));
+                }
+                Ok(false) => {}
+                Err(_) => {
+                    a.note(SWITCH_UNREAD);
+                    switch = None;
+                }
+            }
+        }
+        for (port, ready) in ports.each().into_iter().zip(ready) {
             if !ready {
                 continue;
             }
@@ -298,9 +448,8 @@ fn turns(
                 Err(_) => closed(a, port),
             }
         }
-        if arrived {
-            let [_, _, g] = &mut ports;
-            take(a, g, &guests, owner)?;
+        if arrived && ending.is_none() {
+            take(a, &mut ports.guest, &guests, owner)?;
         }
         a.at(millis(start));
     }
@@ -354,16 +503,27 @@ pub(crate) fn feed_random(a: &mut Arbiter, source: &mut impl Read) -> io::Result
     Ok(())
 }
 
+/// What [`load_records`] found.
+#[derive(Debug, PartialEq, Eq)]
+enum Loaded {
+    /// The file's records.
+    Kept,
+    /// New records, whose bytes are to be saved at once.
+    New(Vec<u8>),
+    /// Records kept for this run alone.
+    Unkept,
+}
+
 /// Loads `a`'s records from the file at `path`, at the runner's start. Where the file is absent,
 /// or could not be read as records (counted), new records made from 16 of `random`'s bytes take
-/// their place and are saved at once. False where no random bytes came for them, counted: the
-/// records are then kept for this run alone.
-fn load_records(a: &mut Arbiter, path: &Path, random: Option<&mut impl Read>) -> bool {
+/// their place. Where no random bytes came for them, counted, the records are kept for this run
+/// alone.
+fn load_records(a: &mut Arbiter, path: &Path, random: Option<&mut impl Read>) -> Loaded {
     match fs::read(path) {
         Ok(bytes) => {
             if let Ok(records) = Records::from_bytes(&bytes) {
                 a.load_records(records);
-                return true;
+                return Loaded::Kept;
             }
             a.note(RECORDS_REPLACED);
         }
@@ -373,28 +533,38 @@ fn load_records(a: &mut Arbiter, path: &Path, random: Option<&mut impl Read>) ->
     let mut seed = [0u8; 16];
     if random.is_none_or(|source| source.read_exact(&mut seed).is_err()) {
         a.note(RECORDS_UNKEPT);
-        return false;
+        return Loaded::Unkept;
     }
     a.load_records(Records::new(seed));
-    if write_records(path, &a.records().to_bytes()).is_err() {
-        a.note(RECORDS_UNSAVED);
-    }
-    true
+    Loaded::New(a.records().to_bytes())
 }
 
-/// Saves `a`'s records to the file at `path` where they changed since the last save. A save that
-/// fails is counted, and made again at their next change.
-fn save_records(a: &mut Arbiter, path: &Path) {
-    if let Some(bytes) = a.records_to_save()
-        && write_records(path, &bytes).is_err()
-    {
-        a.note(RECORDS_UNSAVED);
-    }
+/// What makes the saves: the records to the file at `records`, readable and writable by the
+/// service's user alone, and how many sets a guest gets to the one at `sets`. Nothing is asked of
+/// it where no file is named.
+fn files(records: Option<PathBuf>, sets: Option<PathBuf>) -> Writer {
+    Box::new(move |save| match (save, &records, &sets) {
+        (Save::Records(bytes), Some(path), _) => write_whole(path, &bytes, 0o600),
+        (Save::Sets(known), _, Some(path)) => save_guest_sets(&known, path),
+        _ => Ok(()),
+    })
 }
 
-/// Writes `bytes` over the file at `path`, whole or not at all: to a new file beside it, which
-/// only its owner may read or write, synced, then renamed over it, and its directory synced.
-fn write_records(path: &Path, bytes: &[u8]) -> io::Result<()> {
+/// Writes how many advertising sets a guest that uses them gets on R, `known`, to the file at
+/// `path`, where it does not say so already; nothing where R gave no address. It is 0 wherever such
+/// a guest is not told of LE Extended Advertising ([`Claims::guest_sets`]).
+fn save_guest_sets(known: &Claims, path: &Path) -> io::Result<()> {
+    let text = chosen::guest_sets(known.address, known.guest_sets());
+    let says = fs::read(path).is_ok_and(|bytes| bytes == text.as_bytes());
+    if says || !chosen::is_address(known.address) {
+        return Ok(());
+    }
+    write_whole(path, text.as_bytes(), 0o644)
+}
+
+/// Writes `bytes` over the file at `path`, whole or not at all: to a new file beside it of the
+/// permissions `mode`, synced, then renamed over it, and its directory synced.
+pub fn write_whole(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
     let mut name = path.as_os_str().to_owned();
     name.push(".new");
     let new = PathBuf::from(name);
@@ -402,10 +572,10 @@ fn write_records(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .write(true)
         .create(true)
         .truncate(true)
-        .mode(0o600)
+        .mode(mode)
         .custom_flags(libc::O_NOFOLLOW)
         .open(&new)?;
-    file.set_permissions(Permissions::from_mode(0o600))?;
+    file.set_permissions(Permissions::from_mode(mode))?;
     file.write_all(bytes)?;
     file.sync_all()?;
     fs::rename(&new, path)?;
@@ -433,9 +603,10 @@ fn take(
     };
     if owner.is_some_and(|uid| peer_uid(&stream).ok() != Some(uid)) {
         a.note(GUEST_NOT_OWNER);
-    } else if g.file.is_some() || g.open(stream.into()).is_err() {
+    } else if g.file.is_some() || stream.set_nonblocking(true).is_err() {
         a.note(GUEST_REFUSED);
     } else {
+        g.file = Some(File::from(OwnedFd::from(stream)));
         a.attach_guest();
     }
     Ok(())
@@ -548,6 +719,12 @@ fn poll_fd(port: &Port) -> libc::pollfd {
     }
 }
 
+/// What poll waits for on `port` while its packets are held: its bytes alone.
+fn listen_fd(port: &Port) -> libc::pollfd {
+    let fd = port.file.as_ref().map_or(-1, AsRawFd::as_raw_fd);
+    readable(fd, true)
+}
+
 /// What poll waits for on `fd`: its bytes where `on`, else nothing.
 fn readable(fd: RawFd, on: bool) -> libc::pollfd {
     libc::pollfd {
@@ -574,12 +751,12 @@ fn wait(fds: &mut [libc::pollfd], timeout: libc::c_int) -> io::Result<()> {
     Ok(())
 }
 
-/// Makes `file` non-blocking: its other file status flags (append, async I/O, direct I/O) are
+/// Makes `fd` non-blocking: its other file status flags (append, async I/O, direct I/O) are
 /// cleared, none of which A's ends use.
-fn nonblocking(file: &File) -> io::Result<()> {
-    // SAFETY: fcntl's F_SETFL takes an int and no pointer, and `file` owns its descriptor and
+fn nonblocking(fd: &OwnedFd) -> io::Result<()> {
+    // SAFETY: fcntl's F_SETFL takes an int and no pointer, and `fd` owns its descriptor and
     // keeps it open for the whole call.
-    let r = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
+    let r = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
     if r < 0 {
         return Err(io::Error::last_os_error());
     }

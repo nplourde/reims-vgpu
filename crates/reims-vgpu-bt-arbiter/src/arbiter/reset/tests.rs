@@ -5,7 +5,10 @@ use crate::arbiter::bredr_state::ASLEEP;
 use crate::arbiter::{Arbiter, Config, End, GUEST_GONE, HELD_LINK_ENDED, NO_IDENTITY, Stack};
 use crate::conn::DEFAULT_MASK;
 use crate::hci::{self, Command};
-use crate::rig::Rig;
+use crate::rig::{
+    Rig, acl, answer_r, audio, command, connection_complete, create_connection, drain, entry,
+    event, ext_create, opcodes, reset_done,
+};
 use crate::virt::{Caps, Peer};
 
 /// The guest's identity: a static random address.
@@ -33,17 +36,6 @@ fn rig() -> Rig {
     rig
 }
 
-/// LE Extended Create Connection's parameters: one PHY, the rest the specification's typical.
-fn ext_create(policy: u8, own: u8, kind: u8, peer: [u8; 6]) -> Vec<u8> {
-    let mut p = vec![policy, own, kind];
-    p.extend_from_slice(&peer);
-    p.push(0x01);
-    p.extend_from_slice(&[
-        0x60, 0, 0x60, 0, 0x18, 0, 0x28, 0, 0, 0, 0x48, 0, 0, 0, 0, 0,
-    ]);
-    p
-}
-
 /// LE Set Extended Scan Parameters' for a passive scan on LE 1M, filter policy 0.
 fn ext_scan() -> Vec<u8> {
     vec![0, 0, 0x01, 0, 0x60, 0, 0x30, 0]
@@ -55,13 +47,6 @@ fn set_params() -> Vec<u8> {
     p.extend_from_slice(&[0xa0, 0, 0, 0xa0, 0, 0, 0x07, 0, 0]);
     p.extend_from_slice(&[0; 6]);
     p.extend_from_slice(&[0, 0x7f, 1, 0, 1, 0, 0]);
-    p
-}
-
-/// An accept list command's parameters for public address `address`.
-fn entry(address: [u8; 6]) -> Vec<u8> {
-    let mut p = vec![0x00];
-    p.extend_from_slice(&address);
     p
 }
 
@@ -211,93 +196,6 @@ fn raw_with(caps: Caps) -> Arbiter {
     rig.settle();
     assert!(rig.a.ready());
     rig.a
-}
-
-/// The H4 bytes of a command.
-fn command(opcode: u16, params: &[u8]) -> Vec<u8> {
-    hci::Command {
-        opcode,
-        params: params.to_vec(),
-    }
-    .h4()
-}
-
-/// The H4 bytes of an event.
-fn event(code: u8, params: &[u8]) -> Vec<u8> {
-    hci::Event {
-        code,
-        params: params.to_vec(),
-    }
-    .h4()
-}
-
-/// The H4 bytes of an ACL packet on `handle` carrying `data`.
-fn acl(handle: u16, data: &[u8]) -> Vec<u8> {
-    let mut out = vec![hci::ACL];
-    out.extend_from_slice(&(handle | 0x2000).to_le_bytes());
-    out.extend_from_slice(&u16::try_from(data.len()).unwrap().to_le_bytes());
-    out.extend_from_slice(data);
-    out
-}
-
-/// Every packet waiting for `end`.
-fn drain(a: &mut Arbiter, end: End) -> Vec<Vec<u8>> {
-    std::iter::from_fn(|| a.next_packet(end)).collect()
-}
-
-/// The opcode of an H4 command packet.
-fn opcode(packet: &[u8]) -> u16 {
-    assert_eq!(packet[0], hci::COMMAND, "a command: {packet:02x?}");
-    u16::from_le_bytes([packet[1], packet[2]])
-}
-
-/// The opcodes of the commands in `sent`, in order.
-fn opcodes(sent: &[Vec<u8>]) -> Vec<u16> {
-    let mut out = Vec::new();
-    for p in sent {
-        out.push(opcode(p));
-    }
-    out
-}
-
-/// R, scripted: answers each command waiting for it with success, by Command Status where a
-/// controller answers it so, and gives back the commands in order.
-fn answer_r(a: &mut Arbiter) -> Vec<Vec<u8>> {
-    let mut sent = Vec::new();
-    while let Some(p) = a.next_packet(End::Real) {
-        let op = opcode(&p);
-        let [lo, hi] = op.to_le_bytes();
-        let answer = if hci::answered_by_status(op) {
-            event(hci::COMMAND_STATUS, &[0, 1, lo, hi])
-        } else {
-            event(hci::COMMAND_COMPLETE, &[1, lo, hi, 0])
-        };
-        a.input(End::Real, &answer);
-        sent.push(p);
-    }
-    sent
-}
-
-/// Create Connection's parameters toward `peer`.
-fn create_connection(peer: [u8; 6]) -> Vec<u8> {
-    let mut p = peer.to_vec();
-    p.extend_from_slice(&[0x18, 0xcc, 0x01, 0x00, 0x00, 0x00, 0x01]);
-    p
-}
-
-/// The H4 bytes of R's Connection Complete with `status` for an ACL link to `peer` on
-/// `handle`.
-fn connection_complete(status: u8, handle: u16, peer: [u8; 6]) -> Vec<u8> {
-    let mut p = vec![status];
-    p.extend_from_slice(&handle.to_le_bytes());
-    p.extend_from_slice(&peer);
-    p.extend_from_slice(&[0x01, 0x00]);
-    event(hci::CONNECTION_COMPLETE, &p)
-}
-
-/// The H4 bytes of the arbiter's answer to a stack's Reset.
-fn reset_done() -> Vec<u8> {
-    event(hci::COMMAND_COMPLETE, &[1, 0x03, 0x0c, 0])
 }
 
 /// The host's Reset ends its classic link with reason 0x15 and cancels the classic Create
@@ -586,18 +484,18 @@ fn a_guest_that_goes_mid_command_takes_its_commands_and_bytes_with_it() {
 
 /// A guest's identity is the one its model names in its first command on attaching, which no
 /// one answers, until the guest goes: the next guest, whose model names none, has none, and its
-/// create under its identity is refused.
+/// create under it, one of a random own address type with no random address set, is refused.
 #[test]
 fn a_guests_identity_is_the_one_its_model_names_until_it_goes() {
     let mut rig = Rig::new(Caps::default());
     rig.settle();
     rig.r.air.peers.push(Peer::connectable(0, PHONE));
     rig.a.attach_guest();
-    rig.put(Stack::Guest, &sharing::hello(GUEST));
+    rig.put(Stack::Guest, &sharing::hello(GUEST, false));
     let heard = rig.take_all(Stack::Guest);
     assert!(heard.is_empty(), "never answered: {heard:02x?}");
     assert_eq!(rig.send(Stack::Guest, 0x2001, &[0xff; 8]), vec![0]);
-    let toward_phone = ext_create(0, 0, 0, PHONE);
+    let toward_phone = ext_create(0, 1, 0, PHONE);
     assert_eq!(rig.send(Stack::Guest, 0x2043, &toward_phone), vec![0]);
     rig.tick();
     let made = rig.le_events(Stack::Guest);
@@ -632,17 +530,9 @@ fn call(handle: u16, peer: [u8; 6]) -> Vec<u8> {
     event(hci::SYNC_CONNECTION_COMPLETE, &p)
 }
 
-/// The H4 bytes of a SCO packet on `handle`.
-fn audio(handle: u16) -> Vec<u8> {
-    let mut out = vec![hci::SCO];
-    out.extend_from_slice(&handle.to_le_bytes());
-    out.extend_from_slice(&[2, 0x55, 0xaa]);
-    out
-}
-
 /// [`raw`] over R with four SCO buffers, where the guest has a classic link to the headset on
-/// 0x0040 with a call on it on 0x0101, and the host a classic link to the speaker on 0x0041
-/// with a call on it on 0x0102; every answer taken.
+/// 0x0040, authenticated, with a call on it on 0x0101, and the host a classic link to the
+/// speaker on 0x0041 with a call on it on 0x0102; every answer taken.
 fn both_calling() -> Arbiter {
     let mut a = raw();
     if let Some(claims) = a.claims.as_mut() {
@@ -651,6 +541,8 @@ fn both_calling() -> Arbiter {
     a.input(End::Guest, &command(0x0405, &create_connection(HEADSET)));
     answer_r(&mut a);
     a.input(End::Real, &connection_complete(0, 0x0040, HEADSET));
+    let authenticated = event(hci::AUTHENTICATION_COMPLETE, &[0, 0x40, 0]);
+    a.input(End::Real, &authenticated);
     a.input(End::Guest, &command(0x0428, &setup(0x0040)));
     answer_r(&mut a);
     a.input(End::Real, &call(0x0101, HEADSET));
@@ -836,4 +728,47 @@ fn a_guests_classic_create_while_the_host_sleeps_is_refused() {
     a.classic_resumed();
     a.input(End::Guest, &create);
     assert_eq!(answer_r(&mut a), vec![create]);
+}
+
+/// A's end resets both views unheard: each stack's link is disconnected, its scan, set and list
+/// entries go, R itself is not reset, and nothing is taken from either stack or sent to it after.
+#[test]
+fn as_end_takes_both_stacks_off_r_unheard() {
+    let (mut rig, host, guest) = linked();
+    for stack in [Stack::Host, Stack::Guest] {
+        scan_and_advertise(&mut rig, stack);
+    }
+    assert_eq!(rig.send(Stack::Guest, 0x2011, &entry(PHONE)), vec![0]);
+    assert_eq!(rig.a.host_links(), 1);
+    rig.take_all(Stack::Host);
+    rig.take_all(Stack::Guest);
+    let before = rig.r.commands.len();
+    rig.a.end();
+    assert!(!rig.a.ended() && !rig.a.guest_may_attach());
+    rig.settle();
+    rig.tick();
+    assert!(rig.a.ended() && !rig.a.guest_may_attach());
+    assert_eq!(rig.a.host_links(), 0);
+    let sent = rig.r.commands[before..].to_vec();
+    assert!(!sent.contains(&hci::RESET), "{sent:04x?}");
+    assert!(!rig.r.links.contains_key(&host) && !rig.r.links.contains_key(&guest));
+    assert!(!rig.r.scanning());
+    for stack in [Stack::Host, Stack::Guest] {
+        assert!(rig.a.sets.of(stack).is_empty());
+        rig.put(stack, &command(0x1001, &[]));
+        let heard = rig.take_all(stack);
+        assert!(heard.is_empty(), "{stack:?} hears nothing: {heard:02x?}");
+    }
+    assert_eq!(rig.r.commands.len(), before + sent.len());
+    rig.a.end();
+    assert!(rig.a.ended(), "a second end changes nothing");
+}
+
+/// An arbiter told to end before its init of R has no link to end.
+#[test]
+fn as_end_before_rs_init_waits_for_nothing() {
+    let mut a = Arbiter::new(Config::default());
+    assert!(!a.ended());
+    a.end();
+    assert!(a.ended());
 }

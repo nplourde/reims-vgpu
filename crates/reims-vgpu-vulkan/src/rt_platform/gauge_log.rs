@@ -8,8 +8,7 @@
 //! - **Always looking.** [`start`] makes the thread at the process's first device's open, whatever
 //!   the log, and each look gives the gauges to the counts line's highest
 //!   (`super::device::note_gauges`), so that the counts line's `rt-<gauge>-most` are the gauges'
-//!   highest at a 5 s look, not only at the counts' folds (`super::device`'s docs, "Its memory at
-//!   its highest"). A look costs the work the gauges count nothing, once every 5 s: a lock of the
+//!   highest at a 5 s look, not only at the counts' folds. A look costs the work the gauges count nothing, once every 5 s: a lock of the
 //!   library's own (the latest device's counters, `super::device::gauges`) around rt's read of
 //!   its gauges, a relaxed load of each of its counters and a read of its clock, which takes no
 //!   lock of rt's and calls no driver; a lock of the gauges' highest; and the degradation counts'
@@ -40,8 +39,14 @@
 //!   committed and not yet scheduled, and the released textures over a Managed buffer's device
 //!   copy whose images their buffers keep for a copy back; then, on a device without the
 //!   attachment feedback loop, where every pass renders through a render pass object, and 0 on a
-//!   device with it, the render pass objects kept and the framebuffers of the passes in flight. A
-//!   look at which none changed writes no line ([`Lines`]).
+//!   device with it, the render pass objects kept and the framebuffers of the passes in flight; then
+//!   the bytes the texture blocks and the takes of Private blocks hold, beside the bytes used of
+//!   them and the sparse bytes among them, the exports', the shadows', the staging regions' and
+//!   the plane stand-ins' bytes, and the frees handed to the block maker and not yet done, so
+//!   that what the runtime keeps can be told from what a live object uses; last, the
+//!   `VkCommandBuffer`s rt's recorders hold, and those of its idle recorders among them, behind
+//!   each of which a driver may keep memory of its own. A look at which none changed writes no
+//!   line ([`Lines`]).
 //! - **The completed handlers' line.** Each look that writes lines also writes the line of the
 //!   completed handlers that held rt's completion thread (`super::handler_times`), where it
 //!   changed since the line before, whether or not a device is made.
@@ -50,13 +55,14 @@
 //!   since the device was made, the idle allocations rt freed, Shared and Private together, by
 //!   how long each had been idle as its free began (`Metrics::idle_frees_by_age`, each bucket
 //!   named for its counts line code, `idle_frees_under_250ms` to `idle_frees_1s_up`), the
-//!   Private allocations made within a second after such a free of a Private one
+//!   Private allocations made within a second after such a free of a Private one of their length
 //!   (`private_remade_after_frees`), and the same frees by why each was freed
 //!   (`Metrics::idle_frees_by_cause`, each cause named for its counts line code,
 //!   `idle_frees_passed_over`, `idle_frees_quiet`, `idle_frees_short_of_memory`,
-//!   `idle_frees_spilled` and `idle_frees_over_bound`). A VM's process makes one device, so a
-//!   run's frees are the last line of the run less the last line before it (`super::device`'s
-//!   docs, "Its idle frees and the Private memory made again").
+//!   `idle_frees_spilled` and `idle_frees_over_bound`), and last the idle recorders whose command
+//!   pools rt reset to give their memory back (`recorder_releases`). A VM's process makes one
+//!   device, so a run's frees are the last line of the run less the last line before it
+//!   (`super::device::IDLE_FREES_BY_AGE_CODES`).
 //! - **The Private peak's line.** Each look that writes lines also writes `rt private peak: NAME
 //!   VALUE, ...` ([`peak_line`]) where it rose since the line before: the read of rt's
 //!   gauges that saw the most bytes of the pool's Private allocations over the process's devices
@@ -134,6 +140,18 @@ pub(crate) fn line(gauges: &rt::Gauges) -> String {
         managed_overs_released,
         render_passes,
         framebuffers,
+        texture_block_held_bytes,
+        texture_block_sparse_bytes,
+        private_take_bytes,
+        private_take_held_bytes,
+        private_take_sparse_bytes,
+        export_bytes,
+        shadow_bytes,
+        staging_bytes,
+        plane_stand_in_bytes,
+        frees_in_flight,
+        recorder_command_buffers,
+        idle_recorder_command_buffers,
     );
     let pairs: Vec<String> = (named.iter())
         .map(|(name, value)| format!("{name} {value}"))
@@ -163,6 +181,7 @@ fn idle_line(m: &rt::Metrics) -> String {
     ];
     let codes = super::device::IDLE_FREES_BY_CAUSE_CODES;
     pairs.extend(codes.into_iter().zip(causes).map(named));
+    pairs.push(format!("recorder_releases {}", m.recorder_releases));
     format!("rt idle frees: {}", pairs.join(", "))
 }
 
@@ -269,6 +288,10 @@ impl Looks {
 pub(super) fn start() {
     static STARTED: Once = Once::new();
     STARTED.call_once(|| {
+        #[expect(
+            clippy::disallowed_types,
+            reason = "no driver runs on it: it reads the runtime's counters"
+        )]
         let spawned = std::thread::Builder::new()
             .name("reims-vgpu-gauges".into())
             .spawn(|| {
@@ -287,6 +310,7 @@ pub(super) fn start() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::answer::counted;
 
     /// The gauges' thread, made at a device's open, gives the gauges to the counts line's highest
     /// at its looks with its lines off, on the GPU the test holds: a compute state made and kept
@@ -298,34 +322,27 @@ mod tests {
         use crate::core::platform::device::GpuDevice as _;
         use crate::core::platform::os::clock::Clock as _;
         use crate::core::platform::resource::Library as _;
-        use crate::core::raise::OnFault;
         use crate::rt_platform::RtPlatform;
-        use crate::rt_platform::device::{KERNEL_ENTRIES_MOST_CODE, KERNELS_MOST_CODE};
 
         /// `tests/shaders/compute_tgstatic.metal`'s kernel.
         const TGSTATIC: &[u8] =
             include_bytes!("../../../../tests/shaders/compute_tgstatic.metallib");
 
-        let counted = |code: &str| {
-            (crate::answer::degradation_counts().into_iter())
-                .find(|(c, _)| c == code)
-                .map_or(0, |(_, n)| n)
-        };
         assert!(!logs(), "the test's log asks for no gauges' lines");
         let platform = RtPlatform::new();
         let device = (platform.system_default_device()).expect("an rt device on the GPU");
         let counters = device.rt().counters();
-        let library = device.new_library(TGSTATIC).expect("never a raise");
+        let library = device.new_library(TGSTATIC);
         let library = library.expect("a metallib").expect("a library");
-        let made = library.new_function(OnFault::Return, "tg_static");
-        let kernel = made.expect("never a raise").expect("the kernel");
+        let made = library.new_function("tg_static");
+        let kernel = made.expect("the kernel");
         let made = device.new_compute_pipeline_state_for_function(Some(&kernel));
         let state = made.expect("a compute state").expect("a compute state");
         let kept = counters.gauges();
         assert!(kept.kernels > 0 && kept.kernel_entries > 0, "{kept:?}");
         let noted = || {
-            counted(KERNELS_MOST_CODE) >= kept.kernels
-                && counted(KERNEL_ENTRIES_MOST_CODE) >= kept.kernel_entries
+            counted("rt-kernels-most") >= kept.kernels
+                && counted("rt-kernel-entries-most") >= kept.kernel_entries
         };
         let clock = crate::os::OsClock::new();
         let start = clock.now_mono();
@@ -370,6 +387,13 @@ mod tests {
         gauges.managed_overs_released = 2;
         gauges.render_passes = 3;
         gauges.framebuffers = 2;
+        gauges.texture_block_held_bytes = 8_388_608;
+        gauges.private_take_bytes = 131_072;
+        gauges.private_take_held_bytes = 16_777_216;
+        gauges.staging_bytes = 262_144;
+        gauges.frees_in_flight = 1;
+        gauges.recorder_command_buffers = 40;
+        gauges.idle_recorder_command_buffers = 32;
         let expected = "rt gauges: private_allocation_bytes 33554432, private_idle_bytes 16777216, \
                         private_reserve_bytes 16777216, private_placed_bytes 8388608, \
                         private_buffer_bytes 1048576, texture_block_bytes 4194304, \
@@ -383,7 +407,12 @@ mod tests {
                         exports 0, buffers 4, textures 5, resolve_images 1, releases_waiting 2, \
                         releases_behind_unsubmitted 1, unfreed_bytes 524288, \
                         unsubmitted_command_buffers 1, managed_overs_released 2, \
-                        render_passes 3, framebuffers 2";
+                        render_passes 3, framebuffers 2, texture_block_held_bytes 8388608, \
+                        texture_block_sparse_bytes 0, private_take_bytes 131072, \
+                        private_take_held_bytes 16777216, private_take_sparse_bytes 0, \
+                        export_bytes 0, shadow_bytes 0, staging_bytes 262144, \
+                        plane_stand_in_bytes 0, frees_in_flight 1, \
+                        recorder_command_buffers 40, idle_recorder_command_buffers 32";
         assert_eq!(line(&gauges), expected);
 
         let mut lines = Lines::default();
@@ -398,7 +427,7 @@ mod tests {
         gauges.framebuffers = 1;
         let changed = lines.next(&gauges).expect("a gauge changed");
         assert!(
-            changed.ends_with("managed_overs_released 2, render_passes 3, framebuffers 1"),
+            changed.contains("managed_overs_released 2, render_passes 3, framebuffers 1, "),
             "{changed}"
         );
         let zeros = line(&rt::Gauges::default());
@@ -411,7 +440,8 @@ mod tests {
 
     /// The idle frees' line names each bucket of rt's idle frees by its counts line code, in
     /// rt's order, then the Private allocations made again, then the same frees by each cause,
-    /// named for its counts line code, in the order of rt's fields (the module docs).
+    /// named for its counts line code, in the order of rt's fields, then the recorders released
+    /// (the module docs).
     #[test]
     fn an_idle_frees_line_names_each_bucket_the_private_remakes_and_each_cause() {
         let mut metrics = rt::Metrics::default();
@@ -422,13 +452,14 @@ mod tests {
         metrics.idle_frees_by_cause.short_of_memory = 3;
         metrics.idle_frees_by_cause.spilled = 1;
         metrics.idle_frees_by_cause.over_bound = 2;
+        metrics.recorder_releases = 5;
         assert_eq!(
             idle_line(&metrics),
             "rt idle frees: idle_frees_under_250ms 3, idle_frees_250_275ms 1612, \
              idle_frees_275_350ms 40, idle_frees_350_500ms 7, idle_frees_500ms_1s 2, \
              idle_frees_1s_up 1, private_remade_after_frees 1590, idle_frees_passed_over 1655, \
              idle_frees_quiet 6, idle_frees_short_of_memory 3, idle_frees_spilled 1, \
-             idle_frees_over_bound 2"
+             idle_frees_over_bound 2, recorder_releases 5"
         );
     }
 

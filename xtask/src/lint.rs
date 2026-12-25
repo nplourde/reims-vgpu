@@ -1,8 +1,10 @@
 //! The tree's lints that read files, not code:
-//! - the testkit manifest check (D50): the testkit stays out of the product. The Vulkan crate's
+//! - the testkit manifest check (D50): the testkits stay out of the product. The Vulkan crate's
 //!   `core` module declares its `testkit` module under `#[cfg(any(test, feature = "testkit"))]`,
-//!   and only dev-dependencies turn the crate's feature on, so a product build cannot name it;
-//! - the paths' check ([`windows_paths`]): every path git tracks checks out on Windows.
+//!   and only dev-dependencies turn on any crate's feature of that name, so a product build cannot
+//!   name it, and has none of the video crate's test-only delays (`video_delay`);
+//! - the paths' check ([`windows_paths`]): every path git tracks checks out on Windows;
+//! - README.md's ([`readme`]): it stays a short introduction, and its links lead somewhere.
 
 /// A check's result: errors fail the command.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -39,13 +41,13 @@ pub fn testkit_manifests(lib: &str, manifests: &[(String, String)]) -> Report {
             }
             let dev = section.contains("dev-dependencies");
             let deps = section.contains("dependencies");
-            if deps && !dev && t.starts_with("reims-vgpu-vulkan") && t.contains("\"testkit\"") {
+            if deps && !dev && t.contains("\"testkit\"") {
                 rep.errors.push(format!(
                     "{path}:{}: the `testkit` feature outside [dev-dependencies] (D50)",
                     i + 1
                 ));
             }
-            if section == "[features]" && t.starts_with("default") && t.contains("\"testkit\"") {
+            if section == "[features]" && t.starts_with("default") && t.contains("testkit\"") {
                 rep.errors.push(format!(
                     "{path}:{}: `testkit` in the default features (D50)",
                     i + 1
@@ -130,9 +132,60 @@ pub fn windows_paths(paths: &[String]) -> Report {
     rep
 }
 
+/// The most words README.md has: it introduces the project to someone who visits it for the first
+/// time, and what a user or a contributor looks up is in `docs/` (AGENTS.md, "Rules for changing
+/// code").
+const README_WORDS: usize = 400;
+
+/// Checks README.md (`text`): it has no more than [`README_WORDS`] words, and `exists` finds each
+/// file of the repository it links to or shows.
+pub fn readme(text: &str, exists: impl Fn(&str) -> bool) -> Report {
+    let mut rep = Report::default();
+    let words = text.split_whitespace().count();
+    if words > README_WORDS {
+        rep.errors.push(format!(
+            "README.md has {words} words, and {README_WORDS} are the most: it is an introduction \
+             for a first visit, so put details, tested systems and how-tos into docs/"
+        ));
+    }
+    for link in text.split("](").skip(1) {
+        let Some((to, _)) = link.split_once(')') else {
+            continue;
+        };
+        let path = to.split_once('#').map_or(to, |(path, _)| path);
+        if !path.is_empty() && !path.contains("://") && !exists(path) {
+            rep.errors
+                .push(format!("README.md links to {path}, which is not there"));
+        }
+    }
+    rep
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// This tree's README.md passes; one that grew past the limit, or links to a file that moved,
+    /// fails.
+    #[test]
+    fn the_readme_stays_a_short_introduction() {
+        let root = crate::util::repo_root();
+        let exists = |p: &str| root.join(p).exists();
+        let ours = std::fs::read_to_string(root.join("README.md")).unwrap();
+        assert_eq!(readme(&ours, exists).errors, Vec::<String>::new());
+        let long = "word ".repeat(README_WORDS);
+        assert!(readme(&long, exists).errors.is_empty());
+        let r = readme(&format!("{long}more"), exists);
+        assert_eq!(r.errors.len(), 1, "{:#?}", r.errors);
+        let r = readme(
+            "[a](docs/gone.md#x) [b](https://example.com) [c](#d)",
+            exists,
+        );
+        assert_eq!(
+            r.errors,
+            ["README.md links to docs/gone.md, which is not there"]
+        );
+    }
 
     /// A path holding a device name Windows keeps, with an extension or none, in any case, fails,
     /// as `aux.rs` failed every Windows checkout; names that only start like one pass.
@@ -208,12 +261,23 @@ mod tests {
         let lib = "#[cfg(any(test, feature = \"testkit\"))]\npub mod testkit;\npub mod real;\n";
         let manifests = vec![(
             "crates/a/Cargo.toml".to_owned(),
-            "[dependencies]\nreims-vgpu-vulkan = { path = \"x\", features = [\"testkit\"] }\n[dev-dependencies]\nreims-vgpu-vulkan = { path = \"x\", features = [\"testkit\"] }\n[features]\ndefault = [\"testkit\"]\n".to_owned(),
+            concat!(
+                "[dependencies]\n",
+                "reims-vgpu-vulkan = { path = \"x\", features = [\"testkit\"] }\n",
+                "reims-vgpu-video = { path = \"x\", features = [\"testkit\"] }\n",
+                "[dev-dependencies]\n",
+                "reims-vgpu-vulkan = { path = \"x\", features = [\"testkit\"] }\n",
+                "[features]\n",
+                "testkit = [\"reims-vgpu-video/testkit\"]\n",
+                "default = [\"reims-vgpu-video/testkit\"]\n",
+            )
+            .to_owned(),
         )];
         let r = testkit_manifests(lib, &manifests);
-        assert_eq!(r.errors.len(), 2, "{:#?}", r.errors);
-        assert!(r.errors[0].contains("Cargo.toml:2"));
-        assert!(r.errors[1].contains("Cargo.toml:6"));
+        assert_eq!(r.errors.len(), 3, "{:#?}", r.errors);
+        for (error, line) in r.errors.iter().zip([2, 3, 8]) {
+            assert!(error.contains(&format!("Cargo.toml:{line}:")), "{error}");
+        }
         assert!(testkit_manifests(lib, &[]).errors.is_empty());
         let ungated = testkit_manifests("pub mod testkit;\n", &[]);
         assert_eq!(ungated.errors.len(), 1);

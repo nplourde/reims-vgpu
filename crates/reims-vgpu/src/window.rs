@@ -8,13 +8,15 @@ use std::sync::{Arc, OnceLock, Weak};
 
 use reims_vgpu_graphics::wire::{
     RGFX_POINTER_BUTTON_EXTRA, RGFX_POINTER_BUTTON_LEFT, RGFX_POINTER_BUTTON_MIDDLE,
-    RGFX_POINTER_BUTTON_RIGHT, RGFX_POINTER_BUTTON_SIDE,
+    RGFX_POINTER_BUTTON_RIGHT, RGFX_POINTER_BUTTON_SIDE, RGFX_SCROLL_PHASE_BEGAN,
+    RGFX_SCROLL_PHASE_CANCELLED, RGFX_SCROLL_PHASE_CHANGED, RGFX_SCROLL_PHASE_ENDED,
+    RGFX_SCROLL_PHASE_MAY_BEGIN, RGFX_SCROLL_PHASE_NONE,
 };
-use reims_vgpu_graphics::{PointerLink, Spot};
+use reims_vgpu_graphics::{PointerLink, ScrollStep, Spot};
 use reims_vgpu_vulkan::core::sync::Mutex;
 use reims_vgpu_window::{
-    BUTTON_EXTRA, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, BUTTON_SIDE, Landed, PointerBeyond,
-    PointerMotion, Window, WindowConfig,
+    BUTTON_EXTRA, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, BUTTON_SIDE, GuestScroll, Landed,
+    MomentumPhase, PointerBeyond, PointerMotion, ScrollPhase, Window, WindowConfig,
 };
 
 use crate::entry;
@@ -112,12 +114,45 @@ impl PointerMotion for GuestMouse {
             .is_some_and(|link| link.motion(by.0, by.1, wheel, buttons))
     }
 
-    /// The device's `SCROLL` (docs/graphics-kext/design.md, "Scrolling"), whose sideways is to
-    /// the right where the window's is to the left.
-    fn scrolled(&self, (up, left): (i32, i32), precise: bool) -> bool {
-        self.link
-            .get()
-            .is_some_and(|link| link.scroll((up, left.saturating_neg()), precise))
+    /// The device's `SCROLL` or `SCROLL_STEP` (docs/graphics-kext/design.md, "Scrolling"), whose
+    /// sideways is to the right where the window's is to the left.
+    fn scrolled(&self, scroll: GuestScroll) -> bool {
+        let (up, left) = scroll.delta;
+        let delta = (up, left.saturating_neg());
+        let (notches, fine) = if scroll.precise {
+            ((0, 0), delta)
+        } else {
+            (delta, (0, 0))
+        };
+        self.link.get().is_some_and(|link| {
+            link.scroll(ScrollStep {
+                notches,
+                fine,
+                glide: scroll.glide,
+                end: false,
+                coast: scroll.coast,
+                phase: match scroll.phase {
+                    ScrollPhase::None => RGFX_SCROLL_PHASE_NONE,
+                    ScrollPhase::MayBegin => RGFX_SCROLL_PHASE_MAY_BEGIN,
+                    ScrollPhase::Began => RGFX_SCROLL_PHASE_BEGAN,
+                    ScrollPhase::Changed => RGFX_SCROLL_PHASE_CHANGED,
+                    ScrollPhase::Ended => RGFX_SCROLL_PHASE_ENDED,
+                    ScrollPhase::Cancelled => RGFX_SCROLL_PHASE_CANCELLED,
+                },
+                momentum: match scroll.momentum {
+                    MomentumPhase::None => RGFX_SCROLL_PHASE_NONE,
+                    MomentumPhase::Began => RGFX_SCROLL_PHASE_BEGAN,
+                    MomentumPhase::Changed => RGFX_SCROLL_PHASE_CHANGED,
+                    MomentumPhase::Ended => RGFX_SCROLL_PHASE_ENDED,
+                },
+            })
+        })
+    }
+
+    fn end_glide(&self) {
+        if let Some(link) = self.link.get() {
+            link.end_glide();
+        }
     }
 }
 
@@ -275,6 +310,6 @@ impl Drop for WindowLink {
     /// Closes the window, as an entry: it waits for nothing, and what the window lets go of here
     /// (the host's window callbacks, the sink) is released on this thread.
     fn drop(&mut self) {
-        entry::run(|_| self.window.close());
+        entry::run(|| self.window.close());
     }
 }

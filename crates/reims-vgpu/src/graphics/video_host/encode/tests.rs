@@ -1,8 +1,11 @@
 use std::collections::VecDeque;
 
-use reims_vgpu_graphics::ops::video::{RGFX_VIDEO_PICTURE_I, RGFX_VIDEO_PICTURE_P};
+use reims_vgpu_graphics::ops::video::{
+    RGFX_VIDEO_ENCODE_HARD_LIMIT, RGFX_VIDEO_ENCODE_NON_REFERENCE, RGFX_VIDEO_PICTURE_I,
+    RGFX_VIDEO_PICTURE_P,
+};
 use reims_vgpu_graphics::wire::RGFX_VIDEO_CODEC_H264;
-use reims_vgpu_vulkan::core::raise::OnFault;
+use reims_vgpu_video::core::runtime::StdRuntime;
 use reims_vgpu_vulkan::core::testkit::FakePlatform;
 use reims_vgpu_vulkan::core::testkit::calllog::Arg;
 use reims_vgpu_vulkan::core::testkit::objects::CompleteOn;
@@ -22,11 +25,7 @@ const UNTOUCHED: u8 = 0xee;
 const COPY: &str = "copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:";
 
 fn buffer(p: &FakePlatform, len: u64, options: u64) -> FakeBuffer {
-    let b = (p
-        .device()
-        .new_buffer_of_length(OnFault::Return, len, options))
-    .unwrap()
-    .unwrap();
+    let b = p.device().new_buffer_of_length(len, options).unwrap();
     if options == SHARED {
         // SAFETY: the fake's Shared buffer holds `len` host bytes.
         unsafe { std::ptr::write_bytes(b.contents().as_ptr::<u8>(), UNTOUCHED, len as usize) };
@@ -54,20 +53,20 @@ fn settings() -> RgfxVideoEncodeSettings {
     }
 }
 
-/// What the encoder and its frames saw, in order.
+/// What the encoder saw, in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Seen {
     /// A frame taken: its index, whether it carried settings, whether it was forced a keyframe,
     /// and whether it is coded in place of the last.
     Took(u64, bool, bool, bool),
-    /// A frame finished: its index, its source's first luma byte and chroma byte, and the
+    /// A frame encoded: its index, its source's first luma byte and chroma byte, and the
     /// capacity it had.
     Finished(u64, u8, u8, usize),
 }
 
 type Log = Arc<Mutex<Vec<Seen>>>;
 
-/// How a frame of the test's finishes.
+/// How a frame of the test's comes out.
 #[derive(Clone, Copy, Debug)]
 enum Answer {
     /// An access unit of this many bytes, each the frame's index.
@@ -83,60 +82,55 @@ struct Encoder {
     answers: VecDeque<Answer>,
 }
 
-impl HostEncoder<P> for Encoder {
+/// Checks that refuse a frame wider than `0`.
+struct Widest(u32);
+
+impl EncodeChecks for Widest {
     fn check(&self, settings: &RgfxVideoEncodeSettings) -> Result<(), BackendError> {
-        if settings.width > 4096 {
+        if settings.width > self.0 {
             return Err("past the test's largest".into());
         }
         Ok(())
     }
+}
 
-    fn encode(&mut self, frame: EncodeFrame) -> Result<Box<dyn HostEncodedFrame<P>>, BackendError> {
+impl HostEncoder<P> for Encoder {
+    fn checks(&self) -> Box<dyn EncodeChecks> {
+        Box::new(Widest(4096))
+    }
+
+    fn encode(
+        &mut self,
+        frame: &EncodeFrame,
+        source: &mut FrameSource<'_, P>,
+        out: &mut [u8],
+    ) -> Result<Encoded, BackendError> {
+        let index = frame.frame_index;
         self.log.lock().push(Seen::Took(
-            frame.frame_index,
+            index,
             frame.settings.is_some(),
             frame.force_keyframe,
             frame.in_place,
         ));
         let answer = self.answers.pop_front().unwrap_or(Answer::Unit(10));
-        Ok(Box::new(Frame {
-            log: Arc::clone(&self.log),
-            index: frame.frame_index,
-            answer,
-        }))
-    }
-}
-
-struct Frame {
-    log: Log,
-    index: u64,
-    answer: Answer,
-}
-
-impl HostEncodedFrame<P> for Frame {
-    fn finish(
-        self: Box<Self>,
-        source: &mut FrameSource<'_, P>,
-        out: &mut [u8],
-    ) -> Result<Encoded, BackendError> {
         let source = source.host()?;
         // SAFETY: each plane's first row lies in the source's host bytes.
         let (luma, chroma) = unsafe { (*source.luma.at, *source.chroma.at) };
-        (self.log.lock()).push(Seen::Finished(self.index, luma, chroma, out.len()));
-        let Answer::Unit(len) = self.answer else {
+        (self.log.lock()).push(Seen::Finished(index, luma, chroma, out.len()));
+        let Answer::Unit(len) = answer else {
             return Err("the hardware failed".into());
         };
         let fits = len <= out.len();
         if fits {
-            out[..len].fill(self.index as u8);
+            out[..len].fill(index as u8);
         }
         Ok(Encoded {
             size: len as u64,
             overflow: !fits,
-            keyframe: self.index == 0,
-            parameter_sets: self.index == 0,
-            frame_index: self.index,
-            picture_type: if self.index == 0 {
+            keyframe: index == 0,
+            parameter_sets: index == 0,
+            frame_index: index,
+            picture_type: if index == 0 {
                 RGFX_VIDEO_PICTURE_I
             } else {
                 RGFX_VIDEO_PICTURE_P
@@ -152,6 +146,7 @@ fn session(p: &FakePlatform, answers: Vec<Answer>, log: &Log) -> HostEncodeSessi
     };
     HostEncodeSession::new(
         &p.device(),
+        StdRuntime::shared(),
         RGFX_VIDEO_CODEC_H264,
         "test",
         Box::new(encoder),
@@ -172,7 +167,6 @@ fn planes(source: &FakeBuffer, width: u64, height: u64) -> (VideoPlane<'_, P>, V
         cached: source.contents().is_null(),
         pages: None,
         cache: None,
-        rows_room: None,
         image: None,
         surface: None,
         #[cfg(windows)]
@@ -183,12 +177,7 @@ fn planes(source: &FakeBuffer, width: u64, height: u64) -> (VideoPlane<'_, P>, V
 
 /// An encode of frame `index` from `source` into `out`: the access unit at 256, 512 bytes at
 /// most, the result at 1024.
-fn encode<'a>(
-    source: &'a FakeBuffer,
-    out: &'a FakeBuffer,
-    index: u64,
-    settings: Option<RgfxVideoEncodeSettings>,
-) -> VideoEncode<'a, P> {
+fn encode<'a>(source: &'a FakeBuffer, out: &'a FakeBuffer, index: u64) -> VideoEncode<'a, P> {
     let (luma, chroma) = planes(source, 64, 32);
     VideoEncode {
         luma,
@@ -201,8 +190,17 @@ fn encode<'a>(
         frame_index: index,
         force_keyframe: false,
         in_place: false,
-        settings,
     }
+}
+
+/// Hands `s` an encode op that carries `settings`: the settings, then `encode`.
+fn with_settings(
+    s: &HostEncodeSession<P>,
+    settings: RgfxVideoEncodeSettings,
+    encode: &VideoEncode<'_, P>,
+) -> RaiseResult<u64> {
+    s.encode_settings(&settings)?;
+    s.encode(encode)
 }
 
 fn event_of(s: &HostEncodeSession<P>) -> &<P as Platform>::SharedEvent {
@@ -249,16 +247,15 @@ fn an_encode_writes_its_access_unit_then_its_result_then_signals() {
     let src = source(&p);
     let (first, second) = (buffer(&p, 4096, SHARED), buffer(&p, 4096, SHARED));
     assert_eq!(
-        s.encode(&encode(&src, &first, 0, Some(settings())))
-            .unwrap(),
+        with_settings(&s, settings(), &encode(&src, &first, 0)).unwrap(),
         1
     );
-    assert_eq!(s.encode(&encode(&src, &second, 1, None)).unwrap(), 2);
+    assert_eq!(s.encode(&encode(&src, &second, 1)).unwrap(), 2);
     // Frame 1 again, in place of the last: the backend is told so.
     let again = buffer(&p, 4096, SHARED);
     let in_place = VideoEncode {
         in_place: true,
-        ..encode(&src, &again, 1, None)
+        ..encode(&src, &again, 1)
     };
     assert_eq!(s.encode(&in_place).unwrap(), 3);
     assert!(event_of(&s).wait_until_signaled_value(3, 10_000));
@@ -285,26 +282,92 @@ fn an_encode_writes_its_access_unit_then_its_result_then_signals() {
         (result.frame_index, result.picture_type),
         (1, RGFX_VIDEO_PICTURE_P)
     );
-    // The frames finish on the encode thread, beside the next encode: each kind is in order.
-    let (took, finished): (Vec<Seen>, Vec<Seen>) =
-        (log.lock().iter().cloned()).partition(|seen| matches!(seen, Seen::Took(..)));
     assert_eq!(
-        took,
+        *log.lock(),
         [
             Seen::Took(0, true, false, false),
-            Seen::Took(1, false, false, false),
-            Seen::Took(1, false, false, true),
-        ]
-    );
-    assert_eq!(
-        finished,
-        [
             Seen::Finished(0, 0x11, 0x22, 512),
+            Seen::Took(1, false, false, false),
             Seen::Finished(1, 0x11, 0x22, 512),
+            Seen::Took(1, false, false, true),
             Seen::Finished(1, 0x11, 0x22, 512),
         ]
     );
     drop(s);
+}
+
+/// Frames that take a time each on `platform`'s clock, which each moves on by its own: an encoder
+/// of them, the next first.
+struct Timed {
+    platform: Arc<FakePlatform>,
+    /// How long each frame takes, and what it waits for first.
+    frames: VecDeque<(Duration, mpsc::Receiver<()>)>,
+}
+
+impl HostEncoder<P> for Timed {
+    fn checks(&self) -> Box<dyn EncodeChecks> {
+        Box::new(Widest(u32::MAX))
+    }
+
+    fn encode(
+        &mut self,
+        _frame: &EncodeFrame,
+        _source: &mut FrameSource<'_, P>,
+        _out: &mut [u8],
+    ) -> Result<Encoded, BackendError> {
+        let (takes, go) = self.frames.pop_front().ok_or("a frame past the test's")?;
+        go.recv().map_err(|_| "the test is gone")?;
+        self.platform.virtual_clock().advance(takes);
+        Ok(Encoded::default())
+    }
+}
+
+/// A session's end says its frames' times: here the first frame takes 4 ms, and the second, taken
+/// as the first starts, waits for it and takes 8 ms. A session of no frames says none, and one
+/// whose sources were copied out of a device cache says what a copy took.
+#[test]
+fn an_encode_session_s_end_says_its_frames_times() {
+    let p = Arc::new(FakePlatform::new());
+    let ((first, first_go), (second, second_go)) = (mpsc::channel(), mpsc::channel());
+    let encoder = Timed {
+        platform: Arc::clone(&p),
+        frames: VecDeque::from([
+            (Duration::from_millis(4), first_go),
+            (Duration::from_millis(8), second_go),
+        ]),
+    };
+    let s = HostEncodeSession::new(
+        &p.device(),
+        crate::video::runtime::PlatformRuntime::of(&p),
+        RGFX_VIDEO_CODEC_H264,
+        "test",
+        Box::new(encoder),
+    )
+    .unwrap();
+    assert_eq!(s.counts.lock().times(), "");
+    let (src, out) = (source(&p), buffer(&p, 4096, SHARED));
+    with_settings(&s, settings(), &encode(&src, &out, 0)).unwrap();
+    s.encode(&encode(&src, &out, 1)).unwrap();
+    first.send(()).unwrap();
+    second.send(()).unwrap();
+    assert!(event_of(&s).wait_until_signaled_value(2, 10_000));
+    assert_eq!(
+        s.counts.lock().times(),
+        "; 6.000 ms each to encode, 8.000 ms at most, after a wait of 2.000 ms each"
+    );
+    let copied = Counts {
+        frames: [3, 0, 0],
+        staged: 2,
+        staging: Duration::from_millis(3),
+        encoding: Duration::from_millis(12),
+        encoding_most: Duration::from_millis(5),
+        ..Counts::default()
+    };
+    assert_eq!(
+        copied.times(),
+        "; 4.000 ms each to encode (the copy out of the cache 1.500 ms), 5.000 ms at most, after a \
+         wait of 0.000 ms each"
+    );
 }
 
 /// An access unit past the capacity writes none of its bytes, and its result says the bytes it
@@ -317,11 +380,10 @@ fn an_overflow_and_a_failure_are_results_and_are_signalled() {
     let src = source(&p);
     let (first, second) = (buffer(&p, 4096, SHARED), buffer(&p, 4096, SHARED));
     assert_eq!(
-        s.encode(&encode(&src, &first, 0, Some(settings())))
-            .unwrap(),
+        with_settings(&s, settings(), &encode(&src, &first, 0)).unwrap(),
         1
     );
-    assert_eq!(s.encode(&encode(&src, &second, 1, None)).unwrap(), 2);
+    assert_eq!(s.encode(&encode(&src, &second, 1)).unwrap(), 2);
     assert!(event_of(&s).wait_until_signaled_value(2, 10_000));
     let b = bytes(&first);
     assert!(b[..1024].iter().all(|&x| x == UNTOUCHED));
@@ -351,45 +413,258 @@ fn an_encode_the_session_cannot_take_faults_and_spends_no_value() {
     let s = session(&p, vec![], &log);
     let src = source(&p);
     let out = buffer(&p, 4096, SHARED);
-    assert!(s.encode(&encode(&src, &out, 0, None)).is_err());
+    assert!(s.encode(&encode(&src, &out, 0)).is_err());
     let odd = RgfxVideoEncodeSettings {
         width: 63,
         ..settings()
     };
-    assert!(s.encode(&encode(&src, &out, 0, Some(odd))).is_err());
+    assert!(with_settings(&s, odd, &encode(&src, &out, 0)).is_err());
     let cabac_baseline = RgfxVideoEncodeSettings {
         profile: RGFX_VIDEO_H264_BASELINE,
         entropy: RGFX_VIDEO_ENTROPY_CABAC,
         ..settings()
     };
-    assert!(
-        s.encode(&encode(&src, &out, 0, Some(cabac_baseline)))
-            .is_err()
-    );
+    assert!(with_settings(&s, cabac_baseline, &encode(&src, &out, 0)).is_err());
     let ten_bits = RgfxVideoEncodeSettings {
         format: RGFX_VIDEO_FORMAT_P010,
         ..settings()
     };
-    assert!(s.encode(&encode(&src, &out, 0, Some(ten_bits))).is_err());
+    assert!(with_settings(&s, ten_bits, &encode(&src, &out, 0)).is_err());
     let wide = RgfxVideoEncodeSettings {
         width: 8192,
         ..settings()
     };
-    assert!(s.encode(&encode(&src, &out, 0, Some(wide))).is_err());
+    assert!(with_settings(&s, wide, &encode(&src, &out, 0)).is_err());
     let taller = RgfxVideoEncodeSettings {
         height: 40,
         ..settings()
     };
-    assert!(s.encode(&encode(&src, &out, 0, Some(taller))).is_err());
-    let mut inside = encode(&src, &out, 0, Some(settings()));
+    assert!(with_settings(&s, taller, &encode(&src, &out, 0)).is_err());
+    let mut inside = encode(&src, &out, 0);
     inside.result_offset = 512;
-    assert!(s.encode(&inside).is_err());
+    assert!(with_settings(&s, settings(), &inside).is_err());
     assert!(log.lock().is_empty());
     assert_eq!(
-        s.encode(&encode(&src, &out, 0, Some(settings()))).unwrap(),
+        with_settings(&s, settings(), &encode(&src, &out, 0)).unwrap(),
         1
     );
     drop(s);
+}
+
+/// The settings an encode carries stay the session's where the encode is refused, as the guest
+/// sends them once: the next frame, which carries none, takes them to the encoder, a session's
+/// first settings and a change of them alike, and the frame after it carries none.
+#[test]
+fn the_settings_of_a_refused_encode_go_with_the_next_frame() {
+    let p = FakePlatform::new();
+    let log = Log::default();
+    let s = session(&p, vec![], &log);
+    let src = source(&p);
+    let out = buffer(&p, 4096, SHARED);
+    let lower = RgfxVideoEncodeSettings {
+        qp_p: 40,
+        ..settings()
+    };
+    for (n, sent) in [settings(), lower].into_iter().enumerate() {
+        let first = 2 * n as u64;
+        // Refused for its result inside the access unit's capacity, after its settings.
+        let mut refused = encode(&src, &out, first);
+        refused.result_offset = 512;
+        assert!(with_settings(&s, sent, &refused).is_err());
+        for index in [first, first + 1] {
+            let taken = s.encode(&encode(&src, &out, index));
+            assert_eq!(taken.expect("the settings were sent"), index + 1);
+        }
+        assert!(event_of(&s).wait_until_signaled_value(first + 2, 10_000));
+        let took: Vec<_> = (log.lock().iter())
+            .filter(|seen| matches!(seen, Seen::Took(index, ..) if *index >= first))
+            .cloned()
+            .collect();
+        let expected = [
+            Seen::Took(first, true, false, false),
+            Seen::Took(first + 1, false, false, false),
+        ];
+        assert_eq!(took, expected, "{sent:?}");
+        assert_eq!(s.state.lock().settings, Some(sent));
+    }
+    drop(s);
+}
+
+/// Settings the encoder there is refused are not lost: it goes, its frame failing, and the next
+/// frame, which carries none, makes an encoder of them, as it does where one is not made.
+#[test]
+fn settings_an_encoder_refuses_make_the_next_one() {
+    let mut made = MadeEncoder::<u32>::default();
+    let settings = |qp_p| RgfxVideoEncodeSettings { qp_p, ..settings() };
+    // The fake encoder is the QP it codes at.
+    let make = |s: &RgfxVideoEncodeSettings| -> Result<u32, BackendError> { Ok(s.qp_p) };
+    let change = |encoder: &mut u32,
+                  _: &RgfxVideoEncodeSettings,
+                  new: &RgfxVideoEncodeSettings|
+     -> Result<(), BackendError> {
+        *encoder = new.qp_p;
+        Ok(())
+    };
+    let refuse = |_: &mut u32,
+                  _: &RgfxVideoEncodeSettings,
+                  _: &RgfxVideoEncodeSettings|
+     -> Result<(), BackendError> { Err("the driver takes no change now".into()) };
+    assert_eq!(
+        made.take(Some(&settings(28)), make, change).ok(),
+        Some(&mut 28)
+    );
+    assert_eq!(
+        made.take(Some(&settings(30)), make, change).ok(),
+        Some(&mut 30)
+    );
+    assert!(made.take(Some(&settings(40)), make, refuse).is_err());
+    let next = made.take(None, make, change);
+    assert_eq!(next.ok(), Some(&mut 40), "the settings sent last");
+    assert_eq!(made.take(None, make, change).ok(), Some(&mut 40));
+}
+
+/// An encoder that failed a frame goes, and the next frame, which carries no settings, makes one
+/// of those in force; where the frame carries some, of those.
+#[test]
+fn an_encoder_that_failed_is_made_again_of_its_settings() {
+    let mut made = MadeEncoder::<(u32, u32)>::default();
+    let settings = |qp_p| RgfxVideoEncodeSettings { qp_p, ..settings() };
+    // The fake encoder is its place among those made, and the QP it was made at.
+    let count = std::cell::Cell::new(0);
+    let make = |s: &RgfxVideoEncodeSettings| -> Result<(u32, u32), BackendError> {
+        count.set(count.get() + 1);
+        Ok((count.get(), s.qp_p))
+    };
+    let keep = |_: &mut (u32, u32),
+                _: &RgfxVideoEncodeSettings,
+                _: &RgfxVideoEncodeSettings|
+     -> Result<(), BackendError> { Ok(()) };
+    made.unmake();
+    assert!(made.take(None, make, keep).is_err(), "none was made yet");
+    assert_eq!(
+        made.take(Some(&settings(28)), make, keep).ok(),
+        Some(&mut (1, 28))
+    );
+    // A change the encoder takes as it runs is in force too.
+    assert!(made.take(Some(&settings(31)), make, keep).is_ok());
+    assert_eq!(made.settings(), Some(settings(31)));
+    made.unmake();
+    assert_eq!(made.settings(), None);
+    assert_eq!(made.take(None, make, keep).ok(), Some(&mut (2, 31)));
+    made.unmake();
+    assert_eq!(
+        made.take(Some(&settings(40)), make, keep).ok(),
+        Some(&mut (3, 40))
+    );
+}
+
+/// An encoder that missed a deadline is the session's last: no later frame makes another, whose
+/// frame would be with the device beside the late one, whether it carries settings or not.
+#[test]
+fn an_encoder_that_missed_a_deadline_is_the_last() {
+    let mut made = MadeEncoder::<u32>::default();
+    let count = std::cell::Cell::new(0);
+    let make = |_: &RgfxVideoEncodeSettings| -> Result<u32, BackendError> {
+        count.set(count.get() + 1);
+        Ok(count.get())
+    };
+    let keep = |_: &mut u32,
+                _: &RgfxVideoEncodeSettings,
+                _: &RgfxVideoEncodeSettings|
+     -> Result<(), BackendError> { Ok(()) };
+    assert!(made.take(Some(&settings()), make, keep).is_ok());
+    made.give_up("no access unit in time".to_owned());
+    let other = RgfxVideoEncodeSettings {
+        height: 16,
+        ..settings()
+    };
+    for carried in [None, Some(&settings()), Some(&other)] {
+        let refused = made.take(carried, make, keep);
+        assert!(refused.is_err_and(|why| why.to_string().contains("in time")));
+        assert!(made.get().is_err());
+    }
+    made.unmake();
+    assert!(made.take(Some(&other), make, keep).is_err());
+    assert_eq!(count.get(), 1, "no encoder made beside the late frame");
+    // A session the guest opens after it has an encoder of its own.
+    let mut next = MadeEncoder::<u32>::default();
+    assert!(next.take(Some(&settings()), make, keep).is_ok());
+}
+
+/// Frames that fail alike one after another are logged once, and another failure again.
+#[test]
+fn a_run_of_the_same_failure_is_said_once() {
+    let mut counts = Counts::default();
+    let said = ["late", "late", "late", "refused", "late"].map(|why| {
+        let said = counts.is_new_failure(why.to_owned());
+        counts.frames[2] += 1;
+        said
+    });
+    assert_eq!(said, [true, false, false, true, true]);
+}
+
+/// The frames an encoder has at once: the one it is at, and the most there were.
+#[derive(Default)]
+struct Busy {
+    now: std::sync::atomic::AtomicUsize,
+    most: std::sync::atomic::AtomicUsize,
+    order: Mutex<Vec<u64>>,
+}
+
+/// An encoder that takes a moment over each frame.
+struct Slow(Arc<Busy>);
+
+impl HostEncoder<P> for Slow {
+    fn checks(&self) -> Box<dyn EncodeChecks> {
+        Box::new(Widest(4096))
+    }
+
+    fn encode(
+        &mut self,
+        frame: &EncodeFrame,
+        _source: &mut FrameSource<'_, P>,
+        _out: &mut [u8],
+    ) -> Result<Encoded, BackendError> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let busy = &self.0;
+        let now = busy.now.fetch_add(1, SeqCst) + 1;
+        busy.most.fetch_max(now, SeqCst);
+        busy.order.lock().push(frame.frame_index);
+        std::thread::sleep(Duration::from_millis(1));
+        busy.now.fetch_sub(1, SeqCst);
+        Ok(Encoded {
+            size: 1,
+            overflow: false,
+            keyframe: false,
+            parameter_sets: false,
+            frame_index: frame.frame_index,
+            picture_type: RGFX_VIDEO_PICTURE_P,
+        })
+    }
+}
+
+/// Sixty frames a guest sends at once are with the encoder one at a time, in their order: the next
+/// is handed over once the last one's access unit is back.
+#[test]
+fn frames_sent_at_once_are_encoded_one_at_a_time() {
+    let p = FakePlatform::new();
+    let busy = Arc::new(Busy::default());
+    let s = HostEncodeSession::<P>::new(
+        &p.device(),
+        StdRuntime::shared(),
+        RGFX_VIDEO_CODEC_H264,
+        "test",
+        Box::new(Slow(Arc::clone(&busy))),
+    )
+    .unwrap();
+    let (source, out) = (source(&p), buffer(&p, 4096, SHARED));
+    s.encode_settings(&settings()).unwrap();
+    for index in 0..60 {
+        assert_eq!(s.encode(&encode(&source, &out, index)).unwrap(), index + 1);
+    }
+    drop(s);
+    assert_eq!(*busy.order.lock(), (0..60).collect::<Vec<u64>>());
+    assert_eq!(busy.most.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
 /// A source plane in a device cache is copied by the GPU into the staging buffer, its rows at
@@ -405,20 +680,19 @@ fn a_source_in_a_device_cache_is_copied_out_of_it_first() {
     let out = buffer(&p, 4096, SHARED);
     let (luma, _) = planes(&cache, 64, 32);
     let (_, chroma) = planes(&pages, 64, 32);
-    let mut e = encode(&pages, &out, 0, Some(settings()));
+    let mut e = encode(&pages, &out, 0);
     (e.luma, e.chroma) = (luma, chroma);
-    assert_eq!(s.encode(&e).unwrap(), 1);
+    assert_eq!(with_settings(&s, settings(), &e).unwrap(), 1);
     assert!(event_of(&s).wait_until_signaled_value(1, 10_000));
     let copies = p.call_log().calls_to(COPY);
-    // One a row: 64 bytes of each 128.
-    assert_eq!(copies.len(), 32);
+    // One of all its rows, 64 bytes of each 128, and the bytes between them.
+    assert_eq!(copies.len(), 1);
     let from = Arg::obj(&cache);
     assert_eq!(copies[0].args[0], from);
     assert_eq!(
         (copies[0].args[1].clone(), copies[0].args[4].clone()),
-        (Arg::U64(0), Arg::U64(64))
+        (Arg::U64(0), Arg::U64(31 * 128 + 64))
     );
-    assert_eq!(copies[31].args[1], Arg::U64(31 * 128));
     assert_eq!(result_in(&bytes(&out)).status, RGFX_VIDEO_ENCODE_OK);
     assert_eq!(s.counts.lock().staged, 1);
     let finished = log.lock().last().cloned();
@@ -450,14 +724,12 @@ fn a_source_read_from_its_plane_images_is_staged_out_of_the_images() {
             height,
             ..TextureDesc::default()
         });
-        (p.device().new_texture(OnFault::Return, &made))
-            .unwrap()
-            .unwrap()
+        p.device().new_texture(&made).unwrap()
     };
     let (y, uv) = (image(10, 64, 32), image(30, 32, 16));
-    let mut e = encode(&cache, &out, 0, Some(settings()));
+    let mut e = encode(&cache, &out, 0);
     (e.luma.image, e.chroma.image) = (Some(y.clone_ref()), Some(uv.clone_ref()));
-    assert_eq!(s.encode(&e).unwrap(), 1);
+    assert_eq!(with_settings(&s, settings(), &e).unwrap(), 1);
     assert!(event_of(&s).wait_until_signaled_value(1, 10_000));
     assert!(
         p.call_log().calls_to(COPY).is_empty(),
@@ -495,9 +767,9 @@ fn a_source_whose_copy_out_has_no_blit_encoder_fails_its_frame() {
     let (luma, _) = planes(&cache, 64, 32);
     let (_, chroma) = planes(&pages, 64, 32);
     p.script().push("blitCommandEncoder", Step::Nil);
-    let mut e = encode(&pages, &failed, 0, Some(settings()));
+    let mut e = encode(&pages, &failed, 0);
     (e.luma, e.chroma) = (luma, chroma);
-    assert_eq!(s.encode(&e).unwrap(), 1);
+    assert_eq!(with_settings(&s, settings(), &e).unwrap(), 1);
     assert!(event_of(&s).wait_until_signaled_value(1, 10_000));
     assert!(
         p.call_log().calls_to(COPY).is_empty(),
@@ -511,17 +783,111 @@ fn a_source_whose_copy_out_has_no_blit_encoder_fails_its_frame() {
 
     let (luma, _) = planes(&cache, 64, 32);
     let (_, chroma) = planes(&pages, 64, 32);
-    let mut e = encode(&pages, &next, 1, None);
+    let mut e = encode(&pages, &next, 1);
     (e.luma, e.chroma) = (luma, chroma);
     assert_eq!(s.encode(&e).unwrap(), 2);
     assert!(event_of(&s).wait_until_signaled_value(2, 10_000));
     assert_eq!(
         p.call_log().calls_to(COPY).len(),
-        32,
-        "the next frame's copy, one a row"
+        1,
+        "the next frame's copy, one of all the plane's rows"
     );
     assert_eq!(result_in(&bytes(&next)).status, RGFX_VIDEO_ENCODE_OK);
     drop(s);
+}
+
+/// A change of the size, profile, level, keyframe interval, colour, entropy coder, or frame order
+/// starts a new sequence; a change of the bitrate, QPs, quality or frame rate, or of a hint of the
+/// frame's, does not.
+#[test]
+fn what_starts_a_new_sequence() {
+    let old = settings();
+    let flags = |flags| RgfxVideoEncodeSettings { flags, ..old };
+    for new in [
+        RgfxVideoEncodeSettings { width: 640, ..old },
+        RgfxVideoEncodeSettings {
+            profile: RGFX_VIDEO_H264_MAIN,
+            ..old
+        },
+        RgfxVideoEncodeSettings { level: 40, ..old },
+        RgfxVideoEncodeSettings {
+            key_frame_interval: 30,
+            ..old
+        },
+        RgfxVideoEncodeSettings { matrix: 9, ..old },
+        RgfxVideoEncodeSettings {
+            entropy: RGFX_VIDEO_ENTROPY_CAVLC,
+            ..old
+        },
+        flags(RGFX_VIDEO_ENCODE_REORDERED),
+        flags(RGFX_VIDEO_ENCODE_INTERACTIVE),
+    ] {
+        assert!(new_sequence(&old, &new), "{new:?}");
+    }
+    for new in [
+        RgfxVideoEncodeSettings { qp_p: 30, ..old },
+        RgfxVideoEncodeSettings { quality: 80, ..old },
+        RgfxVideoEncodeSettings {
+            frame_rate_num: 60,
+            ..old
+        },
+        RgfxVideoEncodeSettings {
+            rate_control: RGFX_VIDEO_RATE_CBR,
+            average_bitrate: 1_000_000,
+            ..old
+        },
+        flags(RGFX_VIDEO_ENCODE_HARD_LIMIT),
+    ] {
+        assert!(!new_sequence(&old, &new), "{new:?}");
+    }
+    let interactive = flags(RGFX_VIDEO_ENCODE_INTERACTIVE);
+    let disposable = flags(RGFX_VIDEO_ENCODE_INTERACTIVE | RGFX_VIDEO_ENCODE_NON_REFERENCE);
+    assert!(!new_sequence(&interactive, &disposable));
+    assert!(!new_sequence(&disposable, &interactive));
+}
+
+/// References the guest chooses are taken of a codec whose entry lists them, in display order
+/// alone; a picture that is no reference, in such a stream alone; and where the entry takes such
+/// streams alone, no other.
+#[test]
+fn references_the_guest_chooses_are_the_entry_s_to_take() {
+    let entry = RgfxVideoCodecCaps {
+        min_size: [16; 2],
+        max_size: [4096; 2],
+        ..RgfxVideoCodecCaps::default()
+    };
+    let alone = RGFX_VIDEO_ENCODE_CAP_INTERACTIVE_ALONE;
+    let taken = |listed, flags| {
+        let encode = RgfxVideoEncodeCaps {
+            rate_controls: if listed & alone == 0 {
+                1 << RGFX_VIDEO_RATE_CQP
+            } else {
+                0
+            },
+            flags: listed,
+            ..RgfxVideoEncodeCaps::default()
+        };
+        let settings = RgfxVideoEncodeSettings {
+            flags,
+            ..settings()
+        };
+        (Limits::of(&entry, &encode))
+            .take(&settings, "a profile", "the test")
+            .is_ok()
+    };
+    let listed = RGFX_VIDEO_ENCODE_CAP_INTERACTIVE;
+    let (chosen, dropped) = (
+        RGFX_VIDEO_ENCODE_INTERACTIVE,
+        RGFX_VIDEO_ENCODE_NON_REFERENCE,
+    );
+    assert!(taken(listed, chosen) && taken(listed, chosen | dropped));
+    assert!(!taken(0, chosen) && !taken(0, chosen | dropped));
+    assert!(!taken(listed, dropped) && !taken(0, dropped));
+    assert!(!taken(listed, chosen | RGFX_VIDEO_ENCODE_REORDERED));
+    assert!(taken(listed, 0) && taken(0, RGFX_VIDEO_ENCODE_REORDERED));
+    let only = listed | alone;
+    assert!(taken(only, chosen) && taken(only, chosen | dropped));
+    assert!(!taken(only, 0) && !taken(only, dropped));
 }
 
 /// The settings every backend takes: each H.264 and HEVC profile with its format, and H.264's
@@ -564,4 +930,83 @@ fn the_settings_every_backend_takes() {
         };
         assert!(check_settings(RGFX_VIDEO_CODEC_H264, &s).is_err());
     }
+}
+
+/// The rate controls the wire's settings ask for: CQP's QPs at most 51, CBR's rate within a u32
+/// and at least one, and a VBR's peak 1.05 times its average where it names none, and never
+/// below its average.
+#[test]
+fn the_rate_control_of_each_mode() {
+    let s = RgfxVideoEncodeSettings {
+        rate_control: RGFX_VIDEO_RATE_CQP,
+        qp_i: 20,
+        qp_p: 60,
+        qp_b: 51,
+        ..RgfxVideoEncodeSettings::default()
+    };
+    assert_eq!(
+        rate_of(&s),
+        RateControl::ConstantQp {
+            intra: 20,
+            predicted: 51,
+            bidirectional: 51
+        }
+    );
+    let cbr = |average| RgfxVideoEncodeSettings {
+        rate_control: RGFX_VIDEO_RATE_CBR,
+        average_bitrate: average,
+        ..RgfxVideoEncodeSettings::default()
+    };
+    assert_eq!(
+        rate_of(&cbr(1 << 40)),
+        RateControl::ConstantBitRate {
+            bits_per_second: u32::MAX
+        }
+    );
+    assert_eq!(
+        rate_of(&cbr(0)),
+        RateControl::ConstantBitRate { bits_per_second: 1 }
+    );
+    let vbr = |average, max_bitrate| RgfxVideoEncodeSettings {
+        rate_control: RGFX_VIDEO_RATE_VBR,
+        average_bitrate: average,
+        max_bitrate,
+        ..RgfxVideoEncodeSettings::default()
+    };
+    assert_eq!(
+        rate_of(&vbr(4_000_000, 0)),
+        RateControl::VariableBitRate {
+            average_bits_per_second: 4_000_000,
+            peak_bits_per_second: 4_200_000
+        }
+    );
+    assert_eq!(
+        rate_of(&vbr(4_000_000, 6_000_000)),
+        RateControl::VariableBitRate {
+            average_bits_per_second: 4_000_000,
+            peak_bits_per_second: 6_000_000
+        }
+    );
+    assert_eq!(
+        rate_of(&vbr(4_000_000, 1_000_000)),
+        RateControl::VariableBitRate {
+            average_bits_per_second: 4_000_000,
+            peak_bits_per_second: 4_000_000
+        }
+    );
+}
+
+/// Each profile the wire names is the encode profile of its codec and bit, and HEVC Main 4:2:2 10
+/// has none.
+#[test]
+fn the_wire_s_profiles_are_the_encoders() {
+    for (profile, codec, bit) in PROFILES {
+        assert_eq!(wire_profile(profile), Some((codec, bit)));
+        assert_eq!(encode_profile(codec, bit), Some(profile));
+    }
+    assert_eq!(wire_profile(Profile::HevcMain42210), None);
+    assert_eq!(
+        encode_profile(RGFX_VIDEO_CODEC_HEVC, RGFX_VIDEO_H264_HIGH),
+        None
+    );
 }

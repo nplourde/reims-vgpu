@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 #
 # Builds Reims OS's packages, os/pkg's, with makepkg into a pacman repository, reimsos.db, which
-# os/build-iso.sh carries inside the ISO for the installer.
+# os/build-iso.sh carries inside the ISO for the installer, and which each release carries too, for
+# the installed systems' updates (.github/release.sh repository, os/pkg/reimsos-settings/
+# reimsos-channel).
 #
 #   os/build-pkgs.sh [--out DIR] [--only NAME[,NAME...]] [--work DIR]
 #
@@ -89,7 +91,10 @@ done
 chown -R reimsos-build: "$work"
 for n in "${names[@]}"; do
     echo "build-pkgs: building $n"
-    (cd "$work/$n" && runuser -u reimsos-build -- env PKGDEST="$work/pkgs" makepkg --nodeps --noconfirm) ||
+    # Without RUNNER_TEMP: a release run's is root's, and .github/release.sh's `package`, which
+    # reims-vgpu's build runs, makes its scratch directory there where it is set.
+    (cd "$work/$n" && runuser -u reimsos-build -- env -u RUNNER_TEMP PKGDEST="$work/pkgs" \
+        makepkg --nodeps --noconfirm) ||
         die "$n did not build"
 done
 
@@ -97,7 +102,7 @@ rm -rf "$out"
 mkdir -p "$out"
 cp "$work"/pkgs/*.pkg.tar.zst "$out/"
 (cd "$out" && repo-add -q reimsos.db.tar.zst ./*.pkg.tar.zst)
-(cd "$out" && sha256sum -- *.pkg.tar.zst > SHA256SUMS)
+(cd "$out" && sha256sum -- *.pkg.tar.zst reimsos.db reimsos.files > SHA256SUMS)
 echo "$REIMSOS_VERSION" > "$out/version.txt"
 echo "build-pkgs: $out:"
 ls -l "$out"

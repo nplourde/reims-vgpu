@@ -148,10 +148,35 @@ void RgfxReplyReader::deliver(const void *message, uint32_t size)
 
 uint64_t RgfxReplyReader::addEventListener(uint64_t obj_id, EventHandler handler)
 {
-	std::lock_guard<std::mutex> guard(m_lock);
-	uint64_t token = m_nextToken++;
-	m_eventListeners[token] = EventListener{ obj_id, std::move(handler) };
+	RgfxEventSignalled unheard = {};
+	uint64_t token = 0;
+	{
+		std::lock_guard<std::mutex> guard(m_lock);
+		token = m_nextToken++;
+		auto it = m_unheardSignals.find(obj_id);
+		if (it == m_unheardSignals.end()) {
+			m_eventListeners[token] = EventListener{ obj_id, std::move(handler) };
+			return token;
+		}
+		m_eventListeners[token] = EventListener{ obj_id, handler };
+		unheard = it->second;
+		m_unheardSignals.erase(it);
+	}
+	handler(unheard);
 	return token;
+}
+
+void RgfxReplyReader::beginEventImport()
+{
+	std::lock_guard<std::mutex> guard(m_lock);
+	m_eventImports++;
+}
+
+void RgfxReplyReader::endEventImport()
+{
+	std::lock_guard<std::mutex> guard(m_lock);
+	if (--m_eventImports == 0)
+		m_unheardSignals.clear();
 }
 
 void RgfxReplyReader::removeEventListener(uint64_t token)
@@ -194,6 +219,11 @@ void RgfxReplyReader::signalled(const RgfxEventSignalled &msg)
 	{
 		std::lock_guard<std::mutex> guard(m_lock);
 		handlers = listenersOf(msg.obj_id);
+		if (handlers.empty() && m_eventImports != 0) {
+			auto kept = m_unheardSignals.emplace(msg.obj_id, msg);
+			if (!kept.second && kept.first->second.value < msg.value)
+				kept.first->second = msg;
+		}
 	}
 	for (EventHandler &handler : handlers)
 		handler(msg);
@@ -327,7 +357,7 @@ bool RgfxReplyReader::failExpected(std::vector<std::function<void()>> *calls)
 		msg.status = RGFX_CB_INTERNAL;
 		msg.error_code = kStoppedError;
 		CompletionHandler handler = std::move(entry.second);
-		calls->emplace_back([handler, msg]() { handler(msg); });
+		calls->emplace_back([handler = std::move(handler), msg]() { handler(msg); });
 	}
 	return true;
 }
@@ -408,7 +438,7 @@ uint32_t RgfxReplyReader::pump()
 					if (it != m_submitted.end()) {
 						SubmittedHandler handler = std::move(it->second);
 						m_submitted.erase(it);
-						calls.emplace_back([handler, msg]() { handler(msg); });
+						calls.emplace_back([handler = std::move(handler), msg]() { handler(msg); });
 					}
 				}
 				break;
@@ -423,7 +453,7 @@ uint32_t RgfxReplyReader::pump()
 					if (it != m_scheduled.end()) {
 						ScheduledHandler handler = std::move(it->second);
 						m_scheduled.erase(it);
-						calls.emplace_back([handler, msg]() { handler(msg); });
+						calls.emplace_back([handler = std::move(handler), msg]() { handler(msg); });
 					}
 				}
 				break;
@@ -440,7 +470,7 @@ uint32_t RgfxReplyReader::pump()
 					if (it != m_completions.end()) {
 						CompletionHandler handler = std::move(it->second);
 						m_completions.erase(it);
-						calls.emplace_back([handler, msg]() { handler(msg); });
+						calls.emplace_back([handler = std::move(handler), msg]() { handler(msg); });
 					}
 				}
 				break;
@@ -455,7 +485,7 @@ uint32_t RgfxReplyReader::pump()
 					if (it != m_reflections.end()) {
 						ReflectionHandler handler = std::move(it->second);
 						m_reflections.erase(it);
-						calls.emplace_back([handler, msg]() { handler(msg); });
+						calls.emplace_back([handler = std::move(handler), msg]() { handler(msg); });
 					}
 				}
 				break;
@@ -476,7 +506,7 @@ uint32_t RgfxReplyReader::pump()
 						calls.emplace_back([to, msg]() { to->signalled(msg); });
 					} else {
 						for (EventHandler &handler : listenersOf(msg.obj_id))
-							calls.emplace_back([handler, msg]() { handler(msg); });
+							calls.emplace_back([handler = std::move(handler), msg]() { handler(msg); });
 					}
 				}
 				break;

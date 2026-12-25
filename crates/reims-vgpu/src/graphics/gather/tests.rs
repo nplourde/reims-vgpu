@@ -1,3 +1,6 @@
+use reims_vgpu_vulkan::core::platform::Handle as _;
+use reims_vgpu_vulkan::core::platform::device::GpuDevice as _;
+use reims_vgpu_vulkan::core::platform::resource::Buffer as _;
 use reims_vgpu_vulkan::core::testkit::FakePlatform;
 
 use super::*;
@@ -67,8 +70,8 @@ fn a_pictures_planes_gather_into_the_surfaces_at_their_words() {
 
 /// An XYUV picture's pixels gather into a '444v' surface's planes: the luma from each pixel's
 /// third byte, the chroma's Cb from its second and Cr from its first, four bytes from one pixel
-/// to the next, as the CPU's split of an XYUV read back takes them (the VA crate's
-/// `split_xyuv`).
+/// to the next, as the CPU's split of an XYUV read back takes them (the video
+/// crate's `split_packed`).
 #[test]
 fn an_xyuv_pictures_pixels_gather_into_the_surfaces_planes() {
     let planes = [
@@ -214,7 +217,7 @@ fn a_planes_arguments_are_the_kernels_and_its_grid_covers_its_words() {
         out_first: 9,
         pitch_words: 10,
     };
-    let bytes = plane.bytes();
+    let bytes = plane.as_bytes();
     let words: Vec<u32> = (bytes.as_chunks::<4>().0.iter())
         .map(|w| u32::from_le_bytes(*w))
         .collect();
@@ -226,19 +229,17 @@ fn a_planes_arguments_are_the_kernels_and_its_grid_covers_its_words() {
 #[test]
 fn a_gatherer_makes_nothing_before_its_first_gather() {
     let platform = FakePlatform::new();
-    let pipeline = Arc::new(GatherPipeline::<FakePlatform>::new(&platform.device()));
+    let pipeline = gather_pipeline::<FakePlatform>(&platform.device());
     let gatherer = Gatherer::new(pipeline);
     assert!(gatherer.queue.is_none() && gatherer.arguments.is_none());
 }
 
 /// A buffer of `length` bytes on `platform`'s device.
 fn fake_buffer(platform: &FakePlatform, length: u64) -> <FakePlatform as Platform>::Buffer {
-    (platform
+    platform
         .device()
-        .new_buffer_of_length(OnFault::Return, length, 0))
-    .ok()
-    .flatten()
-    .expect("the fake makes buffers")
+        .new_buffer_of_length(length, 0)
+        .expect("the fake makes buffers")
 }
 
 /// A command of the pass that the platform refuses, recording nothing (on the rt platform,
@@ -257,8 +258,8 @@ fn a_command_of_the_pass_the_platform_refuses_gathers_nothing() {
     );
     let good = [target(0, 64, 64, 48), target(0x1000, 128, 128, 48)];
     let planes = gathers(planar(256, 48), (64, 48), &good, 0x3000).expect("the planes");
-    let pipeline = GatherPipeline::<FakePlatform>::new(&platform.device());
-    let mut gatherer = Gatherer::new(Arc::new(pipeline));
+    let pipeline = gather_pipeline::<FakePlatform>(&platform.device());
+    let mut gatherer = Gatherer::new(pipeline);
     platform.script().push(DISPATCH, Step::Nil);
     assert_eq!(
         gatherer.gather(&source, &destination, &planes),
@@ -299,104 +300,16 @@ fn failing_rig() -> (
     );
     let good = [target(0, 64, 64, 48), target(0x1000, 128, 128, 48)];
     let planes = gathers(planar(256, 48), (64, 48), &good, 0x3000).expect("the planes");
-    let pipeline = GatherPipeline::<FakePlatform>::new(&platform.device());
-    let gatherer = Gatherer::new(Arc::new(pipeline));
+    let pipeline = gather_pipeline::<FakePlatform>(&platform.device());
+    let gatherer = Gatherer::new(pipeline);
     (platform, source, destination, planes, gatherer)
-}
-
-/// The stand-in device's answer to a wait on a lost device.
-fn lost_wait() -> reims_vgpu_vulkan::core::testkit::Step {
-    reims_vgpu_vulkan::core::testkit::Step::Raise {
-        name: "NSInternalInconsistencyException".to_owned(),
-        reason: "the device is lost".to_owned(),
-    }
 }
 
 const NEW_BUFFER: &str = "newBufferWithLength:options:";
 
-/// A pass whose wait fails once it was submitted (on the rt platform, a lost device), which the
-/// GPU may run still, reading its arguments, answers running, apart from a refusal before
-/// anything was submitted, for its picture to fail with no copy of the CPU's; its arguments are
-/// kept out of use while the gatherer lives, and the next pass writes new ones and is waited for
-/// as any.
-#[test]
-fn a_pass_whose_wait_fails_keeps_its_arguments_out_of_use() {
-    use reims_vgpu_vulkan::core::testkit::CompleteOn;
-    let (platform, source, destination, planes, mut gatherer) = failing_rig();
-    platform.world().set_auto_complete(Some(CompleteOn::Caller));
-    let made = platform.call_log().count(NEW_BUFFER);
-    platform.script().push("waitUntilCompleted", lost_wait());
-    let failed = gatherer.gather(&source, &destination, &planes);
-    assert!(
-        matches!(&failed, Err(Ungathered::Running(why)) if why.starts_with("its wait: ")),
-        "{failed:?}"
-    );
-    assert_eq!(platform.call_log().count("commit"), 1, "the pass submitted");
-    assert!(gatherer.arguments.is_none(), "its arguments out of use");
-    assert_eq!(
-        gatherer.out_of_use(),
-        (true, None),
-        "and kept while the gatherer lives"
-    );
-
-    assert_eq!(gatherer.gather(&source, &destination, &planes), Ok(()));
-    assert_eq!(platform.call_log().count("commit"), 2);
-    assert_eq!(
-        platform.call_log().count(NEW_BUFFER) - made,
-        2,
-        "the first pass's arguments, then the next's"
-    );
-    assert_eq!(platform.call_log().count("waitUntilCompleted"), 2);
-}
-
-/// A second pass whose wait fails ends the gatherer (module doc): it answers ended, for its
-/// caller's route to end, keeps the one arguments buffer it kept out of use and the second where
-/// it lies, and submits no later pass, answering each declined, saying why, with no buffer made:
-/// passes whose waits keep failing hold two arguments buffers, however many come.
-#[test]
-fn a_second_pass_whose_wait_fails_ends_the_gatherer() {
-    use reims_vgpu_vulkan::core::testkit::CompleteOn;
-    let (platform, source, destination, planes, mut gatherer) = failing_rig();
-    platform.world().set_auto_complete(Some(CompleteOn::Caller));
-    let made = platform.call_log().count(NEW_BUFFER);
-    platform.script().push("waitUntilCompleted", lost_wait());
-    platform.script().push("waitUntilCompleted", lost_wait());
-    let first = gatherer.gather(&source, &destination, &planes);
-    assert!(matches!(&first, Err(Ungathered::Running(_))), "{first:?}");
-
-    let second = gatherer.gather(&source, &destination, &planes);
-    let Err(Ungathered::Ended(why)) = second else {
-        panic!("the second: {second:?}");
-    };
-    assert!(why.starts_with("its wait: "), "{why}");
-    assert!(
-        gatherer.arguments.is_some(),
-        "the second's arguments where they lie"
-    );
-    assert_eq!(gatherer.out_of_use(), (true, Some(why.as_str())));
-    assert_eq!(platform.call_log().count("commit"), 2);
-
-    for _ in 0..4 {
-        assert_eq!(
-            gatherer.gather(&source, &destination, &planes),
-            Err(Ungathered::Declined(format!(
-                "the GPU's passes ended: {why}"
-            )))
-        );
-    }
-    assert_eq!(platform.call_log().count("commit"), 2, "nothing submitted");
-    assert_eq!(
-        platform.call_log().count(NEW_BUFFER) - made,
-        2,
-        "two arguments buffers in all"
-    );
-    assert_eq!(gatherer.out_of_use(), (true, Some(why.as_str())));
-}
-
-/// A pass whose wait returns and which ended in an error (the GPU failed it and is done with
-/// it) answers failed, for its picture to fail with no copy of the CPU's, and keeps nothing out
-/// of use: the next pass writes the same arguments buffer. Passes that fail so in a row keep
-/// nothing and end nothing, and the next pass that completes writes its picture.
+/// A pass that ended in an error, which the GPU is done with, answers failed, for its picture to
+/// fail with no copy of the CPU's, and the next pass writes the same arguments buffer, however
+/// many fail so in a row; the next pass that completes writes its picture.
 #[test]
 fn a_pass_that_ends_in_an_error_takes_its_arguments_again() {
     use crate::graphics::tests::completing;
@@ -414,7 +327,6 @@ fn a_pass_that_ends_in_an_error_takes_its_arguments_again() {
                     "pass {n}: {failed:?}"
                 );
                 assert!(gatherer.arguments.is_some(), "pass {n}: its arguments kept");
-                assert_eq!(gatherer.out_of_use(), (false, None), "pass {n}");
             }
         },
     );
@@ -436,32 +348,14 @@ fn a_pass_that_ends_in_an_error_takes_its_arguments_again() {
     );
 }
 
-/// The lines a test's run logs at warn and above (the library's logger, which writes each kind's
-/// first at its level and the rest at debug), from here until [`logged_lines`]'s hook is cleared.
-fn logged_lines() -> std::sync::Arc<reims_vgpu_vulkan::core::sync::Mutex<Vec<String>>> {
-    let lines = Arc::new(reims_vgpu_vulkan::core::sync::Mutex::new(Vec::new()));
-    let seen = Arc::clone(&lines);
-    assert!(reims_vgpu_vulkan::core::logging::set_hook(
-        log::LevelFilter::Warn,
-        Box::new(move |_, _, message| seen.lock().push(message.to_owned())),
-    ));
-    lines
-}
-
-/// A pass whose wait returned and which ended in an error, as each of a lost device's does on the
-/// rt platform (`super::video_host::OutOfUse`), is counted each time ([`FAILED_CODE`]) and logged
-/// once a kind, and keeps nothing out of use: the error path, never the park path, so nothing
-/// grows a picture.
+/// A pass that ended in an error, as each of a lost device's does on the rt platform, is counted
+/// each time ([`FAILED_CODE`]) and logged once a kind, and makes nothing: nothing grows a picture.
 #[test]
 fn a_pass_that_ends_in_an_error_is_counted_and_logged_once_a_kind() {
     use crate::graphics::tests::completing;
-    let counted = || {
-        (reims_vgpu_vulkan::answer::counted_kinds().into_iter())
-            .find(|&(code, _)| code == FAILED_CODE)
-            .map_or(0, |(_, n)| n)
-    };
+    let counted = || crate::platform::counted(FAILED_CODE);
     let (platform, source, destination, planes, mut gatherer) = failing_rig();
-    let lines = logged_lines();
+    let lines = reims_vgpu_vulkan::core::testkit::logs::written(log::LevelFilter::Warn);
     let (before, made) = (counted(), platform.call_log().count(NEW_BUFFER));
     completing(
         &platform,
@@ -476,14 +370,10 @@ fn a_pass_that_ends_in_an_error_is_counted_and_logged_once_a_kind() {
             }
         },
     );
-    reims_vgpu_vulkan::core::logging::clear_hook();
+    let mut logged = lines.end();
+    logged.retain(|line| line.contains("ended in an error"));
     assert_eq!(counted() - before, 4, "each pass counted");
-    let logged: Vec<String> = (lines.lock().iter())
-        .filter(|line| line.contains("ended in an error"))
-        .cloned()
-        .collect();
     assert_eq!(logged.len(), 1, "its first logged: {logged:?}");
-    assert_eq!(gatherer.out_of_use(), (false, None), "nothing out of use");
     assert_eq!(
         platform.call_log().count(NEW_BUFFER) - made,
         1,
@@ -491,46 +381,8 @@ fn a_pass_that_ends_in_an_error_is_counted_and_logged_once_a_kind() {
     );
 }
 
-/// A pass whose wait returned before it finished, as the rt platform's wait returns, counted,
-/// where rt refuses it (on rt's completion thread, or in a scheduled handler: here the stand-in
-/// device's, scripted), may run on the GPU still: it is taken as one whose wait failed, never as
-/// one that ended in an error and is done, its arguments kept out of use while the gatherer lives
-/// ([`Ungathered::Running`]), and a second such pass ends the gatherer ([`Ungathered::Ended`]),
-/// its arguments kept where they lie.
-#[test]
-fn a_pass_whose_wait_returns_unfinished_is_kept_out_of_use_and_a_second_ends_the_gatherer() {
-    use reims_vgpu_vulkan::core::testkit::Step;
-    let (platform, source, destination, planes, mut gatherer) = failing_rig();
-    for _ in 0..2 {
-        platform
-            .script()
-            .push("waitUntilCompleted", Step::value(false));
-    }
-    let first = gatherer.gather(&source, &destination, &planes);
-    assert!(
-        matches!(&first, Err(Ungathered::Running(why)) if why.contains("unfinished")),
-        "{first:?}"
-    );
-    assert!(gatherer.arguments.is_none(), "its arguments out of use");
-    assert_eq!(gatherer.out_of_use(), (true, None));
-    let second = gatherer.gather(&source, &destination, &planes);
-    assert!(
-        matches!(&second, Err(Ungathered::Ended(why)) if why.contains("unfinished")),
-        "{second:?}"
-    );
-    assert!(gatherer.arguments.is_some(), "the second's where they lie");
-    assert!(
-        gatherer
-            .out_of_use()
-            .1
-            .is_some_and(|why| why.contains("unfinished")),
-        "the gatherer ended"
-    );
-    assert_eq!(platform.call_log().count("commit"), 2, "both submitted");
-}
-
 /// A new scratch's zero fill whose fill or end the platform refuses, recording nothing, commits
-/// nothing and answers refused ([`Unzeroed::Refused`]), so that its caller keeps no unzeroed
+/// nothing and answers refused ([`Unblitted::Refused`]), so that its caller keeps no unzeroed
 /// scratch and asks again at the next picture; the next fill is made as any.
 #[test]
 fn a_zero_fill_the_platform_refuses_answers_refused_and_commits_nothing() {
@@ -546,7 +398,7 @@ fn a_zero_fill_the_platform_refuses_answers_refused_and_commits_nothing() {
         platform.script().push(selector, Step::Nil);
         assert_eq!(
             zero_fill::<FakePlatform>(&queue, &scratch, 4096),
-            Err(Unzeroed::Refused(format!(
+            Err(Unblitted::Refused(format!(
                 "the zeros: {what}: refused by the platform"
             )))
         );
@@ -579,16 +431,12 @@ fn on_vulkan_the_kernel_gathers_a_4_4_4_picture_as_the_cpu_interleaves_it() {
     use reims_vgpu_vulkan::RtPlatform;
 
     let platform = crate::rt_test_end::platform();
-    crate::entry::run(|_| {
+    crate::entry::run(|| {
         let device = platform.system_default_device().expect("an rt device");
-        let pipeline = Arc::new(GatherPipeline::<RtPlatform>::new(&device));
+        let pipeline = gather_pipeline::<RtPlatform>(&device);
         let mut gatherer = Gatherer::new(pipeline);
         let device = gatherer.device().clone_ref();
-        let shared = |length: u64| {
-            (device.new_buffer_of_length(OnFault::Return, length, 0))
-                .expect("no raise")
-                .expect("a buffer")
-        };
+        let shared = |length: u64| device.new_buffer_of_length(length, 0).expect("a buffer");
         // A new buffer's zeros, which the gatherer fills and waits for.
         let zeroed = shared(4096);
         // SAFETY: the buffer's host bytes, which no GPU work reaches yet.
@@ -671,26 +519,22 @@ fn on_vulkan_the_kernel_gathers_a_4_4_4_picture_as_the_cpu_interleaves_it() {
     });
 }
 
-/// On the host's GPU, the kernel writes an XYUV picture's pixels into a surface's two planes as
-/// the CPU's split of its read back writes them (the VA crate's `split_xyuv`), byte for byte: each
-/// luma row from the pixels' third bytes, each chroma row's Cb then Cr from their second and
-/// first, at the planes' offsets and pitches, and nothing else of the surface. Rows of 1 to 3
-/// bytes past a word and none, a crop narrower than the planes and one wider.
+/// On the host's GPU, the kernel writes an XYUV picture's pixels into a surface's two planes as the
+/// CPU's split of its read back writes them (the video crate's `split_packed`), byte for byte: each
+/// luma row from the pixels' third bytes, each chroma row's Cb then Cr from their second and first,
+/// at the planes' offsets and pitches, and nothing else of the surface. Rows of 1 to 3 bytes past a
+/// word and none, a crop narrower than the planes and one wider.
 #[test]
 fn on_vulkan_the_kernel_gathers_an_xyuv_picture_as_the_cpu_splits_it() {
     use reims_vgpu_vulkan::RtPlatform;
 
     let platform = crate::rt_test_end::platform();
-    crate::entry::run(|_| {
+    crate::entry::run(|| {
         let device = platform.system_default_device().expect("an rt device");
-        let pipeline = Arc::new(GatherPipeline::<RtPlatform>::new(&device));
+        let pipeline = gather_pipeline::<RtPlatform>(&device);
         let mut gatherer = Gatherer::new(pipeline);
         let device = gatherer.device().clone_ref();
-        let shared = |length: u64| {
-            (device.new_buffer_of_length(OnFault::Return, length, 0))
-                .expect("no raise")
-                .expect("a buffer")
-        };
+        let shared = |length: u64| device.new_buffer_of_length(length, 0).expect("a buffer");
         let cases: [Case; 5] = [
             ((64, 48), (64, 48), 0x400, 64, 128),
             ((513, 37), (513, 37), 0x400, 576, 1088),

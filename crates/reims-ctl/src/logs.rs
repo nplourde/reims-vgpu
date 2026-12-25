@@ -7,18 +7,29 @@
 //! so only where those lines are in the log after the asks. A running VM whose QEMU reims-ctl start
 //! did not start, as a script an older reims-ctl command wrote or a QEMU run by hand starts one,
 //! has the log of an earlier start, and its library writes its lines to that QEMU's output:
-//! state.txt and system.txt say so ([`run`]). A stopped VM's state.txt says why it stopped, and
+//! state.txt and system.txt say so ([`mod@run`]). A stopped VM's state.txt says why it stopped, and
 //! whether the counts its log holds are as of the run's end ([`stopped_state`]): a QEMU killed or
 //! crashed wrote none at its end. system.txt's head names reims-ctl's build, the VM's library's (as
 //! its QEMU log names it, or the running QEMU's program where reims-ctl start did not start it),
-//! and the install's, and says so where they differ ([`builds`]), and its guest section the macOS
-//! version the VM's disk names ([`guest_macos`]). On a Linux host, system.txt sets a running VM's
-//! QEMU command line against what reims-ctl start would run now, flag by flag
-//! ([`command_section`]). On a Windows host, display-resets.txt holds Windows' own record of
-//! display driver resets around the VM's last run ([`resets`]).
+//! and the install's, and says so where they differ ([`builds`]); then come doctor's lines
+//! ([`crate::cli::doctor_lines`]), and in its guest section the macOS version the VM's disk names
+//! ([`guest_macos`]). On a Linux host, system.txt sets a running VM's QEMU command line against
+//! what reims-ctl start would run now, flag by flag ([`command_section`]). On a Windows host,
+//! display-resets.txt holds Windows' own record of display driver resets and GPU engine hangs
+//! around the VM's last run ([`resets`]). wireless.txt says how the VM's Wi-Fi, Bluetooth and AirDrop
+//! stand, and holds no name or address ([`mod@wireless`]). Every file written into the zip
+//! goes through [`private`] so known host and VM values (home directory, user name in paths, MAC,
+//! OpenCore identity, USB and disk serials, and secret environment values) are replaced with
+//! stand-ins, and system.txt leaves out the host name, user id and display serial numbers.
 
+mod private;
 mod resets;
 mod run;
+mod wireless;
+pub(crate) use wireless::{driver_refused, on_iwd};
+
+#[cfg(windows)]
+pub(crate) use resets::days_from_civil;
 
 use crate::gpu::GpuInfo;
 use crate::host::{Host, Os};
@@ -32,6 +43,15 @@ use std::process::Command;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+/// The last `lines` lines of the VM's log `file`, for someone else to read: with stand-ins for the
+/// user's and the VM's own values, as a report has them.
+pub fn shared_tail(vm: &Vm, file: &Path, lines: usize) -> String {
+    let end = runtime::tail(file, lines);
+    let shared = private::Private::for_vm(vm, &wireless::Host::this());
+    let end = wireless::without_private(end.as_bytes());
+    String::from_utf8_lossy(&shared.scrub_log(&end)).into_owned()
+}
+
 /// The most of one log a report takes: its end. The most of each of a tool's streams it takes:
 /// their start.
 const LOG_CAP: u64 = 64 << 20;
@@ -40,13 +60,28 @@ const LOG_CAP: u64 = 64 << 20;
 /// the report goes on without the rest of its output.
 pub const VULKANINFO_LIMIT: Duration = Duration::from_secs(30);
 
-/// How long the ask for a Windows host's display adapters may take: WMI, which answers it, can
-/// be slow or hang, and the report goes on without it.
-const ADAPTERS_LIMIT: Duration = Duration::from_secs(30);
+/// How long an ask of Windows PowerShell may take ([`powershell`]): WMI, which answers it, can be
+/// slow or hang, and the report goes on without it.
+const POWERSHELL_LIMIT: Duration = Duration::from_secs(30);
 
-/// What Windows PowerShell runs for system.txt's display adapters ([`display_adapters`]): a line
-/// an adapter, its name, PnP device ID and driver version as Windows' `Win32_VideoController`
-/// gives them. Progress records are off, so none reaches stderr as CLIXML.
+/// What Windows PowerShell runs for system.txt's section on a Windows host's computer: Windows'
+/// name, version and build, each CPU's name with its cores and threads, and the memory Windows
+/// has. The names of the computer and its owner are not asked for.
+const COMPUTER_QUERY: &str = "$ProgressPreference = 'SilentlyContinue'; \
+    Get-CimInstance Win32_OperatingSystem | ForEach-Object { \
+    '{0}  {1}' -f $_.Caption, $_.Version }; \
+    Get-CimInstance Win32_Processor | ForEach-Object { \
+    'cpu: {0}, {1} cores, {2} threads' -f $_.Name.Trim(), $_.NumberOfCores, \
+    $_.NumberOfLogicalProcessors }; \
+    Get-CimInstance Win32_OperatingSystem | ForEach-Object { \
+    'memory: {0} KiB' -f $_.TotalVisibleMemorySize }";
+
+/// What Windows PowerShell runs for system.txt's display adapters: a line an adapter, its name,
+/// its PnP device ID (`PCI\VEN_10DE&DEV_2204&...`, its vendor and device IDs among it) and its
+/// driver package's version, as Windows' `Win32_VideoController` gives them. It names a GPU whose
+/// Vulkan driver is broken or absent, which the section of Vulkan GPUs cannot: a manifest's probe
+/// finds only what its driver answers. Progress records are off, here and in [`COMPUTER_QUERY`],
+/// so none reaches stderr as CLIXML.
 const ADAPTERS_QUERY: &str = "$ProgressPreference = 'SilentlyContinue'; \
     Get-CimInstance Win32_VideoController | ForEach-Object { \
     '{0}  [{1}]  driver {2}' -f $_.Name, $_.PNPDeviceID, $_.DriverVersion }";
@@ -55,9 +90,6 @@ const ADAPTERS_QUERY: &str = "$ProgressPreference = 'SilentlyContinue'; \
 /// one client at a time, so the ask waits while another holds it (reims-ctl's viewer holds it
 /// for one exchange at a time, a frame or a batch of input).
 const COUNTS_WAIT: Duration = Duration::from_secs(3);
-
-/// The QOM path of a VM's display device, which qemu.rs names `gfx`.
-pub(crate) const DISPLAY_PATH: &str = "/machine/peripheral/gfx";
 
 /// The property of reims-graphics-pci whose set to true has the library write its degradation
 /// counts into QEMU's log before QMP answers (vendor/qemu hw/display/reims-graphics-pci.c).
@@ -74,15 +106,22 @@ const LAUNCH_COMMENT: &str = "the QEMU command reims-ctl start runs from the VM'
      of its QEMU log, logs/qemu.log.";
 
 pub fn bundle(vm: &Vm, host: Host) -> Result<PathBuf> {
+    // The report leaves the host's Wi-Fi card as it is.
+    crate::airdrop::by_the_driver(|| bundle_with(vm, host, "vulkaninfo", &wireless::Host::this()))
+}
+
+/// [`bundle`], with the program it runs as `vulkaninfo`: a test names none there is, as the
+/// host's opens its GPU; and with the files the host's radios are read from.
+fn bundle_with(vm: &Vm, host: Host, vulkaninfo: &str, radios: &wireless::Host) -> Result<PathBuf> {
     let stamp = runtime::now_stamp("%Y%m%d-%H%M%S");
     let out = crate::paths::downloads_dir().join(format!("reims-ctl-{}-{stamp}.zip", vm.name()));
-    let mut zip = Zip::create(&out)?;
+    let mut zip = Zip::create(&out, private::Private::for_vm(vm, radios))?;
     let prefix = format!("reims-ctl-{}-{stamp}", vm.name());
     // First, before vulkaninfo loads the host's GPU, and so before the logs are read: the
     // counts, the build and the pacing line of the 10 s between the two asks.
     let running = runtime::pid(vm);
     let run = the_run(vm, PACING_SPAN, COUNTS_WAIT);
-    let vulkaninfo = run_limited(Command::new("vulkaninfo"), VULKANINFO_LIMIT);
+    let vulkaninfo = run_limited(&mut Command::new(vulkaninfo), VULKANINFO_LIMIT);
     let command = match &run.running {
         Some(qemu) if host.os == Os::Linux => Some(command_section(vm, host, qemu)),
         _ => None,
@@ -96,7 +135,7 @@ pub fn bundle(vm: &Vm, host: Host) -> Result<PathBuf> {
         command.as_deref(),
     );
     let mut state = run.state;
-    state.extend(aes_in_log(&runtime::tail(&vm.qemu_log(), usize::MAX)));
+    state.extend(aes_in_log(&runtime::run_log(&vm.qemu_log())));
     zip.add(&format!("{prefix}/system.txt"), system.as_bytes())?;
     zip.add(
         &format!("{prefix}/vulkaninfo.txt"),
@@ -115,6 +154,8 @@ pub fn bundle(vm: &Vm, host: Host) -> Result<PathBuf> {
         )?;
     }
     zip.add(&format!("{prefix}/state.txt"), state.as_bytes())?;
+    let radios = wireless::report(vm, host.os, radios, running);
+    zip.add(&format!("{prefix}/wireless.txt"), radios.as_bytes())?;
     if host.os == Os::Windows {
         let record = resets::report(vm, running.is_some());
         zip.add(&format!("{prefix}/display-resets.txt"), record.as_bytes())?;
@@ -127,11 +168,12 @@ pub fn bundle(vm: &Vm, host: Host) -> Result<PathBuf> {
             .collect();
         files.sort();
         for f in files {
-            let data = read_tail(&f, LOG_CAP)?;
-            zip.add(
-                &format!("{prefix}/logs/{}", f.file_name().unwrap().to_string_lossy()),
-                &data,
-            )?;
+            let name = f.file_name().unwrap().to_string_lossy();
+            let mut data = read_tail(&f, LOG_CAP)?;
+            if name.starts_with("qemu") {
+                data = wireless::without_private(&data);
+            }
+            zip.add(&format!("{prefix}/logs/{name}"), &data)?;
         }
     }
     zip.finish()?;
@@ -148,11 +190,12 @@ struct Run {
 }
 
 /// What a report says of `vm`'s run, made first, before anything else of the report runs on the
-/// host. For a running VM, which QEMU runs it ([`run::identify`]): where reims-ctl start did not
-/// start it, state.txt says so and the head names the library build of that QEMU's program and the
-/// last start's apart; and its library is asked for its counts twice, `span` apart, each ask
-/// waiting up to `wait` ([`ask_pacing`]). For a stopped VM, why it stopped ([`stopped_state`]).
-/// The head names the library build the VM's QEMU log names then, where it is the VM's.
+/// host. For a running VM, whether its guest stands still, and why ([`runtime::paused`]), and which
+/// QEMU runs it ([`run::identify`]): where reims-ctl start did not start it, state.txt says so and
+/// the head names the library build of that QEMU's program and the last start's apart; and its
+/// library is asked for its counts twice, `span` apart, each ask waiting up to `wait`
+/// ([`ask_pacing`]). For a stopped VM, why it stopped ([`not_running`]). The head names the library
+/// build the VM's QEMU log names then, where it is the VM's.
 fn the_run(vm: &Vm, span: Duration, wait: Duration) -> Run {
     let log = vm.qemu_log();
     let install = crate::install::Install::load().ok().flatten();
@@ -163,7 +206,8 @@ fn the_run(vm: &Vm, span: Duration, wait: Duration) -> Run {
             .and_then(|b| library_build(&String::from_utf8_lossy(&b)))
     };
     let Some(p) = runtime::pid(vm) else {
-        let state = stopped_state(&runtime::tail(&log, usize::MAX));
+        let log = runtime::run_log(&log);
+        let state = not_running(vm, &log);
         let head = builds(env!("REIMS_CTL_STAMP"), &Library::Log(in_log()), install);
         return Run {
             state,
@@ -172,14 +216,15 @@ fn the_run(vm: &Vm, span: Duration, wait: Duration) -> Run {
         };
     };
     let running = run::identify(vm, p);
+    let runs = match runtime::paused(vm, wait) {
+        Ok(Some(why)) => format!("paused, pid {p}: {}", why.explain(vm)),
+        _ => format!("running, pid {p}"),
+    };
     let asked = ask_pacing(&vm.qmp_socket(), &log, span, wait);
     let (state, library) = match running.says() {
-        None => (
-            format!("running, pid {p}\n{asked}\n"),
-            Library::Log(in_log()),
-        ),
+        None => (format!("{runs}\n{asked}\n"), Library::Log(in_log())),
         Some(says) => (
-            format!("running, pid {p}\n{says}\n{asked}\n"),
+            format!("{runs}\n{says}\n{asked}\n"),
             Library::Running {
                 commit: running.exe.as_deref().and_then(run::install_commit),
                 exe: running.exe.clone(),
@@ -258,8 +303,7 @@ fn guest_macos(vm: &Vm) -> String {
 /// up to `wait` for QMP's greeting and each answer: [`COUNTS_WAIT`] for a report.
 fn ask(socket: &Path, wait: Duration) -> Result<()> {
     let mut qmp = crate::qmp::Qmp::connect(socket, wait)?;
-    let set = json!({ "path": DISPLAY_PATH, "property": COUNTS_PROPERTY, "value": true });
-    qmp.execute("qom-set", Some(set)).map(drop)
+    qmp.set_display(COUNTS_PROPERTY, json!(true))
 }
 
 /// How the lines start that an ask has the library write, each of which proves its lines reached
@@ -346,18 +390,46 @@ fn ask_pacing(socket: &Path, log: &Path, apart: Duration, wait: Duration) -> Str
     format!("{counts}\n{pacing}")
 }
 
+/// state.txt's lines for `vm`, which is not running and whose QEMU log ends with `log`: that it is
+/// suspended or its first boot is left, where it is, and how its last run ended ([`stopped_state`]).
+/// A first boot ends at the guest's reset, which QEMU does not trace, so a log that tells no end is
+/// no sign of a crash there. A suspend ends QEMU with a `quit`, which it does trace.
+fn not_running(vm: &Vm, log: &str) -> String {
+    let ended = runtime::ended(vm, log);
+    let suspended = crate::suspend::saved(vm);
+    let first = if suspended {
+        "suspended".to_string()
+    } else if crate::first_boot::left(vm) {
+        format!(
+            "stopped, its first boot unfinished: reims-ctl start {} finishes it",
+            vm.name()
+        )
+    } else {
+        return stopped_state(log, ended);
+    };
+    match ended {
+        None => format!("{first}\n"),
+        Some(end) if !suspended && end.end == runtime::End::Untold => format!(
+            "{first}\nlogs/qemu.log tells no end, as the guest's reset, which ends that boot, \
+             leaves none; if it did not get there: {}\n",
+            end.why
+        ),
+        ended => format!("{first}\n{}", stopped_state(log, ended)),
+    }
+}
+
 /// state.txt's lines for a VM that is not running, whose QEMU log ends with `log`: why it
-/// stopped ([`runtime::stopped`]), and whether the library's degradation counts in the log are as
+/// stopped, `ended` ([`runtime::ended`]), and whether the library's degradation counts in the log are as
 /// of the run's end, which they are where QEMU exited, as the library writes them at the
 /// process's exit; where it was killed, crashed or a fatal error ended it, the log's last are
 /// from earlier in the run, or there are none. Only "stopped" for a run whose end its log does
 /// not tell (an earlier reims-ctl's start).
-fn stopped_state(log: &str) -> String {
-    let Some(s) = runtime::stopped(log) else {
+fn stopped_state(log: &str, ended: Option<runtime::Stopped>) -> String {
+    let Some(s) = ended else {
         return "stopped\n".to_string();
     };
     let counted = runtime::last_run_has(log, COUNTS_LINE);
-    let counts = match (s.exited, counted) {
+    let counts = match (s.exited(), counted) {
         (true, _) => {
             "degradation counts: as of the run's end: the library writes them into logs/qemu.log \
              as QEMU exits, where it had counted any"
@@ -525,8 +597,13 @@ fn read_tail(p: &Path, cap: u64) -> Result<Vec<u8>> {
     Ok(b)
 }
 
+/// What the shell's `script` prints ([`run()`]).
+fn sh(script: &str) -> String {
+    run("sh", &["-c", script])
+}
+
 fn run(cmd: &str, args: &[&str]) -> String {
-    match Command::new(cmd).args(args).output() {
+    match crate::ask::ask(Command::new(cmd).args(args)) {
         Ok(o) => {
             let mut s = String::from_utf8_lossy(&o.stdout).into_owned();
             if !o.status.success() {
@@ -540,15 +617,15 @@ fn run(cmd: &str, args: &[&str]) -> String {
 
 /// A tool's run under a time limit ([`run_limited`]): what it wrote to each stream, and how it
 /// ended.
-struct Limited {
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
-    end: End,
+pub struct Limited {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub end: End,
 }
 
 /// How a run under a time limit ended.
 #[derive(Debug)]
-enum End {
+pub enum End {
     /// It exited, with this status.
     Exited(std::process::ExitStatus),
     /// It still ran at its limit, this long, and was killed.
@@ -598,8 +675,13 @@ impl Limited {
 /// what it wrote until then is kept: a GPU driver that hangs can hold a tool forever, and the
 /// report goes on without it. The killed process is waited for on a thread of its own, which
 /// nothing joins, since a process stuck in a driver can outlive its kill; its streams' readers
-/// get a second more.
-fn run_limited(mut cmd: Command, limit: Duration) -> Limited {
+/// get a second more, and those of a run that ended what is left of `limit`.
+fn run_limited(cmd: &mut Command, limit: Duration) -> Limited {
+    run_keeping(cmd, limit, LOG_CAP as usize)
+}
+
+/// [`run_limited`], keeping the first `most` bytes of each stream.
+pub fn run_keeping(cmd: &mut Command, limit: Duration, most: usize) -> Limited {
     use std::process::Stdio;
     let child = cmd
         .stdin(Stdio::null())
@@ -617,13 +699,21 @@ fn run_limited(mut cmd: Command, limit: Duration) -> Limited {
         }
     };
     let (done, drained) = mpsc::channel();
-    let stdout = drain(child.stdout.take(), done.clone());
-    let stderr = drain(child.stderr.take(), done);
+    let stdout = drain(child.stdout.take(), most, done.clone());
+    let stderr = drain(child.stderr.take(), most, done);
     let deadline = Instant::now() + limit;
+    // A tool ends soon after its streams, so it is looked at often only from then on.
+    let mut open = 2;
     let end = loop {
         match child.try_wait() {
             Ok(Some(status)) => break End::Exited(status),
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            Ok(None) if Instant::now() < deadline => {
+                if open == 0 {
+                    std::thread::sleep(Duration::from_millis(1));
+                } else if drained.recv_timeout(Duration::from_millis(20)).is_ok() {
+                    open -= 1;
+                }
+            }
             waited => {
                 let _ = child.kill();
                 std::thread::spawn(move || {
@@ -637,9 +727,9 @@ fn run_limited(mut cmd: Command, limit: Duration) -> Limited {
         }
     };
     // Its streams end with it, unless a process it started holds them open: their readers get
-    // a second more.
-    let by = Instant::now() + Duration::from_secs(1);
-    for _ in 0..2 {
+    // what is left of the limit, and a second at the least.
+    let by = deadline.max(Instant::now() + Duration::from_secs(1));
+    for _ in 0..open {
         if drained
             .recv_timeout(by.saturating_duration_since(Instant::now()))
             .is_err()
@@ -657,9 +747,10 @@ fn run_limited(mut cmd: Command, limit: Duration) -> Limited {
 }
 
 /// Reads `pipe` to its end on a thread of its own, into the buffer it returns, which keeps its
-/// first [`LOG_CAP`] bytes, and then tells `done`.
+/// first `most` bytes, and then tells `done`.
 fn drain(
     pipe: Option<impl std::io::Read + Send + 'static>,
+    most: usize,
     done: mpsc::Sender<()>,
 ) -> Arc<Mutex<Vec<u8>>> {
     let buf = Arc::new(Mutex::new(Vec::new()));
@@ -675,7 +766,7 @@ fn drain(
                 Ok(0) => break,
                 Ok(n) => {
                     let mut b = kept.lock().unwrap_or_else(|e| e.into_inner());
-                    let room = (LOG_CAP as usize).saturating_sub(b.len());
+                    let room = most.saturating_sub(b.len());
                     b.extend_from_slice(&chunk[..n.min(room)]);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
@@ -701,7 +792,10 @@ fn vulkan_summary(whole: &End) -> String {
     }
     let mut cmd = Command::new("vulkaninfo");
     cmd.arg("--summary");
-    first_lines(run_limited(cmd, VULKANINFO_LIMIT), "vulkaninfo --summary")
+    first_lines(
+        run_limited(&mut cmd, VULKANINFO_LIMIT),
+        "vulkaninfo --summary",
+    )
 }
 
 /// A tool's run as a section of system.txt: the first 80 lines it wrote, stdout then stderr,
@@ -722,17 +816,14 @@ fn first_lines(run: Limited, tool: &str) -> String {
     s
 }
 
-/// system.txt's display adapters on a Windows host: each one Windows has, its name, its PnP
-/// device ID (`PCI\VEN_10DE&DEV_2204&...`, its vendor and device IDs among it) and its driver
-/// package's version, from Windows PowerShell, which every Windows has, under
-/// [`ADAPTERS_LIMIT`]. It names a GPU whose Vulkan driver is broken or absent, which the
-/// section of Vulkan GPUs cannot: a manifest's probe finds only what its driver answers.
-fn display_adapters() -> String {
+/// What `query` writes, as a section of system.txt on a Windows host, from Windows PowerShell,
+/// which every Windows has, under [`POWERSHELL_LIMIT`].
+fn powershell(query: &str) -> String {
     let root =
         std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
     let mut cmd = Command::new(root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"));
-    cmd.args(["-NoProfile", "-NonInteractive", "-Command", ADAPTERS_QUERY]);
-    first_lines(run_limited(cmd, ADAPTERS_LIMIT), "powershell")
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", query]);
+    first_lines(run_limited(&mut cmd, POWERSHELL_LIMIT), "powershell")
 }
 
 /// system.txt's Vulkan GPUs, those of `gpus` ([`crate::gpu::list`]): each on a line, its label,
@@ -765,7 +856,6 @@ fn vulkan_gpus(gpus: &[GpuInfo]) -> String {
         .join("\n")
 }
 
-/// What the host is: the parts a report about a guest's graphics needs.
 /// What the host is, and `warnings`, the ones reims-ctl gives the VM as the report is made: what
 /// its user was shown. `vulkaninfo` is how the run of vulkaninfo's whole report ended
 /// ([`vulkan_summary`]); `head` the builds, which the reims-ctl section starts with: it names
@@ -784,6 +874,7 @@ fn system_info(
         Ok(install) => (install, None),
         Err(e) => (None, Some(format!("{e:#}"))),
     };
+    let gpus = crate::gpu::list();
     let mut s = String::new();
     let mut section = |title: &str, body: String| {
         s.push_str(&format!("== {title}\n{body}\n\n"));
@@ -792,6 +883,7 @@ fn system_info(
         "reims-ctl",
         format!("version {}\n{head}host {host}", env!("REIMS_CTL_VERSION")),
     );
+    section("doctor", crate::cli::doctor_lines(host, &gpus));
     section("guest", guest.into());
     section("warnings", warnings_list(warnings));
     if let Some(why) = unread {
@@ -809,23 +901,10 @@ fn system_info(
             ),
         );
     }
-    if let Some(profile) = host.default_profile()
-        && let Ok(q) = crate::install::qemu_binary(profile)
-    {
-        section(
-            "qemu",
-            format!(
-                "{}\n{}\naudio backends: {}",
-                q.display(),
-                crate::install::qemu_version(&q).unwrap_or_default(),
-                crate::install::audio_backends(&q).join(", ")
-            ),
-        );
-    }
     if let Some(command) = command {
         section("the running QEMU's command", command.into());
     }
-    section("uname", run("uname", &["-a"]));
+    section("uname", run("uname", &["-srvm"]));
     match host.os {
         Os::Mac => {
             section("sw_vers", run("sw_vers", &[]));
@@ -833,10 +912,18 @@ fn system_info(
                 "cpu",
                 run(
                     "sysctl",
-                    &["machdep.cpu.brand_string", "hw.ncpu", "hw.memsize"],
+                    &[
+                        "machdep.cpu.brand_string",
+                        "hw.physicalcpu",
+                        "hw.ncpu",
+                        "hw.memsize",
+                    ],
                 ),
             );
-            section("displays", run("system_profiler", &["SPDisplaysDataType"]));
+            section(
+                "displays",
+                strip_display_serials(&run("system_profiler", &["SPDisplaysDataType"])),
+            );
         }
         Os::Linux => {
             section(
@@ -845,47 +932,30 @@ fn system_info(
             );
             section(
                 "cpu",
-                run(
-                    "sh",
-                    &[
-                        "-c",
-                        "grep -m1 'model name' /proc/cpuinfo; echo \"cpus: $(nproc)\"; grep MemTotal /proc/meminfo",
-                    ],
+                sh(
+                    "grep -m1 'model name' /proc/cpuinfo; echo \"threads: $(nproc)\"; grep MemTotal /proc/meminfo",
                 ),
             );
             section(
                 "pci display devices",
-                run(
-                    "sh",
-                    &[
-                        "-c",
-                        "lspci -nnk 2>/dev/null | grep -A3 -iE 'vga|3d|display'",
-                    ],
-                ),
+                sh("lspci -nnk 2>/dev/null | grep -A3 -iE 'vga|3d|display'"),
             );
-            section("vulkan gpus", vulkan_gpus(&crate::gpu::list()));
+            section("vulkan gpus", vulkan_gpus(&gpus));
             section("vulkaninfo --summary", vulkan_summary(vulkaninfo));
             section(
                 "nvidia",
-                run(
-                    "sh",
-                    &[
-                        "-c",
-                        "command -v nvidia-smi >/dev/null && nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv",
-                    ],
+                sh(
+                    "command -v nvidia-smi >/dev/null && nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv",
                 ),
             );
-            section(
-                "kernel",
-                run(
-                    "sh",
-                    &[
-                        "-c",
-                        "cat /proc/sys/vm/max_map_count; ls -l /dev/kvm /dev/udmabuf; \
-                         grep -H . /sys/module/udmabuf/parameters/*; id; cat /proc/cmdline",
-                    ],
-                ),
+            let devices = sh(
+                "cat /proc/sys/vm/max_map_count; ls -l /dev/kvm /dev/udmabuf; \
+                     grep -H . /sys/module/udmabuf/parameters/*",
             );
+            let groups = device_groups(&run("id", &["-Gn"]), &devices);
+            let options =
+                boot_options(&std::fs::read_to_string("/proc/cmdline").unwrap_or_default());
+            section("kernel", format!("{devices}\n{groups}\n{options}"));
             section(
                 "session",
                 format!(
@@ -897,8 +967,9 @@ fn system_info(
             );
         }
         Os::Windows => {
-            section("display adapters", display_adapters());
-            section("vulkan gpus", vulkan_gpus(&crate::gpu::list()));
+            section("computer", powershell(COMPUTER_QUERY));
+            section("display adapters", powershell(ADAPTERS_QUERY));
+            section("vulkan gpus", vulkan_gpus(&gpus));
         }
         Os::Other => {}
     }
@@ -917,8 +988,73 @@ fn warnings_list(warnings: &[String]) -> String {
         .join("\n")
 }
 
+/// The groups of `id -Gn`'s output `names` that matter for KVM, GPU and USB access (`kvm`,
+/// `render`, `video`, `input`, and any that `devices`, `ls -l` of the device nodes, names as
+/// their owner), never the user's name, private group or uid: `groups: kvm render`, or
+/// `groups: none` where the user is in none of them.
+fn device_groups(names: &str, devices: &str) -> String {
+    let mut kept = Vec::new();
+    for g in names.split_whitespace() {
+        if (matches!(g, "kvm" | "render" | "video" | "input")
+            || devices.split_whitespace().any(|d| d == g))
+            && !kept.contains(&g)
+        {
+            kept.push(g);
+        }
+    }
+    if kept.is_empty() {
+        "groups: none".into()
+    } else {
+        format!("groups: {}", kept.join(" "))
+    }
+}
+
+/// The kernel's command line `text` without what its disks and network are named: a volume group
+/// often has the host's name, as `root=/dev/mapper/alices--laptop--vg-root` does.
+fn boot_options(text: &str) -> String {
+    text.split_whitespace()
+        .map(|option| match option.split_once('=') {
+            Some((key, _))
+                if matches!(
+                    key,
+                    "root"
+                        | "hostname"
+                        | "initrd"
+                        | "systemd.machine_id"
+                        | "resume"
+                        | "cryptdevice"
+                        | "ip"
+                        | "nfsroot"
+                        | "systemd.hostname"
+                ) || key.starts_with("rd.lvm.")
+                    || key.starts_with("rd.luks.")
+                    || key.starts_with("luks.") =>
+            {
+                format!("{key}=<hidden>")
+            }
+            _ => option.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// `system_profiler SPDisplaysDataType`'s output with every line whose key (the text before its
+/// first `:`) contains `Serial Number` dropped, so a display's serial number stays out of the
+/// report.
+fn strip_display_serials(text: &str) -> String {
+    text.lines()
+        .filter(|line| {
+            !line
+                .split_once(':')
+                .is_some_and(|(key, _)| key.to_ascii_lowercase().contains("serial number"))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// A zip archive, written as it goes: deflated entries, no ZIP64 (each entry is capped well
-/// below 4 GiB).
+/// below 4 GiB). Every entry's contents pass through `private` before compression; entry names
+/// stay unchanged.
 struct Zip {
     file: std::io::BufWriter<std::fs::File>,
     offset: u32,
@@ -927,10 +1063,11 @@ struct Zip {
     dos_time: u16,
     dos_date: u16,
     path: PathBuf,
+    private: private::Private,
 }
 
 impl Zip {
-    fn create(path: &Path) -> Result<Zip> {
+    fn create(path: &Path, private: private::Private) -> Result<Zip> {
         let file =
             std::fs::File::create(path).with_context(|| format!("create {}", path.display()))?;
         let (dos_time, dos_date) = dos_now();
@@ -942,10 +1079,22 @@ impl Zip {
             dos_time,
             dos_date,
             path: path.to_path_buf(),
+            private,
         })
     }
 
     fn add(&mut self, name: &str, data: &[u8]) -> Result<()> {
+        let is = |ends: &[&str]| ends.iter().any(|end| name.ends_with(end));
+        // state.txt quotes the log of a start that failed. The settings and the commands made of
+        // them hold what the user gave QEMU, another card's address or a network's.
+        let data = if name.contains("/logs/") || is(&["/state.txt"]) {
+            self.private.scrub_log(data)
+        } else if is(&["/system.txt", "/vm.toml", "/launch.sh"]) {
+            self.private.scrub_settings(data)
+        } else {
+            self.private.scrub(data)
+        };
+        let data: &[u8] = &data;
         let crc = crc32fast::hash(data);
         let mut enc =
             flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
@@ -1096,7 +1245,9 @@ mod tests {
                             break;
                         }
                     }
-                    let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    let mut v: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    // The client's own count of its commands says nothing of what it asked.
+                    v.as_object_mut().unwrap().remove("id");
                     note(format!("connection {n}: read {}", v["execute"]));
                     let reply = if v["execute"] == "qmp_capabilities" {
                         "{\"return\": {}}"
@@ -1149,6 +1300,7 @@ mod tests {
     /// or there are none. A run whose end its log does not tell says "stopped" alone.
     #[test]
     fn a_stopped_vms_state_says_whether_its_counts_are_as_of_its_end() {
+        let state = |log: &str| stopped_state(log, runtime::stopped(log));
         let run = |trace: &str, lines: &str| {
             format!(
                 "reims-ctl 0.1.0 started t at 2026-12-02 11:00:00 -0800\n#!/bin/sh\n\
@@ -1159,7 +1311,7 @@ mod tests {
         let counts = "reims-vgpu: degradation counts: rt-refused-x 2\n";
         let shut = format!("{counts}qemu_system_shutdown_request reason=6\n{counts}");
         assert_eq!(
-            stopped_state(&run(traced, &shut)),
+            state(&run(traced, &shut)),
             "stopped: its guest shut down\n\
              degradation counts: as of the run's end: the library writes them into \
              logs/qemu.log as QEMU exits, where it had counted any\n"
@@ -1167,21 +1319,77 @@ mod tests {
         let killed = "stopped: QEMU ended without shutting it down, as it does when killed or when it \
              crashes\n";
         assert_eq!(
-            stopped_state(&run(traced, counts)),
+            state(&run(traced, counts)),
             format!(
                 "{killed}degradation counts: not as of the run's end, which wrote none: \
                  logs/qemu.log's last are from earlier in the run\n"
             )
         );
         assert_eq!(
-            stopped_state(&run(traced, "")),
+            state(&run(traced, "")),
             format!(
                 "{killed}degradation counts: none in logs/qemu.log from this run, whose end \
                  wrote none\n"
             )
         );
-        assert_eq!(stopped_state(&run("", counts)), "stopped\n");
-        assert_eq!(stopped_state(""), "stopped\n");
+        assert_eq!(state(&run("", counts)), "stopped\n");
+        assert_eq!(state(""), "stopped\n");
+    }
+
+    /// The state.txt of a stopped VM whose first boot is left, or that is suspended, says so first.
+    /// A log that tells no end is no crash for that boot, which ends so, but the report still names
+    /// what else it can be, with the log's last fault; for a suspended VM, whose suspend ends QEMU
+    /// with a `quit` the log tells, it is one, as where its start back crashed.
+    #[test]
+    fn a_state_says_a_first_boot_is_left_or_a_vm_suspended_and_hides_no_crash() {
+        use reims_restore::pipeline::{EACS_AUX, EACS_ISC};
+        let env = crate::testenv::Env::new("report-planned-end");
+        let run = "reims-ctl 0.1.0 started t at 2026-12-06 22:00:21 +0000\n#!/bin/sh\n\
+                   exec qemu-system-aarch64 \\\n  -name t \\\n  -trace \
+                   qemu_system_shutdown_request\n----\n";
+        let vm = vm_logging(&env, run);
+        let state = |lines: &str| {
+            std::fs::write(vm.qemu_log(), format!("{run}{lines}")).unwrap();
+            the_run(&vm, Duration::ZERO, Duration::ZERO).state
+        };
+        let crash =
+            "QEMU ended without shutting it down, as it does when killed or when it crashes";
+        let panic = "reims-vgpu: panic: at x.rs:1\n";
+        let fatal = format!("{}rt-device-lost\n", runtime::FATAL);
+        let stopped = state("");
+        assert!(
+            stopped.starts_with(&format!("stopped: {crash}\n")),
+            "{stopped}"
+        );
+
+        for f in [EACS_ISC, EACS_AUX] {
+            std::fs::write(vm.dir.join(f), "x").unwrap();
+        }
+        let left = "stopped, its first boot unfinished: reims-ctl start t finishes it\n";
+        let reset = "logs/qemu.log tells no end, as the guest's reset, which ends that boot, leaves \
+                     none; if it did not get there: ";
+        assert_eq!(state(""), format!("{left}{reset}{crash}\n"));
+        assert_eq!(
+            state(panic),
+            format!("{left}{reset}{crash}; its log's last fault: {panic}")
+        );
+        let told = state(&fatal);
+        assert!(told.starts_with(&format!("{left}stopped: ")), "{told}");
+        assert!(told.contains("rt-device-lost"), "{told}");
+
+        for f in [EACS_ISC, EACS_AUX] {
+            std::fs::remove_file(vm.dir.join(f)).unwrap();
+        }
+        crate::suspend::tests::leave_suspended(&vm);
+        assert_eq!(state(""), format!("suspended\n{stopped}"));
+        let quit = state("qemu_system_shutdown_request reason=2\n");
+        assert!(
+            quit.starts_with("suspended\nstopped: QEMU was told to quit"),
+            "{quit}"
+        );
+        std::fs::remove_file(vm.qemu_log()).unwrap();
+        let unlogged = the_run(&vm, Duration::ZERO, Duration::ZERO).state;
+        assert_eq!(unlogged, "suspended\n");
     }
 
     /// The lines a QEMU's library writes to its stderr, the VM's log, at an ask: its counts,
@@ -1326,7 +1534,7 @@ mod tests {
     }
 
     /// A VM in `env`'s directory, `vm`, on reims-vgpu's device, whose logs/qemu.log holds `log`.
-    fn vm_logging(env: &crate::testenv::Env, log: &str) -> Vm {
+    pub(super) fn vm_logging(env: &crate::testenv::Env, log: &str) -> Vm {
         let dir = env.root.join("vm");
         std::fs::create_dir_all(dir.join("logs")).unwrap();
         std::fs::write(
@@ -1393,6 +1601,27 @@ mod tests {
         let last = "the last start's library build d6d41e8aaaaa on metal2vulkan 0b0ac58eb0f6, in \
                     logs/qemu.log of 2026-12-06 22:00:21 +0000";
         assert!(head.contains(last), "{said}");
+    }
+
+    /// The state.txt of a running VM whose guest stands still says so and why, in the words of the
+    /// VM's state.
+    #[test]
+    fn a_state_says_that_a_running_vm_is_paused() {
+        let env = crate::testenv::Env::new("report-paused");
+        let vm = vm_logging(&env, "exec qemu-system-x86_64 \\\n  -name t\n----\n");
+        let mut qemu = crate::runtime::test_qemu(&vm.pidfile(), 30);
+        let socket = vm.qmp_socket_made();
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let _ = std::fs::remove_file(&socket);
+        let paused = "{\"return\": {\"status\": \"paused\"}}";
+        let _ = fake_qmp(&socket, paused, Instant::now());
+        let state = the_run(&vm, Duration::ZERO, ANSWERED).state;
+        let _ = qemu.kill();
+        let _ = qemu.wait();
+        let _ = std::fs::remove_file(&socket);
+        let why = runtime::Paused::Asked.explain(&vm);
+        let starts = format!("paused, pid {}: {why}\n", qemu.id());
+        assert!(state.starts_with(&starts), "{state}");
     }
 
     /// The library's build is the last a QEMU log names: a report's ask's line, or the line its
@@ -1622,7 +1851,7 @@ mod tests {
     /// title, below a first line that says how it exited.
     #[test]
     fn a_tool_that_exits_is_kept_whole_below_its_exit_status() {
-        let run = run_limited(tool("write"), Duration::from_secs(60));
+        let run = run_limited(&mut tool("write"), Duration::from_secs(60));
         assert!(
             matches!(run.end, End::Exited(s) if s.code() == Some(3)),
             "{:?}",
@@ -1647,7 +1876,7 @@ mod tests {
     #[test]
     fn a_tool_past_its_limit_is_stopped_and_what_it_wrote_kept() {
         let started = Instant::now();
-        let run = run_limited(tool("hang"), Duration::from_secs(3));
+        let run = run_limited(&mut tool("hang"), Duration::from_secs(3));
         assert!(
             started.elapsed() < Duration::from_secs(10),
             "{:?}",
@@ -1670,7 +1899,7 @@ mod tests {
     #[test]
     fn a_tool_not_installed_says_so_in_one_line() {
         let run = run_limited(
-            Command::new("reims-ctl-test-no-such-tool"),
+            &mut Command::new("reims-ctl-test-no-such-tool"),
             Duration::from_secs(10),
         );
         assert_eq!(
@@ -1731,7 +1960,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("reims-ctl-zip-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("t.zip");
-        let mut z = Zip::create(&p).unwrap();
+        let mut z = Zip::create(&p, private::Private::empty()).unwrap();
         z.add("a/one.txt", b"hello hello hello").unwrap();
         z.add("a/two.txt", &vec![b'x'; 100_000]).unwrap();
         z.finish().unwrap();
@@ -1739,5 +1968,303 @@ mod tests {
             assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stdout));
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Only the four device-access groups appear in the Linux kernel section, never the user's
+    /// name, private group or uid.
+    #[test]
+    fn device_groups_keeps_only_kvm_render_video_input() {
+        assert_eq!(
+            device_groups("alice wheel kvm render plugdev", ""),
+            "groups: kvm render"
+        );
+        assert_eq!(
+            device_groups("alice video input kvm render kvm", ""),
+            "groups: video input kvm render"
+        );
+        assert_eq!(device_groups("alice wheel staff", ""), "groups: none");
+        assert_eq!(device_groups("", ""), "groups: none");
+        let devices = "crw-rw---- 1 root vmusers 10, 125 Dec 22 10:00 /dev/udmabuf";
+        assert_eq!(
+            device_groups("alice vmusers wheel", devices),
+            "groups: vmusers"
+        );
+        assert_eq!(device_groups("root", devices), "groups: root");
+    }
+
+    /// The options that name the host's disks and network lose their values, and those that tell
+    /// how the kernel drives the GPU and the IOMMU stay.
+    #[test]
+    fn boot_options_hides_what_the_disks_are_named() {
+        assert_eq!(
+            boot_options(
+                "BOOT_IMAGE=/vmlinuz root=/dev/mapper/alices--laptop--vg-root ro \
+                 rd.lvm.lv=alices-laptop/root resume=UUID=12 amd_iommu=on nvidia-drm.modeset=1 \
+                 luks.name=12=alices-laptop hostname=alices-laptop systemd.machine_id=34 \
+                 initrd=\\34\\6.9\\initrd\n"
+            ),
+            "BOOT_IMAGE=/vmlinuz root=<hidden> ro rd.lvm.lv=<hidden> resume=<hidden> \
+             amd_iommu=on nvidia-drm.modeset=1 luks.name=<hidden> hostname=<hidden> \
+             systemd.machine_id=<hidden> initrd=<hidden>"
+        );
+    }
+
+    /// Lines of `system_profiler SPDisplaysDataType` whose key contains `Serial Number` are
+    /// dropped while the rest of the display listing stays.
+    #[test]
+    fn strip_display_serials_drops_serial_number_lines() {
+        let raw = "\
+Graphics/Displays:
+    Apple M3 Max:
+      Displays:
+        LG UltraFine:
+          Resolution: 5120 x 2880
+          Display Serial Number: 1234ABCD5678
+          Serial Number: 9999XYZ
+          Online: Yes";
+        assert_eq!(
+            strip_display_serials(raw),
+            "\
+Graphics/Displays:
+    Apple M3 Max:
+      Displays:
+        LG UltraFine:
+          Resolution: 5120 x 2880
+          Online: Yes"
+        );
+    }
+
+    /// Reads every entry of a zip archive written by [`Zip`], inflating deflated entries with
+    /// `flate2` and checking each entry's length and CRC-32.
+    pub(super) fn read_zip_entries(path: &Path) -> Vec<(String, Vec<u8>)> {
+        use std::io::Read;
+        let bytes = std::fs::read(path).unwrap();
+        let u16_at = |at: usize| u16::from_le_bytes([bytes[at], bytes[at + 1]]);
+        let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        let mut out = Vec::new();
+        let mut at = 0usize;
+        while at + 4 <= bytes.len() && u32_at(at) == 0x0403_4b50 {
+            let method = u16_at(at + 8);
+            let crc = u32_at(at + 14);
+            let comp_len = u32_at(at + 18) as usize;
+            let uncomp_len = u32_at(at + 22) as usize;
+            let name_len = u16_at(at + 26) as usize;
+            let extra_len = u16_at(at + 28) as usize;
+            let name_start = at + 30;
+            let name_bytes = &bytes[name_start..name_start + name_len];
+            let name = String::from_utf8(name_bytes.to_vec()).unwrap();
+            let data_start = name_start + name_len + extra_len;
+            let comp = &bytes[data_start..data_start + comp_len];
+            let data = match method {
+                0 => comp.to_vec(),
+                8 => {
+                    let mut dec = flate2::read::DeflateDecoder::new(comp);
+                    let mut buf = Vec::with_capacity(uncomp_len);
+                    dec.read_to_end(&mut buf).unwrap();
+                    buf
+                }
+                other => panic!("unexpected zip compression method {other} for {name}"),
+            };
+            assert_eq!(data.len(), uncomp_len, "{name}");
+            assert_eq!(crc32fast::hash(&data), crc, "{name}");
+            out.push((name, data));
+            at = data_start + comp_len;
+        }
+        assert!(at + 4 <= bytes.len() && u32_at(at) == 0x0201_4b50);
+        out
+    }
+
+    fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+        !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    fn contains_bytes_icase(haystack: &[u8], needle: &[u8]) -> bool {
+        !needle.is_empty()
+            && haystack
+                .windows(needle.len())
+                .any(|w| w.eq_ignore_ascii_case(needle))
+    }
+
+    /// End-to-end check of [`bundle`]: every file added to the report zip has the host's home,
+    /// user path component, VM MAC, USB serial, `/dev/disk/by-id/` link names, OpenCore identity
+    /// and secret `extra_env` values replaced, while ordinary settings and non-UTF-8 bytes stay.
+    #[test]
+    fn a_report_zip_replaces_known_private_values() {
+        let env = crate::testenv::Env::new("report-private");
+        #[cfg(unix)]
+        crate::testenv::no_host_tools(&env);
+        let downloads = env.root.join("downloads");
+        std::fs::create_dir_all(&downloads).unwrap();
+        env.set("XDG_DOWNLOAD_DIR", &downloads);
+
+        let dir = env.root.join("vm");
+        std::fs::create_dir_all(dir.join("logs")).unwrap();
+        // Raw OpenCore image whose ROM is 525400AB12CD (base64 `UlQAqxLN`).
+        let oc_plist = crate::opencore::tests::plist("")
+            .replace("<data>UlQAAQID</data>", "<data>UlQAqxLN</data>");
+        std::fs::write(
+            dir.join("opencore.img"),
+            crate::opencore::tests::image(oc_plist.as_bytes()),
+        )
+        .unwrap();
+
+        let home = crate::paths::home();
+        let home_extra = crate::testenv::toml_path(&home.join("secret.img"));
+        // The name to look for: the home's last part, which is the user's but where it names no one.
+        let user = home
+            .file_name()
+            .map_or("root".into(), |n| n.to_string_lossy().into_owned());
+        let named = !private::NOT_USERS.contains(&user.as_str());
+
+        let mac = "52:54:00:ab:cd:ef";
+        let usb_serial = "00008110-001234567890001E";
+        let disk1 = "nvme-Samsung_SSD_980_PRO_S69ENX0T123456";
+        let disk2 = "ata-WDC_WD40EFZX-68AWUN0_WD-WX1234567890";
+        let token = "ghp_reportSecretToken99";
+        let toml = format!(
+            r#"
+            name = "t"
+            profile = "q35-x86_64"
+            cpus = 2
+            memory_mib = 4096
+            disk = "disk.img"
+            disk_format = "raw"
+            extra_args = ["-drive", "file={home_extra}"]
+            [network]
+            mac = "{mac}"
+            [q35]
+            opencore = "opencore.img"
+            opencore_format = "raw"
+            firmware_code = "OVMF_CODE.fd"
+            firmware_vars = "OVMF_VARS.fd"
+            [extra_env]
+            API_TOKEN = "{token}"
+            MESA_VK_DEVICE_SELECT = "10de:2204"
+            [[usb]]
+            id = "05ac:12a8"
+            serial = "{usb_serial}"
+            [[host_disk]]
+            path = "/dev/disk/by-id/{disk1}"
+            [[host_disk]]
+            path = "/dev/loop7"
+            [[host_disk]]
+            path = "/dev/disk/by-id/{disk2}"
+            "#
+        );
+        std::fs::write(dir.join(crate::vm::CONFIG_FILE), toml).unwrap();
+        let vm = Vm::load(&dir).unwrap();
+        // What a suspend keeps of the VM's USB devices is in no report.
+        let last_serial = "4C530001230704115291";
+        let last = format!(r#"{{"usb-0781-5583":"in;3-2;;={last_serial}"}}"#);
+        std::fs::write(dir.join(crate::usb::LAST), last).unwrap();
+
+        let mut log = Vec::new();
+        writeln!(log, "home={}", home.join("vms/secret.img").display()).unwrap();
+        writeln!(log, "mount=/run/media/{user}/disk").unwrap();
+        writeln!(
+            log,
+            "mac=52:54:00:AB:CD:EF usb={usb_serial} \
+             d1=/dev/disk/by-id/{disk1} d2=/dev/disk/by-id/{disk2} loop=/dev/loop7"
+        )
+        .unwrap();
+        writeln!(
+            log,
+            "oc=C02D40VEPN5T C02029100GU0000JA \
+             4a2b8c1d-0e3f-4a5b-8c6d-7e8f9a0b1c2d 525400ab12cd"
+        )
+        .unwrap();
+        writeln!(log, "API_TOKEN={token} MESA_VK_DEVICE_SELECT=10de:2204").unwrap();
+        log.extend_from_slice(b"raw=\xff\xfe\x80\n");
+        std::fs::write(vm.qemu_log(), &log).unwrap();
+
+        let none = wireless::Host::at(&env.root);
+        let zip_path = bundle_with(&vm, Host::current(), "reims-ctl-no-vulkaninfo", &none).unwrap();
+        assert_eq!(zip_path.parent(), Some(downloads.as_path()));
+        let entries = read_zip_entries(&zip_path);
+        assert!(entries.iter().any(|(n, _)| n.ends_with("/system.txt")));
+        assert!(entries.iter().any(|(n, _)| n.ends_with("/vm.toml")));
+        // What doctor says is in it, as a reporter would be asked for.
+        let (_, system) = (entries.iter())
+            .find(|(n, _)| n.ends_with("/system.txt"))
+            .unwrap();
+        assert!(contains_bytes(system, b"== doctor\nok   host: "));
+        // The tools that ask the host's GPUs were the stand-ins.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        for tool in if cfg!(target_os = "macos") {
+            &["system_profiler"][..]
+        } else {
+            &["lspci", "nvidia-smi"]
+        } {
+            let line = crate::testenv::stand_in_line(tool);
+            assert!(contains_bytes(system, line.as_bytes()), "{tool}");
+        }
+        // Where this host can run the VM, and so has a command for it.
+        assert_eq!(
+            entries.iter().any(|(n, _)| n.ends_with("/launch.sh")),
+            runtime::invocation_for_print(&vm, Host::current(), false).is_ok()
+        );
+        assert!(entries.iter().any(|(n, _)| n.ends_with("/logs/qemu.log")));
+
+        for (name, bytes) in &entries {
+            assert!(!contains_bytes_icase(bytes, mac.as_bytes()), "{name}");
+            assert!(!contains_bytes(bytes, usb_serial.as_bytes()), "{name}");
+            assert!(!contains_bytes(bytes, last_serial.as_bytes()), "{name}");
+            assert!(!contains_bytes(bytes, disk1.as_bytes()), "{name}");
+            assert!(!contains_bytes(bytes, disk2.as_bytes()), "{name}");
+            assert!(!contains_bytes(bytes, b"C02D40VEPN5T"), "{name}");
+            assert!(!contains_bytes(bytes, b"C02029100GU0000JA"), "{name}");
+            assert!(
+                !contains_bytes_icase(bytes, b"4A2B8C1D-0E3F-4A5B-8C6D-7E8F9A0B1C2D"),
+                "{name}"
+            );
+            assert!(!contains_bytes_icase(bytes, b"525400AB12CD"), "{name}");
+            assert!(!contains_bytes(bytes, token.as_bytes()), "{name}");
+            for sep in ["/", "\\"] {
+                let part = format!("{sep}{user}{sep}");
+                assert!(!named || !contains_bytes(bytes, part.as_bytes()), "{name}");
+            }
+        }
+
+        let (_, qemu_log) = entries
+            .iter()
+            .find(|(n, _)| n.ends_with("/logs/qemu.log"))
+            .unwrap();
+        for expected in [
+            &b"mac=<mac>"[..],
+            b"usb=<serial>",
+            b"d1=/dev/disk/by-id/<disk 1>",
+            b"d2=/dev/disk/by-id/<disk 2>",
+            b"loop=/dev/loop7",
+            b"oc=<serial> <mlb> <uuid> <rom>",
+            b"API_TOKEN=<hidden> MESA_VK_DEVICE_SELECT=10de:2204",
+            b"raw=\xff\xfe\x80\n",
+        ] {
+            assert!(
+                contains_bytes(qemu_log, expected),
+                "missing {:?} in qemu.log",
+                String::from_utf8_lossy(expected)
+            );
+        }
+        assert!(home.parent().is_none() || contains_bytes(qemu_log, b"home=~"));
+        assert!(!named || contains_bytes(qemu_log, b"mount=/run/media/<user>/disk"));
+        let (_, vm_toml) = entries
+            .iter()
+            .find(|(n, _)| n.ends_with("/vm.toml"))
+            .unwrap();
+        for expected in [
+            &b"mac = \"<mac>\""[..],
+            b"API_TOKEN = <hidden>",
+            b"MESA_VK_DEVICE_SELECT = \"10de:2204\"",
+            b"serial = \"<serial>\"",
+            b"path = \"/dev/disk/by-id/<disk 1>\"",
+            b"path = \"/dev/loop7\"",
+            b"path = \"/dev/disk/by-id/<disk 2>\"",
+        ] {
+            assert!(
+                contains_bytes(vm_toml, expected),
+                "missing {:?} in vm.toml",
+                String::from_utf8_lossy(expected)
+            );
+        }
     }
 }

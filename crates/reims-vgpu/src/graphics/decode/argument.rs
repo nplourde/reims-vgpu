@@ -27,10 +27,11 @@ use reims_vgpu_vulkan::core::platform::Platform;
 use reims_vgpu_vulkan::core::platform::device::GpuDevice;
 use reims_vgpu_vulkan::core::platform::types::{ArgumentKind, ArgumentLayout};
 use reims_vgpu_vulkan::core::platform::values::ArgumentDesc;
-use reims_vgpu_vulkan::core::raise::RaiseResult;
-use zerocopy::{FromBytes, IntoBytes};
+use zerocopy::IntoBytes;
 
-use super::{GraphicsDecoder, ObjHandle, constants_tail, read, specialised, str_tail};
+use super::{
+    GraphicsDecoder, ObjHandle, constants_tail, read, records_tail, specialised, str_tail,
+};
 
 /// The flattened answer: its layouts, then its members ([`flatten`]).
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -121,28 +122,16 @@ fn kind(kind: ArgumentKind) -> u32 {
     }
 }
 
-/// The `count` descriptors at byte `offset` of `message`, or `None` where the message does not
-/// cover them.
-fn descriptors(message: &[u8], offset: u32, count: u32) -> Option<Vec<ArgumentDesc>> {
-    let size = size_of::<RgfxArgumentDescriptor>();
-    let start = offset as usize;
-    let end = start.checked_add((count as usize).checked_mul(size)?)?;
-    message
-        .get(start..end)?
-        .chunks_exact(size)
-        .map(|b| {
-            RgfxArgumentDescriptor::read_from_bytes(b)
-                .ok()
-                .map(|d| ArgumentDesc {
-                    data_type: d.data_type.into(),
-                    index: d.index.into(),
-                    array_length: d.array_length.into(),
-                    access: d.access.into(),
-                    texture_type: d.texture_type.into(),
-                    constant_block_alignment: d.constant_block_alignment.into(),
-                })
-        })
-        .collect()
+/// `d` as the platform's value: each field its own.
+fn argument(d: &RgfxArgumentDescriptor) -> ArgumentDesc {
+    ArgumentDesc {
+        data_type: d.data_type.into(),
+        index: d.index.into(),
+        array_length: d.array_length.into(),
+        access: d.access.into(),
+        texture_type: d.texture_type.into(),
+        constant_block_alignment: d.constant_block_alignment.into(),
+    }
 }
 
 impl<P: Platform> GraphicsDecoder<P> {
@@ -152,65 +141,62 @@ impl<P: Platform> GraphicsDecoder<P> {
     /// block that is not the sender's; not found for a library the sender does not hold; refused
     /// where the platform makes no encoder or no function; too small where the answer does not fit
     /// the block, whose first 8 bytes then say how many it takes.
-    pub(crate) fn argument_layout(
-        &self,
-        device: &P::Device,
-        message: &[u8],
-    ) -> RaiseResult<(Option<u64>, u32)> {
+    pub(crate) fn argument_layout(&self, device: &P::Device, message: &[u8]) -> (Option<u64>, u32) {
         let seqno = read::<RgfxMsgHeader>(message).map(|h| h.seqno);
         let Some(m) = read::<RgfxArgumentLayoutQuery>(message) else {
-            return Ok((seqno, RGFX_STATUS_INVALID_ARGUMENT));
+            return (seqno, RGFX_STATUS_INVALID_ARGUMENT);
         };
         if !m.reply_offset.is_multiple_of(8)
             || m.reply_length < 8
             || !self.in_own_block(m.reply_offset, m.reply_length)
         {
-            return Ok((seqno, RGFX_STATUS_INVALID_ARGUMENT));
+            return (seqno, RGFX_STATUS_INVALID_ARGUMENT);
         }
         let layout = match m.source {
             RGFX_ARGUMENT_SOURCE_DESCRIPTORS => {
-                let Some(arguments) = descriptors(message, m.descriptors_offset, m.count) else {
-                    return Ok((seqno, RGFX_STATUS_INVALID_ARGUMENT));
+                let Ok(arguments) = records_tail(message, m.descriptors_offset, m.count) else {
+                    return (seqno, RGFX_STATUS_INVALID_ARGUMENT);
                 };
-                device.argument_layout(&arguments)?
+                let arguments: Vec<_> = arguments.iter().map(argument).collect();
+                device.argument_layout(&arguments)
             }
             RGFX_ARGUMENT_SOURCE_FUNCTION => {
-                let (Some(name), Some(constants)) = (
+                let (Ok(name), Ok(constants)) = (
                     str_tail(message, m.name_offset, m.name_len),
                     constants_tail(message, m.constants_offset, m.constant_count),
                 ) else {
-                    return Ok((seqno, RGFX_STATUS_INVALID_ARGUMENT));
+                    return (seqno, RGFX_STATUS_INVALID_ARGUMENT);
                 };
                 let Some(ObjHandle::Library(library)) = self.named(m.library_obj_id) else {
-                    return Ok((seqno, RGFX_STATUS_NOT_FOUND));
+                    return (seqno, RGFX_STATUS_NOT_FOUND);
                 };
-                let Some(function) = specialised::<P>(library, name, &constants)? else {
-                    return Ok((seqno, RGFX_STATUS_REFUSED));
+                let Some(function) = specialised::<P>(library, name, &constants) else {
+                    return (seqno, RGFX_STATUS_REFUSED);
                 };
-                device.function_argument_layout(&function, m.buffer_index.into())?
+                device.function_argument_layout(&function, m.buffer_index.into())
             }
-            _ => return Ok((seqno, RGFX_STATUS_INVALID_ARGUMENT)),
+            _ => return (seqno, RGFX_STATUS_INVALID_ARGUMENT),
         };
         let Some(bytes) = layout.as_ref().and_then(flatten).and_then(|f| f.bytes()) else {
-            return Ok((seqno, RGFX_STATUS_REFUSED));
+            return (seqno, RGFX_STATUS_REFUSED);
         };
         if bytes.len() as u64 > m.reply_length {
             let written = self
                 .region
                 .write(m.reply_offset, &(bytes.len() as u64).to_le_bytes());
-            return Ok((
+            return (
                 seqno,
                 if written {
                     RGFX_STATUS_TOO_SMALL
                 } else {
                     RGFX_STATUS_INVALID_ARGUMENT
                 },
-            ));
+            );
         }
         if !self.region.write(m.reply_offset, &bytes) {
-            return Ok((seqno, RGFX_STATUS_INVALID_ARGUMENT));
+            return (seqno, RGFX_STATUS_INVALID_ARGUMENT);
         }
-        Ok((seqno, RGFX_STATUS_OK))
+        (seqno, RGFX_STATUS_OK)
     }
 }
 
@@ -226,6 +212,7 @@ mod tests {
     use reims_vgpu_vulkan::core::platform::blit::ResourceRef;
     use reims_vgpu_vulkan::core::platform::device::GpuDevice;
     use reims_vgpu_vulkan::core::testkit::FakePlatform;
+    use zerocopy::FromBytes;
 
     use super::super::{GraphicsDecoder, ObjHandle};
     use super::*;
@@ -271,11 +258,7 @@ mod tests {
             tail.extend_from_slice(c.as_bytes());
         }
         let m = RgfxArgumentLayoutQuery {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_ARGUMENT_LAYOUT,
-                size: (head + tail.len()) as u32,
-                seqno: 9,
-            },
+            header: RgfxMsgHeader::of(RGFX_CMD_ARGUMENT_LAYOUT, head + tail.len(), 9),
             obj_id: 0x77,
             reply_offset: reply,
             reply_length,
@@ -353,10 +336,7 @@ mod tests {
             "",
             &[],
         );
-        assert_eq!(
-            dec.argument_layout(&device, &m).unwrap(),
-            (Some(9), RGFX_STATUS_OK)
-        );
+        assert_eq!(dec.argument_layout(&device, &m), (Some(9), RGFX_STATUS_OK));
         let (head, layouts, members) = answer(&region, reply);
         assert_eq!(head.needed, 16 + 24 + 3 * 48);
         assert_eq!((head.layout_count, head.member_count), (1, 3));
@@ -391,7 +371,7 @@ mod tests {
             &[],
         );
         assert_eq!(
-            dec.argument_layout(&device, &m).unwrap(),
+            dec.argument_layout(&device, &m),
             (Some(9), RGFX_STATUS_TOO_SMALL)
         );
         assert_eq!(region.read(small, 8).unwrap(), 184u64.to_le_bytes());
@@ -405,7 +385,7 @@ mod tests {
     fn a_functions_argument_buffer_answers_its_nested_layouts() {
         let (p, region, dec, reply) = decoder();
         let device = p.device();
-        let library = device.new_library(b"lib").unwrap().unwrap().unwrap();
+        let library = device.new_library(b"lib").unwrap().unwrap();
         dec.store(
             0x10,
             super::super::tables::Entry::of(ObjHandle::Library(library)),
@@ -419,10 +399,7 @@ mod tests {
             "kernel_main",
             &[],
         );
-        assert_eq!(
-            dec.argument_layout(&device, &m).unwrap(),
-            (Some(9), RGFX_STATUS_OK)
-        );
+        assert_eq!(dec.argument_layout(&device, &m), (Some(9), RGFX_STATUS_OK));
         let (head, layouts, members) = answer(&region, reply);
         assert_eq!((head.layout_count, head.member_count), (2, 3));
         assert_eq!(
@@ -461,7 +438,7 @@ mod tests {
     fn a_query_the_host_cannot_answer_says_why() {
         let (p, _region, dec, reply) = decoder();
         let device = p.device();
-        let library = device.new_library(b"lib").unwrap().unwrap().unwrap();
+        let library = device.new_library(b"lib").unwrap().unwrap();
         dec.store(
             0x10,
             super::super::tables::Entry::of(ObjHandle::Library(library)),
@@ -469,7 +446,7 @@ mod tests {
         let d = [descriptor(58, 0, 0)];
         let bad_source = query(7, reply, 0x1000, 0, &d, "", &[]);
         assert_eq!(
-            dec.argument_layout(&device, &bad_source).unwrap().1,
+            dec.argument_layout(&device, &bad_source).1,
             RGFX_STATUS_INVALID_ARGUMENT
         );
         let outside = query(
@@ -482,7 +459,7 @@ mod tests {
             &[],
         );
         assert_eq!(
-            dec.argument_layout(&device, &outside).unwrap().1,
+            dec.argument_layout(&device, &outside).1,
             RGFX_STATUS_INVALID_ARGUMENT
         );
         let no_library = query(
@@ -495,7 +472,7 @@ mod tests {
             &[],
         );
         assert_eq!(
-            dec.argument_layout(&device, &no_library).unwrap().1,
+            dec.argument_layout(&device, &no_library).1,
             RGFX_STATUS_NOT_FOUND
         );
         let mut index1 = query(
@@ -508,13 +485,10 @@ mod tests {
             &[],
         );
         index1[0x3c..0x40].copy_from_slice(&1u32.to_le_bytes()); // buffer_index
-        assert_eq!(
-            dec.argument_layout(&device, &index1).unwrap().1,
-            RGFX_STATUS_REFUSED
-        );
+        assert_eq!(dec.argument_layout(&device, &index1).1, RGFX_STATUS_REFUSED);
         let short = &bad_source[..40];
         assert_eq!(
-            dec.argument_layout(&device, short).unwrap(),
+            dec.argument_layout(&device, short),
             (Some(9), RGFX_STATUS_INVALID_ARGUMENT)
         );
         let empty = query(
@@ -526,10 +500,7 @@ mod tests {
             "",
             &[],
         );
-        assert_eq!(
-            dec.argument_layout(&device, &empty).unwrap().1,
-            RGFX_STATUS_REFUSED
-        );
+        assert_eq!(dec.argument_layout(&device, &empty).1, RGFX_STATUS_REFUSED);
     }
 
     /// The kernels of `tests/shaders/argument_buffers.metal`.
@@ -555,11 +526,7 @@ mod tests {
         let size = blocks + 0x10_0000 + RGFX_CURSOR_SPAN;
         let region = Arc::new(Region::new(size as usize).unwrap());
         let dec = GraphicsDecoder::<Rt>::new(Arc::clone(&platform), Arc::clone(&region));
-        let library = device
-            .new_library(ARGUMENT_BUFFERS)
-            .unwrap()
-            .unwrap()
-            .unwrap();
+        let library = device.new_library(ARGUMENT_BUFFERS).unwrap().unwrap();
         dec.store(
             0x10,
             super::super::tables::Entry::of(ObjHandle::Library(library)),
@@ -574,10 +541,8 @@ mod tests {
         word: impl Fn(u32) -> u32,
     ) -> RtBuffer {
         use reims_vgpu_vulkan::core::platform::resource::Buffer as _;
-        use reims_vgpu_vulkan::core::raise::OnFault;
         let buffer = device
-            .new_buffer_of_length(OnFault::Return, (words * 4).max(16) as u64, 0)
-            .unwrap()
+            .new_buffer_of_length((words * 4).max(16) as u64, 0)
             .unwrap();
         let at = buffer.contents().as_ptr::<u32>();
         for i in 0..words {
@@ -614,16 +579,8 @@ mod tests {
         use reims_vgpu_vulkan::core::platform::resource::{Buffer as _, Library as _};
         use reims_vgpu_vulkan::core::platform::types::{MtlSize, NsRange};
         use reims_vgpu_vulkan::core::platform::values::ComputePassDesc;
-        use reims_vgpu_vulkan::core::raise::OnFault;
-        let library = device
-            .new_library(ARGUMENT_BUFFERS)
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        let function = library
-            .new_function(OnFault::Return, kernel)
-            .unwrap()
-            .unwrap();
+        let library = device.new_library(ARGUMENT_BUFFERS).unwrap().unwrap();
+        let function = library.new_function(kernel).unwrap();
         let pipeline = device
             .new_compute_pipeline_state_for_function(Some(&function))
             .unwrap()
@@ -631,10 +588,9 @@ mod tests {
         let out = words(device, threads as usize, |_| 0xdead_beef);
         let resources: Vec<_> = resident.iter().map(|r| Some(*r)).collect();
         let queue = device.new_command_queue().unwrap();
-        let cb = queue.command_buffer(OnFault::Return).unwrap().unwrap();
+        let cb = queue.command_buffer().unwrap();
         let enc = cb
             .compute_encoder_for_pass(&ComputePassDesc::default())
-            .unwrap()
             .unwrap();
         for cmd in [
             ComputeCmd::SetComputePipelineState {
@@ -658,10 +614,10 @@ mod tests {
             },
             ComputeCmd::EndEncoding,
         ] {
-            enc.encode(OnFault::Return, cmd).unwrap().go_on();
+            enc.encode(cmd).go_on();
         }
-        cb.commit(OnFault::Return).unwrap();
-        cb.wait_until_completed(OnFault::Return).unwrap();
+        cb.commit().unwrap();
+        cb.wait_until_completed();
         let at = out.contents().as_ptr::<u32>();
         // SAFETY: the GPU wrote the buffer's `threads` words, and is done.
         (0..threads as usize)
@@ -713,10 +669,7 @@ mod tests {
                 &[],
             ),
         ] {
-            assert_eq!(
-                dec.argument_layout(&device, &m).unwrap(),
-                (Some(9), RGFX_STATUS_OK)
-            );
+            assert_eq!(dec.argument_layout(&device, &m), (Some(9), RGFX_STATUS_OK));
             answers.push(answer(&region, reply));
         }
         for (head, layouts, members) in &answers {
@@ -786,7 +739,6 @@ mod tests {
         use reims_vgpu_vulkan::core::platform::resource::{Buffer as _, Texture as _};
         use reims_vgpu_vulkan::core::platform::types::{MtlOrigin, MtlRegion, MtlSize};
         use reims_vgpu_vulkan::core::platform::values::TextureDesc;
-        use reims_vgpu_vulkan::core::raise::OnFault;
         let (platform, device, region, dec, reply) = on_vulkan();
         let m = query(
             RGFX_ARGUMENT_SOURCE_FUNCTION,
@@ -797,10 +749,7 @@ mod tests {
             "mixed_args",
             &[],
         );
-        assert_eq!(
-            dec.argument_layout(&device, &m).unwrap(),
-            (Some(9), RGFX_STATUS_OK)
-        );
+        assert_eq!(dec.argument_layout(&device, &m), (Some(9), RGFX_STATUS_OK));
         let (head, layouts, members) = answer(&region, reply);
         assert_eq!((head.layout_count, head.member_count), (3, 7));
         assert_eq!((layouts[0].encoded_length, layouts[0].alignment), (40, 8));
@@ -839,7 +788,7 @@ mod tests {
             height: 1,
             ..TextureDesc::default()
         });
-        let texture = device.new_texture(OnFault::Return, &desc).unwrap().unwrap();
+        let texture = device.new_texture(&desc).unwrap();
         texture
             .replace_region(
                 MtlRegion {
@@ -852,7 +801,7 @@ mod tests {
                 N as u64 * 4,
                 0,
             )
-            .unwrap();
+            .go_on();
         let inner = words(&device, layouts[2].encoded_length as usize / 4, |_| 0);
         let nested = members_of(&layouts, &members, 2);
         put(&inner, nested[0].2, c.gpu_address().as_bytes());
@@ -914,10 +863,7 @@ mod tests {
             "mixed_args",
             &[],
         );
-        assert_eq!(
-            dec.argument_layout(&device, &m).unwrap(),
-            (Some(9), RGFX_STATUS_OK)
-        );
+        assert_eq!(dec.argument_layout(&device, &m), (Some(9), RGFX_STATUS_OK));
         let (_, layouts, members) = answer(&region, reply);
         const N: usize = 256;
         // Every word but the texture's reads zero: the kernel answers the texture's texels.
@@ -945,11 +891,11 @@ mod tests {
             };
             let bytes = HostRange::of_slice(texels.as_bytes());
             made.replace_region(whole, 0, 0, bytes, N as u64 * 4, 0)
-                .unwrap();
+                .go_on();
             made
         };
         let (plain, storage) = (image(0x5, 11), image(0, 7));
-        let view = plain.new_texture_view_at_index(53, 0).unwrap().unwrap();
+        let view = plain.new_texture_view_at_index(53, 0).unwrap();
         let named = (view.id(), view.resource_index(), view.gpu_resource_id());
         let args = words(&device, layouts[0].encoded_length as usize / 4, |_| 0);
         let outer = members_of(&layouts, &members, 0);

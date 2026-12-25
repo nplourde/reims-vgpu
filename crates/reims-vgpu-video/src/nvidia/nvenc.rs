@@ -17,9 +17,9 @@ use std::mem::MaybeUninit;
 use std::sync::{Arc, OnceLock};
 
 use crate::nvidia::cuda::Gpu;
-use crate::nvidia::cuda::ffi::CUdeviceptr;
-use crate::nvidia::dl::Library;
+use crate::nvidia::dl::{self, Library};
 use crate::nvidia::error::Error;
+use crate::nvidia::external::ImportedBuffer;
 use crate::nvidia::wait;
 use ffi::{GUID, NV_ENCODE_API_FUNCTION_LIST, NVENCSTATUS, NvencEntryPoints, Zeroed};
 use locks::{Finishing, Lock, LockCall, Locking, Locks};
@@ -59,9 +59,9 @@ impl Nvenc {
 
     fn load() -> Result<Self, Error> {
         #[cfg(target_os = "linux")]
-        let library = Library::open(c"libnvidia-encode.so.1")?;
+        let library = dl::open(c"libnvidia-encode.so.1")?;
         #[cfg(windows)]
-        let library = Library::open(c"nvEncodeAPI64.dll")?;
+        let library = dl::open(c"nvEncodeAPI64.dll")?;
         let entry_points = NvencEntryPoints::load(&library)?;
         let mut version = 0u32;
         // SAFETY: the pointer is to a live u32.
@@ -157,7 +157,9 @@ pub(crate) fn check_status(
 /// others), which its owner names by [`Buffer`], and destroys each once,
 /// before itself, as the header asks; so too the device memory it
 /// registers as input ([`Session::register_input`]), unregistered once,
-/// after its last mapping is undone. The driver's handles never leave it:
+/// after its last mapping is undone, and held until the session is
+/// destroyed: a session past its deadline may have it read long after its
+/// owner dropped it. The driver's handles never leave it:
 /// each call that names a buffer is made here, from the buffer's own
 /// handle, so that no other value reaches the driver as one.
 ///
@@ -167,7 +169,8 @@ pub(crate) fn check_status(
 /// deadline ([`locks`], which says why). Past the deadline the session is
 /// stalled: that lock and every later call fail at once
 /// ([`Error::Stalled`]), and when it drops, its lock thread finishes it
-/// and destroys it once the lock returns.
+/// and destroys it once the lock returns. Its encoder may make another once
+/// it has ([`Session::late_work_done`]).
 pub(crate) struct Session {
     pub(crate) nvenc: &'static Nvenc,
     encoder: ffi::Encoder,
@@ -178,6 +181,9 @@ pub(crate) struct Session {
     config: Option<(ffi::NV_ENC_INITIALIZE_PARAMS, Box<ffi::NV_ENC_CONFIG>)>,
     /// The buffers it made, which [`Buffer`] indexes.
     buffers: Vec<Kept>,
+    /// The device memory registered as input, let go of once the session is
+    /// destroyed: its fields drop after its `Drop`.
+    imports: Vec<Arc<ImportedBuffer>>,
     /// The output buffers submitted and not yet locked: what NVENC may
     /// still write, and what it may lock.
     submitted: RefCell<Submitted>,
@@ -228,30 +234,27 @@ enum BufferKind {
     },
 }
 
-/// What [`Session::encode_picture`] submits.
+/// What [`Session::encode_picture`] submits: a frame from an input buffer,
+/// uploaded at `pitch`, or from registered device memory, at its own pitch
+/// (`pitch` unread), mapped until the picture's output is locked, into a
+/// bitstream buffer.
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum Submission {
-    /// A frame from an input buffer, uploaded at `pitch`, or from
-    /// registered device memory, at its own pitch (`pitch` unread), mapped
-    /// until the picture's output is locked, into a bitstream buffer:
-    /// `index` numbers it (`frameIdx`), `timestamp` comes back with its
-    /// packet, and `idr` makes it an IDR picture with its parameter sets
-    /// before it. `unadvanced` codes it without advancing the encoder's
-    /// state, which state buffer 0 then holds as it would be after it
-    /// ([`Session::restore_state`]). `planned` is its plan in a session
-    /// without picture type decision.
-    Frame {
-        input: Buffer,
-        output: Buffer,
-        pitch: u32,
-        index: u32,
-        timestamp: u64,
-        idr: bool,
-        unadvanced: bool,
-        planned: Option<PicturePlan>,
-    },
-    /// The end of the stream: every frame NVENC holds comes out.
-    End,
+pub(crate) struct Submission {
+    pub(crate) input: Buffer,
+    pub(crate) output: Buffer,
+    pub(crate) pitch: u32,
+    /// Its number (`frameIdx`).
+    pub(crate) index: u32,
+    /// What comes back with its packet.
+    pub(crate) timestamp: u64,
+    /// Whether it is an IDR picture, with its parameter sets before it.
+    pub(crate) idr: bool,
+    /// Whether it is coded without advancing the encoder's state, which
+    /// state buffer 0 then holds as it would be after it
+    /// ([`Session::restore_state`]).
+    pub(crate) unadvanced: bool,
+    /// Its plan in a session without picture type decision.
+    pub(crate) planned: Option<PicturePlan>,
 }
 
 /// A picture as a session without picture type decision (`enablePTD` 0)
@@ -306,6 +309,7 @@ impl Session {
             gpu,
             config: None,
             buffers: Vec::new(),
+            imports: Vec::new(),
             submitted: RefCell::new(Submitted::default()),
             mapped: RefCell::new(Vec::new()),
             locks: OnceCell::new(),
@@ -322,6 +326,12 @@ impl Session {
             ));
         }
         Ok(())
+    }
+
+    /// Whether a lock of the session's passed its deadline and has returned
+    /// since, or never will be made.
+    fn late_work_done(&self) -> bool {
+        (self.stuck.borrow().as_ref()).is_some_and(|(_, locking)| locking.is_given())
     }
 
     /// Initialises the session with `init`, which this points at
@@ -429,14 +439,14 @@ impl Session {
         self.keep("nvEncCreateInputBuffer", input.inputBuffer, kind)
     }
 
-    /// Registers the device memory at `address`, on the session's GPU, as
+    /// Registers `import`, device memory imported on the session's GPU, as
     /// an input of `width` by `height` frames in `format`, rows `pitch`
     /// apart, the chroma's rows after the luma's `height` rows
     /// (`nvEncRegisterResource`, a CUDA device pointer). The memory must
-    /// hold those rows for as long as the session lives.
+    /// hold those rows, and is held until the session is destroyed.
     pub(crate) fn register_input(
         &mut self,
-        address: CUdeviceptr,
+        import: &Arc<ImportedBuffer>,
         width: u32,
         height: u32,
         pitch: u32,
@@ -444,6 +454,7 @@ impl Session {
     ) -> Result<Buffer, Error> {
         let register = entry!(self.nvenc, nvEncRegisterResource)?;
         self.check_not_stalled()?;
+        let address = import.address_at(0);
         let address = usize::try_from(address)
             .map_err(|_| Error::Unsupported(format!("a device pointer of {address:#x}")))?;
         let mut resource = ffi::NV_ENC_REGISTER_RESOURCE::zeroed();
@@ -459,11 +470,13 @@ impl Session {
         {
             let _current = self.gpu.push()?;
             // SAFETY: a live, initialised session; the parameters are live
-            // and versioned, and name the caller's device memory.
+            // and versioned, and name the import's device memory, which the
+            // session holds from here on.
             self.check("nvEncRegisterResource", unsafe {
                 register(self.encoder, &raw mut resource)
             })?;
         }
+        self.imports.push(Arc::clone(import));
         let kind = BufferKind::Registered {
             width,
             height,
@@ -751,23 +764,14 @@ impl Session {
         }
     }
 
-    /// Ends the stream, where frames are submitted, and locks each buffer
-    /// still submitted, in order, unlocking it at once, so that nothing is
-    /// in flight as the session is destroyed (`encoder`'s `Drop`): for a
-    /// stalled session's lock thread, where each lock waits with no bound.
+    /// Locks each buffer still submitted, in order, unlocking it at once, so
+    /// that nothing is in flight as the session is destroyed: for a stalled
+    /// session's lock thread, where each lock waits with no bound.
     fn drain(&self) {
         let submitted = self.submitted.take().0;
         let Some(call) = self.nvenc.api.nvEncLockBitstream else {
             return;
         };
-        let frames = submitted.iter().any(|&output| {
-            self.buffers
-                .iter()
-                .any(|kept| kept.handle == output && kept.kind == BufferKind::Bitstream)
-        });
-        if frames && let Err(e) = self.encode_picture(Submission::End) {
-            log::warn!(kind:% = e; "{e}");
-        }
         for output in submitted {
             match locks::lock_now(call, self.encoder, &self.gpu, output) {
                 Ok(Lock { status, .. }) if status == ffi::NV_ENC_SUCCESS => {
@@ -784,82 +788,58 @@ impl Session {
         }
     }
 
-    /// Submits `submission` (`nvEncEncodePicture`), its frame at its input
-    /// buffer's size and format, as a progressive frame. "Need more input",
-    /// while NVENC holds frames back for B pictures, is an answer rather
-    /// than an error.
-    pub(crate) fn encode_picture(&self, submission: Submission) -> Result<NVENCSTATUS, Error> {
+    /// Submits `submission` (`nvEncEncodePicture`), at its input buffer's
+    /// size and format, as a progressive frame. "Need more input", NVENC's
+    /// answer where it holds the frame back, is an error as any other: no
+    /// session here asks for what holds one (`encoder`).
+    pub(crate) fn encode_picture(&self, submission: Submission) -> Result<(), Error> {
         let encode = entry!(self.nvenc, nvEncEncodePicture)?;
         self.check_not_stalled()?;
         let _current = self.gpu.push()?;
-        // The mapping of a registered input, and the output it is undone
-        // with.
-        let mut mapped = None;
+        let output = self.output(submission.output, &[BufferKind::Bitstream])?;
+        self.submitted.borrow().check_free(output)?;
+        let input = self.picture_input(submission.input)?;
         let mut picture = ffi::NV_ENC_PIC_PARAMS::zeroed();
         picture.version = ffi::NV_ENC_PIC_PARAMS_VER;
-        match submission {
-            Submission::Frame {
-                input,
-                output,
-                pitch,
-                index,
-                timestamp,
-                idr,
-                unadvanced,
-                planned,
-            } => {
-                let output = self.output(output, &[BufferKind::Bitstream])?;
-                self.submitted.borrow().check_free(output)?;
-                let input = self.picture_input(input)?;
-                mapped = input.mapped.map(|mapped| (output, mapped));
-                picture.inputWidth = input.width;
-                picture.inputHeight = input.height;
-                picture.inputPitch = input.pitch.unwrap_or(pitch);
-                picture.inputBuffer = input.handle;
-                picture.outputBitstream = output;
-                picture.bufferFmt = input.format;
-                picture.pictureStruct = ffi::NV_ENC_PIC_STRUCT_FRAME;
-                picture.inputTimeStamp = timestamp;
-                // The header: monotonically increasing from 0 where
-                // lookahead levels or the ultra high quality tuning are
-                // used.
-                picture.frameIdx = index;
-                if idr {
-                    picture.encodePicFlags =
-                        ffi::NV_ENC_PIC_FLAG_FORCEIDR | ffi::NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
-                }
-                if unadvanced {
-                    picture.encodePicFlags |= ffi::NV_ENC_PIC_FLAG_DISABLE_ENC_STATE_ADVANCE;
-                    picture.stateBufferIdx = 0;
-                }
-                if let Some(plan) = planned {
-                    picture.pictureType = plan.picture_type;
-                    (picture.codecPicParams).set_order(plan.hevc, plan.display_poc, plan.reference);
-                }
-            }
-            Submission::End => picture.encodePicFlags = ffi::NV_ENC_PIC_FLAG_EOS,
+        picture.inputWidth = input.width;
+        picture.inputHeight = input.height;
+        picture.inputPitch = input.pitch.unwrap_or(submission.pitch);
+        picture.inputBuffer = input.handle;
+        picture.outputBitstream = output;
+        picture.bufferFmt = input.format;
+        picture.pictureStruct = ffi::NV_ENC_PIC_STRUCT_FRAME;
+        picture.inputTimeStamp = submission.timestamp;
+        // The header: monotonically increasing from 0 where lookahead
+        // levels or the ultra high quality tuning are used.
+        picture.frameIdx = submission.index;
+        if submission.idr {
+            picture.encodePicFlags =
+                ffi::NV_ENC_PIC_FLAG_FORCEIDR | ffi::NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
+        }
+        if submission.unadvanced {
+            picture.encodePicFlags |= ffi::NV_ENC_PIC_FLAG_DISABLE_ENC_STATE_ADVANCE;
+            picture.stateBufferIdx = 0;
+        }
+        if let Some(plan) = submission.planned {
+            picture.pictureType = plan.picture_type;
+            (picture.codecPicParams).set_order(plan.hevc, plan.display_poc, plan.reference);
         }
         // SAFETY: a live session; the parameters are live and versioned,
         // and name two of this session's own buffers, not locked, or a
-        // mapping of a registered input of its and one of its buffers, or
-        // none for the end.
+        // mapping of a registered input of its and one of its buffers.
         let status = unsafe { encode(self.encoder, &raw mut picture) };
-        if status != ffi::NV_ENC_ERR_NEED_MORE_INPUT
-            && let Err(e) = self.check("nvEncEncodePicture", status)
-        {
+        if let Err(e) = self.check("nvEncEncodePicture", status) {
             // Not taken: NVENC reads nothing of the input.
-            if let Some((_, mapped)) = mapped {
+            if let Some(mapped) = input.mapped {
                 self.unmap(mapped);
             }
             return Err(e);
         }
-        if !picture.outputBitstream.is_null() {
-            self.submitted.borrow_mut().submit(picture.outputBitstream);
+        self.submitted.borrow_mut().submit(output);
+        if let Some(mapped) = input.mapped {
+            self.mapped.borrow_mut().push((output, mapped));
         }
-        if let Some(mapped) = mapped {
-            self.mapped.borrow_mut().push(mapped);
-        }
-        Ok(status)
+        Ok(())
     }
 
     /// The parameter sets (`nvEncGetSequenceParams`), Annex B, at most
@@ -1070,8 +1050,8 @@ impl Drop for Session {
             return;
         };
         // SAFETY: the session is live and destroyed once, after its
-        // buffers. Its configuration is freed after this, as its field
-        // drops.
+        // buffers. Its configuration is freed and its inputs' memory let go
+        // of after this, as their fields drop.
         let status = unsafe { destroy(self.encoder) };
         drop(current);
         if let Err(e) = check_status("nvEncDestroyEncoder", status, None) {
@@ -1086,18 +1066,15 @@ impl Session {
     /// `crate::nvidia::wait`'s list until the thread has destroyed it. With no lock
     /// thread, which a stalled session always has, it is leaked whole.
     fn finish_on(&mut self, locks: Option<Locks>, output: *mut c_void, locking: Locking) {
-        let submitted = self.submitted.take();
-        let what = format!(
-            "an NVENC session, its lock of a picture and {} submitted after it",
-            submitted.0.len().saturating_sub(1)
-        );
+        let what = "an NVENC session and its lock of a picture".to_owned();
         let session = Session {
             nvenc: self.nvenc,
             encoder: self.encoder,
             gpu: Arc::clone(&self.gpu),
             config: self.config.take(),
             buffers: std::mem::take(&mut self.buffers),
-            submitted: RefCell::new(submitted),
+            imports: std::mem::take(&mut self.imports),
+            submitted: RefCell::new(self.submitted.take()),
             mapped: RefCell::new(self.mapped.take()),
             locks: OnceCell::from(None),
             stuck: RefCell::new(None),
@@ -1355,7 +1332,7 @@ mod tests {
     #[test]
     fn statuses_are_named_by_value() {
         assert_eq!(
-            ffi::NVENCSTATUS_NAMES.get(usize::try_from(ffi::NV_ENC_ERR_NEED_MORE_INPUT).unwrap()),
+            ffi::NVENCSTATUS_NAMES.get(17),
             Some(&"NV_ENC_ERR_NEED_MORE_INPUT")
         );
         assert_eq!(

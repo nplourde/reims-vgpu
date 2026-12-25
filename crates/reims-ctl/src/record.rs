@@ -17,7 +17,7 @@
 //! ([`replace`]): a reader never meets the record half-written, and of two saves at once, from
 //! two processes or two threads, the last rename leaves its whole text, never a mix of the two.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::path::{Path, PathBuf};
@@ -47,6 +47,16 @@ impl std::fmt::Display for Refused {
 }
 
 impl std::error::Error for Refused {}
+
+/// Saves `record` into `file`, over the file as it is: read with [`old_text`], edited by
+/// [`text_over`], which drops the keys of `retired`, and written by [`replace`].
+pub fn save<T>(record: &T, file: &Path, retired: &[&str]) -> Result<()>
+where
+    T: Serialize + DeserializeOwned + PartialEq,
+{
+    let text = text_over(record, file, old_text(file)?.as_deref(), retired)?;
+    replace(file, text.as_bytes()).with_context(|| format!("write {}", file.display()))
+}
 
 /// `record`'s text written over `old`, the text of its file, `file`, as it is now, where there is
 /// one: `old` itself, edited in place.
@@ -95,11 +105,42 @@ pub fn beside(place: &Path) -> PathBuf {
 }
 
 /// Writes `bytes` over `file` through a file of its own beside it ([`beside`]), renamed over
-/// `file` once written, so `file` holds either what it held or all of `bytes`; the file beside
-/// it is removed where the write or the rename fails.
+/// `file` once written and synced, so `file` holds either what it held or all of `bytes`, after a
+/// power cut too: a file system may put a rename on the disk before the data of the file renamed.
+/// The file beside it is removed where the write or the rename fails. Where `file` is a link, as
+/// to a person's own repository of settings, it stays one, and the file it leads to is written.
 pub fn replace(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    replace_through(file, bytes, |tmp| std::fs::File::create(tmp))
+}
+
+/// [`replace`], with a file that its user alone may read and write.
+pub fn replace_private(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    replace_through(file, bytes, private_file)
+}
+
+/// A new file at `path` that its user alone may read and write.
+pub fn private_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    o.open(path)
+}
+
+/// [`replace`], through the file `new` makes beside `file`.
+fn replace_through(
+    file: &Path,
+    bytes: &[u8],
+    new: impl FnOnce(&Path) -> std::io::Result<std::fs::File>,
+) -> std::io::Result<()> {
+    let file = &crate::paths::real(file);
     let tmp = beside(file);
-    let written = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, file));
+    let written = new(&tmp)
+        .and_then(|mut f| {
+            std::io::Write::write_all(&mut f, bytes)?;
+            reims_restore::sys::synced(&f)
+        })
+        .and_then(|()| crate::os::rename_held(&tmp, file, crate::os::HELD_FILE));
     if written.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
@@ -140,6 +181,23 @@ pub fn old_text(file: &Path) -> Result<Option<String>> {
         }
         .into()),
     }
+}
+
+/// Checks that `save`, a save of the record whose file is `file`, syncs what it writes, whole,
+/// before it renames it over `file`: a power cut after the save then leaves no empty file there.
+#[cfg(test)]
+pub(crate) fn assert_synced_before_renamed(file: &Path, save: &dyn Fn() -> Result<()>) {
+    use reims_restore::sys::syncs::{Holds, watch};
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let (saved, synced) = watch(save);
+    saved.unwrap();
+    let [s] = &synced[..] else {
+        panic!("one file is synced: {synced:?}");
+    };
+    let dir = std::fs::canonicalize(file.parent().unwrap()).unwrap();
+    assert_eq!(s.path.parent(), Some(&*dir));
+    assert_ne!(s.path.file_name(), file.file_name(), "renamed before it");
+    assert_eq!(s.holds, Holds::Bytes(std::fs::read(file).unwrap()));
 }
 
 /// Checks that `save`, a save of the record whose file is `file`, is refused ([`Refused`], naming
@@ -379,6 +437,27 @@ mod tests {
 
     fn record(text: &str) -> Record {
         toml::from_str(text).unwrap()
+    }
+
+    /// A record's file that is a link stays one, and the file it leads to has the new text, with
+    /// nothing left beside either.
+    #[cfg(unix)]
+    #[test]
+    fn a_record_that_is_a_link_is_written_where_it_leads() {
+        let d = std::env::temp_dir().join(format!("reims-ctl-linked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("kept")).unwrap();
+        let (link, kept) = (d.join("vms.toml"), d.join("kept/vms.toml"));
+        std::fs::write(&kept, b"old").unwrap();
+        std::os::unix::fs::symlink("kept/vms.toml", &link).unwrap();
+        replace(&link, b"new").unwrap();
+        assert_eq!(
+            std::fs::read_link(&link).unwrap(),
+            Path::new("kept/vms.toml")
+        );
+        assert_eq!(std::fs::read(&kept).unwrap(), b"new");
+        assert!(left_beside(&link).is_empty() && left_beside(&kept).is_empty());
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     /// The file the tests' records are written over.

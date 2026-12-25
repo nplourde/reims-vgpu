@@ -4,21 +4,14 @@
  * (docs/graphics-kext/design.md, "Stage 3 wire protocol: the Metal-call stream";
  * the host decoder it mirrors is crates/reims-vgpu/src/graphics/decode.rs).
  *
- * This is the first serialiser slice: the object lifecycle whose wire structs are
- * fixed in crates/reims-vgpu-graphics/src/wire.rs (reims_graphics_wire.h) — command
- * queue, heap, buffer, texture, sampler, depth/stencil, library, event, shared
- * event, fence, and OBJECT_DESTROY. The guest picks each ObjId, GPU address and
- * resource id (RgfxIdSpace); the host pins them. Lifecycle messages go on the
- * control ring (ring 0); each is fire-and-forget (no reply) in this slice.
+ * It posts the creates of every object the device has, their modifies and writes, the questions
+ * the device answers, and OBJECT_DESTROY, in the wire structs of
+ * crates/reims-vgpu-graphics/src/wire.rs (reims_graphics_wire.h). The guest picks each ObjId, GPU
+ * address and resource id (RgfxIdSpace); the host pins them. They go on the control ring
+ * (ring 0). A command buffer's op stream is RgfxEncoder's.
  *
- * Not in this slice (flagged, not guessed):
- *  - COMMAND_BUFFER encoder-op stream: the op schema is being finalised host-side.
- *  - RENDER/COMPUTE_PIPELINE_CREATE: opcodes exist but the descriptor structs are
- *    "later", and the creates block for a reflection reply.
- *
- * Our own code; depends only on the committed wire header and the two helpers
- * above. No Metal SPI here — the Metal device shell (built later) translates each
- * MTLDescriptor into these plain fields and calls us.
+ * Our own code, free of Metal's headers: the Metal device shell translates each MTLDescriptor
+ * into these plain fields and calls it.
  */
 
 #ifndef RGFX_SERIALIZER_HPP_
@@ -42,6 +35,7 @@
 #include "RgfxRingWriter.hpp"
 #include "reims_graphics_wire.h"
 
+class RgfxCaps;
 class RgfxIcbSlotTable;
 
 /// The MTLResourceOptions bits a heap or buffer create carries to the host: the CPU cache mode
@@ -132,27 +126,22 @@ struct RgfxPipelineLibraryRef {
 	const char *install_name;
 };
 
-/// A render pipeline's descriptor, as MTLRenderPipelineDescriptor gives it, in
-/// plain fields the serialiser packs into RgfxRenderPipelineCreate. `colors[0..
-/// color_attachment_count)` are in use; the vertex descriptor's `layouts` and
-/// `attributes`, and each stage's linked functions, may be null when their counts
-/// are 0; `label` may be null.
+/// A render pipeline's descriptor, as MTLRenderPipelineDescriptor gives it. The caller sets what
+/// the descriptor's own values are in `msg`, the create as it goes to the wire (its colours, of
+/// which `color_attachment_count` are in use, formats, tessellation state, call stack depths and
+/// RGFX_RENDER_PIPELINE_* flags), and gives what follows it apart: the functions, the vertex
+/// descriptor's `layouts` and `attributes` and each stage's linked functions, which may be null
+/// where their counts are 0, and `label`, which may be null. The serialiser fills the object ids,
+/// every offset and length of what follows, and the flags that are the message's own.
 struct RgfxRenderPipelineParams {
+	RgfxRenderPipelineCreate msg;
 	RgfxFunctionRef vertex;
 	RgfxFunctionRef fragment;
 	const char *label;
-	uint32_t raster_sample_count;
-	uint32_t color_attachment_count; // <= 8
-	RgfxColorAttachmentDesc colors[8];
-	uint32_t depth_pixel_format;
-	uint32_t stencil_pixel_format;
 	const RgfxVertexBufferLayout *vertex_layouts;
 	uint32_t vertex_layout_count;
 	const RgfxVertexAttribute *vertex_attributes;
 	uint32_t vertex_attribute_count;
-	uint32_t flags; // RGFX_RENDER_PIPELINE_*
-	uint32_t input_primitive_topology;
-	uint32_t max_vertex_amplification_count;
 	const RgfxLinkedFunctionRef *vertex_linked;
 	uint32_t vertex_linked_count;
 	const RgfxLinkedFunctionRef *fragment_linked;
@@ -160,41 +149,17 @@ struct RgfxRenderPipelineParams {
 	/// The descriptor's private state, sent after the head with RGFX_RENDER_PIPELINE_PRIVATE_STATE;
 	/// null for none.
 	const RgfxRenderPipelinePrivateState *private_state;
-	/// The tessellation state, each Metal's raw value (tessellationFactorScaleEnabled is
-	/// RGFX_RENDER_PIPELINE_TESSELLATION_FACTOR_SCALE in `flags`).
-	uint32_t tessellation_partition_mode;
-	uint32_t max_tessellation_factor;
-	uint32_t tessellation_factor_format;
-	uint32_t tessellation_control_point_index_type;
-	uint32_t tessellation_factor_step_function;
-	uint32_t tessellation_output_winding_order;
-	uint32_t max_vertex_call_stack_depth;
-	uint32_t max_fragment_call_stack_depth;
 };
 
-/// A mesh render pipeline's descriptor, as MTLMeshRenderPipelineDescriptor gives it, in plain
-/// fields the serialiser packs into RgfxMeshRenderPipelineCreate: the object and fragment
-/// functions may name none (library 0, null name); `colors[0..color_attachment_count)` are in use;
-/// each stage's linked functions may be null when their counts are 0; `label` may be null. A
-/// maximum, payload length or required size of 0 leaves Metal's.
+/// A mesh render pipeline's descriptor, as MTLMeshRenderPipelineDescriptor gives it, in the parts
+/// RgfxRenderPipelineParams has: the object and fragment functions may name none (library 0, null
+/// name). A maximum, payload length or required size of 0 leaves Metal's.
 struct RgfxMeshRenderPipelineParams {
+	RgfxMeshRenderPipelineCreate msg;
 	RgfxFunctionRef object;
 	RgfxFunctionRef mesh;
 	RgfxFunctionRef fragment;
 	const char *label;
-	uint32_t raster_sample_count;
-	uint32_t color_attachment_count; // <= 8
-	RgfxColorAttachmentDesc colors[8];
-	uint32_t depth_pixel_format;
-	uint32_t stencil_pixel_format;
-	uint32_t flags; // RGFX_RENDER_PIPELINE_* and RGFX_MESH_PIPELINE_*
-	uint32_t max_total_threads_per_object_threadgroup;
-	uint32_t max_total_threads_per_mesh_threadgroup;
-	uint32_t max_total_threadgroups_per_mesh_grid;
-	uint32_t payload_memory_length;
-	uint32_t max_vertex_amplification_count;
-	uint32_t required_threads_per_object_threadgroup[3];
-	uint32_t required_threads_per_mesh_threadgroup[3];
 	const RgfxLinkedFunctionRef *object_linked;
 	uint32_t object_linked_count;
 	const RgfxLinkedFunctionRef *mesh_linked;
@@ -203,38 +168,24 @@ struct RgfxMeshRenderPipelineParams {
 	uint32_t fragment_linked_count;
 };
 
-/// A compute pipeline's descriptor in plain fields the serialiser packs into
-/// RgfxComputePipelineCreate. The stage-input descriptor's `layouts` and
-/// `attributes` (their step functions MTLStepFunction, their formats
-/// MTLAttributeFormat), the linked functions and the dynamic libraries may be null when their
-/// counts are 0.
+/// A compute pipeline's descriptor, in the parts RgfxRenderPipelineParams has: in `msg` its
+/// RGFX_COMPUTE_PIPELINE_* flags, its limits (0 leaves Metal's) and the stage-input descriptor's
+/// index type and buffer. The stage-input descriptor's `layouts` and `attributes` (their step
+/// functions MTLStepFunction, their formats MTLAttributeFormat), the linked functions and the
+/// dynamic libraries may be null when their counts are 0.
 struct RgfxComputePipelineParams {
+	RgfxComputePipelineCreate msg;
 	RgfxFunctionRef function;
-	uint32_t flags; // RGFX_COMPUTE_PIPELINE_*
-	uint32_t max_total_threads_per_threadgroup; // 0 leaves Metal's
-	uint32_t max_call_stack_depth;
 	const RgfxVertexBufferLayout *stage_input_layouts;
 	uint32_t stage_input_layout_count;
 	const RgfxVertexAttribute *stage_input_attributes;
 	uint32_t stage_input_attribute_count;
-	uint32_t stage_input_index_type;
-	uint32_t stage_input_index_buffer_index;
 	const RgfxLinkedFunctionRef *linked;
 	uint32_t linked_count;
 	const RgfxPipelineLibraryRef *libraries; // where the host makes dynamic libraries alone
 	uint32_t library_count;
 };
 
-/// What a create did. `obj_id`, `gpu_address` and `resource_id` are the values
-/// the guest picked (valid whether or not the message reached the ring, so a
-/// caller that retries keeps the same handle); `gpu_address`/`resource_id` are 0
-/// where the create has none. `seqno` is the ring seqno when `posted`. `posted`
-/// is false when the ring had no room — the caller retries the create. `status` is
-/// the device's COMPLETE status for a create the device answers through the ring's
-/// forward (a library's), kRgfxNoAnswer where none came back; 0 for the others.
-/// A texture create with no resource id left (RgfxIdSpace::allocResourceId), or with no GPU
-/// address left for one that takes an address, posts nothing and answers every field 0: the caller
-/// makes no texture.
 /// A `TEXTURE_FROM_IOSURFACE` as the bundle sends it: the struct, then the surface's facts at
 /// RGFX_SURFACE_FACTS_OFFSET.
 struct RgfxSurfaceTextureMessage {
@@ -278,6 +229,16 @@ struct RgfxIcbFlush {
 	uint64_t nanoseconds;
 };
 
+/// What a create did. `obj_id`, `gpu_address` and `resource_id` are the values
+/// the guest picked (valid whether or not the message reached the ring, so a
+/// caller that retries keeps the same handle); `gpu_address`/`resource_id` are 0
+/// where the create has none. `seqno` is the ring seqno when `posted`. `posted`
+/// is false when the ring had no room — the caller retries the create. `status` is
+/// the device's COMPLETE status for a create the device answers through the ring's
+/// forward (a library's), kRgfxNoAnswer where none came back; 0 for the others.
+/// A texture create with no resource id left (RgfxIdSpace::allocResourceId), or with no GPU
+/// address left for one that takes an address, posts nothing and answers every field 0: the caller
+/// makes no texture.
 struct RgfxCreated {
 	RgfxObjId obj_id;
 	uint64_t gpu_address;
@@ -285,9 +246,10 @@ struct RgfxCreated {
 	uint64_t seqno;
 	bool posted;
 	uint32_t status;
-	/// Whether `gpu_address` is another object's, not a pick of the process's: a Managed buffer's
-	/// at its CPU copy's (createManagedBuffer, managedAtCopy), which goes back with the copy, never
-	/// through this answer (refused, releaseAddress).
+	/// Whether `gpu_address` is no pick of the process's for this object: a Managed buffer's at its
+	/// CPU copy's (createManagedBuffer, managedAtCopy), which goes back with the copy, or the
+	/// host's own for a Private buffer or heap in no block (createBuffer, createHeap), which goes
+	/// back to no one. Never given back through this answer (refused, releaseAddress).
 	bool sharesAddress = false;
 	/// A queue's (createQueue): the RGFX_QUEUE_* flags the kext granted it, 0 for none.
 	uint32_t queueFlags = 0;
@@ -378,14 +340,14 @@ public:
 
 	// --- queues ---------------------------------------------------------------
 
-	/// A command queue and its ring pair. The ring offsets, sizes, priority and
-	/// vector are the caller's (the region allocator that places the rings is a
-	/// later piece); the queue's own ObjId is picked here. `max_command_buffer_count`
+	/// A command queue and its ring pair. The ring offsets and sizes are the
+	/// caller's; the queue's own ObjId is picked here, and its scheduling
+	/// priority and vector on the wire are 0, normal. `max_command_buffer_count`
 	/// is the count of command buffers the queue holds made and not completed (its
 	/// maxCommandBufferCount, 1 or more), which the opener hands the kext.
 	RgfxCreated createQueue(uint64_t submit_offset, uint64_t complete_offset,
 	                        uint32_t submit_data_size, uint32_t complete_data_size,
-	                        uint32_t priority, uint32_t vector, uint32_t max_command_buffer_count);
+	                        uint32_t max_command_buffer_count);
 
 	/// Where queues open: `open` hands the device the queue a createQueue() describes (the
 	/// accelerator kext's QUEUE_CREATE), with its count, and answers whether the device took
@@ -417,12 +379,12 @@ public:
 	                      uint32_t capacity, uint32_t *reply_size);
 	void setAsker(AskFn ask, void *context);
 
-	/// Where shared events cross processes (the accelerator kext's shared event ports,
-	/// RgfxSharedEventUserClient.hpp): `share` names the process's shared event `event` for other
-	/// processes and answers its port, a send right of the caller's, 0 where it gave none; `take`
-	/// makes the process's new shared event `event` of the one `port` names, a send right the
-	/// caller holds, answering the event's value in `*value`, false where it made none. Called
-	/// with `context`. With none set, no event crosses.
+	/// Where shared events cross processes (by the tokens the accelerator kext names,
+	/// RgfxSharedEvent.h): `share` names the process's shared event `event` for other processes
+	/// and answers its port, a send right of the caller's, 0 where it gave none; `take` makes the
+	/// process's new shared event `event` of the one `port` names, a send right the caller holds,
+	/// answering the event's value in `*value`, false where it made none. Called with `context`.
+	/// With none set, no event crosses.
 	typedef uint32_t (*EventShareFn)(void *context, RgfxObjId event);
 	typedef bool (*EventTakeFn)(void *context, uint32_t port, RgfxObjId event, uint64_t *value);
 	void setEventSharer(EventShareFn share, EventTakeFn take, void *context);
@@ -432,10 +394,6 @@ public:
 	/// RGFX_FEATURE_PRIVATE_RENDER_STATE. Set once, before the first create; off by default.
 	void setCarriesPrivateRenderState(bool carries) { m_privateRenderState = carries; }
 	bool carriesPrivateRenderState() const { return m_privateRenderState; }
-	/// Whether a texture's didModifyData reaches the host (textureDidModifyData): the host took
-	/// RGFX_FEATURE_TEXTURE_DID_MODIFY_DATA. Set once, before the first texture; off by default.
-	void setCarriesTextureDidModifyData(bool carries) { m_textureDidModifyData = carries; }
-	bool carriesTextureDidModifyData() const { return m_textureDidModifyData; }
 	/// Whether a texture over a buffer names its creator (createTextureFromBuffer's
 	/// RgfxTextureFromBufferCreator), and a TEXTURE_DID_MODIFY_DATA its cause
 	/// (textureDidModifyData's RgfxTextureDidModifyDataCause), for every texture the tiled creator
@@ -443,35 +401,23 @@ public:
 	/// once, before the first texture; off by default, and then each message goes as before it.
 	void setCarriesTextureCreator(bool carries) { m_textureCreator = carries; }
 	bool carriesTextureCreator() const { return m_textureCreator; }
-	/// Whether the host hears of a no-copy buffer's identity leaving with no message
-	/// (bufferEscaped): the host took RGFX_FEATURE_BUFFER_ESCAPED. Set once, before the first
-	/// buffer; off by default, and then no buffer notes its escape (RgfxBuffer.h, RgfxNoteEscape).
-	void setCarriesBufferEscaped(bool carries) { m_bufferEscaped = carries; }
-	bool carriesBufferEscaped() const { return m_bufferEscaped; }
 	/// Whether the host makes rasterization rate maps (createRateMap, resetRateMap and
 	/// queryRateMap): it took RGFX_FEATURE_RATE_MAPS. Set once, before the first map; off by
 	/// default.
 	void setCarriesRateMaps(bool carries) { m_rateMaps = carries; }
-	bool carriesRateMaps() const { return m_rateMaps; }
 	/// Whether render and compute pipeline creates ask for their pipeline keys
 	/// (RGFX_*_PIPELINE_ANSWER_KEY) and are posted against the answers the kext keeps for every
 	/// process (RgfxRingWriter::tryPostShared): the host took RGFX_FEATURE_PIPELINE_KEYS and the
 	/// route shares answers. Set once, before the first create; off by default.
 	void setSharesPipelines(bool shares) { m_sharesPipelines = shares; }
-	bool sharesPipelines() const { return m_sharesPipelines; }
 	/// Keeps library `obj_id`'s content key (32 bytes, RgfxLibraryKey.hpp), which the keys of the
 	/// pipelines made of it name (rgfxSharedPipelineKey), until its destroy.
 	void setLibraryKey(RgfxObjId obj_id, const uint8_t *key);
-	/// Whether the host makes a compute pipeline's function handles and visible function tables
-	/// (createFunctionHandle, createFunctionTable and setFunctionTable): it took
-	/// RGFX_FEATURE_FUNCTION_POINTERS. Set once, before the first pipeline; off by default.
-	void setCarriesFunctionPointers(bool carries) { m_functionPointers = carries; }
-	bool carriesFunctionPointers() const { return m_functionPointers; }
-	/// Whether the host makes dynamic libraries (createDynamicLibrary) and links them into a
-	/// compute pipeline (RgfxComputePipelineParams::libraries): it took
-	/// RGFX_FEATURE_DYNAMIC_LIBRARIES. Set once, before the first library; off by default.
-	void setCarriesDynamicLibraries(bool carries) { m_dynamicLibraries = carries; }
-	bool carriesDynamicLibraries() const { return m_dynamicLibraries; }
+	/// Whether the host picks which Managed textures are two copies on a GPU that shares the CPU's
+	/// memory, and says which one is (managedTexturePlace): the kext took
+	/// RGFX_FEATURE_EXT_MANAGED_PLACE. Set once, before the first texture; off by default.
+	void setAsksManagedPlace(bool asks) { m_asksManagedPlace = asks; }
+	bool asksManagedPlace() const { return m_asksManagedPlace; }
 	/// Whether a Managed buffer lies at its CPU copy's GPU address (createManagedBuffer): the
 	/// host took RGFX_FEATURE_MANAGED_AT_COPY, on a GPU that shares the CPU's memory, where a
 	/// Managed buffer is its bytes. Set once, before the first buffer; off by default.
@@ -521,8 +467,9 @@ public:
 	/// MTLHeapType. A GPU address of `size_bytes` aligned to `align` is picked, in a Private
 	/// block where the process takes them, there at a multiple of kHeapAddressAlign too from
 	/// the block's first byte (RgfxIdSpace::allocPrivateAddress, blockAlign). This and the
-	/// three creates after it post nothing, and answer an obj_id and a gpu_address of 0, where
-	/// the context's range has no room left for the address.
+	/// two creates after it post nothing, and answer an obj_id and a gpu_address of 0, where
+	/// the context's range has no room left for the address. Where the host had no block for the
+	/// heap, it makes it at an address of its own or refuses it, as createBuffer's buffer.
 	RgfxCreated createHeap(uint64_t size_bytes, uint32_t options, int32_t heap_type,
 	                       uint64_t align = kDefaultAddressAlign);
 
@@ -530,13 +477,6 @@ public:
 	RgfxCreated createHeapOverHostMemory(uint64_t size_bytes, uint32_t options, int32_t heap_type,
 	                                     uint64_t region_offset,
 	                                     uint64_t align = kDefaultAddressAlign);
-
-	/// A Shared heap over the guest RAM of the pages block of `block_size` bytes at
-	/// `block_offset`, whose pages are one run (HEAP_OVER_PAGES, where the device took
-	/// RGFX_FEATURE_HEAP_OVER_PAGES).
-	RgfxCreated createHeapOverPages(uint64_t size_bytes, uint32_t options, int32_t heap_type,
-	                                uint64_t block_offset, uint64_t block_size,
-	                                uint64_t align = kDefaultAddressAlign);
 
 	/// A Shared heap over `size_bytes` of the Shared pool's block the process holds at
 	/// `pool_offset` (HEAP_OVER_POOL, where the device took RGFX_FEATURE_POOL).
@@ -554,7 +494,12 @@ public:
 	/// A device buffer of `length` bytes at a picked GPU address, in a Private block where the
 	/// process takes them (RgfxIdSpace::allocPrivateAddress). With no address left it is no
 	/// object, posting and holding nothing. No one waits for it: held where the control ring
-	/// batches, as createBufferAtOffset's buffer is, and `seqno` is 0.
+	/// batches, as createBufferAtOffset's buffer is, and `seqno` is 0. Where the host had no
+	/// block for it, the host makes it at an address of its own, not at the pick, or refuses it:
+	/// the create asks which (PAGES_BUFFER_ADDRESS) and waits for the answer. A buffer made lies
+	/// at the host's address (`sharesAddress`), its pick given back; one refused is no object, its
+	/// id destroyed and its pick given back. Where no answer comes, or from a host that answers
+	/// the ask of no such buffer, it keeps its pick.
 	RgfxCreated createBuffer(uint64_t length, uint32_t options,
 	                         uint64_t align = kDefaultAddressAlign);
 
@@ -596,16 +541,29 @@ public:
 	/// block's answer carries none), with no pick: its message names `gpu_address` 0, which the
 	/// host places at the block's view's address plus `offset`. The answer's `gpu_address` is 0;
 	/// the buffer's is asked of the host (pagesBufferAddress). No object where the buffer's end
-	/// would wrap.
+	/// would wrap, nor where the host refused it, as it can where it copies the pages and has no
+	/// memory for the copy: asked here where the device has less left than `length` (setMemoryRoom).
 	RgfxCreated createBufferOverPagesLater(uint64_t length, uint32_t options,
 	                                       uint64_t block_offset, uint64_t block_size,
 	                                       uint64_t offset);
 
-	/// The GPU address of `buffer`, a buffer createBufferOverPagesLater made, asked of the host
-	/// (PAGES_BUFFER_ADDRESS), which answers once the buffer lies there; 0 where no asker is set,
-	/// no answer came, the host refused the buffer's create, or it knows no such buffer of the
-	/// process's.
+	/// The GPU address of `buffer`, one the host placed (createBufferOverPagesLater), asked of the
+	/// host (PAGES_BUFFER_ADDRESS), which answers once the buffer lies there. What the control ring
+	/// holds is posted first, the buffer's create among it. 0 where no asker is set, the route
+	/// refused a held message, no answer came, the host refused the buffer's create, or it knows no
+	/// such buffer of the process's.
 	uint64_t pagesBufferAddress(RgfxObjId buffer);
+
+	/// The memory the device has left for GPU objects, as the kext's last batch told it
+	/// (rgfxSubmitBatchOut): MiB, plus 1, 0 where it tells none.
+	void setMemoryRoom(uint32_t told) { m_memoryRoom.store(told, std::memory_order_relaxed); }
+
+	/// Whether the host laid the Managed texture `texture` over its CPU copy (`*over`), or keeps it
+	/// in two copies, asked of the host (MANAGED_TEXTURE_PLACE), which answers once it has made the
+	/// texture and waits for none of the GPU's work. What the control ring holds is posted first,
+	/// the texture's create among it. False, `*over` false, where nothing was answered: no asker is
+	/// set, a held message did not go, or no answer came; a later ask may be answered.
+	bool managedTexturePlace(RgfxObjId texture, bool *over);
 
 	/// A buffer at `offset` in the heap `heap`. No one waits for it: where the control ring
 	/// batches (RgfxRingWriter::postLater), it is held to go with the messages around it, before
@@ -613,13 +571,6 @@ public:
 	/// (postHeldCreates), and `seqno` is 0.
 	RgfxCreated createBufferAtOffset(RgfxObjId heap, uint64_t offset, uint64_t length,
 	                                 uint32_t options);
-
-	/// A Managed buffer of `length` bytes at a GPU address picked as createBuffer's, its CPU
-	/// copy the bytes at `offset` in the heap over host memory `heap` (`BUFFER_MANAGED_AT_OFFSET`, where the
-	/// device took RGFX_FEATURE_MANAGED_AT_OFFSET).
-	RgfxCreated createBufferManagedAtOffset(RgfxObjId heap, uint64_t offset, uint64_t length,
-	                                        uint32_t options,
-	                                        uint64_t align = kDefaultAddressAlign);
 
 	/// A Managed buffer of `length` bytes at a GPU address picked as createBuffer's, its CPU copy
 	/// the first `length` bytes of the Shared buffer `cpu_buffer` over the process's memory (`MANAGED_BUFFER_CREATE`,
@@ -651,17 +602,15 @@ public:
 	/// `replaceRegion:` of its level 0, as `cause` says, with the texture's creator): a
 	/// mipmapped texture over a buffer takes them again at its next use in a command buffer
 	/// committed after it. `cause` follows the message where the kext took TEXTURE_CREATOR
-	/// (carriesTextureCreator), and none otherwise. False where the message was not posted, when
-	/// it waits (postWaitingWrites), and where the host does not carry it
-	/// (carriesTextureDidModifyData), which posts nothing.
+	/// (carriesTextureCreator), and none otherwise. False where the message was not posted: it
+	/// waits (postWaitingWrites).
 	bool textureDidModifyData(RgfxObjId texture, const RgfxTextureDidModifyDataCause &cause);
 
 	/// The identity of buffer `buffer`, a no-copy buffer the host reads in place, leaves the
 	/// process's Metal with no message, by the act `kind` (RGFX_BUFFER_ESCAPED_*): a message no one
 	/// waits for (postUnwaited), held or posted before anything posted after it and before any
 	/// command buffer committed after it, so the host has it before any command buffer that could
-	/// use the identity. False where it was neither held nor posted, and where the host does not
-	/// carry it (carriesBufferEscaped), which posts nothing.
+	/// use the identity. False where it was neither held nor posted.
 	bool bufferEscaped(RgfxObjId buffer, uint32_t kind);
 
 	// --- textures -------------------------------------------------------------
@@ -684,16 +633,20 @@ public:
 	/// device-placed at a picked GPU address, whose range holds `span` bytes (its
 	/// allocatedSize), as a buffer's holds its length; otherwise it lies at
 	/// `heap_offset` in `heap`. A resource id is picked either way. No one waits for it: held
-	/// where the control ring batches, as createBufferAtOffset's buffer is.
+	/// where the control ring batches, as createBufferAtOffset's buffer is. Where the device has
+	/// little memory left, a device-placed one's create asks whether it was made, and one the
+	/// host refused is no object, every field 0 (setMemoryRoom); so do createManagedTexture's
+	/// and createSharedTexture's.
 	RgfxCreated createTexture(const RgfxTextureDescriptor &desc, RgfxObjId heap = RGFX_OBJ_NONE,
 	                          uint64_t heap_offset = 0, uint64_t align = kDefaultAddressAlign,
 	                          uint64_t span = 1);
 
 	/// A Managed texture of shape `desc` at a picked GPU address, whose CPU copy is the Shared
 	/// buffer `cpu_buffer` over a block, of blocks `bytes_per_block` bytes and `block_width` by
-	/// `block_height` texels (RgfxManagedLayout.hpp), `flags` RGFX_MANAGED_TEXTURE_LINEAR or 0,
-	/// the address's range `span` bytes (its allocatedSize). A resource id is picked. No one waits
-	/// for it: held where the control ring batches, as createBufferAtOffset's buffer is.
+	/// `block_height` texels (RgfxManagedLayout.hpp), `flags`
+	/// RGFX_MANAGED_TEXTURE_LINEAR or 0, the address's range `span` bytes (its allocatedSize). A
+	/// resource id is picked. No one waits for it: held where the control ring batches, as
+	/// createBufferAtOffset's buffer is.
 	RgfxCreated createManagedTexture(const RgfxTextureDescriptor &desc, RgfxObjId cpu_buffer,
 	                                 uint32_t bytes_per_block, uint32_t block_width,
 	                                 uint32_t block_height, uint32_t flags,
@@ -729,7 +682,7 @@ public:
 	/// storage, of the host's own address and index, and the texture a view over all of it at a
 	/// picked resource id. No GPU address is picked. Posted at once, so the kext's name of it,
 	/// which follows on the control ring, finds it.
-	RgfxCreated createSharedTexture(const RgfxTextureDescriptor &desc);
+	RgfxCreated createSharedTexture(const RgfxTextureDescriptor &desc, uint64_t span);
 
 	/// An id and a resource id for a texture another process's handle opens, which the kext's
 	/// import makes (SHARED_TEXTURE_IMPORT): nothing is posted, `posted` false, so refused() gives
@@ -766,7 +719,7 @@ public:
 	/// A rasterization rate map of `shape` (RATE_MAP_CREATE), asked of the device, whose answer,
 	/// the map's state (RATE_MAP_STATE), lands in `*state`: `status` is its status, `posted`
 	/// false where no answer came back. No message goes where the host makes no maps
-	/// (carriesRateMaps), where no asker is set, or where the message is past what the kext takes
+	/// (setCarriesRateMaps), where no asker is set, or where the message is past what the kext takes
 	/// of a lifecycle message (half the control ring): `status` is then kRgfxNoAnswer.
 	RgfxCreated createRateMap(const RgfxRateMapShape &shape, RgfxRateMapState *state);
 
@@ -784,10 +737,9 @@ public:
 	/// The handle of `function` (FUNCTION_HANDLE_CREATE), one of the functions compute pipeline
 	/// `pipeline` links, asked of the device, whose answer (FUNCTION_POINTER_STATE) lands in
 	/// `*state`: `status` is its status (RGFX_STATUS_NOT_FOUND where the pipeline links no such
-	/// function, Metal's nil), `posted` false where no answer came back. No message goes where the
-	/// host makes no function pointers (carriesFunctionPointers), where no asker is set, or where
-	/// the message is past what the kext takes of a lifecycle message: `status` is then
-	/// kRgfxNoAnswer.
+	/// function, Metal's nil), `posted` false where no answer came back. No message goes where no
+	/// asker is set, or where the message is past what the kext takes of a lifecycle message:
+	/// `status` is then kRgfxNoAnswer.
 	RgfxCreated createFunctionHandle(RgfxObjId pipeline, const RgfxLinkedFunctionRef &function,
 	                                 RgfxFunctionPointerState *state);
 
@@ -801,8 +753,7 @@ public:
 	/// nil entry) through FUNCTION_TABLE_SET messages, which the device does not answer and
 	/// carries out before any command buffer the process posts after them: as many as the kext's
 	/// lifecycle messages take, each of a run of the entries, posted or waiting
-	/// (postWaitingWrites). False where the host makes no function pointers, or no message holds
-	/// an entry.
+	/// (postWaitingWrites). False where no message holds an entry.
 	bool setFunctionTable(RgfxObjId table, uint64_t first, const RgfxObjId *handles,
 	                      uint64_t count);
 
@@ -822,8 +773,7 @@ public:
 
 	/// A dynamic library of library `library` (DYNAMIC_LIBRARY_CREATE): `status` is the
 	/// device's answer (RGFX_STATUS_OK where it made it), `posted` false where the ring had no
-	/// room. No message goes where the host makes no dynamic libraries
-	/// (carriesDynamicLibraries): `status` is then kRgfxNoAnswer.
+	/// room.
 	RgfxCreated createDynamicLibrary(RgfxObjId library);
 
 	/// A LIBRARY_LOOKUP of the library whose `slice_size` bytes have the content
@@ -944,9 +894,8 @@ public:
 	/// The buffer `serial` is done: completed by the host, failed, or gone without its
 	/// completion. Runs the destroys' give-backs that waited for it alone.
 	void commandBufferDone(uint64_t serial) { m_retires.completed(serial); }
-	/// The destroys' give-backs that wait for command buffers now, and the most that waited.
+	/// The destroys' give-backs that wait for command buffers now.
 	size_t heldGiveBacks() const { return m_retires.held(); }
-	size_t heldGiveBacksPeak() const { return m_retires.peak(); }
 
 	// --- destroy --------------------------------------------------------------
 
@@ -1062,24 +1011,44 @@ private:
 	EventShareFn m_eventShare = nullptr;
 	EventTakeFn m_eventTake = nullptr;
 	bool m_privateRenderState = false;
-	bool m_textureDidModifyData = false;
 	bool m_textureCreator = false;
-	bool m_bufferEscaped = false;
+	bool m_asksManagedPlace = false;
 	bool m_rateMaps = false;
-	bool m_functionPointers = false;
-	bool m_dynamicLibraries = false;
 	bool m_managedAtCopy = false;
 	bool m_pagesLater = false;
 	bool m_sharesPipelines = false;
 	void *m_eventContext = nullptr;
 
+	// `created`, a Private buffer or heap whose pick lies in no block the host gave, at the address
+	// the host made it at, or no object where the host refused it (createBuffer).
+	RgfxCreated atHostAddress(const RgfxCreated &created);
+	// `created`, or no object where the host refused it, as Metal answers where memory runs out:
+	// its id destroyed, its pick and resource id given back. `*answer` is the host's
+	// (askAddress), its type 0 where none came.
+	RgfxCreated madeOrNone(const RgfxCreated &created, RgfxPagesAnswer *answer);
+	// `created`, a texture of `bytes` whose memory is its own. The host refuses one it has no
+	// memory for, which it can only where the device has little left (setMemoryRoom): this asks
+	// whether the texture was made (madeOrNone) once the process's textures since its last ask
+	// come to more than half of that, so with 5 GiB left once in 2.5 GiB of textures, and with
+	// less than a MiB at each. One of kFreshRoomBytes or more goes by what is left as it is made.
+	static constexpr uint64_t kFreshRoomBytes = 16u << 20;
+	RgfxCreated asTold(const RgfxCreated &created, uint64_t bytes);
+	// Asks the host where the process's buffer or heap `object` lies (PAGES_BUFFER_ADDRESS), what
+	// the control ring holds posted first, the object's create among it. False where no asker is
+	// set, the route refused a held message or no answer came.
+	bool askAddress(RgfxObjId object, RgfxPagesAnswer *answer);
+
 	// Each keyed library's content key (setLibraryKey), by its id, under m_libraryKeysLock.
 	std::mutex m_libraryKeysLock;
 	std::unordered_map<RgfxObjId, RgfxLibraryContentKey> m_libraryKeys;
-	// Posts the pipeline create of `type`, the `size` bytes at `message`, into `out`: against
-	// `post`'s known pipelines, then the kext's answers of every process, where it can.
-	void postPipeline(uint32_t type, const uint8_t *message, uint32_t size, RgfxCreated &out,
-	                  RgfxPipelinePost *post);
+	// setMemoryRoom, and the bytes of the textures made since the last ask (asTold).
+	std::atomic<uint32_t> m_memoryRoom{0};
+	std::atomic<uint64_t> m_texturesUnasked{0};
+	// Posts the pipeline create of `type`, the `head_n` bytes at `head` then `tail`, zeros to a
+	// multiple of 8, into `out`: against `post`'s known pipelines, then the kext's answers of
+	// every process, where it can. Nothing where the message is larger than the control ring takes.
+	void postPipeline(uint32_t type, const void *head, uint32_t head_n,
+	                  const std::vector<uint8_t> &tail, RgfxCreated &out, RgfxPipelinePost *post);
 	// Posts the BUFFER_OVER_PAGES of `out`'s object at `out.gpu_address` plus `offset`
 	// (createBufferOverPages, createBufferOverPagesAt), its posting and seqno into `out`.
 	void postBufferOverPages(RgfxCreated &out, uint64_t length, uint32_t options,
@@ -1158,6 +1127,12 @@ private:
 	void armWriteRetry();
 	// The timer's turn: `context` is a std::shared_ptr<WaitingWrites> it owns.
 	static void retryWaitingWrites(void *context);
+
+	// Posts `out`'s create, `msg` of `type`: whether it went, and its seqno, in `out`.
+	template <typename Message> void post(uint32_t type, const Message &msg, RgfxCreated &out)
+	{
+		out.posted = m_control.tryPost(type, &msg, sizeof(msg), &out.seqno);
+	}
 
 	// Posts a message no one waits for that names no block (a create of one, a Managed buffer's
 	// modified range): where the route batches (RgfxRingWriter::postLater), held to go with the

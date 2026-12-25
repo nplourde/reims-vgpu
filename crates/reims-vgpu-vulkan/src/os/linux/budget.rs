@@ -6,9 +6,9 @@
 //! So the views stop short of the limit: a view or a range a view can be made of that would take
 //! the mappings the library holds past `vm.max_map_count - RESERVE` is refused before anything is mapped ([`admit`]), and the mappings
 //! the rest of the process makes are never refused for the views' sake. macOS has no such limit,
-//! so no answer of Metal's fits exactly: the call answers as it does on the Metal platform when
-//! memory runs out, a remap or a range `KERN_NO_SPACE`, counted and logged (`crate::answer::out_of_host_memory`), and in strict mode (`REIMS_VGPU_STRICT=1`) it
-//! ends the process, naming what it would have mapped, the mappings and the limit.
+//! so no answer of Metal's fits exactly: the call answers as Metal's does when
+//! memory runs out, a remap or a range `KERN_NO_SPACE`, counted and logged with what it would have
+//! mapped, the mappings and the limit (`crate::answer::out_of_host_memory`).
 //!
 //! The mappings the library holds are counted exactly where it makes them: the backing table's
 //! runs, each protect or unmap that cuts one included ([`crate::os::files::mappings`]). What it
@@ -32,17 +32,17 @@
 //! host-pointer and udmabuf imports of a memfd's pages into a sparse buffer, read it with a GPU
 //! copy and filled it:
 //! - A view of a 256 MiB buffer of scattered 4 KiB pages is 65,537 mappings (measured, RTX 5080
-//!   Laptop host, Linux 7.2.8, potluck job m3-max-20500), more than the kernel's default
+//!   Laptop host, Linux 7.2.8, potluck job 20500), more than the kernel's default
 //!   `vm.max_map_count` of 65,530 lets the whole process hold (read, the kernel's
 //!   `DEFAULT_MAX_MAP_COUNT`).
 //! - NVIDIA's sparse buffers take only its device-local memory type, memory type bits `0b10` with
 //!   or without external handle types, and its imports of host pointers and dma-bufs are of other
-//!   types (measured: 615.71.09 on the RTX 5080 Laptop, Linux 7.2.8, job m3-max-20601; 620.70.06
-//!   on an RTX 3090, Linux 7.3.3, job m3-max-20590, and an RTX 2080, job m3-max-20595).
+//!   types (measured: 615.71.09 on the RTX 5080 Laptop, Linux 7.2.8, job 20601; 620.70.06
+//!   on an RTX 3090, Linux 7.3.3, job 20590, and an RTX 2080, job 20595).
 //! - ANV answers a sparse buffer's import of host pointers and of dma-bufs as not importable
 //!   (`vkGetPhysicalDeviceExternalBufferProperties`), though the probe's sparse buffer bound both
 //!   and read and wrote the pages right (measured, Mesa 26.2.6 on the Iris Xe of RPL-P, Linux
-//!   7.3.1, job m3-max-20594): the driver does not report that support, so the library does not
+//!   7.3.1, job 20594): the driver does not report that support, so the library does not
 //!   take that route.
 //! - One dma-buf holds at most udmabuf's `list_limit` of 1,024 runs, 4 MiB of scattered pages; a
 //!   list of 1,025 is refused with `EINVAL` (measured on each of those hosts).
@@ -53,7 +53,7 @@
 //! dma-bufs each take one dedicated dma-buf: a `DRM_FORMAT_MOD_LINEAR` image answers
 //! `requiresDedicatedAllocation` and takes no sparse binding, and a plain `LINEAR` one takes no
 //! dma-buf (measured, Mesa 26.2.6 on the Radeon 780M and the RX 550, Linux 7.3.3, job
-//! m3-max-20590). So a texture over more than 1,024 runs of scattered pages is the runtime's
+//! 20590). So a texture over more than 1,024 runs of scattered pages is the runtime's
 //! shadow there. The guest's own buffers lie in the kext's 64 KiB chunks, a 256 MiB buffer 4,096
 //! runs (read, `guest/bundle/src/RgfxSlabs.hpp`): what passes the budget is an app's no-copy
 //! memory, laid out as the guest's kernel hands its pages out.
@@ -227,9 +227,9 @@ pub(super) fn claim(adding: u64) -> Option<Claim> {
 /// them, at the limit read again, though the views no import holds were folded back into
 /// dma-bufs (`super::vm::fold_idle`) (module docs). A refusal is the host's memory running out
 /// (`crate::answer::out_of_host_memory`): counted, its line naming `what`, the mappings the
-/// views hold and the process holds, the limit, the reserve and the setting that gives room, and
-/// in strict mode the process ends there. Threads that weigh views at once may pass it by what
-/// they add between them, which the reserve covers.
+/// views hold and the process holds, the limit, the reserve and the setting that gives room.
+/// Threads that weigh views at once may pass it by what they add between them, which the reserve
+/// covers.
 #[must_use]
 pub(super) fn admit(adding: u64, what: &'static str) -> bool {
     if weigh(adding, 0).is_ok() {
@@ -315,7 +315,6 @@ fn short(what: &str, kept: u64, level: log::Level) {
     WARNED.call_once(|| {
         let mib = line.saturating_mul(GUEST_PIECE) >> 20;
         log::log!(
-            target: "reims_vgpu_vulkan::os",
             level,
             "{SETTING} is {limit}: {what} past {line} mappings, about {mib} MiB of the guest's {} \
              MiB mapped from their files in 4 KiB pieces; `sysctl -w {SETTING}={}` or more lets \
@@ -364,11 +363,11 @@ mod tests {
         catch_death(f).is_err_and(|site| (site.kind, site.file) == (DeathKind::Abort, "mmap"))
     }
 
-    /// In strict mode, a view that would take the views past the budget ends the process before
+    /// In a strict test, a view that would take the views past the budget is refused before
     /// anything is mapped: its target keeps no file and reads its zeros; with room, the same view
     /// is made
     #[test]
-    fn a_view_past_the_budget_dies_before_anything_is_mapped() {
+    fn a_view_past_the_budget_is_refused_before_anything_is_mapped() {
         let v = LinuxVm::new();
         let src = vm::allocate_aliasable(64 * PAGE).unwrap();
         let at = v.allocate_anywhere(64 * PAGE).unwrap();
@@ -391,18 +390,18 @@ mod tests {
         assert!(v.deallocate(src, 64 * PAGE).is_success());
     }
 
-    /// In strict mode, a range a view can be made of ends the process past the budget too
+    /// In a strict test, a range a view can be made of is refused past the budget too
     #[test]
-    fn ranges_past_the_budget_die() {
+    fn ranges_past_the_budget_are_refused() {
         let _limit = Limit::room(0);
         assert!(dies_at_the_budget(|| vm::allocate_aliasable(PAGE)));
     }
 
-    /// By default, past the budget, a view of guest pages and a range a view can be made of
+    /// Past the budget, a view of guest pages and a range a view can be made of
     /// answer `KERN_NO_SPACE` with nothing mapped, each counted, as Mach's calls answer when memory
     /// runs out
     #[test]
-    fn past_the_budget_answers_as_memory_runs_out_by_default() {
+    fn past_the_budget_answers_as_memory_runs_out() {
         use crate::core::platform::os::vm::KernReturn;
         let v = LinuxVm::new();
         let src = vm::allocate_aliasable(64 * PAGE).unwrap();

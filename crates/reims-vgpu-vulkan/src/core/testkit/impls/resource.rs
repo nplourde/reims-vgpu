@@ -1,6 +1,6 @@
 //! Fake: the `platform/resource.rs` traits over the fake models (architecture 13.2).
 //!
-//! The ordered calls (creators, labels, purgeable states, backing changes, the depth-stencil
+//! The ordered calls (creators, labels, backing changes, the depth-stencil
 //! state's raising getters) log their selector and arguments and consult the script; the free
 //! getters read the models.
 
@@ -12,16 +12,18 @@ use super::super::objects::{
     TextureLies, TextureModel, World, kind,
 };
 use super::super::platform::FakePlatform;
-use super::{Backing, fatal, new_buffer, new_texture};
+use super::{Backing, new_buffer, new_texture};
 use crate::core::host::HostPtr;
+use crate::core::num::{ToU64, ToUsize};
 use crate::core::platform::compute::Dispatch;
+use crate::core::platform::made_again::{self, ImportCapture};
 use crate::core::platform::resource::*;
 use crate::core::platform::stage::Site;
+use crate::core::platform::texture_contents::{Contents, ContentsInfo};
 use crate::core::platform::types::{MtlRegion, MtlSize, NsRange, Swizzle};
 use crate::core::platform::values::SurfacePlane;
-use crate::core::platform::{Handle as _, HostRange, ObjId, Platform};
-use crate::core::raise::{OnFault, RaiseResult};
-use crate::core::testkit::script::{Policy, Step};
+use crate::core::platform::{Encoded, Handle as _, HostRange, ObjId, Platform};
+use crate::core::testkit::script::Step;
 
 /// `MTLHeapTypePlacement`.
 const HEAP_TYPE_PLACEMENT: i64 = 1;
@@ -32,9 +34,16 @@ const HEAP_MODES: u64 = 0xff;
 /// none (its `PLACEMENT_ALIGNMENT`).
 const HEAP_BUFFER_ALIGNMENT: u64 = 256;
 
+/// The bytes of a piece of a texture's contents, but for the last one's.
+pub const CONTENTS_PIECE: usize = 0x1_0000;
+
 /// The name the fake logs and scripts [`Buffer::make_memory`] of a deferred buffer whose memory
 /// is not made under: no selector of Metal's names it.
 pub const MAKE_MEMORY: &str = "makeMemory (deferred buffer)";
+
+/// The name the fake logs and scripts [`Buffer::did_modify_range_only`] under: no selector of
+/// Metal's names it.
+pub const MODIFIED_ONLY: &str = "didModifyRange: (no other byte)";
 
 /// The name the fake logs and scripts each view [`Texture::retarget_views`] moves under, on the
 /// view, with the image it moves onto and its resource index: no selector of Metal's names it.
@@ -46,6 +55,13 @@ impl Fk<kind::Buffer> {
         match &self.state().model {
             Model::Buffer(m) => f(m),
             _ => T::default(),
+        }
+    }
+
+    /// Has the GPU have written the buffer's copy of its own ([`Buffer::gpu_wrote`]).
+    pub fn set_gpu_wrote(&self) {
+        if let Model::Buffer(m) = &mut self.state().model {
+            m.gpu_wrote = true;
         }
     }
 
@@ -108,6 +124,46 @@ impl Fk<kind::Texture> {
             Model::Texture(m) => f(m),
             _ => T::default(),
         }
+    }
+
+    /// Has the texture hold `texels`, as the GPU's writes would leave it.
+    pub fn set_texels(&self, texels: Vec<u8>) {
+        self.with_model_mut(|m: &mut TextureModel| m.texels = Some(texels));
+    }
+
+    /// Has the platform refuse to give its contents.
+    pub fn refuse_contents(&self) {
+        self.with_model_mut(|m: &mut TextureModel| m.contents_refused = true);
+    }
+
+    /// The bytes it holds; `None` for one that holds nothing.
+    pub fn texels(&self) -> Option<Vec<u8>> {
+        self.texture(|m| m.texels.clone())
+    }
+
+    /// The name of the thread an import gave it its texels on.
+    pub fn given_on(&self) -> Option<String> {
+        self.texture(|m| m.given_on.clone())
+    }
+
+    /// Its contents' form: what it was made as.
+    fn contents_form(&self) -> [u8; 64] {
+        let d = self.view_desc();
+        let words = [
+            d.pixel_format,
+            d.texture_type,
+            d.width,
+            d.height,
+            d.depth,
+            d.mipmap_level_count,
+            d.array_length,
+            d.sample_count,
+        ];
+        let mut form = [0; 64];
+        for (bytes, word) in form.chunks_mut(8).zip(words) {
+            bytes.copy_from_slice(&word.to_le_bytes());
+        }
+        form
     }
 
     /// The descriptor a view of this texture starts from.
@@ -192,23 +248,9 @@ impl GpuResource<FakePlatform> for Fk<kind::Buffer> {
         self.buffer(|m| m.options)
     }
 
-    fn set_label(&self, label: &str) -> RaiseResult<()> {
-        self.act(
-            Policy::Caught,
-            "setLabel:",
-            vec![Arg::Str(label.to_owned())],
-        )?;
+    fn set_label(&self, label: &str) {
+        self.set_logged("setLabel:", vec![Arg::Str(label.to_owned())]);
         let _ = self.with_common(|c| c.label = Some(label.to_owned()));
-        Ok(())
-    }
-
-    fn set_purgeable_state(&self, state: u64) -> RaiseResult<u64> {
-        self.thr(
-            Policy::Caught,
-            "setPurgeableState:",
-            vec![Arg::U64(state)],
-            || self.purgeable_swap(state),
-        )
     }
 
     fn storage_mode(&self) -> u64 {
@@ -225,23 +267,9 @@ impl GpuResource<FakePlatform> for Fk<kind::Texture> {
         self.texture(|m| m.desc.resource_options)
     }
 
-    fn set_label(&self, label: &str) -> RaiseResult<()> {
-        self.act(
-            Policy::Caught,
-            "setLabel:",
-            vec![Arg::Str(label.to_owned())],
-        )?;
+    fn set_label(&self, label: &str) {
+        self.set_logged("setLabel:", vec![Arg::Str(label.to_owned())]);
         let _ = self.with_common(|c| c.label = Some(label.to_owned()));
-        Ok(())
-    }
-
-    fn set_purgeable_state(&self, state: u64) -> RaiseResult<u64> {
-        self.thr(
-            Policy::Caught,
-            "setPurgeableState:",
-            vec![Arg::U64(state)],
-            || self.purgeable_swap(state),
-        )
     }
 
     fn storage_mode(&self) -> u64 {
@@ -254,12 +282,16 @@ impl Buffer<FakePlatform> for Fk<kind::Buffer> {
         self.buffer(|m| m.contents)
     }
 
-    /// A dma-buf buffer's memory ([`GpuDevice::new_dma_buf_buffer_of_length_padding_unobserved`]
+    fn gpu_wrote(&self) -> bool {
+        self.buffer(|m| m.gpu_wrote)
+    }
+
+    /// A dma-buf buffer's memory ([`GpuDevice::new_exportable_buffer_of_length`]
     /// on Linux): a new descriptor of the memfd its bytes are a shared mapping of, the whole of
     /// them its allocation, so that a write through a mapping of it lands in the bytes the
     /// device's work reads. `Err` for any other buffer, as the platform's default.
     ///
-    /// [`GpuDevice::new_dma_buf_buffer_of_length_padding_unobserved`]: crate::core::platform::device::GpuDevice::new_dma_buf_buffer_of_length_padding_unobserved
+    /// [`GpuDevice::new_exportable_buffer_of_length`]: crate::core::platform::device::GpuDevice::new_exportable_buffer_of_length
     #[cfg(target_os = "linux")]
     fn export_dma_buf(&self) -> Result<ExportedMemory, String> {
         let (mem, length) = match &self.state().model {
@@ -278,8 +310,13 @@ impl Buffer<FakePlatform> for Fk<kind::Buffer> {
         })
     }
 
-    fn did_modify_range(&self, on: OnFault, range: NsRange) -> RaiseResult<()> {
-        self.act(Policy::On(on), "didModifyRange:", vec![Arg::val(&range)])
+    fn did_modify_range(&self, range: NsRange) {
+        self.set_logged("didModifyRange:", vec![Arg::val(&range)])
+    }
+
+    /// Logged as [`MODIFIED_ONLY`], apart from a `didModifyRange:`.
+    fn did_modify_range_only(&self, range: NsRange) {
+        self.set_logged(MODIFIED_ONLY, vec![Arg::val(&range)])
     }
 
     fn gpu_address(&self) -> u64 {
@@ -288,6 +325,21 @@ impl Buffer<FakePlatform> for Fk<kind::Buffer> {
 
     fn length(&self) -> u64 {
         self.buffer(|m| m.length)
+    }
+
+    /// Of a no-copy buffer, and of the heap over host memory it lies in, where the world gives
+    /// one ([`World::give_import_captures`]).
+    ///
+    /// [`World::give_import_captures`]: crate::core::testkit::objects::World::give_import_captures
+    fn import_capture(&self) -> Option<ImportCapture> {
+        if let Some(heap) = self.buffer(|m| m.heap.as_ref().map(AnyHandle::clone_ref)) {
+            return heap.cast::<kind::Heap>()?.import_capture();
+        }
+        let (no_copy, at, length) = self.buffer(|m| {
+            let no_copy = m.mem.is_none() && !m.contents.is_null();
+            (no_copy, m.gpu_address, m.length)
+        });
+        (no_copy.then(|| self.world().import_capture(at, length))).flatten()
     }
 
     /// A deferred buffer whose memory is not made logs [`MAKE_MEMORY`] and answers its scripted
@@ -308,41 +360,16 @@ impl Buffer<FakePlatform> for Fk<kind::Buffer> {
         self.buffer(|m| m.deferred) != Some(false)
     }
 
-    fn new_linear_texture(
-        &self,
-        descriptor: &<FakePlatform as Platform>::TextureDescriptor,
-        offset: u64,
-        bytes_per_row: u64,
-        bytes_per_image: u64,
-    ) -> RaiseResult<Option<<FakePlatform as Platform>::Texture>> {
-        let desc = descriptor.desc();
-        let parent = self.erase();
-        let refused = self.over_refused(&desc, offset, bytes_per_row, false);
-        self.make(
-            Policy::Caught,
-            "newLinearTextureWithDescriptor:offset:bytesPerRow:bytesPerImage:",
-            vec![
-                Arg::obj(descriptor),
-                Arg::U64(offset),
-                Arg::U64(bytes_per_row),
-                Arg::U64(bytes_per_image),
-            ],
-            |w| (!refused).then(|| over(w, desc, parent, offset, bytes_per_row)),
-        )
-    }
-
     fn new_texture(
         &self,
-        on: OnFault,
         descriptor: &<FakePlatform as Platform>::TextureDescriptor,
         offset: u64,
         bytes_per_row: u64,
-    ) -> RaiseResult<Option<<FakePlatform as Platform>::Texture>> {
+    ) -> Option<<FakePlatform as Platform>::Texture> {
         let desc = descriptor.desc();
         let parent = self.erase();
         let refused = self.over_refused(&desc, offset, bytes_per_row, false);
         self.make(
-            Policy::On(on),
             "newTextureWithDescriptor:offset:bytesPerRow:",
             vec![
                 Arg::obj(descriptor),
@@ -353,17 +380,28 @@ impl Buffer<FakePlatform> for Fk<kind::Buffer> {
         )
     }
 
+    /// The world's answer ([`World::answer_in_place`]), unlogged.
+    ///
+    /// [`World::answer_in_place`]: crate::core::testkit::objects::World::answer_in_place
+    fn texture_lies_in_place(
+        &self,
+        _descriptor: &<FakePlatform as Platform>::TextureDescriptor,
+        _offset: u64,
+        _bytes_per_row: u64,
+    ) -> Option<bool> {
+        self.world().in_place_answer()
+    }
+
     fn new_tiled_texture(
         &self,
         descriptor: &<FakePlatform as Platform>::TextureDescriptor,
         offset: u64,
         bytes_per_row: u64,
-    ) -> RaiseResult<Option<<FakePlatform as Platform>::Texture>> {
+    ) -> Option<<FakePlatform as Platform>::Texture> {
         let desc = descriptor.desc();
         let parent = self.erase();
         let refused = self.over_refused(&desc, offset, bytes_per_row, true);
         self.make(
-            Policy::Caught,
             "newTiledTextureWithDescriptor:offset:bytesPerRow:",
             vec![
                 Arg::obj(descriptor),
@@ -378,14 +416,12 @@ impl Buffer<FakePlatform> for Fk<kind::Buffer> {
     /// facts (`Arg::val` of the `Option`); a texture over the buffer, as `new_texture`'s.
     fn new_texture_over_surface_plane(
         &self,
-        on: OnFault,
         descriptor: &<FakePlatform as Platform>::TextureDescriptor,
         plane: SurfacePlane,
-    ) -> RaiseResult<Option<<FakePlatform as Platform>::Texture>> {
+    ) -> Option<<FakePlatform as Platform>::Texture> {
         let desc = descriptor.desc();
         let parent = self.erase();
         self.make(
-            Policy::On(on),
             "newTextureWithDescriptor:iosurface:plane:",
             vec![
                 Arg::obj(descriptor),
@@ -409,7 +445,7 @@ fn over(
     offset: u64,
     bytes_per_row: u64,
 ) -> Fk<kind::Texture> {
-    let texture = new_texture(w, desc, Some(parent), false);
+    let texture = new_texture(w, desc, Some(parent));
     let lies = TextureLies::OverBuffer {
         offset,
         bytes_per_row,
@@ -423,12 +459,62 @@ impl Texture<FakePlatform> for Fk<kind::Texture> {
         self.texture(|m| m.desc.array_length)
     }
 
+    fn contents(&self) -> Result<Contents, String> {
+        if self.texture(|m| m.contents_refused) {
+            return Err("the fake refuses them".to_owned());
+        }
+        let anothers = self.texture(|m| {
+            let parent = m.parent.as_ref().and_then(|p| p.cast::<kind::Texture>());
+            parent.is_some() || matches!(m.lies, Some(TextureLies::OverBuffer { .. }))
+        });
+        if anothers {
+            return Ok(Contents::Anothers);
+        }
+        let Some(texels) = self.texels() else {
+            return Ok(Contents::Nothing);
+        };
+        Ok(Contents::Own(ContentsInfo {
+            form: self.contents_form(),
+            len: texels.len().to_u64(),
+            pieces: u32::try_from(texels.len().div_ceil(CONTENTS_PIECE)).unwrap_or(u32::MAX),
+            largest_piece: texels.len().min(CONTENTS_PIECE).to_u64(),
+        }))
+    }
+
+    fn export_contents(&self, piece: u32, into: &mut [u8]) -> Result<u64, String> {
+        let texels = self.texels().unwrap_or_default();
+        let taken = (texels.chunks(CONTENTS_PIECE).nth(piece.to_usize())).ok_or("no such piece")?;
+        let into = into.get_mut(..taken.len()).ok_or("no room for the piece")?;
+        into.copy_from_slice(taken);
+        Ok(taken.len().to_u64())
+    }
+
+    fn import_contents(&self, info: &ContentsInfo, piece: u32, from: &[u8]) -> Result<(), String> {
+        if info.form != self.contents_form() {
+            return Err("the texture is made otherwise".to_owned());
+        }
+        self.with_model_mut(|m: &mut TextureModel| {
+            let texels = m.texels.get_or_insert_with(|| vec![0; info.len.to_usize()]);
+            let given = (texels.chunks_mut(CONTENTS_PIECE).nth(piece.to_usize()))
+                .filter(|given| given.len() == from.len())
+                .ok_or("not the piece's length")?;
+            given.copy_from_slice(from);
+            m.given_on = std::thread::current().name().map(str::to_owned);
+            Ok(())
+        })
+    }
+
+    fn import_nothing(&self) -> Result<(), String> {
+        self.with_model_mut(|m: &mut TextureModel| m.texels = None);
+        Ok(())
+    }
+
     fn depth(&self) -> u64 {
         self.texture(|m| m.desc.depth)
     }
 
     fn did_modify_data(&self) {
-        fatal(self.act(Policy::Fatal, "didModifyData", vec![]));
+        self.set_logged("didModifyData", vec![]);
     }
 
     fn gpu_resource_id(&self) -> u64 {
@@ -439,37 +525,20 @@ impl Texture<FakePlatform> for Fk<kind::Texture> {
         self.texture(|m| m.desc.height)
     }
 
-    fn is_shareable(&self) -> bool {
-        self.texture(|m| m.shareable)
-    }
-
     fn mipmap_level_count(&self) -> u64 {
         self.texture(|m| m.desc.mipmap_level_count)
     }
 
-    fn new_shared_texture_handle(
-        &self,
-    ) -> RaiseResult<Option<<FakePlatform as Platform>::SharedTextureHandle>> {
-        let target = self.erase();
-        self.make(Policy::Caught, "newSharedTextureHandle", vec![], |w| {
-            Some(w.new_obj::<kind::SharedTextureHandle>(Model::Target(target)))
-        })
-    }
-
-    fn new_texture_view(
-        &self,
-        pixel_format: u64,
-    ) -> RaiseResult<Option<<FakePlatform as Platform>::Texture>> {
+    fn new_texture_view(&self, pixel_format: u64) -> Option<<FakePlatform as Platform>::Texture> {
         let mut desc = self.view_desc();
         desc.pixel_format = pixel_format;
         desc.resource_index = None;
         desc.force_resource_index = false;
         let parent = self.erase();
         self.make(
-            Policy::Caught,
             "newTextureViewWithPixelFormat:",
             vec![Arg::U64(pixel_format)],
-            |w| Some(new_texture(w, desc, Some(parent), false)),
+            |w| Some(new_texture(w, desc, Some(parent))),
         )
     }
 
@@ -477,78 +546,16 @@ impl Texture<FakePlatform> for Fk<kind::Texture> {
         &self,
         pixel_format: u64,
         resource_index: u64,
-    ) -> RaiseResult<Option<<FakePlatform as Platform>::Texture>> {
+    ) -> Option<<FakePlatform as Platform>::Texture> {
         let mut desc = self.view_desc();
         desc.pixel_format = pixel_format;
         desc.resource_index = Some(resource_index);
         desc.force_resource_index = true;
         let parent = self.erase();
         self.make(
-            Policy::Caught,
             "newTextureViewWithPixelFormat:resourceIndex:",
             vec![Arg::U64(pixel_format), Arg::U64(resource_index)],
-            |w| Some(new_texture(w, desc, Some(parent), false)),
-        )
-    }
-
-    fn new_texture_subview(
-        &self,
-        pixel_format: u64,
-        texture_type: u64,
-        level_range: NsRange,
-        slice_range: NsRange,
-    ) -> RaiseResult<Option<<FakePlatform as Platform>::Texture>> {
-        let outside = self.view_outside(level_range, slice_range);
-        let mut desc = self.view_desc();
-        desc.pixel_format = pixel_format;
-        desc.texture_type = texture_type;
-        desc.mipmap_level_count = level_range.length;
-        desc.array_length = slice_range.length;
-        desc.resource_index = None;
-        desc.force_resource_index = false;
-        let parent = self.erase();
-        self.make(
-            Policy::Caught,
-            "newTextureViewWithPixelFormat:textureType:levels:slices:",
-            vec![
-                Arg::U64(pixel_format),
-                Arg::U64(texture_type),
-                Arg::val(&level_range),
-                Arg::val(&slice_range),
-            ],
-            |w| (!outside).then(|| new_texture(w, desc, Some(parent), false)),
-        )
-    }
-
-    fn new_swizzled_texture_subview(
-        &self,
-        pixel_format: u64,
-        texture_type: u64,
-        level_range: NsRange,
-        slice_range: NsRange,
-        swizzle: Swizzle,
-    ) -> RaiseResult<Option<<FakePlatform as Platform>::Texture>> {
-        let outside = self.view_outside(level_range, slice_range);
-        let mut desc = self.view_desc();
-        desc.pixel_format = pixel_format;
-        desc.texture_type = texture_type;
-        desc.mipmap_level_count = level_range.length;
-        desc.array_length = slice_range.length;
-        desc.swizzle = swizzle;
-        desc.resource_index = None;
-        desc.force_resource_index = false;
-        let parent = self.erase();
-        self.make(
-            Policy::Caught,
-            "newTextureViewWithPixelFormat:textureType:levels:slices:swizzle:",
-            vec![
-                Arg::U64(pixel_format),
-                Arg::U64(texture_type),
-                Arg::val(&level_range),
-                Arg::val(&slice_range),
-                Arg::val(&swizzle),
-            ],
-            |w| (!outside).then(|| new_texture(w, desc, Some(parent), false)),
+            |w| Some(new_texture(w, desc, Some(parent))),
         )
     }
 
@@ -560,7 +567,7 @@ impl Texture<FakePlatform> for Fk<kind::Texture> {
         slices: NsRange,
         swizzle: Swizzle,
         resource_index: u64,
-    ) -> RaiseResult<Option<<FakePlatform as Platform>::Texture>> {
+    ) -> Option<<FakePlatform as Platform>::Texture> {
         let outside = self.view_outside(levels, slices);
         let mut desc = self.view_desc();
         desc.pixel_format = pixel_format;
@@ -572,7 +579,6 @@ impl Texture<FakePlatform> for Fk<kind::Texture> {
         desc.force_resource_index = true;
         let parent = self.erase();
         self.make(
-            Policy::Caught,
             "newTextureViewWithPixelFormat:textureType:levels:slices:swizzle:resourceIndex:",
             vec![
                 Arg::U64(pixel_format),
@@ -582,7 +588,7 @@ impl Texture<FakePlatform> for Fk<kind::Texture> {
                 Arg::val(&swizzle),
                 Arg::U64(resource_index),
             ],
-            |w| (!outside).then(|| new_texture(w, desc, Some(parent), false)),
+            |w| (!outside).then(|| new_texture(w, desc, Some(parent))),
         )
     }
 
@@ -593,7 +599,7 @@ impl Texture<FakePlatform> for Fk<kind::Texture> {
         levels: NsRange,
         slices: NsRange,
         resource_index: u64,
-    ) -> RaiseResult<Option<<FakePlatform as Platform>::Texture>> {
+    ) -> Option<<FakePlatform as Platform>::Texture> {
         let outside = self.view_outside(levels, slices);
         let mut desc = self.view_desc();
         desc.pixel_format = pixel_format;
@@ -604,7 +610,6 @@ impl Texture<FakePlatform> for Fk<kind::Texture> {
         desc.force_resource_index = true;
         let parent = self.erase();
         self.make(
-            Policy::Caught,
             "newTextureViewWithPixelFormat:textureType:levels:slices:resourceIndex:",
             vec![
                 Arg::U64(pixel_format),
@@ -613,7 +618,7 @@ impl Texture<FakePlatform> for Fk<kind::Texture> {
                 Arg::val(&slices),
                 Arg::U64(resource_index),
             ],
-            |w| (!outside).then(|| new_texture(w, desc, Some(parent), false)),
+            |w| (!outside).then(|| new_texture(w, desc, Some(parent))),
         )
     }
 
@@ -621,10 +626,8 @@ impl Texture<FakePlatform> for Fk<kind::Texture> {
         self.texture(|m| m.desc.pixel_format)
     }
 
-    fn protection_options(&self) -> u64 {
-        self.texture(|m| m.desc.protection_options)
-    }
-
+    /// Logged; refused, the texture written nothing, where the script answers nil for it
+    /// ([`Step::Nil`]).
     fn replace_region(
         &self,
         region: MtlRegion,
@@ -633,10 +636,10 @@ impl Texture<FakePlatform> for Fk<kind::Texture> {
         pixel_bytes: HostRange<'_>,
         bytes_per_row: u64,
         bytes_per_image: u64,
-    ) -> RaiseResult<()> {
-        self.act(
-            Policy::Caught,
-            "replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:",
+    ) -> Encoded {
+        const SEL: &str = "replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:";
+        let step = self.call(
+            SEL,
             vec![
                 Arg::val(&region),
                 Arg::U64(level),
@@ -645,7 +648,13 @@ impl Texture<FakePlatform> for Fk<kind::Texture> {
                 Arg::U64(bytes_per_row),
                 Arg::U64(bytes_per_image),
             ],
-        )
+        );
+        step.getter(SEL);
+        if step.is_nil() {
+            Encoded::REFUSED
+        } else {
+            Encoded::RECORDED
+        }
     }
 
     fn resource_index(&self) -> u64 {
@@ -709,12 +718,21 @@ impl Heap<FakePlatform> for Fk<kind::Heap> {
         self.heap(|m| m.gpu_address)
     }
 
+    /// Of a heap over host memory, where the world gives one
+    /// ([`World::give_import_captures`]).
+    ///
+    /// [`World::give_import_captures`]: crate::core::testkit::objects::World::give_import_captures
+    fn import_capture(&self) -> Option<ImportCapture> {
+        let (over, at, size) = self.heap(|m| (m.over_host_memory, m.gpu_address, m.size));
+        (over.then(|| self.world().import_capture(at, size))).flatten()
+    }
+
     fn new_buffer_of_length(
         &self,
         length: u64,
         options: u64,
         offset: u64,
-    ) -> RaiseResult<Option<<FakePlatform as Platform>::Buffer>> {
+    ) -> Option<<FakePlatform as Platform>::Buffer> {
         let (base, gpu, size) = match &self.state().model {
             Model::Heap(m) => (m.mem.as_ref().map(|r| r.addr()), m.gpu_address, m.size),
             _ => (None, 0, 0),
@@ -728,7 +746,6 @@ impl Heap<FakePlatform> for Fk<kind::Heap> {
         });
         let heap = self.erase();
         self.make(
-            Policy::Caught,
             "newBufferWithLength:options:offset:",
             vec![Arg::U64(length), Arg::U64(options), Arg::U64(offset)],
             |w| {
@@ -756,7 +773,7 @@ impl Heap<FakePlatform> for Fk<kind::Heap> {
         &self,
         descriptor: &<FakePlatform as Platform>::TextureDescriptor,
         offset: u64,
-    ) -> RaiseResult<Option<<FakePlatform as Platform>::Texture>> {
+    ) -> Option<<FakePlatform as Platform>::Texture> {
         let desc = descriptor.desc();
         let parent = self.erase();
         // Placed as the Vulkan platform places one (metal2vulkan-runtime's `HeapTexturePlace`,
@@ -776,12 +793,11 @@ impl Heap<FakePlatform> for Fk<kind::Heap> {
                 || !offset.is_multiple_of(fit.align)
         });
         self.make(
-            Policy::Caught,
             "newTextureWithDescriptor:offset:",
             vec![Arg::obj(descriptor), Arg::U64(offset)],
             |w| {
                 (!misplaced).then(|| {
-                    let texture = new_texture(w, desc, Some(parent), false);
+                    let texture = new_texture(w, desc, Some(parent));
                     let lies = TextureLies::InHeap { offset };
                     texture.with_model_mut(|m: &mut TextureModel| m.lies = Some(lies));
                     texture
@@ -792,15 +808,6 @@ impl Heap<FakePlatform> for Fk<kind::Heap> {
 
     fn resource_options(&self) -> u64 {
         self.heap(|m| m.options)
-    }
-
-    fn set_purgeable_state(&self, state: u64) -> RaiseResult<u64> {
-        self.thr(
-            Policy::Caught,
-            "setPurgeableState:",
-            vec![Arg::U64(state)],
-            || self.purgeable_swap(state),
-        )
     }
 
     fn storage_mode(&self) -> u64 {
@@ -815,20 +822,6 @@ impl SamplerState for Fk<kind::SamplerState> {
 
     fn resource_index(&self) -> u64 {
         self.resource_index_value()
-    }
-}
-
-impl DepthStencilState for Fk<kind::DepthStencilState> {
-    fn gpu_resource_id(&self) -> RaiseResult<u64> {
-        self.thr(Policy::Caught, "gpuResourceID", vec![], || {
-            self.gpu_resource_id_value()
-        })
-    }
-
-    fn resource_index(&self) -> RaiseResult<u64> {
-        self.thr(Policy::Caught, "resourceIndex", vec![], || {
-            self.resource_index_value()
-        })
     }
 }
 
@@ -850,9 +843,8 @@ impl ComputePipeline<FakePlatform> for Fk<kind::ComputePipeline> {
     fn function_handle(
         &self,
         function: &<FakePlatform as Platform>::Function,
-    ) -> RaiseResult<Option<<FakePlatform as Platform>::FunctionHandle>> {
+    ) -> Option<<FakePlatform as Platform>::FunctionHandle> {
         self.make(
-            Policy::Caught,
             "functionHandleWithFunction:",
             vec![Arg::obj(function)],
             |w| Some(w.new_obj(Model::None)),
@@ -864,19 +856,22 @@ impl ComputePipeline<FakePlatform> for Fk<kind::ComputePipeline> {
     fn new_visible_function_table(
         &self,
         function_count: u64,
-    ) -> RaiseResult<Option<<FakePlatform as Platform>::VisibleFunctionTable>> {
+    ) -> Option<<FakePlatform as Platform>::VisibleFunctionTable> {
         let refused = rt_refuses_function_table(function_count);
         self.make(
-            Policy::Caught,
             "newVisibleFunctionTableWithDescriptor:",
             vec![Arg::U64(function_count)],
             |w| {
                 if refused {
                     return None;
                 }
+                let mut common = super::common(w, None);
+                if let Some(at) = made_again::take_place() {
+                    common.gpu_resource_id = at;
+                }
                 Some(w.new_obj(Model::FunctionTable(
                     super::function_table::FunctionTableModel {
-                        common: super::common(w, None),
+                        common,
                         count: function_count,
                         set: Default::default(),
                     },
@@ -885,13 +880,11 @@ impl ComputePipeline<FakePlatform> for Fk<kind::ComputePipeline> {
         )
     }
 
-    fn imageblock_memory_length(&self, imageblock_dimensions: MtlSize) -> RaiseResult<u64> {
-        self.thr(
-            Policy::Caught,
-            "imageblockMemoryLengthForDimensions:",
-            vec![Arg::val(&imageblock_dimensions)],
-            Default::default,
-        )
+    /// Where rt makes the table: its header and four bytes an entry.
+    fn visible_function_table_length(&self, function_count: u64) -> Option<u64> {
+        let count = u32::try_from(function_count).ok()?;
+        (!rt_refuses_function_table(function_count))
+            .then(|| metal2vulkan::bind::function_table_entry_offset(count))
     }
 
     fn max_total_threads_per_threadgroup(&self) -> u64 {
@@ -923,9 +916,15 @@ impl ComputePipeline<FakePlatform> for Fk<kind::ComputePipeline> {
         self.get_logged(TEXTURE_SLOT_WRITES, vec![Arg::U64(index)], || None)
     }
 
+    /// Logged as [`KEPT_ADDRESSES`]; the script's answer, else every slot, as nothing is known.
+    fn kept_addresses(&self) -> u32 {
+        self.get_logged(KEPT_ADDRESSES, vec![], || u32::MAX)
+    }
+
     /// Noted beside the call log
     /// ([`World::prepared`](super::super::objects::World::prepared)), and held where the test
-    /// asked; it makes nothing. Where the test had it refuse for a stage
+    /// asked, then the script's step for [`PREPARE`]: a death dies here; it makes nothing. Where
+    /// the test had it refuse for a stage
     /// ([`FakeStages::refuse_next_prepare`](crate::core::testkit::stages::FakeStages::refuse_next_prepare)),
     /// it hands the stage to the fills, and waits for nothing.
     fn prepare_dispatch(
@@ -937,6 +936,9 @@ impl ComputePipeline<FakePlatform> for Fk<kind::ComputePipeline> {
     ) {
         let world = self.world();
         world.note_prepared(prepared(self, dispatch, threads, lengths, imageblock));
+        let class = <kind::ComputePipeline as Kind>::CLASS;
+        let step = world.script.next_for(self.id(), class, PREPARE);
+        step.getter(PREPARE);
         if let Some(stage) = world.stages().prepare_refusal() {
             let _ = world.stages().fills().fill(stage, Site::MakeAhead);
         }
@@ -968,6 +970,11 @@ impl ComputePipeline<FakePlatform> for Fk<kind::ComputePipeline> {
     }
 }
 
+/// The fake's name for [`ComputePipeline::prepare_dispatch`] in the script, which no selector of
+/// Metal's is. A make ahead is not in the call log
+/// ([`World::prepared`](super::super::objects::World::prepared)).
+pub const PREPARE: &str = "prepareDispatch";
+
 /// The fake's name for [`ComputePipeline::finish`] and [`RenderPipeline::finish`] in the script,
 /// which no selector of Metal's is. A finish is not in the call log: it reaches nothing the
 /// guest sees, and the device's compile threads make it at no fixed place among the logged
@@ -983,7 +990,7 @@ fn finish(world: &World, state: ObjId, class: &'static str) -> Result<(), String
     let step = world.script.next_for(state, class, FINISH);
     step.getter(FINISH);
     match step {
-        Step::Error(error) | Step::Gap(error) => Err(error.description),
+        Step::Error(error) => Err(error.description),
         _ => Ok(()),
     }
 }
@@ -1018,18 +1025,25 @@ fn prepared(
 /// the enum's order, then the slot.
 pub const TEXTURE_SLOT_WRITES: &str = "textureSlotWrites";
 
+/// The fake's name for [`ComputePipeline::kept_addresses`] and [`RenderPipeline::kept_addresses`],
+/// which no selector of Metal's is: a render pipeline's call names its function by its place in
+/// the enum's order.
+pub const KEPT_ADDRESSES: &str = "keptAddresses";
+
+/// `function`'s place in the enum's order, by which a render pipeline's call names it.
+fn place_of(function: RenderFunction) -> u64 {
+    match function {
+        RenderFunction::Vertex => 0,
+        RenderFunction::Fragment => 1,
+        RenderFunction::Tile => 2,
+        RenderFunction::Object => 3,
+        RenderFunction::Mesh => 4,
+    }
+}
+
 impl RenderPipeline for Fk<kind::RenderPipeline> {
     fn gpu_resource_id(&self) -> u64 {
         self.gpu_resource_id_value()
-    }
-
-    fn imageblock_memory_length(&self, imageblock_dimensions: MtlSize) -> RaiseResult<u64> {
-        self.thr(
-            Policy::Caught,
-            "imageblockMemoryLengthForDimensions:",
-            vec![Arg::val(&imageblock_dimensions)],
-            Default::default,
-        )
     }
 
     fn imageblock_sample_length(&self) -> u64 {
@@ -1078,15 +1092,15 @@ impl RenderPipeline for Fk<kind::RenderPipeline> {
 
     /// Logged as [`TEXTURE_SLOT_WRITES`]; the script's answer, else none known.
     fn texture_slot_writes(&self, function: RenderFunction, index: u64) -> Option<bool> {
-        let function = match function {
-            RenderFunction::Vertex => 0,
-            RenderFunction::Fragment => 1,
-            RenderFunction::Tile => 2,
-            RenderFunction::Object => 3,
-            RenderFunction::Mesh => 4,
-        };
-        let args = vec![Arg::U64(function), Arg::U64(index)];
+        let args = vec![Arg::U64(place_of(function)), Arg::U64(index)];
         self.get_logged(TEXTURE_SLOT_WRITES, args, || None)
+    }
+
+    /// Logged as [`KEPT_ADDRESSES`]; the script's answer, else every slot, as nothing is known.
+    fn kept_addresses(&self, function: RenderFunction) -> u32 {
+        self.get_logged(KEPT_ADDRESSES, vec![Arg::U64(place_of(function))], || {
+            u32::MAX
+        })
     }
 
     /// Noted beside the call log, then scripted as [`FINISH`] (this module's `finish`).
@@ -1100,21 +1114,27 @@ impl RenderPipeline for Fk<kind::RenderPipeline> {
 }
 
 impl Library<FakePlatform> for Fk<kind::Library> {
-    fn function_names(&self) -> Vec<String> {
+    /// The bytes' first 32, with their length in the last 8: the fake hashes nothing.
+    fn content_hash(&self) -> Option<[u8; 32]> {
+        let bytes = self.bytes()?;
+        let mut hash = [0; 32];
+        for (to, from) in hash.iter_mut().zip(&bytes) {
+            *to = *from;
+        }
+        hash[24..].copy_from_slice(&bytes.len().to_le_bytes());
+        Some(hash)
+    }
+
+    fn bytes(&self) -> Option<Vec<u8>> {
         match &self.state().model {
-            Model::Names(n) => n.clone(),
-            _ => Vec::new(),
+            Model::Library { bytes, .. } => Some(bytes.to_vec()),
+            _ => None,
         }
     }
 
-    fn new_function(
-        &self,
-        on: OnFault,
-        function_name: &str,
-    ) -> RaiseResult<Option<<FakePlatform as Platform>::Function>> {
+    fn new_function(&self, function_name: &str) -> Option<<FakePlatform as Platform>::Function> {
         let name = function_name.to_owned();
         self.make(
-            Policy::On(on),
             "newFunctionWithName:",
             vec![Arg::Str(function_name.to_owned())],
             |w| Some(w.new_obj::<kind::Function>(Model::Names(vec![name]))),
@@ -1123,10 +1143,9 @@ impl Library<FakePlatform> for Fk<kind::Library> {
 
     fn new_function_with_constants(
         &self,
-        on: OnFault,
         function_name: &str,
         constants: &[crate::core::platform::resource::FunctionConstant],
-    ) -> RaiseResult<Option<<FakePlatform as Platform>::Function>> {
+    ) -> Option<<FakePlatform as Platform>::Function> {
         let name = function_name.to_owned();
         let mut args = vec![Arg::Str(function_name.to_owned())];
         for c in constants {
@@ -1134,22 +1153,18 @@ impl Library<FakePlatform> for Fk<kind::Library> {
             args.push(Arg::U64(u64::from(c.data_type)));
             args.push(Arg::Bytes(c.value.to_vec()));
         }
-        self.make(
-            Policy::On(on),
-            "newFunctionWithName:constantValues:error:",
-            args,
-            |w| Some(w.new_obj::<kind::Function>(Model::Names(vec![name]))),
-        )
+        self.make("newFunctionWithName:constantValues:error:", args, |w| {
+            Some(w.new_obj::<kind::Function>(Model::Names(vec![name])))
+        })
     }
 
     fn new_function_with_options(
         &self,
-        on: OnFault,
         function_name: &str,
         constants: &[crate::core::platform::resource::FunctionConstant],
         options: u64,
         specialized_name: Option<&str>,
-    ) -> RaiseResult<Option<<FakePlatform as Platform>::Function>> {
+    ) -> Option<<FakePlatform as Platform>::Function> {
         let name = specialized_name.unwrap_or(function_name).to_owned();
         let mut args = vec![
             Arg::Str(function_name.to_owned()),
@@ -1161,27 +1176,9 @@ impl Library<FakePlatform> for Fk<kind::Library> {
             args.push(Arg::U64(u64::from(c.data_type)));
             args.push(Arg::Bytes(c.value.to_vec()));
         }
-        self.make(
-            Policy::On(on),
-            "newFunctionWithDescriptor:error:",
-            args,
-            |w| Some(w.new_obj::<kind::Function>(Model::Names(vec![name]))),
-        )
-    }
-}
-
-impl Fk<kind::Texture> {
-    /// Makes `protectionOptions` answer `options`.
-    pub fn set_protection_options(&self, options: u64) {
-        self.with_model_mut(|m: &mut TextureModel| m.desc.protection_options = options);
-    }
-
-    /// Makes `storageMode` answer `mode`: bits 4-7 of the resource options.
-    pub fn set_storage_mode(&self, mode: u64) {
-        self.with_model_mut(|m: &mut TextureModel| {
-            let options = m.desc.resource_options;
-            m.desc.resource_options = (options & !0xf0) | (mode.wrapping_shl(4) & 0xf0);
-        });
+        self.make("newFunctionWithDescriptor:error:", args, |w| {
+            Some(w.new_obj::<kind::Function>(Model::Names(vec![name])))
+        })
     }
 }
 
@@ -1224,11 +1221,4 @@ pub struct MeshLimits {
     pub mesh_width: u64,
     /// `maxTotalThreadgroupsPerMeshGrid`.
     pub grid: u64,
-}
-
-impl Fk<kind::ComputePipeline> {
-    /// Makes `staticThreadgroupMemoryLength` answer `length`.
-    pub fn set_static_threadgroup_memory_length(&self, length: u64) {
-        self.with_model_mut(|m: &mut PipelineModel| m.static_threadgroup_memory_length = length);
-    }
 }

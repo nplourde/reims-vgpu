@@ -12,25 +12,23 @@
 //!   command buffer committed before its give-back has completed (`super::texture`'s
 //!   `OwnIndices::give_back`). Its `gpuResourceID` is rt's, the index and the
 //!   translator's word of its descriptor, and its `resourceIndex` the index.
-//!   `supportArgumentBuffers` changes nothing: every state has an index. A cubic filter (Metal's
+//!   `supportArgumentBuffers` is not carried here: every state has an index. A cubic filter (Metal's
 //!   undeclared filter 2) is made and filters as nearest, as an x86 Mac's does. rt refuses a state
 //!   past the device's samplers (`rt-refused-limit`), and a state the guest places at an index it
 //!   did not reserve, on a rule of rt's own (`rt-refused-ours`): nil, counted.
 //! - **A depth-stencil state** is rt's, which holds no Vulkan object: a draw under it sets its
-//!   tests as dynamic state. Its `gpuResourceID` is 0 and its `resourceIndex` raises, as the
-//!   host's stubs answer below Apple10 (measured on the M3 Max).
+//!   tests as dynamic state.
 
 use metal2vulkan_runtime as rt;
 
 use crate::core::platform::Handle;
-use crate::core::platform::resource::{DepthStencilState, SamplerState};
+use crate::core::platform::resource::SamplerState;
 use crate::core::platform::values::{DepthStencilDesc, SamplerDesc, StencilDesc};
-use crate::core::raise::{Raise, RaiseResult};
 
 use super::RtObj;
 use super::device::RtDevice;
 use super::texture::refused_metal;
-use super::unbuilt::{RtRefusal, refused_as, rt_refused_create};
+use super::unbuilt::{RtRefusal, refused_as, rt_refused};
 
 /// `newSamplerStateWithDescriptor:`.
 const SAMPLER: &str = "newSamplerStateWithDescriptor:";
@@ -74,7 +72,7 @@ pub(super) fn value<T: TryFrom<u32>>(what: &str, raw: u64) -> Result<T, String> 
 }
 
 /// rt's sampler descriptor of `d`, each value set in the value's order and Metal's default for
-/// each unset. `supportArgumentBuffers` and the resource index are not the descriptor's.
+/// each unset. The resource index is not the descriptor's.
 ///
 /// Err: the first value rt's descriptor has no value of, named.
 pub fn rt_sampler_descriptor(d: &SamplerDesc) -> Result<rt::SamplerDescriptor, String> {
@@ -174,16 +172,15 @@ pub fn new_sampler_state(device: &RtObj<RtDevice>, desc: &SamplerDesc) -> Option
         Err(why) => return refused_metal(SAMPLER, &why),
     };
     let (index, own) = match desc.resource_index.unwrap_or(0) {
-        0 => match device.sampler_indices().take(device.rt()) {
+        0 => match own_index(device) {
             Ok(Some(index)) => (index, Some(index)),
             Ok(None) => {
-                crate::core::platform::device::note_relayed_gap();
                 let why = "no sampler index of the platform's own is left";
                 refused_as(SAMPLER, RtRefusal::Limit, &why);
                 return None;
             }
             Err(error) => {
-                rt_refused_create(SAMPLER, &error);
+                rt_refused(SAMPLER, &error);
                 return None;
             }
         },
@@ -194,7 +191,6 @@ pub fn new_sampler_state(device: &RtObj<RtDevice>, desc: &SamplerDesc) -> Option
     };
     match device.rt().new_sampler_state(&descriptor, index) {
         Ok(made) => {
-            super::diag::sampler(&descriptor);
             super::precision::noted(SAMPLER, made.precision_note());
             Some(RtObj::new(RtSampler {
                 rt: made,
@@ -206,9 +202,20 @@ pub fn new_sampler_state(device: &RtObj<RtDevice>, desc: &SamplerDesc) -> Option
             if let Some(index) = own {
                 device.sampler_indices().give_back(index);
             }
-            rt_refused_create(SAMPLER, &error);
+            rt_refused(SAMPLER, &error);
             None
         }
+    }
+}
+
+/// An index of the platform's own for a state of `device`: the one a state made again had
+/// ([`made_again`](crate::core::platform::made_again)), else the next ([`OwnIndices::take`]).
+///
+/// [`OwnIndices::take`]: super::texture::OwnIndices::take
+fn own_index(device: &RtObj<RtDevice>) -> Result<Option<u32>, rt::Error> {
+    match crate::core::platform::made_again::take_sampler_index() {
+        Some(index) => device.sampler_indices().take_held(device.rt(), index),
+        None => device.sampler_indices().take(device.rt()),
     }
 }
 
@@ -231,7 +238,7 @@ pub fn new_depth_stencil_state(
 /// rt's ID and its index (the module's docs).
 impl SamplerState for RtObj<RtSampler> {
     fn gpu_resource_id(&self) -> u64 {
-        crate::recorder::plain_resource_id(self, || self.rt.gpu_resource_id().to_bits())
+        crate::recorder::resource_id(self, || self.rt.gpu_resource_id().to_bits())
     }
 
     fn resource_index(&self) -> u64 {
@@ -239,28 +246,12 @@ impl SamplerState for RtObj<RtSampler> {
     }
 }
 
-/// The host's stubs' answers (the module's docs).
-impl DepthStencilState for RtObj<rt::DepthStencilState> {
-    fn gpu_resource_id(&self) -> RaiseResult<u64> {
-        crate::recorder::resource_id(self, || Ok(0))
-    }
-
-    fn resource_index(&self) -> RaiseResult<u64> {
-        Err(Raise::platform("resourceIndex"))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::answer::counted;
     use crate::core::platform::device::GpuDevice as _;
     use crate::rt_platform::{RtPlatform, RtRefusal as Kind};
-
-    fn counted(code: &str) -> u64 {
-        (crate::answer::degradation_counts().into_iter())
-            .find(|(c, _)| c == code)
-            .map_or(0, |(_, n)| n)
-    }
 
     /// Every value of a sampler descriptor is rt's type of it; an unset one is Metal's default;
     /// a value rt has none of is named.
@@ -359,7 +350,7 @@ mod tests {
     fn states_on_vulkan() {
         let platform = RtPlatform::new();
         let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
-        let sampler = |desc: &SamplerDesc| device.new_sampler_state(desc).expect("never a raise");
+        let sampler = |desc: &SamplerDesc| device.new_sampler_state(desc);
         let last = rt::IndexClass::Sampler.range().end - 1;
 
         let first = sampler(&SamplerDesc::default()).expect("a sampler state");
@@ -368,7 +359,7 @@ mod tests {
         let second = sampler(&SamplerDesc::default()).expect("a sampler state");
         assert_eq!(second.resource_index(), u64::from(last - 1));
 
-        assert_eq!(device.reserve_resource_indices(1, &[5]), Ok(()));
+        device.reserve_resource_indices(1, &[5]);
         let placed = SamplerDesc {
             resource_index: Some(5),
             min_filter: Some(1),
@@ -409,18 +400,14 @@ mod tests {
         assert_eq!(counted(gap), before);
 
         let depth = device.new_depth_stencil_state(&DepthStencilDesc::default());
-        let depth = depth
-            .expect("never a raise")
-            .expect("a depth-stencil state");
-        assert_eq!(depth.gpu_resource_id(), Ok(0));
-        assert!(depth.resource_index().is_err());
+        assert!(depth.is_some());
         let before = counted(metal);
         let unknown = DepthStencilDesc {
             depth_compare_function: Some(8),
             ..DepthStencilDesc::default()
         };
         let unknown = device.new_depth_stencil_state(&unknown);
-        assert!(unknown.expect("never a raise").is_none());
+        assert!(unknown.is_none());
         assert_eq!(counted(metal), before + 1);
     }
 }

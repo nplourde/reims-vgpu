@@ -12,299 +12,184 @@
 //!
 //! The blit encoder is opened by the framing `ENCODER_BEGIN_BLIT` op and closed by
 //! `ENCODER_END` (`endEncoding`, [`super::cmdbuf`]), so `BlitCmd::EndEncoding` has no
-//! arm here; every other `MTLBlitCommandEncoder` selector does.
+//! arm here; every other `BlitCmd` a guest's op makes does.
 //!
 //! [`RGFX_OP_GROUP_BLIT`]: reims_vgpu_graphics::ops::RGFX_OP_GROUP_BLIT
 
 use reims_vgpu_graphics::ops::blit::*;
 use reims_vgpu_vulkan::core::platform::Platform;
 use reims_vgpu_vulkan::core::platform::blit::{BlitCmd, BlitEncoder, ResourceRef};
-use reims_vgpu_vulkan::core::platform::host_range::HostRange;
-use reims_vgpu_vulkan::core::platform::types::{
-    ClearColor, MtlOrigin, MtlRegion, MtlSize, NsRange,
-};
-use reims_vgpu_vulkan::core::raise::{OnFault, Raise, RaiseResult};
-use zerocopy::FromBytes;
+use reims_vgpu_vulkan::core::platform::types::{MtlOrigin, MtlSize, NsRange};
+use reims_vgpu_vulkan::core::raise::RaiseResult;
 
-use super::surface_pages::ReadOnlyWriter;
+use super::op_body::body;
 use super::{GraphicsDecoder, op_fault};
-
-/// Reads op body `T` from `payload`, or an exec fault when it is too short.
-#[inline]
-fn body<T: FromBytes>(tag: u16, payload: &[u8]) -> RaiseResult<T> {
-    match T::read_from_prefix(payload) {
-        Ok((t, _)) => Ok(t),
-        Err(_) => Err(short_body(tag)),
-    }
-}
-
-/// The exec fault of blit op `tag`, whose body is too short: out of line, as no well-formed
-/// op meets it.
-#[cold]
-#[inline(never)]
-fn short_body(tag: u16) -> Raise {
-    op_fault(format_args!("blit op {tag:#06x}: body too short"))
-}
 
 /// Decodes one blit-encoder op: `tag` its op, `payload` its body (the bytes after
 /// the [`RgfxOpHeader`](reims_vgpu_graphics::ops::RgfxOpHeader)). `objs` resolves object
-/// references, `enc` is the open blit encoder, and `on` says how an encode's raise
-/// is taken. `Ok(true)` when the op was handled, `Ok(false)` for an unknown tag
+/// references, and `enc` is the open blit encoder. `Ok(true)` when the op was handled, `Ok(false)` for an unknown tag
 /// (the walk then faults); a platform raise propagates as `Err`.
 pub(crate) fn decode_op<P: Platform>(
     tag: u16,
     payload: &[u8],
     objs: &GraphicsDecoder<P>,
     enc: &P::BlitEncoder,
-    on: OnFault,
 ) -> RaiseResult<bool> {
+    // Sends the op's command: its refusal is the platform's to count, the ops after it run, and
+    // work dropped fails the command buffer ([`GraphicsDecoder::sent`]).
+    macro_rules! send {
+        ($command:expr) => {
+            objs.sent(enc.encode($command))
+        };
+    }
     match tag {
         RGFX_OP_BLIT_COPY_BUFFER_TO_BUFFER => {
             let m: RgfxBlitOpCopyBufferToBuffer = body(tag, payload)?;
             let source = objs.get_buffer(m.source_buffer_obj_id)?;
             let destination = objs.get_buffer(m.destination_buffer_obj_id)?;
-            objs.count_read_only_pages_write(
-                m.destination_buffer_obj_id,
-                ReadOnlyWriter::CopyBuffer,
-            );
-            enc.encode(
-                on,
-                BlitCmd::CopyBufferToBuffer {
-                    source_buffer: source,
-                    source_offset: m.source_offset,
-                    destination_buffer: destination,
-                    destination_offset: m.destination_offset,
-                    size: m.size,
-                },
-            )?
-            .go_on();
+            send!(BlitCmd::CopyBufferToBuffer {
+                source_buffer: source,
+                source_offset: m.source_offset,
+                destination_buffer: destination,
+                destination_offset: m.destination_offset,
+                size: m.size,
+            });
         }
-        RGFX_OP_BLIT_COPY_BUFFER_TO_TEXTURE => {
+        RGFX_OP_BLIT_COPY_BUFFER_TO_TEXTURE | RGFX_OP_BLIT_COPY_BUFFER_TO_TEXTURE_OPTIONS => {
             let m: RgfxBlitOpCopyBufferToTexture = body(tag, payload)?;
-            let source = objs.require_buffer(m.source_buffer_obj_id)?;
-            let destination = objs.require_texture(m.destination_texture_obj_id)?;
+            let (source, destination) = (m.source_buffer_obj_id, m.destination_texture_obj_id);
+            // The selector without options throws on a nil; rt refuses one of the other's.
+            let (options, source, destination) =
+                if tag == RGFX_OP_BLIT_COPY_BUFFER_TO_TEXTURE_OPTIONS {
+                    let options = body(tag, after::<RgfxBlitOpCopyBufferToTexture>(payload))?;
+                    let source = objs.get_buffer(source)?;
+                    (Some(options), source, objs.get_texture(destination)?)
+                } else {
+                    let source = objs.require_buffer(source)?;
+                    (None, Some(source), Some(objs.require_texture(destination)?))
+                };
             objs.texture_written(m.destination_texture_obj_id);
-            enc.encode(
-                on,
-                BlitCmd::CopyBufferToTexture {
-                    source_buffer: source,
-                    source_offset: m.source_offset,
-                    source_bytes_per_row: m.source_bytes_per_row,
-                    source_bytes_per_image: m.source_bytes_per_image,
-                    source_size: MtlSize::new(
-                        m.source_size_width,
-                        m.source_size_height,
-                        m.source_size_depth,
-                    ),
-                    destination_texture: destination,
-                    destination_slice: m.destination_slice,
-                    destination_level: m.destination_level,
-                    destination_origin: MtlOrigin::new(
-                        m.destination_origin_x,
-                        m.destination_origin_y,
-                        m.destination_origin_z,
-                    ),
-                },
-            )?
-            .go_on();
+            send!(BlitCmd::CopyBufferToTexture {
+                source_buffer: source,
+                source_offset: m.source_offset,
+                source_bytes_per_row: m.source_bytes_per_row,
+                source_bytes_per_image: m.source_bytes_per_image,
+                source_size: MtlSize::new(
+                    m.source_size_width,
+                    m.source_size_height,
+                    m.source_size_depth,
+                ),
+                destination_texture: destination,
+                destination_slice: m.destination_slice,
+                destination_level: m.destination_level,
+                destination_origin: MtlOrigin::new(
+                    m.destination_origin_x,
+                    m.destination_origin_y,
+                    m.destination_origin_z,
+                ),
+                options,
+            });
         }
-        RGFX_OP_BLIT_COPY_BUFFER_TO_TEXTURE_OPTIONS => {
-            let m: RgfxBlitOpCopyBufferToTextureOptions = body(tag, payload)?;
-            let source = objs.get_buffer(m.source_buffer_obj_id)?;
-            let destination = objs.get_texture(m.destination_texture_obj_id)?;
-            objs.texture_written(m.destination_texture_obj_id);
-            enc.encode(
-                on,
-                BlitCmd::CopyBufferToTextureOptions {
-                    source_buffer: source,
-                    source_offset: m.source_offset,
-                    source_bytes_per_row: m.source_bytes_per_row,
-                    source_bytes_per_image: m.source_bytes_per_image,
-                    source_size: MtlSize::new(
-                        m.source_size_width,
-                        m.source_size_height,
-                        m.source_size_depth,
-                    ),
-                    destination_texture: destination,
-                    destination_slice: m.destination_slice,
-                    destination_level: m.destination_level,
-                    destination_origin: MtlOrigin::new(
-                        m.destination_origin_x,
-                        m.destination_origin_y,
-                        m.destination_origin_z,
-                    ),
-                    options: m.options,
-                },
-            )?
-            .go_on();
-        }
-        RGFX_OP_BLIT_COPY_TEXTURE_TO_BUFFER => {
+        RGFX_OP_BLIT_COPY_TEXTURE_TO_BUFFER | RGFX_OP_BLIT_COPY_TEXTURE_TO_BUFFER_OPTIONS => {
             let m: RgfxBlitOpCopyTextureToBuffer = body(tag, payload)?;
-            let source = objs.require_texture(m.source_texture_obj_id)?;
-            let destination = objs.require_buffer(m.destination_buffer_obj_id)?;
-            objs.count_read_only_pages_write(
-                m.destination_buffer_obj_id,
-                ReadOnlyWriter::CopyTexture,
+            let (source, destination) = (m.source_texture_obj_id, m.destination_buffer_obj_id);
+            // The selector without options throws on a nil; rt refuses one of the other's.
+            let (options, source, destination) =
+                if tag == RGFX_OP_BLIT_COPY_TEXTURE_TO_BUFFER_OPTIONS {
+                    let options = body(tag, after::<RgfxBlitOpCopyTextureToBuffer>(payload))?;
+                    let source = objs.get_texture(source)?;
+                    (Some(options), source, objs.get_buffer(destination)?)
+                } else {
+                    let source = objs.require_texture(source)?;
+                    (None, Some(source), Some(objs.require_buffer(destination)?))
+                };
+            objs.count_managed_blit(
+                m.source_texture_obj_id,
+                [
+                    m.source_size_width,
+                    m.source_size_height,
+                    m.source_size_depth,
+                ],
             );
-            enc.encode(
-                on,
-                BlitCmd::CopyTextureToBuffer {
-                    source_texture: source,
-                    source_slice: m.source_slice,
-                    source_level: m.source_level,
-                    source_origin: MtlOrigin::new(
-                        m.source_origin_x,
-                        m.source_origin_y,
-                        m.source_origin_z,
-                    ),
-                    source_size: MtlSize::new(
-                        m.source_size_width,
-                        m.source_size_height,
-                        m.source_size_depth,
-                    ),
-                    destination_buffer: destination,
-                    destination_offset: m.destination_offset,
-                    destination_bytes_per_row: m.destination_bytes_per_row,
-                    destination_bytes_per_image: m.destination_bytes_per_image,
-                },
-            )?
-            .go_on();
-        }
-        RGFX_OP_BLIT_COPY_TEXTURE_TO_BUFFER_OPTIONS => {
-            let m: RgfxBlitOpCopyTextureToBufferOptions = body(tag, payload)?;
-            let source = objs.get_texture(m.source_texture_obj_id)?;
-            let destination = objs.get_buffer(m.destination_buffer_obj_id)?;
-            objs.count_read_only_pages_write(
-                m.destination_buffer_obj_id,
-                ReadOnlyWriter::CopyTextureOptions,
-            );
-            enc.encode(
-                on,
-                BlitCmd::CopyTextureToBufferOptions {
-                    source_texture: source,
-                    source_slice: m.source_slice,
-                    source_level: m.source_level,
-                    source_origin: MtlOrigin::new(
-                        m.source_origin_x,
-                        m.source_origin_y,
-                        m.source_origin_z,
-                    ),
-                    source_size: MtlSize::new(
-                        m.source_size_width,
-                        m.source_size_height,
-                        m.source_size_depth,
-                    ),
-                    destination_buffer: destination,
-                    destination_offset: m.destination_offset,
-                    destination_bytes_per_row: m.destination_bytes_per_row,
-                    destination_bytes_per_image: m.destination_bytes_per_image,
-                    options: m.options,
-                },
-            )?
-            .go_on();
+            send!(BlitCmd::CopyTextureToBuffer {
+                source_texture: source,
+                source_slice: m.source_slice,
+                source_level: m.source_level,
+                source_origin: MtlOrigin::new(
+                    m.source_origin_x,
+                    m.source_origin_y,
+                    m.source_origin_z,
+                ),
+                source_size: MtlSize::new(
+                    m.source_size_width,
+                    m.source_size_height,
+                    m.source_size_depth,
+                ),
+                destination_buffer: destination,
+                destination_offset: m.destination_offset,
+                destination_bytes_per_row: m.destination_bytes_per_row,
+                destination_bytes_per_image: m.destination_bytes_per_image,
+                options,
+            });
         }
         RGFX_OP_BLIT_COPY_TEXTURE_REGION => {
             let m: RgfxBlitOpCopyTextureRegion = body(tag, payload)?;
             let source = objs.require_texture(m.source_texture_obj_id)?;
             let destination = objs.require_texture(m.destination_texture_obj_id)?;
             objs.texture_written(m.destination_texture_obj_id);
-            enc.encode(
-                on,
-                BlitCmd::CopyTextureRegion {
-                    source_texture: source,
-                    source_slice: m.source_slice,
-                    source_level: m.source_level,
-                    source_origin: MtlOrigin::new(
-                        m.source_origin_x,
-                        m.source_origin_y,
-                        m.source_origin_z,
-                    ),
-                    source_size: MtlSize::new(
-                        m.source_size_width,
-                        m.source_size_height,
-                        m.source_size_depth,
-                    ),
-                    destination_texture: destination,
-                    destination_slice: m.destination_slice,
-                    destination_level: m.destination_level,
-                    destination_origin: MtlOrigin::new(
-                        m.destination_origin_x,
-                        m.destination_origin_y,
-                        m.destination_origin_z,
-                    ),
-                },
-            )?
-            .go_on();
-        }
-        RGFX_OP_BLIT_COPY_TEXTURE_REGION_OPTIONS => {
-            let m: RgfxBlitOpCopyTextureRegionOptions = body(tag, payload)?;
-            let source = objs.require_texture(m.source_texture_obj_id)?;
-            let destination = objs.require_texture(m.destination_texture_obj_id)?;
-            objs.texture_written(m.destination_texture_obj_id);
-            enc.encode(
-                on,
-                BlitCmd::CopyTextureRegionOptions {
-                    source_texture: source,
-                    source_slice: m.source_slice,
-                    source_level: m.source_level,
-                    source_origin: MtlOrigin::new(
-                        m.source_origin_x,
-                        m.source_origin_y,
-                        m.source_origin_z,
-                    ),
-                    source_size: MtlSize::new(
-                        m.source_size_width,
-                        m.source_size_height,
-                        m.source_size_depth,
-                    ),
-                    destination_texture: destination,
-                    destination_slice: m.destination_slice,
-                    destination_level: m.destination_level,
-                    destination_origin: MtlOrigin::new(
-                        m.destination_origin_x,
-                        m.destination_origin_y,
-                        m.destination_origin_z,
-                    ),
-                    options: m.options,
-                },
-            )?
-            .go_on();
+            send!(BlitCmd::CopyTextureRegion {
+                source_texture: source,
+                source_slice: m.source_slice,
+                source_level: m.source_level,
+                source_origin: MtlOrigin::new(
+                    m.source_origin_x,
+                    m.source_origin_y,
+                    m.source_origin_z,
+                ),
+                source_size: MtlSize::new(
+                    m.source_size_width,
+                    m.source_size_height,
+                    m.source_size_depth,
+                ),
+                destination_texture: destination,
+                destination_slice: m.destination_slice,
+                destination_level: m.destination_level,
+                destination_origin: MtlOrigin::new(
+                    m.destination_origin_x,
+                    m.destination_origin_y,
+                    m.destination_origin_z,
+                ),
+            });
         }
         RGFX_OP_BLIT_COPY_TEXTURE_SLICES => {
             let m: RgfxBlitOpCopyTextureSlices = body(tag, payload)?;
             let source = objs.require_texture(m.source_texture_obj_id)?;
             let destination = objs.require_texture(m.destination_texture_obj_id)?;
             objs.texture_written(m.destination_texture_obj_id);
-            enc.encode(
-                on,
-                BlitCmd::CopyTextureSlices {
-                    source_texture: source,
-                    source_slice: m.source_slice,
-                    source_level: m.source_level,
-                    destination_texture: destination,
-                    destination_slice: m.destination_slice,
-                    destination_level: m.destination_level,
-                    slice_count: m.slice_count,
-                    level_count: m.level_count,
-                },
-            )?
-            .go_on();
+            send!(BlitCmd::CopyTextureSlices {
+                source_texture: source,
+                source_slice: m.source_slice,
+                source_level: m.source_level,
+                destination_texture: destination,
+                destination_slice: m.destination_slice,
+                destination_level: m.destination_level,
+                slice_count: m.slice_count,
+                level_count: m.level_count,
+            });
         }
         RGFX_OP_BLIT_COPY_INDIRECT_COMMAND_BUFFER => {
             let m: RgfxBlitOpCopyIndirectCommandBuffer = body(tag, payload)?;
             let source = objs.require_indirect_command_buffer(m.source_obj_id)?;
             let destination = objs.require_indirect_command_buffer(m.destination_obj_id)?;
-            let copied = enc.encode(
-                on,
-                BlitCmd::CopyIndirectCommandBuffer {
-                    source,
-                    source_range: NsRange::new(m.source_range_location, m.source_range_length),
-                    destination,
-                    destination_index: m.destination_index,
-                },
-            )?;
+            let copied = enc.encode(BlitCmd::CopyIndirectCommandBuffer {
+                source,
+                source_range: NsRange::new(m.source_range_location, m.source_range_length),
+                destination,
+                destination_index: m.destination_index,
+            });
+            objs.sent(copied);
             // The commands' dropped draws follow them where the platform copies them; a copy it
-            // refuses (the Vulkan platform builds none) leaves the destination's as they were.
+            // refuses leaves the destination's as they were.
             if copied.recorded() {
                 objs.icb_commands_copied(
                     (m.source_obj_id, m.source_range_location),
@@ -316,169 +201,40 @@ pub(crate) fn decode_op<P: Platform>(
         RGFX_OP_BLIT_FILL_BUFFER => {
             let m: RgfxBlitOpFillBuffer = body(tag, payload)?;
             let buffer = objs.require_buffer(m.buffer_obj_id)?;
-            objs.count_read_only_pages_write(m.buffer_obj_id, ReadOnlyWriter::Fill);
-            enc.encode(
-                on,
-                BlitCmd::FillBuffer {
-                    buffer,
-                    range: NsRange::new(m.range_location, m.range_length),
-                    value: m.value,
-                },
-            )?
-            .go_on();
-        }
-        RGFX_OP_BLIT_FILL_BUFFER_PATTERN4 => {
-            let m: RgfxBlitOpFillBufferPattern4 = body(tag, payload)?;
-            let buffer = objs.require_buffer(m.buffer_obj_id)?;
-            objs.count_read_only_pages_write(m.buffer_obj_id, ReadOnlyWriter::FillPattern4);
-            enc.encode(
-                on,
-                BlitCmd::FillBufferPattern4 {
-                    buffer,
-                    range: NsRange::new(m.range_location, m.range_length),
-                    pattern: m.pattern,
-                },
-            )?
-            .go_on();
-        }
-        RGFX_OP_BLIT_FILL_TEXTURE => {
-            let m: RgfxBlitOpFillTexture = body(tag, payload)?;
-            let texture = objs.require_texture(m.texture_obj_id)?;
-            objs.texture_written(m.texture_obj_id);
-            // The `length` fill bytes follow the fixed head in the op body; a body
-            // too short for them faults the exec.
-            let start = RGFX_OP_BLIT_FILL_TEXTURE_BYTES_OFFSET as usize;
-            let bytes = (m.length as usize)
-                .checked_add(start)
-                .and_then(|end| payload.get(start..end))
-                .ok_or_else(|| op_fault("FILL_TEXTURE: body too short for the fill bytes"))?;
-            enc.encode(
-                on,
-                BlitCmd::FillTexture {
-                    texture,
-                    level: m.level,
-                    slice: m.slice,
-                    region: MtlRegion::new(
-                        MtlOrigin::new(m.region_origin_x, m.region_origin_y, m.region_origin_z),
-                        MtlSize::new(
-                            m.region_size_width,
-                            m.region_size_height,
-                            m.region_size_depth,
-                        ),
-                    ),
-                    bytes: HostRange::of_slice(bytes),
-                },
-            )?
-            .go_on();
-        }
-        RGFX_OP_BLIT_FILL_TEXTURE_COLOR => {
-            let m: RgfxBlitOpFillTextureColor = body(tag, payload)?;
-            let texture = objs.require_texture(m.texture_obj_id)?;
-            objs.texture_written(m.texture_obj_id);
-            enc.encode(
-                on,
-                BlitCmd::FillTextureColor {
-                    texture,
-                    level: m.level,
-                    slice: m.slice,
-                    region: MtlRegion::new(
-                        MtlOrigin::new(m.region_origin_x, m.region_origin_y, m.region_origin_z),
-                        MtlSize::new(
-                            m.region_size_width,
-                            m.region_size_height,
-                            m.region_size_depth,
-                        ),
-                    ),
-                    color: clear_color(m.color_bits),
-                    pixel_format: m.pixel_format,
-                },
-            )?
-            .go_on();
+            send!(BlitCmd::FillBuffer {
+                buffer,
+                range: NsRange::new(m.range_location, m.range_length),
+                value: m.value,
+            });
         }
         RGFX_OP_BLIT_GENERATE_MIPMAPS => {
             let m: RgfxBlitOpGenerateMipmaps = body(tag, payload)?;
             let texture = objs.get_texture(m.texture_obj_id)?;
             objs.texture_written(m.texture_obj_id);
-            enc.encode(on, BlitCmd::GenerateMipmaps { texture })?
-                .go_on();
+            send!(BlitCmd::GenerateMipmaps { texture });
         }
-        RGFX_OP_BLIT_INVALIDATE_COMPRESSED_TEXTURE => {
-            let m: RgfxBlitOpInvalidateCompressedTexture = body(tag, payload)?;
-            let texture = objs.require_texture(m.texture_obj_id)?;
-            enc.encode(on, BlitCmd::InvalidateCompressedTexture { texture })?
-                .go_on();
-        }
-        RGFX_OP_BLIT_INVALIDATE_COMPRESSED_TEXTURE_SLICE => {
-            let m: RgfxBlitOpInvalidateCompressedTextureSlice = body(tag, payload)?;
-            let texture = objs.require_texture(m.texture_obj_id)?;
-            enc.encode(
-                on,
-                BlitCmd::InvalidateCompressedTextureSlice {
-                    texture,
-                    slice: m.slice,
-                    level: m.level,
-                },
-            )?
-            .go_on();
-        }
-        RGFX_OP_BLIT_OPTIMIZE_FOR_CPU => {
-            let m: RgfxBlitOpOptimizeForCpu = body(tag, payload)?;
-            let texture = objs.require_texture(m.texture_obj_id)?;
-            enc.encode(on, BlitCmd::OptimizeForCpu { texture })?.go_on();
-        }
-        RGFX_OP_BLIT_OPTIMIZE_FOR_CPU_SLICE => {
-            let m: RgfxBlitOpOptimizeForCpuSlice = body(tag, payload)?;
-            let texture = objs.require_texture(m.texture_obj_id)?;
-            enc.encode(
-                on,
-                BlitCmd::OptimizeForCpuSlice {
-                    texture,
-                    slice: m.slice,
-                    level: m.level,
-                },
-            )?
-            .go_on();
-        }
-        RGFX_OP_BLIT_OPTIMIZE_FOR_GPU => {
-            let m: RgfxBlitOpOptimizeForGpu = body(tag, payload)?;
-            let texture = objs.require_texture(m.texture_obj_id)?;
-            enc.encode(on, BlitCmd::OptimizeForGpu { texture })?.go_on();
-        }
-        RGFX_OP_BLIT_OPTIMIZE_FOR_GPU_SLICE => {
-            let m: RgfxBlitOpOptimizeForGpuSlice = body(tag, payload)?;
-            let texture = objs.require_texture(m.texture_obj_id)?;
-            enc.encode(
-                on,
-                BlitCmd::OptimizeForGpuSlice {
-                    texture,
-                    slice: m.slice,
-                    level: m.level,
-                },
-            )?
-            .go_on();
-        }
+        // The host lays a texture out one way, so an optimize does nothing. A bundle an update
+        // left in place still sends them.
+        RGFX_OP_BLIT_OPTIMIZE_FOR_CPU
+        | RGFX_OP_BLIT_OPTIMIZE_FOR_CPU_SLICE
+        | RGFX_OP_BLIT_OPTIMIZE_FOR_GPU
+        | RGFX_OP_BLIT_OPTIMIZE_FOR_GPU_SLICE => {}
         RGFX_OP_BLIT_OPTIMIZE_INDIRECT_COMMAND_BUFFER => {
-            let m: RgfxBlitOpOptimizeIndirectCommandBuffer = body(tag, payload)?;
+            let m: RgfxBlitOpIcbRange = body(tag, payload)?;
             let icb = objs.require_indirect_command_buffer(m.icb_obj_id)?;
-            enc.encode(
-                on,
-                BlitCmd::OptimizeIndirectCommandBuffer {
-                    indirect_command_buffer: icb,
-                    range: NsRange::new(m.range_location, m.range_length),
-                },
-            )?
-            .go_on();
+            send!(BlitCmd::OptimizeIndirectCommandBuffer {
+                indirect_command_buffer: icb,
+                range: NsRange::new(m.range_location, m.range_length),
+            });
         }
         RGFX_OP_BLIT_RESET_COMMANDS_IN_BUFFER => {
-            let m: RgfxBlitOpResetCommandsInBuffer = body(tag, payload)?;
+            let m: RgfxBlitOpIcbRange = body(tag, payload)?;
             let icb = objs.require_indirect_command_buffer(m.icb_obj_id)?;
-            let reset = enc.encode(
-                on,
-                BlitCmd::ResetCommandsInBuffer {
-                    buffer: icb,
-                    range: NsRange::new(m.range_location, m.range_length),
-                },
-            )?;
+            let reset = enc.encode(BlitCmd::ResetCommandsInBuffer {
+                buffer: icb,
+                range: NsRange::new(m.range_location, m.range_length),
+            });
+            objs.sent(reset);
             // A reset the platform refuses resets no command, so its dropped ones stay dropped.
             if reset.recorded() {
                 objs.icb_commands_reset(m.icb_obj_id, m.range_location, m.range_length);
@@ -490,47 +246,39 @@ pub(crate) fn decode_op<P: Platform>(
             if matches!(
                 m.resource_kind,
                 RGFX_BLIT_RESOURCE_BUFFER | RGFX_BLIT_RESOURCE_TEXTURE
-            ) && objs.synchronize_managed(m.resource_obj_id, None, enc, on)?
+            ) && objs.synchronize_managed(m.resource_obj_id, None, enc)?
             {
                 return Ok(true);
             }
             // The resource is any `id<MTLResource>`: `resource_kind` picks the
-            // resolver. A nil kind (or a 0 id) is a nil resource; an unknown kind
+            // resolver. A nil kind is a nil resource, and so is an id of 0, which the
+            // bundle sends with a kind for a resource none of its own; an unknown kind
             // faults. The resolved handle is held for the encode.
-            match m.resource_kind {
+            let kind = match m.resource_obj_id {
+                0 => RGFX_BLIT_RESOURCE_NIL,
+                _ => m.resource_kind,
+            };
+            match kind {
                 RGFX_BLIT_RESOURCE_NIL => {
-                    enc.encode(on, BlitCmd::SynchronizeResource { resource: None })?
-                        .go_on();
+                    send!(BlitCmd::SynchronizeResource { resource: None });
                 }
                 RGFX_BLIT_RESOURCE_BUFFER => {
                     let buffer = objs.require_buffer(m.resource_obj_id)?;
-                    enc.encode(
-                        on,
-                        BlitCmd::SynchronizeResource {
-                            resource: Some(ResourceRef::Buffer(buffer)),
-                        },
-                    )?
-                    .go_on();
+                    send!(BlitCmd::SynchronizeResource {
+                        resource: Some(ResourceRef::Buffer(buffer)),
+                    });
                 }
                 RGFX_BLIT_RESOURCE_TEXTURE => {
                     let texture = objs.require_texture(m.resource_obj_id)?;
-                    enc.encode(
-                        on,
-                        BlitCmd::SynchronizeResource {
-                            resource: Some(ResourceRef::Texture(texture)),
-                        },
-                    )?
-                    .go_on();
+                    send!(BlitCmd::SynchronizeResource {
+                        resource: Some(ResourceRef::Texture(texture)),
+                    });
                 }
                 RGFX_BLIT_RESOURCE_ICB => {
                     let icb = objs.require_indirect_command_buffer(m.resource_obj_id)?;
-                    enc.encode(
-                        on,
-                        BlitCmd::SynchronizeResource {
-                            resource: Some(ResourceRef::Icb(icb)),
-                        },
-                    )?
-                    .go_on();
+                    send!(BlitCmd::SynchronizeResource {
+                        resource: Some(ResourceRef::Icb(icb)),
+                    });
                 }
                 other => {
                     return Err(op_fault(format_args!(
@@ -542,44 +290,48 @@ pub(crate) fn decode_op<P: Platform>(
         RGFX_OP_BLIT_SYNCHRONIZE_TEXTURE => {
             let m: RgfxBlitOpSynchronizeTexture = body(tag, payload)?;
             let which = Some((m.slice, m.level));
-            if objs.synchronize_managed(m.texture_obj_id, which, enc, on)? {
+            if objs.synchronize_managed(m.texture_obj_id, which, enc)? {
                 return Ok(true);
             }
             let texture = objs.require_texture(m.texture_obj_id)?;
-            enc.encode(
-                on,
-                BlitCmd::SynchronizeTexture {
-                    texture,
-                    slice: m.slice,
-                    level: m.level,
-                },
-            )?
-            .go_on();
+            send!(BlitCmd::SynchronizeTexture {
+                texture,
+                slice: m.slice,
+                level: m.level,
+            });
         }
         RGFX_OP_BLIT_UPDATE_FENCE => {
-            let m: RgfxBlitOpUpdateFence = body(tag, payload)?;
+            let m: RgfxOpFence = body(tag, payload)?;
             let fence = objs.require_fence(m.fence_obj_id)?;
-            enc.encode(on, BlitCmd::UpdateFence { fence })?.go_on();
+            send!(BlitCmd::UpdateFence { fence });
         }
         RGFX_OP_BLIT_WAIT_FOR_FENCE => {
-            let m: RgfxBlitOpWaitForFence = body(tag, payload)?;
+            let m: RgfxOpFence = body(tag, payload)?;
             let fence = objs.require_fence(m.fence_obj_id)?;
-            enc.encode(on, BlitCmd::WaitForFence { fence })?.go_on();
+            send!(BlitCmd::WaitForFence { fence });
         }
         _ => return Ok(false),
     }
     Ok(true)
 }
 
-/// An `MTLClearColor` from its four `f64` bits.
-fn clear_color(bits: [u64; 4]) -> ClearColor {
-    ClearColor {
-        red: f64::from_bits(bits[0]),
-        green: f64::from_bits(bits[1]),
-        blue: f64::from_bits(bits[2]),
-        alpha: f64::from_bits(bits[3]),
-    }
+/// What follows the op body `T` in `payload`: the options of a copy between a buffer and a
+/// texture, whose op with them has the body of the one without and then them.
+fn after<T>(payload: &[u8]) -> &[u8] {
+    payload.get(size_of::<T>()..).unwrap_or_default()
 }
+
+const _: () = {
+    use std::mem::offset_of;
+    assert!(
+        offset_of!(RgfxBlitOpCopyBufferToTextureOptions, options)
+            == size_of::<RgfxBlitOpCopyBufferToTexture>()
+    );
+    assert!(
+        offset_of!(RgfxBlitOpCopyTextureToBufferOptions, options)
+            == size_of::<RgfxBlitOpCopyTextureToBuffer>()
+    );
+};
 
 #[cfg(test)]
 mod tests {
@@ -598,7 +350,7 @@ mod tests {
     use reims_vgpu_vulkan::core::testkit::impls::icb::made_desc;
     use zerocopy::IntoBytes;
 
-    use super::super::ObjHandle;
+    use super::super::{ObjHandle, body_of};
     use super::*;
 
     /// A fresh decoder with two buffers (ids 2, 3), two textures (ids 4, 5), a fence
@@ -618,11 +370,7 @@ mod tests {
 
         for id in [2, 3] {
             let b = RgfxBufferCreate {
-                header: RgfxMsgHeader {
-                    r#type: RGFX_CMD_BUFFER_CREATE,
-                    size: size_of::<RgfxBufferCreate>() as u32,
-                    seqno: 0,
-                },
+                header: RgfxMsgHeader::of(RGFX_CMD_BUFFER_CREATE, size_of::<RgfxBufferCreate>(), 0),
                 obj_id: id,
                 length: 65536,
                 ..RgfxBufferCreate::default()
@@ -633,11 +381,11 @@ mod tests {
         dec.hold_resource_ids(0, 0);
         for id in [4, 5] {
             let t = RgfxTextureCreate {
-                header: RgfxMsgHeader {
-                    r#type: RGFX_CMD_TEXTURE_CREATE,
-                    size: size_of::<RgfxTextureCreate>() as u32,
-                    seqno: 0,
-                },
+                header: RgfxMsgHeader::of(
+                    RGFX_CMD_TEXTURE_CREATE,
+                    size_of::<RgfxTextureCreate>(),
+                    0,
+                ),
                 obj_id: id,
                 desc: RgfxTextureDescriptor {
                     pixel_format: 80,
@@ -657,11 +405,7 @@ mod tests {
             assert_eq!(dec.decode(&device, t.as_bytes()).unwrap(), Ok(()));
         }
         let fence = RgfxObjectCreate {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_FENCE_CREATE,
-                size: size_of::<RgfxObjectCreate>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(RGFX_CMD_FENCE_CREATE, size_of::<RgfxObjectCreate>(), 0),
             obj_id: 6,
         };
         assert_eq!(dec.decode(&device, fence.as_bytes()).unwrap(), Ok(()));
@@ -672,24 +416,14 @@ mod tests {
         for id in [7, 8] {
             let icb = device
                 .new_indirect_command_buffer(&made_desc(1, 1), 16, 0)
-                .unwrap()
                 .unwrap();
-            assert_eq!(
-                dec.insert(id, ObjHandle::Icb(icb)).unwrap(),
-                Ok::<(), super::super::DecodeError>(())
-            );
+            dec.insert(id, ObjHandle::Icb(icb)).unwrap();
         }
 
         let queue = device.new_command_queue().unwrap();
-        let cb = queue.command_buffer(OnFault::Return).unwrap().unwrap();
-        let enc = cb.blit_encoder(OnFault::Return).unwrap().unwrap();
+        let cb = queue.command_buffer().unwrap();
+        let enc = cb.blit_encoder().unwrap();
         (p, dec, enc)
-    }
-
-    /// One op body, as the op walk hands it to the decoder (the bytes after the
-    /// header).
-    fn body_of<T: IntoBytes + zerocopy::Immutable>(m: &T) -> Vec<u8> {
-        m.as_bytes().to_vec()
     }
 
     /// The fake id of the buffer, texture, fence or ICB the decoder holds under a
@@ -722,16 +456,7 @@ mod tests {
             destination_offset: 32,
             size: 4096,
         };
-        assert!(
-            decode_op(
-                RGFX_OP_BLIT_COPY_BUFFER_TO_BUFFER,
-                &body_of(&m),
-                &dec,
-                &enc,
-                OnFault::Return,
-            )
-            .unwrap()
-        );
+        assert!(decode_op(RGFX_OP_BLIT_COPY_BUFFER_TO_BUFFER, &body_of(&m), &dec, &enc,).unwrap());
         let c = p.call_log().since(mark);
         assert_eq!(c.len(), 1);
         assert_eq!(
@@ -772,7 +497,6 @@ mod tests {
                 &body_of(&m),
                 &dec,
                 &enc,
-                OnFault::Return,
             )
             .unwrap()
         );
@@ -801,7 +525,6 @@ mod tests {
                 &body_of(&m),
                 &dec,
                 &enc,
-                OnFault::Return,
             )
             .unwrap()
         );
@@ -833,7 +556,6 @@ mod tests {
                 &body_of(&m),
                 &dec,
                 &enc,
-                OnFault::Return,
             )
             .unwrap()
         );
@@ -857,7 +579,6 @@ mod tests {
                 &body_of(&m),
                 &dec,
                 &enc,
-                OnFault::Return,
             )
             .unwrap()
         );
@@ -877,41 +598,10 @@ mod tests {
             destination_origin_x: 4,
             ..RgfxBlitOpCopyTextureRegion::default()
         };
-        assert!(
-            decode_op(
-                RGFX_OP_BLIT_COPY_TEXTURE_REGION,
-                &body_of(&m),
-                &dec,
-                &enc,
-                OnFault::Return,
-            )
-            .unwrap()
-        );
+        assert!(decode_op(RGFX_OP_BLIT_COPY_TEXTURE_REGION, &body_of(&m), &dec, &enc,).unwrap());
         let c = p.call_log().since(mark);
         assert_eq!(c[0].args[0], texture_id(&dec, 4));
         assert_eq!(c[0].args[5], texture_id(&dec, 5));
-
-        // copyFromTexture:...:toTexture:...:options:
-        let mark = p.call_log().mark();
-        let m = RgfxBlitOpCopyTextureRegionOptions {
-            source_texture_obj_id: 4,
-            destination_texture_obj_id: 5,
-            options: 4,
-            source_size_width: 16,
-            ..RgfxBlitOpCopyTextureRegionOptions::default()
-        };
-        assert!(
-            decode_op(
-                RGFX_OP_BLIT_COPY_TEXTURE_REGION_OPTIONS,
-                &body_of(&m),
-                &dec,
-                &enc,
-                OnFault::Return,
-            )
-            .unwrap()
-        );
-        let c = p.call_log().since(mark);
-        assert_eq!(c[0].args[9], Arg::U64(4));
 
         // copyFromTexture:...:toTexture:...:sliceCount:levelCount:
         let mark = p.call_log().mark();
@@ -925,16 +615,7 @@ mod tests {
             slice_count: 2,
             level_count: 3,
         };
-        assert!(
-            decode_op(
-                RGFX_OP_BLIT_COPY_TEXTURE_SLICES,
-                &body_of(&m),
-                &dec,
-                &enc,
-                OnFault::Return,
-            )
-            .unwrap()
-        );
+        assert!(decode_op(RGFX_OP_BLIT_COPY_TEXTURE_SLICES, &body_of(&m), &dec, &enc,).unwrap());
         let c = p.call_log().since(mark);
         assert_eq!(c[0].args[6], Arg::U64(2));
         assert_eq!(c[0].args[7], Arg::U64(3));
@@ -954,7 +635,6 @@ mod tests {
                 &body_of(&m),
                 &dec,
                 &enc,
-                OnFault::Return,
             )
             .unwrap()
         );
@@ -973,16 +653,7 @@ mod tests {
             value: 0xab,
             reserved_19: [0; 7],
         };
-        assert!(
-            decode_op(
-                RGFX_OP_BLIT_FILL_BUFFER,
-                &body_of(&m),
-                &dec,
-                &enc,
-                OnFault::Return,
-            )
-            .unwrap()
-        );
+        assert!(decode_op(RGFX_OP_BLIT_FILL_BUFFER, &body_of(&m), &dec, &enc,).unwrap());
         let c = p.call_log().since(mark);
         assert_eq!(c[0].sel, "fillBuffer:range:value:");
         assert_eq!(
@@ -994,101 +665,40 @@ mod tests {
             ]
         );
 
-        // fillBuffer:range:pattern4:
-        let mark = p.call_log().mark();
-        let m = RgfxBlitOpFillBufferPattern4 {
-            buffer_obj_id: 2,
-            range_location: 8,
-            range_length: 16,
-            pattern: 0xdead_beef,
-            reserved_1c: 0,
-        };
-        assert!(
-            decode_op(
-                RGFX_OP_BLIT_FILL_BUFFER_PATTERN4,
-                &body_of(&m),
-                &dec,
-                &enc,
-                OnFault::Return,
-            )
-            .unwrap()
-        );
-        let c = p.call_log().since(mark);
-        assert_eq!(c[0].args[2], Arg::U32(0xdead_beef));
-
         // generateMipmapsForTexture:
         let mark = p.call_log().mark();
         let m = RgfxBlitOpGenerateMipmaps { texture_obj_id: 4 };
-        assert!(
-            decode_op(
-                RGFX_OP_BLIT_GENERATE_MIPMAPS,
-                &body_of(&m),
-                &dec,
-                &enc,
-                OnFault::Return,
-            )
-            .unwrap()
-        );
+        assert!(decode_op(RGFX_OP_BLIT_GENERATE_MIPMAPS, &body_of(&m), &dec, &enc,).unwrap());
         let c = p.call_log().since(mark);
         assert_eq!(c[0].sel, "generateMipmapsForTexture:");
         assert_eq!(c[0].args[0], texture_id(&dec, 4));
 
-        // The texture-only slice/level ops, each on texture 4.
-        for (tag, sel) in [
-            (
-                RGFX_OP_BLIT_INVALIDATE_COMPRESSED_TEXTURE_SLICE,
-                "invalidateCompressedTexture:slice:level:",
-            ),
-            (
-                RGFX_OP_BLIT_OPTIMIZE_FOR_CPU_SLICE,
-                "optimizeContentsForCPUAccess:slice:level:",
-            ),
-            (
-                RGFX_OP_BLIT_OPTIMIZE_FOR_GPU_SLICE,
-                "optimizeContentsForGPUAccess:slice:level:",
-            ),
-            (
-                RGFX_OP_BLIT_SYNCHRONIZE_TEXTURE,
-                "synchronizeTexture:slice:level:",
-            ),
-        ] {
-            let mark = p.call_log().mark();
-            let m = RgfxBlitOpSynchronizeTexture {
-                texture_obj_id: 4,
-                slice: 1,
-                level: 2,
-            };
-            assert!(decode_op(tag, &body_of(&m), &dec, &enc, OnFault::Return).unwrap());
-            let c = p.call_log().since(mark);
-            assert_eq!(c[0].sel, sel);
-            assert_eq!(
-                c[0].args,
-                vec![texture_id(&dec, 4), Arg::U64(1), Arg::U64(2)]
-            );
-        }
+        // synchronizeTexture:slice:level:
+        let mark = p.call_log().mark();
+        let m = RgfxBlitOpSynchronizeTexture {
+            texture_obj_id: 4,
+            slice: 1,
+            level: 2,
+        };
+        assert!(decode_op(RGFX_OP_BLIT_SYNCHRONIZE_TEXTURE, &body_of(&m), &dec, &enc,).unwrap());
+        let c = p.call_log().since(mark);
+        assert_eq!(c[0].sel, "synchronizeTexture:slice:level:");
+        assert_eq!(
+            c[0].args,
+            vec![texture_id(&dec, 4), Arg::U64(1), Arg::U64(2)]
+        );
 
-        // The texture-only whole-resource ops, each on texture 4.
-        for (tag, sel) in [
-            (
-                RGFX_OP_BLIT_INVALIDATE_COMPRESSED_TEXTURE,
-                "invalidateCompressedTexture:",
-            ),
-            (
-                RGFX_OP_BLIT_OPTIMIZE_FOR_CPU,
-                "optimizeContentsForCPUAccess:",
-            ),
-            (
-                RGFX_OP_BLIT_OPTIMIZE_FOR_GPU,
-                "optimizeContentsForGPUAccess:",
-            ),
+        // The optimizes for one side's access are taken, whatever they name, and call nothing.
+        let mark = p.call_log().mark();
+        for tag in [
+            RGFX_OP_BLIT_OPTIMIZE_FOR_CPU,
+            RGFX_OP_BLIT_OPTIMIZE_FOR_CPU_SLICE,
+            RGFX_OP_BLIT_OPTIMIZE_FOR_GPU,
+            RGFX_OP_BLIT_OPTIMIZE_FOR_GPU_SLICE,
         ] {
-            let mark = p.call_log().mark();
-            let m = RgfxBlitOpOptimizeForCpu { texture_obj_id: 4 };
-            assert!(decode_op(tag, &body_of(&m), &dec, &enc, OnFault::Return).unwrap());
-            let c = p.call_log().since(mark);
-            assert_eq!(c[0].sel, sel);
-            assert_eq!(c[0].args, vec![texture_id(&dec, 4)]);
+            assert!(decode_op(tag, &body_of(&m), &dec, &enc).unwrap());
         }
+        assert!(p.call_log().since(mark).is_empty());
 
         // optimizeIndirectCommandBuffer:withRange: and resetCommandsInBuffer:withRange:
         for (tag, sel) in [
@@ -1102,12 +712,12 @@ mod tests {
             ),
         ] {
             let mark = p.call_log().mark();
-            let m = RgfxBlitOpResetCommandsInBuffer {
+            let m = RgfxBlitOpIcbRange {
                 icb_obj_id: 7,
                 range_location: 0,
                 range_length: 8,
             };
-            assert!(decode_op(tag, &body_of(&m), &dec, &enc, OnFault::Return).unwrap());
+            assert!(decode_op(tag, &body_of(&m), &dec, &enc).unwrap());
             let c = p.call_log().since(mark);
             assert_eq!(c[0].sel, sel);
             assert_eq!(
@@ -1122,110 +732,12 @@ mod tests {
             (RGFX_OP_BLIT_WAIT_FOR_FENCE, "waitForFence:"),
         ] {
             let mark = p.call_log().mark();
-            let m = RgfxBlitOpUpdateFence { fence_obj_id: 6 };
-            assert!(decode_op(tag, &body_of(&m), &dec, &enc, OnFault::Return).unwrap());
+            let m = RgfxOpFence { fence_obj_id: 6 };
+            assert!(decode_op(tag, &body_of(&m), &dec, &enc).unwrap());
             let c = p.call_log().since(mark);
             assert_eq!(c[0].sel, sel);
             assert_eq!(c[0].args, vec![fence_id(&dec, 6)]);
         }
-    }
-
-    /// `fillTexture:...:color:pixelFormat:` carries the clear colour (as `f64`) and
-    /// the pixel format.
-    #[test]
-    fn fill_texture_color_carries_the_colour() {
-        let (p, dec, enc) = setup();
-        let mark = p.call_log().mark();
-        let m = RgfxBlitOpFillTextureColor {
-            texture_obj_id: 4,
-            level: 0,
-            slice: 0,
-            region_origin_x: 0,
-            region_origin_y: 0,
-            region_origin_z: 0,
-            region_size_width: 32,
-            region_size_height: 32,
-            region_size_depth: 1,
-            color_bits: [
-                0.0f64.to_bits(),
-                0.25f64.to_bits(),
-                0.5f64.to_bits(),
-                1.0f64.to_bits(),
-            ],
-            pixel_format: 80,
-        };
-        assert!(
-            decode_op(
-                RGFX_OP_BLIT_FILL_TEXTURE_COLOR,
-                &body_of(&m),
-                &dec,
-                &enc,
-                OnFault::Return,
-            )
-            .unwrap()
-        );
-        let c = p.call_log().since(mark);
-        assert_eq!(
-            c[0].sel,
-            "fillTexture:level:slice:region:color:pixelFormat:"
-        );
-        assert_eq!(c[0].args[0], texture_id(&dec, 4));
-        assert_eq!(
-            c[0].args[3],
-            Arg::val(&MtlRegion::new(
-                MtlOrigin::new(0, 0, 0),
-                MtlSize::new(32, 32, 1)
-            ))
-        );
-        assert_eq!(
-            c[0].args[4],
-            Arg::val(&ClearColor {
-                red: 0.0,
-                green: 0.25,
-                blue: 0.5,
-                alpha: 1.0,
-            })
-        );
-        assert_eq!(c[0].args[5], Arg::U64(80));
-    }
-
-    /// `fillTexture:...:bytes:length:` passes the fill bytes that trail the head, with
-    /// their length.
-    #[test]
-    fn fill_texture_passes_the_trailing_bytes() {
-        let (p, dec, enc) = setup();
-        let mark = p.call_log().mark();
-        let fill = [0x11u8, 0x22, 0x33, 0x44];
-        let head = RgfxBlitOpFillTexture {
-            texture_obj_id: 4,
-            level: 0,
-            slice: 0,
-            region_origin_x: 0,
-            region_origin_y: 0,
-            region_origin_z: 0,
-            region_size_width: 1,
-            region_size_height: 1,
-            region_size_depth: 1,
-            length: fill.len() as u64,
-        };
-        let mut payload = head.as_bytes().to_vec();
-        payload.extend_from_slice(&fill);
-        assert!(
-            decode_op(
-                RGFX_OP_BLIT_FILL_TEXTURE,
-                &payload,
-                &dec,
-                &enc,
-                OnFault::Return,
-            )
-            .unwrap()
-        );
-        let c = p.call_log().since(mark);
-        assert_eq!(c[0].sel, "fillTexture:level:slice:region:bytes:length:");
-        assert_eq!(c[0].args[0], texture_id(&dec, 4));
-        // The last argument is the length; the one before it the host pointer.
-        assert_eq!(c[0].args[5], Arg::U64(fill.len() as u64));
-        assert!(matches!(c[0].args[4], Arg::Ptr(p) if p != 0));
     }
 
     /// `synchronizeResource:` resolves its resource by kind, and nil for the nil kind.
@@ -1245,39 +757,33 @@ mod tests {
                 reserved_0c: 0,
             };
             assert!(
-                decode_op(
-                    RGFX_OP_BLIT_SYNCHRONIZE_RESOURCE,
-                    &body_of(&m),
-                    &dec,
-                    &enc,
-                    OnFault::Return,
-                )
-                .unwrap()
+                decode_op(RGFX_OP_BLIT_SYNCHRONIZE_RESOURCE, &body_of(&m), &dec, &enc,).unwrap()
             );
             let c = p.call_log().since(mark);
             assert_eq!(c[0].sel, "synchronizeResource:");
             assert!(matches!(c[0].args[0], Arg::Obj(Some(_))));
         }
 
-        // The nil kind sends a nil resource.
-        let mark = p.call_log().mark();
-        let m = RgfxBlitOpSynchronizeResource {
-            resource_obj_id: 0,
-            resource_kind: RGFX_BLIT_RESOURCE_NIL,
-            reserved_0c: 0,
-        };
-        assert!(
-            decode_op(
-                RGFX_OP_BLIT_SYNCHRONIZE_RESOURCE,
-                &body_of(&m),
-                &dec,
-                &enc,
-                OnFault::Return,
-            )
-            .unwrap()
-        );
-        let c = p.call_log().since(mark);
-        assert_eq!(c[0].args[0], Arg::Obj(None));
+        // The nil kind sends a nil resource, and so does an id of 0 of any kind, as the bundle
+        // names a resource none of its own.
+        for resource_kind in [
+            RGFX_BLIT_RESOURCE_NIL,
+            RGFX_BLIT_RESOURCE_BUFFER,
+            RGFX_BLIT_RESOURCE_TEXTURE,
+            RGFX_BLIT_RESOURCE_ICB,
+        ] {
+            let mark = p.call_log().mark();
+            let m = RgfxBlitOpSynchronizeResource {
+                resource_obj_id: 0,
+                resource_kind,
+                reserved_0c: 0,
+            };
+            assert!(
+                decode_op(RGFX_OP_BLIT_SYNCHRONIZE_RESOURCE, &body_of(&m), &dec, &enc,).unwrap()
+            );
+            let c = p.call_log().since(mark);
+            assert_eq!(c[0].args[0], Arg::Obj(None), "kind {resource_kind}");
+        }
 
         // An unknown kind faults.
         let m = RgfxBlitOpSynchronizeResource {
@@ -1285,39 +791,21 @@ mod tests {
             resource_kind: 99,
             reserved_0c: 0,
         };
-        assert!(
-            decode_op(
-                RGFX_OP_BLIT_SYNCHRONIZE_RESOURCE,
-                &body_of(&m),
-                &dec,
-                &enc,
-                OnFault::Return,
-            )
-            .is_err()
-        );
+        assert!(decode_op(RGFX_OP_BLIT_SYNCHRONIZE_RESOURCE, &body_of(&m), &dec, &enc,).is_err());
     }
 
     /// An unknown blit tag is not handled (the walk then faults).
     #[test]
     fn an_unknown_tag_is_unhandled() {
         let (_p, dec, enc) = setup();
-        assert!(!decode_op(0x3fff, &[0u8; 8], &dec, &enc, OnFault::Return).unwrap());
+        assert!(!decode_op(0x3fff, &[0u8; 8], &dec, &enc).unwrap());
     }
 
     /// A body too short for its op faults the exec.
     #[test]
     fn a_short_body_faults() {
         let (_p, dec, enc) = setup();
-        assert!(
-            decode_op(
-                RGFX_OP_BLIT_COPY_BUFFER_TO_BUFFER,
-                &[0u8; 8],
-                &dec,
-                &enc,
-                OnFault::Return,
-            )
-            .is_err()
-        );
+        assert!(decode_op(RGFX_OP_BLIT_COPY_BUFFER_TO_BUFFER, &[0u8; 8], &dec, &enc,).is_err());
     }
 
     /// A required reference the host does not hold raises; a nil-allowed reference of
@@ -1334,30 +822,12 @@ mod tests {
             value: 0,
             reserved_19: [0; 7],
         };
-        assert!(
-            decode_op(
-                RGFX_OP_BLIT_FILL_BUFFER,
-                &body_of(&m),
-                &dec,
-                &enc,
-                OnFault::Return,
-            )
-            .is_err()
-        );
+        assert!(decode_op(RGFX_OP_BLIT_FILL_BUFFER, &body_of(&m), &dec, &enc,).is_err());
 
         // A nil-allowed texture of 0 sends a nil mipmap target, no fault.
         let mark = p.call_log().mark();
         let m = RgfxBlitOpGenerateMipmaps { texture_obj_id: 0 };
-        assert!(
-            decode_op(
-                RGFX_OP_BLIT_GENERATE_MIPMAPS,
-                &body_of(&m),
-                &dec,
-                &enc,
-                OnFault::Return,
-            )
-            .unwrap()
-        );
+        assert!(decode_op(RGFX_OP_BLIT_GENERATE_MIPMAPS, &body_of(&m), &dec, &enc,).unwrap());
         let c = p.call_log().since(mark);
         assert_eq!(c[0].args[0], Arg::Obj(None));
 
@@ -1365,16 +835,7 @@ mod tests {
         let m = RgfxBlitOpGenerateMipmaps {
             texture_obj_id: 999,
         };
-        assert!(
-            decode_op(
-                RGFX_OP_BLIT_GENERATE_MIPMAPS,
-                &body_of(&m),
-                &dec,
-                &enc,
-                OnFault::Return,
-            )
-            .is_err()
-        );
+        assert!(decode_op(RGFX_OP_BLIT_GENERATE_MIPMAPS, &body_of(&m), &dec, &enc,).is_err());
     }
 
     /// A header-tagged op steps the walk by `len`, so the body offset this module

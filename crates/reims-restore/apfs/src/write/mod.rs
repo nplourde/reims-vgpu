@@ -5,7 +5,6 @@
 //! file-system records a volume holds. Higher layers — the volume's trees, the container's
 //! space manager and object map, and the whole disk — are added as the writer grows.
 
-pub mod copy;
 pub mod fsbuild;
 pub mod geometry;
 pub mod node;
@@ -16,16 +15,6 @@ pub mod tree;
 pub mod volume;
 
 use crate::ondisk::apfs;
-
-/// A bare container of `block_count` 4 KiB blocks, identified by `uuid`, holding no volume — the
-/// state a freshly formatted container is in before a volume is added. Returns the blocks it
-/// writes, as (block address, bytes); every other block of the container is zero.
-#[must_use]
-pub fn bare_container(block_count: u64, uuid: [u8; 16]) -> Vec<(u64, Vec<u8>)> {
-    // Past the internal pool the container object map takes two blocks, its object and its tree.
-    let g = geometry::Geometry::of(block_count);
-    space::scaffold(&g, uuid, &[], &[], space::FIRST_VOLUME_OID, 2)
-}
 
 /// A volume to place in a container: its name, identifier, role and group, its features, and
 /// its file-system records (but file extents) and data streams, as [`fsbuild::build`] makes them
@@ -88,12 +77,41 @@ impl<'a> VolumeDef<'a> {
     }
 }
 
-/// A formed container: the blocks of its structures (block, bytes), every other block zero, and
-/// for each volume the first block of each of its streams, where the caller writes the stream's
-/// bytes (0 for an empty one).
+/// A formed container: the blocks of its structures (block, bytes), every other block zero or a
+/// kept volume's, and for each volume the runs of blocks of each of its streams, where the caller
+/// writes the stream's bytes in order (none for an empty one).
 pub struct Formed {
     pub blocks: Vec<(u64, Vec<u8>)>,
-    pub stream_blocks: Vec<Vec<u64>>,
+    pub stream_blocks: Vec<Vec<Vec<tree::Run>>>,
+}
+
+/// Volumes of another container of the same size that a new one is formed around: not one of
+/// their blocks is written, moved or read. [`crate::keep`] makes it from that container.
+#[derive(Clone, Debug)]
+pub struct Kept {
+    /// The container's identifier, with which its keybag is wrapped.
+    pub uuid: [u8; 16],
+    /// The transaction the new container is written in, past every one of the old container's.
+    pub xid: u64,
+    /// The first virtual identifier the old container had not handed out.
+    pub next_oid: u64,
+    /// The volume slots the old container had room for, which its layout follows from.
+    pub max_volumes: u64,
+    /// The container's flags, and where its keybag is.
+    pub flags: u64,
+    pub keylocker: [u8; 16],
+    pub volumes: Vec<KeptVolume>,
+    /// Every block that must stay as it is.
+    pub blocks: Vec<tree::Run>,
+}
+
+/// A kept volume: its slot, and its superblock's virtual identifier, transaction and block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeptVolume {
+    pub slot: usize,
+    pub oid: u64,
+    pub xid: u64,
+    pub paddr: u64,
 }
 
 /// The OS version a volume's meta-crypto state records, from a macOS build such as `23G93`: its
@@ -119,7 +137,8 @@ pub fn key_os_version(build: &str) -> Option<u32> {
 /// A container of `block_count` 4 KiB blocks holding `volumes`, each placed past the container's
 /// object map in the order given, and recording `t` (nanoseconds since 1970) as when each volume
 /// was formatted and last changed, and `key_os_version` ([`key_os_version`]) as the OS version of
-/// each volume's meta-crypto state.
+/// each volume's meta-crypto state. With `kept`, the volumes take the slots and the blocks the
+/// kept ones leave, in order, and the container has `kept`'s identifier in `uuid`'s place.
 ///
 /// # Errors
 ///
@@ -130,20 +149,48 @@ pub fn container(
     t: u64,
     key_os_version: u32,
     volumes: Vec<VolumeDef>,
+    kept: Option<&Kept>,
 ) -> Result<Formed, tree::TreeError> {
     // A container is given at least as many volume slots as it holds, which sizes its checkpoint
     // areas; one geometry is shared by the scaffold and the volume placement.
-    let max_volumes = geometry::volume_capacity(block_count).max(volumes.len() as u64);
+    let max_volumes = kept.map_or_else(
+        || geometry::volume_capacity(block_count).max(volumes.len() as u64),
+        |k| k.max_volumes,
+    );
     let g = geometry::Geometry::with_max_volumes(block_count, max_volumes);
-    // The container object map takes the first two blocks past the pool; the volumes follow.
-    let mut alloc = tree::Alloc::new(g.first_free + 2, block_count);
-    let mut next_oid = space::FIRST_VOLUME_OID;
+    let (xid, held) = kept.map_or((space::XID, &[][..]), |k| (k.xid, &k.blocks[..]));
+    assert!(
+        held.iter()
+            .all(|r| r.start >= g.first_free && r.end <= block_count),
+        "a kept block in the container's own structures"
+    );
+    let mut alloc = tree::Alloc::new(g.first_free, block_count, xid, held);
+    // The container object map takes the first two blocks; the volumes follow.
+    let mut omap = [0; 2];
+    for b in &mut omap {
+        *b = alloc.block().ok_or(tree::TreeError::NoSpace)?;
+    }
+    let mut next_oid = kept.map_or(space::FIRST_VOLUME_OID, |k| k.next_oid);
     let mut blocks: Vec<(u64, Vec<u8>)> = Vec::new();
     let mut omap_entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     let mut fs_oids: Vec<u64> = Vec::new();
+    for k in kept.iter().flat_map(|k| &k.volumes) {
+        omap_entries.push(space::omap_record(k.oid, k.xid, k.paddr));
+        if fs_oids.len() <= k.slot {
+            fs_oids.resize(k.slot + 1, 0);
+        }
+        fs_oids[k.slot] = k.oid;
+    }
     let mut stream_blocks = Vec::new();
 
-    for (i, def) in volumes.into_iter().enumerate() {
+    for def in volumes {
+        let i = fs_oids.iter().position(|o| *o == 0).unwrap_or_else(|| {
+            fs_oids.push(0);
+            fs_oids.len() - 1
+        });
+        if i as u64 >= max_volumes {
+            return Err(tree::TreeError::NoSlot);
+        }
         let features = if def.system { 0x12 } else { 0x2 };
         if let Some(seal) = def.seal {
             let built = sealed::sealed_volume(
@@ -164,7 +211,7 @@ pub fn container(
             )?;
             blocks.extend(built.blocks);
             omap_entries.push(built.container_omap_record);
-            fs_oids.push(built.sb_oid);
+            fs_oids[i] = built.sb_oid;
             stream_blocks.push(built.stream_blocks);
             continue;
         }
@@ -189,14 +236,25 @@ pub fn container(
         )?;
         blocks.extend(built.blocks);
         omap_entries.push(built.container_omap_record);
-        fs_oids.push(built.sb_oid);
+        fs_oids[i] = built.sb_oid;
         stream_blocks.push(built.stream_blocks);
     }
 
     // The container object map's records order by their two-word key (identifier, transaction).
     omap_entries.sort_by(|a, b| crate::fs::compare_u64_pairs(&a.0, &b.0));
-    let used_after_pool = alloc.next() - g.first_free;
-    let mut out = space::scaffold(&g, uuid, &omap_entries, &fs_oids, next_oid, used_after_pool);
+    let mut out = space::scaffold(
+        &g,
+        &space::Scaffold {
+            uuid: kept.map_or(uuid, |k| k.uuid),
+            xid,
+            omap,
+            omap_entries: &omap_entries,
+            fs_oids: &fs_oids,
+            next_oid,
+            used: &alloc.used(),
+            kept,
+        },
+    );
     out.extend(blocks);
     Ok(Formed {
         blocks: out,
@@ -207,28 +265,11 @@ pub fn container(
 /// A fixed instant in 2026 (nanoseconds since 1970) for the writer's tests and tools.
 pub const FORMAT_TIME: u64 = 1_793_000_000_000_000_000;
 
-/// Write `blocks` (block address, bytes) into `sink`, a destination already the container's full
-/// size and reading back as zero where nothing is written, so it stays sparse.
-///
-/// # Errors
-///
-/// Any write or seek error from `sink`.
-pub fn write_blocks<W: std::io::Write + std::io::Seek>(
-    sink: &mut W,
-    blocks: &[(u64, Vec<u8>)],
-) -> std::io::Result<()> {
-    for (addr, bytes) in blocks {
-        sink.seek(std::io::SeekFrom::Start(addr * geometry::BLOCK_SIZE))?;
-        sink.write_all(bytes)?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::node::{Layout, NodeSpec};
-    use super::records::{self, DT_DIR, InodeBuilder, name_xfield};
-    use std::collections::HashMap;
+    use super::records::{self, DT_DIR, name_xfield};
+    use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
 
     /// The OS version the tests' volumes record: 23G93's.
@@ -263,8 +304,8 @@ mod tests {
         }
     }
 
-    impl crate::dev::Source for SparseBlocks {
-        fn read_at(&self, off: u64, buf: &mut [u8]) -> std::io::Result<()> {
+    impl crate::source::ReadAt for SparseBlocks {
+        fn read_at(&self, off: u64, buf: &mut [u8]) -> std::io::Result<usize> {
             let bs = super::geometry::BLOCK_SIZE as usize;
             let mut done = 0usize;
             while done < buf.len() {
@@ -277,11 +318,25 @@ mod tests {
                 }
                 done += n;
             }
-            Ok(())
+            Ok(done)
         }
         fn len(&self) -> u64 {
             self.len
         }
+    }
+
+    /// The blocks of a container that holds no volume.
+    fn bare_container(block_count: u64) -> Vec<(u64, Vec<u8>)> {
+        super::container(
+            block_count,
+            [0x33; 16],
+            super::FORMAT_TIME,
+            OS,
+            Vec::new(),
+            None,
+        )
+        .unwrap()
+        .blocks
     }
 
     // A bare container the writer builds opens as an APFS container with no volumes, its object
@@ -289,10 +344,162 @@ mod tests {
     #[test]
     fn a_bare_container_opens_and_reads() {
         let block_count = 128_000; // the iBoot system container's size
-        let blocks = super::bare_container(block_count, [0x33; 16]);
+        let blocks = bare_container(block_count);
         let src = Arc::new(SparseBlocks::of(block_count, blocks));
         let c = crate::open(src).expect("open the bare container");
         assert_eq!(c.volumes().expect("list volumes").len(), 0);
+    }
+
+    /// Checks that the container of `block_count` blocks `blocks` accounts for its space as macOS's
+    /// fsck_apfs counts it, from the blocks alone, which this crate's reader never looks at: the
+    /// space manager's chunks cover the container, each chunk's bitmap has the count its free count
+    /// leaves, and the bitmaps mark every block the container holds and, past the internal pool,
+    /// nothing else; the pool's bitmaps mark the chunk-info blocks and chunk bitmaps and nothing
+    /// else; and each of those has a ring slot of its own, every other slot being free once.
+    fn check_space(block_count: u64, blocks: &HashMap<u64, Vec<u8>>) {
+        use super::geometry::BLOCKS_PER_CHUNK;
+        use crate::ondisk::{cpm, nx};
+        fn u16_at(b: &[u8], at: usize) -> u64 {
+            u64::from(u16::from_le_bytes(b[at..at + 2].try_into().unwrap()))
+        }
+        fn u32_at(b: &[u8], at: usize) -> u64 {
+            u64::from(u32::from_le_bytes(b[at..at + 4].try_into().unwrap()))
+        }
+        fn u64_at(b: &[u8], at: usize) -> u64 {
+            u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
+        }
+        fn bit(b: &[u8], i: u64) -> bool {
+            b[(i / 8) as usize] >> (i % 8) & 1 == 1
+        }
+        let block = |at: u64| -> &[u8] {
+            blocks
+                .get(&at)
+                .unwrap_or_else(|| panic!("block {at} is named and not written"))
+        };
+        assert_eq!(u64_at(block(0), nx::BLOCK_COUNT), block_count);
+        // The checkpoint's map names the space manager first.
+        let sm = block(u64_at(block(1), cpm::MAP + 32));
+
+        // The internal pool's bitmaps, each in a ring slot of its own, and the free slots' list.
+        let (pool_blocks, bitmaps, ring) = (u64_at(sm, 152), u32_at(sm, 160), u32_at(sm, 164));
+        let (ring_base, pool_base) = (u64_at(sm, 168), u64_at(sm, 176));
+        let pool_end = pool_base + pool_blocks;
+        assert_eq!(bitmaps, pool_blocks.div_ceil(BLOCKS_PER_CHUNK));
+        assert_eq!(pool_base, ring_base + ring);
+        let (xids, slots, free) = (u32_at(sm, 324), u32_at(sm, 328), u32_at(sm, 332));
+        let mut taken = HashSet::new();
+        let mut pool_bitmaps = Vec::new();
+        for i in 0..bitmaps {
+            let xid = u64_at(sm, (xids + 8 * i) as usize);
+            assert_eq!(xid, u64_at(sm, 16), "pool bitmap {i}'s transaction");
+            let slot = u16_at(sm, (slots + 2 * i) as usize);
+            assert!(
+                slot < ring && taken.insert(slot),
+                "pool bitmap {i} is in ring slot {slot}, which is another's"
+            );
+            pool_bitmaps.push(block(ring_base + slot));
+        }
+        let (mut slot, tail) = (u16_at(sm, 320), u16_at(sm, 322));
+        loop {
+            assert!(
+                slot < ring && taken.insert(slot),
+                "free ring slot {slot} is in use, or free twice"
+            );
+            let next = u16_at(sm, (free + 2 * slot) as usize);
+            if slot == tail {
+                assert_eq!(next, 0xffff, "the free list goes on past its tail");
+                break;
+            }
+            slot = next;
+        }
+        assert_eq!(taken.len() as u64, ring, "every ring slot is used or free");
+
+        // The chunks, in their chunk-info blocks' order.
+        let mut pool_used = HashSet::new();
+        let mut used = HashSet::new();
+        let (mut chunk, mut free_blocks) = (0u64, 0u64);
+        for i in 0..u32_at(sm, 64) {
+            let at = u64_at(sm, (u32_at(sm, 80) + 8 * i) as usize);
+            assert!(pool_used.insert(at), "chunk-info block {i} is another's");
+            let cib = block(at);
+            assert!(crate::fletcher::verify(cib));
+            assert_eq!(u32_at(cib, 32), i);
+            for j in 0..u32_at(cib, 36) {
+                let e = 40 + 32 * j as usize;
+                let (first, count) = (u64_at(cib, e + 8), u32_at(cib, e + 16));
+                let (left, bitmap) = (u32_at(cib, e + 20), u64_at(cib, e + 24));
+                assert_eq!(first, chunk * BLOCKS_PER_CHUNK);
+                assert_eq!(count, BLOCKS_PER_CHUNK.min(block_count - first));
+                chunk += 1;
+                free_blocks += left;
+                if bitmap == 0 {
+                    assert_eq!(left, count, "a chunk with no bitmap is free");
+                    continue;
+                }
+                assert!(pool_used.insert(bitmap), "a chunk's bitmap is another's");
+                let marks = block(bitmap);
+                let before = used.len();
+                used.extend((0..count).filter(|&n| bit(marks, n)).map(|n| first + n));
+                assert_eq!(
+                    (used.len() - before) as u64,
+                    count - left,
+                    "the blocks chunk {} marks",
+                    chunk - 1
+                );
+                assert!((count..BLOCKS_PER_CHUNK).all(|n| !bit(marks, n)));
+            }
+        }
+        assert_eq!(chunk, u64_at(sm, 56));
+        assert_eq!(chunk, block_count.div_ceil(BLOCKS_PER_CHUNK));
+        assert_eq!(free_blocks, u64_at(sm, 72), "the container's free count");
+
+        // What the bitmaps mark is what is there.
+        assert!(
+            pool_used
+                .iter()
+                .all(|at| (pool_base..pool_end).contains(at))
+        );
+        for n in 0..bitmaps * BLOCKS_PER_CHUNK {
+            assert_eq!(
+                bit(
+                    pool_bitmaps[(n / BLOCKS_PER_CHUNK) as usize],
+                    n % BLOCKS_PER_CHUNK
+                ),
+                pool_used.contains(&(pool_base + n)),
+                "block {n} of the internal pool"
+            );
+        }
+        for at in (0..pool_end).chain(blocks.keys().copied()) {
+            assert!(used.contains(&at), "block {at} is in use and marked free");
+        }
+        for at in &used {
+            assert!(
+                *at < pool_end || blocks.contains_key(at),
+                "block {at} is marked used and holds nothing"
+            );
+        }
+    }
+
+    // A bare container accounts for its space at the sizes a restore makes: the iBoot system
+    // container's, the recoveryOS container's, and 128 GiB, of many chunk-info blocks.
+    #[test]
+    fn a_containers_space_is_accounted_for() {
+        for block_count in [128_000, 1_310_710, 1 << 25] {
+            let blocks = bare_container(block_count);
+            check_space(block_count, &blocks.into_iter().collect());
+        }
+    }
+
+    // And past 1354.5 GiB, where the internal pool needs a second bitmap block, and then a third:
+    // 2 TiB, and the most chunk-info blocks one block's space manager lists.
+    #[test]
+    fn a_container_of_several_pool_bitmaps_accounts_for_its_space() {
+        for (block_count, bitmaps) in [(1u64 << 29, 2), (22_680 << 15, 3)] {
+            let g = super::geometry::Geometry::of(block_count);
+            assert_eq!(g.pool_bitmaps, bitmaps);
+            let blocks = bare_container(block_count);
+            check_space(block_count, &blocks.into_iter().collect());
+        }
     }
 
     // A container with two empty volumes opens, lists them by name, and reads each one's
@@ -300,7 +507,7 @@ mod tests {
     #[test]
     fn a_container_with_volumes_opens_and_reads() {
         let block_count = 128_000;
-        let empty = || super::fsbuild::build(&[], true, super::FORMAT_TIME).unwrap();
+        let empty = || super::fsbuild::build(&[], super::FORMAT_TIME).unwrap();
         let mut system = super::VolumeDef::of(
             "Macintosh HD",
             [0x11; 16],
@@ -318,7 +525,7 @@ mod tests {
             ),
         ];
         let formed =
-            super::container(block_count, [0x33; 16], super::FORMAT_TIME, OS, vols).unwrap();
+            super::container(block_count, [0x33; 16], super::FORMAT_TIME, OS, vols, None).unwrap();
         // Each volume's meta-crypto state records the OS version it is formed for.
         let stamps: Vec<&[u8]> = formed
             .blocks
@@ -345,9 +552,8 @@ mod tests {
         assert_eq!(recs.len(), 4); // two directory entries and two inodes
     }
 
-    /// A tree of directories, files of many sizes, empty files, symbolic links, attributes and a
-    /// clone, big enough that every tree of the volume has index nodes, and the bytes of each
-    /// file.
+    /// A tree of directories, files of many sizes, empty files, symbolic links and a clone, big
+    /// enough that every tree of the volume has index nodes, and the bytes of each file.
     pub(super) fn many_files(n: usize) -> (Vec<super::fsbuild::Item>, Vec<Vec<u8>>) {
         use super::fsbuild::{Item, Kind};
         let item = |path: String, kind: Kind, mode: u16| Item {
@@ -356,8 +562,6 @@ mod tests {
             mode,
             uid: 0,
             gid: 0,
-            bsd_flags: 0,
-            xattrs: Vec::new(),
         };
         let mut items = Vec::new();
         let mut bytes = Vec::new();
@@ -372,16 +576,11 @@ mod tests {
         for i in 0..n {
             let len = (i * 997) % 20_000;
             let body: Vec<u8> = (0..len).map(|j| (i + j * 31) as u8).collect();
-            let mut it = item(
+            items.push(item(
                 format!("top/sub{}/file-{i:05}", i % 8),
                 Kind::File { len: len as u64 },
                 0o644,
-            );
-            if i % 50 == 0 {
-                it.xattrs
-                    .push((b"com.example.tag".to_vec(), format!("tag {i}").into_bytes()));
-            }
-            items.push(it);
+            ));
             bytes.push(body);
             if i % 100 == 0 {
                 items.push(item(
@@ -411,31 +610,40 @@ mod tests {
         items: &[super::fsbuild::Item],
         bytes: &[Vec<u8>],
     ) -> HashMap<u64, Vec<u8>> {
-        let built = super::fsbuild::build(items, true, super::FORMAT_TIME).unwrap();
+        let built = super::fsbuild::build(items, super::FORMAT_TIME).unwrap();
         let stream_items = built.stream_items.clone();
         let def = super::VolumeDef::of("Files", [0x44; 16], crate::ondisk::apfs::ROLE_NONE, built);
-        let formed =
-            super::container(block_count, [0x55; 16], super::FORMAT_TIME, OS, vec![def]).unwrap();
+        let formed = super::container(
+            block_count,
+            [0x55; 16],
+            super::FORMAT_TIME,
+            OS,
+            vec![def],
+            None,
+        )
+        .unwrap();
         let mut blocks: HashMap<u64, Vec<u8>> = formed.blocks.into_iter().collect();
-        for (s, &first) in formed.stream_blocks[0].iter().enumerate() {
+        for (s, runs) in formed.stream_blocks[0].iter().enumerate() {
             let data = &bytes[stream_items[s]];
+            let blks: Vec<u64> = runs.iter().flat_map(|r| r.clone()).collect();
             for (k, chunk) in data.chunks(4096).enumerate() {
                 let mut b = chunk.to_vec();
                 b.resize(4096, 0);
-                blocks.insert(first + k as u64, b);
+                blocks.insert(blks[k], b);
             }
         }
         blocks
     }
 
-    // A volume of thousands of files reads back through the reader: every file's bytes, every
-    // link's target, the clone's bytes, and the attributes.
+    // A volume of thousands of files, whose records take a tree with index nodes (a leaf holds
+    // 4 KiB of them), reads back through the reader: every file's bytes and the clone's.
     #[test]
     fn a_volume_of_many_files_reads_back() {
         use super::fsbuild::Kind;
         let block_count = 128_000;
         let (items, bytes) = many_files(3000);
         let blocks = form_with_files(block_count, &items, &bytes);
+        check_space(block_count, &blocks);
         let src = Arc::new(SparseBlocks {
             blocks,
             len: block_count * super::geometry::BLOCK_SIZE,
@@ -443,11 +651,6 @@ mod tests {
         let c = crate::open(src).expect("open the container");
         let vols = c.volumes().unwrap();
         let v = &vols[0];
-        let shape = v.fs_tree_shape().unwrap();
-        assert!(
-            shape.iter().any(|n| n.level > 0),
-            "the file-system tree has index nodes"
-        );
         for (it, want) in items.iter().zip(&bytes) {
             let path = format!("/{}", it.path);
             match &it.kind {
@@ -463,6 +666,244 @@ mod tests {
                 _ => {}
             }
         }
+    }
+
+    /// A container as a guest leaves it: a System volume and a Data volume of its group, `data`
+    /// changed in the Data volume's superblock.
+    fn guests(
+        block_count: u64,
+        items: &[super::fsbuild::Item],
+        bytes: &[Vec<u8>],
+        change: impl Fn(&mut Vec<u8>),
+    ) -> HashMap<u64, Vec<u8>> {
+        use crate::ondisk::{apfs, obj};
+        let built =
+            |i: &[super::fsbuild::Item]| super::fsbuild::build(i, super::FORMAT_TIME).unwrap();
+        let mut system =
+            super::VolumeDef::of("Macintosh HD", [0x11; 16], apfs::ROLE_SYSTEM, built(items));
+        (system.system, system.group) = (true, [0x77; 16]);
+        let mut data = super::VolumeDef::of("Data", [0x22; 16], apfs::ROLE_DATA, built(items));
+        data.group = [0x77; 16];
+        let of = built(items).stream_items;
+        let vols = vec![system, data];
+        let formed =
+            super::container(block_count, [0x33; 16], super::FORMAT_TIME, OS, vols, None).unwrap();
+        let mut blocks: HashMap<u64, Vec<u8>> = formed.blocks.into_iter().collect();
+        for streams in &formed.stream_blocks {
+            put(&mut blocks, streams, &of, bytes);
+        }
+        for b in blocks.values_mut() {
+            let kind = u32::from_le_bytes(b[24..28].try_into().unwrap());
+            let role = &b[apfs::ROLE..apfs::ROLE + 2];
+            if kind == obj::FS && role == apfs::ROLE_DATA.to_le_bytes() {
+                change(b);
+                crate::fletcher::seal(b);
+            }
+        }
+        blocks
+    }
+
+    /// Writes each stream's bytes into its runs of `blocks`.
+    fn put(
+        blocks: &mut HashMap<u64, Vec<u8>>,
+        streams: &[Vec<super::tree::Run>],
+        of: &[usize],
+        bytes: &[Vec<u8>],
+    ) {
+        for (runs, &i) in streams.iter().zip(of) {
+            for (at, chunk) in runs.iter().cloned().flatten().zip(bytes[i].chunks(4096)) {
+                let mut b = chunk.to_vec();
+                b.resize(4096, 0);
+                blocks.insert(at, b);
+            }
+        }
+    }
+
+    fn opened(block_count: u64, blocks: &HashMap<u64, Vec<u8>>) -> crate::Container {
+        crate::open(Arc::new(SparseBlocks {
+            blocks: blocks.clone(),
+            len: block_count * super::geometry::BLOCK_SIZE,
+        }))
+        .expect("open the container")
+    }
+
+    /// Forms a container around what `kept` names in `blocks`, with a new System volume.
+    fn form_around(
+        block_count: u64,
+        blocks: &mut HashMap<u64, Vec<u8>>,
+        kept: &super::Kept,
+        items: &[super::fsbuild::Item],
+        bytes: &[Vec<u8>],
+    ) {
+        use crate::ondisk::apfs;
+        let built = super::fsbuild::build(items, super::FORMAT_TIME).unwrap();
+        let of = built.stream_items.clone();
+        let mut new = super::VolumeDef::of("New", [0x44; 16], apfs::ROLE_SYSTEM, built);
+        (new.system, new.group) = (true, [0x77; 16]);
+        let (time, vols) = (super::FORMAT_TIME, vec![new]);
+        let formed = super::container(block_count, [0; 16], time, OS, vols, Some(kept)).unwrap();
+        blocks.extend(formed.blocks);
+        put(blocks, &formed.stream_blocks[0], &of, bytes);
+    }
+
+    // The Data volume's keybag, which only the container's keybag names, is kept with the volume,
+    // and a container using a block of no known owner, or with a keybag entry not known here, is
+    // refused.
+    #[test]
+    fn a_kept_volume_keeps_its_users_unlock_records() {
+        use crate::keep::Why;
+        use crate::keybag::{self, Entry};
+        let block_count = 128_000;
+        let (items, bytes) = many_files(50);
+        let first = guests(block_count, &items, &bytes, |_| {});
+        let d = crate::keep::data(&opened(block_count, &first)).unwrap();
+        let (own, users) = (block_count - 10, block_count - 8);
+        let entry = |uuid: u8, tag: u16, data: Vec<u8>| Entry {
+            uuid: [uuid; 16],
+            tag,
+            data,
+        };
+        let at = |b: u64| [b.to_le_bytes(), 1u64.to_le_bytes()].concat();
+        // A guest's disk with those entries in its two keybags, the blocks `used` marked used.
+        let with = |container: &[Entry], volume: &[Entry], used: &[u64]| {
+            let mut kept = d.kept.clone();
+            kept.keylocker = at(own).try_into().unwrap();
+            kept.blocks.extend(used.iter().map(|b| *b..*b + 1));
+            kept.blocks = super::tree::merged(kept.blocks);
+            let mut blocks = first.clone();
+            let uuid = kept.uuid;
+            blocks.insert(
+                own,
+                keybag::write(own, 1, &uuid, keybag::CONTAINER, container),
+            );
+            blocks.insert(
+                users,
+                keybag::write(users, 1, &[0x22; 16], keybag::VOLUME, volume),
+            );
+            form_around(block_count, &mut blocks, &kept, &items, &bytes);
+            crate::keep::data(&opened(block_count, &blocks))
+        };
+        let records = [entry(0x22, keybag::UNLOCK_RECORDS, at(users))];
+        let user = [entry(9, keybag::UNLOCK_RECORDS, vec![5; 162])];
+        let kept = with(&records, &user, &[own, users]).unwrap();
+        assert_eq!(kept.kept.keylocker[..], at(own));
+        for b in [own, users] {
+            assert!(kept.kept.blocks.iter().any(|r| r.contains(&b)));
+            assert!(!kept.blocks.iter().any(|r| r.contains(&b)));
+        }
+
+        let refused = |r: crate::Result<crate::keep::Data>| match r.map(|_| ()) {
+            Err(crate::Error::NotKept { why, what }) => (why, what),
+            r => panic!("{r:?}"),
+        };
+        for used in [&[own][..], &[own, users, users + 3]] {
+            let (why, what) = refused(with(&records, &user, used));
+            assert_eq!(why, Why::Unknown);
+            assert!(what.contains("have an owner known here"), "{what}");
+        }
+        let key = entry(0x22, keybag::VOLUME_KEY, vec![1; 100]);
+        let (why, _) = refused(with(&[key, records[0].clone()], &[], &[own, users]));
+        assert_eq!(why, Why::Encrypted);
+        let other = entry(0x11, keybag::UNLOCK_RECORDS, at(users));
+        let (why, what) = refused(with(&[other], &[], &[own, users]));
+        assert!(
+            why == Why::Unknown && what.contains("another volume"),
+            "{what}"
+        );
+        let (_, what) = refused(with(&records, &[entry(9, 7, vec![])], &[own, users]));
+        assert!(what.contains("tag 7"), "{what}");
+    }
+
+    // A new container formed around a guest's Data volume: the volume's blocks are as they were,
+    // its files and the new volume's read back, and the space of both is accounted for.
+    #[test]
+    fn a_container_formed_around_a_kept_volume_holds_both() {
+        use super::fsbuild::Kind;
+        let block_count = 128_000;
+        let (items, bytes) = many_files(1500);
+        let mut blocks = guests(block_count, &items, &bytes, |_| {});
+        let old = opened(block_count, &blocks);
+        let d = crate::keep::data(&old).expect("keep the Data volume");
+        let before = crate::keep::digest(&old, &d.blocks).unwrap();
+        let was = blocks.clone();
+
+        form_around(block_count, &mut blocks, &d.kept, &items, &bytes);
+        for at in d.kept.blocks.iter().cloned().flatten() {
+            assert_eq!(was.get(&at), blocks.get(&at), "kept block {at} was written");
+        }
+        check_space(block_count, &blocks);
+
+        let c = opened(block_count, &blocks);
+        assert!(c.xid() > old.xid());
+        assert_eq!(crate::keep::digest(&c, &d.blocks).unwrap(), before);
+        let vols = c.volumes().unwrap();
+        let names: Vec<_> = vols.iter().map(|v| (v.index, v.name())).collect();
+        assert_eq!(names, [(0, "New"), (1, "Data")]);
+        for v in &vols {
+            for (it, want) in items.iter().zip(&bytes) {
+                if let Kind::File { .. } = it.kind {
+                    assert!(v.read_file(&it.path).unwrap() == *want, "{}", it.path);
+                }
+            }
+        }
+        // And what was formed can be kept from again.
+        assert_eq!(crate::keep::data(&c).unwrap().blocks, d.blocks);
+    }
+
+    // What the walk doesn't know, or doesn't agree with, is refused.
+    #[test]
+    fn a_data_volume_it_cant_vouch_for_is_not_kept() {
+        use crate::ondisk::apfs;
+        let block_count = 128_000;
+        let (items, bytes) = many_files(50);
+        let with = |at: usize, v: u64| {
+            let b = guests(block_count, &items, &bytes, |b| {
+                b[at..at + 8].copy_from_slice(&v.to_le_bytes());
+            });
+            crate::keep::data(&opened(block_count, &b))
+                .map(|_| ())
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(with(apfs::FS_FLAGS, 0).contains("encrypted"));
+        assert!(with(apfs::FS_FLAGS, apfs::FS_ONEKEY).contains("encrypted"));
+        assert!(with(apfs::FS_FLAGS, apfs::FS_0X100).contains("macOS 14's flags"));
+        assert!(with(apfs::NUM_SNAPSHOTS, 2).contains("2 snapshots"));
+        assert!(with(apfs::INCOMPAT, 0x41).contains("unknown features"));
+        assert!(with(apfs::ER_STATE_OID, 9).contains("encryption is changing"));
+        assert!(with(apfs::VOLUME_GROUP_ID, 5).contains("group"));
+        assert!(with(apfs::ALLOC_COUNT, 7).contains("says it owns 7 blocks"));
+
+        // A chunk whose bitmap and count differ, and a first block that is not the newest state.
+        let blocks = guests(block_count, &items, &bytes, |_| {});
+        let c = opened(block_count, &blocks);
+        let at = crate::keep::data(&c).unwrap().blocks.last().unwrap().start;
+        let g = super::geometry::Geometry::with_max_volumes(block_count, 2);
+        let mut freed = blocks.clone();
+        let bitmap = g.pool_base + g.cib_count + at / 32768;
+        freed.get_mut(&bitmap).unwrap()[(at % 32768 / 8) as usize] &= !(1 << (at % 8));
+        let e = crate::keep::data(&opened(block_count, &freed)).unwrap_err();
+        assert!(e.to_string().contains("count of free blocks"), "{e}");
+        let mut unclean = blocks;
+        let zero = unclean.get_mut(&0).unwrap();
+        zero[16] = 0;
+        crate::fletcher::seal(zero);
+        let e = crate::keep::data(&opened(block_count, &unclean)).unwrap_err();
+        assert!(e.to_string().contains("not shut down cleanly"), "{e}");
+    }
+
+    // The allocator passes over what is taken, splitting a stream where it must.
+    #[test]
+    fn the_allocator_passes_over_what_is_taken() {
+        let mut a = super::tree::Alloc::new(10, 30, 7, &[12..14, 5..11, 20..25, 14..15]);
+        assert_eq!(a.block(), Some(11));
+        assert_eq!(a.runs(7), Some(vec![15..20, 25..27]));
+        assert_eq!((a.count(), a.xid()), (8, 7));
+        assert_eq!(a.used().first(), Some(&(5..27)));
+        assert_eq!(a.used().len(), 1);
+        assert_eq!(a.runs(0), Some(vec![]));
+        assert_eq!(a.runs(4), None);
+        assert_eq!(a.block(), None);
     }
 
     // A sealed system volume of thousands of files reads back through its seal: the reader
@@ -482,7 +923,7 @@ mod tests {
             .collect();
         let items: Vec<_> = keep.iter().map(|&i| all[i].clone()).collect();
         let bytes: Vec<_> = keep.iter().map(|&i| all_bytes[i].clone()).collect();
-        let built = super::fsbuild::build(&items, true, super::FORMAT_TIME).unwrap();
+        let built = super::fsbuild::build(&items, super::FORMAT_TIME).unwrap();
         let mut recs: Vec<Record> = built
             .records
             .iter()
@@ -497,6 +938,7 @@ mod tests {
         recs.sort_by(|a, b| crate::fs::compare_keys(&a.key, &b.key));
         let tree = seal::build(&recs, 0);
         let hash = tree.root_hash;
+        seal::verify(&tree).expect("every index entry's hash is its node's");
         assert!(
             tree.nodes.iter().any(|n| n.level > 1),
             "the hashed tree has two index levels"
@@ -520,16 +962,25 @@ mod tests {
         };
         let def =
             super::VolumeDef::sealed("Macintosh HD", [0x44; 16], [0x77; 16], built.counts, seal);
-        let formed =
-            super::container(block_count, [0x55; 16], super::FORMAT_TIME, OS, vec![def]).unwrap();
+        let formed = super::container(
+            block_count,
+            [0x55; 16],
+            super::FORMAT_TIME,
+            OS,
+            vec![def],
+            None,
+        )
+        .unwrap();
         let mut blocks: HashMap<u64, Vec<u8>> = formed.blocks.into_iter().collect();
-        for (s, &first) in formed.stream_blocks[0].iter().enumerate() {
+        for (s, runs) in formed.stream_blocks[0].iter().enumerate() {
+            let blks: Vec<u64> = runs.iter().flat_map(|r| r.clone()).collect();
             for (k, chunk) in bytes[built.stream_items[s]].chunks(4096).enumerate() {
                 let mut b = chunk.to_vec();
                 b.resize(4096, 0);
-                blocks.insert(first + k as u64, b);
+                blocks.insert(blks[k], b);
             }
         }
+        check_space(block_count, &blocks);
         let c = crate::open(Arc::new(SparseBlocks {
             blocks,
             len: block_count * super::geometry::BLOCK_SIZE,
@@ -562,15 +1013,10 @@ mod tests {
                 );
             }
         }
-        let facts = v.seal_facts().unwrap();
         assert!(
-            facts.fext_root_has_object_header,
-            "the file-extent tree is outside the seal"
-        );
-        assert!(
-            !facts
-                .fs_record_types
-                .contains_key(&crate::ondisk::rec::FILE_EXTENT)
+            !(got.iter())
+                .any(|(k, _)| crate::fs::key_header(k).1 == crate::ondisk::rec::FILE_EXTENT),
+            "the file extents are outside the seal"
         );
     }
 
@@ -589,39 +1035,26 @@ mod tests {
 
     #[test]
     fn a_directory_entry_matches_a_formatted_volumes() {
-        let (k, v) = records::dir_rec(1, b"root", true, 2, ROOT_T, DT_DIR);
+        let (k, v) = records::dir_rec(1, b"root", 2, ROOT_T, DT_DIR);
         assert_eq!(k, unhex("010000000000009005e471b6726f6f7400"));
         assert_eq!(v, unhex("0200000000000000bbe8a380553fe7180400"));
-        let (k, v) = records::dir_rec(1, b"private-dir", true, 3, PRIV_T, DT_DIR);
+        let (k, v) = records::dir_rec(1, b"private-dir", 3, PRIV_T, DT_DIR);
         assert_eq!(k, unhex("01000000000000900c8ca6ac707269766174652d64697200"));
         assert_eq!(v, unhex("030000000000000013fda380553fe7180400"));
     }
 
-    fn fresh_dir(oid: u64, name: &[u8], t: u64, mode: u16) -> InodeBuilder {
-        InodeBuilder {
-            oid,
-            parent: 1,
-            private_id: oid,
-            create_time: t,
-            mod_time: t,
-            change_time: t,
-            access_time: t,
-            internal_flags: records::INODE_FLAGS_BASE,
-            nchildren_or_nlink: 0,
-            default_protection_class: 0,
-            write_generation_counter: 1,
-            bsd_flags: 0,
-            owner: 0,
-            group: 0,
-            mode,
-            uncompressed_size: 0,
-            xfields: vec![name_xfield(name)],
-        }
+    // Its inode reads back as the inode it was written from.
+    fn fresh_dir(oid: u64, name: &[u8], t: u64, mode: u16) -> (Vec<u8>, Vec<u8>) {
+        let mut i = records::new_inode(1, oid, mode, t);
+        i.xfields.push(name_xfield(name));
+        let (k, v) = records::inode(oid, &i);
+        assert_eq!(crate::fs::Inode::parse(&v), Some(i));
+        (k, v)
     }
 
     #[test]
     fn an_inode_matches_a_formatted_volumes() {
-        let (k, v) = fresh_dir(2, b"root", ROOT_T, 0o040755).build();
+        let (k, v) = fresh_dir(2, b"root", ROOT_T, 0o040755);
         assert_eq!(k, unhex("0200000000000030"));
         assert_eq!(
             v,
@@ -631,7 +1064,7 @@ mod tests {
                  ed41000000000000000000000100080004020500726f6f7400000000"
             )
         );
-        let (k, v) = fresh_dir(3, b"private-dir", PRIV_T, 0o040644).build();
+        let (k, v) = fresh_dir(3, b"private-dir", PRIV_T, 0o040644);
         assert_eq!(k, unhex("0300000000000030"));
         assert_eq!(
             v,
@@ -647,7 +1080,7 @@ mod tests {
     // table of contents 64 bytes, keys 57, the free gap, then the values, and a valid checksum.
     #[test]
     fn an_empty_volume_node_lays_out_as_a_formatted_ones() {
-        let recs = records::empty_volume_records(true, ROOT_T);
+        let recs = records::empty_volume_records(ROOT_T);
         let longest_key = recs.iter().map(|(k, _)| k.len()).max().unwrap() as u32;
         let longest_val = recs.iter().map(|(_, v)| v.len()).max().unwrap() as u32;
         let node = NodeSpec {

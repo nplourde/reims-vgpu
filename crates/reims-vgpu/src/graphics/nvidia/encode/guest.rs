@@ -27,25 +27,22 @@
 //!   sequence keeping its settings to its end, as the VA-API arm's. Past the first frame a
 //!   constant QP, a `Quality`'s, stays as it is.
 
-use std::collections::VecDeque;
 use std::sync::Arc;
 
 use reims_vgpu_video::codec::encode::gop::KeyFrames;
 use reims_vgpu_video::codec::encode::record::Record;
 use reims_vgpu_video::codec::encode::{
-    Codec as EncodeCodec, Coded, EncodedSample, Entropy, FailedSample, FrameType, Profile,
-    RateControl,
+    Codec as EncodeCodec, Coded, EncodedSample, Entropy, FailedSample, FrameType,
 };
 use reims_vgpu_video::core::backend::BackendError as VideoError;
 use reims_vgpu_video::nvidia::{
-    Bitstream, EncodeParams, EncodeProfile, EncodeProfileSupport, EncodeRateControl, Gpu,
-    NvencEncoder, PictureType, RawFrame,
+    Bitstream, EncodeParams, EncodeProfileSupport, Gpu, NvencEncoder, PictureType, RawFrame,
 };
 use reims_vgpu_video::paravirt::{Encoder, EncoderConfig, SourceFrame};
 use reims_vgpu_vulkan::core::platform::Platform;
 
 use super::super::super::decode::{
-    GuestEncoder, GuestSource, rate_past_first_frame, same_rate_mode,
+    GuestEncoder, GuestSource, rate_past_first_frame, running_takes, same_rate_mode,
 };
 use super::super::super::vt_encode::{
     buffer_planes, encoders_of, host_planes, quality_percent, source_planes,
@@ -57,90 +54,26 @@ use super::{Filler, Fills, speed_of};
 /// video driver asks of each of its encodes.
 const DEFAULT_QUALITY: u32 = 50;
 
-/// The encoder profile of a profile the guest names; `None` for HEVC Main 4:2:2 10, which no
-/// NVENC profile here is, and which the guest's encoders of NVENC therefore never list.
-fn nvenc_profile(profile: Profile) -> Option<EncodeProfile> {
-    Some(match profile {
-        Profile::H264ConstrainedBaseline => EncodeProfile::H264Baseline,
-        Profile::H264Main => EncodeProfile::H264Main,
-        Profile::H264High => EncodeProfile::H264High,
-        Profile::HevcMain => EncodeProfile::HevcMain,
-        Profile::HevcMain10 => EncodeProfile::HevcMain10,
-        Profile::HevcMain42210 => return None,
-    })
-}
-
-/// The profile the guest names of an encoder profile.
-fn guest_profile(profile: EncodeProfile) -> Profile {
-    match profile {
-        EncodeProfile::H264Baseline => Profile::H264ConstrainedBaseline,
-        EncodeProfile::H264Main => Profile::H264Main,
-        EncodeProfile::H264High => Profile::H264High,
-        EncodeProfile::HevcMain => Profile::HevcMain,
-        EncodeProfile::HevcMain10 => Profile::HevcMain10,
-    }
-}
-
 /// VideoToolbox's paravirtual encoders `supports`, NVENC's profiles, make (module doc): one for
 /// each codec of which it encodes a profile, with those profiles and the largest picture any of
 /// them takes.
 pub(in super::super) fn guest_encoders(supports: &[EncodeProfileSupport]) -> Vec<Encoder> {
-    encoders_of((supports.iter()).map(|s| (guest_profile(s.profile), s.max_width, s.max_height)))
+    encoders_of((supports.iter()).map(|s| (s.profile, s.max_width, s.max_height)))
 }
 
-/// NVENC's rate control of `rate`: a QVBR as a VBR at its target quality.
-fn rate_of(rate: RateControl) -> EncodeRateControl {
-    let qp = |qp: u8| u32::from(qp.min(51));
-    match rate {
-        RateControl::ConstantQp {
-            intra,
-            predicted,
-            bidirectional,
-        } => EncodeRateControl::ConstantQp {
-            intra: qp(intra),
-            predicted: qp(predicted),
-            bidirectional: qp(bidirectional),
-        },
-        RateControl::ConstantBitRate { bits_per_second } => EncodeRateControl::ConstantBitRate {
-            bits_per_second: bits_per_second.max(1),
-        },
-        RateControl::VariableBitRate {
-            average_bits_per_second,
-            peak_bits_per_second,
-        } => EncodeRateControl::VariableBitRate {
-            average_bits_per_second: average_bits_per_second.max(1),
-            peak_bits_per_second: peak_bits_per_second.max(average_bits_per_second).max(1),
-            target_quality: None,
-        },
-        RateControl::QualityVariableBitRate {
-            average_bits_per_second,
-            peak_bits_per_second,
-            quality,
-        } => EncodeRateControl::VariableBitRate {
-            average_bits_per_second: average_bits_per_second.max(1),
-            peak_bits_per_second: peak_bits_per_second.max(average_bits_per_second).max(1),
-            target_quality: Some(quality),
-        },
-    }
-}
-
-/// The NVIDIA crate's settings of `config` (module doc); `Unsupported` for a profile NVENC is not
-/// asked to encode ([`nvenc_profile`]).
-fn params_of(config: &EncoderConfig) -> Result<EncodeParams, VideoError> {
+/// The NVIDIA crate's settings of `config` (module doc).
+fn params_of(config: &EncoderConfig) -> EncodeParams {
     let s = &config.settings;
     let quality = config.quality.map_or(DEFAULT_QUALITY, quality_percent);
     let (preset, tuning) = speed_of(quality);
-    let profile = nvenc_profile(s.profile)
-        .ok_or_else(|| VideoError::Unsupported(format!("a stream of {:?} on NVENC", s.profile)))?;
-    Ok(EncodeParams {
-        profile,
+    EncodeParams {
+        profile: s.profile,
         width: s.width,
         height: s.height,
-        frame_rate: (s.frame_rate.numerator, s.frame_rate.denominator),
-        rate_control: rate_of(s.rate_control),
+        frame_rate: s.frame_rate,
+        rate_control: s.rate_control,
         buffer_milliseconds: s.buffer_milliseconds,
         gop_length: None,
-        b_frames: 0,
         coding_order: false,
         level: s.level.map(u32::from),
         cabac: (s.profile.codec() == EncodeCodec::H264).then(|| s.h264_entropy() == Entropy::Cabac),
@@ -154,33 +87,20 @@ fn params_of(config: &EncoderConfig) -> Result<EncodeParams, VideoError> {
         }),
         preset,
         tuning,
-    })
+    }
 }
 
-/// An encoder's samples of the access units NVENC writes (module doc), and the frames it took
-/// whose samples are not out yet.
+/// An encoder's samples of the access units NVENC writes (module doc).
 struct Samples {
     record: Record,
-    /// The frames NVENC took, oldest first: with no B-frames, its access units come out in the
-    /// order they went in.
-    pending: VecDeque<SourceFrame>,
     /// Whether the next frame is made an IDR picture: a frame NVENC did not take, or whose
     /// sample failed, left the guest's stream without a picture it may predict from.
     restart: bool,
 }
 
 impl Samples {
-    /// The samples of NVENC's `bitstreams`, in decode order, each with its own result.
-    fn of(&mut self, bitstreams: Vec<Bitstream>) -> Vec<Coded<VideoError>> {
-        (bitstreams.into_iter())
-            .filter_map(|bitstream| self.sample(bitstream))
-            .collect()
-    }
-
-    /// The sample of the oldest pending frame in `bitstream`, or why there is none; `None` where
-    /// no frame is pending, which NVENC never answers.
-    fn sample(&mut self, bitstream: Bitstream) -> Option<Coded<VideoError>> {
-        let frame = self.pending.pop_front()?;
+    /// The sample of `frame`, which NVENC took, in `bitstream`, or why there is none.
+    fn sample(&mut self, frame: &SourceFrame, bitstream: Bitstream) -> Coded<VideoError> {
         let failed = |error| {
             Err(FailedSample {
                 id: frame.id,
@@ -191,7 +111,7 @@ impl Samples {
             Ok(packet) => packet,
             Err(error) => {
                 self.restart = true;
-                return Some(failed(video_error(error)));
+                return failed(video_error(error));
             }
         };
         let idr = packet.picture_type == PictureType::Idr;
@@ -199,11 +119,11 @@ impl Samples {
             Ok(data) => data,
             Err(why) => {
                 self.restart = true;
-                return Some(failed(VideoError::Malfunction(why.0)));
+                return failed(VideoError::Malfunction(why.0));
             }
         };
         let intra = matches!(packet.picture_type, PictureType::Idr | PictureType::Intra);
-        Some(Ok(EncodedSample {
+        Ok(EncodedSample {
             id: frame.id,
             data,
             pts: frame.pts,
@@ -219,7 +139,7 @@ impl Samples {
             depends_on_others: !intra,
             is_depended_on: packet.picture_type.is_reference(),
             configuration: self.record.take_due(),
-        }))
+        })
     }
 }
 
@@ -256,7 +176,6 @@ impl<P: Platform> NvGuestEncoder<P> {
             config: config.clone(),
             samples: Samples {
                 record,
-                pending: VecDeque::new(),
                 restart: false,
             },
             key_frames: KeyFrames::new(
@@ -265,18 +184,14 @@ impl<P: Platform> NvGuestEncoder<P> {
             ),
             next_index: 0,
             encoded: false,
-            fills: Fills {
-                filler,
-                said: Vec::new(),
-                _failed: None,
-            },
+            fills: Fills { filler },
         })
     }
 
     /// NVENC's encoder of `config` on `gpu`, and the record of the parameter sets it gives.
     fn made(gpu: &Arc<Gpu>, config: &EncoderConfig) -> Result<(NvencEncoder, Record), VideoError> {
         let encoder =
-            NvencEncoder::new(Arc::clone(gpu), &params_of(config)?).map_err(video_error)?;
+            NvencEncoder::new(Arc::clone(gpu), &params_of(config)).map_err(video_error)?;
         let codec = config.settings.profile.codec();
         let record = Record::of_annex_b(codec, encoder.sequence_parameters()).ok_or_else(|| {
             VideoError::Malfunction("NVENC's parameter sets make no configuration record".into())
@@ -284,7 +199,7 @@ impl<P: Platform> NvGuestEncoder<P> {
         Ok((encoder, record))
     }
 
-    /// NVENC's packets of `frame` from `source`, as frame `index`: copied by the GPU where the
+    /// What came of the frame in `source`, as frame `index`: copied by the GPU where the
     /// source has a buffer and the copy is not declined, else read by the CPU (module doc).
     /// `Err` is a frame NVENC did not take.
     fn submit(
@@ -292,7 +207,8 @@ impl<P: Platform> NvGuestEncoder<P> {
         source: &GuestSource<'_, P>,
         index: u64,
         force_idr: bool,
-    ) -> Result<Vec<Bitstream>, VideoError> {
+    ) -> Result<Bitstream, VideoError> {
+        self.encoder.renew().map_err(video_error)?;
         let settings = &self.config.settings;
         let planes = source_planes(source, settings)?;
         let size = (settings.width, settings.height);
@@ -306,8 +222,8 @@ impl<P: Platform> NvGuestEncoder<P> {
                     (index, force_idr, false),
                 )
                 .map_err(|error| VideoError::Malfunction(error.to_string()))?;
-            if let Some(bitstreams) = filled {
-                return Ok(bitstreams);
+            if let Some(bitstream) = filled {
+                return Ok(bitstream);
             }
         }
         let view = (source.memory.host_view())
@@ -319,9 +235,9 @@ impl<P: Platform> NvGuestEncoder<P> {
             index,
             force_idr,
         };
-        let bitstreams = self.encoder.encode(&raw).map_err(video_error)?;
+        let bitstream = self.encoder.encode(&raw).map_err(video_error)?;
         drop(view);
-        Ok(bitstreams)
+        Ok(bitstream)
     }
 }
 
@@ -334,8 +250,8 @@ impl<P: Platform> GuestEncoder<P> for NvGuestEncoder<P> {
         let index = self.next_index;
         let force = frame.force_key_frame || self.samples.restart;
         let force_idr = self.key_frames.place(frame.pts, force) == 0;
-        let bitstreams = match self.submit(source, index, force_idr) {
-            Ok(bitstreams) => bitstreams,
+        let bitstream = match self.submit(source, index, force_idr) {
+            Ok(bitstream) => bitstream,
             Err(error) => {
                 self.samples.restart = true;
                 return Err(error);
@@ -346,20 +262,18 @@ impl<P: Platform> GuestEncoder<P> for NvGuestEncoder<P> {
         if force_idr {
             self.samples.restart = false;
         }
-        self.samples.pending.push_back(*frame);
-        Ok(self.samples.of(bitstreams))
+        Ok(vec![self.samples.sample(frame, bitstream)])
     }
 
+    /// None: each frame's sample came out as it was encoded.
     fn flush(&mut self) -> Result<Vec<Coded<VideoError>>, VideoError> {
-        let bitstreams = self.encoder.flush().map_err(video_error)?;
-        Ok(self.samples.of(bitstreams))
+        Ok(Vec::new())
     }
 
     /// The bitrate and the frame rate go to the encoder from the next frame, and the key-frame
     /// interval to the placing of key frames; anything else NVENC is made with, a change of the
     /// rate control's mode among it, makes a new encoder before the first frame, and after it is
-    /// taken and left out: the running sequence keeps its own to its end, and its rate control
-    /// is `rate_past_first_frame`'s.
+    /// taken and left out: the running sequence keeps its own to its end (`running_takes`).
     fn reconfigure(&mut self, config: &EncoderConfig) -> Result<(), VideoError> {
         let mut config = config.clone();
         let running = self.config.settings.rate_control;
@@ -367,7 +281,7 @@ impl<P: Platform> GuestEncoder<P> for NvGuestEncoder<P> {
             config.settings.rate_control =
                 rate_past_first_frame(running, config.settings.rate_control);
         }
-        let mut new = params_of(&config)?;
+        let mut new = params_of(&config);
         let old = self.encoder.params();
         let same_sequence = EncodeParams {
             rate_control: old.rate_control,
@@ -376,13 +290,11 @@ impl<P: Platform> GuestEncoder<P> for NvGuestEncoder<P> {
         } == *old
             && same_rate_mode(running, config.settings.rate_control);
         if !same_sequence && self.encoded {
-            let settings = config.settings;
-            config = self.config.clone();
-            config.settings.rate_control = settings.rate_control;
-            config.settings.frame_rate = settings.frame_rate;
-            config.settings.key_frame_interval = settings.key_frame_interval;
-            config.settings.key_frame_interval_duration = settings.key_frame_interval_duration;
-            new = params_of(&config)?;
+            config = EncoderConfig {
+                settings: running_takes(&self.config.settings, &config.settings),
+                ..self.config.clone()
+            };
+            new = params_of(&config);
         }
         if !same_sequence && !self.encoded {
             let (encoder, record) = Self::made(&self.gpu, &config)?;

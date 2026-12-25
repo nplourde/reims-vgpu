@@ -333,16 +333,12 @@ public:
 	uint32_t dataSize() const { return m_dataSize; }
 
 	/// The ring's room events, which the queue's reader hands over and stops at the device's
-	/// stop: set once, before the first post. `records` where the device's word holds
-	/// RGFX_FEATURE_SUBMIT_ROOM, so the host posts its room records there; without them a post
-	/// sleeps between looks, and the events only end its wait at the stop. A forwarding writer
-	/// takes none.
-	void setRoomEvents(std::shared_ptr<RgfxRingRoomEvents> room, bool records = true)
+	/// stop: set once, before the first post. A writer with none sleeps between looks. A
+	/// forwarding writer takes none.
+	void setRoomEvents(std::shared_ptr<RgfxRingRoomEvents> room)
 	{
-		if (m_header != nullptr) {
+		if (m_header != nullptr)
 			m_room = std::move(room);
-			m_roomRecords = records;
-		}
 	}
 
 	/// Where the device's word holds RGFX_FEATURE_DOORBELL_ASKS: a post that rings for a command
@@ -376,7 +372,7 @@ private:
 	                 const std::function<void(uint64_t)> &beforePublish);
 
 	// Counts one sleep of post's from `from` (byRecord: a room record ended it), and logs the
-	// counts at the first sleep and then at most every second.
+	// counts at the first sleep and then at most once a minute.
 	void noteSleep(std::chrono::steady_clock::time_point from, bool byRecord);
 	// The room line, with the counts `seen`.
 	void logSleeps(const RgfxRingRoomSleeps &seen) const;
@@ -386,8 +382,7 @@ private:
 	std::shared_ptr<RgfxRingLater> m_later;
 
 	std::shared_ptr<RgfxRingRoomEvents> m_room; // setRoomEvents'
-	bool m_roomRecords = false;                 // setRoomEvents': the host posts room records
-	// The posts' sleeps for room, under m_sleepsLock, logged at the first, at most every second
+	// The posts' sleeps for room, under m_sleepsLock, logged at the first, at most once a minute
 	// after it (post), and once more as the writer goes where sleeps came since the last line.
 	std::mutex m_sleepsLock;
 	RgfxRingRoomSleeps m_sleeps;

@@ -12,20 +12,18 @@
 #include "ReimsGraphics.hpp"
 #include "RgfxContextSlots.hpp"
 #include "RgfxFeatures.hpp"
-#include "RgfxPat.hpp"
 #include "RgfxRegionSpans.hpp"
-#include "RgfxSharedEventPorts.hpp"
-#include "RgfxSharedEventUserClient.hpp"
+#include "RgfxSharedEventNames.hpp"
 #include "RgfxSharedTextureNames.hpp"
 #include "RgfxSubmitGate.hpp"
 #include "RgfxSurfaceHold.hpp"
+#include "RgfxUptime.hpp"
 
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
 #include <kern/task.h>
-#include <libkern/version.h>
 #include <sys/proc.h>
 
 #include "RgfxGpuTime.hpp"
@@ -37,20 +35,7 @@
 // accelerator's statistics), and to the calling thread through RgfxGate where RgfxGate found the
 // function (rgfxChargeThreadGpu).
 
-bool rgfxGpuTimeKernel()
-{
-	return rgfxGpuTimeRelease(version_major);
-}
-
 namespace {
-// The uptime, in nanoseconds.
-uint64_t rgfxUptimeNs()
-{
-	uint64_t ns = 0;
-	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-	return ns;
-}
-
 // AppUsage's period: at most one publish a second for each client.
 constexpr uint64_t kRgfxAppUsagePeriodNs = 1000000000;
 
@@ -99,6 +84,8 @@ IOReturn RgfxAcceleratorUserClient::contextMethod(uint32_t selector,
 {
 	if (!owner)
 		return kIOReturnNotReady;
+	if (!rgfxAccelCallTakes(selector, a->scalarInputCount, a->scalarOutputCount))
+		return kIOReturnBadArgument;
 	const uint64_t *in = a->scalarInput;
 	uint64_t *out = a->scalarOutput;
 	switch (selector) {
@@ -108,8 +95,6 @@ IOReturn RgfxAcceleratorUserClient::contextMethod(uint32_t selector,
 		// through RGFX_CONTEXT_VA_SPAN, so its context holds that span.
 		const bool pageAsked = a->scalarOutputCount == 7;
 		const bool spanAsked = a->scalarOutputCount == 6 || pageAsked;
-		if (a->scalarOutputCount != 5 && !spanAsked)
-			return kIOReturnBadArgument;
 		IOLockLock(queueLock);
 		// None once the client's close has begun.
 		IOLockLock(listLock);
@@ -172,7 +157,7 @@ IOReturn RgfxAcceleratorUserClient::contextMethod(uint32_t selector,
 	case kRgfxAccelMethodDeviceInfo:
 		return deviceInfoMethod(a);
 	case kRgfxAccelMethodSharedTextureExport: {
-		if (a->scalarInputCount != 3 || a->scalarOutputCount != 1 || in[2] > UINT32_MAX)
+		if (in[2] > UINT32_MAX)
 			return kIOReturnBadArgument;
 		UInt32 status = RGFX_STATUS_REFUSED;
 		const IOReturn r = owner->exportSharedTexture(this, task, in[0], in[1],
@@ -181,8 +166,7 @@ IOReturn RgfxAcceleratorUserClient::contextMethod(uint32_t selector,
 		return r;
 	}
 	case kRgfxAccelMethodSharedTextureImport: {
-		if (a->scalarInputCount != 4 || a->scalarOutputCount != 1 || in[3] > UINT32_MAX ||
-		    a->structureOutputDescriptor || !a->structureOutput ||
+		if (in[3] > UINT32_MAX || a->structureOutputDescriptor || !a->structureOutput ||
 		    a->structureOutputSize != sizeof(RgfxTextureDescriptor))
 			return kIOReturnBadArgument;
 		RgfxTextureDescriptor desc = {};
@@ -193,28 +177,39 @@ IOReturn RgfxAcceleratorUserClient::contextMethod(uint32_t selector,
 		memcpy(a->structureOutput, &desc, sizeof(desc));
 		return r;
 	}
-	case kRgfxAccelMethodCpuPats:
-		return cpuPatsMethod(a);
-	case kRgfxAccelMethodResourceIds: {
-		// The chunk's first id, and, where asked, how many ids it holds.
-		if (a->scalarOutputCount != 1 && a->scalarOutputCount != 2)
+	case kRgfxAccelMethodSharedEventTokenExport: {
+		if (in[3] > UINT32_MAX)
 			return kIOReturnBadArgument;
+		UInt32 status = RGFX_STATUS_REFUSED;
+		const IOReturn r = owner->exportSharedEventToken(this, task, in[0], in[1], in[2],
+		                                                 static_cast<UInt32>(in[3]), &status);
+		out[0] = status;
+		return r;
+	}
+	case kRgfxAccelMethodSharedEventTokenImport: {
+		if (in[3] > UINT32_MAX)
+			return kIOReturnBadArgument;
+		UInt32 status = RGFX_STATUS_REFUSED;
+		UInt64 value = 0;
+		const IOReturn r = owner->importSharedEventToken(
+		    this, task, in[0], in[1], in[2], static_cast<UInt32>(in[3]), &status, &value);
+		out[0] = status;
+		out[1] = value;
+		return r;
+	}
+	case kRgfxAccelMethodResourceIds: {
 		// An ask, so a chunk is never taken for a context releaseContext has closed: no grant
 		// follows its CONTEXT_CLOSE, and no chunk outlives its freeIdChunks.
 		UInt32 ctx = 0;
 		Ask ask = {this, beginAsk(&ctx)};
-		UInt64 first = 0, ids = 0;
-		IOReturn r =
-		    ask.begun ? owner->takeIdChunk(this, ctx, &first, &ids) : kIOReturnBadArgument;
-		out[0] = first;
+		out[0] = 0;
+		// A bundle before this one asks how many ids the chunk holds.
 		if (a->scalarOutputCount == 2)
-			out[1] = ids;
-		return r;
+			out[1] = RGFX_RESOURCE_ID_SMALL_CHUNK;
+		return ask.begun ? owner->takeIdChunk(this, ctx, &out[0]) : kIOReturnBadArgument;
 	}
 	case kRgfxAccelMethodAlloc: {
 		// Two inputs, or a third of the block's write-combined part (kRgfxKextFeatureWriteCombined).
-		if ((a->scalarInputCount != 2 && a->scalarInputCount != 3) || a->scalarOutputCount != 1)
-			return kIOReturnBadArgument;
 		// An ask, so no block is made for a context releaseContext has closed.
 		UInt32 ctx = 0;
 		Ask ask = {this, beginAsk(&ctx)};
@@ -227,8 +222,6 @@ IOReturn RgfxAcceleratorUserClient::contextMethod(uint32_t selector,
 		return r;
 	}
 	case kRgfxAccelMethodFree:
-		if (a->scalarInputCount != 1)
-			return kIOReturnBadArgument;
 		// The kext publishes on no ring in the block from here (RgfxQueuePublish.hpp).
 		dropQueueHeaders(kDropBlock, in[0]);
 		return owner->freeBlock(this, in[0]);
@@ -242,8 +235,6 @@ IOReturn RgfxAcceleratorUserClient::contextMethod(uint32_t selector,
 		// it asked for and was granted.
 		const bool counted = a->scalarInputCount == 8;
 		const bool flagged = a->scalarInputCount == 7 || counted;
-		if ((a->scalarInputCount != 6 && !flagged) || a->scalarOutputCount != (flagged ? 2u : 1u))
-			return kIOReturnBadArgument;
 		if (flagged && in[6] > UINT32_MAX)
 			return kIOReturnBadArgument;
 		if (counted && (in[7] == 0 || in[7] > UINT32_MAX))
@@ -325,12 +316,9 @@ IOReturn RgfxAcceleratorUserClient::contextMethod(uint32_t selector,
 			out[1] = granted;
 		return kIOReturnSuccess;
 	}
-	case kRgfxAccelMethodQueueDestroy: {
-		if (a->scalarInputCount != 1)
-			return kIOReturnBadArgument;
+	case kRgfxAccelMethodQueueDestroy:
 		destroyQueueIfTracked(in[0]);
 		return kIOReturnSuccess;
-	}
 	case kRgfxAccelMethodSubmit:
 		return submitMethod(a);
 	case kRgfxAccelMethodSubmitBatch:
@@ -339,29 +327,6 @@ IOReturn RgfxAcceleratorUserClient::contextMethod(uint32_t selector,
 		return takeAnswersMethod(a);
 	case kRgfxAccelMethodWaitCompletions:
 		return waitCompletionsMethod(a);
-	case kRgfxAccelMethodSurfaceScanout: {
-		if (a->scalarInputCount != 2 || a->scalarOutputCount != 5)
-			return kIOReturnBadArgument;
-		// The surface's one buffer.
-		if (in[0] == 0 || in[0] > UINT32_MAX || in[1] != 0)
-			return kIOReturnBadArgument;
-		// An ask, so no grant outlives the close's revokeGrants.
-		UInt32 ctx = 0;
-		Ask ask = {this, beginAsk(&ctx)};
-		if (!ask.begun)
-			return kIOReturnBadArgument;
-		RgfxAccelerator::Scanout scanout = {};
-		IOReturn r = owner->grantSurfaceScanout(this, ctx, task, static_cast<UInt32>(in[0]),
-		                                        &scanout);
-		if (r != kIOReturnSuccess)
-			return r;
-		a->scalarOutput[0] = scanout.offset;
-		a->scalarOutput[1] = scanout.length;
-		a->scalarOutput[2] = scanout.width;
-		a->scalarOutput[3] = scanout.height;
-		a->scalarOutput[4] = scanout.rowBytes;
-		return kIOReturnSuccess;
-	}
 	case kRgfxAccelMethodSurfaceBlock: {
 		// Three inputs ask for a copy block; a fourth of 1, for one in place; a fifth and a
 		// sixth name the surface and whether it may be cached, and a struct input with them is
@@ -369,9 +334,6 @@ IOReturn RgfxAcceleratorUserClient::contextMethod(uint32_t selector,
 		// its mapping where it lists them (RgfxDeferCarry.hpp). A fifth output says whether
 		// it is.
 		const UInt32 inputs = a->scalarInputCount;
-		if ((inputs < 3 || inputs > 6 || inputs == 5) ||
-		    (a->scalarOutputCount != 4 && a->scalarOutputCount != 5))
-			return kIOReturnBadArgument;
 		RgfxSurfacePagesLayout given = {};
 		RgfxSurfaceResident resident = {};
 		const bool laidOut = a->structureInputSize != 0 || a->structureInputDescriptor;
@@ -413,15 +375,11 @@ IOReturn RgfxAcceleratorUserClient::contextMethod(uint32_t selector,
 		return kIOReturnSuccess;
 	}
 	case kRgfxAccelMethodSurfaceBlockRelease:
-		if (a->scalarInputCount != 1)
-			return kIOReturnBadArgument;
 		return owner->releaseSurfaceBlock(this, in[0]);
 	case kRgfxAccelMethodPagesBlock: {
 		// A third output, the view's GPU address, where the bundle asks for it
 		// (kRgfxKextFeatureImportAddresses). The third input's bits are pagesBlock's to check
 		// (rgfxPagesWiring).
-		if (a->scalarInputCount != 3 || a->scalarOutputCount < 2 || a->scalarOutputCount > 3)
-			return kIOReturnBadArgument;
 		// An ask, so no pages block is made for a context releaseContext has closed: every block
 		// of the client's goes after its close.
 		UInt32 ctx = 0;
@@ -439,8 +397,6 @@ IOReturn RgfxAcceleratorUserClient::contextMethod(uint32_t selector,
 		return kIOReturnSuccess;
 	}
 	case kRgfxAccelMethodPagesChunked: {
-		if (a->scalarInputCount != 1 || a->scalarOutputCount != 3)
-			return kIOReturnBadArgument;
 		// An ask, as PagesBlock's.
 		UInt32 ctx = 0;
 		Ask ask = {this, beginAsk(&ctx)};
@@ -458,7 +414,7 @@ IOReturn RgfxAcceleratorUserClient::contextMethod(uint32_t selector,
 	case kRgfxAccelMethodSurfaceWrites:
 		return surfaceWritesMethod(a);
 	case kRgfxAccelMethodSurfaceSeeds: {
-		if (a->scalarInputCount != 1 || a->scalarOutputCount != 2 || in[0] > UINT32_MAX)
+		if (in[0] > UINT32_MAX)
 			return kIOReturnBadArgument;
 		uint32_t lockSeed = 0, unlockSeed = 0;
 		IOReturn r = rgfxSurfaceLocksSeeds(owner, task, static_cast<uint32_t>(in[0]), &lockSeed,
@@ -470,7 +426,7 @@ IOReturn RgfxAcceleratorUserClient::contextMethod(uint32_t selector,
 		return kIOReturnSuccess;
 	}
 	case kRgfxAccelMethodSurfaceRetire:
-		if (a->scalarInputCount != 2 || !ownsQueue(in[0]))
+		if (!ownsQueue(in[0]))
 			return kIOReturnBadArgument;
 		owner->retireSurfaceWrites(in[0], in[1]);
 		return kIOReturnSuccess;
@@ -483,20 +439,16 @@ IOReturn RgfxAcceleratorUserClient::contextMethod(uint32_t selector,
 	case kRgfxAccelMethodPrivateGive:
 		return privateGiveMethod(a);
 	case kRgfxAccelMethodFeatures: {
-		if (a->scalarInputCount != 0 || a->scalarOutputCount != 3)
-			return kIOReturnBadArgument;
 		out[0] = owner->featureWord();
 		uint64_t kext = kRgfxKextFeatureWord;
-		if (!rgfxSurfaceUnlockSeedExported())
-			kext &= ~static_cast<uint64_t>(kRgfxKextFeatureSurfaceSeeds);
 		if (!owner->poolMemory())
 			kext &= ~static_cast<uint64_t>(kRgfxKextFeaturePool |
 			                               kRgfxKextFeaturePoolAddresses);
-		if (!rgfxGpuTimeRelease(version_major))
-			kext &= ~static_cast<uint64_t>(kRgfxKextFeatureGpuTime);
+		kext = rgfxAwaitKextWord(kext, owner->featureExt());
 		kext = rgfxHoldKextWord(rgfxShtexKextWord(kext, owner->featureExt()),
 		                        owner->surfaceHold() ? RGFX_FEATURE_EXT_SURFACE_HOLD : 0);
-		out[1] = rgfxCreatorKextWord(kext, owner->featureExtTaken());
+		const uint32_t taken = owner->featureExtTaken();
+		out[1] = rgfxManagedPlaceKextWord(rgfxCreatorKextWord(kext, taken), taken);
 		out[2] = kRgfxSelectorMap;
 		return kIOReturnSuccess;
 	}
@@ -505,32 +457,36 @@ IOReturn RgfxAcceleratorUserClient::contextMethod(uint32_t selector,
 	}
 }
 
-// MARK: - Shared events' ports
+// MARK: - Shared events and textures
 
 namespace {
 // How a shared event's name or import waits for the device: until the host answers
 // (ReimsGraphics::kLifecycleUntilAnswered), which it does on the caller's context's lane, behind
 // what the context posted before it, a pipeline's compile among them.
 constexpr UInt32 kShareWait = ReimsGraphics::kLifecycleUntilAnswered;
+
+// Posts `m` of `type` for `owner` and takes the device's answer to it, a `replyType`, into
+// `*answer`. *posted, where asked for: posted, answered or not, unanswered where the wait ended at
+// the thread's abort (kIOReturnAborted).
+template <class M, class Answer>
+IOReturn exchange(RgfxAccelerator *owner, UInt32 type, const M &m, UInt32 replyType, Answer *answer,
+                  bool *posted = nullptr)
+{
+	UInt8 reply[ReimsGraphics::kLifecycleReplyMax];
+	UInt32 length = 0;
+	UInt64 seqno = 0;
+	IOReturn r = owner->postLifecycle(type, &m, sizeof(m), replyType, reply, sizeof(reply), &length,
+	                                  &seqno, kShareWait);
+	if (posted)
+		*posted = r == kIOReturnSuccess || r == kIOReturnAborted;
+	if (r != kIOReturnSuccess)
+		return r;
+	if (length < sizeof(*answer))
+		return kIOReturnInternalError;
+	memcpy(answer, reply, sizeof(*answer));
+	return kIOReturnSuccess;
+}
 } // namespace
-
-IOReturn RgfxAcceleratorUserClient::connectClient(IOUserClient *client)
-{
-	RgfxSharedEventUserClient *port = OSDynamicCast(RgfxSharedEventUserClient, client);
-	const bool share = ucType == kRgfxAccelUserClientType && port &&
-	                   rgfxPortIsShareOf(port->acceleratorOf(), owner);
-	return share ? kIOReturnSuccess : kIOReturnBadArgument;
-}
-
-bool RgfxAcceleratorUserClient::holdsContext(task_t caller, UInt64 ctx)
-{
-	if (ucType != kRgfxAccelUserClientType)
-		return false;
-	IOLockLock(listLock);
-	const bool holds = !asks.closing && rgfxPortCallerHolds(task, caller, hasContext, context, ctx);
-	IOLockUnlock(listLock);
-	return holds;
-}
 
 IOReturn RgfxAcceleratorUserClient::exportSharedEvent(UInt64 ctx, UInt64 eventId, UInt64 listen,
                                                       UInt64 name, UInt32 *status, bool *posted)
@@ -542,21 +498,12 @@ IOReturn RgfxAcceleratorUserClient::exportSharedEvent(UInt64 ctx, UInt64 eventId
 	if (!ask.begun || asked != ctx || !ownsQueue(listen))
 		return kIOReturnBadArgument;
 	RgfxSharedEventName m = rgfxSharedEventNameMessage(eventId, name, listen);
-	UInt8 reply[ReimsGraphics::kLifecycleReplyMax];
-	UInt32 length = 0;
-	UInt64 seqno = 0;
-	IOReturn r = owner->postLifecycle(RGFX_CMD_SHARED_EVENT_NAME, &m, sizeof(m), RGFX_EVT_COMPLETE,
-	                                  reply, sizeof(reply), &length, &seqno, kShareWait);
-	// Posted, answered or not: unanswered where the wait ended at the thread's abort.
-	*posted = r == kIOReturnSuccess || r == kIOReturnAborted;
-	if (r != kIOReturnSuccess)
-		return r;
 	RgfxComplete complete = {};
-	if (length < sizeof(complete))
-		return kIOReturnInternalError;
-	memcpy(&complete, reply, sizeof(complete));
-	*status = complete.status;
-	return kIOReturnSuccess;
+	const IOReturn r = exchange(owner, RGFX_CMD_SHARED_EVENT_NAME, m, RGFX_EVT_COMPLETE, &complete,
+	                            posted);
+	if (r == kIOReturnSuccess)
+		*status = complete.status;
+	return r;
 }
 
 IOReturn RgfxAcceleratorUserClient::importSharedEvent(UInt64 ctx, UInt64 eventId, UInt64 listen,
@@ -568,27 +515,16 @@ IOReturn RgfxAcceleratorUserClient::importSharedEvent(UInt64 ctx, UInt64 eventId
 	if (!ask.begun || asked != ctx || !ownsQueue(listen))
 		return kIOReturnBadArgument;
 	RgfxSharedEventImport m = rgfxSharedEventImportMessage(eventId, name, listen);
-	UInt8 reply[ReimsGraphics::kLifecycleReplyMax];
-	UInt32 length = 0;
-	UInt64 seqno = 0;
-	IOReturn r = owner->postLifecycle(RGFX_CMD_SHARED_EVENT_IMPORT, &m, sizeof(m),
-	                                  RGFX_EVT_SHARED_EVENT_VALUE, reply, sizeof(reply), &length,
-	                                  &seqno, kShareWait);
+	RgfxSharedEventValue answer = {};
+	const IOReturn r = exchange(owner, RGFX_CMD_SHARED_EVENT_IMPORT, m, RGFX_EVT_SHARED_EVENT_VALUE,
+	                            &answer);
 	if (r == kIOReturnAborted) {
 		// Posted and not answered, its thread aborted: the process takes the import as failed,
 		// and the device keeps nothing of it, the destroy following the import on the ring.
-		RgfxObjectDestroy destroy = {};
-		destroy.header.type = RGFX_CMD_OBJECT_DESTROY;
-		destroy.obj_id = eventId;
-		owner->postLifecycle(RGFX_CMD_OBJECT_DESTROY, &destroy, sizeof(destroy), 0, nullptr, 0,
-		                     nullptr, nullptr, 0);
+		owner->destroyObject(eventId);
 	}
 	if (r != kIOReturnSuccess)
 		return r;
-	RgfxSharedEventValue answer = {};
-	if (length < sizeof(answer))
-		return kIOReturnInternalError;
-	memcpy(&answer, reply, sizeof(answer));
 	*status = answer.status;
 	*value = answer.value;
 	return kIOReturnSuccess;
@@ -604,22 +540,12 @@ IOReturn RgfxAcceleratorUserClient::exportSharedTexture(UInt64 ctx, UInt64 objId
 	if (!ask.begun || asked != ctx)
 		return kIOReturnBadArgument;
 	RgfxSharedTextureName m = rgfxSharedTextureNameMessage(objId, name);
-	UInt8 reply[ReimsGraphics::kLifecycleReplyMax];
-	UInt32 length = 0;
-	UInt64 seqno = 0;
-	IOReturn r = owner->postLifecycle(RGFX_CMD_SHARED_TEXTURE_NAME, &m, sizeof(m),
-	                                  RGFX_EVT_COMPLETE, reply, sizeof(reply), &length, &seqno,
-	                                  kShareWait);
-	// Posted, answered or not: unanswered where the wait ended at the thread's abort.
-	*posted = r == kIOReturnSuccess || r == kIOReturnAborted;
-	if (r != kIOReturnSuccess)
-		return r;
 	RgfxComplete complete = {};
-	if (length < sizeof(complete))
-		return kIOReturnInternalError;
-	memcpy(&complete, reply, sizeof(complete));
-	*status = complete.status;
-	return kIOReturnSuccess;
+	const IOReturn r = exchange(owner, RGFX_CMD_SHARED_TEXTURE_NAME, m, RGFX_EVT_COMPLETE,
+	                            &complete, posted);
+	if (r == kIOReturnSuccess)
+		*status = complete.status;
+	return r;
 }
 
 IOReturn RgfxAcceleratorUserClient::importSharedTexture(UInt64 ctx, UInt64 objId,
@@ -633,27 +559,16 @@ IOReturn RgfxAcceleratorUserClient::importSharedTexture(UInt64 ctx, UInt64 objId
 	if (!ask.begun || asked != ctx)
 		return kIOReturnBadArgument;
 	RgfxSharedTextureImport m = rgfxSharedTextureImportMessage(objId, name, resourceId);
-	UInt8 reply[ReimsGraphics::kLifecycleReplyMax];
-	UInt32 length = 0;
-	UInt64 seqno = 0;
-	IOReturn r = owner->postLifecycle(RGFX_CMD_SHARED_TEXTURE_IMPORT, &m, sizeof(m),
-	                                  RGFX_EVT_SHARED_TEXTURE, reply, sizeof(reply), &length,
-	                                  &seqno, kShareWait);
+	RgfxSharedTexture answer = {};
+	const IOReturn r = exchange(owner, RGFX_CMD_SHARED_TEXTURE_IMPORT, m, RGFX_EVT_SHARED_TEXTURE,
+	                            &answer);
 	if (r == kIOReturnAborted) {
 		// Posted and not answered, its thread aborted: the process takes the import as failed,
 		// and the device keeps nothing of it, the destroy following the import on the ring.
-		RgfxObjectDestroy destroy = {};
-		destroy.header.type = RGFX_CMD_OBJECT_DESTROY;
-		destroy.obj_id = objId;
-		owner->postLifecycle(RGFX_CMD_OBJECT_DESTROY, &destroy, sizeof(destroy), 0, nullptr, 0,
-		                     nullptr, nullptr, 0);
+		owner->destroyObject(objId);
 	}
 	if (r != kIOReturnSuccess)
 		return r;
-	RgfxSharedTexture answer = {};
-	if (length < sizeof(answer))
-		return kIOReturnInternalError;
-	memcpy(&answer, reply, sizeof(answer));
 	*status = answer.status;
 	*desc = answer.desc;
 	return kIOReturnSuccess;
@@ -678,6 +593,7 @@ static bool lastLibraryChunk(const UInt8 *message, UInt64 size)
 // waiting where a deferred slot is free (postDeferred), its answer then taken through
 // kRgfxAccelMethodTakeAnswers; one with kRgfxSubmitShared is so posted where the kext keeps an
 // equal create's answer by its pipeline key (RgfxSharedPipelines.hpp), which it answers at once.
+// A PIPELINE_AWAIT goes deferred alone, and is refused where no slot is free.
 // Every answer to a pipeline create the kext waited for that carries a made pipeline's key is
 // kept so, and a kept answer whose equal create the device then refuses is forgotten.
 IOReturn RgfxAcceleratorUserClient::submitMethod(IOExternalMethodArguments *a)
@@ -699,9 +615,8 @@ IOReturn RgfxAcceleratorUserClient::submitMethod(IOExternalMethodArguments *a)
 	// One output, and the flags alone, or a shared create's: its key after the flags and two
 	// outputs, not deferred besides.
 	const bool shaped =
-	    sharedAsked ? a->scalarInputCount == 1 + kRgfxSubmitKeyWords && a->scalarOutputCount == 2 &&
-	                      !deferAsked
-	                : a->scalarInputCount <= 1 && a->scalarOutputCount == 1;
+	    sharedAsked ? a->scalarInputCount == 1 + kRgfxSubmitKeyWords && !deferAsked
+	                : a->scalarInputCount <= 1;
 	if (!open || !shaped ||
 	    (flags & ~uint64_t{kRgfxSubmitDeferred | kRgfxSubmitShared | kRgfxSubmitAnswered}) != 0 ||
 	    (answeredAsked && (deferAsked || sharedAsked)))
@@ -734,7 +649,8 @@ IOReturn RgfxAcceleratorUserClient::submitMethod(IOExternalMethodArguments *a)
 	const bool pipeline = rgfxSubmitIsPipelineCreate(type);
 	if (r == kIOReturnSuccess &&
 	    (!rgfxSubmitAdmitted(type) || (objId >> RGFX_CONTEXT_OBJ_ID_SHIFT) != ctx ||
-	     ((deferAsked || sharedAsked) && !pipeline) ||
+	     (deferAsked && rgfxSubmitDeferredReply(type) == 0) || (sharedAsked && !pipeline) ||
+	     (rgfxSubmitOnlyDeferred(type) && !deferAsked) ||
 	     (answeredAsked && !rgfxSubmitAnsweredAdmitted(type, owner->surfaceHold()))))
 		r = kIOReturnBadArgument;
 	// An OBJECT_DESTROY of one of the client's command queues is the one accepted message that
@@ -773,7 +689,8 @@ IOReturn RgfxAcceleratorUserClient::submitMethod(IOExternalMethodArguments *a)
 	// COMPLETE of a library create or lookup (a library's last region chunk is its create), of a
 	// dynamic library create, of an argument layout, whose layout the device writes into the
 	// client's block before it, or of a pages buffer's address query, an RgfxPagesAnswer
-	// (IMPORT_ADDRESSES_LATER), which makes nothing, so none is destroyed behind it; and the
+	// (IMPORT_ADDRESSES_LATER), or of the ask of a Managed texture's place (MANAGED_PLACE), which
+	// make nothing, so none is destroyed behind them; and the
 	// COMPLETE of a texture over a pages buffer posted answered (kRgfxSubmitAnswered), which the
 	// device gives once the texture is made, so the process writes the buffer only after the make
 	// (RgfxSurfaceHold.hpp).
@@ -794,7 +711,7 @@ IOReturn RgfxAcceleratorUserClient::submitMethod(IOExternalMethodArguments *a)
 		replyType = RGFX_EVT_FUNCTION_POINTER_STATE;
 	else if (type == RGFX_CMD_LIBRARY_CREATE || type == RGFX_CMD_LIBRARY_LOOKUP ||
 	         type == RGFX_CMD_ARGUMENT_LAYOUT || type == RGFX_CMD_DYNAMIC_LIBRARY_CREATE ||
-	         type == RGFX_CMD_PAGES_BUFFER_ADDRESS ||
+	         type == RGFX_CMD_PAGES_BUFFER_ADDRESS || type == RGFX_CMD_MANAGED_TEXTURE_PLACE ||
 	         (type == RGFX_CMD_LIBRARY_FROM_REGION && lastLibraryChunk(message, size)) ||
 	         answeredAsked)
 		replyType = RGFX_EVT_COMPLETE;
@@ -813,7 +730,7 @@ IOReturn RgfxAcceleratorUserClient::submitMethod(IOExternalMethodArguments *a)
 		r = owner->postDeferred(ctx, type, message, static_cast<UInt32>(size), &seqno,
 		                        sharedAsked ? key : nullptr);
 		deferred = r == kIOReturnSuccess;
-		if (r == kIOReturnNoResources)
+		if (r == kIOReturnNoResources && !rgfxSubmitOnlyDeferred(type))
 			r = kIOReturnSuccess;
 		if (deferred && sharedAsked) {
 			sharedHit = true;
@@ -843,11 +760,7 @@ IOReturn RgfxAcceleratorUserClient::submitMethod(IOExternalMethodArguments *a)
 		// context that has closed: destroy it, so the device keeps nothing of it. The destroy
 		// follows the create on the ring, and cancels it where it is still being made. A query or
 		// a write into an object makes nothing, so nothing follows.
-		RgfxObjectDestroy destroy = {};
-		destroy.header.type = RGFX_CMD_OBJECT_DESTROY;
-		destroy.obj_id = objId;
-		owner->postLifecycle(RGFX_CMD_OBJECT_DESTROY, &destroy, sizeof(destroy), 0, nullptr, 0,
-		                     nullptr, nullptr, 0);
+		owner->destroyObject(objId);
 	}
 	// A deferred create's slot, taken after its context's close dropped the context's: freed
 	// too, as no one takes it now. Its own slot alone, by its seqno: a new context may have the
@@ -876,7 +789,8 @@ IOReturn RgfxAcceleratorUserClient::submitMethod(IOExternalMethodArguments *a)
 // (RgfxAccelerator::postRun), and each queue's destroy routed as submitMethod routes it
 // (destroyQueueIfTracked) after the run before it. An object made for a context that closed
 // since the check is destroyed behind it, as submitMethod does
-// (rgfxSubmitDestroysBehind). The count out says how many went: all of them, but where a run met
+// (rgfxSubmitDestroysBehind). The count out, with the memory the device has left beside it
+// (rgfxSubmitBatchOut), says how many went: all of them, but where a run met
 // a ring that stayed full or a device that stopped. With a queue, its producer and the publish's
 // flags in, the queue's ring is published after them once all went, and the second output says
 // whether it was (RgfxQueuePublish.hpp).
@@ -889,9 +803,8 @@ IOReturn RgfxAcceleratorUserClient::submitBatchMethod(IOExternalMethodArguments 
 	// An inline struct in, in kernel memory already: whole messages back to back.
 	const UInt64 size = a->structureInputSize;
 	const bool publishes = a->scalarInputCount == 3;
-	if (!open || (a->scalarInputCount != 0 && !publishes) ||
-	    a->scalarOutputCount != (publishes ? 2u : 1u) || a->structureInputDescriptor ||
-	    !a->structureInput || size == 0 || size > kRgfxSubmitBatchBytes ||
+	if (!open || a->structureInputDescriptor || !a->structureInput || size == 0 ||
+	    size > kRgfxSubmitBatchBytes ||
 	    (publishes && (a->scalarInput[2] & ~static_cast<uint64_t>(kRgfxPublishFlags)) != 0))
 		return kIOReturnBadArgument;
 	const UInt8 *messages = static_cast<const UInt8 *>(a->structureInput);
@@ -962,11 +875,7 @@ IOReturn RgfxAcceleratorUserClient::submitBatchMethod(IOExternalMethodArguments 
 	at = 0;
 	for (UInt32 i = 0; i < done && closedSince; i++) {
 		if (rgfxSubmitDestroysBehind(typeAt(at), true, false, true)) {
-			RgfxObjectDestroy destroy = {};
-			destroy.header.type = RGFX_CMD_OBJECT_DESTROY;
-			destroy.obj_id = objIdAt(at);
-			owner->postLifecycle(RGFX_CMD_OBJECT_DESTROY, &destroy, sizeof(destroy), 0, nullptr,
-			                     0, nullptr, nullptr, 0);
+			owner->destroyObject(objIdAt(at));
 		}
 		at += sizeAt(at);
 	}
@@ -979,7 +888,7 @@ IOReturn RgfxAcceleratorUserClient::submitBatchMethod(IOExternalMethodArguments 
 		        ? 1
 		        : 0;
 	}
-	a->scalarOutput[0] = done;
+	a->scalarOutput[0] = rgfxSubmitBatchOut(done, owner->memoryRoom());
 	return kIOReturnSuccess;
 }
 
@@ -987,16 +896,28 @@ IOReturn RgfxAcceleratorUserClient::submitBatchMethod(IOExternalMethodArguments 
 // pipeline creates the device has given, after waiting for the one asked for, until it is
 // answered (kAnswerWait). Always succeeds with what it took, the answers' count out, so none is
 // lost on a wait that ended first, at the device's stop or the thread's abort: the caller finds
-// whether the one it waited for is among them.
+// whether the one it waited for is among them. With kRgfxTakeAnyAnswer it waits for any and takes
+// none, and answers how the wait ended.
 IOReturn RgfxAcceleratorUserClient::takeAnswersMethod(IOExternalMethodArguments *a)
 {
 	IOLockLock(listLock);
 	const bool open = hasContext;
 	const UInt32 ctx = context;
 	IOLockUnlock(listLock);
-	if (!open || a->scalarInputCount != 1 || a->scalarOutputCount != 1 || !a->structureOutput)
-		return kIOReturnBadArgument;
 	UInt32 length = 0, count = 0;
+	switch (rgfxTakeAskOf(open, a->scalarInput[0], a->structureOutput != nullptr)) {
+	case kRgfxTakeClosed:
+		return kIOReturnNotOpen;
+	case kRgfxTakeRefused:
+		return kIOReturnBadArgument;
+	case kRgfxTakeWaitsForAny:
+		a->scalarOutput[0] = 0;
+		a->structureOutputSize = 0;
+		return owner->takeDeferred(ctx, kRgfxTakeAnyAnswer, kAnswerWait, nullptr, 0, &length,
+		                           &count);
+	case kRgfxTakeAnswers:
+		break;
+	}
 	owner->takeDeferred(ctx, a->scalarInput[0], kAnswerWait,
 	                    static_cast<UInt8 *>(a->structureOutput), a->structureOutputSize, &length,
 	                    &count);
@@ -1050,7 +971,7 @@ bool RgfxAcceleratorUserClient::destroyQueueIfTracked(UInt64 objId)
 	if (found) {
 		dropQueueHeaders(kDropQueue, objId);
 		owner->unwatchQueue(this, objId);
-		owner->closeQueue(objId);
+		owner->destroyObject(objId);
 	}
 	IOLockUnlock(queueLock);
 	return found;
@@ -1059,7 +980,7 @@ bool RgfxAcceleratorUserClient::destroyQueueIfTracked(UInt64 objId)
 void RgfxAcceleratorUserClient::keepQueueHeader(UInt64 objId, UInt64 block, UInt64 ring)
 {
 	// Only a ring in a block of the client's own, which its free names (a shared surface's block
-	// or a granted scanout goes another way), and whose offset is a doorbell id.
+	// goes another way), and whose offset is a doorbell id.
 	if (ring > UINT32_MAX || !owner->ownsBlock(this, block))
 		return;
 	volatile UInt8 *header = nullptr;
@@ -1137,7 +1058,7 @@ bool RgfxAcceleratorUserClient::publishQueue(UInt64 objId, UInt64 producer, UInt
 // the client's queues writes, whose CPU locks wait for it from here.
 IOReturn RgfxAcceleratorUserClient::surfaceWritesMethod(IOExternalMethodArguments *a)
 {
-	if (!hasContext || a->scalarInputCount != 0 || a->scalarOutputCount != 0)
+	if (!hasContext)
 		return kIOReturnBadArgument;
 	IOMemoryDescriptor *desc = a->structureInputDescriptor;
 	UInt64 size = desc ? desc->getLength() : a->structureInputSize;
@@ -1183,8 +1104,6 @@ IOReturn RgfxAcceleratorUserClient::surfaceWritesMethod(IOExternalMethodArgument
 // sleeps here, interruptibly, until a completion ring of the client's holds records for it.
 IOReturn RgfxAcceleratorUserClient::waitCompletionsMethod(IOExternalMethodArguments *a)
 {
-	if ((a->scalarInputCount != 1 && a->scalarInputCount != 2) || a->scalarOutputCount != 1)
-		return kIOReturnBadArgument;
 	// The GPU time the bundle hands over (kRgfxKextFeatureGpuTime), charged before the wait and
 	// before the spin lock, under which nothing may allocate or call out.
 	if (a->scalarInputCount == 2)
@@ -1216,7 +1135,7 @@ IOReturn RgfxAcceleratorUserClient::waitCompletionsMethod(IOExternalMethodArgume
 
 void RgfxAcceleratorUserClient::chargeGpu(uint64_t ns)
 {
-	if (ns == 0 || !rgfxGpuTimeRelease(version_major))
+	if (ns == 0)
 		return;
 	const uint64_t now = rgfxUptimeNs();
 	ns = rgfxGpuCharge(ns, now, &gpuChargedUntilNs);
@@ -1264,14 +1183,6 @@ bool RgfxAcceleratorUserClient::beginAsk(UInt32 *ctx)
 	*ctx = context;
 	IOLockUnlock(listLock);
 	return begun;
-}
-
-OSObject *RgfxAcceleratorUserClient::lookupSurfaceOfProcess(uint32_t surfaceId, bool *asked)
-{
-	UInt32 ctx = 0;
-	Ask ask = {this, beginAsk(&ctx)};
-	*asked = ask.begun && owner;
-	return *asked ? rgfxSurfaceLocksLookup(owner, task, surfaceId) : nullptr;
 }
 
 void RgfxAcceleratorUserClient::endAsk()
@@ -1338,7 +1249,7 @@ void RgfxAcceleratorUserClient::releaseContext()
 		return;
 	}
 	for (UInt32 i = 0; i < listed; i++)
-		accel->closeQueue(queues[i]);
+		accel->destroyObject(queues[i]);
 	// What the context held goes only once the device has answered the close: it then holds
 	// nothing of it, maps none of its resource ids or GPU addresses to an object, and the
 	// context's command buffers have finished. A close answered late lets go of it then.
@@ -1363,7 +1274,6 @@ void RgfxAcceleratorUserClient::releaseContext()
 		accel->dropSurfaceBlocks(this, false);
 		break;
 	}
-	accel->revokeGrants(this);
 	IOLockUnlock(queueLock);
 	// The device dropped this context's objects at its close: a block whose release it refused
 	// because an object lay in it may now be free to go.
@@ -1376,10 +1286,6 @@ void RgfxAcceleratorUserClient::releaseContext()
 // context releaseContext has closed: the close takes every listed block out of the process.
 IOReturn RgfxAcceleratorUserClient::poolTakeMethod(IOExternalMethodArguments *a)
 {
-	// Four outputs from a bundle that asks for the block's GPU address too
-	// (kRgfxKextFeaturePoolAddresses), three from one before it.
-	if (a->scalarInputCount != 1 || (a->scalarOutputCount != 3 && a->scalarOutputCount != 4))
-		return kIOReturnBadArgument;
 	UInt32 ctx = 0;
 	Ask ask = {this, beginAsk(&ctx)};
 	if (!ask.begun)
@@ -1420,6 +1326,7 @@ IOReturn RgfxAcceleratorUserClient::poolTakeMethod(IOExternalMethodArguments *a)
 	a->scalarOutput[0] = address;
 	a->scalarOutput[1] = block.offset;
 	a->scalarOutput[2] = block.length;
+	// A bundle that asks for the block's GPU address too (kRgfxKextFeaturePoolAddresses).
 	if (a->scalarOutputCount == 4)
 		a->scalarOutput[3] = gpuAddress;
 	return kIOReturnSuccess;
@@ -1430,8 +1337,6 @@ IOReturn RgfxAcceleratorUserClient::poolTakeMethod(IOExternalMethodArguments *a)
 // maps. An ask, as a take is, so the close never posts its CONTEXT_CLOSE between the two.
 IOReturn RgfxAcceleratorUserClient::poolGiveMethod(IOExternalMethodArguments *a)
 {
-	if (a->scalarInputCount != 1 || a->scalarOutputCount != 0)
-		return kIOReturnBadArgument;
 	UInt32 ctx = 0;
 	Ask ask = {this, beginAsk(&ctx)};
 	if (!ask.begun)
@@ -1453,8 +1358,6 @@ IOReturn RgfxAcceleratorUserClient::poolGiveMethod(IOExternalMethodArguments *a)
 // block the close then gives back.
 IOReturn RgfxAcceleratorUserClient::privateTakeMethod(IOExternalMethodArguments *a)
 {
-	if (a->scalarInputCount != 1 || a->scalarOutputCount != 2)
-		return kIOReturnBadArgument;
 	UInt32 ctx = 0;
 	Ask ask = {this, beginAsk(&ctx)};
 	if (!ask.begun)
@@ -1474,8 +1377,6 @@ IOReturn RgfxAcceleratorUserClient::privateTakeMethod(IOExternalMethodArguments 
 // CONTEXT_CLOSE between the process's last destroys and the give.
 IOReturn RgfxAcceleratorUserClient::privateGiveMethod(IOExternalMethodArguments *a)
 {
-	if (a->scalarInputCount != 2 || a->scalarOutputCount != 0)
-		return kIOReturnBadArgument;
 	UInt32 ctx = 0;
 	Ask ask = {this, beginAsk(&ctx)};
 	if (!ask.begun)
@@ -1508,41 +1409,6 @@ void RgfxAcceleratorUserClient::closePoolBlocks()
 		      context, closed, bytes);
 }
 
-// kRgfxAccelMethodCpuPats (RgfxUserClientABI.hpp): every online CPU's PAT, each read by its CPU
-// into its own entry of a record sized to the kernel's CPU count (RgfxPat.hpp), for an
-// administrator's process, as the read stops every CPU for a moment.
-IOReturn RgfxAcceleratorUserClient::cpuPatsMethod(IOExternalMethodArguments *a)
-{
-#if defined(__x86_64__)
-	if (a->scalarInputCount != 0 || a->scalarOutputCount != 3 || a->structureInputSize != 0 ||
-	    a->structureOutputDescriptor || a->structureOutputSize % sizeof(uint64_t) != 0 ||
-	    (a->structureOutputSize && !a->structureOutput))
-		return kIOReturnBadArgument;
-	if (IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeAdministrator) !=
-	    kIOReturnSuccess)
-		return kIOReturnNotPrivileged;
-	const uint32_t count = rgfxPatCpuCount();
-	const vm_size_t bytes = count * sizeof(uint64_t);
-	uint64_t *pats = count ? static_cast<uint64_t *>(IOMalloc(bytes)) : nullptr;
-	if (!pats)
-		return kIOReturnNoMemory;
-	RgfxCpuPats record = {pats, count, 0, 0};
-	rgfxPatRead(&record);
-	const uint32_t fit = static_cast<uint32_t>(a->structureOutputSize / sizeof(uint64_t));
-	const uint32_t words = fit < count ? fit : count;
-	if (words)
-		memcpy(a->structureOutput, pats, words * sizeof(uint64_t));
-	a->structureOutputSize = static_cast<uint32_t>(words * sizeof(uint64_t));
-	a->scalarOutput[0] = record.answered;
-	a->scalarOutput[1] = count;
-	a->scalarOutput[2] = record.outside;
-	IOFree(pats, bytes);
-	return kIOReturnSuccess;
-#else
-	return kIOReturnUnsupported;
-#endif
-}
-
 // kRgfxAccelMethodDeviceInfo (RgfxUserClientABI.hpp): the device info the host wrote, read from
 // the region for the process, which maps no page of it; with the video caps after it
 // (RGFX_VIDEO_CAPS_OFFSET) where the output has room for both.
@@ -1555,8 +1421,7 @@ IOReturn RgfxAcceleratorUserClient::deviceInfoMethod(IOExternalMethodArguments *
 	static_assert(RGFX_VIDEO_CAPS_OFFSET == RGFX_DEVICE_INFO_OFFSET + sizeof(RgfxDeviceInfo),
 	              "the video caps follow the device info");
 	const UInt64 size = sizeof(RgfxDeviceInfo) + sizeof(RgfxVideoCaps);
-	if (a->scalarInputCount != 0 || a->scalarOutputCount != 0 || a->structureInputSize != 0 ||
-	    (outSize != sizeof(RgfxDeviceInfo) && outSize != size))
+	if (a->structureInputSize != 0 || (outSize != sizeof(RgfxDeviceInfo) && outSize != size))
 		return kIOReturnBadArgument;
 	const void *info = nullptr;
 	IOMemoryMap *map = owner->mapDeviceInfo(outSize, &info);

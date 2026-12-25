@@ -36,9 +36,9 @@ bool RgfxUploadPool::take(uint64_t size, RgfxUploadChunk *chunk)
 {
 	{
 		std::lock_guard<std::mutex> hold(m_lock);
-		for (size_t i = 0; i < m_free.size(); i++) {
+		for (size_t i = m_free.size(); i-- > 0;) {
 			if (m_free[i].size >= size) {
-				*chunk = m_free[i];
+				*chunk = std::move(m_free[i]);
 				m_free.erase(m_free.begin() + static_cast<std::ptrdiff_t>(i));
 				return true;
 			}
@@ -53,7 +53,7 @@ bool RgfxUploadPool::take(uint64_t size, RgfxUploadChunk *chunk)
 	                         RgfxRegion::kDefaultBlockAlign);
 	const MTLResourceOptions options =
 	    m_managed ? MTLResourceStorageModeManaged : MTLResourceStorageModeShared;
-	// A buffer of the slabs, in the process's own pages where the device maps them.
+	// A buffer of the slabs.
 	if (m_slabs != nullptr) {
 		RgfxBuffer *buffer = [RgfxBuffer bufferForDeviceWithLength:static_cast<NSUInteger>(bytes)
 		                                                   options:options
@@ -76,7 +76,7 @@ bool RgfxUploadPool::take(uint64_t size, RgfxUploadChunk *chunk)
 		}
 	}
 	// Where the slabs are the Shared pool's, a chunk is the pool's or none: the region is behind
-	// none of the process's buffers (RgfxSlabs.hpp, THE SOURCES), and the command buffer fails as
+	// none of the process's buffers (RgfxSlabs.hpp, THE SOURCE), and the command buffer fails as
 	// Metal's does where its memory runs out.
 	if (m_region == nullptr || (m_slabs != nullptr && !m_slabs->inRegion())) {
 		return false;
@@ -87,13 +87,15 @@ bool RgfxUploadPool::take(uint64_t size, RgfxUploadChunk *chunk)
 	}
 	uint8_t *ptr = const_cast<uint8_t *>(block.ptr);
 	// A buffer over the block: the host reads a Shared one's bytes in place, and a Managed one's
-	// CPU copy is them.
+	// CPU copy is them. The block goes back once the buffer's destroy has gone.
+	RgfxRegion *region = m_region;
+	const uint64_t offset = block.offset;
 	RgfxBuffer *buffer =
 	    [RgfxBuffer bufferOverHostMemoryWithContents:ptr
 	                                    regionOffset:block.offset
 	                                          length:static_cast<NSUInteger>(bytes)
 	                                         options:options
-	                                     deallocator:nil
+	                                     deallocator:^{ region->release(offset); }
 	                                          device:m_device
 	                                      serializer:m_serializer];
 	if (buffer == nil) {
@@ -139,7 +141,7 @@ RgfxBodyPool::~RgfxBodyPool()
 	}
 }
 
-bool RgfxBodyPool::take(uint64_t size, RgfxBodyBlock *block)
+bool RgfxBodyPool::take(uint64_t size, bool writeBack, RgfxBodyBlock *block)
 {
 	uint64_t bytes = kGranule;
 	while (bytes < size && bytes <= (UINT64_MAX >> 1)) {
@@ -152,7 +154,7 @@ bool RgfxBodyPool::take(uint64_t size, RgfxBodyBlock *block)
 		std::lock_guard<std::mutex> hold(m_lock);
 		size_t best = m_free.size();
 		for (size_t i = 0; i < m_free.size(); i++) {
-			const bool fits = m_free[i].size >= bytes;
+			const bool fits = m_free[i].writeBack == writeBack && m_free[i].size >= bytes;
 			if (fits && (best == m_free.size() || m_free[i].size < m_free[best].size))
 				best = i;
 		}
@@ -165,8 +167,11 @@ bool RgfxBodyPool::take(uint64_t size, RgfxBodyBlock *block)
 	if (m_region == nullptr) {
 		return false;
 	}
-	// Written only, never read back here: write-combined where the kext maps parts so.
-	RgfxRegion::Block made = m_region->allocate(bytes, RgfxRegion::kDefaultBlockAlign, 0);
+	// One that is only written, never read back here, is write-combined where the kext maps parts
+	// so.
+	constexpr uint64_t align = RgfxRegion::kDefaultBlockAlign;
+	RgfxRegion::Block made =
+	    writeBack ? m_region->allocate(bytes, align) : m_region->allocate(bytes, align, 0);
 	if (!made.ok) {
 		return false;
 	}
@@ -174,7 +179,7 @@ bool RgfxBodyPool::take(uint64_t size, RgfxBodyBlock *block)
 		std::lock_guard<std::mutex> hold(m_lock);
 		m_made++;
 	}
-	*block = {made.offset, made.ptr, bytes};
+	*block = {made.offset, made.ptr, bytes, writeBack};
 	return true;
 }
 
@@ -230,7 +235,8 @@ bool RgfxUploadArena::refill(RgfxUploadCursor &cursor, const void *bytes, uint64
 		m_chunks.push_back(chunk);
 		cursor.buffer = chunk.buffer;
 		cursor.bytes = chunk.bytes;
-		cursor.size = chunk.size;
+		// A chunk is kUploadChunkSize at least.
+		cursor.size = chunk.size - kUploadSlack;
 		cursor.generation = generation;
 		cursor.chunk = m_chunks.size() - 1;
 		at = 0;
@@ -272,10 +278,11 @@ void RgfxUploadArena::noteWritten(const RgfxUploadCursor &cursor)
 	chunk.written = std::max(chunk.written, std::min(cursor.at, chunk.size));
 }
 
-void RgfxUploadArena::tellWritten(std::vector<RgfxUploadWritten> *stream)
+std::vector<RgfxUploadWritten> RgfxUploadArena::tellWritten()
 {
+	std::vector<RgfxUploadWritten> records;
 	if (m_pool == nullptr || !m_pool->managed())
-		return;
+		return records;
 	// Each chunk's extent is noted as its runs end (release, refill): its encoders have ended.
 	std::vector<std::pair<id<MTLBuffer>, uint64_t>> written;
 	os_unfair_lock_lock(&m_lock);
@@ -287,14 +294,15 @@ void RgfxUploadArena::tellWritten(std::vector<RgfxUploadWritten> *stream)
 	os_unfair_lock_unlock(&m_lock);
 	// The chunks are the arena's until giveBack, after the host completed the buffer.
 	for (const auto &[buffer, length] : written) {
-		const uint64_t objId = stream != nullptr && [buffer isKindOfClass:[RgfxBuffer class]]
+		const uint64_t objId = [buffer isKindOfClass:[RgfxBuffer class]]
 		                           ? [static_cast<RgfxBuffer *>(buffer) rgfxRangeObjId]
 		                           : 0;
 		if (objId != 0)
-			stream->push_back(RgfxUploadWritten{objId, length});
+			records.push_back(RgfxUploadWritten{objId, length});
 		else
 			[buffer didModifyRange:NSMakeRange(0, static_cast<NSUInteger>(length))];
 	}
+	return records;
 }
 
 void RgfxUploadArena::giveBack()
@@ -348,6 +356,7 @@ const char *RgfxCopyReserve::make()
 	                                                  regionOffset:m_block.offset
 	                                                        length:kSize
 	                                                       options:MTLResourceStorageModeShared
+	                                                   deallocator:nil
 	                                                        device:m_device
 	                                                    serializer:m_serializer];
 	if (buffer == nil)

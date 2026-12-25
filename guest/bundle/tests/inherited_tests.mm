@@ -19,11 +19,17 @@
 // device's nil, as the x86 Macs answer (measured: macOS 26.7.1, the AMD Radeon Pro 5300M and the
 // Intel UHD 630), and the arm64 device's set of its own; the refusals Metal answers at a URL before it reads it
 // (checkUrlRefusals); the device's `name` from the host's GPU name, on either guest
-// (checkName); and that each call Metal's device ends the process at for its argument
+// (checkName), the other name MPS's code gets (checkMpsName) and the other class name the OpenGL
+// renderer's gets (checkGLClassName), and where a restart of strips that is off is sent
+// (checkGLRestart); its default sample positions
+// (checkSamplePositions); and that each call Metal's device ends the process at for its argument
 // ends it, in a process of its own (`inherited_tests --dies CASE BUNDLE`), with SIGABRT and
 // Metal's words on stderr.
 #import <Foundation/Foundation.h>
 
+#include "RgfxCaps.hpp"
+#include "RgfxGLCaller.hpp"
+#include "RgfxMpsCaller.hpp"
 #include "reims_graphics_wire.h"
 
 #include <dlfcn.h>
@@ -38,6 +44,7 @@
 #include <unistd.h>
 
 #include <string>
+#include <vector>
 
 extern char **environ;
 
@@ -306,6 +313,229 @@ void checkName(Class device, const char *bundle)
 	}
 }
 
+// The device's default sample positions (src/RgfxMetalDevice.mm), of its own and not its base's: at
+// each sample count its caps hold, Metal's (measured: the M3 Max at 1, 2 and 4 samples, the AMD
+// 5300M at 8), with nothing written past them; at a count they do not hold, nothing written. The
+// device is made as checkName's is.
+void checkSamplePositions(Class device, const char *bundle)
+{
+	struct Position {
+		float x, y;
+	};
+	using Load = bool (*)(void *caps, const RgfxDeviceInfo &info);
+	void *image = dlopen(bundle, RTLD_NOW | RTLD_NOLOAD);
+	const auto load = image ? reinterpret_cast<Load>(dlsym(image, "_ZN8RgfxCaps4loadERK14RgfxDeviceInfo")) : nullptr;
+	SEL ask = sel_registerName("getDefaultSamplePositions:count:");
+	Method mine = class_getInstanceMethod(device, ask), base = class_getInstanceMethod(class_getSuperclass(device), ask);
+	if (load == nullptr || mine == nullptr ||
+	    (base != nullptr && method_getImplementation(mine) == method_getImplementation(base))) {
+		fail(@"the bundle exports no RgfxCaps::load, or the device leaves getDefaultSamplePositions:count: to its base");
+		return;
+	}
+	id d = ((id(*)(id, SEL))objc_msgSend)((id)device, sel_registerName("alloc"));
+	void *caps = const_cast<void *>(((const void *(*)(id, SEL))objc_msgSend)(d, sel_registerName("caps")));
+	const std::vector<Position> wants[] = {
+	    {{0.5f, 0.5f}},
+	    {{0.75f, 0.75f}, {0.25f, 0.25f}},
+	    {{0.375f, 0.125f}, {0.875f, 0.375f}, {0.125f, 0.625f}, {0.625f, 0.875f}},
+	    {{0.5625f, 0.3125f}, {0.4375f, 0.6875f}, {0.8125f, 0.5625f}, {0.3125f, 0.1875f},
+	     {0.1875f, 0.8125f}, {0.0625f, 0.4375f}, {0.6875f, 0.9375f}, {0.9375f, 0.0625f}},
+	};
+	const Position unwritten = {-1.0f, -1.0f};
+	for (const bool eight : {true, false}) {
+		static RgfxDeviceInfo info;
+		memset(&info, 0, sizeof(info));
+		info.version = RGFX_DEVICE_INFO_VERSION;
+		for (int i = 0; i < 4; i++)
+			info.sample_counts[i] = i < 3 || eight;
+		if (!load(caps, info)) {
+			fail(@"RgfxCaps::load refused a device info of sample counts");
+			return;
+		}
+		for (NSUInteger count = 0; count <= 9; count++) {
+			std::vector<Position> want, got(10, unwritten);
+			for (const auto &w : wants)
+				if (w.size() == count && (count < 8 || eight))
+					want = w;
+			want.resize(10, unwritten);
+			((void (*)(id, SEL, Position *, NSUInteger))objc_msgSend)(d, ask, got.data(), count);
+			for (size_t i = 0; i < got.size(); i++)
+				if (got[i].x != want[i].x || got[i].y != want[i].y)
+					fail([NSString stringWithFormat:@"getDefaultSamplePositions: of %lu samples answers (%g, %g) at %zu "
+					                                @"(want (%g, %g))",
+					                                (unsigned long)count, got[i].x, got[i].y, i, want[i].x, want[i].y]);
+		}
+	}
+}
+
+// The device's name for MPS's code (src/RgfxMpsCaller.hpp says why it is another): for an address in
+// an image of the system's own MPS, a nested framework's and MPSGraph's among them, the host's
+// name without "AMD", "Intel" and "NVIDIA"; for one in Metal, Core ML, Vision, Foundation or this
+// program, what `name` answers them; and before the first release of the rule, macOS 11 (Darwin 20)
+// among them, or on one not read, every caller gets that. Each is asked twice, as the second answer
+// is the kept one, MPS first for half of the names and last for the others.
+void checkMpsName(const char *bundle)
+{
+	using Load = bool (*)(void *caps, const RgfxDeviceInfo &info);
+	using NameFor = NSString *(*)(const void *caps, const void *caller, int darwinMajor);
+	void *image = dlopen(bundle, RTLD_NOW | RTLD_NOLOAD);
+	const auto load = image ? reinterpret_cast<Load>(dlsym(image, "_ZN8RgfxCaps4loadERK14RgfxDeviceInfo")) : nullptr;
+	const auto nameFor =
+	    image ? reinterpret_cast<NameFor>(dlsym(image, "_Z17rgfxDeviceNameForRK8RgfxCapsPKvi")) : nullptr;
+	if (load == nullptr || nameFor == nullptr) {
+		fail(@"the bundle exports no RgfxCaps::load or no rgfxDeviceNameFor");
+		return;
+	}
+	const struct {
+		const char *framework, *cls;
+		bool mps;
+	} callers[] = {
+	    {"MetalPerformanceShaders", "MPSKernel", true},          // MPSCore's
+	    {"MetalPerformanceShaders", "MPSNDArrayMatrixMultiplication", true},
+	    {"MetalPerformanceShaders", "MPSMatrixMultiplication", true},
+	    {"MetalPerformanceShadersGraph", "MPSGraph", true},
+	    {"Metal", "MTLTextureDescriptor", false},
+	    {"CoreML", "MLModel", false},
+	    {"Vision", "VNRequest", false},
+	    {"Foundation", "NSFileManager", false},
+	};
+	const struct {
+		const char *host, *mps, *x86;
+	} names[] = {
+	    {"AMD Radeon 780M Graphics (RADV PHOENIX)", "Radeon 780M Graphics (RADV PHOENIX)", "AMD Radeon 780M Graphics (RADV PHOENIX)"},
+	    {"NVIDIA GeForce RTX 3090", "GeForce RTX 3090", "AMD - GeForce RTX 3090"},
+	    {"Intel(R) Iris(R) Xe Graphics (RPL-P)", "Iris(R) Xe Graphics (RPL-P)", "AMD - Iris(R) Xe Graphics (RPL-P)"},
+	    {"", "reims-graphics", "AMD - reims-graphics"},
+	};
+	alignas(RgfxCaps) static uint8_t caps[sizeof(RgfxCaps)]; // loaded by the bundle's own code
+	bool forward = true;
+	for (const auto &n : names) {
+		static RgfxDeviceInfo info;
+		memset(&info, 0, sizeof(info));
+		info.version = RGFX_DEVICE_INFO_VERSION;
+		info.name_len = static_cast<uint32_t>(strlen(n.host));
+		memcpy(info.name, n.host, info.name_len);
+		if (!load(caps, info)) {
+			fail([NSString stringWithFormat:@"RgfxCaps::load refused a device info of \"%s\"", n.host]);
+			continue;
+		}
+#if defined(__x86_64__)
+		const char *others = n.x86;
+#else
+		const char *others = n.host[0] ? n.host : "reims-graphics";
+#endif
+		const size_t count = sizeof(callers) / sizeof(callers[0]);
+		for (size_t k = 0; k < 2 * count; k++) {
+			const auto &c = callers[forward ? k % count : count - 1 - k % count];
+			dlopen([NSString stringWithFormat:@"/System/Library/Frameworks/%s.framework/%s", c.framework, c.framework].UTF8String, RTLD_NOW);
+			// An address in the class's own code, not NSObject's: past its first method's start.
+			unsigned methods = 0;
+			Method *own = class_copyMethodList(objc_getClass(c.cls), &methods);
+			const uintptr_t code = methods > 0 ? reinterpret_cast<uintptr_t>(method_getImplementation(own[0])) : 0;
+			free(own);
+			for (int darwin : {0, 20, kRgfxMpsNameFirstDarwin - 1, kRgfxMpsNameFirstDarwin, 27}) {
+				const char *want = c.mps && darwin >= kRgfxMpsNameFirstDarwin ? n.mps : others;
+				NSString *got = code != 0 ? nameFor(caps, reinterpret_cast<const void *>(code + 4), darwin) : nil;
+				if (got == nil || strcmp(got.UTF8String, want) != 0)
+					fail([NSString stringWithFormat:@"the name of the host's \"%s\" for %s's code on Darwin %d answers %@ "
+					                                @"(want \"%s\")",
+					                                n.host, c.cls, darwin, got, want]);
+			}
+		}
+		if (strcmp(nameFor(caps, reinterpret_cast<const void *>(&checkMpsName), 27).UTF8String, others) != 0)
+			fail(@"this program's code gets MPS's name");
+		forward = !forward;
+	}
+}
+
+// The device's class name for the system's OpenGL renderer (src/RgfxGLCaller.hpp says why it is
+// another): for an address in the renderer the class it takes AMD's settings by, where the device
+// info says the host draws under GL's modes, and the device's own where it says no, as an older
+// host's does; for the code of OpenGL's framework, Metal, MPS, Core Image, SkyLight and this program
+// the device's own on either host.
+void checkGLClassName(const char *bundle)
+{
+	using Load = bool (*)(void *caps, const RgfxDeviceInfo &info);
+	using ClassNameFor = NSString *(*)(const void *caps, const void *caller, NSString *own);
+	void *image = dlopen(bundle, RTLD_NOW | RTLD_NOLOAD);
+	const auto load = image ? reinterpret_cast<Load>(dlsym(image, "_ZN8RgfxCaps4loadERK14RgfxDeviceInfo")) : nullptr;
+	const auto classNameFor =
+	    image ? reinterpret_cast<ClassNameFor>(dlsym(image, "_Z22rgfxDeviceClassNameForRK8RgfxCapsPKvP8NSString"))
+	          : nullptr;
+	if (load == nullptr || classNameFor == nullptr) {
+		fail(@"the bundle exports no RgfxCaps::load or no rgfxDeviceClassNameFor");
+		return;
+	}
+	const struct {
+		const char *image, *symbol;
+		bool renderer;
+	} callers[] = {
+	    {"/System/Library/Extensions/AppleMetalOpenGLRenderer.bundle/Contents/MacOS/AppleMetalOpenGLRenderer",
+	     "gldCreateContext", true},
+	    {"/System/Library/Frameworks/OpenGL.framework/OpenGL", "CGLCreateContext", false},
+	    {"/System/Library/Frameworks/Metal.framework/Metal", "MTLCreateSystemDefaultDevice", false},
+	    {"/System/Library/Frameworks/MetalPerformanceShaders.framework/MetalPerformanceShaders",
+	     "MPSSupportsMTLDevice", false},
+	    {"/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", "CGMainDisplayID", false},
+	    {nullptr, nullptr, false},
+	};
+	alignas(RgfxCaps) static uint8_t caps[sizeof(RgfxCaps)]; // loaded by the bundle's own code
+	for (const bool draws : {false, true}) {
+		static RgfxDeviceInfo info;
+		memset(&info, 0, sizeof(info));
+		info.version = RGFX_DEVICE_INFO_VERSION;
+		info.flags[kRgfxFlagSupportsGLRasterModes] = draws;
+		if (!load(caps, info)) {
+			fail(@"RgfxCaps::load refused a device info");
+			continue;
+		}
+		for (const auto &c : callers) {
+			void *of = c.image != nullptr ? dlopen(c.image, RTLD_NOW) : nullptr;
+			const void *code = c.image == nullptr ? reinterpret_cast<const void *>(&checkGLClassName)
+			                   : of != nullptr    ? dlsym(of, c.symbol)
+			                                      : nullptr;
+			if (code == nullptr) {
+				fail([NSString stringWithFormat:@"%s has no %s", c.image, c.symbol]);
+				continue;
+			}
+			NSString *want = c.renderer && draws ? @"BronzeMtlDevice" : @"RgfxMetalDevice";
+			NSString *got = classNameFor(caps, code, @"RgfxMetalDevice");
+			if (![got isEqualToString:want])
+				fail([NSString stringWithFormat:@"the class name for %s's code, where the host draws GL's modes: %d, "
+				                                @"answers %@ (want %@)",
+				                                c.image != nullptr ? c.image : "this program", draws, got, want]);
+		}
+	}
+}
+
+// The restart index of a setPrimitiveRestartEnabled:index: that is not enabled (src/RgfxGLCaller.hpp):
+// none, index 0, for the system's OpenGL renderer where the host draws OpenGL's modes, whose restart
+// is then off, and the all-ones index, Metal's own restart, for any other caller and on any other
+// host.
+void checkGLRestart(const char *bundle)
+{
+	using IndexFor = uint64_t (*)(bool drawsGLModes, const void *caller);
+	void *image = dlopen(bundle, RTLD_NOW | RTLD_NOLOAD);
+	const auto indexFor =
+	    image ? reinterpret_cast<IndexFor>(dlsym(image, "_Z22rgfxRestartOffIndexForbPKv")) : nullptr;
+	void *gl = dlopen(
+	    "/System/Library/Extensions/AppleMetalOpenGLRenderer.bundle/Contents/MacOS/AppleMetalOpenGLRenderer", RTLD_NOW);
+	const void *renderer = gl ? dlsym(gl, "gldCreateContext") : nullptr;
+	if (indexFor == nullptr || renderer == nullptr) {
+		fail(@"the bundle exports no rgfxRestartOffIndexFor, or the renderer no gldCreateContext");
+		return;
+	}
+	const void *here = reinterpret_cast<const void *>(&checkGLRestart);
+	for (int twice = 0; twice < 2; twice++) { // the second answers are the kept ones
+		if (indexFor(true, renderer) != 0 || indexFor(false, renderer) != 0xffffffffu ||
+		    indexFor(true, here) != 0xffffffffu || indexFor(false, here) != 0xffffffffu)
+			fail([NSString stringWithFormat:@"a restart that is off is sent as %llx for the renderer where the host "
+			                                @"draws OpenGL's modes, %llx elsewhere, and as %llx and %llx for this program",
+			                                indexFor(true, renderer), indexFor(false, renderer), indexFor(true, here),
+			                                indexFor(false, here)]);
+	}
+}
+
 // The device's refusals at a URL that Metal answers before it reads the URL: newArchiveWithURL:error:
 // a device without Metal 4's, and newBinaryLibraryWithOptions:url:error: of no option, "At least one
 // option must be set.", each at every URL, nil among them (measured: macOS 26.7.1, the AMD Radeon
@@ -445,6 +675,10 @@ int main(int argc, char **argv)
 		checkResidencySetAnswer(device);
 		checkUrlRefusals(device);
 		checkName(device, argv[1]);
+		checkMpsName(argv[1]);
+		checkGLClassName(argv[1]);
+		checkGLRestart(argv[1]);
+		checkSamplePositions(device, argv[1]);
 		for (const Death &d : kDeaths)
 			checkDies(d, argv[1]);
 		NSDictionary<NSString *, NSValue *> *ours = ownMethods(device);

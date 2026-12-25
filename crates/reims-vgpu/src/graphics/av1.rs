@@ -1,7 +1,8 @@
 //! AV1 for an arm64 guest's VideoToolbox: what the arms share of it.
 //!
 //! An arm decodes AV1 only for VideoToolbox's paravirtual decoders, where its own capability query
-//! lists AV1's Main profile (VA-API's `AV1Profile0` decoder, NVDEC's `cudaVideoCodec_AV1`): the
+//! lists AV1's Main profile (VA-API's `AV1Profile0` decoder, NVDEC's `cudaVideoCodec_AV1`) or,
+//! on a Mac host, where VideoToolbox makes a hardware session of it (`super::videotoolbox`): the
 //! decoder list names `av01` with profile 0 at the arm's largest frame. The device's video caps
 //! list no AV1, as an x86-64 guest's video driver, AppleGVA, decodes none, so AV1's number among
 //! the arm's codecs ([`HOST_VIDEO_CODEC_AV1`]) is the host's own and reaches no guest.
@@ -50,6 +51,23 @@ impl GuestAv1 {
             min_height: self.min_height,
         }
     }
+}
+
+/// Logs what `name`'s arm on the GPU at `at` decodes of AV1, where it does.
+#[cfg(any(target_os = "linux", windows))]
+pub(crate) fn said(name: &str, at: &dyn std::fmt::Display, av1: Option<GuestAv1>) {
+    let Some(av1) = av1 else { return };
+    let depths = if av1.ten_bit {
+        "8 and 10 bits"
+    } else {
+        "8 bits"
+    };
+    log::info!(
+        "hardware video: {name} at {at}: AV1 for VideoToolbox's decoders, Main at {depths} up to \
+         {}x{}",
+        av1.max_width,
+        av1.max_height,
+    );
 }
 
 /// The decoder list's entry of AV1: `av01`, profile 0, at [`AV1_TOP_LEVEL`].

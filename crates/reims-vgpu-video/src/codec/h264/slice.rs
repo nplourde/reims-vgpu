@@ -2,6 +2,7 @@
 //! (7.3.3.1), prediction weight table (7.3.3.2) and reference picture
 //! marking (7.3.3.3).
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use super::Error;
@@ -12,12 +13,10 @@ use super::sps::Sps;
 
 /// `slice_type % 5` (Table 7-6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(missing_docs)] // each variant is the slice type of its letter
 pub enum SliceType {
-    /// P.
     P,
-    /// B.
     B,
-    /// I.
     I,
     /// SP.
     Sp,
@@ -131,34 +130,25 @@ pub struct PredWeightTable {
 
 /// A parsed slice header, with what a decoder needs from its NAL unit.
 #[derive(Clone, Debug)]
+#[allow(missing_docs)] // each field is the syntax element or API field it is named after
 pub struct SliceHeader {
-    /// `nal_ref_idc`.
     pub nal_ref_idc: u8,
     /// `IdrPicFlag`.
     pub idr: bool,
-    /// `first_mb_in_slice`.
     pub first_mb_in_slice: u32,
-    /// `slice_type`.
     pub slice_type: SliceType,
-    /// `pic_parameter_set_id`.
     pub(crate) pic_parameter_set_id: u8,
-    /// `frame_num`.
     pub frame_num: u32,
-    /// `field_pic_flag`.
     pub field_pic_flag: bool,
-    /// `bottom_field_flag`.
     pub bottom_field_flag: bool,
-    /// `idr_pic_id`.
     pub idr_pic_id: u32,
-    /// `pic_order_cnt_lsb`.
     pub(crate) pic_order_cnt_lsb: u32,
-    /// `delta_pic_order_cnt_bottom`.
     pub(crate) delta_pic_order_cnt_bottom: i32,
     /// `delta_pic_order_cnt[0..2]`.
     pub(crate) delta_pic_order_cnt: [i32; 2],
-    /// `redundant_pic_cnt`.
+    /// Where the three lie in the header's RBSP bits: empty where the SPS's type has none.
+    pub(crate) order: Range<usize>,
     pub(crate) redundant_pic_cnt: u32,
-    /// `direct_spatial_mv_pred_flag`.
     pub direct_spatial_mv_pred_flag: bool,
     /// `num_ref_idx_l0_active_minus1`, the PPS's default when not
     /// overridden.
@@ -171,15 +161,10 @@ pub struct SliceHeader {
     pub pred_weight_table: Option<PredWeightTable>,
     /// The marking, for a reference picture.
     pub ref_pic_marking: RefPicMarking,
-    /// `cabac_init_idc`.
     pub cabac_init_idc: u8,
-    /// `slice_qp_delta`.
     pub slice_qp_delta: i8,
-    /// `disable_deblocking_filter_idc`.
     pub disable_deblocking_filter_idc: u8,
-    /// `slice_alpha_c0_offset_div2`.
     pub slice_alpha_c0_offset_div2: i8,
-    /// `slice_beta_offset_div2`.
     pub slice_beta_offset_div2: i8,
     /// The header's length in RBSP bits, the NAL header byte included:
     /// where `slice_data()` starts.
@@ -236,6 +221,7 @@ impl SliceHeader {
         } else {
             0
         };
+        let order_from = r.position();
         let mut pic_order_cnt_lsb = 0;
         let mut delta_pic_order_cnt_bottom = 0;
         let mut delta_pic_order_cnt = [0; 2];
@@ -253,6 +239,7 @@ impl SliceHeader {
                     r.se_range(i32::MIN + 1, i32::MAX, "delta_pic_order_cnt")?;
             }
         }
+        let order = order_from..r.position();
         let redundant_pic_cnt = if pps.redundant_pic_cnt_present_flag {
             r.ue_max(127, "redundant_pic_cnt")?
         } else {
@@ -347,6 +334,7 @@ impl SliceHeader {
             pic_order_cnt_lsb,
             delta_pic_order_cnt_bottom,
             delta_pic_order_cnt,
+            order,
             redundant_pic_cnt,
             direct_spatial_mv_pred_flag,
             num_ref_idx_l0_active_minus1,

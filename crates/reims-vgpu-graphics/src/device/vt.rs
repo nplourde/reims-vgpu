@@ -139,11 +139,7 @@ pub(crate) fn unread_lends_release(message: &Message) -> Option<Vec<u8>> {
 /// A `VT_MESSAGE`'s answer: `VT_STATUS` with `status`.
 pub(crate) fn vt_status(seqno: u64, status: i32) -> Vec<u8> {
     RgfxVtStatus {
-        header: RgfxMsgHeader {
-            r#type: RGFX_EVT_VT_STATUS,
-            size: size_of::<RgfxVtStatus>() as u32,
-            seqno,
-        },
+        header: RgfxMsgHeader::of(RGFX_EVT_VT_STATUS, size_of::<RgfxVtStatus>(), seqno),
         status,
         reserved_14: 0,
     }
@@ -155,11 +151,7 @@ pub(crate) fn vt_status(seqno: u64, status: i32) -> Vec<u8> {
 /// `produced`.
 pub(crate) fn vt_ring(produced: u64) -> Vec<u8> {
     RgfxVtRing {
-        header: RgfxMsgHeader {
-            r#type: RGFX_EVT_VT_RING,
-            size: size_of::<RgfxVtRing>() as u32,
-            seqno: 0,
-        },
+        header: RgfxMsgHeader::of(RGFX_EVT_VT_RING, size_of::<RgfxVtRing>(), 0),
         produced,
     }
     .as_bytes()
@@ -301,10 +293,12 @@ impl Shared {
     /// Writes `event`, a `VT_MESSAGE` record of work begun at reset count `epoch`, into the
     /// VideoToolbox ring, then posts the `VT_RING` of the ring's count through it, waiting for
     /// nothing ([`Self::post_unwaiting`]), both with the ring held: the `VT_RING`s go out in the
-    /// order of their counts. True where it is written, or dropped for a reset since `epoch` or a
-    /// device not started; false, with nothing written, where the ring has no room for it or is
-    /// broken, for the caller to post it as a `VT_MESSAGE` event. The first of a spell of those
-    /// is told ([`RingDegradation::VtRingFull`]).
+    /// order of their counts, and the vector may be raised here with the ring held, which the
+    /// device's reset waits for ([`super::Host::raise_interrupt`]). True where it is written, or
+    /// dropped for a reset since `epoch` or a device not started; false, with nothing written,
+    /// where the ring has no room for it or is broken, for the caller to post it as a
+    /// `VT_MESSAGE` event. The first of a spell of those is told
+    /// ([`RingDegradation::VtRingFull`]).
     pub(crate) fn post_vt_ring(&self, event: &[u8], epoch: u64) -> bool {
         let mut ring = self.vt_ring.lock();
         if self.epoch.load(Ordering::Acquire) != epoch || !self.started() {
@@ -314,7 +308,7 @@ impl Shared {
             // The guest never arms the ring: its `VT_RING` raises the vector.
             Posted::Yes { .. } => {
                 self.vt_full.store(false, Ordering::Relaxed);
-                self.post_unwaiting(&vt_ring(ring.count()), epoch);
+                self.post_unwaiting(&vt_ring(ring.produced()), epoch);
                 return true;
             }
             Posted::NoRoom => "has no room".to_string(),
@@ -323,7 +317,6 @@ impl Shared {
         if !self.vt_full.swap(true, Ordering::Relaxed) {
             drop(ring);
             log::warn!(
-                target: "reims_vgpu_graphics",
                 "the VideoToolbox ring {refused}: the host's messages to the guest's VideoToolbox \
                  go onto the control completion ring until it has room"
             );

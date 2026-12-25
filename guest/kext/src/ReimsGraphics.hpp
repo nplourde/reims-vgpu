@@ -3,11 +3,10 @@
  * guests, an IOFramebuffer on the PCI device (docs/graphics-kext/design.md,
  * Decided 12 and "Stage 2 wire protocol").
  *
- * It drives one display, the first the device lists. WindowServer composites
- * in software into the scanout buffer, which sits in BAR2 at the start of the
- * guest's allocations; the device presents it, so the driver itself never
- * touches pixels. Everything else is the control ring: modes, scanout,
- * cursor, vblank and display changes.
+ * The scanout buffer sits in BAR2 at the start of the guest's allocations, and
+ * WindowServer's surfaces are presented by their IOSurface IDs; the device shows
+ * either, so the driver itself never draws a pixel. Everything else is the
+ * control ring: modes, scanout, cursor, vblank and display changes.
  *
  * Several displays (design.md, "Multiple displays"; RgfxDisplayTable.hpp): the
  * framebuffer the kext's personality starts owns the device and drives display
@@ -49,10 +48,12 @@
 // The Graft SDK stand-in's methods answer graft_iomfb_word, a uint64_t; the arm64e front end
 // (ReimsGraphicsMobile.cpp) names it RgfxIOMFBWord.
 typedef graft_iomfb_word RgfxIOMFBWord;
+#include "RgfxLateDisplays.hpp"
 #include "RgfxLegacySwapInfo.hpp"
 #include "RgfxLegacySwapLayout.hpp"
 #include "RgfxMobileCursor.hpp"
 #include "RgfxMobileICC.hpp"
+#include "RgfxModesChange.hpp"
 #include "RgfxRegisterHold.hpp"
 #include "RgfxSwapRate.hpp"
 #endif
@@ -66,6 +67,8 @@ typedef graft_iomfb_word RgfxIOMFBWord;
 #include "RgfxDisplayPlaces.hpp"
 #include "RgfxDisplayTable.hpp"
 #include "RgfxHiddenCursor.hpp"
+#include "RgfxKeptPosts.hpp"
+#include "RgfxModeTiming.hpp"
 #include "RgfxPipeClients.hpp"
 #include "RgfxPointerOver.hpp"
 #include "RgfxPassWanted.hpp"
@@ -179,38 +182,12 @@ public:
 	IOReturn setInterruptState(void *interruptRef, UInt32 state) override;
 
 	// IOService: the user clients IOFramebuffer makes. The task a server connection
-	// (kIOFBServerConnectType) is made for owns the scanout from then on (ownsScanout).
+	// (kIOFBServerConnectType) is made for owns the scanout from then on
+	// (RgfxScanoutOwner.hpp).
 	IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
 	                       IOUserClient **clientH) override;
 	// IOFramebuffer's setup for the current mode, which gets no VRAM range (getVRAMRange).
 	IOReturn setupForCurrentConfig() override;
-
-#if RGFX_FB_TRACE
-	// A trace build (make TRACE=1) logs what IOFramebuffer and its clients call on the
-	// driver, forwarding each of these to IOFramebuffer.
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Woverloaded-virtual"
-	IOReturn open() override;
-	void close() override;
-	IOReturn setGammaTable(UInt32 channelCount, UInt32 dataCount, UInt32 dataWidth,
-	                       void *data) override;
-#pragma clang diagnostic pop
-	IOReturn setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice) override;
-	IOReturn powerStateWillChangeTo(IOPMPowerFlags flags, unsigned long state,
-	                                IOService *whatDevice) override;
-	IOReturn powerStateDidChangeTo(IOPMPowerFlags flags, unsigned long state,
-	                               IOService *whatDevice) override;
-	IOReturn requestProbe(IOOptionBits options) override;
-	IOReturn message(UInt32 type, IOService *provider, void *argument = 0) override;
-	bool isConsoleDevice() override;
-	IOReturn setCLUTWithEntries(IOColorEntry *colors, UInt32 index, UInt32 numEntries,
-	                            IOOptionBits options) override;
-	// And the properties processes read of it.
-	using IOFramebuffer::copyProperty;
-	OSObject *copyProperty(const OSSymbol *aKey) const override;
-	OSObject *copyProperty(const OSString *aKey) const override;
-	OSObject *copyProperty(const char *aKey) const override;
-#endif
 #else
 	// IOMobileFramebufferLegacy (ReimsGraphicsMobile.cpp): the class's own pure methods.
 	RgfxIOMFBWord set_notify_tag_mask_gated(IOMFB_NotificationType type, IOMFBNotifyRequest *request,
@@ -278,12 +255,11 @@ public:
 	// The scanout as it is now (setScanout): its shape, bytes per row and offset in the region.
 	// False before a mode is set.
 	bool currentScanout(UInt32 *width, UInt32 *height, UInt32 *bytesPerRow, UInt64 *offset);
-	// Whether `task` owns the scanout: it holds the framebuffer's server connection, or its open
-	// of one is in flight (RgfxScanoutOwner.hpp). Only the owner reaches the display's pixels.
-	bool ownsScanout(task_t task);
-	// The scanout's owner moved to `owner`: the accelerator takes every other task's hold of the
-	// scanout back (RgfxAccelerator::scanoutOwnerMoved). With no lock held.
-	void scanoutOwnerMoved(task_t owner);
+#if defined(__arm64e__)
+	// The accelerator made WindowServer's client for process `pid` (RgfxAcceleratorUserClient,
+	// RgfxLateDisplays.hpp).
+	static void windowServerOpened(int pid);
+#endif
 	// The accelerator on our PCI device, retained for the caller, or nullptr before it started.
 	RgfxAccelerator *copyAccelerator();
 	// Whether the framebuffer has started: its start has taken the device and brought its rings
@@ -316,6 +292,13 @@ public:
 	// `flags` RGFX_PRESENT_KEEP, with `surfaceId` 0, keeps what the display shows: the present
 	// shows only the colour posted before it.
 	IOReturn postPresent(UInt32 surfaceId, UInt32 transactionId, UInt32 flags, UInt64 *seqno);
+#if defined(__arm64e__)
+	// The mobile front end's present, whose caller, in the class's gate, may not wait: as
+	// postPresent, its seqno in mobilePresentSeqno, but where the ring has no room it is kept
+	// (*kept), the display's newest alone, and the work loop posts it once there is some
+	// (RgfxKeptPosts.hpp). kIOReturnNotReady where the device is stopped.
+	IOReturn presentOrKeep(UInt32 surfaceId, UInt32 transactionId, bool *kept);
+#endif
 	// The display pipe's colour (RgfxPipeColor.hpp): displayColor is whether the host took
 	// RGFX_FEATURE_DISPLAY_COLOR; postDisplayColor puts stage `stage`'s `count` entries (16
 	// bytes each at `entries`) for transaction `transactionId` on the control ring as
@@ -342,15 +325,15 @@ public:
 	// before the post's look, is the work loop's passes so far; waitForRoom sleeps until a pass
 	// after `mark` (each device interrupt counts as one: the host has moved on), its backstop or
 	// `deadline` (mach_absolute_time), and answers false once `deadline` has passed or the
-	// device is not ready. Thread context only, never on the work loop.
+	// device is not ready; past the deadline room may have come all the same, so its caller looks
+	// a last time before it gives up. Thread context only, never on the work loop.
 	UInt64 roomMark() const;
 	bool waitForRoom(UInt64 mark, uint64_t deadline);
-	// Where the host took SUBMIT_ROOM: tells it that a post waits for room on the control ring
-	// (producer_waiting 1, then a full fence), so its next take posts RGFX_EVT_SUBMIT_ROOM, whose
-	// pass wakes the post. The caller then looks once more before waitForRoom: either that look
-	// finds what the host took, or the host's take finds the flag. False, nothing done, where the
-	// host did not take it.
-	bool askForRoom();
+	// Tells the host that a post waits for room on the control ring (producer_waiting 1, then a
+	// full fence), so its next take posts RGFX_EVT_SUBMIT_ROOM, whose pass wakes the post. The
+	// caller then looks once more before waitForRoom: either that look finds what the host took,
+	// or the host's take finds the flag.
+	void askForRoom();
 	bool addPipe(OSObject *client, PipeVblankHook vblank, PipePresentHook present);
 	void removePipe(OSObject *client);
 	void setPipeVblankEnabled(OSObject *client, bool enabled);
@@ -385,6 +368,9 @@ public:
 	// A process's batch (kRgfxAccelMethodSubmitBatch) and the block releases go so.
 	IOReturn postRun(UInt32 type, const void *messages, UInt32 size, UInt32 count,
 	                 UInt64 *const *waiterSeqnos, UInt32 *posted);
+	// The control ring's `memory_room`, the memory the host has left for GPU objects in MiB, plus
+	// 1; 0 where it tells none. Any thread.
+	UInt32 memoryRoom() const;
 	// A lifecycle message (a CONTEXT_CLOSE) no thread waits for here, its COMPLETE handed to the
 	// setReleaseAnswer hook: as postLifecycle with `replyType` 0, but it writes the seqno into
 	// *waiterSeqno before the message is published, so the answer, however soon it comes, finds
@@ -410,11 +396,9 @@ public:
 	// THREAD_INTERRUPTIBLE, for the processes' asks that wait behind the host's compiles.
 	static constexpr UInt32 kLifecycleNoDeadline = kRgfxWaitNoDeadline;
 	static constexpr UInt32 kLifecycleUntilAnswered = kRgfxWaitUntilAnswered;
-	// Where `seedOrder` is not null, the waiter is a seed's (LifecycleWaiter), its first
-	// PIPELINE_REFLECTION the *seedOrder th newest.
 	IOReturn postLifecycle(UInt32 type, const void *message, UInt32 size, UInt32 replyType,
 	                       void *reply, UInt32 replyCapacity, UInt32 *replyLength, UInt64 *seqno,
-	                       UInt32 timeoutMs, const UInt32 *seedOrder = nullptr);
+	                       UInt32 timeoutMs);
 
 	// A pipeline create of context `context` posted without waiting for its answer, which the
 	// device's answer then waits for in a slot of the deferred answers (RgfxDeferredAnswers.hpp)
@@ -422,7 +406,8 @@ public:
 	// kIOReturnNoResources, posting nothing, where no slot is free: the caller posts the create
 	// as postLifecycle does, and waits. `key`, where not null, is the pipeline key whose kept
 	// answer answered the create (findSharedPipeline): where the device does not make its
-	// pipeline, that answer is forgotten. Thread context only.
+	// pipeline, that answer is forgotten. A PIPELINE_AWAIT is posted so too, never as
+	// postLifecycle posts it (rgfxSubmitOnlyDeferred). Thread context only.
 	IOReturn postDeferred(UInt32 context, UInt32 type, const void *message, UInt32 size,
 	                      UInt64 *seqno, const UInt8 *key = nullptr);
 	// Copies context `context`'s answers to its deferred creates into the `capacity` bytes at
@@ -430,7 +415,9 @@ public:
 	// in `*length`, the answers in `*count`. Where `waitFor` is the seqno of one of its creates
 	// still waiting, waits for its answer first, in `timeoutMs`'s mode (postLifecycle): the
 	// answers taken all the same where that wait ends unanswered, its end returned
-	// (kIOReturnNotReady, kIOReturnTimeout or kIOReturnAborted). Thread context only.
+	// (kIOReturnNotReady, kIOReturnTimeout or kIOReturnAborted). Where `waitFor` is
+	// kRgfxTakeAnyAnswer, waits until any of its deferred is answered, or none waits any more
+	// (kIOReturnNotFound), and takes none. Thread context only.
 	IOReturn takeDeferred(UInt32 context, UInt64 waitFor, UInt32 timeoutMs, UInt8 *out,
 	                      UInt32 capacity, UInt32 *length, UInt32 *count);
 	// Frees context `context`'s deferred slots, at its close, and lets its waiters go.
@@ -442,19 +429,10 @@ public:
 	// Keeps the device's answer to a pipeline create, the `length` bytes of `reply`, where it
 	// carries a made pipeline's key, for every process's equal creates.
 	void learnSharedPipeline(const UInt8 *reply, UInt32 length);
-	// Seeds the shared pipelines, where the host took PIPELINE_ANSWERS, with the answers the
-	// device kept of keyed creates of its earlier runs (RGFX_CMD_PIPELINE_ANSWERS), newest first,
-	// until the device has no more or the table's size is asked. Thread context only, at start.
-	void seedSharedPipelines();
 	// Frees the deferred slot of the create at `seqno`, posted after its context closed.
 	void forgetDeferred(UInt64 seqno);
 
 private:
-#if RGFX_FB_TRACE
-	IOReturn connectionAttribute(IOIndex connectIndex, IOSelect attribute, uintptr_t *value);
-	IOReturn setConnectionAttribute(IOIndex connectIndex, IOSelect attribute, uintptr_t value);
-#endif
-
 	// The display's modes. IDs stay with a mode (its size and rate) for the
 	// driver's life, as IOFramebuffer asks, and are never reused.
 	// (RgfxDisplayModes.hpp: the list IOFramebuffer sees, the mode set and the startup mode.)
@@ -463,17 +441,6 @@ private:
 	using Modes = RgfxDisplayModes<IODetailedTimingInformationV2, kMaxModes>;
 	// The most display pipe clients served at once (RgfxPipeClients.hpp).
 	static constexpr UInt32 kMaxPipeClients = 8;
-
-	// A mode's timing: the active size with reduced blanking (VESA CVT's second reduced
-	// blanking: a fixed 80-pixel horizontal blank and at least 460 us of vertical blank),
-	// its pixel clock in 10 kHz steps, as an EDID carries it. getTimingInfoForDisplayMode
-	// gives it, and so do the arm64e front end's timing elements (publishMobileModes).
-	struct Timing {
-		UInt64 pixelClock;
-		UInt32 hActive, hBlank, hFront, hSync;
-		UInt32 vActive, vBlank, vFront, vSync;
-	};
-	static void timingFor(const Mode &mode, Timing *timing);
 
 	// The display's EDID: one base block, with no timings (rgfxDisplayEdid). makeEdid fills
 	// block `index` (0, the base) and returns false past it. Call with stateLock held.
@@ -487,8 +454,9 @@ private:
 	// The physical size of a mode's display, in millimetres: its native mode's at the display's
 	// density (RgfxDisplayIdentity.hpp).
 	void imageSize(const Mode &mode, UInt16 *width, UInt16 *height) const;
-	// The IODisplayModeInformation flags of a mode, the preferred one or not.
-	static UInt32 modeFlags(const Mode &mode, bool preferred, UInt32 scale120ths);
+	// The IODisplayModeInformation flags of a mode: the preferred one or not, and one the guest
+	// may start on (RgfxDisplayModes::starts) or not.
+	static UInt32 modeFlags(const Mode &mode, bool preferred, bool starts, UInt32 scale120ths);
 
 	// One of IOFramebuffer's interrupt registrations.
 	struct Interrupt {
@@ -517,16 +485,12 @@ private:
 	// (rgfxFreeWaiter, RgfxAnswerWait.hpp): 32 for the processes' creates and queries, which wait
 	// with no deadline behind the host's compiles, 16 for the surfaces' pages and copies, and 16
 	// for the device's own asks (a queue's create, a close, a pool's take), so the creates never
-	// take the waiters WindowServer's asks need. A seed's (`seed`, seedSharedPipelines) takes the
-	// PIPELINE_REFLECTIONs of its seqno before its answer into the shared pipelines, the next one
-	// the `order`th newest the device hands.
+	// take the waiters WindowServer's asks need.
 	struct LifecycleWaiter {
 		UInt64 seqno;
 		UInt32 replyType;
 		UInt32 length;
 		bool done;
-		bool seed;
-		UInt32 order;
 		UInt8 reply[kLifecycleReplyMax];
 	};
 	static constexpr UInt32 kLifecycleWaiters = kRgfxLifecycleWaiters;
@@ -567,15 +531,28 @@ private:
 	static void serviceAction(OSObject *owner, IOInterruptEventSource *sender, int count);
 	// The vector's filter, at primary interrupt context: the accelerator's look at its queues'
 	// completion rings (queueFilter), then why the work loop's pass is wanted (RgfxPassWanted.hpp),
-	// counted (RgfxVectorCounts.hpp); the pass runs, as for every interrupt.
+	// counted (RgfxVectorCounts.hpp); the pass runs only where something wants it.
 	static bool filterAction(OSObject *owner, IOFilterInterruptEventSource *sender);
 	void service();
 	// What service() sends for one display's framebuffer `fb`: the connect interrupt a change
-	// waited with, its SET_VBLANK and its SET_DISPLAY_POWER. Answers kServiceDid where it fired or
-	// tried to post anything, and kServiceNoRoom where a post found no room.
+	// waited with, its SET_VBLANK, its SET_DISPLAY_POWER and what it keeps for want of room
+	// (postKept). Answers kServiceDid where it fired or tried to post anything, and
+	// kServiceNoRoom where a post found no room.
 	static constexpr UInt32 kServiceDid = 1u << 0;
 	static constexpr UInt32 kServiceNoRoom = 1u << 1;
 	UInt32 serviceDisplay(ReimsGraphics *fb);
+	UInt32 postKept(ReimsGraphics *fb);
+	bool postCursor(const RgfxMoveCursor &m);
+	// A PRESENT_SURFACE, with the surface's CPU generation where it is `cached`; makePresent makes
+	// it of this display, and sendPresent puts it on the ring where it fits, and counts its
+	// surface shown.
+	struct Present {
+		RgfxPresentSurface present;
+		RgfxPresentSurfaceGen gen;
+		bool cached;
+	};
+	Present makePresent(UInt32 surfaceId, UInt32 transactionId, UInt32 flags) const;
+	bool sendPresent(const Present &p, UInt64 *seqno);
 	// Display 0's framebuffer and the heads, each retained, into `out` (RGFX_DISPLAYS_MAX of room),
 	// by display: their count. releaseDisplays lets them go.
 	UInt32 copyDisplays(ReimsGraphics **out);
@@ -626,11 +603,12 @@ private:
 	RgfxRoom scanoutRoom() const;
 	UInt64 scanoutLimit() const;
 	// The memory of the `length` bytes of a scanout room at region offset `offset`: BAR 2's, or
-	// BAR 5's from RGFX_SCANOUTS_OFFSET (rgfxDisplayRoom); and a kernel mapping of them,
-	// write-back. Null where the framebuffer has no such memory.
+	// BAR 5's from RGFX_SCANOUTS_OFFSET (rgfxDisplayRoom), as a descriptor made for the caller;
+	// and a kernel mapping of them, write-back. Null where the framebuffer has no such memory.
 	IODeviceMemory *roomMemory(UInt64 offset, UInt64 length) const;
 	IOMemoryMap *mapRoom(UInt64 offset, UInt64 length) const;
 	IOReturn setScanout(const Mode &mode);
+	void setDisplayRate(UInt32 refreshMhz);
 	// The boot screen in the scanout, black, once the display first shows a surface (handleEvent).
 	void clearBootScreen();
 	// The scanout's room, zeroed for a task that is not its last owner (newUserClient): false
@@ -652,8 +630,7 @@ private:
 	IOMemoryMap *controlDataMap;
 	volatile UInt8 *controlData;
 	// The cursor image's slot, at the region's end: kCursorMax x kCursorMax BGRA8, the largest
-	// image the hardware cursor takes (RGFX_CURSOR_MAX_SIZE). A larger one is IOFramebuffer's to
-	// draw on x86-64; on arm64 the display shows its top left corner.
+	// image the device takes (RGFX_CURSOR_MAX_SIZE). macOS hands over none larger.
 	static constexpr UInt32 kCursorMax = RGFX_CURSOR_MAX_SIZE;
 	static constexpr UInt64 kCursorSlot = static_cast<UInt64>(kCursorMax) * kCursorMax * 4;
 	IOMemoryMap *cursorMap;
@@ -690,8 +667,6 @@ private:
 	// What the work loop's pass leaves for the vector's filter (RgfxPassWanted.hpp): the control
 	// completion ring's count its last take left, and whether a post of its own found no room.
 	RgfxPassWords passWords;
-	// The host took SUBMIT_ROOM (askForRoom), set before `ready`.
-	bool submitRoom;
 	// The host took DISPLAY_COLOR (displayColor), set before `ready`.
 	bool displayColorTaken;
 #if defined(__arm64e__)
@@ -713,19 +688,9 @@ private:
 	// RgfxStopRequestService (stopRequested), set before `ready`; and whether it has this boot.
 	bool stopRequestTaken;
 	bool stopRequestPublished;
-	// The host took HOST_TIME: each VBLANK reads the host's clock for the refreshes' times
-	// (vblankClock), set before `ready`.
-	bool hostTime;
-	// The host took GUEST_TIMES: each VBLANK's reading of the host's clock goes in ring 0's header
-	// as the clocks' offset, for the host to map the bundle's stamps (vblankClock.offsetAt), set
-	// before `ready`.
-	bool guestTimes;
 	// The host took DISPLAY_POWER: the work loop tells it the display's panel (panelWanted), set
 	// before `ready`.
 	bool displayPowerTaken;
-	// The host took PIPELINE_KEYS and PIPELINE_ANSWERS: the start seeds the shared pipelines
-	// (seedSharedPipelines), set before `ready`.
-	bool pipelineAnswersTaken;
 	// The sleeps for room (waitForRoom), under stateLock, and the SUBMIT_ROOM records the work
 	// loop took (atomic), for the log line waitForRoom writes at most every kRoomLogMs.
 	RgfxRingRoomStats roomStats;
@@ -786,6 +751,19 @@ private:
 	OSObject *releaseTarget;
 	ReleaseAnswerHook releaseHook;
 
+	// Display 0's alone, held across the post of what a display keeps for want of room on ring 0
+	// (RgfxKeptPosts.hpp), before interruptLock and the ring's submitLock where they are taken.
+	// On x86-64 hiddenLock is taken before it.
+	IOSimpleLock *keptLock;
+	// Under it: this display's MOVE_CURSOR that found no room (postCursor).
+	RgfxKeptPost<RgfxMoveCursor> keptCursor;
+	// And the rate of the mode set, which the host did not answer (setDisplayRate).
+	RgfxKeptPost<RgfxSetDisplayRate> keptRate;
+#if defined(__arm64e__)
+	// And its present (presentOrKeep).
+	RgfxKeptPost<Present> keptPresent;
+#endif
+
 	// The display's panel (RgfxDisplayPower.hpp): on x86-64, the notification of the display
 	// wrangler's publication and the general interest in it the framebuffer registers, under
 	// stateLock; and the panel the framebuffer wants lit, under interruptLock.
@@ -839,11 +817,16 @@ private:
 	void pointerMotion(const volatile UInt8 *payload, UInt32 size);
 #if defined(__x86_64__)
 	// The x86-64 kext's precise scroller beside the mouse (RgfxPointerDevice.hpp), made and
-	// stopped with it and stored as it is; and handleEvent's SCROLL, which hands the mouse the
-	// event's notches and the scroller its distance on the work loop: the host sends it once the
-	// start has named them (SCROLL_DEVICES, design.md "Scrolling").
+	// stopped with it and stored as it is; and handleEvent's SCROLL and SCROLL_STEP, which hand
+	// the mouse the event's notches, whole or to glide, and the scroller its distance, on the work
+	// loop: the host sends them once the start has named the two (SCROLL_DEVICES, design.md
+	// "Scrolling"). A glide steps at display 0's VBLANKs, which the work loop asks for
+	// while one is under way (serviceDisplay).
 	RgfxPointerDevice *scrollerDevice;
-	void pointerScroll(const volatile UInt8 *payload, UInt32 size);
+	void pointerScroll(const volatile UInt8 *payload, UInt32 size, bool step);
+	bool pointerGlides();
+	void pointerGlide();
+	void endPointerGlide();
 	// The hidden cursor's place (RgfxHiddenCursor.hpp, ReimsGraphicsPointer.cpp), display 0's
 	// alone: each driven display's cursor as the last MOVE_CURSOR of it left it and the place of
 	// its hidden cursor last reported (hiddenCursors, by drivenIndex), and the looks at them
@@ -906,6 +889,9 @@ private:
 	// The host asked the guest to shut down (RGFX_EVT_STOP_REQUEST): publishes, once a boot, the
 	// service RgfxGate's launchd job matches (RgfxStopRequest.hpp).
 	void stopRequested();
+	// The VM was suspended and has come back (RGFX_EVT_RESUMED): the guest's wall clock is set
+	// from the machine's (RgfxResumed.hpp).
+	void resumed();
 	static void movePointer(thread_call_param_t self, thread_call_param_t);
 	// Each driven display's rectangle in WindowServer's global space that the host may be told,
 	// by display id (`placed`): on x86-64 each framebuffer's bounding rectangle, where WindowServer
@@ -957,8 +943,8 @@ private:
 	// (publishMobileDisplay).
 	void attachMobileNode();
 	void detachMobileNode();
-	void publishMobileDisplay();
-	void publishMobileModes();
+	void publishMobileDisplay(uint32_t withheld = 0);
+	void publishMobileModes(uint32_t withheld);
 	// Shows the mode of a published colour and timing ID (set_digital_out_mode), and writes its
 	// size where the class reads it; kIOReturnUnsupported for a pair it does not publish.
 	IOReturn setMobileMode(uint32_t colorId, uint32_t timingId, Mode *mode);
@@ -1010,11 +996,12 @@ private:
 	IOReturn setMobileCursorImage(OSObject *surface, const RgfxMobileCursorImage &image);
 	bool postMobileCursorMove(int32_t x, int32_t y, bool visible);
 	void postMobileCursorColor();
+	void showUserCurve(const RgfxColorEntry *curve, UInt32 count);
 	RgfxMobileCursor mobileCursor;
 	// A change of the device's modes for the display (parseDisplays), taken to the processes as
-	// the paravirtual display takes its host's (mobileDisplayChanged): set where the last list
-	// taken changed them, read and cleared at a refresh's answer, the device's work loop's alone.
-	bool mobileListChanged;
+	// the paravirtual display takes its host's (mobileDisplayChanged): owed from the list that
+	// brought it until a refresh's answer, or the end of the class's start, takes it.
+	RgfxModesChange mobileChange;
 	// The thread call that republishes the display and tells the processes, off the device's work
 	// loop, whose answers its mode set waits for: made in startMobile, waited for in stopMobile,
 	// and let go once the work loop can ask for it no more (freeMobileChanges).
@@ -1026,6 +1013,10 @@ private:
 	// as the paravirtual display records it; and the timing the display shows (setMobileMode).
 	bool mobileHotPlugged;
 	uint32_t mobileTimingId;
+	// The scale the display was last published at, and whether its list lacks the timing it
+	// showed until WindowServer sets one (rgfxMobileWithheldTiming).
+	UInt32 mobileScale;
+	bool mobileShortList;
 	// The ICC pairs set_block holds (RgfxMobileICC.hpp), the framebuffer's own, under
 	// mobileICCLock: both allocated in startMobile and let go in free; null where they could not
 	// be, and then every block is refused.
@@ -1053,6 +1044,16 @@ private:
 	void registerReleased();
 	void waitRegistrations(UInt32 display);
 	void freeRegistrations();
+	// The WindowServer that runs before the services register, and the looks at whether it gave up
+	// on the displays (RgfxLateDisplays.hpp), display 0's alone: noteWindowServer finds it, before
+	// the class's start registers any; watchWindowServer asks for the first look, once they have
+	// registered. lateDisplays is the start's until then, and the thread call's from there.
+	RgfxLateDisplays lateDisplays;
+	thread_call_t lateCall;
+	void noteWindowServer();
+	void watchWindowServer();
+	static void lateDisplaysDue(thread_call_param_t self, thread_call_param_t);
+	bool displayOpen();
 	// The displays whose node the firmware placed under /arm-io, counted from display 0 to the
 	// first without one (countMobileNodes, as display 0's start takes the device): MULTI_DISPLAY
 	// is taken only where display 1 has one (RgfxFeatures.hpp), and only displays with one get a

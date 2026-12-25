@@ -37,7 +37,7 @@
  * WindowServer reads its modes, and sets one, at its start and at each change (start_hardware).
  * And it overrides swap_set_color_matrix, which the class answers kIOReturnUnsupported, so
  * WindowServer, which sets its accessibility matrix at each swap until the call succeeds, sets it
- * once: it answers 0 and the display shows the matrix (RgfxMobileColor.hpp). And it overrides
+ * once: it answers 0 as the matrix is posted, and the display shows it (RgfxMobileColor.hpp). And it overrides
  * set_block, which the class answers kIOReturnUnsupported, to take the ICC blocks that leave the
  * display's colour chain the identity, the chain it shows, and, where the host converts the
  * cursor (CURSOR_COLOR), the cursor layer's chain, which the swaps post to the host
@@ -52,10 +52,14 @@
 
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOUserClient.h>
 #include <kern/clock.h>
 #include <kern/task.h>
 #include <libkern/libkern.h>
 #include <libkern/version.h>
+#include <sys/proc.h>
+#include <sys/signal.h>
 
 #include "RgfxDisplayIdentity.hpp"
 #include "RgfxIOSurfaceKPI.hpp"
@@ -170,20 +174,9 @@ namespace {
 enum MobileCall : unsigned {
 	kSetNotifyTagMask,
 	kSupportedFrameInfo,
-	kFactoryPortal,
-	kExecuteFactoryConfigurations,
-	kSetFrameInfoNotificationState,
 	kDoSwapInfoNotify,
 	kNotifySwapDone,
-	kNotifyCrcReady,
-	kAreTimingsEnabled,
-	kStartHardware,
-	kStopHardware,
 	kSwapBegin,
-	kVerifySwap,
-	kSwapLayerMap,
-	kSurfaceLayerMap,
-	kSurfaceLayerUnmap,
 	kGetDotPitch,
 	kSetDigitalOutMode,
 	kSwapSetColorMatrix,
@@ -196,6 +189,7 @@ enum MobileCall : unsigned {
 	kSwapCursor,
 	kCursorRefused,
 	kCursorColor,
+	kUserCurve,
 	kDisplayChanged,
 	kMobileCalls,
 };
@@ -216,6 +210,7 @@ bool logged(MobileCall call)
 bool ReimsGraphics::startMobile()
 {
 	mobilePresentSeqno = 0;
+	keptPresent = {};
 	mobileTransaction = 0;
 	mobileSwapShowing = nullptr;
 	mobileSwapRate.clear();
@@ -227,9 +222,10 @@ bool ReimsGraphics::startMobile()
 	mobileSwapInfoKept.head = 0;
 	mobileSwapInfoKept.tail = 0;
 	mobileCursor = RgfxMobileCursor();
-	mobileListChanged = false;
+	mobileChange.reset();
 	mobileHotPlugged = false;
 	mobileTimingId = 0;
+	mobileShortList = false;
 	// The ICC pairs, held from nothing at each start, with the release's numbering of the blocks
 	// by the kernel's major version; without them every block is refused.
 	if (!mobileICCLock)
@@ -240,11 +236,13 @@ bool ReimsGraphics::startMobile()
 	const bool iccKnown = rgfxICCReleaseOf(version_major, &iccRelease);
 	if (mobileICC && mobileICCLock) {
 		IOLockLock(mobileICCLock);
-		*mobileICC = RgfxICCState();
+		memset(mobileICC, 0, sizeof(*mobileICC));
 		if (iccKnown)
 			mobileICC->release = iccRelease;
 		// The cursor layer's chain is the host's to apply where it took CURSOR_COLOR.
 		mobileICC->cursor.host = cursorColorTaken;
+		// The user's curve is the host's too, where it took DISPLAY_COLOR.
+		mobileICC->user.host = displayColor();
 		IOLockUnlock(mobileICCLock);
 	}
 	if (!iccKnown)
@@ -282,7 +280,9 @@ bool ReimsGraphics::startMobile()
 void ReimsGraphics::stopMobile()
 {
 	// No change of the display's is taken from here: one under way ends first, and one the
-	// device's work loop asks for until quiesce finds the framebuffer stopped (mobileDisplayChanged).
+	// device's work loop asked for meanwhile finds the framebuffer stopped (mobileDisplayChanged).
+	mobileChange.stopped();
+	__atomic_store_n(&mobileShortList, false, __ATOMIC_SEQ_CST);
 	if (mobileChangeCall)
 		thread_call_cancel_wait(mobileChangeCall);
 	removeProperty("CursorPlane");
@@ -453,11 +453,11 @@ void ReimsGraphics::waitRegistrations(UInt32 display)
 	if (!registerLock)
 		return;
 	IOLockLock(registerLock);
-	if (registerWindow.waits(true, mach_absolute_time())) {
+	if (registerWindow.waits(mach_absolute_time())) {
 		registerWindow.take(display);
 		IOLockWakeup(registerLock, &registerWindow.taken, false);
 	}
-	while (registerWindow.readWaits(display, true, mach_absolute_time())) {
+	while (registerWindow.readWaits(display, mach_absolute_time())) {
 		if (IOLockSleepDeadline(registerLock, &registerWindow, registerWindow.deadline,
 		                        THREAD_UNINT) == THREAD_TIMED_OUT)
 			break;
@@ -492,6 +492,15 @@ OSObject *ReimsGraphics::copyProperty(const char *aKey) const
 // it.
 void ReimsGraphics::freeRegistrations()
 {
+	if (lateCall) {
+		// A pending look holds the framebuffer. One under way ends first and can ask for another,
+		// which the second cancel takes.
+		for (int i = 0; i < 2; i++)
+			if (thread_call_cancel_wait(lateCall))
+				release();
+		thread_call_free(lateCall);
+		lateCall = nullptr;
+	}
 	if (thread_call_t call = registerCall) {
 		registerCall = nullptr;
 		if (thread_call_cancel_wait(call))
@@ -506,6 +515,110 @@ void ReimsGraphics::freeRegistrations()
 		IOLockWakeup(registerLock, &registerWindow.taken, false);
 		IOLockUnlock(registerLock);
 	}
+}
+
+// MARK: - Displays that come after WindowServer's wait
+
+namespace {
+
+constexpr char kWindowServerName[] = "WindowServer";
+constexpr int kPidMax = 99999;
+
+// The process whose WindowServer client the accelerator made last, 0 before the first.
+int gWindowServerOpened = 0;
+// Whether a WindowServer has been ended this boot: only one is.
+bool gWindowServerEnded = false;
+
+bool rgfxNamedWindowServer(int pid)
+{
+	char name[MAXCOMLEN + 1] = {};
+	proc_name(pid, name, sizeof(name));
+	return strncmp(name, kWindowServerName, sizeof(name)) == 0;
+}
+
+} // namespace
+
+void ReimsGraphics::windowServerOpened(int pid)
+{
+	__atomic_store_n(&gWindowServerOpened, pid, __ATOMIC_RELEASE);
+}
+
+// The scan of the process IDs is once a boot, at display 0's start: a WindowServer started before
+// it has a low ID, and with none the whole range is a hash lookup each.
+void ReimsGraphics::noteWindowServer()
+{
+	lateDisplays = RgfxLateDisplays();
+	if (!mobileNodes || __atomic_load_n(&gWindowServerEnded, __ATOMIC_ACQUIRE))
+		return;
+	for (int pid = 1; pid <= kPidMax; pid++) {
+		if (rgfxNamedWindowServer(pid)) {
+			lateDisplays.noted = pid;
+			return;
+		}
+	}
+}
+
+void ReimsGraphics::watchWindowServer()
+{
+	if (!lateDisplays.noted)
+		return;
+	if (!lateCall)
+		lateCall = thread_call_allocate(lateDisplaysDue, this);
+	if (!lateCall)
+		return;
+	uint64_t due = 0;
+	clock_interval_to_deadline(kRgfxLateDisplaysMs, kMillisecondScale, &due);
+	// The call holds the framebuffer while it is pending.
+	retain();
+	if (thread_call_enter_delayed(lateCall, due))
+		release();
+}
+
+// Whether any process has a display's service open: a user client on any display's framebuffer.
+bool ReimsGraphics::displayOpen()
+{
+	for (UInt32 d = 0; d < RGFX_DISPLAYS_MAX; d++) {
+		ReimsGraphics *fb = copyDisplay(d);
+		if (!fb)
+			continue;
+		bool open = false;
+		if (OSIterator *clients = fb->getClientIterator()) {
+			while (OSObject *o = clients->getNextObject())
+				open = open || OSDynamicCast(IOUserClient, o);
+			// Clients that came or went meanwhile count as one: nothing is ended on a doubt.
+			open = open || !clients->isValid();
+			clients->release();
+		} else {
+			open = true;
+		}
+		fb->release();
+		if (open)
+			return true;
+	}
+	return false;
+}
+
+void ReimsGraphics::lateDisplaysDue(thread_call_param_t self, thread_call_param_t)
+{
+	ReimsGraphics *fb = static_cast<ReimsGraphics *>(self);
+	const int pid = fb->lateDisplays.noted;
+	const RgfxLateDisplays::Step step =
+	    fb->lateDisplays.look(rgfxNamedWindowServer(pid), fb->displayOpen(),
+	                          __atomic_load_n(&gWindowServerOpened, __ATOMIC_ACQUIRE));
+	if (step == RgfxLateDisplays::Step::Again) {
+		uint64_t due = 0;
+		clock_interval_to_deadline(kRgfxLateDisplaysAgainMs, kMillisecondScale, &due);
+		fb->retain();
+		if (thread_call_enter_delayed(fb->lateCall, due))
+			fb->release();
+	} else if (step == RgfxLateDisplays::Step::End &&
+	           !__atomic_exchange_n(&gWindowServerEnded, true, __ATOMIC_ACQ_REL)) {
+		IOLog("ReimsGraphics: WindowServer (pid %d) gave up on the displays before they came: "
+		      "ending it once, for launchd to start it again\n",
+		      pid);
+		proc_signal(pid, SIGKILL);
+	}
+	fb->release();
 }
 
 // MARK: - The display as a process finds it
@@ -538,17 +651,16 @@ void putDictionary(OSDictionary *dict, const char *key, OSDictionary *value)
 	}
 }
 
-// A colour's point as DisplayAttributes gives it: X and Y in 16.16 fixed point, and a Gamma of 1.0
-// in 16.16, as Apple's paravirtual display gives its own (AppleParavirtGPU, macOS
-// 27.0.1).
+// A colour's point as DisplayAttributes gives it: X, Y and the display's gamma, each in 16.16.
+// ColorSync makes the display's profile from them.
 OSDictionary *colorPoint(RgfxDisplayChromaticity c)
 {
 	OSDictionary *dict = OSDictionary::withCapacity(3);
 	if (!dict)
 		return nullptr;
-	putNumber(dict, "X", (c.x * 65536 + 500) / 1000);
-	putNumber(dict, "Y", (c.y * 65536 + 500) / 1000);
-	putNumber(dict, "Gamma", 0x10000);
+	putNumber(dict, "X", (c.x * 65536 + 5000) / 10000);
+	putNumber(dict, "Y", (c.y * 65536 + 5000) / 10000);
+	putNumber(dict, "Gamma", rgfxDisplayGammaFixed());
 	return dict;
 }
 
@@ -670,7 +782,7 @@ void ReimsGraphics::detachMobileNode()
 // (startMobile); its own ParavirtDisplayPrefs and ParavirtBrightnessCaps are not published, nor
 // the DisplayContainerID its host may give it. A change of the device's modes publishes them all
 // again (republishMobileDisplay).
-void ReimsGraphics::publishMobileDisplay()
+void ReimsGraphics::publishMobileDisplay(uint32_t withheld)
 {
 	IOLockLock(stateLock);
 	const Mode native = nativeMode(Mode{});
@@ -678,6 +790,7 @@ void ReimsGraphics::publishMobileDisplay()
 	const UInt32 scale = displayScale;
 	IOLockUnlock(stateLock);
 	const uint32_t serial = rgfxDisplaySerial(id);
+	mobileScale = scale;
 
 	setProperty("external", true);
 	char uuid[40];
@@ -744,7 +857,7 @@ void ReimsGraphics::publishMobileDisplay()
 		setProperty("IOMFBScalingLimits", scaling);
 		scaling->release();
 	}
-	publishMobileModes();
+	publishMobileModes(withheld);
 	IOLog("ReimsGraphics: display %u is external, %ux%u native, UUID %s\n", id, native.width,
 	      native.height, uuid);
 }
@@ -764,10 +877,15 @@ void setElementId(OSObject *element, uint32_t id, uint32_t score)
 // The display's modes as IOMobileFramebuffer.framework reads them, as the paravirtual display
 // publishes its own (RgfxMobileModes.hpp): ColorElements, the one colour mode, and TimingElements,
 // a timing for each mode the device lists, with the reduced blanking the x86-64 framebuffer's
-// detailed timing gives it (timingFor) at the device's rate, and the colour mode as its ColorModes.
-// WindowServer sets one of them with set_digital_out_mode where it has two to pick from.
-void ReimsGraphics::publishMobileModes()
+// detailed timing gives it (rgfxModeTiming) at the device's rate, and the colour mode as its
+// ColorModes.
+// WindowServer sets one of them with set_digital_out_mode where it has two to pick from. None on a
+// release whose class is not known (rgfxLegacySwapLayoutOf), which begins no swap: an element's ID
+// and score are written at offsets known on the listed releases alone (RgfxMobileModes.hpp).
+void ReimsGraphics::publishMobileModes(uint32_t withheld)
 {
+	if (!mobileSwapLayout)
+		return;
 	Mode modes[kMaxModes];
 	IOLockLock(stateLock);
 	const UInt32 n = modeSet.modeCount;
@@ -777,7 +895,7 @@ void ReimsGraphics::publishMobileModes()
 	const UInt32 id = displayId;
 	IOLockUnlock(stateLock);
 	RgfxMobileTiming timings[kMaxModes];
-	const uint32_t count = rgfxMobileTimings(modes, n, preferred, timings);
+	const uint32_t count = rgfxMobileTimings(modes, n, preferred, withheld, timings);
 
 	OSObject *color =
 	    rgfxIOAVColorWithCapabilities(kRgfxIOAVStandardType, kRgfxColorDepth, 0, 0, 0,
@@ -795,8 +913,7 @@ void ReimsGraphics::publishMobileModes()
 	uint32_t published = 0;
 	for (uint32_t i = 0; i < count; i++) {
 		const RgfxMobileTiming &t = timings[i];
-		Timing timing;
-		timingFor(t.mode, &timing);
+		const RgfxModeTiming timing = rgfxModeTiming(t.mode);
 		const RgfxIOAVTimingData data = rgfxIOAVTimingData(timing, t.mode.refreshMhz);
 		OSObject *element = rgfxIOAVTimingWithData(&data, kRgfxIOAVStandardType,
 		                                           kRgfxIOAVTimingStandard);
@@ -837,9 +954,12 @@ void ReimsGraphics::publishMobileModes()
 // hot-plug client it is plugged in, as none has before start_hardware, tells them only that.
 // WindowServer then reads the new modes and sets one (set_digital_out_mode). Before it tells
 // anyone, a display whose timing the device no longer lists shows the new start timing, as
-// start_hardware does, so the display shows a mode it publishes until WindowServer sets one. On a
-// thread call: the mode's set waits for the device's answers, which the device's work loop, where
-// the change is found, takes.
+// start_hardware does, so the display shows a mode it publishes until WindowServer sets one. One of
+// several displays is told without the unplug (rgfxMobileChangesLive), first with a list that lacks
+// the timing shown (rgfxMobileWithheldTiming), and once WindowServer has set a mode
+// (set_digital_out_mode) it is published again with the whole list. On a thread call: the mode's
+// set waits for the device's answers, which the device's work loop, where the change is found,
+// takes.
 void ReimsGraphics::mobileDisplayChanged(thread_call_param_t self, thread_call_param_t)
 {
 	static_cast<ReimsGraphics *>(self)->republishMobileDisplay();
@@ -850,10 +970,9 @@ void ReimsGraphics::republishMobileDisplay()
 	if (!hasStarted())
 		return;
 	const bool wasPlugged = mobileHotPlugged;
-	if (wasPlugged)
-		rgfxLegacyHotPlugNotify(this, 0);
-	publishMobileDisplay();
+	const bool change = mobileChange.publishing();
 	IOLockLock(stateLock);
+	const bool rescaled = displayScale != mobileScale;
 	Mode kept{};
 	const uint32_t shownTiming = __atomic_load_n(&mobileTimingId, __ATOMIC_RELAXED);
 	const bool listed = shownTiming && rgfxMobileModeFor(kRgfxColorElementId, shownTiming,
@@ -861,9 +980,17 @@ void ReimsGraphics::republishMobileDisplay()
 	const uint32_t startTiming =
 	    rgfxMobileStartTimingId(modeSet.modes, modeSet.modeCount, modeSet.preferredId);
 	IOLockUnlock(stateLock);
+	const bool live = rgfxMobileChangesLive(drivenDisplays(), wasPlugged, rescaled);
+	const uint32_t withheld =
+	    live && change && listed ? rgfxMobileWithheldTiming(shownTiming, startTiming) : 0;
+	const bool keeps = listed && !withheld;
+	if (wasPlugged && !live)
+		rgfxLegacyHotPlugNotify(this, 0);
+	publishMobileDisplay(withheld);
+	__atomic_store_n(&mobileShortList, withheld != 0, __ATOMIC_SEQ_CST);
 	Mode shown = kept;
 	IOReturn set = kIOReturnSuccess;
-	if (!listed)
+	if (!keeps)
 		set = startTiming ? setMobileMode(kRgfxColorElementId, startTiming, &shown)
 		                  : kIOReturnNotReady;
 	rgfxLegacyHotPlugNotify(this, 1);
@@ -872,9 +999,9 @@ void ReimsGraphics::republishMobileDisplay()
 	if (logged(kDisplayChanged))
 		IOLog("ReimsGraphics: display %u changed: %s timing %u, %ux%u at %u.%03u Hz (0x%x); "
 		      "hot-plug clients told %s\n",
-		      displayId, listed ? "keeps" : "shows", listed ? shownTiming : startTiming,
+		      displayId, keeps ? "keeps" : "shows", keeps ? shownTiming : startTiming,
 		      shown.width, shown.height, shown.refreshMhz / 1000, shown.refreshMhz % 1000, set,
-		      wasPlugged ? "0, then 1" : "1");
+		      wasPlugged && !live ? "0, then 1" : "1");
 }
 
 void ReimsGraphics::mobileVblank(OSObject *client, UInt64 count, UInt64 time, UInt64 next)
@@ -944,7 +1071,10 @@ void ReimsGraphics::beginMobileSwaps()
 		queue.removeFirst();
 		// Layer 0's surface, by its IOSurface ID. The swap completes when the host answers its
 		// present (mobilePresented), or here where nothing is presented or no answer can reach
-		// the gate. The present's seqno is written before the host can answer it. Layer 1, where
+		// the gate. The present's seqno is written before the host can answer it. A present that
+		// finds the control ring full is kept, and the swap waits for its answer as for any
+		// other's: the device's work loop posts it once there is room (presentOrKeep). Nothing
+		// waits for room here, in the gate, which is every swap's. Layer 1, where
 		// the swap gives it, is the display's cursor; a layer-1 surface with no image is shown in
 		// place of layer 0's, as the paravirtual display's program_hardware_gated has it
 		// (RgfxMobileCursor.hpp). The cursor layer's colour chain, where it changed, goes to the
@@ -960,20 +1090,22 @@ void ReimsGraphics::beginMobileSwaps()
 		}
 		const uint32_t id = surface ? rgfxIOSurfaceSurfaceID(surface) : 0;
 		IOReturn presented = kIOReturnNotReady;
+		bool kept = false;
 		if (id) {
 			const UInt32 transaction = ++mobileTransaction;
 			mobileSwapShowing = mobileSwapAnswer ? swap : nullptr;
-			presented = postPresent(id, transaction, 0, &mobilePresentSeqno);
+			presented = presentOrKeep(id, transaction, &kept);
 			if (presented != kIOReturnSuccess)
 				mobileSwapShowing = nullptr;
 		}
 		if (logged(kSwapShown))
-			IOLog("ReimsGraphics: swap %p begun: surface %u, present 0x%x seqno %llu\n", swap, id,
-			      presented, __atomic_load_n(&mobilePresentSeqno, __ATOMIC_RELAXED));
+			IOLog("ReimsGraphics: swap %p begun: surface %u, present 0x%x seqno %llu%s\n", swap, id,
+			      presented, __atomic_load_n(&mobilePresentSeqno, __ATOMIC_RELAXED),
+			      kept ? ", kept for room" : "");
 		const UInt64 now = mach_absolute_time();
 		noteMobileSwapRate(now);
 		mobileSwapRate.begin(now, id, queue.surface(swap, 1) != nullptr,
-		                     presented == kIOReturnSuccess);
+		                     presented == kIOReturnSuccess, kept);
 		if (mobileSwapShowing)
 			return;
 		// Nothing was shown: its frame info says so (notify_swap_done_gated).
@@ -1106,10 +1238,10 @@ void ReimsGraphics::postMobileCursorColor()
 }
 
 // MOVE_CURSOR where the cursor's place or visibility changes: the hot spot at the swap's position
-// plus the image's hot spot in its surface. Never waits: a post the ring has no room for is
-// left, and the next swap's layer 1 posts it again. Once posted, the cursor shown is the landing
-// of display 0's post of a move, if one is out, and each display's place that changed is told
-// the host (ReimsGraphicsPointer.cpp).
+// plus the image's hot spot in its surface. Never waits: a post the ring has no room for is kept
+// for the work loop (postCursor), as no swap may come after this one. Posted or kept, the cursor
+// shown is the landing of display 0's post of a move, if one is out, and each display's place that
+// changed is told the host (ReimsGraphicsPointer.cpp).
 bool ReimsGraphics::postMobileCursorMove(int32_t x, int32_t y, bool visible)
 {
 	int32_t mx = 0, my = 0;
@@ -1120,7 +1252,7 @@ bool ReimsGraphics::postMobileCursorMove(int32_t x, int32_t y, bool visible)
 	m.x = mx;
 	m.y = my;
 	m.visible = visible ? 1u : 0u;
-	if (!tryPost(RGFX_CMD_MOVE_CURSOR, &m, sizeof(m), nullptr))
+	if (!postCursor(m))
 		return false;
 	mobileCursor.posted(mx, my, visible);
 	ReimsGraphics *owner = isHead() ? device : this;
@@ -1143,9 +1275,10 @@ void ReimsGraphics::noteMobileSwapRate(UInt64 now)
 	uint64_t ns = 0;
 	absolutetime_to_nanoseconds(now - r.start, &ns);
 	IOLog("ReimsGraphics: swaps over %llu ms: %u begun, %u completed, %u dropped, %u not shown, "
-	      "%u with layer 1; layer 0: %u x%u, %u x%u, %u x%u, %u x%u, others x%u\n",
-	      ns / 1000000, r.begun, r.completed, r.dropped, r.unshown, r.layer1, r.ids[0], r.counts[0],
-	      r.ids[1], r.counts[1], r.ids[2], r.counts[2], r.ids[3], r.counts[3], r.others);
+	      "%u kept for room, %u with layer 1; layer 0: %u x%u, %u x%u, %u x%u, %u x%u, others x%u\n",
+	      ns / 1000000, r.begun, r.completed, r.dropped, r.unshown, r.kept, r.layer1, r.ids[0],
+	      r.counts[0], r.ids[1], r.counts[1], r.ids[2], r.counts[2], r.ids[3], r.counts[3],
+	      r.others);
 	mobileSwapRate.clear();
 }
 
@@ -1183,12 +1316,12 @@ void ReimsGraphics::mobileSwapAnswered(OSObject *owner, IOInterruptEventSource *
 
 // A notify request's tag mask, for the swap-info notification alone, as the paravirtual display
 // sets it; any other type is answered kIOReturnBadArgument, as the paravirtual display answers it
-// (RgfxLegacySwapInfo.hpp).
+// (RgfxLegacySwapInfo.hpp), and so is every type on a release whose class is not known.
 RgfxIOMFBWord ReimsGraphics::set_notify_tag_mask_gated(IOMFB_NotificationType type,
                                                        IOMFBNotifyRequest *request, uint32_t mask)
 {
 	IOReturn r = kIOReturnBadArgument;
-	if (static_cast<uint32_t>(type) == kRgfxSwapInfoNotification && request) {
+	if (rgfxNotifyTagMaskWrites(static_cast<uint32_t>(type), mobileSwapLayout) && request) {
 		*reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(request) +
 		                              kRgfxNotifyRequestMask) = mask;
 		r = kIOReturnSuccess;
@@ -1224,23 +1357,17 @@ RgfxIOMFBWord ReimsGraphics::supported_frame_info(uint32_t index, uint32_t *coun
 
 RgfxIOMFBWord ReimsGraphics::factory_portal(void *field_0, task *owner)
 {
-	if (logged(kFactoryPortal))
-		IOLog("ReimsGraphics: factory_portal(%p, %p)\n", field_0, owner);
 	return word(kIOReturnUnsupported);
 }
 
 RgfxIOMFBWord ReimsGraphics::executeFactoryConfigurations_gated()
 {
-	if (logged(kExecuteFactoryConfigurations))
-		IOLog("ReimsGraphics: executeFactoryConfigurations_gated()\n");
 	return word(kIOReturnSuccess);
 }
 
 RgfxIOMFBWord ReimsGraphics::set_frame_info_notification_state_gated(IOMFBNotifyRequest *request,
                                                                      bool on)
 {
-	if (logged(kSetFrameInfoNotificationState))
-		IOLog("ReimsGraphics: set_frame_info_notification_state_gated(%p, %d)\n", request, on);
 	return word(kIOReturnSuccess);
 }
 
@@ -1305,15 +1432,11 @@ RgfxIOMFBWord ReimsGraphics::notify_swap_done_gated(uint32_t field_0, ::SwapInfo
 
 RgfxIOMFBWord ReimsGraphics::notify_crc_ready_gated(uint32_t field_0)
 {
-	if (logged(kNotifyCrcReady))
-		IOLog("ReimsGraphics: notify_crc_ready_gated(%u)\n", field_0);
 	return word(kIOReturnSuccess);
 }
 
 bool ReimsGraphics::are_timings_enabled() const
 {
-	if (logged(kAreTimingsEnabled))
-		IOLog("ReimsGraphics: are_timings_enabled()\n");
 	return true;
 }
 
@@ -1341,6 +1464,8 @@ RgfxIOMFBWord ReimsGraphics::start_hardware()
 		provider->joinPMtree(this);
 	const IOReturn power = registerPowerDriver(this, mobilePowerStates,
 	                                           sizeof(mobilePowerStates) / sizeof(mobilePowerStates[0]));
+	if (power != kIOReturnSuccess)
+		IOLog("ReimsGraphics: power management took no power driver: 0x%x\n", power);
 	mobilePowerJoined = true;
 	// The present's answer reaches the class's gate through an event source on its work loop.
 	if (!mobileSwapAnswer && mobileSwapLayout) {
@@ -1377,8 +1502,6 @@ RgfxIOMFBWord ReimsGraphics::start_hardware()
 		setPipeVblankEnabled(this, true);
 	rgfxLegacyHotPlugNotify(this, 1);
 	mobileHotPlugged = true;
-	if (logged(kStartHardware))
-		IOLog("ReimsGraphics: start_hardware(): power driver 0x%x, vblanks on\n", power);
 	return 1;
 }
 
@@ -1389,8 +1512,6 @@ RgfxIOMFBWord ReimsGraphics::stop_hardware_gated()
 	if (mobilePowerJoined)
 		PMstop();
 	mobilePowerJoined = false;
-	if (logged(kStopHardware))
-		IOLog("ReimsGraphics: stop_hardware_gated()\n");
 	return 0;
 }
 
@@ -1404,15 +1525,11 @@ RgfxIOMFBWord ReimsGraphics::swap_begin_gated()
 
 RgfxIOMFBWord ReimsGraphics::verify_swap(IOMFBSwapIORequest *request)
 {
-	if (logged(kVerifySwap))
-		IOLog("ReimsGraphics: verify_swap(%p) = 1\n", request);
 	return 1;
 }
 
 RgfxIOMFBWord ReimsGraphics::swap_layer_map(IOMFBSwapIORequest *request, uint32_t layer)
 {
-	if (logged(kSwapLayerMap))
-		IOLog("ReimsGraphics: swap_layer_map(%p, %u)\n", request, layer);
 	return word(kIOReturnSuccess);
 }
 
@@ -1420,18 +1537,11 @@ RgfxIOMFBWord ReimsGraphics::surface_layer_map(IOMFB::AP::DisplayedData *data, u
                                                IOSurface *surface)
 {
 	// Nothing to map: the swap's begin presents its surface by ID.
-	const RgfxIOMFBWord r = word(kIOReturnSuccess);
-	if (logged(kSurfaceLayerMap))
-		IOLog("ReimsGraphics: surface_layer_map(%p, %u, %p: surface %u) = 0x%llx\n", data, layer,
-		      surface, surface ? rgfxIOSurfaceSurfaceID(reinterpret_cast<const OSObject *>(surface)) : 0,
-		      r);
-	return r;
+	return word(kIOReturnSuccess);
 }
 
 RgfxIOMFBWord ReimsGraphics::surface_layer_unmap(IOMFB::AP::DisplayedData *data, uint32_t layer)
 {
-	if (logged(kSurfaceLayerUnmap))
-		IOLog("ReimsGraphics: surface_layer_unmap(%p, %u)\n", data, layer);
 	return 0;
 }
 
@@ -1474,6 +1584,13 @@ RgfxIOMFBWord ReimsGraphics::set_digital_out_mode(uint32_t colorId, uint32_t tim
 {
 	Mode mode{};
 	const IOReturn r = setMobileMode(colorId, timingId, &mode);
+	// WindowServer has left the mode a short list lacks: the whole list follows, once it sets no
+	// other for a while (kRgfxMobileWholeListMs).
+	if (__atomic_load_n(&mobileShortList, __ATOMIC_SEQ_CST) && mobileChangeCall) {
+		uint64_t due = 0;
+		clock_interval_to_deadline(kRgfxMobileWholeListMs, kMillisecondScale, &due);
+		thread_call_enter_delayed(mobileChangeCall, due);
+	}
 	if (logged(kSetDigitalOutMode))
 		IOLog("ReimsGraphics: set_digital_out_mode(%u, %u) = 0x%x: %ux%u at %u.%03u Hz\n", colorId,
 		      timingId, r, mode.width, mode.height, mode.refreshMhz / 1000, mode.refreshMhz % 1000);
@@ -1482,13 +1599,14 @@ RgfxIOMFBWord ReimsGraphics::set_digital_out_mode(uint32_t colorId, uint32_t tim
 
 // The colour matrix WindowServer sets with a swap, by IOMobileFramebufferSwapSetColorMatrix:
 // QuartzCore sets its accessibility matrix so (function 2) at each swap until the call succeeds
-// (RgfxMobileColor.hpp). Any function and field are answered 0, NULL sets the identity, and the
+// (RgfxMobileColor.hpp). Any function and field are taken, NULL sets the identity, and the
 // display shows the matrix from the next present: the device's DISPLAY_COLOR matrix stage, which
 // the host stages for the next PRESENT_SURFACE it takes and keeps until it is set again, as the
 // x86-64 display pipe sets it (RgfxPipeColor.hpp); an identity turns the stage off. The user
-// client calls it ungated, in WindowServer's thread, so the post may wait for the ring's room. A
-// host without RGFX_FEATURE_DISPLAY_COLOR shows no matrix, and the call is still answered 0:
-// WindowServer's matrix is set, whatever the host shows of it.
+// client calls it ungated, in WindowServer's thread, so the post may wait for the ring's room. It
+// answers the post's result: 0 once the matrix is on its way to the host, else why not, so that
+// WindowServer sets it again at its next swap. A host without RGFX_FEATURE_DISPLAY_COLOR shows no
+// matrix, and the call is answered 0, or WindowServer would set it at every swap for nothing.
 RgfxIOMFBWord ReimsGraphics::swap_set_color_matrix(IOMFBColorFixedMatrix *matrix,
                                                    IOMFBColorMatrixFunction function,
                                                    uint32_t field_2)
@@ -1496,17 +1614,17 @@ RgfxIOMFBWord ReimsGraphics::swap_set_color_matrix(IOMFBColorFixedMatrix *matrix
 	RgfxColorEntry rows[kRgfxMobileMatrixRows];
 	rgfxMobileColorMatrix(reinterpret_cast<const int64_t *>(matrix), rows);
 	// A swap's colour has no pipe transaction: its parts carry 0, which the host only logs.
-	const IOReturn posted =
-	    displayColor() ? postDisplayColor(0, RGFX_COLOR_MATRIX, kRgfxMobileMatrixRows,
-	                                      reinterpret_cast<const UInt8 *>(rows))
-	                   : kIOReturnUnsupported;
+	const bool shows = displayColor();
+	const IOReturn posted = shows ? postDisplayColor(0, RGFX_COLOR_MATRIX, kRgfxMobileMatrixRows,
+	                                                 reinterpret_cast<const UInt8 *>(rows))
+	                              : kIOReturnUnsupported;
 	if (logged(kSwapSetColorMatrix))
 		IOLog("ReimsGraphics: swap_set_color_matrix(%s, %u, %u): rows %08x %08x %08x / %08x %08x "
 		      "%08x / %08x %08x %08x, posted 0x%x\n",
 		      matrix ? "matrix" : "NULL", static_cast<uint32_t>(function), field_2, rows[0].x,
 		      rows[0].y, rows[0].z, rows[1].x, rows[1].y, rows[1].z, rows[2].x, rows[2].y, rows[2].z,
 		      posted);
-	return word(kIOReturnSuccess);
+	return word(rgfxColorMatrixAnswer(shows, posted));
 }
 
 // The colour filter scale WindowServer sets after its accessibility matrix, by
@@ -1528,12 +1646,55 @@ RgfxIOMFBWord ReimsGraphics::set_parameter(IOMFBParameterName name, const uint64
 	return answer;
 }
 
+// The `entries` floats' bits at `address` in the memory of `owner`, or null where they cannot be
+// read; the caller frees them.
+static uint32_t *copyCurveTable(task *owner, uint64_t address, uint32_t entries)
+{
+	const IOByteCount bytes = entries * sizeof(uint32_t);
+	uint32_t *table = static_cast<uint32_t *>(IOMalloc(bytes));
+	IOMemoryDescriptor *source =
+	    table && owner
+	        ? IOMemoryDescriptor::withAddressRange(address, bytes, kIODirectionOut, owner)
+	        : nullptr;
+	bool read = false;
+	if (source && source->prepare() == kIOReturnSuccess) {
+		read = source->readBytes(0, table, bytes) == bytes;
+		source->complete();
+	}
+	OSSafeReleaseNULL(source);
+	if (read || !table)
+		return table;
+	IOFree(table, bytes);
+	return nullptr;
+}
+
+constexpr IOByteCount kUserCurveBytes = kRgfxICCUserEntries * sizeof(RgfxColorEntry);
+
+// Shows the display through the curve an app set over its values, `count` entries, or as it is
+// where there are none: the host's last colour stage, then a present that keeps the surface shown,
+// as WindowServer draws nothing for a curve and its next frame may be a minute away (measured on
+// 27.3). Waits for the ring's room, as swap_set_color_matrix does, in WindowServer's thread.
+void ReimsGraphics::showUserCurve(const RgfxColorEntry *curve, UInt32 count)
+{
+	IOReturn r = postDisplayColor(0, RGFX_COLOR_POST_GAMMA, count,
+	                              reinterpret_cast<const UInt8 *>(curve));
+	if (r == kIOReturnSuccess) {
+		RgfxPresentSurface keep = {};
+		keep.display = displayId;
+		keep.flags = RGFX_PRESENT_KEEP;
+		r = post(RGFX_CMD_PRESENT_SURFACE, &keep, sizeof(keep), nullptr);
+	}
+	if (logged(kUserCurve))
+		IOLog("ReimsGraphics: the curve an app set over the display, %u entries: 0x%x\n", count, r);
+}
+
 // The ICC matrices and curves WindowServer sets by IOMobileFramebufferSetBlock (RgfxMobileICC.hpp):
 // a block that leaves the display's chain the identity, which is what the display shows, is
 // answered 0, and so is a block of the cursor layer's chain the display reads where the host
-// converts the cursor; the rest kIOReturnUnsupported, as the class answers every block. The
-// cursor's chain goes to the host at the next swap (postMobileCursorColor); nothing else is
-// posted: the host's colour stages stay as they are. The user client calls it ungated, in
+// converts the cursor, and a user curve the display reads; the rest kIOReturnUnsupported, as the
+// class answers every block. The user's curve goes to the host here, once its three channels came
+// (showUserCurve), and the cursor's chain at the next swap (postMobileCursorColor); nothing else
+// is posted: the host's other colour stages stay as they are. The user client calls it ungated, in
 // WindowServer's thread, as it calls swap_set_color_matrix (measured on 27.0.1); the pairs it
 // holds are the framebuffer's, under their lock, and a framebuffer without them refuses every
 // block.
@@ -1541,11 +1702,31 @@ RgfxIOMFBWord ReimsGraphics::set_block(task *owner, uint32_t type, uint32_t offs
                                        const uint64_t *scalars, uint32_t count, const uint8_t *data,
                                        size_t size)
 {
-	bool took = false;
+	bool took = false, curved = false;
+	uint32_t curveCount = 0;
 	if (mobileICC && mobileICCLock) {
+		// The release's numbering and what the host took are set before WindowServer runs. A
+		// table is read before the lock is taken, as the read may wait for the caller's pages.
+		uint64_t address = 0;
+		uint32_t entries = 0, mask = 0;
+		uint32_t *table = nullptr;
+		if (rgfxICCUserTable(mobileICC, type, offset, scalars, count, data, size, &address,
+		                     &entries, &mask))
+			table = copyCurveTable(owner, address, entries);
+		RgfxColorEntry *curve = type == mobileICC->release.curveBlock && mobileICC->user.host
+		                            ? static_cast<RgfxColorEntry *>(IOMalloc(kUserCurveBytes))
+		                            : nullptr;
 		IOLockLock(mobileICCLock);
-		took = rgfxICCTake(mobileICC, type, offset, scalars, count, data, size);
+		took = (table && rgfxICCUserTableTake(mobileICC, mask, table, entries)) ||
+		       rgfxICCTake(mobileICC, type, offset, scalars, count, data, size);
+		curved = curve && rgfxICCUserColor(mobileICC, curve, &curveCount);
 		IOLockUnlock(mobileICCLock);
+		if (curved)
+			showUserCurve(curve, curveCount);
+		if (curve)
+			IOFree(curve, kUserCurveBytes);
+		if (table)
+			IOFree(table, entries * sizeof(uint32_t));
 	}
 	if (logged(kSetBlock))
 		IOLog("ReimsGraphics: set_block(0x%x, offset %u, %u scalars: 0x%llx 0x%llx 0x%llx 0x%llx, "

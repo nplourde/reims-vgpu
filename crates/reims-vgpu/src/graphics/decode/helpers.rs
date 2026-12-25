@@ -106,18 +106,13 @@ impl Helpers {
         state.threads += 1;
         drop(state);
         let helpers = Arc::clone(self);
-        let spawned = std::thread::Builder::new()
-            .name("reims-vgpu.graphics-helper".to_owned())
-            .spawn(move || {
-                reims_vgpu_vulkan::pacing::name_this_thread();
-                // Off the guest's wake path, maybe started from a thread on it.
-                reims_vgpu_vulkan::os::keep_kernel_slice();
+        let spawned =
+            crate::singleton::spawn_off_wake_path("reims-vgpu.graphics-helper", move || {
                 helpers.serve()
             });
         if spawned.is_err() {
             self.state.lock().threads -= 1;
             log::warn!(
-                target: "reims_vgpu::graphics",
                 "no helper thread could be started: a command buffer's chunks are walked on one \
                  thread"
             );

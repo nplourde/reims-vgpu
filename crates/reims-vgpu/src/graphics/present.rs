@@ -33,8 +33,14 @@
 //! A present of a surface whose device cache holds an older CPU generation than the present's
 //! waits too for the fill the host commits for it on taking the present (`decode/surface_cache.rs`):
 //! it is shown once that fill has finished, which tells the queue ([`PresentQueue::filled`]), so
-//! the presents' lane that carries the present out (`reims-vgpu-graphics`' device) waits for nothing on
-//! the GPU.
+//! the display's presents' lane that carries the present out (`reims-vgpu-graphics`' device) waits
+//! for nothing on the GPU.
+//!
+//! **A present that waits long.** The display's picture stands still while its first present waits.
+//! Once that one has waited [`STANDS`] of the display's refreshes ([`PresentQueue::refreshed`]), the
+//! display's window says so and gives the person the host's keys back
+//! ([`reims_vgpu_window::Window::await_frame`]), until a present is shown. Refreshes are counted, not
+//! the clock, so a host that slept, or a device stopped for a save, makes no wait long.
 //!
 //! **What a present holds.** A present holds its surface's region block from its taking
 //! ([`DisplayHold`]): while it waits, while the display shows it (until the next present, or the
@@ -45,7 +51,7 @@
 //! lock, so a release answered there holds up no present.
 //!
 //! [`PresentAnswers`]: when a shown present is answered. The guest's display pipe completes a
-//! transaction on its answer, and holds at most two unanswered (the kext's `RgfxDisplayPipe`),
+//! transaction on its answer, and holds at most two unanswered (the kext's `kMaxOutstanding`),
 //! so the answer says the frame is on the display, as a display's flip completes at the vblank
 //! that latches it: it is given at the first refresh of the device's display after its show (the
 //! refresh thread, [`reims_vgpu_graphics::Host::refreshed`], after that refresh's `VBLANK`),
@@ -79,7 +85,7 @@
 //! ahead of the draw: an Iris Xe under a 3D benchmark's scene answered its presents 47.5 ms after
 //! their show at the median, 993 of 1011 with their own draw still running, and the scene
 //! presented 10.2 frames a second against its own 26.4 (**measured** 2026-11-21, job
-//! m3-max-63530).
+//! 63530).
 //!
 //! **Where a present's time goes.** Each answer is logged at debug, on [`TIMING`]'s target:
 //! how long after the device's last refresh its `PRESENT_SURFACE` was taken, how long it waited
@@ -120,6 +126,7 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 
+use reims_vgpu_graphics::open_wait::OpenWait;
 use reims_vgpu_graphics::wire::{RGFX_CONTEXT_OBJ_ID_SHIFT, RGFX_STATUS_OK, RgfxSurfaceWriter};
 use reims_vgpu_graphics::{CompletionPoster, PresentAnswer};
 use reims_vgpu_vulkan::core::num::{ToU64 as _, ToUsize as _};
@@ -132,6 +139,11 @@ use super::compile::Now;
 use super::decode::FillWait;
 use super::{DisplayHold, Presented, ShownTexture, Shows};
 
+/// How long a display's first present waits, in its display's refreshes, before its window says
+/// that the picture stands (the module doc). A frame of a second is slow, not a stand; past this a
+/// person looks for a way out.
+const STANDS: Duration = Duration::from_secs(3);
+
 /// The presents waiting for their surfaces' writers, and how far each queue has finished.
 pub(crate) struct PresentQueue<P: Platform> {
     /// What each display shows, display `i`'s at index `i`, which a present of it changes when it
@@ -140,6 +152,26 @@ pub(crate) struct PresentQueue<P: Platform> {
     /// The queues' progress and the presents waiting, under one lock, so a completion and a
     /// present never miss each other.
     state: Mutex<State<P>>,
+    /// The tests can stop one present after it has read its writers' rings.
+    #[cfg(test)]
+    pub(super) before_push: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+/// The writers whose rings we have read, kept until the present joins the FIFO.
+enum Published {
+    None,
+    One((RgfxSurfaceWriter, CompletionPoster)),
+    Many(Vec<(RgfxSurfaceWriter, CompletionPoster)>),
+}
+
+impl Published {
+    fn writers(&self) -> &[(RgfxSurfaceWriter, CompletionPoster)] {
+        match self {
+            Self::None => &[],
+            Self::One(one) => std::slice::from_ref(one),
+            Self::Many(many) => many,
+        }
+    }
 }
 
 /// [`PresentQueue`]'s state.
@@ -177,11 +209,15 @@ struct Waiting<P: Platform> {
     fill: Option<FillWait>,
     /// When it was taken.
     taken: Taken,
+    /// How long it has been the display's first not shown, in the display's refreshes.
+    first_for: Duration,
     /// Its writer that finished last after its take, for its late-show line, where that line is
     /// on.
     last: Option<LastWriter>,
     /// When its fill was first seen done, for its late-show line, where that line is on.
     fill_done: Option<MonoTime>,
+    /// Its wait, said in the log where it stands ([`PresentQueue::say_standing`]).
+    open: OpenWait,
 }
 
 impl<P: Platform> PresentQueue<P> {
@@ -190,6 +226,8 @@ impl<P: Platform> PresentQueue<P> {
         let waiting = presented.iter().map(|_| VecDeque::new()).collect();
         PresentQueue {
             presented,
+            #[cfg(test)]
+            before_push: Mutex::new(None),
             state: Mutex::new(State {
                 finished: HashMap::new(),
                 apart: HashMap::new(),
@@ -307,7 +345,6 @@ impl<P: Platform> PresentQueue<P> {
             return;
         };
         let taken = presented.answers.taken();
-        let writers = self.published(writers);
         self.push(
             display,
             Waiting {
@@ -317,8 +354,10 @@ impl<P: Platform> PresentQueue<P> {
                 writers,
                 fill,
                 taken,
+                first_for: Duration::ZERO,
                 last: None,
                 fill_done: None,
+                open: OpenWait::new("present"),
             },
         );
     }
@@ -345,8 +384,10 @@ impl<P: Platform> PresentQueue<P> {
                 writers: Vec::new(),
                 fill: None,
                 taken,
+                first_for: Duration::ZERO,
                 last: None,
                 fill_done: None,
+                open: OpenWait::new("present"),
             },
         );
     }
@@ -354,10 +395,28 @@ impl<P: Platform> PresentQueue<P> {
     /// `waiting` joins display `display`'s presents, which are shown as they are ready. Where the
     /// late-show lines are on, a fill it waits for that is done already is seen done now.
     fn push(&self, display: usize, mut waiting: Waiting<P>) {
+        let published = self.published_with_posters(&waiting.writers);
+        #[cfg(test)]
+        if let Some(stop) = self.before_push.lock().take() {
+            stop();
+        }
         if late_lines() && waiting.fill.as_ref().is_some_and(FillWait::done) {
             waiting.fill_done = self.now();
         }
         let mut state = self.state.lock();
+        // A queue or its context may have gone while we read the rings. Then `forget`
+        // missed this present, and another queue may have taken the writer's id. Check
+        // the posters with the state held through the push, reusing the writers' space.
+        waiting.writers.clear();
+        for (writer, poster) in published.writers() {
+            if state
+                .queues
+                .get(&writer.queue_obj_id)
+                .is_some_and(|q| q.posts_as(poster))
+            {
+                waiting.writers.push(*writer);
+            }
+        }
         let Some(presents) = state.waiting.get_mut(display) else {
             return;
         };
@@ -365,6 +424,56 @@ impl<P: Platform> PresentQueue<P> {
         let gone = self.show_ready(&mut state);
         drop(state);
         drop(gone);
+    }
+
+    /// A refresh of display `display`, its period `period`, on its refresh thread, which goes on while
+    /// a present of it is owed its answer: once its first present has waited [`STANDS`] of them, its
+    /// window is told that the picture stands, with the state held, so that its show, which ends
+    /// that, comes before or after. Waits for nothing: a state held by another thread is looked at
+    /// again at the next refresh.
+    pub(crate) fn refreshed(&self, display: usize, period: Duration) {
+        let Some(mut state) = self.state.try_lock() else {
+            return;
+        };
+        let first = state.waiting.get_mut(display).and_then(VecDeque::front_mut);
+        let (Some(first), Some(presented)) = (first, self.presented.get(display)) else {
+            return;
+        };
+        first.first_for = first.first_for.saturating_add(period);
+        if first.first_for >= STANDS {
+            presented.await_frame(true);
+        }
+    }
+
+    /// Says in the log what the first present of display `display` not yet shown waits for, once it
+    /// stands ([`OpenWait`]): looked at by the display's refresh thread at each refresh, which it
+    /// wakes for while a present of it is owed its answer. Waits for nothing.
+    pub(crate) fn say_standing(&self, display: usize) {
+        let Some(mut state) = self.state.try_lock() else {
+            return;
+        };
+        let State {
+            finished, waiting, ..
+        } = &mut *state;
+        let Some(front) = waiting.get_mut(display).and_then(VecDeque::front_mut) else {
+            return;
+        };
+        if !front.open.due() {
+            return;
+        }
+        let mut waits_for: Vec<String> = (front.writers.iter())
+            .map(|w| (w, finished.get(&w.queue_obj_id).copied().unwrap_or(0)))
+            .filter(|(w, done)| *done < w.seqno)
+            .map(|(w, done)| {
+                let (queue, seqno) = (w.queue_obj_id, w.seqno);
+                format!("queue {queue:#x}'s buffer {seqno}, finished through {done}")
+            })
+            .collect();
+        if front.fill.as_ref().is_some_and(|fill| !fill.done()) {
+            waits_for.push("its surface's fill".to_owned());
+        }
+        let waits_for = waits_for.join("; ");
+        (front.open).say(format!("display {display}'s present waits for {waits_for}"));
     }
 
     /// A fill of a device cache finished: the presents at the front waiting for nothing more are
@@ -394,7 +503,8 @@ impl<P: Platform> PresentQueue<P> {
     /// device's reset ended counts for nothing: the rebooted guest's queue may take the same id,
     /// its seqnos from the start. The poster is looked at with the state held, which the reset
     /// takes once the queue has ended ([`Self::reset`]), so no buffer of the queue counts after
-    /// the reset.
+    /// the reset. Nor does one of a queue already gone ([`Self::queue_gone`],
+    /// [`Self::context_gone`]), which no present waits for: its mark would stay until the reset.
     pub(crate) fn finished(&self, queue: u64, seqno: u64, poster: &CompletionPoster) {
         self.finished_ran(queue, seqno, poster, None);
     }
@@ -409,7 +519,7 @@ impl<P: Platform> PresentQueue<P> {
         ran: Option<Ran>,
     ) {
         let mut state = self.state.lock();
-        if poster.stale() {
+        if poster.stale() || !state.queues.contains_key(&queue) {
             return;
         }
         let done = state.finished.entry(queue).or_insert(0);
@@ -451,7 +561,7 @@ impl<P: Platform> PresentQueue<P> {
     /// present waiting for one of them still waits ([`Self::finished`] for the rest).
     pub(crate) fn failed_at_once(&self, queue: u64, seqno: u64, poster: &CompletionPoster) {
         let mut state = self.state.lock();
-        if poster.stale() {
+        if poster.stale() || !state.queues.contains_key(&queue) {
             return;
         }
         if state
@@ -472,42 +582,54 @@ impl<P: Platform> PresentQueue<P> {
         }
     }
 
-    /// `writers`, less each of a queue the host does not hold ([`Self::queue_made`] to
-    /// [`Self::queue_gone`], [`Self::context_gone`] or [`Self::reset`]), and each whose seqno is
-    /// past every seqno its queue's ring has published.
-    fn published(&self, writers: Vec<RgfxSurfaceWriter>) -> Vec<RgfxSurfaceWriter> {
-        if writers.is_empty() {
-            return writers;
-        }
-        let posters: Vec<Option<CompletionPoster>> = {
-            let state = self.state.lock();
-            (writers.iter())
-                .map(|w| state.queues.get(&w.queue_obj_id).cloned())
-                .collect()
-        };
+    /// Checks the writers alone, counting allocations in the tests.
+    #[cfg(test)]
+    pub(super) fn published(&self, mut writers: Vec<RgfxSurfaceWriter>) -> Vec<RgfxSurfaceWriter> {
+        let published = self.published_with_posters(&writers);
+        writers.clear();
+        writers.extend(published.writers().iter().map(|(w, _)| *w));
         writers
-            .into_iter()
-            .zip(posters)
-            .filter(|(w, poster)| {
-                let Some(poster) = poster else {
-                    return false;
-                };
-                let published = poster.published_seqno();
-                let named = published.is_none_or(|published| w.seqno <= published);
-                if !named {
-                    log::warn!(
-                        target: "reims_vgpu::graphics",
-                        "a present's writer names seqno {} of queue {:#x}, past the {} its ring \
-                         has published: it holds nothing",
-                        w.seqno,
-                        w.queue_obj_id,
-                        published.unwrap_or_default()
-                    );
+    }
+
+    /// The writers of queues the host holds, each with its queue's poster, less those
+    /// past what their rings have published. Reading a ring can wait on a take, so
+    /// keep the posters past the state lock. A single writer fits on the stack.
+    fn published_with_posters(&self, writers: &[RgfxSurfaceWriter]) -> Published {
+        let named = |(w, poster): &(RgfxSurfaceWriter, CompletionPoster)| {
+            let published = poster.published_seqno();
+            let named = published.is_none_or(|published| w.seqno <= published);
+            if !named {
+                log::warn!(
+                    "a present's writer names seqno {} of queue {:#x}, past the {} its ring \
+                     has published: it holds nothing",
+                    w.seqno,
+                    w.queue_obj_id,
+                    published.unwrap_or_default()
+                );
+            }
+            named
+        };
+        match writers {
+            [] => Published::None,
+            [w] => self
+                .queue_poster(w.queue_obj_id)
+                .map(|p| (*w, p))
+                .filter(named)
+                .map_or(Published::None, Published::One),
+            _ => {
+                let mut many = Vec::with_capacity(writers.len());
+                {
+                    let state = self.state.lock();
+                    for w in writers {
+                        if let Some(poster) = state.queues.get(&w.queue_obj_id) {
+                            many.push((*w, poster.clone()));
+                        }
+                    }
                 }
-                named
-            })
-            .map(|(w, _)| w)
-            .collect()
+                many.retain(named);
+                Published::Many(many)
+            }
+        }
     }
 
     /// The poster onto queue `queue`'s completion ring, while the host holds the queue: where a
@@ -517,13 +639,15 @@ impl<P: Platform> PresentQueue<P> {
         self.state.lock().queues.get(&queue).cloned()
     }
 
-    /// Queue `queue` is gone: nothing more of it finishes.
+    /// Queue `queue` is gone: no present waits for it from now on. A buffer of it begun before may
+    /// still finish, and counts for nothing ([`Self::finished`]).
     pub(crate) fn queue_gone(&self, queue: u64) {
         self.state.lock().queues.remove(&queue);
         self.forget(|q| q == queue);
     }
 
-    /// Context `context` closed: none of its queues' command buffers finish.
+    /// Context `context` closed: no present waits for its queues from now on, whose buffers count
+    /// for nothing as they finish ([`Self::finished`]).
     pub(crate) fn context_gone(&self, context: u32) {
         let gone = |q: u64| q >> RGFX_CONTEXT_OBJ_ID_SHIFT == u64::from(context);
         self.state.lock().queues.retain(|&q, _| !gone(q));
@@ -531,8 +655,8 @@ impl<P: Platform> PresentQueue<P> {
     }
 
     /// The device's reset: the presents waiting are dropped unshown, their answers owed to no
-    /// one, and every queue's progress is forgotten. Their textures are let go of in a refusal
-    /// scope.
+    /// one, no window waits for them, and every queue's progress is forgotten. Their textures are
+    /// let go of in a refusal scope.
     pub(crate) fn reset(&self) {
         let waiting = {
             let mut state = self.state.lock();
@@ -540,6 +664,9 @@ impl<P: Platform> PresentQueue<P> {
             state.apart.clear();
             state.queues.clear();
             state.late = Late::default();
+            for presented in &self.presented {
+                presented.await_frame(false);
+            }
             (state.waiting.iter_mut())
                 .map(std::mem::take)
                 .collect::<Vec<_>>()
@@ -548,7 +675,7 @@ impl<P: Platform> PresentQueue<P> {
             reims_vgpu_vulkan::core::raise::refusals::refusing(move || drop(waiting))
         {
             log::warn!(
-                target: "reims_vgpu::graphics", kind:% = refusal;
+                kind:% = refusal;
                 "the presents waiting were dropped at the device's reset, and a texture's release \
                  was refused: {refusal}"
             );
@@ -627,10 +754,23 @@ impl<P: Platform> PresentQueue<P> {
         gone
     }
 
+    /// Holds the presents' lock so a test can check which destroys wait for it.
+    #[cfg(test)]
+    pub(crate) fn hold_state(&self) -> impl Drop + '_ {
+        self.state.lock()
+    }
+
     /// The presents not yet shown, of every display (for the tests).
     #[cfg(test)]
     pub(crate) fn waiting(&self) -> usize {
         self.state.lock().waiting.iter().map(VecDeque::len).sum()
+    }
+
+    /// The queues whose buffers' progress is kept (for the tests).
+    #[cfg(test)]
+    pub(crate) fn marked(&self) -> usize {
+        let state = self.state.lock();
+        state.finished.len() + state.apart.len()
     }
 }
 
@@ -699,9 +839,8 @@ pub(crate) struct PresentAnswers<A> {
 struct AnswersState<A> {
     /// The device's refreshes so far.
     refreshes: u64,
-    /// The device's grid's period as of its last refresh, once there was one: the window's
-    /// direct route's refresh (`super::direct`), Linux's alone.
-    #[cfg(target_os = "linux")]
+    /// The device's grid's period as of its last refresh, once there was one: the refresh
+    /// of the window's swapchain (`ScanoutDraw::refresh`) and of its direct route (`super::direct`).
     refresh_period: Option<Duration>,
     /// When the host was told of the last of them.
     last_refresh: Option<MonoTime>,
@@ -713,6 +852,8 @@ struct AnswersState<A> {
     /// The window's draws that hold answers, each by the number of the latest present shown when
     /// it began: it may read that present's surface, or a later one's, and no earlier one's.
     reading: Vec<u64>,
+    /// The first of `owed`'s wait for a window's draw, where a refresh left it owed.
+    held: Option<OpenWait>,
 }
 
 /// A present shown and not yet answered.
@@ -1207,11 +1348,11 @@ impl<A> PresentAnswers<A> {
             state: Mutex::new(AnswersState {
                 refreshes: 0,
                 last_refresh: None,
-                #[cfg(target_os = "linux")]
                 refresh_period: None,
                 next: 0,
                 owed: VecDeque::new(),
                 reading: Vec::new(),
+                held: None,
             }),
             now,
         }
@@ -1285,7 +1426,6 @@ impl<A: Answer> PresentAnswers<A> {
     /// A refresh's length, once the device refreshed: the period of the device's grid at its last
     /// refresh, the rate the guest's mode runs at, never one measured gap between two refreshes,
     /// which a refresh thread woken late for one tick and on time for the next makes short.
-    #[cfg(target_os = "linux")]
     pub(crate) fn refresh_period(&self) -> Option<Duration> {
         self.state.lock().refresh_period
     }
@@ -1294,7 +1434,29 @@ impl<A: Answer> PresentAnswers<A> {
     /// took, and, until it hands its [`Drawing`] back to [`Self::let_go`], holds the answer of
     /// every present shown after the latest one now, whose surface it may read.
     pub(crate) fn drawn(&self) -> Drawing {
+        Self::take(&mut self.state.lock())
+    }
+
+    /// What [`Drawing::latest`] would say of a draw that began now, with nothing taken or held:
+    /// for a frame encoded before its draw takes its presents ([`Self::drawn_if`]).
+    pub(crate) fn ahead(&self) -> (Option<u64>, u64) {
+        let state = self.state.lock();
+        let untaken = (state.owed.iter().rev()).take_while(|owed| !owed.taken_by_draw);
+        (state.next.checked_sub(1), untaken.count().to_u64())
+    }
+
+    /// [`Self::drawn`], where `latest`, the number [`Self::ahead`] answered, is still the latest
+    /// present shown; `None`, with nothing taken or held, where one was shown since. Until then
+    /// the frame encoded at that answer held no present's answer: the answer of a present shown
+    /// since frees the surface the frame reads for the guest to write, so such a frame is never
+    /// to be committed.
+    pub(crate) fn drawn_if(&self, latest: Option<u64>) -> Option<Drawing> {
         let mut state = self.state.lock();
+        (state.next.checked_sub(1) == latest).then(|| Self::take(&mut state))
+    }
+
+    /// [`Self::drawn`], on its state.
+    fn take(state: &mut AnswersState<A>) -> Drawing {
         let end = state.next;
         let mut first = end;
         for (owed, number) in state.owed.iter_mut().rev().zip((0..end).rev()) {
@@ -1345,11 +1507,20 @@ impl<A: Answer> PresentAnswers<A> {
     /// guest completes its transactions oldest first, and an answer frees the surfaces of the
     /// presents before it for the guest to draw into, never its own: none is given while a write
     /// of one of those surfaces could still run before a window draw that reads it. `period` is
-    /// the device's grid's (`reims_vgpu_graphics`'s `Host::refreshed`): a refresh's length, on
-    /// Linux (`refresh_period`).
+    /// the device's grid's (`reims_vgpu_graphics`'s `Host::refreshed`): a refresh's length
+    /// ([`Self::refresh_period`]).
     pub(crate) fn refreshed(&self, period: Duration) {
-        #[cfg(not(target_os = "linux"))]
-        let _ = period;
+        self.answer_shown(Some(period));
+    }
+
+    /// The presents shown so far answered as at a refresh ([`Self::refreshed`]), with none of the
+    /// display's: for a save of a device whose refreshes have stopped.
+    pub(crate) fn answered_stopped(&self) {
+        self.answer_shown(None);
+    }
+
+    /// The presents shown so far answered, at a refresh of `period`, or at none.
+    fn answer_shown(&self, period: Option<Duration>) {
         let at = (self.now)();
         let timed = log::log_enabled!(target: TIMING, log::Level::Debug);
         let summed = super::summary::on();
@@ -1357,12 +1528,11 @@ impl<A: Answer> PresentAnswers<A> {
         let mut summary = Vec::new();
         let answers: Vec<A> = {
             let mut state = self.state.lock();
-            state.refreshes += 1;
-            #[cfg(target_os = "linux")]
-            {
-                state.refresh_period = Some(period);
+            if period.is_some() {
+                state.refreshes += 1;
+                state.last_refresh = Some(at);
+                state.refresh_period = period;
             }
-            state.last_refresh = Some(at);
             let now = state.refreshes;
             // The latest present a draw that holds may read: those after it wait for the draw.
             let held_after = state.reading.iter().copied().min();
@@ -1387,6 +1557,15 @@ impl<A: Answer> PresentAnswers<A> {
                     answers.push(owed.answer);
                 }
                 number += 1;
+            }
+            if !answers.is_empty() || state.owed.is_empty() {
+                state.held = None;
+            }
+            if !state.owed.is_empty() {
+                let held = (state.held).get_or_insert_with(|| OpenWait::new("present-draw"));
+                if held.due() {
+                    held.say("a present's answer waits for the window's draw before it".to_owned());
+                }
             }
             answers
         };
@@ -1440,9 +1619,8 @@ mod tests {
     /// A refresh's length is the period of the device's grid that the refresh thread stepped
     /// by, known from the first refresh, however close two refreshes come on the host's clock
     /// (a refresh thread woken late for one tick and on time for the next)
-    #[cfg(target_os = "linux")]
     #[test]
-    fn on_linux_a_refresh_s_length_is_the_grid_s_period_not_the_gap_between_two() {
+    fn a_refresh_s_length_is_the_grid_s_period_not_the_gap_between_two() {
         let clock = Arc::new(AtomicU64::new(0));
         let answers = PresentAnswers::<Recorded>::new(Box::new({
             let clock = Arc::clone(&clock);
@@ -1751,6 +1929,51 @@ mod tests {
         *refresh.lock() = 4;
         answers.refreshed(PERIOD);
         assert_eq!(*log.lock(), [(0, 1), (1, 4), (2, 4)]);
+    }
+
+    /// A frame encoded ahead of its draw's take of the presents holds no answer: a refresh
+    /// meanwhile answers the present it shows and one shown after it. The draw takes the presents
+    /// where its frame's is still the latest, answered meanwhile or not, and holds the answers of
+    /// those shown after it from then; where a newer one was shown, it takes and holds nothing
+    #[test]
+    fn a_frame_encoded_ahead_holds_no_answer_until_its_draw_takes_the_presents() {
+        let answers = PresentAnswers::<Recorded>::default();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let refresh = Arc::new(Mutex::new(0u64));
+        let rec = |frame| Recorded {
+            frame,
+            log: Arc::clone(&log),
+            refresh: Arc::clone(&refresh),
+        };
+        let refreshed = |r| {
+            *refresh.lock() = r;
+            answers.refreshed(PERIOD);
+        };
+        assert_eq!(answers.ahead(), (None, 0));
+        answers.shown(rec(0), answers.taken());
+        let ahead = answers.ahead();
+        assert_eq!(ahead, (Some(0), 1));
+        answers.shown(rec(1), answers.taken());
+        refreshed(1);
+        assert_eq!(
+            *log.lock(),
+            [(0, 1), (1, 1)],
+            "held by a frame encoded ahead"
+        );
+        assert!(
+            answers.drawn_if(ahead.0).is_none(),
+            "frame 1 was shown since"
+        );
+
+        let ahead = answers.ahead();
+        refreshed(2);
+        let drawing = answers.drawn_if(ahead.0).expect("still the latest");
+        answers.shown(rec(2), answers.taken());
+        refreshed(3);
+        assert_eq!(*log.lock(), [(0, 1), (1, 1)], "answered past the draw");
+        answers.let_go(drawing, LetGo::Scheduled);
+        refreshed(4);
+        assert_eq!(*log.lock(), [(0, 1), (1, 1), (2, 4)]);
     }
 
     /// A draw that began before any present was shown reads the scanout, and holds no answer

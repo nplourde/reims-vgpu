@@ -1,11 +1,13 @@
 // The display's refreshes in the guest's clock (RgfxVblankClock.hpp), built natively: a refresh's
-// time is its host stamp plus the clocks' offset, the held reading of the host's clock's where
-// one came (HOST_TIME), else the one with the shortest delivery, never after its receipt and never
-// going back; either offset follows a drift; the period comes from the stamps; and an answer taken
-// within a period after a VBLANK is that refresh's, one taken whole periods after it the refresh
-// that many periods on, up to kOffPeriods, and the answers' times never go back.
+// time is its host stamp plus the clocks' offset, the held reading of the host's clock's
+// (HOST_TIME), never after its receipt, its receipt's before any reading, and never going back;
+// the offset follows a drift; the period comes from the stamps; and an answer taken within a
+// period after a VBLANK is that refresh's, one taken whole periods after it the refresh that many
+// periods on, up to kOffPeriods, and the answers' times never go back; and after a suspension the
+// offset is learnt anew.
 #include <cstddef>
 #include <cstdio>
+#include <initializer_list>
 
 #include "RgfxVblankClock.hpp"
 #include "reims_graphics_wire.h"
@@ -36,48 +38,18 @@ static void first()
 	RgfxVblankClock c;
 	CHECK(c.last() == 0 && c.next() == 0);
 	CHECK(c.shownAt(123) == 123); // no VBLANK yet: the answer's own time
-	// The first: its receipt's offset, 60 Hz assumed for the next.
-	CHECK(c.vblank(1, 1000000, 1000000 + kOffset + 40000) == 1000000 + kOffset + 40000);
-	CHECK(c.next() == c.last() + RgfxVblankClock::kDefaultPeriodNs);
-}
-
-static void shortestDelivery()
-{
-	RgfxVblankClock c;
+	// The first, before any reading: its receipt, 60 Hz assumed for the next.
 	uint64_t host = 1000000;
-	c.vblank(1, host, host + kOffset + 90000); // delivered 90 us late
+	CHECK(c.vblank(1, host, host + kOffset + 40000) == host + kOffset + 40000);
+	CHECK(c.next() == c.last() + RgfxVblankClock::kDefaultPeriodNs);
+	// The period from the stamps, across a count that skips too (a VBLANK the ring had no room
+	// for).
 	host += kPeriod;
-	// Delivered 10 us late: the offset falls to it, and the time is the refresh's.
-	CHECK(c.vblank(2, host, host + kOffset + 10000) == host + kOffset + 10000);
+	c.vblank(2, host, host + kOffset + 90000);
 	CHECK(c.period() == kPeriod && c.next() == c.last() + kPeriod);
-	host += kPeriod;
-	// Delivered 300 us late: mapped by the 10 us offset (plus one refresh's drift), before its
-	// receipt.
-	uint64_t t = c.vblank(3, host, host + kOffset + 300000);
-	CHECK(t == host + kOffset + 10000 + RgfxVblankClock::kDriftNs);
-	CHECK(t < host + kOffset + 300000);
-	// A count that skips (a VBLANK the ring had no room for): the period from the stamps.
 	host += 2 * kPeriod;
-	c.vblank(5, host, host + kOffset + 10000);
+	c.vblank(4, host, host + kOffset + 10000);
 	CHECK(c.period() == kPeriod);
-}
-
-static void drift()
-{
-	// The guest's clock gains 50 us a refresh on the host's: the offset follows, by the drift
-	// step until it reaches the samples.
-	RgfxVblankClock c;
-	uint64_t host = 1000000, gained = 0, last = 0;
-	for (uint64_t n = 1; n <= 200; n++, host += kPeriod) {
-		gained += RgfxVblankClock::kDriftNs / 2;
-		uint64_t receipt = host + kOffset + gained + 20000;
-		uint64_t t = c.vblank(n, host, receipt);
-		CHECK(t <= receipt);
-		CHECK(t > last); // never goes back
-		last = t;
-	}
-	// Tracking: within a step of the true offset.
-	CHECK(c.last() + RgfxVblankClock::kDriftNs >= host - kPeriod + kOffset + gained + 20000);
 }
 
 static void neverBack()
@@ -90,11 +62,19 @@ static void neverBack()
 	CHECK(b > a);
 }
 
-// A clock with two VBLANKs at 120 Hz, the second's time in `*t` and its receipt in `*receipt`.
+// A reading of the host's clock at host time `host`, `bound` either side of it in the guest's
+// clock, whose offset is `offset`.
+static void readAt(RgfxVblankClock &c, uint64_t host, uint64_t offset, uint64_t bound)
+{
+	c.reading(host + offset - bound, host, host + offset + bound);
+}
+
+// A clock with a reading and two VBLANKs at 120 Hz, the second's time in `*t` and its receipt in `*receipt`.
 static RgfxVblankClock twoVblanks(uint64_t *t, uint64_t *receipt)
 {
 	RgfxVblankClock c;
 	uint64_t host = 1000000;
+	readAt(c, host, kOffset, 1000);
 	c.vblank(1, host, host + kOffset + 20000);
 	*t = c.vblank(2, host + kPeriod, host + kPeriod + kOffset + 20000);
 	*receipt = host + kPeriod + kOffset + 20000;
@@ -137,7 +117,7 @@ static void shownNeverBack()
 	CHECK(first == t + kPeriod);
 	const uint64_t host = 1000000 + 2 * kPeriod;
 	const uint64_t next = c.vblank(3, host, host + kOffset + 3500000);
-	CHECK(next == t + kPeriod + RgfxVblankClock::kDriftNs); // its offset crept up a step
+	CHECK(next == t + kPeriod);
 	CHECK(c.shownAt(host + kOffset + 3600000) == next && next >= first);
 	// Each answer after one mapped by its own time, past the VBLANKs: the next refresh's time
 	// would go back, so the last answer's is taken.
@@ -160,31 +140,17 @@ static void hostTimeWords()
 	CHECK(RgfxVblankClock::hostTime(1, 0xfffffff0u, 2) == ((1ull << 32) | 0xfffffff0u));
 }
 
-// A reading of the host's clock at host time `host`, `bound` either side of it in the guest's
-// clock, whose offset is `offset`.
-static void readAt(RgfxVblankClock &c, uint64_t host, uint64_t offset, uint64_t bound)
-{
-	c.reading(host + offset - bound, host, host + offset + bound);
-}
-
 static void readingsMapPastDelivery()
 {
 	// Deliveries of 170 us, but 20 us at every tenth refresh, as a vCPU awake for one takes it.
-	// With a reading at each VBLANK, every refresh maps by the clocks' own offset; without, the
-	// times move with the deliveries.
-	RgfxVblankClock clock, inferred;
+	// With a reading at each VBLANK, every refresh maps by the clocks' own offset.
+	RgfxVblankClock clock;
 	uint64_t host = 1000000;
-	bool wandered = false;
 	for (uint64_t n = 1; n <= 300; n++, host += kPeriod) {
 		uint64_t receipt = host + kOffset + (n % 10 ? 170000 : 20000);
 		readAt(clock, host, kOffset, 2000);
 		CHECK(clock.vblank(n, host, receipt) == host + kOffset);
-		uint64_t t = inferred.vblank(n, host, receipt);
-		CHECK(t <= receipt);
-		if (n > 10 && t != host + kOffset + 20000)
-			wandered = true;
 	}
-	CHECK(wandered);
 }
 
 static void shortestRoundTripHolds()
@@ -224,12 +190,45 @@ static void readingsNeverAfterReceipt()
 	uint64_t host = 1000000, receipt = host + kOffset + 30000;
 	readAt(c, host, kOffset + 500000, 1000);
 	CHECK(c.vblank(1, host, receipt) == receipt);
-	// A reading of 0 (the device reset) is not taken: a fresh clock maps by its delivery.
+	// A reading of 0 (the device reset) is not taken: a fresh clock maps to the receipt.
 	RgfxVblankClock fresh;
 	fresh.reading(5000, 0, 6000);
 	CHECK(fresh.vblank(1, host, receipt) == receipt);
 	CHECK(fresh.vblank(2, host + kPeriod, receipt + kPeriod - 10000) ==
 	      receipt + kPeriod - 10000);
+}
+
+static void resumedElsewhere()
+{
+	// A VM suspended for a day and brought back on a host restarted since: the host's clock stands
+	// near 0 and the guest's a second on from its last refresh. The first refresh maps by the first
+	// reading taken since, however much looser than the one held before, or to its receipt where
+	// none came: not a nanosecond after the last one, with the next one's
+	// time in the past, until a reading as tight as the old one widened came.
+	const uint64_t before = 90000000000000ull;
+	const uint64_t restarted = 3000000000ull;
+	for (bool readings : {true, false}) {
+		RgfxVblankClock c;
+		if (readings)
+			readAt(c, before, kOffset, 1000);
+		c.vblank(1, before, before + kOffset + 20000);
+		const uint64_t last = c.vblank(2, before + kPeriod, before + kPeriod + kOffset + 20000);
+		const uint64_t offset = last + 1000000000ull - restarted;
+		c.resumed();
+		CHECK(c.last() == last && c.period() == kPeriod);
+		int64_t held = 0;
+		uint64_t bound = 0;
+		CHECK(!c.offsetAt(last, &held, &bound));
+		for (uint64_t n = 0; n < 4; n++) {
+			const uint64_t host = restarted + n * kPeriod;
+			if (readings)
+				readAt(c, host, offset, 50000);
+			const uint64_t t = c.vblank(3 + n, host, host + offset + 90000);
+			const uint64_t late = readings ? 0 : 90000;
+			CHECK(t == host + offset + late);
+			CHECK(t > last && c.period() == kPeriod && c.next() == t + kPeriod);
+		}
+	}
 }
 
 // What the framebuffer hands the host after each reading (offsetAt): nothing before one is held;
@@ -262,8 +261,6 @@ static void offsetForTheHost()
 int main()
 {
 	first();
-	shortestDelivery();
-	drift();
 	neverBack();
 	shown();
 	shownNeverBack();
@@ -272,6 +269,7 @@ int main()
 	shortestRoundTripHolds();
 	readingsFollowADrift();
 	readingsNeverAfterReceipt();
+	resumedElsewhere();
 	offsetForTheHost();
 	if (g_failed) {
 		std::fprintf(stderr, "vblank_clock_test: %d of %d checks failed\n", g_failed, g_checks);

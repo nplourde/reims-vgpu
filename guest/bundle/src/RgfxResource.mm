@@ -10,15 +10,19 @@
 #import "RgfxHeap.h"
 #import "RgfxInterop.h"
 
+#import <objc/message.h>
+
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
-#include <mach/mach_time.h>
+#include <cstdlib>
+#include <dlfcn.h>
 #include <mutex>
 #include <unistd.h>
 
 #include "RgfxAllocationCount.hpp"
 #include "RgfxLog.hpp"
+#include "RgfxLogOnce.hpp"
 #include "RgfxSerializer.hpp"
 
 namespace {
@@ -35,42 +39,6 @@ std::mutex &g_landedLock = *new std::mutex();
 std::condition_variable &g_landedWake = *new std::condition_variable();
 // Set by RgfxResourceWaitsStop: the waits end, and no later one waits.
 std::atomic<bool> g_waitsStopped{false};
-
-// The resource SPI's answers so far in the process, a diagnostic: waitUntilComplete's calls,
-// those that waited, the time they waited and the longest, and the NO answers of isComplete and
-// isWriteComplete. An os_log line (debug) says them at most every kWaitsReportNs while waits or
-// NO answers come.
-std::atomic<uint64_t> g_waitCalls{0};
-std::atomic<uint64_t> g_waited{0};
-std::atomic<uint64_t> g_waitedNs{0};
-std::atomic<uint64_t> g_longestNs{0};
-std::atomic<uint64_t> g_notComplete{0};
-std::atomic<uint64_t> g_waitsReported{0};
-constexpr uint64_t kWaitsReportNs = 10ull * NSEC_PER_SEC;
-
-uint64_t nowNs()
-{
-	static const mach_timebase_info_data_t base = [] {
-		mach_timebase_info_data_t b;
-		mach_timebase_info(&b);
-		return b;
-	}();
-	return mach_absolute_time() * base.numer / base.denom;
-}
-
-void reportWaits(uint64_t now)
-{
-	uint64_t last = g_waitsReported.load(std::memory_order_relaxed);
-	if (now - last < kWaitsReportNs ||
-	    !g_waitsReported.compare_exchange_strong(last, now, std::memory_order_relaxed))
-		return;
-	os_log_debug(rgfxLog(),
-	             "RGFX: resource waits so far: %llu waitUntilComplete calls, %llu waited, %.2f ms "
-	             "in all, longest %.2f ms; %llu isComplete or isWriteComplete answered NO",
-	             (unsigned long long)g_waitCalls.load(), (unsigned long long)g_waited.load(),
-	             g_waitedNs.load() / 1e6, g_longestNs.load() / 1e6,
-	             (unsigned long long)g_notComplete.load());
-}
 } // namespace
 
 void RgfxInFlightEnd(__unsafe_unretained RgfxResource *r)
@@ -91,20 +59,14 @@ void RgfxResourceWaitsStop(void)
 
 BOOL RgfxResourceIsComplete(__unsafe_unretained RgfxResource *r)
 {
-	if (__atomic_load_n(r->_rgfxInFlightAt, __ATOMIC_SEQ_CST) == 0)
-		return YES;
-	g_notComplete.fetch_add(1, std::memory_order_relaxed);
-	reportWaits(nowNs());
-	return NO;
+	return __atomic_load_n(r->_rgfxInFlightAt, __ATOMIC_SEQ_CST) == 0;
 }
 
 void RgfxResourceWaitUntilComplete(__unsafe_unretained RgfxResource *r)
 {
-	g_waitCalls.fetch_add(1, std::memory_order_relaxed);
 	const uint32_t *count = r->_rgfxInFlightAt;
 	if (__atomic_load_n(count, __ATOMIC_SEQ_CST) == 0 || g_waitsStopped.load())
 		return;
-	const uint64_t start = nowNs();
 	g_landedWaiters.fetch_add(1, std::memory_order_seq_cst);
 	{
 		std::unique_lock<std::mutex> hold(g_landedLock);
@@ -113,14 +75,24 @@ void RgfxResourceWaitUntilComplete(__unsafe_unretained RgfxResource *r)
 			g_landedWake.wait_for(hold, std::chrono::seconds(1));
 	}
 	g_landedWaiters.fetch_sub(1, std::memory_order_seq_cst);
-	const uint64_t end = nowNs(), waited = end - start;
-	g_waited.fetch_add(1, std::memory_order_relaxed);
-	g_waitedNs.fetch_add(waited, std::memory_order_relaxed);
-	uint64_t longest = g_longestNs.load(std::memory_order_relaxed);
-	while (waited > longest &&
-	       !g_longestNs.compare_exchange_weak(longest, waited, std::memory_order_relaxed)) {
-	}
-	reportWaits(end);
+}
+
+uint64_t rgfxProtectionAskedOf(id descriptor)
+{
+	if (![descriptor respondsToSelector:@selector(protectionOptions)])
+		return 0;
+	return ((uint64_t (*)(id, SEL))objc_msgSend)(descriptor, @selector(protectionOptions));
+}
+
+void rgfxNoteProtectionAsk(id descriptor)
+{
+	static char site;
+	const uint64_t options = rgfxProtectionAskedOf(descriptor);
+	if (options != 0 && rgfxLogFirst(&site))
+		rgfxLogLine(@"RGFX: %s (pid %d) asks for protection options 0x%llx with a %s; the device "
+		            @"protects no content, and the make answers as it does without them",
+		            getprogname(), (int)getpid(), (unsigned long long)options,
+		            object_getClassName(descriptor));
 }
 
 BOOL RgfxResourcesAlias(RgfxResource *a, id b)
@@ -183,10 +155,7 @@ RGFX_LOG_UNRECOGNIZED
 		_allocationCount->remove(_allocationCounted);
 }
 
-- (uint64_t)rgfxObjId
-{
-	return _objId;
-}
+RGFX_ANSWERS(uint64_t, rgfxObjId, _objId)
 
 id RgfxCounted(id device, id object)
 {
@@ -220,20 +189,9 @@ bool RgfxIsResourceClassSlow(__unsafe_unretained id obj, uintptr_t cls)
 	return true;
 }
 
-- (id<MTLDevice>)device
-{
-	return _device;
-}
-
-- (RgfxSerializer *)serializer
-{
-	return _serializer;
-}
-
-- (id<MTLHeap>)heap
-{
-	return _heap;
-}
+RGFX_ANSWERS(id<MTLDevice>, device, _device)
+RGFX_ANSWERS(RgfxSerializer *, serializer, _serializer)
+RGFX_ANSWERS(id<MTLHeap>, heap, _heap)
 
 - (void)rgfxSetHeap:(id<MTLHeap>)heap
 {
@@ -268,10 +226,7 @@ bool RgfxIsResourceClassSlow(__unsafe_unretained id obj, uintptr_t cls)
 	    [self rgfxDestroysAtOnce]);
 }
 
-- (BOOL)rgfxDestroysAtOnce
-{
-	return NO;
-}
+RGFX_ANSWERS(BOOL, rgfxDestroysAtOnce, NO)
 
 - (void)rgfxHoldHeapRange:(uint64_t)offset size:(uint64_t)size
 {
@@ -280,15 +235,8 @@ bool RgfxIsResourceClassSlow(__unsafe_unretained id obj, uintptr_t cls)
 	_rangeHeld.store(true);
 }
 
-- (uint64_t)rgfxHeapRangeSize
-{
-	return _rangeSize;
-}
-
-- (uint64_t)rgfxHeapPlacement
-{
-	return _rangeSize != 0 ? _rangeOffset : _heapOffset;
-}
+RGFX_ANSWERS(uint64_t, rgfxHeapRangeSize, _rangeSize)
+RGFX_ANSWERS(uint64_t, rgfxHeapPlacement, _rangeSize != 0 ? _rangeOffset : _heapOffset)
 
 // --- the resource SPI's shared answers (RGFX_RESOURCE_SPI) --------------------------
 
@@ -327,22 +275,15 @@ bool RgfxIsResourceClassSlow(__unsafe_unretained id obj, uintptr_t cls)
 	_responsibleProcess = pid;
 }
 
-- (int)responsibleProcess
-{
-	return _responsibleProcess;
-}
+RGFX_ANSWERS(int, responsibleProcess, _responsibleProcess)
 
 // The resource SPI WindowServer reads as it composites into a texture: the content protection
 // the resource was made with. The device protects no content and no call sets it, so none.
-- (uint64_t)protectionOptions
-{
-	return 0;
-}
+RGFX_ANSWERS(uint64_t, protectionOptions, 0)
 
 // An object no note covers owes none (RgfxBuffer and RgfxTexture answer for those that do).
 - (BOOL)rgfxNoteEscape:(uint32_t)kind
 {
-	(void)kind;
 	return YES;
 }
 
@@ -353,10 +294,7 @@ bool RgfxIsResourceClassSlow(__unsafe_unretained id obj, uintptr_t cls)
 
 // --- MTLResource's placement, aliasing and ownership --------------------------
 
-- (NSUInteger)heapOffset
-{
-	return _heapOffset;
-}
+RGFX_ANSWERS(NSUInteger, heapOffset, _heapOffset)
 
 // Only a resource made in a heap can be made aliasable, as in Metal, and one of a Placement
 // heap is aliasable from its making (measured on the M3 Max under macOS 27.0.1: YES for a
@@ -375,16 +313,13 @@ bool RgfxIsResourceClassSlow(__unsafe_unretained id obj, uintptr_t cls)
 	}
 }
 
-- (BOOL)isAliasable
-{
-	return _aliasable.load() || (_heap != nil && _heap.type == MTLHeapTypePlacement);
-}
+RGFX_ANSWERS(BOOL, isAliasable,
+             _aliasable.load() || (_heap != nil && _heap.type == MTLHeapTypePlacement))
 
 // The task the resource's memory is accounted to. The device accounts memory to no task, so
 // the change is taken and nothing else follows.
 - (kern_return_t)setOwnerWithIdentity:(task_id_token_t)identity
 {
-	(void)identity;
 	return KERN_SUCCESS;
 }
 
@@ -405,3 +340,57 @@ bool RgfxIsResourceClassSlow(__unsafe_unretained id obj, uintptr_t cls)
 }
 
 @end
+
+// --- descriptions (formattedDescription:) ------------------------------------------
+
+NSString *RgfxLabelText(id<MTLResource> resource)
+{
+	return [NSString stringWithFormat:@"label = %@", resource.label ?: @"<none>"];
+}
+
+NSArray<NSString *> *RgfxResourceModeTexts(id<MTLResource> resource)
+{
+	using Words = NSString *(*)(NSUInteger);
+	static const Words hazardWords =
+	    reinterpret_cast<Words>(dlsym(RTLD_DEFAULT, "MTLHazardTrackingModeString"));
+	static const Words optionWords =
+	    reinterpret_cast<Words>(dlsym(RTLD_DEFAULT, "MTLResourceOptionsString"));
+	const MTLStorageMode storage = resource.storageMode;
+	NSString *storageText = storage == MTLStorageModeShared       ? @"MTLStorageModeShared"
+	                        : storage == MTLStorageModeManaged    ? @"MTLStorageModeManaged"
+	                        : storage == MTLStorageModePrivate    ? @"MTLStorageModePrivate"
+	                        : storage == MTLStorageModeMemoryless ? @"MTLStorageModeMemoryless"
+	                                                              : @(storage).stringValue;
+	NSString *cacheText = resource.cpuCacheMode == MTLCPUCacheModeWriteCombined
+	                          ? @"MTLCPUCacheModeWriteCombined"
+	                          : @"MTLCPUCacheModeDefaultCache";
+	const MTLHazardTrackingMode hazard = resource.hazardTrackingMode;
+	const MTLResourceOptions options = resource.resourceOptions;
+	NSString *hazardText = hazardWords != nullptr ? hazardWords(hazard) : @(hazard).stringValue;
+	NSString *optionText = optionWords != nullptr ? optionWords(options) : @(options).stringValue;
+	return @[
+		[@"cpuCacheMode = " stringByAppendingString:cacheText],
+		[@"storageMode = " stringByAppendingString:storageText],
+		[@"hazardTrackingMode = " stringByAppendingString:hazardText ?: @""],
+		[@"resourceOptions = " stringByAppendingString:optionText ?: @""]
+	];
+}
+
+NSString *RgfxPurgeableText(id<MTLResource> resource)
+{
+	switch ([resource setPurgeableState:MTLPurgeableStateKeepCurrent]) {
+	case MTLPurgeableStateVolatile:
+		return @"purgeableState = MTLPurgeableStateVolatile";
+	case MTLPurgeableStateEmpty:
+		return @"purgeableState = MTLPurgeableStateEmpty";
+	default:
+		return @"purgeableState = MTLPurgeableStateNonVolatile";
+	}
+}
+
+NSString *RgfxDescriptionOf(id object, NSArray<NSString *> *fields, NSUInteger indent)
+{
+	NSString *pad = [@"\n" stringByPaddingToLength:indent + 5 withString:@" " startingAtIndex:0];
+	return [NSString stringWithFormat:@"<%@: %p>%@%@", [object class], object, pad,
+	                                  [fields componentsJoinedByString:pad]];
+}

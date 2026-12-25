@@ -87,6 +87,40 @@ pub struct PixelRect {
     pub height: u64,
 }
 
+/// Where a frame is drawn in a drawable, as the window's layout decides it
+/// (`crate::geometry::Layout::place`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImagePlace {
+    /// The drawable's pixels the frame takes.
+    pub region: PixelRect,
+    /// The frame's columns and rows past the region's right and bottom edges, which are the
+    /// drawable's there and cut them off: none, and the whole frame is scaled into the region,
+    /// but in a window that fills its screen and is a little short of it
+    /// (`crate::geometry::Layout::filling`).
+    pub cut: (u64, u64),
+}
+
+impl ImagePlace {
+    /// The whole frame's rectangle, what is cut off it included.
+    pub fn image(self) -> PixelRect {
+        PixelRect {
+            width: self.region.width.saturating_add(self.cut.0),
+            height: self.region.height.saturating_add(self.cut.1),
+            ..self.region
+        }
+    }
+}
+
+impl From<PixelRect> for ImagePlace {
+    /// A frame scaled whole into `region`.
+    fn from(region: PixelRect) -> ImagePlace {
+        ImagePlace {
+            region,
+            cut: (0, 0),
+        }
+    }
+}
+
 /// How long after a pointer event of the window's the guest's cursor moves are taken as following
 /// it: a move of the guest's later than that, with none of the window's between, is the guest's
 /// own (the module doc). Well past the guest's answer to a move under load, and short enough that
@@ -220,6 +254,8 @@ pub(crate) struct UiPosts {
     /// Posts that window `id` puts the host's pointer over the guest's pixel `at` of `mode`, where
     /// a drag gone past another window's image's edge ended over its display.
     pointer_dropped: fn(u64, (u16, u16), (u16, u16)),
+    /// Posts that why the VM stands changed to window `id`.
+    standing_changed: fn(u64),
     /// Posts the close of window `id`.
     close: fn(u64),
 }
@@ -230,6 +266,7 @@ static NATIVE_POSTS: UiPosts = UiPosts {
     guest_mode_changed: native::guest_mode_changed,
     cursor_changed: native::cursor_changed,
     pointer_dropped: native::pointer_dropped,
+    standing_changed: native::standing_changed,
     close: native::close,
 };
 
@@ -241,8 +278,6 @@ pub struct Window {
     port: u64,
     /// The window's title.
     title: String,
-    /// The config's `keeps_its_size`.
-    keeps_its_size: bool,
     /// The config's `shape`.
     shape: Option<Shape>,
     /// The host's callbacks, until the window's end takes them out.
@@ -251,8 +286,8 @@ pub struct Window {
     guest: Mutex<GuestState>,
     /// The first mode the display offers the guest, once it offers one.
     offered: Mutex<Option<(u16, u16)>>,
-    /// The host screen a borderless window fills, as the OS's side last found it
-    /// ([`Window::filled_screen`]); `None` for a titled window.
+    /// The host screen the window fills, borderless or, on Linux and Windows, full screen, as the
+    /// OS's side last found it ([`Window::filled_screen`]); `None` for a titled window.
     filled: Mutex<Option<HostScreen>>,
     /// The host screen the window is on, titled or borderless, as the OS's side last found it
     /// ([`Window::screen`]); `None` before it has found one.
@@ -274,6 +309,10 @@ pub struct Window {
     frames_asked: AtomicU64,
     /// Set at the window's first frame presented ([`Window::shown`]).
     shown: AtomicBool,
+    /// The display's next frame has waited for some seconds ([`Window::await_frame`]).
+    awaits_frame: AtomicBool,
+    /// Its picture is gone for now ([`Window::picture_gone`]).
+    gone: AtomicBool,
     /// What the render thread draws with.
     surface: Surface,
     /// What it posts to the UI thread.
@@ -308,7 +347,6 @@ impl Window {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             port,
             title,
-            keeps_its_size: config.keeps_its_size,
             shape: config.shape,
             callbacks: Mutex::new(Some(config.callbacks)),
             guest: Mutex::new(GuestState::default()),
@@ -323,6 +361,8 @@ impl Window {
             cursor_posted: AtomicBool::new(false),
             frames_asked: AtomicU64::new(0),
             shown: AtomicBool::new(false),
+            awaits_frame: AtomicBool::new(false),
+            gone: AtomicBool::new(false),
             surface: Surface::new(),
             posts,
         })
@@ -361,6 +401,7 @@ impl Window {
         if self.attached.swap(true, Ordering::AcqRel) {
             return;
         }
+        crate::awake::window_opened();
         self.open_posted.store(true, Ordering::Release);
         (self.posts.open)(self);
     }
@@ -369,6 +410,13 @@ impl Window {
     pub fn new_frame(&self) {
         self.frames_asked.fetch_add(1, Ordering::Relaxed);
         self.surface.request_draw();
+    }
+
+    /// The window's presenter is to look now ([`crate::Presenter::look`]), whether or not the
+    /// window draws: a hidden window draws nothing, and its presenter still looks. A draw taken
+    /// first answers it, as each draw looks too. Nothing where no presenter looks (macOS).
+    pub fn look_now(&self) {
+        self.surface.request_look();
     }
 
     /// How many frames the window was asked to draw ([`Window::new_frame`]) since it was made,
@@ -388,14 +436,53 @@ impl Window {
         self.shown.store(true, Ordering::Release);
     }
 
+    /// The render thread has had no surface to show the picture on for some seconds (`gone`), or
+    /// has one again (`Presenting::is_gone`): the title and the window's hold of the keyboard and
+    /// the pointer follow, where it changed.
+    pub(crate) fn picture_gone(&self, gone: bool) {
+        if self.gone.swap(gone, Ordering::AcqRel) != gone {
+            self.standing_changed();
+        }
+    }
+
+    /// The display's next frame has waited for some seconds for the work that draws it (`waits`), so
+    /// the picture stands still, or it waits no more: the title says so and the window's hold of the
+    /// keyboard and the pointer goes meanwhile ([`Window::standing_changed`]). From any thread;
+    /// waits for nothing, and does nothing where nothing changed.
+    pub fn await_frame(&self, waits: bool) {
+        if self.awaits_frame.swap(waits, Ordering::AcqRel) != waits {
+            self.standing_changed();
+        }
+    }
+
+    /// Whether the display's next frame has waited for some seconds ([`Window::await_frame`]).
+    pub fn awaits_frame(&self) -> bool {
+        self.awaits_frame.load(Ordering::Acquire)
+    }
+
+    /// Whether the window has no surface to show its picture on for now ([`Window::picture_gone`]).
+    fn is_gone(&self) -> bool {
+        self.gone.load(Ordering::Acquire)
+    }
+
+    /// What the title says after the window's own (`crate::close::window_note`).
+    pub(crate) fn title_note(&self) -> &'static str {
+        crate::close::window_note(self.is_gone(), self.awaits_frame())
+    }
+
+    /// Whether the VM, or this window's picture, stands (`crate::close::still`).
+    pub(crate) fn stands(&self) -> bool {
+        self.is_gone() || self.awaits_frame() || crate::close::still()
+    }
+
     /// The display offers the guest `width` by `height` first: the window opens sized for it
     /// until the guest sets a mode. It sizes a window that has opened already for nothing.
     pub fn offered_mode(&self, width: u16, height: u16) {
         *self.offered.lock() = Some((width, height));
     }
 
-    /// The guest set a mode `width` by `height`: the image takes its aspect ratio, and a window
-    /// that follows the guest's mode is resized for it (`shell`).
+    /// The guest set a mode `width` by `height`: the image takes its aspect ratio, and the window
+    /// keeps its size.
     pub fn guest_mode(&self, width: u16, height: u16) {
         self.guest.lock().mode = Some((width, height));
         if self.is_open() {
@@ -428,7 +515,6 @@ impl Window {
             let mut guest = self.guest.lock();
             if guest.cursor_visible != show {
                 log::debug!(
-                    target: "reims_vgpu_window",
                     "the guest {} its cursor",
                     if show { "shows" } else { "hides" }
                 );
@@ -456,10 +542,7 @@ impl Window {
             (changed, guest.lead.guest_leads())
         };
         if changed {
-            log::debug!(
-                target: "reims_vgpu_window",
-                "the guest moves its cursor on its own: the window draws it"
-            );
+            log::debug!("the guest moves its cursor on its own: the window draws it");
             self.post_cursor_refresh();
         }
         if drawn {
@@ -479,10 +562,7 @@ impl Window {
             return;
         };
         if self.guest.lock().lead.pointer_beyond() {
-            log::debug!(
-                target: "reims_vgpu_window",
-                "a pointer from beyond moves the guest's cursor: the window draws it"
-            );
+            log::debug!("a pointer from beyond moves the guest's cursor: the window draws it");
             self.post_cursor_refresh();
             self.surface.request_draw();
         }
@@ -500,6 +580,18 @@ impl Window {
     pub fn pointer_dropped_from_beyond(&self, x: u16, y: u16, width: u16, height: u16) {
         if self.is_open() && width > 0 && height > 0 {
             (self.posts.pointer_dropped)(self.id, (x, y), (width, height));
+        }
+    }
+
+    /// Why the VM stands changed, as [`vm_disk_full`](crate::vm_disk_full),
+    /// [`vm_failed`](crate::vm_failed), [`vm_saving`](crate::vm_saving),
+    /// [`vm_resetting`](crate::vm_resetting) or [`Window::await_frame`] was told: the window's title
+    /// and its hold of the keyboard and the pointer follow, and the person is told while the VM is
+    /// stopped for want of room or for good. Posted to the UI thread; nothing while the window is
+    /// not open.
+    pub fn standing_changed(&self) {
+        if self.is_open() {
+            (self.posts.standing_changed)(self.id);
         }
     }
 
@@ -522,6 +614,7 @@ impl Window {
         let sink = self.sink.lock().take();
         self.surface.close();
         if self.attached.load(Ordering::Acquire) {
+            crate::awake::window_ended();
             (self.posts.close)(self.id);
         }
         drop((callbacks, sink));
@@ -544,21 +637,17 @@ impl Window {
         *self.offered.lock()
     }
 
-    /// Whether the window never resizes for the guest's mode (`WindowConfig::keeps_its_size`).
-    pub fn keeps_its_size(&self) -> bool {
-        self.keeps_its_size
-    }
-
     /// The shape the window keeps, where it keeps one (`WindowConfig::shape`).
     pub fn shape(&self) -> Option<Shape> {
         self.shape
     }
 
-    /// The host screen the window fills where it is borderless, as the OS's side last found it:
-    /// at its opening, and each time the screens change or it moves to another screen. The
-    /// other rates it lists are those the display offers its guest below its own; `None` for a
-    /// titled window, whose display offers the rate of its screen ([`Window::screen`]) alone,
-    /// and before a borderless one opens.
+    /// The host screen the window fills where it is borderless or, on Linux and Windows, full
+    /// screen, as the OS's side last found it: at its opening, as it goes full screen, and each
+    /// time the screens change or it moves to another screen. The other rates it lists are those
+    /// the display offers its guest below its own; `None` for a titled window, whose display
+    /// offers the rate of its screen ([`Window::screen`]) alone, and before a borderless one
+    /// opens.
     pub fn filled_screen(&self) -> Option<HostScreen> {
         self.filled.lock().clone()
     }
@@ -572,21 +661,29 @@ impl Window {
         self.on.lock().clone()
     }
 
-    /// The OS's side found the borderless window filling `screen` (or no screen it knows), as it
-    /// tells at the window's opening and when the window fills another screen; a test of the
-    /// display stands in for it. The window is on that screen ([`Window::is_on`]).
+    /// The OS's side found the window, borderless or full screen, filling `screen` (or no screen
+    /// it knows), as it tells at a borderless window's opening, as a window goes full screen and
+    /// when the window fills another screen; a test of the display stands in for it. The window
+    /// is on that screen ([`Window::screen`]).
     pub fn fills(&self, screen: Option<HostScreen>) {
-        *self.filled.lock() = screen.clone();
-        self.is_on(screen);
+        self.found(screen.clone(), screen);
     }
 
-    /// The OS's side found the window on `screen` (or on no screen it knows), titled or
-    /// borderless, as it tells where the window system says the window is on another screen and
-    /// where the screens change, and for a borderless window at its opening too; at no other
-    /// time, and from no place of the window's it works out. A test of the display stands in for
-    /// it. The display offers its guest that screen's rate from then on, and the guest's
-    /// cursor's changes are drawn at most once a refresh of it (`crate::pace`).
+    /// The OS's side found the titled window on `screen` (or on no screen it knows), which it does
+    /// not fill, as it tells where the window system says the window is on another screen, where
+    /// the screens change and as the window leaves full screen, and on SDL's side at the opening,
+    /// of the screen it opens for; at no other time, and from no place of the window's it works
+    /// out. A test of the display stands in for it. The display offers its guest that screen's
+    /// rate alone from then on.
     pub fn is_on(&self, screen: Option<HostScreen>) {
+        self.found(screen, None);
+    }
+
+    /// The OS's side found the window on the screen `screen` and filling `filled`: the display
+    /// looks again at what it offers its guest ([`Window::watch_screen`]), and the guest's
+    /// cursor's changes are drawn at most once a refresh of the screen (`crate::pace`).
+    fn found(&self, screen: Option<HostScreen>, filled: Option<HostScreen>) {
+        *self.filled.lock() = filled;
         let mut on = self.on.lock();
         if let Some(s) = &screen {
             self.surface.set_refresh(pace::refresh_of(s.refresh_hz));
@@ -656,10 +753,7 @@ impl Window {
     /// UI thread, as the event's callback.
     pub(crate) fn pointer_sent(&self) {
         if self.guest.lock().lead.pointer_sent(native::now()) {
-            log::debug!(
-                target: "reims_vgpu_window",
-                "the window moves the guest's cursor: the host's cursor shows it again"
-            );
+            log::debug!("the window moves the guest's cursor: the host's cursor shows it again");
             self.post_cursor_refresh();
             self.surface.request_draw();
         }
@@ -702,6 +796,12 @@ impl Window {
         self.sink.lock().clone()
     }
 
+    /// Gives the window `sink`, with no opening of its own.
+    #[cfg(all(test, any(target_os = "linux", target_os = "windows")))]
+    pub(crate) fn give_sink(&self, sink: Arc<dyn FrameSink>) {
+        *self.sink.lock() = Some(sink);
+    }
+
     /// What the render thread draws with.
     pub(crate) fn surface(&self) -> &Surface {
         &self.surface
@@ -734,7 +834,8 @@ mod tests {
 
     /// The screen a window is on is the one the OS's side last told, titled or borderless: a
     /// titled window's ([`Window::is_on`]) is no screen it fills, a borderless one's
-    /// ([`Window::fills`]) is both, and no screen found leaves it on none
+    /// ([`Window::fills`]) is both, one that left full screen fills none, and no screen found
+    /// leaves it on none
     #[test]
     fn a_window_is_on_the_screen_its_os_last_told() {
         let screen = |id, refresh_hz| HostScreen {
@@ -756,6 +857,9 @@ mod tests {
         window.fills(Some(screen(1, 120.0)));
         assert_eq!(window.screen(), Some(screen(1, 120.0)));
         assert_eq!(window.filled_screen(), Some(screen(1, 120.0)));
+        window.is_on(Some(screen(1, 120.0)));
+        assert_eq!(window.screen(), Some(screen(1, 120.0)));
+        assert_eq!(window.filled_screen(), None, "titled again, it fills none");
         window.fills(None);
         assert_eq!((window.screen(), window.filled_screen()), (None, None));
     }
@@ -870,6 +974,7 @@ mod tests {
         guest_mode_changed: |id| post(Job::Mode(id)),
         cursor_changed: |id| post(Job::Cursor(id)),
         pointer_dropped: |id, at, mode| post(Job::Dropped(id, at, mode)),
+        standing_changed: |_| {},
         close: |_| {},
     };
 
@@ -917,6 +1022,21 @@ mod tests {
         run_ui();
         assert_eq!(read(), (Some((1024, 768)), Some(3)));
         window.close();
+    }
+
+    /// A window whose picture is gone, or whose display's next frame waits, stands on its own, and
+    /// goes on once neither holds
+    #[test]
+    fn a_window_stands_while_its_own_picture_does() {
+        let window = Window::posting_to(WindowConfig::default(), 0, title(0), &TEST_POSTS);
+        assert!(!window.stands());
+        window.picture_gone(true);
+        assert!(window.stands());
+        window.await_frame(true);
+        window.picture_gone(false);
+        assert!(window.stands());
+        window.await_frame(false);
+        assert!(!window.stands());
     }
 
     /// A drag's drop over the window's display is posted to its UI thread, there to put the host's

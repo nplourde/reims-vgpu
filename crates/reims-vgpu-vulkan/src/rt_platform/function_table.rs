@@ -6,8 +6,8 @@
 //! - **A handle** is rt's word of a function among those the state's kernel links in `functions`
 //!   or `binary_functions`; a function it does not link (a private one, the kernel itself, any
 //!   other) has none, Metal's nil.
-//! - **A table** is rt's: its words, a header and one word an entry, in a Shared block of rt's
-//!   own, which a dispatch reads as they stand when it runs, so an entry set after a dispatch is
+//! - **A table** is rt's: its words, a header and one word an entry, in a Shared block the host
+//!   took for them where a VM can be suspended, else in one of rt's own, which a dispatch reads as they stand when it runs, so an entry set after a dispatch is
 //!   encoded and before its command buffer commits is the one it calls. A null entry, or a handle
 //!   none of the dispatch's state's linked functions has, calls nothing and yields zero.
 //! - **A set** (`setFunctions:withRange:`, which the guest's `setFunction:atIndex:` sends too) is
@@ -15,8 +15,9 @@
 //!   refusal of an index past the table), counted under its kind (`rt-refused-ours`), and sets
 //!   none of the entries.
 //! - **Its answers.** `gpuResourceID` is rt's, the device address of the table's words, which the
-//!   guest's argument encoder writes where an argument buffer holds the table; rt refuses the
-//!   state of a kernel that reads a table through an argument buffer (`rt-refused-translation`).
+//!   guest's argument encoder writes where an argument buffer holds the table, and at which a
+//!   kernel that takes its table from the argument buffer reads the words, with or without a
+//!   `useResource:` of it. An ID of 0 is a null table, whose entries call nothing.
 //!   `allocatedSize` is the bytes of the table's words in whole pages of 4 KiB ([`PAGE`]), as the
 //!   guest counts a buffer's, and `resourceOptions` is `Shared` and tracked ([`OPTIONS`]), as
 //!   rt's words are.
@@ -27,7 +28,7 @@ use metal2vulkan_runtime as rt;
 use crate::core::platform::Platform;
 use crate::core::platform::function_table::VisibleFunctionTable;
 use crate::core::platform::types::NsRange;
-use crate::core::raise::RaiseResult;
+use crate::recorder::recorded;
 
 use super::unbuilt::{RtRefusal, refused_as, rt_refused};
 use super::{RtObj, RtPlatform};
@@ -86,7 +87,7 @@ impl RtFunctionTable {
 impl VisibleFunctionTable<RtPlatform> for RtObj<RtFunctionTable> {
     /// rt's: the device address of the table's words.
     fn gpu_resource_id(&self) -> u64 {
-        crate::recorder::plain_resource_id(self, || self.rt.gpu_resource_id())
+        crate::recorder::resource_id(self, || self.rt.gpu_resource_id())
     }
 
     /// The bytes of the table's words in whole pages ([`PAGE`]).
@@ -106,13 +107,12 @@ impl VisibleFunctionTable<RtPlatform> for RtObj<RtFunctionTable> {
         &self,
         functions: &[Option<&<RtPlatform as Platform>::FunctionHandle>],
         range: NsRange,
-    ) -> RaiseResult<()> {
-        let recorded_call = crate::recorder::rec_call!(SET_FUNCTIONS, self, functions, range);
-        let recorded_answer = crate::recorder::run(|| -> RaiseResult<()> {
+    ) {
+        recorded!((SET_FUNCTIONS, self, functions, range), || {
             if u64::try_from(functions.len()).ok() != Some(range.length) {
                 let why = "a list of another length than its range";
                 refused_as(SET_FUNCTIONS, RtRefusal::Refused, &why);
-                return Ok(());
+                return;
             }
             // A first entry past rt's 32 bits is past every table, which rt refuses at its word's
             // maximum.
@@ -123,16 +123,14 @@ impl VisibleFunctionTable<RtPlatform> for RtObj<RtFunctionTable> {
             if let Err(error) = self.rt.set_functions(&words, first) {
                 rt_refused(SET_FUNCTIONS, &error);
             }
-            Ok(())
-        });
-        crate::recorder::rec_done!(recorded_call, recorded_answer);
-        recorded_answer
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::answer::counted;
     use crate::core::num::ToU64 as _;
     use crate::core::platform::Handle as _;
     use crate::core::platform::command::{CommandBuffer as _, CommandQueue as _};
@@ -141,7 +139,6 @@ mod tests {
     use crate::core::platform::resource::{Buffer as _, ComputePipeline as _, Library as _};
     use crate::core::platform::types::{CommandBufferStatus, MtlSize};
     use crate::core::platform::values::FullComputePipelineDesc;
-    use crate::core::raise::OnFault;
     use crate::rt_platform::unbuilt::RtRefusal;
     use crate::rt_platform::{RtBuffer, RtFunction, RtQueue};
 
@@ -165,12 +162,6 @@ mod tests {
     const ADD1: Op = |x| x + 1;
     const MUL2: Op = |x| x * 2;
 
-    fn counted(code: &str) -> u64 {
-        (crate::answer::degradation_counts().into_iter())
-            .find(|(c, _)| c == code)
-            .map_or(0, |(_, n)| n)
-    }
-
     /// What `table_kernel` writes through a table of `entries`, each the function an entry calls
     /// (`None` for a nil entry, which calls nothing and answers 0 on rt).
     fn expected(entries: [Option<Op>; 4]) -> Vec<i32> {
@@ -193,26 +184,20 @@ mod tests {
         cmds: Vec<ComputeCmd<'_, RtPlatform>>,
         between: impl FnOnce(),
     ) -> CommandBufferStatus {
-        let on = OnFault::Return;
-        let made = queue.command_buffer(on).expect("never a raise");
+        let made = queue.command_buffer();
         let made = made.expect("a command buffer");
-        let encoder = made.compute_encoder(on).expect("never a raise");
+        let encoder = made.compute_encoder();
         let encoder = encoder.expect("a compute encoder");
         for cmd in cmds {
-            assert_eq!(
-                encoder
-                    .encode(on, cmd)
-                    .map(crate::core::platform::Encoded::go_on),
-                Ok(())
-            );
+            encoder.encode(cmd).go_on();
         }
         assert_eq!(
-            encoder.encode(on, ComputeCmd::EndEncoding),
-            Ok(crate::core::platform::Encoded::RECORDED)
+            encoder.encode(ComputeCmd::EndEncoding),
+            crate::core::platform::Encoded::RECORDED
         );
         between();
-        assert_eq!(made.commit(on), Ok(()));
-        assert_eq!(made.wait_until_completed(on), Ok(()));
+        assert_eq!(made.commit(), Ok(()));
+        made.wait_until_completed();
         made.status()
     }
 
@@ -247,12 +232,11 @@ mod tests {
     fn function_tables_on_vulkan() {
         let platform = RtPlatform::new();
         let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
-        let on = OnFault::Return;
         let queue = device.new_command_queue().expect("a command queue");
-        let library = device.new_library(TABLES).expect("never a raise");
+        let library = device.new_library(TABLES);
         let library = library.expect("a metallib").expect("a library");
         let function = |name: &str| {
-            let made = library.new_function(on, name).expect("never a raise");
+            let made = library.new_function(name);
             made.expect("a function of the library")
         };
         let kernel = function("table_kernel");
@@ -263,7 +247,7 @@ mod tests {
         let state = state.expect("a compute state").expect("a compute state");
 
         // The handles of the linked functions, as made again too; none of any other.
-        let handle = |f: &RtObj<RtFunction>| state.function_handle(f).expect("never a raise");
+        let handle = |f: &RtObj<RtFunction>| state.function_handle(f);
         let h_add = handle(&add1).expect("table_add1's handle");
         let h_mul = handle(&mul2).expect("table_mul2's handle");
         assert_ne!(h_add.rt().word(), h_mul.rt().word());
@@ -274,13 +258,13 @@ mod tests {
 
         let table = |count: u64| {
             let made = state.new_visible_function_table(count);
-            made.expect("never a raise").expect("a table")
+            made.expect("a table")
         };
         let set = |table: &RtObj<RtFunctionTable>,
                    entries: &[Option<&RtObj<RtFunctionHandle>>],
                    first: u64| {
             let range = NsRange::new(first, entries.len().to_u64());
-            table.set_functions(entries, range).expect("never a raise");
+            table.set_functions(entries, range);
         };
         // One entry, then a range of a handle and a nil entry; entry 3 stays nil.
         let held = table(4);
@@ -304,8 +288,7 @@ mod tests {
         );
         set(&held, &[Some(&h_add), Some(&h_add)], 3);
         set(&held, &[Some(&h_add)], u64::MAX);
-        let short = held.set_functions(&[Some(&h_add)], NsRange::new(2, 2));
-        assert_eq!(short, Ok(()));
+        held.set_functions(&[Some(&h_add)], NsRange::new(2, 2));
         assert_eq!(counted(ours.0), ours.1 + 2);
         assert_eq!(counted(metal.0), metal.1 + 1);
 
@@ -319,8 +302,8 @@ mod tests {
         assert_eq!(sizes, [4096, 4096, 8192]);
 
         let buffer = || {
-            let made = device.new_buffer_of_length(on, (4 * THREADS).to_u64(), 0);
-            let made = made.expect("never a raise").expect("a buffer");
+            let made = device.new_buffer_of_length((4 * THREADS).to_u64(), 0);
+            let made = made.expect("a buffer");
             // SAFETY: the Shared buffer's contents are mapped, `THREADS` words long.
             unsafe {
                 let at = made.contents().as_ptr::<i32>();
@@ -380,5 +363,82 @@ mod tests {
         assert_eq!(words(&outs[1]), expected([mul, add, mul, add]));
         assert_eq!(words(&outs[2]), [0; THREADS]);
         assert_eq!(words(&outs[3]), expected([add, mul, add, add]));
+    }
+
+    /// A kernel that takes its table from an argument buffer (`table_arg_kernel`) calls the
+    /// functions of the table whose resource ID the argument buffer holds, a set after the encoding
+    /// and before the commit among them, and none through an ID of 0. No command binds or declares
+    /// the table, and nothing is counted as refused. (The AMD Radeon Pro 5300M and the Intel UHD
+    /// Graphics 630 call the functions of a table held so and declared with `useResource:`:
+    /// docs/graphics-kext/dgpu-oracle.md Q29.)
+    #[test]
+    fn a_kernel_calls_through_a_table_an_argument_buffer_holds_on_vulkan() {
+        let platform = RtPlatform::new();
+        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        let queue = device.new_command_queue().expect("a command queue");
+        let library = device.new_library(TABLES);
+        let library = library.expect("a metallib").expect("a library");
+        let function = |name: &str| {
+            let made = library.new_function(name);
+            made.expect("a function of the library")
+        };
+        let kernel = function("table_arg_kernel");
+        let (add1, mul2) = (function("table_add1"), function("table_mul2"));
+        let refusals = || [RtRefusal::Translation, RtRefusal::Gap].map(|r| counted(r.code()));
+        let before = refusals();
+        let mut desc = FullComputePipelineDesc::new(&kernel);
+        desc.linked.functions = vec![add1.clone_ref(), mul2.clone_ref()];
+        let state = device.new_compute_pipeline_state_full(&desc);
+        let state = state.expect("a compute state").expect("a compute state");
+        let handle = |f: &RtObj<RtFunction>| state.function_handle(f);
+        let h_add = handle(&add1).expect("table_add1's handle");
+        let h_mul = handle(&mul2).expect("table_mul2's handle");
+        let table = state.new_visible_function_table(4);
+        let table = table.expect("a table");
+        let set = |entries: &[Option<&RtObj<RtFunctionHandle>>], first: u64| {
+            let range = NsRange::new(first, entries.len().to_u64());
+            table.set_functions(entries, range);
+        };
+        set(&[Some(&h_add), Some(&h_mul)], 0);
+
+        let buffer = |fill: [u32; THREADS]| {
+            let made = device.new_buffer_of_length((4 * THREADS).to_u64(), 0);
+            let made = made.expect("a buffer");
+            // SAFETY: the Shared buffer's contents are mapped, `THREADS` words long.
+            unsafe {
+                let at = made.contents().as_ptr::<u32>();
+                at.copy_from_nonoverlapping(fill.as_ptr(), THREADS);
+            }
+            made
+        };
+        let which = buffer(WHICH);
+        let id = table.gpu_resource_id();
+        let mut words_of_id = [0; THREADS];
+        (words_of_id[0], words_of_id[1]) = (id as u32, (id >> 32) as u32);
+        let (holding, null) = (buffer(words_of_id), buffer([0; THREADS]));
+        let unwritten = [UNWRITTEN.cast_unsigned(); THREADS];
+        let outs = [buffer(unwritten), buffer(unwritten)];
+        let arguments = [Some(&holding), Some(&null)];
+        let bound = [
+            [Some(&which), Some(&outs[0])],
+            [Some(&which), Some(&outs[1])],
+        ];
+        let mut cmds = vec![ComputeCmd::SetComputePipelineState {
+            state: Some(&state),
+        }];
+        for (argument, bound) in arguments.iter().zip(&bound) {
+            cmds.push(ComputeCmd::SetBuffers {
+                buffers: std::slice::from_ref(argument),
+                offsets: &[0],
+                range: NsRange::new(0, 1),
+            });
+            cmds.extend(dispatch(bound));
+        }
+        let status = run(&queue, cmds, || set(&[Some(&h_mul)], 3));
+        assert_eq!(status, CommandBufferStatus::COMPLETED);
+        let (add, mul) = (Some(ADD1), Some(MUL2));
+        assert_eq!(words(&outs[0]), expected([add, mul, None, mul]));
+        assert_eq!(words(&outs[1]), [0; THREADS]);
+        assert_eq!(refusals(), before);
     }
 }

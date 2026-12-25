@@ -8,7 +8,7 @@
 
 use super::bits::BitWriter;
 use super::nal;
-use super::{ColourDescription, Entropy, Profile, Unsupported};
+use super::{ColourDescription, Entropy, Profile, Unsupported, write_vui_start};
 
 /// `nal_unit_type`s the encoder writes or strips (Table 7-1).
 pub mod nal_type {
@@ -137,34 +137,8 @@ impl Sps {
     }
 }
 
-fn write_vui(w: &mut BitWriter, vui: &Vui) {
-    match vui.sample_aspect_ratio {
-        Some((h, v)) => {
-            w.flag(true);
-            if h == v {
-                w.u(8, 1); // aspect_ratio_idc 1: square
-            } else {
-                w.u(8, 255); // Extended_SAR
-                w.u(16, u32::from(h));
-                w.u(16, u32::from(v));
-            }
-        }
-        None => w.flag(false),
-    }
-    w.flag(false); // overscan_info_present_flag
-    let signal = vui.full_range || vui.colour.is_some();
-    w.flag(signal); // video_signal_type_present_flag
-    if signal {
-        w.u(3, 5); // video_format: unspecified
-        w.flag(vui.full_range);
-        w.flag(vui.colour.is_some());
-        if let Some(colour) = vui.colour {
-            w.u(8, u32::from(colour.primaries));
-            w.u(8, u32::from(colour.transfer));
-            w.u(8, u32::from(colour.matrix));
-        }
-    }
-    w.flag(false); // chroma_loc_info_present_flag
+pub(super) fn write_vui(w: &mut BitWriter, vui: &Vui) {
+    write_vui_start(w, vui.sample_aspect_ratio, vui.full_range, vui.colour);
     match vui.timing {
         Some((num_units_in_tick, time_scale)) => {
             w.flag(true);
@@ -396,6 +370,9 @@ const LEVELS: [Level; 19] = [
     level(62, 16_711_680, 139_264, 696_320, 800_000),
 ];
 
+/// The highest of them, 6.2.
+const TOP_LEVEL: u8 = 62;
+
 const fn level(level_idc: u8, max_mbps: u64, max_fs: u64, max_dpb_mbs: u64, max_br: u64) -> Level {
     Level {
         level_idc,
@@ -463,13 +440,18 @@ impl LevelNeeds {
     }
 }
 
-/// The lowest level that fits, or why none does.
-pub fn choose_level(needs: &LevelNeeds) -> Result<u8, Unsupported> {
-    LEVELS
-        .iter()
-        .find(|level| needs.fits(level))
-        .map(|level| level.level_idc)
-        .ok_or_else(|| Unsupported(format!("no H.264 level fits {needs:?}")))
+/// The level a stream asked for at `asked` says: that one where it fits,
+/// else the lowest that does, and the highest where none does.
+pub fn choose_level(asked: Option<u8>, needs: &LevelNeeds) -> u8 {
+    asked
+        .filter(|&asked| level_fits(asked, needs))
+        .or_else(|| {
+            LEVELS
+                .iter()
+                .find(|level| needs.fits(level))
+                .map(|level| level.level_idc)
+        })
+        .unwrap_or(TOP_LEVEL)
 }
 
 /// Whether `level_idc` is a level of Table A-1 that fits.
@@ -645,7 +627,7 @@ mod tests {
     }
 
     #[test]
-    fn levels_come_from_table_a_1() -> Result<(), Unsupported> {
+    fn levels_come_from_table_a_1() {
         let needs = |w, h, fps, bps, dpb| LevelNeeds {
             profile: Profile::H264Main,
             width_in_mbs: w,
@@ -654,19 +636,56 @@ mod tests {
             bits_per_second: bps,
             dpb_frames: dpb,
         };
-        assert_eq!(choose_level(&needs(120, 68, 30.0, Some(8_000_000), 2))?, 40);
-        assert_eq!(choose_level(&needs(120, 68, 60.0, Some(8_000_000), 2))?, 42);
         assert_eq!(
-            choose_level(&needs(120, 68, 30.0, Some(30_000_000), 2))?,
+            choose_level(None, &needs(120, 68, 30.0, Some(8_000_000), 2)),
+            40
+        );
+        assert_eq!(
+            choose_level(None, &needs(120, 68, 60.0, Some(8_000_000), 2)),
+            42
+        );
+        assert_eq!(
+            choose_level(None, &needs(120, 68, 30.0, Some(30_000_000), 2)),
             41
         );
-        assert_eq!(choose_level(&needs(80, 45, 30.0, None, 1))?, 31);
-        assert_eq!(choose_level(&needs(240, 135, 30.0, None, 2))?, 51);
-        assert_eq!(choose_level(&needs(8, 8, 30.0, None, 1))?, 11);
-        assert_eq!(choose_level(&needs(8, 8, 15.0, None, 1))?, 10);
-        assert!(choose_level(&needs(512, 512, 60.0, None, 2)).is_err());
+        assert_eq!(choose_level(None, &needs(80, 45, 30.0, None, 1)), 31);
+        assert_eq!(choose_level(None, &needs(240, 135, 30.0, None, 2)), 51);
+        assert_eq!(choose_level(None, &needs(8, 8, 30.0, None, 1)), 11);
+        assert_eq!(choose_level(None, &needs(8, 8, 15.0, None, 1)), 10);
         assert!(level_fits(40, &needs(120, 68, 30.0, None, 2)));
         assert!(!level_fits(31, &needs(120, 68, 30.0, None, 2)));
-        Ok(())
+    }
+
+    /// A level too low for the stream's size, rate, bitrate or references is raised to the lowest
+    /// that holds it, as a guest may ask one of a size it does not hold; one that holds it stays,
+    /// and a stream past every level says the highest.
+    #[test]
+    fn a_level_asked_too_low_is_raised() {
+        let needs = |w, h, fps, bps, dpb| LevelNeeds {
+            profile: Profile::H264High,
+            width_in_mbs: w,
+            height_in_mbs: h,
+            frames_per_second: fps,
+            bits_per_second: bps,
+            dpb_frames: dpb,
+        };
+        for (asked, needs, level) in [
+            // 2880x1620 at 30 frames a second, a mirrored screen's.
+            (41, needs(180, 102, 30.0, Some(10_000_000), 2), 50),
+            (40, needs(120, 68, 60.0, None, 1), 42),
+            (31, needs(80, 45, 30.0, Some(60_000_000), 1), 41),
+            (40, needs(120, 68, 30.0, None, 5), 50),
+            (41, needs(120, 68, 30.0, Some(10_000_000), 2), 41),
+            // No level of Table A-1.
+            (43, needs(120, 68, 30.0, None, 1), 40),
+            (62, needs(512, 512, 60.0, None, 2), 62),
+            (41, needs(512, 512, 60.0, None, 2), 62),
+        ] {
+            assert_eq!(
+                choose_level(Some(asked), &needs),
+                level,
+                "{asked}, {needs:?}"
+            );
+        }
     }
 }

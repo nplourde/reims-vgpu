@@ -8,7 +8,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
-use crate::codec::fuzz_support::{Rng, Target, long, maybe_mutate, quick};
+use crate::codec::fuzz_support::{Rng, Target, input_seed, long, maybe_mutate, quick};
 
 const STREAMS: Target = Target::new("vp9-streams");
 const SAMPLES: Target = Target::new("vp9-samples");
@@ -30,6 +30,17 @@ fn streams() {
 #[ignore = "long: RVGV_FUZZ_CASES, RVGV_FUZZ_SECONDS, RVGV_FUZZ_SEED"]
 fn streams_long() {
     long(&STREAMS, stream_case);
+}
+
+/// The stream by which [`streams_long`] found that a frame of profile 2 after frames of 8 bits
+/// reached the accelerator as profile 2 at 8 bits.
+#[test]
+fn a_stream_that_changes_profile_reaches_the_accelerator_at_its_profiles_depth() {
+    stream_case(&mut Rng::new(input_seed(
+        0x71df_10d3_5bfc_7700,
+        "vp9-streams",
+        85,
+    )));
 }
 
 #[test]
@@ -130,21 +141,25 @@ impl Accelerator for Checking {
                 assert!(scale > 0, "a quantizer scale of {scale}");
             }
         }
+        assert!(format.room.0 >= format.width && format.room.1 >= format.height);
         if !header.is_intra() {
+            let mut scaled = false;
             for &index in &header.ref_frame_idx {
                 let reference = params.references[usize::from(index)]
                     .as_ref()
                     .expect("an inter frame's reference is in its slot");
                 assert_eq!(reference.picture.1.bit_depth, format.bit_depth);
                 assert_eq!(reference.picture.1.chroma, format.chroma);
-                for (frame, of) in [
+                scaled |= [
                     (format.width, reference.width),
                     (format.height, reference.height),
-                ] {
-                    assert!(2 * u64::from(frame) >= u64::from(of));
-                    assert!(u64::from(frame) <= 16 * u64::from(of));
-                }
+                ]
+                .iter()
+                .all(|&(frame, of)| {
+                    2 * u64::from(frame) >= u64::from(of) && u64::from(frame) <= 16 * u64::from(of)
+                });
             }
+            assert!(scaled, "a reference the frame scales from");
         }
         FRAMES.fetch_add(1, Ordering::Relaxed);
         if self.fails() {
@@ -320,7 +335,7 @@ fn stream_case(rng: &mut Rng) {
         };
         maybe_mutate(rng, &mut sample, &donor, 3);
         match decoder.decode(&sample, id) {
-            Ok(out) => assert!(out.len() <= superframe::MAX_FRAMES),
+            Ok(out) => assert!(out.len() <= 1),
             Err(error) => {
                 let _ = error.to_string();
             }
@@ -351,7 +366,7 @@ fn sample_case(rng: &mut Rng) {
         let repeats = if rng.one_in(16) { 2 } else { 1 };
         for _ in 0..repeats {
             if let Ok(out) = decoder.decode(&sample, id) {
-                assert!(out.len() <= superframe::MAX_FRAMES);
+                assert!(out.len() <= 1);
             }
         }
     }

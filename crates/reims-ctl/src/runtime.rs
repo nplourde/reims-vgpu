@@ -32,13 +32,18 @@
 //! never appears, its entry in the task bar alone showing.
 
 use crate::host::{Host, Os, Profile};
+use crate::opencore::Named;
+use crate::paths::real;
+use crate::prebuilt::WifiDrivers;
 use crate::qemu::{self, Ctx, Invocation};
 use crate::qmp;
 use crate::vm::{DEFAULT_STOP_TIMEOUT, DiskController, Graphics, ImageFormat, Q35, Vm};
-use anyhow::{Context, Result, bail};
+use crate::work::until;
+use anyhow::{Context, Result, anyhow, bail};
 use serde_json::json;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// QEMU's pid, while it runs.
@@ -49,9 +54,12 @@ pub fn pid(vm: &Vm) -> Option<i32> {
 /// The pid of the QEMU that writes `pidfile`, while it runs: what [`pid`] reads, for a VM whose
 /// settings may not read. QEMU is known by `pidfile` on its command line. On Windows a `/` there
 /// is the same as a `\`: a QEMU an earlier reims-ctl started from a VM directory it recorded with
-/// `/` inside its path (`vm::Registry::load`) names its pid file so.
+/// `/` inside its path (`vm::Registry::load`) names its pid file so. The pid is the file's first
+/// line: there QEMU writes its own over what a QEMU that was killed left, whose last digits stay
+/// after it where that pid was longer.
 pub fn pid_at(pidfile: &Path) -> Option<i32> {
-    let pid: i32 = std::fs::read_to_string(pidfile).ok()?.trim().parse().ok()?;
+    let written = std::fs::read_to_string(pidfile).ok()?;
+    let pid: i32 = written.lines().next()?.trim().parse().ok()?;
     if pid <= 0 || !alive(pid) || !crate::os::may_be_qemu(pid) {
         return None;
     }
@@ -134,9 +142,7 @@ impl DiskFull {
         )
     }
 
-    /// What a stop with no timeout says as it ends with an error on a VM QEMU paused so
-    /// ([`stop`]): its guest cannot shut down, and such a stop powers nothing off; then the ways
-    /// out.
+    /// [`Paused::unstopped`] of a VM QEMU paused so, with what a forced stop loses.
     fn unstopped(&self, vm: &Vm) -> String {
         let (what, free) = self.what();
         format!(
@@ -160,23 +166,129 @@ impl DiskFull {
     }
 }
 
+/// Why a running VM's guest stands still ([`paused`]), which a resume ends ([`resume`]) but where
+/// the hypervisor failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Paused {
+    DiskFull(DiskFull),
+    /// A suspend of it, or a start that brought it back from one, was cut off
+    /// ([`crate::suspend::cut_off`]).
+    CutOff,
+    /// The host's hypervisor could not go on with it ([`hypervisor_failed`]): no resume does.
+    Failed,
+    /// Something else paused it, over QMP.
+    Asked,
+}
+
+/// The start of QEMU's line of an exit of a vCPU that WHPX has no handler for, on which a QEMU up
+/// to the fork's first build on 11.2.0, whose VM may still run, only pauses the VM.
+const WHPX_FAILED: &str = "WHPX: Unexpected VP exit code";
+
+/// Whether the hypervisor stopped the running `vm`, whose QEMU's state is `status`, for good: as
+/// QEMU says (`internal-error`), or, under WHPX in an older QEMU, by a line in the log of a VM it
+/// then only paused (`WHPX_FAILED`).
+pub fn hypervisor_failed(vm: &Vm, status: &str) -> bool {
+    status == "internal-error"
+        || (status == "paused" && last_run_has(&run_log(&vm.qemu_log()), WHPX_FAILED))
+}
+
+impl Paused {
+    /// Whether a resume ends it.
+    pub fn resumes(&self) -> bool {
+        *self != Paused::Failed
+    }
+
+    /// The VM's state in the interface's list.
+    pub fn short(&self) -> &'static str {
+        match self {
+            Paused::DiskFull(_) => "paused: disk full",
+            Paused::Failed => "failed",
+            Paused::CutOff | Paused::Asked => "paused",
+        }
+    }
+
+    /// What a stop with no timeout says as it ends with an error on a VM that stands still so
+    /// ([`stop`]): its guest cannot shut down, and such a stop powers nothing off; then the ways on.
+    fn unstopped(&self, vm: &Vm) -> String {
+        match self {
+            Paused::DiskFull(full) => full.unstopped(vm),
+            _ => format!(
+                "{}'s guest stands still, so it cannot shut down, and a stop with no timeout \
+                 powers nothing off: {}",
+                vm.name(),
+                self.explain(vm)
+            ),
+        }
+    }
+
+    /// What the VM's state says of it: why it is paused, and what to do.
+    pub fn explain(&self, vm: &Vm) -> String {
+        let why = match self {
+            Paused::DiskFull(full) => return full.explain(vm),
+            Paused::Failed => {
+                let name = vm.name();
+                return format!(
+                    "this computer's hypervisor could not go on with it. Turn it off (reims-ctl \
+                     stop {name} --force). {}",
+                    after_a_crash(name)
+                );
+            }
+            Paused::CutOff => "a suspend of it, or its start after one, was cut off part way",
+            Paused::Asked => "something paused it through QEMU's control socket",
+        };
+        format!(
+            "{why}. To go on, resume the VM (reims-ctl resume {}, or R in the interface): its \
+             guest carries on from where it stopped",
+            vm.name()
+        )
+    }
+}
+
 /// How long reims-ctl waits for a running VM's QMP socket to say whether QEMU paused it
-/// ([`disk_full`]).
+/// ([`paused`]).
 pub const PAUSE_WAIT: Duration = Duration::from_secs(2);
 
 /// How often a stop with no timeout asks whether QEMU paused the VM while it waits for the
 /// guest to shut down ([`stop`]).
 const PAUSE_LOOK: Duration = Duration::from_secs(2);
 
-/// Whether QEMU has paused the running `vm` because the host's disk is full ([`DiskFull`]), as
-/// its QMP socket answers within `wait`: an error where it does not answer, as while another
-/// program's client is connected to it (qmp.rs).
-pub fn disk_full(vm: &Vm, wait: Duration) -> Result<Option<DiskFull>> {
-    let mut q = qmp::Qmp::connect(&vm.qmp_socket(), wait)?;
-    if q.execute("query-status", None)?["status"] != "io-error" {
+/// Why the guest of the running `vm` stands still, None where it runs, as its QMP socket answers
+/// within `wait`: an error where it does not answer, as while another program's client is
+/// connected to it (qmp.rs), a suspend's or a start's among them. QEMU's own state is `paused` for
+/// a VM stopped over QMP, as a suspend stops it, `postmigrate` once a suspend's state is written,
+/// and `inmigrate` until a start that brings the VM back has given it all of that state, which is no
+/// pause while that start goes on: it holds the VM ([`crate::hold`]), and lets go of QEMU's socket
+/// once, between its QEMU's first answer and the load. A Mac that sleeps, and one still starting,
+/// are in others, and not paused. Nor is a VM that is being suspended, whose QEMU answers the
+/// suspend alone.
+pub fn paused(vm: &Vm, wait: Duration) -> Result<Option<Paused>> {
+    if crate::suspend::under_way(vm) {
         return Ok(None);
     }
-    Ok(full_disk(&q.execute("query-block", None)?))
+    let mut q = qmp::Qmp::connect(&vm.qmp_socket(), wait)?;
+    let status = q.execute("query-status", None)?;
+    Ok(match status["status"].as_str() {
+        Some("inmigrate") if crate::hold::held(vm) => None,
+        Some("io-error") => full_disk(&q.execute("query-block", None)?).map(Paused::DiskFull),
+        Some("paused" | "inmigrate" | "finish-migrate" | "postmigrate")
+            if crate::suspend::cut_off(vm) =>
+        {
+            Some(Paused::CutOff)
+        }
+        Some(status) if hypervisor_failed(vm, status) => Some(Paused::Failed),
+        Some("paused" | "postmigrate") => Some(Paused::Asked),
+        _ => None,
+    })
+}
+
+/// The refusal of a start of `vm`, which runs already as pid `p`, with the way on where its guest
+/// stands still ([`paused`]).
+fn already_runs(vm: &Vm, p: i32) -> String {
+    let name = vm.name();
+    match paused(vm, PAUSE_WAIT) {
+        Ok(Some(why)) => format!("{name} already runs (pid {p}), paused: {}", why.explain(vm)),
+        _ => format!("{name} already runs (pid {p})"),
+    }
 }
 
 /// The disk `query-block`'s answer, `blocks`, says found the host's disk full, if any.
@@ -202,16 +314,99 @@ const RESUME_WATCH: Duration = Duration::from_secs(2);
 /// does not resume from gives QEMU's refusal. A VM that QEMU pauses again within
 /// [`RESUME_WATCH`], as it does at once where the host's disk is still full, is an error naming
 /// the disk, never a success.
+///
+/// A suspended VM whose start was cut off as it brought it back stands still in its QEMU, its
+/// state there still. Its guest runs on from that state only once it is out of the next start's
+/// reach ([`crate::suspend::Saved::finish_load`]). Where that start went before QEMU had it all,
+/// that QEMU, which takes a state once, is ended and the VM started again. One whose suspend was
+/// cut off first has what is left of it ended, and then has the host's USB devices the suspend took
+/// out of it back. The VM is held meanwhile ([`crate::hold`]), so one whose start still brings it
+/// back is refused.
 pub fn resume(vm: &Vm) -> Result<String> {
+    resume_by(vm, &|headless| {
+        let extras = StartExtras::default();
+        start(vm, Host::current(), headless, &extras, &mut |_| {}).map(drop)
+    })
+}
+
+/// How long a resume of `vm` waits for each answer of its QEMU: as long as a suspend does where it
+/// first finishes a load, or ends a save, that was cut off.
+fn resume_wait(vm: &Vm) -> Duration {
+    if crate::suspend::saved(vm) || crate::suspend::cut_off(vm) {
+        crate::suspend::QMP_WAIT
+    } else {
+        qmp::ANSWER
+    }
+}
+
+/// Refuses a VM whose QEMU answers nobody: one that is not running, and one that is being
+/// suspended, whose QEMU answers the suspend alone until it ends, so that a command to it would
+/// wait and then blame a program connected to its socket.
+pub fn refuse_silent(vm: &Vm) -> Result<()> {
     let name = vm.name();
     if !running(vm) {
+        bail!("{name} is not running: reims-ctl start {name}");
+    }
+    if crate::suspend::under_way(vm) {
+        bail!("{name} is being suspended, and turns off by itself once it is saved");
+    }
+    Ok(())
+}
+
+/// [`resume`], where `start` starts the VM, headless where told.
+fn resume_by(vm: &Vm, start: &dyn Fn(bool) -> Result<()>) -> Result<String> {
+    let name = vm.name();
+    if !running(vm) {
+        if crate::suspend::saved(vm) {
+            bail!("{name} is suspended: reims-ctl start {name} brings it back where it was");
+        }
         bail!("{name} is not running");
     }
-    let mut q = qmp::Qmp::connect(&vm.qmp_socket(), Duration::from_secs(10))?;
-    if q.execute("query-status", None)?["running"] == true {
+    if crate::suspend::under_way(vm) {
+        bail!("{name} is being suspended, and turns off by itself once it is saved");
+    }
+    let held = crate::hold::of(vm, "resuming it")?;
+    let mut q = qmp::Qmp::connect(&vm.qmp_socket(), resume_wait(vm))?;
+    let status = q.execute("query-status", None)?;
+    if status["running"] == true {
         bail!("{name} is not paused: it runs");
     }
+    if hypervisor_failed(vm, status["status"].as_str().unwrap_or_default()) {
+        bail!("{name} cannot be resumed: {}", Paused::Failed.explain(vm));
+    }
+    if crate::suspend::saved(vm) {
+        let cut = |e: anyhow::Error| {
+            anyhow!(
+                "the start that was bringing {name} back was cut off, and could not be finished: \
+                 {e:#}. Turn it off first, reims-ctl stop {name} --force: its suspended state is \
+                 kept"
+            )
+        };
+        let saved = crate::suspend::open(vm).map_err(cut)?;
+        if let Err(e) = saved.finish_load(vm, &mut q) {
+            // With the whole state in QEMU the guest may have run on, and its disk with it.
+            let whole = |s: serde_json::Value| s["status"] == "completed";
+            if q.execute("query-migrate", None).map_or(true, whole) {
+                return Err(cut(e));
+            }
+            drop(q);
+            if let Some(p) = pid(vm) {
+                power_off(vm, p, &mut |_: &str| {}).map_err(cut)?;
+            }
+            // The start holds the VM itself.
+            drop(held);
+            start(saved.headless())?;
+        }
+        return Ok(format!("{name}: back where it was when it was suspended"));
+    }
+    let cut_off = crate::suspend::cut_off(vm);
+    if cut_off {
+        crate::suspend::end_cut_off(&mut q)?;
+    }
     q.execute("cont", None)?;
+    if cut_off {
+        crate::suspend::clear_cut_off(vm, &mut q);
+    }
     let until = Instant::now() + RESUME_WATCH;
     while Instant::now() < until {
         std::thread::sleep(Duration::from_millis(200));
@@ -231,13 +426,10 @@ pub fn resume(vm: &Vm) -> Result<String> {
 /// connected state has one.
 pub fn displays(vm: &Vm, connect: &[u32], disconnect: &[u32]) -> Result<String> {
     let name = vm.name();
-    if !running(vm) {
-        bail!("{name} is not running");
-    }
-    let mut q = qmp::Qmp::connect(&vm.qmp_socket(), Duration::from_secs(10))?;
-    let at = json!({ "path": crate::logs::DISPLAY_PATH, "property": "connected" });
+    refuse_silent(vm)?;
+    let mut q = qmp::Qmp::connect(&vm.qmp_socket(), qmp::ANSWER)?;
     let now = q
-        .execute("qom-get", Some(at.clone()))
+        .display("connected")
         .ok()
         .and_then(|v| v.as_u64())
         .and_then(|v| u32::try_from(v).ok())
@@ -252,15 +444,12 @@ pub fn displays(vm: &Vm, connect: &[u32], disconnect: &[u32]) -> Result<String> 
     if wanted & !now != 0 {
         // A plug reaches the guest only once its driver took display changes: before that, or
         // with drivers that predate them, the device refuses it and opens no window.
-        let changes = json!({ "path": crate::logs::DISPLAY_PATH, "property": "display-changes" });
-        if q.execute("qom-get", Some(changes))?.as_bool() != Some(true) {
+        if q.display("display-changes")?.as_bool() != Some(true) {
             bail!("{}", no_display_changes(name));
         }
     }
     if wanted != now {
-        let mut set = at;
-        set["value"] = json!(wanted);
-        q.execute("qom-set", Some(set))?;
+        q.set_display("connected", json!(wanted))?;
     }
     Ok(displays_line(name, wanted))
 }
@@ -320,26 +509,74 @@ fn displays_line(name: &str, mask: u32) -> String {
         .join("\n")
 }
 
+/// What a VM is doing, as `reims-ctl list` and the interface's list say it; its summary says more
+/// of it ([`state_line`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    /// It is being suspended ([`crate::suspend::under_way`]); its QEMU still runs.
+    Suspending,
+    /// Its guest stands still ([`paused`]).
+    Paused,
+    Running,
+    /// Off, and saved to go on where it was ([`crate::suspend::saved`]).
+    Suspended,
+    Stopped,
+}
+
+impl State {
+    /// `vm`'s state, whose QEMU runs or not and stands paused or not.
+    pub fn of(vm: &Vm, running: bool, paused: bool) -> State {
+        match running {
+            true if crate::suspend::under_way(vm) => State::Suspending,
+            true if paused => State::Paused,
+            true => State::Running,
+            false if crate::suspend::saved(vm) => State::Suspended,
+            false => State::Stopped,
+        }
+    }
+
+    /// Its word in the lists.
+    pub fn word(self) -> &'static str {
+        match self {
+            State::Suspending => "suspending",
+            State::Paused => "paused",
+            State::Running => "running",
+            State::Suspended => "suspended",
+            State::Stopped => "stopped",
+        }
+    }
+}
+
 /// A VM's state, as its summary states it: running, with QEMU's pid `pid`, headless where its
-/// start was ([`started_headless`]), with the command that shows its screen; or paused because
-/// the host's disk is full (`full`); or stopped, with why where its QEMU log tells
-/// ([`stopped_why`]), or, for an arm64 VM whose first boot is left, that its start finishes it.
-pub fn state_line(vm: &Vm, pid: Option<i32>, full: Option<&DiskFull>) -> String {
-    match (pid, full) {
-        (Some(p), Some(f)) => format!("paused (pid {p}): {}", f.explain(vm)),
+/// start was ([`started_headless`]), with the command that shows its screen; or being suspended;
+/// or paused, and why (`paused`); or stopped, with why where its QEMU log tells
+/// ([`stopped_why`]), or, for an arm64 VM whose first boot is left, that its start finishes it
+/// ([`first_boot_left`]); or suspended ([`crate::suspend`]).
+pub fn state_line(vm: &Vm, pid: Option<i32>, paused: Option<&Paused>) -> String {
+    match (pid, paused) {
+        (Some(p), _) if crate::suspend::under_way(vm) => {
+            format!("being suspended (pid {p}): it turns off by itself once it is saved")
+        }
+        (Some(p), Some(why)) => format!("paused (pid {p}): {}", why.explain(vm)),
         (Some(p), None) if started_headless(vm) => format!(
             "running headless (pid {p}), with no window: reims-ctl view {} shows its screen",
             vm.name()
         ),
         (Some(p), None) => format!("running (pid {p})"),
-        // Its first boot ends at the guest's reset, which QEMU does not trace, so its log alone
-        // would say QEMU ended without shutting it down.
-        (None, _) if crate::first_boot::left(vm) => format!(
-            "stopped, its first boot unfinished: reims-ctl start {} finishes it",
-            vm.name()
+        (None, _) if crate::suspend::saved(vm) => format!(
+            "suspended{}: reims-ctl start {} brings it back where it was. {}",
+            crate::suspend::since(vm).map_or(String::new(), |s| format!(" since {s}")),
+            vm.name(),
+            crate::suspend::before_an_update(vm)
         ),
-        (None, _) => match stopped_why(vm) {
-            Some(why) => format!("stopped: {why}"),
+        (None, _) if crate::first_boot::left(vm) => {
+            format!("stopped, its first boot {}", first_boot_left(vm))
+        }
+        (None, _) => match ended(vm, &run_log(&vm.qemu_log())) {
+            Some(end) => match end.next(vm.name()) {
+                Some(next) => format!("stopped: {}. {next}", end.why),
+                None => format!("stopped: {}", end.why),
+            },
             None => "stopped".into(),
         },
     }
@@ -393,9 +630,50 @@ pub fn fatal_line(log: &str) -> Option<String> {
         .find_map(|l| l.find(FATAL).map(|i| l[i..].trim_end().to_string()))
 }
 
-/// Why the stopped `vm` stopped, as the last run in its QEMU log tells ([`stop_reason`]).
+/// How reims-vgpu's line starts that the device's reset still waits, 2 s on, for the GPU work the
+/// guest committed before it, and how its line starts that it waited that work out
+/// (reims-vgpu's docs/api.md, "The reset's lines"). QEMU holds the guest while the reset waits.
+const RESET_WAITING: &str = "reims-vgpu: reset waiting: ";
+const RESET_WAITED: &str = "reims-vgpu: reset waited: ";
+
+/// What to say of the running `vm` while its device's reset waits: what it waits for, as
+/// reims-vgpu's last line in its QEMU log since its start ([`last_run`]) that says it waits, where
+/// no line after it says the reset waited that work out ([`RESET_WAITED`]).
+pub fn reset_waiting(vm: &Vm) -> Option<String> {
+    let log = tail(&vm.qemu_log(), usize::MAX);
+    let said = |l: &&str| l.contains(RESET_WAITING) || l.contains(RESET_WAITED);
+    let last = last_run(&log).1.into_iter().rfind(said)?;
+    let (_, waits) = last.split_once(RESET_WAITING)?;
+    Some(format!(
+        "Its device's reset waits {}: the VM is frozen until that work ends",
+        waits.trim_end()
+    ))
+}
+
+/// Why the stopped `vm` stopped ([`ended`]).
 pub fn stopped_why(vm: &Vm) -> Option<String> {
-    stop_reason(&tail(&vm.qemu_log(), usize::MAX))
+    ended(vm, &run_log(&vm.qemu_log())).map(|s| s.why)
+}
+
+/// What the lists say of the first boot of the stopped `vm`, which is left
+/// ([`crate::first_boot::left`]): that a start finishes it, and what ended its last run where that
+/// was reims-vgpu's fatal error or want of memory. That boot ends at the guest's reset, which QEMU
+/// does not trace, so a log that tells no end is no sign of a crash there.
+pub fn first_boot_left(vm: &Vm) -> String {
+    let finishes = format!("unfinished: reims-ctl start {} finishes it", vm.name());
+    match ended(vm, &run_log(&vm.qemu_log())) {
+        Some(end) if matches!(end.end, End::Fault | End::OutOfMemory) => {
+            format!("{finishes}. Its last run: {}", end.why)
+        }
+        _ => finishes,
+    }
+}
+
+/// What to do after the VM `name` ended by a fault ([`End::Fault`]).
+pub fn after_a_crash(name: &str) -> String {
+    format!(
+        "Start it again; if it happens again, reims-ctl report {name} zips what a bug report needs"
+    )
 }
 
 /// How a VM's last run ended, as its QEMU log tells ([`stopped`]).
@@ -403,14 +681,105 @@ pub fn stopped_why(vm: &Vm) -> Option<String> {
 pub struct Stopped {
     /// Why it stopped, as a stopped VM's state says it.
     pub why: String,
-    /// Whether QEMU exited, as it does on an ask to shut the VM down (a signal's among them),
-    /// with the library's exit and the lines it writes there: its degradation counts. Not where
-    /// it was killed, crashed or reims-vgpu's fatal error ended it.
-    pub exited: bool,
+    pub end: End,
+}
+
+/// How a run ended ([`Stopped`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum End {
+    /// QEMU exited, as it does on an ask to shut the VM down (a signal's among them), with the
+    /// library's exit and the lines it writes there: its degradation counts.
+    Exited,
+    /// reims-vgpu's fatal error ended it.
+    Fault,
+    /// QEMU ended with no word of it in its log, as it does when it is killed or crashes.
+    Untold,
+    /// The host ran out of memory, and the system killed QEMU for it ([`ended`]).
+    OutOfMemory,
+}
+
+impl Stopped {
+    /// Whether QEMU exited by itself ([`End::Exited`]).
+    pub fn exited(&self) -> bool {
+        self.end == End::Exited
+    }
+
+    /// What to do next with the VM `name`; None where its end was asked for.
+    pub fn next(&self, name: &str) -> Option<String> {
+        match self.end {
+            End::Exited => None,
+            End::Fault | End::Untold => Some(after_a_crash(name)),
+            End::OutOfMemory => Some(format!(
+                "Close programs, or give it less with reims-ctl set {name} --memory SIZE, and \
+                 start it again"
+            )),
+        }
+    }
+}
+
+/// How `vm`'s last run ended: as its QEMU log `log` tells ([`stopped`]), and where that knows no
+/// cause, as the user's journal does of the VM's scope. Under memory pressure the kernel's OOM
+/// killer, or systemd-oomd, kills QEMU with nothing in its log, and the user's systemd manager
+/// writes which into its journal.
+pub fn ended(vm: &Vm, log: &str) -> Option<Stopped> {
+    ended_by(log, &|| scope_journal(vm))
+}
+
+/// [`ended`], with the journal's lines on the VM's scope read by `journal`.
+fn ended_by(log: &str, journal: &dyn Fn() -> Option<String>) -> Option<Stopped> {
+    let run = stopped(log)?;
+    if run.end == End::Untold && journal().is_some_and(|j| killed_for_memory(&j)) {
+        return Some(Stopped {
+            why: "this computer ran out of memory, and the system ended the VM".into(),
+            end: End::OutOfMemory,
+        });
+    }
+    Some(run)
+}
+
+/// The `MESSAGE_ID`s of what a systemd manager writes of a unit whose process was killed for want
+/// of memory: by the kernel's OOM killer and by systemd-oomd (sd-messages.h's
+/// `SD_MESSAGE_UNIT_OUT_OF_MEMORY` and `SD_MESSAGE_UNIT_OOMD_KILL`). The words beside them are not
+/// the same in every systemd.
+const KILLED_FOR_MEMORY: [&str; 2] = [
+    "fe6faa94e7774663a0da52717891d8ef",
+    "d989611b15e44c9dbf31e3c81256e4ed",
+];
+
+/// Whether `journal`, the messages a systemd manager wrote of a unit ([`scope_journal`]), tells
+/// that a process of it was killed for want of memory.
+fn killed_for_memory(journal: &str) -> bool {
+    KILLED_FOR_MEMORY.iter().any(|id| journal.contains(id))
+}
+
+/// What the user's systemd manager wrote into its journal of `vm`'s scope since the VM's last
+/// start, which made its QEMU log, each message's `MESSAGE_ID` in a line of JSON; None where there
+/// is no journal to read or no such log.
+#[cfg(target_os = "linux")]
+fn scope_journal(vm: &Vm) -> Option<String> {
+    let log = std::fs::metadata(vm.qemu_log()).ok()?;
+    let start = log.created().or_else(|_| log.modified()).ok()?;
+    let start = start.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    let mut journalctl = std::process::Command::new("journalctl");
+    journalctl
+        .args(["--user", "--quiet", "--no-pager"])
+        .args(["--output=json", "--output-fields=MESSAGE_ID"])
+        .arg(format!("--unit={}", scope_unit(vm.name())))
+        .arg(format!("--since=@{start}"))
+        .arg("--lines=50");
+    let out = crate::ask::ask(&mut journalctl).ok()?;
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// None: a start takes a scope on Linux alone.
+#[cfg(not(target_os = "linux"))]
+fn scope_journal(_vm: &Vm) -> Option<String> {
+    None
 }
 
 /// Why a VM whose QEMU log ends with `log` stopped ([`stopped`]).
-pub fn stop_reason(log: &str) -> Option<String> {
+#[cfg(test)]
+fn stop_reason(log: &str) -> Option<String> {
     stopped(log).map(|s| s.why)
 }
 
@@ -422,16 +791,23 @@ pub fn stop_reason(log: &str) -> Option<String> {
 /// stop's power off), a signal (`host-signal`, 4, with the line QEMU writes of it), its guest's
 /// panic (8) or an error of the host's (1); and where the run's command asked for the trace and
 /// QEMU traced no ask, that QEMU ended without one, as it does when it is killed or crashes.
-/// None where the run's command did not ask for the trace (a start of an earlier reims-ctl), and
-/// where the log holds no run.
+/// Such an end names the last panic of the library's code or, on Windows, exception that the run's
+/// log holds: likely what ended it, though the library and drivers take some and run on.
+/// None where the run's command did not ask for the trace (a start of an earlier reims-ctl),
+/// where the log holds no run, and where its start runs QEMU once more ([`AGAIN`]): that start
+/// goes on.
 pub fn stopped(log: &str) -> Option<Stopped> {
     if let Some(fatal) = fatal_line(log) {
         return Some(Stopped {
             why: fatal,
-            exited: false,
+            end: End::Fault,
         });
     }
     let (command, run) = last_run(log);
+    let again = |l: &&str| l.starts_with("reims-ctl: ") && l.contains(AGAIN);
+    if run.last().is_some_and(again) {
+        return None;
+    }
     let traced = command
         .iter()
         .rev()
@@ -452,29 +828,54 @@ pub fn stopped(log: &str) -> Option<Stopped> {
         (Some(2), _) => {
             "QEMU was told to quit (reims-ctl stop's power off, or another QMP client)".into()
         }
+        (Some(4) | None, Some(signal)) if by_systemd(signal) => {
+            "this computer shut down, or its user logged out, which cut the VM's power".into()
+        }
         (Some(4) | None, Some(signal)) => format!("QEMU ended on a signal ({signal})"),
         (Some(4), None) => "QEMU ended on a signal".into(),
         (Some(8), _) => "its guest panicked".into(),
         (Some(1), _) => "QEMU ended it on an error of the host's".into(),
         (Some(n), _) => format!("QEMU shut it down (shutdown cause {n})"),
         (None, None) if traced => {
-            "QEMU ended without shutting it down, as it does when killed or when it crashes".into()
+            let fault = run.iter().rev().find_map(|l| {
+                let starts = ["reims-vgpu: panic: ", "reims-vgpu: exception "];
+                starts.iter().find_map(|s| Some(l[l.find(s)?..].trim_end()))
+            });
+            let fault = fault.map_or(String::new(), |l| format!("; its log's last fault: {l}"));
+            format!(
+                "QEMU ended without shutting it down, as it does when killed or when it \
+                 crashes{fault}"
+            )
         }
         (None, None) => return None,
     };
-    Some(Stopped {
-        why,
-        exited: cause.is_some() || signal.is_some(),
-    })
+    let end = match cause.is_some() || signal.is_some() {
+        true => End::Exited,
+        false => End::Untold,
+    };
+    Some(Stopped { why, end })
+}
+
+/// Whether `signal`, QEMU's line of the signal that ended it ("terminating on signal 15 from pid
+/// 1234 (/usr/lib/systemd/systemd)"), says that systemd sent it, the system's or the user's: it
+/// ends what still runs as the computer shuts down and as its user's last session ends.
+fn by_systemd(signal: &str) -> bool {
+    signal.contains(" from pid 1 (") || signal.ends_with("/systemd)")
 }
 
 /// What is wrong with the host or the VM's files for a start, if anything.
 pub fn preflight(vm: &Vm, host: Host) -> Result<()> {
-    preflight_on(vm, host, &host_kernel)
+    preflight_on(vm, host, &host_kernel, &crate::os::whpx_present)
 }
 
-/// [`preflight`], with the running kernel's version read by `kernel`.
-fn preflight_on(vm: &Vm, host: Host, kernel: &dyn Fn() -> Option<(u32, u32)>) -> Result<()> {
+/// [`preflight`], with the running kernel's version read by `kernel`, and the Windows Hypervisor
+/// Platform asked by `whpx`.
+fn preflight_on(
+    vm: &Vm,
+    host: Host,
+    kernel: &dyn Fn() -> Option<(u32, u32)>,
+    whpx: &dyn Fn() -> Option<bool>,
+) -> Result<()> {
     let c = &vm.config;
     c.check()?;
     if !crate::host::Profile::supported_on(host).contains(&c.profile) {
@@ -528,17 +929,22 @@ fn preflight_on(vm: &Vm, host: Host, kernel: &dyn Fn() -> Option<(u32, u32)>) ->
     // it was given; so are its USB devices that hold one.
     crate::disks::check_start(vm, host)?;
     crate::usb::check_start(vm)?;
-    if host.os == Os::Linux && c.profile.accel(host) == "kvm" {
-        let kvm = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open("/dev/kvm");
-        if let Err(e) = kvm {
-            bail!(
-                "/dev/kvm cannot be opened ({e}): enable virtualization in the firmware, and add \
-                 yourself to the kvm group (sudo usermod -aG kvm $USER, then log in again)"
-            );
-        }
+    if c.profile == Profile::VmappleArm64
+        && let Some(why) = crate::host::arm64_cpu_problem(host)
+    {
+        bail!("{why}");
+    }
+    if let Some(problem) = c.profile.kvm_problem(host) {
+        bail!("{problem}");
+    }
+    if let Some(problem) = c.profile.whpx_problem(host, whpx) {
+        bail!("{problem}");
+    }
+    if host.os == Os::Mac
+        && let Ok(qemu) = crate::install::qemu_binary(c.profile)
+        && let Some(problem) = crate::install::homebrew_problem(&qemu)
+    {
+        bail!("{problem}");
     }
     if host.os == Os::Linux
         && c.graphics() == Graphics::ReimsVgpu
@@ -559,8 +965,13 @@ fn preflight_on(vm: &Vm, host: Host, kernel: &dyn Fn() -> Option<(u32, u32)>) ->
 /// `hva_to_pfn_remapped`).
 pub const MIN_LINUX: (u32, u32) = (7, 2);
 
-/// The running kernel's version, major and minor (Linux).
+/// The running kernel's version, major and minor (Linux). The tests see [`MIN_LINUX`] whatever
+/// theirs is: a create and a VM's problems name an older one, which a test of those would then
+/// find on some hosts alone.
 pub fn host_kernel() -> Option<(u32, u32)> {
+    if cfg!(test) {
+        return Some(MIN_LINUX);
+    }
     kernel_version(&std::fs::read_to_string("/proc/sys/kernel/osrelease").ok()?)
 }
 
@@ -570,6 +981,50 @@ fn kernel_version(release: &str) -> Option<(u32, u32)> {
     Some((v.next()?.parse().ok()?, v.next()?.parse().ok()?))
 }
 
+/// The value of `name` in `os_release`, an /etc/os-release.
+pub fn os_release_field(os_release: &str, name: &str) -> Option<String> {
+    let value = |l: &str| Some(l.strip_prefix(name)?.strip_prefix('=')?.to_owned());
+    let value = os_release.lines().find_map(value)?;
+    Some(value.trim_matches(['"', '\'']).to_owned())
+}
+
+/// How the distribution that `os_release` names, an /etc/os-release, gives a kernel of
+/// [`MIN_LINUX`] or later, for one whose release doesn't have it by an ordinary update. Read from
+/// their package lists on 2026-12-23: Debian 13 has 6.12, and 7.3 in its backports; Ubuntu 24.04
+/// and 26.04 have 7.0 at the most, and 26.10 has 7.3. scripts/install-ctl.sh's `newer_kernel` says
+/// the same.
+pub fn newer_kernel(os_release: &str) -> Option<String> {
+    let field = |name| os_release_field(os_release, name);
+    let arch = if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else {
+        "amd64"
+    };
+    match (field("ID")?.as_str(), field("VERSION_ID")?.as_str()) {
+        ("debian", "13") => Some(format!(
+            "Debian 13 has one in its backports: add trixie-backports to apt's sources \
+             (https://backports.debian.org/Instructions/), then sudo apt install -t \
+             trixie-backports linux-image-{arch}, and restart"
+        )),
+        ("ubuntu", _) => Some(
+            "Ubuntu has one from 26.10 on: upgrade to that release (sudo do-release-upgrade; on \
+             an LTS, first set Prompt=normal in /etc/update-manager/release-upgrades)"
+                .to_owned(),
+        ),
+        _ => None,
+    }
+}
+
+/// [`newer_kernel`] of this host, after a space, for the end of a line that asks for one; empty
+/// where there is nothing to add, as in a test, which must not hang on the machine's.
+pub fn newer_kernel_here() -> String {
+    if cfg!(test) {
+        return String::new();
+    }
+    let release = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
+    newer_kernel(&release).map_or(String::new(), |way| format!(". {way}"))
+}
+
 /// Why a kernel of version `v` runs no VM on reims-vgpu's GPU, if it does not ([`MIN_LINUX`]).
 pub fn kernel_problem(v: (u32, u32)) -> Option<String> {
     (v < MIN_LINUX).then(|| {
@@ -577,8 +1032,10 @@ pub fn kernel_problem(v: (u32, u32)) -> Option<String> {
         format!(
             "this host runs Linux {}.{}, and a VM on reims-vgpu's GPU needs Linux {min} or later: \
              before {min} a udmabuf over large pages is malformed, and an AMD GPU is bound to the \
-             wrong pages of the guest's memory. Install a newer kernel, then start the VM again",
-            v.0, v.1
+             wrong pages of the guest's memory. Install a newer kernel, then start the VM again{}",
+            v.0,
+            v.1,
+            newer_kernel_here()
         )
     })
 }
@@ -692,7 +1149,7 @@ fn group_in(groups: &str, gid: u32) -> Option<String> {
 
 /// [`udmabuf_problem`]'s message for `e`, the node's group (its id and name) where it exists, and
 /// whether reims-ctl runs over ssh.
-fn udmabuf_message(e: &std::io::Error, group: Option<(u32, String)>, over_ssh: bool) -> String {
+pub fn udmabuf_message(e: &std::io::Error, group: Option<(u32, String)>, over_ssh: bool) -> String {
     const WHY: &str = "the guest's memory reaches the GPU through it, and without it the guest \
                        can crash at higher resolutions, at 4K even at its desktop";
     let load = "Load it with sudo modprobe udmabuf, and put udmabuf in a file in \
@@ -710,6 +1167,15 @@ fn udmabuf_message(e: &std::io::Error, group: Option<(u32, String)>, over_ssh: b
              MODE=\"0660\", add yourself to kvm (sudo usermod -aG kvm $USER), and restart"
         );
     }
+    format!(
+        "You can't open /dev/udmabuf ({e}): {WHY}. {}",
+        join_group(&name, over_ssh)
+    )
+}
+
+/// What lets an account open a device node that group `name` owns; `over_ssh`, whether reims-ctl
+/// runs over ssh.
+fn join_group(name: &str, over_ssh: bool) -> String {
     let ssh = if over_ssh {
         ". Over ssh, the access a desktop session gets to it doesn't apply, so you need the \
          group there"
@@ -717,8 +1183,54 @@ fn udmabuf_message(e: &std::io::Error, group: Option<(u32, String)>, over_ssh: b
         ""
     };
     format!(
-        "You can't open /dev/udmabuf ({e}): {WHY}. Add yourself to the {name} group that owns it \
-         (sudo usermod -aG {name} $USER) and log in again{ssh}"
+        "Add yourself to the {name} group that owns it (sudo usermod -aG {name} $USER) and log \
+         in again{ssh}"
+    )
+}
+
+/// Why a GPU's driver finds no GPU for this account though it is there and has one: a render node
+/// of Linux's, which every open source driver draws through, that the account may not open, and
+/// what lets it. None where each opens, or fails otherwise.
+pub fn closed_render_node() -> Option<String> {
+    // The tests open none of their host's GPUs, whichever of them another job holds.
+    if !cfg!(target_os = "linux") || cfg!(test) {
+        return None;
+    }
+    let closed = |node: &PathBuf| {
+        let opened = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(node);
+        opened.is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+    };
+    let nodes = std::fs::read_dir("/dev/dri").ok()?.flatten();
+    let node = nodes
+        .filter(|n| n.file_name().to_string_lossy().starts_with("renderD"))
+        .map(|n| n.path())
+        .filter(closed)
+        .min()?;
+    let gid = std::fs::metadata(&node)
+        .ok()
+        .and_then(|m| crate::os::gid(&m))?;
+    let over_ssh = std::env::var_os("SSH_CONNECTION").is_some();
+    Some(render_node_message(&node, gid, &group_name(gid), over_ssh))
+}
+
+/// [`closed_render_node`]'s message for `node`, which the group `gid`, named `group`, owns, and
+/// whether reims-ctl runs over ssh.
+pub fn render_node_message(node: &Path, gid: u32, group: &str, over_ssh: bool) -> String {
+    let node = node.display();
+    if gid == 0 {
+        return format!(
+            "only root can open {node}, which your GPU's driver needs. Give it to the render group \
+             with a udev rule, a file in /etc/udev/rules.d holding SUBSYSTEM==\"drm\", \
+             KERNEL==\"renderD*\", GROUP=\"render\", MODE=\"0660\", add yourself to render (sudo \
+             usermod -aG render $USER), and restart"
+        );
+    }
+    format!(
+        "you can't open {node}, which your GPU's driver needs. {}",
+        join_group(group, over_ssh)
     )
 }
 
@@ -750,41 +1262,64 @@ pub fn map_count_note(n: u64, memory_mib: u64) -> Option<String> {
     ))
 }
 
-/// How to install macOS in an x86-64 VM that has an installer, for the CLI and the interface's
-/// details; None for other VMs. An offline installer, which reims-util names
-/// `…-offline-installer.img`, installs from its script; any other installer boots Recovery,
-/// whose Reinstall macOS installs it. They name the disk to erase as Disk Utility names it on the
-/// disk's controller ([`DiskController`]), and on SATA, where OpenCore's image and the installer
-/// have the same name, by its size too ([`sata_disk`]). An offline installer holds its release
-/// whole, so its steps say to install with the VM's network off, which keeps macOS's installer
-/// from downloading an update as it installs, and to turn the network back on afterwards.
-pub fn install_steps(vm: &Vm) -> Option<String> {
+/// How macOS gets into an x86-64 VM that has an installer (`install_guide`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InstallGuide {
+    /// The installer is an offline one, whose script installs its release, where any other boots
+    /// Recovery, whose Reinstall macOS does.
+    pub offline: bool,
+    /// The disk to erase, as Disk Utility names it.
+    pub media: String,
+    /// The VM's network is on.
+    pub network: bool,
+}
+
+/// What installing macOS takes in an x86-64 VM that has an installer; None for other VMs. An
+/// offline installer is one reims-util names `…-offline-installer.img`. The disk to erase is named
+/// as Disk Utility names it on the disk's controller ([`DiskController`]), and on SATA, where
+/// OpenCore's image and the installer have the same name, by its size too ([`sata_disk`]).
+pub fn install_guide(vm: &Vm) -> Option<InstallGuide> {
     let q = vm.config.q35.as_ref()?;
     let installer = q.installer.as_ref()?;
-    let offline = installer
-        .file_name()
-        .is_some_and(|n| n.to_string_lossy().ends_with("-offline-installer.img"));
+    Some(InstallGuide {
+        offline: installer
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().ends_with("-offline-installer.img")),
+        // Disk Utility names a disk by its model and "Media": ide-hd's model is QEMU HARDDISK,
+        // QEMU's NVMe controller's QEMU NVMe Ctrl, and on virtio-blk, which has no model, macOS's
+        // AppleVirtIO names the disk Apple Inc. VirtIO Block. Only the system disk is on NVMe or
+        // virtio.
+        media: match q.controller() {
+            DiskController::Ahci => sata_disk(vm, q, installer),
+            DiskController::Nvme => "QEMU NVMe Ctrl Media".to_string(),
+            DiskController::Virtio => "Apple Inc. VirtIO Block Media".to_string(),
+        },
+        network: vm.config.network.enabled,
+    })
+}
+
+/// How to install macOS in an x86-64 VM that has an installer ([`install_guide`]), for the CLI and
+/// the interface's details; None for other VMs. An offline installer holds its release whole, so
+/// its steps say to install with the VM's network off, which keeps macOS's installer from
+/// downloading an update as it installs, and to turn the network back on afterwards.
+pub fn install_steps(vm: &Vm) -> Option<String> {
+    let InstallGuide {
+        offline,
+        media,
+        network,
+    } = install_guide(vm)?;
     let last = if offline {
         "open Utilities > Terminal and run: sh /Volumes/Installer/install-macos.sh"
     } else {
         "pick Reinstall macOS"
     };
     let name = vm.name();
-    // Disk Utility names a disk by its model and "Media": ide-hd's model is QEMU HARDDISK,
-    // QEMU's NVMe controller's QEMU NVMe Ctrl, and on virtio-blk, which has no model, macOS's
-    // AppleVirtIO names the disk Apple Inc. VirtIO Block. Only the system disk is on NVMe or
-    // virtio.
-    let media = match q.controller() {
-        DiskController::Ahci => sata_disk(vm, q, installer),
-        DiskController::Nvme => "QEMU NVMe Ctrl Media".to_string(),
-        DiskController::Virtio => "Apple Inc. VirtIO Block Media".to_string(),
-    };
-    let network_off = if offline && vm.config.network.enabled {
+    let network_off = if offline && network {
         format!(
-            "Its installer holds the whole release, so turn the VM's network off before you \
-             start it (reims-ctl set {name} --network false, or Network in its edit form): with \
-             a network, macOS's installer can download an update as it installs, a second \
-             download of the release. "
+            "Its installer holds the whole release, so install with the VM's network off \
+             (reims-ctl set {name} --network false, or Network in its edit form; its next start \
+             has it off): with a network, macOS's installer can download an update as it \
+             installs, a second download of the release. "
         )
     } else {
         String::new()
@@ -840,13 +1375,33 @@ fn sata_disk(vm: &Vm, q: &Q35, installer: &Path) -> String {
     }
 }
 
+/// What is known to be wrong with `vm` on this host, as the interface's view of it and
+/// `reims-ctl show` list it: the host's kernel, which keeps it from starting, that it is still on
+/// an older build of reims-vgpu, what in its settings its guest does not work with, then what
+/// starting it warns of.
+pub fn problems(vm: &Vm, host: Host) -> Vec<String> {
+    let graphics = vm.config.graphics();
+    crate::create::old_kernel_note(vm.name(), host, graphics, host_kernel())
+        .into_iter()
+        .chain(crate::suspend::old_build(vm))
+        .chain(vm.config.incompatibilities())
+        .chain(warnings(vm, host))
+        .chain(crate::usb::problems(vm))
+        .chain(crate::webcam::problems(vm, host))
+        .chain(crate::disks::problems(vm))
+        .collect()
+}
+
 /// Warnings about the host, or the guest's last boot, for a start that would still work, which a
 /// start prints before it runs QEMU, the interface shows in the VM's view and a report lists
 /// (`reims-ctl report` prints the AES one in the terminal too):
-/// that this host gives VMs no AES instructions ([`aes_note`]), the sound's, and the rest, which
-/// are about the library, which a VM on VMware SVGA does not run.
+/// that this host gives VMs no AES instructions ([`aes_note`]), the sound's, what of the host's
+/// Wi-Fi and Bluetooth a VM with wireless on does without ([`crate::wireless::left_out`]), and the
+/// rest, which are about the library, which a VM on VMware SVGA does not run.
 pub fn warnings(vm: &Vm, host: Host) -> Vec<String> {
-    warnings_on(vm, host, crate::host::host_aes())
+    let mut w = warnings_on(vm, host, crate::host::host_aes());
+    w.extend(crate::wireless::left_out(vm, host));
+    w
 }
 
 /// What an x86-64 VM is told where this host gives VMs no AES instructions ([`aes_note`]):
@@ -871,7 +1426,7 @@ pub fn aes_note(vm: &Vm, aes: Option<bool>) -> Option<String> {
 fn warnings_on(vm: &Vm, host: Host, aes: Option<bool>) -> Vec<String> {
     let mut w = Vec::new();
     w.extend(aes_note(vm, aes));
-    if vm.config.audio.enabled
+    if crate::qemu::has_sound(vm, host)
         && let Ok(qemu) = crate::install::qemu_binary(vm.config.profile)
     {
         let backends = crate::install::audio_backends(&qemu);
@@ -879,12 +1434,11 @@ fn warnings_on(vm: &Vm, host: Host, aes: Option<bool>) -> Vec<String> {
             Some(b) => b.clone(),
             None => {
                 let b = default_audio_backend(vm, &backends);
-                if crate::qemu::has_sound(vm, host) {
-                    w.extend(crate::qemu::silent_note(&b, &backends));
-                }
+                w.extend(crate::qemu::silent_note(&b, &backends));
                 b
             }
         };
+        w.extend(crate::qemu::refused_note(&run_log(&vm.qemu_log())));
         w.extend(crate::qemu::sound_note(
             &backend,
             crate::os::sound_devices(),
@@ -914,13 +1468,58 @@ const DRIVERS_LEFT: &str = "reims-vgpu: guest drivers left: ";
 const BUNDLE_NOT_USED: &str = "reims-vgpu: guest bundle not used: ";
 const BUNDLE_USED: &str = "reims-vgpu: guest bundle used: ";
 
-/// What the library's guest drivers' lines in QEMU's log say of a run ([`guest_drivers_in`]).
+/// How the library's line starts that a display's window draws no more, its GPU lost, while the VM
+/// runs on (docs/api.md, "The window's lines").
+const WINDOW_STOPPED: &str = "reims-vgpu: window stopped: ";
+
+/// What the library's line says where the GPU's device was lost, with a window or without one: the
+/// VM runs on, and nothing it draws is done (docs/api.md, "The window's lines").
+const GPU_LOST: &str = "every command buffer fails from here on";
+
+/// How the library's line starts that the Wayland compositor ended under the VM's windows, while
+/// the VM runs on without them.
+const DESKTOP_ENDED: &str = "reims-vgpu: no window: the desktop this VM's window was on has ended";
+
+/// How the library's warning starts that the GPU the VM asks for was not found (docs/api.md, "The
+/// GPU's line"), and what stands between that GPU's IDs or address and the one the VM runs on.
+const NOT_ASKED_FOR: &str = "not the GPU asked for: ";
+const RUNS_ON: &str = " was not found, so the VM runs on ";
+
+/// How the library's warning starts that the VM is drawn on the CPU, no GPU it can use being there
+/// (docs/api.md, "The GPU's line"), and what follows it, before the CPU implementation's name.
+const DRAWS_ON_CPU: &str = "drawing on the CPU, which is very slow: ";
+const CPU_RUNS_ON: &str = "the VM runs on ";
+
+/// How the library's line starts that names the GPU it picked, before that GPU's number (docs/api.md,
+/// "The GPU's line"), and what its reason holds where a variable named the GPU, as the settings of
+/// a VM whose GPU is picked do.
+const GPU_IS: &str = "the library's GPU is Vulkan device ";
+const NAMED: &str = " names it (";
+
+/// How the library's warning starts that the host's graphics driver was updated under the VM, so its
+/// compile helper finds another than QEMU's (docs/api.md, "The GPU's line").
+const DRIVER_UPDATED: &str = "the graphics driver on this computer seems ";
+
+/// What the library's guest drivers' lines in QEMU's log say of a run, whether a window of its
+/// stopped, whether the host's graphics driver was updated under it, and whether it runs on another GPU than it asks for, or on none ([`guest_drivers_in`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GuestDrivers {
     /// The guest's graphics driver left the device: its kexts are of another build.
     pub left: bool,
     /// The library's words where its last bundle line said the guest's bundle was not used.
     pub bundle: Option<String>,
+    /// A display's window draws no more, or went with its desktop, and the VM runs on.
+    pub window_stopped: bool,
+    /// The GPU's device was lost, and the VM runs on.
+    pub gpu_lost: bool,
+    /// The GPU asked for, by its IDs or address, that was not found, and the one the VM runs on.
+    pub other_gpu: Option<(String, String)>,
+    /// The CPU implementation the VM is drawn by.
+    pub on_cpu: Option<String>,
+    /// The GPU the library picked by itself.
+    pub picked: Option<String>,
+    /// The host's graphics driver was updated while the VM ran, and its heavy GPU work fails.
+    pub driver_updated: bool,
 }
 
 impl GuestDrivers {
@@ -930,6 +1529,21 @@ impl GuestDrivers {
             *self = GuestDrivers::default();
         } else if line.contains(DRIVERS_LEFT) {
             self.left = true;
+        } else if line.contains(WINDOW_STOPPED) || line.contains(DESKTOP_ENDED) {
+            self.window_stopped = true;
+        } else if line.contains(GPU_LOST) {
+            self.gpu_lost = true;
+        } else if line.contains(DRIVER_UPDATED) {
+            self.driver_updated = true;
+        } else if let Some((_, said)) = line.split_once(NOT_ASKED_FOR) {
+            let gpus = said.trim_end().split_once(RUNS_ON);
+            self.other_gpu = gpus.map(|(asked, on)| (asked.into(), on.into()));
+        } else if let Some((_, said)) = line.split_once(DRAWS_ON_CPU) {
+            self.on_cpu = said.trim_end().strip_prefix(CPU_RUNS_ON).map(Into::into);
+        } else if let Some((_, said)) = line.split_once(GPU_IS) {
+            let gpu = said.split_once(", ").and_then(|(_, g)| g.split_once(": "));
+            let gpu = gpu.filter(|(_, why)| !why.contains(NAMED));
+            self.picked = gpu.map(|(name, _)| name.into());
         } else if let Some(i) = line.find(BUNDLE_NOT_USED) {
             self.bundle = Some(line[i + BUNDLE_NOT_USED.len()..].trim_end().to_string());
         } else if line.contains(BUNDLE_USED) {
@@ -951,8 +1565,9 @@ static LOG_READS: std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// What the library's guest drivers' lines in the QEMU log at `path` say since its start's `----`,
-/// read whole once and then from where the last read ended, as QEMU writes on: the lines come early in a boot, and the log may grow long
-/// after them. A log rotated since (another first line, or shorter) is read again from its start.
+/// read whole once and then from where the last read ended, as QEMU writes on: the lines come early
+/// in a boot, and the log may grow long after them. A log rotated since (another first line, or
+/// shorter) is read again from its start.
 fn guest_drivers_in(path: &Path) -> GuestDrivers {
     let Ok(mut f) = std::fs::File::open(path) else {
         return GuestDrivers::default();
@@ -988,26 +1603,83 @@ fn guest_drivers_in(path: &Path) -> GuestDrivers {
     read.said.clone()
 }
 
+/// The GPU `vm` asks for that was not found as it started, by its name where its settings pick it,
+/// and the one it runs on instead: none where it runs on its own, or does not run.
+pub fn other_gpu(vm: &Vm) -> Option<(String, String)> {
+    pid(vm)?;
+    let (asked, on) = guest_drivers_in(&vm.qemu_log()).other_gpu?;
+    Some((gpu_named(&vm.config.gpu, asked), on))
+}
+
+/// The name of the GPU `asked` for by its IDs or address, where it is the one the settings `gpu`
+/// pick, else `asked`.
+fn gpu_named(gpu: &crate::vm::Gpu, asked: String) -> String {
+    let ids = gpu.select.as_deref().map(str::to_ascii_lowercase);
+    let address = gpu.dri_prime().ok().flatten();
+    let picked = [ids, address].into_iter().flatten().any(|p| p == asked);
+    gpu.name.clone().filter(|_| picked).unwrap_or(asked)
+}
+
+/// What to tell of the VM `name` that runs `on` another GPU than `asked` ([`other_gpu`]).
+pub fn other_gpu_warning(name: &str, (asked, on): &(String, String)) -> String {
+    format!(
+        "{name}'s GPU, {asked}, was not found, so it runs on {on}. To use {asked}, stop {name}, make \
+         the GPU available and start {name} again; to pick another, use reims-ctl set {name} --gpu \
+         (reims-ctl gpus lists them)."
+    )
+}
+
+/// The CPU implementation `vm` is drawn by, as no GPU could be used as it started: none where it
+/// runs on a GPU, where its settings pick that implementation, or where it does not run.
+pub fn on_cpu(vm: &Vm) -> Option<String> {
+    pid(vm)?;
+    let on = guest_drivers_in(&vm.qemu_log()).on_cpu?;
+    (vm.config.gpu.name.as_ref() != Some(&on)).then_some(on)
+}
+
+/// The GPU the library picked by itself for `vm`, and whether `vm` runs on it now, or did at its last
+/// start. None where its log names none: it never started, its GPU was picked in its settings then,
+/// or the library was an older one or logged less.
+pub fn picked_gpu(vm: &Vm) -> Option<(String, bool)> {
+    let gpu = guest_drivers_in(&vm.qemu_log()).picked?;
+    Some((gpu, pid(vm).is_some()))
+}
+
+/// What to tell of the VM `name` that is drawn on the CPU, by `cpu` ([`on_cpu`]).
+pub fn on_cpu_warning(name: &str, cpu: &str) -> String {
+    format!(
+        "{name} is drawn on the CPU, by {cpu}, which is very slow, as it found no GPU it can use. \
+         reims-ctl doctor says why; once that is put right, stop {name} and start it again."
+    )
+}
+
 /// What to tell of a VM on reims-vgpu's own device whose QEMU log says its guest's graphics
-/// drivers are of another build ([`guest_drivers_in`]): of the run going on, or of the last one.
+/// drivers are of another build, or that its window stopped ([`guest_drivers_in`]): of the run
+/// going on, or, for the drivers, of the last one.
 pub fn guest_drivers_warning(vm: &Vm) -> Vec<String> {
-    let said = guest_drivers_in(&vm.qemu_log());
+    let mut said = guest_drivers_in(&vm.qemu_log());
+    // Nothing to warn of.
+    said.picked = None;
     if said == GuestDrivers::default() {
         return Vec::new();
     }
     let running = pid(vm).is_some();
-    guest_drivers_advice(
+    let mut w = guest_drivers_advice(
         vm.name(),
         &said,
         running,
         running || crate::opencore::guest_kexts_differ(vm),
-    )
+    );
+    w.extend(other_gpu(vm).map(|gpus| other_gpu_warning(vm.name(), &gpus)));
+    w.extend(on_cpu(vm).map(|cpu| on_cpu_warning(vm.name(), &cpu)));
+    w
 }
 
 /// What to tell where `said` is what the library said of `name`'s current run (`running`) or its
 /// last: its kexts of another build, where its OpenCore image still holds them (`kexts_old`, as
 /// it does until reims-ctl makes it again), and how to give it this reims-ctl's; or its Metal
-/// bundle not used, and what lets RgfxGate replace it.
+/// bundle not used, and what lets RgfxGate replace it. And a GPU lost, or a window that stopped,
+/// while the VM runs on, with what brings its picture back.
 fn guest_drivers_advice(
     name: &str,
     said: &GuestDrivers,
@@ -1015,6 +1687,23 @@ fn guest_drivers_advice(
     kexts_old: bool,
 ) -> Vec<String> {
     let mut w = Vec::new();
+    if said.gpu_lost && running {
+        w.push(format!(
+            "The GPU has stopped working for {name}, so its picture stands still while macOS runs \
+             on. To get the picture back, run reims-ctl stop {name}, then start it again."
+        ));
+    } else if said.window_stopped && running {
+        w.push(format!(
+            "{name}'s window no longer shows macOS, which runs on. To get the picture back, run \
+             reims-ctl stop {name}, then start it again."
+        ));
+    }
+    if said.driver_updated && running {
+        w.push(format!(
+            "The graphics driver on this computer seems to have been updated while {name} ran, so \
+             heavy GPU work in its apps fails. Shut {name} down and start it again."
+        ));
+    }
     if said.left && kexts_old {
         let (ran, stop) = if running {
             ("macOS runs reims-vgpu's drivers", "stop it, then ")
@@ -1082,75 +1771,174 @@ fn default_audio_backend(vm: &Vm, backends: &[String]) -> String {
     }
 }
 
-pub fn context(vm: &Vm, host: Host) -> Result<Ctx> {
-    let qemu = crate::install::qemu_binary(vm.config.profile)?;
-    let backends = crate::install::audio_backends(&qemu);
-    let audio_backend = default_audio_backend(vm, &backends);
-    if vm.config.audio.enabled
-        && let Some(b) = &vm.config.audio.backend
-        && !backends.is_empty()
-        && !backends.contains(b)
-    {
-        bail!(
+/// Refuses the audio backend `vm` names where its QEMU, which has `backends`, has none of that name;
+/// no `backends` where that can't be told.
+pub fn refuse_no_backend(vm: &Vm, backends: &[String]) -> Result<()> {
+    match &vm.config.audio.backend {
+        Some(b) if !backends.is_empty() && !backends.contains(b) => bail!(
             "this QEMU has no {b} audio backend; it has {}",
             backends.join(", ")
-        );
+        ),
+        _ => Ok(()),
     }
-    let screen = crate::host::has_screen(&vm.config.extra_env);
-    if vm.config.graphics() == Graphics::VmwareSvga && screen {
+}
+
+/// What finds the Vulkan driver of a VM's GPU: [`crate::gpu::driver_at_start`].
+type AskDriver = dyn Fn(&Vm, Host) -> Option<PathBuf> + Send + Sync;
+
+/// The Vulkan driver of a VM's GPU ([`AskDriver`]), asked for at a start's first moment on a
+/// thread of its own: a driver can take longer to answer than the rest of the start takes to be
+/// ready for QEMU. A start refused meanwhile does not wait for the answer.
+struct AskedDriver {
+    /// The VM it was asked for: its settings then.
+    vm: Vm,
+    host: Host,
+    ask: Arc<AskDriver>,
+    answer: std::thread::JoinHandle<Option<PathBuf>>,
+}
+
+impl AskedDriver {
+    /// Asks for `vm`'s, as it starts with `extras`.
+    fn new(vm: &Vm, host: Host, extras: &StartExtras) -> Self {
+        Self::by(vm, host, extras, Arc::new(crate::gpu::driver_at_start))
+    }
+
+    /// [`AskedDriver::new`], by `ask`.
+    fn by(vm: &Vm, host: Host, extras: &StartExtras, ask: Arc<AskDriver>) -> Self {
+        let mut vm = vm.clone();
+        extras.apply(&mut vm.config);
+        let (asked, by) = (vm.clone(), Arc::clone(&ask));
+        Self {
+            vm,
+            host,
+            ask,
+            answer: std::thread::spawn(move || by(&asked, host)),
+        }
+    }
+
+    /// The answer for `vm`, the VM as it starts: asked again where its GPU's settings changed since
+    /// ([`refind_gpu`]).
+    fn answer(self, vm: &Vm) -> Option<PathBuf> {
+        if vm.config.gpu != self.vm.config.gpu {
+            return (self.ask)(vm, self.host);
+        }
+        self.answer.join().unwrap_or_default()
+    }
+}
+
+/// What QEMU's command reads of the host for `vm`, with its GPU's driver as `asked` answers.
+fn context(vm: &Vm, host: Host, asked: AskedDriver) -> Result<Ctx> {
+    let ctx = context_but_gpu(vm, host)?;
+    Ok(Ctx {
+        webcam: crate::webcam::take(vm, host),
+        gpu_driver: asked.answer(vm),
+        ..ctx
+    })
+}
+
+/// [`context`] with no GPU driver found ([`Ctx::gpu_driver`]).
+fn context_but_gpu(vm: &Vm, host: Host) -> Result<Ctx> {
+    let qemu = crate::install::qemu_binary(vm.config.profile)?;
+    let backends = crate::install::audio_backends(&qemu);
+    if vm.config.audio.enabled {
+        refuse_no_backend(vm, &backends)?;
+    }
+    let vmware = vm.config.graphics() == Graphics::VmwareSvga;
+    if vmware && crate::host::has_screen(&vm.config.extra_env) {
         let displays = crate::install::display_backends(&qemu);
         if !displays.is_empty() && !displays.iter().any(|d| d == "gtk") {
             bail!(
-                "this QEMU has no window of its own, which VMware SVGA shows the display in: \
-                 reims-ctl update builds one with GTK"
+                "this QEMU has no window of its own, which VMware SVGA shows the display in: {}, \
+                 which gives you one with GTK",
+                crate::install::run_install_again()
             );
         }
     }
     // QEMU's configure leaves usb-host out where it finds no libusb, as an install before
     // scripts/install-ctl.sh named it did.
-    if !vm.config.usb.is_empty() && crate::install::has_device(&qemu, "usb-host") == Some(false) {
+    let webcam =
+        !vm.config.webcam.is_off() && crate::webcam::available(vm.config.profile, host).is_ok();
+    if (!vm.config.usb.is_empty() || webcam)
+        && crate::install::has_device(&qemu, "usb-host") == Some(false)
+    {
         bail!(
-            "this QEMU has no usb-host, which passes USB devices through: reims-ctl update builds \
-             one with it"
+            "this QEMU has no usb-host, which passes USB devices through: {}, which gives you \
+             one with it",
+            crate::install::run_install_again()
         );
     }
-    let arm64 = match vm.config.profile {
-        Profile::VmappleArm64 => Some(qemu::Arm64Boot {
-            ambrosia: crate::ambrosia::path(),
-            bundle: crate::prebuilt::ambrosia_bundle(
-                &vm.ambrosia_config(),
-                vm.config.profile.accel(host) == "kvm",
-            )?,
-        }),
-        Profile::Q35X86_64 => None,
+    let kvm = vm.config.profile.accel(host) == "kvm";
+    let wireless = crate::wireless::given(vm, host);
+    let bundle = match vm.config.profile {
+        Profile::VmappleArm64 => {
+            let drivers = WifiDrivers::of(vm.config.wireless, wireless.airdrop);
+            crate::prebuilt::ambrosia_bundle(vm, kvm, drivers)?
+        }
+        Profile::Q35X86_64 => PathBuf::new(),
     };
-    let nested_vmx = crate::host::kvm_nested_vmx();
-    let whpx_nested_virt_off = whpx_nested_virt_off(vm, host, &qemu);
-    let avx512_xstate = avx512_xstate(vm, host, &qemu);
-    let cpu_extra_features = cpu_extra_features(vm);
-    let smbios_memory_type = smbios_memory_type(vm, &qemu);
-    let smbios_error_correction = smbios_error_correction(vm, &qemu);
-    let smbios_memory_slots = smbios_memory_slots(vm, &qemu);
-    Ok(Ctx {
+    let rom = graphics_rom(vm)?;
+    Ok(context_of(vm, host, qemu, &backends, wireless, bundle, rom))
+}
+
+/// [`context_but_gpu`] of a VM on `qemu`, built with the audio `backends`, that is given `wireless`
+/// of the host's, with its arm64 `bundle`, empty for an x86-64 VM, and its option `rom`.
+fn context_of(
+    vm: &Vm,
+    host: Host,
+    qemu: PathBuf,
+    backends: &[String],
+    wireless: crate::wireless::Given,
+    bundle: PathBuf,
+    rom: PathBuf,
+) -> Ctx {
+    let (smbios_error_correction, smbios_memory_slots) = smbios_of_the_model(vm, &qemu);
+    Ctx {
         host,
         host_cpus: crate::create::host_cpus(),
-        qemu,
-        audio_backend,
+        audio_backend: default_audio_backend(vm, backends),
         sound: crate::os::sound_devices(),
-        nested_vmx,
-        whpx_nested_virt_off,
+        nested_vmx: crate::host::kvm_nested_vmx(),
+        whpx_nested_virt_off: whpx_nested_virt_off(vm, host, &qemu),
         model_without_avx2: crate::host::host_model_without_avx2(),
-        avx512_xstate,
-        cpu_extra_features,
-        smbios_memory_type,
+        avx512_xstate: avx512_xstate(vm, host, &qemu),
+        cpu_extra_features: cpu_extra_features(vm),
+        smbios_memory_type: smbios_memory_type(vm, &qemu),
         smbios_error_correction,
         smbios_memory_slots,
         cpu_brand: crate::host::cpu_brand(),
-        screen,
+        screen: crate::host::has_screen(&vm.config.extra_env),
         headless: false,
-        graphics_rom: graphics_rom(vm)?,
-        arm64,
+        graphics_rom: rom,
+        gpu_driver: None,
+        arm64: (vm.config.profile == Profile::VmappleArm64).then(|| qemu::Arm64Boot {
+            ambrosia: crate::ambrosia::path(),
+            bundle,
+        }),
         disk_qcow2_version: crate::vm::qcow2_version(&vm.disk()),
+        disk_counts_lazily: crate::snapshot::counts_lazily(&vm.disk()),
+        bluetooth_address: crate::wireless::address_file(vm, wireless.bluetooth, &qemu),
+        webcam: crate::webcam::given(vm, host),
+        bluetooth_sets: wireless.bluetooth && crate::bluetooth_advertising::told(vm),
+        wireless,
+        qemu,
+    }
+}
+
+/// Whether `vm` has an installer attached.
+fn has_installer(vm: &Vm) -> bool {
+    (vm.config.q35.as_ref()).is_some_and(|q| q.installer.is_some())
+}
+
+/// What a start tells of an installer left attached to a VM whose disk holds macOS.
+fn left_installer(vm: &Vm) -> Option<String> {
+    let macos = has_installer(vm)
+        && crate::macos::on_disk(&vm.disk(), vm.config.disk_format).is_ok_and(|m| !m.is_empty());
+    macos.then(|| {
+        let name = vm.name();
+        format!(
+            "{name} holds macOS, and its installer is still attached: once the install is done, \
+             reims-ctl eject {name} takes it out at the next start"
+        )
     })
 }
 
@@ -1198,38 +1986,31 @@ fn smbios_memory_type(vm: &Vm, qemu: &Path) -> bool {
     vm.config.profile == Profile::Q35X86_64 && crate::install::smbios_takes_memory_type(qemu)
 }
 
-/// The SMBIOS Memory Error Correction an x86-64 VM's memory gets: that of the Mac its OpenCore
-/// image presents ([`crate::reims_util::model_memory_error_correction`]), where `qemu` takes the
-/// option ([`crate::install::smbios_takes_error_correction`]). None for an arm64 VM, whose command
-/// has no `-smbios`, and where the image cannot be read or presents a Mac whose RAM reims-ctl
-/// does not know: QEMU then keeps its own, multi-bit ECC.
-fn smbios_error_correction(vm: &Vm, qemu: &Path) -> Option<u8> {
-    let q = vm.config.q35.as_ref()?;
-    if vm.config.profile != Profile::Q35X86_64 {
-        return None;
+/// The SMBIOS Memory Error Correction and the memory slots an x86-64 VM's memory gets: those of
+/// the Mac its OpenCore image presents ([`crate::reims_util::model_memory_error_correction`],
+/// [`crate::reims_util::model_memory_slots`]), each where `qemu` takes its options
+/// ([`crate::install::smbios_takes_error_correction`],
+/// [`crate::install::smbios_takes_memory_slots`]). None for an arm64 VM, whose command has no
+/// `-smbios`, and where the image cannot be read or presents a Mac whose RAM or slots reims-ctl
+/// does not know: QEMU then keeps its own, multi-bit ECC and one DIMM.
+fn smbios_of_the_model(vm: &Vm, qemu: &Path) -> (Option<u8>, Option<u16>) {
+    let q35 = vm.config.q35.as_ref();
+    let Some(q) = q35.filter(|_| vm.config.profile == Profile::Q35X86_64) else {
+        return (None, None);
+    };
+    let correction = crate::install::smbios_takes_error_correction(qemu);
+    let slots = crate::install::smbios_takes_memory_slots(qemu);
+    if !correction && !slots {
+        return (None, None);
     }
-    if !crate::install::smbios_takes_error_correction(qemu) {
-        return None;
-    }
-    let config = crate::opencore::Config::read(&vm.path(&q.opencore), q.opencore_format).ok()?;
-    crate::reims_util::model_memory_error_correction(&config.identity().ok()?.model)
-}
-
-/// The memory slots an x86-64 VM's memory array gets: those of the Mac its OpenCore image
-/// presents ([`crate::reims_util::model_memory_slots`]), where `qemu` takes the options
-/// ([`crate::install::smbios_takes_memory_slots`]). None for an arm64 VM, whose command has no
-/// `-smbios`, and where the image cannot be read or presents a Mac whose slots reims-ctl does not
-/// know: QEMU then keeps its one DIMM.
-fn smbios_memory_slots(vm: &Vm, qemu: &Path) -> Option<crate::reims_util::MemorySlots> {
-    let q = vm.config.q35.as_ref()?;
-    if vm.config.profile != Profile::Q35X86_64 {
-        return None;
-    }
-    if !crate::install::smbios_takes_memory_slots(qemu) {
-        return None;
-    }
-    let config = crate::opencore::Config::read(&vm.path(&q.opencore), q.opencore_format).ok()?;
-    crate::reims_util::model_memory_slots(&config.identity().ok()?.model)
+    let config = crate::opencore::Config::read(&vm.path(&q.opencore), q.opencore_format);
+    let Ok(identity) = config.and_then(|c| c.identity()) else {
+        return (None, None);
+    };
+    let model = &identity.model;
+    let correction = correction.then(|| crate::reims_util::model_memory_error_correction(model));
+    let slots = slots.then(|| crate::reims_util::model_memory_slots(model));
+    (correction.flatten(), slots.flatten())
 }
 
 /// The option ROM of reims-vgpu's own device, written into the data directory for an x86-64 VM
@@ -1288,48 +2069,36 @@ pub fn invocation_for_print(vm: &Vm, host: Host, headless: bool) -> Result<Invoc
 }
 
 /// [`invocation_for_print`], with `vm` as the start runs it ([`as_started`]), which a script of
-/// `reims-ctl command` is written from with the command ([`script_inputs`]).
+/// `reims-ctl command` is written from with the command ([`script_inputs`]). Its QEMU loads every
+/// Vulkan driver, as a script has no second try of a start's ([`every_driver_after`]).
 pub fn started_for_print(vm: &Vm, host: Host, headless: bool) -> Result<(Invocation, Vm)> {
     crate::update::refuse_replaced()?;
     let _ = trim_aux(vm);
-    let started = as_started(vm, host, &crate::gpu::probes);
+    let started = as_started(vm, host, &|| {
+        crate::gpu::probes_with(vm.config.gpu.driver_file.as_deref())
+    });
     let vm = &started;
-    let ctx = context(vm, host).unwrap_or_else(|_| {
+    let ctx = context_but_gpu(vm, host).unwrap_or_else(|_| {
         let qemu = crate::install::qemu_binary_or_default(vm.config.profile);
-        let whpx_nested_virt_off = whpx_nested_virt_off(vm, host, &qemu);
-        let avx512_xstate = avx512_xstate(vm, host, &qemu);
-        let cpu_extra_features = cpu_extra_features(vm);
-        let smbios_memory_type = smbios_memory_type(vm, &qemu);
-        let smbios_error_correction = smbios_error_correction(vm, &qemu);
-        let smbios_memory_slots = smbios_memory_slots(vm, &qemu);
-        Ctx {
+        let kvm = vm.config.profile.accel(host) == "kvm";
+        let wireless = crate::wireless::given(vm, host);
+        let bundle = match vm.config.profile {
+            Profile::VmappleArm64 => {
+                let drivers = WifiDrivers::of(vm.config.wireless, wireless.airdrop);
+                crate::prebuilt::ambrosia_bundle_path(vm, kvm, drivers)
+            }
+            Profile::Q35X86_64 => None,
+        };
+        let rom = graphics_rom(vm).unwrap_or_else(|_| crate::prebuilt::graphics_rom_path());
+        context_of(
+            vm,
             host,
-            host_cpus: crate::create::host_cpus(),
             qemu,
-            audio_backend: default_audio_backend(vm, &[]),
-            sound: crate::os::sound_devices(),
-            nested_vmx: crate::host::kvm_nested_vmx(),
-            whpx_nested_virt_off,
-            model_without_avx2: crate::host::host_model_without_avx2(),
-            avx512_xstate,
-            cpu_extra_features,
-            smbios_memory_type,
-            smbios_error_correction,
-            smbios_memory_slots,
-            cpu_brand: crate::host::cpu_brand(),
-            screen: crate::host::has_screen(&vm.config.extra_env),
-            headless: false,
-            graphics_rom: graphics_rom(vm).unwrap_or_else(|_| crate::prebuilt::graphics_rom_path()),
-            arm64: (vm.config.profile == Profile::VmappleArm64).then(|| qemu::Arm64Boot {
-                ambrosia: crate::ambrosia::path(),
-                bundle: crate::prebuilt::ambrosia_bundle_path(
-                    &vm.ambrosia_config(),
-                    vm.config.profile.accel(host) == "kvm",
-                )
-                .unwrap_or_default(),
-            }),
-            disk_qcow2_version: crate::vm::qcow2_version(&vm.disk()),
-        }
+            &[],
+            wireless,
+            bundle.unwrap_or_default(),
+            rom,
+        )
     });
     // With the guest's kexts its OpenCore image holds once the start's prepare has renewed it.
     let held = || crate::opencore::holds_guest_kexts_once_prepared(vm);
@@ -1368,26 +2137,83 @@ pub fn now_stamp(fmt: &str) -> String {
 /// second's start on its lock of the image; on macOS QEMU locks no image, and both would write
 /// the disk. An error where that can't be told ([`other_using`]).
 fn running_on_disk(vm: &Vm) -> Result<Option<String>> {
-    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    let disk = real(&vm.disk());
     let whether = format!("another VM runs on {}'s disk", vm.name());
+    let disk = real(&vm.disk());
     other_using(Some(vm.name()), &whether, |other| {
         real(&other.disk()) == disk && pid(other).is_some()
     })
 }
 
-/// Another VM that runs on `vm`'s OpenCore image, which a VM's settings name by hand: a new image
-/// [`crate::opencore::renew`] makes replaces the file it boots from. An error where that can't
-/// be told ([`other_using`]).
-pub fn running_on_image(vm: &Vm) -> Result<Option<String>> {
-    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    let image = |v: &Vm| v.config.q35.as_ref().map(|q| real(&v.path(&q.opencore)));
-    let Some(ours) = image(vm) else {
+/// Refuses a start of `vm` where another VM runs on its disk, or is suspended on its disk, its
+/// OpenCore image or its firmware's variables, each of which QEMU opens for writing: a suspended
+/// VM comes back only on its files as they were ([`crate::suspend`]).
+fn refuse_shared_files(vm: &Vm) -> Result<()> {
+    let (name, disk) = (vm.name(), crate::paths::tilde(&vm.disk()));
+    if let Some(other) = running_on_disk(vm)? {
+        bail!(
+            "{other} is running on {name}'s disk, {disk}: stop it first. Two VMs on one disk \
+             corrupt it"
+        );
+    }
+    let whether = format!("another VM is suspended on {name}'s disk");
+    let ours = real(&vm.disk());
+    if let Some(other) = other_suspended(vm, &whether, |f| real(f) == ours)? {
+        bail!(
+            "{} is suspended on {name}'s disk, {disk}, and can't be brought back once it changes: \
+             {}",
+            other.name,
+            other.ways
+        );
+    }
+    refuse_suspended_image(vm)?;
+    refuse_suspended_file(vm, "firmware's variables", |q| &q.firmware_vars)
+}
+
+/// Refuses what would write or replace `vm`'s OpenCore image where another VM, whose settings
+/// name the same file, runs on it.
+pub fn refuse_running_image(vm: &Vm) -> Result<()> {
+    if let Some(other) = running_on_image(vm)? {
+        bail!(
+            "{other} is running on {}'s OpenCore image: stop it first",
+            vm.name()
+        );
+    }
+    Ok(())
+}
+
+/// Refuses what would write or replace `vm`'s OpenCore image where another VM is suspended on it.
+pub fn refuse_suspended_image(vm: &Vm) -> Result<()> {
+    refuse_suspended_file(vm, "OpenCore image", |q| &q.opencore)
+}
+
+/// Refuses what would write or replace `vm`'s `file`, which a refusal calls its `what`, where
+/// another VM is suspended on it, which comes back only on the file as it was.
+fn refuse_suspended_file(vm: &Vm, what: &str, file: fn(&Q35) -> &std::path::PathBuf) -> Result<()> {
+    let Some(ours) = vm.config.q35.as_ref().map(|q| real(&vm.path(file(q)))) else {
+        return Ok(());
+    };
+    let name = vm.name();
+    let whether = format!("another VM is suspended on {name}'s {what}");
+    if let Some(other) = other_suspended(vm, &whether, |f| real(f) == ours)? {
+        bail!(
+            "{} is suspended on {name}'s {what}, and can't be brought back once it changes: {}",
+            other.name,
+            other.ways
+        );
+    }
+    Ok(())
+}
+
+/// Another VM that runs on `vm`'s OpenCore image. An error where that can't be told
+/// ([`other_using`]).
+fn running_on_image(vm: &Vm) -> Result<Option<String>> {
+    let whether = format!("another VM runs on {}'s OpenCore image", vm.name());
+    let at = |v: &Vm| v.config.q35.as_ref().map(|q| real(&v.path(&q.opencore)));
+    let Some(ours) = at(vm) else {
         return Ok(None);
     };
-    let whether = format!("another VM runs on {}'s OpenCore image", vm.name());
     other_using(Some(vm.name()), &whether, |other| {
-        image(other).as_ref() == Some(&ours) && pid(other).is_some()
+        at(other).as_ref() == Some(&ours) && pid(other).is_some()
     })
 }
 
@@ -1401,10 +2227,7 @@ pub fn other_using(
     whether: &str,
     uses: impl Fn(&Vm) -> bool,
 ) -> Result<Option<String>> {
-    let reg = match crate::vm::Registry::load() {
-        Ok(reg) => reg,
-        Err(e) => bail!("can't tell whether {whether}: the list of VMs can't be read ({e:#})"),
-    };
+    let reg = listed(whether)?;
     let mut unread = None;
     for e in reg.vms.iter().filter(|e| Some(e.name.as_str()) != except) {
         match Vm::load(&e.dir) {
@@ -1428,17 +2251,74 @@ pub fn other_using(
     }
 }
 
+/// The list of VMs, for a guard that asks it `whether` something holds of one of them.
+fn listed(whether: &str) -> Result<crate::vm::Registry> {
+    crate::vm::Registry::load()
+        .map_err(|e| anyhow!("can't tell whether {whether}: the list of VMs can't be read ({e:#})"))
+}
+
+/// A VM that is suspended on a file of another's ([`other_suspended`]).
+pub struct Suspended {
+    pub name: String,
+    /// What to do first, for the end of a refusal.
+    pub ways: String,
+}
+
+/// The first VM in the list of VMs other than `vm` that is suspended ([`crate::suspend`]) on a
+/// file for which `ours` holds, by its record, or by its settings where that doesn't read: one
+/// whose settings don't read holds back only what would change its own files. An error saying it
+/// can't tell `whether` where the list can't be read, or where no VM is one and neither the record
+/// nor the settings of a suspended one read.
+pub fn other_suspended(
+    vm: &Vm,
+    whether: &str,
+    ours: impl Fn(&Path) -> bool,
+) -> Result<Option<Suspended>> {
+    let reg = listed(whether)?;
+    let others = (reg.vms.iter()).filter(|e| e.name != vm.name());
+    let mut unknown = None;
+    for e in others.filter(|e| crate::suspend::saved_in(&e.dir)) {
+        let settings = Vm::load(&e.dir);
+        let ways = match &settings {
+            Ok(_) => crate::suspend::ways_on(&e.name),
+            Err(err) => crate::suspend::ways_on_unread(&e.name, err),
+        };
+        let files = match (crate::suspend::files_in(&e.dir), settings) {
+            (Ok(files), _) => files,
+            (Err(_), Ok(other)) => other.files(),
+            (Err(_), Err(_)) => {
+                unknown.get_or_insert_with(|| {
+                    format!(
+                        "{} is suspended, and neither its settings nor its record say on which \
+                         files: {ways}",
+                        e.name
+                    )
+                });
+                continue;
+            }
+        };
+        if files.iter().any(|f| ours(f)) {
+            let name = e.name.clone();
+            return Ok(Some(Suspended { name, ways }));
+        }
+    }
+    match unknown {
+        Some(why) => bail!("can't tell whether {whether}: {why}"),
+        None => Ok(None),
+    }
+}
+
 /// Readies the VM's directory for a run of QEMU: its logs rotated, and the QMP socket's
 /// directory made, its path refused where it is too long for a socket
 /// ([`crate::vm::check_socket_path`]). Returns the socket.
 ///
-/// The pid file and the socket an earlier run left stay where they are. QEMU locks its pid file
-/// before it opens anything else, so a second QEMU of a VM that already runs, from a start
-/// racing this one, ends there, before it opens the VM's disks or replaces the first one's
-/// socket; and QEMU replaces a stale socket itself, at its own path alone, which is this VM's
-/// (`vm::qmp_socket_outside`), so another VM's socket in the runtime directory stays. Deleted
+/// The pid file and the socket an earlier run left stay where they are. On Linux and macOS QEMU
+/// locks its pid file before it opens anything else, so a second QEMU of a VM that already runs,
+/// from a start racing this one, ends there, before it opens the VM's disks or replaces the first
+/// one's socket; and QEMU replaces a stale socket itself, at its own path alone, which is this
+/// VM's (`vm::qmp_socket_outside`), so another VM's socket in the runtime directory stays. Deleted
 /// here, the second QEMU would lock a new file and run on the disks the first one writes, which
-/// on macOS, where QEMU locks no image, nothing else stops.
+/// on macOS, where QEMU locks no image, nothing else stops. On Windows QEMU locks neither.
 fn prepare_run(vm: &Vm) -> Result<std::path::PathBuf> {
     let sock = vm.qmp_socket_made();
     crate::vm::check_socket_path(&sock)?;
@@ -1463,14 +2343,15 @@ fn private_dir(d: &Path) -> Result<()> {
 }
 
 /// What a start of a stopped VM does to its settings and OpenCore image first, before [`start`]:
-/// an update's change that waited while it ran ([`crate::migrate::at_start`]); the move of its
+/// an update's change that waited for it ([`crate::migrate::at_start`]); the move of its
 /// disk from SATA to NVMe, for a VM whose settings name no controller ([`move_to_nvme`]); then a
 /// renewal of its image ([`crate::opencore::renew_keeping`]): for one on another device whose
 /// image loads reims-vgpu's guest kexts, as an image made for reims-vgpu does after a change of
 /// graphics, a new one without them; and for one on reims-vgpu whose image holds other builds of
 /// them, or an older set of reims-vgpu's own kexts, as one an older reims-ctl made does after an
 /// update (one made before 11-08 lacks Graft), this reims-ctl's
-/// ([`crate::opencore::older_guest_kexts`]): a raw image of the user's own that loads them in
+/// ([`crate::opencore::older_guest_kexts`]), as does one without the driver of the Wi-Fi card of a
+/// VM with wireless on, whose image is made new: a raw image of the user's own that loads them in
 /// order keeps everything else, and any other is made new, the old one kept: one in the VM's
 /// directory there as [`crate::opencore::OLD_IMAGE`] or [`crate::opencore::OLD_QCOW2`], by its
 /// format, and one elsewhere where it is. An image that lists none of
@@ -1479,75 +2360,82 @@ fn private_dir(d: &Path) -> Result<()> {
 /// new image's with what the kexts left in the guest; warnings are returned, for a start that
 /// still runs. A renewal refused where it would lose the old image
 /// ([`crate::opencore::KeepsImage`]) is warned of with what to move, and no word of
-/// update-opencore, which makes the image new keeping no old one.
+/// update-opencore, which makes the image new keeping no old one. Nothing is done to a VM another
+/// command holds ([`crate::hold`]), which a start's own hold ([`hold_to_start`]) says first.
 pub fn prepare(vm: &mut Vm, progress: &mut dyn FnMut(&str)) -> Vec<String> {
     let mut w = Vec::new();
+    let Ok(_held) = crate::hold::of(vm, STARTING) else {
+        return w;
+    };
     // A reims-ctl updated since it started would make the image again with its own build's
     // kexts, which don't match the installed QEMU: it leaves the VM as it is, and the start
     // after this refuses (start). So does a restore cut off part way, which changes nothing more
-    // until it is finished.
+    // until it is finished, and so does a suspended VM, which comes back as it was, and one that
+    // shares its files with another that runs or is suspended on them.
     if running(vm)
         || crate::update::binary_replaced().is_some()
         || crate::snapshot::cut_off(vm).is_some()
+        || crate::suspend::saved(vm)
+        || refuse_shared_files(vm).is_err()
     {
         return w;
     }
-    // An update's change that waited while the VM ran (crate::migrate).
+    // An update's change that waited for this start (crate::migrate).
     crate::migrate::at_start(vm, progress);
     w.extend(move_to_nvme(vm, progress));
     let name = vm.name().to_string();
-    if crate::opencore::holds_unused_guest_kexts(vm) {
+    // What the image holds that it should not, what the renewal does, and the image it wants.
+    let renewal = if crate::opencore::holds_unused_guest_kexts(vm) {
         let graphics = vm.config.graphics().name();
+        let holds = format!("loads reims-vgpu's macOS drivers, which {graphics} has no use for");
+        let new = "a new one without them";
+        Some((holds, "making it a new one without them".to_string(), new))
+    } else {
+        crate::opencore::older_guest_kexts(vm).map(|older| {
+            let new = "one with this reims-ctl's";
+            let does = "replacing them with this reims-ctl's".to_string();
+            let holds = match older {
+                crate::opencore::OlderKexts::NoWifi | crate::opencore::OlderKexts::NoAwdl => {
+                    let what = match older {
+                        crate::opencore::OlderKexts::NoAwdl => "AirDrop",
+                        _ => "the VM's Wi-Fi card",
+                    };
+                    let holds = format!("has no driver for {what}");
+                    let at = crate::opencore::kept_at(vm).unwrap_or_default();
+                    let does = format!(
+                        "keeping it as {} and making it a new one that has it",
+                        crate::paths::tilde(&at)
+                    );
+                    return (holds, does, "a new one with it");
+                }
+                crate::opencore::OlderKexts::Builds => "holds other builds of reims-vgpu's macOS \
+                                                        drivers than this reims-ctl carries"
+                    .to_string(),
+                crate::opencore::OlderKexts::Set(lacks) => format!(
+                    "holds an older set of reims-vgpu's macOS drivers, without {}",
+                    lacks.join(", ")
+                ),
+            };
+            (holds, does, new)
+        })
+    };
+    if let Some((holds, does, new)) = renewal {
         progress(&format!(
-            "its OpenCore image loads reims-vgpu's macOS drivers, which {graphics} has no use \
-             for: making it a new one without them, presenting the same Mac"
+            "its OpenCore image {holds}: {does}, presenting the same Mac"
         ));
         match crate::opencore::renew_keeping(vm, None, progress) {
             Ok(s) => progress(s.strip_prefix(&format!("{name}: ")).unwrap_or(&s)),
             Err(e) if e.is::<crate::opencore::KeepsImage>() => w.push(format!(
-                "{name}'s OpenCore image loads reims-vgpu's macOS drivers, which {graphics} has \
-                 no use for, and a new one without them isn't made: {e:#}; its next start then \
-                 makes it"
+                "{name}'s OpenCore image {holds}, and {new} isn't made: {e:#}; its next start \
+                 then makes it"
             )),
             Err(e) => {
                 let first = crate::reims_util::before_update_opencore(
                     crate::reims_util::stale_note().as_deref(),
                 );
                 w.push(format!(
-                    "{name}'s OpenCore image loads reims-vgpu's macOS drivers, which {graphics} \
-                     has no use for, and a new one without them couldn't be made ({e:#}): \
+                    "{name}'s OpenCore image {holds}, and {new} couldn't be made ({e:#}): \
                      {first}reims-ctl update-opencore {name} makes it"
-                ))
-            }
-        }
-    } else if let Some(older) = crate::opencore::older_guest_kexts(vm) {
-        let holds = match &older {
-            crate::opencore::OlderKexts::Builds => "other builds of reims-vgpu's macOS drivers \
-                                                    than this reims-ctl carries"
-                .to_string(),
-            crate::opencore::OlderKexts::Set(lacks) => format!(
-                "an older set of reims-vgpu's macOS drivers, without {}",
-                lacks.join(", ")
-            ),
-        };
-        progress(&format!(
-            "its OpenCore image holds {holds}: replacing them with this reims-ctl's, presenting \
-             the same Mac"
-        ));
-        match crate::opencore::renew_keeping(vm, None, progress) {
-            Ok(s) => progress(s.strip_prefix(&format!("{name}: ")).unwrap_or(&s)),
-            Err(e) if e.is::<crate::opencore::KeepsImage>() => w.push(format!(
-                "{name}'s OpenCore image holds {holds}, and this reims-ctl's don't replace them: \
-                 {e:#}; its next start then makes it a new image with them"
-            )),
-            Err(e) => {
-                let first = crate::reims_util::before_update_opencore(
-                    crate::reims_util::stale_note().as_deref(),
-                );
-                w.push(format!(
-                    "{name}'s OpenCore image holds {holds}, and this reims-ctl's couldn't \
-                     replace them ({e:#}): {first}reims-ctl update-opencore {name} makes it a new \
-                     image with them"
                 ))
             }
         }
@@ -1583,6 +2471,7 @@ pub fn prepare(vm: &mut Vm, progress: &mut dyn FnMut(&str)) -> Vec<String> {
             )),
         }
     }
+    w.extend(left_installer(vm));
     // The processor About This Mac names, from this host's CPU (processor.rs) and the vCPUs the
     // VM gets on this host (crate::create::vm_cpus): after any new image, which reims-util makes
     // with OpenCore's own pick.
@@ -1612,6 +2501,48 @@ pub fn prepare(vm: &mut Vm, progress: &mut dyn FnMut(&str)) -> Vec<String> {
                 "{name}'s OpenCore image couldn't be given this host's processor family ({e:#}): \
                  About This Mac names the processor as before"
             )),
+        }
+        // The names by which macOS takes the VM's Bluetooth adapter for its own, where this start
+        // gives it one.
+        let given = crate::wireless::given(vm, Host::current()).bluetooth;
+        // And the address it has, which QEMU reads as it starts.
+        let qemu = crate::install::qemu_binary(vm.config.profile);
+        if given && qemu.is_ok_and(|q| crate::wireless::takes_address(&q)) {
+            let now = crate::wireless::host_address();
+            w.extend(crate::bluetooth_address::keep(vm, now, progress));
+        }
+        let named = match given {
+            false => Named::Nothing,
+            true => crate::bluetooth_advertising::named(vm),
+        };
+        match crate::opencore::match_bluetooth(vm, named) {
+            Ok(true) if given => {
+                progress("its OpenCore image now has macOS use the VM's Bluetooth adapter")
+            }
+            Ok(true) => progress("its OpenCore image no longer names a Bluetooth adapter"),
+            Ok(false) => {}
+            Err(e) if given => w.push(format!(
+                "{name}'s OpenCore image couldn't be given the names of the VM's Bluetooth adapter \
+                 ({e:#}): macOS may not use it"
+            )),
+            Err(e) => w.push(format!(
+                "{name}'s OpenCore image still names a Bluetooth adapter the VM doesn't have ({e:#})"
+            )),
+        }
+        // macOS's TRIM of its free space, where the host gets it.
+        let version = crate::vm::qcow2_version(&vm.disk());
+        if crate::qemu::passes_trims(&vm.config, version, Host::current().os) {
+            match crate::opencore::trim_at_start(vm) {
+                Ok(true) => progress(
+                    "its OpenCore image now has macOS give the space it has free back to this \
+                     computer at each start",
+                ),
+                Ok(false) => {}
+                Err(e) => w.push(format!(
+                    "{name}'s OpenCore image couldn't be changed to have macOS give back the space \
+                     it has free ({e:#}): what macOS freed before stays in the disk's file"
+                )),
+            }
         }
     }
     w
@@ -1671,6 +2602,16 @@ pub struct UserManager {
 }
 
 impl UserManager {
+    /// Whether a start would run QEMU under it ([`launch`]).
+    pub fn has_qemu(self) -> bool {
+        self.caller_inside || matches!(launch("", self), Launch::Scope(_))
+    }
+
+    /// Whether a start would, and the caller itself runs outside it, in a login session.
+    pub fn takes_in(self) -> bool {
+        self.has_qemu() && !self.caller_inside
+    }
+
     /// This host's, read now: on Linux by `systemctl --user` and `loginctl`, and none
     /// elsewhere.
     #[cfg(not(target_os = "linux"))]
@@ -1683,11 +2624,7 @@ impl UserManager {
     #[cfg(target_os = "linux")]
     pub fn current() -> UserManager {
         let ok = |program: &str, args: &[&str]| {
-            std::process::Command::new(program)
-                .args(args)
-                .stdin(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .output()
+            crate::ask::ask(std::process::Command::new(program).args(args))
                 .ok()
                 .filter(|o| o.status.success())
                 .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
@@ -1782,7 +2719,8 @@ pub fn launch_note(name: &str, launch: &Launch) -> Option<String> {
         Launch::Plain(Some(why)) => Some(format!(
             "{name}'s QEMU runs in the cgroup of the process that started it, not in a systemd \
              user scope of its own ({why}): CPU-heavy work in that cgroup, a build among it, \
-             takes the guest's share of the CPU"
+             takes the guest's share of the CPU, and a shutdown of this computer cuts the VM's \
+             power, where in a scope macOS would be shut down first"
         )),
         _ => None,
     }
@@ -1800,8 +2738,8 @@ pub fn launch_note(name: &str, launch: &Launch) -> Option<String> {
 /// 1 GbE link, x86-64 macOS 26.7.2 on KVM with 8 vCPUs and the Radeon 780M, the boot
 /// harness's walk of the desktop and Safari's pages; QEMU at nice 13 and a cold
 /// `cargo xtask dist` at nice 0 beside it, each in a scope of its own in one slice, the
-/// weights of the kernel's nices that ananicy-cpp gives them on CachyOS; jobs `m3-max-101106`
-/// and `m3-max-101175`): alone, Safari scrolled at 60.1 frames a second with a largest frame
+/// weights of the kernel's nices that ananicy-cpp gives them on CachyOS; jobs `101106`
+/// and `101175`): alone, Safari scrolled at 60.1 frames a second with a largest frame
 /// gap of 21 to 24 ms. Beside the build with no weight asked it scrolled at 7.2 and 3.4 with
 /// gaps of 15.6 to 20.8 s, and at weight 100 at 49.9 and 47.5 with gaps of 633 and 697 ms,
 /// and its autoscroll had gaps of 124 and 192 ms. Higher weights closed more of the gaps: at
@@ -1821,10 +2759,17 @@ pub fn launch_note(name: &str, launch: &Launch) -> Option<String> {
 /// without it was read). A start logs which (`scope_weight_line`).
 pub const SCOPE_CPU_WEIGHT: u32 = 100;
 
+/// The first systemd that knows `ManagedOOMPreference=` (systemd.resource-control(5)); an older
+/// `systemd-run` refuses it, and the start with it.
+const OOM_PREFERENCE_FROM: u32 = 248;
+
 /// `inv` run as `launch` says: in a scope, through `systemd-run --user --scope`, which moves
 /// itself into the new unit and then executes QEMU in its own process, with the environment it
 /// was given, so QEMU keeps its pid, its environment and its detachment. The scope asks the
-/// CPU weight [`SCOPE_CPU_WEIGHT`].
+/// CPU weight [`SCOPE_CPU_WEIGHT`], and that systemd-oomd choose it last (`ManagedOOMPreference=`,
+/// from [`OOM_PREFERENCE_FROM`]): Ubuntu's and Fedora's desktops have it end a whole cgroup of the
+/// user's when memory gets short, and the one that holds a guest's RAM is the likely one, with
+/// what is unsaved in it.
 ///
 /// QEMU's program and arguments reach it as written, a path holding `$` among them, as a VM's
 /// directory may: a `systemd-run` of systemd `systemd_run` that takes `--expand-environment=`
@@ -1834,15 +2779,24 @@ pub fn launched(inv: Invocation, name: &str, launch: &Launch, systemd_run: u32) 
     let Launch::Scope(unit) = launch else {
         return inv;
     };
-    let mut args = vec![
-        "--user".to_owned(),
-        "--scope".to_owned(),
-        "--quiet".to_owned(),
-        "--collect".to_owned(),
+    let mut options = vec![
         format!("--unit={unit}"),
         format!("--description=reims-ctl: {name}'s QEMU"),
         format!("--property=CPUWeight={SCOPE_CPU_WEIGHT}"),
     ];
+    if systemd_run >= OOM_PREFERENCE_FROM {
+        options.push("--property=ManagedOOMPreference=avoid".to_owned());
+    }
+    in_scope(inv, options, systemd_run)
+}
+
+/// `inv` in a systemd user scope of its own that `options` describe, its program and arguments
+/// reaching it as written ([`launched`]).
+pub fn in_scope(inv: Invocation, options: Vec<String>, systemd_run: u32) -> Invocation {
+    let mut args = ["--user", "--scope", "--quiet", "--collect"]
+        .map(str::to_owned)
+        .to_vec();
+    args.extend(options);
     if systemd_run >= EXPAND_ENVIRONMENT_FROM {
         args.push("--expand-environment=no".to_owned());
     }
@@ -1881,12 +2835,9 @@ fn scope_weight_line(cgroup: Option<&str>, weight: impl Fn(&str) -> Option<Strin
 
 /// Whether the user's systemd unit `unit` is active.
 fn unit_active(unit: &str) -> bool {
-    std::process::Command::new("systemctl")
-        .args(["--user", "is-active", "--quiet", unit])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    let asked = ["--user", "is-active", "--quiet", unit];
+    crate::ask::ask(std::process::Command::new("systemctl").args(asked))
+        .is_ok_and(|o| o.status.success())
 }
 
 /// How long a start waits for a VM's systemd scope to end where its pid file names no running
@@ -1971,8 +2922,11 @@ const NOT_OPENED: &str = "'s window has not opened yet: ";
 pub struct Started {
     /// QEMU's pid.
     pub pid: i32,
-    /// A warning about how QEMU runs ([`launch_note`]), for the start's output.
-    pub note: Option<String>,
+    /// The warning of how QEMU runs ([`launch_note`]), for the start's output.
+    pub launch_note: Option<String>,
+    /// Those about the memory its VM leaves the host ([`short_host_note`]) and sound nobody hears
+    /// ([`qemu::unheard_note`]), which follow it.
+    pub notes: Vec<String>,
     /// Whether a window shows the VM's screen on the host ([`start_window`]).
     pub window: StartWindow,
     /// Whether QEMU runs an arm64 VM's first boot, which ends at the guest's reset and which
@@ -2058,8 +3012,15 @@ fn refind_gpu(
         now.display(),
         file.display()
     ));
+    // In the settings as they are now, where they name that GPU still.
+    Vm::change(&vm.dir, |saved| {
+        if saved.config.gpu == vm.config.gpu {
+            saved.config.gpu.driver_file = Some(now.clone());
+        }
+        Ok(())
+    })?;
     vm.config.gpu.driver_file = Some(now);
-    vm.save()
+    Ok(())
 }
 
 /// What a frontend gives one start alone: QEMU arguments and environment that add to the VM's
@@ -2083,13 +3044,16 @@ impl StartExtras {
         };
         let mut entries = Vec::new();
         for kv in env {
-            let (k, v) = kv
-                .split_once('=')
-                .with_context(|| format!("--env takes KEY=VALUE, not {kv:?}"))?;
+            let (k, v) = crate::vm::key_value(kv, "--env")?;
             crate::vm::check_env_name(k)?;
             entries.push((k.to_string(), (!v.is_empty()).then(|| v.to_string())));
         }
         Ok(Self { args, env: entries })
+    }
+
+    /// Whether there is nothing to add.
+    fn is_none(&self) -> bool {
+        self.args.is_empty() && self.env.is_empty()
     }
 
     /// Adds the arguments and environment to `c` in memory.
@@ -2108,6 +3072,21 @@ impl StartExtras {
     }
 }
 
+/// What a start is doing to a VM it holds ([`crate::hold`]).
+const STARTING: &str = "starting it";
+
+/// Holds `vm` and its disk for its start ([`crate::hold::with_disk`]), refused at once where
+/// another command holds either, as the start of another VM on the same disk does. A
+/// start of an arm64 VM whose first boot is left waits for it instead ([`crate::hold::waiting`]).
+pub fn hold_to_start(vm: &Vm, progress: &mut dyn FnMut(&str)) -> Result<crate::hold::Hold> {
+    if crate::first_boot::left(vm) {
+        let mut held = crate::hold::waiting(vm, STARTING, progress)?;
+        held.add_disk(vm)?;
+        return Ok(held);
+    }
+    crate::hold::with_disk(vm, STARTING)
+}
+
 /// Starts the VM, and returns QEMU's pid once QMP answers; headless, with no window, where
 /// `headless` ([`Ctx::headless`]). A start Windows refused the VM's RAM runs once more after a
 /// wait ([`retry_after`]), telling `progress`. An arm64 VM whose first boot is left is finished
@@ -2124,7 +3103,8 @@ pub fn start(
 }
 
 /// [`start`], whose finish of an arm64 VM's first boot tells `go` how it went; an error of `go`
-/// ends the start there, before QEMU runs.
+/// ends the start there, before QEMU runs. The VM is held ([`hold_to_start`]) until its QEMU
+/// answers, or a suspended one's state is loaded, and is free before the wait for its window.
 pub fn start_after(
     vm: &Vm,
     host: Host,
@@ -2133,12 +3113,18 @@ pub fn start_after(
     go: &mut crate::first_boot::Go,
     progress: &mut dyn FnMut(&str),
 ) -> Result<Started> {
+    let held = hold_to_start(vm, progress)?;
+    let _starting = crate::webcam::Starting(vm.dir.clone());
+    let asked = AskedDriver::new(vm, host, extras);
+    if crate::suspend::saved(vm) {
+        return bring_back(vm, host, headless, extras, asked, held, progress);
+    }
     let ready = ready_to_run(vm, host, extras, go, progress)?;
     let (vm, left_copy) = (&ready.vm, ready.left_copy);
     let first_boot = vm.config.profile == Profile::VmappleArm64 && crate::first_boot::left(vm);
     let ctx = Ctx {
         headless,
-        ..context(vm, host)?
+        ..context(vm, host, asked)?
     };
     // A VM asking for more vCPUs than this host has gets the host's count, said once; its
     // settings keep what it asks for.
@@ -2146,17 +3132,111 @@ pub fn start_after(
         progress(&format!("the VM {note}"));
     }
     let inv = qemu::invocation(vm, &ctx)?;
+    let (pid, launch_note, notes) = run_qemu(vm, host, &ctx, &inv, left_copy, progress)?;
+    drop(held);
+    Ok(Started {
+        pid,
+        launch_note,
+        notes,
+        window: start_window(vm, &ctx, progress),
+        first_boot,
+    })
+}
+
+/// [`start_after`] of a suspended VM ([`crate::suspend`]): its QEMU runs again on the command it ran
+/// on, loads the VM's state and lets the guest run on. A state that does not load is kept, and the
+/// QEMU, which never ran the guest, is ended. `headless` and `extras`, which are for a boot, are
+/// not taken: the VM comes back on the command it ran on, in the environment its settings give.
+/// `asked` is its GPU's driver. `held` is let go of once the state is loaded.
+fn bring_back(
+    vm: &Vm,
+    host: Host,
+    headless: bool,
+    extras: &StartExtras,
+    asked: AskedDriver,
+    held: crate::hold::Hold,
+    progress: &mut dyn FnMut(&str),
+) -> Result<Started> {
+    let name = vm.name();
+    if let Some(p) = pid(vm) {
+        // No other start holds it.
+        bail!(
+            "{name} already runs (pid {p}), but the start that was bringing it back where it was \
+             was cut off: reims-ctl resume {name} finishes that"
+        );
+    }
+    let saved = crate::suspend::open(vm)?;
+    if !extras.is_none() || (headless && !saved.headless()) {
+        bail!(
+            "{name} is suspended and comes back as it ran, so --headless, --extra-args and --env \
+             can't be given: start it without them, or add --discard-suspended to boot it fresh, \
+             which loses what was unsaved in its open apps"
+        );
+    }
+    refuse_shared_files(vm)?;
+    preflight(vm, host)?;
+    let ctx = Ctx {
+        headless: saved.headless(),
+        ..context(vm, host, asked)?
+    };
+    let inv = Invocation {
+        program: saved.program(),
+        args: saved.args(),
+        ..qemu::invocation(vm, &ctx)?
+    };
+    let loading = crate::suspend::LOADING.one();
+    let (pid, launch_note, notes) = run_qemu(vm, host, &ctx, &inv, false, progress)
+        .map_err(|e| anyhow!("{}", crate::suspend::kept(vm, &e)))?;
+    if let Err(e) = saved.load(vm, progress, crate::suspend::cancel_flag()) {
+        let _ = power_off(vm, pid, &mut |_: &str| {});
+        bail!("{}", crate::suspend::kept(vm, &e));
+    }
+    drop(loading);
+    drop(held);
+    Ok(Started {
+        pid,
+        launch_note,
+        notes,
+        window: start_window(vm, &ctx, progress),
+        first_boot: false,
+    })
+}
+
+/// Runs `inv`, a QEMU command of `vm`'s, and waits until it answers QMP: its pid, and what the
+/// start says of how it was launched ([`launch_note`]), of the memory it leaves the host
+/// ([`short_host_note`]) and of sound nobody hears ([`qemu::unheard_note`]). A start Windows refused the VM's RAM runs once more after a wait
+/// ([`retry_after`]), and one limited to its GPU's own Vulkan driver, on which the library opened
+/// no GPU, once more with every driver ([`every_driver_after`]).
+/// `left_copy` is [`Ready::left_copy`]. Where another QEMU runs the VM first
+/// ([`CameUp::Another`]), as one a script of `reims-ctl command` runs, which holds the VM from no
+/// start ([`crate::hold`]), the start is refused and names it: the pid returned is one this start
+/// launched, which its caller may end.
+fn run_qemu(
+    vm: &Vm,
+    host: Host,
+    ctx: &Ctx,
+    inv: &Invocation,
+    left_copy: bool,
+    progress: &mut dyn FnMut(&str),
+) -> Result<(i32, Option<String>, Vec<String>)> {
+    // One owner of the host's radios: a config edited by hand is refused here too, before any
+    // hardware is taken (crate::wireless::refuses_both).
+    if let Some(why) = crate::wireless::refuses_both(&vm.config) {
+        bail!("{why}");
+    }
     let manager = UserManager::current();
     let launch = launch(vm.name(), manager);
-    if let Launch::Scope(unit) = &launch {
-        scope_ended(
+    let last_ended = || match &launch {
+        Launch::Scope(unit) => scope_ended(
             vm.name(),
             unit,
             SCOPE_END_WAIT,
             || unit_active(unit),
             || pid(vm),
-        )?;
-    }
+        ),
+        _ => Ok(()),
+    };
+    last_ended()?;
     let note = launch_note(vm.name(), &launch);
     // Adapters no driver has, from a QEMU a `kill -9` ended or a suspend whose resume never
     // came, go back to the host before anything is opened, so the next start does not face a
@@ -2228,6 +3308,10 @@ pub fn start_after(
             )),
         }
     }
+    // Read before QEMU takes the VM's RAM.
+    let free = crate::os::memory_free_mib();
+    let saved = crate::suspend::saved(vm);
+    let short = free.and_then(|free| short_host_note(vm.name(), vm.config.memory_mib, free, saved));
     let sock = prepare_run(vm)?;
     // A Bluetooth this start could not open is written into this run's log, where
     // give_bluetooth's verdict already goes: the console line is gone by the time anyone asks
@@ -2241,22 +3325,16 @@ pub fn start_after(
     }
     // The markers that keep the host's usbmuxd off the VM's iOS devices, before QEMU takes them.
     crate::usb::hold_ios(Some(vm), &[]);
-    let started = |pid, progress: &mut dyn FnMut(&str)| Started {
-        pid,
-        note: note.clone(),
-        window: start_window(vm, &ctx, progress),
-        first_boot,
-    };
 
+    let mut inv = inv.clone();
     let mut tries = 0;
     'start: loop {
-        tries += 1;
         let mut log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(vm.qemu_log())?;
         writeln!(log, "{}", start_line(vm))?;
-        if qemu::headless(vm, &ctx) {
+        if qemu::headless(vm, ctx) {
             writeln!(log, "{HEADLESS_START}")?;
         }
         match (&launch, &note) {
@@ -2273,6 +3351,9 @@ pub fn start_after(
             (_, Some(n)) => writeln!(log, "warning: {n}")?,
             _ => {}
         }
+        if let Some(n) = &short {
+            writeln!(log, "warning: {n}")?;
+        }
         log.write_all(inv.shell_script("the command").as_bytes())?;
         writeln!(log, "----")?;
 
@@ -2283,7 +3364,8 @@ pub fn start_after(
             .with_context(|| format!("run {}", run.program.display()))?;
 
         let answers = || qmp::Qmp::connect(&sock, Duration::from_secs(2)).is_ok();
-        match came_up(&|| pid(vm), &answers, &|| detached.ended()) {
+        match came_up(&|| pid(vm), &answers, &detached, PID_FILE_WAIT) {
+            CameUp::Another(p) => bail!("{} already runs (pid {p})", vm.name()),
             CameUp::Running(p) => {
                 #[cfg(target_os = "linux")]
                 if let Some((hci, fd, bus)) = &bluetooth {
@@ -2293,6 +3375,7 @@ pub fn start_after(
                 {
                     radio.0 = None;
                 }
+                #[cfg(target_os = "linux")]
                 if matches!(launch, Launch::Scope(_)) {
                     let cgroup = std::fs::read_to_string(format!("/proc/{p}/cgroup")).ok();
                     let line = scope_weight_line(cgroup.as_deref(), |path| {
@@ -2304,28 +3387,44 @@ pub fn start_after(
                         let _ = writeln!(log, "{line}");
                     }
                 }
-                return Ok(started(p, progress));
+                #[cfg(target_os = "linux")]
+                crate::shutdown_lock::beside(vm, p, &launch, manager);
+                let unheard = qemu::unheard_note(&run_log(&vm.qemu_log()));
+                return Ok((p, note, short.into_iter().chain(unheard).collect()));
             }
-            CameUp::NotStarted => bail!("QEMU did not start:\n{}", tail(&vm.qemu_log(), 15)),
+            CameUp::NotStarted => bail!(
+                "QEMU has been loading for {} s and has not started {} yet, which may still come \
+                 up. Its log so far:\n{}",
+                START_WAIT.as_secs(),
+                vm.name(),
+                said_last(&vm.qemu_log(), 15)
+            ),
             CameUp::Exited => {
-                let log = tail(&vm.qemu_log(), 15);
+                let log = said_last(&vm.qemu_log(), 15);
+                if let Some(every) = every_driver_after(&log, ctx.gpu_driver.as_deref(), &inv) {
+                    let line = format!(
+                        "the VM's GPU is not one the graphics library can use: {AGAIN} with every \
+                         Vulkan driver loaded, so that it can take another GPU"
+                    );
+                    progress(&line);
+                    log_again(vm, &line);
+                    inv = every;
+                    last_ended()?;
+                    continue 'start;
+                }
+                tries += 1;
                 let how = ram_refused(&log, vm.config.profile, host);
                 if let Some(wait) = retry_after(how, tries) {
                     let line = format!(
-                        "Windows did not give the VM its RAM: starting it once more in {} s",
+                        "Windows did not give the VM its RAM: {AGAIN} in {} s",
                         wait.as_secs()
                     );
                     progress(&line);
-                    let log = std::fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(vm.qemu_log());
-                    if let Ok(mut log) = log {
-                        let _ = writeln!(log, "reims-ctl: {line}");
-                    }
+                    log_again(vm, &line);
                     std::thread::sleep(wait);
                     continue 'start;
                 }
+                crate::usb::let_go(&vm.config.usb);
                 bail!("{}", exited_message(vm, &log, how, left_copy));
             }
         }
@@ -2374,11 +3473,12 @@ fn give_bluetooth(
 /// What a start does with `vm` before it runs QEMU ([`start_after`]), and a script of
 /// `reims-ctl command` too ([`prepare_start`]): it refuses where this reims-ctl was updated since
 /// it started, where the VM runs, where a restore of it was cut off part way, where another VM
-/// runs on its disk, and where [`preflight`] refuses; it gives back the space its disk's image no
-/// longer uses ([`crate::compact::at_start`]); it finds its GPU's driver where the host has it
-/// now ([`refind_gpu`]), and adds `extras` for this start alone; and it trims an arm64 VM's
-/// auxiliary storage and finishes a first boot left, telling `go` how it went
-/// ([`crate::first_boot::finish`]).
+/// runs or is suspended on its files ([`refuse_shared_files`]), and where [`preflight`] refuses;
+/// it puts right firmware variables that a kill cut off ([`crate::firmware_vars::put_right`]);
+/// it gives back the space its disk's image no longer uses ([`crate::compact::at_start`]); it
+/// finds its GPU's driver where the host has it now ([`refind_gpu`]), and adds `extras` for this
+/// start alone; and it trims an arm64 VM's auxiliary storage and finishes a first boot left,
+/// telling `go` how it went ([`crate::first_boot::finish`]).
 fn ready_to_run(
     vm: &Vm,
     host: Host,
@@ -2389,28 +3489,35 @@ fn ready_to_run(
     // An interface left open across an update would give the VM its own build's kexts and ROM,
     // and start the update's QEMU.
     crate::update::refuse_replaced()?;
-    let starting = starting(vm)?;
     if let Some(p) = pid(vm) {
         if crate::first_boot::left(vm) {
             bail!("{}", first_boot_runs(vm, p));
         }
-        bail!("{} already runs (pid {p})", vm.name());
+        bail!("{}", already_runs(vm, p));
     }
-    crate::snapshot::refuse_cut_off(vm)?;
-    if let Some(other) = running_on_disk(vm)? {
-        bail!(
-            "{other} is running on {}'s disk, {}: stop it first. Two VMs on one disk corrupt it",
-            vm.name(),
-            crate::paths::tilde(&vm.disk())
+    crate::snapshot::refuse_waiting(vm)?;
+    refuse_shared_files(vm)?;
+    preflight(vm, host)?;
+    // What a suspend cut off, or one it came back from, left.
+    if crate::suspend::tidy(vm) {
+        progress(
+            "its last suspend was cut off before its state was whole, so macOS boots: what was \
+             unsaved in its open apps is lost",
         );
     }
-    preflight(vm, host)?;
+    crate::snapshot::finish_deletes(vm, progress);
+    // What an upgrade that was killed left.
+    crate::upgrade::tidy(vm);
+    // Before the firmware reads them: its variables, where a kill cut off their rewriting.
+    crate::firmware_vars::put_right(vm, progress)?;
     // Before QEMU opens the disk: give back the space its image holds that the guest no longer
     // uses, where that frees at least what the copy writes.
     let left_copy = crate::compact::at_start(vm, progress)?;
     // Its GPU's driver where the host has it now, saved where it moved.
     let mut found = vm.clone();
-    refind_gpu(&mut found, host, &crate::gpu::probes, progress)?;
+    let kept = found.config.gpu.driver_file.clone();
+    let probes = || crate::gpu::probes_with(kept.as_deref());
+    refind_gpu(&mut found, host, &probes, progress)?;
     // The frontend's own arguments and environment, for this start alone: after the GPU's
     // move above is saved, so no save a start makes can carry them into vm.toml.
     extras.apply(&mut found.config);
@@ -2423,17 +3530,14 @@ fn ready_to_run(
     Ok(Ready {
         vm: found,
         left_copy,
-        _starting: starting,
     })
 }
 
-/// What [`ready_to_run`] gives a start: the VM as it starts; whether the space its disk's image
-/// no longer used was given back by a copy ([`crate::compact::at_start`]); and the lock of an
-/// arm64 VM whose first boot is left ([`starting`]), held until the start ends.
+/// What [`ready_to_run`] gives a start: the VM as it starts, and whether it found a compacted copy
+/// of its disk that an earlier start left ([`crate::compact::at_start`]).
 struct Ready {
     vm: Vm,
     left_copy: bool,
-    _starting: Option<std::fs::File>,
 }
 
 /// What a script of `reims-ctl command` runs before its QEMU, through `reims-ctl
@@ -2444,7 +3548,7 @@ struct Ready {
 /// it, with `command`, the script's QEMU command and its environment ([`begin_script_log`]). The
 /// script then runs QEMU in its own process, its output going to that log: so QEMU runs in no
 /// systemd user scope of its own, which a start gives it ([`launch`]), and nothing waits on an
-/// arm64 VM's first boot.
+/// arm64 VM's first boot. The VM is held ([`hold_to_start`]) until this returns.
 pub fn prepare_start(
     vm: &Vm,
     host: Host,
@@ -2454,11 +3558,13 @@ pub fn prepare_start(
     command: &Invocation,
     progress: &mut dyn FnMut(&str),
 ) -> Result<()> {
+    let _held = hold_to_start(vm, progress)?;
+    let asked = AskedDriver::new(vm, host, extras);
     let ready = ready_to_run(vm, host, extras, &mut |_, _| Ok(()), progress)?;
     let vm = &ready.vm;
     let ctx = Ctx {
         headless,
-        ..context(vm, host)?
+        ..context(vm, host, asked)?
     };
     script_is_current(vm, &qemu::invocation(vm, &ctx)?, written_from, headless)?;
     // A VM asking for more vCPUs than this host has gets the host's count, said as a start says
@@ -2612,30 +3718,6 @@ fn start_line(vm: &Vm) -> String {
     )
 }
 
-/// The lock a start of an arm64 VM whose first boot is left holds from before it reads the VM's
-/// state until its QEMU runs or the start ends, in [`STARTING`] in the VM's directory: a second
-/// start, as a user's beside the start a waiting command runs after the guest reset the VM
-/// ([`crate::first_boot::wait`]), waits for it and then finds QEMU running, so no boot's end is
-/// finished twice, which would count a try twice. `None` for another VM, and where the VM's file
-/// system takes no lock.
-fn starting(vm: &Vm) -> Result<Option<std::fs::File>> {
-    if !crate::first_boot::left(vm) {
-        return Ok(None);
-    }
-    let path = vm.dir.join(STARTING);
-    let f = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&path)
-        .with_context(|| format!("open {}", path.display()))?;
-    Ok(f.lock().is_ok().then_some(f))
-}
-
-/// The file [`starting`] locks.
-const STARTING: &str = ".reims-ctl-starting";
-
 /// What a start of an arm64 VM whose first boot is left says where QEMU `p` runs it: a QEMU of
 /// this reims-ctl's ends as that boot does, and the start that waits on it, or the next, finishes
 /// the VM; an older reims-ctl's stays in Ambrosia after that boot, until it is stopped.
@@ -2661,40 +3743,49 @@ fn first_boot_runs(vm: &Vm, p: i32) -> String {
 enum CameUp {
     /// It runs, with this pid: QMP answered, or its pid file still named it at [`START_WAIT`].
     Running(i32),
+    /// Another QEMU runs the VM, with this pid, which its pid file names.
+    Another(i32),
     /// It exited: its pid file named it, then no running QEMU; or its process ended without
-    /// writing it; or it wrote none within [`PID_FILE_WAIT`].
+    /// writing it; or it wrote none within [`PID_FILE_WAIT`], where its process can't be watched.
     Exited,
-    /// Its pid file named no running QEMU at [`START_WAIT`].
+    /// Its process runs, and wrote no pid file within [`START_WAIT`].
     NotStarted,
 }
 
 /// How long a start waits for QEMU's QMP to answer.
 const START_WAIT: Duration = Duration::from_secs(60);
 
-/// How long a start waits for QEMU's pid file while it cannot tell that QEMU's process ended
-/// ([`crate::os::Detached::ended`]).
+/// How long a start waits for QEMU's pid file where it cannot tell whether QEMU's process runs
+/// ([`crate::os::Detached::watched`]).
 const PID_FILE_WAIT: Duration = Duration::from_secs(10);
 
 /// Waits up to [`START_WAIT`] for a start's QEMU, looking every 150 ms: it runs once `answers`
 /// (its QMP socket takes a client) while `pid` (what its pid file names, as [`pid`] reads it)
 /// names a running QEMU. It has exited where its pid file named it and then none; where its
-/// process has `ended` with none written, as QEMU's does where it cannot set up what an option
-/// asks, a host port to forward among them; and where none is written within [`PID_FILE_WAIT`].
-/// Each end is looked at once more 200 ms later, for a pid file written meanwhile.
+/// process, `launched`, has ended with none written, as QEMU's does where it cannot set up what an
+/// option asks, a host port to forward among them; and where none is written within
+/// `unwatched`, [`PID_FILE_WAIT`], and that process can't be watched. One that lives is waited for,
+/// as QEMU can take longer than that to load from a slow disk. Each end is looked at once more 200 ms later, for a pid file written
+/// meanwhile. A pid file that names another running QEMU than `launched` is that one's, and
+/// `launched`, which can't take the file's lock from it, ends by itself.
 fn came_up(
     pid: &dyn Fn() -> Option<i32>,
     answers: &dyn Fn() -> bool,
-    ended: &dyn Fn() -> bool,
+    launched: &crate::os::Detached,
+    unwatched: Duration,
 ) -> CameUp {
     let start = Instant::now();
     let mut seen = false;
     loop {
         if let Some(p) = pid() {
             seen = true;
+            if !launched.may_be(p) {
+                return CameUp::Another(p);
+            }
             if answers() {
                 return CameUp::Running(p);
             }
-        } else if seen || ended() || start.elapsed() > PID_FILE_WAIT {
+        } else if seen || launched.ended() || !launched.watched() && start.elapsed() > unwatched {
             // QEMU wrote its pid file and exited, exited without writing it, or never wrote it.
             std::thread::sleep(Duration::from_millis(200));
             if pid().is_none() {
@@ -2711,6 +3802,49 @@ fn came_up(
     }
 }
 
+/// What a start says as it runs QEMU once more, after a try that ended, in the line it writes to
+/// QEMU's log ([`log_again`]).
+const AGAIN: &str = "starting it once more";
+
+/// Writes `line`, which holds [`AGAIN`], into `vm`'s QEMU log after the try that ended, so that
+/// what reads the log sees one start that goes on, not a QEMU that crashed ([`stopped`]).
+fn log_again(vm: &Vm, line: &str) {
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(vm.qemu_log());
+    if let Ok(mut log) = log {
+        let _ = writeln!(log, "reims-ctl: {line}");
+    }
+}
+
+/// `inv`, a start's command that loads the Vulkan driver `own` alone ([`Ctx::gpu_driver`]), with
+/// every driver loaded, where `log`, the tail of QEMU's log of that start, shows the library opened
+/// no GPU: the VM's GPU does not meet what the library asks of one, which reims-ctl cannot tell, and
+/// no other GPU was there to take, as the library takes one where every driver is loaded. None for
+/// a command that already loads every driver, or drivers the VM or the user names.
+pub fn every_driver_after(log: &str, own: Option<&Path>, inv: &Invocation) -> Option<Invocation> {
+    let own = own?.to_string_lossy();
+    let limits = |(k, v): &(String, String)| {
+        ["VK_DRIVER_FILES", "VK_ICD_FILENAMES"].contains(&k.as_str()) && *v == own
+    };
+    if !log.contains(NO_GPU_OPENED) || !inv.env.iter().any(limits) {
+        return None;
+    }
+    let mut every = inv.clone();
+    every.env.retain(|e| !limits(e));
+    Some(every)
+}
+
+/// The code in the line the library writes on stderr where it opens no GPU: no device the loader
+/// lists meets what it asks of one. It is the library's name (`RtRefusal::NoDevice`'s, in
+/// reims-vgpu-vulkan's `rt_platform::unbuilt`), whose tests hold this constant to it.
+const NO_GPU_OPENED: &str = "rt-refused-no-device";
+
+/// What that line says instead where the host has no Vulkan driver the loader finds: ash's words
+/// for `VK_ERROR_INCOMPATIBLE_DRIVER`, to which the same tests hold this.
+const NO_DRIVER: &str = "Unable to find a Vulkan driver";
+
 /// How long a start waits before it runs QEMU once more, after its `tries`th try ended `how`
 /// ([`ram_refused`]): [`COMMIT_RETRY`] after a first try Windows refused the VM's RAM
 /// ([`RamRefused::Commit`]); otherwise no more tries, and a second refusal among them ends the
@@ -2723,6 +3857,15 @@ pub fn retry_after(how: Option<RamRefused>, tries: u32) -> Option<Duration> {
 /// How long a start Windows refused the VM's RAM waits before it runs QEMU once more
 /// ([`retry_after`]).
 pub const COMMIT_RETRY: Duration = Duration::from_secs(10);
+
+/// How a [`stop`] left the VM off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Off {
+    /// macOS shut down, or the VM was off, or its state is saved ([`crate::suspend`]).
+    Shut,
+    /// Its power was cut: macOS did not shut down.
+    Cut,
+}
 
 /// Stops the VM: macOS's Control-Option-Command-Power on the USB keyboard ("quit all apps, then
 /// shut down", which asks about unsaved documents), then, a third of `timeout` in, the machine's
@@ -2737,11 +3880,16 @@ pub const COMMIT_RETRY: Duration = Duration::from_secs(10);
 /// button shut down a guest whose Setup Assistant is open, which macOS opens once on a Mac it has
 /// not run on (`create`'s note, `new_mac_note`) and on a fresh install's first boots; the stop
 /// request does, from the boot after the guest's drivers wrote its job. A guest whose drivers do
-/// not take the request (older drivers, an arm64 VM's) gets the keys and the button alone, as
+/// not take the request (older drivers) gets the keys and the button alone, as
 /// before it, and its stop ends in the power-off, saying why it may have come; where nothing
 /// reached the guest, it says that instead ([`UNASKED`]), since no question in the guest held
 /// anything up. A stop with no `timeout` sends no request: it waits for the guest, its save
 /// prompts among it, as long as that takes.
+///
+/// Where QEMU does not take the keys ([`qmp::untaken`]), as while another program's client holds its
+/// socket, the guest runs on unasked: a stop with a `timeout` sends them again each [`ASK_AGAIN`],
+/// and nothing else before them, for up to twice the `timeout`, and the guest has the whole
+/// `timeout` from when they are taken. One with none ends with an error.
 ///
 /// An arm64 VM in its first boot ([`crate::first_boot::left`]) gets neither: the stop powers the
 /// VM off at once, saying that its next start finishes what that boot did, and with no
@@ -2749,30 +3897,79 @@ pub const COMMIT_RETRY: Duration = Duration::from_secs(10);
 /// once waited out its timeout in Ambrosia, where an older reims-ctl's QEMU stays after that
 /// boot's reset, and blamed a question in the guest ([`NO_SHUTDOWN`]).
 ///
-/// So does a stop with no `timeout` of a VM QEMU paused because the host's disk is full
-/// ([`DiskFull`]), whose guest does not run to shut down: it asks QMP first, sending no keys,
-/// which the guest would read once resumed, and every [`PAUSE_LOOK`] while it waits, and ends
-/// with an error naming the disk and the ways out where QEMU paused it. A stop with a `timeout`
-/// waits it out as for any guest that does not shut down, then powers the VM off, saying what
-/// that loses.
+/// So does a stop with no `timeout` of a VM whose guest stands still ([`paused`]), as where the
+/// host's disk is full or QMP paused it, and does not run to shut down: it asks QMP first, sending
+/// no keys, which the guest would read once resumed, and every [`PAUSE_LOOK`] while it waits, and
+/// ends with an error saying why, and the ways on. A stop with a `timeout` waits it out as for any
+/// guest that does not shut down, then powers the VM off, saying that it stood still
+/// ([`STOOD_STILL`]) or, on a full disk, what that loses.
+///
+/// A VM whose control socket is gone, as after a cleaner of temporary files took it, can be asked
+/// nothing: a stop of it, with a `timeout` or none, ends within [`SOCKET_WAIT`] with an error
+/// ([`unreachable()`]) and leaves it running, as waiting the `timeout` out would power off a guest
+/// that nothing asked to shut down. The first boot's stop, which asks the guest nothing, is as ever.
+///
+/// A VM the host's hypervisor failed on ([`Paused::Failed`]) can't shut down, nor run on: a stop
+/// of it, with a `timeout` or none, says so and powers it off at once.
+///
+/// A stop of a VM that is being suspended waits for the suspend, which ends the VM once it is saved,
+/// whatever its `timeout` ([`crate::suspend::end_with`]); with `force` it gives the save up and ends
+/// the VM, saying that the save was not finished.
+///
+/// A VM whose suspend was cut off stands still, and could not shut down: it runs on first
+/// ([`resume`]), and is then asked to. Where its state was already whole it is powered off, and
+/// stays suspended.
+///
+/// Where it ends the VM without macOS having shut down, it says so ([`Off::Cut`]), which
+/// `reims-ctl stop` exits with a status of its own for.
 ///
 /// Stops the VM's QEMU ([`stop_qemu`]) and lets go of the host Wi-Fi radio its guest was given
 /// (wifi.rs): a helper with no QEMU has no reason to hold the card, whether or not QEMU came
 /// down by our asking, so the helper goes whichever way the stop went.
 ///
 /// Stopped or not, the markers that keep the host's usbmuxd off the VM's iOS devices go where no
-/// running VM has them ([`crate::usb::hold_ios`]).
+/// running VM has them, and the host's drivers take the USB devices that a QEMU that had to be
+/// killed gave no driver back ([`crate::usb::let_go`]).
 pub fn stop(
     vm: &Vm,
     force: bool,
     timeout: Option<Duration>,
-    mut progress: impl FnMut(&str),
-) -> Result<()> {
-    let ended = stop_qemu(vm, force, timeout, &mut progress);
-    crate::wifi::stop_radio(vm, &mut progress);
-    // The adapter this VM's QEMU held goes back to the host's driver however the stop ended:
-    // left unbound it is an adapter the host cannot see (bluetooth.rs). Only once QEMU is
-    // gone, though: a stop that timed out leaves a QEMU still driving it.
+    progress: impl FnMut(&str),
+) -> Result<Off> {
+    let mut progress = progress;
+    let saving = running(vm) && crate::suspend::under_way(vm);
+    if saving && !force {
+        let off = crate::suspend::end_with(vm, &mut progress)?;
+        end_radios(vm, &mut progress);
+        return Ok(off);
+    }
+    if saving {
+        // One stuck in its save, on a disk that takes nothing, answers no quit and holds a SIGTERM
+        // until the save ends.
+        if !crate::suspend::give_up(vm, &mut progress)
+            && let Some(p) = pid(vm)
+            && let Some(end) = crate::os::ENDS.last()
+        {
+            (end.send)(p);
+            wait_gone(p, end_wait(end, true));
+        }
+    }
+    let stopped = stop_qemu(vm, force, timeout, &mut progress);
+    if saving && stopped.is_ok() {
+        progress(crate::suspend::given_up(vm));
+    }
+    end_radios(vm, &mut progress);
+    crate::usb::let_go(&vm.config.usb);
+    stopped
+}
+
+/// The legacy radios a stopped VM leaves behind: its host Wi-Fi radio's helper goes, and the
+/// Bluetooth adapter its QEMU held, once that QEMU is gone, goes back to the host's driver —
+/// left unbound it is an adapter the host cannot see (bluetooth.rs). Only once QEMU is gone,
+/// though: a stop that timed out leaves a QEMU still driving it, and a VM whose save ended on
+/// its own has just lost its QEMU here.
+fn end_radios(vm: &Vm, progress: &mut impl FnMut(&str)) {
+    crate::wifi::stop_radio(vm, progress);
     #[cfg(target_os = "linux")]
     if let Some(b) = &vm.config.bluetooth
         && !running(vm)
@@ -2780,8 +3977,6 @@ pub fn stop(
     {
         progress("Bluetooth: adapter handed back to the host");
     }
-    crate::usb::hold_ios(None, &vm.config.usb);
-    ended
 }
 
 /// [`stop`]'s work on QEMU.
@@ -2790,10 +3985,10 @@ fn stop_qemu(
     force: bool,
     timeout: Option<Duration>,
     mut progress: impl FnMut(&str),
-) -> Result<()> {
+) -> Result<Off> {
     let Some(p) = pid(vm) else {
         progress("not running");
-        return Ok(());
+        return Ok(Off::Shut);
     };
     let sock = vm.qmp_socket();
     let first_boot = !force && crate::first_boot::left(vm);
@@ -2805,17 +4000,37 @@ fn stop_qemu(
             vm.name()
         );
     }
-    // Whether neither the keys nor the button reached the guest.
+    if !force && !first_boot && !has_socket(vm, p) {
+        if alive(p) {
+            bail!(unreachable(vm));
+        }
+        progress("shut down");
+        return Ok(Off::Shut);
+    }
+    if !force && crate::suspend::cut_off(vm) && matches!(paused(vm, PAUSE_WAIT), Ok(Some(_))) {
+        if crate::suspend::saved(vm) {
+            progress("it is suspended, its state whole: ending its QEMU");
+            return power_off(vm, p, &mut progress).map(|()| Off::Shut);
+        }
+        progress("a suspend of it was cut off, and its guest stands still: resuming it first");
+        if let Err(e) = resume(vm) {
+            progress(&format!("{e:#}"));
+        }
+    }
+    // Whether nothing asked has reached the guest.
     let mut unasked = false;
-    // A stop with no timeout ends where QEMU paused the VM for a full disk, as it would wait
-    // for good: no guest runs to shut down, and it powers nothing off. A QMP socket that does
-    // not answer says nothing of a pause.
-    let unpaused = || match disk_full(vm, PAUSE_WAIT) {
-        Ok(Some(f)) if timeout.is_none() => Err(anyhow::Error::msg(f.unstopped(vm))),
-        _ => Ok(()),
+    // Whether the hypervisor failed on it, so no guest runs on to shut down: asked first, and by a
+    // stop with no timeout as it waits. Such a stop ends where the guest stands still for another
+    // reason, as it would wait for good, and it powers nothing off. A QMP socket that does not
+    // answer says nothing of either.
+    let failed = || match paused(vm, PAUSE_WAIT) {
+        Ok(Some(Paused::Failed)) => Ok(true),
+        Ok(Some(why)) if timeout.is_none() => Err(anyhow::Error::msg(why.unstopped(vm))),
+        _ => Ok(false),
     };
-    if !force && !first_boot && timeout.is_none() {
-        unpaused()?;
+    if !force && !first_boot && failed()? {
+        progress(FAILED);
+        return power_off(vm, p, &mut progress).map(|()| Off::Cut);
     }
     if !force && !first_boot {
         let chord: Vec<_> = ["ctrl", "alt", "meta_l", "power"]
@@ -2823,34 +4038,72 @@ fn stop_qemu(
             .map(|k| json!({ "type": "qcode", "data": k }))
             .collect();
         let keys = json!({ "keys": chord, "hold-time": 200 });
-        let asked = match qmp::run(&sock, "send-key", Some(keys)) {
-            Ok(_) => {
-                progress("asked the guest to shut down (Control-Option-Command-Power)");
-                true
-            }
-            Err(e) => {
+        let send_keys = || qmp::run(&sock, "send-key", Some(keys.clone()));
+        // QEMU may take nothing yet ([`qmp::untaken`]): the keys, whose shutdown asks what to do with
+        // unsaved work, are then sent alone until it does, and the guest's time starts from there.
+        let mut unreached = crate::work::Waited::new();
+        let mut told = false;
+        let asked = loop {
+            let e = match send_keys() {
+                Ok(_) => {
+                    progress(KEYS_SENT);
+                    break Some(true);
+                }
+                Err(e) => e,
+            };
+            if !told {
                 progress(&keys_unsent(&e));
-                false
+                told = true;
+            }
+            if !qmp::untaken(&e) {
+                break Some(false);
+            }
+            let Some(t) = timeout else {
+                bail!(
+                    "{e:#}: the keys do not reach {}, which runs on; a forced stop powers it off",
+                    vm.name()
+                );
+            };
+            if unreached.look_over(ASKS_WAIT) >= t * 2 {
+                break None;
+            }
+            if wait_gone(p, ASK_AGAIN) {
+                progress("shut down");
+                return Ok(Off::Shut);
             }
         };
-        let start = Instant::now();
-        let button_at = timeout.unwrap_or(DEFAULT_STOP_TIMEOUT) / 3;
-        let mut button = false;
+        unasked = asked.is_none();
+        let mut waited = crate::work::Waited::new();
         // The stop request goes beside the button a third of a timeout in, never sooner: it
         // skips the save prompts the keys ask, so a desktop gets those first.
+        let button_at = timeout.unwrap_or(DEFAULT_STOP_TIMEOUT) / 3;
         let request_at = request_at(timeout);
-        let mut requested = false;
-        let mut looked = start;
-        while timeout.is_none_or(|t| start.elapsed() < t) {
+        let (mut button, mut requested) = (false, false);
+        let mut looked = Instant::now();
+        while let Some(asked) = asked {
+            let spent = waited.look();
+            if timeout.is_some_and(|t| spent >= t) {
+                break;
+            }
             if !alive(p) {
                 progress("shut down");
-                return Ok(());
+                return Ok(Off::Shut);
+            }
+            if !vm.pidfile().exists() {
+                progress(ENDING);
+                if !wait_gone(p, crate::os::QUIT_WAIT) {
+                    power_off(vm, p, &mut progress)?;
+                }
+                progress("shut down");
+                return Ok(Off::Shut);
             }
             if timeout.is_none() && looked.elapsed() >= PAUSE_LOOK {
-                unpaused()?;
+                if failed()? {
+                    break;
+                }
                 looked = Instant::now();
             }
-            if !button && (!asked || start.elapsed() >= button_at) {
+            if !button && (!asked || spent >= button_at) {
                 button = true;
                 match qmp::run(&sock, "system_powerdown", None) {
                     Ok(_) => progress("still running: pressed its power button"),
@@ -2859,16 +4112,15 @@ fn stop_qemu(
                          a forced stop powers it off",
                         vm.name()
                     ),
+                    // QEMU removes its socket as it ends: the guest did what the keys asked.
+                    Err(_) if asked && std::fs::symlink_metadata(&sock).is_err() => {}
                     Err(e) => {
                         progress(&button_unsent(&e, asked));
                         unasked = !asked;
                     }
                 }
             }
-            if let Some(at) = request_at
-                && !requested
-                && start.elapsed() >= at
-            {
+            if !requested && request_at.is_some_and(|at| spent >= at) {
                 requested = true;
                 // A refusal (older drivers, another display device, an older QEMU) says nothing:
                 // the stop goes on as it did before the request.
@@ -2881,23 +4133,99 @@ fn stop_qemu(
         }
     }
     // A VM QEMU paused does not shut down: its guest does not run.
-    match disk_full(vm, PAUSE_WAIT) {
-        Ok(Some(f)) => progress(&f.lost(vm)),
+    match paused(vm, PAUSE_WAIT) {
+        Ok(Some(Paused::DiskFull(f))) => progress(&f.lost(vm)),
+        Ok(Some(Paused::Failed)) if !force => progress(FAILED),
         _ if first_boot => progress(&format!(
             "{}. Powering it off; reims-ctl start {} then finishes what that boot did",
             first_boot_stop(vm),
             vm.name()
         )),
+        Ok(Some(_)) if !force => progress(STOOD_STILL),
         _ if unasked => progress(UNASKED),
         _ if !force => progress(NO_SHUTDOWN),
         _ => {}
     }
-    power_off(vm, p, &mut progress)
+    power_off(vm, p, &mut progress).map(|()| Off::Cut)
+}
+
+/// Ends `vm` as the user's session ends or the computer shuts down: macOS is shut down as a stop
+/// with the timeout `within` does it ([`stop`]), where it can answer. A guest that can't is waited
+/// for no time: one that stands still ([`paused`]), and one with no macOS up yet ([`no_macos_yet`])
+/// are powered off at once. One that is being saved ends once it is saved, as at any stop, and one
+/// whose save was cut off runs on first.
+#[cfg(any(target_os = "linux", all(unix, test)))]
+pub fn end_with_session(vm: &Vm, within: Duration, progress: impl FnMut(&str)) -> Result<()> {
+    let answers = match paused(vm, PAUSE_WAIT) {
+        Ok(Some(Paused::CutOff)) | Err(_) => true,
+        Ok(Some(_)) => false,
+        Ok(None) => !no_macos_yet(vm),
+    };
+    stop(vm, !answers, Some(within), progress).map(|_| ())
+}
+
+/// Whether the running `vm` has no macOS up that could shut down: its graphics driver has not
+/// started ([`driver_started`]).
+#[cfg(any(target_os = "linux", all(unix, test)))]
+fn no_macos_yet(vm: &Vm) -> bool {
+    driver_started(vm) == Some(false)
+}
+
+/// Whether macOS's kernel has started the graphics driver in the running `vm`, which takes the
+/// display changes (reims-graphics-pci's `display-changes`) as it starts, and lets them go at a
+/// reset: before that the VM is at its firmware, OpenCore's picker or the kernel's start. Drivers
+/// from before that look as if they had not started. `None` where the device can't tell: an arm64
+/// VM's, whose displays have no connected state, VMware SVGA's, an older QEMU's, and a QEMU that
+/// does not answer.
+pub fn driver_started(vm: &Vm) -> Option<bool> {
+    let mut q = qmp::Qmp::connect(&vm.qmp_socket(), PAUSE_WAIT).ok()?;
+    if q.display("connected").ok()?.as_u64()? == 0 {
+        return None;
+    }
+    q.display("display-changes").ok()?.as_bool()
+}
+
+/// How long a stop looks for the VM's control socket: QEMU makes it a moment after its pid file as
+/// it starts, and removes it a moment before it ends.
+const SOCKET_WAIT: Duration = Duration::from_secs(5);
+
+/// Whether the control socket of `vm`, whose QEMU is `p`, is there, within [`SOCKET_WAIT`], or
+/// until `p` ends.
+fn has_socket(vm: &Vm, p: i32) -> bool {
+    let there = || std::fs::symlink_metadata(vm.qmp_socket()).is_ok();
+    until(SOCKET_WAIT, || there() || !alive(p)) && there()
+}
+
+/// What a stop says of a running VM whose control socket is gone: where it was, and the two ways
+/// to stop the VM.
+fn unreachable(vm: &Vm) -> String {
+    format!(
+        "{} runs on, but its control socket, {}, is gone, so reims-ctl can't ask it to shut down. \
+         Shut macOS down from inside it (Apple menu, Shut Down), which keeps your work; a forced \
+         stop powers it off",
+        vm.name(),
+        crate::paths::tilde(&vm.qmp_socket())
+    )
 }
 
 /// The display device's property whose set to true asks the guest to shut down (QEMU's
 /// reims-graphics-pci `x-stop-request`, the library's `rvg_graphics_device_request_stop`).
 const STOP_REQUEST_PROPERTY: &str = "x-stop-request";
+
+/// What a stop says once QEMU took the keys that ask the guest to shut down.
+pub const KEYS_SENT: &str = "asked the guest to shut down (Control-Option-Command-Power)";
+
+/// What a stop says once the guest is off and QEMU has yet to end: QEMU removes its pid file as its
+/// exit ends (`qemu_unlink_pidfile`, its system/vl.c), and on Windows its process can take many
+/// seconds more to go ([`crate::os::QUIT_WAIT`]). Nothing is left for a person to do or to lose.
+pub const ENDING: &str = "macOS is off; QEMU is still closing";
+
+/// How long a stop none of whose requests QEMU took waits before it asks again.
+const ASK_AGAIN: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 5000 });
+
+/// The longest one turn of a stop takes that sends the keys and is not answered:
+/// [`qmp::ANSWER`] for the connection and for QEMU's greeting, and [`ASK_AGAIN`].
+const ASKS_WAIT: Duration = Duration::from_secs(25);
 
 /// What a stop says once the guest's drivers took its request to shut down.
 pub const REQUESTED: &str = "asked it to shut down through reims-vgpu's drivers too";
@@ -2909,19 +4237,25 @@ fn request_at(timeout: Option<Duration>) -> Option<Duration> {
     timeout.map(|t| t / 3)
 }
 
-/// The `qom-set` that asks the guest to shut down ([`STOP_REQUEST_PROPERTY`]).
-fn stop_request() -> serde_json::Value {
-    json!({ "path": crate::logs::DISPLAY_PATH, "property": STOP_REQUEST_PROPERTY, "value": true })
+/// How long a stop of `vm` waits for a guest that asks the person about unsaved work, before it is
+/// told to shut down without asking ([`request_at`]), or, on VMware SVGA, whose guest can't be told,
+/// is powered off; None where it waits as long as that takes.
+pub fn told_after(vm: &Vm) -> Option<Duration> {
+    let timeout = vm.config.stop_timeout();
+    match vm.config.graphics().library() {
+        true => request_at(timeout),
+        false => timeout,
+    }
 }
 
 /// Asks the guest on QMP's `sock` to shut down through its display device: the reims-graphics
-/// device posts the request to the guest's x86-64 kext, and a launchd job RgfxGate writes runs
+/// device posts the request to the guest's kext, and a launchd job RgfxGate writes runs
 /// macOS's own `/sbin/shutdown -h now`, which Setup Assistant does not hold up
 /// (docs/graphics-kext/design.md, "The stop request"). QMP's error where the guest's drivers do
-/// not take the request (older drivers, an arm64 VM's), the device is VMware SVGA, or QEMU
+/// not take the request (older drivers), the device is VMware SVGA, or QEMU
 /// predates the property.
-fn request_stop(sock: &Path) -> Result<()> {
-    qmp::run(sock, "qom-set", Some(stop_request())).map(drop)
+pub fn request_stop(sock: &Path) -> Result<()> {
+    qmp::Qmp::connect(sock, qmp::ANSWER)?.set_display(STOP_REQUEST_PROPERTY, json!(true))
 }
 
 /// What a stop says of an arm64 VM in its first boot ([`crate::first_boot::left`]): what that
@@ -2948,21 +4282,60 @@ fn button_unsent(e: &anyhow::Error, asked: bool) -> String {
     }
 }
 
-/// What a stop says as it powers off a guest that did not shut down in its timeout.
+/// What a stop says as it powers off a guest that did not shut down in its timeout. It names each
+/// thing that can hold a shutdown up, as the host can't see which one did: macOS's installer and
+/// Recovery among them, where no one is logged in to take the keys and the job that carries out
+/// the stop request isn't there.
 pub const NO_SHUTDOWN: &str = "the guest did not shut down in time (a question about an unsaved \
-     document, or Setup Assistant, which macOS opens once on a new Mac, holds it up: answer it in \
-     the VM's window): powering off";
+     document, a locked screen, or Setup Assistant, which macOS opens once on a new Mac, can hold \
+     it up: look in the VM's window; macOS's installer and Recovery may not take the request at \
+     all): powering off";
+
+/// What a stop says as it powers off a guest that stands still ([`paused`]): no question in it held
+/// the shutdown up, as [`NO_SHUTDOWN`] has it.
+pub const STOOD_STILL: &str = "the guest stands still, so it could not shut down: powering off";
 
 /// What a stop says as it powers off a guest that neither its keys nor its power button reached:
 /// nothing in the guest held a shutdown up, as [`NO_SHUTDOWN`] has it, since none was asked for.
 pub const UNASKED: &str = "neither the keys nor the power button reached the guest, so nothing \
      asked it to shut down: powering off";
 
+/// What a stop says as it powers off a VM the host's hypervisor failed on ([`Paused::Failed`]).
+pub const FAILED: &str = "this computer's hypervisor could not go on with it, so its guest can't \
+     shut down: powering off";
+
+/// Ends the QEMU `p` of `vm` once a suspend has written the VM's state: its guest stands still, so
+/// nothing is lost however QEMU ends ([`power_off`]).
+pub fn end_saved(vm: &Vm, p: i32) -> Result<()> {
+    let ended = power_off(vm, p, &mut |_: &str| {});
+    crate::usb::let_go(&vm.config.usb);
+    ended.with_context(|| {
+        format!(
+            "{} is suspended, but its QEMU did not end: end it before the next start",
+            vm.name()
+        )
+    })
+}
+
+/// What a stop says of a QEMU that did not take its `quit`, as it goes on to end it.
+pub const UNANSWERED: &str = "QEMU does not answer: ending it";
+
 /// Powers the VM off: QMP's `quit`, then, where QEMU has not ended [`crate::os::QUIT_WAIT`] on,
-/// each of [`crate::os::ENDS`] in turn, each followed by its wait ([`end_wait`]).
+/// each of [`crate::os::ENDS`] in turn, each followed by its wait ([`end_wait`]). A QEMU that did
+/// not answer took no `quit`: it is told, and an end QEMU takes as one follows at once.
 fn power_off(vm: &Vm, p: i32, progress: &mut impl FnMut(&str)) -> Result<()> {
-    let quit = qmp::run(&vm.qmp_socket(), "quit", None).is_ok();
-    if wait_gone(p, crate::os::QUIT_WAIT) {
+    let quit = qmp::run(&vm.qmp_socket(), "quit", None);
+    let unanswered = quit.as_ref().is_err_and(qmp::untaken);
+    let quit = quit.is_ok();
+    if unanswered {
+        progress(UNANSWERED);
+    }
+    let asks_again = crate::os::ENDS.first().is_some_and(|end| end.quits);
+    let wait = match unanswered && asks_again {
+        true => Duration::ZERO,
+        false => crate::os::QUIT_WAIT,
+    };
+    if wait_gone(p, wait) {
         progress("powered off");
         return Ok(());
     }
@@ -2989,15 +4362,9 @@ fn end_wait(end: &crate::os::End, quit: bool) -> Duration {
     }
 }
 
-fn wait_gone(p: i32, t: Duration) -> bool {
-    let deadline = Instant::now() + t;
-    while Instant::now() < deadline {
-        if !alive(p) {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    !alive(p)
+/// Whether process `p` ended within `t`, of the time the computer was awake.
+pub fn wait_gone(p: i32, t: Duration) -> bool {
+    until(t, || !alive(p))
 }
 
 /// How a start's QEMU ended for want of host memory for the VM's RAM ([`ram_refused`]).
@@ -3020,7 +4387,8 @@ pub enum RamRefused {
 /// of host memory for the VM's RAM, where QEMU takes all of that RAM as it starts
 /// ([`Profile::ram_whole_at_start`]); and how.
 ///
-/// Nothing checks the host's memory before a start: what the host can give is read at one moment
+/// No start is refused for the host's memory, and one that leaves the host short of it only says so
+/// ([`short_host_note`]): what the host can give is read at one moment
 /// ([`crate::os::memory_room_mib`]), and grows past that reading where the kernel can reclaim
 /// more than Linux's `MemAvailable` counts or Windows grows a page file it manages, so a check
 /// would refuse starts that work (the 32 GiB VM whose RAM Windows refused, [`RamRefused::Commit`],
@@ -3041,16 +4409,68 @@ pub fn ram_refused(log: &str, profile: Profile, host: Host) -> Option<RamRefused
     }
 }
 
-/// What a start adds where QEMU ended for want of host memory for the VM's RAM, `how`
-/// ([`ram_refused`]): what the VM needs, what the host can give now, `room_mib`
-/// ([`crate::os::memory_room_mib`]), where it says, and what to do.
-pub fn memory_note(name: &str, memory_mib: u64, room_mib: Option<u64>, how: RamRefused) -> String {
-    let gib = |mib: u64| match mib % 1024 {
+/// `mib` of memory as the notes on a host's memory say it.
+fn gib(mib: u64) -> String {
+    match mib % 1024 {
         0 => format!("{} GiB", mib / 1024),
         _ => format!("{:.1} GiB", mib as f64 / 1024.0),
+    }
+}
+
+/// The memory a start leaves the host's other programs below which it says so
+/// ([`short_host_note`]), in MiB. A GPU that shares the CPU's memory takes what it holds for the
+/// guest out of it too, about 1 GiB in use on a Radeon 780M (measured).
+const HOST_KEEPS_MIB: u64 = 2048;
+
+/// What a start says where the VM's RAM, `memory_mib`, leaves the host less than
+/// [`HOST_KEEPS_MIB`] of the memory it can give now, `free_mib` ([`crate::os::memory_free_mib`]),
+/// and what to do. The VM starts all the same: a host with swap gives it the RAM, and is slow for
+/// it. `reims-ctl set`, which gives a VM less, refuses a suspended one (`saved`). None where the
+/// host keeps enough.
+pub fn short_host_note(name: &str, memory_mib: u64, free_mib: u64, saved: bool) -> Option<String> {
+    let left = free_mib.saturating_sub(memory_mib);
+    if left >= HOST_KEEPS_MIB {
+        return None;
+    }
+    let ram = gib(memory_mib);
+    let short = match left {
+        0 => format!(
+            "takes {ram} of RAM, and this host has {} free",
+            gib(free_mib)
+        ),
+        _ => format!(
+            "takes {ram} of RAM, which leaves this host {} free",
+            gib(left)
+        ),
     };
+    let less = if saved {
+        String::from("as its RAM can't change while it is suspended")
+    } else {
+        format!("or give the VM less with reims-ctl set {name} --memory SIZE")
+    };
+    Some(format!(
+        "{name} {short}, so the whole computer may become slow or stop responding: close programs, \
+         {less}"
+    ))
+}
+
+/// What a start adds where QEMU ended for want of host memory for the VM's RAM, `how`
+/// ([`ram_refused`]): what the VM needs, what the host can give now, `room_mib`
+/// ([`crate::os::memory_room_mib`]), where it says, and what to do. `reims-ctl set`, which gives a
+/// VM less, refuses a suspended one (`saved`).
+pub fn memory_note(
+    name: &str,
+    memory_mib: u64,
+    room_mib: Option<u64>,
+    how: RamRefused,
+    saved: bool,
+) -> String {
     let need = gib(memory_mib);
-    let less = format!("give it less with reims-ctl set {name} --memory SIZE");
+    let less = if saved {
+        String::from(", as its RAM can't change while it is suspended")
+    } else {
+        format!(", or give it less with reims-ctl set {name} --memory SIZE")
+    };
     let lead = match how {
         RamRefused::Silent => {
             "QEMU ended without an error of its own, as the kernel ends a process it cannot give \
@@ -3066,17 +4486,17 @@ pub fn memory_note(name: &str, memory_mib: u64, room_mib: Option<u64>, how: RamR
             return match room_mib {
                 Some(r) if r >= memory_mib => format!(
                     "{commit}, and Windows can commit {} more now, enough for it, so starting it \
-                     again may work. If it does not, close programs to free memory, or {less}",
+                     again may work. If it does not, close programs to free memory{less}",
                     gib(r)
                 ),
                 Some(r) => format!(
                     "{commit}, and Windows can commit {} more now. Close programs to free \
-                     memory, or {less}, and start it again",
+                     memory{less}, and start it again",
                     gib(r)
                 ),
-                None => format!(
-                    "{commit}. Close programs to free memory, or {less}, and start it again"
-                ),
+                None => {
+                    format!("{commit}. Close programs to free memory{less}, and start it again")
+                }
             };
         }
     };
@@ -3085,7 +4505,7 @@ pub fn memory_note(name: &str, memory_mib: u64, room_mib: Option<u64>, how: RamR
         .unwrap_or_default();
     format!(
         "{lead}: {name} needs {need} of free memory to start, since QEMU allocates all of its RAM \
-         as it starts{room}. Free some, or {less}"
+         as it starts{room}. Free some{less}"
     )
 }
 
@@ -3093,13 +4513,23 @@ pub fn memory_note(name: &str, memory_mib: u64, room_mib: Option<u64>, how: RamR
 /// the VM's RAM needs where QEMU ended for want of host memory, `how` ([`memory_note`]), the
 /// host port where QEMU could not forward one of the VM's ([`forward_note`]), and, where QEMU
 /// could not lock the VM's disk and the start found a copy an earlier start's compaction left
-/// (`left_copy`, [`crate::compact::at_start`]), that compaction's qemu-img as what may hold it.
+/// (`left_copy`, [`crate::compact::at_start`]), that compaction's qemu-img as what may hold it;
+/// where the library opened no GPU, that the VM can't run here and what may help; and the way
+/// on where a library it loads isn't there ([`crate::install::library_note`]), but for a suspended
+/// VM, which comes back on the QEMU it ran on.
 fn exited_message(vm: &Vm, log: &str, how: Option<RamRefused>, left_copy: bool) -> String {
+    let saved = crate::suspend::saved(vm);
     let mut said = format!("QEMU exited:\n{log}");
     if let Some(how) = how {
         let room = crate::os::memory_room_mib();
         said.push('\n');
-        said.push_str(&memory_note(vm.name(), vm.config.memory_mib, room, how));
+        said.push_str(&memory_note(
+            vm.name(),
+            vm.config.memory_mib,
+            room,
+            how,
+            saved,
+        ));
     }
     if let Some((forward, ssh)) = forward_refused(log, &vm.config.network) {
         said.push('\n');
@@ -3109,6 +4539,7 @@ fn exited_message(vm: &Vm, log: &str, how: Option<RamRefused>, left_copy: bool) 
             ssh,
             bind_now(&forward),
             unprivileged_port_start(),
+            saved,
         ));
     }
     if left_copy && disk_lock_refused(log, &vm.disk()) {
@@ -3120,7 +4551,46 @@ fn exited_message(vm: &Vm, log: &str, how: Option<RamRefused>, left_copy: bool) 
             vm.name()
         ));
     }
+    if log.contains(REPAIR_FAILED) && log.contains("No space left on device") {
+        said.push('\n');
+        said.push_str(&format!(
+            "{}: the host's disk is full. QEMU was cut off when the VM last ran, so it first \
+             counts again which parts of the VM's disk image are in use, and that takes a little \
+             room. Free space on the disk that holds {}, then start the VM again: nothing in it is \
+             lost",
+            vm.name(),
+            crate::paths::tilde(&vm.disk())
+        ));
+    }
+    if log.contains(NO_GPU_OPENED) || log.contains(NO_DRIVER) {
+        said.push('\n');
+        said.push_str(&no_gpu_opened(vm.name(), crate::gpu::why_none()));
+    }
+    let qemu = crate::install::qemu_binary_or_default(vm.config.profile);
+    if !saved && let Some(note) = crate::install::library_note(&qemu, log) {
+        said.push('\n');
+        said.push_str(&note);
+    }
     said
+}
+
+/// What QEMU ends a start with where it could not count again the clusters of a disk that was
+/// killed with its counts not written ([`crate::snapshot::counts_lazily`]; block/qcow2.c), before
+/// the system's reason.
+const REPAIR_FAILED: &str = "Could not repair dirty image";
+
+/// What a start of the VM `name` says where the library opened no GPU: `closed`
+/// ([`crate::gpu::why_none`]) where that is why, else what may help.
+fn no_gpu_opened(name: &str, closed: Option<String>) -> String {
+    let why = closed.unwrap_or_else(|| {
+        "no GPU here has all that VMs need of its Vulkan driver. Install your GPU's own driver, or \
+         a newer one, or restart if you have just updated it"
+            .into()
+    });
+    format!(
+        "{name} can't run on this computer as it is: {why}. reims-ctl doctor says whether that \
+         was enough"
+    )
 }
 
 /// Whether `log`, the tail of QEMU's log, says QEMU could not take its lock on `disk`: QEMU ends
@@ -3158,7 +4628,8 @@ pub fn forward_refused(
 /// What a start adds where QEMU could not forward `forward`'s host port: the port, the VM's
 /// setting that takes it (its SSH port where `ssh`), why the host refuses it, from `bound`, a
 /// bind of the port made once QEMU had ended ([`bind_now`]; none where none is made), and how to
-/// give it another. A port another socket holds is that; a bind refused below `unprivileged`,
+/// give it another, which `reims-ctl set` refuses a suspended VM (`saved`): that one starts once
+/// the port is free. A port another socket holds is that; a bind refused below `unprivileged`,
 /// Linux's `net.ipv4.ip_unprivileged_port_start`, is a port that takes a right this user lacks.
 pub fn forward_note(
     name: &str,
@@ -3166,6 +4637,7 @@ pub fn forward_note(
     ssh: bool,
     bound: Option<std::io::Result<()>>,
     unprivileged: Option<u16>,
+    saved: bool,
 ) -> String {
     let port = format!(
         "{}:{}:{}",
@@ -3197,7 +4669,12 @@ pub fn forward_note(
         },
         Some(Err(e)) => format!("binding it fails: {e}"),
     };
-    let another = if ssh {
+    let another = if saved {
+        format!(
+            "{name} is suspended, and its ports can't change until it is back: reims-ctl start \
+             {name} brings it back once the port is free"
+        )
+    } else if ssh {
         format!("reims-ctl set {name} --ssh-port PORT gives it another")
     } else {
         format!(
@@ -3244,13 +4721,55 @@ fn unprivileged_port_start() -> Option<u16> {
         .ok()
 }
 
+/// The last `n` lines of the QEMU log at `path` that can say why QEMU ended: without the graphics
+/// library's notes on its run and its counts, which it writes as QEMU exits, after QEMU's own
+/// error. All of the last lines where those are all there is.
+fn said_last(path: &Path, n: usize) -> String {
+    let text = tail(path, usize::MAX);
+    let notes = [
+        "reims-vgpu INFO ",
+        "reims-vgpu: rt-diag ",
+        "reims-vgpu: degradation counts:",
+        "reims-vgpu: counts:",
+        "reims-vgpu: pacing",
+    ];
+    let said: Vec<&str> = text
+        .lines()
+        .filter(|l| !notes.iter().any(|n| l.contains(n)))
+        .collect();
+    match said.is_empty() {
+        true => tail(path, n),
+        false => said[said.len().saturating_sub(n)..].join("\n"),
+    }
+}
+
+/// How much of a log's end, and of its head, is read.
+const LOG_PART: u64 = 64 * 1024;
+
+/// The first and the last 64 KiB of the QEMU log at `path`, all of a shorter one: the command of
+/// the run it is of ([`last_run`]), and what ended it. The library's counts between them, some KB
+/// each minute, keep the two further apart than that once a VM has run for some minutes.
+pub fn run_log(path: &Path) -> String {
+    let end = tail(path, usize::MAX);
+    let head = || {
+        let f = std::fs::File::open(path).ok()?;
+        let before = f.metadata().ok()?.len().checked_sub(LOG_PART)?;
+        let mut head = Vec::new();
+        f.take(before.min(LOG_PART)).read_to_end(&mut head).ok()?;
+        // A line cut where the two meet stays one.
+        let gap = if before > LOG_PART { "\n" } else { "" };
+        Some(String::from_utf8_lossy(&head).into_owned() + gap)
+    };
+    head().unwrap_or_default() + &end
+}
+
 /// The last `n` lines of a text file.
 pub fn tail(path: &Path, n: usize) -> String {
     let Ok(mut f) = std::fs::File::open(path) else {
         return String::new();
     };
     let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-    let start = len.saturating_sub(64 * 1024);
+    let start = len.saturating_sub(LOG_PART);
     let _ = f.seek(SeekFrom::Start(start));
     let mut buf = Vec::new();
     let _ = f.read_to_end(&mut buf);
@@ -3527,6 +5046,166 @@ impl Drop for TestQemu {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
+
+    /// Every kind of command a start makes for an x86-64 VM, as this host has it made, starts the
+    /// QEMU that `REIMS_CTL_TEST_QEMU` names, whose guest stands still (`-S`): each device finds
+    /// its slot and its port, and each option is one QEMU takes. The sound is the host's own, or
+    /// none. QEMU's own display stands in for reims-vgpu's, whose QEMU starts only on a GPU.
+    #[test]
+    #[ignore = "needs a QEMU and KVM: REIMS_CTL_TEST_QEMU names its qemu-system-x86_64"]
+    fn a_qemu_starts_on_every_command_of_an_x86_64_vm() {
+        use crate::vm::{DiskController, HostDiskChoice, ImageFormat, UsbDevice};
+        let named = std::env::var_os("REIMS_CTL_TEST_QEMU").expect("REIMS_CTL_TEST_QEMU");
+        let qemu = PathBuf::from(named);
+        let env = crate::testenv::Env::new("commands");
+        let img = crate::testenv::qemu_img_for(&env, "commands").expect("a qemu-img");
+        env.set("REIMS_CTL_QEMU", &qemu);
+        let dir = env.root.join("t");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (disk, compat) in [("disk", "1.1"), ("old", "0.10"), ("opencore", "1.1")] {
+            let (compat, disk) = (
+                format!("compat={compat}"),
+                dir.join(format!("{disk}.qcow2")),
+            );
+            let args = ["create", "-q", "-f", "qcow2", "-o", &compat].map(std::ffi::OsStr::new);
+            let mut args = args.to_vec();
+            args.extend([disk.as_os_str(), std::ffi::OsStr::new("64M")]);
+            crate::testenv::run_qemu_img(&img, &args);
+        }
+        // Two flash chips' worth, and a disk's: what they hold is never run.
+        for (file, kib) in [
+            ("OVMF_CODE.fd", 3584),
+            ("OVMF_VARS.fd", 512),
+            ("disk.img", 65536),
+            ("installer.img", 1024),
+            ("host-disk", 1024),
+        ] {
+            let f = std::fs::File::create(dir.join(file)).unwrap();
+            f.set_len(kib << 10).unwrap();
+        }
+        let mut config = crate::vm::tests::x86_64_config();
+        config.memory_mib = 512;
+        config.graphics = Some(Graphics::VmwareSvga);
+        config.gpu = Default::default();
+        config.network.ssh_port = None;
+        config.extra_args = Vec::new();
+        config.extra_env = Default::default();
+        let mut vm = Vm { dir, config };
+        let host = Host {
+            os: crate::host::Os::Linux,
+            arch: crate::host::Arch::X86_64,
+        };
+        let backends = crate::install::audio_backends(&qemu);
+        assert!(!backends.is_empty(), "{} does not run", qemu.display());
+        let (nvme, ahci, virtio) = (
+            DiskController::Nvme,
+            DiskController::Ahci,
+            DiskController::Virtio,
+        );
+        let (mut started, mut failed) = (0, Vec::new());
+        for usb in [0, 5, 7, crate::usb::devices_max(Profile::Q35X86_64)] {
+            // (the disk, its controller, sound and network, an installer, a disk of the host's)
+            for (disk, controller, on, installer, host_disk) in [
+                ("disk.qcow2", nvme, true, false, false),
+                ("disk.qcow2", nvme, true, true, false),
+                ("disk.qcow2", nvme, true, false, true),
+                ("disk.qcow2", nvme, false, false, false),
+                ("disk.qcow2", virtio, true, false, false),
+                ("disk.qcow2", ahci, true, true, true),
+                ("old.qcow2", nvme, true, false, false),
+                ("disk.img", nvme, true, false, false),
+            ] {
+                let c = &mut vm.config;
+                c.disk = disk.into();
+                c.disk_format = match disk {
+                    "disk.img" => ImageFormat::Raw,
+                    _ => ImageFormat::Qcow2,
+                };
+                c.audio.enabled = on;
+                c.network.enabled = on;
+                let q = c.q35.as_mut().unwrap();
+                q.disk_controller = Some(controller);
+                q.installer = installer.then(|| "installer.img".into());
+                c.host_disks = Vec::from_iter(host_disk.then(|| HostDiskChoice {
+                    path: vm.dir.join("host-disk"),
+                    name: String::new(),
+                }));
+                c.usb = (0..usb)
+                    .map(|i| UsbDevice {
+                        id: format!("1050:{i:04x}"),
+                        port: None,
+                        name: String::new(),
+                        serial: None,
+                    })
+                    .collect();
+                let none = PathBuf::new();
+                let mut ctx = context_of(
+                    &vm,
+                    host,
+                    qemu.clone(),
+                    &backends,
+                    Default::default(),
+                    none.clone(),
+                    none,
+                );
+                ctx.headless = true;
+                let mut run = qemu::invocation(&vm, &ctx).unwrap();
+                for a in &mut run.args {
+                    // A file stands in for the host's disk.
+                    *a = a.replace("driver=host_device,", "driver=file,");
+                }
+                run.args.push("-S".into());
+                let setup =
+                    format!("{usb} USB, {disk}, {controller:?}, {on}, {installer}, {host_disk}");
+                match answers(&vm, &run) {
+                    Ok(()) => started += 1,
+                    Err(e) => failed.push(format!("{setup}: {e}\n  {:?}", run.args)),
+                }
+            }
+        }
+        assert!(
+            failed.is_empty(),
+            "{} failed:\n{}",
+            failed.len(),
+            failed.join("\n")
+        );
+        assert_eq!(started, 32);
+    }
+
+    /// Starts QEMU as `run` says for `vm`, asks its version over QMP and ends it; what it wrote,
+    /// where it does not answer.
+    fn answers(vm: &Vm, run: &qemu::Invocation) -> Result<(), String> {
+        for d in &run.dirs {
+            std::fs::create_dir_all(&d.path).unwrap();
+        }
+        let said = vm.dir.join("said");
+        let mut child = std::process::Command::new(&run.program)
+            .args(&run.args)
+            .envs(run.env.iter().map(|(k, v)| (k, v)))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::fs::File::create(&said).unwrap())
+            .spawn()
+            .unwrap();
+        let until = Instant::now() + Duration::from_secs(60);
+        let version = loop {
+            if let Some(ended) = child.try_wait().unwrap() {
+                break Err(format!("QEMU ended, {ended}"));
+            }
+            let asked = qmp::Qmp::connect(&vm.qmp_socket_made(), Duration::from_secs(2))
+                .and_then(|mut q| q.execute("query-version", None));
+            match asked {
+                Ok(_) => break Ok(()),
+                Err(_) if Instant::now() < until => std::thread::sleep(Duration::from_millis(50)),
+                Err(e) => break Err(format!("{e:#}")),
+            }
+        };
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_file(vm.qmp_socket_made());
+        version.map_err(|e| format!("{e}: {}", std::fs::read_to_string(&said).unwrap().trim()))
+    }
 
     /// The line a plug the guest cannot take reads: one line, naming update-opencore
     #[test]
@@ -3756,7 +5435,7 @@ mod tests {
     fn guest_drivers_of_another_build_are_told_with_what_to_do() {
         let left = GuestDrivers {
             left: true,
-            bundle: None,
+            ..GuestDrivers::default()
         };
         let running = guest_drivers_advice("t", &left, true, true);
         assert_eq!(
@@ -3775,8 +5454,8 @@ mod tests {
         );
         assert!(guest_drivers_advice("t", &left, false, false).is_empty());
         let full = GuestDrivers {
-            left: false,
             bundle: Some(FULL_WORDS.into()),
+            ..GuestDrivers::default()
         };
         assert_eq!(
             guest_drivers_advice("t", &full, true, true),
@@ -3786,8 +5465,8 @@ mod tests {
             )]
         );
         let late = GuestDrivers {
-            left: false,
             bundle: Some(LATE_WORDS.into()),
+            ..GuestDrivers::default()
         };
         assert_eq!(
             guest_drivers_advice("t", &late, false, false),
@@ -3796,7 +5475,6 @@ mod tests {
             )]
         );
         let untold = GuestDrivers {
-            left: false,
             bundle: Some(
                 "the guest's Metal bundle is of wire version 2, and its graphics driver and this \
                  host speak 3, so macOS draws its desktop in software, without Metal; RgfxGate, \
@@ -3804,12 +5482,158 @@ mod tests {
                  driver ran, which installs its own bundle"
                     .into(),
             ),
+            ..GuestDrivers::default()
         };
         assert!(
             guest_drivers_advice("t", &untold, false, false)[0]
                 .ends_with("press U in reims-ctl or run reims-ctl update-opencore t."),
         );
         assert!(guest_drivers_advice("t", &GuestDrivers::default(), true, true).is_empty());
+    }
+
+    /// A window that stopped, its GPU lost or its desktop ended, is told while the VM runs, with
+    /// what brings its picture back; its start still says the window opened, and the next run's log
+    /// says nothing
+    #[test]
+    fn a_window_that_stopped_is_told_while_the_vm_runs() {
+        let head = "reims-ctl 0.1.0 started t at now\nqemu-system-x86_64\n----\n";
+        for why in [
+            "reims-vgpu: window stopped: display 0: its GPU's device is lost; it keeps its last \
+             frame, and the VM runs on",
+            "reims-vgpu: no window: the desktop this VM's window was on has ended; the VM runs on \
+             with none",
+        ] {
+            let log = format!("{head}reims-vgpu: window shown: display 0\n{why}\n");
+            assert_eq!(window_said(&log, 1), Some(StartWindow::Open));
+            let said = guest_drivers_said(&log);
+            assert_eq!(
+                guest_drivers_advice("t", &said, true, false),
+                [
+                    "t's window no longer shows macOS, which runs on. To get the picture back, run \
+                     reims-ctl stop t, then start it again."
+                ],
+                "{why}"
+            );
+            assert!(guest_drivers_advice("t", &said, false, false).is_empty());
+            let next = guest_drivers_said(&format!("{log}{head}"));
+            assert_eq!(next, GuestDrivers::default());
+        }
+    }
+
+    /// A VM whose GPU was lost is told of while it runs, once, with a window or without one
+    #[test]
+    fn a_vm_whose_gpu_was_lost_is_told_of_while_it_runs() {
+        let head = "reims-ctl 0.1.0 started t at now\nqemu-system-x86_64\n----\n";
+        let lost = "2026-12-24T10:00:00.1Z reims-vgpu: the rt platform's device on GPU (1234:def0) \
+                    was lost at vkQueueSubmit2 (ERROR_DEVICE_LOST), with 3 command buffers \
+                    committed and not complete: every command buffer fails from here on, and \
+                    nothing makes the device again (rt-device-lost)\n";
+        let window = "reims-vgpu: window stopped: display 0: its GPU's device is lost; it keeps \
+                      its last frame, and the VM runs on\n";
+        for log in [
+            format!("{head}{lost}"),
+            format!("{head}{lost}{window}"),
+            format!("{head}{window}{lost}"),
+        ] {
+            let said = guest_drivers_said(&log);
+            assert_eq!(
+                guest_drivers_advice("t", &said, true, false),
+                [
+                    "The GPU has stopped working for t, so its picture stands still while macOS \
+                     runs on. To get the picture back, run reims-ctl stop t, then start it again."
+                ],
+                "{log}"
+            );
+            assert!(guest_drivers_advice("t", &said, false, false).is_empty());
+            let next = guest_drivers_said(&format!("{log}{head}"));
+            assert_eq!(next, GuestDrivers::default());
+        }
+    }
+
+    /// A VM whose host's graphics driver was updated is told of while it runs, once the library
+    /// says so, and not of its next run.
+    #[test]
+    fn a_driver_updated_under_a_vm_is_told_while_it_runs() {
+        let head = "reims-ctl 0.1.0 started t at now\nqemu-system-x86_64\n----\n";
+        let log = format!(
+            "{head}2026-12-23T10:00:00.1Z reims-vgpu WARN reims_vgpu::platform: the graphics \
+             driver on this computer seems to have been updated while the VM ran, so heavy GPU \
+             work in it fails: shut the VM down and start it again\n"
+        );
+        let said = guest_drivers_said(&log);
+        let told = guest_drivers_advice("t", &said, true, false);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(
+            told[0].ends_with("Shut t down and start it again."),
+            "{told:?}"
+        );
+        assert!(guest_drivers_advice("t", &said, false, false).is_empty());
+        let next = guest_drivers_said(&format!("{log}{head}"));
+        assert_eq!(next, GuestDrivers::default());
+    }
+
+    /// A VM that runs on another GPU than the one it asks for is told of, the one asked for by its
+    /// name where the VM's settings pick it, while it runs and until its next start
+    #[test]
+    fn a_vm_on_another_gpu_than_its_own_is_told_of() {
+        let head = "reims-ctl 0.1.0 started t at now\nqemu-system-x86_64\n----\n";
+        let log = |asked: &str| {
+            format!(
+                "{head}2026-12-23T10:00:00.1Z reims-vgpu WARN reims_vgpu::platform: not the GPU \
+                 asked for: {asked} was not found, so the VM runs on AMD Radeon 780M (RADV PHOENIX)\n"
+            )
+        };
+        let gpu = crate::vm::Gpu {
+            select: Some("10DE:2204".into()),
+            name: Some("NVIDIA GeForce RTX 3090".into()),
+            ..Default::default()
+        };
+        let (asked, on) = guest_drivers_said(&log("10de:2204")).other_gpu.unwrap();
+        assert_eq!(on, "AMD Radeon 780M (RADV PHOENIX)");
+        let gpus = (gpu_named(&gpu, asked), on);
+        assert!(other_gpu_warning("t", &gpus).starts_with(
+            "t's GPU, NVIDIA GeForce RTX 3090, was not found, so it runs on AMD Radeon 780M (RADV \
+             PHOENIX). "
+        ));
+        // Named by a variable of the user's, or by its address.
+        assert_eq!(gpu_named(&gpu, "8086:a7a0".into()), "8086:a7a0");
+        let twin = crate::vm::Gpu {
+            pci: Some("0000:02:00.0".into()),
+            ..gpu
+        };
+        assert_eq!(
+            gpu_named(&twin, "pci-0000_02_00_0".into()),
+            "NVIDIA GeForce RTX 3090"
+        );
+        let next = guest_drivers_said(&format!("{}{head}", log("10de:2204")));
+        assert_eq!(next, GuestDrivers::default());
+    }
+
+    /// What a failed start shows ends at QEMU's own error, or the library's fatal line, not at the
+    /// notes and counts the library writes as QEMU exits
+    #[test]
+    fn a_start_that_failed_shows_qemus_error_not_the_librarys_counts() {
+        let env = crate::testenv::Env::new("said-last");
+        let log = env.root.join("qemu.log");
+        let error = "2026-12-22T14:04:34.511442Z qemu-system-x86_64: -device \
+                     reims-graphics-pci,romfile=/a.rom: failed to find romfile \"/a.rom\"";
+        let mut text = format!(
+            "exec qemu\n2026-12-22T14:04:34.4Z reims-vgpu INFO reims_vgpu::graphics: up\n{error}\n"
+        );
+        for _ in 0..20 {
+            text.push_str("2026-12-22T14:04:34.5Z reims-vgpu: rt-diag memory: 0 blocks\n");
+        }
+        text.push_str("2026-12-22T14:04:34.6Z reims-vgpu: degradation counts: a 1\n");
+        text.push_str("2026-12-22T14:04:34.6Z reims-vgpu: counts: b 2\n");
+        std::fs::write(&log, &text).unwrap();
+        assert_eq!(said_last(&log, 15), format!("exec qemu\n{error}"));
+        assert_eq!(said_last(&log, 1), error);
+
+        let fatal = "2026-12-22T14:04:34.5Z reims-vgpu: fatal: the GPU was lost";
+        std::fs::write(&log, format!("{text}{fatal}\n")).unwrap();
+        assert_eq!(said_last(&log, 1), fatal, "the library's own end");
+        std::fs::write(&log, "2026-12-22T14:04:34.4Z reims-vgpu INFO a: b\n").unwrap();
+        assert!(said_last(&log, 15).ends_with("a: b"), "all there is");
     }
 
     /// The log is read from where the last read ended, a line QEMU is still writing left for the
@@ -3883,8 +5707,9 @@ mod tests {
             os: Os::Linux,
             arch: crate::host::Arch::X86_64,
         };
-        let on =
-            |v: (u32, u32)| preflight_on(&vm, linux, &move || Some(v)).map_err(|e| e.to_string());
+        let on = |v: (u32, u32)| {
+            preflight_on(&vm, linux, &move || Some(v), &|| None).map_err(|e| e.to_string())
+        };
         let (old, floor) = (on((7, 1)), on((7, 2)));
         let _ = std::fs::remove_dir_all(&d);
         let e = old.unwrap_err();
@@ -3893,6 +5718,52 @@ mod tests {
             "{e}"
         );
         assert_eq!(floor, Ok(()));
+    }
+
+    /// A start's check on Windows refuses an x86-64 VM where the Windows Hypervisor Platform is
+    /// off or runs no hypervisor, saying which and what to do, and an arm64 VM, which runs
+    /// without it, on neither.
+    #[test]
+    fn a_start_on_windows_says_what_its_hypervisor_lacks() {
+        let d = std::env::temp_dir().join(format!("reims-ctl-whpx-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        for f in ["disk", "opencore", "code", "vars", "aux"] {
+            std::fs::write(d.join(f), "").unwrap();
+        }
+        let vm = |profile: &str, own: &str| {
+            let config = format!(
+                "name = \"t\"\nprofile = \"{profile}\"\ncpus = 2\nmemory_mib = 4096\n\
+                 disk = \"disk\"\n{own}\n"
+            );
+            std::fs::write(d.join(crate::vm::CONFIG_FILE), config).unwrap();
+            Vm::load(&d).unwrap()
+        };
+        let x86 = vm(
+            "q35-x86_64",
+            "[q35]\nopencore = \"opencore\"\nfirmware_code = \"code\"\nfirmware_vars = \"vars\"",
+        );
+        let arm = vm("vmapple-arm64", "[vmapple]\naux = \"aux\"\necid = \"0x1\"");
+        let windows = Host {
+            os: Os::Windows,
+            arch: crate::host::Arch::X86_64,
+        };
+        let on = |vm: &Vm, whpx: Option<bool>| {
+            preflight_on(vm, windows, &|| None, &|| whpx).map_err(|e| e.to_string())
+        };
+        let (off, idle) = (on(&x86, None), on(&x86, Some(false)));
+        let fine = [on(&x86, Some(true)), on(&arm, None), on(&arm, Some(false))];
+        let _ = std::fs::remove_dir_all(&d);
+        let (off, idle) = (off.unwrap_err(), idle.unwrap_err());
+        assert!(
+            off.contains("is off: turn it on in Windows Features"),
+            "{off}"
+        );
+        assert!(off.contains("restart Windows"), "{off}");
+        assert!(
+            idle.contains("turn virtualization (VT-x or AMD-V) on"),
+            "{idle}"
+        );
+        assert_eq!(fine, [Ok(()), Ok(()), Ok(())]);
     }
 
     /// A VM on Windows, `t`, whose settings name its GPU by the manifest `file` alone: under the
@@ -3992,6 +5863,40 @@ mod tests {
         )
         .unwrap();
         assert!(again.is_empty(), "{again:?}");
+    }
+
+    /// A start asks for its GPU's driver and works on while the driver answers: once, for the VM
+    /// with what the start adds to its environment, and again only where its GPU's settings
+    /// changed meanwhile.
+    #[test]
+    fn a_start_works_on_while_its_gpus_driver_answers() {
+        use std::sync::{Mutex, mpsc};
+        let env = crate::testenv::Env::new("asked-driver");
+        let old = env.root.join("icd/old.json");
+        let (vm, host) = vm_with_driver(&env, Some("Intel(R) UHD Graphics 630"), &old);
+        let extras = StartExtras::parse(None, &["ADDED=yes".to_string()]).unwrap();
+        let (go, wait) = mpsc::channel::<()>();
+        let (wait, asked) = (Mutex::new(wait), Arc::new(Mutex::new(Vec::new())));
+        let seen = Arc::clone(&asked);
+        let ask: Arc<AskDriver> = Arc::new(move |vm: &Vm, _| {
+            let gone_on = wait.lock().unwrap().recv_timeout(Duration::from_secs(10));
+            assert_eq!(vm.config.extra_env["ADDED"], "yes");
+            seen.lock().unwrap().push(gone_on.is_ok());
+            vm.config.gpu.driver_file.clone()
+        });
+        let first = AskedDriver::by(&vm, host, &extras, Arc::clone(&ask));
+        go.send(()).unwrap();
+        let mut starts = vm.clone();
+        extras.apply(&mut starts.config);
+        assert_eq!(first.answer(&starts), Some(old));
+        assert_eq!(*asked.lock().unwrap(), [true], "the start waited");
+
+        let first = AskedDriver::by(&vm, host, &extras, ask);
+        let new = env.root.join("icd/new.json");
+        starts.config.gpu.driver_file = Some(new.clone());
+        go.send(()).unwrap();
+        go.send(()).unwrap();
+        assert_eq!(first.answer(&starts), Some(new));
     }
 
     /// A start of a VM whose GPU no driver offers now ends before QEMU runs, with one plain
@@ -4227,6 +6132,75 @@ mod tests {
         drop((tcp, udp));
     }
 
+    /// A start whose QEMU found a library gone, on Linux and on macOS, says what to run; that of a
+    /// suspended VM, whose QEMU no update replaces, does not.
+    #[test]
+    fn a_start_on_a_qemu_whose_library_is_gone_says_to_update() {
+        let env = crate::testenv::Env::new("library-gone");
+        let vm = &two_on_one_disk(&env)[0];
+        let linux = "----\nqemu-system-x86_64: error while loading shared libraries: \
+                     libfdt.so.1: cannot open shared object file: No such file or directory";
+        let mac = "----\ndyld[411]: Library not loaded: /opt/homebrew/opt/dtc/lib/libfdt.1.dylib";
+        for log in [linux, mac] {
+            let said = exited_message(vm, log, None, false);
+            assert!(said.contains("Run reims-ctl update"), "{said}");
+        }
+        // A release archive's QEMU loads this system's libraries, so an update brings none.
+        let root = env.root.join("unpacked");
+        std::fs::create_dir_all(root.join("qemu/bin")).unwrap();
+        std::fs::write(root.join("THIRD-PARTY.txt"), "").unwrap();
+        let qemu = root.join("qemu/bin").join(vm.config.profile.qemu_binary());
+        std::fs::write(&qemu, "").unwrap();
+        env.set("REIMS_CTL_QEMU", &qemu);
+        let said = exited_message(vm, linux, None, false);
+        let note = "QEMU needs a library this system doesn't have, libfdt.so.1. To get it, install";
+        assert!(
+            said.contains(note) && !said.contains("reims-ctl update"),
+            "{said}"
+        );
+        crate::suspend::suspended_on(&vm.dir, &[]);
+        assert!(!exited_message(vm, linux, None, false).contains("reims-ctl update"));
+    }
+
+    /// A suspended VM's start that QEMU ended for a held host port, or for want of memory, does not
+    /// name `reims-ctl set`, which refuses the VM until it is back: it says to start the VM again
+    /// once the port is free, and to free memory.
+    #[test]
+    fn a_suspended_vms_refused_start_names_no_setting_it_cant_change() {
+        let env = crate::testenv::Env::new("suspended-refused");
+        let mut vm = two_on_one_disk(&env).remove(0);
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        vm.config.network.ssh_port = Some(port);
+        let log = format!(
+            "qemu-system-x86_64: Could not set up host forwarding rule 'tcp:127.0.0.1:{port}-:22'"
+        );
+        let refused = || exited_message(&vm, &log, Some(RamRefused::Silent), false);
+        let name = vm.name();
+        let said = refused();
+        for setting in ["--ssh-port PORT", "--memory SIZE"] {
+            assert!(
+                said.contains(&format!("reims-ctl set {name} {setting}")),
+                "{said}"
+            );
+        }
+        crate::suspend::suspended_on(&vm.dir, &[]);
+        let said = refused();
+        assert!(!said.contains("reims-ctl set"), "{said}");
+        assert!(
+            said.contains(&format!(
+                "another program, or another VM, holds that port. {name} is suspended, and its \
+                 ports can't change until it is back: reims-ctl start {name} brings it back once \
+                 the port is free"
+            )),
+            "{said}"
+        );
+        assert!(
+            said.contains("Free some, as its RAM can't change while it is suspended"),
+            "{said}"
+        );
+    }
+
     /// A start QEMU ended because it could not lock the VM's disk, where the start found the
     /// unfinished copy of an earlier start's compaction, names that compaction's qemu-img as what
     /// may hold the lock. Without that copy, or with the lock refused on another image, it adds
@@ -4273,6 +6247,29 @@ mod tests {
             exited_message(&vm, &other, None, true),
             format!("QEMU exited:\n{other}")
         );
+        // A disk killed with its counts unwritten, on a full host disk: that, not damage, is why.
+        let unrepaired = |why: &str| {
+            format!(
+                "qemu-system-x86_64: -drive id=disk,if=none,format=qcow2,file=/vms/mac/disk.qcow2,\
+                 lazy-refcounts=on: Could not repair dirty image: {why}"
+            )
+        };
+        let full = unrepaired("No space left on device");
+        assert_eq!(
+            exited_message(&vm, &full, None, false),
+            format!(
+                "QEMU exited:\n{full}\nmac: the host's disk is full. QEMU was cut off when the VM \
+                 last ran, so it first counts again which parts of the VM's disk image are in \
+                 use, and that takes a little room. Free space on the disk that holds {}, then \
+                 start the VM again: nothing in it is lost",
+                crate::paths::tilde(&vm.disk())
+            )
+        );
+        let other = unrepaired("Input/output error");
+        assert_eq!(
+            exited_message(&vm, &other, None, false),
+            format!("QEMU exited:\n{other}")
+        );
     }
 
     /// Why a host refuses a forward's port, as a bind of it answers: a port below Linux's
@@ -4283,7 +6280,7 @@ mod tests {
     fn a_forwards_refused_port_says_why_the_host_refused_it() {
         let smb = crate::vm::Forward::parse("tcp:0.0.0.0:445-:445").unwrap();
         let denied = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
-        let note = forward_note("mac", &smb, false, Some(Err(denied())), Some(1024));
+        let note = forward_note("mac", &smb, false, Some(Err(denied())), Some(1024), false);
         assert_eq!(
             note,
             "mac: QEMU could not forward host port tcp:0.0.0.0:445, which its forward \
@@ -4292,18 +6289,18 @@ mod tests {
              gives it another host port, and replaces all of its forwards: give each of them \
              again (reims-ctl show mac lists them)"
         );
-        let note = forward_note("mac", &smb, false, Some(Err(denied())), None);
+        let note = forward_note("mac", &smb, false, Some(Err(denied())), None, false);
         assert!(
             note.contains("takes: this user may not bind it ("),
             "{note}"
         );
-        let note = forward_note("mac", &smb, false, Some(Ok(())), Some(1024));
+        let note = forward_note("mac", &smb, false, Some(Ok(())), Some(1024), false);
         assert!(
             note.contains("takes: it binds now, so what held it"),
             "{note}"
         );
         // Not bound (Windows, every interface): the rule and the setting, with both causes.
-        let note = forward_note("mac", &smb, false, None, None);
+        let note = forward_note("mac", &smb, false, None, None, false);
         assert!(
             note.contains(
                 "tcp:0.0.0.0:445-:445 takes: another program, or another VM, may hold that port, \
@@ -4313,11 +6310,48 @@ mod tests {
         );
     }
 
+    /// A start whose VM's RAM leaves the host under 2 GiB says so, with what is left, or with
+    /// what the host has where the RAM is more, and names the command that gives the VM less, but
+    /// for a suspended VM, which the command refuses; one that leaves 2 GiB says nothing.
+    #[test]
+    fn a_start_that_leaves_the_host_short_of_memory_says_so() {
+        assert_eq!(short_host_note("mac", 8192, 10240, false), None);
+        assert_eq!(
+            short_host_note("mac", 8192, 9728, false).as_deref(),
+            Some(
+                "mac takes 8 GiB of RAM, which leaves this host 1.5 GiB free, so the whole \
+                 computer may become slow or stop responding: close programs, or give the VM less \
+                 with reims-ctl set mac --memory SIZE"
+            )
+        );
+        for free in [8192, 3584] {
+            let note = short_host_note("mac", 8192, free, false).unwrap();
+            let has = format!(
+                "mac takes 8 GiB of RAM, and this host has {} free",
+                gib(free)
+            );
+            assert!(note.starts_with(&has), "{note}");
+        }
+        let note = short_host_note("mac", 8192, 9728, true).unwrap();
+        let end = ": close programs, as its RAM can't change while it is suspended";
+        assert!(note.ends_with(end), "{note}");
+    }
+
+    /// This host says what it can give, and no more than its RAM.
+    #[test]
+    fn this_hosts_free_memory_is_within_its_ram() {
+        let free = crate::os::memory_free_mib().unwrap();
+        assert!(
+            free > 0 && free <= crate::os::memory_mib().unwrap(),
+            "{free}"
+        );
+    }
+
     /// A start QEMU did not survive on Linux, with no error of its own or with its allocation's,
     /// names the memory the VM's RAM needs and what the host has available.
     #[test]
     fn a_vm_whose_qemu_ends_silently_is_told_what_its_ram_needs() {
-        let note = memory_note("mac", 8192, Some(3584), RamRefused::Silent);
+        let note = memory_note("mac", 8192, Some(3584), RamRefused::Silent, false);
         assert!(
             note.starts_with("QEMU ended without an error of its own")
                 && note.contains("mac needs 8 GiB of free memory to start")
@@ -4325,7 +6359,7 @@ mod tests {
                 && note.contains("reims-ctl set mac --memory SIZE"),
             "{note}"
         );
-        let note = memory_note("mac", 8192, Some(3584), RamRefused::Allocation);
+        let note = memory_note("mac", 8192, Some(3584), RamRefused::Allocation, false);
         assert!(
             note.starts_with("QEMU could not allocate the VM's RAM: mac needs 8 GiB")
                 && note.contains("this host has 3.5 GiB available now")
@@ -4334,11 +6368,110 @@ mod tests {
         );
     }
 
+    /// A start that loaded its GPU's own Vulkan driver alone runs once more with every driver where
+    /// the library opened no GPU: a GPU below what the library asks of one is passed over for
+    /// another then, as before a start limited the loader. The GPU stays named, its other
+    /// variables too; the second try, another error, and drivers the VM or the user names get no
+    /// more tries.
+    #[test]
+    fn a_start_whose_gpu_the_library_cannot_use_loads_every_driver() {
+        let log = "2026-12-23T08:00:00.1Z reims-vgpu: MTLCreateSystemDefaultDevice: \
+                   metal2vulkan-runtime refused it (AMD Radeon 780M Graphics: Vulkan 1.1); refused \
+                   (rt-refused-no-device), the first of its kind\n\
+                   qemu-system-x86_64: -device reims-graphics-pci: no device";
+        let own = Path::new("/icd/radeon.json");
+        let var = |k: &str, v: &str| (k.to_string(), v.to_string());
+        let pick = var("MESA_VK_DEVICE_SELECT", "1002:1900");
+        let of = |env: &[(String, String)]| Invocation {
+            program: "/bin/qemu".into(),
+            args: vec!["-S".into()],
+            env: env.to_vec(),
+            unset: Vec::new(),
+            dirs: Vec::new(),
+        };
+        let limited = of(&[
+            pick.clone(),
+            var("VK_DRIVER_FILES", "/icd/radeon.json"),
+            var("VK_ICD_FILENAMES", "/icd/radeon.json"),
+        ]);
+        let every = every_driver_after(log, Some(own), &limited).unwrap();
+        assert_eq!(every.env, std::slice::from_ref(&pick));
+        assert_eq!(
+            (&every.program, &every.args),
+            (&limited.program, &limited.args)
+        );
+
+        assert!(every_driver_after(log, Some(own), &every).is_none());
+        assert!(every_driver_after(log, None, &limited).is_none());
+        let users = of(&[pick, var("VK_DRIVER_FILES", "/icd/users.json")]);
+        assert!(every_driver_after(log, Some(own), &users).is_none());
+        let other = "qemu-system-x86_64: -device reims-graphics-pci: no memory";
+        assert!(every_driver_after(other, Some(own), &limited).is_none());
+    }
+
+    /// A start whose library opened no GPU, or found no Vulkan driver, says in plain words that the
+    /// VM can't run here, after the library's; another end does not.
+    #[test]
+    fn a_start_with_no_gpu_it_can_use_says_so() {
+        let env = crate::testenv::Env::new("no-gpu-opened");
+        let vm = &two_on_one_disk(&env)[0];
+        let log = "2026-12-23T08:00:00.1Z reims-vgpu: MTLCreateSystemDefaultDevice: \
+                   metal2vulkan-runtime refused it (Old card: Vulkan 1.1); refused \
+                   (rt-refused-no-device), the first of its kind";
+        let said = exited_message(vm, log, None, false);
+        assert!(
+            said.starts_with(&format!("QEMU exited:\n{log}\n"))
+                && said.contains(&format!(
+                    "\n{} can't run on this computer as it is: ",
+                    vm.name()
+                )),
+            "{said}"
+        );
+        let none = "metal2vulkan-runtime refused it (vkCreateInstance failed: Unable to find a \
+                    Vulkan driver; Vulkan { call: \"vkCreateInstance\", result: \
+                    ERROR_INCOMPATIBLE_DRIVER }); the first of \
+                    Vulkan-vkCreateInstance-ERROR_INCOMPATIBLE_DRIVER (rt-refused-vulkan)";
+        let said = exited_message(vm, none, None, false);
+        assert!(
+            said.contains(" can't run on this computer as it is: "),
+            "{said}"
+        );
+        let other = exited_message(vm, "qemu-system-x86_64: no disk", None, false);
+        assert_eq!(other, "QEMU exited:\nqemu-system-x86_64: no disk");
+    }
+
+    /// A VM drawn on the CPU is told of, by the implementation's name, while it runs and until its
+    /// next start; one whose settings pick that implementation is not.
+    #[test]
+    fn a_vm_drawn_on_the_cpu_is_told_of() {
+        let env = crate::testenv::Env::new("drawn-on-cpu");
+        let mut vm = two_on_one_disk(&env).into_iter().next().unwrap();
+        let head = "reims-ctl 0.1.0 started a at now\nqemu-system-x86_64\n----\n";
+        let line = "2026-12-23T10:00:00.1Z reims-vgpu WARN reims_vgpu_vulkan::device_choice: \
+                    drawing on the CPU, which is very slow: the VM runs on llvmpipe (LLVM 21.1, \
+                    256 bits)\n";
+        let log = vm.qemu_log();
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        std::fs::write(&log, format!("{head}{line}")).unwrap();
+        assert_eq!(on_cpu(&vm), None);
+        let mut qemu = test_qemu(&vm.pidfile(), 30);
+        let cpu = "llvmpipe (LLVM 21.1, 256 bits)";
+        assert_eq!(on_cpu(&vm).as_deref(), Some(cpu));
+        let said = guest_drivers_warning(&vm);
+        assert!(said.contains(&on_cpu_warning(vm.name(), cpu)), "{said:?}");
+        vm.config.gpu.name = Some(cpu.into());
+        assert_eq!(on_cpu(&vm), None);
+        let _ = qemu.kill();
+        let _ = qemu.wait();
+        let next = guest_drivers_said(&format!("{head}{line}{head}"));
+        assert_eq!(next, GuestDrivers::default());
+    }
+
     /// A start's QEMU ended for want of memory for the VM's RAM where it takes all of it as it
-    /// starts, the x86-64 machine's on Linux and Windows, and its log shows it: on Linux, QEMU
-    /// ended silently after the command or said its allocation failed; on Windows, QEMU said it
-    /// could not set up the RAM, as a 32 GiB VM's start a user met did. Another error, and the
-    /// arm64 machine, whose RAM is taken as the guest touches it, are not.
+    /// starts, on Linux and Windows, and its log shows it: on Linux, QEMU ended silently after the
+    /// command or said its allocation failed; on Windows, QEMU said it could not set up the RAM, as
+    /// a 32 GiB VM's start a user met did. Another error, and a VM on a Mac, whose RAM is taken as
+    /// the guest touches it, are not.
     #[test]
     fn a_start_that_ended_for_want_of_ram_is_told_from_qemus_log() {
         use crate::host::Arch;
@@ -4346,12 +6479,13 @@ mod tests {
             os,
             arch: Arch::X86_64,
         };
-        let (linux, windows) = (host(Os::Linux), host(Os::Windows));
+        let (linux, windows, mac) = (host(Os::Linux), host(Os::Windows), host(Os::Mac));
         let (q35, arm) = (Profile::Q35X86_64, Profile::VmappleArm64);
         let command = "export REIMS_VGPU_LOG=warn\nexec qemu-system-x86_64 \\\n  -object \
                        memory-backend-ram,id=ram,size=32768M,share=on\n----";
         assert_eq!(ram_refused(command, q35, linux), Some(RamRefused::Silent));
-        assert_eq!(ram_refused(command, arm, linux), None);
+        assert_eq!(ram_refused(command, arm, linux), Some(RamRefused::Silent));
+        assert_eq!(ram_refused(command, arm, mac), None);
         let prealloc = format!(
             "{command}\nqemu-system-x86_64: qemu_prealloc_mem: preallocating memory failed: \
              Cannot allocate memory"
@@ -4382,7 +6516,13 @@ mod tests {
     /// it again; and where Windows does not say, the same as with too little.
     #[test]
     fn a_start_windows_refused_ram_names_what_it_can_commit() {
-        let note = memory_note("mac", 32768, Some(20 * 1024 + 512), RamRefused::Commit);
+        let note = memory_note(
+            "mac",
+            32768,
+            Some(20 * 1024 + 512),
+            RamRefused::Commit,
+            false,
+        );
         assert_eq!(
             note,
             "Windows did not give mac its 32 GiB of RAM: QEMU commits all of a VM's RAM as it \
@@ -4390,7 +6530,7 @@ mod tests {
              Windows can commit 20.5 GiB more now. Close programs to free memory, or give it less \
              with reims-ctl set mac --memory SIZE, and start it again"
         );
-        let note = memory_note("mac", 32768, Some(40 * 1024), RamRefused::Commit);
+        let note = memory_note("mac", 32768, Some(40 * 1024), RamRefused::Commit, false);
         assert!(
             note.ends_with(
                 "Windows can commit 40 GiB more now, enough for it, so starting it again may \
@@ -4399,7 +6539,7 @@ mod tests {
             ),
             "{note}"
         );
-        let note = memory_note("mac", 32768, None, RamRefused::Commit);
+        let note = memory_note("mac", 32768, None, RamRefused::Commit, false);
         assert!(
             note.ends_with(
                 "(the host's RAM and page file together). Close programs to free memory, or give \
@@ -4491,6 +6631,34 @@ mod tests {
         );
     }
 
+    /// An account that may not open its GPU's render node is told the group to join, and by a start
+    /// that found no GPU in place of a driver to install; where root alone may open it, how to give
+    /// it to a group.
+    #[test]
+    fn a_closed_render_node_is_told_with_the_group_that_opens_it() {
+        let node = Path::new("/dev/dri/renderD128");
+        let m = render_node_message(node, 992, "render", false);
+        assert_eq!(
+            m,
+            "you can't open /dev/dri/renderD128, which your GPU's driver needs. Add yourself to \
+             the render group that owns it (sudo usermod -aG render $USER) and log in again"
+        );
+        let said = no_gpu_opened("mac", Some(m));
+        assert!(
+            said.starts_with(
+                "mac can't run on this computer as it is: you can't open /dev/dri/renderD128, "
+            ) && !said.contains("Install"),
+            "{said}"
+        );
+        assert!(no_gpu_opened("mac", None).contains(". Install your GPU's own driver"));
+        assert!(render_node_message(node, 992, "render", true).contains("Over ssh"));
+        let m = render_node_message(node, 0, "root", false);
+        assert!(
+            m.starts_with("only root can open") && m.contains("GROUP=\"render\""),
+            "{m}"
+        );
+    }
+
     /// A group's name is read from /etc/group's form by its id
     #[test]
     fn a_group_is_named_by_its_id() {
@@ -4549,6 +6717,7 @@ mod tests {
             "--unit=reims-ctl-kv-26.scope",
             "--description=reims-ctl: kv-26's QEMU",
             "--property=CPUWeight=100",
+            "--property=ManagedOOMPreference=avoid",
             "--expand-environment=no",
             "--",
             "/opt/qemu/bin/qemu-system-x86_64",
@@ -4563,6 +6732,18 @@ mod tests {
                 command_of(&launched(qemu_invocation(), "kv-26", &no_scope, 262)),
                 plain
             );
+        }
+    }
+
+    /// The scope asks systemd-oomd to choose the VM last, of a systemd that knows how.
+    #[test]
+    fn a_scope_asks_to_be_the_last_ended_for_memory() {
+        let scope = Launch::Scope(scope_unit("kv-26"));
+        for (systemd, asks) in [(262, true), (248, true), (247, false), (0, false)] {
+            let (_, args, _) = command_of(&launched(qemu_invocation(), "kv-26", &scope, systemd));
+            let dashes = args.iter().position(|a| a == "--").unwrap();
+            let avoid = "--property=ManagedOOMPreference=avoid".to_owned();
+            assert_eq!(args[..dashes].contains(&avoid), asks, "systemd {systemd}");
         }
     }
 
@@ -4717,51 +6898,102 @@ mod tests {
         assert_eq!(format!("{e:#}"), "kv-26 already runs (pid 4242)");
     }
 
+    /// The shell script of a QEMU that writes its pid to the file `$0` and runs while that file is
+    /// there, so for as long as the test's directory, however slow the host is.
+    #[cfg(unix)]
+    const RUNS_WITH_ITS_PID_FILE: &str =
+        "echo $$ > \"$0\"; while [ -e \"$0\" ]; do sleep 0.1; done";
+
     /// A start whose QEMU exits before it writes its pid file, as QEMU does where it cannot set
     /// up a host port to forward, says so once QEMU's process has ended, run detached as a start
-    /// runs it, not 10 s in (a start so refused waited 10-11 s); one whose pid file names a
-    /// running QEMU that answers runs.
+    /// runs it, not 10 s in (a start so refused waited 10-11 s): here the wait for a process that
+    /// can't be watched never runs out, so only the process's end can make it say so. One whose
+    /// pid file names another running QEMU says which, though that one answers; and one whose own
+    /// QEMU answers runs.
     #[test]
     fn a_start_whose_qemu_exits_before_its_pid_file_says_so_once_it_ends() {
         let env = crate::testenv::Env::new("came-up");
         let pidfile = env.root.join("qemu.pid");
-        // A stand-in QEMU that runs about 2 s and ends with no pid file written.
+        // A stand-in QEMU that runs while this file is there and writes no pid file.
+        let runs = env.root.join("runs");
+        std::fs::write(&runs, "").unwrap();
         #[cfg(unix)]
         let stand_in = {
             let mut c = std::process::Command::new("sh");
-            c.args(["-c", "sleep 2"]);
+            c.args(["-c", "while [ -e \"$0\" ]; do sleep 0.1; done"]);
+            c.arg(&runs);
             c
         };
         #[cfg(windows)]
         let stand_in = {
-            let cmd = std::env::var_os("ComSpec").unwrap_or_else(|| "cmd.exe".into());
-            let mut c = std::process::Command::new(cmd);
-            c.args(["/c", "ping -n 3 127.0.0.1"]);
+            let mut c = std::process::Command::new(std::env::current_exe().unwrap());
+            c.args(["--exact", "runtime::tests::fake_qemu", "--nocapture"]);
+            c.env("REIMS_CTL_TEST_QEMU_WHILE", &runs);
             c
         };
         let log = std::fs::File::create(env.root.join("qemu.log")).unwrap();
         let detached = crate::os::spawn_detached(stand_in, log).unwrap();
-        let t = Instant::now();
-        assert!(!detached.ended(), "it runs");
-        let came = came_up(&|| pid_at(&pidfile), &|| false, &|| detached.ended());
-        let took = t.elapsed();
+        // It is told to end at the start's third look, so the first two find it running.
+        let looks = std::cell::Cell::new(0);
+        let look = || {
+            looks.set(looks.get() + 1);
+            if looks.get() == 3 {
+                assert!(!detached.ended(), "it runs");
+                std::fs::remove_file(&runs).unwrap();
+            }
+            pid_at(&pidfile)
+        };
+        let came = came_up(&look, &|| false, &detached, Duration::MAX);
         assert_eq!(came, CameUp::Exited);
-        assert!(
-            took >= Duration::from_secs(1) && took < Duration::from_secs(6),
-            "said {took:?} in, for a QEMU that ran about 2 s"
-        );
+        assert!(looks.get() > 3, "said at look {}", looks.get());
+        assert!(detached.ended());
         let mut running = test_qemu(&pidfile, 30);
-        let came = came_up(&|| pid_at(&pidfile), &|| true, &|| false);
+        let came = came_up(&|| pid_at(&pidfile), &|| true, &detached, PID_FILE_WAIT);
         let _ = running.kill();
         let _ = running.wait();
-        assert_eq!(came, CameUp::Running(running.id() as i32));
+        assert_eq!(came, CameUp::Another(running.id() as i32));
+        #[cfg(unix)]
+        {
+            let mut own = std::process::Command::new("sh");
+            own.args(["-c", RUNS_WITH_ITS_PID_FILE]);
+            own.arg(&pidfile);
+            let log = std::fs::File::create(env.root.join("qemu.log")).unwrap();
+            let detached = crate::os::spawn_detached(own, log).unwrap();
+            let came = came_up(&|| pid_at(&pidfile), &|| true, &detached, PID_FILE_WAIT);
+            assert!(matches!(came, CameUp::Running(_)), "{came:?}");
+        }
+    }
+
+    /// A start waits for a QEMU that takes long to load, its process alive with no pid file
+    /// written: here 1 s, past the wait for one that can't be watched, which is what a start took
+    /// for its end.
+    #[cfg(unix)]
+    #[test]
+    fn a_start_waits_for_a_qemu_that_is_slow_to_load() {
+        let env = crate::testenv::Env::new("came-up-slow");
+        let pidfile = env.root.join("qemu.pid");
+        let mut slow = std::process::Command::new("sh");
+        slow.args(["-c", &format!("sleep 1; {RUNS_WITH_ITS_PID_FILE}")]);
+        slow.arg(&pidfile);
+        let log = std::fs::File::create(env.root.join("qemu.log")).unwrap();
+        let detached = crate::os::spawn_detached(slow, log).unwrap();
+        assert!(detached.watched());
+        let answers = || true;
+        let came = came_up(&|| pid_at(&pidfile), &answers, &detached, Duration::ZERO);
+        assert!(matches!(came, CameUp::Running(_)), "{came:?}");
     }
 
     /// What [`test_qemu`] runs as a QEMU on Windows: this test binary, which writes its pid to
-    /// the file `REIMS_CTL_TEST_QEMU_PIDFILE` names and runs on; in a run of the tests, nothing.
+    /// the file `REIMS_CTL_TEST_QEMU_PIDFILE` names and runs on, or writes none and runs while the
+    /// file `REIMS_CTL_TEST_QEMU_WHILE` names is there; in a run of the tests, nothing.
     #[cfg(windows)]
     #[test]
     fn fake_qemu() {
+        if let Some(runs) = std::env::var_os("REIMS_CTL_TEST_QEMU_WHILE") {
+            while Path::new(&runs).exists() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
         if let Some(pidfile) = std::env::var_os("REIMS_CTL_TEST_QEMU_PIDFILE") {
             let secs = std::env::var("REIMS_CTL_TEST_QEMU_SECS")
                 .ok()
@@ -4782,6 +7014,13 @@ mod tests {
         let mut qemu = test_qemu(&pidfile, 30);
         let id = qemu.id() as i32;
         assert_eq!(pid_at(&pidfile), Some(id));
+        // As Windows' QEMU leaves it where the one before it had a pid two digits longer.
+        std::fs::write(&pidfile, format!("{id}\n2\n")).unwrap();
+        assert_eq!(
+            pid_at(&pidfile),
+            Some(id),
+            "an earlier pid's digits are after it"
+        );
         let other = env.root.join("other.pid");
         std::fs::write(&other, format!("{id}\n")).unwrap();
         assert_eq!(pid_at(&other), None, "its command line names another file");
@@ -4893,6 +7132,37 @@ mod tests {
         vms
     }
 
+    /// A VM does not start while another is suspended on its disk, its OpenCore image or its
+    /// firmware's variables alone, and nothing of it is changed first; once that one's state is
+    /// given up, none holds it back.
+    #[test]
+    fn a_vm_does_not_start_on_what_another_is_suspended_on() {
+        let env = crate::testenv::Env::new("guards-suspended");
+        let mut vms = two_on_one_disk(&env);
+        assert!(refuse_shared_files(&vms[1]).is_ok());
+        std::fs::create_dir(vms[0].dir.join("suspended")).unwrap();
+        let e = format!("{:#}", refuse_shared_files(&vms[1]).unwrap_err());
+        assert!(e.starts_with("a is suspended on b's disk"), "{e}");
+        vms[1].config.disk = "its-own.img".into();
+        let e = format!("{:#}", refuse_shared_files(&vms[1]).unwrap_err());
+        assert!(e.starts_with("a is suspended on b's OpenCore image"), "{e}");
+        assert!(e.contains("reims-ctl start a --discard-suspended"), "{e}");
+        let vars = vms[0].dir.join("OVMF_VARS.fd");
+        let q = vms[1].config.q35.as_mut().unwrap();
+        q.opencore = "its-own.qcow2".into();
+        q.firmware_vars = vars;
+        let e = format!("{:#}", refuse_shared_files(&vms[1]).unwrap_err());
+        assert!(
+            e.starts_with("a is suspended on b's firmware's variables"),
+            "{e}"
+        );
+        let mut said = Vec::new();
+        let warned = prepare(&mut vms[1], &mut |s| said.push(s.to_string()));
+        assert!(said.is_empty() && warned.is_empty(), "{said:?} {warned:?}");
+        assert!(crate::suspend::discard(&vms[0]).unwrap());
+        assert!(refuse_shared_files(&vms[1]).is_ok());
+    }
+
     /// The guards against two VMs on one disk or one OpenCore image refuse where the list of
     /// VMs can't be read, naming its error, since it may name a VM that runs there; a list that
     /// isn't there names none.
@@ -4947,6 +7217,58 @@ mod tests {
         }
     }
 
+    /// A suspended VM whose settings don't read holds back what would change the files its record
+    /// names, and no other VM: the refusal names its vm.toml and the ways on that work then, which
+    /// `--discard-suspended`, a start, is not. Mended, or taken off the list, it holds back as any
+    /// suspended VM, or nothing.
+    #[test]
+    fn a_suspended_vm_whose_settings_don_t_read_holds_back_only_its_files() {
+        let env = crate::testenv::Env::new("guards-unread-suspended");
+        let mut vms = two_on_one_disk(&env);
+        crate::suspend::suspended_on(&vms[0].dir, &vms[0].files());
+        let settings = vms[0].dir.join(crate::vm::CONFIG_FILE);
+        let good = std::fs::read(&settings).unwrap();
+        std::fs::write(&settings, b"name = \n").unwrap();
+        for (r, what) in [
+            (refuse_shared_files(&vms[1]), "disk"),
+            (refuse_suspended_image(&vms[1]), "OpenCore image"),
+        ] {
+            let e = format!("{:#}", r.unwrap_err());
+            assert!(
+                e.starts_with(&format!("a is suspended on b's {what}")),
+                "{e}"
+            );
+            assert!(e.contains(&settings.display().to_string()), "{e}");
+            assert!(e.contains("reims-ctl delete a --keep-files"), "{e}");
+            assert!(
+                !e.contains("--discard-suspended") && !e.contains('\n'),
+                "{e}"
+            );
+        }
+        // Mended, its state can be given up by a start.
+        std::fs::write(&settings, good).unwrap();
+        let e = format!("{:#}", refuse_shared_files(&vms[1]).unwrap_err());
+        assert!(e.contains("reims-ctl start a --discard-suspended"), "{e}");
+        std::fs::write(&settings, b"name = \n").unwrap();
+        // A VM on none of its files is not held back.
+        let shared = vms[1].clone();
+        vms[1].config.disk = "its-own.img".into();
+        vms[1].config.q35.as_mut().unwrap().opencore = "its-own.qcow2".into();
+        assert!(refuse_shared_files(&vms[1]).is_ok());
+        // With no record to read either, which files it needs can't be told.
+        std::fs::write(vms[0].dir.join("suspended/suspended.toml"), b"version = \n").unwrap();
+        let e = format!("{:#}", refuse_shared_files(&vms[1]).unwrap_err());
+        assert!(
+            e.starts_with("can't tell whether another VM is suspended on b's disk: a is suspended"),
+            "{e}"
+        );
+        assert!(e.contains("reims-ctl delete a --keep-files"), "{e}");
+        // The way on it names.
+        crate::cli::delete_vm("a", true).unwrap();
+        assert!(refuse_shared_files(&shared).is_ok());
+        assert!(vms[0].dir.join("suspended").is_dir());
+    }
+
     /// A stopped VM's state says why it stopped, as the last run in its QEMU log tells: the
     /// cause of the ask to shut it down QEMU traced, by name, with QEMU's line of a signal;
     /// reims-vgpu's fatal line over any; where the run asked for the trace and has none, that
@@ -4987,6 +7309,17 @@ mod tests {
             why(&format!("qemu_system_shutdown_request reason=4\n{signal}")).as_deref(),
             Some(signalled)
         );
+        // systemd's own, the user's manager and the computer's.
+        for sender in ["1234 (/usr/lib/systemd/systemd)", "1 (/sbin/init)"] {
+            let signal = format!("qemu-system-x86_64: terminating on signal 15 from pid {sender}");
+            assert_eq!(
+                why(&format!(
+                    "qemu_system_shutdown_request reason=4\n{signal}\n"
+                ))
+                .as_deref(),
+                Some("this computer shut down, or its user logged out, which cut the VM's power")
+            );
+        }
         assert_eq!(cause(4).as_deref(), Some("QEMU ended on a signal"));
         let killed =
             "QEMU ended without shutting it down, as it does when killed or when it crashes";
@@ -4995,6 +7328,17 @@ mod tests {
             why("reims-vgpu: fatal: display.pipeline.no_library\n").as_deref(),
             Some("reims-vgpu: fatal: display.pipeline.no_library")
         );
+        // The last fault in the log is named, and not one of a run that QEMU ended itself.
+        let panic = "reims-vgpu: panic: panicked at x.rs:1:2: a bug\n";
+        let fault = "reims-vgpu: exception 0xc0000005 at d.dll+0x10 (a read of 0x0)\n";
+        assert_eq!(
+            why(&format!("{panic}{fault}more\n")).unwrap(),
+            format!("{killed}; its log's last fault: {}", fault.trim_end())
+        );
+        assert_eq!(
+            why(&format!("{panic}qemu_system_shutdown_request reason=6\n")).as_deref(),
+            Some("its guest shut down")
+        );
         // A start tried again: the last run's.
         let twice = format!(
             "{}{}",
@@ -5002,8 +7346,15 @@ mod tests {
             run(traced, "")
         );
         assert_eq!(stop_reason(&twice).as_deref(), Some(killed));
+        // Between a start's two tries: the start goes on, with no word of a crash.
+        for line in [
+            "the VM's GPU is not one the graphics library can use: starting it once more with",
+            "Windows did not give the VM its RAM: starting it once more in 10 s",
+        ] {
+            assert_eq!(why(&format!("an error\nreims-ctl: {line}\n")), None);
+        }
         // Whether QEMU exited, writing the library's counts at its exit.
-        let exited = |lines: &str| stopped(&run(traced, lines)).map(|s| s.exited);
+        let exited = |lines: &str| stopped(&run(traced, lines)).map(|s| s.exited());
         assert_eq!(
             exited("qemu_system_shutdown_request reason=5\n"),
             Some(true)
@@ -5014,10 +7365,135 @@ mod tests {
             exited("reims-vgpu: fatal: display.pipeline.no_library\n"),
             Some(false)
         );
+        // Killed for memory, as the user's journal alone knows.
+        let oom = [
+            r#"{"MESSAGE_ID":"fe6faa94e7774663a0da52717891d8ef","_BOOT_ID":"e037048bc992444b"}"#,
+            r#"{"_BOOT_ID":"e037048bc992444b","MESSAGE_ID":"d989611b15e44c9dbf31e3c81256e4ed"}"#,
+        ];
+        let other = r#"{"MESSAGE_ID":"39f53479d3a045ac8e11786248231fbf"}"#;
+        let said = |lines: &str, journal: &str| {
+            let journal = journal.to_owned();
+            ended_by(&run(traced, lines), &|| Some(journal.clone())).unwrap()
+        };
+        for line in oom {
+            let end = said("", &format!("{line}\n{other}\n"));
+            assert_eq!(end.end, End::OutOfMemory, "{line}");
+            assert_eq!(
+                format!("{}. {}", end.why, end.next("kv-26").unwrap()),
+                "this computer ran out of memory, and the system ended the VM. Close programs, or \
+                 give it less with reims-ctl set kv-26 --memory SIZE, and start it again"
+            );
+            // A cause in the log stands.
+            assert_eq!(said(signal, line).end, End::Exited);
+            let fatal = "reims-vgpu: fatal: display.pipeline.no_library\n";
+            assert_eq!(said(fatal, line).end, End::Fault);
+        }
+        assert_eq!(said("", other).why, killed);
+        assert!(said("", "").next("kv-26").unwrap().contains("report kv-26"));
+        assert_eq!(ended_by(&run(traced, ""), &|| None).unwrap().why, killed);
         // A run of an earlier reims-ctl, and no run.
         assert_eq!(stop_reason(&run("", "")), None);
         assert_eq!(stop_reason(&run("", signal)).as_deref(), Some(signalled));
         assert_eq!(stop_reason(""), None);
+    }
+
+    /// The user's own systemd manager, on this host: a VM's scope asks systemd-oomd to choose it
+    /// last, and the end of a VM whose scope a process was killed in for memory says so, from the
+    /// journal. The memory is the scope's own limit, so nothing else on the host is touched.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs the user's systemd manager, with its journal, and python3"]
+    fn a_vm_ended_for_memory_says_so_from_the_users_journal() {
+        let manager = UserManager::current();
+        assert!(manager.answers, "no systemd manager of this user's answers");
+        let f = FakeQemu::new("oom-scope", "running", false);
+        let unit = scope_unit(f.vm.name());
+        std::fs::create_dir_all(f.vm.logs_dir()).unwrap();
+        let log = "exec qemu \\\n  -trace qemu_system_shutdown_request\n----\n";
+        std::fs::write(f.vm.qemu_log(), log).unwrap();
+        let scoped = |script: &str, limits: &[&str]| {
+            let mut inv = qemu_invocation();
+            inv.program = "python3".into();
+            inv.args = vec!["-c".to_owned(), script.to_owned()];
+            let scope = Launch::Scope(unit.clone());
+            let mut run = launched(inv, f.vm.name(), &scope, manager.systemd_run);
+            let at = run.args.iter().position(|a| a == "--").unwrap();
+            let limits = limits.iter().map(|l| format!("--property={l}"));
+            run.args.splice(at..at, limits);
+            run.command()
+        };
+        let mut quiet = scoped("import time; time.sleep(3)", &[]).spawn().unwrap();
+        std::thread::sleep(Duration::from_secs(1));
+        let show = std::process::Command::new("systemctl")
+            .args([
+                "--user",
+                "show",
+                "--value",
+                "--property=ManagedOOMPreference",
+            ])
+            .arg(&unit)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&show.stdout).trim(), "avoid");
+        assert!(quiet.wait().unwrap().success());
+        let told = |vm: &Vm| ended(vm, log).unwrap();
+        assert_eq!(told(&f.vm).end, End::Untold, "it ended by itself");
+        scope_ended(
+            f.vm.name(),
+            &unit,
+            SCOPE_END_WAIT,
+            || unit_active(&unit),
+            || None,
+        )
+        .unwrap();
+        let takes = "b = b'x' * (1 << 28); import time; time.sleep(20)";
+        let limits = ["MemoryMax=64M", "MemorySwapMax=0"];
+        assert!(!scoped(takes, &limits).status().unwrap().success());
+        let asked = Instant::now();
+        while told(&f.vm).end != End::OutOfMemory {
+            let journal = scope_journal(&f.vm);
+            assert!(asked.elapsed() < Duration::from_secs(20), "{journal:?}");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        println!("{}", state_line(&f.vm, None, None));
+    }
+
+    /// A VM that crashed says so after a long run too, whose log's head, with the run's command, is
+    /// far from its end, and what to do then.
+    #[test]
+    fn a_crash_after_a_long_run_is_told() {
+        let f = FakeQemu::new("long-run", "running", false);
+        std::fs::create_dir_all(f.vm.logs_dir()).unwrap();
+        let counts = "reims-vgpu: degradation counts: x 1\n";
+        let write = |counts_of: usize, end: &str| {
+            let head = "reims-ctl 0.1.0 started t at now\nexec qemu \\\n  \
+                        -trace qemu_system_shutdown_request\n----\n";
+            let log = format!("{head}{}{end}", counts.repeat(counts_of / counts.len()));
+            std::fs::write(f.vm.qemu_log(), &log).unwrap();
+            log
+        };
+        let killed =
+            "QEMU ended without shutting it down, as it does when killed or when it crashes";
+        for kib in [0, 60, 100, 128, 200, 1000] {
+            write(kib << 10, "");
+            assert_eq!(stopped_why(&f.vm).as_deref(), Some(killed), "{kib} KiB");
+        }
+        assert_eq!(
+            state_line(&f.vm, None, None),
+            format!(
+                "stopped: {killed}. Start it again; if it happens again, reims-ctl report {} zips \
+                 what a bug report needs",
+                f.vm.name()
+            )
+        );
+        write(200 << 10, "qemu_system_shutdown_request reason=6\n");
+        assert_eq!(
+            state_line(&f.vm, None, None),
+            "stopped: its guest shut down"
+        );
+        // Nothing of a log of up to 128 KiB is left out or cut.
+        let log = write(100 << 10, "the end");
+        assert_eq!(run_log(&f.vm.qemu_log()), log);
     }
 
     /// A start leaves the pid file and the QMP socket where they are, a running QEMU's among
@@ -5089,79 +7565,6 @@ mod tests {
         crate::vm::check_socket_path(&Path::new("/run").join("s.qmp")).unwrap();
     }
 
-    /// A QMP server at `sock` that greets, answers every command, and records each command but
-    /// qmp_capabilities.
-    fn fake_qmp(sock: &Path) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
-        fake_qmp_answering(sock, |_| json!({}))
-    }
-
-    /// [`fake_qmp`], answering each command but qmp_capabilities with what `answer` gives for
-    /// its name.
-    fn fake_qmp_answering(
-        sock: &Path,
-        answer: impl Fn(&str) -> serde_json::Value + Send + 'static,
-    ) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
-        fake_qmp_replying(sock, move |command| json!({ "return": answer(command) }))
-    }
-
-    /// [`fake_qmp`], replying to each command but qmp_capabilities with the whole reply `reply`
-    /// gives for its name: its `return`, or QMP's `error`. Each client is served on a thread of
-    /// its own, where QEMU serves one at a time (qmp.rs), so a client whose close the fake has not
-    /// read yet holds up none after it; a line that is not JSON, or a client whose socket can't
-    /// be cloned, ends that client alone, and a failed accept the next accept, never the fake.
-    /// A command is recorded before its reply is sent, so a client's commands come before those
-    /// of each client it connects after it has its replies.
-    fn fake_qmp_replying(
-        sock: &Path,
-        reply: impl Fn(&str) -> serde_json::Value + Send + 'static,
-    ) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
-        let listener = crate::os::UnixListener::bind(sock).unwrap();
-        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let record = seen.clone();
-        let reply = std::sync::Arc::new(std::sync::Mutex::new(reply));
-        std::thread::spawn(move || {
-            for conn in listener.incoming() {
-                let Ok(conn) = conn else {
-                    std::thread::sleep(Duration::from_millis(10));
-                    continue;
-                };
-                let (record, reply) = (record.clone(), reply.clone());
-                std::thread::spawn(move || {
-                    serve_qmp(conn, |command| {
-                        record.lock().unwrap().push(command.to_string());
-                        (*reply.lock().unwrap_or_else(|e| e.into_inner()))(command)
-                    })
-                });
-            }
-        });
-        seen
-    }
-
-    /// Serves one client of a fake QMP server ([`fake_qmp_replying`]): greets it, then replies to
-    /// each command it sends, qmp_capabilities with an empty `return` and every other with what
-    /// `reply` gives for its name, until it leaves or sends a line that is not JSON.
-    fn serve_qmp(mut conn: crate::os::UnixStream, reply: impl Fn(&str) -> serde_json::Value) {
-        use std::io::BufRead;
-        let _ = conn.write_all(b"{\"QMP\": {}}\n");
-        let Ok(read) = conn.try_clone() else {
-            return;
-        };
-        for line in std::io::BufReader::new(read).lines().map_while(Result::ok) {
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
-                return;
-            };
-            let command = v["execute"].as_str().unwrap_or_default();
-            let reply = if command == "qmp_capabilities" {
-                json!({ "return": {} })
-            } else {
-                reply(command)
-            };
-            let mut bytes = serde_json::to_vec(&reply).unwrap_or_default();
-            bytes.push(b'\n');
-            let _ = conn.write_all(&bytes);
-        }
-    }
-
     /// The file a [`FakeQemu`]'s disk writes, which `query-block` names.
     const FULL_FILE: &str = "/vms/t/disk.qcow2";
 
@@ -5176,6 +7579,13 @@ mod tests {
         status: std::sync::Arc<std::sync::Mutex<&'static str>>,
         asked: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
         qemu: std::sync::Arc<std::sync::Mutex<Option<TestQemuOf>>>,
+        /// Whether QEMU still writes a suspend's state, until `migrate_cancel`.
+        migrating: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        /// Whether the state QEMU was taking broke off.
+        broke_off: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        /// Whether macOS's graphics driver has started ([`no_macos_yet`]).
+        #[cfg(unix)]
+        driver: std::sync::Arc<std::sync::atomic::AtomicBool>,
     }
 
     #[cfg(unix)]
@@ -5228,7 +7638,14 @@ mod tests {
             let status = std::sync::Arc::new(std::sync::Mutex::new(status));
             let qemu = std::sync::Arc::new(std::sync::Mutex::new(None::<TestQemuOf>));
             let (now, running) = (status.clone(), qemu.clone());
-            let asked = fake_qmp_replying(&vm.qmp_socket(), move |command| {
+            let migrating = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let writes = migrating.clone();
+            let broke_off = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let broke = broke_off.clone();
+            let driver = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let started = driver.clone();
+            let asked = crate::testenv::fake_qmp(&vm.qmp_socket(), move |asked| {
+                let command = asked["execute"].as_str().unwrap_or_default();
                 if refused.contains(&command) {
                     let desc = format!("The command {command} has not been found");
                     return json!({ "error": { "class": "CommandNotFound", "desc": desc } });
@@ -5243,6 +7660,23 @@ mod tests {
                           "io-status": if *now == "io-error" { "nospace" } else { "ok" },
                           "inserted": { "file": FULL_FILE } },
                     ]),
+                    "qom-list" => json!([{ "name": "xhci", "type": "child<qemu-xhci>" }]),
+                    "qom-get" => match asked["arguments"]["property"].as_str() {
+                        Some("connected") => json!(1),
+                        Some("display-changes") => json!(started.load(Ordering::SeqCst)),
+                        _ => json!({}),
+                    },
+                    "query-migrate" if writes.load(Ordering::SeqCst) => {
+                        json!({ "status": "active" })
+                    }
+                    "query-migrate" if broke.load(Ordering::SeqCst) => {
+                        json!({ "status": "failed" })
+                    }
+                    "query-migrate" => json!({ "status": "completed" }),
+                    "migrate_cancel" => {
+                        writes.store(false, Ordering::SeqCst);
+                        json!({})
+                    }
                     // QEMU runs the failed writes again, which pause the VM again at once where
                     // the disk is still full.
                     "cont" if !full => {
@@ -5266,11 +7700,29 @@ mod tests {
                 status,
                 asked,
                 qemu,
+                migrating,
+                broke_off,
+                #[cfg(unix)]
+                driver,
             }
         }
 
         fn commands(&self) -> Vec<String> {
             self.asked.lock().unwrap().clone()
+        }
+
+        /// Sets QEMU's state to `status` once a stop has sent the guest its first keys: a stop
+        /// that found the guest running, however slow the host.
+        fn stands_once_asked(&self, status: &'static str) -> std::thread::JoinHandle<()> {
+            let (now, asked) = (self.status.clone(), self.asked.clone());
+            std::thread::spawn(move || {
+                let end = Instant::now() + Duration::from_secs(60);
+                while !asked.lock().unwrap().iter().any(|c| c == "send-key") {
+                    assert!(Instant::now() < end, "the stop sent no keys");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                *now.lock().unwrap() = status;
+            })
         }
     }
 
@@ -5453,9 +7905,9 @@ mod tests {
     fn a_vm_paused_on_a_full_host_disk_says_so() {
         let f = FakeQemu::new("full", "io-error", false);
         let p = pid(&f.vm);
-        let paused = state_line(&f.vm, p, disk_full(&f.vm, PAUSE_WAIT).unwrap().as_ref());
+        let paused = state_line(&f.vm, p, super::paused(&f.vm, PAUSE_WAIT).unwrap().as_ref());
         *f.status.lock().unwrap() = "running";
-        let resumed = state_line(&f.vm, p, disk_full(&f.vm, PAUSE_WAIT).unwrap().as_ref());
+        let resumed = state_line(&f.vm, p, super::paused(&f.vm, PAUSE_WAIT).unwrap().as_ref());
 
         let p = p.expect("the test QEMU's pid");
         assert_eq!(
@@ -5481,7 +7933,7 @@ mod tests {
     fn a_resume_resumes_a_vm_paused_on_a_full_disk() {
         let f = FakeQemu::new("resume", "io-error", false);
         let said = resume(&f.vm).unwrap();
-        let after = disk_full(&f.vm, PAUSE_WAIT).unwrap();
+        let after = paused(&f.vm, PAUSE_WAIT).unwrap();
         let commands = f.commands();
 
         assert_eq!(
@@ -5516,6 +7968,286 @@ mod tests {
         assert_eq!(runs, format!("{name} is not paused: it runs"));
         assert_eq!(stopped, format!("{name} is not running"));
         assert_eq!(commands, ["query-status"]);
+    }
+
+    /// A start that brought a suspended VM back and was cut off leaves its QEMU standing still, its
+    /// state still there. Another start names it and the way on; a resume finishes it, the state
+    /// out of the next start's reach, and one of a VM whose start still runs is refused.
+    #[test]
+    fn a_resume_finishes_a_start_that_was_cut_off_bringing_a_vm_back() {
+        let f = FakeQemu::new("cut-off-back", "inmigrate", false);
+        crate::suspend::tests::leave_suspended(&f.vm);
+        let name = f.vm.name();
+        let p = pid(&f.vm).expect("the test QEMU's pid");
+        let linux = Host {
+            os: Os::Linux,
+            arch: crate::host::Arch::X86_64,
+        };
+        let e = start(&f.vm, linux, true, &StartExtras::default(), &mut |_| {}).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            format!(
+                "{name} already runs (pid {p}), but the start that was bringing it back where it \
+                 was was cut off: reims-ctl resume {name} finishes that"
+            )
+        );
+        let other = crate::hold::tests::by_another(&f.vm, "starting it");
+        let e = resume(&f.vm).unwrap_err().to_string();
+        assert!(e.starts_with(&format!("{name} is busy: ")), "{e}");
+        assert!(f.commands().is_empty());
+        drop(other);
+        assert_eq!(resume_wait(&f.vm), crate::suspend::QMP_WAIT);
+        let said = resume(&f.vm).unwrap();
+        assert_eq!(
+            said,
+            format!("{name}: back where it was when it was suspended")
+        );
+        assert!(!crate::suspend::saved(&f.vm));
+        assert_eq!(*f.status.lock().unwrap(), "running");
+    }
+
+    /// A start killed before QEMU had the whole state leaves a QEMU that can take it no more: a
+    /// resume ends that one and starts the VM again, as it ran, held by nobody, its state still
+    /// there. What that start says where it fails is what the resume says.
+    #[test]
+    fn a_resume_starts_a_vm_again_whose_start_was_killed_midway() {
+        for fails in [false, true] {
+            let tag = if fails { "midway-no" } else { "midway-yes" };
+            let f = FakeQemu::new(tag, "inmigrate", false);
+            f.broke_off.store(true, Ordering::SeqCst);
+            crate::suspend::tests::leave_suspended(&f.vm);
+            let ran_headless = crate::suspend::open(&f.vm).unwrap().headless();
+            let started = std::cell::Cell::new(None);
+            let said = resume_by(&f.vm, &|headless| {
+                assert_eq!(pid(&f.vm), None, "the old QEMU runs");
+                drop(crate::hold::of(&f.vm, "starting it").expect("held by the resume"));
+                assert!(crate::suspend::saved(&f.vm));
+                started.set(Some(headless));
+                if fails {
+                    bail!("the start's own words");
+                }
+                Ok(())
+            });
+            assert_eq!(started.get(), Some(ran_headless));
+            let name = f.vm.name();
+            let back = format!("{name}: back where it was when it was suspended");
+            match said {
+                Ok(said) => assert_eq!((said, fails), (back, false)),
+                Err(e) => assert_eq!(
+                    (e.to_string().as_str(), fails),
+                    ("the start's own words", true)
+                ),
+            }
+        }
+    }
+
+    /// A QEMU that has the whole state may have let its guest run on, so a resume that cannot tell
+    /// ends nothing and starts nothing: it names the way on, and the state is kept.
+    #[test]
+    fn a_resume_ends_no_qemu_that_has_the_whole_state() {
+        let f = FakeQemu::refusing("whole-no-cont", "inmigrate", false, &["cont"]);
+        crate::suspend::tests::leave_suspended(&f.vm);
+        let e = resume_by(&f.vm, &|_| panic!("started again")).unwrap_err();
+        let way = format!("reims-ctl stop {} --force", f.vm.name());
+        assert!(e.to_string().contains(&way), "{e}");
+        assert!(pid(&f.vm).is_some());
+        assert!(crate::suspend::saved(&f.vm));
+    }
+
+    /// A suspend that was killed part way leaves the VM's guest standing still, its state not whole:
+    /// the VM is paused, and its state and another start's refusal say why and name the way on. A
+    /// resume ends what is left of the save before it lets the guest run, gives it its USB
+    /// devices back and removes the part, and one paused by something else is not said to be cut off.
+    #[test]
+    fn a_vm_whose_suspend_was_cut_off_is_paused_and_a_resume_goes_on() {
+        let mut f = FakeQemu::new("cut-off", "postmigrate", false);
+        f.vm.config.usb = vec![toml::from_str("id = \"1234:5678\"").unwrap()];
+        let asked = paused(&f.vm, PAUSE_WAIT).unwrap();
+        assert_eq!(asked, Some(Paused::Asked));
+        let part = crate::suspend::tests::leave_part(&f.vm);
+        let (name, p) = (f.vm.name(), pid(&f.vm).expect("the test QEMU's pid"));
+        let why = format!(
+            "a suspend of it, or its start after one, was cut off part way. To go on, resume the \
+             VM (reims-ctl resume {name}, or R in the interface): its guest carries on from where \
+             it stopped"
+        );
+        let stands = paused(&f.vm, PAUSE_WAIT).unwrap();
+        assert_eq!(stands, Some(Paused::CutOff));
+        let line = state_line(&f.vm, Some(p), stands.as_ref());
+        assert_eq!(line, format!("paused (pid {p}): {why}"));
+        assert_eq!(
+            already_runs(&f.vm, p),
+            format!("{name} already runs (pid {p}), paused: {why}")
+        );
+
+        f.migrating.store(true, Ordering::SeqCst);
+        let before = f.commands().len();
+        assert_eq!(resume_wait(&f.vm), crate::suspend::QMP_WAIT);
+        resume(&f.vm).unwrap();
+        assert_eq!(resume_wait(&f.vm), Duration::from_secs(10));
+        let commands = &f.commands()[before..];
+        let at = |c: &str| commands.iter().position(|a| a == c);
+        assert!(at("migrate_cancel") < at("cont"), "{commands:?}");
+        assert!(at("migrate_cancel").is_some(), "{commands:?}");
+        assert!(at("cont") < at("device_add"), "{commands:?}");
+        assert!(!part.exists());
+        assert_eq!(paused(&f.vm, PAUSE_WAIT).unwrap(), None);
+    }
+
+    /// A VM the hypervisor could not go on with says so, and what to do, where QEMU's state would
+    /// have it running (KVM) or paused by a person (WHPX). It isn't resumed: QEMU refuses the one,
+    /// and the other stops again at once.
+    #[test]
+    fn a_vm_the_hypervisor_failed_on_says_so() {
+        for (status, log) in [
+            ("internal-error", "KVM internal error. Suberror: 1\n"),
+            (
+                "paused",
+                "qemu-system-x86_64: WHPX: Unexpected VP exit code 4\n",
+            ),
+        ] {
+            let f = FakeQemu::new("hypervisor", status, false);
+            std::fs::create_dir_all(f.vm.logs_dir()).unwrap();
+            std::fs::write(f.vm.qemu_log(), format!("qemu\n----\n{log}")).unwrap();
+            let (name, p) = (f.vm.name(), pid(&f.vm));
+            let state = paused(&f.vm, PAUSE_WAIT).unwrap();
+            assert_eq!(state, Some(Paused::Failed), "{status}");
+            let why = format!(
+                "this computer's hypervisor could not go on with it. Turn it off (reims-ctl stop \
+                 {name} --force). Start it again; if it happens again, reims-ctl report {name} \
+                 zips what a bug report needs"
+            );
+            let line = state_line(&f.vm, p, state.as_ref());
+            assert_eq!(line, format!("paused (pid {}): {why}", p.unwrap()));
+            let refused = resume(&f.vm).unwrap_err().to_string();
+            assert_eq!(refused, format!("{name} cannot be resumed: {why}"));
+            assert!(!f.commands().contains(&"cont".into()));
+        }
+    }
+
+    /// While a suspend is under way, whose QEMU answers it alone, the VM's state says so at once,
+    /// asking QEMU nothing, and so do the commands that work its screen; the VM is neither paused
+    /// nor cut off, though its guest stands still.
+    #[test]
+    fn a_vm_being_suspended_says_so() {
+        let f = FakeQemu::new("suspending", "paused", false);
+        crate::suspend::tests::leave_part(&f.vm);
+        let p = pid(&f.vm).expect("the test QEMU's pid");
+        let suspend = crate::suspend::tests::under_way_on(&f.vm);
+        let state = paused(&f.vm, PAUSE_WAIT).unwrap();
+        assert_eq!(state, None);
+        assert_eq!(
+            state_line(&f.vm, Some(p), state.as_ref()),
+            format!("being suspended (pid {p}): it turns off by itself once it is saved")
+        );
+        let out = f.vm.dir.join("screen.png");
+        for refused in [
+            crate::screen::screenshot(&f.vm, 0, &Default::default(), &out),
+            crate::view::run(&f.vm, &Default::default()).map(drop),
+            displays(&f.vm, &[1], &[]).map(drop),
+        ] {
+            let said = refused.unwrap_err().to_string();
+            assert!(said.contains("is being suspended"), "{said}");
+        }
+        assert!(f.commands().is_empty());
+        drop(suspend);
+        assert_eq!(paused(&f.vm, PAUSE_WAIT).unwrap(), Some(Paused::CutOff));
+    }
+
+    /// A stop of a VM whose suspend was cut off lets its guest run on first, as one that stands
+    /// still reads no request to shut down and would lose its open apps' work at the timeout. One
+    /// whose state was already whole loses nothing: its QEMU ends, and it stays suspended.
+    #[test]
+    fn a_stop_of_a_vm_whose_suspend_was_cut_off_resumes_it_first() {
+        let timeout = Some(Duration::from_millis(400));
+        let f = FakeQemu::new("cut-off-stop", "paused", false);
+        crate::suspend::tests::leave_part(&f.vm);
+        stop(&f.vm, false, timeout, |_| {}).unwrap();
+        let commands = f.commands();
+        let at = |c: &str| commands.iter().position(|a| a == c);
+        assert!(at("cont").is_some(), "{commands:?}");
+        assert!(at("cont") < at("send-key"), "{commands:?}");
+
+        let f = FakeQemu::new("cut-off-saved", "postmigrate", false);
+        crate::suspend::tests::leave_suspended(&f.vm);
+        stop(&f.vm, false, timeout, |_| {}).unwrap();
+        assert_eq!(f.commands(), ["query-status", "quit"]);
+        assert!(crate::suspend::saved(&f.vm));
+    }
+
+    /// A VM whose start was cut off as it brought it back, before QEMU had all of its state, stands
+    /// still and is said to, and a stop of it ends its QEMU at once, its state kept. A QEMU that
+    /// waits for a state where the VM has none saved is not said to be paused, nor one whose start
+    /// still brings the VM back, in this process or another.
+    #[test]
+    fn a_vm_whose_start_was_cut_off_before_its_state_was_in_stands_still() {
+        let f = FakeQemu::new("cut-off-load", "inmigrate", false);
+        assert_eq!(paused(&f.vm, PAUSE_WAIT).unwrap(), None);
+        crate::suspend::tests::leave_suspended(&f.vm);
+        let starts = crate::hold::tests::by_another(&f.vm, STARTING);
+        assert_eq!(paused(&f.vm, PAUSE_WAIT).unwrap(), None);
+        drop(starts);
+        let starts = crate::hold::of(&f.vm, STARTING).unwrap();
+        assert_eq!(paused(&f.vm, PAUSE_WAIT).unwrap(), None);
+        drop(starts);
+        assert_eq!(paused(&f.vm, PAUSE_WAIT).unwrap(), Some(Paused::CutOff));
+        stop(&f.vm, false, Some(Duration::from_millis(400)), |_| {}).unwrap();
+        let commands = f.commands();
+        assert!(!commands.contains(&"send-key".to_string()), "{commands:?}");
+        assert!(crate::suspend::saved(&f.vm));
+    }
+
+    /// A start of a suspended VM with an option that is for a boot is refused in one sentence, which
+    /// names both ways on, and the VM stays suspended.
+    #[test]
+    fn a_start_of_a_suspended_vm_takes_no_option_of_a_boot() {
+        let env = crate::testenv::Env::new("suspended-extras");
+        let vm = Vm {
+            dir: env.root.join("t"),
+            config: crate::vm::tests::x86_64_config(),
+        };
+        crate::suspend::tests::leave_suspended(&vm);
+        let linux = Host {
+            os: Os::Linux,
+            arch: crate::host::Arch::X86_64,
+        };
+        let extras = StartExtras {
+            args: vec!["-snapshot".into()],
+            ..StartExtras::default()
+        };
+        let e = start(&vm, linux, false, &extras, &mut |_| {}).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            format!(
+                "{} is suspended and comes back as it ran, so --headless, --extra-args and --env \
+                 can't be given: start it without them, or add --discard-suspended to boot it \
+                 fresh, which loses what was unsaved in its open apps",
+                vm.name()
+            )
+        );
+        assert!(crate::suspend::saved(&vm));
+    }
+
+    /// An audio backend the VM's QEMU was not built with is refused, naming those it has; where
+    /// they can't be told, or the VM names none, nothing is.
+    #[test]
+    fn an_audio_backend_its_qemu_lacks_is_refused() {
+        let mut config = crate::vm::tests::x86_64_config();
+        config.audio.backend = Some("pipewier".into());
+        let mut vm = Vm {
+            dir: "/vms/t".into(),
+            config,
+        };
+        let has = ["none", "pipewire"].map(String::from);
+        assert_eq!(
+            refuse_no_backend(&vm, &has).unwrap_err().to_string(),
+            "this QEMU has no pipewier audio backend; it has none, pipewire"
+        );
+        assert!(refuse_no_backend(&vm, &[]).is_ok());
+        for named in [Some("pipewire".to_string()), None] {
+            vm.config.audio.backend = named;
+            assert!(refuse_no_backend(&vm, &has).is_ok());
+        }
     }
 
     /// A resume of a VM whose disk is still full, which QEMU pauses again at once as it runs the
@@ -5565,6 +8297,18 @@ mod tests {
         assert_eq!(f.commands(), ["query-status", "query-block", "quit"]);
     }
 
+    /// A stop of `vm` with no timeout, on a thread of its own, within 10 s: a stop that waits for
+    /// good would hold the test (its test QEMU, a child not reaped, never leaves the process table).
+    fn bounded(vm: &Vm) -> Result<Off, String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let vm = vm.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(stop(&vm, false, None, |_| {}).map_err(|e| format!("{e:#}")));
+        });
+        let ended = rx.recv_timeout(Duration::from_secs(10));
+        ended.expect("the stop ended within 10 s")
+    }
+
     /// A stop with no timeout of a VM QEMU paused because the host's disk is full ends at once
     /// with an error naming the disk and the ways out, as its guest cannot shut down while it is
     /// paused and such a stop powers nothing off: it sends no keys, which the guest would read
@@ -5584,18 +8328,6 @@ mod tests {
                 vm.name()
             )
         };
-        // The stop, on a thread of its own, within 10 s: a stop that waits for good would hold
-        // the test (its test QEMU, a child not reaped, never leaves the process table).
-        let bounded = |vm: &Vm| {
-            let (tx, rx) = std::sync::mpsc::channel();
-            let vm = vm.clone();
-            std::thread::spawn(move || {
-                let _ = tx.send(stop(&vm, false, None, |_| {}).map_err(|e| format!("{e:#}")));
-            });
-            let ended = rx.recv_timeout(Duration::from_secs(10));
-            ended.expect("the stop ended within 10 s")
-        };
-
         let f = FakeQemu::new("pausednolimit", "io-error", false);
         let paused = bounded(&f.vm);
         assert_eq!(paused, Err(said(&f.vm)));
@@ -5603,11 +8335,7 @@ mod tests {
         assert!(pid(&f.vm).is_some(), "the VM is not powered off");
 
         let f = FakeQemu::new("pausesnolimit", "running", false);
-        let status = f.status.clone();
-        let pauses = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(500));
-            *status.lock().unwrap() = "io-error";
-        });
+        let pauses = f.stands_once_asked("io-error");
         let paused = bounded(&f.vm);
         pauses.join().unwrap();
         assert_eq!(paused, Err(said(&f.vm)));
@@ -5619,6 +8347,234 @@ mod tests {
             "{commands:?}"
         );
         assert!(!commands.contains(&"quit".to_string()), "{commands:?}");
+    }
+
+    /// A stop with no timeout of a VM paused over QMP ends with an error too, which names the way
+    /// on, and sends the guest nothing: as the stop begins, or as it waits.
+    #[test]
+    fn a_stop_with_no_timeout_of_a_vm_that_stands_still_ends_with_an_error() {
+        let said = |vm: &Vm| {
+            format!(
+                "{}'s guest stands still, so it cannot shut down, and a stop with no timeout \
+                 powers nothing off: {}",
+                vm.name(),
+                Paused::Asked.explain(vm)
+            )
+        };
+        let f = FakeQemu::new("stillnolimit", "paused", false);
+        assert_eq!(bounded(&f.vm), Err(said(&f.vm)));
+        assert_eq!(f.commands(), ["query-status"]);
+        assert!(pid(&f.vm).is_some(), "the VM is not powered off");
+        drop(f);
+
+        let f = FakeQemu::new("stillsnolimit", "running", false);
+        let stands = f.stands_once_asked("paused");
+        let ended = bounded(&f.vm);
+        stands.join().unwrap();
+        assert_eq!(ended, Err(said(&f.vm)));
+        assert!(pid(&f.vm).is_some(), "the VM is not powered off");
+    }
+
+    /// A stop that powers off a VM that stands still at its timeout says so, and blames no question
+    /// in the guest ([`NO_SHUTDOWN`]).
+    #[test]
+    fn a_stop_that_powers_off_a_vm_that_stands_still_says_so() {
+        let f = FakeQemu::new("stilllimit", "paused", false);
+        let mut steps = Vec::new();
+        let timeout = Some(Duration::from_millis(400));
+        let off = stop(&f.vm, false, timeout, |s| steps.push(s.to_string())).unwrap();
+        assert_eq!(off, Off::Cut);
+        assert_eq!(steps[steps.len() - 2..], [STOOD_STILL, "powered off"]);
+    }
+
+    /// At the session's end macOS is shut down as a stop with a timeout does it. A guest that can't
+    /// answer is not waited for: one that is paused, one on a full disk and one at its firmware are
+    /// powered off at once, asked nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_session_s_end_shuts_macos_down_and_waits_for_no_guest_that_cannot_answer() {
+        let long = Duration::from_secs(60);
+        let end = |f: &FakeQemu, within| {
+            let mut steps = Vec::new();
+            end_with_session(&f.vm, within, |s| steps.push(s.to_string())).unwrap();
+            assert_eq!(pid(&f.vm), None);
+            steps
+        };
+        let f = FakeQemu::new("leave", "running", false);
+        let steps = end(&f, Duration::from_millis(600));
+        assert_eq!(
+            steps[0],
+            "asked the guest to shut down (Control-Option-Command-Power)"
+        );
+        assert_eq!(steps[steps.len() - 2..], [NO_SHUTDOWN, "powered off"]);
+
+        for (tag, status) in [("leave-paused", "paused"), ("leave-full", "io-error")] {
+            let f = FakeQemu::new(tag, status, true);
+            let steps = end(&f, long);
+            assert_eq!(steps.last().unwrap(), "powered off", "{tag}");
+            assert!(!f.commands().contains(&"send-key".to_owned()), "{tag}");
+        }
+
+        let f = FakeQemu::new("leave-firmware", "running", false);
+        f.driver.store(false, Ordering::SeqCst);
+        assert_eq!(end(&f, long), ["powered off"]);
+        assert!(!f.commands().contains(&"send-key".to_owned()));
+    }
+
+    /// A session that ends while a stop of the VM is under way, which waits for macOS as long as it
+    /// takes: the end asks macOS too, cuts the power at its own limit, once, and the stop sees the
+    /// VM ended. Where systemd's patience ends first, it kills the process that asks and then ends
+    /// QEMU by its signal: whatever still waits for the VM ends at once, with nothing powered off a
+    /// second time.
+    #[cfg(unix)]
+    #[test]
+    fn a_session_s_end_beside_a_stop_under_way_ends_the_vm_once() {
+        let under_way = |f: &FakeQemu| {
+            let vm = f.vm.clone();
+            let stop = std::thread::spawn(move || {
+                let mut steps = Vec::new();
+                stop(&vm, false, None, |s| steps.push(s.to_string())).unwrap();
+                steps
+            });
+            let until = Instant::now() + Duration::from_secs(20);
+            while !f.commands().contains(&"send-key".to_owned()) {
+                assert!(Instant::now() < until, "the stop asked nothing");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            stop
+        };
+        let quits = |f: &FakeQemu| f.commands().iter().filter(|c| *c == "quit").count();
+
+        let f = FakeQemu::new("leave-stop", "running", false);
+        let stop = under_way(&f);
+        let mut steps = Vec::new();
+        end_with_session(&f.vm, Duration::from_millis(600), |s| {
+            steps.push(s.to_string());
+        })
+        .unwrap();
+        assert_eq!(steps.last().unwrap(), "powered off");
+        assert_eq!(stop.join().unwrap().last().unwrap(), "shut down");
+        assert_eq!(quits(&f), 1);
+
+        let f = FakeQemu::new("leave-killed", "running", false);
+        let stop = under_way(&f);
+        let vm = f.vm.clone();
+        let leaves = std::thread::spawn(move || {
+            let mut steps = Vec::new();
+            let said = |s: &str| steps.push(s.to_string());
+            end_with_session(&vm, Duration::from_secs(60), said).unwrap();
+            steps
+        });
+        std::thread::sleep(Duration::from_millis(500));
+        let mut qemu = f.qemu.lock().unwrap().take().unwrap();
+        // SAFETY: a signal to this test's own child, not yet waited for.
+        unsafe { libc::kill(i32::try_from(qemu.id()).unwrap(), libc::SIGTERM) };
+        qemu.wait().unwrap();
+        assert_eq!(leaves.join().unwrap().last().unwrap(), "shut down");
+        assert_eq!(stop.join().unwrap().last().unwrap(), "shut down");
+        assert_eq!(quits(&f), 0);
+    }
+
+    /// A stop of a VM the hypervisor failed on, with a timeout and with none, powers it off at once
+    /// and says why, where it once asked a guest that does not run and waited; one it fails on
+    /// while a stop with no timeout waits is powered off too.
+    #[test]
+    fn a_stop_of_a_vm_the_hypervisor_failed_on_powers_it_off_at_once() {
+        for timeout in [Some(Duration::from_secs(60)), None] {
+            let f = FakeQemu::new("stop-failed", "internal-error", false);
+            let mut steps = Vec::new();
+            let off = stop(&f.vm, false, timeout, |s| steps.push(s.to_string())).unwrap();
+            assert_eq!(off, Off::Cut);
+            assert_eq!(steps, [FAILED, "powered off"]);
+            assert_eq!(f.commands(), ["query-status", "quit"]);
+        }
+        let f = FakeQemu::new("stop-fails", "running", false);
+        let fails = f.stands_once_asked("internal-error");
+        let mut steps = Vec::new();
+        stop(&f.vm, false, None, |s| steps.push(s.to_string())).unwrap();
+        fails.join().unwrap();
+        assert_eq!(steps[steps.len() - 2..], [FAILED, "powered off"]);
+    }
+
+    /// A stop none of whose requests QEMU took, as while another program's client holds its socket,
+    /// asks again until one is taken, and gives the guest its whole timeout from then: it powers off
+    /// no guest that nobody asked and that shuts down once asked.
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_asks_again_until_qemu_takes_it_and_then_waits_its_timeout() {
+        let f = FakeQemu::new("stop-again", "running", false);
+        let sock = f.vm.qmp_socket();
+        let away = sock.with_extension("away");
+        std::fs::rename(&sock, &away).unwrap();
+        // A socket that takes no connection: nobody listens there any more.
+        crate::testenv::unattended_socket(&sock);
+        let timeout = Duration::from_secs(4);
+        let qemu = f.qemu.clone();
+        let guest = std::thread::spawn(move || {
+            // Past the timeout, QEMU takes connections again.
+            std::thread::sleep(timeout * 3 / 2);
+            std::fs::rename(&away, &sock).unwrap();
+            // The guest shuts down past twice the timeout, and within it of being asked.
+            std::thread::sleep(timeout * 5 / 8);
+            let taken = qemu.lock().unwrap().take();
+            let mut qemu = taken.expect("no quit was sent");
+            let _ = qemu.kill();
+            let _ = qemu.wait();
+        });
+        let mut steps = Vec::new();
+        let off = stop(&f.vm, false, Some(timeout), |s| steps.push(s.to_string())).unwrap();
+        guest.join().unwrap();
+        assert_eq!(off, Off::Shut);
+        assert_eq!(steps.last().unwrap(), "shut down", "{steps:?}");
+        assert_eq!(steps.iter().filter(|s| *s == KEYS_SENT).count(), 1);
+        // Said once, however often it asked.
+        let unsent = |s: &&String| s.contains("did not reach");
+        assert_eq!(steps.iter().filter(unsent).count(), 1, "{steps:?}");
+        assert!(!f.commands().contains(&"quit".to_string()));
+    }
+
+    /// Where QEMU takes requests again just after it did not take the keys, the guest gets the keys
+    /// first, for which its apps ask about unsaved documents, and the button and the drivers'
+    /// request in their time after them. A stop with no timeout whose keys are not taken ends with
+    /// an error, and the VM runs on.
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_sends_the_keys_first_once_qemu_takes_them() {
+        let f = FakeQemu::new("stop-keys", "running", false);
+        let sock = f.vm.qmp_socket();
+        let away = sock.with_extension("away");
+        std::fs::rename(&sock, &away).unwrap();
+        // A socket that takes no connection: nobody listens there any more.
+        crate::testenv::unattended_socket(&sock);
+
+        let e = bounded(&f.vm).unwrap_err();
+        assert!(e.contains("the keys do not reach"), "{e}");
+        assert!(pid(&f.vm).is_some(), "the VM is not powered off");
+
+        let mut steps = Vec::new();
+        let timeout = Some(Duration::from_secs(1));
+        stop(&f.vm, false, timeout, |s| {
+            if s.contains("did not reach") {
+                std::fs::rename(&away, &sock).unwrap();
+            }
+            steps.push(s.to_string());
+        })
+        .unwrap();
+        let pressed = "still running: pressed its power button";
+        assert_eq!(
+            steps[1..],
+            [KEYS_SENT, pressed, REQUESTED, NO_SHUTDOWN, "powered off"]
+        );
+        assert_eq!(
+            f.commands(),
+            [
+                "send-key",
+                "system_powerdown",
+                "qom-set",
+                "query-status",
+                "quit"
+            ]
+        );
     }
 
     /// A stop says of each request to shut down that did not reach the guest what QMP answered,
@@ -5659,6 +8615,7 @@ mod tests {
         assert_eq!(
             f.commands(),
             [
+                "query-status",
                 "send-key",
                 "system_powerdown",
                 "qom-set",
@@ -5690,6 +8647,7 @@ mod tests {
         assert_eq!(
             f.commands(),
             [
+                "query-status",
                 "send-key",
                 "system_powerdown",
                 "qom-set",
@@ -5697,6 +8655,60 @@ mod tests {
                 "quit"
             ]
         );
+    }
+
+    /// Where the guest has shut down and QEMU, its socket removed, is still ending a third of the
+    /// timeout in, when the power button's time comes, the stop says nothing of the button.
+    #[test]
+    fn a_stop_says_nothing_of_the_button_while_qemu_ends() {
+        let f = FakeQemu::new("stop-ending", "running", false);
+        let sock = f.vm.qmp_socket();
+        let mut ends = None;
+        let mut steps = Vec::new();
+        stop(&f.vm, false, Some(Duration::from_secs(6)), |s| {
+            if s == KEYS_SENT {
+                std::fs::remove_file(&sock).unwrap();
+                let qemu = f.qemu.clone();
+                ends = Some(std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_secs(3));
+                    let mut q = qemu.lock().unwrap().take().unwrap();
+                    let _ = q.kill();
+                    let _ = q.wait();
+                }));
+            }
+            steps.push(s.to_string());
+        })
+        .unwrap();
+        ends.unwrap().join().unwrap();
+        assert_eq!(steps, [KEYS_SENT, "shut down"]);
+        assert_eq!(f.commands(), ["query-status", "send-key"]);
+    }
+
+    /// Where QEMU has removed its pid file and its process still ends, the stop says so once, and
+    /// waits past its timeout for it: the guest shut down, and was not powered off.
+    #[test]
+    fn a_stop_says_that_qemu_is_still_closing_and_waits_for_it() {
+        let f = FakeQemu::new("stop-closing", "running", false);
+        let mut ends = None;
+        let mut steps = Vec::new();
+        let off = stop(&f.vm, false, Some(Duration::from_secs(1)), |s| {
+            if s == KEYS_SENT {
+                std::fs::remove_file(f.vm.pidfile()).unwrap();
+                let qemu = f.qemu.clone();
+                ends = Some(std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_secs(3));
+                    let mut q = qemu.lock().unwrap().take().unwrap();
+                    let _ = q.kill();
+                    let _ = q.wait();
+                }));
+            }
+            steps.push(s.to_string());
+        })
+        .unwrap();
+        ends.unwrap().join().unwrap();
+        assert_eq!(off, Off::Shut);
+        assert_eq!(steps, [KEYS_SENT, ENDING, "shut down"]);
+        assert_eq!(f.commands(), ["query-status", "send-key"]);
     }
 
     /// A stop with a timeout asks the guest's drivers to shut it down a third of the timeout in,
@@ -5712,11 +8724,13 @@ mod tests {
 
         let f = FakeQemu::new("requested", "running", false);
         let mut steps = Vec::new();
-        stop(&f.vm, false, timeout, |s| steps.push(s.to_string())).unwrap();
+        let off = stop(&f.vm, false, timeout, |s| steps.push(s.to_string())).unwrap();
+        assert_eq!(off, Off::Cut);
         assert_eq!(steps, [keys, button, REQUESTED, NO_SHUTDOWN, "powered off"]);
         assert_eq!(
             f.commands(),
             [
+                "query-status",
                 "send-key",
                 "system_powerdown",
                 "qom-set",
@@ -5732,6 +8746,7 @@ mod tests {
         assert_eq!(
             f.commands(),
             [
+                "query-status",
                 "send-key",
                 "system_powerdown",
                 "qom-set",
@@ -5740,14 +8755,8 @@ mod tests {
             ]
         );
 
-        assert_eq!(
-            stop_request(),
-            json!({
-                "path": "/machine/peripheral/gfx",
-                "property": "x-stop-request",
-                "value": true,
-            })
-        );
+        assert_eq!(qmp::DISPLAY_PATH, "/machine/peripheral/gfx");
+        assert_eq!(STOP_REQUEST_PROPERTY, "x-stop-request");
         assert_eq!(
             request_at(Some(Duration::from_secs(90))),
             Some(Duration::from_secs(30))
@@ -5816,9 +8825,9 @@ mod tests {
 
     /// An arm64 VM, `t`, of the tests' own restore (reims-restore's testkit) in `env`'s `vms/t`,
     /// left for its first boot as a create leaves it; with its disk's table and its NVRAM. The
-    /// restore's copy of its disk, which every restore keeps to start the VM again from and the
-    /// testkit's restore leaves out (its 32 GiB sparse disk is read whole where no clone is
-    /// made), is a stand-in holding `the restored disk`, as reims-restore's own tests write it.
+    /// restore's clone of its disk, which a restore keeps to start the VM again from where the
+    /// file system makes one and the testkit's restore leaves out, is a stand-in holding `the
+    /// restored disk`, as reims-restore's own tests write it.
     fn restored_vm(
         env: &crate::testenv::Env,
     ) -> (Vm, reims_restore::gpt::Table, reims_restore::aux::Nvram) {
@@ -5851,6 +8860,26 @@ mod tests {
         }
     }
 
+    /// An arm64 VM brought to an arm64 Linux host whose CPU has no pointer authentication is
+    /// refused at its start with the reason, before /dev/kvm is asked for; on an x86-64 host, where
+    /// QEMU emulates the CPU, it isn't.
+    #[test]
+    fn a_start_refuses_an_arm64_vm_on_a_cpu_without_pointer_authentication() {
+        use crate::host::tests::{ARMV8_2, with_arm64_features};
+        let env = crate::testenv::Env::new("start-arm64-cpu");
+        let (vm, ..) = restored_vm(&env);
+        let on = |arch| {
+            let host = Host {
+                os: Os::Linux,
+                arch,
+            };
+            with_arm64_features(ARMV8_2, || preflight(&vm, host)).map_err(|e| e.to_string())
+        };
+        let e = on(crate::host::Arch::Aarch64).unwrap_err();
+        assert!(e.starts_with("arm64 macOS needs a CPU with"), "{e}");
+        assert_eq!(on(crate::host::Arch::X86_64), Ok(()));
+    }
+
     /// An arm64 VM whose first boot made its Data volume and reset, which an older reims-ctl
     /// left for its finish by hand (its QEMU stopped in Ambrosia, then stopped), is
     /// finished by its next start before QEMU runs: the restore's copies go, the start says so,
@@ -5871,7 +8900,10 @@ mod tests {
             said,
             [
                 "macOS's first boot made its Data volume: the VM is finished, and starts again on \
-                 its own"
+                 its own",
+                "turn off automatic updates in this macOS (System Settings, General, Software \
+                 Update): macOS can't update itself inside an Apple silicon VM. For a newer macOS, \
+                 shut the VM down and run reims-ctl upgrade"
             ]
         );
         assert!(
@@ -5883,18 +8915,45 @@ mod tests {
         }
     }
 
-    /// An arm64 VM's first boot that `stop` powers off before macOS made its Data volume (here
-    /// after EACS deleted the restore's LocalPolicy, and the guest wrote its NVRAM) says so in
-    /// the VM's state, and its next start puts the VM back as the restore left it before QEMU
-    /// runs, saying what that loses, for one more first boot.
+    /// A start of a VM whose suspend was cut off for good, as by the host's shutdown, says why macOS
+    /// boots in place of going on, once. An arm64 VM stands in for the x86-64 one, as its start ends
+    /// at Ambrosia's image, which the tests do not download.
     #[test]
-    fn a_first_boot_stopped_by_stop_starts_again_from_the_restore() {
-        use reims_restore::pipeline::{AUX_TRIMMED, EACS_AUX, EACS_TRIES, testkit};
-        let env = crate::testenv::Env::new("first-boot-stopped");
+    fn a_start_after_a_suspend_that_was_cut_off_says_so() {
+        use reims_restore::pipeline::testkit;
+        let env = crate::testenv::Env::new("start-suspend-cut-off");
         let (vm, t, n) = restored_vm(&env);
-        let restored_aux = std::fs::read(vm.dir.join(EACS_AUX)).unwrap();
-        testkit::write_isc(&vm.disk(), &t, &n, false);
-        testkit::guest_aux(&vm.dir, &n, 1);
+        testkit::boot_by_eacs(&vm.dir, &t, &n);
+        let said_by_a_start = || {
+            let mut said = Vec::new();
+            start(&vm, arm64_mac(), true, &StartExtras::default(), &mut |s| {
+                said.push(s.to_string())
+            })
+            .unwrap_err();
+            said
+        };
+        let part = crate::suspend::tests::leave_part(&vm);
+        let said = said_by_a_start();
+        assert_eq!(
+            said[0],
+            "its last suspend was cut off before its state was whole, so macOS boots: what was \
+             unsaved in its open apps is lost"
+        );
+        assert!(!part.exists());
+        assert_eq!(said_by_a_start(), [""; 0]);
+    }
+
+    /// The guest's writes of an arm64 VM's first boot cut short after EACS deleted the restore's
+    /// LocalPolicy (and the guest wrote its NVRAM), then the `stop` that powers it off, which says
+    /// so in the VM's state; the fake QEMU it stopped.
+    fn stop_first_boot(
+        vm: &Vm,
+        t: &reims_restore::gpt::Table,
+        n: &reims_restore::aux::Nvram,
+    ) -> FakeQemu {
+        use reims_restore::pipeline::testkit;
+        testkit::write_isc(&vm.disk(), t, n, false);
+        testkit::guest_aux(&vm.dir, n, 1);
         let f = FakeQemu::of(vm.clone(), "running", false, &[]);
         let mut steps = Vec::new();
         stop(&f.vm, false, Some(Duration::from_secs(20)), |s| {
@@ -5903,9 +8962,23 @@ mod tests {
         .unwrap();
         assert_eq!(steps.last().map(String::as_str), Some("powered off"));
         assert_eq!(
-            state_line(&vm, pid(&vm), None),
+            state_line(vm, pid(vm), None),
             "stopped, its first boot unfinished: reims-ctl start t finishes it"
         );
+        f
+    }
+
+    /// An arm64 VM's first boot that `stop` powers off before macOS made its Data volume says so
+    /// in the VM's state ([`stop_first_boot`]). Where the restore kept a clone of its disk, as
+    /// where the VM's file system makes clones, the VM's next start puts the VM back as the
+    /// restore left it before QEMU runs, saying what that loses, for one more first boot.
+    #[test]
+    fn a_first_boot_stopped_by_stop_starts_again_where_the_file_system_makes_clones() {
+        use reims_restore::pipeline::{AUX_TRIMMED, EACS_AUX, EACS_TRIES};
+        let env = crate::testenv::Env::new("first-boot-stopped");
+        let (vm, t, n) = restored_vm(&env);
+        let restored_aux = std::fs::read(vm.dir.join(EACS_AUX)).unwrap();
+        let _qemu = stop_first_boot(&vm, &t, &n);
         let mut said = Vec::new();
         let e = start(&vm, arm64_mac(), true, &StartExtras::default(), &mut |s| {
             said.push(s.to_string())
@@ -5919,7 +8992,7 @@ mod tests {
         assert!(
             said[0].starts_with(
                 "macOS's first boot was cut short before it made its Data volume: the VM is back \
-                 as the restore left it for one more first boot (try 1 of 3), losing only what \
+                 as the restore left it for one more first boot (try 2 of 20), losing only what \
                  that boot wrote"
             ),
             "{}",
@@ -5934,6 +9007,59 @@ mod tests {
             "1\n"
         );
         assert_eq!(std::fs::read(vm.disk()).unwrap(), b"the restored disk");
+    }
+
+    /// An arm64 VM's first boot that `stop` powers off before macOS made its Data volume says so
+    /// in the VM's state ([`stop_first_boot`]). Where the restore kept no clone of its disk, as
+    /// where the VM's file system makes no clones, the VM's next start gives up before QEMU runs,
+    /// saying to restore the VM again, and puts nothing back: the disk and the auxiliary storage
+    /// stay as that boot left them, the restore's other copies stay, and no boot is counted.
+    #[test]
+    fn a_first_boot_stopped_by_stop_gives_up_where_the_file_system_makes_no_clones() {
+        use reims_restore::pipeline::{
+            AUX_TRIMMED, EACS_AGAIN, EACS_AUX, EACS_DISK, EACS_ISC, EACS_TRIES,
+        };
+        use std::io::{Read as _, Seek as _, SeekFrom};
+        let env = crate::testenv::Env::new("first-boot-stopped-no-clone");
+        let (vm, t, n) = restored_vm(&env);
+        std::fs::remove_file(vm.dir.join(EACS_DISK)).unwrap();
+        let _qemu = stop_first_boot(&vm, &t, &n);
+        // The first MiB of the disk's iBoot system container, which the boot wrote.
+        let isc = |disk: &Path| {
+            let mut f = std::fs::File::open(disk).unwrap();
+            f.seek(SeekFrom::Start(t.isc().offset())).unwrap();
+            let mut b = vec![0u8; 1 << 20];
+            f.read_exact(&mut b).unwrap();
+            b
+        };
+        let booted_isc = isc(&vm.disk());
+        let booted_aux = std::fs::read(vm.dir.join(AUX_TRIMMED)).unwrap();
+        let mut said = Vec::new();
+        let e = start(&vm, arm64_mac(), true, &StartExtras::default(), &mut |s| {
+            said.push(s.to_string())
+        })
+        .unwrap_err();
+        let e = format!("{e:#}");
+        assert!(
+            e.contains(&format!(
+                "macOS's first boot was cut short before it made its Data volume, and {} holds no \
+                 copy of the restored disk to start again from, which a restore keeps only where \
+                 the file system makes clones: restore the VM again (reims-ctl delete t, then \
+                 reims-ctl create t --ipsw)",
+                vm.dir.display()
+            )),
+            "{e}"
+        );
+        assert!(said.is_empty(), "{said:?}");
+        assert_eq!(isc(&vm.disk()), booted_isc);
+        assert_eq!(std::fs::read(vm.dir.join(AUX_TRIMMED)).unwrap(), booted_aux);
+        assert_ne!(booted_aux, std::fs::read(vm.dir.join(EACS_AUX)).unwrap());
+        for c in [EACS_ISC, EACS_AUX] {
+            assert!(vm.dir.join(c).is_file(), "{c}");
+        }
+        for c in [EACS_DISK, EACS_TRIES, EACS_AGAIN] {
+            assert!(!vm.dir.join(c).exists(), "{c}");
+        }
     }
 
     /// A start of an arm64 VM whose first boot runs, as an older reims-ctl's QEMU, which serves
@@ -6025,7 +9151,7 @@ mod tests {
         let mut running = qemu();
         // Outside the VM's directory on Windows, as every VM's (vm::qmp_socket_outside).
         std::fs::create_dir_all(vm.qmp_socket().parent().unwrap()).unwrap();
-        let asked = fake_qmp(&vm.qmp_socket());
+        let asked = crate::testenv::fake_qmp(&vm.qmp_socket(), |_| json!({ "return": {} }));
         let (tx, rx) = std::sync::mpsc::channel();
         let stopping = {
             let vm = vm.clone();
@@ -6063,6 +9189,34 @@ mod tests {
         assert!(e.ends_with("a forced stop powers it off"), "{e}");
     }
 
+    /// A stop of a running VM whose control socket is gone, as after a cleaner of temporary files
+    /// took it, ends with an error before its timeout and leaves the VM running, where it once
+    /// waited the timeout out and powered off a guest it had asked nothing. A forced stop powers
+    /// it off.
+    #[test]
+    fn a_stop_of_a_vm_whose_socket_is_gone_powers_nothing_off() {
+        let f = FakeQemu::new("stop-no-socket", "running", false);
+        std::fs::remove_file(f.vm.qmp_socket()).unwrap();
+        let p = pid(&f.vm).unwrap();
+        let mut steps = Vec::new();
+        let timeout = Some(SOCKET_WAIT + Duration::from_secs(3));
+        let refused = stop(&f.vm, false, timeout, |s| steps.push(s.to_string()));
+        // Not `alive`: a child that ended and is not waited for still has its pid.
+        let ended = f.qemu.lock().unwrap().as_mut().unwrap().try_wait().unwrap();
+        assert_eq!((ended, steps), (None, Vec::<String>::new()));
+        let e = format!("{:#}", refused.unwrap_err());
+        assert!(
+            e.contains("its control socket") && e.contains("is gone"),
+            "{e}"
+        );
+        assert!(e.contains("Shut macOS down from inside it"), "{e}");
+        let mut qemu = f.qemu.lock().unwrap().take().unwrap();
+        let reaped = std::thread::spawn(move || qemu.wait());
+        stop(&f.vm, true, None, |_| {}).unwrap();
+        reaped.join().unwrap().unwrap();
+        assert!(!alive(p));
+    }
+
     /// A stop whose keys do not reach the guest says so, and why, with every cause: where QEMU
     /// does not answer on its QMP socket, as while another program's client is connected to it
     /// (qmp.rs), that, not the OS's bare EAGAIN, which is all a user's stop printed
@@ -6097,6 +9251,42 @@ mod tests {
             refused.starts_with(&lead) && refused.len() > lead.len(),
             "{refused}"
         );
+    }
+
+    /// A QEMU that does not answer is said to, and ended at once, where a stop once waited for the
+    /// `quit` it did not take.
+    #[cfg(unix)]
+    #[test]
+    fn a_qemu_that_does_not_answer_is_ended_without_a_wait_for_its_quit() {
+        let dir = crate::testenv::SocketDir::new("stop-stands");
+        let config = r#"
+            name = "t"
+            profile = "q35-x86_64"
+            cpus = 2
+            memory_mib = 4096
+            disk = "disk.img"
+            [q35]
+            opencore = "opencore.qcow2"
+            firmware_code = "OVMF_CODE.fd"
+            firmware_vars = "OVMF_VARS.fd"
+            "#;
+        let vm = Vm {
+            dir: dir.0.clone(),
+            config: toml::from_str(config).unwrap(),
+        };
+        let _stands = crate::os::UnixListener::bind(vm.qmp_socket()).unwrap();
+        let mut qemu = test_qemu(&vm.pidfile(), 60);
+        let p = qemu.id() as i32;
+        // Collected as it ends, as init does: macOS counts it as running until then.
+        let ended = std::thread::spawn(move || qemu.wait());
+        let mut steps = Vec::new();
+        let started = Instant::now();
+        let stopped = power_off(&vm, p, &mut |s: &str| steps.push(s.to_string()));
+        let took = started.elapsed();
+        stopped.unwrap();
+        ended.join().unwrap().unwrap();
+        assert_eq!(steps, [UNANSWERED, "powered off (SIGTERM)"]);
+        assert!(took < crate::os::QUIT_WAIT, "{took:?}");
     }
 
     /// An x86-64 VM with an installer has install steps, which name the disk to erase as Disk
@@ -6264,6 +9454,25 @@ mod tests {
         );
     }
 
+    /// A VM whose disk holds macOS with its installer still attached is told of the installer at
+    /// each start; one with a new disk, or one that doesn't read, is told nothing.
+    #[test]
+    fn an_installed_vm_is_told_of_the_installer_left_attached() {
+        let env = crate::testenv::Env::new("installer-left");
+        let more = "installer = \"/isos/BaseSystem.img\"\n";
+        let mut vm = sata_era_vm(&env.root.join("old"), more);
+        vm.config.disk_format = ImageFormat::Raw;
+        std::fs::write(vm.disk(), vec![0u8; 1 << 16]).unwrap();
+        assert_eq!(left_installer(&vm), None);
+        crate::macos::tests::macos_disk(&vm.disk(), "26.7.2", "25G332");
+        let told = prepare(&mut vm, &mut |_| {});
+        let line = "old holds macOS, and its installer is still attached: once the install is \
+                    done, reims-ctl eject old takes it out at the next start";
+        assert!(told.iter().any(|w| w == line), "{told:?}");
+        std::fs::remove_file(vm.disk()).unwrap();
+        assert_eq!(left_installer(&vm), None);
+    }
+
     /// An offline installer's steps say to install with the network off, before the VM starts,
     /// and to turn it back on with the installer ejected, which the VM need not stop for; with the
     /// network already off, only the second.
@@ -6285,7 +9494,9 @@ mod tests {
             dir: "/vms/t".into(),
             config: toml::from_str(config).unwrap(),
         };
-        let off = "turn the VM's network off before you start it (reims-ctl set t --network false";
+        // True of a VM that already runs too, as after `create --offline --start`.
+        let off = "install with the VM's network off (reims-ctl set t --network false, or Network \
+                   in its edit form; its next start has it off)";
         let on = "eject the installer (reims-ctl eject t) and turn its network back on (reims-ctl \
                   set t --network). The VM can keep running: the installer goes, and the network \
                   comes back, at its next start.";

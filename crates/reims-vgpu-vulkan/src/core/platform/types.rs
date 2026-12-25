@@ -1,6 +1,5 @@
 //! Plain Metal value types: `MtlSize`/`Origin`/`Region`, `NsRange`, `SizeAndAlign`, `ClearColor`,
-//! `Swizzle`, `PixelFormatInfo`, `TextureLevelInfo`,
-//! `CommandBufferStatus`, and the other structs core passes by value.
+//! `Swizzle`, `PixelFormatInfo`, `CommandBufferStatus`, and the other structs core passes by value.
 //!
 //! Widths follow the Objective-C runtime's encodings (D41): `NSUInteger` is `u64`, `float` is
 //! `f32`, `double` is `f64`, `MTLTextureSwizzle` is `u8`. Every struct is `#[repr(C)]` with its
@@ -9,12 +8,10 @@
 /// `MTLSize` (`{?=QQQ}`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[repr(C)]
+#[allow(missing_docs)] // each field is the syntax element or API field it is named after
 pub struct MtlSize {
-    /// `width`.
     pub width: u64,
-    /// `height`.
     pub height: u64,
-    /// `depth`.
     pub depth: u64,
 }
 
@@ -32,12 +29,10 @@ impl MtlSize {
 /// `MTLOrigin` (`{?=QQQ}`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[repr(C)]
+#[allow(missing_docs)] // each field is the syntax element or API field it is named after
 pub struct MtlOrigin {
-    /// `x`.
     pub x: u64,
-    /// `y`.
     pub y: u64,
-    /// `z`.
     pub z: u64,
 }
 
@@ -162,14 +157,11 @@ pub struct ArgumentLayout {
 /// `MTLClearColor` (`{?=dddd}`).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 #[repr(C)]
+#[allow(missing_docs)] // each field is the syntax element or API field it is named after
 pub struct ClearColor {
-    /// `red`.
     pub red: f64,
-    /// `green`.
     pub green: f64,
-    /// `blue`.
     pub blue: f64,
-    /// `alpha`.
     pub alpha: f64,
 }
 
@@ -177,46 +169,37 @@ pub struct ClearColor {
 /// unvalidated as core forwards it (4.2 item 4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[repr(C)]
+#[allow(missing_docs)] // each field is the syntax element or API field it is named after
 pub struct Swizzle {
-    /// `red`.
     pub red: u8,
-    /// `green`.
     pub green: u8,
-    /// `blue`.
     pub blue: u8,
-    /// `alpha`.
     pub alpha: u8,
 }
 
 /// `MTLViewport` (`{?=dddddd}`).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 #[repr(C)]
+#[allow(missing_docs)] // each field is the syntax element or API field it is named after
 pub struct MtlViewport {
     /// `originX`.
     pub origin_x: f64,
     /// `originY`.
     pub origin_y: f64,
-    /// `width`.
     pub width: f64,
-    /// `height`.
     pub height: f64,
-    /// `znear`.
     pub znear: f64,
-    /// `zfar`.
     pub zfar: f64,
 }
 
 /// `MTLScissorRect` (`{?=QQQQ}`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[repr(C)]
+#[allow(missing_docs)] // each field is the syntax element or API field it is named after
 pub struct MtlScissorRect {
-    /// `x`.
     pub x: u64,
-    /// `y`.
     pub y: u64,
-    /// `width`.
     pub width: u64,
-    /// `height`.
     pub height: u64,
 }
 
@@ -268,61 +251,6 @@ pub struct PixelFormatInfo {
     pub block_depth: u64,
 }
 
-/// `MTLGetTextureLevelInfoForDeviceWithOptions`'s arguments after the device (passes
-/// `format, w, h, 1, 1, 0, 0`). The parameter names are ours: the function has C linkage.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct TextureLevelQuery {
-    /// `pixelFormat`.
-    pub pixel_format: u64,
-    /// `width`.
-    pub width: u64,
-    /// `height`.
-    pub height: u64,
-    /// `depth`.
-    pub depth: u64,
-    /// `arrayLength`.
-    pub array_length: u64,
-    /// `options`.
-    pub options: u64,
-    /// `flags`.
-    pub flags: u64,
-}
-
-/// `MTLTextureLevelInfo`: what `MTLGetTextureLevelInfoForDeviceWithOptions` returns, 0x68 bytes.
-/// The function has C linkage, so nothing states the fields' names; the three core reads carry
-/// names that are ours, the rest stay `field_xx`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-#[repr(C)]
-pub struct TextureLevelInfo {
-    /// +0x00.
-    pub field_0: u64,
-    /// +0x08.
-    pub field_8: u64,
-    /// +0x10.
-    pub field_10: u64,
-    /// +0x18.
-    pub field_18: u64,
-    /// +0x20.
-    pub field_20: u64,
-    /// +0x28.
-    pub field_28: u64,
-    /// +0x30.
-    pub field_30: u64,
-    /// +0x38: the height rounded up to whole blocks (name is ours: core multiplies it by
-    /// the array length).
-    pub aligned_height: u64,
-    /// +0x40.
-    pub field_40: u64,
-    /// +0x48 (name is ours: compared with the surface's bytes per element).
-    pub bytes_per_pixel: u64,
-    /// +0x50 (name is ours: compared with the surface's row bytes).
-    pub bytes_per_row: u64,
-    /// +0x58.
-    pub field_58: u64,
-    /// +0x60.
-    pub field_60: u64,
-}
-
 /// `MTLCommandBufferStatus` (`NSUInteger`), raw as Metal returns it (4.2 item 4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[repr(transparent)]
@@ -348,7 +276,7 @@ impl CommandBufferStatus {
     }
 }
 
-/// An `NSError` core logs or forwards (the service's `completeAsyncTokenID:success:error:`).
+/// An `NSError` core logs or forwards.
 /// Name from architecture 4.4. `None` is nil.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct NsErrorText {
@@ -366,75 +294,6 @@ impl std::fmt::Display for NsErrorText {
     }
 }
 
-/// The zero an Objective-C message to nil returns (architecture 4.1): what `nil_send!` yields for
-/// a nil receiver. `RaiseResult<T>` gives `Ok(T::nil_default())`: a send to nil never raises.
-///
-/// Only types a platform method returns implement it; the other platform files add theirs.
-pub trait NilDefault {
-    /// The value a message to nil returns.
-    fn nil_default() -> Self;
-}
-
-impl<T> NilDefault for Option<T> {
-    fn nil_default() -> Self {
-        None
-    }
-}
-
-/// A creator with an `NSError **` out-parameter sent to nil: nil, and the error left nil
-/// (`Ok(None)` for the `Option` results these methods return).
-impl<T: NilDefault> NilDefault for Result<T, NsErrorText> {
-    fn nil_default() -> Self {
-        Ok(T::nil_default())
-    }
-}
-
-impl<T: NilDefault> NilDefault for crate::core::raise::RaiseResult<T> {
-    fn nil_default() -> Self {
-        Ok(T::nil_default())
-    }
-}
-
-/// `NilDefault` as `Default`, for the types whose default is all zero.
-macro_rules! nil_default_is_default {
-    ($($t:ty),* $(,)?) => {
-        $(impl NilDefault for $t {
-            fn nil_default() -> Self {
-                <$t as Default>::default()
-            }
-        })*
-    };
-}
-
-nil_default_is_default!(
-    (),
-    bool,
-    u8,
-    u16,
-    u32,
-    u64,
-    i32,
-    i64,
-    f32,
-    f64,
-    Vec<String>,
-    MtlSize,
-    MtlOrigin,
-    MtlRegion,
-    NsRange,
-    SizeAndAlign,
-    ClearColor,
-    Swizzle,
-    MtlViewport,
-    MtlScissorRect,
-    MtlSamplePosition,
-    VertexAmplificationViewMapping,
-    PixelFormatInfo,
-    TextureLevelInfo,
-    CommandBufferStatus,
-    crate::core::host::HostPtr,
-);
-
 const _: () = assert!(size_of::<MtlSize>() == 24);
 const _: () = assert!(size_of::<MtlOrigin>() == 24);
 const _: () = assert!(size_of::<MtlRegion>() == 48);
@@ -446,15 +305,10 @@ const _: () = assert!(size_of::<MtlViewport>() == 48);
 const _: () = assert!(size_of::<MtlScissorRect>() == 32);
 const _: () = assert!(size_of::<MtlSamplePosition>() == 8);
 const _: () = assert!(size_of::<VertexAmplificationViewMapping>() == 8);
-const _: () = assert!(size_of::<TextureLevelInfo>() == 0x68);
-const _: () = assert!(std::mem::offset_of!(TextureLevelInfo, aligned_height) == 0x38);
-const _: () = assert!(std::mem::offset_of!(TextureLevelInfo, bytes_per_pixel) == 0x48);
-const _: () = assert!(std::mem::offset_of!(TextureLevelInfo, bytes_per_row) == 0x50);
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::raise::RaiseResult;
 
     /// The `Make` constructors put each argument in its field
     #[test]
@@ -495,32 +349,5 @@ mod tests {
             description: "Execution of the command buffer was aborted".into(),
         };
         assert_eq!(e.to_string(), "Execution of the command buffer was aborted");
-    }
-
-    /// Nil returns zero, nil, and `Ok(zero)` for a raising method
-    #[test]
-    fn nil_defaults_are_zero() {
-        assert_eq!(<u64 as NilDefault>::nil_default(), 0);
-        assert!(!<bool as NilDefault>::nil_default());
-        assert_eq!(<Option<u32> as NilDefault>::nil_default(), None);
-        assert_eq!(<RaiseResult<u64> as NilDefault>::nil_default(), Ok(0));
-        assert_eq!(
-            <RaiseResult<Option<u8>> as NilDefault>::nil_default(),
-            Ok(None)
-        );
-        assert_eq!(<RaiseResult<()> as NilDefault>::nil_default(), Ok(()));
-        assert_eq!(
-            <SizeAndAlign as NilDefault>::nil_default(),
-            SizeAndAlign { size: 0, align: 0 }
-        );
-        assert_eq!(
-            <MtlRegion as NilDefault>::nil_default(),
-            MtlRegion::default()
-        );
-        assert_eq!(<PixelFormatInfo as NilDefault>::nil_default().name, None);
-        assert_eq!(
-            <CommandBufferStatus as NilDefault>::nil_default(),
-            CommandBufferStatus(0)
-        );
     }
 }

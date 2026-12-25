@@ -35,6 +35,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+use reims_vgpu_graphics::open_wait::OpenWait;
 use reims_vgpu_graphics::wire::{
     RGFX_CMD_LIBRARY_CREATE, RGFX_CMD_LIBRARY_FROM_REGION, RGFX_EVT_COMPLETE,
     RGFX_LIBRARY_BYTES_OFFSET, RGFX_LIBRARY_FLAG_KEYED, RGFX_STATUS_INVALID_ARGUMENT,
@@ -43,14 +44,14 @@ use reims_vgpu_graphics::wire::{
 };
 use reims_vgpu_vulkan::core::platform::device::GpuDevice;
 use reims_vgpu_vulkan::core::platform::{Handle, Platform};
-use reims_vgpu_vulkan::core::raise::RaiseResult;
 use reims_vgpu_vulkan::core::sync::{Condvar, Mutex};
 use sha2::{Digest, Sha256};
 
 use reims_vgpu_graphics::wire::RGFX_CONTEXT_OBJ_ID_SHIFT;
 
+use super::record::Record;
 use super::tables::Entry;
-use super::{DecodeError, GraphicsDecoder, ObjHandle, read};
+use super::{DecodeError, GraphicsDecoder, Handled, ObjHandle, read};
 
 /// A library's content key ([`RgfxLibraryLookup`]).
 pub(crate) type LibraryKey = [u8; 32];
@@ -75,6 +76,11 @@ pub(crate) const KEY_BESIDE_MIN: usize = 64 << 10;
 
 /// The most bytes of keyed libraries the cache keeps once no id names them.
 pub(crate) const RELEASED_BUDGET: u64 = 64 << 20;
+
+/// The most host memory the libraries whose chunks are still coming hold together
+/// ([`Unfinished`]): 4 GiB, room for 25 processes each streaming a library as large as
+/// QuartzCore's 160 MB. A process of the bundle's streams one library at a time.
+const UNFINISHED_MOST: u64 = 4 << 30;
 
 /// A `.metallib` header's length, and where its sections' `(offset, size)` pairs lie.
 const MTLB_HEADER_LEN: usize = 0x58;
@@ -309,13 +315,18 @@ impl<P: Platform> LibraryCache<P> {
     }
 
     /// Puts the entry under `key` on the released list, then drops the oldest released entries
-    /// while their bytes pass the budget.
+    /// while their bytes pass the budget. An entry larger than the budget goes alone: the list
+    /// would drop every other one before it, and then it.
     fn release_entry(&mut self, key: LibraryKey) {
         let tick = self.tick;
         self.tick += 1;
         let Some(entry) = self.entries.get_mut(&key) else {
             return;
         };
+        if entry.size > self.budget {
+            self.entries.remove(&key);
+            return;
+        }
         entry.released_at = Some(tick);
         self.released.insert(tick, key);
         self.released_bytes += entry.size;
@@ -341,13 +352,16 @@ impl<P: Platform> LibraryCache<P> {
 pub(crate) struct LibrarySlot<P: Platform> {
     made: Mutex<Option<Option<P::Library>>>,
     done: Condvar,
+    /// The library's record, where records are kept ([`super::record`]).
+    record: Option<Arc<Record<P>>>,
 }
 
 impl<P: Platform> LibrarySlot<P> {
-    fn new() -> Arc<Self> {
+    fn new(record: Option<Arc<Record<P>>>) -> Arc<Self> {
         Arc::new(LibrarySlot {
             made: Mutex::new(None),
             done: Condvar::new(),
+            record,
         })
     }
 
@@ -359,6 +373,7 @@ impl<P: Platform> LibrarySlot<P> {
     /// The library once it is made; `None` where the platform refused it.
     pub(crate) fn wait(&self) -> Option<P::Library> {
         let began = reims_vgpu_vulkan::core::long_waits::begin();
+        let mut open = OpenWait::new("library-make");
         let mut made = self.made.lock();
         loop {
             if let Some(library) = &*made {
@@ -367,7 +382,9 @@ impl<P: Platform> LibrarySlot<P> {
                 began.end("library-make");
                 return library;
             }
-            self.done.wait(&mut made);
+            open.wait(&self.done, &mut made, |_| {
+                "a pipeline's create waits for its library to be made".to_owned()
+            });
         }
     }
 }
@@ -470,15 +487,15 @@ impl<P: Platform> LibraryJob<P> {
 /// from the bytes, unchanged. The platform's make needs nothing of the key, so the key is hashed
 /// beside it, on a thread of its own, where the bytes are at least [`KEY_BESIDE_MIN`], and
 /// joined before this returns: the library is stored, and its create answered, with its key
-/// known, as when the key is hashed first. A platform raise propagates; the caller then stores
-/// [`MadeLibrary::refused`].
-pub(crate) fn make_library<P: Platform>(
-    device: &P::Device,
-    job: &LibraryJob<P>,
-) -> RaiseResult<MadeLibrary<P>> {
+/// known, as when the key is hashed first.
+pub(crate) fn make_library<P: Platform>(device: &P::Device, job: &LibraryJob<P>) -> MadeLibrary<P> {
     let bytes = job.bytes.as_slice();
     let (key, made) = match job.guest_key {
         Some(guest) if bytes.len() >= KEY_BESIDE_MIN => std::thread::scope(|scope| {
+            #[expect(
+                clippy::disallowed_types,
+                reason = "no driver runs on it: it hashes the library's bytes"
+            )]
             let hashing = std::thread::Builder::new()
                 .name("reims-vgpu.graphics-key".into())
                 .spawn_scoped(scope, move || {
@@ -502,7 +519,7 @@ pub(crate) fn make_library<P: Platform>(
         ),
     };
     // A nil library and a build failure both mean no usable library.
-    let (library, refusal) = match made? {
+    let (library, refusal) = match made {
         Ok(Some(library)) => (Some(library), None),
         Ok(None) => (None, Some("the platform answered nil".to_owned())),
         Err(e) => (
@@ -510,14 +527,14 @@ pub(crate) fn make_library<P: Platform>(
             Some(format!("the platform answered an error: {}", e.description)),
         ),
     };
-    Ok(MadeLibrary {
+    MadeLibrary {
         obj_id: job.obj_id,
         library,
         key,
         slot: Arc::clone(&job.slot),
         resets: job.resets,
         refusal,
-    })
+    }
 }
 
 /// The key a library of `bytes`, which the guest sent with key `guest`, is kept under, and the
@@ -535,11 +552,7 @@ fn library_key(guest: LibraryKey, bytes: &[u8]) -> Option<(LibraryKey, u64)> {
 /// A `COMPLETE` for the create at `seqno`.
 pub(crate) fn complete(seqno: u64, status: u32) -> RgfxComplete {
     RgfxComplete {
-        header: RgfxMsgHeader {
-            r#type: RGFX_EVT_COMPLETE,
-            size: size_of::<RgfxComplete>() as u32,
-            seqno,
-        },
+        header: RgfxMsgHeader::of(RGFX_EVT_COMPLETE, size_of::<RgfxComplete>(), seqno),
         status,
         ..RgfxComplete::default()
     }
@@ -557,11 +570,51 @@ fn keyed(flags: u32, key: LibraryKey) -> Option<LibraryKey> {
     (flags & RGFX_LIBRARY_FLAG_KEYED != 0).then_some(key)
 }
 
+/// The bytes of the libraries whose chunks are still coming, by library id. A process may leave a
+/// library unfinished, so the memory they hold together is bounded: past `most`, a library's
+/// bytes are not kept.
+struct Unfinished {
+    bytes: HashMap<u64, Vec<u8>>,
+    /// The bytes' memory, summed: each one's capacity.
+    held: u64,
+    most: u64,
+}
+
+impl Unfinished {
+    fn new(most: u64) -> Self {
+        Unfinished {
+            bytes: HashMap::new(),
+            held: 0,
+            most,
+        }
+    }
+
+    /// Takes out what came of library `obj_id`.
+    fn take(&mut self, obj_id: u64) -> Option<Vec<u8>> {
+        let bytes = self.bytes.remove(&obj_id)?;
+        self.held -= bytes.capacity() as u64;
+        Some(bytes)
+    }
+
+    /// Keeps `bytes` as what came of library `obj_id`, in place of what was kept of it; false,
+    /// keeping nothing of it, where the memory held would pass the bound.
+    fn keep(&mut self, obj_id: u64, bytes: Vec<u8>) -> bool {
+        drop(self.take(obj_id));
+        let held = self.held + bytes.capacity() as u64;
+        if held > self.most {
+            return false;
+        }
+        self.held = held;
+        self.bytes.insert(obj_id, bytes);
+        true
+    }
+}
+
 /// What the decoder keeps of libraries beside its table, under one lock: held across a library's
 /// store, so a destroy, which forgets these first, comes wholly before or after it.
 pub(crate) struct Libraries<P: Platform> {
     /// The bytes of each `LIBRARY_FROM_REGION` taken so far, by library id.
-    chunks: HashMap<u64, Vec<u8>>,
+    chunks: Unfinished,
     /// The libraries being made, by id: a pipeline create naming one waits for its slot.
     making: HashMap<u64, Arc<LibrarySlot<P>>>,
     /// The libraries kept under their keys.
@@ -577,7 +630,7 @@ impl<P: Platform> Libraries<P> {
     /// None yet.
     pub(crate) fn new() -> Self {
         Libraries {
-            chunks: HashMap::new(),
+            chunks: Unfinished::new(UNFINISHED_MOST),
             making: HashMap::new(),
             cache: LibraryCache::new(RELEASED_BUDGET),
             cached: HashMap::new(),
@@ -589,7 +642,7 @@ impl<P: Platform> Libraries<P> {
     pub(crate) fn ids_of(&self, context: u32) -> Vec<u64> {
         let ours = |id: &u64| (id >> RGFX_CONTEXT_OBJ_ID_SHIFT) == u64::from(context);
         (self.making.keys())
-            .chain(self.chunks.keys())
+            .chain(self.chunks.bytes.keys())
             .chain(self.cached.keys())
             .copied()
             .filter(ours)
@@ -599,7 +652,7 @@ impl<P: Platform> Libraries<P> {
     /// The contexts of the libraries these keep anything of, each once.
     pub(crate) fn contexts(&self) -> Vec<u32> {
         let mut contexts: Vec<u32> = (self.making.keys())
-            .chain(self.chunks.keys())
+            .chain(self.chunks.bytes.keys())
             .chain(self.cached.keys())
             .map(|id| (id >> RGFX_CONTEXT_OBJ_ID_SHIFT) as u32)
             .collect();
@@ -626,7 +679,7 @@ impl<P: Platform> Libraries<P> {
     /// the cache entry it named.
     fn forget(&mut self, obj_id: u64) {
         self.making.remove(&obj_id);
-        self.chunks.remove(&obj_id);
+        drop(self.chunks.take(obj_id));
         if let Some(key) = self.cached.remove(&obj_id) {
             self.cache.release(&key);
         }
@@ -647,7 +700,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             return (Some(m.header.seqno), RGFX_STATUS_NOT_FOUND);
         };
         libraries.forget(m.obj_id);
-        self.put(m.obj_id, Entry::of(ObjHandle::Library(library)));
+        self.put_library(m.obj_id, library, Some((m.key, m.slice_size)));
         libraries.cached.insert(m.obj_id, m.key);
         (Some(m.header.seqno), RGFX_STATUS_OK)
     }
@@ -694,7 +747,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             }
             _ => return refused(DecodeError::Malformed, None),
         };
-        let slot = LibrarySlot::new();
+        let slot = LibrarySlot::new(self.library_record(obj_id));
         let resets = {
             let mut libraries = self.shared.libraries.lock();
             libraries.making.insert(obj_id, Arc::clone(&slot));
@@ -710,27 +763,48 @@ impl<P: Platform> GraphicsDecoder<P> {
         })
     }
 
-    /// Prepares a [`LibraryJob`] directly from snapshotted library bytes for silent replay.
-    pub(crate) fn prepare_library_bytes(
+    /// Library `obj_id` of a suspended guest, `library` made again from its bytes, stored as its
+    /// create stored it: under `key`, with its keyed bytes' length, where the device kept it under
+    /// one, which the ids that share the library then name alike.
+    pub(crate) fn replay_library(
         &self,
         obj_id: u64,
-        bytes: Vec<u8>,
-        guest_key: Option<LibraryKey>,
-    ) -> LibraryJob<P> {
-        let slot = LibrarySlot::new();
-        let resets = {
-            let mut libraries = self.shared.libraries.lock();
-            libraries.making.insert(obj_id, Arc::clone(&slot));
-            libraries.resets
+        library: &P::Library,
+        key: Option<(LibraryKey, u64)>,
+    ) {
+        let mut libraries = self.shared.libraries.lock();
+        libraries.forget(obj_id);
+        let library = match key.and_then(|(key, size)| libraries.cache.take(&key, size)) {
+            Some(library) => library,
+            None => {
+                if let Some((key, size)) = key {
+                    libraries.cache.insert(key, size, library, true);
+                }
+                library.clone_ref()
+            }
         };
-        LibraryJob {
-            obj_id,
-            seqno: 0,
-            bytes,
-            guest_key,
-            slot,
-            resets,
+        self.put_library(obj_id, library, key);
+        if let Some((key, _)) = key {
+            libraries.cached.insert(obj_id, key);
         }
+    }
+
+    /// Stores `library`, kept under `key` where it is, as `obj_id`, with its record.
+    fn put_library(&self, obj_id: u64, library: P::Library, key: Option<(LibraryKey, u64)>) {
+        let record = self.library_record(obj_id);
+        if let Some(record) = &record {
+            record.library_made(&library, key);
+        }
+        let mut entry = Entry::of(ObjHandle::Library(library));
+        entry.record = record;
+        self.put(obj_id, entry);
+    }
+
+    /// Whether a library's bytes are still coming, or one is being made: a save has no record of
+    /// it.
+    pub(crate) fn library_under_way(&self) -> bool {
+        let libraries = self.shared.libraries.lock();
+        !(libraries.chunks.bytes.is_empty() && libraries.making.is_empty())
     }
 
     /// One `LIBRARY_FROM_REGION` chunk: its bytes are copied out once (so the platform parses
@@ -741,56 +815,60 @@ impl<P: Platform> GraphicsDecoder<P> {
     ///
     /// The bytes kept are what came: nothing bounds the length a chunk states before the chunks
     /// come, so none is reserved for it, and each chunk grows them to at most twice what came,
-    /// never past the stated length.
+    /// never past the stated length. The memory the unfinished libraries hold together is bounded
+    /// ([`UNFINISHED_MOST`]): a chunk that would take it past the bound is refused, and drops what
+    /// came before of its library, whose later chunks are then out of order.
     fn take_library_chunk(
         &self,
         m: &RgfxLibraryFromRegion,
     ) -> Result<Option<Vec<u8>>, DecodeError> {
         let mut libraries = self.shared.libraries.lock();
         let chunks = &mut libraries.chunks;
-        let Some(chunk) = usize::try_from(m.byte_length)
-            .ok()
-            .filter(|_| self.in_own_block(m.region_offset, m.byte_length))
-            .and_then(|len| self.region.read(m.region_offset, len))
-        else {
-            chunks.remove(&m.obj_id);
+        let before = chunks.take(m.obj_id);
+        let Some(len) = usize::try_from(m.byte_length).ok().filter(|_| {
+            self.in_own_block(m.region_offset, m.byte_length)
+                && self.region.contains(m.region_offset, m.byte_length)
+        }) else {
             return Err(DecodeError::BadReference);
         };
+        // What came before of the library, where this is its next chunk; a first chunk starts it.
+        let before = if m.chunk_offset == 0 {
+            Some(Vec::new())
+        } else {
+            before
+        };
+        let bytes = before
+            .filter(|bytes| {
+                bytes.len() as u64 == m.chunk_offset
+                    && (m.chunk_offset.checked_add(m.byte_length))
+                        .is_some_and(|end| end <= m.total_length)
+            })
+            .map(|mut bytes| {
+                // Copied once, straight behind what came: at most twice that, and never past the
+                // stated length, which the check above holds the chunk within.
+                let (at, came) = (bytes.len(), bytes.len() + len);
+                if came > bytes.capacity() {
+                    let stated = usize::try_from(m.total_length).unwrap_or(usize::MAX);
+                    bytes.reserve_exact(came.max(at.saturating_mul(2)).min(stated) - at);
+                }
+                bytes.resize(came, 0);
+                self.region.read_into(m.region_offset, &mut bytes[at..]);
+                bytes
+            });
         // The bytes are out of the block: the guest may write it again.
         if !m.ack_offset.is_multiple_of(8)
             || !self.in_own_block(m.ack_offset, 8)
             || !self.region.write(m.ack_offset, &m.ack_value.to_le_bytes())
         {
-            chunks.remove(&m.obj_id);
             return Err(DecodeError::BadReference);
         }
-        let mut bytes = if m.chunk_offset == 0 {
-            chunks.remove(&m.obj_id);
-            Vec::new()
-        } else {
-            match chunks.remove(&m.obj_id) {
-                Some(b) => b,
-                None => return Err(DecodeError::Malformed),
-            }
-        };
-        if bytes.len() as u64 != m.chunk_offset
-            || m.chunk_offset
-                .checked_add(m.byte_length)
-                .is_none_or(|end| end > m.total_length)
-        {
+        let Some(bytes) = bytes else {
             return Err(DecodeError::Malformed);
-        }
-        // At most twice what came, and never past the stated length, which the check above
-        // holds the chunk within.
-        let came = bytes.len() + chunk.len();
-        if came > bytes.capacity() {
-            let stated = usize::try_from(m.total_length).unwrap_or(usize::MAX);
-            let grown = came.max(bytes.len().saturating_mul(2)).min(stated);
-            bytes.reserve_exact(grown - bytes.len());
-        }
-        bytes.extend_from_slice(&chunk);
+        };
         if (bytes.len() as u64) < m.total_length {
-            chunks.insert(m.obj_id, bytes);
+            if !chunks.keep(m.obj_id, bytes) {
+                return Err(DecodeError::OutOfMemory);
+            }
             return Ok(None);
         }
         Ok(Some(bytes))
@@ -815,9 +893,15 @@ impl<P: Platform> GraphicsDecoder<P> {
         let cached = made.resets == libraries.resets
             && (made.key)
                 .is_some_and(|(key, size)| libraries.cache.insert(key, size, &library, live));
+        // For a pipeline that named it too, where a destroy cancelled it meanwhile.
+        if let Some(record) = &made.slot.record {
+            record.library_made(&library, made.key.filter(|_| cached));
+        }
         if live {
             libraries.forget(made.obj_id);
-            self.put(made.obj_id, Entry::of(ObjHandle::Library(library)));
+            let mut entry = Entry::of(ObjHandle::Library(library));
+            entry.record = made.slot.record.clone();
+            self.put(made.obj_id, entry);
             if let (true, Some((key, _))) = (cached, made.key) {
                 libraries.cached.insert(made.obj_id, key);
             }
@@ -828,27 +912,23 @@ impl<P: Platform> GraphicsDecoder<P> {
     /// A library create carried out at once, as the device's host runs its three steps
     /// ([`Self::prepare_library`], [`make_library`], [`Self::finish_library`]); the `COMPLETE` it
     /// owes is not posted.
-    pub(super) fn decode_library(
-        &self,
-        device: &P::Device,
-        message: &[u8],
-    ) -> RaiseResult<Result<(), DecodeError>> {
+    pub(super) fn decode_library(&self, device: &P::Device, message: &[u8]) -> Handled {
         let job = match self.prepare_library(message) {
             LibraryStart::Make(job) => job,
-            LibraryStart::Chunk => return Ok(Ok(())),
-            LibraryStart::Refused { error, .. } => return Ok(Err(error)),
+            LibraryStart::Chunk => return Ok(()),
+            LibraryStart::Refused { error, .. } => return Err(error.into()),
         };
-        let made = match super::refusing(|| make_library::<P>(device, &job)) {
+        let made = match super::refusing(|| Ok(make_library::<P>(device, &job))) {
             Ok(made) => made,
             Err(raise) => {
                 self.finish_library(MadeLibrary::refused(job, raise.to_string()));
-                return Err(raise);
+                return Err(raise.into());
             }
         };
-        Ok(match self.finish_library(made) {
+        match self.finish_library(made) {
             RGFX_STATUS_OK => Ok(()),
-            _ => Err(DecodeError::Refused),
-        })
+            _ => Err(DecodeError::Refused.into()),
+        }
     }
 
     /// The library a pipeline create names: in the table, or being made, and the current
@@ -858,7 +938,10 @@ impl<P: Platform> GraphicsDecoder<P> {
             Some(ObjHandle::Library(library)) => Ok(LibraryRef::Ready(library.clone_ref())),
             _ => (self.shared.libraries.lock().making.get(&obj_id))
                 .filter(|_| self.owned(obj_id))
-                .map(|slot| LibraryRef::Making(Arc::clone(slot)))
+                .map(|slot| {
+                    self.record_making(slot.record.as_ref());
+                    LibraryRef::Making(Arc::clone(slot))
+                })
                 .ok_or(DecodeError::BadReference),
         }
     }
@@ -1036,7 +1119,7 @@ pub(crate) mod tests {
         use reims_vgpu_vulkan::core::testkit::FakePlatform;
         let platform = FakePlatform::new();
         let device = platform.device();
-        let library = || device.new_library(&[1]).unwrap().unwrap().unwrap();
+        let library = || device.new_library(&[1]).unwrap().unwrap();
         let mut cache = LibraryCache::<FakePlatform>::new(100);
         let (a, b, c) = ([1u8; 32], [2u8; 32], [3u8; 32]);
         assert!(cache.insert(a, 40, &library(), true));
@@ -1054,6 +1137,25 @@ pub(crate) mod tests {
         assert_eq!(cache.len(), 2);
         assert!(cache.take(&b, 40).is_some());
         assert!(cache.take(&a, 40).is_some());
+    }
+
+    /// An entry larger than the whole budget goes alone at its release: the released entries stay,
+    /// though they are older
+    #[test]
+    fn an_entry_past_the_budget_drops_no_other() {
+        use reims_vgpu_vulkan::core::testkit::FakePlatform;
+        let platform = FakePlatform::new();
+        let device = platform.device();
+        let library = || device.new_library(&[1]).unwrap().unwrap();
+        let mut cache = LibraryCache::<FakePlatform>::new(100);
+        let (a, b, large) = ([1u8; 32], [2u8; 32], [3u8; 32]);
+        assert!(cache.insert(a, 40, &library(), false));
+        assert!(cache.insert(b, 40, &library(), false));
+        assert!(cache.insert(large, 101, &library(), true));
+        cache.release(&large);
+        assert!(cache.take(&large, 101).is_none());
+        assert!(cache.take(&a, 40).is_some());
+        assert!(cache.take(&b, 40).is_some());
     }
 
     /// The bytes kept of a library's chunks are what came, not the length the chunks state,
@@ -1093,6 +1195,7 @@ pub(crate) mod tests {
             let libraries = dec.shared.libraries.lock();
             libraries
                 .chunks
+                .bytes
                 .get(&obj_id)
                 .map(|b| (b.len(), b.capacity()))
         };
@@ -1121,5 +1224,75 @@ pub(crate) mod tests {
             whole.capacity()
         );
         assert_eq!(kept(31), None);
+
+        // A new first chunk replaces an incomplete library, even when it is also the last.
+        assert_eq!(dec.take_library_chunk(&chunk(32, 0, 64, total)), Ok(None));
+        let whole = dec
+            .take_library_chunk(&chunk(32, 0, 100, 100))
+            .unwrap()
+            .unwrap();
+        assert_eq!(kept(32), None);
+        assert!(region.write(staging, &[0; 100]));
+        assert_eq!(whole, air);
+        assert!(whole.capacity() <= 100);
+    }
+
+    /// The libraries whose chunks are still coming hold a bounded memory together: a chunk that
+    /// would pass the bound is refused and its library dropped, whatever libraries hold the rest,
+    /// and what a library finished, forgotten or begun again held is free for the next.
+    #[test]
+    fn unfinished_libraries_hold_a_bounded_memory_together() {
+        use reims_vgpu_graphics::region::Region;
+        use reims_vgpu_graphics::wire::{
+            RGFX_CONTEXT_ALLOCATIONS_OFFSET, RGFX_CURSOR_SPAN, RgfxLibraryFromRegion,
+        };
+        use reims_vgpu_vulkan::core::testkit::FakePlatform;
+
+        let blocks = RGFX_CONTEXT_ALLOCATIONS_OFFSET;
+        let size = blocks + 0x10_0000 + RGFX_CURSOR_SPAN;
+        let dec = GraphicsDecoder::<FakePlatform>::new(
+            Arc::new(FakePlatform::new()),
+            Arc::new(Region::new(size as usize).unwrap()),
+        );
+        dec.shared.libraries.lock().chunks.most = 256;
+        // A chunk of `len` bytes at `at` of a library of 128.
+        let chunk = |obj_id: u64, at: u64, len: u64| {
+            dec.take_library_chunk(&RgfxLibraryFromRegion {
+                obj_id,
+                region_offset: blocks + 0x4000,
+                byte_length: len,
+                total_length: 128,
+                chunk_offset: at,
+                ack_offset: blocks + 0x100,
+                ack_value: 1,
+                ..RgfxLibraryFromRegion::default()
+            })
+            .map(|whole| whole.is_some())
+        };
+        let held = || {
+            let libraries = dec.shared.libraries.lock();
+            let chunks = &libraries.chunks;
+            let sum: usize = chunks.bytes.values().map(Vec::capacity).sum();
+            assert_eq!(chunks.held, sum as u64);
+            assert!(chunks.held <= 256);
+            chunks.bytes.len()
+        };
+        for obj_id in 1..=4 {
+            assert_eq!(chunk(obj_id, 0, 64), Ok(false));
+        }
+        assert_eq!(held(), 4);
+        // The bound is met: a fifth library, and a second chunk of one of the four.
+        assert_eq!(chunk(5, 0, 64), Err(DecodeError::OutOfMemory));
+        assert_eq!(held(), 4);
+        assert_eq!(chunk(4, 64, 32), Err(DecodeError::OutOfMemory));
+        assert_eq!(held(), 3, "what came of the fourth is dropped");
+        assert_eq!(chunk(4, 96, 32), Err(DecodeError::Malformed));
+        assert_eq!(chunk(5, 0, 64), Ok(false), "in the room it left");
+        assert_eq!(chunk(1, 64, 64), Ok(true), "a library's last chunk");
+        assert_eq!(held(), 3);
+        assert_eq!(chunk(2, 0, 64), Ok(false), "begun again");
+        assert_eq!(held(), 3);
+        dec.shared.libraries.lock().forget(3);
+        assert_eq!(held(), 2);
     }
 }

@@ -472,14 +472,17 @@ void test_cl_library()
 	const std::vector<uint8_t> container = clContainer(kernels);
 	std::vector<uint8_t> out;
 	CHECK(RgfxMetallibOfClLibrary(container.data(), container.size(), out));
-	// The writer's VERS: the container states none.
-	for (RgfxMetallibFunction &f : kernels) {
-		const RgfxMetallibFunction defaults;
-		f.airMajor = defaults.airMajor;
-		f.airMinor = defaults.airMinor;
-		f.languageMajor = defaults.languageMajor;
-		f.languageMinor = defaults.languageMinor;
-	}
+	// VERS holds the container's versions, clContainer's AIR 2.8 and language 1.1.
+	const auto versioned = [](std::vector<RgfxMetallibFunction> fs, uint32_t air, uint32_t language) {
+		for (RgfxMetallibFunction &f : fs) {
+			f.airMajor = static_cast<uint16_t>(air >> 16);
+			f.airMinor = static_cast<uint16_t>(air);
+			f.languageMajor = static_cast<uint16_t>(language >> 16);
+			f.languageMinor = static_cast<uint16_t>(language);
+		}
+		return fs;
+	};
+	kernels = versioned(kernels, 0x20008, 0x10001);
 	CHECK(out == RgfxWriteMetallib(kernels));
 	checkPlaced(out, kernels);
 	id<MTLDevice> metal = MTLCreateSystemDefaultDevice();
@@ -497,25 +500,30 @@ void test_cl_library()
 	const size_t table = le32(container.data() + 0x10), modules = le32(container.data() + 0x28);
 	CHECK(broken(0, 2));                                   // the leading 1
 	CHECK(broken(0x10, static_cast<uint32_t>(container.size()))); // the table past the end
-	CHECK(broken(table, 0x00030008));                      // the table's head
+	CHECK(broken(table, 0x00000008));                      // no AIR version
+	CHECK(broken(table + 4, 0x00000001));                  // no language version
 	CHECK(broken(table + 8, 0));                           // no functions
-	CHECK(broken(table + 12, 3));                          // a stage past a kernel
 	CHECK(broken(table + 12 + 16, 0x7fffffff));            // a module past the section
 	CHECK(broken(modules, 0x7fffffff));                    // a module's size past the section
 	CHECK(broken(modules + 4, 0x12345678));                // no wrapper
 	CHECK(broken(0x14, 12 + 28 + 5));                      // a table that ends inside a name
 	CHECK(none == std::vector<uint8_t>{7});
-	// The table's first u16 is a release's own (macOS 27's 9).
-	std::vector<uint8_t> c9 = container, out9;
-	set32(c9, table, 0x00020009);
-	CHECK(RgfxMetallibOfClLibrary(c9.data(), c9.size(), out9) && out9 == out);
-	// macOS 11's container: the head 3, then 2, 3 and 2, read alike.
-	std::vector<uint8_t> c11 = container, out11;
-	set32(c11, table, 0x00020003);
-	set32(c11, table + 4, 0x00020003);
-	CHECK(RgfxMetallibOfClLibrary(c11.data(), c11.size(), out11) && out11 == out);
-	// Another head after the first u16 stays refused.
-	CHECK(broken(table + 4, 0x00020001));
+	// Every version reads, and Metal's own loader takes the library made of it: macOS 11's
+	// compiler answers AIR 2.3 and the language version the app asked for, its default 2.3 among
+	// them; Metal's capture tool asks for 2.1, which was refused once and left captures without
+	// their shaders. macOS 27's OpenCL C is 2.9 and 1.1.
+	for (const auto &[air, language] : std::initializer_list<std::pair<uint32_t, uint32_t>>{
+	         {0x20003, 0x10000}, {0x20003, 0x10001}, {0x20003, 0x10002}, {0x20003, 0x20000},
+	         {0x20003, 0x20001}, {0x20003, 0x20002}, {0x20003, 0x20003}, {0x20009, 0x10001},
+	         {0x20004, 0x20004}, {0x30001, 0x40000}}) {
+		std::vector<uint8_t> c = container, read;
+		set32(c, table, air);
+		set32(c, table + 4, language);
+		CHECK(RgfxMetallibOfClLibrary(c.data(), c.size(), read));
+		CHECK(read == RgfxWriteMetallib(versioned(kernels, air, language)));
+		if (air == 0x20003)
+			CHECK([metalLoads(metal, read, kernels) isEqualToArray:namesOf(kernels)]);
+	}
 	// A compile that warned: its warnings' text ahead of the other sections, read past alike; a
 	// pair at 8 outside the bytes, or of a size at no offset, is refused.
 	const std::vector<uint8_t> cw =
@@ -539,6 +547,24 @@ void test_cl_library()
 	staged[0].stage = RgfxMetallibStage::Vertex;
 	staged[1].stage = RgfxMetallibStage::Fragment;
 	CHECK(RgfxMetallibOfClLibrary(cs.data(), cs.size(), outs) && outs == RgfxWriteMetallib(staged));
+	// A visible function ([[visible]]) beside a kernel: the container's stage 3 is TYPE's 4.
+	std::vector<uint8_t> cv = container, outv;
+	set32(cv, table + 12, 3);
+	std::vector<RgfxMetallibFunction> visible = kernels;
+	visible[0].stage = RgfxMetallibStage::Visible;
+	CHECK(RgfxMetallibOfClLibrary(cv.data(), cv.size(), outv) && outv == RgfxWriteMetallib(visible));
+	CHECK(static_cast<int>(RgfxMetallibStage::Visible) == 4);
+	// A function of a stage the reader does not know is left out, and the library holds the others;
+	// one of none but such functions does not read.
+	std::vector<uint8_t> cu = container, outu;
+	std::vector<std::string> left;
+	set32(cu, table + 12, 4);
+	CHECK(RgfxMetallibOfClLibrary(cu.data(), cu.size(), outu, &left));
+	CHECK(outu == RgfxWriteMetallib(kernels[1]) && left == std::vector<std::string>{kernels[0].name});
+	CHECK([metalLoads(metal, outu, {kernels[1]}) isEqualToArray:namesOf({kernels[1]})]);
+	set32(cu, table + 12 + 28 + kernels[0].name.size() + 1, 4);
+	CHECK(!RgfxMetallibOfClLibrary(cu.data(), cu.size(), none) && none == std::vector<uint8_t>{7});
+	CHECK(RgfxMetallibOfClLibrary(container.data(), container.size(), outu, &left) && left.empty());
 
 	// This Mac's own container, where its Metal compiles OpenCL C (two kernels, one program).
 	NSArray<NSString *> *names = nil;
@@ -573,7 +599,7 @@ void test_cl_library()
 // A library made from an OpenCL container's kernels keeps the container as the bytes it was
 // given (newLibraryWithData:, for its shadow), and its entry points' arguments read from the
 // kernels' bitcode in it, as from a library kept over the kernels' .metallib: where they did not,
-// the GL renderer's OpenCL kernels had no arguments (m3-max-3947).
+// the GL renderer's OpenCL kernels had no arguments (job 3947).
 void test_cl_library_arguments()
 {
 	const char *path = getenv("RGFX_AIR_ARGUMENTS");
@@ -615,6 +641,17 @@ void test_cl_library_arguments()
 		drainRing(ring);
 		return made;
 	};
+	// A function left out of the library is one it does not hold: nil by name, as Metal's answer.
+	std::vector<uint8_t> partial = container;
+	set32(partial, le32(partial.data() + 0x10) + 12, 4);
+	const std::vector<uint8_t> whole = metallib;
+	CHECK(RgfxMetallibOfClLibrary(partial.data(), partial.size(), metallib));
+	RgfxLibrary *overPartial = keptOver(partial);
+	CHECK([overPartial newFunctionWithName:@(kernels[0].name.c_str())] == nil);
+	CHECK([overPartial newFunctionWithName:@(kernels[1].name.c_str())] != nil);
+	CHECK([overPartial.functionNames isEqualToArray:@[ @(kernels[1].name.c_str()) ]]);
+	drainRing(ring);
+	metallib = whole;
 	RgfxLibrary *overContainer = keptOver(container);
 	RgfxLibrary *overMetallib = keptOver(metallib);
 	CHECK(overContainer != nil && overMetallib != nil);
@@ -1017,7 +1054,7 @@ void test_stage_metadata_normalized()
 		CHECK(!RgfxGLNormalizeStageText(text, compute) && text == normalized);
 	}
 	// A patch control point input's fields as the generator writes them in the kernel of a
-	// tessellated draw (measured: macOS 27.0.1 arm64, m3-max-30158): a bare attribute name after
+	// tessellated draw (measured: macOS 27.0.1 arm64, job 30158): a bare attribute name after
 	// the location, and the key air.arg_type_name where the type name goes. Each field loses the
 	// name and gets its member's type name from the control point function's result, in order, in
 	// a kernel and in a post-tessellation vertex function alike (three fields, an integer's name
@@ -1071,7 +1108,7 @@ void test_stage_metadata_normalized()
 		CHECK(RgfxGLNormalizeStageText(text, patch) && text == vertexFields);
 		// A field that carries the control points' gl_Position: the generator writes the key
 		// air.position after its location (measured: macOS 27.0.1 arm64, the post-tessellation
-		// vertex function of a quad patch's draw, m3-max-30334), which goes as the name does.
+		// vertex function of a quad patch's draw, job 30334), which goes as the name does.
 		const std::string positionField = "!7 = !{!\"air.location_index\", i32 0, i32 1, !\"air.position\", "
 		                                  "!\"air.arg_type_name\", !\"float2\", !\"air.arg_name\", !\"air.position\"}\n";
 		text = vertexHead + field(6, 3, "float4", false) + positionField + vertexTail + field(10, 1, "uint", false);
@@ -1927,7 +1964,7 @@ void test_stage_in_specialized()
 	}
 	// The kernel's reflection lists its stage input region's built-ins as Metal does (measured:
 	// built-in types 15 and 16, of uint2, on the M3 Max under macOS 27.0.1 and the AMD Radeon Pro
-	// 5300M and the Intel UHD Graphics 630 under macOS 26.7.1; m3-max-30339 to 30341).
+	// 5300M and the Intel UHD Graphics 630 under macOS 26.7.1; jobs 30339 to 30341).
 	{
 		auto builtIn = [](uint32_t position, const char *kind, const char *name) {
 			RgfxAirNode n;
@@ -1970,6 +2007,352 @@ void test_stage_in_specialized()
 	}
 }
 
+// A vertex function in the shape of the one the GL renderer draws its own vertices through, with a
+// function it calls, written here: three float4 attributes to two float4 varyings and the position.
+std::string passVertex()
+{
+	return std::string(kStageInModuleHead) + R"AIR(define { <4 x float>, <4 x float>, <4 x float> } @__main(<4 x float> %0, <4 x float> %1, <4 x float> %2) {
+entry:
+  %r = call { <4 x float>, <4 x float>, <4 x float> } @body(<4 x float> %0, <4 x float> %1, <4 x float> %2)
+  ret { <4 x float>, <4 x float>, <4 x float> } %r
+}
+
+define internal { <4 x float>, <4 x float>, <4 x float> } @body(<4 x float> %0, <4 x float> %1, <4 x float> %2) {
+entry:
+  %a = insertvalue { <4 x float>, <4 x float>, <4 x float> } undef, <4 x float> %1, 0
+  %b = insertvalue { <4 x float>, <4 x float>, <4 x float> } %a, <4 x float> %2, 1
+  %c = insertvalue { <4 x float>, <4 x float>, <4 x float> } %b, <4 x float> %0, 2
+  ret { <4 x float>, <4 x float>, <4 x float> } %c
+}
+
+!air.vertex = !{!0}
+!air.version = !{!9}
+!air.language_version = !{!10}
+!0 = !{{ <4 x float>, <4 x float>, <4 x float> } (<4 x float>, <4 x float>, <4 x float>)* @__main, !1, !5}
+!1 = !{!2, !3, !4}
+!2 = !{!"air.vertex_output", !"user(slot8)", !"air.arg_type_name", !"float4", !"air.arg_name", !"user(slot8)"}
+!3 = !{!"air.vertex_output", !"user(slot9)", !"air.arg_type_name", !"float4", !"air.arg_name", !"user(slot9)"}
+!4 = !{!"air.position", !"air.arg_type_name", !"float4", !"air.arg_name", !"#air_position"}
+!5 = !{!6, !7, !8}
+!6 = !{i32 0, !"air.vertex_input", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"attrib_0"}
+!7 = !{i32 1, !"air.vertex_input", !"air.location_index", i32 1, i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"attrib_1"}
+!8 = !{i32 2, !"air.vertex_input", !"air.location_index", i32 2, i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"attrib_2"}
+!9 = !{i32 2, i32 3, i32 0}
+!10 = !{!"Metal", i32 2, i32 3, i32 0}
+)AIR";
+}
+
+// A vertex function that reads an integer and an unsigned attribute, and gives its primitive an ID,
+// as the GL generator writes one a geometry shader's primitives are drawn through; written here.
+std::string integerVertex()
+{
+	return std::string(kStageInModuleHead) + R"AIR(define { <4 x float>, <4 x i32>, <2 x i32>, i32 } @__main(<4 x float> %0, <4 x i32> %1, <2 x i32> %2) {
+entry:
+  %x = extractelement <4 x i32> %1, i32 0
+  %a = insertvalue { <4 x float>, <4 x i32>, <2 x i32>, i32 } undef, <4 x float> %0, 0
+  %b = insertvalue { <4 x float>, <4 x i32>, <2 x i32>, i32 } %a, <4 x i32> %1, 1
+  %c = insertvalue { <4 x float>, <4 x i32>, <2 x i32>, i32 } %b, <2 x i32> %2, 2
+  %d = insertvalue { <4 x float>, <4 x i32>, <2 x i32>, i32 } %c, i32 %x, 3
+  ret { <4 x float>, <4 x i32>, <2 x i32>, i32 } %d
+}
+
+!air.vertex = !{!0}
+!air.version = !{!10}
+!air.language_version = !{!11}
+!0 = !{{ <4 x float>, <4 x i32>, <2 x i32>, i32 } (<4 x float>, <4 x i32>, <2 x i32>)* @__main, !1, !6}
+!1 = !{!2, !3, !4, !5}
+!2 = !{!"air.position", !"air.arg_type_name", !"float4", !"air.arg_name", !"#air_position"}
+!3 = !{!"air.vertex_output", !"user(slot8)", !"air.arg_type_name", !"uint4", !"air.arg_name", !"user(slot8)"}
+!4 = !{!"air.vertex_output", !"user(slot9)", !"air.arg_type_name", !"uint2", !"air.arg_name", !"user(slot9)"}
+!5 = !{!"air.primitive_id", !"air.arg_type_name", !"uint", !"air.arg_name", !"#air_primitive_id"}
+!6 = !{!7, !8, !9}
+!7 = !{i32 0, !"air.vertex_input", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"attrib_0"}
+!8 = !{i32 1, !"air.vertex_input", !"air.location_index", i32 1, i32 1, !"air.arg_type_name", !"int4", !"air.arg_name", !"attrib_1"}
+!9 = !{i32 2, !"air.vertex_input", !"air.location_index", i32 2, i32 1, !"air.arg_type_name", !"uint2", !"air.arg_name", !"attrib_2"}
+!10 = !{i32 2, i32 3, i32 0}
+!11 = !{!"Metal", i32 2, i32 3, i32 0}
+)AIR";
+}
+
+// A fragment function, written here, that answers two varyings' bits in a uint4 target: a flat
+// `one` (its first two lanes) from slot8 and a flat `two` from slot9, each a Metal type of 2 to 4
+// lanes; or, where `two` is empty, its primitive's ID after slot8's first lane.
+std::string bitsFragment(const std::string &one, const std::string &two)
+{
+	auto llvm = [](const std::string &t) {
+		return std::string("<") + t.back() + " x " + (t.rfind("float", 0) == 0 ? "float" : "i32") + ">";
+	};
+	auto lane = [&](const std::string &t, const char *arg, unsigned k, const std::string &to) {
+		const bool isFloat = t.rfind("float", 0) == 0;
+		const std::string read = "  %" + to + (isFloat ? "f" : "") + " = extractelement " + llvm(t) + " " + arg +
+		                         ", i32 " + std::to_string(k) + "\n";
+		return isFloat ? read + "  %" + to + " = bitcast float %" + to + "f to i32\n" : read;
+	};
+	const std::string second = two.empty() ? "i32" : llvm(two);
+	std::string t = std::string(kStageInModuleHead) + "define { <4 x i32> } @__main(" + llvm(one) + " %0, " + second +
+	                " %1) {\nentry:\n" + lane(one, "%0", 0, "a") + lane(one, "%0", 1, "b");
+	t += two.empty() ? std::string("  %c = add i32 %1, 0\n  %d = add i32 0, 0\n")
+	                 : lane(two, "%1", 0, "c") + lane(two, "%1", 1, "d");
+	t += "  %v0 = insertelement <4 x i32> undef, i32 %a, i32 0\n"
+	     "  %v1 = insertelement <4 x i32> %v0, i32 %b, i32 1\n"
+	     "  %v2 = insertelement <4 x i32> %v1, i32 %c, i32 2\n"
+	     "  %v3 = insertelement <4 x i32> %v2, i32 %d, i32 3\n"
+	     "  %r = insertvalue { <4 x i32> } undef, <4 x i32> %v3, 0\n"
+	     "  ret { <4 x i32> } %r\n"
+	     "}\n\n"
+	     "!air.fragment = !{!0}\n"
+	     "!air.version = !{!6}\n"
+	     "!air.language_version = !{!7}\n"
+	     "!0 = !{{ <4 x i32> } (" +
+	     llvm(one) + ", " + second +
+	     ")* @__main, !1, !3}\n"
+	     "!1 = !{!2}\n"
+	     "!2 = !{!\"air.render_target\", i32 0, i32 0, !\"air.arg_type_name\", !\"uint4\"}\n"
+	     "!3 = !{!4, !5}\n"
+	     "!4 = !{i32 0, !\"air.fragment_input\", !\"user(slot8)\", !\"air.flat\", !\"air.arg_type_name\", !\"" +
+	     one + "\", !\"air.arg_name\", !\"user(slot8)\"}\n";
+	t += two.empty() ? std::string("!5 = !{i32 1, !\"air.primitive_id\", !\"air.arg_type_name\", !\"int\"}\n")
+	                 : "!5 = !{i32 1, !\"air.fragment_input\", !\"user(slot9)\", !\"air.flat\", "
+	                   "!\"air.arg_type_name\", !\"" +
+	                       two + "\", !\"air.arg_name\", !\"user(slot9)\"}\n";
+	return t + "!6 = !{i32 2, i32 3, i32 0}\n!7 = !{!\"Metal\", i32 2, i32 3, i32 0}\n";
+}
+
+RgfxAirEntry entryOf(const RgfxGLLowered &lowered)
+{
+	const uint8_t *bitcode = nullptr;
+	size_t size = 0;
+	RgfxAirEntries read;
+	const bool ok = rgfxMetallibBitcode(lowered.metallib.data(), lowered.metallib.size(), lowered.entry, &bitcode, &size) &&
+	                rgfxReadAirEntries(bitcode, size, read) && read.entries.size() == 1;
+	CHECK(ok);
+	return ok ? read.entries[0] : RgfxAirEntry();
+}
+
+// What `metal` draws at a pixel with a triangle over the whole target through `vertex` and
+// `fragment` (modules' texts), each vertex of attributes 1 and 2 of `formats` holding `words`;
+// empty, with the reason in `why`, where it makes no pipeline.
+std::vector<uint32_t> drawnBits(id<MTLDevice> metal, const std::string &vertex, const std::string &fragment,
+                                const uint32_t formats[31], const std::vector<uint32_t> &words, std::string &why)
+{
+	auto function = [&](const std::string &text, RgfxMetallibStage stage) -> id<MTLFunction> {
+		RgfxGLLowered made;
+		if (!RgfxGLMetallibOfText(text, stage, made, why))
+			return nil;
+		dispatch_data_t bytes = dispatch_data_create(made.metallib.data(), made.metallib.size(), nullptr,
+		                                             DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+		NSError *error = nil;
+		id<MTLFunction> f = [[metal newLibraryWithData:bytes error:&error] newFunctionWithName:@(made.entry.c_str())];
+		if (f == nil)
+			why = error != nil ? error.localizedDescription.UTF8String : "no function";
+		return f;
+	};
+	MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+	d.vertexFunction = function(vertex, RgfxMetallibStage::Vertex);
+	d.fragmentFunction = function(fragment, RgfxMetallibStage::Fragment);
+	if (d.vertexFunction == nil || d.fragmentFunction == nil)
+		return {};
+	d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA32Uint;
+	d.vertexDescriptor.attributes[0].format = MTLVertexFormatFloat4;
+	d.vertexDescriptor.attributes[0].bufferIndex = 1;
+	for (NSUInteger i = 1; i < 3; i++) {
+		d.vertexDescriptor.attributes[i].format = static_cast<MTLVertexFormat>(formats[i]);
+		d.vertexDescriptor.attributes[i].offset = 16 * i;
+		d.vertexDescriptor.attributes[i].bufferIndex = 1;
+	}
+	d.vertexDescriptor.layouts[1].stride = 48;
+	NSError *error = nil;
+	id<MTLRenderPipelineState> pipeline = [metal newRenderPipelineStateWithDescriptor:d error:&error];
+	if (pipeline == nil) {
+		why = error.localizedDescription.UTF8String;
+		return {};
+	}
+	const float corners[3][4] = {{-1, -1, 0, 1}, {3, -1, 0, 1}, {-1, 3, 0, 1}};
+	std::vector<uint32_t> data(36);
+	for (unsigned v = 0; v < 3; v++) {
+		std::memcpy(&data[12 * v], corners[v], 16);
+		std::copy(words.begin(), words.end(), data.begin() + 12 * v + 4);
+	}
+	MTLTextureDescriptor *t = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Uint
+	                                                                             width:4
+	                                                                            height:4
+	                                                                         mipmapped:NO];
+	t.usage = MTLTextureUsageRenderTarget;
+	t.storageMode = MTLStorageModePrivate;
+	id<MTLTexture> target = [metal newTextureWithDescriptor:t];
+	id<MTLBuffer> out = [metal newBufferWithLength:256 options:MTLResourceStorageModeShared];
+	MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+	pass.colorAttachments[0].texture = target;
+	pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+	pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+	id<MTLCommandBuffer> commands = [[metal newCommandQueue] commandBuffer];
+	id<MTLRenderCommandEncoder> render = [commands renderCommandEncoderWithDescriptor:pass];
+	[render setRenderPipelineState:pipeline];
+	[render setVertexBytes:data.data() length:4 * data.size() atIndex:1];
+	[render drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+	[render endEncoding];
+	id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
+	[blit copyFromTexture:target
+	                 sourceSlice:0
+	                 sourceLevel:0
+	                sourceOrigin:MTLOriginMake(1, 1, 0)
+	                  sourceSize:MTLSizeMake(1, 1, 1)
+	                    toBuffer:out
+	           destinationOffset:0
+	      destinationBytesPerRow:256
+	    destinationBytesPerImage:256];
+	[blit endEncoding];
+	[commands commit];
+	[commands waitUntilCompleted];
+	const uint32_t *read = static_cast<const uint32_t *>(out.contents);
+	return {read, read + 4};
+}
+
+// Two GL functions and a vertex descriptor that do not agree, which Metal's devices take of the
+// renderer and refuse of functions `metal` compiled: RgfxGLLinksOf says what each is asked, and
+// RgfxGLLinkText makes the vertex or fragment function do it. Metal draws the made pair's values.
+// Whether it takes a pair as it is depends on the device (an M3 Max refuses both here, the virtual
+// Mac of a CI runner took the first), so the test only says which.
+void test_gl_functions_linked()
+{
+	id<MTLDevice> metal = MTLCreateSystemDefaultDevice();
+	CHECK(metal != nil);
+	std::string why;
+	auto lowered = [&](const std::string &text, RgfxMetallibStage stage) {
+		RgfxGLLowered made;
+		CHECK(RgfxGLMetallibOfText(text, stage, made, why));
+		return made;
+	};
+	auto bits = [](float f) {
+		uint32_t b;
+		std::memcpy(&b, &f, 4);
+		return b;
+	};
+	auto asItIs = [&](const char *pair, const std::string &vertex, const std::string &fragment,
+	                  const uint32_t formats[31], const std::vector<uint32_t> &words) {
+		const bool refused = drawnBits(metal, vertex, fragment, formats, words, why).empty();
+		fprintf(stderr, "gl_tests: this Mac's Metal %s %s\n", refused ? "refuses" : "takes", pair);
+	};
+	const uint32_t kFloat4 = MTLVertexFormatFloat4;
+	// Integers' bits in float4 varyings, as the renderer's own vertices carry them, to an integer
+	// input of fewer lanes, NaN patterns among them; and a float2 of a float4.
+	{
+		const std::string vertex = passVertex(), fragment = bitsFragment("uint3", "float2");
+		uint32_t formats[31] = {kFloat4, kFloat4, kFloat4};
+		RgfxGLLink v, f;
+		const RgfxAirEntry fragmentEntry = entryOf(lowered(fragment, RgfxMetallibStage::Fragment));
+		RgfxGLLinksOf(entryOf(lowered(vertex, RgfxMetallibStage::Vertex)), &fragmentEntry, formats, v, f);
+		CHECK(f.empty() && v.attributes.empty() && v.varyings.size() == 2);
+		CHECK(v.key() == "v11:user(slot8)uint3;v11:user(slot9)float2;");
+		const std::vector<uint32_t> words = {0xfffffffb, 7, 1000, 0, bits(1.5f), bits(-2), bits(3), bits(4)};
+		asItIs("a float4 varying read as a uint3", vertex, fragment, formats, words);
+		std::string text = vertex;
+		CHECK(RgfxGLLinkText(text, v, why));
+		CHECK(has(text, "define internal { <4 x float>, <4 x float>, <4 x float> } @__main.rgfx_gl(<4 x float> %0, "));
+		CHECK(has(text, "!0 = !{{ <3 x i32>, <2 x float>, <4 x float> } (<4 x float>, <4 x float>, <4 x float>)* @__main, "
+		                "!1, !5}\n"));
+		CHECK(has(text, "!2 = !{!\"air.vertex_output\", !\"user(slot8)\", !\"air.arg_type_name\", !\"uint3\", "));
+		CHECK(drawnBits(metal, text, fragment, formats, words, why) ==
+		      (std::vector<uint32_t>{0xfffffffb, 7, bits(1.5f), bits(-2)}));
+		// A pair that agrees asks nothing.
+		const RgfxAirEntry same = entryOf(lowered(bitsFragment("float4", "float4"), RgfxMetallibStage::Fragment));
+		RgfxGLLink none, noneOf;
+		RgfxGLLinksOf(entryOf(lowered(vertex, RgfxMetallibStage::Vertex)), &same, formats, none, noneOf);
+		CHECK(none.empty() && noneOf.empty() && formats[1] == kFloat4 && none.key().empty());
+		// More lanes than the vertex function writes: 0 in the rest.
+		RgfxGLLink wide;
+		wide.varyings = {{"user(slot9)", "uint2"}};
+		std::string narrowed = vertex;
+		CHECK(RgfxGLLinkText(narrowed, wide, why));
+		wide.varyings = {{"user(slot9)", "uint3"}};
+		CHECK(RgfxGLLinkText(narrowed, wide, why) && has(narrowed, ", i32 0, i32 2\n"));
+	}
+	// 32-bit integer attributes read as floats: their values.
+	{
+		const std::string fragment = bitsFragment("float4", "float4");
+		uint32_t formats[31] = {kFloat4, MTLVertexFormatInt4, MTLVertexFormatUInt2};
+		RgfxGLLink v, f;
+		RgfxGLLinksOf(entryOf(lowered(passVertex(), RgfxMetallibStage::Vertex)), nullptr, formats, v, f);
+		CHECK(v.key() == "a1sa2u" && f.empty() && formats[1] == MTLVertexFormatInt4);
+		const std::vector<uint32_t> words = {static_cast<uint32_t>(-2), 0x7fffffff, 0, 0, 5, 0xfffffffe, 0, 0};
+		asItIs("an integer attribute read as a float4", passVertex(), fragment, formats, words);
+		std::string text = passVertex();
+		CHECK(RgfxGLLinkText(text, v, why));
+		CHECK(has(text, "!7 = !{i32 1, !\"air.vertex_input\", !\"air.location_index\", i32 1, i32 1, "
+		                "!\"air.arg_type_name\", !\"int4\", "));
+		CHECK(drawnBits(metal, text, fragment, formats, words, why) ==
+		      (std::vector<uint32_t>{bits(-2), 0x4f000000, bits(5), 0x4f800000}));
+	}
+	// Float attributes read as integers: their values toward zero, held to the integer's range; a
+	// primitive ID the vertex function gives, which the fragment function reads as it is given; and
+	// normalized formats, whose codes' format the pipeline takes.
+	{
+		RgfxGLSignature signature;
+		std::string vertex = integerVertex();
+		CHECK(RgfxGLNormalizeStageText(vertex, signature));
+		CHECK(has(vertex, "!5 = !{!\"air.vertex_output\", !\"user(rgfx_primitive_id)\", !\"air.arg_type_name\", "
+		                  "!\"uint\", !\"air.arg_name\", !\"user(rgfx_primitive_id)\"}\n"));
+		uint32_t formats[31] = {kFloat4, kFloat4, MTLVertexFormatFloat2};
+		RgfxGLLink v, f;
+		const std::string byID = bitsFragment("uint4", "");
+		const RgfxAirEntry fragmentEntry = entryOf(lowered(byID, RgfxMetallibStage::Fragment));
+		const RgfxAirEntry vertexEntry = entryOf(lowered(vertex, RgfxMetallibStage::Vertex));
+		RgfxGLLinksOf(vertexEntry, &fragmentEntry, formats, v, f);
+		CHECK(v.key() == "a1fa2f" && f.key() == "p");
+		std::string text = vertex, fragment = byID;
+		CHECK(RgfxGLLinkText(text, v, why) && RgfxGLLinkText(fragment, f, why));
+		CHECK(has(text, "@air.convert.s.v4i32.f.v4f32(") && has(text, "@air.convert.u.v2i32.f.v2f32("));
+		const std::vector<uint32_t> words = {bits(41.9f), bits(-1e10f), 0, 0, bits(-3), bits(1e10f), 0, 0};
+		CHECK(drawnBits(metal, text, fragment, formats, words, why) ==
+		      (std::vector<uint32_t>{41, 0x80000000, 41, 0}));
+		CHECK(drawnBits(metal, text, bitsFragment("uint4", "uint2"), formats, words, why) ==
+		      (std::vector<uint32_t>{41, 0x80000000, 0, 0xffffffff}));
+
+		uint32_t codes[31] = {kFloat4, MTLVertexFormatUChar4Normalized, MTLVertexFormatShort2Normalized};
+		RgfxGLLink n, nf;
+		RgfxGLLinksOf(vertexEntry, nullptr, codes, n, nf);
+		CHECK(n.empty() && codes[1] == MTLVertexFormatUChar4 && codes[2] == MTLVertexFormatShort2);
+	}
+	// The formats' classes and codes.
+	CHECK(RgfxGLFormatClass(MTLVertexFormatShort4) == 'i' && RgfxGLFormatClass(MTLVertexFormatUChar) == 'i');
+	CHECK(RgfxGLFormatClass(MTLVertexFormatInt) == 's' && RgfxGLFormatClass(MTLVertexFormatUInt3) == 'u');
+	CHECK(RgfxGLFormatClass(MTLVertexFormatHalf4) == 'f' && RgfxGLFormatClass(MTLVertexFormatFloat) == 'f');
+	CHECK(RgfxGLFormatClass(MTLVertexFormatChar2Normalized) == 'n' && RgfxGLFormatClass(MTLVertexFormatInvalid) == 0);
+	const uint32_t kCodes[][2] = {{MTLVertexFormatUChar2Normalized, MTLVertexFormatUChar2},
+	                              {MTLVertexFormatChar4Normalized, MTLVertexFormatChar4},
+	                              {MTLVertexFormatUShort3Normalized, MTLVertexFormatUShort3},
+	                              {MTLVertexFormatShort4Normalized, MTLVertexFormatShort4},
+	                              {MTLVertexFormatUCharNormalized, MTLVertexFormatUChar},
+	                              {MTLVertexFormatCharNormalized, MTLVertexFormatChar},
+	                              {MTLVertexFormatUShortNormalized, MTLVertexFormatUShort},
+	                              {MTLVertexFormatShortNormalized, MTLVertexFormatShort},
+	                              {MTLVertexFormatInt1010102Normalized, MTLVertexFormatUInt},
+	                              {MTLVertexFormatUInt1010102Normalized, MTLVertexFormatUInt},
+	                              {MTLVertexFormatUChar4Normalized_BGRA, MTLVertexFormatUChar4},
+	                              {MTLVertexFormatHalf2, MTLVertexFormatHalf2}};
+	for (const auto &c : kCodes)
+		CHECK(RgfxGLCodesFormat(c[0]) == c[1]);
+	// Refusals, the text as it was.
+	{
+		std::string text = passVertex();
+		RgfxGLLink link;
+		link.attributes = {{5, 's'}};
+		CHECK(!RgfxGLLinkText(text, link, why) && text == passVertex());
+		CHECK(why == "attribute 5 is no input of a class to convert");
+		link.attributes.clear();
+		link.varyings = {{"user(slot12)", "uint"}};
+		CHECK(!RgfxGLLinkText(text, link, why) && text == passVertex());
+		CHECK(why == "the vertex function has no output user(slot12) to make a uint");
+		link.varyings.clear();
+		link.primitiveID = true;
+		CHECK(!RgfxGLLinkText(text, link, why) && text == passVertex());
+		CHECK(why == "the module has no entry point of the stage");
+	}
+	// A pipeline of functions that are no GL variant is the descriptor's own.
+	MTLRenderPipelineDescriptor *plain = [MTLRenderPipelineDescriptor new];
+	CHECK(RgfxGLLinkedDescriptor(plain) == nil);
+}
+
 } // namespace
 
 void rgfxGLTests()
@@ -1983,6 +2366,7 @@ void rgfxGLTests()
 		test_reflection_answers_return_data();
 		test_stage_metadata_normalized();
 		test_stage_in_specialized();
+		test_gl_functions_linked();
 		test_declarations_sorted();
 		test_stage_in_matches_metal();
 		rgfxGLStoreTests();

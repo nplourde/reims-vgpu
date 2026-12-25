@@ -23,8 +23,8 @@
 //! Each refusal of rt's there is counted under the kind too
 //! (`reims_vgpu_vulkan::answer::refusing_as`, [`Codes::refused`]), beside its own code
 //! (`rt-refused-vulkan` and the others). The device's own makes that import are kinds of their own:
-//! the views of pages blocks ([`Kind::PagesView`]), the views a device cache's copies use
-//! ([`Kind::CacheView`]) and the display's scanout ([`Kind::Scanout`]).
+//! the views of pages blocks ([`Kind::PagesView`]) and the display's scanout
+//! ([`Kind::Scanout`]).
 //!
 //! **Destroys in flight.** An object made at the platform's own address, a pin it did not keep or
 //! none, whose `OBJECT_DESTROY` drops the decoder's handle while a command buffer of its context
@@ -52,7 +52,7 @@ pub(crate) enum Kind {
     /// memory: rt's Private memory is the counts line's `rt-private-pool-bytes-most-at-take` and
     /// the Private peak of the gauges' log (`reims_vgpu::rt_gauges`).
     Private,
-    /// A `Managed` buffer (`MANAGED_BUFFER_CREATE`, `BUFFER_MANAGED_AT_OFFSET`, a `Managed`
+    /// A `Managed` buffer (`MANAGED_BUFFER_CREATE`, a `Managed`
     /// `BUFFER_OVER_HOST_MEMORY`) on a GPU of its own memory, whose GPU copy is at the pin.
     Managed,
     /// A `Managed` buffer on a GPU that shares the CPU's memory, which keeps one copy: its
@@ -61,9 +61,8 @@ pub(crate) enum Kind {
     /// A no-copy buffer over a pages block at the address its view was given
     /// (`BUFFER_OVER_PAGES`, `IMPORT_ADDRESSES`).
     Import,
-    /// A heap over a pages block (`HEAP_OVER_PAGES`), or a no-copy buffer over one at the
-    /// guest's own pick (`BUFFER_OVER_PAGES`): the guest's page slabs, and an app's no-copy
-    /// buffer where its view was given no address.
+    /// A no-copy buffer over a pages block at the guest's own pick (`BUFFER_OVER_PAGES`): an
+    /// app's, where its view was given no address.
     Pages,
     /// A Shared heap the device places (`HEAP_CREATE`).
     Heap,
@@ -73,18 +72,15 @@ pub(crate) enum Kind {
     /// A buffer the device places that is not Private (`BUFFER_CREATE`).
     Buffer,
     /// The view of a pages block's pages and the buffer over the whole of it (an app's no-copy
-    /// memory, an IOSurface's pages), and a buffer over an IOSurface's view that no device cache
-    /// stands for (`BUFFER_OVER_SURFACE_PAGES`).
+    /// memory).
     PagesView,
-    /// The buffer over an IOSurface's view that a device cache's copies use as their other end.
-    CacheView,
     /// The display's scanout, a no-copy buffer over its pages in the region.
     Scanout,
 }
 
 /// Every kind, in the order of their codes.
 #[cfg(test)]
-pub(crate) const KINDS: [Kind; 12] = [
+pub(crate) const KINDS: [Kind; 11] = [
     Kind::Pool,
     Kind::Private,
     Kind::Managed,
@@ -95,7 +91,6 @@ pub(crate) const KINDS: [Kind; 12] = [
     Kind::Region,
     Kind::Buffer,
     Kind::PagesView,
-    Kind::CacheView,
     Kind::Scanout,
 ];
 
@@ -120,18 +115,21 @@ pub(crate) struct Codes {
     pub(crate) destroyed_in_flight: &'static str,
 }
 
-/// The codes of the kind named `$kind`.
+/// The codes of the kind named `$kind`, in whose makes' imports a guest holds GPU addresses where
+/// `$addressed`.
 macro_rules! codes {
-    ($kind:literal) => {
+    ($kind:literal, $addressed:literal) => {
         Codes {
             unpinned: concat!("rt-gpu-address-unpinned-", $kind),
             made: MadeCodes {
                 made: concat!("rt-made-", $kind),
                 live_most: concat!("rt-made-", $kind, "-live-most"),
+                addressed: false,
             },
             imports: MadeCodes {
                 made: concat!("rt-imports-", $kind),
                 live_most: concat!("rt-imports-", $kind, "-live-most"),
+                addressed: $addressed,
             },
             refused: concat!("rt-refused-making-", $kind),
             destroyed_in_flight: concat!("destroys-at-rt-address-in-flight-", $kind),
@@ -143,18 +141,17 @@ impl Kind {
     /// Its codes.
     pub(crate) const fn codes(self) -> Codes {
         match self {
-            Kind::Pool => codes!("pool"),
-            Kind::Private => codes!("private"),
-            Kind::Managed => codes!("managed"),
-            Kind::ManagedUnified => codes!("managed-unified"),
-            Kind::Import => codes!("import"),
-            Kind::Pages => codes!("pages"),
-            Kind::Heap => codes!("heap"),
-            Kind::Region => codes!("region"),
-            Kind::Buffer => codes!("buffer"),
-            Kind::PagesView => codes!("pages-view"),
-            Kind::CacheView => codes!("cache-view"),
-            Kind::Scanout => codes!("scanout"),
+            Kind::Pool => codes!("pool", false),
+            Kind::Private => codes!("private", false),
+            Kind::Managed => codes!("managed", false),
+            Kind::ManagedUnified => codes!("managed-unified", false),
+            Kind::Import => codes!("import", true),
+            Kind::Pages => codes!("pages", true),
+            Kind::Heap => codes!("heap", false),
+            Kind::Region => codes!("region", true),
+            Kind::Buffer => codes!("buffer", false),
+            Kind::PagesView => codes!("pages-view", true),
+            Kind::Scanout => codes!("scanout", false),
         }
     }
 
@@ -210,6 +207,8 @@ pub(crate) const TEXTURE_PICKS: &str = "rt-texture-address-guest-pick";
 /// its drop counts the object gone.
 #[derive(Debug)]
 pub(crate) struct Live {
+    /// Its kind.
+    kind: Kind,
     /// Its kind's objects made.
     made: MadeCodes,
     /// Its kind's [`Codes::destroyed_in_flight`], where it lies at the platform's own address.
@@ -217,6 +216,11 @@ pub(crate) struct Live {
 }
 
 impl Live {
+    /// Its kind.
+    pub(crate) fn kind(&self) -> Kind {
+        self.kind
+    }
+
     /// The code its `OBJECT_DESTROY` counts where a command buffer of its context is posted or
     /// running then ([`Codes::destroyed_in_flight`]): `Some` where it lies at the platform's own
     /// address, a pin the platform did not keep or none.
@@ -249,6 +253,7 @@ pub(crate) fn made(on: bool, kind: Kind, pin: Option<u64>, made: u64) -> Option<
     count_made(codes.made);
     let own = pin.is_none() || unkept.is_some();
     Some(Live {
+        kind,
         made: codes.made,
         destroyed_in_flight: own.then_some(codes.destroyed_in_flight),
     })
@@ -264,7 +269,6 @@ fn unkept_said(kind: Kind, pin: u64, made: u64) {
     if UNKEPT_SAID.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
         let code = kind.codes().unpinned;
         log::warn!(
-            target: "reims_vgpu::graphics",
             "an object the guest pinned at {pin:#x} lies at {made:#x}, the platform's address: \
              the first pin of its kind not kept ({code}), counted from here"
         );

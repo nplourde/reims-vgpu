@@ -3,9 +3,9 @@
  */
 
 #import "RgfxBuffer.h"
+#import "RgfxInterop.h"
 #import "RgfxMetalError.h"
 #import "RgfxMetalPrivate.h"
-#import "RgfxProtectionAsks.h"
 #import "RgfxTexture.h"
 #import "RgfxUnsupported.h"
 
@@ -184,7 +184,7 @@ constexpr uint64_t kRgfxApplePool = 131072;
 /// 2D texture's or a texture buffer's last texel, whatever the bytes per row past it, and a 2D
 /// array's slices' end, each slice its rows' whole pitch, as the M3 Max counts it under macOS
 /// 27.0.1 (`oracle_pastlen Apple limits`, dgpu-oracle.md Q11). On every device, where the host's
-/// platform answers it nil (metal2vulkan's linear_plan.rs "Length"): its texels end past the
+/// platform answers it nil (as metal2vulkan's runtime does): its texels end past the
 /// length, the buffer is at least 16 KiB, and the end lies past `hostAllocation`
 /// (rgfxHostAllocation); the AMD 5300M and the Intel 630 make it past the allocation too (`tbpa`,
 /// macOS 26.7.1), but the host's platform refuses a create the bundle posts for one. And where
@@ -211,19 +211,13 @@ bool rgfxTexelsPastAllocation(uint64_t length, uint64_t offset, uint64_t bytesPe
 	return end > hostAllocation;
 }
 
-// Marks `buffer`, a no-copy buffer the escape note covers, as owing its note (RgfxEscapes), where
-// the device takes notes (RGFX_FEATURE_BUFFER_ESCAPED): one over the app's own pages
+// Marks `buffer`, a no-copy buffer the escape note covers, as owing its note (RgfxEscapes): one over the app's own pages
 // (BUFFER_OVER_PAGES), writable or of bit 24, and one over bytes already in a block of the
-// process's (BUFFER_OVER_HOST_MEMORY), Managed neither. A slab's buffer made the same way, with
-// an address of its own (RgfxSlabSource::Made's ownsAddress: a Shared one past 2 MiB over a slab
-// of the process's own pages, a device buffer or a no-copy one's shadow), is one too, as the host
-// takes every such message alike; one placed in a slab's heap (BUFFER_AT_OFFSET) is not. Before
-// any other thread sees the buffer.
-void rgfxOwesEscapeNote(RgfxBuffer *buffer, MTLResourceOptions options, RgfxSerializer *serializer)
+// process's (BUFFER_OVER_HOST_MEMORY), Managed neither. A slab's buffer, placed in the slab's heap
+// (BUFFER_AT_OFFSET), is none. Before any other thread sees the buffer.
+void rgfxOwesEscapeNote(RgfxBuffer *buffer, MTLResourceOptions options)
 {
-	if (buffer != nil &&
-	    (options & MTLResourceStorageModeMask) != MTLResourceStorageModeManaged &&
-	    serializer->carriesBufferEscaped())
+	if (buffer != nil && (options & MTLResourceStorageModeMask) != MTLResourceStorageModeManaged)
 		__atomic_store_n(&buffer->_rgfxEscape, 1, __ATOMIC_RELAXED);
 }
 } // namespace
@@ -290,7 +284,7 @@ void rgfxOwesEscapeNote(RgfxBuffer *buffer, MTLResourceOptions options, RgfxSeri
 	}
 	RgfxCreated created = serializer->createBuffer(length, static_cast<uint32_t>(options));
 	if (created.obj_id == 0) {
-		return nil; // no GPU address left for it
+		return nil; // no GPU address left for it, or the host has no memory for it
 	}
 	if (serializer->refused(created))
 		return nil; // the device never got it
@@ -301,9 +295,10 @@ void rgfxOwesEscapeNote(RgfxBuffer *buffer, MTLResourceOptions options, RgfxSeri
 	                                                device:device
 	                                            serializer:serializer];
 	// One whose contents could not be made keeps its address from use: its destroy may wait
-	// behind command buffers in flight, and nothing here follows it.
+	// behind command buffers in flight, and nothing here follows it. An address of the host's own
+	// goes back to no one.
 	if (buffer != nil)
-		buffer->_ownsAddress = YES;
+		buffer->_ownsAddress = !created.sharesAddress;
 	return buffer;
 }
 
@@ -342,6 +337,7 @@ void rgfxOwesEscapeNote(RgfxBuffer *buffer, MTLResourceOptions options, RgfxSeri
                                  regionOffset:(uint64_t)regionOffset
                                        length:(NSUInteger)length
                                       options:(MTLResourceOptions)options
+                                  deallocator:(void (^)(void))deallocator
                                        device:(id<MTLDevice>)device
                                    serializer:(RgfxSerializer *)serializer
 {
@@ -357,7 +353,7 @@ void rgfxOwesEscapeNote(RgfxBuffer *buffer, MTLResourceOptions options, RgfxSeri
 	                                  length:length
 	                                 options:options
 	                                contents:contents
-	                             deallocator:nil
+	                             deallocator:deallocator
 	                                  device:device
 	                              serializer:serializer];
 }
@@ -436,8 +432,6 @@ void rgfxOwesEscapeNote(RgfxBuffer *buffer, MTLResourceOptions options, RgfxSeri
 	if (buffer != nil) {
 		buffer->_ownsAddress = made.ownsAddress;
 		buffer->_allocatedSize = range.size;
-		if (made.ownsAddress)
-			rgfxOwesEscapeNote(buffer, options, serializer);
 	}
 	return buffer;
 }
@@ -495,15 +489,14 @@ void rgfxOwesEscapeNote(RgfxBuffer *buffer, MTLResourceOptions options, RgfxSeri
 		                                                      deallocator:done
 		                                                           device:device
 		                                                       serializer:serializer];
-		rgfxOwesEscapeNote(placed, options, serializer);
+		rgfxOwesEscapeNote(placed, options);
 		return placed;
 	}
 	bool writable = true;
 	if (pointer != nullptr && !rgfxMappedReadable(pointer, length, &writable))
 		return nil;
 	// The app's own pages in place, where the kext wires them for the buffer and the host maps
-	// them: a Shared buffer's memory, and a Managed buffer's CPU copy, where the device makes a
-	// Managed buffer over a Shared one (bufferOverPagesOf). Shared memory the process maps
+	// them: a Shared buffer's memory, and a Managed buffer's CPU copy (bufferOverPagesOf). Shared memory the process maps
 	// read-only lies there too, where the kext makes a block of it (RGFX_FEATURE_READ_ONLY_PAGES),
 	// its buffer made with Metal's private bit 24, which the host's runtime takes as memory whose
 	// GPU writes it drops: Metal makes a buffer over read-only memory whose GPU reads see the
@@ -516,9 +509,7 @@ void rgfxOwesEscapeNote(RgfxBuffer *buffer, MTLResourceOptions options, RgfxSeri
 	// host makes no pages block of (read-only memory among it where the kext makes none), takes
 	// a shadow in a slab below, which never writes back to read-only memory.
 	const bool managed = (options & MTLResourceStorageModeMask) == MTLResourceStorageModeManaged;
-	const bool overPages =
-	    writable ? !managed || slabs->overCopy(static_cast<uint32_t>(options)) : !managed;
-	if (pointer != nullptr && overPages && region->hasPagesBlocks()) {
+	if (pointer != nullptr && (writable || !managed) && region->hasPagesBlocks()) {
 		RgfxBuffer *inPlace = [RgfxBuffer bufferOverPagesOf:pointer
 		                                             length:length
 		                                            options:options
@@ -531,8 +522,7 @@ void rgfxOwesEscapeNote(RgfxBuffer *buffer, MTLResourceOptions options, RgfxSeri
 			return inPlace;
 	}
 	// The GPU's copy is a range of a slab, as a device buffer of these options takes
-	// (RgfxSlabs.hpp): the process's own pages where the device takes them, so the region holds
-	// no app-sized copy. The shadow writes all of it from the memory, so only a null pointer's is
+	// (RgfxSlabs.hpp). The shadow writes all of it from the memory, so only a null pointer's is
 	// zeroed.
 	const uint32_t resolved = static_cast<uint32_t>(
 	    RgfxResolveHazardTracking(options, MTLResourceHazardTrackingModeTracked));
@@ -576,8 +566,6 @@ void rgfxOwesEscapeNote(RgfxBuffer *buffer, MTLResourceOptions options, RgfxSeri
 		return nil;
 	buffer->_ownsAddress = made.ownsAddress;
 	buffer->_shadow = std::move(shadow);
-	if (made.ownsAddress)
-		rgfxOwesEscapeNote(buffer, options, serializer);
 	return buffer;
 }
 
@@ -724,14 +712,11 @@ void rgfxOwesEscapeNote(RgfxBuffer *buffer, MTLResourceOptions options, RgfxSeri
 	buffer->_pagesRegion = region;
 	buffer->_pagesBlock = at;
 	buffer->_overPagesItself = !managed;
-	rgfxOwesEscapeNote(buffer, options, serializer);
+	rgfxOwesEscapeNote(buffer, options);
 	return buffer;
 }
 
-- (std::shared_ptr<RgfxMemoryShadow>)rgfxShadow
-{
-	return _shadow;
-}
+RGFX_ANSWERS(std::shared_ptr<RgfxMemoryShadow>, rgfxShadow, _shadow)
 
 - (instancetype)initWithObjId:(uint64_t)objId
                    gpuAddress:(uint64_t)gpuAddress
@@ -806,24 +791,14 @@ void rgfxOwesEscapeNote(RgfxBuffer *buffer, MTLResourceOptions options, RgfxSeri
 
 // --- MTLBuffer ---------------------------------------------------------------
 
-- (void *)contents
-{
-	return _contents;
-}
-
-- (NSUInteger)length
-{
-	return _length;
-}
+RGFX_ANSWERS(void *, contents, _contents)
+RGFX_ANSWERS(NSUInteger, length, _length)
 
 // The bytes the buffer takes, whole 4 KiB pages, as both x86-64 Macs' GPUs answer
 // (rgfxPagesSpanned; the M3 Max packs small buffers and answers 256 for a 256-byte one): a device
 // buffer's range of its slab, a Private one's length rounded up, a no-copy one's pages; any other
 // its length.
-- (NSUInteger)allocatedSize
-{
-	return _allocatedSize != 0 ? _allocatedSize : _length;
-}
+RGFX_ANSWERS(NSUInteger, allocatedSize, _allocatedSize != 0 ? _allocatedSize : _length)
 
 - (uint64_t)gpuAddress
 {
@@ -900,24 +875,7 @@ void rgfxOwesEscapeNote(RgfxBuffer *buffer, MTLResourceOptions options, RgfxSeri
 
 // The modes `resourceOptions` holds: an app reads `storageMode` to tell a Managed buffer, whose
 // writes it names with didModifyRange:.
-- (MTLStorageMode)storageMode
-{
-	return static_cast<MTLStorageMode>((self.resourceOptions & MTLResourceStorageModeMask) >>
-	                                   MTLResourceStorageModeShift);
-}
-
-- (MTLCPUCacheMode)cpuCacheMode
-{
-	return static_cast<MTLCPUCacheMode>((self.resourceOptions & MTLResourceCPUCacheModeMask) >>
-	                                    MTLResourceCPUCacheModeShift);
-}
-
-- (MTLHazardTrackingMode)hazardTrackingMode
-{
-	return static_cast<MTLHazardTrackingMode>((self.resourceOptions &
-	                                           MTLResourceHazardTrackingModeMask) >>
-	                                          MTLResourceHazardTrackingModeShift);
-}
+RGFX_RESOURCE_MODES
 
 // --- the resource SPI (RgfxMetalPrivate.h) ---------------------------------------------
 
@@ -950,10 +908,7 @@ RGFX_RESOURCE_SPI
 	_serializer->bufferDidModifyRange([self rgfxObjId], range.location, range.length);
 }
 
-- (BOOL)rgfxOverPagesItself
-{
-	return _pagesRegion != nullptr && _overPagesItself;
-}
+RGFX_ANSWERS(BOOL, rgfxOverPagesItself, _pagesRegion != nullptr && _overPagesItself)
 
 - (uint64_t)rgfxRangeObjId
 {
@@ -966,13 +921,10 @@ RGFX_RESOURCE_SPI
 
 // --- what a buffer that is not sparse or remote answers ------------------------------
 
-- (BOOL)rgfxOverCallerBytes
-{
-	return _noCopy;
-}
+RGFX_ANSWERS(BOOL, rgfxOverCallerBytes, _noCopy)
 
 // The bytes from the buffer's start the host's platform makes a texture over it end within, for a
-// buffer of 16 KiB or more (metal2vulkan's linear_plan.rs "Length", as the M3 Max counts them):
+// buffer of 16 KiB or more (metal2vulkan's runtime, as the M3 Max counts them):
 // a heap's buffer's heap's size, and any other's length rounded up to 16 KiB. The platform counts
 // a buffer over pages, a no-copy buffer's or one over the device's region, from the host
 // pointer's offset in its 16 KiB page, which the guest does not know and which only adds to the
@@ -1098,8 +1050,7 @@ RGFX_RESOURCE_SPI
                                     offset:(NSUInteger)offset
                                bytesPerRow:(NSUInteger)bytesPerRow
 {
-	// A diagnostic of an ask for protection options; the make answers as without them.
-	rgfxNoteProtectionAsk(RgfxProtectionMake::texture, descriptor);
+	rgfxNoteProtectionAsk(descriptor);
 	// Where Metal's descriptor validation ends the process, so does the bundle: a depth texture
 	// over the buffer's bytes, as the x86 Macs end it (rgfxEndAtInvalidTextureDescriptor), and as
 	// an Apple GPU ends it after (rgfxEndAtLinearDepthStencil).
@@ -1359,18 +1310,12 @@ RGFX_RESOURCE_SPI
 // The device makes no buffer over an IOSurface, as neither x86 Mac does (newBufferWithIOSurface:,
 // RgfxMetalDevice), so the buffer lies in none, as a buffer made from a length or bytes answers
 // none (measured on the M3 Max under macOS 27).
-- (IOSurfaceRef)iosurface
-{
-	return nullptr;
-}
+RGFX_ANSWERS(IOSurfaceRef, iosurface, nullptr)
 
 // No surface for the Neural Engine: null, as Metal's IOAccel buffer answers, which neither x86
 // Mac's buffer overrides (measured on the AMD 5300M and the Intel 630,
 // %spi-answers).
-- (IOSurfaceRef)_aneIOSurface
-{
-	return nullptr;
-}
+RGFX_ANSWERS(IOSurfaceRef, _aneIOSurface, nullptr)
 
 - (MTLBufferSparseTier)sparseBufferTier
 {
@@ -1408,6 +1353,21 @@ RGFX_RESOURCE_SPI
 	RGFX_UNSUPPORTED_ERROR(error, "tensors");
 	return nil;
 }
+
+// The buffer as Metal's buffers describe theirs: its label, length, modes and purgeable state.
+// Metal's validation layer sends it to the buffer it describes, in a debugger or a report of the
+// layer's (observed under macOS 27.0.1), with no respondsToSelector: first.
+- (NSString *)formattedDescription:(NSUInteger)indent
+{
+	NSMutableArray<NSString *> *fields = [NSMutableArray
+	    arrayWithObjects:RgfxLabelText(self),
+	                     [NSString stringWithFormat:@"length = %lu", (unsigned long)self.length], nil];
+	[fields addObjectsFromArray:RgfxResourceModeTexts(self)];
+	[fields addObject:RgfxPurgeableText(self)];
+	return RgfxDescriptionOf(self, fields, indent);
+}
+
+RGFX_ANSWERS(NSString *, description, [self formattedDescription:0])
 
 // Inside the class's implementation, for its _contents, which -contents answers: no message, so
 // ARC neither retains nor autoreleases the buffer (RgfxBuffer.h). Another object's -contents is

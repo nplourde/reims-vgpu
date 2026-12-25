@@ -12,10 +12,14 @@
 #import "RgfxUnsupported.h"
 
 #include <objc/message.h>
+#include <objc/runtime.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cstring>
 #include <mutex>
+#include <string>
+#include <vector>
 
 #include "RgfxIcbSlotTable.hpp"
 #include "RgfxRegion.hpp"
@@ -59,6 +63,13 @@ inline uint32_t u32(NSUInteger v)
 	return static_cast<uint32_t>(v);
 }
 
+// The threadgroup memory lengths a compute command of `d` holds: the property's default, 31, on a
+// release before macOS 14, whose descriptor has no maxKernelThreadgroupMemoryBindCount.
+uint32_t kernelThreadgroupMemoryBindCount(MTLIndirectCommandBufferDescriptor *d)
+{
+	return u32(std::min<NSUInteger>(spi(d, "maxKernelThreadgroupMemoryBindCount", 31), UINT32_MAX));
+}
+
 } // namespace
 
 RgfxIcbCreate RgfxIcbCreateOf(MTLIndirectCommandBufferDescriptor *d, NSUInteger maxCount,
@@ -94,8 +105,8 @@ RgfxIcbCreate RgfxIcbCreateOf(MTLIndirectCommandBufferDescriptor *d, NSUInteger 
 	m.max_vertex_buffer_bind_count = u32(d.maxVertexBufferBindCount);
 	m.max_fragment_buffer_bind_count = u32(d.maxFragmentBufferBindCount);
 	m.max_kernel_buffer_bind_count = u32(d.maxKernelBufferBindCount);
+	m.max_kernel_threadgroup_memory_bind_count = kernelThreadgroupMemoryBindCount(d);
 	// The object and mesh bind counts reached the descriptor in macOS 14; spi answers 0 before it.
-	m.max_kernel_threadgroup_memory_bind_count = u32(spi(d, "maxKernelThreadgroupMemoryBindCount", 0));
 	m.max_object_buffer_bind_count = u32(spi(d, "maxObjectBufferBindCount", 0));
 	m.max_mesh_buffer_bind_count = u32(spi(d, "maxMeshBufferBindCount", 0));
 	m.max_object_threadgroup_memory_bind_count =
@@ -104,6 +115,49 @@ RgfxIcbCreate RgfxIcbCreateOf(MTLIndirectCommandBufferDescriptor *d, NSUInteger 
 	m.max_viewport_count = u32(spi(d, "maxViewportCount", 1));
 	m.allow_override_render_states = spi(d, "allowOverrideRenderStates", NO) ? 1 : 0;
 	return m;
+}
+
+std::vector<uint8_t> RgfxIcbHeaderOf(const char *encoding, MTLIndirectCommandBufferDescriptor *d,
+                                     NSUInteger maxCount)
+{
+	const char *at = encoding != nullptr ? std::strchr(encoding, '=') : nullptr;
+	if (at == nullptr)
+		return {};
+	at++;
+	std::vector<uint8_t> header;
+	size_t widest = 1, sizeAt = SIZE_MAX;
+	while (*at == '"') {
+		const char *end = std::strchr(++at, '"');
+		if (end == nullptr)
+			return {};
+		const std::string name(at, end);
+		size_t bytes = 0;
+		switch (end[1]) {
+		case 'c': case 'C': case 'B': bytes = 1; break;
+		case 's': case 'S': bytes = 2; break;
+		case 'i': case 'I': bytes = 4; break;
+		case 'q': case 'Q': bytes = 8; break;
+		default: return {}; // a field of a kind no release measured has
+		}
+		at = end + 2;
+		const size_t offset = (header.size() + bytes - 1) / bytes * bytes;
+		header.resize(offset + bytes);
+		widest = std::max(widest, bytes);
+		// Little-endian, as both of the guest's architectures are. The struct's own size comes
+		// last, once it is known.
+		const uint64_t value = name == "size" ? maxCount : spi(d, name.c_str(), 0);
+		if (name == "headerSize" && bytes == sizeof(uint64_t))
+			sizeAt = offset;
+		else
+			std::memcpy(header.data() + offset, &value, bytes);
+	}
+	if (*at != '}' || header.empty())
+		return {};
+	header.resize((header.size() + widest - 1) / widest * widest);
+	const uint64_t all = header.size();
+	if (sizeAt != SIZE_MAX)
+		std::memcpy(header.data() + sizeAt, &all, sizeof(all));
+	return header;
 }
 
 NSRange RgfxIcbClamp(id icb, NSRange range)
@@ -147,6 +201,7 @@ NSRange RgfxIcbClamp(id icb, NSRange range)
 	std::atomic<RgfxIcbSlotTable *> _slots;
 	uint64_t _slotBlock;
 	std::mutex _slotLock;
+	std::vector<uint8_t> _header; // getHeader:headerSize:'s, as the buffer was made
 }
 
 // The host drops the buffer as the app lets it go, after any command buffer that names it (each
@@ -238,6 +293,10 @@ NSRange RgfxIcbClamp(id icb, NSRange range)
 		icb->_resourceId = created.resource_id;
 		icb->_slotPages = inPages && region != nullptr && region->hasChunkedPages();
 		[icb rgfxPlanSlots:descriptor region:region];
+		Ivar layout = class_getInstanceVariable(objc_getClass("IOGPUMetalIndirectCommandBuffer"),
+		                                        "_internalHeader");
+		icb->_header = RgfxIcbHeaderOf(layout != nullptr ? ivar_getTypeEncoding(layout) : nullptr,
+		                               descriptor, maxCount);
 	}
 	return icb;
 }
@@ -257,7 +316,7 @@ NSRange RgfxIcbClamp(id icb, NSRange range)
 	} else if ((_types & ~kComputeTypes) == 0) {
 		_slotKind = RGFX_ICB_SLOTS_COMPUTE;
 		_slotA = u32(std::min<NSUInteger>(d.maxKernelBufferBindCount, UINT32_MAX));
-		_slotB = u32(std::min<NSUInteger>(d.maxKernelThreadgroupMemoryBindCount, UINT32_MAX));
+		_slotB = kernelThreadgroupMemoryBindCount(d);
 	} else {
 		return;
 	}
@@ -315,10 +374,7 @@ NSRange RgfxIcbClamp(id icb, NSRange range)
 
 // --- MTLIndirectCommandBuffer ----------------------------------------------------
 
-- (NSUInteger)size
-{
-	return _size;
-}
+RGFX_ANSWERS(NSUInteger, size, _size)
 
 // The id the host's device numbered the buffer by.
 - (MTLResourceID)gpuResourceID
@@ -332,41 +388,27 @@ NSRange RgfxIcbClamp(id icb, NSRange range)
 // (MTLIOAccelIndirectCommandBuffer, macOS 27.0.1), and both x86 Macs' fresh buffer answers one
 // value as its handle, its resource index and its identifier (measured: macOS 26.7.1,
 // oracle_spi_members answers): each is the id the host numbered the buffer by.
-- (uint64_t)resourceIndex
-{
-	return _resourceId;
-}
-
-- (uint64_t)gpuHandle
-{
-	return [self resourceIndex];
-}
-
-- (uint64_t)uniqueIdentifier
-{
-	return [self resourceIndex];
-}
+RGFX_ANSWERS(uint64_t, resourceIndex, _resourceId)
+RGFX_ANSWERS(uint64_t, gpuHandle, [self resourceIndex])
+RGFX_ANSWERS(uint64_t, uniqueIdentifier, [self resourceIndex])
 
 // The buffer's commands live on the host, so the guest sees no GPU address of them: 0, where both
 // x86 Macs answer their buffer's (measured: macOS 26.7.1, oracle_spi_members answers). A shader
 // reaches a buffer of the device's by its gpuResourceID.
-- (uint64_t)gpuAddress
-{
-	return 0;
-}
+RGFX_ANSWERS(uint64_t, gpuAddress, 0)
 
-// Metal's IOAccel buffer answers a pointer to its driver's header of the buffer and the header's
-// size (MTLIOAccelIndirectCommandBuffer, macOS 27.0.1): the buffer's commands live
-// on the host, which keeps no such header in the guest, so these answer none, of size 0.
+// The buffer's header, which Metal's own buffers keep: what its descriptor asked, in the running
+// release's layout (RgfxIcbHeaderOf), good for the buffer's life. Metal's GPU capture layer reads it
+// as it records a command buffer that names this one, with no look at the pointer (observed under
+// macOS 27.0.1). (It used to be null, and a capture ended the app there.)
 - (void)getHeader:(void **)header headerSize:(uint64_t *)headerSize
 {
-	RGFX_UNSUPPORTED("an indirect command buffer's driver header");
-	if (header != nullptr) {
-		*header = nullptr;
-	}
-	if (headerSize != nullptr) {
-		*headerSize = 0;
-	}
+	if (_header.empty())
+		RGFX_UNSUPPORTED("an indirect command buffer's header, whose layout the release's IOGPU does not give");
+	if (header != nullptr)
+		*header = _header.empty() ? nullptr : _header.data();
+	if (headerSize != nullptr)
+		*headerSize = _header.size();
 }
 
 // Every command of the range loses what it was given, on the host's buffer: in its slots, or a
@@ -420,17 +462,12 @@ NSRange RgfxIcbClamp(id icb, NSRange range)
 
 // The options as Metal answers them: those it was made with, a Default hazard tracking mode
 // resolved to Tracked (measured: 0x200 for options of 0, 0x220 for Private, 0x100 Untracked).
-- (MTLResourceOptions)resourceOptions
-{
-	return RgfxResolveHazardTracking(_options, MTLResourceHazardTrackingModeTracked);
-}
+RGFX_ANSWERS(MTLResourceOptions, resourceOptions,
+             RgfxResolveHazardTracking(_options, MTLResourceHazardTrackingModeTracked))
 
 // The options as asked, as both x86 Macs' buffers answer (0 for a buffer made with none; measured:
 // macOS 26.7.1, oracle_spi_members ask answers).
-- (MTLResourceOptions)unfilteredResourceOptions
-{
-	return _options;
-}
+RGFX_ANSWERS(MTLResourceOptions, unfilteredResourceOptions, _options)
 
 // The resource SPI a buffer and a texture answer (RgfxResource.h), which both x86 Macs' buffers
 // answer too, from Metal's IOAccel resource and indirect command buffer (measured with
@@ -438,24 +475,7 @@ NSRange RgfxIcbClamp(id icb, NSRange range)
 // not purgeable (measured: its answers).
 RGFX_RESOURCE_SPI
 
-- (MTLStorageMode)storageMode
-{
-	return static_cast<MTLStorageMode>((self.resourceOptions & MTLResourceStorageModeMask) >>
-	                                   MTLResourceStorageModeShift);
-}
-
-- (MTLCPUCacheMode)cpuCacheMode
-{
-	return static_cast<MTLCPUCacheMode>((self.resourceOptions & MTLResourceCPUCacheModeMask) >>
-	                                    MTLResourceCPUCacheModeShift);
-}
-
-- (MTLHazardTrackingMode)hazardTrackingMode
-{
-	return static_cast<MTLHazardTrackingMode>((self.resourceOptions &
-	                                           MTLResourceHazardTrackingModeMask) >>
-	                                          MTLResourceHazardTrackingModeShift);
-}
+RGFX_RESOURCE_MODES
 
 // 64 bytes a command in whole pages, one at least: the AMD 5300M's rate for a draw command (4096
 // bytes for 16 of them; 68 bytes a command at 1024, 66 at 2048), inside what Macs answer (the M3
@@ -812,14 +832,12 @@ RGFX_LOG_UNRECOGNIZED
 
 - (void *)getVertexBufferAtIndex:(NSUInteger)index
 {
-	(void)index;
 	RGFX_UNSUPPORTED(kReadBack);
 	return nullptr;
 }
 
 - (uint64_t)getVertexBufferAddressAtIndex:(NSUInteger)index
 {
-	(void)index;
 	RGFX_UNSUPPORTED(kReadBack);
 	return 0;
 }
@@ -827,21 +845,18 @@ RGFX_LOG_UNRECOGNIZED
 // 0, as the AMD 5300M's fresh command answers (the Intel 630's answers ~0).
 - (uint64_t)getVertexAttributeStrideAtIndex:(NSUInteger)index
 {
-	(void)index;
 	RGFX_UNSUPPORTED(kReadBack);
 	return 0;
 }
 
 - (void *)getFragmentBufferAtIndex:(NSUInteger)index
 {
-	(void)index;
 	RGFX_UNSUPPORTED(kReadBack);
 	return nullptr;
 }
 
 - (uint64_t)getFragmentBufferAddressAtIndex:(NSUInteger)index
 {
-	(void)index;
 	RGFX_UNSUPPORTED(kReadBack);
 	return 0;
 }
@@ -937,21 +952,18 @@ RGFX_LOG_UNRECOGNIZED
 
 - (uint64_t)getMeshBufferAddressAtIndex:(NSUInteger)index
 {
-	(void)index;
 	[self doesNotRecognizeSelector:_cmd];
 	return 0;
 }
 
 - (uint64_t)getObjectBufferAddressAtIndex:(NSUInteger)index
 {
-	(void)index;
 	[self doesNotRecognizeSelector:_cmd];
 	return 0;
 }
 
 - (uint64_t)getObjectThreadgroupMemoryLengthAtIndex:(NSUInteger)index
 {
-	(void)index;
 	[self doesNotRecognizeSelector:_cmd];
 	return 0;
 }
@@ -1169,28 +1181,24 @@ RGFX_LOG_UNRECOGNIZED
 
 - (void *)getKernelBufferAtIndex:(NSUInteger)index
 {
-	(void)index;
 	RGFX_UNSUPPORTED(kReadBack);
 	return nullptr;
 }
 
 - (uint64_t)getKernelBufferAddressAtIndex:(NSUInteger)index
 {
-	(void)index;
 	RGFX_UNSUPPORTED(kReadBack);
 	return 0;
 }
 
 - (uint64_t)getKernelAttributeStrideAtIndex:(NSUInteger)index
 {
-	(void)index;
 	RGFX_UNSUPPORTED(kReadBack);
 	return 0;
 }
 
 - (uint64_t)getThreadgroupMemoryLengthAtIndex:(NSUInteger)index
 {
-	(void)index;
 	RGFX_UNSUPPORTED(kReadBack);
 	return 0;
 }

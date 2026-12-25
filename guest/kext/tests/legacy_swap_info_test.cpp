@@ -8,9 +8,9 @@
 #include "RgfxLegacySwapInfo.hpp"
 #include "RgfxLegacySwapLayout.hpp"
 #include "RgfxVblankClock.hpp"
+#include "check.hpp"
 
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -20,23 +20,13 @@
 
 namespace {
 
-int checks = 0;
-
-void check(bool ok, const char *what, const char *about)
-{
-	checks++;
-	if (!ok) {
-		std::fprintf(stderr, "legacy_swap_info_test: FAILED (%s): %s\n", about, what);
-		std::exit(1);
-	}
-}
-
 // What each release's kexts read and write, by byte offset: in the class, the time note_vbl_ISR
 // writes and the halfword notify_swap_done_gated tests; in a swap, the doubleword swap_submit
 // copies from its record and the word abort_swap_gated sets bit 0 of, both of which
 // notify_swap_done_gated reads, with the state word it tests; and in a notify request, the user
 // client add_notification_gated stores, and the tag mask and last time do_swap_info_notify_gated
-// and set_notify_tag_mask_gated use, on 14.6.1, 15.6.1, 26.6.2, 27.0.1, 27.2.1 and 27.3.
+// and set_notify_tag_mask_gated use, on 14.0, 14.3, 14.6.1, 15.0, 15.2, 15.6.1, 26.0, 26.1, 26.6.2,
+// 27.0.1, 27.2.1 and 27.3.
 struct Release {
 	const char *name;
 	uint32_t classSize, vblankTime, notifyHeld;
@@ -45,8 +35,14 @@ struct Release {
 };
 
 constexpr Release kReleases[] = {
+    {"14.0", 0x1880, 0x108, 0x187e, 0x32c, 0x2d0, 0x310, 0x10, 0x78, 0x80},
+    {"14.3", 0x1888, 0x108, 0x1886, 0x32c, 0x2d0, 0x310, 0x10, 0x78, 0x80},
     {"14", 0x18a0, 0x108, 0x189e, 0x32c, 0x2d0, 0x310, 0x10, 0x78, 0x80},
+    {"15.0", 0x1958, 0x108, 0x1956, 0x32c, 0x2d0, 0x310, 0x10, 0x78, 0x80},
+    {"15.2", 0x1980, 0x108, 0x197e, 0x32c, 0x2d0, 0x310, 0x10, 0x78, 0x80},
     {"15", 0x19c0, 0x108, 0x19be, 0x32c, 0x2d0, 0x310, 0x10, 0x78, 0x80},
+    {"26.0", 0x1a78, 0x108, 0x1a76, 0x34c, 0x2f0, 0x330, 0x10, 0x78, 0x80},
+    {"26.1", 0x1aa8, 0x108, 0x1aa6, 0x34c, 0x2f0, 0x330, 0x10, 0x78, 0x80},
     {"26", 0x1af8, 0x108, 0x1af6, 0x34c, 0x2f0, 0x330, 0x10, 0x78, 0x80},
     {"27", 0x1dd8, 0x108, 0x1dd2, 0x3ec, 0x390, 0x3d0, 0x10, 0x78, 0x80},
     {"27.2", 0x1de0, 0x108, 0x1dda, 0x3ec, 0x390, 0x3d0, 0x10, 0x78, 0x80},
@@ -590,9 +586,23 @@ void imports()
 
 } // namespace
 
+// A tag mask is written for the swap-info notification alone, and never on a release whose class
+// is not one of the listed ones.
+static void tagMasks()
+{
+	for (const auto &r : kReleases)
+		check(rgfxNotifyTagMaskWrites(kRgfxSwapInfoNotification,
+		                              rgfxLegacySwapLayoutOf(r.classSize)),
+		      "a listed release takes the mask", r.name);
+	check(!rgfxNotifyTagMaskWrites(kRgfxSwapInfoNotification, rgfxLegacySwapLayoutOf(0x23a8)),
+	      "a release not listed takes none", "tag masks");
+	check(!rgfxNotifyTagMaskWrites(2, true), "another notification takes none", "tag masks");
+}
+
 int main()
 {
 	layouts();
+	tagMasks();
 	record();
 	args();
 	frameInfo();

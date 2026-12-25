@@ -20,7 +20,7 @@ use super::super::display::{Display, Error};
 use super::super::frame::{Frame, PlaneRows};
 use super::super::h264::H264Decoder;
 use super::super::hevc::HevcDecoder;
-use super::super::readback::{ReadbackWay, read_back_by};
+use super::super::readback::BY_IMAGE;
 use super::super::surface::SurfaceFormat;
 use super::super::teardown::Stream;
 use super::{Call, PlaneDraw, PlaneTargets, covers};
@@ -118,7 +118,7 @@ fn each_picture_drawn_into_its_targets_is_what_get_image_reads_back() {
     crash_dump::arm("each_picture_drawn_into_its_targets_is_what_get_image_reads_back");
     // The tests' clock: std's, which the library does not read.
     let clock = StdRuntime;
-    read_back_by(Some(ReadbackWay::GetImage));
+    BY_IMAGE.store(true, Ordering::Relaxed);
     let display = Display::open_adapter(None, StdRuntime::shared()).expect("a VA display");
     let made = clock.now();
     let draw = PlaneDraw::new(None, StdRuntime::shared(), HOLD).expect("the plane draws");
@@ -1164,7 +1164,7 @@ fn targets_let_go_give_back_their_memory() {
 /// after a wait for the GPU alike, of the 466,493,440 that its textures held in a shared heap with
 /// an open of each, and of the 265,150,464 that they hold in no shared heap, wrapped; and
 /// 64,036,864 bytes charged (**measured** 2026-11-26, driver 31.0.101.2145, potluck jobs
-/// m3-max-75548, m3-max-75554 and m3-max-75658); the test prints both. Run holding the GPU, on the
+/// 75548, 75554 and 75658); the test prints both. Run holding the GPU, on the
 /// default adapter.
 #[test]
 #[ignore = "needs Direct3D 11 on the default adapter: run on the Windows host"]
@@ -1339,12 +1339,13 @@ const VIDEO_PICTURES: usize = 16;
 /// display's drop (its `vaTerminate` may be made on its call thread). Run holding the GPU, on
 /// vaon12 on the default adapter.
 ///
-/// **Measured** to fail on vaon12 of Mesa 26.2.7 over an Intel UHD Graphics 630, 2026-11-20: one
-/// reference beside ours, as the driver leaves one of every decode session, where
+/// **Measured** to fail on vaon12 over an Intel UHD Graphics 630, of Mesa 26.2.7 on 2026-11-20 and
+/// of Mesa 26.3.2 on 2026-12-24: one reference beside ours, as the driver leaves one of every
+/// decode session, where
 /// [`a_plane_draw_let_go_leaves_no_reference_on_the_adapters_device`] passes (docs/video/bugs.md,
 /// U31).
 #[test]
-#[ignore = "vaon12 of Mesa 26.2.7 fails it (docs/video/bugs.md, U31); needs RVG_VA_H264: run on \
+#[ignore = "vaon12 of Mesa 26.3.2 fails it (docs/video/bugs.md, U31); needs RVG_VA_H264: run on \
             the Windows host"]
 fn a_video_let_go_leaves_no_reference_on_the_adapters_device() {
     assert_eq!(

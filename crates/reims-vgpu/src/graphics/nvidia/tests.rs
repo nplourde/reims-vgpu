@@ -4,26 +4,28 @@
 //! it back. Off it: the CPU's copy of a picture read back into a surface's planes, and what a
 //! VideoToolbox decoder sees of NVIDIA's errors.
 
-use std::alloc::Layout;
 use std::panic::Location;
-use std::ptr::NonNull;
 use std::sync::Arc;
 
+use reims_vgpu_graphics::wire::{
+    RGFX_VIDEO_FORMAT_NV12, RGFX_VIDEO_FORMAT_P010, RGFX_VIDEO_H264_HIGH, RGFX_VIDEO_HEVC_MAIN,
+};
+use reims_vgpu_video::codec::encode::{FrameRate, Profile, RateControl};
 use reims_vgpu_video::core::backend::{Chroma, PixelFormat};
-use reims_vgpu_video::core::device_memory::{DeviceMemory, HostView, MemoryLife};
+use reims_vgpu_video::core::device_memory::MemoryLife;
 use reims_vgpu_video::core::fourcc::FourCc;
 use reims_vgpu_video::core::runtime::{ExitStep, MonoTime, Rings, TimedOut};
-use reims_vgpu_video::core::surfaces::{PlaneLayout, SurfaceError, SurfaceLayout};
+use reims_vgpu_video::core::surfaces::{PlaneLayout, SurfaceLayout};
 use reims_vgpu_video::core::sync::{Condvar, MutexGuard};
-use reims_vgpu_video::nvidia::{
-    EncodeParams, EncodeProfile, EncodeRateControl, NvencEncoder, RawFrame, Tuning,
-};
+use reims_vgpu_video::core::test_memory::{PAGE, Pages, PagesMemory};
+use reims_vgpu_video::nvidia::{EncodeParams, NvencEncoder, RawFrame, Tuning};
 use reims_vgpu_video::paravirt::TileRegion;
 use reims_vgpu_vulkan::RtPlatform;
 use reims_vgpu_vulkan::core::platform::Platform;
 use reims_vgpu_vulkan::core::platform::blit::{BlitCmd, BlitEncoder as _};
 use reims_vgpu_vulkan::core::platform::command::{CommandBuffer as _, CommandQueue as _};
 use reims_vgpu_vulkan::core::platform::types::CommandBufferStatus;
+use reims_vgpu_vulkan::core::sync::Mutex;
 
 use super::*;
 use crate::graphics::video_choice::tested_gpu::Arm;
@@ -35,8 +37,8 @@ const UNTOUCHED: u8 = 0xee;
 /// A picture the GPU's gather wrote into the surface, as a decode answers it.
 const GPU: Decoded = Decoded::Landed(LandedBy::Gpu);
 
-/// A picture the CPU copied into the surface, as a decode answers it.
-const CPU: Decoded = Decoded::Landed(LandedBy::Cpu);
+/// A picture CUDA copied into the surface, as a decode answers it.
+const HARDWARE: Decoded = Decoded::Landed(LandedBy::Hardware);
 
 /// A 1080p frame of NV12 that changes with `n`: the luma a ramp, the chroma a slower one.
 fn frame(width: usize, height: usize, n: u64) -> (Vec<u8>, Vec<u8>) {
@@ -51,20 +53,19 @@ fn frame(width: usize, height: usize, n: u64) -> (Vec<u8>, Vec<u8>) {
 }
 
 /// NVENC's settings for `profile` at `width` by `height`: constant QP, low latency, no B-frames.
-fn params(profile: EncodeProfile, width: u32, height: u32) -> EncodeParams {
+fn params(profile: Profile, width: u32, height: u32) -> EncodeParams {
     EncodeParams {
         profile,
         width,
         height,
-        frame_rate: (30, 1),
-        rate_control: EncodeRateControl::ConstantQp {
+        frame_rate: FrameRate::new(30, 1),
+        rate_control: RateControl::ConstantQp {
             intra: 22,
             predicted: 24,
             bidirectional: 26,
         },
         buffer_milliseconds: 1000,
         gop_length: Some(30),
-        b_frames: 0,
         coding_order: false,
         level: None,
         cabac: None,
@@ -78,12 +79,8 @@ fn params(profile: EncodeProfile, width: u32, height: u32) -> EncodeParams {
 
 /// Copies `length` bytes of `from` into `to` on `queue`, and waits for the copy.
 fn copy<P: Platform>(queue: &P::CommandQueue, from: &P::Buffer, to: &P::Buffer, length: u64) {
-    let cb = (queue.command_buffer(OnFault::Return))
-        .expect("no raise")
-        .expect("a command buffer");
-    let blit = (cb.blit_encoder(OnFault::Return))
-        .expect("no raise")
-        .expect("a blit encoder");
+    let cb = queue.command_buffer().expect("a command buffer");
+    let blit = cb.blit_encoder().expect("a blit encoder");
     let copy = BlitCmd::CopyBufferToBuffer {
         source_buffer: Some(from),
         source_offset: 0,
@@ -91,26 +88,23 @@ fn copy<P: Platform>(queue: &P::CommandQueue, from: &P::Buffer, to: &P::Buffer, 
         destination_offset: 0,
         size: length,
     };
-    blit.encode(OnFault::Return, copy)
-        .expect("the copy")
-        .go_on();
-    blit.encode(OnFault::Return, BlitCmd::EndEncoding)
-        .expect("its end")
-        .go_on();
-    cb.commit(OnFault::Return).expect("its commit");
-    cb.wait_until_completed(OnFault::Return).expect("its wait");
+    blit.encode(copy).go_on();
+    blit.encode(BlitCmd::EndEncoding).go_on();
+    cb.commit().expect("its commit");
+    cb.wait_until_completed();
     assert_eq!(cb.status(), CommandBufferStatus::COMPLETED);
 }
 
-/// As [`a_picture_lands_in_an_imported_device_cache_as_it_reads_back`], on the rt platform: its
-/// exportable buffers are blocks of their own, exported as opaque fds, which CUDA imports, and
-/// the acquire is rt's (`rt_platform::export`).
+/// A picture NVDEC decoded, copied within the GPU into a device cache CUDA imported, reads back
+/// through the runtime as NVDEC's own read back of it ([`lands_in_an_imported_device_cache`]). The
+/// rt platform's exportable buffers are blocks of their own, exported as opaque fds, and the
+/// acquire is rt's (`rt_platform::export`).
 /// The rt device must be of a GPU the arm runs on (`video_choice::tested_gpu::check_rt`).
 #[test]
 #[ignore = "needs an NVIDIA GPU: run on the NVIDIA host"]
 fn a_picture_lands_in_an_imported_rt_cache_as_it_reads_back() {
     let platform = crate::rt_test_end::platform();
-    crate::entry::run(|_| {
+    crate::entry::run(|| {
         let device = platform.system_default_device().expect("an rt device");
         crate::graphics::video_choice::tested_gpu::check_rt(&device, Arm::Nvidia);
         let runtime = crate::video::runtime::PlatformRuntime::of(&platform);
@@ -133,7 +127,7 @@ fn a_picture_lands_in_an_imported_rt_cache_as_it_reads_back() {
 fn the_rt_platforms_caps_name_what_nvdec_decodes_and_nvenc_encodes() {
     use reims_vgpu_graphics::wire::RGFX_VIDEO_CAPS_OUTPUT_CACHED;
     let platform = crate::rt_test_end::platform();
-    crate::entry::run(|_| {
+    crate::entry::run(|| {
         let device = platform.system_default_device().expect("an rt device");
         crate::graphics::video_choice::tested_gpu::check_rt(&device, Arm::Nvidia);
         let runtime = crate::video::runtime::PlatformRuntime::of(&platform);
@@ -177,8 +171,7 @@ fn the_rt_platforms_caps_name_what_nvdec_decodes_and_nvenc_encodes() {
 
         let video = (crate::graphics::rt_graphics_video(&device, Arc::clone(&runtime)))
             .expect("the rt platform's video on the NVIDIA GPU");
-        let shapes = <RtPlatform as crate::platform::ApiPlatform>::SURFACE_SHAPES;
-        let caps = super::super::video_caps(0, shapes, &*video);
+        let caps = super::super::video_caps(&*video);
         assert_ne!(caps.flags & RGFX_VIDEO_CAPS_OUTPUT_CACHED, 0);
         assert!(video.imports_device_caches(), "CUDA imports no rt export");
         let named = &caps.codecs[..usize::try_from(caps.codec_count).expect("a count")];
@@ -220,9 +213,14 @@ fn lands_in_an_imported_device_cache<P: Platform>(
     let chroma_at = luma_at + pitch * rows;
     let len = u64::try_from(chroma_at + pitch * rows / 2).expect("a length");
     let aligned = Some(u64::try_from(luma_at).expect("a byte"));
-    let made =
-        device.new_exportable_buffer_of_length(OnFault::Return, len, STORAGE_PRIVATE, aligned);
-    let cache = made.expect("no raise").expect("an exportable buffer");
+    let made = device.new_exportable_buffer_of_length(
+        len,
+        STORAGE_PRIVATE,
+        aligned,
+        SurfaceHandle::Opaque,
+        false,
+    );
+    let cache = made.expect("an exportable buffer");
     let life = MemoryLife::new();
     let imported = (imports.get_or_make(
         &life.identity(),
@@ -231,19 +229,19 @@ fn lands_in_an_imported_device_cache<P: Platform>(
         || "gone".to_owned(),
     ))
     .expect("the cache's import");
-    let read_back = (device.new_buffer_of_length(OnFault::Return, len, 0))
-        .expect("no raise")
+    let read_back = device
+        .new_buffer_of_length(len, 0)
         .expect("a Shared buffer");
-    let fill = (device.new_buffer_of_length(OnFault::Return, len, 0))
-        .expect("no raise")
+    let fill = device
+        .new_buffer_of_length(len, 0)
         .expect("a Shared buffer");
     let length = usize::try_from(len).expect("a length");
     // SAFETY: the Shared buffer's `len` bytes, which no GPU work reaches yet.
     unsafe { std::ptr::write_bytes(fill.contents().as_ptr::<u8>(), UNTOUCHED, length) };
     let queue = device.new_command_queue().expect("a command queue");
     for (profile, codec) in [
-        (EncodeProfile::H264High, AnnexBCodec::H264),
-        (EncodeProfile::HevcMain, AnnexBCodec::Hevc),
+        (Profile::H264High, AnnexBCodec::H264),
+        (Profile::HevcMain, AnnexBCodec::Hevc),
     ] {
         let params = params(profile, width, 1080);
         let mut encoder =
@@ -252,88 +250,82 @@ fn lands_in_an_imported_device_cache<P: Platform>(
         decoder
             .parameter_sets(encoder.sequence_parameters())
             .expect("the parameter sets");
-        let mut pictures = 0;
         for n in 0..6 {
             let (luma, chroma) = frame(1920, 1080, n);
-            let packets = (encoder.encode(&RawFrame {
+            let packet = (encoder.encode(&RawFrame {
                 luma: (&luma, 1920),
                 chroma: (&chroma, 1920),
                 index: n,
                 force_idr: n == 0,
             }))
-            .expect("a frame NVENC takes");
-            for packet in packets {
-                let packet = packet.expect("a packet");
-                let mut picture = (decoder.decode(&packet.data))
-                    .expect("a decode")
-                    .expect("a picture");
-                assert_eq!(picture.crop(), (0, 0, 1920, 1080), "{codec:?} picture {n}");
-                picture.take_rows(height);
-                copy::<P>(&queue, &fill, &cache, len);
-                let plane = |offset, rows| DevicePlane {
-                    buffer: &imported,
-                    offset,
-                    bytes_per_row: pitch,
-                    row_bytes: 1920,
-                    rows,
-                };
-                // SAFETY: the planes lie apart in the cache, which no GPU work of the
-                // runtime's reaches until the call returns.
-                let written = unsafe {
-                    picture.write_into_device(
-                        (width, height),
-                        plane(luma_at, height),
-                        plane(chroma_at, height / 2),
-                        Box::new(()),
-                    )
-                };
-                written.expect("the decode").expect("the GPU's copy");
-                cache.external_write_done().expect("the acquire");
-                copy::<P>(&queue, &cache, &read_back, len);
-                let read = picture.read_back((width, height)).expect("a read back");
-                // H.264's coded picture is 1088 rows, its macroblocks' 16; HEVC's may be the
-                // crop's 1080, its coding blocks' 8.
-                let read_rows: Vec<u32> = read.planes().iter().map(|plane| plane.rows).collect();
-                if codec == AnnexBCodec::H264 {
-                    assert_eq!(
-                        read_rows,
-                        [1088, 544],
-                        "{codec:?} picture {n}: the coded rows"
-                    );
-                } else {
-                    assert!(
-                        read_rows == [1088, 544] || read_rows == [1080, 540],
-                        "{codec:?} picture {n}: {read_rows:?}"
-                    );
-                }
-                // SAFETY: the Shared buffer's `len` bytes, which the copy above finished
-                // writing.
-                let bytes = unsafe {
-                    std::slice::from_raw_parts(read_back.contents().as_ptr::<u8>(), length)
-                };
-                assert!(
-                    bytes[..luma_at].iter().all(|&b| b == UNTOUCHED),
-                    "{codec:?} picture {n}: the bytes before the planes"
+            .expect("a frame NVENC takes")
+            .expect("a packet");
+            let mut picture = (decoder.decode(&packet.data))
+                .expect("a decode")
+                .expect("a picture");
+            assert_eq!(picture.crop(), (0, 0, 1920, 1080), "{codec:?} picture {n}");
+            picture.take_rows(height);
+            copy::<P>(&queue, &fill, &cache, len);
+            let plane = |offset, rows| DevicePlane {
+                buffer: &imported,
+                offset,
+                bytes_per_row: pitch,
+                row_bytes: 1920,
+                rows,
+            };
+            // SAFETY: the planes lie apart in the cache, which no GPU work of the
+            // runtime's reaches until the call returns.
+            let written = unsafe {
+                picture.write_into_device(
+                    (width, height),
+                    plane(luma_at, height),
+                    plane(chroma_at, height / 2),
+                    Box::new(()),
+                )
+            };
+            written.expect("the decode").expect("the GPU's copy");
+            cache.external_write_done().expect("the acquire");
+            copy::<P>(&queue, &cache, &read_back, len);
+            let read = picture.read_back((width, height)).expect("a read back");
+            // H.264's coded picture is 1088 rows, its macroblocks' 16; HEVC's may be the
+            // crop's 1080, its coding blocks' 8.
+            let read_rows: Vec<u32> = read.planes().iter().map(|plane| plane.rows).collect();
+            if codec == AnnexBCodec::H264 {
+                assert_eq!(
+                    read_rows,
+                    [1088, 544],
+                    "{codec:?} picture {n}: the coded rows"
                 );
-                for (read, at) in read.planes().iter().zip([luma_at, chroma_at]) {
-                    assert_eq!(read.bytes_per_row, 1920);
-                    for row in 0..usize::try_from(read.rows).expect("rows") {
-                        let landed = &bytes[at + row * pitch..][..pitch];
-                        assert_eq!(
-                            &landed[..1920],
-                            &read.bytes[row * 1920..][..1920],
-                            "{codec:?} picture {n}, row {row} of the plane at {at}"
-                        );
-                        assert!(
-                            landed[1920..].iter().all(|&b| b == UNTOUCHED),
-                            "{codec:?} picture {n}: bytes past row {row} of the plane at {at}"
-                        );
-                    }
+            } else {
+                assert!(
+                    read_rows == [1088, 544] || read_rows == [1080, 540],
+                    "{codec:?} picture {n}: {read_rows:?}"
+                );
+            }
+            // SAFETY: the Shared buffer's `len` bytes, which the copy above finished
+            // writing.
+            let bytes =
+                unsafe { std::slice::from_raw_parts(read_back.contents().as_ptr::<u8>(), length) };
+            assert!(
+                bytes[..luma_at].iter().all(|&b| b == UNTOUCHED),
+                "{codec:?} picture {n}: the bytes before the planes"
+            );
+            for (read, at) in read.planes().iter().zip([luma_at, chroma_at]) {
+                assert_eq!(read.bytes_per_row, 1920);
+                for row in 0..usize::try_from(read.rows).expect("rows") {
+                    let landed = &bytes[at + row * pitch..][..pitch];
+                    assert_eq!(
+                        &landed[..1920],
+                        &read.bytes[row * 1920..][..1920],
+                        "{codec:?} picture {n}, row {row} of the plane at {at}"
+                    );
+                    assert!(
+                        landed[1920..].iter().all(|&b| b == UNTOUCHED),
+                        "{codec:?} picture {n}: bytes past row {row} of the plane at {at}"
+                    );
                 }
-                pictures += 1;
             }
         }
-        assert_eq!(pictures, 6, "{codec:?}");
     }
     drop(imported);
     drop(life);
@@ -390,7 +382,7 @@ const ENCODE_FIRST_CHILD: &str = "RVG_TEST_NVIDIA_ENCODE_FIRST_CHILD";
 fn an_encode_first_processs_waits_run_on_the_arms_runtime() {
     if std::env::var_os(ENCODE_FIRST_CHILD).is_some() {
         let platform = crate::rt_test_end::platform();
-        crate::entry::run(|_| {
+        crate::entry::run(|| {
             let device = platform.system_default_device().expect("an rt device");
             crate::graphics::video_choice::tested_gpu::check_rt(&device, Arm::Nvidia);
             let naming = Arc::new(Naming {
@@ -401,21 +393,19 @@ fn an_encode_first_processs_waits_run_on_the_arms_runtime() {
             let gpu = super::super::video_choice::rt_nvidia_gpu(&device);
             let video = NvidiaVideo::<RtPlatform>::new(&device, gpu, &runtime)
                 .expect("NVDEC on the device's GPU");
-            let params = params(EncodeProfile::H264High, 1920, 1080);
+            let params = params(Profile::H264High, 1920, 1080);
             let mut encoder =
                 NvencEncoder::new(Arc::clone(&video.gpu), &params).expect("an NVENC session");
             let (luma, chroma) = frame(1920, 1080, 0);
-            let packets = (encoder.encode(&RawFrame {
+            let packet = (encoder.encode(&RawFrame {
                 luma: (&luma, 1920),
                 chroma: (&chroma, 1920),
                 index: 0,
                 force_idr: true,
             }))
-            .expect("a frame NVENC takes");
-            assert!(!packets.is_empty(), "no access unit for the IDR picture");
-            for packet in packets {
-                packet.expect("a packet");
-            }
+            .expect("a frame NVENC takes")
+            .expect("a packet");
+            assert!(!packet.data.is_empty(), "an IDR picture of no bytes");
             let started = naming.started.lock().clone();
             assert!(
                 started.contains(&"reims-vgpu-video.nvenc-locks"),
@@ -437,84 +427,6 @@ fn an_encode_first_processs_waits_run_on_the_arms_runtime() {
         .status()
         .expect("a child");
     assert!(status.success(), "the child's encode: {status:?}");
-}
-
-/// The alignment of a test surface's memory: whole pages on every host's page size.
-const PAGE: usize = 64 << 10;
-
-/// Whole pages of host memory, as the view of a surface the guest lent.
-struct Pages {
-    first: NonNull<u8>,
-    len: usize,
-}
-
-// SAFETY: the memory is the test's own allocation, which any thread may reach; the test reads it
-// only once the GPU's writes into it are done.
-unsafe impl Send for Pages {}
-// SAFETY: as above.
-unsafe impl Sync for Pages {}
-
-impl Pages {
-    fn layout(len: usize) -> Layout {
-        Layout::from_size_align(len, PAGE).expect("a layout")
-    }
-
-    fn new(len: usize) -> Arc<Self> {
-        // SAFETY: the layout's size is not zero.
-        let at = unsafe { std::alloc::alloc(Self::layout(len)) };
-        Arc::new(Self {
-            first: NonNull::new(at).expect("the test's memory"),
-            len,
-        })
-    }
-
-    /// Sets every byte to `byte`, with no write of the GPU's in flight.
-    fn fill(&self, byte: u8) {
-        // SAFETY: `len` bytes allocated from `first`, which nothing borrows and the GPU does not
-        // write meanwhile.
-        unsafe { std::ptr::write_bytes(self.first.as_ptr(), byte, self.len) };
-    }
-
-    /// Its bytes, which nothing writes while they are borrowed: a decode's writes are done when
-    /// it returns.
-    fn bytes(&self) -> &[u8] {
-        // SAFETY: `len` bytes allocated from `first`, initialised by `fill` first, with no write
-        // in flight while borrowed.
-        unsafe { std::slice::from_raw_parts(self.first.as_ptr(), self.len) }
-    }
-}
-
-impl Drop for Pages {
-    fn drop(&mut self) {
-        // SAFETY: allocated by `new` with this layout, freed once, after the registration that
-        // held the view went.
-        unsafe { std::alloc::dealloc(self.first.as_ptr(), Self::layout(self.len)) };
-    }
-}
-
-/// The pages as the host's video takes a lent surface's: their identity lives as long as this.
-struct PagesMemory {
-    life: MemoryLife,
-    pages: Arc<Pages>,
-}
-
-impl DeviceMemory for PagesMemory {
-    fn identity(&self) -> MemoryIdentity {
-        self.life.identity()
-    }
-
-    fn length(&self) -> usize {
-        self.pages.len
-    }
-
-    fn host_view(&self) -> Result<HostView, SurfaceError> {
-        Ok(HostView {
-            first: self.pages.first,
-            size: self.pages.len,
-            offset: 0,
-            hold: Box::new(Arc::clone(&self.pages)),
-        })
-    }
 }
 
 /// A `width` by `height` surface of `format` in two planes, luma at `luma_at` and chroma on the
@@ -561,7 +473,7 @@ fn surface_layout(
 #[ignore = "needs an NVIDIA GPU: run on the NVIDIA host"]
 fn a_videotoolbox_picture_lands_in_the_lent_surfaces_pages_as_it_reads_back() {
     let platform = crate::rt_test_end::platform();
-    crate::entry::run(|_| {
+    crate::entry::run(|| {
         let device = platform.system_default_device().expect("an rt device");
         crate::graphics::video_choice::tested_gpu::check_rt(&device, Arm::Nvidia);
         let runtime = crate::video::runtime::PlatformRuntime::of(&platform);
@@ -587,8 +499,8 @@ fn a_videotoolbox_picture_lands_in_the_lent_surfaces_pages_as_it_reads_back() {
             let wide = surface_layout(*b"x420", (width, height), luma_at, 2 * pitch);
             let len = (wide.planes[1].offset + pitch * rows).next_multiple_of(PAGE);
             for (profile, codec) in [
-                (EncodeProfile::H264High, AnnexBCodec::H264),
-                (EncodeProfile::HevcMain, AnnexBCodec::Hevc),
+                (Profile::H264High, AnnexBCodec::H264),
+                (Profile::HevcMain, AnnexBCodec::Hevc),
             ] {
                 let at = format!("{codec:?} at {width}x{height}, {pitch}-byte rows");
                 let params = params(profile, width, height);
@@ -596,7 +508,6 @@ fn a_videotoolbox_picture_lands_in_the_lent_surfaces_pages_as_it_reads_back() {
                     NvencEncoder::new(Arc::clone(&video.gpu), &params).expect("an NVENC session");
                 let mut guest = NvGuestDecoder::<RtPlatform> {
                     decoder: AnnexBDecoder::new(&video.gpu, codec, &runtime),
-                    said: Vec::new(),
                     gathers: Err("a 4:2:0 stream's".to_owned()),
                     gathered: 0,
                 };
@@ -614,89 +525,79 @@ fn a_videotoolbox_picture_lands_in_the_lent_surfaces_pages_as_it_reads_back() {
                     buffer: None,
                     buffer_on_ask: None,
                 };
-                let mut pictures = 0;
                 for n in 0..7 {
                     let (y, uv) = frame(columns, rows, n);
-                    let packets = (encoder.encode(&RawFrame {
+                    let packet = (encoder.encode(&RawFrame {
                         luma: (&y, columns),
                         chroma: (&uv, columns),
                         index: n,
                         force_idr: n == 0,
                     }))
-                    .expect("a frame NVENC takes");
-                    for packet in packets {
-                        let packet = packet.expect("a packet");
-                        let sets: &[u8] = if pictures == 0 {
-                            encoder.sequence_parameters()
-                        } else {
-                            &[]
+                    .expect("a frame NVENC takes")
+                    .expect("a packet");
+                    let sets: &[u8] = if n == 0 {
+                        encoder.sequence_parameters()
+                    } else {
+                        &[]
+                    };
+                    if n == 6 {
+                        let output = GuestOutput {
+                            layout: wide.clone(),
+                            memory: &memory,
+                            buffer: None,
+                            buffer_on_ask: None,
                         };
-                        if n == 6 {
-                            let output = GuestOutput {
-                                layout: wide.clone(),
-                                memory: &memory,
-                                buffer: None,
-                                buffer_on_ask: None,
-                            };
-                            let refused = guest.decode(sets, &packet.data, &output);
-                            let said = match &refused {
-                                Err(VideoError::Unsupported(why)) => why.as_str(),
-                                _ => "",
-                            };
-                            assert!(
-                                said.contains("1-byte samples for a 'x420' surface"),
-                                "{at}: an 8-bit picture in an x420 surface: {refused:?}"
-                            );
-                            continue;
-                        }
-                        memory.pages.fill(UNTOUCHED);
-                        let landed = guest.decode(sets, &packet.data, &output);
+                        let refused = guest.decode(sets, &packet.data, &output, None);
+                        let said = match &refused {
+                            Err(VideoError::Unsupported(why)) => why.as_str(),
+                            _ => "",
+                        };
                         assert!(
-                            matches!(landed, Ok(Decoded::Landed(_))),
-                            "{at}: picture {n}: {landed:?}"
+                            said.contains("1-byte samples for a 'x420' surface"),
+                            "{at}: an 8-bit picture in an x420 surface: {refused:?}"
                         );
-                        let picture = (reference.decode(&packet.data))
-                            .expect("a decode")
-                            .expect("a picture");
-                        let read = picture.read_back((width, height)).expect("a read back");
-                        let bytes = memory.pages.bytes();
-                        assert!(
-                            bytes[..luma_at].iter().all(|&b| b == UNTOUCHED),
-                            "{at}: picture {n}: the bytes before the planes"
-                        );
-                        for (read, plane) in read.planes().iter().zip([luma, chroma]) {
-                            assert_eq!(read.bytes_per_row, columns, "{at}");
-                            for row in 0..usize::try_from(read.rows).expect("rows") {
-                                let first = plane.offset + row * pitch;
-                                assert_eq!(
-                                    &bytes[first..][..columns],
-                                    &read.bytes[row * columns..][..columns],
-                                    "{at}: picture {n}, row {row} of the plane at {}",
-                                    plane.offset
-                                );
-                                assert!(
-                                    bytes[first + columns..first + pitch]
-                                        .iter()
-                                        .all(|&b| b == UNTOUCHED),
-                                    "{at}: picture {n}: bytes past row {row} of the plane at {}",
-                                    plane.offset
-                                );
-                            }
-                        }
-                        let chroma_end = chroma.offset + pitch * rows / 2;
-                        assert!(
-                            bytes[chroma_end..].iter().all(|&b| b == UNTOUCHED),
-                            "{at}: picture {n}: the bytes past the chroma"
-                        );
-                        pictures += 1;
+                        continue;
                     }
+                    memory.pages.fill(UNTOUCHED);
+                    let landed = guest.decode(sets, &packet.data, &output, None);
+                    assert!(
+                        matches!(landed, Ok(HARDWARE)),
+                        "{at}: picture {n}: {landed:?}"
+                    );
+                    let picture = (reference.decode(&packet.data))
+                        .expect("a decode")
+                        .expect("a picture");
+                    let read = picture.read_back((width, height)).expect("a read back");
+                    let bytes = memory.pages.bytes();
+                    assert!(
+                        bytes[..luma_at].iter().all(|&b| b == UNTOUCHED),
+                        "{at}: picture {n}: the bytes before the planes"
+                    );
+                    for (read, plane) in read.planes().iter().zip([luma, chroma]) {
+                        assert_eq!(read.bytes_per_row, columns, "{at}");
+                        for row in 0..usize::try_from(read.rows).expect("rows") {
+                            let first = plane.offset + row * pitch;
+                            assert_eq!(
+                                &bytes[first..][..columns],
+                                &read.bytes[row * columns..][..columns],
+                                "{at}: picture {n}, row {row} of the plane at {}",
+                                plane.offset
+                            );
+                            assert!(
+                                bytes[first + columns..first + pitch]
+                                    .iter()
+                                    .all(|&b| b == UNTOUCHED),
+                                "{at}: picture {n}: bytes past row {row} of the plane at {}",
+                                plane.offset
+                            );
+                        }
+                    }
+                    let chroma_end = chroma.offset + pitch * rows / 2;
+                    assert!(
+                        bytes[chroma_end..].iter().all(|&b| b == UNTOUCHED),
+                        "{at}: picture {n}: the bytes past the chroma"
+                    );
                 }
-                assert_eq!(pictures, 6, "{at}");
-                assert_eq!(
-                    guest.said,
-                    Vec::<String>::new(),
-                    "{at}: pictures copied by the CPU"
-                );
             }
         }
     });
@@ -830,7 +731,7 @@ fn a_tile_right_of_the_first_column_in_the_bottom_row_is_a_landing_target() {
 #[ignore = "needs an NVIDIA GPU: run on the NVIDIA host"]
 fn a_tile_right_of_the_first_column_in_the_bottom_row_lands_in_the_lent_surfaces_pages() {
     let platform = crate::rt_test_end::platform();
-    crate::entry::run(|_| {
+    crate::entry::run(|| {
         let device = platform.system_default_device().expect("an rt device");
         crate::graphics::video_choice::tested_gpu::check_rt(&device, Arm::Nvidia);
         let runtime = crate::video::runtime::PlatformRuntime::of(&platform);
@@ -843,8 +744,8 @@ fn a_tile_right_of_the_first_column_in_the_bottom_row_lands_in_the_lent_surfaces
         let columns = usize::try_from(width).expect("columns");
         let rows = usize::try_from(height).expect("rows");
         for (profile, codec) in [
-            (EncodeProfile::H264High, AnnexBCodec::H264),
-            (EncodeProfile::HevcMain, AnnexBCodec::Hevc),
+            (Profile::H264High, AnnexBCodec::H264),
+            (Profile::HevcMain, AnnexBCodec::Hevc),
         ] {
             let at = format!("{codec:?}");
             let params = params(profile, width, height);
@@ -852,7 +753,6 @@ fn a_tile_right_of_the_first_column_in_the_bottom_row_lands_in_the_lent_surfaces
                 NvencEncoder::new(Arc::clone(&video.gpu), &params).expect("an NVENC session");
             let mut guest = NvGuestDecoder::<RtPlatform> {
                 decoder: AnnexBDecoder::new(&video.gpu, codec, &runtime),
-                said: Vec::new(),
                 gathers: Err("a 4:2:0 stream's".to_owned()),
                 gathered: 0,
             };
@@ -867,54 +767,44 @@ fn a_tile_right_of_the_first_column_in_the_bottom_row_lands_in_the_lent_surfaces
                 buffer: None,
                 buffer_on_ask: None,
             };
-            let mut pictures = 0;
             for n in 0..6 {
                 let (y, uv) = frame(columns, rows, n);
-                let packets = (encoder.encode(&RawFrame {
+                let packet = (encoder.encode(&RawFrame {
                     luma: (&y, columns),
                     chroma: (&uv, columns),
                     index: n,
                     force_idr: n == 0,
                 }))
-                .expect("a frame NVENC takes");
-                for packet in packets {
-                    let packet = packet.expect("a packet");
-                    let sets: &[u8] = if pictures == 0 {
-                        encoder.sequence_parameters()
-                    } else {
-                        &[]
-                    };
-                    memory.pages.fill(UNTOUCHED);
-                    let region = [0, 0, width, height];
-                    let landed = guest.decode_region(sets, &packet.data, &output, region);
-                    assert!(
-                        matches!(landed, Ok(Decoded::Landed(_))),
-                        "{at}: picture {n}: {landed:?}"
-                    );
-                    let picture = (reference.decode(&packet.data))
-                        .expect("a decode")
-                        .expect("a picture");
-                    let read = picture.read_back((width, height)).expect("a read back");
-                    let mut expected = vec![UNTOUCHED; length];
-                    for (read, plane) in read.planes().iter().zip(&tile.planes) {
-                        assert_eq!(read.bytes_per_row, columns, "{at}");
-                        for row in 0..usize::try_from(read.rows).expect("rows") {
-                            expected[plane.offset + row * pitch..][..columns]
-                                .copy_from_slice(&read.bytes[row * columns..][..columns]);
-                        }
+                .expect("a frame NVENC takes")
+                .expect("a packet");
+                let sets: &[u8] = if n == 0 {
+                    encoder.sequence_parameters()
+                } else {
+                    &[]
+                };
+                memory.pages.fill(UNTOUCHED);
+                let region = [0, 0, width, height];
+                let landed = guest.decode(sets, &packet.data, &output, Some(region));
+                assert!(
+                    matches!(landed, Ok(HARDWARE)),
+                    "{at}: picture {n}: {landed:?}"
+                );
+                let picture = (reference.decode(&packet.data))
+                    .expect("a decode")
+                    .expect("a picture");
+                let read = picture.read_back((width, height)).expect("a read back");
+                let mut expected = vec![UNTOUCHED; length];
+                for (read, plane) in read.planes().iter().zip(&tile.planes) {
+                    assert_eq!(read.bytes_per_row, columns, "{at}");
+                    for row in 0..usize::try_from(read.rows).expect("rows") {
+                        expected[plane.offset + row * pitch..][..columns]
+                            .copy_from_slice(&read.bytes[row * columns..][..columns]);
                     }
-                    let bytes = memory.pages.bytes();
-                    let first = bytes.iter().zip(&expected).position(|(a, b)| a != b);
-                    assert_eq!(first, None, "{at}: picture {n}: the first byte off");
-                    pictures += 1;
                 }
+                let bytes = memory.pages.bytes();
+                let first = bytes.iter().zip(&expected).position(|(a, b)| a != b);
+                assert_eq!(first, None, "{at}: picture {n}: the first byte off");
             }
-            assert_eq!(pictures, 6, "{at}");
-            assert_eq!(
-                guest.said,
-                Vec::<String>::new(),
-                "{at}: pictures copied by the CPU"
-            );
         }
     });
 }
@@ -974,9 +864,7 @@ fn pool_layout(format: PixelFormat, (width, height): (u32, u32), luma_at: usize)
 
 /// The pictures the CPU converted into a surface's layout, process-wide, so far.
 fn converted() -> u64 {
-    (reims_vgpu_vulkan::answer::counted_kinds().into_iter())
-        .find(|(code, _)| *code == CONVERTED_CODE)
-        .map_or(0, |(_, n)| n)
+    crate::platform::counted(CONVERTED_CODE)
 }
 
 /// HEVC's pictures of 4:2:0, 4:2:2 and 4:4:4 at 8, 10 and 12 bits ([`CARD_STREAMS`], in
@@ -1001,7 +889,7 @@ fn an_hevc_picture_lands_in_its_guest_format_as_the_software_decode_has_it() {
     let dir = std::env::var_os("RVG_NV_STREAMS").expect("RVG_NV_STREAMS, the streams' directory");
     let dir = std::path::PathBuf::from(dir);
     let platform = crate::rt_test_end::platform();
-    crate::entry::run(|_| {
+    crate::entry::run(|| {
         let device = platform.system_default_device().expect("an rt device");
         crate::graphics::video_choice::tested_gpu::check_rt(&device, Arm::Nvidia);
         let runtime = crate::video::runtime::PlatformRuntime::of(&platform);
@@ -1073,19 +961,19 @@ fn an_hevc_picture_lands_in_its_guest_format_as_the_software_decode_has_it() {
             decoder.lands_range_extensions();
             let mut guest = NvGuestDecoder::<RtPlatform> {
                 decoder,
-                said: Vec::new(),
                 gathers: Err("the card test's".to_owned()),
                 gathered: 0,
             };
             let before = converted();
             let (mut got, mut busy) = (Vec::new(), std::time::Duration::ZERO);
+            let mut cpu_copies = 0;
             for (n, unit) in hevc::nal::access_units(&file).into_iter().enumerate() {
                 memory.pages.fill(UNTOUCHED);
                 let start = runtime.now();
-                let landed = guest.decode(&[], unit, &output);
+                let landed = guest.decode(&[], unit, &output, None);
                 busy += runtime.now().saturating_duration_since(start);
                 match landed {
-                    Ok(Decoded::Landed(_)) => {}
+                    Ok(Decoded::Landed(by)) => cpu_copies += u32::from(by == LandedBy::Cpu),
                     Ok(Decoded::Skipped) => continue,
                     Ok(Decoded::ReferenceMissing) => {
                         panic!("{name}: access unit {n}: an arm's answer is no missing reference")
@@ -1114,7 +1002,8 @@ fn an_hevc_picture_lands_in_its_guest_format_as_the_software_decode_has_it() {
                         );
                     }
                 }
-                got.push(format!("{:x}", hash.finalize()));
+                let hash = hash.finalize();
+                got.push(hash.iter().map(|b| format!("{b:02x}")).collect::<String>());
             }
             let conversions = converted() - before;
             let equal = got.len() == want.len() && got.iter().zip(&want).all(|(g, w)| g == w);
@@ -1129,12 +1018,11 @@ fn an_hevc_picture_lands_in_its_guest_format_as_the_software_decode_has_it() {
                 String::new()
             };
             println!(
-                "CARD {name}: '{}' {} of {} frames, {}, CPU copies {:?}, CPU conversions {conversions}{rate}",
+                "CARD {name}: '{}' {} of {} frames, {}, {cpu_copies} CPU copies, {conversions} CPU conversions{rate}",
                 format.fourcc(),
                 got.len(),
                 want.len(),
                 if equal { "equal" } else { "NOT EQUAL" },
-                guest.said,
             );
             if !equal {
                 wrong.push(format!(
@@ -1163,13 +1051,6 @@ fn an_hevc_picture_lands_in_its_guest_format_as_the_software_decode_has_it() {
     });
 }
 
-/// The pictures a process counted under `code`, so far.
-fn counted(code: &str) -> u64 {
-    (reims_vgpu_vulkan::answer::counted_kinds().into_iter())
-        .find(|(counted, _)| *counted == code)
-        .map_or(0, |(_, n)| n)
-}
-
 /// Runs `test` on a VideoToolbox decoder of the arm on the rt device's NVIDIA GPU, whose 4:4:4
 /// pictures the GPU writes, and `next`, which decodes the next picture of the 8-bit 4:4:4 stream
 /// `main444-360p` of the card test's ([`CARD_STREAMS`], in `RVG_NV_STREAMS`) into a `444v`
@@ -1191,7 +1072,7 @@ fn with_a_4_4_4_decoder(
     let file = std::fs::read(std::path::Path::new(&dir).join("main444-360p.265"))
         .expect("the 8-bit 4:4:4 stream");
     let platform = crate::rt_test_end::platform();
-    crate::entry::run(|_| {
+    crate::entry::run(|| {
         let device = platform.system_default_device().expect("an rt device");
         crate::graphics::video_choice::tested_gpu::check_rt(&device, Arm::Nvidia);
         let runtime = crate::video::runtime::PlatformRuntime::of(&platform);
@@ -1213,14 +1094,9 @@ fn with_a_4_4_4_decoder(
         // SAFETY: the pages stay allocated while the buffer's deallocator holds them.
         let bytes =
             unsafe { HostRange::new(HostPtr::from_ptr(memory.pages.first.as_ptr()), len as u64) };
-        let surface = (device.new_buffer_over_host_memory(
-            OnFault::Return,
-            bytes,
-            0,
-            Some(Box::new(move || drop(keep))),
-        ))
-        .expect("no raise")
-        .expect("a buffer over the pages");
+        let surface = device
+            .new_buffer_over_host_memory(bytes, 0, Some(Box::new(move || drop(keep))))
+            .expect("a buffer over the pages");
         let output = GuestOutput {
             layout,
             memory: &memory,
@@ -1231,12 +1107,11 @@ fn with_a_4_4_4_decoder(
         decoder.lands_range_extensions();
         let mut guest = NvGuestDecoder::<RtPlatform> {
             decoder,
-            said: Vec::new(),
             gathers: Ok(Gathers {
                 gpu: Arc::clone(&video.gpu),
                 gatherer: Gatherer::new(Arc::clone(&video.gathers)),
                 scratch: None,
-                out_of_use: OutOfUse::new(),
+                ended: None,
             }),
             gathered: 0,
         };
@@ -1244,7 +1119,7 @@ fn with_a_4_4_4_decoder(
         let mut next = |guest: &mut NvGuestDecoder<RtPlatform>| loop {
             memory.pages.fill(UNTOUCHED);
             let unit = units.next().expect("a picture more in the stream");
-            match guest.decode(&[], unit, &output) {
+            match guest.decode(&[], unit, &output, None) {
                 Ok(Decoded::Skipped) => continue,
                 landed => return landed,
             }
@@ -1253,86 +1128,10 @@ fn with_a_4_4_4_decoder(
     });
 }
 
-/// A 4:4:4 picture whose pass into the surface fails once submitted, its wait failing (the test
-/// fails the pass's wait once it is done, as a lost device's wait fails, the pass perhaps still
-/// running), fails, with no copy of the CPU's into the surface, and its scratch, which the pass
-/// read, is kept out of use: the next picture is written by the GPU through a new one. At a
-/// second such pass the decoder's GPU writes end: that picture fails as the first did, the one
-/// scratch kept out of use stays the one, the second stays where it lies, the ending is counted
-/// (`video-nvdec-gathers-ended`), the decoder no longer asks for a buffer over its 4:4:4
-/// surfaces, and its later pictures are copied by the CPU, saying why.
-#[test]
-#[ignore = "needs an NVIDIA GPU and the card test's streams in RVG_NV_STREAMS: run on the NVIDIA host"]
-fn a_4_4_4_picture_whose_wait_fails_fails_and_a_second_ends_the_gpu_s_writes() {
-    with_a_4_4_4_decoder(|guest, next| {
-        assert_eq!(next(guest), Ok(GPU), "the first picture");
-        assert_eq!(guest.gathered, 1, "written by the GPU");
-        let route = guest.gathers.as_mut().expect("the GPU's route");
-        assert!(route.scratch.is_some(), "the scratch it made");
-        route.gatherer.fail_next_wait();
-
-        let before = converted();
-        let failed = next(guest);
-        assert!(
-            matches!(&failed, Err(VideoError::Malfunction(why)) if why.contains("its wait")),
-            "the second picture: {failed:?}"
-        );
-        assert_eq!(guest.said, Vec::<String>::new(), "no copy of the CPU's");
-        assert_eq!(converted(), before, "no interleave of the CPU's");
-        let route = guest.gathers.as_ref().expect("the route goes on");
-        assert!(route.scratch.is_none(), "the scratch out of use");
-        assert!(route.out_of_use.keeps(), "kept while the decoder lives");
-        assert_eq!(route.out_of_use.ended(), None);
-        assert!(guest.lands_4_4_4_by_gpu());
-
-        assert_eq!(next(guest), Ok(GPU), "the third picture");
-        assert_eq!(guest.gathered, 2, "written by the GPU");
-        let route = guest.gathers.as_mut().expect("the route");
-        assert!(route.scratch.is_some(), "a new scratch");
-        assert_eq!(guest.said, Vec::<String>::new());
-        route.gatherer.fail_next_wait();
-
-        let ended = counted(GATHERS_ENDED_CODE);
-        let failed = next(guest);
-        assert!(
-            matches!(&failed, Err(VideoError::Malfunction(why)) if why.contains("its wait")),
-            "the fourth picture: {failed:?}"
-        );
-        assert_eq!(guest.said, Vec::<String>::new(), "no copy of the CPU's");
-        assert_eq!(converted(), before, "no interleave of the CPU's");
-        let route = guest.gathers.as_ref().expect("the route, ended");
-        assert!(route.scratch.is_some(), "the second scratch where it lies");
-        assert!(route.out_of_use.keeps(), "one kept out of use");
-        assert_eq!(
-            route.out_of_use.ended(),
-            Some("its wait: a wait the test failed")
-        );
-        assert_eq!(counted(GATHERS_ENDED_CODE), ended + 1, "the ending counted");
-        assert!(
-            !guest.lands_4_4_4_by_gpu(),
-            "no buffer over a 4:4:4 surface"
-        );
-
-        for n in 5..=6 {
-            assert_eq!(next(guest), Ok(CPU), "picture {n}");
-            assert_eq!(guest.gathered, 2, "picture {n}: not by the GPU");
-        }
-        assert_eq!(converted(), before + 2, "interleaved by the CPU");
-        assert_eq!(
-            guest.said,
-            ["the GPU's writes ended: its wait: a wait the test failed"]
-        );
-        let route = guest.gathers.as_ref().expect("the route, ended");
-        assert!(route.scratch.is_some() && route.out_of_use.keeps());
-        assert_eq!(counted(GATHERS_ENDED_CODE), ended + 1, "counted once");
-    });
-}
-
-/// A 4:4:4 picture whose pass into the surface ends in an error once submitted, its wait
-/// returning (the test fails the pass once it is done, as the GPU fails one it is done with),
-/// fails, with no copy of the CPU's into the surface, and keeps nothing out of use: the GPU is
-/// done with the pass, and the next picture is written through the same scratch. Failures so in
-/// a row keep nothing, and end nothing.
+/// A 4:4:4 picture whose pass into the surface ends in an error once submitted (the test fails
+/// the pass once it is done) fails, with no copy of the CPU's into the surface: the GPU is done
+/// with the pass, and the next picture is written through the same scratch. Failures so in a row
+/// end nothing.
 #[test]
 #[ignore = "needs an NVIDIA GPU and the card test's streams in RVG_NV_STREAMS: run on the NVIDIA host"]
 fn a_4_4_4_picture_whose_pass_ends_in_an_error_fails_and_its_scratch_is_taken_again() {
@@ -1354,11 +1153,9 @@ fn a_4_4_4_picture_whose_pass_ends_in_an_error_fails_and_its_scratch_is_taken_ag
             let route = guest.gathers.as_ref().expect("the route goes on");
             let scratch = route.scratch.as_ref().expect("the scratch");
             assert!(Arc::ptr_eq(&scratch.import, &made), "picture {n}: the same");
-            assert!(!route.out_of_use.keeps(), "picture {n}: nothing kept");
-            assert_eq!(route.out_of_use.ended(), None, "picture {n}: nothing ended");
+            assert_eq!(route.ended, None, "picture {n}: nothing ended");
             assert!(guest.lands_4_4_4_by_gpu());
         }
-        assert_eq!(guest.said, Vec::<String>::new(), "no copy of the CPU's");
         assert_eq!(converted(), before, "no interleave of the CPU's");
 
         assert_eq!(next(guest), Ok(GPU), "the fifth picture");
@@ -1485,7 +1282,7 @@ fn a_4_4_4_pictures_cb_and_cr_are_interleaved_into_the_surfaces_chroma_plane() {
 /// An HEVC 4:2:2 stream's session is taken where NVDEC's caps decode HEVC 4:2:2 at its depth
 /// into NV16 (8 bits) or P216 (past), at its size, and refused otherwise, naming why. The caps are
 /// the cards' own answers (`nvidia-probe`): the RTX 5080 Laptop GPU's (615.71.09, 2026-11-27,
-/// job m3-max-77563), HEVC 4:2:2 at 8 bits into NV16 and at 10 and 12 into P216, each from
+/// job 77563), HEVC 4:2:2 at 8 bits into NV16 and at 10 and 12 into P216, each from
 /// 144x144 up to 8192x8192 and 262,144 macroblocks; and the RTX 3090's (620.70.06, 2026-11-22),
 /// which lists no HEVC 4:2:2 (`cuvidGetDecoderCaps`'s `bIsSupported` 0).
 #[test]
@@ -1605,6 +1402,7 @@ fn vp9_answer(bit_depth: u32, max: (u32, u32), min: (u32, u32)) -> DecodeCapabil
 /// profile 2 stream at 12 bits by NVDEC's caps of VP9 at 12 bits, asked at its start
 #[test]
 fn vp9_s_caps_are_nvdec_s_answers_and_decline_what_they_lack() {
+    let vp9_caps = |eight, ten| depths_caps(RGFX_VIDEO_CODEC_VP9, eight, ten, vp9_entry);
     assert_eq!(vp9_caps(None, None), None);
     let both = vp9_caps(
         Some(vp9_answer(8, (8192, 8192), (128, 128))),
@@ -1655,7 +1453,7 @@ fn vp9_s_caps_are_nvdec_s_answers_and_decline_what_they_lack() {
     assert!(declines(Some(&both), &stream(0, 8, 8192, 8192)).is_some());
     assert!(declines(None, &stream(0, 8, 640, 360)).is_some());
     // Profile 2 at 12 bits, 4:2:0: where NVDEC's caps of VP9 at 12 bits say it decodes it into
-    // P016, at its size (the RTX 3090 lists it: m3-max-77186).
+    // P016, at its size (the RTX 3090 lists it: job 77186).
     let twelve = |codec: NvdecCodec,
                   chroma: ChromaFormat,
                   bits: u32|
@@ -1896,34 +1694,6 @@ fn a_4_2_0_stream_outside_nvdecs_caps_is_declined_at_its_start() {
     );
 }
 
-/// Each decoder whose GPU writes of 4:4:4 pictures end is counted ([`GATHERS_ENDED_CODE`]), and
-/// the first of each kind of why is logged at WARN, the rest at debug (docs/conventions.md): two
-/// whys of two kinds twice each make two lines.
-#[test]
-fn each_end_of_the_gathers_is_counted_and_logged_once_a_kind() {
-    use reims_vgpu_vulkan::core::logging;
-    use reims_vgpu_vulkan::core::sync::Mutex;
-
-    let lines = Arc::new(Mutex::new(Vec::new()));
-    let seen = Arc::clone(&lines);
-    assert!(logging::set_hook(
-        log::LevelFilter::Warn,
-        Box::new(move |_, _, message| seen.lock().push(message.to_owned())),
-    ));
-    let before = crate::platform::counted(GATHERS_ENDED_CODE);
-    for _ in 0..2 {
-        gathers_ended("its wait failed: the device was lost");
-        gathers_ended("its wait returned with the pass unfinished");
-    }
-    logging::clear_hook();
-    assert_eq!(crate::platform::counted(GATHERS_ENDED_CODE) - before, 4);
-    let lines = lines.lock().clone();
-    let said = (lines.iter())
-        .filter(|line| line.contains("a second 4:4:4 pass whose wait failed"))
-        .count();
-    assert_eq!(said, 2, "{lines:?}");
-}
-
 /// A picture whose plane ran past what CUDA's registration of its memory pinned is counted
 /// ([`PAST_REGISTRATION_CODE`]) and its first such refusal logged at WARN, the rest at debug,
 /// while every other reason the GPU did not write a picture is neither: three of the one, of two
@@ -1931,15 +1701,7 @@ fn each_end_of_the_gathers_is_counted_and_logged_once_a_kind() {
 /// CPU's copy.
 #[test]
 fn a_picture_past_its_registration_is_counted_and_logged_once() {
-    use reims_vgpu_vulkan::core::logging;
-    use reims_vgpu_vulkan::core::sync::Mutex;
-
-    let lines = Arc::new(Mutex::new(Vec::new()));
-    let seen = Arc::clone(&lines);
-    assert!(logging::set_hook(
-        log::LevelFilter::Warn,
-        Box::new(move |_, _, message| seen.lock().push(message.to_owned())),
-    ));
+    let lines = reims_vgpu_vulkan::core::testkit::logs::written(log::LevelFilter::Warn);
     let before = crate::platform::counted(PAST_REGISTRATION_CODE);
     let past = |end: usize| Unwritten {
         why: format!("runs to {end}"),
@@ -1951,12 +1713,11 @@ fn a_picture_past_its_registration_is_counted_and_logged_once() {
         unwritten_why(past(131_072)),
         unwritten_why(past(262_144)),
     ];
-    logging::clear_hook();
+    let lines = lines.end();
     let counted = crate::platform::counted(PAST_REGISTRATION_CODE) - before;
     assert_eq!(counted, 3);
     assert_eq!(whys[1], "a plane past its memory");
     assert_eq!(whys[3], "runs to 262144");
-    let lines = lines.lock().clone();
     let said = (lines.iter())
         .filter(|line| line.contains(PAST_REGISTRATION_CODE))
         .count();

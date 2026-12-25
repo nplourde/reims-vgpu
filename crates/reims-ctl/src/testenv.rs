@@ -7,17 +7,27 @@
 //! each removes its directory as it starts or ends (`no_two_tests_name_one_temporary_directory`).
 
 use std::ffi::{OsStr, OsString};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use crate::os::{UnixListener, UnixStream};
 
 static LOCK: Mutex<()> = Mutex::new(());
 
-const VARS: [&str; 5] = [
+const VARS: [&str; 9] = [
+    "PATH",
     "REIMS_CTL_CONFIG_DIR",
     "REIMS_CTL_DATA_DIR",
     "REIMS_CTL_QEMU",
     "REIMS_CTL_UTIL",
+    "VK_DRIVER_FILES",
+    "VK_ICD_FILENAMES",
     "XDG_CACHE_HOME",
+    "XDG_DOWNLOAD_DIR",
 ];
 
 /// A temporary directory holding reims-ctl's config, data and cache directories, `config`,
@@ -60,6 +70,45 @@ impl Env {
     }
 }
 
+/// The programs on PATH that reims-ctl asks of the host's hardware, but for `vulkaninfo`, whose
+/// name a test gives a report (logs.rs): of its GPUs and displays, `nvidia-smi` through NVIDIA's
+/// driver, `nmcli` and `iw` of its Wi-Fi, `bluetoothctl` and `busctl` of its Bluetooth, and
+/// `journalctl` and `systemctl` of the services that share the two.
+#[cfg(unix)]
+const HOST_TOOLS: [&str; 9] = [
+    "nvidia-smi",
+    "lspci",
+    "system_profiler",
+    "nmcli",
+    "iw",
+    "bluetoothctl",
+    "busctl",
+    "journalctl",
+    "systemctl",
+];
+
+/// Puts stand-ins for [`HOST_TOOLS`] before the host's own on PATH, until `env` drops, so that a
+/// test asks nothing of the hardware it runs on. Each writes its [`stand_in_line`].
+#[cfg(unix)]
+pub fn no_host_tools(env: &Env) {
+    let dir = env.root.join("stand-ins");
+    std::fs::create_dir_all(&dir).unwrap();
+    for tool in HOST_TOOLS {
+        let script = format!("#!/bin/sh\necho '{}'\n", stand_in_line(tool));
+        program(&dir.join(tool), &script);
+    }
+    let old = std::env::var_os("PATH").unwrap_or_default();
+    let dirs = std::iter::once(dir).chain(std::env::split_paths(&old));
+    env.set("PATH", std::env::join_paths(dirs).unwrap());
+}
+
+/// What the stand-in for `tool` writes ([`no_host_tools`]): a line a report keeps of `lspci`'s, as
+/// it names a display.
+#[cfg(unix)]
+pub fn stand_in_line(tool: &str) -> String {
+    format!("the display of a stand-in for {tool}")
+}
+
 impl Drop for Env {
     fn drop(&mut self) {
         for (var, old) in &self.saved {
@@ -75,15 +124,16 @@ impl Drop for Env {
     }
 }
 
-/// A new, empty directory for a test's Unix sockets, `reims-ctl-<tag>-<pid>`, where a socket's
+/// A new, empty directory for a test's Unix sockets, `reims-qmp-<tag>-<pid>`, where a socket's
 /// path fits in `sun_path`: in `/tmp` on Linux and macOS, whose `$TMPDIR` can be too long for one,
 /// as a CI job's can, and in the temporary directory on Windows, as `paths::short_runtime_dir`
-/// is. It is removed when it drops.
+/// is. It is never an [`Env`]'s directory, which a test may give the same tag. It is removed when
+/// it drops.
 pub struct SocketDir(pub PathBuf);
 
 impl SocketDir {
     pub fn new(tag: &str) -> SocketDir {
-        let name = format!("reims-ctl-{tag}-{}", std::process::id());
+        let name = format!("reims-qmp-{tag}-{}", std::process::id());
         #[cfg(unix)]
         let d = Path::new("/tmp").join(name);
         #[cfg(windows)]
@@ -97,6 +147,106 @@ impl SocketDir {
 impl Drop for SocketDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Leaves a socket at `sock` that nothing listens on any more, which refuses each client. A
+/// program that another test starts holds a copy of the listener from its fork to its exec, so the
+/// listener may outlive its close here for some milliseconds, in which a client is taken and then
+/// cut off: this returns once a client is refused, when no copy is left.
+#[cfg(unix)]
+pub fn unattended_socket(sock: &Path) {
+    drop(UnixListener::bind(sock).unwrap());
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let said = match UnixStream::connect(sock) {
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => return,
+            Err(e) => e.to_string(),
+            Ok(_) => "a client is taken".to_string(),
+        };
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{}: {said}, 30 s after its listener closed",
+            sock.display()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A listener at `sock`, whose directory is made where it is not there. A VM's socket goes into the
+/// runtime directory on Windows (`Vm::qmp_socket_made`), which a start makes, and which a computer
+/// that never started a VM lacks: a bind says WSAENETDOWN there.
+fn listen(sock: &Path) -> UnixListener {
+    std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
+    UnixListener::bind(sock).unwrap()
+}
+
+/// A QMP server at `sock` that greets, replies to each command but qmp_capabilities with the whole
+/// reply `reply` gives for it, its `return` or QMP's `error`, and records those commands' names.
+/// Each client is served on a thread of its own, where QEMU serves one at a time (qmp.rs,
+/// [`one_client_qmp`]), so a client whose close the fake has not read yet holds up none after it;
+/// a line that is not JSON, or a client whose socket can't be cloned, ends that client alone, and
+/// a failed accept the next accept, never the fake. A command is recorded before its reply is
+/// sent, so a client's commands come before those of each client it connects after it has its
+/// replies.
+pub fn fake_qmp(
+    sock: &Path,
+    reply: impl Fn(&Value) -> Value + Send + 'static,
+) -> Arc<Mutex<Vec<String>>> {
+    let listener = listen(sock);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let record = seen.clone();
+    let reply = Arc::new(Mutex::new(reply));
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(conn) = conn else {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            };
+            let (record, reply) = (record.clone(), reply.clone());
+            std::thread::spawn(move || {
+                serve_qmp(conn, |asked| {
+                    let command = asked["execute"].as_str().unwrap_or_default();
+                    record.lock().unwrap().push(command.to_string());
+                    (*reply.lock().unwrap_or_else(|e| e.into_inner()))(asked)
+                })
+            });
+        }
+    });
+    seen
+}
+
+/// A QMP server at `sock` as QEMU serves one: a client at a time, greeted and each of its
+/// commands answered, and the next accepted only once that one has left (qmp.rs).
+pub fn one_client_qmp(sock: &Path) {
+    let listener = listen(sock);
+    std::thread::spawn(move || {
+        for conn in listener.incoming().map_while(Result::ok) {
+            serve_qmp(conn, |_| json!({ "return": {} }));
+        }
+    });
+}
+
+/// Serves one client of a fake QMP server: greets it, then replies to each command it sends,
+/// qmp_capabilities with an empty `return` and every other with what `reply` gives for it, until
+/// it leaves or sends a line that is not JSON.
+fn serve_qmp(mut conn: UnixStream, reply: impl Fn(&Value) -> Value) {
+    let _ = conn.write_all(b"{\"QMP\": {}}\n");
+    let Ok(read) = conn.try_clone() else {
+        return;
+    };
+    for line in BufReader::new(read).lines().map_while(Result::ok) {
+        let Ok(asked) = serde_json::from_str::<Value>(&line) else {
+            return;
+        };
+        let reply = if asked["execute"] == "qmp_capabilities" {
+            json!({ "return": {} })
+        } else {
+            reply(&asked)
+        };
+        let mut bytes = serde_json::to_vec(&reply).unwrap_or_default();
+        bytes.push(b'\n');
+        let _ = conn.write_all(&bytes);
     }
 }
 
@@ -155,6 +305,49 @@ pub fn run_qemu_img(img: &Path, args: &[&OsStr]) {
         "qemu-img {args:?}: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+/// The checkout the tests are built from.
+pub fn repo() -> PathBuf {
+    let dir = std::env::var_os("CARGO_MANIFEST_DIR")
+        .expect("CARGO_MANIFEST_DIR: run the tests with cargo");
+    Path::new(&dir).join("../..")
+}
+
+/// What the file at `path` in the checkout holds.
+pub fn repo_file(path: &str) -> String {
+    let file = repo().join(path);
+    std::fs::read_to_string(&file).unwrap_or_else(|e| panic!("{}: {e}", file.display()))
+}
+
+/// `text` from its first `start` to the first `end` after it, `end` left out.
+pub fn between<'a>(text: &'a str, start: &str, end: &str) -> &'a str {
+    let from = text.find(start).unwrap_or_else(|| panic!("no {start}"));
+    let len = (text[from..].find(end)).unwrap_or_else(|| panic!("no {end} after {start}"));
+    &text[from..from + len]
+}
+
+/// The shell function `name` of `script`, as the script defines it.
+pub fn script_function(script: &str, name: &str) -> String {
+    let start = script.find(&format!("\n{name}() {{")).expect(name) + 1;
+    let len = script[start..].find("\n}\n").expect(name) + 3;
+    script[start..start + len].to_string()
+}
+
+/// bash, as a shell finds it on PATH: on Windows MSYS2's, which the installer runs in. A
+/// `Command::new("bash")` there looks in System32 before PATH, and takes WSL's launcher where
+/// WSL is installed: it ran none of these tests on GitHub's Windows runners, which have WSL
+/// and no distribution for it (2026-12-03).
+pub fn bash() -> std::process::Command {
+    #[cfg(windows)]
+    let program = (std::env::var_os("PATH").iter())
+        .flat_map(std::env::split_paths)
+        .map(|dir| dir.join("bash.exe"))
+        .find(|exe| exe.is_file())
+        .unwrap_or_else(|| "bash".into());
+    #[cfg(not(windows))]
+    let program = "bash";
+    std::process::Command::new(program)
 }
 
 /// A stand-in program at `path` that runs `script`, a POSIX shell script, and the path to run it

@@ -4,6 +4,7 @@
  */
 
 #include "RgfxSerializer.hpp"
+#include "RgfxCaps.hpp"
 #include "RgfxLog.hpp"
 #include "RgfxLogOnce.hpp"
 
@@ -30,6 +31,63 @@ uint32_t floatBits(float value)
 uint64_t roundUp8(uint64_t n)
 {
 	return (n + 7) & ~static_cast<uint64_t>(7);
+}
+
+/// Appends to `tail`, what follows the fixed `head` bytes of a message, and answers the offset of
+/// what it appended from the message's start.
+struct TailAppend {
+	uint32_t head;
+	std::vector<uint8_t> &tail;
+
+	uint32_t operator()(const void *data, size_t n) const
+	{
+		const uint32_t at = static_cast<uint32_t>(head + tail.size());
+		if (n != 0) {
+			const uint8_t *b = static_cast<const uint8_t *>(data);
+			tail.insert(tail.end(), b, b + n);
+		}
+		return at;
+	}
+
+	/// Appends the `count` items at `items`, setting `at` to their offset and `n` to their count.
+	template <typename T>
+	void run(const T *items, uint32_t count, uint32_t &at, uint32_t &n) const
+	{
+		at = (*this)(items, size_t(count) * sizeof(T));
+		n = count;
+	}
+
+	/// Appends the bytes of `name`, a C string or null, setting `at` to their offset and `len` to
+	/// their count.
+	void name(const char *name, uint32_t &at, uint32_t &len) const
+	{
+		run(name, name != nullptr ? static_cast<uint32_t>(std::strlen(name)) : 0, at, len);
+	}
+};
+
+/// The message of the `head_n` bytes at `head` and `tail` after them, zeros to a multiple of 8;
+/// empty where it is longer than `max`.
+std::vector<uint8_t> wholeMessage(const void *head, uint32_t head_n,
+                                  const std::vector<uint8_t> &tail, uint32_t max)
+{
+	const uint64_t total = roundUp8(head_n + tail.size());
+	if (total > max)
+		return {};
+	std::vector<uint8_t> message(static_cast<size_t>(total), 0);
+	std::memcpy(message.data(), head, head_n);
+	if (!tail.empty())
+		std::memcpy(message.data() + head_n, tail.data(), tail.size());
+	return message;
+}
+
+/// wholeMessage of `msg` with its header stamped, as a question to the device goes (`ask`).
+template <typename Msg>
+std::vector<uint8_t> wholeQuestion(uint32_t type, Msg &msg, const std::vector<uint8_t> &tail,
+                                   uint32_t max)
+{
+	msg.header.type = type;
+	msg.header.size = static_cast<uint32_t>(roundUp8(sizeof(msg) + tail.size()));
+	return wholeMessage(&msg, sizeof(msg), tail, max);
 }
 
 } // namespace
@@ -148,7 +206,6 @@ RgfxSerializer::~RgfxSerializer()
 
 RgfxCreated RgfxSerializer::createQueue(uint64_t submit_offset, uint64_t complete_offset,
                                         uint32_t submit_data_size, uint32_t complete_data_size,
-                                        uint32_t priority, uint32_t vector,
                                         uint32_t max_command_buffer_count)
 {
 	RgfxCreated out = {};
@@ -160,15 +217,13 @@ RgfxCreated RgfxSerializer::createQueue(uint64_t submit_offset, uint64_t complet
 	msg.complete_offset = complete_offset;
 	msg.submit_data_size = submit_data_size;
 	msg.complete_data_size = complete_data_size;
-	msg.priority = priority;
-	msg.vector = vector;
 	if (m_queueOpen != nullptr) {
 		uint32_t granted = 0;
 		out.posted = m_queueOpen(m_queueOpenContext, msg, max_command_buffer_count, &granted);
 		out.queueFlags = out.posted ? granted : 0;
 		return out;
 	}
-	out.posted = m_control.tryPost(RGFX_CMD_QUEUE_CREATE, &msg, sizeof(msg), &out.seqno);
+	post(RGFX_CMD_QUEUE_CREATE, msg, out);
 	return out;
 }
 
@@ -275,34 +330,20 @@ static uint32_t askArgumentLayout(RgfxSerializer::AskFn ask, void *askContext, R
 {
 	if (ask == nullptr)
 		return kRgfxNoAnswer;
-	const uint32_t head = sizeof(RgfxArgumentLayoutQuery);
 	std::vector<uint8_t> tail;
-	auto append = [&](const void *data, size_t n) -> uint32_t {
-		uint32_t off = static_cast<uint32_t>(head + tail.size());
-		if (n) {
-			const uint8_t *b = static_cast<const uint8_t *>(data);
-			tail.insert(tail.end(), b, b + n);
-		}
-		return off;
-	};
+	TailAppend append{sizeof(RgfxArgumentLayoutQuery), tail};
 	RgfxArgumentLayoutQuery msg = {};
 	msg.obj_id = ids.allocObjId();
 	msg.reply_offset = reply_offset;
 	msg.reply_length = reply_length;
 	msg.source = source;
 	fill(msg, append);
-	const uint64_t total = (uint64_t(head) + tail.size() + 7) & ~uint64_t(7);
-	if (total > max_size)
+	const std::vector<uint8_t> buf = wholeQuestion(RGFX_CMD_ARGUMENT_LAYOUT, msg, tail, max_size);
+	if (buf.empty())
 		return kRgfxNoAnswer;
-	msg.header.type = RGFX_CMD_ARGUMENT_LAYOUT;
-	msg.header.size = static_cast<uint32_t>(total);
-	std::vector<uint8_t> buf(static_cast<size_t>(total), 0);
-	std::memcpy(buf.data(), &msg, sizeof(msg));
-	if (!tail.empty())
-		std::memcpy(buf.data() + head, tail.data(), tail.size());
 	RgfxComplete answer = {};
 	uint32_t length = 0;
-	if (!ask(askContext, buf.data(), static_cast<uint32_t>(total), &answer, sizeof(answer),
+	if (!ask(askContext, buf.data(), static_cast<uint32_t>(buf.size()), &answer, sizeof(answer),
 	         &length) ||
 	    length < sizeof(answer) || answer.header.type != RGFX_EVT_COMPLETE)
 		return kRgfxNoAnswer;
@@ -316,8 +357,7 @@ uint32_t RgfxSerializer::argumentLayoutOfDescriptors(const RgfxArgumentDescripto
 	return askArgumentLayout(
 	    m_ask, m_askContext, m_ids, m_control.dataSize(), RGFX_ARGUMENT_SOURCE_DESCRIPTORS,
 	    reply_offset, reply_length, [&](RgfxArgumentLayoutQuery &msg, auto &append) {
-		    msg.count = count;
-		    msg.descriptors_offset = append(descriptors, size_t(count) * sizeof(*descriptors));
+		    append.run(descriptors, count, msg.descriptors_offset, msg.count);
 	    });
 }
 
@@ -329,15 +369,10 @@ uint32_t RgfxSerializer::argumentLayoutOfFunction(RgfxObjId library, const char 
 	return askArgumentLayout(
 	    m_ask, m_askContext, m_ids, m_control.dataSize(), RGFX_ARGUMENT_SOURCE_FUNCTION,
 	    reply_offset, reply_length, [&](RgfxArgumentLayoutQuery &msg, auto &append) {
-		    const uint32_t len =
-		        entry_point ? static_cast<uint32_t>(std::strlen(entry_point)) : 0;
 		    msg.library_obj_id = library;
 		    msg.buffer_index = buffer_index;
-		    msg.name_offset = append(entry_point, len);
-		    msg.name_len = len;
-		    msg.constants_offset =
-		        append(constants, size_t(constant_count) * sizeof(RgfxFunctionConstant));
-		    msg.constant_count = constant_count;
+		    append.name(entry_point, msg.name_offset, msg.name_len);
+		    append.run(constants, constant_count, msg.constants_offset, msg.constant_count);
 	    });
 }
 
@@ -357,7 +392,9 @@ RgfxCreated RgfxSerializer::createHeap(uint64_t size_bytes, uint32_t options, in
 	// In a Private block where the context takes them (a heap that is not Shared is the GPU's
 	// alone), at a multiple of kHeapAddressAlign from the block's first byte. No address left
 	// for it: no object, as Metal answers one it cannot place.
-	out.gpu_address = m_ids.allocPrivateAddress(size_bytes, align, kHeapAddressAlign);
+	bool elsewhere = false;
+	out.gpu_address =
+	    m_ids.allocPrivateAddress(size_bytes, align, kHeapAddressAlign, &elsewhere);
 	if (out.gpu_address == 0)
 		return out;
 	out.obj_id = m_ids.allocObjId();
@@ -368,8 +405,8 @@ RgfxCreated RgfxSerializer::createHeap(uint64_t size_bytes, uint32_t options, in
 	msg.size_bytes = size_bytes;
 	msg.options = RgfxHostResourceOptions(options);
 	msg.heap_type = heap_type;
-	out.posted = m_control.tryPost(RGFX_CMD_HEAP_CREATE, &msg, sizeof(msg), &out.seqno);
-	return out;
+	post(RGFX_CMD_HEAP_CREATE, msg, out);
+	return elsewhere ? atHostAddress(out) : out;
 }
 
 RgfxCreated RgfxSerializer::createHeapOverHostMemory(uint64_t size_bytes, uint32_t options,
@@ -390,31 +427,7 @@ RgfxCreated RgfxSerializer::createHeapOverHostMemory(uint64_t size_bytes, uint32
 	msg.size_bytes = size_bytes;
 	msg.options = RgfxHostResourceOptions(options);
 	msg.heap_type = heap_type;
-	out.posted =
-	    m_control.tryPost(RGFX_CMD_HEAP_OVER_HOST_MEMORY, &msg, sizeof(msg), &out.seqno);
-	return out;
-}
-
-RgfxCreated RgfxSerializer::createHeapOverPages(uint64_t size_bytes, uint32_t options,
-                                                int32_t heap_type, uint64_t block_offset,
-                                                uint64_t block_size, uint64_t align)
-{
-	RgfxCreated out = {};
-	// No address left for it: no object, as for a heap over host memory.
-	out.gpu_address = m_ids.allocAddress(size_bytes, align);
-	if (out.gpu_address == 0)
-		return out;
-	out.obj_id = m_ids.allocObjId();
-
-	RgfxHeapOverPages msg = {};
-	msg.obj_id = out.obj_id;
-	msg.gpu_address = out.gpu_address;
-	msg.block_offset = block_offset;
-	msg.block_size = block_size;
-	msg.size_bytes = size_bytes;
-	msg.options = RgfxHostResourceOptions(options);
-	msg.heap_type = heap_type;
-	out.posted = m_control.tryPost(RGFX_CMD_HEAP_OVER_PAGES, &msg, sizeof(msg), &out.seqno);
+	post(RGFX_CMD_HEAP_OVER_HOST_MEMORY, msg, out);
 	return out;
 }
 
@@ -446,7 +459,7 @@ RgfxCreated RgfxSerializer::createHeapOverPoolAt(uint64_t size_bytes, uint32_t o
 	msg.size_bytes = size_bytes;
 	msg.options = RgfxHostResourceOptions(options);
 	msg.heap_type = heap_type;
-	out.posted = m_control.tryPost(RGFX_CMD_HEAP_OVER_POOL, &msg, sizeof(msg), &out.seqno);
+	post(RGFX_CMD_HEAP_OVER_POOL, msg, out);
 	return out;
 }
 
@@ -455,7 +468,8 @@ RgfxCreated RgfxSerializer::createBuffer(uint64_t length, uint32_t options, uint
 	RgfxCreated out = {};
 	// In a Private block where the context takes them (a buffer the device makes is the GPU's
 	// alone). No address left for it: no object, as Metal answers one it cannot place.
-	out.gpu_address = m_ids.allocPrivateAddress(length, align);
+	bool elsewhere = false;
+	out.gpu_address = m_ids.allocPrivateAddress(length, align, 0, &elsewhere);
 	if (out.gpu_address == 0)
 		return out;
 	out.obj_id = m_ids.allocObjId();
@@ -468,7 +482,56 @@ RgfxCreated RgfxSerializer::createBuffer(uint64_t length, uint32_t options, uint
 	msg.length = length;
 	msg.options = RgfxHostResourceOptions(options);
 	out.posted = postUnwaited(RGFX_CMD_BUFFER_CREATE, &msg, sizeof(msg), &out.seqno);
+	return elsewhere ? atHostAddress(out) : out;
+}
+
+RgfxCreated RgfxSerializer::atHostAddress(const RgfxCreated &created)
+{
+	RgfxPagesAnswer answer = {};
+	RgfxCreated out = madeOrNone(created, &answer);
+	if (out.obj_id != 0 && answer.status == RGFX_STATUS_OK && answer.gpu_address != 0) {
+		// Nothing lies at the pick.
+		releaseAddress(out.gpu_address);
+		out.gpu_address = answer.gpu_address;
+		out.sharesAddress = true;
+	}
 	return out;
+}
+
+RgfxCreated RgfxSerializer::madeOrNone(const RgfxCreated &created, RgfxPagesAnswer *answer)
+{
+	*answer = {};
+	// One not posted, the caller gives back (refused).
+	if (!created.posted)
+		return created;
+	if (!askAddress(created.obj_id, answer)) {
+		*answer = {};
+		return created;
+	}
+	if (answer->status != RGFX_STATUS_REFUSED)
+		return created;
+	destroy(created.obj_id, [this, address = created.gpu_address, id = created.resource_id] {
+		releaseAddress(address);
+		releaseResourceId(id);
+	});
+	return RgfxCreated{};
+}
+
+RgfxCreated RgfxSerializer::asTold(const RgfxCreated &created, uint64_t bytes)
+{
+	bytes = std::max<uint64_t>(bytes, 1);
+	// The word is as old as the process's last batch, or another host's after a resume: a large
+	// texture's own batch, which would go within a millisecond, goes now and brings it anew.
+	if (bytes >= kFreshRoomBytes)
+		(void)m_control.flushLater();
+	const uint32_t told = m_memoryRoom.load(std::memory_order_relaxed);
+	const uint64_t unasked =
+	    m_texturesUnasked.fetch_add(bytes, std::memory_order_relaxed) + bytes;
+	if (told == 0 || unasked <= (uint64_t{told} - 1) << 19)
+		return created;
+	m_texturesUnasked.store(0, std::memory_order_relaxed);
+	RgfxPagesAnswer answer = {};
+	return madeOrNone(created, &answer);
 }
 
 RgfxCreated RgfxSerializer::createBufferOverHostMemory(uint64_t length, uint32_t options,
@@ -487,8 +550,7 @@ RgfxCreated RgfxSerializer::createBufferOverHostMemory(uint64_t length, uint32_t
 	msg.region_offset = region_offset;
 	msg.length = length;
 	msg.options = RgfxHostResourceOptions(options);
-	out.posted =
-	    m_control.tryPost(RGFX_CMD_BUFFER_OVER_HOST_MEMORY, &msg, sizeof(msg), &out.seqno);
+	post(RGFX_CMD_BUFFER_OVER_HOST_MEMORY, msg, out);
 	return out;
 }
 
@@ -505,8 +567,7 @@ RgfxCreated RgfxSerializer::createBufferOverHostMemoryAtHostAddress(uint64_t len
 	msg.region_offset = region_offset;
 	msg.length = length;
 	msg.options = RgfxHostResourceOptions(options);
-	out.posted =
-	    m_control.tryPost(RGFX_CMD_BUFFER_OVER_HOST_MEMORY, &msg, sizeof(msg), &out.seqno);
+	post(RGFX_CMD_BUFFER_OVER_HOST_MEMORY, msg, out);
 	return out;
 }
 
@@ -523,32 +584,7 @@ RgfxCreated RgfxSerializer::createBufferOverSurfacePages(uint64_t length, uint32
 	msg.block_size = block_size;
 	msg.length = length;
 	msg.options = RgfxHostResourceOptions(options);
-	out.posted =
-	    m_control.tryPost(RGFX_CMD_BUFFER_OVER_SURFACE_PAGES, &msg, sizeof(msg), &out.seqno);
-	return out;
-}
-
-RgfxCreated RgfxSerializer::createBufferManagedAtOffset(RgfxObjId heap, uint64_t offset,
-                                                        uint64_t length, uint32_t options,
-                                                        uint64_t align)
-{
-	RgfxCreated out = {};
-	// The GPU copy's address, in a Private block where the context takes them; no address left
-	// for it: no object, as for a buffer over host memory.
-	out.gpu_address = m_ids.allocPrivateAddress(length, align);
-	if (out.gpu_address == 0)
-		return out;
-	out.obj_id = m_ids.allocObjId();
-
-	RgfxBufferManagedAtOffset msg = {};
-	msg.obj_id = out.obj_id;
-	msg.gpu_address = out.gpu_address;
-	msg.heap_obj_id = heap;
-	msg.offset = offset;
-	msg.length = length;
-	msg.options = RgfxHostResourceOptions(options);
-	out.posted =
-	    m_control.tryPost(RGFX_CMD_BUFFER_MANAGED_AT_OFFSET, &msg, sizeof(msg), &out.seqno);
+	post(RGFX_CMD_BUFFER_OVER_SURFACE_PAGES, msg, out);
 	return out;
 }
 
@@ -627,24 +663,54 @@ RgfxCreated RgfxSerializer::createBufferOverPagesLater(uint64_t length, uint32_t
 		return out;
 	out.obj_id = m_ids.allocObjId();
 	postBufferOverPages(out, length, options, block_offset, block_size, offset);
-	return out;
+	// Over the app's pages it takes no memory; a copy of them, which the host makes where its GPU
+	// takes no import of them, does.
+	const uint32_t told = m_memoryRoom.load(std::memory_order_relaxed);
+	if (told == 0 || length <= (uint64_t{told} - 1) << 20)
+		return out;
+	RgfxPagesAnswer answer = {};
+	return madeOrNone(out, &answer);
 }
 
 uint64_t RgfxSerializer::pagesBufferAddress(RgfxObjId buffer)
 {
-	if (m_ask == nullptr)
+	RgfxPagesAnswer answer = {};
+	if (!askAddress(buffer, &answer) || answer.status != RGFX_STATUS_OK)
 		return 0;
+	return answer.gpu_address;
+}
+
+bool RgfxSerializer::askAddress(RgfxObjId object, RgfxPagesAnswer *answer)
+{
+	// The ask does not go through the control ring's writer: the create it asks about may be held.
+	if (m_ask == nullptr || !m_control.flushLater())
+		return false;
 	RgfxPagesBufferAddress msg = {};
 	msg.header.type = RGFX_CMD_PAGES_BUFFER_ADDRESS;
 	msg.header.size = sizeof(msg);
-	msg.obj_id = buffer;
-	RgfxPagesAnswer answer = {};
+	msg.obj_id = object;
+	uint32_t length = 0;
+	return m_ask(m_askContext, &msg, sizeof(msg), answer, sizeof(*answer), &length) &&
+	       length >= sizeof(*answer) && answer->header.type == RGFX_EVT_COMPLETE;
+}
+
+bool RgfxSerializer::managedTexturePlace(RgfxObjId texture, bool *over)
+{
+	*over = false;
+	// The ask does not go through the control ring's writer: the create it asks about may be held.
+	if (m_ask == nullptr || !m_control.flushLater())
+		return false;
+	RgfxManagedTexturePlace msg = {};
+	msg.header.type = RGFX_CMD_MANAGED_TEXTURE_PLACE;
+	msg.header.size = sizeof(msg);
+	msg.obj_id = texture;
+	RgfxComplete answer = {};
 	uint32_t length = 0;
 	if (!m_ask(m_askContext, &msg, sizeof(msg), &answer, sizeof(answer), &length) ||
-	    length < sizeof(answer) || answer.header.type != RGFX_EVT_COMPLETE ||
-	    answer.status != RGFX_STATUS_OK)
-		return 0;
-	return answer.gpu_address;
+	    length < sizeof(answer) || answer.header.type != RGFX_EVT_COMPLETE)
+		return false;
+	*over = answer.status == RGFX_STATUS_OK;
+	return true;
 }
 
 void RgfxSerializer::postBufferOverPages(RgfxCreated &out, uint64_t length, uint32_t options,
@@ -660,7 +726,7 @@ void RgfxSerializer::postBufferOverPages(RgfxCreated &out, uint64_t length, uint
 	msg.offset = offset;
 	msg.length = length;
 	msg.options = RgfxHostResourceOptions(options);
-	out.posted = m_control.tryPost(RGFX_CMD_BUFFER_OVER_PAGES, &msg, sizeof(msg), &out.seqno);
+	post(RGFX_CMD_BUFFER_OVER_PAGES, msg, out);
 }
 
 RgfxCreated RgfxSerializer::createBufferAtOffset(RgfxObjId heap, uint64_t offset, uint64_t length,
@@ -736,7 +802,8 @@ RgfxCreated RgfxSerializer::createTexture(const RgfxTextureDescriptor &desc, Rgf
 		msg.heap_offset = heap_offset;
 	}
 	out.posted = postUnwaited(RGFX_CMD_TEXTURE_CREATE, &msg, sizeof(msg), &out.seqno);
-	return out;
+	// One placed in a heap takes the heap's memory.
+	return heap == RGFX_OBJ_NONE ? asTold(out, span) : out;
 }
 
 bool RgfxSerializer::bufferDidModifyRange(RgfxObjId buffer, uint64_t location, uint64_t length)
@@ -751,8 +818,6 @@ bool RgfxSerializer::bufferDidModifyRange(RgfxObjId buffer, uint64_t location, u
 bool RgfxSerializer::textureDidModifyData(RgfxObjId texture,
                                           const RgfxTextureDidModifyDataCause &cause)
 {
-	if (!m_textureDidModifyData)
-		return false;
 	RgfxModifiedTextureMessage msg = {};
 	msg.modified.obj_id = texture;
 	if (!m_textureCreator)
@@ -925,8 +990,6 @@ void RgfxSerializer::retryWaitingWrites(void *context)
 
 bool RgfxSerializer::bufferEscaped(RgfxObjId buffer, uint32_t kind)
 {
-	if (!m_bufferEscaped)
-		return false;
 	RgfxBufferEscaped msg = {};
 	msg.obj_id = buffer;
 	msg.kind = kind;
@@ -962,7 +1025,7 @@ RgfxCreated RgfxSerializer::createManagedTexture(const RgfxTextureDescriptor &de
 	msg.flags = flags;
 	msg.desc = desc;
 	out.posted = postUnwaited(RGFX_CMD_MANAGED_TEXTURE_CREATE, &msg, sizeof(msg), &out.seqno);
-	return out;
+	return asTold(out, span);
 }
 
 bool RgfxSerializer::textureReplaceRegion(RgfxObjId texture, uint32_t level, uint32_t slice,
@@ -1007,7 +1070,7 @@ RgfxCreated RgfxSerializer::createTextureFromBuffer(RgfxObjId buffer, uint64_t o
 	return out;
 }
 
-RgfxCreated RgfxSerializer::createSharedTexture(const RgfxTextureDescriptor &desc)
+RgfxCreated RgfxSerializer::createSharedTexture(const RgfxTextureDescriptor &desc, uint64_t span)
 {
 	RgfxCreated out = takeTextureIds();
 	if (out.resource_id == 0)
@@ -1016,9 +1079,8 @@ RgfxCreated RgfxSerializer::createSharedTexture(const RgfxTextureDescriptor &des
 	msg.obj_id = out.obj_id;
 	msg.resource_id = out.resource_id;
 	msg.desc = desc;
-	out.posted =
-	    m_control.tryPost(RGFX_CMD_SHARED_TEXTURE_CREATE, &msg, sizeof(msg), &out.seqno);
-	return out;
+	post(RGFX_CMD_SHARED_TEXTURE_CREATE, msg, out);
+	return asTold(out, span);
 }
 
 RgfxCreated RgfxSerializer::takeTextureIds()
@@ -1098,8 +1160,7 @@ RgfxCreated RgfxSerializer::createTextureFromIOSurface(RgfxObjId buffer, uint64_
 	msg.texture.desc = desc;
 	msg.texture.writers_offset = writers_offset;
 	msg.facts = facts;
-	out.posted =
-	    m_control.tryPost(RGFX_CMD_TEXTURE_FROM_IOSURFACE, &msg, sizeof(msg), &out.seqno);
+	post(RGFX_CMD_TEXTURE_FROM_IOSURFACE, msg, out);
 	return out;
 }
 
@@ -1125,7 +1186,7 @@ RgfxCreated RgfxSerializer::createSampler(const RgfxSamplerParams &params)
 	msg.ext.reduction_mode = params.reduction_mode;
 	msg.ext.lod_bias_bits = floatBits(params.lod_bias);
 	if (m_ask == nullptr) {
-		out.posted = m_control.tryPost(RGFX_CMD_SAMPLER_CREATE, &msg, sizeof(msg), &out.seqno);
+		post(RGFX_CMD_SAMPLER_CREATE, msg, out);
 		return out;
 	}
 	msg.create.header.type = RGFX_CMD_SAMPLER_CREATE;
@@ -1253,7 +1314,7 @@ RgfxCreated RgfxSerializer::createIcb(const RgfxIcbCreate &desc)
 	RgfxIcbCreate msg = desc;
 	msg.obj_id = out.obj_id;
 	if (m_ask == nullptr) {
-		out.posted = m_control.tryPost(RGFX_CMD_ICB_CREATE, &msg, sizeof(msg), &out.seqno);
+		post(RGFX_CMD_ICB_CREATE, msg, out);
 		return out;
 	}
 	msg.header.type = RGFX_CMD_ICB_CREATE;
@@ -1466,8 +1527,7 @@ RgfxCreated RgfxSerializer::createDepthStencil(uint32_t depth_compare, bool dept
 	msg.depth_write_enabled = depth_write_enabled ? 1u : 0u;
 	msg.front = front;
 	msg.back = back;
-	out.posted =
-	    m_control.tryPost(RGFX_CMD_DEPTH_STENCIL_CREATE, &msg, sizeof(msg), &out.seqno);
+	post(RGFX_CMD_DEPTH_STENCIL_CREATE, msg, out);
 	return out;
 }
 
@@ -1507,8 +1567,6 @@ RgfxCreated RgfxSerializer::createDynamicLibrary(RgfxObjId library)
 {
 	RgfxCreated out = {};
 	out.status = kRgfxNoAnswer;
-	if (!m_dynamicLibraries)
-		return out;
 	out.obj_id = m_ids.allocObjId();
 	RgfxDynamicLibraryCreate m = {};
 	m.obj_id = out.obj_id;
@@ -1558,44 +1616,33 @@ bool RgfxSerializer::postLibraryChunk(RgfxObjId obj_id, uint64_t region_offset, 
 
 namespace {
 
-/// Appends `count` linked functions to a pipeline create's tail through `append`
-/// (which answers the byte offset from the message start of what it appended): each
-/// one's name, constants, group name and specialized name, then their
-/// RgfxLinkedFunction records, whose offset it answers.
-template <typename Append>
-RgfxLinkedFunction linkedFunctionRecord(Append &append, const RgfxLinkedFunctionRef &r)
+/// The record of linked function `r`, its name, constants, group name and specialized name appended
+/// to a create's tail.
+RgfxLinkedFunction linkedFunctionRecord(const TailAppend &append, const RgfxLinkedFunctionRef &r)
 {
 	RgfxLinkedFunction m = {};
 	m.library_obj_id = r.function.library;
-	const uint32_t len =
-	    r.function.entry_point ? static_cast<uint32_t>(std::strlen(r.function.entry_point)) : 0;
-	m.name_offset = append(r.function.entry_point, len);
-	m.name_len = len;
-	m.constants_offset =
-	    append(r.function.constants, r.function.constant_count * sizeof(RgfxFunctionConstant));
-	m.constant_count = r.function.constant_count;
+	append.name(r.function.entry_point, m.name_offset, m.name_len);
+	append.run(r.function.constants, r.function.constant_count, m.constants_offset,
+	           m.constant_count);
 	m.list = r.list;
 	m.options = r.options;
-	if (r.list == RGFX_LINKED_GROUP && r.group != nullptr) {
-		const uint32_t glen = static_cast<uint32_t>(std::strlen(r.group));
-		m.group_offset = append(r.group, glen);
-		m.group_len = glen;
-	}
-	if (r.specialized_name != nullptr) {
-		const uint32_t slen = static_cast<uint32_t>(std::strlen(r.specialized_name));
-		m.specialized_name_offset = append(r.specialized_name, slen);
-		m.specialized_name_len = slen;
-	}
+	if (r.list == RGFX_LINKED_GROUP && r.group != nullptr)
+		append.name(r.group, m.group_offset, m.group_len);
+	if (r.specialized_name != nullptr)
+		append.name(r.specialized_name, m.specialized_name_offset, m.specialized_name_len);
 	return m;
 }
 
-template <typename Append>
-uint32_t appendLinkedFunctions(Append &append, const RgfxLinkedFunctionRef *refs, uint32_t count)
+/// Appends `count` linked functions to a pipeline create's tail, each as linkedFunctionRecord does,
+/// then their records, setting `at` to the records' offset and `n` to their count.
+void appendLinkedFunctions(const TailAppend &append, const RgfxLinkedFunctionRef *refs,
+                           uint32_t count, uint32_t &at, uint32_t &n)
 {
 	std::vector<RgfxLinkedFunction> records(count);
 	for (uint32_t i = 0; i < count; i++)
 		records[i] = linkedFunctionRecord(append, refs[i]);
-	return append(records.data(), count * sizeof(RgfxLinkedFunction));
+	append.run(records.data(), count, at, n);
 }
 
 } // namespace
@@ -1608,9 +1655,17 @@ void RgfxSerializer::setLibraryKey(RgfxObjId obj_id, const uint8_t *key)
 	m_libraryKeys[obj_id] = k;
 }
 
-void RgfxSerializer::postPipeline(uint32_t type, const uint8_t *message, uint32_t size,
-                                  RgfxCreated &out, RgfxPipelinePost *post)
+void RgfxSerializer::postPipeline(uint32_t type, const void *head, uint32_t head_n,
+                                  const std::vector<uint8_t> &tail, RgfxCreated &out,
+                                  RgfxPipelinePost *post)
 {
+	const std::vector<uint8_t> built = wholeMessage(head, head_n, tail, m_control.dataSize());
+	if (built.empty()) {
+		out.posted = false;
+		return;
+	}
+	const uint8_t *message = built.data();
+	const uint32_t size = static_cast<uint32_t>(built.size());
 	if (post != nullptr && post->known != nullptr && m_control.defers()) {
 		post->key = RgfxKnownPipelines::keyOf(type, message, size);
 		post->keyed = true;
@@ -1649,89 +1704,37 @@ RgfxCreated RgfxSerializer::createRenderPipeline(const RgfxRenderPipelineParams 
 	RgfxCreated out = {};
 	out.obj_id = m_ids.allocObjId();
 
-	// The functions, label and vertex descriptor go in the message tail, each
-	// addressed by a byte offset from the message start (the fixed head's size
-	// plus the segment's position in the tail).
-	const uint32_t head = sizeof(RgfxRenderPipelineCreate);
-	std::vector<uint8_t> tail;
-	auto append = [&](const void *data, size_t n) -> uint32_t {
-		uint32_t off = static_cast<uint32_t>(head + tail.size());
-		if (n) {
-			const uint8_t *b = static_cast<const uint8_t *>(data);
-			tail.insert(tail.end(), b, b + n);
-		}
-		return off;
-	};
-	auto nameLen = [](const char *s) -> uint32_t {
-		return s ? static_cast<uint32_t>(std::strlen(s)) : 0;
-	};
-
-	RgfxRenderPipelineCreate msg = {};
+	RgfxRenderPipelineCreate msg = p.msg;
 	msg.obj_id = out.obj_id;
 	msg.vertex_library_obj_id = p.vertex.library;
 	msg.fragment_library_obj_id = p.fragment.library;
-	// The private state, where the create carries it, follows the head first of all.
+	msg.flags |= (p.private_state != nullptr ? RGFX_RENDER_PIPELINE_PRIVATE_STATE : 0) |
+	             (m_sharesPipelines ? RGFX_RENDER_PIPELINE_ANSWER_KEY : 0);
+
+	// The functions, label and vertex descriptor go in the message tail, each addressed by a byte
+	// offset from the message start; the private state, where the create carries it, follows the
+	// head first of all.
+	std::vector<uint8_t> tail;
+	const TailAppend append{sizeof(msg), tail};
 	if (p.private_state != nullptr)
 		(void)append(p.private_state, sizeof(*p.private_state));
+	append.name(p.vertex.entry_point, msg.vertex_name_offset, msg.vertex_name_len);
+	append.name(p.fragment.entry_point, msg.fragment_name_offset, msg.fragment_name_len);
+	append.name(p.label, msg.label_offset, msg.label_len);
+	append.run(p.vertex.constants, p.vertex.constant_count, msg.vertex_constants_offset,
+	           msg.vertex_constant_count);
+	append.run(p.fragment.constants, p.fragment.constant_count, msg.fragment_constants_offset,
+	           msg.fragment_constant_count);
+	append.run(p.vertex_layouts, p.vertex_layout_count, msg.vertex_layouts_offset,
+	           msg.vertex_layout_count);
+	append.run(p.vertex_attributes, p.vertex_attribute_count, msg.vertex_attributes_offset,
+	           msg.vertex_attribute_count);
+	appendLinkedFunctions(append, p.vertex_linked, p.vertex_linked_count, msg.vertex_linked_offset,
+	                      msg.vertex_linked_count);
+	appendLinkedFunctions(append, p.fragment_linked, p.fragment_linked_count,
+	                      msg.fragment_linked_offset, msg.fragment_linked_count);
 
-	uint32_t vlen = nameLen(p.vertex.entry_point);
-	msg.vertex_name_offset = append(p.vertex.entry_point, vlen);
-	msg.vertex_name_len = vlen;
-	uint32_t flen = nameLen(p.fragment.entry_point);
-	msg.fragment_name_offset = append(p.fragment.entry_point, flen);
-	msg.fragment_name_len = flen;
-	uint32_t llen = nameLen(p.label);
-	msg.label_offset = append(p.label, llen);
-	msg.label_len = llen;
-	msg.vertex_constants_offset =
-	    append(p.vertex.constants, p.vertex.constant_count * sizeof(RgfxFunctionConstant));
-	msg.vertex_constant_count = p.vertex.constant_count;
-	msg.fragment_constants_offset =
-	    append(p.fragment.constants, p.fragment.constant_count * sizeof(RgfxFunctionConstant));
-	msg.fragment_constant_count = p.fragment.constant_count;
-	msg.vertex_layouts_offset =
-	    append(p.vertex_layouts, p.vertex_layout_count * sizeof(RgfxVertexBufferLayout));
-	msg.vertex_layout_count = p.vertex_layout_count;
-	msg.vertex_attributes_offset =
-	    append(p.vertex_attributes, p.vertex_attribute_count * sizeof(RgfxVertexAttribute));
-	msg.vertex_attribute_count = p.vertex_attribute_count;
-	msg.vertex_linked_offset = appendLinkedFunctions(append, p.vertex_linked, p.vertex_linked_count);
-	msg.vertex_linked_count = p.vertex_linked_count;
-	msg.fragment_linked_offset =
-	    appendLinkedFunctions(append, p.fragment_linked, p.fragment_linked_count);
-	msg.fragment_linked_count = p.fragment_linked_count;
-
-	msg.raster_sample_count = p.raster_sample_count;
-	uint32_t ncolor = p.color_attachment_count > 8 ? 8 : p.color_attachment_count;
-	msg.color_attachment_count = ncolor;
-	for (uint32_t i = 0; i < ncolor; i++)
-		msg.colors[i] = p.colors[i];
-	msg.depth_pixel_format = p.depth_pixel_format;
-	msg.stencil_pixel_format = p.stencil_pixel_format;
-	msg.flags = p.flags | (p.private_state != nullptr ? RGFX_RENDER_PIPELINE_PRIVATE_STATE : 0) |
-	            (m_sharesPipelines ? RGFX_RENDER_PIPELINE_ANSWER_KEY : 0);
-	msg.input_primitive_topology = p.input_primitive_topology;
-	msg.max_vertex_amplification_count = p.max_vertex_amplification_count;
-	msg.tessellation_partition_mode = p.tessellation_partition_mode;
-	msg.max_tessellation_factor = p.max_tessellation_factor;
-	msg.tessellation_factor_format = p.tessellation_factor_format;
-	msg.tessellation_control_point_index_type = p.tessellation_control_point_index_type;
-	msg.tessellation_factor_step_function = p.tessellation_factor_step_function;
-	msg.tessellation_output_winding_order = p.tessellation_output_winding_order;
-	msg.max_vertex_call_stack_depth = p.max_vertex_call_stack_depth;
-	msg.max_fragment_call_stack_depth = p.max_fragment_call_stack_depth;
-
-	uint64_t total = roundUp8(head + tail.size());
-	if (total > m_control.dataSize() || total > UINT32_MAX) {
-		out.posted = false;
-		return out;
-	}
-	std::vector<uint8_t> buf(static_cast<size_t>(total), 0);
-	std::memcpy(buf.data(), &msg, sizeof(msg));
-	if (!tail.empty())
-		std::memcpy(buf.data() + head, tail.data(), tail.size());
-	postPipeline(RGFX_CMD_RENDER_PIPELINE_CREATE, buf.data(),
-	             static_cast<uint32_t>(total), out, post);
+	postPipeline(RGFX_CMD_RENDER_PIPELINE_CREATE, &msg, sizeof(msg), tail, out, post);
 	return out;
 }
 
@@ -1740,85 +1743,34 @@ RgfxCreated RgfxSerializer::createMeshRenderPipeline(const RgfxMeshRenderPipelin
 	RgfxCreated out = {};
 	out.obj_id = m_ids.allocObjId();
 
-	// The functions, label, constants and linked functions go in the message tail, each addressed
-	// by a byte offset from the message start, as a render pipeline's.
-	const uint32_t head = sizeof(RgfxMeshRenderPipelineCreate);
-	std::vector<uint8_t> tail;
-	auto append = [&](const void *data, size_t n) -> uint32_t {
-		uint32_t off = static_cast<uint32_t>(head + tail.size());
-		if (n) {
-			const uint8_t *b = static_cast<const uint8_t *>(data);
-			tail.insert(tail.end(), b, b + n);
-		}
-		return off;
-	};
-	auto nameLen = [](const char *s) -> uint32_t {
-		return s ? static_cast<uint32_t>(std::strlen(s)) : 0;
-	};
-
-	RgfxMeshRenderPipelineCreate msg = {};
+	RgfxMeshRenderPipelineCreate msg = p.msg;
 	msg.obj_id = out.obj_id;
 	msg.object_library_obj_id = p.object.library;
 	msg.mesh_library_obj_id = p.mesh.library;
 	msg.fragment_library_obj_id = p.fragment.library;
-	uint32_t olen = nameLen(p.object.entry_point);
-	msg.object_name_offset = append(p.object.entry_point, olen);
-	msg.object_name_len = olen;
-	uint32_t mlen = nameLen(p.mesh.entry_point);
-	msg.mesh_name_offset = append(p.mesh.entry_point, mlen);
-	msg.mesh_name_len = mlen;
-	uint32_t flen = nameLen(p.fragment.entry_point);
-	msg.fragment_name_offset = append(p.fragment.entry_point, flen);
-	msg.fragment_name_len = flen;
-	uint32_t llen = nameLen(p.label);
-	msg.label_offset = append(p.label, llen);
-	msg.label_len = llen;
-	msg.object_constants_offset =
-	    append(p.object.constants, p.object.constant_count * sizeof(RgfxFunctionConstant));
-	msg.object_constant_count = p.object.constant_count;
-	msg.mesh_constants_offset =
-	    append(p.mesh.constants, p.mesh.constant_count * sizeof(RgfxFunctionConstant));
-	msg.mesh_constant_count = p.mesh.constant_count;
-	msg.fragment_constants_offset =
-	    append(p.fragment.constants, p.fragment.constant_count * sizeof(RgfxFunctionConstant));
-	msg.fragment_constant_count = p.fragment.constant_count;
-	msg.object_linked_offset = appendLinkedFunctions(append, p.object_linked, p.object_linked_count);
-	msg.object_linked_count = p.object_linked_count;
-	msg.mesh_linked_offset = appendLinkedFunctions(append, p.mesh_linked, p.mesh_linked_count);
-	msg.mesh_linked_count = p.mesh_linked_count;
-	msg.fragment_linked_offset =
-	    appendLinkedFunctions(append, p.fragment_linked, p.fragment_linked_count);
-	msg.fragment_linked_count = p.fragment_linked_count;
 
-	msg.raster_sample_count = p.raster_sample_count;
-	uint32_t ncolor = p.color_attachment_count > 8 ? 8 : p.color_attachment_count;
-	msg.color_attachment_count = ncolor;
-	for (uint32_t i = 0; i < ncolor; i++)
-		msg.colors[i] = p.colors[i];
-	msg.depth_pixel_format = p.depth_pixel_format;
-	msg.stencil_pixel_format = p.stencil_pixel_format;
-	msg.flags = p.flags;
-	msg.max_total_threads_per_object_threadgroup = p.max_total_threads_per_object_threadgroup;
-	msg.max_total_threads_per_mesh_threadgroup = p.max_total_threads_per_mesh_threadgroup;
-	msg.max_total_threadgroups_per_mesh_grid = p.max_total_threadgroups_per_mesh_grid;
-	msg.payload_memory_length = p.payload_memory_length;
-	msg.max_vertex_amplification_count = p.max_vertex_amplification_count;
-	for (int i = 0; i < 3; i++) {
-		msg.required_threads_per_object_threadgroup[i] = p.required_threads_per_object_threadgroup[i];
-		msg.required_threads_per_mesh_threadgroup[i] = p.required_threads_per_mesh_threadgroup[i];
-	}
+	// The functions, label, constants and linked functions go in the message tail, as a render
+	// pipeline's.
+	std::vector<uint8_t> tail;
+	const TailAppend append{sizeof(msg), tail};
+	append.name(p.object.entry_point, msg.object_name_offset, msg.object_name_len);
+	append.name(p.mesh.entry_point, msg.mesh_name_offset, msg.mesh_name_len);
+	append.name(p.fragment.entry_point, msg.fragment_name_offset, msg.fragment_name_len);
+	append.name(p.label, msg.label_offset, msg.label_len);
+	append.run(p.object.constants, p.object.constant_count, msg.object_constants_offset,
+	           msg.object_constant_count);
+	append.run(p.mesh.constants, p.mesh.constant_count, msg.mesh_constants_offset,
+	           msg.mesh_constant_count);
+	append.run(p.fragment.constants, p.fragment.constant_count, msg.fragment_constants_offset,
+	           msg.fragment_constant_count);
+	appendLinkedFunctions(append, p.object_linked, p.object_linked_count, msg.object_linked_offset,
+	                      msg.object_linked_count);
+	appendLinkedFunctions(append, p.mesh_linked, p.mesh_linked_count, msg.mesh_linked_offset,
+	                      msg.mesh_linked_count);
+	appendLinkedFunctions(append, p.fragment_linked, p.fragment_linked_count,
+	                      msg.fragment_linked_offset, msg.fragment_linked_count);
 
-	uint64_t total = roundUp8(head + tail.size());
-	if (total > m_control.dataSize() || total > UINT32_MAX) {
-		out.posted = false;
-		return out;
-	}
-	std::vector<uint8_t> buf(static_cast<size_t>(total), 0);
-	std::memcpy(buf.data(), &msg, sizeof(msg));
-	if (!tail.empty())
-		std::memcpy(buf.data() + head, tail.data(), tail.size());
-	postPipeline(RGFX_CMD_MESH_RENDER_PIPELINE_CREATE, buf.data(),
-	             static_cast<uint32_t>(total), out, nullptr);
+	postPipeline(RGFX_CMD_MESH_RENDER_PIPELINE_CREATE, &msg, sizeof(msg), tail, out, nullptr);
 	return out;
 }
 
@@ -1828,69 +1780,37 @@ RgfxCreated RgfxSerializer::createComputePipeline(const RgfxComputePipelineParam
 	RgfxCreated out = {};
 	out.obj_id = m_ids.allocObjId();
 
-	const uint32_t head = sizeof(RgfxComputePipelineCreate);
-	std::vector<uint8_t> tail;
-	auto append = [&](const void *data, size_t n) -> uint32_t {
-		uint32_t off = static_cast<uint32_t>(head + tail.size());
-		if (n) {
-			const uint8_t *b = static_cast<const uint8_t *>(data);
-			tail.insert(tail.end(), b, b + n);
-		}
-		return off;
-	};
-
-	RgfxComputePipelineCreate msg = {};
+	RgfxComputePipelineCreate msg = p.msg;
 	msg.obj_id = out.obj_id;
 	msg.function_library_obj_id = p.function.library;
-	uint32_t nlen = p.function.entry_point
-	                    ? static_cast<uint32_t>(std::strlen(p.function.entry_point))
-	                    : 0;
-	msg.name_offset = append(p.function.entry_point, nlen);
-	msg.name_len = nlen;
-	msg.constants_offset =
-	    append(p.function.constants, p.function.constant_count * sizeof(RgfxFunctionConstant));
-	msg.constant_count = p.function.constant_count;
-	msg.flags = p.flags | (m_sharesPipelines ? RGFX_COMPUTE_PIPELINE_ANSWER_KEY : 0);
-	msg.max_total_threads_per_threadgroup = p.max_total_threads_per_threadgroup;
-	msg.max_call_stack_depth = p.max_call_stack_depth;
-	msg.stage_input_layouts_offset = append(
-	    p.stage_input_layouts, p.stage_input_layout_count * sizeof(RgfxVertexBufferLayout));
-	msg.stage_input_layout_count = p.stage_input_layout_count;
-	msg.stage_input_attributes_offset = append(
-	    p.stage_input_attributes, p.stage_input_attribute_count * sizeof(RgfxVertexAttribute));
-	msg.stage_input_attribute_count = p.stage_input_attribute_count;
-	msg.stage_input_index_type = p.stage_input_index_type;
-	msg.stage_input_index_buffer_index = p.stage_input_index_buffer_index;
-	msg.linked_offset = appendLinkedFunctions(append, p.linked, p.linked_count);
-	msg.linked_count = p.linked_count;
+	msg.flags |= m_sharesPipelines ? RGFX_COMPUTE_PIPELINE_ANSWER_KEY : 0;
+
+	const uint32_t head = sizeof(msg);
+	std::vector<uint8_t> tail;
+	const TailAppend append{head, tail};
+	append.name(p.function.entry_point, msg.name_offset, msg.name_len);
+	append.run(p.function.constants, p.function.constant_count, msg.constants_offset,
+	           msg.constant_count);
+	append.run(p.stage_input_layouts, p.stage_input_layout_count, msg.stage_input_layouts_offset,
+	           msg.stage_input_layout_count);
+	append.run(p.stage_input_attributes, p.stage_input_attribute_count,
+	           msg.stage_input_attributes_offset, msg.stage_input_attribute_count);
+	appendLinkedFunctions(append, p.linked, p.linked_count, msg.linked_offset, msg.linked_count);
 	// The dynamic libraries end the message: their install names first, then, from a multiple of
 	// 8, the run of records the host reads from the message's end.
 	if (p.library_count > 0) {
 		std::vector<RgfxPipelineLibrary> records(p.library_count);
 		for (uint32_t i = 0; i < p.library_count; i++) {
 			records[i].obj_id = p.libraries[i].library;
-			if (const char *name = p.libraries[i].install_name) {
-				const uint32_t n = static_cast<uint32_t>(std::strlen(name));
-				records[i].name_offset = append(name, n);
-				records[i].name_len = n;
-			}
+			if (const char *name = p.libraries[i].install_name)
+				append.name(name, records[i].name_offset, records[i].name_len);
 		}
 		tail.resize(roundUp8(head + tail.size()) - head, 0);
 		append(records.data(), records.size() * sizeof(RgfxPipelineLibrary));
 		msg.library_count = p.library_count;
 	}
 
-	uint64_t total = roundUp8(head + tail.size());
-	if (total > m_control.dataSize() || total > UINT32_MAX) {
-		out.posted = false;
-		return out;
-	}
-	std::vector<uint8_t> buf(static_cast<size_t>(total), 0);
-	std::memcpy(buf.data(), &msg, sizeof(msg));
-	if (!tail.empty())
-		std::memcpy(buf.data() + head, tail.data(), tail.size());
-	postPipeline(RGFX_CMD_COMPUTE_PIPELINE_CREATE, buf.data(),
-	             static_cast<uint32_t>(total), out, post);
+	postPipeline(RGFX_CMD_COMPUTE_PIPELINE_CREATE, &msg, head, tail, out, post);
 	return out;
 }
 
@@ -1919,33 +1839,21 @@ RgfxCreated RgfxSerializer::createFunctionHandle(RgfxObjId pipeline,
 	RgfxCreated out = {};
 	*state = {};
 	out.status = kRgfxNoAnswer;
-	if (!m_functionPointers || m_ask == nullptr)
+	if (m_ask == nullptr)
 		return out;
 	out.obj_id = m_ids.allocObjId();
-	const uint32_t head = sizeof(RgfxFunctionHandleCreate);
 	std::vector<uint8_t> tail;
-	auto append = [&](const void *data, size_t n) -> uint32_t {
-		uint32_t off = static_cast<uint32_t>(head + tail.size());
-		if (n) {
-			const uint8_t *b = static_cast<const uint8_t *>(data);
-			tail.insert(tail.end(), b, b + n);
-		}
-		return off;
-	};
+	const TailAppend append{sizeof(RgfxFunctionHandleCreate), tail};
 	RgfxFunctionHandleCreate msg = {};
 	msg.obj_id = out.obj_id;
 	msg.pipeline_obj_id = pipeline;
 	msg.function = linkedFunctionRecord(append, function);
-	const uint64_t total = roundUp8(head + tail.size());
-	if (total > m_control.dataSize() / 2)
+	const std::vector<uint8_t> buf =
+	    wholeQuestion(RGFX_CMD_FUNCTION_HANDLE_CREATE, msg, tail, m_control.dataSize() / 2);
+	if (buf.empty())
 		return out;
-	msg.header.type = RGFX_CMD_FUNCTION_HANDLE_CREATE;
-	msg.header.size = static_cast<uint32_t>(total);
-	std::vector<uint8_t> buf(static_cast<size_t>(total), 0);
-	std::memcpy(buf.data(), &msg, sizeof(msg));
-	if (!tail.empty())
-		std::memcpy(buf.data() + head, tail.data(), tail.size());
-	askFunctionPointer(m_ask, m_askContext, buf.data(), static_cast<uint32_t>(total), out, state);
+	askFunctionPointer(m_ask, m_askContext, buf.data(), static_cast<uint32_t>(buf.size()), out,
+	                   state);
 	return out;
 }
 
@@ -1955,7 +1863,7 @@ RgfxCreated RgfxSerializer::createFunctionTable(RgfxObjId pipeline, uint64_t cou
 	RgfxCreated out = {};
 	*state = {};
 	out.status = kRgfxNoAnswer;
-	if (!m_functionPointers || m_ask == nullptr)
+	if (m_ask == nullptr)
 		return out;
 	out.obj_id = m_ids.allocObjId();
 	RgfxFunctionTableCreate msg = {};
@@ -1972,8 +1880,6 @@ RgfxCreated RgfxSerializer::createFunctionTable(RgfxObjId pipeline, uint64_t cou
 bool RgfxSerializer::setFunctionTable(RgfxObjId table, uint64_t first, const RgfxObjId *handles,
                                       uint64_t count)
 {
-	if (!m_functionPointers)
-		return false;
 	const uint64_t head = sizeof(RgfxFunctionTableSet);
 	const uint64_t room = m_control.dataSize() / 2;
 	const uint64_t run = room > head ? (room - head) / sizeof(RgfxObjId) : 0;
@@ -2005,7 +1911,7 @@ RgfxCreated RgfxSerializer::createEvent()
 
 	RgfxObjectCreate msg = {};
 	msg.obj_id = out.obj_id;
-	out.posted = m_control.tryPost(RGFX_CMD_EVENT_CREATE, &msg, sizeof(msg), &out.seqno);
+	post(RGFX_CMD_EVENT_CREATE, msg, out);
 	return out;
 }
 
@@ -2016,7 +1922,7 @@ RgfxCreated RgfxSerializer::createFence()
 
 	RgfxObjectCreate msg = {};
 	msg.obj_id = out.obj_id;
-	out.posted = m_control.tryPost(RGFX_CMD_FENCE_CREATE, &msg, sizeof(msg), &out.seqno);
+	post(RGFX_CMD_FENCE_CREATE, msg, out);
 	return out;
 }
 
@@ -2028,8 +1934,7 @@ RgfxCreated RgfxSerializer::createSharedEvent(uint64_t initial_value)
 	RgfxSharedEventCreate msg = {};
 	msg.obj_id = out.obj_id;
 	msg.initial_value = initial_value;
-	out.posted =
-	    m_control.tryPost(RGFX_CMD_SHARED_EVENT_CREATE, &msg, sizeof(msg), &out.seqno);
+	post(RGFX_CMD_SHARED_EVENT_CREATE, msg, out);
 	return out;
 }
 
@@ -2050,8 +1955,7 @@ RgfxCreated RgfxSerializer::createVideoSession(uint32_t codec, uint32_t directio
 	msg.obj_id = out.obj_id;
 	msg.codec = codec;
 	msg.direction = direction;
-	out.posted =
-	    m_control.tryPost(RGFX_CMD_VIDEO_SESSION_CREATE, &msg, sizeof(msg), &out.seqno);
+	post(RGFX_CMD_VIDEO_SESSION_CREATE, msg, out);
 	return out;
 }
 

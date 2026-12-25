@@ -1,13 +1,25 @@
 //! The commands. With none, reims-ctl opens its interactive interface (tui.rs).
 
 use crate::create::{self, DiskSource, ImportMode, Spec};
+use crate::film;
+use crate::hands::{self, Button, Chord, Hands, Spot};
 use crate::host::{Host, Profile};
+use crate::piece::{self, Piece};
+use crate::runtime::State;
+use crate::screen::{self, Area, Cut, FrameDir, Target};
+use crate::view::keys::Mods;
 use crate::vm::{self, Registry, Vm, format_mib, parse_size_mib};
-use crate::{gpu, install, logs, opencore, paths, qemu, reims_util, runtime, update, view};
+use crate::{
+    bluetooth_sharing, cells, gpu, install, logs, opencore, paths, qemu, reims_util, runtime,
+    update, view,
+};
 use anyhow::{Context, Result, anyhow, bail};
+use clap::error::ErrorKind;
 use clap::{Args, Parser, Subcommand};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 /// What `reims-ctl --help` ends with: where VMs live, in the host's own form (paths.rs).
 const AFTER_HELP: &str = if cfg!(windows) {
@@ -17,6 +29,36 @@ const AFTER_HELP: &str = if cfg!(windows) {
     "VMs live in ~/.local/share/reims-ctl/vms unless created elsewhere (--dir); \
      `reims-ctl command NAME` prints the QEMU command a VM runs, for scripts of your own."
 };
+
+/// What stands for each space of a line to copy ([`whole`]) while clap lays the help out: a
+/// character it breaks no line at, and as wide as the space [`help_text`] puts back.
+const KEPT_SPACE: char = '\u{a0}';
+
+/// A line of the help that a person copies, kept on one line of the output whatever the
+/// terminal's width: clap wraps the help at that width, 100 columns at most, and a rule or a
+/// command with a line break in it does not work where it is pasted.
+fn whole(line: &str) -> String {
+    line.replace(' ', &KEPT_SPACE.to_string())
+}
+
+/// The help clap laid out, with the spaces of the lines to copy ([`whole`]) as spaces again.
+fn help_text(help: &clap::Error) -> String {
+    let text = help.render().ansi().to_string();
+    text.replace(KEPT_SPACE, " ")
+}
+
+/// The command line, or, where it asks for the help or is wrong, what clap says of it and the
+/// end of the process, as [`Parser::parse`] ends it.
+pub fn parse() -> Cli {
+    Cli::try_parse().unwrap_or_else(|e| {
+        if e.kind() != ErrorKind::DisplayHelp {
+            e.exit();
+        }
+        // As clap prints it: a reader that is gone is no error here.
+        let _ = write!(anstream::stdout(), "{}", help_text(&e));
+        std::process::exit(e.exit_code());
+    })
+}
 
 /// What `reims-ctl --version` says: the build's version, its commit's date and short hash, and
 /// the build's stamp, the commit its checkout was at, `-dirty` where it had local changes
@@ -88,7 +130,20 @@ pub enum Cmd {
         /// sets or inherits (repeatable)
         #[arg(long = "env")]
         env: Vec<String>,
+        /// Boot a suspended VM fresh, which loses what was unsaved in its open apps
+        #[arg(long)]
+        discard_suspended: bool,
+        /// Do not ask before --discard-suspended
+        #[arg(long, short, requires = "discard_suspended")]
+        yes: bool,
     },
+    /// Save a running VM to disk as it is, its open apps with it, and end it: `reims-ctl start`
+    /// brings it back where it was
+    ///
+    /// Bring it back before you update this computer's graphics driver or its system: after an
+    /// update it can only be booted fresh, and what was unsaved in its open apps is lost. Ctrl-C
+    /// while it saves gives the save up, and the VM runs on.
+    Suspend { name: String },
     /// Shut a VM down; if the guest has not shut down when the timeout ends, power it off
     #[command(after_help = STOP_HELP)]
     Stop {
@@ -101,8 +156,8 @@ pub enum Cmd {
         #[arg(long)]
         timeout: Option<u64>,
     },
-    /// Resume a VM that QEMU paused because this host's disk is full, once there is room on it
-    /// again: its guest carries on from where it stopped
+    /// Resume a paused VM: one QEMU paused because this host's disk is full, once there is room
+    /// on it again, or one whose suspend was cut off. Its guest carries on from where it stopped
     Resume { name: String },
     /// Show which of a running x86-64 VM's displays are plugged in, and plug one in or out
     ///
@@ -134,6 +189,217 @@ pub enum Cmd {
         /// How to draw the screen (by default, the best the terminal answers it can show)
         #[arg(long, value_enum)]
         protocol: Option<view::Protocol>,
+    },
+    /// Save what a running VM's screen shows as a PNG file
+    ///
+    /// Save what a running VM's screen shows as a PNG file, display 0 by default. It works on a
+    /// VM started headless too. With reims-vgpu's graphics, the picture has no mouse pointer.
+    Screenshot {
+        name: String,
+        /// The display to save, 0 to 3
+        #[arg(long, value_name = "N", default_value_t = 0,
+              value_parser = clap::value_parser!(u32).range(..i64::from(vm::DISPLAYS_MAX)))]
+        display: u32,
+        /// Write it to this file, replacing it, instead of one in the Downloads folder
+        #[arg(long, short, value_name = "FILE")]
+        output: Option<PathBuf>,
+        /// Only this part of the display, in its pixels
+        #[arg(long, value_name = "X,Y,WIDTH,HEIGHT", value_parser = area)]
+        area: Option<Area>,
+        /// At most this many pixels across; the picture keeps its shape and is never enlarged
+        #[arg(long, value_name = "WIDTH", value_parser = clap::value_parser!(u32).range(1..))]
+        max_width: Option<u32>,
+        /// At most this many pixels down
+        #[arg(long, value_name = "HEIGHT", value_parser = clap::value_parser!(u32).range(1..))]
+        max_height: Option<u32>,
+    },
+    /// Click a spot of a running VM's screen
+    #[command(after_help = HANDS_HELP)]
+    Click {
+        name: String,
+        /// Pixels across
+        x: u32,
+        /// Pixels down
+        y: u32,
+        #[arg(long, value_enum, default_value_t)]
+        button: Button,
+        /// 2 for a double click, 3 for a triple one
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=3))]
+        count: u32,
+        #[command(flatten)]
+        held: Held,
+        #[command(flatten)]
+        of: OfPicture,
+    },
+    /// Move a running VM's mouse pointer to a spot of its screen
+    #[command(after_help = HANDS_HELP)]
+    Move {
+        name: String,
+        /// Pixels across
+        x: u32,
+        /// Pixels down
+        y: u32,
+        #[command(flatten)]
+        of: OfPicture,
+    },
+    /// Drag the mouse across a running VM's screen, from the first point through the others
+    #[command(after_help = HANDS_HELP)]
+    Drag {
+        name: String,
+        /// The points, in pixels across and down
+        #[arg(value_name = "X,Y", num_args = 2.., required = true, value_parser = point)]
+        path: Vec<(u32, u32)>,
+        /// How long it takes, up to 10 s
+        #[arg(long, value_name = "SECONDS", default_value = "0.5", value_parser = up_to_longest)]
+        seconds: Duration,
+        #[arg(long, value_enum, default_value_t)]
+        button: Button,
+        #[command(flatten)]
+        held: Held,
+        #[command(flatten)]
+        of: OfPicture,
+    },
+    /// Turn the mouse wheel at a spot of a running VM's screen
+    ///
+    /// Turn the mouse wheel at a spot of a running VM's screen. It goes the other way where the VM's
+    /// user turned macOS's natural scrolling off.
+    #[command(after_help = HANDS_HELP)]
+    Scroll {
+        name: String,
+        /// Pixels across
+        x: u32,
+        /// Pixels down
+        y: u32,
+        /// Wheel steps towards the end of the page; less than 0 towards its start
+        #[arg(long, value_name = "STEPS", allow_negative_numbers = true,
+              value_parser = clap::value_parser!(i32).range(-100..=100))]
+        down: i32,
+        #[command(flatten)]
+        held: Held,
+        #[command(flatten)]
+        of: OfPicture,
+    },
+    /// Type text into a running VM, where its keyboard's focus is
+    ///
+    /// Type text into a running VM, where its keyboard's focus is; a line's end presses Return.
+    /// It is typed as a US keyboard's keys, so where macOS has another keyboard layout some
+    /// characters come out different: choose U.S. or ABC in macOS's input menu first. What those
+    /// layouts have on Option is typed too, such as é, ß and €. Text with a character they don't
+    /// have, such as ő, is not typed.
+    Type {
+        name: String,
+        /// The text; read from stdin where it is left out, which keeps a password out of the
+        /// shell's history
+        text: Option<String>,
+    },
+    /// Press a key or a shortcut on a running VM's keyboard, such as return, cmd+c or cmd+shift+4
+    ///
+    /// Press keys on a running VM's keyboard, one after another: each a character or a name
+    /// (return, tab, space, backspace, forward_delete, escape, left, right, up, down, home, end,
+    /// page_up, page_down, f1 to f12), with cmd, opt, ctrl and shift before it, joined with +.
+    Key {
+        name: String,
+        #[arg(required = true, value_name = "KEY")]
+        keys: Vec<Chord>,
+        /// How long each is held down, up to 10 s
+        #[arg(long, value_name = "SECONDS", default_value = "0", value_parser = up_to_longest)]
+        seconds: Duration,
+    },
+    /// Wait until a running VM's screen changes, or stands still for a second
+    ///
+    /// Wait until a running VM's screen changes, or stands still for a second. It ends with an
+    /// error where that doesn't come in time. A change of less than a thousandth of the picture, as
+    /// a clock's or a blinking caret's, doesn't count.
+    Wait {
+        name: String,
+        #[arg(value_enum)]
+        until: screen::Until,
+        /// Which of the VM's displays, from 0
+        #[arg(long, value_name = "N", default_value_t = 0,
+              value_parser = clap::value_parser!(u32).range(..i64::from(vm::DISPLAYS_MAX)))]
+        display: u32,
+        /// Only this part of the display, in its pixels
+        #[arg(long, value_name = "X,Y,WIDTH,HEIGHT", value_parser = area)]
+        area: Option<Area>,
+        /// The longest to wait, up to 120 s
+        #[arg(long, value_name = "SECONDS", default_value = "10", value_parser = up_to_a_wait)]
+        seconds: Duration,
+    },
+    /// Find a piece of an earlier picture on a running VM's screen, or wait for it
+    ///
+    /// Find a button, an icon or a word on a running VM's screen, wherever it is, by a picture of
+    /// it, and wait for it where it isn't there. It prints where its middle is, as click takes it;
+    /// one line for each where there are several, the one most like it first. It compares pixels,
+    /// so the piece has to look as it does in the picture, at its size. It ends with an error where
+    /// it doesn't come in time.
+    Find {
+        name: String,
+        /// A PNG of the piece alone, as screenshot --area saves one
+        piece: PathBuf,
+        /// Which of the VM's displays, from 0
+        #[arg(long, value_name = "N", default_value_t = 0,
+              value_parser = clap::value_parser!(u32).range(..i64::from(vm::DISPLAYS_MAX)))]
+        display: u32,
+        /// The longest to wait for it, up to 120 s
+        #[arg(long, value_name = "SECONDS", default_value = "10", value_parser = up_to_a_wait)]
+        seconds: Duration,
+    },
+    /// Give a running VM copies of files, on a read-only disc
+    ///
+    /// Give a running VM copies of files. macOS shows them on a disc named Files, in Finder and at
+    /// /Volumes/Files, which can only be read; nothing is installed in it. It takes files, not
+    /// folders, each smaller than 4 GiB. Eject the disc in macOS before you send again.
+    Send {
+        name: String,
+        #[arg(required = true, value_name = "FILE")]
+        files: Vec<PathBuf>,
+    },
+    /// Save files of a running VM on this computer, from a disk it gives macOS
+    ///
+    /// Save files of a running VM on this computer. The first time, the VM gets an empty disk named
+    /// OUTBOX, in Finder and at /Volumes/OUTBOX, for up to 4 GB; nothing is installed in it. Copy
+    /// files and folders to it in macOS, eject it there, and run the command again: it saves them
+    /// in FOLDER. It replaces nothing: a name that is there already is refused.
+    Receive {
+        name: String,
+        #[arg(value_name = "FOLDER")]
+        to: PathBuf,
+    },
+    /// Record a running VM's screen, without sound, as an animated PNG, which browsers play
+    ///
+    /// Record a running VM's screen as an animated PNG, which browsers and most picture viewers
+    /// play. It has no sound and doesn't show the mouse pointer. Ctrl-C ends it early and keeps it.
+    Record {
+        name: String,
+        /// The display to record, 0 to 3
+        #[arg(long, value_name = "N", default_value_t = 0,
+              value_parser = clap::value_parser!(u32).range(..i64::from(vm::DISPLAYS_MAX)))]
+        display: u32,
+        /// Write it to this file, replacing it, instead of one in the Downloads folder
+        #[arg(long, short, value_name = "FILE")]
+        output: Option<PathBuf>,
+        /// How long, up to 60 s
+        #[arg(long, value_name = "SECONDS", default_value = "10", value_parser = up_to_a_film)]
+        seconds: Duration,
+        /// Pictures a second, up to 10
+        #[arg(long, value_name = "N", default_value_t = film::FPS,
+              value_parser = clap::value_parser!(u32).range(1..=i64::from(film::MOST_FPS)))]
+        fps: u32,
+        /// At most this many pixels across
+        #[arg(long, value_name = "WIDTH", default_value_t = film::WIDTH,
+              value_parser = clap::value_parser!(u32).range(1..))]
+        max_width: u32,
+    },
+    /// Let an AI client see and work the VMs' screens, over the Model Context Protocol on stdin
+    /// and stdout
+    ///
+    /// Let an AI client see the VMs' screens, work their mouse and keyboard, and start and stop
+    /// them. The client runs this command itself and speaks the Model Context Protocol on its
+    /// stdin and stdout: docs/mcp-server.md says how to set one up. The client can do in a VM
+    /// what a person at its screen can. It can't change a VM's settings or delete one.
+    McpServer {
+        /// The VMs the client may see; all of them where none is named
+        names: Vec<String>,
     },
     /// Print a shell script that starts a VM as reims-ctl start does: it has reims-ctl ready the
     /// VM first, as a start does (its OpenCore image's drivers, its logs), then runs the QEMU
@@ -182,6 +448,9 @@ pub enum Cmd {
     },
     /// List the GPUs a VM can be given (Linux and Windows)
     Gpus,
+    /// List the webcams a VM can be given (Linux and Windows)
+    #[command(after_help = WEBCAMS_HELP)]
+    Webcams,
     /// List this host's USB devices, and give a VM some or take them back (Linux and Windows)
     #[command(after_help = usb_help())]
     Usb {
@@ -193,6 +462,22 @@ pub enum Cmd {
         /// Take this device back from the VM (repeatable)
         #[arg(long, value_name = "DEVICE")]
         remove: Vec<String>,
+        /// Do not ask before a drive is taken back from a running VM
+        #[arg(long, short, requires = "remove")]
+        yes: bool,
+    },
+    /// Show, install or remove the services that share this host's Bluetooth with VMs, and give
+    /// them AirDrop (Linux)
+    ///
+    /// Show, install or remove the service that shares this host's Bluetooth with the VMs that
+    /// have --wireless on, while this host goes on using it, and the one that gives them AirDrop
+    /// where this host's Wi-Fi card can do it. An install or a removal asks for sudo, and an
+    /// install says first what it installs.
+    #[command(name = "bluetooth-sharing")]
+    BluetoothSharing {
+        /// What to do; how the service stands without it
+        #[arg(value_enum)]
+        action: Option<SharingAction>,
     },
     /// List this host's disks, and give a VM whole ones or take them back (Linux)
     #[command(after_help = DISKS_HELP)]
@@ -213,6 +498,32 @@ pub enum Cmd {
         #[command(subcommand)]
         action: SnapshotCmd,
     },
+    /// Upgrade the macOS of an Apple silicon VM that's shut down, keeping its files, apps, users
+    /// and settings
+    ///
+    /// Upgrade the macOS of an Apple silicon VM that's shut down, keeping its files, apps, users
+    /// and settings. The VM is kept as it was in a snapshot, to go back to. macOS can't do this
+    /// itself in such a VM; an x86-64 VM's macOS updates itself, in System Settings. Without a VM,
+    /// this is `reims-ctl update`, which updates reims-ctl.
+    #[command(after_help = UPGRADE_HELP)]
+    Upgrade {
+        /// The VM; without one, reims-ctl itself is updated
+        name: Option<String>,
+        /// The macOS to upgrade to: `latest`, a version or build, or an IPSW's path
+        #[arg(
+            long,
+            default_value = "latest",
+            value_name = "MACOS",
+            requires = "name"
+        )]
+        ipsw: String,
+        /// Do not ask
+        #[arg(long, short, requires = "name")]
+        yes: bool,
+        /// Without a VM, `reims-ctl update`'s --channel
+        #[arg(long, value_enum, hide = true, conflicts_with = "name")]
+        channel: Option<update::Channel>,
+    },
     /// List what's downloaded for new VMs (macOS installers and IPSWs) and the space each
     /// takes, or delete one
     Downloads {
@@ -232,10 +543,11 @@ pub enum Cmd {
     /// Zip a VM's logs, settings and the host's details into Downloads, for a bug report
     #[command(after_help = report_help())]
     Report { name: String },
-    /// Update reims-ctl and its QEMU from the checkout it was installed from
+    /// Update reims-ctl and its QEMU: to the newest release, or from the checkout they were built
+    /// from
     #[command(after_help = update_help())]
     Update {
-        /// Switch the checkout to this channel first; later updates stay on it
+        /// Switch to this channel first; later updates stay on it
         #[arg(long, value_enum)]
         channel: Option<update::Channel>,
     },
@@ -273,6 +585,16 @@ pub enum Cmd {
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
+    /// What a start runs beside a VM's QEMU, the process PID, to have the person asked before a
+    /// log-out or a shutdown while macOS runs, and to shut macOS down before the session ends
+    #[cfg(target_os = "linux")]
+    #[command(name = "__shutdown-lock", hide = true)]
+    ShutdownLock { name: String, pid: i32 },
+    /// What an update of a prebuilt release runs of the new reims-ctl: downloads the Ambrosia it
+    /// boots arm64 VMs on, where there is such a VM, and names a Bluetooth sharing service that is
+    /// older than it
+    #[command(name = "__fetch-ambrosia", hide = true)]
+    FetchAmbrosia,
     #[command(name = "__record-install", hide = true)]
     RecordInstall {
         #[arg(long)]
@@ -286,6 +608,14 @@ pub enum Cmd {
         #[arg(long)]
         shell: Option<PathBuf>,
     },
+}
+
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+pub enum SharingAction {
+    /// Install it, or renew it after an update
+    Install,
+    /// Take it out again
+    Remove,
 }
 
 const START_HELP: &str = "\
@@ -319,13 +649,34 @@ family: Core i5 and i7 are named at 2 to 8 CPUs, Core i9 at 5 to 8, Core i3 at 2
 at 1 to 8. A VM of 9 to 16 CPUs shows as a 16-Core Intel Xeon W on every host, the one family \
 Apple named with 16 cores, and one of more says Unknown.";
 
+/// The status `reims-ctl stop` exits with where it powered the VM off though no `--force` asked for
+/// that: a script tells it from macOS's own shutdown, 0, and from a stop that failed, 1 (clap's
+/// own is 2).
+const POWERED_OFF: i32 = 3;
+
+/// The status a stop that left its VM `off` exits with.
+fn stop_status(off: runtime::Off, force: bool) -> i32 {
+    match off {
+        runtime::Off::Cut if !force => POWERED_OFF,
+        _ => 0,
+    }
+}
+
 const STOP_HELP: &str = "\
 Stop presses Control-Option-Command-Power on the guest's keyboard at once, which quits macOS's \
 apps and shuts it down, asking about unsaved documents. Where the guest still runs a third of the \
 timeout in, stop presses the VM's power button and asks macOS to shut down through reims-vgpu's \
 drivers, which run macOS's own shutdown -h now: that shuts down a guest that ignores the keys and \
 the button, as Setup Assistant does. At the timeout stop powers the VM off. With no timeout it \
-asks nothing of the drivers, and waits for the guest.
+asks nothing of the drivers, and waits for the guest; where the guest stands still, as on a full \
+disk, it powers nothing off and says why. A VM that this computer's hypervisor could not go on with \
+can't run on, so stop powers it off at once, whatever the timeout.
+
+Stop exits with 0 once macOS has shut down, and with 3 where it powered the VM off instead, unless \
+--force asked for that.
+
+A VM that is being suspended turns off by itself once it is saved, and stop waits for that. \
+--force gives the save up and turns the VM off at once.
 
 The drivers add a background item that runs shutdown. On macOS 26, System Settings lists it \
 under General, Login Items & Extensions, App Background Activity, as shutdown, an item from an \
@@ -345,13 +696,115 @@ keyboard's and a tablet's. On a VM with several displays it shows the first.
 Ctrl-] disconnects; the VM keeps running. Alt+key is Cmd+key. The Cmd, Opt, Ctrl and Shift \
 buttons on the top row hold that key for the next key or click.";
 
+/// What `reims-ctl click --help` and its like end with.
+const HANDS_HELP: &str = "\
+The spot is in the pixels of the display, as reims-ctl screenshot saves them, or of a smaller \
+picture of the whole display whose size --size gives. A person at the VM's window has the same \
+mouse.";
+
+/// The modifiers held during an action of the mouse.
+#[derive(clap::Args)]
+pub struct Held {
+    /// Hold these meanwhile: cmd, opt, ctrl, shift, joined with +
+    #[arg(long, value_name = "MODIFIERS", value_parser = hands::mods)]
+    hold: Option<Mods>,
+}
+
+/// What a spot's pixels are of.
+#[derive(clap::Args)]
+pub struct OfPicture {
+    /// Which of the VM's displays the spot is on, from 0
+    #[arg(long, value_name = "N", default_value_t = 0,
+          value_parser = clap::value_parser!(u32).range(..i64::from(vm::DISPLAYS_MAX)))]
+    display: u32,
+    /// The size of the picture the spot is in, where it is not the display's own
+    #[arg(long, value_name = "WIDTHxHEIGHT", value_parser = pixels)]
+    size: Option<(u32, u32)>,
+}
+
+/// `s` as whole numbers joined with `by`.
+fn numbers<const N: usize>(s: &str, by: char, form: &str) -> Result<[u32; N], String> {
+    let all: Option<Vec<u32>> = s.split(by).map(|n| n.trim().parse().ok()).collect();
+    all.and_then(|v| v.try_into().ok())
+        .ok_or_else(|| format!("give it as {form}"))
+}
+
+fn point(s: &str) -> Result<(u32, u32), String> {
+    numbers(s, ',', "X,Y").map(|[x, y]| (x, y))
+}
+
+fn pixels(s: &str) -> Result<(u32, u32), String> {
+    match numbers(s, 'x', "WIDTHxHEIGHT")? {
+        [0, _] | [_, 0] => Err("a picture is at least 1x1".into()),
+        [w, h] => Ok((w, h)),
+    }
+}
+
+fn area(s: &str) -> Result<Area, String> {
+    numbers(s, ',', "X,Y,WIDTH,HEIGHT").map(|[x, y, w, h]| Area { x, y, w, h })
+}
+
+fn up_to_longest(s: &str) -> Result<Duration, String> {
+    seconds(s, hands::LONGEST)
+}
+
+fn up_to_a_wait(s: &str) -> Result<Duration, String> {
+    seconds(s, screen::LONGEST_WAIT)
+}
+
+fn up_to_a_film(s: &str) -> Result<Duration, String> {
+    seconds(s, film::LONGEST)
+}
+
+fn seconds(s: &str, most: Duration) -> Result<Duration, String> {
+    let most = most.as_secs_f64();
+    match s.parse::<f64>() {
+        Ok(n) if (0.0..=most).contains(&n) => Ok(Duration::from_secs_f64(n)),
+        _ => Err(format!("give it in seconds, 0 to {most}")),
+    }
+}
+
+/// Whether Ctrl-C asked an action to end, which then lets go of the keys and buttons it holds.
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+fn interrupted() -> bool {
+    INTERRUPTED.load(Ordering::SeqCst)
+}
+
+/// Hands on the running VM `name`'s display `display`.
+fn hands_on(name: &str, display: u32) -> Result<(Vm, Hands<'static>)> {
+    let vm = Registry::load()?.open(name)?;
+    runtime::refuse_silent(&vm)?;
+    crate::os::set_at_interrupt(&INTERRUPTED);
+    let hands = Hands::on(Target::of(&vm, display), &interrupted);
+    Ok((vm, hands))
+}
+
+/// Hands on the display of the VM `name`, and the `spots` on it, which are in the pixels `of`
+/// says.
+fn pointer_at(
+    name: &str,
+    spots: &[(u32, u32)],
+    of: &OfPicture,
+) -> Result<(Hands<'static>, Vec<Spot>)> {
+    let (vm, hands) = hands_on(name, of.display)?;
+    let size = match of.size {
+        Some(size) => size,
+        None => screen::picture(&vm, of.display, &Cut::default(), &FrameDir::new()?)?.of,
+    };
+    let spots = spots.iter().map(|&(x, y)| Spot::of(x, y, size));
+    let spots = spots.collect::<Result<_>>()?;
+    screen::bring_pointer(&Target::of(&vm, of.display), name, &interrupted)?;
+    Ok((hands, spots))
+}
+
 /// What `reims-ctl report --help` ends with: what the zip holds.
 fn report_help() -> String {
     format!(
         "The zip holds system.txt, what this host is and the warnings the VM gets, starting with \
          the commits reims-ctl, the VM's GPU library and the install were built from, and a line \
-         saying so where they differ, then the guest's macOS version as the VM's disk names it, \
-         and on Linux, for a running VM, the flags its QEMU runs with that reims-ctl start would \
+         saying so where they differ, then what reims-ctl doctor says, the guest's macOS version \
+         as the VM's disk names it, and on Linux, for a running VM, the flags its QEMU runs with that reims-ctl start would \
          not give it now and those start would add; \
          vulkaninfo.txt, all vulkaninfo says about this host's \
          Vulkan drivers and GPUs, below a line that says how it ended: its exit status, that it \
@@ -363,9 +816,22 @@ fn report_help() -> String {
          a script an older reims-ctl command wrote or by hand, writes its output elsewhere, and \
          logs/qemu.log is an earlier start's), and whether its GPU wrote what it counted so far \
          into qemu.log for the report; on a Windows host, display-resets.txt, the display driver \
-         resets Windows logged and the live kernel dumps it wrote around the VM's last run, with \
-         their times, to set beside qemu.log's; and logs/, the end of each of its logs, where \
+         resets and GPU hangs Windows logged and the live kernel dumps it wrote around the VM's \
+         last run, with their times, to set beside qemu.log's; wireless.txt, why the VM has or \
+         lacks Wi-Fi, Bluetooth and AirDrop; and logs/, the end of each of its logs, where \
          qemu.log says which commits of reims-vgpu and metal2vulkan the VM's GPU ran on.\n\n\
+         wireless.txt is there with wireless off too. Its first lines have what most often \
+         decides: which macOS the VM has and whether we have a Wi-Fi driver for it, which system \
+         this computer runs, the versions of reims-ctl, QEMU and the services, what \
+         NetworkManager allows, the Wi-Fi card with its driver and firmware, whether the \
+         computer's own Wi-Fi works, and what is missing because the VM has not been started with \
+         this reims-ctl. Below are what the card and the Bluetooth adapter can do, on which \
+         channel the computer is, how the Bluetooth sharing and AirDrop services stand, and the \
+         last lines those and the VM wrote about wireless. It leaves out the names of networks, \
+         devices and people, every address, key and serial number, and which country the Wi-Fi \
+         card is set to. Making the report scans for nothing and changes nothing. If you may not \
+         read this computer's journal, wireless.txt names the command that shows the services' \
+         lines.\n\n\
          For a running VM the report first watches it for {} s, so keep the slow app going \
          meanwhile. qemu.log then ends with a `reims-vgpu: pacing` line about those seconds: \
          how many frames a second the display showed and how far apart, how long the GPU worked \
@@ -375,30 +841,44 @@ fn report_help() -> String {
          own CPU work is what holds the app back; if the GPU's time per frame fills the time \
          between frames, the GPU is; if one of ours is near 100%, reims-vgpu is. To see which \
          app in the guest uses its CPUs, run `top -o cpu -l 2` in the guest's Terminal while \
-         it lags, and send its second sample with the zip.",
+         it lags, and send its second sample with the zip.\n\n\
+         system.txt leaves out the host name, your user ID and the displays' serial numbers, and \
+         the whole report has stand-ins for your home directory, your user name in paths, and the \
+         VM's MAC, Mac identity, USB and disk serials and environment values named TOKEN, \
+         PASSWORD or SECRET. Its logs have stand-ins for every network and Bluetooth address too, \
+         and on Linux for the names of the Wi-Fi networks and Bluetooth devices this computer \
+         knows, its own name and your full one. It still names the VM, and its logs hold whatever else was written \
+         to them, a MAC or a device the VM no longer has among it, so look through the zip before \
+         posting it.",
         logs::VULKANINFO_LIMIT.as_secs(),
         logs::PACING_SPAN.as_secs()
     )
 }
 
-/// What `reims-ctl update --help` ends with: when it builds, [`UPDATE_PACKAGED`],
+/// What `reims-ctl update --help` ends with: [`UPDATE_RELEASES`], when it builds,
 /// [`UPDATE_STALE`], then [`UPDATE_MIGRATIONS`].
 fn update_help() -> String {
     format!(
-        "Where the checkout is already at the latest commit of the branch it follows, and \
-         reims-ctl and its QEMU were installed from that commit, update builds nothing and says \
-         so; {} in the checkout builds them again anyway.\n\n{UPDATE_PACKAGED}\n\n\
+        "{UPDATE_RELEASES}\n\n\
+         A reims-ctl built from a checkout pulls it and builds again. Where the checkout is \
+         already at the latest commit of the branch it follows, and reims-ctl and its QEMU were \
+         installed from that commit, update builds nothing and says so; {} in the checkout \
+         builds them again anyway.\n\n\
          {UPDATE_STALE}\n\n{UPDATE_MIGRATIONS}",
         install::INSTALL_SCRIPT
     )
 }
 
-/// Where a system's package installed reims-ctl ([`crate::update::refuse_packaged`]).
-const UPDATE_PACKAGED: &str = "\
-Where reims-ctl and its QEMU are packages of the operating system, as Reims OS installs them, \
-the system's updates replace them: update builds nothing, names the command that updates the \
-system, which packaged.toml beside the package's bin directory gives, and exits with 1, so a \
-script can tell it from an update.";
+/// How a reims-ctl that built nothing updates (release.rs).
+const UPDATE_RELEASES: &str = "\
+A reims-ctl unpacked from a release archive downloads the newest release from GitHub, checks it \
+against the release's SHA256SUMS and puts it in place, in the same directory; it never builds. On \
+Reims OS, update updates the whole system, reims-ctl with it, as sudo pacman -Syu does. Both \
+follow the weekly releases, or after --channel nightly the nightly ones, until --channel stable. \
+An older build never replaces a newer one: after a switch back to the weekly releases, the nightly \
+stays until a newer weekly is out. A VM that is running keeps its QEMU until it is turned off. \
+Where another system's package installed reims-ctl, update names the command that updates that \
+system and exits with 1.";
 
 /// What a reims-ctl open since before an update refuses until it restarts
 /// ([`crate::update::refuse_replaced`]).
@@ -410,16 +890,13 @@ restart it for you.";
 
 const UPDATE_MIGRATIONS: &str = "\
 After an update, the new reims-ctl's first run (its restart from the interface, or the next \
-command) updates the VMs an older reims-ctl made, once, with a line for each VM. A VM whose \
-settings name no graphics, as those a reims-ctl from before reims-vgpu's own GPU device made, \
-runs that device, and one whose settings name apple-gfx, Apple's paravirtualized GPU, which \
-reims-vgpu no longer has, moves to it. Either's OpenCore image is made again for the device, \
-presenting the same Mac, with its macOS drivers and without the ported drivers older images \
-held, and the old image is kept beside it as <image>.pre-migration-1, or -3 for one that was on \
-apple-gfx. A VM that is running then is updated at its next start. One that can't be updated \
-stays as it was, and its line says why. A VM on VMware SVGA keeps it; where its OpenCore image \
-still loads the ported drivers, the image is made again without them, and the old one is kept \
-as <image>.pre-migration-2.";
+command) updates the settings of the VMs an older reims-ctl made, once, with a line for each VM \
+it changes. One that another reims-ctl is using then, or that is suspended, is updated at its \
+next start. One that can't be updated stays as it was, and its line says why. A VM's OpenCore \
+image gets the new macOS drivers at the VM's next start, presenting the same Mac, and the old \
+image is kept (reims-ctl update-opencore --help). A VM whose settings name no graphics, or \
+apple-gfx, Apple's paravirtualized GPU, which reims-vgpu no longer has, runs reims-vgpu's own GPU \
+device.";
 
 const UPDATE_OPENCORE_HELP: &str = "\
 The new image is made for the VM's graphics. On reims-vgpu it holds the macOS drivers of \
@@ -441,7 +918,31 @@ serial number, MLB, UUID and ROM, read from the old image's config.plist), so ma
 machine, and the VM keeps its OVMF variables, which hold its boot entries. Its boot selection, \
 OpenCore's picker, is carried over unless --boot-selection gives it; hidden, OpenCore boots \
 macOS's startup disk at once. Whatever else was changed in the old image is not carried over. The \
-VM must be stopped; reims-ctl update installs the reims-util this reims-ctl needs.";
+VM must be stopped.";
+
+/// `webcams --help`'s account of what `set --webcam` gives a VM.
+const WEBCAMS_HELP: &str = "\
+Give a VM one with: reims-ctl set NAME --webcam WEBCAM, where WEBCAM is
+
+  off      no webcam (the default)
+  default  the first in this list that is free, looked for at each start
+  or one of the list: its number, its ID (046d:0825), its port (3-2.1) or a word of its name
+
+A webcam is free where no other VM of yours has it, and no program on this host uses it. Only \
+Linux says whether one does, and not for every webcam and program: one it doesn't tell of, or \
+one you choose yourself, the VM takes from the program.
+
+While the VM runs, the webcam is the guest's alone: this host's own apps don't have it until the \
+VM stops or you turn it off. A webcam with a microphone brings it along, whatever the VM's audio \
+settings say. A change applies at once, to a running VM too.
+
+Tried with macOS 26 guests on Linux hosts: live pictures on x86-64 and arm64, and recording a \
+video on x86-64, which fails in an app that encodes at low latency (docs/known-issues.md says \
+when). Other macOS releases, Windows hosts and pulling a webcam out of a running VM have not been \
+tried.
+
+Only USB webcams are listed. How this host lets a VM have one is what reims-ctl usb --help says of \
+any USB device.";
 
 /// `usb --help`'s account of passthrough, with the udev rule the install adds.
 fn usb_help() -> String {
@@ -453,7 +954,8 @@ name; --add takes the ID of a device that isn't plugged in, too.
 A device a VM has is the guest's while the VM runs: QEMU takes it from this host's drivers, and \
 macOS in the guest drives it, as a Mac drives a device plugged into it. It comes back to this \
 host when the VM stops, or when you take it back. While the VM runs, --add and --remove attach \
-and detach it at once; either way the VM keeps it for its next start.
+and detach it at once; either way the VM keeps it for its next start. Eject a drive in macOS before \
+you take it back from a running VM: --remove asks first, unless you add --yes.
 
 An x86-64 VM takes up to {x86} devices, and an arm64 VM up to {arm}. An x86-64 VM given any \
 device starts with room for at least {free} more, so you can add them while it runs; one you add \
@@ -462,19 +964,21 @@ when there's no room left joins the guest at the VM's next start, which makes ro
 A device is known by its vendor and product IDs, so the VM has it in any port. Where this host \
 has two devices with the same IDs, the one you give is known by its port too, and the VM has it \
 only in that port. A device that isn't plugged in joins the guest when it is, and one unplugged \
-comes back when it is plugged in again.
+comes back when it is plugged in again. Another one with its IDs that this host has isn't taken in \
+its place.
 
 On Windows, QEMU opens a device through UsbDk where UsbDk is installed, and otherwise only one \
 whose Windows driver is WinUSB, libusbK or libusb0, which Zadig can give it.
 
 On Linux, QEMU opens the device's file in /dev/bus/usb, which only root may write unless a udev rule \
-says otherwise. scripts/install-ctl.sh, which reims-ctl update runs, adds {file}, which gives \
-USB devices other than hubs to the kvm group and to the user at this host's screen:
+says otherwise. The one in {file} gives USB devices other than hubs to the kvm group and to the \
+user at this host's screen. scripts/install-ctl.sh adds that file where you install from a \
+checkout; with a prebuilt archive, add it yourself, as root:
 
   {rule}
 
-Over SSH, without a session at the screen, you need to be in the kvm group (sudo usermod -aG \
-kvm $USER, then log in again).
+Over SSH, without a session at the screen, you need to be in the kvm group ({join}, then log \
+in again).
 
 On Linux, usbmuxd takes an iPhone or iPad as it's plugged in, and the guest can't use one usbmuxd \
 holds. The file's second line keeps usbmuxd off one while a VM given it runs; plug it in again \
@@ -483,13 +987,14 @@ until you plug it in again after the VM stops:
 
   {hold}
 
-scripts/install-ctl.sh --remove-usb-rule removes the file.",
+In a checkout, scripts/install-ctl.sh --remove-usb-rule removes the file.",
         x86 = crate::usb::devices_max(Profile::Q35X86_64),
         arm = crate::usb::devices_max(Profile::VmappleArm64),
         free = crate::usb::FREE_AT_START,
         file = crate::usb::UDEV_RULE_FILE,
-        rule = crate::usb::UDEV_RULE,
-        hold = crate::usb::UDEV_HOLD_RULE,
+        rule = whole(crate::usb::UDEV_RULE),
+        join = whole("sudo usermod -aG kvm $USER"),
+        hold = whole(crate::usb::UDEV_HOLD_RULE),
     )
 }
 
@@ -516,13 +1021,6 @@ kernel whether anything holds the disk.
 QEMU opens the disk's file, which only root and the disk group may open, and the disk group \
 may write every disk of this host. Where you can't open a disk, reims-ctl gives the udev rule \
 that makes that disk alone yours, and the commands that add it.";
-
-/// `--flag`, `--flag=true`, `--flag false`.
-fn bool_arg() -> clap::Arg {
-    clap::Arg::new("x")
-        .num_args(0..=1)
-        .default_missing_value("true")
-}
 
 /// `create --help`'s examples, under a header styled as clap styles its own.
 fn create_examples() -> String {
@@ -584,23 +1082,34 @@ fn create_examples_on(host: Host) -> String {
     # Or with the OpenCore image it booted from, copied, which keeps its Mac too
     reims-ctl create mac --disk {disk} --opencore {opencore}
 
-  An arm64 guest on an arm64 Mac, arm64 Linux or x86-64 Linux:
+  An arm64 guest on an arm64 Mac, arm64 Linux, or x86-64 Linux or Windows:
 
-    # Download the current macOS's IPSW from Apple (about 25 GB, kept for the next VM; a
-    # stopped download continues), restore it onto a new 128G disk, with tickets Apple
-    # signs for the VM, and start it. On x86-64 Linux the VM runs emulated (QEMU's TCG),
-    # far slower than on an arm64 host
+    # Download the newest supported macOS's IPSW from Apple (about 25 GB, kept for the next
+    # VM; a stopped download continues), restore it onto a new 128G disk, with tickets Apple
+    # signs for the VM, and start it. On x86-64 Linux or Windows the VM runs emulated
+    # (QEMU's TCG), far slower than on an arm64 host
     reims-ctl create mac --ipsw latest --start
 
-    # An IPSW of your own, read where it is: Apple offers only the current macOS to download.
-    # The VM's first start runs its first boot, which makes macOS's Data volume and resets the
-    # VM, then finishes it and starts it again on its own
+    # An earlier macOS, downloaded the same way, by its version, or by its first number for
+    # the newest of it (--ipsw 15): {earlier}
+    reims-ctl create mac --ipsw 15.6.1
+
+    # An IPSW of your own, read where it is, of a macOS from 14 that Apple still lets be
+    # installed; one that would show no picture yet is refused, naming one to take. The VM's first
+    # start runs its first boot, which makes macOS's Data volume and resets the VM, then finishes
+    # it and starts it again on its own
     reims-ctl create mac --ipsw {ipsw}",
         installer = path("~/Downloads/BaseSystem.dmg"),
         old_disk = path("~/vms/old/disk.qcow2"),
         disk = path("~/vms/mac.qcow2"),
         opencore = path("~/vms/OpenCore.qcow2"),
-        ipsw = path("~/Downloads/UniversalMac_14.6.1_23G93_Restore.ipsw"),
+        ipsw = path("~/Downloads/UniversalMac_14.5_23F79_Restore.ipsw"),
+        earlier = reims_restore::catalog::sentence_list(
+            &reims_restore::releases::RELEASES
+                .iter()
+                .map(|r| r.version.to_string())
+                .collect::<Vec<_>>()
+        ),
     )
 }
 
@@ -608,7 +1117,7 @@ fn create_examples_on(host: Host) -> String {
 pub enum SnapshotCmd {
     /// List a VM's snapshots: when each was taken, and the space it takes
     List { name: String },
-    /// Take a snapshot of a VM that's shut down
+    /// Take a snapshot of a VM that's shut down, or of one that runs, with what's open in it
     Take {
         name: String,
         /// The snapshot's name (by default, the date and time it's taken)
@@ -622,6 +1131,12 @@ pub enum SnapshotCmd {
         #[arg(long, short)]
         yes: bool,
     },
+    /// Put a VM back to a snapshot taken as it ran, and go on from there, with what was open then
+    ///
+    /// Put a VM back to a snapshot that was taken as it ran, and start it: it goes on from there,
+    /// with what was open then. What it is now is kept first, in a snapshot of its own, which the
+    /// answer names, so nothing is lost. If that can't be kept, nothing is put back.
+    GoBack { name: String, snapshot: String },
     /// Give a snapshot another name
     Rename {
         name: String,
@@ -638,11 +1153,29 @@ pub enum SnapshotCmd {
     },
 }
 
+/// What `reims-ctl upgrade --help` ends with.
+const UPGRADE_HELP: &str = "\
+Shut macOS down inside the VM first. FileVault has to be off, and macOS's own snapshots of its \
+disk, as Time Machine makes them, deleted: the upgrade says so where they are in its way, before \
+it downloads anything. A macOS 14 VM can't be upgraded yet. The upgrade downloads the new \
+macOS from Apple, about 25 GB.
+
+Until the last step the VM is only read, so an upgrade that fails or is stopped leaves it as it \
+was. After it, `reims-ctl snapshot list NAME` shows the VM as it was, \"before macOS 27.3.1\", \
+and `reims-ctl snapshot restore` goes back to it.";
+
 /// What `reims-ctl snapshot --help` ends with.
 const SNAPSHOT_HELP: &str = "\
 A snapshot keeps everything a VM has on disk at one moment: its disks, its firmware's \
-variables (where its boot entries live) and its settings. It doesn't keep what's in the VM's \
-memory, so you take and restore snapshots with the VM shut down.
+variables (where its boot entries live) and its settings. Take one with the VM shut down, or as \
+it runs: then it keeps the VM's memory too, with every open app.
+
+A VM that runs stands still while its snapshot is taken, until its memory is on the disk, and the \
+snapshot takes up to the VM's memory in space, and 2 GB. reims-ctl snapshot go-back brings such \
+a VM back to it, with what was open then, and keeps what it is now as another snapshot first, \
+until you go back again. \
+This works where reims-ctl suspend does, and the VM comes back only on the GPU and graphics \
+driver it ran on. Elsewhere, shut the VM down before you take a snapshot.
 
 Taking one is instant. A qcow2 disk keeps the snapshot inside itself, and only what changes \
 after it takes new space. A raw disk, which every arm64 VM has, is cloned instead, which is \
@@ -657,15 +1190,63 @@ restore is cut off part way, by a power cut say, the VM won't start and the othe
 commands wait until you run that same restore again, which finishes it.
 
 A disk used in place from outside the VM's directory, and a whole disk of this host's, aren't \
-in snapshots; reims-ctl snapshot list NAME says which. Deleting a VM deletes its snapshots too.
+in snapshots; taking one names them, and so does reims-ctl snapshot list NAME. Deleting a VM \
+deletes its snapshots too.
 
 Examples:
   reims-ctl snapshot take mac \"before the update\"
+  reims-ctl snapshot go-back mac \"before the update\"
   reims-ctl snapshot list mac
   reims-ctl snapshot restore mac \"before the update\"";
 
+/// A VM of this host's, as a snapshot of it as it runs has it suspended and started.
+struct Here<'a> {
+    vm: &'a Vm,
+    host: Host,
+}
+
+impl crate::snapshot::checkpoint::Guest for Here<'_> {
+    fn runs(&self) -> bool {
+        runtime::pid(self.vm).is_some()
+    }
+
+    fn refuse(&self) -> Result<()> {
+        crate::suspend::supported(self.vm, self.host)
+    }
+
+    fn free(&self) -> Result<u64> {
+        reims_restore::pipeline::free_space(&self.vm.dir)
+    }
+
+    fn suspend(&mut self, progress: &mut dyn FnMut(&str)) -> Result<()> {
+        let cancel = crate::suspend::cancel_flag();
+        crate::suspend::suspend(self.vm, self.host, progress, cancel).map(drop)
+    }
+
+    fn suspend_while(
+        &mut self,
+        progress: &mut dyn FnMut(&str),
+        meanwhile: &mut crate::suspend::Meanwhile<'_>,
+    ) -> Result<bool> {
+        let cancel = crate::suspend::cancel_flag();
+        crate::suspend::suspend_while(self.vm, self.host, progress, cancel, meanwhile)
+    }
+
+    fn let_go(&mut self, s: &crate::snapshot::Snapshot) -> Result<()> {
+        crate::snapshot::let_go(self.vm, s)
+    }
+
+    fn start(&mut self) -> Result<()> {
+        // The settings may be the snapshot's by now.
+        let mut vm = Vm::load(&self.vm.dir)?;
+        prepare_and_warn(&mut vm, self.host)?;
+        let extras = runtime::StartExtras::parse(None, &[])?;
+        start_and_wait(&vm, self.host, false, &extras)
+    }
+}
+
 /// `snapshot`'s commands.
-fn snapshot_cmd(action: SnapshotCmd) -> Result<()> {
+fn snapshot_cmd(action: SnapshotCmd, host: Host) -> Result<()> {
     use crate::snapshot;
     let open = |name: &str| Registry::load()?.open(name);
     match action {
@@ -678,37 +1259,48 @@ fn snapshot_cmd(action: SnapshotCmd) -> Result<()> {
             } else {
                 let w = list
                     .iter()
-                    .map(|s| s.name.chars().count())
+                    .map(|s| cells::width(&s.name))
                     .max()
                     .unwrap_or(0);
                 println!("{:<w$}  {:<19}  space", "name", "taken");
                 for s in &list {
                     println!(
-                        "{:<w$}  {:<19}  {}",
-                        s.name,
+                        "{}  {:<19}  {}",
+                        cells::pad(&s.name, w),
                         s.taken,
                         snapshot::held(&vm, s).describe()
                     );
                 }
             }
             for o in snapshot::left_out(&vm) {
-                println!("not in snapshots: {} ({})", paths::tilde(&o.path), o.why);
+                println!("{}", o.line());
             }
         }
         SnapshotCmd::Take { name, snapshot: s } => {
             let vm = open(&name)?;
-            snapshot::stop_at_interrupt();
-            let taken = snapshot::take(
+            let mut say = |p: &str| crate::os::say(&format!("{name}: {p}"));
+            let taken = if runtime::pid(&vm).is_some() {
+                crate::suspend::stop_at_interrupt();
+                let mut guest = Here { vm: &vm, host };
+                let cancel = crate::suspend::cancel_flag();
+                snapshot::checkpoint::take_running(&vm, s.as_deref(), &mut guest, &mut say, cancel)?
+            } else {
+                snapshot::stop_at_interrupt();
+                snapshot::take(&vm, s.as_deref(), &mut say, snapshot::cancel_flag())?
+            };
+            println!("{}", snapshot::took(&vm, &taken));
+        }
+        SnapshotCmd::GoBack { name, snapshot: s } => {
+            let vm = open(&name)?;
+            crate::suspend::stop_at_interrupt();
+            let said = snapshot::checkpoint::go_back(
                 &vm,
-                s.as_deref(),
-                &mut |p| println!("{name}: {p}"),
-                snapshot::cancel_flag(),
+                &s,
+                &mut Here { vm: &vm, host },
+                &mut |p| crate::os::say(&format!("{name}: {p}")),
+                crate::suspend::cancel_flag(),
             )?;
-            println!(
-                "{name}: took the snapshot {:?}, which takes {}",
-                taken.name,
-                snapshot::held(&vm, &taken).describe()
-            );
+            println!("{said}");
         }
         SnapshotCmd::Restore {
             name,
@@ -737,7 +1329,7 @@ fn snapshot_cmd(action: SnapshotCmd) -> Result<()> {
                 snapshot::restore(
                     &vm,
                     &s,
-                    &mut |p| println!("{name}: {p}"),
+                    &mut |p| crate::os::say(&format!("{name}: {p}")),
                     snapshot::cancel_flag()
                 )?
             );
@@ -801,15 +1393,15 @@ fn downloads() {
     }
     let w = items
         .iter()
-        .map(|i| i.name().len())
+        .map(|i| cells::width(&i.name()))
         .max()
         .unwrap_or(4)
         .max(4);
     println!("{:<w$}  {:>8}  WHAT", "NAME", "SIZE");
     for i in &items {
         println!(
-            "{:<w$}  {:>8}  {}",
-            i.name(),
+            "{}  {:>8}  {}",
+            cells::pad(&i.name(), w),
             crate::downloads::size(i.bytes),
             i.what
         );
@@ -838,72 +1430,20 @@ fn delete_downloads(names: &[String], yes: bool) -> Result<()> {
     Ok(())
 }
 
+// What create and set both take. No doc comment: clap would give it to both as their own help.
 #[derive(Args)]
-pub struct CreateArgs {
-    /// The VM's name (or --name)
-    #[arg(value_name = "NAME")]
-    pub name_pos: Option<String>,
-    /// The VM's name
-    #[arg(long)]
-    pub name: Option<String>,
-    /// Its directory (default ~/.local/share/reims-ctl/vms/NAME)
-    #[arg(long)]
-    pub dir: Option<PathBuf>,
-    /// vCPUs
+pub struct Settings {
+    /// vCPUs: count the host's cores, not its threads
     #[arg(long)]
     pub cpus: Option<u32>,
     /// RAM, such as 8G
     #[arg(long)]
     pub memory: Option<String>,
-    /// A new disk of this size, such as 128G
-    #[arg(long)]
-    pub disk_size: Option<String>,
-    /// An existing disk image: qcow2 or raw, or another format qemu-img reads (VDI, VMDK, VHD),
-    /// which is converted to qcow2 in the VM's directory and left as it is; one encrypted, over a
-    /// backing file or holding snapshots is refused
-    #[arg(long, conflicts_with = "disk_size")]
-    pub disk: Option<PathBuf>,
-    /// How an existing disk is used: copy (instant, a reflink, where the disk and the VM's
-    /// directory are on one file system that makes them, else a full copy) or in-place
-    #[arg(long, default_value = "copy")]
-    pub disk_mode: String,
-    /// Download this macOS from Apple to install, macOS 11 or later: a name (tahoe), a number (26)
-    /// or latest; with --offline, also a release (26.6.2) or a build (25G83)
-    #[arg(long, value_name = "VERSION", conflicts_with = "installer")]
-    pub macos: Option<String>,
-    /// With --macos, an offline installer of one release (13 to 20 GB), which installs with no
-    /// network, rather than Apple's recovery image (about 1 GB), which downloads the newest
-    /// release as it installs. Install it with the VM's network off (--network false), so its
-    /// installer downloads no update
-    #[arg(long, requires = "macos")]
-    pub offline: bool,
-    /// The macOS installer's language, as NVRAM's prev-lang:kbd holds it (`en-US:0`,
-    /// `zh-Hans:252`): its screens come in that language instead of asking which one to use.
-    /// Empty (the default) sets none, so it asks. It shapes the OpenCore image reims-util makes,
-    /// so it is refused with an image of your own (--opencore) and with --ipsw, which sets none
-    #[arg(long, default_value = "", conflicts_with_all = ["opencore", "ipsw"])]
-    pub prev_lang: String,
-    /// An installer image of your own, attached as a disk: a raw image, such as a recovery
-    /// image's BaseSystem.img, or a DMG, converted to a raw image in the VM's directory
-    #[arg(long)]
-    pub installer: Option<PathBuf>,
-    /// On an arm64 Mac, arm64 Linux or x86-64 Linux: the IPSW to restore an arm64 VM's macOS
-    /// from: latest,
-    /// the current macOS, downloaded from Apple once and kept (reims-ctl downloads lists it),
-    /// or an IPSW's path, read where it is. The VM's first start runs its first boot, which
-    /// makes its Data volume and resets the VM, and then finishes it
-    #[arg(long, value_name = "latest|PATH", conflicts_with_all = ["macos", "installer", "disk", "opencore"])]
-    pub ipsw: Option<String>,
-    /// An OpenCore image of your own to copy, with OVMF_CODE.fd and OVMF_VARS.fd beside it
-    /// (default: a new one made for the VM, with OVMF, presenting the Mac of the image beside
-    /// --disk, opencore.qcow2, where there is one and --disk is no copy of the disk of a VM
-    /// reims-ctl has, else a Mac identity of its own)
-    #[arg(long)]
-    pub opencore: Option<PathBuf>,
-    /// The network card's MAC, such as 52:54:00:12:34:56 (default: a random one)
-    #[arg(long)]
-    pub mac: Option<String>,
-    /// reims-vgpu (the default) or vmware-svga (see reims-ctl set --help)
+    /// reims-vgpu (the default), its own GPU device, which the guest drives with the kexts
+    /// reims-ctl puts in its OpenCore image (a change of graphics makes the image again for
+    /// them, as update-opencore does, where the VM is stopped), on 1 to 4 displays (--displays),
+    /// each in a window whose size the guest follows; or vmware-svga, QEMU's VMware SVGA: one
+    /// display with no GPU acceleration, in QEMU's own window
     #[arg(long)]
     pub graphics: Option<String>,
     /// How many displays the guest has on reims-vgpu, 1 to 4 (default 1), each in a window of
@@ -936,7 +1476,7 @@ pub struct CreateArgs {
     /// second's free
     #[arg(long)]
     pub resolution: Option<String>,
-    /// Borderless windows that fill their screens, one for each display
+    /// Borderless windows that fill their screens, one for each display (default false)
     #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     pub borderless: Option<bool>,
     /// The one refresh rate, in Hz, such as 60 or 59.94, that each of reims-vgpu's displays
@@ -946,29 +1486,144 @@ pub struct CreateArgs {
     /// on a headless start (start --headless), 60 Hz
     #[arg(long, value_name = "HZ|auto")]
     pub refresh_rate: Option<String>,
-    /// The GPU: auto, a number or name from `reims-ctl gpus`, or a Vulkan ICD JSON file
+    /// The GPU: auto (the default), a number or name from `reims-ctl gpus`, or a Vulkan ICD JSON
+    /// file
     #[arg(long)]
     pub gpu: Option<String>,
-    /// Keep the library's log and the serial console
+    /// Keep the library's log and the serial console (default false)
     #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     pub logs: Option<bool>,
     /// Two virtio sound devices on the host's sound, a speaker and a microphone, and the HDA
-    /// controller OpenCore's boot chime plays on
+    /// controller OpenCore's boot chime plays on (default true). An arm64 VM has the two sound
+    /// devices alone, on a Mac or an arm64 Linux host, and no sound on an x86-64 host. On a Mac,
+    /// macOS asks whether the VM may use the microphone the first time one of its apps records
     #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     pub audio: Option<bool>,
-    /// Its network card (user-mode NAT); --network false makes it with none, as an offline
-    /// installer's install is best done. An arm64 VM with networking off still has a card,
-    /// connected to nothing: macOS needs one to start its display
+    /// Its network card, on user-mode NAT (default true); --network false gives it none, as an
+    /// offline installer's install is best done. An arm64 VM with networking off still has a
+    /// card, connected to nothing: macOS needs one to start its display
     #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     pub network: Option<bool>,
+    /// This host's Wi-Fi and Bluetooth, which the host goes on using (default off). Linux hosts:
+    /// Wi-Fi in macOS 11 to 15 and 26, or in an arm64 VM's 14.6.1, 15.6.1 and 26.6.2, where
+    /// NetworkManager runs it; Bluetooth in x86-64 VMs, once the sharing service is installed
+    /// (reims-ctl bluetooth-sharing install), and with it AirDrop in macOS 11.7.11, 12.7.6, 13.7.8,
+    /// 14.8.9, 14.8.10, 15.8.2, 15.8.5 and 26.7.2, where the Wi-Fi card can do it. Windows hosts:
+    /// x86-64 VMs only, Wi-Fi only, in macOS 15 and 26
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub wireless: Option<bool>,
     /// Forward this port on 127.0.0.1 to the guest's SSH port; 0 for none
     #[arg(long)]
     pub ssh_port: Option<u16>,
     /// Forward a host port into the guest over user networking, as QEMU spells it:
     /// `tcp:127.0.0.1:2222-:22`, or on every host interface `tcp:0.0.0.0:1445-:445`
-    /// (repeatable)
+    /// (repeatable). A VM's forwards are the ones given last, all together; `none` for no
+    /// forwards
     #[arg(long = "forward")]
     pub forwards: Vec<String>,
+    /// The network card's MAC, such as 52:54:00:12:34:56 (default: a random one)
+    #[arg(long)]
+    pub mac: Option<String>,
+}
+
+impl Settings {
+    /// Gives `d` what is given of a display.
+    fn display(&self, d: &mut vm::Display) -> Result<()> {
+        if let Some(n) = self.displays {
+            d.count = n;
+        }
+        if let Some(r) = &self.resolution {
+            d.resolution = r.clone();
+        }
+        if let Some(b) = self.borderless {
+            d.borderless = b;
+        }
+        if let Some(r) = &self.refresh_rate {
+            d.refresh_rate = vm::parse_refresh_rate(r)?;
+        }
+        Ok(())
+    }
+
+    /// The forwards given, none of them for `none`; `None` where --forward is not given.
+    fn forwards(&self) -> Result<Option<Vec<vm::Forward>>> {
+        if self.forwards.iter().any(|f| f == "none") {
+            if self.forwards.len() != 1 {
+                bail!("--forward none takes no other --forward: it clears every forward");
+            }
+            return Ok(Some(Vec::new()));
+        }
+        if self.forwards.is_empty() {
+            return Ok(None);
+        }
+        let all: Result<_> = self
+            .forwards
+            .iter()
+            .map(|f| vm::Forward::parse(f))
+            .collect();
+        all.map(Some)
+    }
+}
+
+#[derive(Args)]
+pub struct CreateArgs {
+    /// The VM's name (or --name)
+    #[arg(value_name = "NAME")]
+    pub name_pos: Option<String>,
+    /// The VM's name
+    #[arg(long)]
+    pub name: Option<String>,
+    /// Its directory (default ~/.local/share/reims-ctl/vms/NAME)
+    #[arg(long)]
+    pub dir: Option<PathBuf>,
+    /// A new disk of this size, such as 128G (at most 2840G for an arm64 VM)
+    #[arg(long)]
+    pub disk_size: Option<String>,
+    /// An existing disk image: qcow2 or raw, or another format qemu-img reads (VDI, VMDK, VHD),
+    /// which is converted to qcow2 in the VM's directory and left as it is. One over a backing
+    /// file is copied with the images under it into one disk. An encrypted one is refused, and so
+    /// is one to convert that holds snapshots
+    #[arg(long, conflicts_with = "disk_size")]
+    pub disk: Option<PathBuf>,
+    /// How an existing disk is used: copy (instant, a reflink, where the disk and the VM's
+    /// directory are on one file system that makes them, else a full copy) or in-place
+    #[arg(long, default_value = "copy")]
+    pub disk_mode: String,
+    /// Download this macOS from Apple to install, macOS 11 or later: a name (tahoe), a number (26)
+    /// or latest; with --offline, also a release (26.6.2) or a build (25G83)
+    #[arg(long, value_name = "VERSION", conflicts_with = "installer")]
+    pub macos: Option<String>,
+    /// With --macos, an offline installer of one release (13 to 20 GB), which installs with no
+    /// network, rather than Apple's recovery image (about 1 GB), which downloads the newest
+    /// release as it installs. Install it with the VM's network off (--network false), so its
+    /// installer downloads no update
+    #[arg(long, requires = "macos")]
+    pub offline: bool,
+    /// The macOS installer's language, as NVRAM's prev-lang:kbd holds it (`en-US:0`,
+    /// `zh-Hans:252`): its screens come in that language instead of asking which one to use.
+    /// Empty (the default) sets none, so it asks. It shapes the OpenCore image reims-util makes,
+    /// so it is refused with an image of your own (--opencore) and with --ipsw, which sets none
+    #[arg(long, default_value = "", conflicts_with_all = ["opencore", "ipsw"])]
+    pub prev_lang: String,
+    /// An installer image of your own, attached as a disk: a raw image, such as a recovery
+    /// image's BaseSystem.img, or a DMG, converted to a raw image in the VM's directory
+    #[arg(long)]
+    pub installer: Option<PathBuf>,
+    /// On an arm64 Mac, arm64 Linux, or x86-64 Linux or Windows: the IPSW to restore an arm64
+    /// VM's macOS from. latest is the newest macOS that reims-vgpu supports, and a version is that
+    /// release (15.6.1), or the newest that begins with it (15): each is downloaded from Apple
+    /// once and kept (reims-ctl downloads lists it), and the examples name the earlier ones there
+    /// are. A path is an IPSW of your own, read where it is. The VM's first start runs its first
+    /// boot, which makes its Data volume and resets the VM, and then finishes it
+    #[arg(long, value_name = "latest|VERSION|PATH", conflicts_with_all = ["macos", "installer", "disk", "opencore"])]
+    pub ipsw: Option<String>,
+    /// An OpenCore image of your own to copy, with OVMF_CODE.fd and OVMF_VARS.fd beside it
+    /// (default: a new one made for the VM, with OVMF, presenting the Mac of the image beside
+    /// --disk, opencore.qcow2, where there is one and --disk is no copy of the disk of a VM
+    /// reims-ctl has, else a Mac identity of its own)
+    #[arg(long)]
+    pub opencore: Option<PathBuf>,
+    #[command(flatten)]
+    pub settings: Settings,
     /// Start it once made
     #[arg(long)]
     pub start: bool,
@@ -979,84 +1634,35 @@ pub struct CreateArgs {
 
 #[derive(Args)]
 pub struct SetArgs {
+    /// The VM's name
     pub name: String,
-    #[arg(long)]
-    pub cpus: Option<u32>,
-    /// RAM, such as 8G
-    #[arg(long)]
-    pub memory: Option<String>,
-    /// reims-vgpu (the default), its own GPU device, which the guest drives with the kexts
-    /// reims-ctl puts in its OpenCore image (a change of graphics makes the image again for
-    /// them, as update-opencore does, where the VM is stopped), on 1 to 4 displays (--displays),
-    /// each in a window whose size the guest follows; or vmware-svga, QEMU's VMware SVGA: one
-    /// display with no GPU acceleration, in QEMU's own window
-    #[arg(long)]
-    pub graphics: Option<String>,
-    /// How many displays the guest has on reims-vgpu, 1 to 4, each in a window of its own, where
-    /// macOS shows its desktop. VMware SVGA has one
-    #[arg(long, value_name = "N")]
-    pub displays: Option<u32>,
+    #[command(flatten)]
+    pub settings: Settings,
     /// The system disk's controller: ahci (SATA), nvme or virtio (virtio-blk, tried with an
     /// installed macOS 26 alone). Once macOS is installed, eject the installer before a move, or
     /// OpenCore may start it. A VM made before NVMe was the default moves to NVMe by itself at
     /// its first start with no installer attached; ahci keeps it on SATA
     #[arg(long)]
     pub disk_controller: Option<String>,
-    /// The size each of reims-vgpu's windows opens at, WIDTHxHEIGHT in the desktop's points, or
-    /// the shape it keeps, WIDTH:HEIGHT: one for every display, or one for each display,
-    /// comma-separated (2560x1440,16:9); on a headless start (start --headless), each display's
-    /// mode
-    ///
-    /// The size each of reims-vgpu's windows opens at, WIDTHxHEIGHT in the desktop's points: one
-    /// size for every display, or one for each display, comma-separated (2560x1440,1920x1080). On
-    /// a headless start (start --headless), it is each display's mode.
-    ///
-    /// A shape, WIDTH:HEIGHT (16:9, 16:10, 4:3, 21:9), keeps the window at that shape: every
-    /// size you drag it to is a whole number of the shape's steps (16:9 steps by 32x18 pixels,
-    /// 16:10 by 16x10, 4:3 by 16x12, 21:9 by 112x48), so macOS is offered the window's pixels
-    /// whole and its image fills the window, and its Displays settings list sizes of that shape.
-    /// It opens at the largest size of whole steps at most 1080 pixels high (16:9 at 1920x1080),
-    /// shrunk to fit the screen. A shape whose step is more than 256 pixels either way is refused
-    /// (43:18 steps by 688x288), naming the nearest shape that works. See reims-ctl create --help
-    #[arg(long)]
-    pub resolution: Option<String>,
-    /// Borderless windows that fill their screens, one for each display
-    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
-    pub borderless: Option<bool>,
-    /// The one refresh rate, in Hz, such as 60 or 59.94, that each of reims-vgpu's displays
-    /// offers the guest every size at, titled or borderless, or auto, the rate of the screen a
-    /// titled window opens on, and the rates of the screen a borderless window fills; a rate
-    /// above the screen's is lowered to the screen's, which the VM's logs/qemu.log says; on a
-    /// headless start (start --headless), 60 Hz
-    #[arg(long, value_name = "HZ|auto")]
-    pub refresh_rate: Option<String>,
-    /// auto, a number or name from `reims-ctl gpus`, or a Vulkan ICD JSON file
-    #[arg(long)]
-    pub gpu: Option<String>,
-    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
-    pub logs: Option<bool>,
     /// REIMS_VGPU_LOG's filter, such as info or warn,reims_vgpu_vulkan::core=debug
     #[arg(long)]
     pub log_level: Option<String>,
-    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
-    pub audio: Option<bool>,
     /// pipewire, pa, alsa, none, or auto
     #[arg(long)]
     pub audio_backend: Option<String>,
-    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
-    pub network: Option<bool>,
-    /// 0 for none
-    #[arg(long)]
-    pub ssh_port: Option<u16>,
-    /// Replace the forwarded host ports (repeatable, as create's --forward); `none`
-    /// for no forwards
-    #[arg(long = "forward")]
-    pub forwards: Vec<String>,
-    /// The network card's MAC, such as 52:54:00:12:34:56
-    #[arg(long)]
-    pub mac: Option<String>,
+    /// The host's USB webcam the VM has while it runs: off (as a new VM has it), default (the first
+    /// one free), or one that `reims-ctl webcams` lists, by its number, ID, port or a word of its
+    /// name. The guest has it alone, with the microphone built into it. It changes at once in a
+    /// running VM (Linux hosts; x86-64 VMs on Windows)
+    #[arg(long, value_name = "off|default|WEBCAM")]
+    pub webcam: Option<String>,
+    /// An arm64 VM's serial number, 1 to 31 letters and digits, or new for a random one: macOS and
+    /// the apps in it then take the VM for another Mac
+    #[arg(long, value_name = "SERIAL|new")]
+    pub serial: Option<String>,
     /// Seconds stop waits for the guest to shut down before it powers the VM off; 0 for no
-    /// limit: stop waits until the guest shuts down, and only stop --force powers it off
+    /// limit: stop waits until the guest shuts down, and powers it off by itself only where this
+    /// computer's hypervisor could not go on with it
     #[arg(long)]
     pub stop_timeout: Option<u64>,
     /// More QEMU arguments, as one shell-quoted string; empty for none. Quote an argument with a
@@ -1085,6 +1691,18 @@ pub struct SetArgs {
     pub wifi_bridge: Option<String>,
 }
 
+/// Whether `cmd` is one of reims-ctl's own, which the installer and reims-ctl run, not the user.
+fn own(cmd: &Cmd) -> bool {
+    #[cfg(target_os = "linux")]
+    if matches!(cmd, Cmd::ShutdownLock { .. }) {
+        return true;
+    }
+    matches!(
+        cmd,
+        Cmd::VulkanProbe | Cmd::FetchAmbrosia | Cmd::RecordInstall { .. }
+    )
+}
+
 pub fn main(cli: Cli) -> Result<i32> {
     let host = Host::current();
     // On Windows, the programs an update set aside go where nothing runs them now; not while the
@@ -1093,12 +1711,11 @@ pub fn main(cli: Cli) -> Result<i32> {
         crate::os::remove_set_aside_programs();
     }
     // On Linux, the markers that keep the host's usbmuxd off the iOS devices of VMs that no
-    // longer run go, as when a guest shut down: reims-ctl's own commands leave them to the user's.
-    if !matches!(
-        cli.command,
-        Some(Cmd::VulkanProbe | Cmd::RecordInstall { .. })
-    ) {
-        crate::usb::hold_ios(None, &[]);
+    // longer run go, as when a guest shut down, and the host's drivers take the USB devices a
+    // QEMU that died left without one: reims-ctl's own commands leave both to the user's.
+    if !cli.command.as_ref().is_some_and(own) {
+        crate::usb::let_go(&[]);
+        crate::app_entry::keep();
     }
     let cmd = match cli.command {
         None | Some(Cmd::Tui) => return crate::tui::run().map(|_| 0),
@@ -1107,7 +1724,7 @@ pub fn main(cli: Cli) -> Result<i32> {
     // The first run after an update brings the VMs an older reims-ctl made up to date, telling
     // of it on stderr, so a command's output stays as it is; reims-ctl's own commands, which the
     // installer and reims-ctl run, leave it to the user's.
-    if !matches!(cmd, Cmd::VulkanProbe | Cmd::RecordInstall { .. }) {
+    if !own(&cmd) {
         crate::migrate::run(&mut |s| eprintln!("{s}"));
     }
     match cmd {
@@ -1123,11 +1740,39 @@ pub fn main(cli: Cli) -> Result<i32> {
             headless,
             extra_args,
             env,
+            discard_suspended,
+            yes,
         } => {
             let extras = runtime::StartExtras::parse(extra_args.as_deref(), &env)?;
             let mut vm = Registry::load()?.open(&name)?;
-            prepare_and_warn(&mut vm, host);
+            if discard_suspended && crate::suspend::saved(&vm) {
+                if !yes
+                    && !confirm(&format!(
+                        "Boot {name} fresh, and lose what was unsaved in its open apps when it was \
+                         suspended?"
+                    ))
+                {
+                    println!("nothing discarded: {name} is still suspended");
+                    return Ok(0);
+                }
+                crate::suspend::discard(&vm)?;
+            }
+            if crate::suspend::saved(&vm) {
+                crate::suspend::stop_at_interrupt();
+            }
+            prepare_and_warn(&mut vm, host)?;
             start_and_wait(&vm, host, headless, &extras)?;
+        }
+        Cmd::Suspend { name } => {
+            let vm = Registry::load()?.open(&name)?;
+            crate::suspend::stop_at_interrupt();
+            let said = crate::suspend::suspend(
+                &vm,
+                host,
+                &mut |s| crate::os::say(&format!("{name}: {s}")),
+                crate::suspend::cancel_flag(),
+            )?;
+            crate::os::say(&said);
         }
         Cmd::Stop {
             name,
@@ -1136,7 +1781,8 @@ pub fn main(cli: Cli) -> Result<i32> {
         } => {
             let vm = Registry::load()?.open(&name)?;
             let t = timeout.map_or(vm.config.stop_timeout(), vm::stop_timeout);
-            runtime::stop(&vm, force, t, |s| println!("{name}: {s}"))?;
+            let off = runtime::stop(&vm, force, t, |s| println!("{name}: {s}"))?;
+            return Ok(stop_status(off, force));
         }
         Cmd::Resume { name } => println!("{}", runtime::resume(&Registry::load()?.open(&name)?)?),
         Cmd::Displays {
@@ -1147,7 +1793,13 @@ pub fn main(cli: Cli) -> Result<i32> {
             "{}",
             runtime::displays(&Registry::load()?.open(&name)?, &connect, &disconnect)?
         ),
-        Cmd::Show { name } => show(&Registry::load()?.open(&name)?, host),
+        Cmd::Show { name } => {
+            let vm = Registry::load()?.open(&name)?;
+            show(&vm, host);
+            for line in still_to_do(&vm, host) {
+                println!("{line}");
+            }
+        }
         Cmd::Set(a) => set(*a, host)?,
         Cmd::View {
             name,
@@ -1160,6 +1812,170 @@ pub fn main(cli: Cli) -> Result<i32> {
                 println!("{m}");
             }
         }
+        Cmd::Screenshot {
+            name,
+            display,
+            output,
+            area,
+            max_width,
+            max_height,
+        } => {
+            let vm = Registry::load()?.open(&name)?;
+            let out = output
+                .unwrap_or_else(|| paths::downloads_dir().join(screen::picture_name(&vm, display)));
+            let cut = Cut {
+                area,
+                max: (max_width, max_height),
+            };
+            screen::screenshot(&vm, display, &cut, &out)?;
+            println!("wrote {}", out.display());
+        }
+        Cmd::Click {
+            name,
+            x,
+            y,
+            button,
+            count,
+            held,
+            of,
+        } => {
+            let (mut hands, at) = pointer_at(&name, &[(x, y)], &of)?;
+            hands.click(at[0], button, count, held.hold.unwrap_or_default())?;
+        }
+        Cmd::Move { name, x, y, of } => {
+            let (mut hands, at) = pointer_at(&name, &[(x, y)], &of)?;
+            hands.hover(at[0])?;
+        }
+        Cmd::Drag {
+            name,
+            path,
+            seconds,
+            button,
+            held,
+            of,
+        } => {
+            let (mut hands, path) = pointer_at(&name, &path, &of)?;
+            hands.drag(&path, button, seconds, held.hold.unwrap_or_default())?;
+        }
+        Cmd::Scroll {
+            name,
+            x,
+            y,
+            down,
+            held,
+            of,
+        } => {
+            let (mut hands, at) = pointer_at(&name, &[(x, y)], &of)?;
+            hands.scroll(at[0], down, held.hold.unwrap_or_default())?;
+        }
+        Cmd::Type { name, text } => {
+            let text = match text {
+                Some(t) => t,
+                None => std::io::read_to_string(std::io::stdin()).context("read stdin")?,
+            };
+            let n = hands_on(&name, 0)?.1.text(&text)?;
+            println!("{n} characters {}", hands::AS_US_KEYBOARD);
+        }
+        Cmd::Key {
+            name,
+            keys,
+            seconds,
+        } => {
+            let (_, mut hands) = hands_on(&name, 0)?;
+            for k in keys {
+                hands.press(k, 1, seconds)?;
+            }
+        }
+        Cmd::Wait {
+            name,
+            until,
+            display,
+            area,
+            seconds,
+        } => {
+            let vm = Registry::load()?.open(&name)?;
+            crate::os::set_at_interrupt(&INTERRUPTED);
+            let (dir, max) = (FrameDir::new()?, (None, None));
+            let look = || screen::picture(&vm, display, &Cut { area, max }, &dir);
+            if screen::wait(until, seconds, &interrupted, look)?.is_none() {
+                bail!(
+                    "{} in {} s",
+                    match until {
+                        screen::Until::Change => "nothing changed",
+                        screen::Until::Settle => "it did not stand still",
+                    },
+                    seconds.as_secs_f64()
+                );
+            }
+        }
+        Cmd::Find {
+            name,
+            piece,
+            display,
+            seconds,
+        } => {
+            let piece = Piece::read(&piece)?;
+            let vm = Registry::load()?.open(&name)?;
+            crate::os::set_at_interrupt(&INTERRUPTED);
+            let dir = FrameDir::new()?;
+            let look = || screen::picture(&vm, display, &Cut::default(), &dir);
+            let (_, places) = piece::find(&piece, seconds, &interrupted, look)?;
+            if places.is_empty() {
+                bail!(
+                    "it is not on the display, after {} s",
+                    seconds.as_secs_f64()
+                );
+            }
+            for p in places {
+                println!("{} {}", p.x + p.w / 2, p.y + p.h / 2);
+            }
+        }
+        Cmd::Send { name, files } => {
+            let vm = Registry::load()?.open(&name)?;
+            if runtime::pid(&vm).is_none() {
+                bail!("{name} is not running: reims-ctl start {name} starts it");
+            }
+            runtime::refuse_silent(&vm)?;
+            crate::os::set_at_interrupt(&INTERRUPTED);
+            println!("{}", crate::disc::send(&vm, &files, &interrupted)?);
+        }
+        Cmd::Receive { name, to } => {
+            let vm = Registry::load()?.open(&name)?;
+            if runtime::pid(&vm).is_none() {
+                bail!("{name} is not running: reims-ctl start {name} starts it");
+            }
+            runtime::refuse_silent(&vm)?;
+            crate::os::set_at_interrupt(&INTERRUPTED);
+            println!("{}", crate::outbox::receive(&vm, &to, &interrupted)?);
+        }
+        Cmd::Record {
+            name,
+            display,
+            output,
+            seconds,
+            fps,
+            max_width,
+        } => {
+            let vm = Registry::load()?.open(&name)?;
+            // Before the file there is replaced.
+            runtime::refuse_silent(&vm)?;
+            let dir = FrameDir::new()?;
+            screen::picture(&vm, display, &Cut::default(), &dir)?;
+            let out = output
+                .unwrap_or_else(|| paths::downloads_dir().join(screen::picture_name(&vm, display)));
+            let mut file =
+                std::fs::File::create(&out).with_context(|| format!("write {}", out.display()))?;
+            crate::os::set_at_interrupt(&INTERRUPTED);
+            let how = film::How {
+                display,
+                time: seconds,
+                fps,
+                width: max_width,
+            };
+            let made = film::of(&vm, how, &mut file, &interrupted, &dir.film_frame())?;
+            println!("wrote {}: {made}", out.display());
+        }
+        Cmd::McpServer { names } => crate::mcp::run(names)?,
         Cmd::Command {
             name,
             output,
@@ -1191,10 +2007,10 @@ pub fn main(cli: Cli) -> Result<i32> {
         Cmd::Insert { name, path } => {
             let mut vm = Registry::load()?.open(&name)?;
             let path = paths::absolute(&path.to_string_lossy());
-            println!(
-                "{}",
-                set_installer(&mut vm, Some(path), &mut |p| println!("{name}: {p}"))?
-            );
+            // Ctrl-C stops a DMG's conversion, which removes the part it wrote.
+            let _stops = crate::restore::stop_at_interrupt();
+            let mut say = |p: &str| crate::os::say(&format!("{name}: {p}"));
+            println!("{}", set_installer(&mut vm, Some(path), &mut say)?);
         }
         Cmd::Eject { name } => {
             let mut vm = Registry::load()?.open(&name)?;
@@ -1211,12 +2027,60 @@ pub fn main(cli: Cli) -> Result<i32> {
             );
         }
         Cmd::Gpus => gpus(host),
-        Cmd::Snapshot { action } => snapshot_cmd(action)?,
+        Cmd::Webcams => webcams(host)?,
+        Cmd::Snapshot { action } => snapshot_cmd(action, host)?,
+        Cmd::Upgrade {
+            name: None,
+            channel,
+            ..
+        }
+        | Cmd::Update { channel } => {
+            update::update(channel, |what| {
+                confirm(&format!("{what}\n\nUpdate without starting them?"))
+            })?;
+        }
+        Cmd::Upgrade {
+            name: Some(name),
+            ipsw,
+            yes,
+            ..
+        } => {
+            let vm = Registry::load()?.open(&name)?;
+            // Until the answer nothing is changed, and Ctrl-C ends the question as any.
+            let mut stops = None;
+            let said = crate::upgrade::run(
+                &vm,
+                &ipsw,
+                &mut |question| {
+                    let agreed = yes || confirm(question);
+                    stops = agreed.then(crate::restore::stop_at_interrupt);
+                    agreed
+                },
+                &mut |p| crate::os::say(&format!("{name}: {p}")),
+                &crate::restore::Pipeline,
+                crate::restore::cancel_flag(),
+            )?;
+            drop(stops);
+            println!("{}", said.unwrap_or_else(|| "nothing upgraded".into()));
+        }
         Cmd::Downloads { action } => match action {
             None => downloads(),
             Some(DownloadsCmd::Delete { names, yes }) => delete_downloads(&names, yes)?,
         },
-        Cmd::Usb { name, add, remove } => usb(host, name.as_deref(), &add, &remove)?,
+        Cmd::Usb {
+            name,
+            add,
+            remove,
+            yes,
+        } => usb(host, name.as_deref(), &add, &remove, yes)?,
+        Cmd::BluetoothSharing { action } => println!(
+            "{}",
+            match action {
+                None => bluetooth_sharing::status(host),
+                Some(SharingAction::Install) => bluetooth_sharing::install(host, &confirm)?,
+                Some(SharingAction::Remove) => bluetooth_sharing::remove(host)?,
+            }
+        ),
         Cmd::Disks { name, add, remove } => disks(host, name.as_deref(), &add, &remove)?,
         Cmd::Logs {
             name,
@@ -1253,18 +2117,28 @@ pub fn main(cli: Cli) -> Result<i32> {
                 println!("{aes}");
             }
         }
-        Cmd::Update { channel } => {
-            update::update(channel)?;
-        }
         Cmd::Doctor => return doctor(host),
         Cmd::Tui => unreachable!(),
         Cmd::VulkanProbe => return Ok(gpu::probe_main()),
+        Cmd::FetchAmbrosia => {
+            let service = bluetooth_sharing::renewal;
+            for note in after_an_update(&registered_vms(), service) {
+                println!("{note}");
+            }
+        }
+        #[cfg(target_os = "linux")]
+        Cmd::ShutdownLock { name, pid } => {
+            crate::shutdown_lock::run(&Registry::load()?.open(&name)?, pid);
+        }
         Cmd::RecordInstall {
             repo,
             qemu,
             commit,
             shell,
         } => {
+            if let Some(qemu) = &qemu {
+                install::take_qemu(qemu)?;
+            }
             // The record names the install's commit once the steps below are done
             // (install::Install::save_around), so a failed one leaves `update` to run again.
             install::Install {
@@ -1298,9 +2172,12 @@ pub fn main(cli: Cli) -> Result<i32> {
                 }
                 Ok(())
             })?;
+            crate::app_entry::install();
+            if let Some(older) = update::older_service(bluetooth_sharing::renewal) {
+                println!("{older}");
+            }
         }
     }
-    let _ = bool_arg;
     Ok(0)
 }
 
@@ -1389,8 +2266,8 @@ fn prepare_start(
     host: Host,
 ) -> Result<()> {
     let mut vm = Registry::load()?.open(name)?;
-    prepare_and_warn(&mut vm, host);
-    let mut p = |s: &str| println!("{name}: {s}");
+    prepare_and_warn(&mut vm, host)?;
+    let mut p = |s: &str| crate::os::say(&format!("{name}: {s}"));
     runtime::prepare_start(&vm, host, headless, extras, written_from, command, &mut p)
 }
 
@@ -1406,9 +2283,7 @@ fn script_command(
     };
     let mut env = Vec::new();
     for kv in set {
-        let (k, v) = kv
-            .split_once('=')
-            .with_context(|| format!("--set takes KEY=VALUE, not {kv:?}"))?;
+        let (k, v) = vm::key_value(kv, "--set")?;
         env.push((k.to_string(), v.to_string()));
     }
     Ok(qemu::Invocation {
@@ -1421,17 +2296,23 @@ fn script_command(
 }
 
 /// What a start from the command line does first ([`runtime::prepare`]), its notes printed, and
-/// the warnings the VM gets then, which it prints to stderr.
-fn prepare_and_warn(vm: &mut Vm, host: Host) {
+/// the warnings the VM gets then, which it prints to stderr. Refused where another command holds
+/// the VM ([`runtime::hold_to_start`]).
+fn prepare_and_warn(vm: &mut Vm, host: Host) -> Result<()> {
     let name = vm.name().to_string();
+    let _held = runtime::hold_to_start(vm, &mut |p| println!("{name}: {p}"))?;
+    // Its settings as they are now that it is held: what the start changes in them is saved.
+    *vm = Vm::load(&vm.dir)?;
     let first = runtime::prepare(vm, &mut |p| println!("{name}: {p}"));
     for w in first
         .into_iter()
         .chain(runtime::warnings(vm, host))
         .chain(crate::usb::problems(vm))
+        .chain(crate::webcam::problems(vm, host))
     {
         eprintln!("warning: {w}");
     }
+    Ok(())
 }
 
 pub fn script_comment(vm: &Vm, headless: bool) -> String {
@@ -1471,10 +2352,31 @@ pub fn script_comment(vm: &Vm, headless: bool) -> String {
     )
 }
 
-/// Whether QEMU has paused the running `vm` because the host's disk is full: None where it runs
-/// on, or its QMP socket does not answer in [`runtime::PAUSE_WAIT`].
-fn disk_full(vm: &Vm) -> Option<runtime::DiskFull> {
-    runtime::disk_full(vm, runtime::PAUSE_WAIT).ok().flatten()
+/// Why the running `vm`'s guest stands still: None where it runs, or its QMP socket does not
+/// answer in [`runtime::PAUSE_WAIT`].
+fn paused(vm: &Vm) -> Option<runtime::Paused> {
+    runtime::paused(vm, runtime::PAUSE_WAIT).ok().flatten()
+}
+
+/// Why the stopped `vm` stands as it does, for `list --json`: what its last run's log tells, or
+/// that its first boot is left ([`runtime::first_boot_left`]).
+fn stopped_why(vm: &Vm) -> Option<String> {
+    if crate::first_boot::left(vm) {
+        return Some(format!(
+            "its first boot is {}",
+            runtime::first_boot_left(vm)
+        ));
+    }
+    runtime::stopped_why(vm)
+}
+
+/// The state of a VM whose settings don't read, and what to do where its directory is not there.
+fn unread_state(e: &vm::Entry) -> (&'static str, Option<String>) {
+    if !vm::gone(&e.dir) {
+        return ("broken", None);
+    }
+    let why = format!("Its folder is not there: {}", vm::ways_on_gone(&e.name));
+    ("missing", Some(why))
 }
 
 fn list(json: bool) -> Result<()> {
@@ -1486,18 +2388,31 @@ fn list(json: bool) -> Result<()> {
         println!("bluetooth: gave {n} adapter back to the host");
     }
     let reg = Registry::load()?;
+    // A running VM's pid, why it stands still where it does, and the VM's state.
+    let state = |vm: &Vm| {
+        let pid = runtime::pid(vm);
+        let paused = pid.and_then(|_| paused(vm));
+        let state = State::of(vm, pid.is_some(), paused.is_some());
+        (pid, paused, state)
+    };
     if json {
         let mut out = Vec::new();
         for e in &reg.vms {
             let (state, pid, why, headless) = match Vm::load(&e.dir) {
-                Ok(vm) => match runtime::pid(&vm) {
-                    Some(p) => match disk_full(&vm) {
-                        Some(f) => ("paused", Some(p), Some(f.explain(&vm)), false),
-                        None => ("running", Some(p), None, runtime::started_headless(&vm)),
-                    },
-                    None => ("stopped", None, runtime::stopped_why(&vm), false),
-                },
-                Err(_) => ("broken", None, None, false),
+                Ok(vm) => {
+                    let (pid, paused, state) = state(&vm);
+                    let why = match state {
+                        State::Stopped => stopped_why(&vm),
+                        _ => paused.map(|why| why.explain(&vm)),
+                    };
+                    let running = state == State::Running;
+                    let headless = running && runtime::started_headless(&vm);
+                    (state.word(), pid, why, headless)
+                }
+                Err(_) => {
+                    let (state, why) = unread_state(e);
+                    (state, None, why, false)
+                }
             };
             let mut v =
                 serde_json::json!({ "name": e.name, "dir": e.dir, "state": state, "pid": pid });
@@ -1517,40 +2432,41 @@ fn list(json: bool) -> Result<()> {
         return Ok(());
     }
     println!(
-        "{:<20} {:<9} {:>5} {:>7} {:<11} DIR",
+        "{:<20} {:<10} {:>5} {:>7} {:<11} DIR",
         "NAME", "STATE", "CPUS", "MEMORY", "GRAPHICS"
     );
-    // Why each paused VM is paused, and how to see a headless one's screen, below the table.
+    // Why each paused VM is paused, how to see a headless one's screen, and which is still on an
+    // older reims-vgpu, below the table.
     let mut notes = Vec::new();
     for e in &reg.vms {
         match Vm::load(&e.dir) {
             Ok(vm) => {
+                notes.extend(crate::suspend::old_build(&vm));
                 let c = &vm.config;
-                let state = if !runtime::running(&vm) {
-                    "stopped"
-                } else if let Some(f) = disk_full(&vm) {
-                    notes.push(format!("{} is paused: {}", e.name, f.explain(&vm)));
-                    "paused"
-                } else {
-                    if runtime::started_headless(&vm) {
-                        notes.push(format!(
-                            "{} runs headless, with no window: reims-ctl view {} shows its screen",
-                            e.name, e.name
-                        ));
-                    }
-                    "running"
-                };
+                let (_, paused, state) = state(&vm);
+                if let Some(why) = paused {
+                    notes.push(format!("{} is paused: {}", e.name, why.explain(&vm)));
+                } else if state == State::Running && runtime::started_headless(&vm) {
+                    notes.push(format!(
+                        "{} runs headless, with no window: reims-ctl view {} shows its screen",
+                        e.name, e.name
+                    ));
+                }
                 println!(
-                    "{:<20} {:<9} {:>5} {:>7} {:<11} {}",
+                    "{:<20} {:<10} {:>5} {:>7} {:<11} {}",
                     e.name,
-                    state,
+                    state.word(),
                     c.cpus,
                     format_mib(c.memory_mib),
                     c.graphics().name(),
                     paths::tilde(&e.dir)
                 );
             }
-            Err(err) => println!("{:<20} {:<9} {err:#}", e.name, "broken"),
+            Err(err) => {
+                let (state, why) = unread_state(e);
+                println!("{:<20} {state:<10} {err:#}", e.name);
+                notes.extend(why.map(|why| format!("{} is missing. {why}", e.name)));
+            }
         }
     }
     for n in notes {
@@ -1610,8 +2526,9 @@ fn create_cmd(a: CreateArgs, host: Host) -> Result<()> {
         .dir
         .as_ref()
         .map(|d| paths::absolute(&d.to_string_lossy()));
-    s.cpus = a.cpus;
-    s.memory_mib = a.memory.as_deref().map(parse_size_mib).transpose()?;
+    let given = &a.settings;
+    s.cpus = given.cpus;
+    s.memory_mib = given.memory.as_deref().map(parse_size_mib).transpose()?;
     s.disk = match (&a.disk_size, &a.disk) {
         (Some(sz), _) => Some(DiskSource::New {
             size_mib: parse_size_mib(sz)?,
@@ -1639,41 +2556,27 @@ fn create_cmd(a: CreateArgs, host: Host) -> Result<()> {
             i.to_string()
         }
     });
-    s.mac = a.mac.clone();
-    s.graphics = a.graphics.as_deref().map(vm::Graphics::parse).transpose()?;
-    if let Some(n) = a.displays {
-        s.display.count = n;
-    }
-    if let Some(r) = &a.resolution {
-        s.display.resolution = r.clone();
-    }
-    s.display.borderless = a.borderless.unwrap_or(false);
-    if let Some(r) = &a.refresh_rate {
-        s.display.refresh_rate = vm::parse_refresh_rate(r)?;
-    }
+    s.mac = given.mac.clone();
+    s.graphics = given
+        .graphics
+        .as_deref()
+        .map(vm::Graphics::parse)
+        .transpose()?;
+    given.display(&mut s.display)?;
     s.display.check()?;
-    if let Some(g) = &a.gpu {
+    if let Some(g) = &given.gpu {
         s.gpu = resolve_gpu(g)?;
     }
-    s.logs = a.logs.unwrap_or(false);
-    s.audio = a.audio.unwrap_or(true);
-    s.network = a.network.unwrap_or(true);
-    s.ssh_port = a.ssh_port;
-    s.forwards = a
-        .forwards
-        .iter()
-        .map(|f| vm::Forward::parse(f))
-        .collect::<Result<Vec<_>>>()?;
-    // A disk of another format than qcow2 or raw is converted to qcow2 (create::foreign_disk).
-    let converts = match (&s.disk, host.default_profile()) {
-        (Some(DiskSource::Existing { path, .. }), Some(p)) if !arm64 => create::is_foreign(path, p),
-        _ => false,
-    };
-    if arm64 || converts {
-        // Ctrl-C stops the restore or the conversion, which removes what it made.
-        crate::restore::stop_at_interrupt();
-    }
-    let vm = create::create(s, host, &mut |p| println!("{name}: {p}")).map_err(|e| {
+    s.logs = given.logs.unwrap_or(false);
+    s.audio = given.audio.unwrap_or(true);
+    s.network = given.network.unwrap_or(true);
+    s.wireless = given.wireless.unwrap_or(false);
+    s.ssh_port = given.ssh_port;
+    s.forwards = given.forwards()?.unwrap_or_default();
+    let created = stopping_at_interrupt(arm64, || {
+        create::create_at_terminal(s, host, &mut |p| crate::os::say(&format!("{name}: {p}")))
+    });
+    let vm = created.map_err(|e| {
         if source {
             e
         } else {
@@ -1684,6 +2587,17 @@ fn create_cmd(a: CreateArgs, host: Host) -> Result<()> {
     let windows = host.os == crate::host::Os::Windows;
     if let Some(n) = firewall_note(&vm.config.network.forwards, windows) {
         println!("{name}: {n}");
+    }
+    if vm.config.audio.enabled
+        && let Some(lacks) = crate::qemu::lacks_sound(vm.config.profile, host)
+    {
+        println!("{name} has {lacks}");
+    }
+    if vm.config.wireless {
+        set_up_wireless(&vm, host);
+        if let Some(note) = opencore::wifi_driver_note(&vm) {
+            println!("{name}: {note}");
+        }
     }
     if let Some(steps) = runtime::install_steps(&vm) {
         println!("{steps}");
@@ -1698,9 +2612,18 @@ fn create_cmd(a: CreateArgs, host: Host) -> Result<()> {
     Ok(())
 }
 
+/// What `create` returns, during which Ctrl-C stops the restore, which removes what it made, where
+/// the create has one, `stops`. After it Ctrl-C ends the command, as before. An x86-64 VM's create
+/// takes Ctrl-C itself ([`create::create_at_terminal`]).
+fn stopping_at_interrupt<T>(stops: bool, create: impl FnOnce() -> T) -> T {
+    let _until_made = stops.then(crate::restore::stop_at_interrupt);
+    create()
+}
+
 /// Starts `vm` from the command line, saying its pid and its window; where QEMU runs an arm64
 /// VM's first boot, then waits on that boot and starts the VM again until it runs finished
-/// ([`crate::first_boot::wait`]), saying the same of that start.
+/// ([`crate::first_boot::wait`]), saying the same of that start. Where QEMU emulates that boot
+/// already and nothing waits on it ([`crate::first_boot::unwaited`]), it waits at once.
 fn start_and_wait(
     vm: &Vm,
     host: Host,
@@ -1708,19 +2631,34 @@ fn start_and_wait(
     extras: &runtime::StartExtras,
 ) -> Result<()> {
     let name = vm.name();
-    let mut say = |p: &str| println!("{name}: {p}");
+    let mut say = |p: &str| crate::os::say(&format!("{name}: {p}"));
     let report = |started: &runtime::Started| {
-        if let Some(n) = &started.note {
+        for n in started.launch_note.iter().chain(&started.notes) {
             eprintln!("warning: {n}");
         }
         println!("{name}: running, pid {}", started.pid);
+        if let Some(gpus) = runtime::other_gpu(vm) {
+            eprintln!("warning: {}", runtime::other_gpu_warning(name, &gpus));
+        }
+        if let Some(cpu) = runtime::on_cpu(vm) {
+            eprintln!("warning: {}", runtime::on_cpu_warning(name, &cpu));
+        }
         if let Some(w) = window_line(name, &started.window) {
             println!("{w}");
         }
+        // A first boot's wait says it of that boot.
+        if !started.first_boot && crate::first_boot::emulated(vm, host) {
+            println!("{}", emulated_line(name));
+        }
     };
-    let started = runtime::start(vm, host, headless, extras, &mut say)?;
-    report(&started);
-    if started.first_boot
+    let first_boot = if crate::first_boot::unwaited(vm, host) {
+        true
+    } else {
+        let started = runtime::start(vm, host, headless, extras, &mut say)?;
+        report(&started);
+        started.first_boot
+    };
+    if first_boot
         && let Some(finished) = crate::first_boot::wait(vm, host, headless, extras, &mut say)?
     {
         report(&finished);
@@ -1742,6 +2680,43 @@ fn window_line(name: &str, window: &runtime::StartWindow) -> Option<String> {
         runtime::StartWindow::NotShown => {
             Some(format!("{name}: its window has not shown yet; {view}"))
         }
+    }
+}
+
+/// What a start from the command line says after its pid and window of a finished arm64 VM whose
+/// CPU QEMU emulates ([`crate::first_boot::emulated`]), of which nothing else is said until macOS
+/// shows. It names no figure, as the time varies with the host and the release: on x86-64 Linux
+/// hosts macOS 26's Dock came 345 to 521 s after the start, and macOS 27's Setup Assistant 604 to
+/// 645 s after it (measured, December 2026).
+fn emulated_line(name: &str) -> String {
+    format!(
+        "{name}: this computer has to emulate the VM's CPU, which is slow: macOS can take several \
+         minutes to show its first screen"
+    )
+}
+
+/// What follows wireless turned on for `vm`: on a terminal, where its Bluetooth lacks the host's
+/// sharing service alone, or its AirDrop the service of its own, the offer to install both; then
+/// what the VM still does without.
+fn set_up_wireless(vm: &Vm, host: Host) {
+    use std::io::IsTerminal;
+    let terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    if terminal && crate::wireless::lacks_the_service(vm, host) {
+        match bluetooth_sharing::install(host, &confirm) {
+            Ok(said) => println!("{said}"),
+            Err(e) => eprintln!("warning: {e:#}"),
+        }
+    }
+    for w in crate::wireless::told_once(host) {
+        println!("{}: {w}", vm.name());
+    }
+    tell_left_out(vm, host);
+}
+
+/// Prints what `vm`, with wireless on, does without on `host`, a line each.
+fn tell_left_out(vm: &Vm, host: Host) {
+    for w in crate::wireless::left_out(vm, host) {
+        println!("{}: {w}", vm.name());
     }
 }
 
@@ -1781,19 +2756,18 @@ fn offer_min_ttl_off(file: &Path) -> String {
 }
 
 pub fn delete_vm(name: &str, keep_files: bool) -> Result<String> {
-    let mut reg = Registry::load()?;
-    let entry = reg
-        .find(name)
-        .cloned()
-        .with_context(|| format!("no VM named {name}"))?;
+    let reg = Registry::load()?;
+    let entry = reg.entry(name)?.clone();
+    let held = crate::hold::of_dir(name, &entry.dir, "deleting it")?;
     // From its pid file alone: a VM whose vm.toml does not read (a typo, or a downgrade's) may
     // still run.
     if let Some(p) = runtime::pid_at(&vm::pidfile_in(&entry.dir)) {
         bail!("{name} is running (pid {p}): stop it first");
     }
+    let gone = vm::gone(&entry.dir);
     if !keep_files
         && entry.dir.join(vm::CONFIG_FILE).is_file()
-        && let Some((other, file)) = used_inside(&reg, name, &entry.dir)
+        && let Some((other, file)) = used_inside(&reg, name, &entry.dir)?
     {
         bail!(
             "{} also holds {other}'s files ({}), which deleting {name} with its files would \
@@ -1802,60 +2776,129 @@ pub fn delete_vm(name: &str, keep_files: bool) -> Result<String> {
             paths::tilde(&file)
         );
     }
-    reg.remove(name);
-    reg.save()?;
-    if keep_files {
+    // Read again: another reims-ctl may have put a VM on the list since.
+    let mut notes = String::new();
+    Registry::change(&mut |n| notes += &format!("\nnote: {n}"), |reg| {
+        Ok(reg.remove(name))
+    })?;
+    let dir = paths::tilde(&entry.dir);
+    if gone {
         return Ok(format!(
-            "{name} deleted; its files stay in {}",
-            paths::tilde(&entry.dir)
+            "{name} is off the list; its folder, {dir}, was not there{notes}"
         ));
     }
+    if keep_files {
+        return Ok(format!("{name} deleted; its files stay in {dir}{notes}"));
+    }
     if entry.dir.join(vm::CONFIG_FILE).is_file() {
-        std::fs::remove_dir_all(&entry.dir)
-            .with_context(|| format!("remove {}", entry.dir.display()))?;
-        Ok(format!("{name} deleted, with {}", paths::tilde(&entry.dir)))
+        let gone =
+            |r: std::io::Result<()>| r.with_context(|| format!("remove {}", entry.dir.display()));
+        // Held to the end, but on Windows only until all but the locked file is gone: a directory
+        // goes there once no file in it is open. Where the directory is a link, the link goes
+        // alone.
+        if cfg!(windows) && !entry.dir.is_symlink() {
+            gone(create::empty(&entry.dir, Some(crate::hold::LOCK.as_ref())))?;
+        }
+        let _held = (!cfg!(windows)).then_some(held);
+        gone(std::fs::remove_dir_all(&entry.dir))?;
+        Ok(format!("{name} deleted, with {dir}{notes}"))
     } else {
         Ok(format!(
-            "{name} deleted; {} holds no vm.toml, so it stays",
-            paths::tilde(&entry.dir)
+            "{name} deleted; {dir} holds no vm.toml, so it stays{notes}"
         ))
     }
 }
 
 /// A VM other than `name` that `dir` holds, or one of whose files it holds (a disk used in
-/// place, say): the VM, and its directory or that file.
-fn used_inside(reg: &Registry, name: &str, dir: &Path) -> Option<(String, PathBuf)> {
-    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    let dir = real(dir);
-    reg.vms.iter().filter(|e| e.name != name).find_map(|e| {
-        let files = Vm::load(&e.dir).map(|vm| vm.files()).unwrap_or_default();
-        std::iter::once(e.dir.clone())
-            .chain(files)
-            .find(|p| real(p).starts_with(&dir))
-            .map(|p| (e.name.clone(), p))
-    })
+/// place, say): the VM, and its directory or that file. An error where it finds none and another
+/// VM's settings don't read, whose files could be there; a VM whose directory was deleted has none.
+fn used_inside(reg: &Registry, name: &str, dir: &Path) -> Result<Option<(String, PathBuf)>> {
+    let shown = paths::tilde(dir);
+    let dir = paths::real(dir);
+    let mut unread = None;
+    for e in reg.vms.iter().filter(|e| e.name != name) {
+        let files = match Vm::load(&e.dir) {
+            Ok(vm) => vm.files(),
+            Err(_) if vm::gone(&e.dir) && !vm::away(&e.dir) => continue,
+            Err(err) => {
+                unread.get_or_insert((e, err));
+                Vec::new()
+            }
+        };
+        let mut files = std::iter::once(e.dir.clone()).chain(files);
+        if let Some(p) = files.find(|p| paths::real(p).starts_with(&dir)) {
+            return Ok(Some((e.name.clone(), p)));
+        }
+    }
+    if let Some((e, err)) = unread {
+        let other = &e.name;
+        let first = match vm::gone(&e.dir) {
+            true => "attach the drive it is on",
+            false => "put them right",
+        };
+        // A parse error's first line names the file and the place; the rest quotes the line.
+        let err = format!("{err:#}");
+        bail!(
+            "can't tell whether {shown} holds a file of {other}'s, whose settings can't be read \
+             ({}): {first}, or take {other} off the list (reims-ctl delete {other} \
+             --keep-files), and delete {name} then; or delete {name} and keep its files",
+            err.lines().next().unwrap_or_default()
+        );
+    }
+    Ok(None)
+}
+
+/// What deleting the VM in `dir` with its files loses that its disks alone don't tell, in sentences
+/// for the question before it: the way back of a restore cut off part way, and the apps of a
+/// suspended VM.
+pub fn also_lost(dir: &Path) -> String {
+    let mut lost = (Vm::load(dir).ok())
+        .and_then(|vm| crate::snapshot::cut_off(&vm))
+        .map(|m| format!("{m}. Deleting its files loses the VM as it was before it. "))
+        .unwrap_or_default();
+    if crate::suspend::saved_in(dir) {
+        lost.push_str(
+            "It is suspended: deleting its files also loses what was unsaved in its open apps. ",
+        );
+    }
+    lost
+}
+
+/// What is asked before the VM `name` goes off the list, whose directory, `dir`, is not there.
+pub fn gone_question(name: &str, dir: &Path) -> String {
+    format!(
+        "Its folder, {}, is not there. If it is on a drive that isn't attached, attach that \
+         instead: reims-ctl has no command that puts a VM back on the list. Taking {name} off the \
+         list deletes no file.",
+        paths::tilde(dir)
+    )
 }
 
 fn delete(name: &str, keep_files: bool, yes: bool) -> Result<()> {
     let reg = Registry::load()?;
-    let entry = reg
-        .find(name)
-        .cloned()
-        .with_context(|| format!("no VM named {name}"))?;
+    let entry = reg.entry(name)?.clone();
+    if !yes && vm::gone(&entry.dir) {
+        let what = gone_question(name, &entry.dir);
+        if !confirm(&format!("{what} Take {name} off the list?")) {
+            println!("nothing deleted");
+            return Ok(());
+        }
+        // Its files are not deleted unasked where the drive came meanwhile.
+        println!("{}", delete_vm(name, true)?);
+        return Ok(());
+    }
     if !yes {
         let what = if keep_files {
             "keeping its files".to_string()
         } else {
             format!("and {} with its disks", paths::tilde(&entry.dir))
         };
-        // Deleting its files throws away the way back of a restore cut off part way.
-        let cut = (!keep_files)
-            .then(|| Vm::load(&entry.dir).ok())
-            .flatten()
-            .and_then(|vm| crate::snapshot::cut_off(&vm))
-            .map(|m| format!("{m}. Deleting {name}'s files loses the VM as it was before it. "))
-            .unwrap_or_default();
-        if !confirm(&format!("{cut}Delete {name}, {what}?")) {
+        let lost = if keep_files {
+            String::new()
+        } else {
+            also_lost(&entry.dir)
+        };
+        if !confirm(&format!("{lost}Delete {name}, {what}?")) {
             println!("nothing deleted");
             return Ok(());
         }
@@ -1914,12 +2957,12 @@ pub fn firewall_note(forwards: &[vm::Forward], windows: bool) -> Option<&'static
 }
 
 /// Lines describing a VM, for `show` and the interface's details: its state as QEMU's pid has
-/// it, paused where `full` says the host's disk is full ([`runtime::DiskFull`]).
-pub fn describe(vm: &Vm, host: Host, full: Option<&runtime::DiskFull>) -> Vec<(String, String)> {
+/// it, paused where `paused` says why its guest stands still.
+pub fn describe(vm: &Vm, host: Host, paused: Option<&runtime::Paused>) -> Vec<(String, String)> {
     let c = &vm.config;
     let mut v: Vec<(String, String)> = Vec::new();
     let mut add = |k: &str, val: String| v.push((k.into(), val));
-    add("state", runtime::state_line(vm, runtime::pid(vm), full));
+    add("state", runtime::state_line(vm, runtime::pid(vm), paused));
     add("kind", c.profile.describe(host).into());
     add("directory", paths::tilde(&vm.dir));
     add("cpus", create::cpus_line(c.cpus, create::host_cpus()));
@@ -1997,9 +3040,21 @@ pub fn describe(vm: &Vm, host: Host, full: Option<&runtime::DiskFull>) -> Vec<(S
         add(
             "gpu",
             match (&c.gpu.name, &c.gpu.driver_file) {
+                _ if let Some((asked, on)) = runtime::other_gpu(vm) => {
+                    format!("{on}, as {asked} was not found")
+                }
+                _ if let Some(cpu) = runtime::on_cpu(vm) => {
+                    format!("none: it is drawn on the CPU, by {cpu}, which is very slow")
+                }
                 (Some(n), _) => n.clone(),
                 (None, Some(f)) => paths::tilde(f),
-                _ => "automatic: the only GPU, or a discrete one before an integrated one".into(),
+                _ => match runtime::picked_gpu(vm) {
+                    Some((gpu, true)) => format!("automatic: {gpu}"),
+                    Some((gpu, false)) => format!("automatic: {gpu} at its last start"),
+                    None => {
+                        "automatic: the only GPU, or a discrete one before an integrated one".into()
+                    }
+                },
             },
         );
     }
@@ -2014,12 +3069,28 @@ pub fn describe(vm: &Vm, host: Host, full: Option<&runtime::DiskFull>) -> Vec<(S
         );
         add("cpu model", q.cpu_model.clone());
     }
+    if let Some(v) = &c.vmapple {
+        add(
+            "serial",
+            match (c.serial_in_extra_args(), &v.serial) {
+                (Some(s), _) => format!("{s}, from its extra args"),
+                (None, Some(s)) => s.clone(),
+                (None, None) => format!("{}, QEMU's own", vm::QEMU_SERIAL),
+            },
+        );
+    }
     add(
         "audio",
-        if c.audio.enabled {
-            c.audio.backend.clone().unwrap_or_else(|| "on".into())
-        } else {
-            "off".into()
+        match crate::qemu::silent(c.profile, host) {
+            _ if !c.audio.enabled => "off".into(),
+            Some(why) => format!("off: {why}"),
+            None => {
+                let on = c.audio.backend.clone().unwrap_or_else(|| "on".into());
+                match crate::qemu::refused_note(&runtime::run_log(&vm.qemu_log())) {
+                    Some(refused) => format!("{on}; {refused}"),
+                    None => on,
+                }
+            }
         },
     );
     add(
@@ -2044,15 +3115,29 @@ pub fn describe(vm: &Vm, host: Host, full: Option<&runtime::DiskFull>) -> Vec<(S
             line
         },
     );
+    // What of it the host lacks is among the VM's warnings (runtime::warnings).
+    if c.wireless {
+        add(
+            "wireless",
+            crate::wireless::gives(c.profile, host.os).into(),
+        );
+        if let Some(says) = crate::wireless::airdrop_says(vm, host) {
+            add("AirDrop", says);
+        }
+    }
+    let named = |name: &str, id: String| match name {
+        "" => id,
+        n => format!("{n} ({id})"),
+    };
+    if !c.webcam.is_off() {
+        add("webcam", c.webcam.to_string());
+    }
     if !c.host_disks.is_empty() {
         add(
             "host disks",
             c.host_disks
                 .iter()
-                .map(|d| match d.name.as_str() {
-                    "" => d.path.display().to_string(),
-                    n => format!("{n} ({})", d.path.display()),
-                })
+                .map(|d| named(&d.name, d.path.display().to_string()))
                 .collect::<Vec<_>>()
                 .join(", "),
         );
@@ -2062,10 +3147,7 @@ pub fn describe(vm: &Vm, host: Host, full: Option<&runtime::DiskFull>) -> Vec<(S
             "usb",
             c.usb
                 .iter()
-                .map(|u| match u.name.as_str() {
-                    "" => u.id.clone(),
-                    n => format!("{n} ({})", u.id),
-                })
+                .map(|u| named(&u.name, u.id.clone()))
                 .collect::<Vec<_>>()
                 .join(", "),
         );
@@ -2107,17 +3189,33 @@ pub fn describe(vm: &Vm, host: Host, full: Option<&runtime::DiskFull>) -> Vec<(S
     v
 }
 
+/// What `reims-ctl show` says below a VM's settings, as the interface's view of it does: what is
+/// wrong with it, and how to install macOS while its installer is in it.
+fn still_to_do(vm: &Vm, host: Host) -> Vec<String> {
+    let problems = runtime::problems(vm, host).into_iter();
+    problems
+        .map(|w| format!("  warning: {w}"))
+        .chain(runtime::install_steps(vm))
+        .collect()
+}
+
 fn show(vm: &Vm, host: Host) {
     println!("{}", vm.name());
-    let full = runtime::running(vm).then(|| disk_full(vm)).flatten();
-    for (k, v) in describe(vm, host, full.as_ref()) {
+    let paused = runtime::running(vm).then(|| paused(vm)).flatten();
+    for (k, v) in shown(vm, host, paused.as_ref()) {
         println!("  {k:<13} {v}");
     }
-    if vm.config.graphics() == vm::Graphics::ReimsVgpu {
-        for w in runtime::guest_drivers_warning(vm) {
-            println!("  warning: {w}");
-        }
+}
+
+/// What `show` says of `vm`: [`describe`]'s lines, and after its state that the running VM stands
+/// still for its device's reset, while it does ([`runtime::reset_waiting`]).
+pub fn shown(vm: &Vm, host: Host, paused: Option<&runtime::Paused>) -> Vec<(String, String)> {
+    let mut lines = describe(vm, host, paused);
+    let waits = runtime::running(vm).then(|| runtime::reset_waiting(vm));
+    if let Some(waits) = waits.flatten() {
+        lines.insert(1, ("warning".into(), waits));
     }
+    lines
 }
 
 /// Sets the installer, for the VM's next start. Returns what happened. A DMG is converted into
@@ -2131,6 +3229,13 @@ pub fn set_installer(
     path: Option<PathBuf>,
     progress: &mut dyn FnMut(&str),
 ) -> Result<String> {
+    let doing = match path {
+        Some(_) => "putting an installer in it",
+        None => "taking its installer out",
+    };
+    let _held = crate::hold::of(vm, doing)?;
+    // Before a DMG's copy replaces the installer it is suspended with.
+    crate::suspend::refuse_saved(vm, "its settings can't change")?;
     let running = runtime::running(vm);
     let name = vm.name().to_string();
     let dir = vm.dir.clone();
@@ -2139,10 +3244,8 @@ pub fn set_installer(
         .q35
         .as_ref()
         .context("only x86-64 VMs take installer media")?;
-    if let Some(p) = &path
-        && !p.is_file()
-    {
-        bail!("{} does not exist", p.display());
+    if let Some(p) = &path {
+        create::check_installer(p)?;
     }
     // The VM's copy, named again by its path (the TUI shows it so), stays as it is. Any other
     // installer is the user's, though written relative to the VM's directory by hand.
@@ -2156,14 +3259,10 @@ pub fn set_installer(
         Some(p) => Some(create::installer_media(p, &dir, progress)?),
         None => None,
     };
-    let mut now = Vm::load(&dir)?;
-    let q = now
-        .config
-        .q35
-        .as_mut()
-        .context("only x86-64 VMs take installer media")?;
-    let old = std::mem::replace(&mut q.installer, installer.clone());
-    now.save()?;
+    let (now, old) = Vm::change(&dir, |now| {
+        let q = (now.config.q35.as_mut()).context("only x86-64 VMs take installer media")?;
+        Ok(std::mem::replace(&mut q.installer, installer.clone()))
+    })?;
     *vm = now;
     // On Windows the VM's QEMU, while it runs, holds the copy so that it cannot be deleted.
     let mut kept = String::new();
@@ -2197,17 +3296,27 @@ fn same_file(a: &Path, b: &Path) -> bool {
     )
 }
 
-fn set(a: SetArgs, host: Host) -> Result<()> {
-    let mut vm = Registry::load()?.open(&a.name)?;
+/// Gives `vm` the settings `a` names: its GPU is `gpu`, the one `a` names, and a sound backend is
+/// refused where it is not among `backends`, those of the VM's QEMU.
+fn apply_set(vm: &mut Vm, a: &SetArgs, gpu: Option<vm::Gpu>, backends: &[String]) -> Result<()> {
     let c = &mut vm.config;
-    if let Some(n) = a.cpus {
+    let given = &a.settings;
+    if let Some(n) = given.cpus {
         c.cpus = n;
     }
-    if let Some(m) = &a.memory {
+    if let Some(m) = &given.memory {
         c.memory_mib = parse_size_mib(m)?;
     }
-    if let Some(g) = &a.graphics {
-        c.graphics = Some(vm::Graphics::parse(g)?);
+    if let Some(g) = &given.graphics {
+        let g = vm::Graphics::parse(g)?;
+        if c.q35.is_none() && g != vm::Graphics::ReimsVgpu {
+            bail!(
+                "{}: an arm64 VM runs on reims-vgpu's own device, not {}",
+                c.name,
+                g.name()
+            );
+        }
+        c.graphics = Some(g);
     }
     if let Some(d) = &a.disk_controller {
         let d = vm::DiskController::parse(d)?;
@@ -2218,54 +3327,39 @@ fn set(a: SetArgs, host: Host) -> Result<()> {
     }
     // A count given is checked against the graphics; one kept from reims-vgpu waits unused on
     // VMware SVGA, as the resolution does.
-    if let Some(n) = a.displays {
-        c.display.count = n;
+    given.display(&mut c.display)?;
+    if given.displays.is_some() {
         c.display.check_on(c.graphics())?;
     }
-    if let Some(r) = &a.resolution {
-        c.display.resolution = r.clone();
+    if let Some(g) = gpu {
+        c.gpu = g;
     }
-    if let Some(b) = a.borderless {
-        c.display.borderless = b;
-    }
-    if let Some(r) = &a.refresh_rate {
-        c.display.refresh_rate = vm::parse_refresh_rate(r)?;
-    }
-    if let Some(g) = &a.gpu {
-        c.gpu = resolve_gpu(g)?;
-    }
-    if let Some(b) = a.logs {
+    if let Some(b) = given.logs {
         c.logs.enabled = b;
     }
     if let Some(l) = &a.log_level {
         c.logs.level = l.clone();
     }
-    if let Some(b) = a.audio {
+    if let Some(b) = given.audio {
         c.audio.enabled = b;
     }
     if let Some(b) = &a.audio_backend {
         c.audio.backend = (b != "auto" && !b.is_empty()).then(|| b.clone());
     }
-    if let Some(b) = a.network {
+    if let Some(b) = given.network {
         c.network.enabled = b;
     }
-    if let Some(p) = a.ssh_port {
+    if let Some(p) = given.ssh_port {
         c.network.ssh_port = vm::ssh_port(p);
     }
-    if a.forwards.iter().any(|f| f == "none") {
-        if a.forwards.len() != 1 {
-            bail!("--forward none takes no other --forward: it clears every forward");
-        }
-        c.network.forwards.clear();
-    } else if !a.forwards.is_empty() {
-        c.network.forwards = a
-            .forwards
-            .iter()
-            .map(|f| vm::Forward::parse(f))
-            .collect::<Result<Vec<_>>>()?;
+    if let Some(f) = given.forwards()? {
+        c.network.forwards = f;
     }
-    if let Some(m) = &a.mac {
+    if let Some(m) = &given.mac {
         c.network.mac = m.clone();
+    }
+    if let Some(b) = given.wireless {
+        c.wireless = b;
     }
     if let Some(t) = a.stop_timeout {
         c.stop_timeout_secs = t;
@@ -2321,25 +3415,77 @@ fn set(a: SetArgs, host: Host) -> Result<()> {
             }
         }
     }
+    // One owner of the host's radios: --wireless and the older --wifi/--bluetooth refuse each
+    // other, and neither is saved beside the other (crate::wireless::refuses_both).
+    if let Some(why) = crate::wireless::refuses_both(c) {
+        bail!("{}: {why}", c.name);
+    }
+    // After the extra arguments, which may give one or no longer give one.
+    if let Some(s) = &a.serial {
+        c.set_serial(s)?;
+    }
     for kv in &a.env {
-        let (k, v) = kv
-            .split_once('=')
-            .with_context(|| format!("--env takes KEY=VALUE, not {kv:?}"))?;
+        let (k, v) = vm::key_value(kv, "--env")?;
         if v.is_empty() {
             c.extra_env.remove(k);
         } else {
             c.extra_env.insert(k.into(), v.into());
         }
     }
-    vm.save()?;
-    let note = if runtime::running(&vm) {
+    // Said now, not at the next start.
+    if a.audio_backend.is_some() {
+        runtime::refuse_no_backend(vm, backends)?;
+    }
+    Ok(())
+}
+
+fn set(a: SetArgs, host: Host) -> Result<()> {
+    let vm = Registry::load()?.open(&a.name)?;
+    // Asked before the VM is held for the change: the host's Vulkan drivers and QEMU can take
+    // seconds to answer.
+    let gpu = a.settings.gpu.as_deref().map(resolve_gpu).transpose()?;
+    let backends = match &a.audio_backend {
+        Some(_) => install::qemu_binary(vm.config.profile)
+            .map(|qemu| install::audio_backends(&qemu))
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let webcam = (a.webcam.as_deref())
+        .map(|w| resolve_webcam(w, vm.config.profile, host))
+        .transpose()?;
+    let (mut vm, before) = Vm::change(&vm.dir, |vm| {
+        let mut before = vm.config.clone();
+        if let Some(w) = webcam {
+            vm.config.webcam = w.clone();
+            before.webcam = w;
+            let pinned: Vec<_> = vm.config.webcam.pinned().into_iter().collect();
+            crate::usb::refuse_in_use_here(&pinned)?;
+            crate::webcam::refuse_taken(vm)?;
+        }
+        apply_set(vm, &a, gpu, &backends)?;
+        if a.settings.wireless == Some(true) {
+            crate::wireless::check_vm(vm, host)?;
+        }
+        Ok(before)
+    })?;
+    // A webcam changes now, and says so itself; the rest at the next start.
+    let only_webcam = a.webcam.is_some() && before == vm.config;
+    let note = if runtime::running(&vm) && !only_webcam {
         " (at its next start)"
     } else {
         ""
     };
     println!("{}: saved{note}", vm.name());
+    if a.webcam.is_some() {
+        for s in crate::webcam::follow(&vm, host)? {
+            println!("{s}");
+        }
+        for s in crate::webcam::problems(&vm, host) {
+            println!("{}: {s}", vm.name());
+        }
+    }
     let windows = host.os == crate::host::Os::Windows;
-    if !a.forwards.is_empty()
+    if !a.settings.forwards.is_empty()
         && let Some(n) = firewall_note(&vm.config.network.forwards, windows)
     {
         println!("{}: {n}", vm.name());
@@ -2388,11 +3534,16 @@ fn set(a: SetArgs, host: Host) -> Result<()> {
             }
         }
     }
+    if a.settings.wireless == Some(true) {
+        set_up_wireless(&vm, host);
+    } else if a.settings.graphics.is_some() {
+        tell_left_out(&vm, host);
+    }
     // A graphics given makes the OpenCore image for it, where the VM is stopped; while it runs,
     // its next start makes one without reims-vgpu's kexts on another device, and one with this
     // reims-ctl's on reims-vgpu where it holds other builds; it warns of an image that lacks them
     // on reims-vgpu.
-    if a.graphics.is_some() && opencore::made_for_other_graphics(&vm) {
+    if a.settings.graphics.is_some() && opencore::made_for_other_graphics(&vm) {
         let name = vm.name().to_string();
         let running = runtime::running(&vm);
         if !running {
@@ -2403,7 +3554,7 @@ fn set(a: SetArgs, host: Host) -> Result<()> {
                 Err(e) if e.is::<opencore::KeepsImage>() => eprintln!(
                     "warning: {name}: its OpenCore image is made for other graphics, and a new one \
                      isn't made: {e:#}; reims-ctl set {name} --graphics {} then makes it",
-                    a.graphics.as_deref().unwrap_or_default()
+                    a.settings.graphics.as_deref().unwrap_or_default()
                 ),
                 Err(e) => {
                     let first =
@@ -2417,6 +3568,8 @@ fn set(a: SetArgs, host: Host) -> Result<()> {
             }
         } else if let Some(w) = opencore::missing_guest_kexts(&vm) {
             println!("{name}: {w}");
+        } else if opencore::wifi_driver_note(&vm).is_some() {
+            // Told below.
         } else if vm.config.graphics() == vm::Graphics::ReimsVgpu {
             println!(
                 "{name}: its OpenCore image holds other builds of reims-vgpu's macOS drivers than \
@@ -2428,6 +3581,12 @@ fn set(a: SetArgs, host: Host) -> Result<()> {
                  makes it a new one without them"
             );
         }
+    }
+    // After a new image for the graphics, which has it.
+    if (a.settings.wireless == Some(true) || a.settings.graphics.is_some())
+        && let Some(note) = opencore::wifi_driver_note(&vm)
+    {
+        println!("{}: {note}", vm.name());
     }
     show(&vm, host);
     Ok(())
@@ -2445,15 +3604,11 @@ fn gpus(host: Host) {
     }
     let list = gpu::list();
     if list.is_empty() {
-        let loader = if cfg!(windows) {
-            "vulkan-1.dll"
-        } else {
-            "libvulkan.so.1"
-        };
-        println!(
-            "No Vulkan GPU found (is the Vulkan loader, {loader}, installed with your GPU's driver?)"
-        );
-        return;
+        let what = gpu::named_note().unwrap_or_else(|| match cfg!(windows) {
+            true => "install your GPU's own driver, or restart if you have just updated it".into(),
+            false => no_linux_gpu(),
+        });
+        return println!("No GPU found: {what}");
     }
     println!(
         "By default a VM gets the only GPU, or, of several, a discrete GPU before an integrated \
@@ -2544,9 +3699,11 @@ fn usb_verdict(
     if usb_host == Some(false) {
         (
             !used,
-            "this QEMU has no usb-host, which passes USB devices through: reims-ctl \
-             update builds one with it"
-                .to_string(),
+            format!(
+                "this QEMU has no usb-host, which passes USB devices through: {}, which gives \
+                 you one with it",
+                install::run_install_again()
+            ),
         )
     } else if let Some(why) = unlisted {
         (!used, why)
@@ -2579,7 +3736,7 @@ fn usb_verdict(
 
 /// `reims-ctl usb`: this host's USB devices, or a VM's choice of them, changed by `add` and
 /// `remove` first.
-fn usb(host: Host, name: Option<&str>, add: &[String], remove: &[String]) -> Result<()> {
+fn usb(host: Host, name: Option<&str>, add: &[String], remove: &[String], yes: bool) -> Result<()> {
     use crate::usb;
     if let Err(why) = usb::available(host) {
         bail!("{why}");
@@ -2631,6 +3788,14 @@ fn usb(host: Host, name: Option<&str>, add: &[String], remove: &[String]) -> Res
             match (r.chosen.is_some(), on) {
                 (true, true) => println!("{name}: {} has it already", r.name()),
                 (false, false) => println!("{name}: {} isn't the VM's", r.name()),
+                (true, false)
+                    if !yes
+                        && runtime::running(&vm)
+                        && usb::eject_first(name, r)
+                            .is_some_and(|q| !confirm(&format!("{q} Take it back now?"))) =>
+                {
+                    println!("{name}: {} stays the VM's", r.name())
+                }
                 _ => picks.push(r.clone()),
             }
         }
@@ -2667,6 +3832,47 @@ fn usb(host: Host, name: Option<&str>, add: &[String], remove: &[String]) -> Res
             "Give {name} one with: reims-ctl usb {name} --add NUMBER; take one back with --remove NUMBER"
         );
     }
+    Ok(())
+}
+
+/// The camera `--webcam ARG` names for a VM of `profile`; `off` on any host.
+fn resolve_webcam(arg: &str, profile: Profile, host: Host) -> Result<crate::webcam::Webcam> {
+    use crate::webcam::{self, Webcam};
+    if let Ok(Webcam::Off) = Webcam::parse(arg) {
+        return Ok(Webcam::Off);
+    }
+    if let Err(why) = webcam::available(profile, host) {
+        bail!("{why}");
+    }
+    webcam::choose(arg, &crate::usb::host_devices())
+}
+
+/// `reims-ctl webcams`: this host's USB cameras, and which one is `default` now.
+fn webcams(host: Host) -> Result<()> {
+    use crate::{usb, webcam};
+    let profile = host.default_profile().context(crate::host::UNSUPPORTED)?;
+    if let Err(why) = webcam::available(profile, host) {
+        bail!("{why}");
+    }
+    let devices = usb::host_devices();
+    if let Some(why) = devices.is_empty().then(usb::unlisted).flatten() {
+        println!("{why}");
+        return Ok(());
+    }
+    let (rows, first) = webcam::listed(&devices);
+    if rows.is_empty() {
+        println!("No USB webcam is plugged into this host.");
+        return Ok(());
+    }
+    for (i, (r, why)) in rows.iter().enumerate() {
+        let mark = match why {
+            _ if first == Some(i) => " (default)".to_string(),
+            Some(why) => format!(" ({why})"),
+            None => String::new(),
+        };
+        println!("{}{mark}", usb_line(i, None, r, &devices));
+    }
+    println!("Give a VM one with: reims-ctl set NAME --webcam NUMBER");
     Ok(())
 }
 
@@ -2749,19 +3955,13 @@ fn disks(host: Host, name: Option<&str>, add: &[String], remove: &[String]) -> R
 /// A line of `disks`' list: its number, whether the VM has it, its name and size, its file and
 /// notes. `own` are the devices that hold the VM's images.
 fn disk_line(i: usize, chosen: Option<bool>, r: &crate::disks::Row, own: &[(u32, u32)]) -> String {
-    let mark = match chosen {
-        Some(true) => "[x] ",
-        Some(false) => "[ ] ",
-        None => "",
-    };
-    let mut line = format!("{:>2}. {mark}{}  {}", i + 1, r.name(), r.path().display());
     let notes = r.notes(own);
-    if !notes.is_empty() {
-        line.push_str("  (");
-        line.push_str(&notes.join(", "));
-        line.push(')');
-    }
-    line
+    let notes = match notes.is_empty() {
+        true => String::new(),
+        false => format!("  ({})", notes.join(", ")),
+    };
+    let (row, file) = (numbered(i, chosen, &r.name()), r.path());
+    format!("{row}  {}{notes}", file.display())
 }
 
 /// A line of `usb`'s list: its number, whether the VM has it, its name, IDs and notes.
@@ -2771,28 +3971,88 @@ fn usb_line(
     r: &crate::usb::Row,
     devices: &[crate::usb::HostDevice],
 ) -> String {
+    let notes = r.notes(devices);
+    let notes = match notes.is_empty() {
+        true => String::new(),
+        false => format!("  {}", notes.join(", ")),
+    };
+    format!("{}  [{}]{notes}", numbered(i, chosen, r.name()), r.id())
+}
+
+/// How a line of either list starts: its number, whether the VM has it, where the list is a VM's,
+/// and its name.
+fn numbered(i: usize, chosen: Option<bool>, name: &str) -> String {
     let mark = match chosen {
         Some(true) => "[x] ",
         Some(false) => "[ ] ",
         None => "",
     };
-    let mut line = format!("{:>2}. {mark}{}  [{}]", i + 1, r.name(), r.id());
-    let notes = r.notes(devices);
-    if !notes.is_empty() {
-        line.push_str("  ");
-        line.push_str(&notes.join(", "));
+    format!("{:>2}. {mark}{name}", i + 1)
+}
+
+/// doctor's line of the checkout reims-ctl was built from: whether its install is recorded, and
+/// what an update of it follows.
+fn checkout_line() -> (bool, String) {
+    match install::Install::load() {
+        Ok(Some(i)) => (
+            true,
+            format!(
+                "{} at {}, following {}",
+                i.repo.display(),
+                i.commit,
+                update::following(&i.repo)
+            ),
+        ),
+        Ok(None) => (
+            false,
+            format!(
+                "no install record: reims-ctl update needs {} to have run",
+                install::INSTALL_SCRIPT
+            ),
+        ),
+        Err(e) => (false, format!("{e:#}")),
     }
-    line
 }
 
 fn doctor(host: Host) -> Result<i32> {
-    doctor_on(host, &runtime::host_kernel, &mut |l| println!("{l}"))
+    let service = &bluetooth_sharing::renewal;
+    doctor_on(host, &runtime::host_kernel, &gpu::list, service, &mut |l| {
+        println!("{l}");
+        let min_ttl = Path::new(runtime::MIN_TTL_FILE);
+        if l.contains(MIN_TTL_LINE) && runtime::min_ttl_ms(min_ttl).is_some_and(|ms| ms > 0) {
+            println!("     {}", offer_min_ttl_off(min_ttl));
+        }
+    })
 }
 
-/// [`doctor`], with the running kernel's version read by `kernel` and each line given to `out`.
+/// [`doctor`]'s lines, on a host whose GPUs are `gpus`, for a report: it offers nothing.
+pub fn doctor_lines(host: Host, gpus: &[gpu::GpuInfo]) -> String {
+    doctor_checks(host, gpus).join("\n")
+}
+
+/// [`doctor_lines`], each by itself.
+pub fn doctor_checks(host: Host, gpus: &[gpu::GpuInfo]) -> Vec<String> {
+    let mut lines = Vec::new();
+    let gpus = || gpus.to_vec();
+    let service = &bluetooth_sharing::renewal;
+    let mut line = |l| lines.push(l);
+    if let Err(e) = doctor_on(host, &runtime::host_kernel, &gpus, service, &mut line) {
+        lines.push(format!("{e:#}"));
+    }
+    lines
+}
+
+/// What [`doctor`] calls MGLRU's thrashing guard, which it offers to turn off after that line.
+const MIN_TTL_LINE: &str = "lru_gen min_ttl_ms";
+
+/// [`doctor`], with the running kernel's version read by `kernel`, a Linux host's GPUs listed by
+/// `gpus`, what is told of a Bluetooth sharing or AirDrop service of an older install by `service`
+/// ([`bluetooth_sharing::renewal`]) and each line given to `out`.
 fn doctor_on(
     host: Host,
     kernel: &dyn Fn() -> Option<(u32, u32)>,
+    gpus: &dyn Fn() -> Vec<gpu::GpuInfo>,
+    service: &dyn Fn() -> Option<String>,
     out: &mut dyn FnMut(String),
 ) -> Result<i32> {
     let mut bad = 0;
@@ -2838,6 +4098,10 @@ fn doctor_on(
             crate::host::without_avx2_from().unwrap_or_else(|| format!("{cpu}, with AVX2"));
         line(avx2, "cpu", detail);
     }
+    // An arm64 Linux host's, on which KVM runs arm64 macOS itself.
+    if let Some((ok, detail)) = crate::host::arm64_cpu_line(host) {
+        line(ok, "cpu", detail);
+    }
     for &p in Profile::supported_on(host) {
         // The default profile's QEMU is "qemu", as it was before a host ran two.
         let what = if p == profile {
@@ -2848,15 +4112,14 @@ fn doctor_on(
         let what = what.as_str();
         match install::qemu_binary(p) {
             Ok(q) => {
-                line(
-                    true,
-                    what,
-                    format!(
-                        "{} ({})",
-                        q.display(),
-                        install::qemu_version(&q).unwrap_or_default()
-                    ),
-                );
+                let version = match install::qemu_version(&q) {
+                    Ok(version) => version,
+                    Err(why) => {
+                        line(false, what, format!("{} can't start: {why:#}", q.display()));
+                        continue;
+                    }
+                };
+                line(true, what, format!("{} ({version})", q.display()));
                 let b = install::audio_backends(&q);
                 line(
                     true,
@@ -2897,36 +4160,41 @@ fn doctor_on(
             if carried {
                 "the arm64 guest's kexts and the device's module for Ambrosia".into()
             } else {
-                "this reims-ctl was built without the arm64 guest's kexts or the device's module \
-                 for Ambrosia, which clang builds: install clang, then run reims-ctl update"
-                    .to_string()
+                format!(
+                    "this reims-ctl was built without the arm64 guest's kexts or the device's \
+                     module for Ambrosia, which clang builds: {}",
+                    install::install_again_with("clang")
+                )
             },
         );
     }
-    match install::Install::load() {
-        Ok(Some(i)) => line(
+    let source = update::Source::here();
+    match source.and_then(|s| Ok((s.follows()?, s))) {
+        Ok((Some(kind), _)) => line(
             true,
-            "checkout",
+            "release",
             format!(
-                "{} at {}, following {}",
-                i.repo.display(),
-                i.commit,
-                update::following(&i.repo)
+                "{}, following the {} releases",
+                crate::release::VERSION,
+                kind.noun()
             ),
         ),
-        Ok(None) => line(
-            false,
-            "checkout",
-            format!(
-                "no install record: reims-ctl update needs {} to have run",
-                install::INSTALL_SCRIPT
-            ),
-        ),
-        Err(e) => line(false, "checkout", format!("{e:#}")),
+        Ok((None, update::Source::Package(p))) => {
+            line(
+                true,
+                "release",
+                format!("{}, updated by {}", crate::release::VERSION, p.update),
+            );
+        }
+        Ok((None, _)) => {
+            let (ok, detail) = checkout_line();
+            line(ok, "checkout", detail);
+        }
+        Err(e) => line(false, "release", format!("{e:#}")),
     }
     // The kernel a VM on reims-vgpu's GPU needs, under any accelerator; then KVM and the
-    // library's needs, for the x86-64 VMs Linux runs; KVM alone for the arm64 VMs arm64 Linux
-    // runs.
+    // library's needs, for the x86-64 VMs Linux runs; KVM and the GPU for the arm64 VMs arm64
+    // Linux runs.
     let vms = registered_vms();
     if host.os == crate::host::Os::Linux
         && let Some(v) = kernel()
@@ -2938,22 +4206,30 @@ fn doctor_on(
             problem.unwrap_or_else(|| format!("Linux {}.{}", v.0, v.1)),
         );
     }
+    // A Bluetooth sharing service an update of reims-vgpu left as it was, which only its own
+    // install renews; never a failure, as VMs run with it.
+    if host.os == crate::host::Os::Linux
+        && let Some(older) = service()
+    {
+        line(true, "Bluetooth sharing", older);
+    }
+    let checked = || gpu::checked(&install::qemu_binary_or_default(profile));
     match host.os {
         crate::host::Os::Linux if profile.accel(host) == "kvm" && profile != Profile::Q35X86_64 => {
             let (ok, detail) = kvm_check(host, &vms);
             line(ok, "/dev/kvm", detail);
+            let (ok, detail) = udmabuf_check();
+            line(ok, "/dev/udmabuf", detail);
+            let (ok, detail) = vulkan_line(&gpus(), checked(), &no_linux_gpu(), gpu::why_none);
+            line(ok, "vulkan", detail);
             let (ok, detail) = usb_check(profile);
             line(ok, "usb", detail);
         }
         crate::host::Os::Linux if profile == Profile::Q35X86_64 => {
             let (ok, detail) = kvm_check(host, &vms);
             line(ok, "/dev/kvm", detail);
-            let udmabuf = runtime::udmabuf_problem();
-            line(
-                udmabuf.is_none(),
-                "/dev/udmabuf",
-                udmabuf.clone().unwrap_or_else(|| "usable".into()),
-            );
+            let (udmabuf, detail) = udmabuf_check();
+            line(udmabuf, "/dev/udmabuf", detail);
             if let Some(n) = runtime::host_max_map_count() {
                 // A speed-up only, on NVIDIA where udmabuf opens (runtime::max_map_count): for
                 // the largest VM, or a new one.
@@ -2963,7 +4239,7 @@ fn doctor_on(
                     .max()
                     .unwrap_or(0)
                     .max(create::default_memory_mib());
-                let note = (udmabuf.is_none() && runtime::host_has_nvidia())
+                let note = (udmabuf && runtime::host_has_nvidia())
                     .then(|| runtime::map_count_note(n, memory_mib))
                     .flatten();
                 line(
@@ -2975,33 +4251,13 @@ fn doctor_on(
                     },
                 );
             }
-            // MGLRU's thrashing guard, told of above 0 and offered off on a terminal; never a
-            // failure, as VMs run with it.
-            let min_ttl = Path::new(runtime::MIN_TTL_FILE);
-            if let Some(ms) = runtime::min_ttl_ms(min_ttl) {
+            // MGLRU's thrashing guard, told of above 0; never a failure, as VMs run with it.
+            if let Some(ms) = runtime::min_ttl_ms(Path::new(runtime::MIN_TTL_FILE)) {
                 let note = runtime::min_ttl_note(ms);
-                line(
-                    true,
-                    "lru_gen min_ttl_ms",
-                    note.clone().unwrap_or(ms.to_string()),
-                );
-                if note.is_some() {
-                    println!("     {}", offer_min_ttl_off(min_ttl));
-                }
+                line(true, MIN_TTL_LINE, note.unwrap_or(ms.to_string()));
             }
-            let gpus = gpu::list();
-            line(
-                !gpus.is_empty(),
-                "vulkan",
-                if gpus.is_empty() {
-                    "no GPU found".into()
-                } else {
-                    gpus.iter()
-                        .map(|g| g.label())
-                        .collect::<Vec<_>>()
-                        .join("; ")
-                },
-            );
+            let (ok, detail) = vulkan_line(&gpus(), checked(), &no_linux_gpu(), gpu::why_none);
+            line(ok, "vulkan", detail);
             let (ok, detail) = usb_check(profile);
             line(ok, "usb", detail);
             // Bluetooth adapters the host lost: none there for a driver, none a running VM
@@ -3058,8 +4314,9 @@ fn doctor_on(
                         (Some(_), Some(stale)) => stale,
                         (Some(v), None) => format!("{} ({v})", b.display()),
                         (None, _) => format!(
-                            "{} does not run: reinstall it with reims-ctl update",
-                            b.display()
+                            "{} does not run: delete it, then {}, which installs it",
+                            b.display(),
+                            install::run_install_again()
                         ),
                     },
                 );
@@ -3070,22 +4327,69 @@ fn doctor_on(
     Ok(if bad == 0 { 0 } else { 1 })
 }
 
+/// doctor's vulkan line on Linux and Windows: `gpus`, and a failure where there are none, which
+/// `none` says what to do about; where every one is a CPU implementation; and where `checked`, the
+/// library's own check of them ([`gpu::checked`]), if there is one, finds no GPU a VM can run on.
+/// `closed` says so of a GPU that may be there though no driver names it ([`gpu::why_none`]).
+fn vulkan_line(
+    gpus: &[gpu::GpuInfo],
+    checked: Option<Vec<gpu::Checked>>,
+    none: &str,
+    closed: fn() -> Option<String>,
+) -> (bool, String) {
+    let none = || closed().unwrap_or_else(|| none.to_string());
+    if gpus.is_empty() {
+        return (false, format!("no GPU found: {}", none()));
+    }
+    let labels: Vec<String> = gpus.iter().map(|g| g.label()).collect();
+    let labels = labels.join("; ");
+    let why = checked.and_then(|devices| gpu::no_usable_gpu(&devices, closed).map(|(why, _)| why));
+    if gpus.iter().all(|g| g.kind == "cpu") {
+        let why = why.unwrap_or_else(|| format!("no GPU was found: {}", none()));
+        return (
+            false,
+            format!("{labels}: VMs are drawn on the CPU, which is very slow, as {why}"),
+        );
+    }
+    match why {
+        Some(why) => (
+            false,
+            format!("{labels}: no VM can run on a GPU here, as {why}"),
+        ),
+        None => (true, labels),
+    }
+}
+
+/// What doctor says to do on Linux where no GPU is found.
+fn no_linux_gpu() -> String {
+    format!(
+        "install your GPU's Vulkan driver and the Vulkan loader, libvulkan.so.1{}, or restart if \
+         you have just updated them",
+        install::vulkan_driver_note()
+    )
+}
+
 /// Whether this user can open /dev/kvm, and what doctor says of it.
 fn kvm_check(host: Host, vms: &[Vm]) -> (bool, String) {
-    let kvm = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/kvm");
-    kvm_line(host, kvm.map(drop), vms)
+    kvm_line(host, crate::host::open_kvm(), vms)
+}
+
+/// doctor's /dev/udmabuf line, on any Linux host: a failure where the library can't open it
+/// ([`runtime::udmabuf_problem`]), as a start warns.
+fn udmabuf_check() -> (bool, String) {
+    match runtime::udmabuf_problem() {
+        None => (true, "usable".into()),
+        Some(problem) => (false, problem),
+    }
 }
 
 /// doctor's /dev/kvm line, `opened` how its open went: a failure only where a VM this host runs
 /// needs KVM ([`needs_kvm`]). On x86-64 Linux arm64 VMs run on TCG, which needs none.
 fn kvm_line(host: Host, opened: std::io::Result<()>, vms: &[Vm]) -> (bool, String) {
-    const FIX: &str = "add yourself to the kvm group (sudo usermod -aG kvm $USER) and log in again";
+    let fix = |e: &std::io::Error| crate::host::kvm_fix(host, e);
     match opened {
         Ok(()) => (true, "usable".into()),
-        Err(e) if needs_kvm(host, vms) => (false, format!("{e}: {FIX}")),
+        Err(e) if needs_kvm(host, vms) => (false, format!("{e}: {}", fix(&e))),
         Err(e) => {
             let on_kvm: Vec<&str> = Profile::supported_on(host)
                 .iter()
@@ -3095,8 +4399,9 @@ fn kvm_line(host: Host, opened: std::io::Result<()>, vms: &[Vm]) -> (bool, Strin
             (
                 true,
                 format!(
-                    "{e}, and no VM here runs on KVM: {} VMs would, so for one, {FIX}",
-                    on_kvm.join(" and ")
+                    "{e}, and no VM here runs on KVM: {} VMs would, so for one, {}",
+                    on_kvm.join(" and "),
+                    fix(&e)
                 ),
             )
         }
@@ -3141,7 +4446,7 @@ const MAC_VULKAN: [(&str, &str); 2] = [
 /// an install leaves KosmicKrisp before macOS 26, whose mesa has none. Without KosmicKrisp the
 /// library finds no GPU device it can use, and a VM does not start.
 #[cfg(any(target_os = "macos", all(test, unix)))]
-fn mac_vulkan_check(qemu: &Path) -> (bool, String) {
+pub fn mac_vulkan_check(qemu: &Path) -> (bool, String) {
     let bin = qemu.parent().unwrap_or(Path::new(""));
     let lib = bin.parent().unwrap_or(bin).join("lib");
     let mut found = Vec::new();
@@ -3170,9 +4475,9 @@ fn mac_vulkan_check(qemu: &Path) -> (bool, String) {
     (
         false,
         format!(
-            "{}: run brew install mesa vulkan-loader (VMs run on mesa's KosmicKrisp Vulkan \
-             driver, which needs macOS 26 or later)",
-            broken.join("; ")
+            "{}: {} (VMs run on mesa's KosmicKrisp Vulkan driver, which needs macOS 26 or later)",
+            broken.join("; "),
+            install::mac_vulkan_install()
         ),
     )
 }
@@ -3186,34 +4491,27 @@ fn windows_checks(host: Host, vms: &[Vm], line: &mut dyn FnMut(bool, &str, Strin
         whpx == Some(true) || !required,
         "hypervisor platform",
         match whpx {
-            Some(true) => "on, with a hypervisor running".into(),
             Some(false) if !required => {
                 "on, with no hypervisor running; arm64 VMs run on TCG without it".into()
             }
-            Some(false) => "on, but it answers that no hypervisor runs: turn virtualization \
-                            (VT-x or AMD-V) on in the PC's firmware settings"
-                .into(),
             None if !required => "off; arm64 VMs run on TCG without it (x86-64 VMs need Windows \
                                   Hypervisor Platform)"
                 .into(),
-            None => "off, and VMs need it: run scripts\\install.ps1, or turn on Windows \
-                     Hypervisor Platform in Windows Features (optionalfeatures), then restart"
+            _ => crate::host::whpx_problem(whpx)
+                .unwrap_or("on, with a hypervisor running")
                 .into(),
         },
     );
     let gpus = gpu::list();
-    line(
-        !gpus.is_empty(),
-        "vulkan",
-        if gpus.is_empty() {
-            "no GPU found: install your GPU's own driver, whose Vulkan the VMs use".into()
-        } else {
-            gpus.iter()
-                .map(|g| g.label())
-                .collect::<Vec<_>>()
-                .join("; ")
-        },
+    let qemu = host.default_profile().map(install::qemu_binary_or_default);
+    let (ok, detail) = vulkan_line(
+        &gpus,
+        qemu.and_then(|qemu| gpu::checked(&qemu)),
+        "install your GPU's own driver, whose Vulkan the VMs use, or restart if you have just \
+         updated it",
+        gpu::why_none,
     );
+    line(ok, "vulkan", detail);
     let sound = crate::os::sound_devices();
     line(
         true,
@@ -3221,7 +4519,10 @@ fn windows_checks(host: Host, vms: &[Vm], line: &mut dyn FnMut(bool, &str, Strin
         match (sound.output, sound.input) {
             (true, true) => "an output device and a recording device".into(),
             (true, false) => "no recording device (a microphone): VMs record silence".into(),
-            (false, _) => "no output device: VMs run without sound".into(),
+            (false, true) => "no output device: VMs are silent until you connect one".into(),
+            (false, false) => "no output device: VMs are silent until you connect one; no \
+                               recording device (a microphone): VMs record silence"
+                .into(),
         },
     );
     let (ok, detail) = usb_check(Profile::Q35X86_64);
@@ -3245,6 +4546,29 @@ fn registered_vms() -> Vec<Vm> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Downloads the Ambrosia this reims-ctl boots arm64 VMs on where one of `vms` is one and it is not
+/// kept, so that its next start needs no network. What could not be downloaded, which that start
+/// then does.
+fn fetch_ambrosia(vms: &[Vm]) -> Option<String> {
+    let arm64 = |vm: &Vm| vm.config.profile == Profile::VmappleArm64;
+    if !vms.iter().any(arm64) {
+        return None;
+    }
+    let e = crate::ambrosia::image().err()?;
+    Some(format!(
+        "The arm64 VMs' firmware was not downloaded: {e:#}. The next start of one downloads it, \
+         which needs the network."
+    ))
+}
+
+/// What the new reims-ctl does and tells as an update of a prebuilt release ends, on a host with
+/// `vms`: [`fetch_ambrosia`], then that the sharing service is an older install's, where `service`
+/// says so ([`update::older_service`]).
+fn after_an_update(vms: &[Vm], service: impl FnOnce() -> Option<String>) -> Vec<String> {
+    let older = || update::older_service(service);
+    fetch_ambrosia(vms).into_iter().chain(older()).collect()
 }
 
 /// Whether the VM's start opens the library's window: on reims-vgpu's own device, unless its
@@ -3306,6 +4630,51 @@ mod tests {
     use super::*;
     use crate::testenv::Env;
 
+    /// A script tells a stop that cut the VM's power, unasked, from one macOS shut down for.
+    #[test]
+    fn a_stop_that_cut_the_power_unasked_exits_with_3() {
+        use runtime::Off;
+        assert_eq!(stop_status(Off::Shut, false), 0);
+        assert_eq!(stop_status(Off::Cut, false), 3);
+        assert_eq!(stop_status(Off::Cut, true), 0);
+    }
+
+    /// An arm64 VM whose first boot is left stands stopped for that in `list --json`, not for a
+    /// crash, which its log alone tells of; any other VM for what its log tells.
+    #[test]
+    fn a_list_says_a_first_boot_is_left_not_that_qemu_crashed() {
+        use reims_restore::pipeline::{EACS_AUX, EACS_ISC};
+        let env = Env::new("list-first-boot");
+        let vm = Vm {
+            dir: env.root.join("t"),
+            config: vm::tests::x86_64_config(),
+        };
+        std::fs::create_dir_all(vm.logs_dir()).unwrap();
+        let log = "exec qemu -trace qemu_system_shutdown_request\n----\n";
+        std::fs::write(vm.qemu_log(), log).unwrap();
+        let crashed = stopped_why(&vm).unwrap();
+        assert!(
+            crashed.starts_with("QEMU ended without shutting it down"),
+            "{crashed}"
+        );
+        for f in [EACS_ISC, EACS_AUX] {
+            std::fs::write(vm.dir.join(f), "x").unwrap();
+        }
+        assert_eq!(
+            stopped_why(&vm).as_deref(),
+            Some("its first boot is unfinished: reims-ctl start t finishes it")
+        );
+        // What the library died of is told beside it, as in a report.
+        let fatal = format!("{}rt-device-lost", runtime::FATAL);
+        std::fs::write(vm.qemu_log(), format!("{log}{fatal}\n")).unwrap();
+        let left = format!("unfinished: reims-ctl start t finishes it. Its last run: {fatal}");
+        assert_eq!(stopped_why(&vm), Some(format!("its first boot is {left}")));
+        assert_eq!(
+            runtime::state_line(&vm, None, None),
+            format!("stopped, its first boot {left}")
+        );
+    }
+
     /// A start from the command line says nothing more of a window that shows, or of one no
     /// window system lets open; it says that it runs headless, why none shows where reims-vgpu
     /// said, and that it has not shown yet, each with the command that shows the screen in the
@@ -3358,7 +4727,7 @@ mod tests {
     }
 
     /// doctor's kernel line fails on Linux 7.1, naming the 7.2 a VM on reims-vgpu's GPU needs,
-    /// and is ok on 7.3: on arm64 Linux, where doctor probes no GPU.
+    /// and is ok on 7.3.
     #[test]
     fn doctor_fails_linux_7_1_on_its_kernel_line() {
         let _env = Env::new("doctor-kernel");
@@ -3368,7 +4737,10 @@ mod tests {
         };
         let kernel_line = |v: (u32, u32)| {
             let mut lines = Vec::new();
-            doctor_on(host, &move || Some(v), &mut |l| lines.push(l)).unwrap();
+            doctor_on(host, &move || Some(v), &Vec::new, &|| None, &mut |l| {
+                lines.push(l)
+            })
+            .unwrap();
             lines.into_iter().find(|l| l.contains(" kernel: "))
         };
         let old = kernel_line((7, 1)).unwrap_or_default();
@@ -3381,6 +4753,55 @@ mod tests {
             kernel_line((7, 3)).as_deref(),
             Some("ok   kernel: Linux 7.3")
         );
+    }
+
+    /// doctor names a sharing service of an older install on Linux, with the command that renews it,
+    /// whether or not a VM has wireless on, and does not fail for it; it says nothing where the
+    /// service is this install's or not there, nor on another host.
+    #[test]
+    fn doctor_names_an_older_bluetooth_sharing_service() {
+        use crate::host::{Arch, Os};
+        let _env = Env::new("doctor-old-service");
+        let told = "this host's Bluetooth sharing service is from an earlier version of \
+                    reims-vgpu: reims-ctl bluetooth-sharing install renews it";
+        let lines = |os, older: Option<&str>| {
+            let host = Host {
+                os,
+                arch: Arch::X86_64,
+            };
+            let mut lines = Vec::new();
+            let service = || older.map(String::from);
+            let kernel = || Some((7, 3));
+            doctor_on(host, &kernel, &Vec::new, &service, &mut |l| lines.push(l)).unwrap();
+            lines.retain(|l| l.contains("Bluetooth"));
+            lines
+        };
+        let named = format!("ok   Bluetooth sharing: {told}");
+        assert_eq!(lines(Os::Linux, Some(told)), [named]);
+        assert!(lines(Os::Linux, None).is_empty());
+        assert!(lines(Os::Windows, Some(told)).is_empty());
+    }
+
+    /// doctor looks at /dev/udmabuf on an arm64 Linux host as on an x86-64 one: a start on either
+    /// warns where it doesn't open.
+    #[test]
+    fn doctor_looks_at_udmabuf_on_every_linux_host() {
+        let _env = Env::new("doctor-udmabuf");
+        for arch in [crate::host::Arch::Aarch64, crate::host::Arch::X86_64] {
+            let host = Host {
+                os: crate::host::Os::Linux,
+                arch,
+            };
+            let mut lines = Vec::new();
+            doctor_on(host, &|| Some((7, 3)), &Vec::new, &|| None, &mut |l| {
+                lines.push(l)
+            })
+            .unwrap();
+            let found: Vec<&String> = (lines.iter())
+                .filter(|l| l.contains(" /dev/udmabuf: "))
+                .collect();
+            assert_eq!(found.len(), 1, "{arch:?}: {lines:?}");
+        }
     }
 
     /// doctor's Vulkan line on a Mac, of a QEMU whose ../lib links to stand-ins of Homebrew's
@@ -3410,8 +4831,10 @@ mod tests {
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
             std::fs::write(file, "").unwrap();
         };
-        let fix = "run brew install mesa vulkan-loader (VMs run on mesa's KosmicKrisp Vulkan \
-                   driver, which needs macOS 26 or later)";
+        let fix = format!(
+            "{} (VMs run on mesa's KosmicKrisp Vulkan driver, which needs macOS 26 or later)",
+            install::mac_vulkan_install()
+        );
         let missing = |link: &Path, file: &Path| {
             format!(
                 "{} links to {}, which is missing",
@@ -3490,7 +4913,10 @@ mod tests {
             let mut lines = Vec::new();
             crate::host::tests::with_cpu_brand(Some(ivy), || {
                 crate::host::tests::with_avx2(Some(avx2), || {
-                    doctor_on(host, &|| Some((7, 3)), &mut |l| lines.push(l)).unwrap()
+                    doctor_on(host, &|| Some((7, 3)), &Vec::new, &|| None, &mut |l| {
+                        lines.push(l)
+                    })
+                    .unwrap()
                 })
             });
             lines
@@ -3508,6 +4934,72 @@ mod tests {
             "{without}"
         );
         assert_eq!(cpu_line(true), format!("ok   cpu: {ivy}, with AVX2"));
+    }
+
+    /// On an arm64 Linux host doctor fails a CPU without pointer authentication on its cpu line, as
+    /// a create refuses it, and names one that has it.
+    #[test]
+    fn doctor_fails_an_arm64_cpu_without_pointer_authentication() {
+        use crate::host::tests::{ARMV8_2, ARMV9, with_arm64_features};
+        let _env = Env::new("doctor-arm64-cpu");
+        let host = Host {
+            os: crate::host::Os::Linux,
+            arch: crate::host::Arch::Aarch64,
+        };
+        let cpu_line = |features| {
+            let mut lines = Vec::new();
+            with_arm64_features(features, || {
+                doctor_on(host, &|| Some((7, 3)), &Vec::new, &|| None, &mut |l| {
+                    lines.push(l)
+                })
+                .unwrap()
+            });
+            (lines.into_iter())
+                .find(|l| l.contains(" cpu: "))
+                .unwrap_or_default()
+        };
+        let without = cpu_line(ARMV8_2);
+        assert!(
+            without.starts_with("FAIL cpu: arm64 macOS needs a CPU with pointer authentication"),
+            "{without}"
+        );
+        assert_eq!(
+            cpu_line(ARMV9),
+            "ok   cpu: pointer authentication and LSE atomics"
+        );
+    }
+
+    /// A QEMU that can't start fails its line, which says what QEMU said and the way on.
+    #[test]
+    fn doctor_fails_a_qemu_that_cannot_start() {
+        let env = Env::new("doctor-qemu-dead");
+        let host = Host::current();
+        let profile = host.default_profile().unwrap();
+        let bin = env.root.join("qemu").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = "#!/bin/sh\necho \"$0: error while loading shared libraries: libfdt.so.1: \
+                      cannot open shared object file\" >&2\nexit 127\n";
+        let qemu = crate::testenv::program(&bin.join(profile.qemu_binary()), script);
+        env.set("REIMS_CTL_QEMU", &qemu);
+        let fails = || {
+            let mut lines = Vec::new();
+            let code = doctor_on(host, &|| Some((7, 3)), &Vec::new, &|| None, &mut |l| {
+                lines.push(l)
+            })
+            .unwrap();
+            assert_ne!(code, 0);
+            let line = lines.iter().find(|l| l.contains(" qemu: ")).unwrap();
+            let start = format!("FAIL qemu: {} can't start: ", qemu.display());
+            assert!(line.starts_with(&start), "{line}");
+            assert!(
+                !lines.iter().any(|l| l.contains("audio backends")),
+                "{lines:?}"
+            );
+            line.clone()
+        };
+        assert!(fails().contains("Run reims-ctl update"));
+        std::fs::write(env.root.join("THIRD-PARTY.txt"), "").unwrap();
+        assert!(fails().contains("QEMU needs a library this system doesn't have, libfdt.so.1."));
     }
 
     /// `create --help`'s examples head the x86-64 guest's by the host's own system where it
@@ -3544,10 +5036,19 @@ mod tests {
                 "{e}"
             );
             assert!(
-                e.contains("An arm64 guest on an arm64 Mac, arm64 Linux or x86-64 Linux:"),
+                e.contains(
+                    "An arm64 guest on an arm64 Mac, arm64 Linux, or x86-64 Linux or Windows:"
+                ),
                 "{e}"
             );
         }
+        // Windows makes arm64 VMs, and says so.
+        let host = Host {
+            os: Os::Windows,
+            arch: Arch::X86_64,
+        };
+        assert!(Profile::supported_on(host).contains(&Profile::VmappleArm64));
+        assert!(windows.contains("or x86-64 Linux or Windows:"), "{windows}");
     }
 
     /// `name`, registered with `dir`, its settings `config`.
@@ -3557,6 +5058,23 @@ mod tests {
         let mut reg = Registry::load().unwrap();
         reg.add(name, dir).unwrap();
         reg.save().unwrap();
+    }
+
+    /// A name no VM has is refused with what lists the VMs, by a delete, before it asks anything,
+    /// as by the commands that read the VM
+    #[test]
+    fn a_name_no_vm_has_is_refused_with_what_lists_them() {
+        let _env = Env::new("no-such-vm");
+        for e in [
+            delete("x", false, false).unwrap_err(),
+            delete_vm("x", false).unwrap_err(),
+            Registry::load().unwrap().open("x").map(drop).unwrap_err(),
+        ] {
+            assert_eq!(
+                format!("{e:#}"),
+                "no VM named x (reims-ctl list shows them)"
+            );
+        }
     }
 
     #[test]
@@ -3617,10 +5135,68 @@ mod tests {
         let e = format!("{:#}", delete_vm("a", false).unwrap_err());
         assert!(e.contains("c's files"), "{e}");
         assert_eq!(std::fs::read_to_string(&shared).unwrap(), "c's disk");
+        // A mistake in c's settings doesn't lose it its disk; taken off the list, it holds nothing.
+        let theirs = env.root.join("c").join(vm::CONFIG_FILE);
+        let settings = std::fs::read(&theirs).unwrap();
+        std::fs::write(&theirs, "name = \"c\"\ndisk = ").unwrap();
+        let e = format!("{:#}", delete_vm("a", false).unwrap_err());
+        assert!(
+            e.contains("a file of c's, whose settings can't be read"),
+            "{e}"
+        );
+        assert_eq!(std::fs::read_to_string(&shared).unwrap(), "c's disk");
+        std::fs::write(&theirs, settings).unwrap();
         // Kept, its files may hold others'.
         delete_vm("a", true).unwrap();
         assert!(Registry::load().unwrap().find("a").is_none());
         assert!(shared.is_file());
+    }
+
+    /// A VM whose folder was deleted by hand is on the list still. Deleting it takes it off, its
+    /// name is refused for a new VM with what to do, and it holds back the delete of no other VM,
+    /// even of one its folder was in; one whose folder is behind a link to a drive that isn't
+    /// attached does, as it may use a disk there.
+    #[test]
+    fn a_vm_whose_folder_is_gone_is_deleted_and_in_no_ones_way() {
+        let env = Env::new("delete-gone");
+        let config = config("");
+        let (a, b) = (env.root.join("a"), env.root.join("a/b"));
+        let c = env.root.join("c");
+        for (name, dir) in [("a", &a), ("b", &b), ("c", &c)] {
+            register(name, dir, &config);
+        }
+        std::fs::remove_dir_all(&b).unwrap();
+        let e = format!("{:#}", Registry::load().unwrap().open("b").unwrap_err());
+        assert!(e.contains("is not there: attach the drive"), "{e}");
+        let e = (Registry::load().unwrap().check_free("b")).unwrap_err();
+        assert!(e.to_string().ends_with("reims-ctl delete b"), "{e}");
+        let list = Registry::load().unwrap();
+        let (state, why) = unread_state(list.entry("b").unwrap());
+        assert_eq!(state, "missing");
+        assert!(why.unwrap().ends_with("reims-ctl delete b"));
+        delete_vm("a", false).unwrap();
+        assert!(!a.exists());
+        let said = delete_vm("b", false).unwrap();
+        assert!(said.starts_with("b is off the list; its folder"), "{said}");
+        let list = Registry::load().unwrap();
+        assert!(list.check_free("b").is_ok() && list.find("c").is_some());
+
+        #[cfg(unix)]
+        {
+            let link = env.root.join("drive");
+            std::os::unix::fs::symlink(env.root.join("not-attached"), &link).unwrap();
+            let mut list = list;
+            list.add("d", &link.join("d")).unwrap();
+            list.save().unwrap();
+            let e = format!("{:#}", delete_vm("c", false).unwrap_err());
+            assert!(
+                e.contains("attach the drive it is on, or take d off"),
+                "{e}"
+            );
+            assert!(c.is_dir());
+            delete_vm("d", false).unwrap();
+            delete_vm("c", false).unwrap();
+        }
     }
 
     /// A VM's settings, for tests: `graphics` its graphics line, or empty for none.
@@ -3676,6 +5252,47 @@ mod tests {
             "Nothing is saved",
         ] {
             assert!(help.contains(said), "{said:?} not in {help}");
+        }
+    }
+
+    /// `create --help` and `set --help` say a word on each option, and the commands' own help is
+    /// theirs, not what the options they share are documented with.
+    #[test]
+    fn each_option_of_create_and_set_has_its_help() {
+        let cli = <Cli as clap::CommandFactory>::command();
+        for (command, about) in [("create", "Create"), ("set", "Change")] {
+            let command = cli.find_subcommand(command).unwrap();
+            let bare = command.get_arguments().filter(|a| a.get_help().is_none());
+            let bare: Vec<_> = bare.map(|a| a.get_id().as_str()).collect();
+            assert_eq!(bare, [""; 0], "{}", command.get_name());
+            let said = command.get_about().unwrap().to_string();
+            assert!(said.starts_with(about), "{said}");
+        }
+    }
+
+    /// The rules and the command `usb --help` gives to copy each stand on one line, with plain
+    /// spaces, at any width: a rule broken across lines, as clap's wrapping broke it, is none.
+    #[test]
+    fn a_line_to_copy_out_of_the_help_is_whole() {
+        for width in [40, 80, 100, 200] {
+            let error = <Cli as clap::CommandFactory>::command()
+                .mut_subcommand("usb", |usb| usb.term_width(width))
+                .try_get_matches_from(["reims-ctl", "usb", "--help"])
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::DisplayHelp);
+            let help = help_text(&error);
+            for rule in [crate::usb::UDEV_RULE, crate::usb::UDEV_HOLD_RULE] {
+                let line = format!("  {rule}");
+                assert!(
+                    help.lines().any(|l| l == line),
+                    "{width}: {rule} not in {help}"
+                );
+            }
+            assert!(
+                help.contains("(sudo usermod -aG kvm $USER,"),
+                "{width}: {help}"
+            );
+            assert!(!help.contains(KEPT_SPACE), "{width}: {help}");
         }
     }
 
@@ -3882,6 +5499,92 @@ mod tests {
         assert_eq!(report_aes_line(&vm, Some(false)), Some(told));
         assert_eq!(report_aes_line(&vm, Some(true)), None);
         assert_eq!(report_aes_line(&vm, None), None);
+    }
+
+    /// `screenshot` takes display 0 and no file unless told, and refuses a display past the
+    /// device's four.
+    #[test]
+    fn screenshot_takes_a_display_a_file_and_a_size() {
+        let parse = |args: &str| {
+            Cli::try_parse_from(args.split(' ')).map(|c| match c.command {
+                Some(Cmd::Screenshot {
+                    name,
+                    display,
+                    output,
+                    area,
+                    max_width,
+                    ..
+                }) => (name, display, output, area, max_width),
+                _ => unreachable!(),
+            })
+        };
+        let got = parse("reims-ctl screenshot t").unwrap();
+        assert_eq!(got, ("t".into(), 0, None, None, None));
+        let got = parse("reims-ctl screenshot t --display 3 -o x.png").unwrap();
+        assert_eq!(got, ("t".into(), 3, Some("x.png".into()), None, None));
+        let got = parse("reims-ctl screenshot t --area 1,2,30,40 --max-width 640").unwrap();
+        let (x, y, w, h) = (1, 2, 30, 40);
+        let area = Some(Area { x, y, w, h });
+        assert_eq!(got, ("t".into(), 0, None, area, Some(640)));
+        assert!(parse("reims-ctl screenshot t --display 4").is_err());
+        assert!(parse("reims-ctl screenshot t --area 1,2,3").is_err());
+    }
+
+    /// The mouse's and keyboard's commands take their spots, steps, keys and times, and refuse
+    /// those they can't do.
+    #[test]
+    fn the_input_commands_take_spots_steps_and_keys() {
+        let parse = |args: &str| Cli::try_parse_from(args.split(' ')).map(|c| c.command.unwrap());
+        let Cmd::Drag { path, seconds, .. } =
+            parse("reims-ctl drag t 1,2 3,4 5,6 --seconds 1.5").unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(path, [(1, 2), (3, 4), (5, 6)]);
+        assert_eq!(seconds, Duration::from_millis(1500));
+        let Cmd::Scroll { down, .. } = parse("reims-ctl scroll t 1 2 --down -3").unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(down, -3);
+        let Cmd::Click {
+            held, of, count, ..
+        } = parse("reims-ctl click t 1 2 --hold cmd+shift --size 640x400 --count 2").unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(held.hold, Some(Mods::CMD | Mods::SHIFT));
+        assert_eq!((of.size, count), (Some((640, 400)), 2));
+        let Cmd::Key { keys, .. } = parse("reims-ctl key t cmd+c return").unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(keys.len(), 2);
+        let Cmd::Wait { until, seconds, .. } =
+            parse("reims-ctl wait t settle --seconds 90").unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(
+            (until, seconds),
+            (screen::Until::Settle, Duration::from_secs(90))
+        );
+        for refused in [
+            "reims-ctl click t 1 2 --count 4",
+            "reims-ctl click t 1 2 --size 0x4",
+            "reims-ctl drag t 1,2",
+            "reims-ctl drag t 1,2 3,4 --seconds 11",
+            "reims-ctl scroll t 1 2",
+            "reims-ctl key t",
+            "reims-ctl wait t",
+            "reims-ctl record t --fps 11",
+            "reims-ctl record t --seconds 61",
+            "reims-ctl wait t change --seconds 121",
+            "reims-ctl find t",
+            "reims-ctl send t",
+            "reims-ctl find t p.png --seconds 121",
+            "reims-ctl key t hyper+c",
+        ] {
+            assert!(parse(refused).is_err(), "{refused}");
+        }
     }
 
     /// `__prepare-start` takes a script's QEMU command after `--`, with the environment the
@@ -4120,6 +5823,16 @@ mod tests {
             assert!(e.contains("1 to 4 displays"), "{bad}: {e}");
             assert_eq!(count(), 2, "{bad}");
         }
+        // The count and the sizes given together are taken together, up and down.
+        for (n, sizes) in [("2", "2560x1440,16:9"), ("1", "2560x1440")] {
+            let line = ["reims-ctl", "set", "t", "--displays", n, "--resolution"];
+            set(set_args(&[&line[..], &[sizes]].concat()), host).unwrap();
+            let display = Vm::load(&dir).unwrap().config.display;
+            assert_eq!(
+                (display.count.to_string(), display.resolution),
+                (n.into(), sizes.into())
+            );
+        }
         std::fs::write(
             dir.join(vm::CONFIG_FILE),
             config("graphics = \"vmware-svga\""),
@@ -4176,6 +5889,99 @@ mod tests {
         assert_eq!(disk(&Vm::load(&dir).unwrap()), "disk.qcow2 (qcow2, NVMe)");
     }
 
+    /// A running VM's summary names the GPU it is on where the one its settings pick was not found,
+    /// or the CPU implementation it is drawn by, and the picked one again once that run ends.
+    #[test]
+    fn the_summary_names_the_gpu_a_vm_runs_on() {
+        let env = Env::new("gpu-not-found");
+        let dir = env.root.join("vms/t");
+        register("t", &dir, &config(""));
+        let mut vm = Vm::load(&dir).unwrap();
+        vm.config.graphics = Some(vm::Graphics::ReimsVgpu);
+        vm.config.gpu.select = Some("10de:2204".into());
+        vm.config.gpu.name = Some("NVIDIA GeForce RTX 3090".into());
+        let host = Host {
+            os: crate::host::Os::Linux,
+            arch: crate::host::Arch::X86_64,
+        };
+        let gpu = |vm: &Vm| {
+            let said = describe(vm, host, None);
+            said.into_iter().find(|(k, _)| k == "gpu").unwrap().1
+        };
+        let log = vm.qemu_log();
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        let said = "started t\n----\nreims-vgpu WARN x: not the GPU asked for: 10de:2204 was not \
+                    found, so the VM runs on AMD Radeon 780M\n";
+        std::fs::write(&log, said).unwrap();
+        assert_eq!(gpu(&vm), "NVIDIA GeForce RTX 3090");
+        let mut qemu = runtime::test_qemu(&vm.pidfile(), 30);
+        assert_eq!(
+            gpu(&vm),
+            "AMD Radeon 780M, as NVIDIA GeForce RTX 3090 was not found"
+        );
+        let said = "started t again\n----\nreims-vgpu WARN x: drawing on the CPU, which is very slow: the \
+                    VM runs on llvmpipe\n";
+        std::fs::write(&log, said).unwrap();
+        assert_eq!(
+            gpu(&vm),
+            "none: it is drawn on the CPU, by llvmpipe, which is very slow"
+        );
+        let _ = qemu.kill();
+        let _ = qemu.wait();
+        assert_eq!(gpu(&vm), "NVIDIA GeForce RTX 3090");
+    }
+
+    /// The summary names the GPU the library picked where the settings leave it automatic, by the
+    /// log of the VM's run or of its last one; and the rule where no log names one, or where the
+    /// GPU was picked in the settings then.
+    #[test]
+    fn the_summary_names_the_gpu_that_automatic_picked() {
+        let env = Env::new("gpu-automatic");
+        let dir = env.root.join("vms/t");
+        register("t", &dir, &config(""));
+        let mut vm = Vm::load(&dir).unwrap();
+        vm.config.graphics = Some(vm::Graphics::ReimsVgpu);
+        let host = Host {
+            os: crate::host::Os::Linux,
+            arch: crate::host::Arch::X86_64,
+        };
+        let gpu = |vm: &Vm| {
+            let said = describe(vm, host, None);
+            said.into_iter().find(|(k, _)| k == "gpu").unwrap().1
+        };
+        let rule = "automatic: the only GPU, or a discrete one before an integrated one";
+        assert_eq!(gpu(&vm), rule);
+        let log = vm.qemu_log();
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        let picks = |n: &str, why: &str| {
+            let said = format!(
+                "started t {n}\n----\nreims-vgpu INFO x: Vulkan device 0: Radeon 780M (integrated)\n\
+                 reims-vgpu INFO x: the library's GPU is Vulkan device 1, NVIDIA RTX 3090 (NV): \
+                 {why}\n"
+            );
+            std::fs::write(&log, said).unwrap();
+        };
+        picks(
+            "once",
+            "first of the candidates by kind (discrete, integrated, virtual, CPU), then in the \
+             loader's order; passed over Vulkan device 2, old: too old",
+        );
+        assert_eq!(
+            gpu(&vm),
+            "automatic: NVIDIA RTX 3090 (NV) at its last start"
+        );
+        assert!(runtime::guest_drivers_warning(&vm).is_empty());
+        let mut qemu = runtime::test_qemu(&vm.pidfile(), 30);
+        assert_eq!(gpu(&vm), "automatic: NVIDIA RTX 3090 (NV)");
+        picks(
+            "again",
+            "MESA_VK_DEVICE_SELECT names it (10de:2204), as the host's user picked",
+        );
+        assert_eq!(gpu(&vm), rule);
+        let _ = qemu.kill();
+        let _ = qemu.wait();
+    }
+
     /// `set --refresh-rate` takes a number of hertz, which the VM's settings keep and its summary
     /// names, and auto clears it, saving none; 0, a negative rate and what is no number are
     /// refused with a plain message, saving nothing.
@@ -4208,6 +6014,85 @@ mod tests {
         assert_eq!(rate(), None);
         let file = std::fs::read_to_string(dir.join(vm::CONFIG_FILE)).unwrap();
         assert!(!file.contains("refresh"), "{file}");
+    }
+
+    /// `set --serial` saves an arm64 VM's serial number, or a random one for `new`, which its
+    /// summary names; a VM with none saved keeps none through other changes. What is no serial
+    /// number is refused, and so is one while the VM's extra arguments give it, and an x86-64
+    /// VM's, saving nothing.
+    #[test]
+    fn set_gives_an_arm64_vm_a_serial_number() {
+        let env = Env::new("set-serial");
+        let dir = env.root.join("vms/t");
+        register(
+            "t",
+            &dir,
+            "name = \"t\"\nprofile = \"vmapple-arm64\"\ncpus = 2\nmemory_mib = 4096\n\
+             disk = \"disk.img\"\n[vmapple]\naux = \"aux.img\"\necid = \"0x1\"\n",
+        );
+        let host = Host::current();
+        let set_to = |args: &[&str]| {
+            let argv = ["reims-ctl", "set", "t"].iter().chain(args);
+            set(set_args(&argv.copied().collect::<Vec<_>>()), host)
+        };
+        let saved = || Vm::load(&dir).unwrap().config.vmapple.unwrap().serial;
+        let said = || {
+            let said = describe(&Vm::load(&dir).unwrap(), host, None);
+            said.into_iter().find(|(k, _)| k == "serial").unwrap().1
+        };
+        set_to(&["--cpus", "3"]).unwrap();
+        assert_eq!(saved(), None);
+        assert_eq!(said(), "1234, QEMU's own");
+        set_to(&["--serial", "MYMAC01"]).unwrap();
+        assert_eq!(saved().as_deref(), Some("MYMAC01"));
+        assert_eq!(said(), "MYMAC01");
+        for bad in ["", "A-1", "A B", &"Z".repeat(32)] {
+            let e = format!("{:#}", set_to(&["--serial", bad]).unwrap_err());
+            assert!(e.contains("1 to 31 letters and digits"), "{bad}: {e}");
+            assert_eq!(saved().as_deref(), Some("MYMAC01"), "{bad}");
+        }
+        set_to(&["--serial", "new"]).unwrap();
+        let new = saved().unwrap();
+        assert!(new.starts_with("REIMS"), "{new}");
+
+        set_to(&["--extra-args", "-global vmapple-cfg.serial=MINE1"]).unwrap();
+        assert_eq!(said(), "MINE1, from its extra args");
+        let e = format!("{:#}", set_to(&["--serial", "MYMAC02"]).unwrap_err());
+        assert!(e.contains("already give it the serial number MINE1"), "{e}");
+        assert_eq!(saved(), Some(new));
+        set_to(&["--extra-args", "", "--serial", "MYMAC02"]).unwrap();
+        assert_eq!(said(), "MYMAC02");
+
+        register("x", &env.root.join("vms/x"), &config(""));
+        let x86 = set_args(&["reims-ctl", "set", "x", "--serial", "MYMAC01"]);
+        let e = format!("{:#}", set(x86, host).unwrap_err());
+        assert!(e.contains("only an arm64 VM's can be set"), "{e}");
+    }
+
+    /// `set --graphics` refuses VMware SVGA for an arm64 VM, which runs on reims-vgpu's own device
+    /// alone and would not start, saving nothing; it takes reims-vgpu, which such a VM has.
+    #[test]
+    fn set_refuses_vmware_svga_for_an_arm64_vm() {
+        let env = Env::new("set-arm64-graphics");
+        let dir = env.root.join("vms/t");
+        register(
+            "t",
+            &dir,
+            "name = \"t\"\nprofile = \"vmapple-arm64\"\ncpus = 2\nmemory_mib = 4096\n\
+             disk = \"disk.img\"\n[vmapple]\naux = \"aux.img\"\necid = \"0x1\"\n",
+        );
+        let host = Host::current();
+        let set_to = |g: &str| {
+            let argv = ["reims-ctl", "set", "t", "--graphics", g];
+            set(set_args(&argv), host)
+        };
+        let graphics = || Vm::load(&dir).unwrap().config.graphics();
+        let e = set_to("vmware-svga").map_err(|e| format!("{e:#}"));
+        assert_eq!(graphics(), vm::Graphics::ReimsVgpu, "{e:?}");
+        let e = e.unwrap_err();
+        assert!(e.contains("runs on reims-vgpu's own device"), "{e}");
+        set_to("reims-vgpu").unwrap();
+        assert_eq!(graphics(), vm::Graphics::ReimsVgpu);
     }
 
     /// `set --extra-args` refuses a backslash outside single quotes, saving nothing, as the
@@ -4290,6 +6175,92 @@ mod tests {
         );
         let file = std::fs::read_to_string(dir.join(vm::CONFIG_FILE)).unwrap();
         assert!(!file.contains("forwards"), "{file}");
+    }
+
+    /// `set --wireless` is refused on a host that can't have it, saving nothing, and may always be
+    /// turned off. A VM that has it on there, as one brought from a Linux host, says so on its
+    /// summary, and its warnings say why it has none: it is not kept from starting.
+    #[test]
+    fn set_wireless_is_refused_where_it_cannot_be_had() {
+        use crate::host::{Arch, Os};
+        use crate::wireless::Refusal;
+        let env = Env::new("set-wireless");
+        let dir = env.root.join("vms/t");
+        register("t", &dir, &config(""));
+        let mac = Host {
+            os: Os::Mac,
+            arch: Arch::Aarch64,
+        };
+        let set_t = |given: &str| set(set_args(&["reims-ctl", "set", "t", given]), mac);
+        let saved = || std::fs::read_to_string(dir.join(vm::CONFIG_FILE)).unwrap();
+        let before = saved();
+        let refused = set_t("--wireless").unwrap_err();
+        assert_eq!(refused.downcast_ref(), Some(&Refusal::OtherHost));
+        assert_eq!(saved(), before);
+
+        std::fs::write(dir.join(vm::CONFIG_FILE), config("wireless = true")).unwrap();
+        let vm = Vm::load(&dir).unwrap();
+        let summary = describe(&vm, mac, None);
+        let line = (
+            "wireless".to_string(),
+            "this host's Wi-Fi and Bluetooth".to_string(),
+        );
+        assert!(summary.contains(&line), "{summary:?}");
+        // An arm64 VM has the Wi-Fi card alone.
+        let mut arm = vm.clone();
+        arm.config.profile = Profile::VmappleArm64;
+        let line = ("wireless".to_string(), "this host's Wi-Fi".to_string());
+        let summary = describe(&arm, mac, None);
+        assert!(summary.contains(&line), "{summary:?}");
+        assert_eq!(
+            crate::wireless::left_out(&vm, mac),
+            [
+                "No Wi-Fi or Bluetooth of this host's: wireless gives a VM this host's Wi-Fi and \
+              Bluetooth, and only Linux and Windows hosts have it yet"
+            ]
+        );
+        assert_eq!(crate::wireless::given(&vm, mac), Default::default());
+        set_t("--wireless=false").unwrap();
+        let vm = Vm::load(&dir).unwrap();
+        assert!(!vm.config.wireless && !saved().contains("wireless"));
+        assert!(crate::wireless::left_out(&vm, mac).is_empty());
+    }
+
+    /// One VM has one owner of the host's radios: `set --wireless` on a VM given the older
+    /// `--wifi` is refused, saving nothing, and so is `set --wifi host` on a VM with wireless
+    /// on. The refusal comes before the host one, which asks what the host can give.
+    #[test]
+    fn a_vm_cannot_have_wireless_and_the_older_radios() {
+        use crate::host::{Arch, Os};
+        let env = Env::new("wireless-and-older-radios");
+        let dir = env.root.join("vms/t");
+        let mac = Host {
+            os: Os::Mac,
+            arch: Arch::Aarch64,
+        };
+        let set_t = |given: &[&str]| {
+            let mut argv = vec!["reims-ctl", "set", "t"];
+            argv.extend_from_slice(given);
+            set(set_args(&argv), mac)
+        };
+        let saved = || std::fs::read_to_string(dir.join(vm::CONFIG_FILE)).unwrap();
+        register("t", &dir, &config("[wifi]\niface = \"wlo1\""));
+        let before = saved();
+        let refused = set_t(&["--wireless"]).unwrap_err();
+        assert!(
+            refused.to_string().contains("cannot share one VM"),
+            "{refused:#}"
+        );
+        assert_eq!(saved(), before);
+
+        std::fs::write(dir.join(vm::CONFIG_FILE), config("wireless = true")).unwrap();
+        let before = saved();
+        let refused = set_t(&["--wifi", "host"]).unwrap_err();
+        assert!(
+            refused.to_string().contains("cannot share one VM"),
+            "{refused:#}"
+        );
+        assert_eq!(saved(), before);
     }
 
     /// On Windows, `create` and `set` given a forward on every interface say, once, that other
@@ -4441,6 +6412,167 @@ mod tests {
         assert!(!ok && detail.contains("w, x open a window"), "{detail}");
     }
 
+    /// On arm64 Linux, as on x86-64, doctor lists the host's GPUs, and fails where it finds none.
+    #[test]
+    fn doctor_lists_an_arm64_linux_hosts_gpus() {
+        let env = Env::new("doctor-vulkan");
+        // None named by whoever runs the tests: doctor would say that instead.
+        env.set("VK_DRIVER_FILES", "");
+        env.set("VK_ICD_FILENAMES", "");
+        let host = Host {
+            os: crate::host::Os::Linux,
+            arch: crate::host::Arch::Aarch64,
+        };
+        let vulkan = |gpus: &dyn Fn() -> Vec<gpu::GpuInfo>| {
+            let mut lines = Vec::new();
+            doctor_on(host, &|| Some((7, 3)), gpus, &|| None, &mut |l| {
+                lines.push(l)
+            })
+            .unwrap();
+            lines.retain(|l| l.contains(" vulkan: "));
+            lines
+        };
+        let apple = || -> Vec<gpu::GpuInfo> {
+            vec![
+                serde_json::from_value(serde_json::json!({
+                    "name": "Apple M1", "vendor_id": 0x10005, "device_id": 0,
+                    "kind": "integrated", "driver_file": "/icd/asahi_icd.aarch64.json",
+                }))
+                .unwrap(),
+            ]
+        };
+        assert_eq!(
+            vulkan(&apple),
+            ["ok   vulkan: Apple M1 (integrated, asahi_icd.aarch64.json)"]
+        );
+        let none = vulkan(&Vec::new);
+        assert!(
+            none.len() == 1
+                && none[0]
+                    .starts_with("FAIL vulkan: no GPU found: install your GPU's Vulkan driver"),
+            "{none:?}"
+        );
+    }
+
+    /// doctor's vulkan line fails where every device is a CPU implementation, by its kind, and
+    /// where the library's check finds no GPU a VM can run on, with what the GPU lacks; it is ok
+    /// where that check finds one, and where it is not known.
+    #[test]
+    fn doctor_fails_a_host_that_can_only_draw_on_the_cpu() {
+        let listed = |name: &str, kind: &str| -> gpu::GpuInfo {
+            serde_json::from_value(serde_json::json!({
+                "name": name, "vendor_id": 1, "device_id": 2, "kind": kind,
+                "driver_file": "/icd/a.json",
+            }))
+            .unwrap()
+        };
+        let checked = |name: &str, cpu, lacks: &[&str]| gpu::Checked {
+            name: name.into(),
+            cpu,
+            lacks: lacks.iter().map(|l| l.to_string()).collect(),
+        };
+        let line =
+            |gpus: &[gpu::GpuInfo], checked| vulkan_line(gpus, checked, "install it", || None);
+        let cpu = listed("llvmpipe", "cpu");
+        let (ok, said) = line(std::slice::from_ref(&cpu), None);
+        assert!(!ok);
+        assert_eq!(
+            said,
+            "llvmpipe (cpu, a.json): VMs are drawn on the CPU, which is very slow, as no GPU \
+             was found: install it"
+        );
+        let both = [listed("Old card", "discrete"), cpu];
+        let old = checked("Old card", false, &["Vulkan 1.3; it has 1.1.7"]);
+        let slow = checked("llvmpipe", true, &[]);
+        let (ok, said) = line(&both, Some(vec![old, slow.clone()]));
+        assert!(!ok);
+        assert!(
+            said.contains(
+                "no VM can run on a GPU here, as Old card lacks what VMs need (Vulkan 1.3; it has \
+                 1.1.7). A newer driver may have it"
+            ),
+            "{said}"
+        );
+        assert!(line(&both, Some(vec![checked("Old card", false, &[]), slow])).0);
+        assert!(line(&both, None).0);
+        // A GPU this account may not open, whose driver needs no install.
+        let closed = || Some("you can't open it".to_string());
+        for (gpus, checked) in [
+            (&both[1..], None),
+            (&both[..0], None),
+            (&both[1..], Some(vec![])),
+        ] {
+            let (ok, said) = vulkan_line(gpus, checked, "install it", closed);
+            assert!(!ok && said.ends_with(" you can't open it"), "{said}");
+        }
+    }
+
+    /// Ctrl-C is a create's to take only while it makes the VM: the start after it, which can wait
+    /// long for an arm64 VM's first boot, ends at Ctrl-C and SIGTERM, as a start by itself does.
+    #[cfg(unix)]
+    #[test]
+    fn a_create_gives_ctrl_c_back_before_its_start() {
+        // Held against the tests whose starts take the signals too.
+        let _env = crate::testenv::Env::new("create-interrupt");
+        let handled = || {
+            [libc::SIGINT, libc::SIGTERM].map(|signal| {
+                // SAFETY: a null action only reads the signal's, into a structure of its own.
+                unsafe {
+                    let mut now: libc::sigaction = std::mem::zeroed();
+                    assert_eq!(libc::sigaction(signal, std::ptr::null(), &mut now), 0);
+                    // A shell can start its background jobs with the signals ignored.
+                    ![libc::SIG_DFL, libc::SIG_IGN].contains(&now.sa_sigaction)
+                }
+            })
+        };
+        assert_eq!(handled(), [false; 2]);
+        assert_eq!(stopping_at_interrupt(true, handled), [true; 2]);
+        assert_eq!(handled(), [false; 2]);
+        assert_eq!(stopping_at_interrupt(false, handled), [false; 2]);
+    }
+
+    /// An update of a prebuilt release fetches the arm64 VMs' firmware where there is such a VM,
+    /// and one it could not download is told, with what follows (the tests download nothing).
+    #[test]
+    fn an_update_fetches_ambrosia_for_an_arm64_vm_alone() {
+        let _env = Env::new("fetch-ambrosia");
+        let mut vm = Vm {
+            dir: "/nonexistent/reims-ctl/t".into(),
+            config: toml::from_str(&config("")).unwrap(),
+        };
+        assert_eq!(fetch_ambrosia(&[]), None);
+        assert_eq!(fetch_ambrosia(std::slice::from_ref(&vm)), None);
+        vm.config.profile = Profile::VmappleArm64;
+        let note = fetch_ambrosia(std::slice::from_ref(&vm)).unwrap();
+        assert!(note.contains("the tests download nothing"), "{note}");
+        assert!(note.ends_with("which needs the network."), "{note}");
+        let line = ["reims-ctl", "__fetch-ambrosia"];
+        let command = Cli::try_parse_from(line).unwrap().command.unwrap();
+        assert!(own(&command));
+    }
+
+    /// The new reims-ctl names a sharing service of an older install as an update ends, with the
+    /// one command that renews it, whatever VMs there are, and after what it says of the arm64
+    /// VMs' firmware; it says nothing of one that is its own or not there.
+    #[test]
+    fn an_update_names_an_older_bluetooth_sharing_service() {
+        let _env = Env::new("update-old-service");
+        let told = "this host's Bluetooth sharing service is from an earlier version of \
+                    reims-vgpu: reims-ctl bluetooth-sharing install renews it";
+        let older = || Some(told.to_string());
+        let named = format!("warning: {told}");
+        assert_eq!(after_an_update(&[], older), [named.as_str()]);
+        assert!(after_an_update(&[], || None).is_empty());
+        let mut vm = Vm {
+            dir: "/nonexistent/reims-ctl/t".into(),
+            config: toml::from_str(&config("")).unwrap(),
+        };
+        vm.config.profile = Profile::VmappleArm64;
+        let notes = after_an_update(&[vm], older);
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert_eq!(notes[1], named);
+    }
+
     /// doctor fails on /dev/kvm only where a VM this host runs needs KVM: on x86-64 Linux an
     /// x86-64 VM, or the x86-64 VM a create makes where there are none yet; arm64 VMs run on TCG
     /// there. On arm64 Linux every VM runs on KVM.
@@ -4471,9 +6603,16 @@ mod tests {
 
         let denied = || Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
         assert_eq!(kvm_line(x86, Ok(()), &[]), (true, "usable".to_string()));
-        let (ok, detail) = kvm_line(x86, denied(), &[q35]);
+        let (ok, detail) = kvm_line(x86, denied(), std::slice::from_ref(&q35));
         assert!(
             !ok && detail.ends_with("kvm $USER) and log in again"),
+            "{detail}"
+        );
+        // With no /dev/kvm, the kvm group changes nothing.
+        let none = || Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+        let (ok, detail) = kvm_line(x86, none(), &[q35]);
+        assert!(
+            !ok && detail.contains("turn on virtualization") && !detail.contains("kvm group"),
             "{detail}"
         );
         let (ok, detail) = kvm_line(x86, denied(), std::slice::from_ref(&arm64));

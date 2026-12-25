@@ -10,18 +10,17 @@
 //! that picture fails, each later call fails at once, and the session,
 //! with its coded buffer, context and surfaces, is kept until the GPU is
 //! done with the coded buffer and the display's call thread with what it
-//! has (an upload's map of a derived image is made there).
+//! has (an upload's map of a derived image is made there). Then the encoder
+//! makes another at its next frame ([`Accelerator::renew`]).
 //!
-//! A dropped encoder's session that coded a picture is kept open, in
-//! [`KEPT`], until a later session on the same render node is about to
-//! submit a picture after its first: then it is destroyed, its close
-//! followed on the VCN by that picture. radeonsi's VCN hangs otherwise
-//! ([`super`]'s docs).
+//! A dropped encoder's session that coded a picture, and a stalled one's
+//! once the GPU is done with it, is kept open, in [`KEPT`], until a picture
+//! of a later session on the same render node follows its close on the VCN
+//! ([`super::kept`]). radeonsi's VCN hangs otherwise ([`super`]'s docs).
 //!
 //! A picture's input ([`Input`]) is a surface of the session's pool, which
-//! an upload wrote or another device wrote through its export, or a surface
-//! imported over the caller's memory ([`super::super::target::Target`]),
-//! which another device wrote: the picture is coded from it as from one of
+//! an upload wrote, or a surface imported over the caller's memory
+//! ([`super::super::target::Target`]), which another device wrote: the picture is coded from it as from one of
 //! the pool's, though the context was not made with it. A stalled picture's
 //! imported input is kept with its session, as the GPU may read it still.
 //!
@@ -36,43 +35,39 @@
 //! 7 its config lists, where its H.264 encoder and radeonsi take them.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::core::runtime::MonoTime;
-use crate::core::sync::Mutex;
 
 use super::super::buffer::{Buffer, render_encode};
 use super::super::caps::{Config, Context, Entrypoint, Profile};
 use super::super::display::{Display, Error, check};
-use super::super::export::{SurfaceExport, export_for_write};
 use super::super::ffi::{self, encode as enc};
 use super::super::target::Target;
 use super::super::wait::{self, Work};
+use super::kept::Kept;
 use super::params;
-use super::surfaces::{Lent, Pool, UploadMethod, Uploader};
+use super::surfaces::{Lent, Pool, Uploader};
 use crate::codec::encode::encoder::{
-    Accelerator, Headers, PackedKind, PackedUnit, PictureParams, StreamParams,
+    Accelerator, Headers, PackedKind, PictureParams, StreamParams,
 };
-use crate::codec::encode::{EncoderSettings, FrameType, InputFrame, RateControl};
+use crate::codec::encode::{FrameType, InputFrame, RateControl};
+use crate::video_delay::{self, Delay, Point};
 
 /// Surfaces beyond the references and B pictures in flight, so that one
 /// is always free.
 const SPARE_SURFACES: usize = 1;
 
-/// The sessions of dropped encoders kept open, each with its display's
-/// render node (module docs).
-static KEPT: Mutex<Vec<(String, Session)>> = Mutex::new(Vec::new());
+/// The room a coded buffer has beyond the raw picture's bytes.
+const CODED_BUFFER_SPARE: usize = 1 << 20;
 
-/// Destroys the kept sessions on render node `node`.
-fn retire(node: &str) {
-    let retired: Vec<(String, Session)> = {
-        let mut kept = KEPT.lock();
-        let (retired, left) = std::mem::take(&mut *kept)
-            .into_iter()
-            .partition(|(n, _)| n == node);
-        *kept = left;
-        retired
-    };
-    drop(retired);
+/// The sessions of dropped and stalled encoders kept open (module docs).
+static KEPT: Kept<Session> = Kept::new();
+
+/// How many sessions are kept open on render node `node`.
+#[cfg(all(test, unix))]
+pub(super) fn kept(node: &str) -> usize {
+    KEPT.count(node)
 }
 
 /// What one stream's pictures are encoded with.
@@ -88,13 +83,6 @@ struct Session {
     /// The references held, by number.
     references: Vec<(u64, Lent)>,
     uploader: Uploader,
-    /// The input surfaces' sizes, the coded size.
-    coded_size: (u32, u32),
-    /// The input surfaces' planes ([`super::surfaces::surface_planes`]).
-    input_planes: usize,
-    /// The input surfaces exported for another device to write a frame into, each once, at its
-    /// first lend so ([`VaAccelerator::lend_input`]).
-    exports: Vec<(ffi::VASurfaceID, Arc<SurfaceExport>)>,
     /// From [`StreamParams`].
     b_frames: u32,
     intra_period: u32,
@@ -108,6 +96,9 @@ struct Session {
     /// The quality level asked of the driver and the one it took, once one
     /// was sent (module docs, "The quality level").
     quality: Option<QualityLevel>,
+    /// Before which the picture in hand is not done: a test's slow encode
+    /// ([`Point::EncodeWait`]); none in any other build.
+    delay: Delay,
 }
 
 /// The quality level a session asked of the driver (`VAEncMiscParameterBufferQualityLevel`), and
@@ -141,11 +132,40 @@ impl Session {
     fn context_id(&self) -> ffi::VAContextID {
         self.context.as_ref().map_or(ffi::VA_INVALID_ID, |c| c.id)
     }
+
+    /// The bytes of its surfaces' samples and its coded buffer: the driver's own memory for the
+    /// session is not known, and not counted.
+    fn bytes(&self) -> usize {
+        let surfaces = self.inputs.ids().len() + self.reconstructed.ids().len();
+        surfaces * (self.coded_buffer_size - CODED_BUFFER_SPARE) + self.coded_buffer_size
+    }
+}
+
+/// A stalled encoder's session, held until the GPU is done with it: then it
+/// is kept open where it coded a picture (module docs), and `done` is set.
+struct Late {
+    session: Option<Session>,
+    done: Arc<AtomicBool>,
+}
+
+impl Drop for Late {
+    fn drop(&mut self) {
+        keep_open(self.session.take());
+        self.done.store(true, Ordering::Release);
+    }
+}
+
+/// Keeps `session` open where it coded a picture (module docs).
+fn keep_open(session: Option<Session>) {
+    if let Some(session) = session.filter(|s| s.coded) {
+        let (node, bytes) = (session.display.path().to_owned(), session.bytes());
+        KEPT.keep(&node, bytes, session);
+    }
 }
 
 /// The surface a picture is coded from (module docs).
 pub(crate) enum Input {
-    /// A surface of the session's pool, uploaded into or lent ([`VaAccelerator::lend_input`]).
+    /// A surface of the session's pool, uploaded into.
     Lent(Lent),
     /// A surface imported over the caller's memory, written by another device.
     Imported(Target),
@@ -178,10 +198,9 @@ pub(crate) struct VaAccelerator {
     /// `VAConfigAttribEncQualityRange`: the quality levels the config lists, `1..=range`.
     quality_range: Option<u32>,
     session: Option<Session>,
-    forced_upload: Option<UploadMethod>,
     /// The picture the GPU did not finish by its deadline, once it has not
-    /// (module docs).
-    stalled: Option<String>,
+    /// (module docs), and whether it was since found done with it.
+    stalled: Option<(String, Arc<AtomicBool>)>,
 }
 
 impl VaAccelerator {
@@ -199,7 +218,6 @@ impl VaAccelerator {
             packed_headers,
             quality_range,
             session: None,
-            forced_upload: None,
             stalled: None,
         }
     }
@@ -207,7 +225,7 @@ impl VaAccelerator {
     /// `Err` where the encoder is stalled (module docs).
     fn unstalled(&self) -> Result<(), Error> {
         match &self.stalled {
-            Some(what) => Err(Error::Stalled(format!("{what}, of an earlier picture"))),
+            Some((what, _)) => Err(Error::Stalled(format!("{what}, of an earlier picture"))),
             None => Ok(()),
         }
     }
@@ -217,14 +235,20 @@ impl VaAccelerator {
     /// its imported input, until the GPU is done with the picture's coded
     /// buffer and the display's call thread with what it has.
     fn stall(&mut self, what: &str, reconstructed: Option<Lent>, imported: Option<Target>) {
-        self.stalled = Some(what.to_owned());
-        if let Some(session) = self.session.take() {
+        let done = Arc::new(AtomicBool::new(false));
+        self.stalled = Some((what.to_owned(), Arc::clone(&done)));
+        if let Some(mut session) = self.session.take() {
+            // The driver may have begun the session with the late picture.
+            session.coded |= reconstructed.is_some();
             let works = vec![Work::Buffer(session.coded_buffer), Work::Calls];
-            wait::keep(
+            let delay = session.delay;
+            let session = Some(session);
+            wait::keep_delayed(
                 &self.display,
                 "a stalled encoder's session",
                 works,
-                (reconstructed, imported, session),
+                (reconstructed, imported, Late { session, done }),
+                delay,
             );
         }
     }
@@ -248,39 +272,6 @@ impl VaAccelerator {
     /// The quality level the session asked of the driver and the one it took, once one was sent.
     pub(crate) fn quality_level(&self) -> Option<QualityLevel> {
         self.session.as_ref().and_then(|s| s.quality)
-    }
-
-    pub(crate) fn upload_method(&self) -> Option<UploadMethod> {
-        self.session.as_ref().and_then(|s| s.uploader.method())
-    }
-
-    /// A free input surface of the coded size, for another device to write a frame into, with its
-    /// memory as dma-bufs, which it keeps while its pool lives: each surface is exported once.
-    pub(crate) fn lend_input(&mut self) -> Result<(Lent, Arc<SurfaceExport>), Error> {
-        self.unstalled()?;
-        let session = self.session.as_mut().ok_or_else(|| {
-            Error::Unsupported("a surface lent before the stream is configured".into())
-        })?;
-        let surface = session.inputs.get()?;
-        let id = surface.id();
-        if let Some((_, export)) = session.exports.iter().find(|(s, _)| *s == id) {
-            return Ok((surface, Arc::clone(export)));
-        }
-        let export = Arc::new(export_for_write(
-            &self.display,
-            id,
-            session.coded_size,
-            session.input_planes,
-        )?);
-        session.exports.push((id, Arc::clone(&export)));
-        Ok((surface, export))
-    }
-
-    pub(crate) fn force_upload_method(&mut self, method: UploadMethod) {
-        self.forced_upload = Some(method);
-        if let Some(session) = &mut self.session {
-            session.uploader.force(method);
-        }
     }
 }
 
@@ -313,9 +304,7 @@ fn rate_control_mode(rate_control: RateControl) -> u32 {
 impl Drop for VaAccelerator {
     /// Keeps the session open where it coded a picture (module docs).
     fn drop(&mut self) {
-        if let Some(session) = self.session.take().filter(|s| s.coded) {
-            KEPT.lock().push((self.display.path().to_owned(), session));
-        }
+        keep_open(self.session.take());
     }
 }
 
@@ -323,8 +312,14 @@ impl Accelerator for VaAccelerator {
     type Input = Input;
     type Error = Error;
 
+    fn renew(&mut self) -> bool {
+        (self.stalled.as_ref()).is_some_and(|(_, done)| done.load(Ordering::Acquire))
+    }
+
     fn configure(&mut self, stream: &StreamParams<'_>) -> Result<(), Error> {
-        self.unstalled()?;
+        if !self.renew() {
+            self.unstalled()?;
+        }
         let settings = stream.settings;
         let format = settings.input_format();
         let (rt_format, _) = super::surfaces::va_format(format);
@@ -378,17 +373,14 @@ impl Accelerator for VaAccelerator {
         let samples = u64::from(width) * u64::from(height)
             + u64::from(width) * u64::from(format.chroma_rows(height));
         let raw = usize::try_from(samples).unwrap_or(0) * format.bytes_per_sample();
-        let coded_buffer_size = raw + (1 << 20);
+        let coded_buffer_size = raw + CODED_BUFFER_SPARE;
         let coded_buffer = create_coded_buffer(&self.display, context.id, coded_buffer_size)?;
-        let mut uploader = Uploader::new(
+        let uploader = Uploader::new(
             &self.display,
             format,
             (settings.width, settings.height),
             (width, height),
         );
-        if let Some(method) = self.forced_upload {
-            uploader.force(method);
-        }
         self.session = Some(Session {
             display: self.display.clone_ref(),
             context: Some(context),
@@ -398,16 +390,15 @@ impl Accelerator for VaAccelerator {
             reconstructed,
             references: Vec::new(),
             uploader,
-            coded_size: (width, height),
-            input_planes: super::surfaces::surface_planes(format),
-            exports: Vec::new(),
             b_frames: stream.b_frames,
             intra_period: stream.intra_period,
             picture_qp: stream.picture_qp,
             attempt: None,
             coded: false,
             quality: None,
+            delay: Delay::none(),
         });
+        self.stalled = None;
         Ok(())
     }
 
@@ -434,28 +425,28 @@ impl Accelerator for VaAccelerator {
             .session
             .as_mut()
             .ok_or_else(|| Error::Unsupported("encoding before the stream is configured".into()))?;
-        if session.coded {
-            retire(self.display.path());
-        }
         // A picture coded again codes into its last try's surface, on the
         // same context: Mesa keeps its DPB by surface.
         let reconstructed = match session.attempt.take() {
             Some(surface) => surface,
             None => session.reconstructed.get()?,
         };
-        let coded = code_picture(
-            &self.display,
-            session,
-            (self.packed_headers, self.quality_range),
-            input,
-            p,
-            &reconstructed,
-        );
+        let coded = KEPT.code(self.display.path(), session.coded, || {
+            let coded = code_picture(
+                &self.display,
+                session,
+                (self.packed_headers, self.quality_range),
+                input,
+                p,
+                &reconstructed,
+            )?;
+            session.coded = true;
+            Ok(coded)
+        });
         match coded {
             Ok(coded) => {
                 if let Some(session) = self.session.as_mut() {
                     session.attempt = Some(reconstructed);
-                    session.coded = true;
                 }
                 Ok(coded)
             }
@@ -534,28 +525,19 @@ fn code_picture(
         intra_period: session.intra_period,
         picture_qp: session.picture_qp,
     };
-    let mut buffers: Vec<Buffer<'_>> = Vec::with_capacity(16);
+    let mut out = Rendered {
+        buffers: Vec::with_capacity(16),
+        display,
+        context,
+    };
     let idr = p.frame_type == FrameType::Idr;
     match p.headers {
         Headers::H264 { sps, pps } => {
             if idr {
                 let seq = params::h264_sequence(&stream, p.settings, sps);
-                buffers.push(Buffer::with_value(
-                    display,
-                    context,
-                    enc::VAEncSequenceParameterBufferType,
-                    &seq,
-                )?);
+                out.push(enc::VAEncSequenceParameterBufferType, &seq)?;
             }
-            push_misc(
-                &mut buffers,
-                display,
-                context,
-                p.settings,
-                idr,
-                p.rate_control_changed,
-                session.picture_qp,
-            )?;
+            out.push_misc(p, session.picture_qp)?;
             let pic = params::h264_picture(
                 p,
                 pps,
@@ -563,30 +545,13 @@ fn code_picture(
                 session.coded_buffer,
                 &surface_of,
             );
-            buffers.push(Buffer::with_value(
-                display,
-                context,
-                enc::VAEncPictureParameterBufferType,
-                &pic,
-            )?);
-            push_packed(
-                &mut buffers,
-                display,
-                context,
-                packed_headers,
-                p.parameter_sets,
-                p.slice_header,
-            )?;
+            out.push(enc::VAEncPictureParameterBufferType, &pic)?;
+            out.push_packed(packed_headers, p)?;
             let slice = p.h264_slice.ok_or_else(|| {
                 Error::Unsupported("an H.264 picture with no slice header".into())
             })?;
             let slice = params::h264_slice(p, sps, slice, &surface_of);
-            buffers.push(Buffer::with_value(
-                display,
-                context,
-                enc::VAEncSliceParameterBufferType,
-                &slice,
-            )?);
+            out.push(enc::VAEncSliceParameterBufferType, &slice)?;
         }
         Headers::Hevc { sps, pps } => {
             let slice = p
@@ -594,22 +559,9 @@ fn code_picture(
                 .ok_or_else(|| Error::Unsupported("an HEVC picture with no slice header".into()))?;
             if idr {
                 let seq = params::hevc_sequence(&stream, p.settings, sps);
-                buffers.push(Buffer::with_value(
-                    display,
-                    context,
-                    enc::VAEncSequenceParameterBufferType,
-                    &seq,
-                )?);
+                out.push(enc::VAEncSequenceParameterBufferType, &seq)?;
             }
-            push_misc(
-                &mut buffers,
-                display,
-                context,
-                p.settings,
-                idr,
-                p.rate_control_changed,
-                session.picture_qp,
-            )?;
+            out.push_misc(p, session.picture_qp)?;
             let pic = params::hevc_picture(
                 p,
                 pps,
@@ -618,29 +570,13 @@ fn code_picture(
                 session.coded_buffer,
                 &surface_of,
             );
-            buffers.push(Buffer::with_value(
-                display,
-                context,
-                enc::VAEncPictureParameterBufferType,
-                &pic,
-            )?);
-            push_packed(
-                &mut buffers,
-                display,
-                context,
-                packed_headers,
-                p.parameter_sets,
-                p.slice_header,
-            )?;
+            out.push(enc::VAEncPictureParameterBufferType, &pic)?;
+            out.push_packed(packed_headers, p)?;
             let slice = params::hevc_slice(p, sps, slice, &surface_of);
-            buffers.push(Buffer::with_value(
-                display,
-                context,
-                enc::VAEncSliceParameterBufferType,
-                &slice,
-            )?);
+            out.push(enc::VAEncSliceParameterBufferType, &slice)?;
         }
     }
+    let buffers = out.buffers;
     let all: Vec<&Buffer<'_>> = buffers.iter().collect();
     let choice_refs: Vec<&Buffer<'_>> = choices.iter().collect();
     let taken = render_encode(display, context, input.id(), &choice_refs, &[&all])?;
@@ -649,95 +585,79 @@ fn code_picture(
         session.quality = Some(QualityLevel { asked, taken });
     }
     let deadline = wait::current(display);
-    let coded = read_coded(
-        display,
-        session.coded_buffer,
-        session.coded_buffer_size,
-        deadline,
-    );
+    session.delay = video_delay::at(Point::EncodeWait);
+    let coded = read_coded(display, session, deadline);
     drop(buffers);
     coded
 }
 
-/// The misc parameters: rate control, HRD and frame rate on IDR pictures
-/// and when they change, as libva's users send them; the quality level is
-/// rendered apart, first (module docs). Where the encoder picks each
-/// picture's QP, the driver's constant QP takes no rate control or HRD.
-fn push_misc<'a>(
-    buffers: &mut Vec<Buffer<'a>>,
+/// A picture's buffers but its quality level's, in the order they are rendered.
+struct Rendered<'a> {
+    buffers: Vec<Buffer<'a>>,
     display: &'a Display,
     context: ffi::VAContextID,
-    settings: &EncoderSettings,
-    idr: bool,
-    changed: bool,
-    picture_qp: bool,
-) -> Result<(), Error> {
-    if !idr && !changed {
-        return Ok(());
-    }
-    let ty = enc::VAEncMiscParameterBufferType;
-    if !picture_qp {
-        if let Some(rc) = params::rate_control(settings, changed && !idr) {
-            buffers.push(Buffer::with_value(display, context, ty, &rc)?);
-        }
-        if let Some(hrd) = params::hrd(settings) {
-            buffers.push(Buffer::with_value(display, context, ty, &hrd)?);
-        }
-    }
-    buffers.push(Buffer::with_value(
-        display,
-        context,
-        ty,
-        &params::frame_rate(settings),
-    )?);
-    Ok(())
 }
 
-/// The packed parameter sets and slice header, each a parameter buffer
-/// and a data buffer, for the kinds the config asked for.
-fn push_packed<'a>(
-    buffers: &mut Vec<Buffer<'a>>,
-    display: &'a Display,
-    context: ffi::VAContextID,
-    packed_headers: u32,
-    parameter_sets: &[PackedUnit],
-    slice_header: &PackedUnit,
-) -> Result<(), Error> {
-    for unit in parameter_sets.iter().chain(core::iter::once(slice_header)) {
-        let (bit, kind) = match unit.kind {
-            PackedKind::Sequence => (
-                enc::VA_ENC_PACKED_HEADER_SEQUENCE,
-                enc::VAEncPackedHeaderSequence,
-            ),
-            PackedKind::Picture => (
-                enc::VA_ENC_PACKED_HEADER_PICTURE,
-                enc::VAEncPackedHeaderPicture,
-            ),
-            PackedKind::Slice => (enc::VA_ENC_PACKED_HEADER_SLICE, enc::VAEncPackedHeaderSlice),
-        };
-        if packed_headers & bit == 0 {
-            continue;
-        }
-        let parameter = enc::VAEncPackedHeaderParameterBuffer {
-            type_: kind,
-            bit_length: u32::try_from(unit.bits).unwrap_or(0),
-            has_emulation_bytes: 1,
-            ..enc::VAEncPackedHeaderParameterBuffer::default()
-        };
-        buffers.push(Buffer::with_value(
-            display,
-            context,
-            enc::VAEncPackedHeaderParameterBufferType,
-            &parameter,
-        )?);
-        buffers.push(Buffer::with_bytes(
-            display,
-            context,
-            enc::VAEncPackedHeaderDataBufferType,
-            &unit.data,
-        )?);
+impl Rendered<'_> {
+    /// A buffer of type `ty` that holds `value`.
+    fn push<T: Copy>(&mut self, ty: ffi::VABufferType, value: &T) -> Result<(), Error> {
+        let buffer = Buffer::with_value(self.display, self.context, ty, value)?;
+        self.buffers.push(buffer);
+        Ok(())
     }
-    Ok(())
+
+    /// The misc parameters: rate control, HRD and frame rate on IDR pictures
+    /// and when they change, as libva's users send them; the quality level is
+    /// rendered apart, first (module docs). Where the encoder picks each
+    /// picture's QP, the driver's constant QP takes no rate control or HRD.
+    fn push_misc(&mut self, p: &PictureParams<'_>, picture_qp: bool) -> Result<(), Error> {
+        let (idr, changed) = (p.frame_type == FrameType::Idr, p.rate_control_changed);
+        if !idr && !changed {
+            return Ok(());
+        }
+        let ty = enc::VAEncMiscParameterBufferType;
+        if !picture_qp {
+            if let Some(rc) = params::rate_control(p.settings, changed && !idr) {
+                self.push(ty, &rc)?;
+            }
+            if let Some(hrd) = params::hrd(p.settings) {
+                self.push(ty, &hrd)?;
+            }
+        }
+        self.push(ty, &params::frame_rate(p.settings))
+    }
+
+    /// The packed parameter sets and slice header, each a parameter buffer
+    /// and a data buffer, for the kinds the config asked for.
+    fn push_packed(&mut self, packed_headers: u32, p: &PictureParams<'_>) -> Result<(), Error> {
+        for unit in (p.parameter_sets.iter()).chain(core::iter::once(p.slice_header)) {
+            let (bit, kind) = match unit.kind {
+                PackedKind::Sequence => (
+                    enc::VA_ENC_PACKED_HEADER_SEQUENCE,
+                    enc::VAEncPackedHeaderSequence,
+                ),
+                PackedKind::Picture => (
+                    enc::VA_ENC_PACKED_HEADER_PICTURE,
+                    enc::VAEncPackedHeaderPicture,
+                ),
+                PackedKind::Slice => (enc::VA_ENC_PACKED_HEADER_SLICE, enc::VAEncPackedHeaderSlice),
+            };
+            if packed_headers & bit == 0 {
+                continue;
+            }
+            let parameter = enc::VAEncPackedHeaderParameterBuffer {
+                type_: kind,
+                bit_length: u32::try_from(unit.bits).unwrap_or(0),
+                has_emulation_bytes: 1,
+                ..enc::VAEncPackedHeaderParameterBuffer::default()
+            };
+            self.push(enc::VAEncPackedHeaderParameterBufferType, &parameter)?;
+            let ty = enc::VAEncPackedHeaderDataBufferType;
+            let data = Buffer::with_bytes(self.display, self.context, ty, &unit.data)?;
+            self.buffers.push(data);
+        }
+        Ok(())
+    }
 }
 
 /// An empty coded buffer of `size` bytes, which the session owns and
@@ -773,16 +693,13 @@ fn create_coded_buffer(
 /// picture is written in, so that a list that loops ends.
 const MOST_SEGMENTS: usize = 64;
 
-/// Waits for the coded buffer until `deadline`, and copies its segments
-/// out, to `capacity` bytes at most.
-fn read_coded(
-    display: &Display,
-    buffer: ffi::VABufferID,
-    capacity: usize,
-    deadline: MonoTime,
-) -> Result<Vec<u8>, Error> {
+/// Waits for `session`'s coded buffer until `deadline`, and copies its
+/// segments out, to its size at most.
+fn read_coded(display: &Display, session: &Session, deadline: MonoTime) -> Result<Vec<u8>, Error> {
+    let (buffer, capacity) = (session.coded_buffer, session.coded_buffer_size);
     // A coded buffer of this display, with a picture ended into it.
-    wait::wait_for(display, Work::Buffer(buffer), deadline, "an encode in time")?;
+    let work = Work::Buffer(buffer);
+    wait::wait_for_delayed(display, work, deadline, "an encode in time", session.delay)?;
     let mut mapped: *mut core::ffi::c_void = core::ptr::null_mut();
     check(
         "vaMapBuffer",

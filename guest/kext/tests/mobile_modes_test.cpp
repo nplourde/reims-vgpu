@@ -10,26 +10,15 @@
 // three fields it refuses at 0, and the 0x50 bytes it copies). The header's layout must be each
 // release's.
 #include "RgfxMobileModes.hpp"
+#include "check.hpp"
 
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iterator>
 #include <string>
 
 namespace {
-
-int checks = 0;
-
-void check(bool ok, const char *what, const char *about)
-{
-	checks++;
-	if (!ok) {
-		std::fprintf(stderr, "mobile_modes_test: FAILED (%s): %s\n", about, what);
-		std::exit(1);
-	}
-}
 
 // What a release's IOAVFamily reads, by byte offset.
 struct Release {
@@ -50,9 +39,21 @@ struct Release {
 };
 
 constexpr Release kReleases[] = {
+	{"14.0", 0x10, 0x18, 0x50, 0x04, 0x20, 0x0, 0x4, 0x8, 0xc, 0x10, 0x14, 0x18, 0x1c, 0x0, 0x44,
+	 0x48, 0x4c, {0x08, 0x28, 0x38}},
+	{"14.3", 0x10, 0x18, 0x50, 0x04, 0x20, 0x0, 0x4, 0x8, 0xc, 0x10, 0x14, 0x18, 0x1c, 0x0, 0x44,
+	 0x48, 0x4c, {0x08, 0x28, 0x38}},
 	{"14.6.1", 0x10, 0x18, 0x50, 0x04, 0x20, 0x0, 0x4, 0x8, 0xc, 0x10, 0x14, 0x18, 0x1c, 0x0, 0x44,
 	 0x48, 0x4c, {0x08, 0x28, 0x38}},
+	{"15.0", 0x10, 0x18, 0x50, 0x04, 0x20, 0x0, 0x4, 0x8, 0xc, 0x10, 0x14, 0x18, 0x1c, 0x0, 0x44,
+	 0x48, 0x4c, {0x08, 0x28, 0x38}},
+	{"15.2", 0x10, 0x18, 0x50, 0x04, 0x20, 0x0, 0x4, 0x8, 0xc, 0x10, 0x14, 0x18, 0x1c, 0x0, 0x44,
+	 0x48, 0x4c, {0x08, 0x28, 0x38}},
 	{"15.6.1", 0x10, 0x18, 0x50, 0x04, 0x20, 0x0, 0x4, 0x8, 0xc, 0x10, 0x14, 0x18, 0x1c, 0x0, 0x44,
+	 0x48, 0x4c, {0x08, 0x28, 0x38}},
+	{"26.0", 0x10, 0x18, 0x50, 0x04, 0x20, 0x0, 0x4, 0x8, 0xc, 0x10, 0x14, 0x18, 0x1c, 0x0, 0x44,
+	 0x48, 0x4c, {0x08, 0x28, 0x38}},
+	{"26.1", 0x10, 0x18, 0x50, 0x04, 0x20, 0x0, 0x4, 0x8, 0xc, 0x10, 0x14, 0x18, 0x1c, 0x0, 0x44,
 	 0x48, 0x4c, {0x08, 0x28, 0x38}},
 	{"26.6.2", 0x10, 0x18, 0x50, 0x04, 0x20, 0x0, 0x4, 0x8, 0xc, 0x10, 0x14, 0x18, 0x1c, 0x0, 0x44,
 	 0x48, 0x4c, {0x08, 0x28, 0x38}},
@@ -103,18 +104,12 @@ void layouts()
 	}
 }
 
-// ReimsGraphics' Timing, as timingFor fills it: the reduced blanking of a mode.
-struct Timing {
-	uint64_t pixelClock;
-	uint32_t hActive, hBlank, hFront, hSync;
-	uint32_t vActive, vBlank, vFront, vSync;
-};
-
 void values()
 {
-	// 1920x1080 at 60 Hz as timingFor gives it: 80 pixels of horizontal blank (8 front, 32 sync),
-	// 31 lines of vertical blank (17 front, 8 sync, 6 back), 2000 x 1111 at 60 Hz.
-	const Timing t = {133320000, 1920, 80, 8, 32, 1080, 31, 17, 8};
+	// 1920x1080 at 60 Hz as rgfxModeTiming gives it: 80 pixels of horizontal blank (8 front, 32
+	// sync), 31 lines of vertical blank (17 front, 8 sync, 6 back), 2000 x 1111 at 60 Hz, and the
+	// clock the step of 10 kHz past that.
+	const RgfxModeTiming t = rgfxModeTiming(RgfxMode{1, 1920, 1080, 60000});
 	const RgfxIOAVTimingData d = rgfxIOAVTimingData(t, 60000);
 	for (const Release &r : kReleases) {
 		for (uint32_t offset : r.refusedAtZero)
@@ -129,10 +124,10 @@ void values()
 	      "the vertical blank", "1080p");
 	check(d.axis[1].preciseSyncRate == 60 << 16, "the vertical rate is the device's, in 16.16 Hz",
 	      "1080p");
-	// 133.32 MHz over 2000 pixels: 66.66 kHz, in 16.16, as IOAVVideoTimingUpdateSyncRates rounds it.
-	check(d.axis[0].preciseSyncRate == static_cast<int32_t>((66660ull * 65536 + 500) / 1000),
+	// 133.33 MHz over 2000 pixels: 66.665 kHz, in 16.16, as IOAVVideoTimingUpdateSyncRates rounds it.
+	check(d.axis[0].preciseSyncRate == static_cast<int32_t>((66665ull * 65536 + 500) / 1000),
 	      "the line rate is the pixel clock's, in 16.16 kHz", "1080p");
-	check(d.pixelClock == 133320000, "the pixel clock in hertz", "1080p");
+	check(d.pixelClock == 133330000, "the pixel clock in hertz", "1080p");
 	check(d.axis[0].syncPolarity == 0 && d.axis[1].syncPolarity == 0 &&
 	          d.axis[0].pixelRepetition == 0 && d.axis[1].pixelRepetition == 0,
 	      "no polarity or repetition", "1080p");
@@ -145,7 +140,7 @@ void values()
 	      "a fractional rate in 16.16", "59.94");
 
 	// A pixel clock past 32 bits is left to IOAVFamily.
-	const Timing huge = {5000000000ull, 16384, 80, 8, 32, 16384, 900, 886, 8};
+	const RgfxModeTiming huge = {5000000000ull, 16384, 80, 8, 32, 16384, 900, 886, 8};
 	const RgfxIOAVTimingData big = rgfxIOAVTimingData(huge, 120000);
 	check(big.pixelClock == 0, "a clock past 32 bits is 0", "16384");
 	check(big.axis[1].preciseSyncRate == 120 << 16, "its rate is still the device's", "16384");
@@ -155,20 +150,23 @@ void timings()
 {
 	const RgfxMode modes[] = {{3, 1280, 720, 60000}, {7, 1920, 1080, 60000}, {9, 2560, 1440, 59940}};
 	RgfxMobileTiming out[3];
-	check(rgfxMobileTimings(modes, 3, 7, out) == 3, "a timing for each mode", "order");
+	check(rgfxMobileTimings(modes, 3, 7, 0, out) == 3, "a timing for each mode", "order");
 	check(out[0].mode.id == 7 && out[1].mode.id == 3 && out[2].mode.id == 9,
 	      "the preferred mode first, then the device's order", "order");
 	check(out[0].id == 1007 && out[1].id == 1003 && out[2].id == 1009,
 	      "a timing's ID is 1000 and the mode's", "order");
 	check(out[0].score == 1000 && out[1].score == 999 && out[2].score == 998,
 	      "scores fall from 1000 by place", "order");
-	check(rgfxMobileTimings(modes, 3, 42, out) == 3 && out[0].mode.id == 3,
+	check(rgfxMobileTimings(modes, 3, 42, 0, out) == 3 && out[0].mode.id == 3,
 	      "with no preferred mode listed, the device's order", "order");
-	check(rgfxMobileTimings(modes, 0, 7, out) == 0, "no modes, no timings", "order");
+	check(rgfxMobileTimings(modes, 0, 7, 0, out) == 0, "no modes, no timings", "order");
+	check(rgfxMobileTimings(modes, 3, 7, 1003, out) == 2 && out[0].id == 1007 &&
+	          out[1].id == 1009 && out[1].score == 999,
+	      "a withheld timing is left out", "order");
 
 	// The display starts in the timing listed first.
 	check(rgfxMobileStartTimingId(modes, 3, 7) == 1007, "the preferred mode's timing", "start");
-	check(rgfxMobileTimings(modes, 3, 42, out) == 3 &&
+	check(rgfxMobileTimings(modes, 3, 42, 0, out) == 3 &&
 	          rgfxMobileStartTimingId(modes, 3, 42) == out[0].id,
 	      "with none preferred, the first timing listed", "start");
 	const RgfxMode unnumbered[] = {{0, 640, 480, 60000}, {5, 800, 600, 60000}};
@@ -187,6 +185,26 @@ void timings()
 	      "set");
 	check(!rgfxMobileModeFor(100, 1000, modes, 3, &m), "no timing of mode 0", "set");
 	check(!rgfxMobileModeFor(100, 7, modes, 3, &m), "no mode by its own ID", "set");
+}
+
+// A change of the modes: one of several displays stays plugged in, or the others would move as it
+// goes, and the list that tells it lacks the timing shown, or WindowServer would keep that one.
+void changes()
+{
+	check(rgfxMobileChangesLive(2, true, false), "one of two displays stays plugged in", "change");
+	check(!rgfxMobileChangesLive(1, true, false), "the only display is unplugged", "change");
+	check(!rgfxMobileChangesLive(2, true, true), "another scale is told by the unplug", "change");
+	check(!rgfxMobileChangesLive(2, false, false), "as is a display not plugged in yet", "change");
+
+	// 1728 x 1080 shown, and a new size of 3456 x 2160 that lists it too.
+	const RgfxMode modes[] = {{4, 1728, 1080, 60000}, {8, 3456, 2160, 60000}, {9, 2304, 1440, 60000}};
+	const uint32_t start = rgfxMobileStartTimingId(modes, 3, 8);
+	const uint32_t withheld = rgfxMobileWithheldTiming(1004, start);
+	RgfxMobileTiming out[3];
+	const uint32_t n = rgfxMobileTimings(modes, 3, 8, withheld, out);
+	check(withheld == 1004 && n == 2 && out[0].id == 1008 && out[1].id == 1009,
+	      "the list lacks the timing shown", "change");
+	check(rgfxMobileWithheldTiming(1008, start) == 0, "but never the new size's own", "change");
 }
 
 std::string readFile(const char *path)
@@ -236,6 +254,7 @@ int main()
 	layouts();
 	values();
 	timings();
+	changes();
 	imports();
 	std::printf("mobile_modes_test: %d checks passed (%zu releases)\n", checks,
 	            sizeof(kReleases) / sizeof(kReleases[0]));

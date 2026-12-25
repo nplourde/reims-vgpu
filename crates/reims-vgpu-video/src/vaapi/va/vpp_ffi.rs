@@ -121,95 +121,36 @@ impl VAProcPipelineParameterBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core::mem::{offset_of, size_of};
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-
-    /// What the C side prints, line for line.
-    const LAYOUT_C: &str = include_str!("vpp_ffi_layout.c");
-
-    macro_rules! layout {
-        ($out:ident, $ty:ty, $c:literal, { $($field:ident => $cfield:literal),* $(,)? }) => {
-            $out.push(format!("{} size {}", $c, size_of::<$ty>()));
-            $( $out.push(format!("{}.{} {}", $c, $cfield, offset_of!($ty, $field))); )*
-        };
-    }
+    use crate::c_layout::{check_layout, constants, layout};
 
     fn rust_layout() -> Vec<String> {
         let mut out = Vec::new();
-        layout!(out, VARectangle, "VARectangle", {
-            x => "x", y => "y", width => "width", height => "height",
-        });
-        layout!(out, VAProcColorProperties, "VAProcColorProperties", {
-            chroma_sample_location => "chroma_sample_location", color_range => "color_range",
-            colour_primaries => "colour_primaries",
-            transfer_characteristics => "transfer_characteristics",
-            matrix_coefficients => "matrix_coefficients", reserved => "reserved",
-        });
-        layout!(out, VAProcPipelineParameterBuffer, "VAProcPipelineParameterBuffer", {
-            surface => "surface", surface_region => "surface_region",
-            surface_color_standard => "surface_color_standard", output_region => "output_region",
-            output_background_color => "output_background_color",
-            output_color_standard => "output_color_standard", pipeline_flags => "pipeline_flags",
-            filter_flags => "filter_flags", filters => "filters", num_filters => "num_filters",
-            forward_references => "forward_references",
-            num_forward_references => "num_forward_references",
-            backward_references => "backward_references",
-            num_backward_references => "num_backward_references",
-            rotation_state => "rotation_state", blend_state => "blend_state",
-            mirror_state => "mirror_state", additional_outputs => "additional_outputs",
-            num_additional_outputs => "num_additional_outputs",
-            input_surface_flag => "input_surface_flag", output_surface_flag => "output_surface_flag",
-            input_color_properties => "input_color_properties",
-            output_color_properties => "output_color_properties",
-            processing_mode => "processing_mode", output_hdr_metadata => "output_hdr_metadata",
-            va_reserved => "va_reserved",
-        });
-        let constants: [(&str, i64); 4] = [
-            (
-                "VAProcPipelineParameterBufferType",
-                VAProcPipelineParameterBufferType.into(),
-            ),
-            ("VAProcColorStandardNone", VAProcColorStandardNone.into()),
-            ("VAProcColorStandardBT709", VAProcColorStandardBT709.into()),
-            ("VA_ROTATION_NONE", VA_ROTATION_NONE.into()),
-        ];
-        for (name, value) in constants {
-            out.push(format!("{name} {value}"));
-        }
+        layout!(out, VARectangle: x, y, width, height);
+        layout!(out, VAProcColorProperties:
+            chroma_sample_location, color_range, colour_primaries, transfer_characteristics,
+            matrix_coefficients, reserved);
+        layout!(out, VAProcPipelineParameterBuffer:
+            surface, surface_region, surface_color_standard, output_region, output_background_color,
+            output_color_standard, pipeline_flags, filter_flags, filters, num_filters,
+            forward_references, num_forward_references, backward_references,
+            num_backward_references, rotation_state, blend_state, mirror_state, additional_outputs,
+            num_additional_outputs, input_surface_flag, output_surface_flag, input_color_properties,
+            output_color_properties, processing_mode, output_hdr_metadata, va_reserved);
+        constants!(
+            out,
+            VAProcPipelineParameterBufferType,
+            VAProcColorStandardNone,
+            VAProcColorStandardBT709,
+            VA_ROTATION_NONE
+        );
         out
     }
 
-    /// Compiles `vpp_ffi_layout.c` against the installed libva headers and
-    /// compares its output with this module's layout. `CC` picks the
-    /// compiler (`cc` by default).
+    /// This module's layouts, bit-fields and constants are the installed libva headers'
+    /// ([`check_layout`]).
     #[test]
     #[ignore = "needs libva's headers and a C compiler: run on the test host"]
     fn vpp_layouts_match_libva_headers() -> Result<(), Box<dyn std::error::Error>> {
-        let dir = std::env::temp_dir().join(format!("rvgv-vpp-layout-{}", std::process::id()));
-        std::fs::create_dir_all(&dir)?;
-        let binary = dir.join("layout");
-        let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
-        let mut compile = Command::new(cc)
-            .args(["-x", "c", "-", "-o"])
-            .arg(&binary)
-            .stdin(Stdio::piped())
-            .spawn()?;
-        compile
-            .stdin
-            .take()
-            .ok_or("no stdin")?
-            .write_all(LAYOUT_C.as_bytes())?;
-        if !compile.wait()?.success() {
-            return Err("the C compiler failed".into());
-        }
-        let output = Command::new(&binary).output()?;
-        std::fs::remove_dir_all(&dir)?;
-        let c_lines: Vec<String> = String::from_utf8(output.stdout)?
-            .lines()
-            .map(str::to_owned)
-            .collect();
-        assert_eq!(rust_layout(), c_lines);
-        Ok(())
+        check_layout("vpp-layout", &["va/va.h", "va/va_vpp.h"], &rust_layout())
     }
 }

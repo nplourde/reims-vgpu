@@ -11,6 +11,11 @@
 //! one codes them, each at its own place in display order, which
 //! [`super::gop`]'s `CodingOrder` plans as they come.
 //!
+//! In display order without B pictures, the caller may choose which P
+//! pictures are references ([`Encoder::set_disposable`]): one that is not
+//! predicts from the last reference and leaves it the last, so that a
+//! receiver can leave it out.
+//!
 //! A stream without B pictures or a hard limit holds its last picture back
 //! from the accelerator's stream ([`Accelerator::keep`]) until the next
 //! frame or a flush, so that the caller can have it coded again in its
@@ -32,11 +37,6 @@ use super::{
 };
 use crate::codec::num::ToUsize;
 
-/// B pictures between references when the settings leave it to the
-/// encoder: one, which holds one frame back.
-pub const DEFAULT_B_FRAMES: u32 = 1;
-/// The most B pictures in a run: each holds a frame back.
-pub const MAX_B_FRAMES: u32 = 4;
 /// The QP of the PPS, which slices of a bitrate-controlled stream start
 /// from.
 const PPS_QP: u8 = 26;
@@ -58,11 +58,6 @@ pub struct DriverLimits {
     pub variable_bit_rate: bool,
     /// Whether it takes a quality-defined variable bitrate (`VA_RC_QVBR`).
     pub quality_variable_bit_rate: bool,
-    /// Whether its own rate control keeps the HRD buffer it is given.
-    /// Where it does not, a stream held to a hard limit
-    /// ([`EncoderSettings::hard_limit`]) is coded at a constant QP that
-    /// ours picks for each picture ([`super::limit_rate`]).
-    pub keeps_buffer: bool,
     /// References each list takes.
     pub max_l0: u32,
     /// References list 1 takes: 0 where the driver has no B pictures.
@@ -232,8 +227,17 @@ pub trait Accelerator {
     /// The accelerator's error, which carries the encoder's too.
     type Error: From<Unsupported>;
 
-    /// Prepares for the stream, before the first frame.
+    /// Prepares for the stream, before the first frame, and again after
+    /// [`Accelerator::renew`] says so.
     fn configure(&mut self, stream: &StreamParams<'_>) -> Result<(), Self::Error>;
+
+    /// Whether it stopped at a picture whose work ran past its deadline and
+    /// the hardware was since found done with that work: it is then
+    /// configured again before the next frame, which starts the stream
+    /// again. Until it is configured it answers the same.
+    fn renew(&mut self) -> bool {
+        false
+    }
 
     /// Copies a frame out of host memory.
     fn upload(&mut self, frame: &InputFrame<'_>) -> Result<Self::Input, Self::Error>;
@@ -306,8 +310,8 @@ pub struct Encoder<A: Accelerator> {
     /// A picture failed: the next frame is coded as an IDR picture, since
     /// the references the stream would predict from are gone.
     restart: bool,
-    /// Our rate control, where the stream is held to a hard limit that the
-    /// driver's own does not keep ([`DriverLimits::keeps_buffer`]).
+    /// Our rate control, where the stream is held to a hard limit
+    /// ([`picks_qp`]).
     limit_rate: Option<LimitRate>,
     /// Pictures kept since the last IDR picture, counting it.
     since_key: u32,
@@ -439,13 +443,11 @@ fn rates(rate_control: RateControl) -> Option<(u32, u32)> {
 }
 
 /// Whether ours picks each picture's QP: where the stream is held to a
-/// hard limit by a rate, the driver's rate control does not keep it, and
-/// the driver takes a constant QP.
+/// hard limit by a rate and the driver takes a constant QP. No driver is
+/// asked whether its own rate control would keep the limit: VA-API has no
+/// way to, and radeonsi passes the HRD buffer it is given.
 fn picks_qp(settings: &EncoderSettings, limits: &DriverLimits) -> bool {
-    settings.hard_limit
-        && !limits.keeps_buffer
-        && limits.constant_qp
-        && rates(settings.rate_control).is_some()
+    settings.hard_limit && limits.constant_qp && rates(settings.rate_control).is_some()
 }
 
 /// Our rate control for a stream of `settings` at `coded_size`, where it
@@ -492,7 +494,7 @@ fn rate_control_supported(rate_control: RateControl, limits: &DriverLimits) -> b
 
 /// `num_units_in_tick` and `time_scale` for a frame rate, `ticks_per_frame`
 /// ticks a frame (2 for H.264's VUI, 1 for HEVC's).
-fn timing(rate: FrameRate, ticks_per_frame: u32) -> Option<(u32, u32)> {
+pub(super) fn timing(rate: FrameRate, ticks_per_frame: u32) -> Option<(u32, u32)> {
     let rate = rate.reduced();
     Some((
         rate.denominator,
@@ -504,7 +506,7 @@ impl<A: Accelerator> Encoder<A> {
     /// An encoder for `settings` on `accelerator`, within what the driver
     /// allows.
     pub fn new(
-        mut accelerator: A,
+        accelerator: A,
         settings: EncoderSettings,
         limits: &DriverLimits,
     ) -> Result<Self, A::Error> {
@@ -528,14 +530,8 @@ impl<A: Accelerator> Encoder<A> {
         // Whether a picture may predict from references on both sides.
         let bidirectional = s.profile.has_b_slices() && limits.max_l1 >= 1 && limits.max_l0 >= 1;
         let reorder = s.allow_frame_reordering && bidirectional && !s.coding_order;
-        let b_frames = if reorder {
-            s.b_frames
-                .unwrap_or(DEFAULT_B_FRAMES)
-                .min(s.max_frame_delay.unwrap_or(u32::MAX))
-                .min(MAX_B_FRAMES)
-        } else {
-            0
-        };
+        // One B picture between references, which holds one frame back.
+        let b_frames = u32::from(reorder && s.max_frame_delay != Some(0));
         // Whether a frame may come out of display order: a B picture of
         // ours, or a frame in coding order sent after a later one.
         let reordered = b_frames > 0 || s.coding_order;
@@ -549,7 +545,6 @@ impl<A: Accelerator> Encoder<A> {
         };
         let peak = s.rate_control.peak_bits_per_second();
         let fps = s.frame_rate.as_f64();
-        let intra_period = s.key_frame_interval.unwrap_or(0);
         // The coded size: the settings' raised to the driver's least and
         // rounded up to `to`, and what the SPS crops off it.
         // The codec's block, or the driver's alignment where it is wider.
@@ -573,18 +568,9 @@ impl<A: Accelerator> Encoder<A> {
                     bits_per_second: peak,
                     dpb_frames: max_references,
                 };
-                let level_idc = match s.level {
-                    Some(level) => {
-                        check(h264::level_fits(level, &needs), || {
-                            format!("H.264 level_idc {level} does not fit {needs:?}")
-                        })?;
-                        level
-                    }
-                    None => h264::choose_level(&needs)?,
-                };
                 let sps = h264::Sps {
                     profile: s.profile,
-                    level_idc,
+                    level_idc: h264::choose_level(s.level, &needs),
                     max_num_ref_frames: u8::try_from(max_references).unwrap_or(1),
                     width_in_mbs: coded_width / 16,
                     height_in_mbs: coded_height / 16,
@@ -623,15 +609,6 @@ impl<A: Accelerator> Encoder<A> {
                     bits_per_second: peak,
                     dpb_pictures,
                 };
-                let level_idc = match s.level {
-                    Some(level) => {
-                        check(hevc::level_fits(level, &needs), || {
-                            format!("HEVC general_level_idc {level} does not fit {needs:?}")
-                        })?;
-                        level
-                    }
-                    None => hevc::choose_level(&needs)?,
-                };
                 let mut tools = tools;
                 // cu_qp_delta lets rate control change QP inside a
                 // picture; a constant QP has no use for it, nor our rate
@@ -641,7 +618,7 @@ impl<A: Accelerator> Encoder<A> {
                 }
                 let sps = hevc::Sps {
                     profile: s.profile,
-                    level_idc,
+                    level_idc: hevc::choose_level(s.level, &needs),
                     width: coded_width,
                     height: coded_height,
                     crop_right,
@@ -667,17 +644,6 @@ impl<A: Accelerator> Encoder<A> {
         let (parameter_sets, record_units) = parameter_sets(&headers)?;
         let record = Record::new(settings.profile.codec(), record_units)
             .ok_or_else(|| Unsupported("our own SPS did not read back".into()))?;
-        accelerator.configure(&StreamParams {
-            settings: &settings,
-            coded_width: coded_size.0,
-            coded_height: coded_size.1,
-            // In coding order, the stream's B pictures run one at a time, and
-            // nothing waits here.
-            b_frames: if s.coding_order { 1 } else { b_frames },
-            max_references,
-            intra_period,
-            picture_qp: limit_rate.is_some(),
-        })?;
         let planner = GopPlanner::new(GopConfig {
             key_frame_interval: settings.key_frame_interval,
             key_frame_interval_duration: settings.key_frame_interval_duration,
@@ -690,7 +656,7 @@ impl<A: Accelerator> Encoder<A> {
                 bidirectional,
             )
         });
-        Ok(Self {
+        let mut encoder = Self {
             accelerator,
             settings,
             headers,
@@ -712,7 +678,37 @@ impl<A: Accelerator> Encoder<A> {
             limit_rate,
             since_key: 0,
             held: None,
+        };
+        encoder.configure()?;
+        Ok(encoder)
+    }
+
+    /// Configures the accelerator for the stream, with the settings as they
+    /// are now.
+    fn configure(&mut self) -> Result<(), A::Error> {
+        let s = &self.settings;
+        self.accelerator.configure(&StreamParams {
+            settings: s,
+            coded_width: self.coded_size.0,
+            coded_height: self.coded_size.1,
+            // In coding order, the stream's B pictures run one at a time, and
+            // nothing waits here.
+            b_frames: if s.coding_order { 1 } else { self.b_frames },
+            max_references: u32::try_from(self.max_references).unwrap_or(u32::MAX),
+            intra_period: s.key_frame_interval.unwrap_or(0),
+            picture_qp: self.limit_rate.is_some(),
         })
+    }
+
+    /// Before a frame is taken: configures an accelerator again whose late
+    /// work the hardware is done with ([`Accelerator::renew`]), the frame
+    /// coded as an IDR picture.
+    fn renew(&mut self) -> Result<(), A::Error> {
+        if self.accelerator.renew() {
+            self.start_again();
+            self.configure()?;
+        }
+        Ok(())
     }
 
     /// The settings, as changed since.
@@ -750,8 +746,9 @@ impl<A: Accelerator> Encoder<A> {
         &self.accelerator
     }
 
-    /// The accelerator, to change how it works.
-    pub fn accelerator_mut(&mut self) -> &mut A {
+    /// The accelerator, for a test to change how it works.
+    #[cfg(test)]
+    pub(crate) fn accelerator_mut(&mut self) -> &mut A {
         &mut self.accelerator
     }
 
@@ -762,6 +759,7 @@ impl<A: Accelerator> Encoder<A> {
     /// place ([`Self::takes`]), or that does not upload.
     pub fn encode(&mut self, frame: &InputFrame<'_>) -> Result<Vec<Coded<A::Error>>, A::Error> {
         let place = self.takes(frame)?;
+        self.renew()?;
         let input = self.accelerator.upload(frame)?;
         Ok(self.push(input, frame, place))
     }
@@ -775,6 +773,7 @@ impl<A: Accelerator> Encoder<A> {
         frame: &InputFrame<'_>,
     ) -> Result<Vec<Coded<A::Error>>, A::Error> {
         let place = self.takes(frame)?;
+        self.renew()?;
         Ok(self.push(input, frame, place))
     }
 
@@ -1074,6 +1073,14 @@ impl<A: Accelerator> Encoder<A> {
         }
     }
 
+    /// Says whether the P pictures from the next frame on are disposable:
+    /// pictures no other predicts from (`nal_ref_idc` 0 in H.264). A key
+    /// frame is a reference either way. A stream with B pictures or in coding
+    /// order, which choose their own, takes no notice.
+    pub fn set_disposable(&mut self, disposable: bool) {
+        self.planner.set_disposable(disposable);
+    }
+
     fn reference(&self, number: Option<u64>) -> Result<Option<ReferencePicture>, Unsupported> {
         match number {
             None => Ok(None),
@@ -1170,7 +1177,7 @@ impl<A: Accelerator> Encoder<A> {
                     },
                     idr: frame_type == FrameType::Idr,
                     // A B picture is never a reference; a P picture in
-                    // coding order may not be one.
+                    // coding order, or a disposable one, may not be one.
                     nal_ref_idc: match (frame_type, reference) {
                         (_, false) => 0,
                         (FrameType::Idr, true) => 3,
@@ -1451,8 +1458,16 @@ pub mod tests {
         /// Each kept H.264 picture's `nal_ref_idc`, as its slice header
         /// says.
         ref_idcs: Vec<u8>,
+        /// Each kept H.264 picture's `frame_num`, as its slice header says.
+        frame_nums: Vec<u32>,
         /// Whether the stream was configured for QPs the encoder picks.
         picture_qp: bool,
+        /// The encode call that runs past its deadline, counted from 0; then
+        /// whether the hardware is done with it, until configured again; and
+        /// the times it was configured.
+        stall_call: Option<usize>,
+        late: Option<bool>,
+        configured: usize,
     }
 
     impl Accelerator for Fake {
@@ -1461,16 +1476,27 @@ pub mod tests {
 
         fn configure(&mut self, stream: &StreamParams<'_>) -> Result<(), Unsupported> {
             self.picture_qp = stream.picture_qp;
+            self.late = None;
+            self.configured += 1;
             Ok(())
         }
 
+        fn renew(&mut self) -> bool {
+            self.late == Some(true)
+        }
+
         fn upload(&mut self, _: &InputFrame<'_>) -> Result<u64, Unsupported> {
+            check(self.late.is_none(), || "an earlier picture is late".into())?;
             self.uploads += 1;
             Ok(self.uploads)
         }
 
         fn encode(&mut self, _: &u64, p: &PictureParams<'_>) -> Result<Vec<u8>, Unsupported> {
             self.calls += 1;
+            if self.stall_call == Some(self.calls - 1) {
+                self.late = Some(false);
+                return Err(Unsupported("the picture is late".into()));
+            }
             if self.fail_call == Some(self.calls - 1) {
                 return Err(Unsupported("the picture fails".into()));
             }
@@ -1510,6 +1536,7 @@ pub mod tests {
             self.lsbs.push(lsb);
             if let Some(slice) = p.h264_slice {
                 self.ref_idcs.push(slice.nal_ref_idc);
+                self.frame_nums.push(slice.frame_num);
             }
         }
     }
@@ -1536,7 +1563,6 @@ pub mod tests {
             constant_bit_rate: true,
             variable_bit_rate: true,
             quality_variable_bit_rate: false,
-            keeps_buffer: false,
             max_l0: 2,
             max_l1: 1,
             min_width: 128,
@@ -1773,6 +1799,59 @@ pub mod tests {
         Ok(())
     }
 
+    /// A picture that runs past its deadline fails, and so does each frame
+    /// after it while the hardware still has it, the accelerator configured
+    /// once. The first frame once the hardware is done has it configured
+    /// again, and is an IDR picture that carries the rate control set
+    /// meanwhile; the stream goes on from it, its times its frames' own and
+    /// its configuration record not sent again. A late upload, after which no
+    /// picture failed, starts it again the same way.
+    #[test]
+    fn a_late_picture_starts_the_stream_again_once_the_hardware_is_done() -> Result<(), Unsupported>
+    {
+        use FrameType::{Idr, P};
+        let fake = Fake {
+            stall_call: Some(2),
+            ..Fake::default()
+        };
+        let mut settings = EncoderSettings::new(Profile::H264Main, 640, 360);
+        settings.allow_frame_reordering = false;
+        let mut encoder = Encoder::new(fake, settings, &limits())?;
+        let mut coded = Vec::new();
+        for n in 0..3 {
+            coded.extend(encoder.encode(&frame(n, false))?);
+        }
+        assert!(matches!(coded.pop(), Some(Err(_))), "the late picture");
+        for n in 3..5 {
+            assert!(encoder.encode(&frame(n, false)).is_err(), "frame {n}");
+        }
+        encoder.set_rate_control(RateControl::VariableBitRate {
+            average_bits_per_second: 2_000_000,
+            peak_bits_per_second: 3_000_000,
+        })?;
+        assert_eq!(encoder.accelerator().configured, 1);
+        encoder.accelerator_mut().late = Some(true);
+        for n in 5..8 {
+            coded.extend(encoder.encode(&frame(n, false))?);
+        }
+        encoder.accelerator_mut().late = Some(false);
+        assert!(encoder.encode(&frame(8, false)).is_err(), "a late upload");
+        encoder.accelerator_mut().late = Some(true);
+        coded.extend(encoder.encode(&frame(9, false))?);
+        drop(encoder.flush());
+        let samples = samples(coded)?;
+        let types: Vec<FrameType> = samples.iter().map(|s| s.frame_type).collect();
+        assert_eq!(types, [Idr, P, Idr, P, P, Idr]);
+        assert!(samples.iter().all(|s| s.dts == s.pts));
+        assert!(samples[1..].iter().all(|s| s.configuration.is_none()));
+        let fake = encoder.accelerator();
+        assert_eq!(fake.configured, 3);
+        // The picture held as the late upload came is not the stream's.
+        let changed: Vec<bool> = fake.pictures.iter().map(|p| p.5).collect();
+        assert_eq!(changed, [true, false, true, false, false]);
+        Ok(())
+    }
+
     #[test]
     fn the_record_follows_the_hardwares_parameter_sets() -> Result<(), Unsupported> {
         let settings = EncoderSettings::new(Profile::H264Main, 640, 360);
@@ -1842,7 +1921,7 @@ pub mod tests {
     fn the_coded_size_follows_the_drivers_alignment_and_the_sps_shows_the_asked_size()
     -> Result<(), Unsupported> {
         // radeonsi's answers for HEVC (64x16) and H.264 (16x16) on an RX 550 and a Radeon 780M
-        // (m3-max-85418, m3-max-85437); iHD states none (m3-max-85417).
+        // (jobs 85418, 85437); iHD states none (job 85417).
         let cases = [
             (Profile::HevcMain, (1920, 1080), (64, 16), (1920, 1088)),
             (Profile::HevcMain10, (1920, 1080), (64, 16), (1920, 1088)),
@@ -1883,10 +1962,35 @@ pub mod tests {
         Ok((samples(coded)?, accelerator))
     }
 
+    /// A level asked for that does not hold the stream's size is raised in its SPS, and the
+    /// stream is coded: a macOS guest that mirrors its screen asks 2880x1620 at H.264's 4.1.
+    #[test]
+    fn a_stream_asked_at_a_level_too_low_is_coded_at_one_that_holds_it() -> Result<(), Unsupported>
+    {
+        let level = |profile, asked| -> Result<u8, Unsupported> {
+            let mut settings = EncoderSettings::new(profile, 2880, 1620);
+            settings.level = Some(asked);
+            let (samples, _) = in_coding_order(settings, &[0, 1], &[])?;
+            assert_eq!(samples.len(), 2);
+            let record = samples[0].configuration.clone().unwrap_or_default();
+            // AVCLevelIndication (ISO/IEC 14496-15, 5.3.3.1) and general_level_idc (8.3.3.1).
+            let at = match profile.codec() {
+                Codec::H264 => 3,
+                Codec::Hevc => 12,
+            };
+            (record.get(at).copied()).ok_or_else(|| Unsupported("the record's level".into()))
+        };
+        assert_eq!(level(Profile::H264High, 41)?, 50);
+        assert_eq!(level(Profile::H264High, 51)?, 51);
+        assert_eq!(level(Profile::HevcMain, 120)?, 150);
+        assert_eq!(level(Profile::HevcMain, 153)?, 153);
+        Ok(())
+    }
+
     /// AppleGVA's frames with reordering allowed, as its encoders send them:
     /// each reference before the B picture shown ahead of it (I0 P2 B1 P4
     /// B3 P6 B5 P7, measured on the Mac's own encoders, oracle job
-    /// m3-max-86942). Each picture's order count follows its place in
+    /// 86942). Each picture's order count follows its place in
     /// display order, each B picture between the references either side of
     /// it, which nothing predicts from; the SPS says one frame may come out
     /// of display order; and each sample comes out as its frame goes in,
@@ -2014,6 +2118,68 @@ pub mod tests {
         Ok(())
     }
 
+    /// Frames the caller makes disposable, every other one, the QP changed
+    /// with each as a guest's low-latency encoder changes it: P pictures of
+    /// `nal_ref_idc` 0, whose `frame_num` the next reference takes again,
+    /// each picture predicting from the last reference. A key frame among
+    /// them is a reference, and a disposable frame coded again in its place
+    /// stays one no other predicts from.
+    #[test]
+    fn a_disposable_picture_leaves_the_last_reference_the_last() -> Result<(), Unsupported> {
+        use FrameType::{Idr, P};
+        for profile in [
+            Profile::H264ConstrainedBaseline,
+            Profile::H264Main,
+            Profile::H264High,
+        ] {
+            let mut encoder = Encoder::new(Fake::default(), in_place_settings(profile), &limits())?;
+            let mut coded = Vec::new();
+            for n in 0..8 {
+                let disposable = n % 2 == 1;
+                encoder.set_disposable(disposable);
+                encoder.set_rate_control(at_qp(if disposable { 33 } else { 30 }))?;
+                coded.extend(encoder.encode(&frame(n, n == 5))?);
+                if n == 3 {
+                    coded.extend(encoder.encode_in_place(&frame(n, false))?);
+                }
+            }
+            coded.extend(encoder.flush());
+            let Encoder { accelerator, .. } = encoder;
+            let samples = samples(coded)?;
+            let ids: Vec<u64> = samples.iter().map(|s| s.id).collect();
+            assert_eq!(ids, [0, 1, 2, 3, 3, 4, 5, 6, 7]);
+            assert!(samples.iter().all(|s| s.dts == s.pts));
+            let depended: Vec<bool> = samples.iter().map(|s| s.is_depended_on).collect();
+            assert_eq!(
+                depended,
+                [true, false, true, false, false, true, true, true, false]
+            );
+            // The kept pictures: one a frame.
+            let types: Vec<FrameType> = accelerator.pictures.iter().map(|p| p.0).collect();
+            assert_eq!(types, [Idr, P, P, P, P, Idr, P, P]);
+            assert_eq!(accelerator.ref_idcs, [3, 0, 2, 0, 2, 3, 2, 0]);
+            assert_eq!(accelerator.frame_nums, [0, 1, 1, 2, 2, 0, 1, 2]);
+            assert_eq!(accelerator.lsbs, [0, 2, 4, 6, 8, 0, 2, 4]);
+            assert_eq!(accelerator.qps, [30, 33, 30, 33, 30, 33, 30, 33]);
+            // Each P picture's reference, by its order count.
+            let list0: Vec<Option<i32>> = accelerator.pictures.iter().map(|p| p.2).collect();
+            assert_eq!(
+                list0,
+                [
+                    None,
+                    Some(0),
+                    Some(0),
+                    Some(4),
+                    Some(4),
+                    None,
+                    Some(0),
+                    Some(2)
+                ]
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn hevc_predicts_from_the_last_picture_in_order() -> Result<(), Unsupported> {
         let mut settings = EncoderSettings::new(Profile::HevcMain10, 100, 50);
@@ -2099,23 +2265,15 @@ pub mod tests {
         assert!(Encoder::new(Fake::default(), settings, &limits()).is_err());
         let settings = EncoderSettings::new(Profile::H264Main, 1921, 1080);
         assert!(Encoder::new(Fake::default(), settings, &limits()).is_err());
-        let mut settings = EncoderSettings::new(Profile::H264Main, 1920, 1080);
-        settings.level = Some(30);
-        assert!(Encoder::new(Fake::default(), settings, &limits()).is_err());
     }
 
     #[test]
     fn frame_delay_and_reordering_bound_b_pictures() -> Result<(), Unsupported> {
         let mut settings = EncoderSettings::new(Profile::H264Main, 640, 360);
-        settings.b_frames = Some(3);
-        assert_eq!(
-            Encoder::new(Fake::default(), settings.clone(), &limits())?.b_frames(),
-            3
-        );
         settings.max_frame_delay = Some(2);
         assert_eq!(
             Encoder::new(Fake::default(), settings.clone(), &limits())?.b_frames(),
-            2
+            1
         );
         settings.max_frame_delay = Some(0);
         assert_eq!(
@@ -2239,17 +2397,13 @@ pub mod tests {
     }
 
     #[test]
-    fn a_driver_that_keeps_its_buffer_keeps_its_rate_control() -> Result<(), Unsupported> {
-        let mut keeps = limits();
-        keeps.keeps_buffer = true;
+    fn a_stream_with_no_hard_limit_keeps_the_drivers_rate_control() -> Result<(), Unsupported> {
         let mut unlimited = limited();
         unlimited.hard_limit = false;
-        for (settings, limits) in [(limited(), keeps), (unlimited, limits())] {
-            let (_, fake) = run_costly(settings, &limits, 30)?;
-            assert!(!fake.picture_qp);
-            assert_eq!(fake.calls, 30);
-            assert!(fake.qps.iter().all(|&qp| qp == PPS_QP));
-        }
+        let (_, fake) = run_costly(unlimited, &limits(), 30)?;
+        assert!(!fake.picture_qp);
+        assert_eq!(fake.calls, 30);
+        assert!(fake.qps.iter().all(|&qp| qp == PPS_QP));
         Ok(())
     }
 

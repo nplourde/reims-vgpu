@@ -14,9 +14,12 @@
 //!
 //! **The match** ([`rates_of`]): the screen's connector is the one connected connector, of every
 //! card, that lists a mode of the screen's pixels within [`RATE_SLACK_HZ`] of its rate, and its
-//! rates are those of its modes of that size, interlaced ones left out. Where none does, more
+//! rates are those of its modes of that size, interlaced ones left out. A screen turned a quarter
+//! keeps its mode, so its size is matched the other way round ([`own_way`]). Where none does, more
 //! than one does (two screens of one model at one mode), or a card cannot be opened or read, there
-//! is no answer, and the screen lists its own rate alone: a screen is never offered another's.
+//! is no answer, and the screen lists its own rate alone: a screen is never offered another's. A
+//! card whose driver sets no modes has no connector to be the screen's, and is passed over
+//! ([`has_connectors`]): a GPU for compute alone, or NVIDIA's with its mode setting off.
 
 use std::fs::File;
 use std::os::fd::AsRawFd;
@@ -141,10 +144,16 @@ impl Mode {
 }
 
 /// The rates, in Hz, the screen's connector lists at `pixels`, for a screen of `pixels` at `hz`
-/// (the module doc): `None` where no connector, or more than one, is the screen's, or a card cannot
-/// be read.
-pub(crate) fn connector_rates(pixels: (u32, u32), hz: f64) -> Option<Vec<f64>> {
-    rates_of(&connected()?, pixels, hz)
+/// (the module doc), its size the other way round where it is `turned` ([`own_way`]): `None` where
+/// no connector, or more than one, is the screen's, or a card cannot be read.
+pub(crate) fn connector_rates(pixels: (u32, u32), turned: bool, hz: f64) -> Option<Vec<f64>> {
+    rates_of(&connected()?, own_way(pixels, turned), hz)
+}
+
+/// `pixels`, a screen's as the compositor shows it, the way its connector's modes have them: the
+/// other way round where the screen is `turned` a quarter, as a turned screen keeps its mode.
+fn own_way(pixels: (u32, u32), turned: bool) -> (u32, u32) {
+    if turned { (pixels.1, pixels.0) } else { pixels }
 }
 
 /// The rates of the one connector of `connectors` that lists a mode of `pixels` within
@@ -181,14 +190,16 @@ fn connected() -> Option<Vec<Vec<Mode>>> {
 fn card_connectors(card: &File) -> Option<Vec<Vec<Mode>>> {
     let fd = card.as_raw_fd();
     let mut res = CardRes::default();
-    ioctl(fd, GET_RESOURCES, &mut res)?;
+    if !has_connectors(ioctl(fd, GET_RESOURCES, &mut res))? {
+        return Some(Vec::new());
+    }
     let mut ids = vec![0u32; usize::try_from(res.count_connectors).ok()?];
     let mut res = CardRes {
         connector_id_ptr: address(ids.as_mut_ptr())?,
         count_connectors: u32::try_from(ids.len()).ok()?,
         ..CardRes::default()
     };
-    ioctl(fd, GET_RESOURCES, &mut res)?;
+    ioctl(fd, GET_RESOURCES, &mut res).ok()?;
     // Connectors that came between the two reads are left out.
     ids.truncate(usize::try_from(res.count_connectors).ok()?);
     let mut connectors = Vec::new();
@@ -200,7 +211,7 @@ fn card_connectors(card: &File) -> Option<Vec<Vec<Mode>>> {
             connector_id: id,
             ..GetConnector::default()
         };
-        ioctl(fd, GET_CONNECTOR, &mut connector)?;
+        ioctl(fd, GET_CONNECTOR, &mut connector).ok()?;
         let count = usize::try_from(connector.count_modes).ok()?;
         if connector.connection == CONNECTED && count <= MODES_ROOM {
             connectors.push(infos[..count].iter().filter_map(Mode::of).collect());
@@ -209,24 +220,36 @@ fn card_connectors(card: &File) -> Option<Vec<Vec<Mode>>> {
     Some(connectors)
 }
 
+/// Whether a card has connectors to read, by what its first [`GET_RESOURCES`] answered: not one
+/// whose driver sets no modes, which the kernel answers `EOPNOTSUPP` before the driver sees the
+/// call (`drm_mode_getresources`, `DRIVER_MODESET`); `None` where the card cannot be read, which
+/// says nothing of its connectors.
+fn has_connectors(resources: Result<(), Option<i32>>) -> Option<bool> {
+    match resources {
+        Ok(()) => Some(true),
+        Err(Some(libc::EOPNOTSUPP)) => Some(false),
+        Err(_) => None,
+    }
+}
+
 /// `pointer`'s address, as the kernel's `__u64` takes it.
 fn address<T>(pointer: *mut T) -> Option<u64> {
     u64::try_from(pointer.addr()).ok()
 }
 
 /// `ioctl(fd, request, arg)`, again where a signal or the driver interrupted it, as libdrm's
-/// `drmIoctl` does; `None` where it failed.
-fn ioctl<T>(fd: std::ffi::c_int, request: u32, arg: &mut T) -> Option<()> {
+/// `drmIoctl` does; its `errno` where it failed.
+fn ioctl<T>(fd: std::ffi::c_int, request: u32, arg: &mut T) -> Result<(), Option<i32>> {
     loop {
         // SAFETY: `request` is a DRM read whose argument is a `T` (its size is in `request`), and
         // the pointers `arg` carries are to buffers of the room it names, alive for the call.
         let r = unsafe { libc::ioctl(fd, libc::Ioctl::from(request), std::ptr::from_mut(arg)) };
         if r == 0 {
-            return Some(());
+            return Ok(());
         }
         let error = std::io::Error::last_os_error().raw_os_error();
         if error != Some(libc::EINTR) && error != Some(libc::EAGAIN) {
-            return None;
+            return Err(error);
         }
     }
 }
@@ -234,6 +257,20 @@ fn ioctl<T>(fd: std::ffi::c_int, request: u32, arg: &mut T) -> Option<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A card whose driver sets no modes takes no other card's connectors away: its first read
+    /// answers `EOPNOTSUPP`, and it has none. A card that cannot be read may hold the screen's
+    /// connector, so it still ends the read
+    #[test]
+    fn a_card_that_sets_no_modes_has_no_connectors() {
+        assert_eq!(has_connectors(Ok(())), Some(true));
+        assert_eq!(has_connectors(Err(Some(libc::EOPNOTSUPP))), Some(false));
+        for error in [Some(libc::EACCES), Some(libc::ENODEV), None] {
+            assert_eq!(has_connectors(Err(error)), None, "{error:?}");
+        }
+        // A file that is no card answers `ENOTTY`.
+        assert!(card_connectors(&File::open("/dev/null").unwrap()).is_none());
+    }
 
     /// Modes as `drm_mode_modeinfo` gives them: pixels, htotal, vtotal, clock in kHz and flags.
     fn modes(read: &[(u16, u16, u16, u16, u32, u32)]) -> Vec<Mode> {
@@ -312,6 +349,31 @@ mod tests {
         );
     }
 
+    /// A screen turned a quarter takes the rates of its connector's modes, which list its size the
+    /// other way round: a panel that lies stood up, and one that stands laid down. A size is never
+    /// taken for the turned one unasked
+    #[test]
+    fn a_turned_screen_takes_its_connector_s_rates() {
+        let lies = [laptop_edp()];
+        let up = (2400, 3840);
+        assert_eq!(
+            mhz(rates_of(&lies, own_way(up, true), 120.0)),
+            Some(vec![120_000, 60_000])
+        );
+        assert_eq!(rates_of(&lies, own_way(up, false), 120.0), None);
+        assert_eq!(rates_of(&lies, own_way((3840, 2400), true), 120.0), None);
+        // 800 × 1280 at 60 and 90 Hz, a handheld's panel, shown 1280 × 800.
+        let stands = [modes(&[
+            (800, 1280, 1000, 1400, 84000, 0),
+            (800, 1280, 1000, 1400, 126000, 0),
+        ])];
+        assert_eq!(
+            mhz(rates_of(&stands, own_way((1280, 800), true), 90.0)),
+            Some(vec![90_000, 60_000])
+        );
+        assert_eq!(rates_of(&stands, own_way((1280, 800), false), 90.0), None);
+    }
+
     /// Two connectors that list the screen's mode, as two screens of one model do, give no
     /// answer, nor does a mode no connector lists, at that size or that rate, or an interlaced
     /// one: the screen then lists its own rate alone
@@ -329,6 +391,8 @@ mod tests {
         // A size the panel does not list, at a rate it lists at another.
         assert_eq!(rates_of(&[laptop_edp()], (1920, 1200), 60.0), None);
         assert_eq!(rates_of(&[laptop_edp()], (3840, 2400), 144.0), None);
+        // A size a row off the panel's is another size.
+        assert_eq!(rates_of(&[laptop_edp()], (3840, 2401), 120.0), None);
         // A 1080i mode, as CEA-861 times it, asked at the rate its read gives it.
         let interlaced = modes(&[(1920, 1080, 2200, 1125, 74250, INTERLACE | 5)]);
         let hz = interlaced[0].hz;

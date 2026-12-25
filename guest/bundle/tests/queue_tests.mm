@@ -10,6 +10,7 @@
 #import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
 #import <objc/message.h>
+#import <objc/runtime.h>
 
 #include <algorithm>
 #include <atomic>
@@ -20,6 +21,8 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <spawn.h>
 #include <string>
@@ -47,6 +50,7 @@
 #include "RgfxRingWriter.hpp"
 #include "RgfxSerializer.hpp"
 #include "RgfxSlabs.hpp"
+#include "RgfxTextureUploads.hpp"
 #include "reims_graphics_wire.h"
 #include "rgfx_test_ring.hpp" // CHECK, g_checks, TestRing
 
@@ -114,6 +118,33 @@ static std::atomic<int> gQueueTestForeignKindAsks{0};
 - (id<MTLCommandQueue>)newCommandQueue
 {
 	return self.queue;
+}
+@end
+
+// A device whose copy queue is `queue`, with the uploads no call waits for, and Shared buffers
+// over blocks of `region`.
+@interface QueueTestUploadDevice : QueueTestCopyDevice <RgfxTextureUploading>
+@property(nonatomic) std::shared_ptr<RgfxTextureUploads> textureUploads;
+@property(nonatomic) RgfxRegion *region;
+@property(nonatomic) RgfxSerializer *serializer;
+@end
+
+@implementation QueueTestUploadDevice
+- (BOOL)hasUnifiedMemory
+{
+	return YES;
+}
+- (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options
+{
+	RgfxRegion::Block block = self.region->allocate(length);
+	CHECK(block.ok);
+	return [RgfxBuffer bufferOverHostMemoryWithContents:const_cast<uint8_t *>(block.ptr)
+	                                       regionOffset:block.offset
+	                                             length:length
+	                                            options:options
+	                                        deallocator:nil
+	                                             device:nil
+	                                         serializer:self.serializer];
 }
 @end
 
@@ -329,10 +360,12 @@ uint64_t nextSeqno(Queue &q)
 {
 	RgfxMsgHeader h = {};
 	std::vector<uint8_t> bytes;
-	bool got = q.submit.next(&h, &bytes);
+	// Past the asks of the threads that waited for a buffer's scheduling.
+	auto next = [&] { return q.submit.next(&h, &bytes) && h.type != RGFX_CMD_SCHEDULED_ASK; };
+	bool got = next();
 	for (int i = 0; i < 5000 && !got; i++) {
 		std::this_thread::sleep_for(std::chrono::milliseconds(1));
-		got = q.submit.next(&h, &bytes);
+		got = next();
 	}
 	CHECK(got && h.type == RGFX_CMD_COMMAND_BUFFER);
 	return h.seqno;
@@ -706,6 +739,141 @@ void complete(Queue &q, id<MTLCommandBuffer> cb)
 	CHECK(q.completion.postFromHost(&done, sizeof(done)));
 	[cb waitUntilCompleted];
 	CHECK(cb.status == MTLCommandBufferStatusCompleted);
+}
+
+// On an M4 Pro each handler's captures go before the next handler runs, even within one
+// stage. A is the first scheduled handler, a the release of its last capture, and so on.
+void test_handlers_release_their_captures_in_turn()
+{
+	struct Capture {
+		std::string &order;
+		char release;
+		Capture(std::string &s, char c) : order(s), release(c) {}
+		~Capture() { order += release; }
+	};
+	Queue q(true);
+	id<MTLCommandBuffer> cb = [q.queue commandBuffer];
+	std::string order;
+	for (int i = 0; i < 4; i++) {
+		@autoreleasepool {
+			auto capture = std::make_shared<Capture>(order, 'a' + i);
+			MTLCommandBufferHandler handler = ^(id<MTLCommandBuffer>) {
+				capture->order += 'A' + i;
+			};
+			if (i < 2)
+				[cb addScheduledHandler:handler];
+			else
+				[cb addCompletedHandler:handler];
+		}
+	}
+	CHECK(order.empty());
+	[cb commit];
+	complete(q, cb);
+	CHECK(order == "AaBbCcDd");
+
+	// Both lists also let go of their captures when the app drops an uncommitted buffer.
+	std::weak_ptr<int> weak;
+	@autoreleasepool {
+		id<MTLCommandBuffer> dropped = [q.queue commandBuffer];
+		auto owner = std::make_shared<int>(7);
+		weak = owner;
+		[dropped addScheduledHandler:^(id<MTLCommandBuffer>) { CHECK(*owner == 7); }];
+		[dropped addCompletedHandler:^(id<MTLCommandBuffer>) { CHECK(*owner == 7); }];
+	}
+	CHECK(weak.expired());
+}
+
+// Global block literal supplied by a C client. Its prefix and bit 28 are Clang's Block
+// Implementation Specification. The block has process lifetime but no Objective-C class.
+// Metal takes this handler for either stage on an M4 Pro, natively and under Rosetta.
+void test_handlers_accept_a_global_block_without_a_class()
+{
+	struct Descriptor {
+		unsigned long reserved, size;
+	};
+	struct Literal {
+		void *isa;
+		uint32_t flags, reserved;
+		void (*invoke)(const void *, id<MTLCommandBuffer>);
+		const Descriptor *descriptor;
+	};
+	static const Descriptor desc = {0, sizeof(Literal)};
+	static std::string order;
+	static const Literal literal = {
+	    nullptr, 1u << 28, 0,
+	    [](const void *, id<MTLCommandBuffer> cb) {
+		    order += cb.status == MTLCommandBufferStatusScheduled ? 's' : 'c';
+	    },
+	    &desc};
+	__unsafe_unretained MTLCommandBufferHandler handler =
+	    (__bridge MTLCommandBufferHandler)(const void *)&literal;
+	order.clear();
+	Queue q(true);
+	id<MTLCommandBuffer> cb = [q.queue commandBuffer];
+	[cb addScheduledHandler:handler];
+	[cb addCompletedHandler:handler];
+	[cb commit];
+	complete(q, cb);
+	CHECK(order == "sc");
+}
+
+// What Metal's API validation layer asks of a command buffer and of an encoder of the device's,
+// members of Metal's base classes, answered as those answer (measured on the M3 Max under macOS
+// 27.0.1). An ended encoder names no command buffer, though the buffer lives on: the layer takes an
+// encoder that names one for open, and ends the process as the buffer makes its next.
+void test_what_the_validation_layer_asks()
+{
+	Queue q(true);
+	id<MTLCommandBuffer> cb = [q.queue commandBuffer];
+	auto answers = [&](const char *name) {
+		return ((BOOL(*)(id, SEL))objc_msgSend)(cb, sel_registerName(name));
+	};
+	CHECK(!answers("isStatEnabled") && !answers("isCommitted"));
+	id<MTLCommandEncoder> (^makes[])(void) = {
+	    ^id<MTLCommandEncoder> { return [cb renderCommandEncoderWithDescriptor:pass()]; },
+	    ^id<MTLCommandEncoder> { return [cb computeCommandEncoder]; },
+	    ^id<MTLCommandEncoder> { return [cb blitCommandEncoder]; },
+	    ^id<MTLCommandEncoder> { return [cb parallelRenderCommandEncoderWithDescriptor:pass()]; },
+	};
+	for (auto make : makes) {
+		id<MTLCommandEncoder> encoder = make();
+		CHECK([(id)encoder commandBuffer] == cb);
+		[encoder endEncoding];
+		CHECK([(id)encoder commandBuffer] == nil);
+	}
+	[cb enqueue];
+	CHECK(!answers("isCommitted"));
+	[cb commit];
+	CHECK(answers("isCommitted"));
+	complete(q, cb);
+	CHECK(answers("isCommitted"));
+}
+
+// Metal's GPU capture layer puts a method of its own in place of the device's command buffer
+// class's encodeWaitForEvent:value:, one that sends the buffer encodeWaitForEvent:value:timeout:
+// (tests/metal_tools_tests.mm runs the layer itself). A wait still encodes one wait, and ends: the
+// timeout member must not send the one that was replaced. (The two sent each other for ever.)
+void test_a_wait_under_the_capture_layer_encodes_once()
+{
+	Queue q(true);
+	id<MTLEvent> event = [RgfxEvent eventWithDevice:nil serializer:&q.ser];
+	id<MTLCommandBuffer> cb = [q.queue commandBuffer];
+	Method wait = class_getInstanceMethod(object_getClass(cb), @selector(encodeWaitForEvent:value:));
+	CHECK(wait != nullptr);
+	static int sent;
+	sent = 0;
+	IMP ours = method_setImplementation(
+	    wait, imp_implementationWithBlock(^(id self, id<MTLEvent> e, uint64_t value) {
+		    // A loop ends here rather than at the stack's end.
+		    CHECK(++sent == 1);
+		    ((void (*)(id, SEL, id<MTLEvent>, uint64_t, uint32_t))objc_msgSend)(
+		        self, sel_registerName("encodeWaitForEvent:value:timeout:"), e, value, 0);
+	    }));
+	[cb encodeWaitForEvent:event value:4];
+	method_setImplementation(wait, ours);
+	CHECK(sent == 1);
+	[cb commit];
+	complete(q, cb);
 }
 
 // A handler added after the commit ends the process at the call with Metal's words, before the
@@ -1414,7 +1582,6 @@ void test_reach_submitted_runs_once_from_both_threads()
 {
 	@autoreleasepool {
 		Queue q(true);
-		q.queue.asksSubmitted = YES;
 		Driven driven({&q});
 		auto pass = [](id<MTLCommandBuffer> cb, id<MTLTexture> target) {
 			MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -1572,13 +1739,14 @@ struct Blocks {
 	}
 };
 
-// The process's one chunk of resource ids, for the textures a test makes.
-bool oneIdChunk(void *context, uint64_t *first, uint64_t *ids)
+// The process's four chunks of resource ids, for the textures a test makes.
+bool fourIdChunks(void *context, uint64_t *first)
 {
 	int *calls = static_cast<int *>(context);
-	if ((*calls)++ != 0)
+	const int n = (*calls)++;
+	if (n >= 4)
 		return false;
-	*first = 1 + 4 * RGFX_RESOURCE_ID_CHUNK;
+	*first = 1 + (16 + static_cast<uint64_t>(n)) * RGFX_RESOURCE_ID_SMALL_CHUNK;
 	return true;
 }
 
@@ -1669,7 +1837,7 @@ void test_in_place_writes_retire_at_the_take()
 		// three buffers it holds, which it gives back at each take, after the retire's choice.
 		Queue q(true, 3);
 		int &calls = *new int(0);
-		q.ids.setResourceIdSource(&oneIdChunk, &calls);
+		q.ids.setResourceIdSource(&fourIdChunks, &calls);
 		// Never freed, as the rings: the textures may outlive the test.
 		std::vector<uint8_t> &mem = *new std::vector<uint8_t>(RGFX_ALLOCATIONS_OFFSET + 0x100000, 0);
 		RgfxRegion &region = *new RgfxRegion(mem.data(), mem.size());
@@ -1834,7 +2002,7 @@ void test_no_copy_write_backs_land_at_the_take()
 	@autoreleasepool {
 		Queue q(true, 3);
 		int &calls = *new int(0);
-		q.ids.setResourceIdSource(&oneIdChunk, &calls);
+		q.ids.setResourceIdSource(&fourIdChunks, &calls);
 		std::vector<uint8_t> &mem = *new std::vector<uint8_t>(RGFX_ALLOCATIONS_OFFSET + 0x200000, 0);
 		RgfxRegion &region = *new RgfxRegion(mem.data(), mem.size());
 		RgfxRegionSlabSource &slabSource = *new RgfxRegionSlabSource(region, q.ser);
@@ -2704,9 +2872,11 @@ void test_the_device_s_stop_ends_the_waits_for_its_buffers()
 		[fourth waitUntilCompleted];
 		CHECK(fourth.status == MTLCommandBufferStatusError &&
 		      fourth.error.code == MTLCommandBufferErrorInternal);
+		// On the ring since the two buffers: the waitUntilScheduled's ask alone.
 		RgfxMsgHeader h = {};
 		std::vector<uint8_t> bytes;
-		CHECK(!q.submit.next(&h, &bytes));
+		while (q.submit.next(&h, &bytes))
+			CHECK(h.type == RGFX_CMD_SCHEDULED_ASK);
 	}
 }
 
@@ -2720,7 +2890,7 @@ void test_the_device_s_stop_ends_a_commit_s_wait_for_room()
 		Queue q(true);
 		auto room = std::make_shared<RgfxRingRoomEvents>();
 		[q.queue sharedReplyReader]->setRoomEvents(room);
-		q.submitWriter.setRoomEvents(room, true);
+		q.submitWriter.setRoomEvents(room);
 		Driven driven({&q});
 		uint8_t filler[256] = {};
 		while (q.submitWriter.tryPost(RGFX_CMD_COMMAND_BUFFER, filler, sizeof(filler), nullptr)) {
@@ -2861,7 +3031,7 @@ void keepsWhatItNamesUntilCompleted(KeepCase made)
 		Queue q(true);
 		control = &q.control;
 		int &calls = *new int(0);
-		q.ids.setResourceIdSource(&oneIdChunk, &calls);
+		q.ids.setResourceIdSource(&fourIdChunks, &calls);
 		MTLTextureDescriptor *desc =
 		    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
 		                                                       width:8
@@ -3407,12 +3577,499 @@ int rgfxQueueLockCase(const char *name)
 	return 1;
 }
 
+namespace {
+
+// A process with a copy queue and one of its app's, whose host the test plays: it takes each
+// queue's buffers off its ring, runs their copies on texels of its own, and completes them.
+struct Uploads {
+	TestRing &control = *new TestRing(0x10000);
+	RgfxRingWriter &controlWriter = *new RgfxRingWriter(
+	    control.base(), control.dataSize, RGFX_CONTROL_RING_ID, TestRing::doorbell, nullptr);
+	RgfxIdSpace &ids = *new RgfxIdSpace();
+	RgfxSerializer &ser = *new RgfxSerializer(controlWriter, ids);
+	std::vector<uint8_t> &mem =
+	    *new std::vector<uint8_t>(RGFX_ALLOCATIONS_OFFSET + 0x400000, 0);
+	RgfxRegion &region = *new RgfxRegion(mem.data(), mem.size());
+	std::shared_ptr<RgfxTextureUploads> uploads = std::make_shared<RgfxTextureUploads>();
+	struct Ring {
+		TestRing &submit = *new TestRing(0x8000);
+		RgfxRingWriter &writer =
+		    *new RgfxRingWriter(submit.base(), submit.dataSize, 1, TestRing::doorbell, nullptr);
+		TestRing &completion = *new TestRing(0x8000);
+		RgfxCommandQueue *queue = nil;
+	} copy, app;
+	QueueTestUploadDevice *device = [QueueTestUploadDevice new];
+	RgfxTexture *texture = nil;
+	std::vector<uint8_t> texels; // the host's texture, 4 texels wide
+	std::map<uint64_t, uint64_t> buffers;                             // region offsets by id
+
+	explicit Uploads(NSUInteger height = 4) : texels(4 * 4 * height, 0)
+	{
+		control.setConsumerIdle(1);
+		for (Ring *r : {&copy, &app}) {
+			r->submit.setConsumerIdle(1);
+			r->queue = [RgfxCommandQueue queueWithSubmitRing:&r->writer
+			                                    submitOffset:0
+			                                  completeOffset:0
+			                                completeDataSize:0
+			                                             ids:&ids
+			                                        maxCount:0
+			                                          device:nil
+			                                      serializer:&ser];
+			[r->queue adoptReplyReader:new RgfxReplyReader(r->completion.base(),
+			                                               r->completion.dataSize)];
+			r->queue.region = &region;
+			[r->queue rgfxSetTextureUploads:uploads];
+		}
+		device.queue = copy.queue;
+		device.textureUploads = uploads;
+		device.region = &region;
+		device.serializer = &ser;
+		MTLTextureDescriptor *d =
+		    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+		                                                       width:4
+		                                                      height:height
+		                                                   mipmapped:NO];
+		d.storageMode = MTLStorageModeShared;
+		texture = [RgfxTexture textureWithDescriptor:d
+		                                        heap:RGFX_OBJ_NONE
+		                                  heapOffset:0
+		                                      device:(id<MTLDevice>)device
+		                                  serializer:&ser];
+		CHECK(texture != nil);
+	}
+
+	void replace(RgfxTexture *t, const std::vector<uint8_t> &bytes)
+	{
+		[t replaceRegion:MTLRegionMake2D(0, 0, 4, 4)
+		     mipmapLevel:0
+		       withBytes:bytes.data()
+		     bytesPerRow:16];
+	}
+
+	// A buffer off `ring`, its copies run: its ids, whether it holds the order's op, and what
+	// that names.
+	struct Taken {
+		uint64_t seqno = 0, cb = 0;
+		bool order = false;
+		std::vector<std::pair<uint64_t, uint64_t>> named;
+		uint64_t rowsRead = 0; // by its copies out of the texture
+	};
+	Taken take(Ring &ring)
+	{
+		RgfxMsgHeader h = {};
+		std::vector<uint8_t> bytes;
+		bool got = ring.submit.next(&h, &bytes);
+		for (int i = 0; i < 5000 && !got; i++) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			got = ring.submit.next(&h, &bytes);
+		}
+		CHECK(got && h.type == RGFX_CMD_COMMAND_BUFFER);
+		RgfxMsgHeader ch = {};
+		std::vector<uint8_t> message;
+		while (control.next(&ch, &message)) {
+			if (ch.type != RGFX_CMD_BUFFER_OVER_HOST_MEMORY)
+				continue;
+			RgfxBufferOverHostMemory over = {};
+			std::memcpy(&over, message.data(), sizeof(over));
+			buffers[over.obj_id] = over.region_offset;
+		}
+		RgfxCommandBuffer head = {};
+		std::memcpy(&head, bytes.data(), sizeof(head));
+		Taken out;
+		out.seqno = h.seqno;
+		out.cb = head.cb_obj_id;
+		for (size_t at = RGFX_COMMAND_BUFFER_OPS_OFFSET; at + sizeof(RgfxOpHeader) <= bytes.size();) {
+			RgfxOpHeader op = {};
+			std::memcpy(&op, bytes.data() + at, sizeof(op));
+			CHECK(op.len >= RGFX_OP_BODY_OFFSET && at + op.len <= bytes.size());
+			const uint8_t *body = bytes.data() + at + RGFX_OP_BODY_OFFSET;
+			if (op.tag == RGFX_OP_SURFACE_ORDER) {
+				CHECK(!out.order);
+				out.order = true;
+				for (size_t i = 0; i < (op.len - RGFX_OP_BODY_OFFSET) / sizeof(RgfxSurfaceOrderWait); i++) {
+					RgfxSurfaceOrderWait w = {};
+					std::memcpy(&w, body + i * sizeof(w), sizeof(w));
+					out.named.push_back({w.queue_obj_id, w.seqno});
+				}
+			} else if (op.tag == RGFX_OP_BLIT_COPY_BUFFER_TO_TEXTURE) {
+				RgfxBlitOpCopyBufferToTexture c = {};
+				std::memcpy(&c, body, sizeof(c));
+				CHECK(buffers.count(c.source_buffer_obj_id) == 1 && c.source_bytes_per_row == 16);
+				std::memcpy(texels.data(),
+				            mem.data() + buffers[c.source_buffer_obj_id] + c.source_offset,
+				            texels.size());
+			} else if (op.tag == RGFX_OP_BLIT_COPY_TEXTURE_TO_BUFFER) {
+				RgfxBlitOpCopyTextureToBuffer c = {};
+				std::memcpy(&c, body, sizeof(c));
+				const uint64_t row = c.source_size_width * 4;
+				CHECK(buffers.count(c.destination_buffer_obj_id) == 1 &&
+				      c.destination_bytes_per_row == row);
+				CHECK((c.source_origin_y + c.source_size_height) * 16 <= texels.size());
+				for (uint64_t r = 0; r < c.source_size_height; r++)
+					std::memcpy(mem.data() + buffers[c.destination_buffer_obj_id] +
+					                c.destination_offset + r * row,
+					            texels.data() + (c.source_origin_y + r) * 16 + c.source_origin_x * 4,
+					            row);
+				out.rowsRead += c.source_size_height;
+			}
+			at += op.len;
+		}
+		return out;
+	}
+	void complete(Ring &ring, const Taken &t)
+	{
+		RgfxCbComplete done = {};
+		done.header.type = RGFX_EVT_CB_COMPLETE;
+		done.header.size = sizeof(done);
+		done.header.seqno = t.seqno;
+		done.cb_obj_id = t.cb;
+		done.status = RGFX_CB_OK;
+		CHECK(ring.completion.postFromHost(&done, sizeof(done)));
+	}
+	// An empty buffer of the app's queue, committed: what it carries.
+	Taken commit()
+	{
+		[[app.queue commandBuffer] commit];
+		return take(app);
+	}
+	// Whether replaceRegion: of `t` waits for its blit, which the host runs and completes on
+	// another thread: one no call waits for holds the order's op, and one it waits for is
+	// complete as the call returns.
+	bool waits(RgfxTexture *t, const std::vector<uint8_t> &bytes)
+	{
+		std::atomic<bool> completed{false};
+		bool order = false;
+		std::thread host([&] {
+			const Taken blit = take(copy);
+			order = blit.order;
+			completed.store(true);
+			complete(copy, blit);
+		});
+		replace(t, bytes);
+		const bool done = completed.load();
+		host.join();
+		[copy.queue replyReader]->pump();
+		CHECK(done || order);
+		return !order;
+	}
+};
+
+std::vector<uint8_t> uploadBytes(uint8_t from)
+{
+	std::vector<uint8_t> b(4 * 4 * 4);
+	for (size_t i = 0; i < b.size(); i++)
+		b[i] = static_cast<uint8_t>(from + i);
+	return b;
+}
+
+// replaceRegion: of a texture with no CPU copy returns with its blit on the copy queue's ring and
+// the caller's bytes staged. The next buffer of another queue runs after it (it names it in its
+// SURFACE_ORDER, once a queue), a second upload to the same texels runs after the first and each
+// writes its own bytes, and once the uploads are done nothing names them.
+void test_an_upload_is_waited_for_by_the_buffers_after_it()
+{
+	Uploads u;
+	@autoreleasepool {
+		CHECK(!u.commit().order);
+		const std::vector<uint8_t> one = uploadBytes(1), two = uploadBytes(101);
+		std::vector<uint8_t> bytes = one;
+		u.replace(u.texture, bytes);
+		bytes = two;
+		u.replace(u.texture, bytes);
+		std::fill(bytes.begin(), bytes.end(), 0);
+		const Uploads::Taken app = u.commit();
+		CHECK(!u.commit().order);
+		const Uploads::Taken first = u.take(u.copy);
+		CHECK(first.order && first.named.empty() && u.texels == one);
+		const Uploads::Taken second = u.take(u.copy);
+		CHECK(second.order && second.named.empty() && u.texels == two);
+		CHECK(app.order && app.named.size() == 1);
+		CHECK(app.named[0] == std::make_pair([u.copy.queue rgfxObjId], second.seqno));
+		// One more, beside those: named in its turn.
+		u.replace(u.texture, one);
+		const Uploads::Taken next = u.commit();
+		const Uploads::Taken third = u.take(u.copy);
+		CHECK(next.order && next.named.size() == 1 && next.named[0].second == third.seqno);
+		// Done with, an upload is named by none.
+		u.replace(u.texture, two);
+		const Uploads::Taken fourth = u.take(u.copy);
+		for (const Uploads::Taken &t : {first, second, third, fourth})
+			u.complete(u.copy, t);
+		[u.copy.queue replyReader]->pump();
+		CHECK(!u.commit().order);
+	}
+}
+
+// getBytes: after an upload no call waited for reads the upload's bytes: its blit is behind the
+// upload's on the copy queue, and the call waits for it.
+void test_get_bytes_after_an_upload_reads_it()
+{
+	Uploads u;
+	@autoreleasepool {
+		const std::vector<uint8_t> in = uploadBytes(7);
+		u.replace(u.texture, in);
+		std::thread host([&] {
+			for (int i = 0; i < 2; i++)
+				u.complete(u.copy, u.take(u.copy));
+		});
+		std::vector<uint8_t> out(in.size(), 0);
+		[u.texture getBytes:out.data()
+		        bytesPerRow:16
+		         fromRegion:MTLRegionMake2D(0, 0, 4, 4)
+		        mipmapLevel:0];
+		host.join();
+		CHECK(out == in);
+	}
+}
+
+// The uploads a call still waits for: while a posted buffer is held by an event, which the app may
+// signal once the call returned; past the bytes that may be in flight; and on a device whose host
+// orders no queue after another.
+void test_uploads_a_call_waits_for()
+{
+	Uploads u;
+	@autoreleasepool {
+		const std::vector<uint8_t> in = uploadBytes(3);
+		CHECK(!u.waits(u.texture, in));
+		RgfxEvent *event = [RgfxEvent eventWithDevice:nil serializer:&u.ser];
+		id<MTLCommandBuffer> held = [u.app.queue commandBuffer];
+		[held encodeWaitForEvent:event value:1];
+		[held commit];
+		const Uploads::Taken waiter = u.take(u.app);
+		CHECK(u.waits(u.texture, in) && u.texels == in);
+		u.complete(u.app, waiter);
+		[u.app.queue replyReader]->pump();
+		CHECK(!u.waits(u.texture, in));
+
+		CHECK(u.uploads->begin(RgfxTextureUploads::kMostBytes));
+		CHECK(u.waits(u.texture, in));
+		u.uploads->finished(RgfxTextureUploads::kMostBytes);
+		CHECK(!u.waits(u.texture, in));
+
+		[u.device setTextureUploads:nullptr];
+		CHECK(u.waits(u.texture, in));
+	}
+}
+
+// A process that reads a texture of 256 rows back, whose host takes the copy queue's buffers on a
+// thread of its own as they come: how many rows each copy read.
+struct Reads : Uploads {
+	std::vector<uint64_t> copies;
+
+	Reads() : Uploads(256) { paint(1); }
+
+	// The GPU's bytes of the texture, told apart by `by`.
+	void paint(uint8_t by)
+	{
+		for (size_t i = 0; i < texels.size(); i++)
+			texels[i] = static_cast<uint8_t>(i / 16 * by + i % 16 + by);
+	}
+	// getBytes: of `width` texels of `rows` rows from (`x`, `y`): that it gives the GPU's bytes, and
+	// how many copies it made.
+	size_t read(uint64_t y, uint64_t rows = 1, uint64_t x = 0, uint64_t width = 4)
+	{
+		std::vector<uint8_t> out(rows * 20, 0xee);
+		std::atomic<bool> returned{false};
+		const size_t before = copies.size();
+		std::thread host([&] {
+			while (!returned.load()) {
+				if (copy.submit.consumed >= copy.submit.producer()) {
+					std::this_thread::yield();
+					continue;
+				}
+				const Taken t = take(copy);
+				copies.push_back(t.rowsRead);
+				complete(copy, t);
+			}
+		});
+		[texture getBytes:out.data()
+		      bytesPerRow:20
+		       fromRegion:MTLRegionMake2D(x, y, width, rows)
+		      mipmapLevel:0];
+		returned.store(true);
+		host.join();
+		for (uint64_t r = 0; r < rows; r++) {
+			CHECK(std::memcmp(out.data() + r * 20, texels.data() + (y + r) * 16 + x * 4,
+			                  width * 4) == 0);
+			for (uint64_t i = width * 4; i < 20; i++)
+				CHECK(out[r * 20 + i] == 0xee);
+		}
+		return copies.size() - before;
+	}
+	void finish(const Taken &t)
+	{
+		complete(app, t);
+		[app.queue replyReader]->pump();
+	}
+};
+
+// A picture read back a row at a time, as WebKit's readPixels reads one, takes a copy for the first
+// row and one for each run of rows read ahead, 16, 32, 64 and 128, down the picture and up it, with
+// the bytes of each row its own. Metal reads memory there: a copy a row stood a page for 100 ms and
+// more.
+void test_rows_read_in_turn_are_read_ahead()
+{
+	@autoreleasepool {
+		Reads down;
+		for (uint64_t y = 0; y < 256; y++)
+			down.read(y);
+		CHECK((down.copies == std::vector<uint64_t>{1, 16, 32, 64, 128, 15}));
+
+		Reads up;
+		for (uint64_t y = 256; y-- > 0;)
+			up.read(y);
+		CHECK((up.copies == std::vector<uint64_t>{1, 16, 32, 64, 128, 15}));
+
+		// In bands of several rows, the last a shorter one.
+		Reads bands;
+		for (uint64_t y = 0; y < 256; y += 6)
+			bands.read(y, std::min<uint64_t>(6, 256 - y));
+		CHECK((bands.copies == std::vector<uint64_t>{6, 96, 154}));
+	}
+}
+
+// A read that does not go on from the last one reads what it was asked: a pixel here and there, a
+// row again, the next row of other columns, and rows further on.
+void test_a_read_elsewhere_reads_what_it_is_asked()
+{
+	Reads r;
+	@autoreleasepool {
+		for (uint64_t y : {40, 7, 200, 9, 9, 100})
+			CHECK(r.read(y, 1, y % 4, 1) == 1);
+		CHECK(r.read(101, 1, 1, 1) == 1); // the next row, another column than 100's
+		CHECK(r.read(102) == 1);          // the next row, all its columns
+		CHECK(r.read(110, 2) == 1);       // further on
+		CHECK((r.copies == std::vector<uint64_t>{1, 1, 1, 1, 1, 1, 1, 1, 2}));
+	}
+}
+
+// The rows kept are the texture's as of each call. None outlive a commit of the process, whose
+// buffer may write the texture, though it is not done and the app has heard nothing; none are kept
+// while one runs, as the GPU's writes may be seen before its end, by a shared event's value or a
+// word in a Shared buffer; nor past a replaceRegion:. A run goes on from there as from its start.
+void test_rows_read_ahead_are_never_older_than_the_call()
+{
+	Reads r;
+	@autoreleasepool {
+		CHECK(r.read(0) == 1 && r.read(1) == 1 && r.read(2) == 0);
+		CHECK(r.copies.back() == 16);
+
+		// Committed, and what it writes seen before its end.
+		const Uploads::Taken running = r.commit();
+		r.paint(3);
+		CHECK(r.read(3) == 1 && r.copies.back() == 1);
+		r.paint(5);
+		CHECK(r.read(4) == 1 && r.copies.back() == 1);
+		r.paint(7);
+		CHECK(r.read(5) == 1 && r.copies.back() == 1);
+		// Done: the next reads ahead again.
+		r.finish(running);
+		CHECK(r.read(6) == 1 && r.copies.back() == 16);
+		CHECK(r.read(7) == 0);
+
+		// Committed and done between two reads.
+		const Uploads::Taken between = r.commit();
+		r.paint(9);
+		r.finish(between);
+		CHECK(r.read(8) == 1 && r.copies.back() == 1);
+		CHECK(r.read(9) == 1 && r.copies.back() == 16);
+
+		// The CPU's write, a copy of its own on the copy queue.
+		const std::vector<uint8_t> row = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+		std::thread host([&] {
+			RgfxMsgHeader h = {};
+			std::vector<uint8_t> bytes;
+			while (!r.copy.submit.next(&h, &bytes))
+				std::this_thread::yield();
+			RgfxCommandBuffer head = {};
+			std::memcpy(&head, bytes.data(), sizeof(head));
+			Uploads::Taken t;
+			t.seqno = h.seqno;
+			t.cb = head.cb_obj_id;
+			std::copy(row.begin(), row.end(), r.texels.begin() + 10 * 16);
+			r.complete(r.copy, t);
+		});
+		[r.texture replaceRegion:MTLRegionMake2D(0, 10, 4, 1)
+		             mipmapLevel:0
+		               withBytes:row.data()
+		             bytesPerRow:16];
+		host.join();
+		[r.copy.queue replyReader]->pump();
+		CHECK(r.read(10) == 1 && r.copies.back() == 1);
+	}
+}
+
+// What the texture's reads ahead rest on, in turns no thread's timing decides: a write told of
+// (a Managed texture's replaceRegion:, which commits nothing) lets the rows go, a read the device
+// fails keeps none, and a call while another thread's reads is told to read for itself.
+void test_the_read_ahead_s_own_rules()
+{
+	RgfxReadAhead ahead;
+	uint8_t gpu = 1;
+	int reads = 0;
+	bool works = true;
+	auto read = [&](const RgfxReadAhead::Rows &rows, uint8_t *to) {
+		reads++;
+		std::memset(to, gpu, rows.rows * rows.rowBytes);
+		return works;
+	};
+	auto row = [](uint64_t y) { return RgfxReadAhead::Rows{7, 0, 0, 0, 0, 4, y, 1}; };
+	uint8_t out[4] = {};
+	auto take = [&](uint64_t y) { return ahead.take(row(y), 1000, out, 4, read); };
+	CHECK(!take(0) && take(1) && take(2) && reads == 1 && out[3] == 1);
+	gpu = 2;
+	ahead.wrote();
+	CHECK(!take(3) && take(4) && reads == 2 && out[0] == 2);
+
+	works = false;
+	ahead.wrote();
+	CHECK(!take(5) && !take(6) && reads == 3);
+	works = true;
+	CHECK(take(7) && reads == 4);
+
+	auto held = [&](const RgfxReadAhead::Rows &rows, uint8_t *to) {
+		std::thread([&] { CHECK(!take(9)); }).join();
+		return read(rows, to);
+	};
+	ahead.wrote();
+	CHECK(!take(8));
+	CHECK(ahead.take(row(9), 1000, out, 4, held) && reads == 5);
+
+	// No more than kMostBytes at once, and none where the call asks as much itself.
+	const uint64_t wide = RgfxReadAhead::kMostBytes / 20;
+	uint64_t most = 0;
+	auto measure = [&](const RgfxReadAhead::Rows &rows, uint8_t *) {
+		most = std::max(most, rows.rows * rows.rowBytes);
+		return true;
+	};
+	std::vector<uint8_t> image(RgfxReadAhead::kMostBytes);
+	for (uint64_t y = 0; y < 100; y++)
+		(void)ahead.take({8, 0, 0, 0, 0, wide, y, 1}, 100, image.data(), wide, measure);
+	CHECK(most > 0 && most <= RgfxReadAhead::kMostBytes);
+	for (uint64_t y = 0; y < 100; y += 20)
+		CHECK(!ahead.take({9, 0, 0, 0, 0, wide, y, 20}, 100, image.data(), wide, measure));
+}
+
+} // namespace
+
 void rgfxQueueTests(const char *self)
 {
 	g_self = self;
+	test_an_upload_is_waited_for_by_the_buffers_after_it();
+	test_get_bytes_after_an_upload_reads_it();
+	test_uploads_a_call_waits_for();
+	test_rows_read_in_turn_are_read_ahead();
+	test_a_read_elsewhere_reads_what_it_is_asked();
+	test_rows_read_ahead_are_never_older_than_the_call();
+	test_the_read_ahead_s_own_rules();
 	test_an_apps_locks_hold_nothing_of_the_bundle();
 	test_encoder_keeps_its_buffer_until_it_ends();
 	test_encoder_spi_members();
+	test_handlers_release_their_captures_in_turn();
+	test_handlers_accept_a_global_block_without_a_class();
+	test_what_the_validation_layer_asks();
+	test_a_wait_under_the_capture_layer_encodes_once();
 	test_handlers_after_commit_end_the_process();
 	test_handlers_of_queues_wait_for_each_other();
 	test_handlers_run_on_the_completion_queue();

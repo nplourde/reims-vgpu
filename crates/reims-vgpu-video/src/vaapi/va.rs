@@ -23,8 +23,9 @@ mod d3d12;
 #[cfg(windows)]
 mod decode_queue;
 mod display;
+#[cfg(unix)]
+mod dma_buf;
 mod encoder;
-mod export;
 #[cfg(unix)]
 mod fence;
 mod ffi;
@@ -45,15 +46,13 @@ mod lifecycle;
 mod readback;
 #[cfg(windows)]
 mod removed;
+mod session;
 #[cfg(test)]
 #[cfg(unix)]
 mod spin;
 mod surface;
 mod target;
 mod target_check;
-#[cfg(test)]
-#[cfg(unix)]
-pub(crate) mod target_probe;
 #[cfg(test)]
 mod teardown;
 mod vp9;
@@ -77,17 +76,17 @@ pub use display::DecoderCache;
 pub use display::{Display, Error};
 pub use encoder::{
     EncoderCapabilities, EncoderSupport, Feature, HevcBlockSizes, HevcFeatures, InputLayout,
-    InputSurface, QualityLevel, UploadMethod, VideoEncoder, encoder_support,
+    QualityLevel, VideoEncoder, encoder_support,
 };
-pub use export::{ExportedPlane, SurfaceExport};
 pub use frame::{Frame, FrameHold, GuestWrites, PlaneRows, ReadBack};
 pub use h264::{H264_MAX_MACROBLOCKS, H264Decoder, decoder_profiles as h264_decoder_profiles};
 pub use hevc::{HevcDecoder, main_decoder as hevc_main_decoder, range_extensions_decoders};
 pub use import_check::{ImportWrite, ImportWrites};
 pub use libva::LoadError;
-pub use readback::{ReadbackTimes, ReadbackWay, read_back_by};
+pub use readback::ReadbackTimes;
 #[cfg(windows)]
 pub use removed::removed_reasons;
+pub use session::SPARE_FRAMES;
 pub use target::{Target, TargetFor, TargetFormat, TargetPlane, TargetShape, TargetTiling};
 pub use target_check::{ALIGNMENT as TARGET_ALIGNMENT, TargetChecks, TargetCodec};
 pub use vp9::{Vp9Decoder, vp9_decoder};

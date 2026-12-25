@@ -21,15 +21,10 @@ pub(crate) type CUresult = c_int;
 pub(crate) type CUdevice = c_int;
 /// `CUdeviceptr`: a device address, 64 bits on a 64-bit host.
 pub(crate) type CUdeviceptr = c_ulonglong;
-/// `CUcontext`.
 pub(crate) type CUcontext = *mut c_void;
-/// `CUstream`.
 pub(crate) type CUstream = *mut c_void;
-/// `CUarray`.
 pub(crate) type CUarray = *mut c_void;
-/// `CUdevice_attribute`.
 pub(crate) type CUdevice_attribute = c_int;
-/// `CUmemorytype`.
 pub(crate) type CUmemorytype = c_int;
 
 pub(crate) const CUDA_SUCCESS: CUresult = 0;
@@ -146,9 +141,7 @@ functions! {
     }
 }
 
-/// `CUexternalMemory`.
 pub(crate) type CUexternalMemory = *mut c_void;
-/// `CUexternalMemoryHandleType`.
 pub(crate) type CUexternalMemoryHandleType = c_int;
 
 /// `CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD`: a POSIX file descriptor of
@@ -209,11 +202,8 @@ pub(crate) const CU_MEMHOSTREGISTER_PORTABLE: c_uint = 0x01;
 
 // The size ffnvcodec 13.1.15.0's header gives on x86-64 Linux
 // (2026-10-24); `crate::nvidia::layout`'s test checks every offset too.
-#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<CUDA_MEMCPY2D>() == 128);
 // The C layout on x86-64 (the handle's 16-byte union at 8, the size at 24, the flags at 32, then
 // 16 reserved words), which `crate::nvidia::layout`'s test checks against ffnvcodec's header.
-#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<CUDA_EXTERNAL_MEMORY_HANDLE_DESC>() == 104);
-#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<CUDA_EXTERNAL_MEMORY_BUFFER_DESC>() == 88);

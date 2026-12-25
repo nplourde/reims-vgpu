@@ -5,8 +5,8 @@
 //! hooked method costs one relaxed load and a branch, and nothing else changes.
 //!
 //! - **What is recorded.** Each method of the platform's handles that core calls (the
-//!   `impl <Trait><RtPlatform>` methods of `rt_platform`) opens with [`rec_call!`] and ends with
-//!   [`rec_done!`]: one call record per call core made, the outermost call alone where the
+//!   `impl <Trait><RtPlatform>` methods of `rt_platform`) is in [`recorded!`], or opens with
+//!   [`rec_call!`] and ends with [`rec_done!`]: one call record per call core made, the outermost call alone where the
 //!   platform calls itself (a thread's depth, [`enter`]). Getters and queries are not hooked, but
 //!   for `gpuResourceID`, whose answer the program saw ([`resource_id`]).
 //!   The selector is Metal's, as the trait's `sel:` line names it, or an `m2v.` name for what
@@ -17,9 +17,14 @@
 //!   other `newTextureWithDescriptor:`, of a descriptor whose `m2v.textureDescriptor` map holds
 //!   [`OUTSIDE`] (`outside: true`) so a player places it outside the guest's texture indices, and a
 //!   buffer whose memory the platform makes at its first use (the rt platform's
-//!   `new_deferred_buffer_of_length`, an IOSurface device cache's in the per-shape form) as the
+//!   `new_deferred_buffer_of_length`, an IOSurface device cache's) as the
 //!   `newBufferWithLength:options:` of its length and options; an object's last reference going
 //!   (`RtObj`'s drop) is its `release` record.
+//! - **Indirect command buffers' commands.** What the CPU encodes into an indirect command buffer
+//!   lies in the runtime's records, which no memory write carries, so each command sent to one is
+//!   a call record on the buffer, `indirectRenderCommandAtIndex:`, `[index, commands]`, the
+//!   commands a list of the one, a map of one pair: `MTLIndirectRenderCommand`'s selector and the
+//!   list of its arguments ([`typed::icb_command`]). Its `resetWithRange:` is one of the range.
 //! - **The device's identity.** Right after the record that made a device, an
 //!   [`IDENTITY`] record on it answers what decides how a player makes its resources: the
 //!   device's `name`, which the guest's device info gives, and `hasUnifiedMemory`, by which a
@@ -96,24 +101,22 @@
 //!   their completion was taken. The header says so ([`format::FLAG_ANNOUNCED_BYTES_RECORDED`]),
 //!   for a player that pushes the recorded bytes at an announce.
 //!
-//!   Both platforms record all of this: each calls these hooks at its commits, those inside
-//!   `m2v.split` and `m2v.commitPart` among them, its command buffers' completions, its shared
-//!   events' values and its announces ([`RecCommandBuffer`]). The Vulkan platform's buffer in a
-//!   heap over the guest's memory, and its texture in one, are written as the block's bytes; so is
-//!   the rt platform's buffer made in a block (`m2v.newBufferInBlock`), whose bytes are those its
-//!   `contents` answers. A texture over a buffer is written as the bytes of the buffer it lies
-//!   over, on both; rt makes no texture in a heap over the guest's memory. The rt platform runs the
+//!   The Vulkan platform calls these hooks at its commits, those inside `m2v.split` and
+//!   `m2v.commitPart` among them, its command buffers' completions, its shared events' values and
+//!   its announces ([`RecCommandBuffer`]). A buffer in a heap over the guest's memory is written
+//!   as the block's bytes, and so is one made in a block (`m2v.newBufferInBlock`), whose bytes are
+//!   those its `contents` answers. A texture over a buffer is written as the bytes of the buffer
+//!   it lies over; rt makes no texture in a heap over the guest's memory. The platform runs the
 //!   recorder's completion in the first of its command buffer's completed handlers after it merges
 //!   back the host pages it imported as a copy, before the guest's; a status read final before
 //!   that takes the bytes from before the merge, and the GPU's bytes there reach the stream as
-//!   writes at the next commit that reaches them. The rt platform copies none of the guest's RAM,
-//!   so its streams hold no copy out of it.
-//! - **A no-copy buffer's escape.** Where the guest notes that a no-copy buffer's identity left
-//!   its Metal with no message naming the buffer (the reims-graphics device's `BUFFER_ESCAPED`,
-//!   once in the buffer's life), a [`BUFFER_ESCAPED`] record on the buffer, `[kind]`, the act
-//!   that noted it, is queued at the note ([`buffer_escaped`]): after the `m2v.write` records of
-//!   each commit before it, and before those of each commit after. From there on the GPU may reach
-//!   the buffer by an address in memory the stream writes, where a player stops, typed.
+//!   writes at the next commit that reaches them. It copies none of the guest's RAM, so its
+//!   streams hold no copy out of it.
+//! - **A buffer's escape.** Each buffer's make is followed by a [`BUFFER_ESCAPED`] record on the
+//!   buffer, `[0]`, a read of its `gpuAddress` (`MADE_ESCAPE_KIND`): from there on the GPU may
+//!   reach the buffer by an address in memory the stream writes, where a player stops, typed. The
+//!   guest's note of a no-copy buffer's escape (the reims-graphics device's `BUFFER_ESCAPED`)
+//!   writes none.
 //! - **Another API's writes.** The acquire of what another API wrote into a buffer's exported
 //!   memory (`external_write_done`: the host's video landing a picture in a surface's device
 //!   cache) is an [`EXTERNAL_WRITE_DONE`] record on the buffer, with no arguments, queued as the
@@ -235,6 +238,8 @@ pub const FIXES: &[&str] = &[
     "exported-surfaces",
     // the commit that adds this name: one comparison point for host bytes two objects share
     "shared-host-bytes",
+    // the commit that adds this name: the commands the CPU encodes into indirect command buffers
+    "icb-cpu-commands",
 ];
 
 /// The stats file's lines that name the recorder's build: its commit ([`crate::stamp::commit`]), the display
@@ -364,11 +369,7 @@ pub fn start_from_env() {
         && state.open()
     {
         ON.store(true, Ordering::Release);
-        log::info!(
-            target: "reims_vgpu_vulkan::recorder",
-            "recording the platform's calls to {}",
-            state.base.display()
-        );
+        log::info!("recording the platform's calls to {}", state.base.display());
     }
 }
 
@@ -604,8 +605,8 @@ macro_rules! rec_val {
     ($e:expr) => {{
         #[allow(unused_imports)]
         use $crate::recorder::spec::{
-            ViaBytes as _, ViaDebug as _, ViaEvent as _, ViaHost as _, ViaNil as _, ViaScalar as _,
-            ViaSet as _, ViaStr as _,
+            ViaBytes as _, ViaCommands as _, ViaDebug as _, ViaEvent as _, ViaHost as _,
+            ViaNil as _, ViaScalar as _, ViaSet as _, ViaStr as _,
         };
         (&&&$crate::recorder::spec::V(&$e)).rec_value()
     }};
@@ -624,15 +625,30 @@ macro_rules! rec_done {
 }
 pub(crate) use rec_done;
 
+/// A hooked method whole: `recorded!((selector, receiver, arguments..), || -> T { body })` opens
+/// the call ([`rec_call!`]), runs the body, closes the call with what the body answered and gives
+/// that. It takes a `rec_call!` in the tuple's place, for an encoder's command. A site that adds to
+/// the call between those steps ([`answer`], [`contents`]) writes them itself.
+macro_rules! recorded {
+    (($sel:expr, $recv:expr $(, $arg:expr)* $(,)?), $body:expr $(,)?) => {
+        $crate::recorder::recorded!(
+            $crate::recorder::rec_call!($sel, $recv $(, $arg)*),
+            $body
+        )
+    };
+    ($call:expr, $body:expr $(,)?) => {{
+        let call = $call;
+        let made = $crate::recorder::run($body);
+        $crate::recorder::rec_done!(call, made);
+        made
+    }};
+}
+pub(crate) use recorded;
+
 /// Runs a hooked method's body: a closure, so its `return`s and `?`s end the body alone.
 #[inline(always)]
 pub fn run<R>(body: impl FnOnce() -> R) -> R {
     body()
-}
-
-/// An encoder command's arguments, read from its `Debug` text: its variant's fields, in order.
-pub fn cmd_args<T: std::fmt::Debug>(cmd: &T) -> Vec<Value> {
-    cmd_args_text(&debug_text(cmd))
 }
 
 /// `x`'s `Debug` text, its objects as their stream ids.
@@ -655,12 +671,14 @@ fn parse_text(text: &str) -> Value {
     v
 }
 
-/// An encoder command's arguments from its `Debug` text.
+/// An encoder command's arguments, read from its `Debug` text: its variant's fields, in order.
 fn cmd_args_text(text: &str) -> Vec<Value> {
     cmd_args_of(parse_text(text))
 }
 
-/// An encoder command's arguments from the value its text reads as.
+/// An encoder command's arguments from the value its text reads as. The stage of a bind
+/// (`RenderStage`) is none of them: the selector names it. Nor are a copy's `options` where it has
+/// none, whose selector takes none.
 fn cmd_args_of(v: Value) -> Vec<Value> {
     match v {
         Value::Map(fields) => match fields.len() {
@@ -675,7 +693,11 @@ fn cmd_args_of(v: Value) -> Vec<Value> {
                     None => vec![],
                 }
             }
-            _ => fields.into_iter().map(|(_, v)| v).collect(),
+            _ => fields
+                .into_iter()
+                .filter(|(k, v)| k != "stage" && (k != "options" || *v != Value::Nil))
+                .map(|(_, v)| v)
+                .collect(),
         },
         Value::Str(_) => vec![],
         other => vec![other],
@@ -683,7 +705,7 @@ fn cmd_args_of(v: Value) -> Vec<Value> {
 }
 
 /// The values of arguments by kind, by autoref specialisation: host memory, bytes, strings and
-/// events are read as such, integers, booleans, ranges and the pass descriptor's sets from their
+/// events are read as such, integers, booleans, ranges and a render pass's sets from their
 /// fields ([`typed`]), anything else that prints itself from its `Debug` text, and the
 /// rest (blocks and handlers) is nil.
 pub mod spec {
@@ -691,10 +713,9 @@ pub mod spec {
     use crate::core::platform::Platform;
     use crate::core::platform::event::EventRef;
     use crate::core::platform::host_range::HostRange;
+    use crate::core::platform::types::ClearColor;
     use crate::core::platform::types::NsRange;
-    use crate::core::platform::values::{
-        ColorAttachmentSet, DepthAttachmentSet, PassSet, StencilAttachmentSet,
-    };
+    use crate::core::platform::values::{AttachmentDesc, RenderPassDesc};
 
     /// Integers, booleans and ranges, as their text reads.
     pub trait ViaScalar {
@@ -727,27 +748,27 @@ pub mod spec {
         }
     }
 
-    /// The pass descriptor's sets, from their fields.
+    /// A render pass's sets, from their fields.
     pub trait ViaSet {
         /// The value.
         fn rec_value(&self) -> Value;
     }
-    impl<P: Platform> ViaSet for &&V<'_, &PassSet<'_, P>> {
+    impl<P: Platform> ViaSet for &&V<'_, &RenderPassDesc<'_, P>> {
         fn rec_value(&self) -> Value {
             with_cx(|cx| typed::pass_set(self.0, cx))
         }
     }
-    impl<P: Platform> ViaSet for &&V<'_, &ColorAttachmentSet<'_, P>> {
+    impl<P: Platform> ViaSet for &&V<'_, &AttachmentDesc<'_, P, ClearColor>> {
         fn rec_value(&self) -> Value {
             with_cx(|cx| typed::color_attachment(self.0, cx))
         }
     }
-    impl<P: Platform> ViaSet for &&V<'_, &DepthAttachmentSet<'_, P>> {
+    impl<P: Platform> ViaSet for &&V<'_, &AttachmentDesc<'_, P, f64>> {
         fn rec_value(&self) -> Value {
             with_cx(|cx| typed::depth_attachment(self.0, cx))
         }
     }
-    impl<P: Platform> ViaSet for &&V<'_, &StencilAttachmentSet<'_, P>> {
+    impl<P: Platform> ViaSet for &&V<'_, &AttachmentDesc<'_, P, u32>> {
         fn rec_value(&self) -> Value {
             with_cx(|cx| typed::stencil_attachment(self.0, cx))
         }
@@ -815,6 +836,17 @@ pub mod spec {
                 Some(EventRef::Shared(e)) => super::object_value(*e),
                 None => Value::Nil,
             }
+        }
+    }
+
+    /// An indirect command buffer's commands, each read from its fields.
+    pub trait ViaCommands {
+        /// The value.
+        fn rec_value(&self) -> Value;
+    }
+    impl<C: typed::Command> ViaCommands for &&V<'_, super::IcbCommands<'_, C>> {
+        fn rec_value(&self) -> Value {
+            with_cx(|cx| Value::List(self.0.0.iter().map(|c| typed::icb_command(c, cx)).collect()))
         }
     }
 
@@ -911,23 +943,6 @@ impl<T: Send + Sync + 'static> RecObj for crate::rt_platform::RtObj<T> {
     }
 }
 
-/// A platform's runtime command buffer under a guest's, which the recorder holds until the
-/// completion it takes is taken ([`Completion::raw`]) and reads the status of.
-#[derive(Clone)]
-pub enum RawCb {
-    /// The rt platform's: rt's.
-    Rt(metal2vulkan_runtime::CommandBuffer),
-}
-
-impl RawCb {
-    /// Whether it completed or failed.
-    fn finished(&self) -> bool {
-        match self {
-            RawCb::Rt(raw) => rt_finished(raw),
-        }
-    }
-}
-
 /// Whether rt's command buffer `raw`, which a commit returned from, completed or failed, or never
 /// runs. rt sets the status before it runs the command buffer's handlers; one whose commit rt
 /// refused stays not enqueued, and nothing of it runs, so no capture waits for it.
@@ -940,7 +955,7 @@ fn rt_finished(raw: &metal2vulkan_runtime::CommandBuffer) -> bool {
 /// ([`before_commit`]).
 pub trait RecCommandBuffer: RecObj {
     /// Its runtime's command buffer, which the recorder holds until its completion is taken.
-    fn rec_raw(&self) -> RawCb;
+    fn rec_raw(&self) -> metal2vulkan_runtime::CommandBuffer;
     /// Runs `seen` where the platform sees the command buffer complete, before any of its
     /// handlers can tell the guest; never, where the platform refuses a handler of it.
     fn rec_on_seen(&self, seen: Box<dyn FnOnce() + Send>);
@@ -1019,6 +1034,13 @@ where
     }
 }
 
+/// Commands sent to an indirect command buffer, as a call's argument: the list of each one read
+/// from its fields ([`typed::icb_command`]).
+pub struct IcbCommands<'a, C>(
+    /// The commands, in the order sent.
+    pub &'a [C],
+);
+
 /// A receiver's stream id.
 pub trait Receiver {
     /// Its id; 0 for none.
@@ -1028,6 +1050,13 @@ pub trait Receiver {
 impl<T: Send + Sync + 'static> Receiver for crate::rt_platform::RtObj<T> {
     fn stream_id(&self) -> u64 {
         receiver_id(self)
+    }
+}
+
+/// A class method's, which no object receives.
+impl Receiver for () {
+    fn stream_id(&self) -> u64 {
+        0
     }
 }
 
@@ -1108,15 +1137,7 @@ fn receiver_id<O: RecObj>(o: &O) -> u64 {
 /// `RtSwapchain::texture`), a `newTextureWithDescriptor:` record of its shape, before its first
 /// use.
 pub fn adopt_rt_texture(t: &crate::rt_platform::RtObj<crate::rt_platform::RtTexture>) {
-    adopt::<crate::rt_platform::RtPlatform, _>(t);
-}
-
-/// [`adopt_rt_texture`] of a texture of the platform `P`'s.
-fn adopt<P, T>(t: &T)
-where
-    P: crate::core::platform::Platform,
-    T: crate::core::platform::resource::Texture<P> + RecObj,
-{
+    use crate::core::platform::resource::Texture as _;
     if !on() {
         return;
     }
@@ -1202,17 +1223,10 @@ fn adopt_shown(t: &dyn Any) -> Option<u64> {
     None
 }
 
-/// The pointer of the buffer `b`, a buffer of the rt platform's; `None` for one of a platform the
-/// recorder does not record.
-fn buffer_ptr(b: &dyn Any) -> Option<u64> {
-    if let Some(b) = b.downcast_ref::<crate::rt_platform::RtObj<crate::rt_platform::RtBuffer>>() {
-        return Some(b.rec_ptr());
-    }
-    None
-}
-
-/// The selector of a buffer's escape record ([`buffer_escaped`], and the rt platform's at each
-/// buffer's make, [`finish`]).
+/// The selector of a buffer's escape record, a call on the buffer, `[kind]`, of all of the buffer,
+/// queued once in the buffer's life, at its make ([`finish`]): from there on the GPU may reach the
+/// buffer through memory alone. A player stops, typed, where a later write holds an address in the
+/// buffer. It is counted by its selector in `<pid>.stats.txt`.
 pub const BUFFER_ESCAPED: &str = "m2v.bufferEscaped";
 
 /// The kind of the escape record the rt platform's buffers take at their make ([`finish`]): 0, a
@@ -1222,41 +1236,6 @@ pub const BUFFER_ESCAPED: &str = "m2v.bufferEscaped";
 /// `docs/REPLAY-STREAM.md`, section 5): so every buffer may be held in memory from its make on,
 /// where the guest notes only a no-copy buffer's escape.
 const MADE_ESCAPE_KIND: u64 = 0;
-
-/// The guest noted that the identity of the no-copy buffer `b` left its Metal with no message
-/// naming the buffer, by the act `kind`, an `RGFX_BUFFER_ESCAPED_*` value (0 the app's read of its
-/// `gpuAddress`, 1 an argument encoder's write, 2 the app's read of a `gpuResourceID`, 3 a
-/// residency set's add): from here on the GPU may reach the buffer through memory alone, by an
-/// address in bytes the stream writes. Its record is a [`BUFFER_ESCAPED`] call on the buffer,
-/// `[kind]`, of all of the buffer, which a player stops at, typed, where a later write holds an
-/// address in the buffer. The reims-graphics device calls it once in the buffer's life, at the
-/// guest's first note (reims-vgpu's `decode::escape`). The record is written once in the buffer's
-/// life: a buffer of the rt platform's took its record at its make ([`MADE_ESCAPE_KIND`]), and a
-/// note for it writes none.
-///
-/// The record is queued here, on the calling thread, so it lies in the stream's order: after the
-/// `m2v.write` records of each commit made before the note, which the commit queued before its
-/// call returned ([`before_commit`]), and before those of each commit made after it. The guest's
-/// device carries a command buffer out only after the notes its process posted before it.
-///
-/// `b` is a buffer of any platform; the Vulkan platform's and the rt platform's are recorded. The
-/// device makes each no-copy buffer by a recorded call (`newBufferWithDescriptor:`), so the buffer
-/// has its stream id: one with none is counted as an unrecorded receiver, with no record. The
-/// record is counted by its selector in `<pid>.stats.txt`.
-pub fn buffer_escaped(b: &dyn Any, kind: u64) {
-    if !on() {
-        return;
-    }
-    let Some(ptr) = buffer_ptr(b) else {
-        return;
-    };
-    let Some(state) = state() else { return };
-    let Some(id) = id_at(ptr) else {
-        (state.stats.unrecorded_receivers).fetch_add(1, Ordering::Relaxed);
-        return;
-    };
-    state.escape_once(id, kind);
-}
 
 /// The selector of the acquire of what another API wrote into a buffer's exported memory, the
 /// Vulkan platform's `external_write_done`: a call on the buffer, with no arguments, of all of the
@@ -1350,11 +1329,7 @@ pub fn finish(active: Active, made: Option<Made>) {
 /// Whether `made` takes its escape record at its make ([`MADE_ESCAPE_KIND`]): a buffer of the rt
 /// platform's.
 fn made_escapes(made: &Made) -> bool {
-    if made.type_name == std::any::type_name::<crate::rt_platform::RtBuffer>() {
-        return true;
-    }
-    let _ = made;
-    false
+    is::<crate::rt_platform::RtBuffer>(made.type_name)
 }
 
 /// Before a commit: shapes what is queued, waits for the earlier command buffers that can run,
@@ -1516,14 +1491,6 @@ fn release_completions(state: &State) {
     }
 }
 
-/// The call `active` opened encoded nothing, so the stream holds no record of it: a copy between
-/// a buffer and the guest's RAM that the platform did not make (it answered false, or a refusal).
-pub fn unmade(active: &mut Option<Active>) {
-    if let Some(a) = active {
-        a.pending = None;
-    }
-}
-
 /// Adds the answer `key` to the call `active` records: what the call answered that the program
 /// sees, `value`, read only where the call is recorded.
 pub fn answer(active: &mut Option<Active>, key: &'static str, value: impl FnOnce() -> Value) {
@@ -1535,25 +1502,22 @@ pub fn answer(active: &mut Option<Active>, key: &'static str, value: impl FnOnce
     }
 }
 
-/// `object`'s `gpuResourceID` as `read` answers it, recorded as a call of Metal's getter on it
-/// with its answer `gpuResourceID`: the ID the program saw, which a replay gives again where its
-/// runtime can. A getter that raises answers nothing.
-pub fn resource_id<O: Receiver + ?Sized, E>(
-    object: &O,
-    read: impl FnOnce() -> Result<u64, E>,
-) -> Result<u64, E> {
-    let mut active = rec_call!("gpuResourceID", object);
-    let id = run(read);
-    if let Ok(id) = &id {
-        answer(&mut active, "gpuResourceID", || Value::Uint(*id));
-    }
-    rec_done!(active, ());
-    id
+/// The answer of an `m2v.commitPart` that committed its command buffer, which a player reads.
+const PART_CUT: (&str, &str) = ("cut", "Cut");
+
+/// Answers an `m2v.commitPart` that committed its command buffer ([`PART_CUT`]).
+pub fn part_cut(active: &mut Option<Active>) {
+    answer(active, PART_CUT.0, || Value::Str(PART_CUT.1.to_owned()));
 }
 
-/// [`resource_id`] of a getter that never raises.
-pub fn plain_resource_id<O: Receiver + ?Sized>(object: &O, read: impl FnOnce() -> u64) -> u64 {
-    let Ok(id) = resource_id(object, || Ok::<u64, std::convert::Infallible>(read()));
+/// `object`'s `gpuResourceID` as `read` answers it, recorded as a call of Metal's getter on it
+/// with its answer `gpuResourceID`: the ID the program saw, which a replay gives again where its
+/// runtime can.
+pub fn resource_id<O: Receiver + ?Sized>(object: &O, read: impl FnOnce() -> u64) -> u64 {
+    let mut active = rec_call!("gpuResourceID", object);
+    let id = run(read);
+    answer(&mut active, "gpuResourceID", || Value::Uint(id));
+    rec_done!(active, ());
     id
 }
 
@@ -1656,12 +1620,6 @@ pub fn no_copy_contents_with(
 
 /// The selector of a no-copy buffer over host memory.
 const NO_COPY_BYTES: &str = "newBufferWithBytesNoCopy:length:options:deallocator:";
-
-/// `x` as its `Debug` text reads, read now ([`debug_value`]): an enum value without data is its
-/// name, one with data `{Name: value}`.
-pub fn text_value<T: std::fmt::Debug>(x: &T) -> Value {
-    parse_text(&debug_text(x))
-}
 
 /// Before `didModifyRange:` of a `Managed` buffer, an announce: the range's bytes, as a write of
 /// each chunk whose bytes differ from its comparison point or from those the stream last
@@ -1823,7 +1781,7 @@ struct Completion {
     /// the status and waits here. It is no object of the stream's, and holding it changes nothing
     /// the guest observes: its object, its id and its release are core's, as before. It is
     /// dropped with no recorder lock held.
-    raw: RawCb,
+    raw: metal2vulkan_runtime::CommandBuffer,
 }
 
 /// One span of host memory to compare: `start..end` of the target's bytes, the target's first
@@ -1840,7 +1798,7 @@ struct Span {
 }
 
 /// What the stream holds of one 4 KiB chunk of a target, as hashes of its bytes ([`hash64`]),
-/// each 0 for none: bytes that hash to 0 are only written more often.
+/// each 0 for none, which no bytes hash to.
 #[derive(Debug, Default, Clone, Copy)]
 struct Chunk {
     /// The comparison point: the bytes the stream holds for it, from a write or taken as the
@@ -2040,6 +1998,9 @@ struct Segments {
     next: u32,
     file: Option<std::fs::File>,
     written: u64,
+    /// A make or a write of a segment was refused, and logged: once, as the stream has a hole from
+    /// there on, however many follow.
+    short: bool,
 }
 
 impl Segments {
@@ -2050,6 +2011,7 @@ impl Segments {
             next: 0,
             file: None,
             written: 0,
+            short: false,
         }
     }
 
@@ -2080,19 +2042,30 @@ impl Segments {
             let path = PathBuf::from(format!("{}.{:04}.m2vr", self.base.display(), self.next));
             self.next += 1;
             self.file = std::fs::File::create(&path)
-                .inspect_err(|e| {
-                    log::warn!(target: "reims_vgpu_vulkan::recorder", "{}: {e}", path.display());
-                })
+                .inspect_err(|e| self.lost(e))
                 .ok();
             self.written = 0;
-            if let Some(f) = self.file.as_mut() {
-                let _ = f.write_all(&format::HEADER);
-                self.written += format::HEADER.len() as u64;
-            }
+            self.append(&format::HEADER);
         }
-        if let Some(f) = self.file.as_mut() {
-            let _ = f.write_all(bytes);
-            self.written += bytes.len() as u64;
+        self.append(bytes);
+    }
+
+    /// Writes `bytes` at the end of the segment open, none where none is.
+    fn append(&mut self, bytes: &[u8]) {
+        let Some(f) = self.file.as_mut() else {
+            return;
+        };
+        if let Err(e) = f.write_all(bytes) {
+            self.lost(&e);
+        }
+        self.written += bytes.len() as u64;
+    }
+
+    /// Logs the first make or write of a segment refused, with `e`.
+    fn lost(&mut self, e: &std::io::Error) {
+        if !std::mem::replace(&mut self.short, true) {
+            let stream = self.base.display();
+            log::warn!("{stream}: {e}: the recording lacks what follows");
         }
     }
 }
@@ -2119,6 +2092,8 @@ struct State {
     /// does not, by its stream id: what each later segment starts with. Taken under `stream`.
     identities: Mutex<BTreeMap<u64, Call>>,
     stats: Stats,
+    /// A write of the stats file was refused, and logged, once.
+    stats_refused: AtomicBool,
 }
 
 impl State {
@@ -2141,10 +2116,15 @@ impl State {
             selectors: Mutex::new(BTreeMap::new()),
             identities: Mutex::new(BTreeMap::new()),
             stats: Stats::default(),
+            stats_refused: AtomicBool::new(false),
         }
     }
 
     /// Makes the directories and starts the writer's thread; false where either is refused.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "no driver runs on it: it writes the recorder's files"
+    )]
     fn open(&'static self) -> bool {
         let made = self
             .base
@@ -2153,13 +2133,13 @@ impl State {
             .transpose()
             .and_then(|_| std::fs::create_dir_all(&self.blobs_dir));
         if let Err(e) = made {
-            log::warn!(target: "reims_vgpu_vulkan::recorder", "{ENV_VAR}: {e}");
+            log::warn!("{ENV_VAR}: {e}");
             return false;
         }
         std::thread::Builder::new()
             .name("reims-vgpu.recorder".to_owned())
             .spawn(move || self.write_loop())
-            .inspect_err(|e| log::warn!(target: "reims_vgpu_vulkan::recorder", "{ENV_VAR}: {e}"))
+            .inspect_err(|e| log::warn!("{ENV_VAR}: {e}"))
             .is_ok()
     }
 
@@ -2429,7 +2409,11 @@ impl State {
             let _ = writeln!(out, "selector {n} {sel}");
         }
         let path = PathBuf::from(format!("{}.stats.txt", self.base.display()));
-        let _ = std::fs::write(path, out);
+        if let Err(e) = std::fs::write(&path, out)
+            && !self.stats_refused.swap(true, Ordering::Relaxed)
+        {
+            log::warn!("{}: {e}", path.display());
+        }
     }
 
     /// Gives the object `made` its stream id: its information first, then its pointer's id, so
@@ -2502,7 +2486,8 @@ impl State {
             }
             NO_COPY_BYTES => {
                 // new_buffer_over_host_memory(bytes, options, deallocator): the bytes nil, but
-                // those the create copied into the device's own copy ([`no_copy_contents`]).
+                // those the create copied into the device's own copy
+                // ([`no_copy_contents_with`]).
                 let mut args = std::mem::take(&mut call.args).into_iter();
                 let (bytes, len) = match args.next() {
                     Some(Value::Host(_, l)) => (Value::Nil, l),
@@ -2550,14 +2535,19 @@ impl State {
         }
     }
 
-    /// Writes `data` once into the blob directory, as the hex of its SHA-256: its hash.
+    /// Writes `data` once into the blob directory, as the hex of its SHA-256: its hash. One the
+    /// host refuses to write is logged, as the stream then names a library no file holds, and
+    /// tried again at the library's next make.
     fn blob_file(&self, data: &[u8]) -> Hash {
         let hash = format::sha256(data);
         let path = self.blobs_dir.join(hex(&hash));
         if !path.exists() {
             let tmp = (self.blobs_dir).join(format!("{}.{}", hex(&hash), std::process::id()));
-            if std::fs::write(&tmp, data).is_ok() {
-                let _ = std::fs::rename(&tmp, &path);
+            let kept = std::fs::write(&tmp, data).and_then(|()| std::fs::rename(&tmp, &path));
+            if let Err(e) = kept {
+                let _ = std::fs::remove_file(&tmp);
+                let (path, bytes) = (path.display(), data.len());
+                log::warn!("{path}: {e}: the recording lacks this library of {bytes} bytes");
             }
         }
         hash
@@ -2611,8 +2601,9 @@ impl State {
             if parent_is_cb { parent } else { 0 }
         };
         if cb == 0 {
-            // A descriptor keeps what its calls name, for the encoder made of it.
-            if is_descriptor(recv_type) && !named.is_empty() {
+            // A descriptor keeps what its calls name, for the encoder made of it, and an indirect
+            // command buffer what its commands name, for the command buffers that execute it.
+            if (is_descriptor(recv_type) || is_icb(recv_type)) && !named.is_empty() {
                 let mut objects = self.objects.lock();
                 if let Some(info) = objects.info.get_mut(&call.receiver) {
                     info.refs.extend(named.iter().copied());
@@ -2630,13 +2621,37 @@ impl State {
         let mut reach: Vec<u64> = named.clone();
         let mut gpu_writes = Vec::new();
         {
-            let objects = self.objects.lock();
+            let mut objects = self.objects.lock();
             for id in &named {
                 if let Some(info) = objects.info.get(id) {
                     reach.extend(info.refs.iter().copied());
                     // A pass's descriptor names what the pass renders into, all of each.
                     if call.selector.starts_with("renderCommandEncoder") {
                         gpu_writes.extend(info.refs.iter().map(|&r| (r, None)));
+                    }
+                }
+            }
+            // A copy of indirect commands copies what they name too.
+            let copy = "copyIndirectCommandBuffer:sourceRange:destination:destinationIndex:";
+            if call.selector == copy
+                && let [Value::Object(from), _, Value::Object(to), ..] = call.args.as_slice()
+                && let Some(refs) = objects.info.get(from).map(|i| i.refs.clone())
+                && let Some(info) = objects.info.get_mut(to)
+            {
+                info.refs.extend(refs);
+            }
+            // An indirect command buffer named here lets go of what was released since its
+            // commands named it, which no command of it reaches now.
+            for id in &named {
+                let Some(info) = objects.info.get(id).filter(|i| is_icb(i.type_name)) else {
+                    continue;
+                };
+                let gone: Vec<u64> = (info.refs.iter().copied())
+                    .filter(|r| objects.info.get(r).is_none_or(|o| o.dead))
+                    .collect();
+                if let Some(info) = objects.info.get_mut(id) {
+                    for r in &gone {
+                        info.refs.remove(r);
                     }
                 }
             }
@@ -2659,16 +2674,16 @@ impl State {
             _ => None,
         };
         // A split that made the next part committed the command buffer, and so did a part's
-        // commit that cut it ([`before_commit`]).
+        // commit that did not raise ([`before_commit`]).
         let committed = match call.selector.as_str() {
             "commit" => true,
             "m2v.split" => call.result != 0,
             "m2v.commitPart" => (call.answers.iter())
-                .any(|(k, v)| k == "cut" && matches!(v, Value::Str(s) if s == "Cut")),
+                .any(|(k, v)| k == PART_CUT.0 && matches!(v, Value::Str(s) if s == PART_CUT.1)),
             _ => false,
         };
         match call.selector.as_str() {
-            "encodeSignalEvent:value:" | "encodeSignalEventScheduled:value:" => {
+            "encodeSignalEvent:value:" => {
                 if let Some(s) = event(&call.args) {
                     entry.signals.push(s);
                 }
@@ -2716,16 +2731,16 @@ impl State {
                 signalled,
                 ..
             } = &mut *sync;
-            // The command buffers looked at are let go once the lock is (`HeldCb::let_go` may
-            // record a release).
+            // The command buffers looked at are let go once the lock is (`let_go_cb` may record a
+            // release).
             let mut done = Vec::new();
             pending.retain(|p| {
                 let finished = match absorbs.get(&p.id) {
-                    Some(completion) => completion.raw.finished(),
+                    Some(completion) => rt_finished(&completion.raw),
                     None => match upgrade_cb(&p.weak) {
                         None => true,
                         Some(cb) => {
-                            let finished = cb.finished();
+                            let finished = rt_finished(cb.rt());
                             held.push(cb);
                             finished
                         }
@@ -2742,7 +2757,7 @@ impl State {
                 *s = (*s).max(v);
             }
         }
-        held.into_iter().for_each(HeldCb::let_go);
+        held.into_iter().for_each(let_go_cb);
         reaped
     }
 
@@ -2982,11 +2997,11 @@ impl State {
             self.stats.waits.fetch_add(1, Ordering::Relaxed);
             loop {
                 let done = match watched {
-                    Watched::Raw(raw) => raw.finished(),
+                    Watched::Raw(raw) => rt_finished(raw),
                     Watched::Weak(weak) => {
                         let Some(cb) = upgrade_cb(weak) else { break };
-                        let done = cb.finished();
-                        cb.let_go();
+                        let done = rt_finished(cb.rt());
+                        let_go_cb(cb);
                         done
                     }
                 };
@@ -3341,38 +3356,16 @@ impl State {
 }
 
 /// The committed command buffer `weak` names, while it lives: upgraded on a calling thread
-/// alone, so the writer never holds an object's last reference.
-fn upgrade_cb(weak: &Weak<dyn Any + Send + Sync>) -> Option<HeldCb> {
-    let other = match weak
-        .upgrade()?
-        .downcast::<crate::rt_platform::RtCommandBuffer>()
-    {
-        Ok(cb) => return Some(HeldCb::Rt(cb)),
-        Err(other) => other,
-    };
-    let_go_any(other);
-    None
-}
-
-/// A guest's command buffer the recorder holds for a moment ([`upgrade_cb`]).
-enum HeldCb {
-    /// The rt platform's.
-    Rt(Arc<crate::rt_platform::RtCommandBuffer>),
-}
-
-impl HeldCb {
-    /// Whether it completed or failed.
-    fn finished(&self) -> bool {
-        match self {
-            HeldCb::Rt(cb) => rt_finished(cb.rt()),
-        }
-    }
-
-    /// Drops it: where that was its last reference, as its handle's drop does, its release
-    /// record first.
-    fn let_go(self) {
-        match self {
-            HeldCb::Rt(cb) => let_go_cb(cb),
+/// alone, so the writer never holds an object's last reference. The caller lets go of it by
+/// [`let_go_cb`].
+fn upgrade_cb(
+    weak: &Weak<dyn Any + Send + Sync>,
+) -> Option<Arc<crate::rt_platform::RtCommandBuffer>> {
+    match weak.upgrade()?.downcast() {
+        Ok(cb) => Some(cb),
+        Err(other) => {
+            let_go_any(other);
+            None
         }
     }
 }
@@ -3389,19 +3382,22 @@ fn is_command_buffer(type_name: &str) -> bool {
 }
 
 /// Whether objects of the type `type_name` are descriptors, which keep what their calls name for
-/// the encoders made of them: the rt platform's texture, pass and rate map descriptors, and any
-/// other type named a descriptor.
+/// the encoders made of them: the rt platform's texture and rate map descriptors, and any other
+/// type named a descriptor, the pass's among them (`RecordedPassDescriptor`).
 fn is_descriptor(type_name: &str) -> bool {
     {
-        use crate::rt_platform::{PassFields, RateMapFields, TextureFields};
-        if is::<PassFields>(type_name)
-            || is::<TextureFields>(type_name)
-            || is::<RateMapFields>(type_name)
-        {
+        use crate::rt_platform::{RateMapFields, TextureFields};
+        if is::<TextureFields>(type_name) || is::<RateMapFields>(type_name) {
             return true;
         }
     }
     type_name.contains("Descriptor")
+}
+
+/// Whether objects of the type `type_name` are indirect command buffers, which keep what their
+/// commands name for the command buffers that execute them.
+fn is_icb(type_name: &str) -> bool {
+    is::<crate::rt_platform::RtIcb>(type_name)
 }
 
 /// Whether objects of the type `type_name` are blit encoders ([`blit_writes`]).
@@ -3450,10 +3446,7 @@ fn blit_writes(call: &Call, named: &[u64]) -> Vec<(u64, Option<(u64, u64)>)> {
         _ => None,
     };
     let ranged = match (call.selector.as_str(), call.args.as_slice()) {
-        (
-            "fillBuffer:range:value:" | "fillBuffer:range:pattern4:",
-            [Value::Object(b), Value::Map(r), ..],
-        ) => {
+        ("fillBuffer:range:value:", [Value::Object(b), Value::Map(r), ..]) => {
             let field = |k: &str| r.iter().find(|(n, _)| n == k).and_then(|(_, v)| uint(v));
             (field("location").zip(field("length"))).map(|(at, len)| vec![(*b, range(at, len))])
         }
@@ -3464,21 +3457,6 @@ fn blit_writes(call: &Call, named: &[u64]) -> Vec<(u64, Option<(u64, u64)>)> {
             Value::Object(b) => Some(vec![(*b, range(*at, *len))]),
             _ => Some(Vec::new()),
         },
-        (
-            "m2v.copyFromGuestRam" | "m2v.copyFromGuestRamAt",
-            [Value::Object(b), Value::List(runs)],
-        ) => (runs.iter())
-            .map(|run| match run {
-                Value::List(r) => match r.as_slice() {
-                    [Value::Uint(at), Value::Bytes(data)] => {
-                        Some((*b, range(*at, data.len() as u64)))
-                    }
-                    _ => None,
-                },
-                _ => None,
-            })
-            .collect(),
-        ("m2v.copyToGuestRam", _) => Some(Vec::new()),
         _ => None,
     };
     ranged.unwrap_or_else(|| {
@@ -3490,7 +3468,7 @@ fn blit_writes(call: &Call, named: &[u64]) -> Vec<(u64, Option<(u64, u64)>)> {
 /// A committed command buffer a capture waits for ([`State::wait_for_earlier`]).
 enum Watched {
     /// The runtime's, of one whose completion is to be taken ([`Completion::raw`]).
-    Raw(RawCb),
+    Raw(metal2vulkan_runtime::CommandBuffer),
     /// The guest's, while it lives ([`upgrade_cb`]).
     Weak(Weak<dyn Any + Send + Sync>),
 }
@@ -3610,6 +3588,7 @@ fn hash64(data: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::answer::counted;
 
     /// The stats file writes a `counted <code> <n>` line for each kind counted by code, with how
     /// many times it was counted.
@@ -3668,16 +3647,6 @@ mod tests {
         );
     }
 
-    /// A copy the platform did not make leaves its call nothing to record.
-    #[test]
-    fn an_unmade_copy_is_not_recorded() {
-        let token = enter_recording();
-        let mut active = Some(begin(token, || ("m2v.copyFromGuestRam", 3, Vec::new())));
-        assert!(active.as_ref().is_some_and(Active::recorded));
-        unmade(&mut active);
-        assert!(!active.as_ref().is_some_and(Active::recorded));
-    }
-
     /// The chunk hash tells changed bytes apart, and is never the "never held" 0
     #[test]
     fn the_chunk_hash_sees_one_changed_byte() {
@@ -3701,10 +3670,76 @@ mod tests {
         assert_eq!(desc_size_pin(&d, "size"), (0, None));
     }
 
-    /// An encoder command's arguments are its variant's fields in order; a tuple variant's its
-    /// values; a unit variant has none
+    /// A copy between a buffer and a texture has as many arguments as its selector names: `options`
+    /// is one of them only where it is given, last.
+    #[test]
+    fn a_copy_without_options_records_none() {
+        use crate::core::platform::blit::BlitCmd;
+        use crate::core::platform::types::{MtlOrigin, MtlSize};
+        use crate::core::testkit::FakePlatform;
+        for options in [None, Some(4)] {
+            let copies = [
+                BlitCmd::<FakePlatform>::CopyBufferToTexture {
+                    source_buffer: None,
+                    source_offset: 0,
+                    source_bytes_per_row: 64,
+                    source_bytes_per_image: 0,
+                    source_size: MtlSize::new(4, 4, 1),
+                    destination_texture: None,
+                    destination_slice: 0,
+                    destination_level: 0,
+                    destination_origin: MtlOrigin::default(),
+                    options,
+                },
+                BlitCmd::CopyTextureToBuffer {
+                    source_texture: None,
+                    source_slice: 0,
+                    source_level: 0,
+                    source_origin: MtlOrigin::default(),
+                    source_size: MtlSize::new(4, 4, 1),
+                    destination_buffer: None,
+                    destination_offset: 0,
+                    destination_bytes_per_row: 64,
+                    destination_bytes_per_image: 0,
+                    options,
+                },
+            ];
+            for copy in &copies {
+                let args = cmd_args_text(&debug_text(copy));
+                assert_eq!(args.len(), copy.selector().matches(':').count(), "{args:?}");
+                assert_eq!(args.get(9), options.map(Value::Uint).as_ref());
+            }
+        }
+    }
+
+    /// The three restarts of strips as a player reads them: at an index of its own and at none as
+    /// `setPrimitiveRestartEnabled:index:`, enabled and not, and at the all-ones index as
+    /// `setPrimitiveRestartEnabled:`.
+    #[test]
+    fn each_restart_of_strips_is_the_call_a_player_reads_it_from() {
+        use super::typed::Command;
+        use crate::core::platform::render::RenderCmd;
+        use crate::core::testkit::FakePlatform;
+        let of = |enabled, index| {
+            let cmd = RenderCmd::<FakePlatform>::SetPrimitiveRestartEnabled { enabled, index };
+            (cmd.sel(), cmd_call(&cmd).0)
+        };
+        let both = "setPrimitiveRestartEnabled:index:";
+        let args = |enabled, index| vec![Value::Bool(enabled), Value::Uint(index)];
+        assert_eq!(of(true, 3), (both, args(true, 3)));
+        assert_eq!(of(true, 0), (both, args(true, 0)));
+        assert_eq!(of(false, 0), (both, args(false, 0)));
+        let all_ones = ("setPrimitiveRestartEnabled:", vec![Value::Bool(false)]);
+        assert_eq!(of(false, 0xffff_ffff), all_ones);
+    }
+
+    /// An encoder command's arguments are its variant's fields in order, but for a bind's stage; a
+    /// tuple variant's its values; a unit variant has none
     #[test]
     fn command_arguments() {
+        use crate::core::platform::render::{RenderCmd, RenderStage};
+        use crate::core::platform::types::NsRange;
+        use crate::core::testkit::FakePlatform;
         #[derive(Debug)]
         #[allow(dead_code)]
         enum Cmd {
@@ -3716,16 +3751,38 @@ mod tests {
             One(u64),
             End,
         }
+        let args = |cmd: &Cmd| cmd_args_text(&debug_text(cmd));
         assert_eq!(
-            cmd_args(&Cmd::Draw {
+            args(&Cmd::Draw {
                 primitive_type: 3,
                 vertex_start: 0,
                 vertex_count: 6
             }),
             [Value::Uint(3), Value::Uint(0), Value::Uint(6)]
         );
-        assert_eq!(cmd_args(&Cmd::One(7)), [Value::Uint(7)]);
-        assert!(cmd_args(&Cmd::End).is_empty());
+        assert_eq!(args(&Cmd::One(7)), [Value::Uint(7)]);
+        assert!(args(&Cmd::End).is_empty());
+
+        // The stage of a bind is in its selector, and no argument, whichever stage it is.
+        for stage in [RenderStage::Vertex, RenderStage::Object, RenderStage::Tile] {
+            let bind = RenderCmd::<FakePlatform>::SetBufferOffset {
+                stage,
+                offset: 256,
+                index: 1,
+            };
+            assert_eq!(
+                cmd_args_text(&debug_text(&bind)),
+                [Value::Uint(256), Value::Uint(1)]
+            );
+        }
+        let bind = RenderCmd::<FakePlatform>::SetSamplerStatesLodClamps {
+            stage: RenderStage::Fragment,
+            samplers: &[],
+            lod_min_clamps: &[],
+            lod_max_clamps: &[],
+            range: NsRange::new(3, 0),
+        };
+        assert_eq!(cmd_args_text(&debug_text(&bind)).len(), 4);
     }
 
     /// A call record of `args`, as the stream writes it.
@@ -3766,7 +3823,10 @@ mod tests {
         use crate::core::platform::Handle as _;
         use crate::core::platform::blit::BlitCmd as B;
         use crate::core::platform::compute::ComputeCmd as Cc;
-        use crate::core::platform::render::RenderCmd as R;
+        use crate::core::platform::icb::IcbRenderCmd as Ir;
+        use crate::core::platform::render::{
+            Draw, Instances, RenderCmd as R, RenderStage, Vertices,
+        };
         use crate::core::platform::types::{
             MtlOrigin, MtlRegion, MtlScissorRect, MtlSize, MtlViewport, NsRange,
         };
@@ -3854,66 +3914,6 @@ mod tests {
             },
         ];
         let render: Vec<R<'_, F>> = vec![
-            R::DrawIndexedPrimitives {
-                primitive_type: 3,
-                index_count: 6,
-                index_type: 1,
-                index_buffer: &buf,
-                index_buffer_offset: 64,
-            },
-            R::DrawIndexedPrimitives {
-                primitive_type: 3,
-                index_count: 6,
-                index_type: 0,
-                index_buffer: &lost,
-                index_buffer_offset: 0,
-            },
-            R::DrawIndexedPrimitivesInstances {
-                primitive_type: 4,
-                index_count: 300,
-                index_type: 1,
-                index_buffer: &buf,
-                index_buffer_offset: 8,
-                instance_count: 2,
-            },
-            R::DrawIndexedPrimitivesBase {
-                primitive_type: 3,
-                index_count: 3,
-                index_type: 1,
-                index_buffer: &buf,
-                index_buffer_offset: 0,
-                instance_count: 1,
-                base_vertex: -4,
-                base_instance: 7,
-            },
-            R::DrawIndexedPrimitivesBase {
-                primitive_type: 3,
-                index_count: 3,
-                index_type: 1,
-                index_buffer: &buf,
-                index_buffer_offset: 0,
-                instance_count: 1,
-                base_vertex: i64::MAX,
-                base_instance: 0,
-            },
-            R::DrawPrimitives {
-                primitive_type: 4,
-                vertex_start: 0,
-                vertex_count: 3,
-            },
-            R::DrawPrimitivesInstances {
-                primitive_type: 4,
-                vertex_start: 6,
-                vertex_count: 3,
-                instance_count: 9,
-            },
-            R::DrawPrimitivesBase {
-                primitive_type: 4,
-                vertex_start: 6,
-                vertex_count: 3,
-                instance_count: 9,
-                base_instance: 2,
-            },
             R::EndEncoding,
             R::MemoryBarrierWithScope {
                 scope: 1,
@@ -3942,29 +3942,35 @@ mod tests {
                 offset: u64::MAX,
                 index: 1,
             },
-            R::SetFragmentBufferOffset {
+            R::SetBufferOffset {
+                stage: RenderStage::Fragment,
                 offset: 256,
                 index: 1,
             },
-            R::SetVertexBufferOffset {
+            R::SetBufferOffset {
+                stage: RenderStage::Vertex,
                 offset: 4096,
                 index: 2,
             },
-            R::SetFragmentBuffers {
+            R::SetBuffers {
+                stage: RenderStage::Fragment,
                 buffers: &bufs,
                 offsets: &offs,
                 range: NsRange::new(0, 3),
             },
-            R::SetVertexBuffers {
+            R::SetBuffers {
+                stage: RenderStage::Vertex,
                 buffers: &no_bufs,
                 offsets: &[],
                 range: NsRange::new(4, 0),
             },
-            R::SetFragmentSamplerStates {
+            R::SetSamplerStates {
+                stage: RenderStage::Fragment,
                 samplers: &samps,
                 range: NsRange::new(0, 2),
             },
-            R::SetVertexSamplerStates {
+            R::SetSamplerStates {
+                stage: RenderStage::Vertex,
                 samplers: &samps,
                 range: NsRange::new(14, 2),
             },
@@ -3976,11 +3982,13 @@ mod tests {
                 texture: None,
                 index: 0,
             },
-            R::SetFragmentTextures {
+            R::SetTextures {
+                stage: RenderStage::Fragment,
                 textures: &texs,
                 range: NsRange::new(1, 2),
             },
-            R::SetVertexTextures {
+            R::SetTextures {
+                stage: RenderStage::Vertex,
                 textures: &texs,
                 range: NsRange::new(0, 2),
             },
@@ -4076,7 +4084,178 @@ mod tests {
         for c in &blit {
             check(&|cx| of(c, cx));
         }
-        assert_eq!(checked, render.len() + compute.len() + blit.len());
+        let icb_render: Vec<Ir<'_, F>> = vec![
+            Ir::ClearBarrier,
+            Ir::DrawIndexedPatches {
+                number_of_patch_control_points: 4,
+                patch_start: 1,
+                patch_count: 2,
+                patch_index_buffer: Some(&buf),
+                patch_index_buffer_offset: 8,
+                control_point_index_buffer: None,
+                control_point_index_buffer_offset: 16,
+                instance_count: 3,
+                base_instance: 4,
+                buffer: Some(&lost),
+                offset: 48,
+                instance_stride: 12,
+            },
+            Ir::DrawIndexedPrimitives {
+                primitive_type: 3,
+                index_count: 6,
+                index_type: 1,
+                index_buffer: Some(&buf),
+                index_buffer_offset: 64,
+                instance_count: 1,
+                base_vertex: -4,
+                base_instance: 0,
+            },
+            Ir::DrawIndexedPrimitives {
+                primitive_type: 3,
+                index_count: 3,
+                index_type: 0,
+                index_buffer: None,
+                index_buffer_offset: u64::MAX,
+                instance_count: 2,
+                base_vertex: i64::MAX,
+                base_instance: 7,
+            },
+            Ir::DrawPatches {
+                number_of_patch_control_points: 3,
+                patch_start: 0,
+                patch_count: 9,
+                patch_index_buffer: None,
+                patch_index_buffer_offset: 0,
+                instance_count: 1,
+                base_instance: 0,
+                buffer: Some(&buf),
+                offset: 4,
+                instance_stride: 0,
+            },
+            Ir::DrawPrimitives {
+                primitive_type: 4,
+                vertex_start: 1,
+                vertex_count: 6,
+                instance_count: 2,
+                base_instance: 7,
+            },
+            Ir::Reset,
+            Ir::SetBarrier,
+            Ir::SetFragmentBuffer {
+                buffer: Some(&buf),
+                offset: 16,
+                index: 0,
+            },
+            Ir::SetRenderPipelineState {
+                pipeline_state: Some(&rps),
+            },
+            Ir::SetRenderPipelineState {
+                pipeline_state: None,
+            },
+            Ir::SetVertexBuffer {
+                buffer: None,
+                offset: 0,
+                index: 30,
+            },
+            Ir::SetVertexBufferAttributeStride {
+                buffer: Some(&lost),
+                offset: 8,
+                stride: 24,
+                index: 1,
+            },
+        ];
+        for c in &icb_render {
+            check(&|cx| of(c, cx));
+        }
+        assert_eq!(
+            checked,
+            render.len() + compute.len() + blit.len() + icb_render.len()
+        );
+        // The commands one record lists: each a map of its selector to its arguments.
+        let mut cx = typed::Cx::new(&ids);
+        let bind = Ir::<F>::SetVertexBuffer {
+            buffer: Some(&buf),
+            offset: 16,
+            index: 1,
+        };
+        let pair =
+            |sel: &str, args: Vec<Value>| Value::Map(vec![(sel.to_owned(), Value::List(args))]);
+        assert_eq!(
+            [&bind, &Ir::Reset].map(|c| typed::icb_command(c, &mut cx)),
+            [
+                pair(
+                    "setVertexBuffer:offset:atIndex:",
+                    vec![Value::Object(11), Value::Uint(16), Value::Uint(1)]
+                ),
+                pair("reset", vec![]),
+            ]
+        );
+        // A draw's record is its selector's, its arguments in the selector's order.
+        let draw = |vertices, instances| {
+            let draw: R<'_, F> = R::Draw(Draw {
+                primitive_type: 4,
+                vertices,
+                instances,
+            });
+            let mut cx = typed::Cx::new(&ids);
+            (draw.sel(), draw.typed(&mut cx).unwrap())
+        };
+        let run = Vertices::Run { start: 6, count: 3 };
+        let indexed = Vertices::Indexed {
+            count: 300,
+            index_type: 1,
+            buffer: &buf,
+            offset: 8,
+        };
+        let based = Instances::Based {
+            count: 9,
+            base_vertex: -4,
+            base_instance: 2,
+        };
+        let n = Value::Uint;
+        let of_run = [4, 6, 3].map(n);
+        let of_indices = [n(4), n(300), n(1), Value::Object(11), n(8)];
+        let bases = [n(9), Value::Sint(-4), n(2)];
+        for (vertices, instances, sel, args) in [
+            (
+                run,
+                Instances::One,
+                "drawPrimitives:vertexStart:vertexCount:",
+                of_run.to_vec(),
+            ),
+            (
+                run,
+                Instances::Count(9),
+                "drawPrimitives:vertexStart:vertexCount:instanceCount:",
+                [&of_run[..], &bases[..1]].concat(),
+            ),
+            (
+                run,
+                based,
+                "drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:",
+                [&of_run[..], &bases[..1], &bases[2..]].concat(),
+            ),
+            (
+                indexed,
+                Instances::One,
+                "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:",
+                of_indices.to_vec(),
+            ),
+            (
+                indexed,
+                Instances::Count(9),
+                "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:",
+                [&of_indices[..], &bases[..1]].concat(),
+            ),
+            (
+                indexed,
+                based,
+                "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:",
+                [&of_indices[..], &bases[..]].concat(),
+            ),
+        ] {
+            assert_eq!(draw(vertices, instances), (sel, args));
+        }
         let mut cx = typed::Cx::new(&ids);
         let untyped: R<'_, F> = R::SetLineWidth { line_width: 1.5 };
         assert!(
@@ -4085,19 +4264,15 @@ mod tests {
         );
     }
 
-    /// The pass descriptor's sets read from their fields are the values their `Debug` text,
-    /// which names objects by pointer, reads as, but for an object set to nil (object 0): objects
-    /// made and not, nil sets, set values and non-finite colours
+    /// A render pass's sets hold what the pass gives: its objects by their ids, one the stream
+    /// never made nil and counted, as a property it does not give is nil.
     #[test]
-    fn typed_sets_are_the_values_their_text_reads_as() {
+    fn a_pass_s_sets_hold_what_it_gives() {
         use crate::core::platform::Handle as _;
         use crate::core::platform::types::ClearColor;
-        use crate::core::platform::values::{
-            ColorAttachmentSet, DepthAttachmentSet, PassSet, StencilAttachmentSet,
-        };
+        use crate::core::platform::values::{AttachmentDesc, RenderPassDesc, ResolveDesc};
         use crate::core::testkit::objects::Model;
         use crate::core::testkit::{FakePlatform, Fk, kind};
-        type F = FakePlatform;
 
         let p = FakePlatform::new();
         let w = p.world();
@@ -4106,113 +4281,110 @@ mod tests {
         let buf: Fk<kind::Buffer> = w.new_obj(Model::None);
         let made = [(tex.id().0, 21), (buf.id().0, 22)];
         let ids = |p: u64| made.iter().find(|m| m.0 == p).map(|m| m.1);
-        // The text reads nil for an object set to nil (`Some(None)`) and for one left unset; the
-        // set's value is object 0 for the first.
-        let check = |read: &dyn Fn(&mut typed::Cx<'_>) -> Value, text: String| {
+        // The pairs of a set's value that are not nil, and the objects it did not find.
+        let given = |read: &dyn Fn(&mut typed::Cx<'_>) -> Value| {
             let mut cx = typed::Cx::new(&ids);
-            let v = read(&mut cx);
-            let (mut want, notes) = debug_value::parse(&text, &ids);
-            assert!(!notes.unread, "{text}");
-            assert_eq!(cx.unrecorded, notes.unrecorded, "{text}");
-            let objects = [
-                ("visibilityResultBuffer", "visibility_result_buffer"),
-                ("rasterizationRateMap", "rasterization_rate_map"),
-                ("texture", "texture"),
-                ("resolveTexture", "resolve_texture"),
-            ];
-            for (key, field) in objects {
-                let nil = format!(" {field}: Some(None)");
-                if (text.contains(&format!("{{{nil}")) || text.contains(&format!(",{nil}")))
-                    && let Value::Map(fields) = &mut want
-                    && let Some((_, f)) = fields.iter_mut().find(|(k, _)| k == key)
-                {
-                    *f = Value::Object(0);
-                }
-            }
-            assert_eq!(record("s", &[v]), record("s", &[want]), "{text}");
+            let Value::Map(pairs) = read(&mut cx) else {
+                panic!("no map");
+            };
+            let given = pairs.into_iter().filter(|(_, v)| *v != Value::Nil);
+            (given.collect::<Vec<_>>(), cx.unrecorded)
         };
-        let passes: [PassSet<'_, F>; 3] = [
-            PassSet::default(),
-            PassSet {
-                visibility_result_buffer: Some(Some(&buf)),
-                visibility_result_type: Some(1),
-                render_target_width: Some(1920),
-                render_target_height: Some(1080),
-                tile_width: Some(32),
-                ..PassSet::default()
+        let pairs = |pairs: &[(&str, Value)]| -> Vec<(String, Value)> {
+            (pairs.iter().map(|(k, v)| ((*k).to_owned(), v.clone()))).collect()
+        };
+        let n = Value::Uint;
+
+        let none = RenderPassDesc::<FakePlatform>::default();
+        assert_eq!(given(&|cx| typed::pass_set(&none, cx)), (Vec::new(), 0));
+        let pass: RenderPassDesc<'_, FakePlatform> = RenderPassDesc {
+            visibility_result_buffer: Some(&buf),
+            visibility_result_type: 1,
+            render_target_width: 1920,
+            render_target_height: 1080,
+            render_target_array_length: 2,
+            default_raster_sample_count: 4,
+            ..RenderPassDesc::default()
+        };
+        let want = pairs(&[
+            ("visibilityResultBuffer", Value::Object(22)),
+            ("visibilityResultType", n(1)),
+            ("renderTargetArrayLength", n(2)),
+            ("renderTargetWidth", n(1920)),
+            ("renderTargetHeight", n(1080)),
+            ("defaultRasterSampleCount", n(4)),
+        ]);
+        assert_eq!(given(&|cx| typed::pass_set(&pass, cx)), (want, 0));
+
+        let into = |texture| {
+            Some(ResolveDesc {
+                texture,
+                level: 4,
+                slice: 5,
+                depth_plane: 6,
+            })
+        };
+        let color: AttachmentDesc<'_, FakePlatform, ClearColor> = AttachmentDesc {
+            level: 1,
+            slice: 2,
+            depth_plane: 3,
+            load_action: 2,
+            store_action_options: 1,
+            clear: ClearColor {
+                red: 0.5,
+                green: f64::INFINITY,
+                blue: 0.25,
+                alpha: 1.0,
             },
-            PassSet {
-                visibility_result_buffer: Some(None),
-                rasterization_rate_map: Some(None),
-                render_target_array_length: Some(0),
-                default_raster_sample_count: Some(4),
-                default_color_sample_count: Some(4),
-                imageblock_sample_length: Some(16),
-                threadgroup_memory_length: Some(1024),
-                tile_height: Some(16),
-                ..PassSet::default()
-            },
-        ];
-        for s in &passes {
-            check(&|cx| typed::pass_set(s, cx), format!("{s:?}"));
-        }
-        let colors: [ColorAttachmentSet<'_, F>; 3] = [
-            ColorAttachmentSet::default(),
-            ColorAttachmentSet {
-                texture: Some(Some(&tex)),
-                resolve_texture: Some(Some(&lost)),
-                level: Some(1),
-                slice: Some(2),
-                depth_plane: Some(3),
-                resolve_level: Some(4),
-                resolve_slice: Some(5),
-                resolve_depth_plane: Some(6),
-                load_action: Some(2),
-                store_action: Some(1),
-                store_action_options: Some(0),
-                clear_color: Some(ClearColor {
-                    red: 0.5,
-                    green: f64::NAN,
-                    blue: -0.0,
-                    alpha: f64::INFINITY,
-                }),
-            },
-            ColorAttachmentSet {
-                texture: Some(None),
-                clear_color: Some(ClearColor::default()),
-                ..ColorAttachmentSet::default()
-            },
-        ];
-        for s in &colors {
-            check(&|cx| typed::color_attachment(s, cx), format!("{s:?}"));
-        }
-        let depths: [DepthAttachmentSet<'_, F>; 2] = [
-            DepthAttachmentSet::default(),
-            DepthAttachmentSet {
-                texture: Some(Some(&tex)),
-                load_action: Some(2),
-                clear_depth: Some(1.0),
-                depth_resolve_filter: Some(1),
-                resolve_texture: Some(None),
-                ..DepthAttachmentSet::default()
-            },
-        ];
-        for s in &depths {
-            check(&|cx| typed::depth_attachment(s, cx), format!("{s:?}"));
-        }
-        let stencils: [StencilAttachmentSet<'_, F>; 2] = [
-            StencilAttachmentSet::default(),
-            StencilAttachmentSet {
-                texture: Some(Some(&lost)),
-                store_action: Some(0),
-                clear_stencil: Some(u32::MAX),
-                stencil_resolve_filter: Some(0),
-                ..StencilAttachmentSet::default()
-            },
-        ];
-        for s in &stencils {
-            check(&|cx| typed::stencil_attachment(s, cx), format!("{s:?}"));
-        }
+            resolve: into(&lost),
+            ..AttachmentDesc::color(&tex)
+        };
+        let clear = pairs(&[
+            ("red", Value::F64(0.5)),
+            ("green", Value::F64(f64::INFINITY)),
+            ("blue", Value::F64(0.25)),
+            ("alpha", Value::F64(1.0)),
+        ]);
+        let want = pairs(&[
+            ("texture", Value::Object(21)),
+            ("level", n(1)),
+            ("slice", n(2)),
+            ("depthPlane", n(3)),
+            ("resolveLevel", n(4)),
+            ("resolveSlice", n(5)),
+            ("resolveDepthPlane", n(6)),
+            ("loadAction", n(2)),
+            ("storeAction", n(1)),
+            ("storeActionOptions", n(1)),
+            ("clearColor", Value::Map(clear)),
+        ]);
+        assert_eq!(given(&|cx| typed::color_attachment(&color, cx)), (want, 1));
+
+        let depth: AttachmentDesc<'_, FakePlatform, f64> = AttachmentDesc {
+            resolve: into(&tex),
+            resolve_filter: 1,
+            ..AttachmentDesc::depth(&tex)
+        };
+        let (depth, _) = given(&|cx| typed::depth_attachment(&depth, cx));
+        assert!(depth.contains(&("resolveTexture".to_owned(), Value::Object(21))));
+        let own = pairs(&[
+            ("loadAction", n(2)),
+            ("storeAction", n(0)),
+            ("storeActionOptions", n(0)),
+            ("clearDepth", Value::F64(1.0)),
+            ("depthResolveFilter", n(1)),
+        ]);
+        assert_eq!(depth[depth.len() - 5..], own);
+        let stencil: AttachmentDesc<'_, FakePlatform, u32> = AttachmentDesc {
+            clear: u32::MAX,
+            ..AttachmentDesc::stencil(&tex)
+        };
+        let (stencil, _) = given(&|cx| typed::stencil_attachment(&stencil, cx));
+        let own = pairs(&[
+            ("clearStencil", n(u64::from(u32::MAX))),
+            ("stencilResolveFilter", n(0)),
+        ]);
+        assert_eq!(stencil[stencil.len() - 2..], own);
     }
 
     /// Integers, booleans and ranges are the values their text reads as; any other argument is
@@ -4415,69 +4587,19 @@ mod tests {
         (calls, blobs)
     }
 
-    /// `m2v.commitPart` answers whether it cut its command buffer, `cut`, as an enum's value:
-    /// `"Cut"`, `"Fails"` or `{Whole: reason}`, through the stream and back.
+    /// `m2v.commitPart` answers that it cut its command buffer as a player reads it, `cut` with
+    /// `"Cut"`, through the stream and back.
     #[test]
     fn a_commit_part_answers_its_cut() {
-        use crate::core::platform::command::{KeptWhole, PartCut};
-        let cuts = [
-            PartCut::Cut,
-            PartCut::Fails,
-            PartCut::Whole(KeptWhole::Committed),
-        ];
-        let calls = cuts
-            .iter()
-            .map(|cut| {
-                let mut active = Some(begin(enter_recording(), || {
-                    ("m2v.commitPart", 3, Vec::new())
-                }));
-                answer(&mut active, "cut", || text_value(cut));
-                queued(active)
-            })
-            .collect();
-        let (calls, _) = written(calls);
-        let answers: Vec<_> = calls.iter().map(|c| c.answers.clone()).collect();
-        let cut = |v| vec![("cut".to_owned(), v)];
+        let mut active = Some(begin(enter_recording(), || {
+            ("m2v.commitPart", 3, Vec::new())
+        }));
+        part_cut(&mut active);
+        let (calls, _) = written(vec![queued(active)]);
         assert_eq!(
-            answers,
-            [
-                cut(Value::Str("Cut".to_owned())),
-                cut(Value::Str("Fails".to_owned())),
-                cut(Value::Map(vec![(
-                    "Whole".to_owned(),
-                    Value::Str("Committed".to_owned())
-                )])),
-            ]
+            calls[0].answers,
+            [("cut".to_owned(), Value::Str("Cut".to_owned()))]
         );
-    }
-
-    /// An attachment's texture set to nil is object 0, and one left unset nil, through the stream
-    /// and back, so a player tells them apart.
-    #[test]
-    fn an_object_set_to_nil_is_object_0() {
-        use crate::core::platform::values::ColorAttachmentSet;
-        use crate::core::testkit::FakePlatform;
-        let set: ColorAttachmentSet<'_, FakePlatform> = ColorAttachmentSet {
-            texture: Some(None),
-            level: Some(1),
-            ..ColorAttachmentSet::default()
-        };
-        let none = |_: u64| None::<u64>;
-        let mut cx = typed::Cx::new(&none);
-        let call = Call {
-            selector: "m2v.setColorAttachment".to_owned(),
-            receiver: 4,
-            args: vec![Value::Uint(0), typed::color_attachment(&set, &mut cx)],
-            ..Call::default()
-        };
-        let (calls, _) = written(vec![call]);
-        let Some(Value::Map(fields)) = calls[0].args.get(1) else {
-            panic!("the set did not read back: {:?}", calls[0]);
-        };
-        let get = |key: &str| fields.iter().find(|(k, _)| k == key).map(|(_, v)| v);
-        assert_eq!(get("texture"), Some(&Value::Object(0)));
-        assert_eq!(get("resolveTexture"), Some(&Value::Nil));
-        assert_eq!(get("level"), Some(&Value::Uint(1)));
     }
 
     /// A buffer made as a copy of host memory carries the bytes it starts with, its descriptor's
@@ -4635,6 +4757,41 @@ mod tests {
         );
     }
 
+    /// A library the host refuses to write is logged with its file's name, so a recording short
+    /// of it says so, and is written at its next make once the host takes it; a segment refused
+    /// is logged once, however many writes follow.
+    #[test]
+    fn a_refused_write_of_a_recording_is_logged() {
+        let dir = std::env::temp_dir().join(format!("rvg-recorder-refused-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = State::new(dir.join("streams"));
+        let logs = crate::core::testkit::logs::capture();
+        let warned = |of: &std::path::Path| {
+            let of = of.display().to_string();
+            (logs.take().iter())
+                .filter(|(level, _, line)| *level == log::Level::Warn && line.contains(&of))
+                .count()
+        };
+        // No blob directory yet: the write is refused.
+        let library = b"a library's bytes";
+        let hash = state.blob_file(library);
+        let file = dir.join("blobs").join(hex(&hash));
+        assert_eq!((warned(&file), file.exists()), (1, false), "refused");
+        std::fs::create_dir_all(dir.join("blobs")).unwrap();
+        assert_eq!(state.blob_file(library), hash);
+        assert_eq!(warned(&file), 0, "written");
+        assert_eq!(std::fs::read(&file).unwrap(), library);
+
+        // The segments' directory is not there.
+        let base = dir.join("missing").join("stream");
+        let mut segments = Segments::new(base.clone(), 256);
+        segments.write(b"one");
+        segments.write(b"two");
+        assert_eq!(warned(&base), 1, "one line for the stream");
+        drop(logs);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The marker that makes a run of a test that records its own process the child, which
     /// records.
     const RECORD_CHILD: &str = "REIMS_VGPU_RECORDER_CHILD";
@@ -4713,35 +4870,33 @@ mod tests {
         (platform, device)
     }
 
-    /// A draw batch records the original Metal calls in order, including each new buffer offset.
+    /// A draw batch records the original Metal calls in order, including each new buffer offset;
+    /// before them, its pass's descriptor is made, takes the pass and each attachment, and is
+    /// named by the encoder's creation, after which it goes.
     #[test]
     fn on_vulkan_draw_batches_record_each_bind_and_draw() {
         use crate::core::platform::Platform as _;
         use crate::core::platform::command::{CommandBuffer as _, CommandQueue as _, WorkNames};
-        use crate::core::platform::descriptor::RenderPassDescriptor as _;
         use crate::core::platform::device::GpuDevice as _;
-        use crate::core::platform::render::{RenderCmd, RenderEncoder as _, VertexDraw};
+        use crate::core::platform::render::{
+            RenderCmd, RenderEncoder as _, RunCmd, VertexDraw, Vertices,
+        };
         use crate::core::platform::resource::Library as _;
         use crate::core::platform::values::{
-            ColorAttachmentDesc, ColorAttachmentSet, FullRenderPipelineDesc, TextureDesc,
+            AttachmentDesc, ColorAttachmentDesc, FullRenderPipelineDesc, RenderPassDesc,
+            TextureDesc,
         };
-        use crate::core::raise::OnFault;
 
         in_recording_child(
             "recorder::tests::on_vulkan_draw_batches_record_each_bind_and_draw",
             |streams| {
                 let run = || -> Result<(), &'static str> {
                     let (platform, device) = recording_device();
-                    let on = OnFault::Return;
                     let function = |bytes: &[u8], name| {
-                        let Ok(Ok(Some(library))) = device.new_library(bytes) else {
+                        let Ok(Some(library)) = device.new_library(bytes) else {
                             return Err("no library");
                         };
-                        library
-                            .new_function(on, name)
-                            .ok()
-                            .flatten()
-                            .ok_or("no function")
+                        library.new_function(name).ok_or("no function")
                     };
                     let vertex = function(
                         include_bytes!("../../../tests/shaders/vert.metallib"),
@@ -4752,7 +4907,7 @@ mod tests {
                         "tri_frag",
                     )?;
                     let mut desc = FullRenderPipelineDesc::new(&vertex, Some(&fragment));
-                    desc.colors = vec![(
+                    desc.fields.colors = vec![(
                         0,
                         ColorAttachmentDesc {
                             pixel_format: 80,
@@ -4762,68 +4917,53 @@ mod tests {
                     let Ok(Some(pipeline)) = device.new_render_pipeline_state_full(&desc) else {
                         return Err("no pipeline");
                     };
-                    let Ok(Some(buffer)) = device.new_buffer_of_length(on, 256, 0) else {
+                    let Some(buffer) = device.new_buffer_of_length(256, 0) else {
                         return Err("no vertex buffer");
                     };
-                    let Ok(Some(target)) = device.new_texture(
-                        on,
-                        &platform.texture_descriptor(&TextureDesc {
+                    let Some(target) =
+                        device.new_texture(&platform.texture_descriptor(&TextureDesc {
                             pixel_format: 80,
                             width: 4,
                             height: 4,
                             usage: 4,
                             ..TextureDesc::default()
-                        }),
-                    ) else {
+                        }))
+                    else {
                         return Err("no render target");
                     };
                     let queue = device.new_command_queue().ok_or("no queue")?;
-                    let Ok(Some(cb)) = queue.command_buffer(on) else {
+                    let Some(cb) = queue.command_buffer() else {
                         return Err("no command buffer");
                     };
                     cb.names_work(&std::sync::Arc::new(WorkNames::new(1)));
-                    let pass = platform.render_pass_descriptor();
-                    assert_eq!(
-                        pass.set_color_attachment(
-                            on,
-                            0,
-                            &ColorAttachmentSet {
-                                texture: Some(Some(&target)),
-                                load_action: Some(2),
-                                store_action: Some(1),
-                                ..ColorAttachmentSet::default()
-                            }
-                        ),
-                        Ok(())
-                    );
-                    let Ok(Some(encoder)) = cb.render_encoder(on, &pass) else {
+                    let pass = RenderPassDesc::of_color(AttachmentDesc {
+                        load_action: 2,
+                        ..AttachmentDesc::color(&target)
+                    });
+                    let Some(encoder) = cb.render_encoder(&pass) else {
                         return Err("no render encoder");
                     };
                     assert_eq!(
-                        encoder.encode(
-                            on,
-                            RenderCmd::SetRenderPipelineState {
-                                pipeline_state: Some(&pipeline),
-                            }
-                        ),
-                        Ok(crate::core::platform::Encoded::RECORDED)
+                        encoder.encode(RenderCmd::SetRenderPipelineState {
+                            pipeline_state: Some(&pipeline),
+                        }),
+                        crate::core::platform::Encoded::RECORDED
                     );
                     let draw = VertexDraw {
                         buffer: Some(&buffer),
                         offset: 0,
                         index: 0,
                         primitive_type: 3,
-                        vertex_start: 0,
-                        vertex_count: 3,
+                        vertices: Vertices::Run { start: 0, count: 3 },
                     };
-                    let draws = [draw, VertexDraw { offset: 16, ..draw }];
+                    let run = [draw, VertexDraw { offset: 16, ..draw }].map(RunCmd::VertexDraw);
                     assert_eq!(
-                        encoder.encode_draws(on, &draws),
-                        Ok(crate::core::platform::Encoded::RECORDED)
+                        encoder.encode_run(&run),
+                        crate::core::platform::Encoded::RECORDED
                     );
                     assert_eq!(
-                        encoder.encode(on, RenderCmd::EndEncoding),
-                        Ok(crate::core::platform::Encoded::RECORDED)
+                        encoder.encode(RenderCmd::EndEncoding),
+                        crate::core::platform::Encoded::RECORDED
                     );
 
                     let receiver = id_at(encoder.rec_ptr()).ok_or("no encoder stream id")?;
@@ -4839,6 +4979,23 @@ mod tests {
                         .map(|c| (c.selector.as_str(), c.args.as_slice()))
                         .collect();
                     assert_eq!(selectors_and_args.len(), 6, "{calls:?}");
+                    let named = "MTLRenderPassDescriptor.renderPassDescriptor";
+                    let at = calls.iter().position(|c| c.selector == named);
+                    let at = at.ok_or("no pass in the stream")?;
+                    let pass = calls[at].result;
+                    let on_pass: Vec<_> = (calls[at + 1..].iter())
+                        .filter(|c| c.receiver == pass || c.args.contains(&Value::Object(pass)))
+                        .map(|c| (c.selector.as_str(), c.result))
+                        .collect();
+                    assert_eq!(
+                        on_pass,
+                        [
+                            ("m2v.setPass", 0),
+                            ("m2v.setColorAttachment", 0),
+                            ("renderCommandEncoderWithDescriptor:", receiver),
+                            ("release", 0),
+                        ]
+                    );
                     let bind =
                         |offset| [Value::Object(buffer), Value::Uint(offset), Value::Uint(0)];
                     let primitives = [Value::Uint(3), Value::Uint(0), Value::Uint(3)];
@@ -4911,8 +5068,7 @@ mod tests {
     }
 
     /// An rt buffer's make record is followed at once by its escape record, of kind 0
-    /// ([`MADE_ESCAPE_KIND`]), and the guest's later note of its escape writes none: a buffer
-    /// takes one escape record in its life.
+    /// ([`MADE_ESCAPE_KIND`]), and a buffer takes one escape record in its life.
     #[test]
     fn on_vulkan_an_rt_buffer_takes_its_escape_record_at_its_make() {
         in_recording_child(
@@ -4920,7 +5076,6 @@ mod tests {
             |streams| {
                 use crate::core::platform::Platform as _;
                 use crate::core::platform::device::GpuDevice as _;
-                use crate::core::raise::OnFault;
                 let platform = crate::rt_platform::RtPlatform::new();
                 assert!(on(), "the child does not record");
                 let registry_id = platform
@@ -4931,11 +5086,10 @@ mod tests {
                 let device = platform
                     .open_device(registry_id)
                     .expect("the default device");
-                let buffer = (device.new_buffer_of_length(OnFault::Die, crate::os::PAGE, 0))
-                    .unwrap()
+                let buffer = device
+                    .new_buffer_of_length(crate::os::PAGE, 0)
                     .expect("a buffer");
                 let id = id_at(buffer.rec_ptr()).expect("the buffer's stream id");
-                buffer_escaped(&buffer, 1);
                 let queue = device.new_command_queue().expect("a queue");
                 let (calls, _) = recorded(streams, |calls| {
                     calls.iter().any(|c| c.selector == "newCommandQueue")
@@ -4966,70 +5120,59 @@ mod tests {
     const STORAGE_PRIVATE: u64 = 0x20;
 
     /// A page-long buffer of each make of `device`'s by which the host makes buffers of its own
-    /// (an IOSurface device cache, a cache in the per-shape form, a staged copy's piece, a
-    /// cache for the host's video), Private where the make takes a storage mode, by the make's
-    /// name: those the device makes. The first four make one on every device.
+    /// (a plain one, an IOSurface device cache, a staged copy's piece, a cache for the host's
+    /// video), Private where the make takes a storage mode, by the make's
+    /// name: those the device makes. The first three make one on every device.
     fn host_buffers<P: crate::core::platform::Platform>(
         device: &P::Device,
     ) -> Vec<(&'static str, P::Buffer)> {
         use crate::core::platform::device::GpuDevice as _;
-        use crate::core::raise::OnFault;
-        let (on, len) = (OnFault::Return, crate::os::PAGE);
+        #[cfg(unix)]
+        use crate::core::platform::resource::SurfaceHandle;
+        let len = crate::os::PAGE;
         let private = STORAGE_PRIVATE;
         let made = [
             (
                 "new_buffer_of_length",
-                device.new_buffer_of_length(on, len, private),
+                device.new_buffer_of_length(len, private),
             ),
             (
                 "new_scratch_buffer_of_length",
-                device.new_scratch_buffer_of_length(on, len, 0),
+                device.new_scratch_buffer_of_length(len, 0),
             ),
             (
                 "new_deferred_buffer_of_length",
-                device.new_deferred_buffer_of_length(on, len, private),
-            ),
-            (
-                "new_buffer_of_length_padding_unobserved",
-                device.new_buffer_of_length_padding_unobserved(on, len, private, None),
+                device.new_deferred_buffer_of_length(len, private),
             ),
         ];
+        #[cfg(unix)]
+        let exportable = |handle, deferred| {
+            device.new_exportable_buffer_of_length(len, private, None, handle, deferred)
+        };
         #[cfg(unix)]
         let made: Vec<_> = made
             .into_iter()
             .chain([
                 (
-                    "new_exportable_buffer_of_length",
-                    device.new_exportable_buffer_of_length(on, len, private, None),
+                    "new_exportable_buffer_of_length (opaque fd)",
+                    exportable(SurfaceHandle::Opaque, false),
                 ),
                 (
-                    "new_dma_buf_buffer_of_length_padding_unobserved",
-                    device.new_dma_buf_buffer_of_length_padding_unobserved(on, len, private, None),
+                    "new_exportable_buffer_of_length (dma-buf)",
+                    exportable(SurfaceHandle::DmaBuf, false),
                 ),
                 (
-                    "new_deferred_exportable_buffer_of_length (opaque fd)",
-                    device.new_deferred_exportable_buffer_of_length(
-                        on,
-                        len,
-                        private,
-                        None,
-                        crate::core::platform::resource::SurfaceHandle::Opaque,
-                    ),
+                    "new_exportable_buffer_of_length (opaque fd, deferred)",
+                    exportable(SurfaceHandle::Opaque, true),
                 ),
                 (
-                    "new_deferred_exportable_buffer_of_length (dma-buf)",
-                    device.new_deferred_exportable_buffer_of_length(
-                        on,
-                        len,
-                        private,
-                        None,
-                        crate::core::platform::resource::SurfaceHandle::DmaBuf,
-                    ),
+                    "new_exportable_buffer_of_length (dma-buf, deferred)",
+                    exportable(SurfaceHandle::DmaBuf, true),
                 ),
             ])
             .collect();
         (made.into_iter())
-            .filter_map(|(name, made)| Some((name, made.expect("never a raise")?)))
+            .filter_map(|(name, made)| Some((name, made?)))
             .collect()
     }
 
@@ -5040,14 +5183,14 @@ mod tests {
     }
 
     /// Each of `buffers` ([`host_buffers`]) has its stream id and its make in `calls`, the first
-    /// four makes' among them, and the stream in `streams` counts no object it could not name.
+    /// three makes' among them, and the stream in `streams` counts no object it could not name.
     fn assert_host_buffers_named<B: RecObj>(
         streams: &std::path::Path,
         calls: &[Call],
         buffers: &[(&'static str, B)],
     ) {
         let names: Vec<&str> = buffers.iter().map(|(name, _)| *name).collect();
-        assert_eq!(names.get(..4), Some(&HOST_BUFFER_MAKES[..]), "{names:?}");
+        assert_eq!(names.get(..3), Some(&HOST_BUFFER_MAKES[..]), "{names:?}");
         for (name, buffer) in buffers {
             let id = id_at(buffer.rec_ptr());
             let id = id.unwrap_or_else(|| panic!("{name}'s buffer has no stream id"));
@@ -5061,23 +5204,22 @@ mod tests {
     }
 
     /// The makes of [`host_buffers`] that make a buffer on every device.
-    const HOST_BUFFER_MAKES: [&str; 4] = [
+    const HOST_BUFFER_MAKES: [&str; 3] = [
         "new_buffer_of_length",
         "new_scratch_buffer_of_length",
         "new_deferred_buffer_of_length",
-        "new_buffer_of_length_padding_unobserved",
     ];
 
     /// On rt, a buffer whose memory is made at its first use (`new_deferred_buffer_of_length`, an
-    /// IOSurface device cache's in the per-shape form) is in the stream as the
+    /// IOSurface device cache's) is in the stream as the
     /// `newBufferWithLength:options:` of its length and options it stands for, and a host copy
-    /// out of it on an unshared queue into a shape's image, as a fill of the cache's shapes is,
+    /// out of it into a shape's image, as a fill of the cache's shapes is,
     /// names its stream id; every other buffer the host makes of its own is in the stream from
     /// its make too ([`host_buffers`]), and no object goes unnamed.
     #[test]
-    fn on_vulkan_an_rt_deferred_buffer_is_named_by_a_host_copy_on_the_unshared_queue() {
+    fn on_vulkan_an_rt_deferred_buffer_is_named_by_a_host_copy() {
         in_recording_child(
-            "recorder::tests::on_vulkan_an_rt_deferred_buffer_is_named_by_a_host_copy_on_the_unshared_queue",
+            "recorder::tests::on_vulkan_an_rt_deferred_buffer_is_named_by_a_host_copy",
             |streams| {
                 use crate::core::platform::Platform as _;
                 use crate::core::platform::blit::{BlitCmd, BlitEncoder as _};
@@ -5085,7 +5227,6 @@ mod tests {
                 use crate::core::platform::device::GpuDevice as _;
                 use crate::core::platform::types::{MtlOrigin, MtlSize};
                 use crate::core::platform::values::TextureDesc;
-                use crate::core::raise::OnFault;
                 const COPY: &str = "copyFromBuffer:sourceOffset:sourceBytesPerRow:\
                                     sourceBytesPerImage:sourceSize:toTexture:destinationSlice:\
                                     destinationLevel:destinationOrigin:";
@@ -5100,10 +5241,9 @@ mod tests {
                 let device = platform
                     .open_device(registry_id)
                     .expect("the default device");
-                let on = OnFault::Return;
                 let length = SIDE * SIDE * 4;
-                let cache = device.new_deferred_buffer_of_length(on, length, STORAGE_PRIVATE);
-                let cache = cache.expect("never a raise").expect("a deferred buffer");
+                let cache = device.new_deferred_buffer_of_length(length, STORAGE_PRIVATE);
+                let cache = cache.expect("a deferred buffer");
                 let desc = TextureDesc {
                     pixel_format: 80, // BGRA8Unorm
                     width: SIDE,
@@ -5115,34 +5255,33 @@ mod tests {
                 let image = device
                     .new_texture_for_views(&desc)
                     .expect("a shape's image");
-                let queue = device
-                    .new_command_queue_unshared()
-                    .expect("an unshared queue");
-                let made = queue.command_buffer(on).expect("never a raise");
+                let queue = device.new_command_queue().expect("a queue");
+                let made = queue.command_buffer();
                 let made = made.expect("a command buffer");
-                let encoder = made.blit_encoder(on).expect("never a raise");
+                let encoder = made.blit_encoder();
                 let encoder = encoder.expect("a blit encoder");
                 let fill = BlitCmd::CopyBufferToTexture {
-                    source_buffer: &cache,
+                    source_buffer: Some(&cache),
                     source_offset: 0,
                     source_bytes_per_row: SIDE * 4,
                     source_bytes_per_image: length,
                     source_size: MtlSize::new(SIDE, SIDE, 1),
-                    destination_texture: &image,
+                    destination_texture: Some(&image),
                     destination_slice: 0,
                     destination_level: 0,
                     destination_origin: MtlOrigin::default(),
+                    options: None,
                 };
                 assert_eq!(
-                    encoder.encode(on, fill),
-                    Ok(crate::core::platform::Encoded::RECORDED)
+                    encoder.encode(fill),
+                    crate::core::platform::Encoded::RECORDED
                 );
                 assert_eq!(
-                    encoder.encode(on, BlitCmd::EndEncoding),
-                    Ok(crate::core::platform::Encoded::RECORDED)
+                    encoder.encode(BlitCmd::EndEncoding),
+                    crate::core::platform::Encoded::RECORDED
                 );
-                assert_eq!(made.commit(on), Ok(()));
-                assert_eq!(made.wait_until_completed(on), Ok(()));
+                assert_eq!(made.commit(), Ok(()));
+                made.wait_until_completed();
                 let buffers = host_buffers::<crate::rt_platform::RtPlatform>(&device);
                 let (calls, _) = recorded(streams, |calls| {
                     calls.iter().any(|c| c.selector == COPY) && host_buffers_made(calls, &buffers)
@@ -5220,10 +5359,11 @@ mod tests {
                 // A placed image's block is Private: only the first takes the CPU's bytes.
                 let pixels = [0x7fu8; 64];
                 let region = MtlRegion::new(MtlOrigin::new(0, 0, 0), MtlSize::new(4, 4, 1));
-                (images[0].replace_region(region, 0, 0, HostRange::of_slice(&pixels), 16, 64))
-                    .unwrap();
+                images[0]
+                    .replace_region(region, 0, 0, HostRange::of_slice(&pixels), 16, 64)
+                    .go_on();
                 let views: Vec<_> = (images.iter())
-                    .map(|image| image.new_texture_view(value.pixel_format).unwrap())
+                    .map(|image| image.new_texture_view(value.pixel_format))
                     .map(|view| view.expect("a view of the image"))
                     .collect();
                 let queue = device.new_command_queue().expect("a queue");
@@ -5287,7 +5427,6 @@ mod tests {
                     SurfaceDesc, SurfaceHandle, SurfacePlaneDesc, Texture as _,
                 };
                 use crate::core::platform::types::{MtlOrigin, MtlSize};
-                use crate::core::raise::OnFault;
                 const VIEW: &str = "newTextureViewWithPixelFormat:";
                 let platform = crate::rt_platform::RtPlatform::new();
                 assert!(on(), "the child does not record");
@@ -5309,7 +5448,6 @@ mod tests {
                     rows_below: 0,
                 };
                 let planes = [plane(10, 64, 32), plane(30, 32, 16)];
-                let on = OnFault::Return;
                 let handles = [SurfaceHandle::Opaque, SurfaceHandle::DmaBuf];
                 let made = handles.into_iter().find_map(|handle| {
                     let desc = SurfaceDesc {
@@ -5318,46 +5456,47 @@ mod tests {
                         start_multiple: 256,
                         planes: &planes,
                     };
-                    (device.new_exported_surface(on, &desc)).expect("never a raise")
+                    device.new_exported_surface(&desc)
                 });
                 let Some(surface) = made else {
                     println!("the device exports no surface: none tested");
                     return;
                 };
                 let views: Vec<_> = (surface.planes.iter())
-                    .map(|plane| plane.new_texture_view(plane.pixel_format()).unwrap())
+                    .map(|plane| plane.new_texture_view(plane.pixel_format()))
                     .map(|view| view.expect("a view of the plane"))
                     .collect();
                 let queue = device.new_command_queue().expect("a queue");
-                let out = device.new_buffer_of_length(on, 4096, 0);
-                let out = out.expect("never a raise").expect("a Shared buffer");
-                let made = queue.command_buffer(on).expect("never a raise");
+                let out = device.new_buffer_of_length(4096, 0);
+                let out = out.expect("a Shared buffer");
+                let made = queue.command_buffer();
                 let made = made.expect("a command buffer");
-                let encoder = made.blit_encoder(on).expect("never a raise");
+                let encoder = made.blit_encoder();
                 let encoder = encoder.expect("a blit encoder");
                 for (plane, desc) in surface.planes.iter().zip(&planes) {
                     let cmd = BlitCmd::CopyTextureToBuffer {
-                        source_texture: plane,
+                        source_texture: Some(plane),
                         source_slice: 0,
                         source_level: 0,
                         source_origin: MtlOrigin::default(),
                         source_size: MtlSize::new(desc.width, desc.height, 1),
-                        destination_buffer: &out,
+                        destination_buffer: Some(&out),
                         destination_offset: 0,
                         destination_bytes_per_row: 64,
                         destination_bytes_per_image: 64 * desc.height,
+                        options: None,
                     };
                     assert_eq!(
-                        encoder.encode(on, cmd),
-                        Ok(crate::core::platform::Encoded::RECORDED)
+                        encoder.encode(cmd),
+                        crate::core::platform::Encoded::RECORDED
                     );
                 }
                 assert_eq!(
-                    encoder.encode(on, BlitCmd::EndEncoding),
-                    Ok(crate::core::platform::Encoded::RECORDED)
+                    encoder.encode(BlitCmd::EndEncoding),
+                    crate::core::platform::Encoded::RECORDED
                 );
-                assert_eq!(made.commit(on), Ok(()));
-                assert_eq!(made.wait_until_completed(on), Ok(()));
+                assert_eq!(made.commit(), Ok(()));
+                made.wait_until_completed();
                 let is_copy = |c: &&Call| c.selector.starts_with("copyFromTexture:");
                 let copies = |calls: &[Call]| calls.iter().filter(is_copy).count();
                 let (calls, _) = recorded(streams, |calls| copies(calls) == planes.len());
@@ -5407,7 +5546,6 @@ mod tests {
                 use crate::core::platform::command::{CommandBuffer as _, CommandQueue as _};
                 use crate::core::platform::device::GpuDevice as _;
                 use crate::core::platform::types::{MtlOrigin, MtlSize};
-                use crate::core::raise::OnFault;
                 use crate::rt_platform::swapchain::RtSwapchain;
                 use crate::swapchain::Acquired;
                 let platform = crate::rt_platform::RtPlatform::new();
@@ -5449,37 +5587,40 @@ mod tests {
                     .expect("an image in 100 takes");
                 let texture = swapchain.texture(frame).expect("the frame's drawable");
                 let drawable = texture.rec_ptr();
-                let on = OnFault::Return;
                 let queue = device.new_command_queue().expect("a queue");
-                let out = device.new_buffer_of_length(on, size.0 * size.1 * 4, 0);
-                let out = out.expect("never a raise").expect("a Shared buffer");
-                let made = queue.command_buffer(on).expect("never a raise");
+                let out = device.new_buffer_of_length(size.0 * size.1 * 4, 0);
+                let out = out.expect("a Shared buffer");
+                let made = queue.command_buffer();
                 let made = made.expect("a command buffer");
-                let encoder = made.blit_encoder(on).expect("never a raise");
+                let encoder = made.blit_encoder();
                 let encoder = encoder.expect("a blit encoder");
                 let cmd = BlitCmd::CopyTextureToBuffer {
-                    source_texture: texture,
+                    source_texture: Some(texture),
                     source_slice: 0,
                     source_level: 0,
                     source_origin: MtlOrigin::default(),
                     source_size: MtlSize::new(size.0, size.1, 1),
-                    destination_buffer: &out,
+                    destination_buffer: Some(&out),
                     destination_offset: 0,
                     destination_bytes_per_row: size.0 * 4,
                     destination_bytes_per_image: size.0 * size.1 * 4,
+                    options: None,
                 };
                 assert_eq!(
-                    encoder.encode(on, cmd),
-                    Ok(crate::core::platform::Encoded::RECORDED)
+                    encoder.encode(cmd),
+                    crate::core::platform::Encoded::RECORDED
                 );
                 assert_eq!(
-                    encoder.encode(on, BlitCmd::EndEncoding),
-                    Ok(crate::core::platform::Encoded::RECORDED)
+                    encoder.encode(BlitCmd::EndEncoding),
+                    crate::core::platform::Encoded::RECORDED
                 );
                 assert!(swapchain.encode_ready(frame, &made));
-                assert_eq!(made.commit(on), Ok(()));
-                assert!(swapchain.present(frame, &made));
-                assert_eq!(made.wait_until_completed(on), Ok(()));
+                assert_eq!(made.commit(), Ok(()));
+                assert_eq!(
+                    swapchain.present(frame, &made),
+                    crate::swapchain::Present::Taken
+                );
+                made.wait_until_completed();
                 let is_copy = |c: &&Call| c.selector.starts_with("copyFromTexture:");
                 let (calls, _) = recorded(streams, |calls| calls.iter().any(|c| is_copy(&c)));
                 let id = id_at(drawable).expect("the drawable's stream id");
@@ -5535,13 +5676,6 @@ mod tests {
         }
     }
 
-    /// The count of `code` in the process's degradation counts.
-    fn counted(code: &str) -> u64 {
-        (crate::answer::degradation_counts().into_iter())
-            .find(|(c, _)| c == code)
-            .map_or(0, |(_, n)| n)
-    }
-
     /// A compute pipeline's record carries the stage-input descriptor it was made with, through
     /// the stream and back: its map's `stageInput` holds each layout (`bufferIndex`, `stride`,
     /// `stepFunction`, `stepRate`), each attribute (`attributeIndex`, `format`, `offset`,
@@ -5558,34 +5692,35 @@ mod tests {
                 use crate::core::platform::device::GpuDevice as _;
                 use crate::core::platform::resource::Library as _;
                 use crate::core::platform::values::{
-                    AttributeDesc, BufferLayoutDesc, FullComputePipelineDesc, StageInputDesc,
+                    AttributeDesc, BufferLayoutDesc, ComputeFields, FullComputePipelineDesc,
+                    StageInputDesc,
                 };
-                use crate::core::raise::OnFault;
                 const MADE: &str =
                     "newComputePipelineStateWithDescriptor:options:reflection:error:";
                 let (_platform, device) = recording_device();
-                let library = (device.new_library(STAGEIN)).unwrap().unwrap().unwrap();
-                let name = library.function_names().remove(0);
-                let function = (library.new_function(OnFault::Return, &name))
-                    .unwrap()
-                    .unwrap();
+                let library = device.new_library(STAGEIN).unwrap().unwrap();
+                let name = library.rt().functions().next().expect("a function").name;
+                let function = library.new_function(name).unwrap();
                 let desc = FullComputePipelineDesc {
-                    stage_input: Some(StageInputDesc {
-                        layouts: vec![BufferLayoutDesc {
-                            buffer_index: 1,
-                            stride: 8,
-                            step_function: 5,
-                            step_rate: 2,
-                        }],
-                        attributes: vec![AttributeDesc {
-                            attribute_index: 0,
-                            format: 36,
-                            offset: 4,
-                            buffer_index: 1,
-                        }],
-                        index_type: 1,
-                        index_buffer_index: 2,
-                    }),
+                    fields: ComputeFields {
+                        stage_input: Some(StageInputDesc {
+                            layouts: vec![BufferLayoutDesc {
+                                buffer_index: 1,
+                                stride: 8,
+                                step_function: 5,
+                                step_rate: 2,
+                            }],
+                            attributes: vec![AttributeDesc {
+                                attribute_index: 0,
+                                format: 36,
+                                offset: 4,
+                                buffer_index: 1,
+                            }],
+                            index_type: 1,
+                            index_buffer_index: 2,
+                        }),
+                        ..ComputeFields::default()
+                    },
                     ..FullComputePipelineDesc::new(&function)
                 };
                 let refused = counted("rt-refused-gap");
@@ -5654,18 +5789,15 @@ mod tests {
                 use crate::core::platform::device::GpuDevice as _;
                 use crate::core::platform::resource::Library as _;
                 use crate::core::platform::values::{
-                    ColorAttachmentDesc, FullRenderPipelineDesc, TessellationDesc,
+                    ColorAttachmentDesc, FullRenderPipelineDesc, RenderFields, TessellationDesc,
                 };
-                use crate::core::raise::OnFault;
                 const MADE: &str = "newRenderPipelineStateWithDescriptor:error:";
                 const TESS: &[u8] = include_bytes!("../../../tests/shaders/render_tess.metallib");
                 const FRAG: &[u8] = include_bytes!("../../../tests/shaders/frag.metallib");
                 let (_platform, device) = recording_device();
                 let function = |bytes: &[u8], name: &str| {
-                    let library = (device.new_library(bytes)).unwrap().unwrap().unwrap();
-                    let function = (library.new_function(OnFault::Return, name))
-                        .unwrap()
-                        .unwrap();
+                    let library = device.new_library(bytes).unwrap().unwrap();
+                    let function = library.new_function(name).unwrap();
                     (library, function)
                 };
                 let (vertex_library, vertex) = function(TESS, "render_tess");
@@ -5675,18 +5807,21 @@ mod tests {
                     ..ColorAttachmentDesc::default()
                 };
                 let desc = FullRenderPipelineDesc {
-                    colors: vec![(0, color)],
-                    tessellation: TessellationDesc {
-                        partition_mode: 3,
-                        max_factor: 32,
-                        factor_scale_enabled: true,
-                        factor_format: 0,
-                        control_point_index_type: 2,
-                        factor_step_function: 1,
-                        output_winding: 1,
+                    fields: RenderFields {
+                        colors: vec![(0, color)],
+                        tessellation: TessellationDesc {
+                            partition_mode: 3,
+                            max_factor: 32,
+                            factor_scale_enabled: true,
+                            factor_format: 0,
+                            control_point_index_type: 2,
+                            factor_step_function: 1,
+                            output_winding: 1,
+                        },
+                        max_vertex_call_stack_depth: 2,
+                        max_fragment_call_stack_depth: 3,
+                        ..RenderFields::default()
                     },
-                    max_vertex_call_stack_depth: 2,
-                    max_fragment_call_stack_depth: 3,
                     ..FullRenderPipelineDesc::new(&vertex, Some(&fragment))
                 };
                 let refused = counted("rt-refused-translation");
@@ -5756,14 +5891,14 @@ mod tests {
         );
     }
 
-    /// A render pipeline that sets none of them still carries its tessellation state and its
-    /// call stack depths in its record, each Metal's default, as its map's last three keys:
-    /// `tessellation`, a map of `partitionMode` 0 (`Pow2`), `maxFactor` 16,
-    /// `factorScaleEnabled` false, `factorFormat` 0 (`Half`), `controlPointIndexType` 0
-    /// (`None`), `factorStepFunction` 0 (`Constant`) and `outputWinding` 0 (`Clockwise`), then
-    /// `maxVertexCallStackDepth` and `maxFragmentCallStackDepth`, 1 each. The record is the
-    /// descriptor the platform was given, where the runtime is given no tessellation state for
-    /// Metal's defaults (`gpu::states`). The pipeline is of `tri_vert`, a vertex function of no
+    /// A render pipeline that sets none of them still carries its tessellation state and its call
+    /// stack depths in its record, each Metal's default, as its map's last three keys:
+    /// `tessellation`, a map of `partitionMode` 0 (`Pow2`), `maxFactor` 16, `factorScaleEnabled`
+    /// false, `factorFormat` 0 (`Half`), `controlPointIndexType` 0 (`None`), `factorStepFunction` 0
+    /// (`Constant`) and `outputWinding` 0 (`Clockwise`), then `maxVertexCallStackDepth` and
+    /// `maxFragmentCallStackDepth`, 1 each. The record is the descriptor the platform was given,
+    /// where the runtime is given no tessellation state for Metal's defaults
+    /// (`rt_platform::render_pipeline`). The pipeline is of `tri_vert`, a vertex function of no
     /// tessellation.
     #[test]
     fn on_vulkan_a_render_pipeline_record_carries_metal_s_default_tessellation_state() {
@@ -5772,17 +5907,16 @@ mod tests {
             |streams| {
                 use crate::core::platform::device::GpuDevice as _;
                 use crate::core::platform::resource::Library as _;
-                use crate::core::platform::values::{ColorAttachmentDesc, FullRenderPipelineDesc};
-                use crate::core::raise::OnFault;
+                use crate::core::platform::values::{
+                    ColorAttachmentDesc, FullRenderPipelineDesc, RenderFields,
+                };
                 const MADE: &str = "newRenderPipelineStateWithDescriptor:error:";
                 const VERT: &[u8] = include_bytes!("../../../tests/shaders/vert.metallib");
                 const FRAG: &[u8] = include_bytes!("../../../tests/shaders/frag.metallib");
                 let (_platform, device) = recording_device();
                 let function = |bytes: &[u8], name: &str| {
-                    let library = (device.new_library(bytes)).unwrap().unwrap().unwrap();
-                    let function = (library.new_function(OnFault::Return, name))
-                        .unwrap()
-                        .unwrap();
+                    let library = device.new_library(bytes).unwrap().unwrap();
+                    let function = library.new_function(name).unwrap();
                     (library, function)
                 };
                 let (vertex_library, vertex) = function(VERT, "tri_vert");
@@ -5792,7 +5926,10 @@ mod tests {
                     ..ColorAttachmentDesc::default()
                 };
                 let desc = FullRenderPipelineDesc {
-                    colors: vec![(0, color)],
+                    fields: RenderFields {
+                        colors: vec![(0, color)],
+                        ..RenderFields::default()
+                    },
                     ..FullRenderPipelineDesc::new(&vertex, Some(&fragment))
                 };
                 let pipeline = (device.new_render_pipeline_state_full(&desc))
@@ -5932,7 +6069,6 @@ mod tests {
                 use crate::core::platform::HostRange;
                 use crate::core::platform::device::GpuDevice as _;
                 use crate::core::platform::values::{BufferDesc, OptionSet};
-                use crate::core::raise::OnFault;
                 use crate::os::PAGE;
                 let (_platform, device) = recording_device();
                 let two_copies = device.identity_caps().flags.has_unified_memory == Some(false);
@@ -5970,16 +6106,13 @@ mod tests {
                         deallocator: None,
                         zero_from: Some(PAGE),
                     })
-                    .unwrap()
                     .expect("a Managed buffer over the pages");
-                let by_bytes =
-                    (device.new_buffer_over_host_memory(OnFault::Die, range(1), managed, None))
-                        .unwrap()
-                        .expect("a Managed buffer over the pages");
-                let shared_bytes =
-                    (device.new_buffer_over_host_memory(OnFault::Die, range(2), shared, None))
-                        .unwrap()
-                        .expect("a Shared buffer over the pages");
+                let by_bytes = device
+                    .new_buffer_over_host_memory(range(1), managed, None)
+                    .expect("a Managed buffer over the pages");
+                let shared_bytes = device
+                    .new_buffer_over_host_memory(range(2), shared, None)
+                    .expect("a Shared buffer over the pages");
                 let (calls, blobs) = recorded(streams, |calls| {
                     calls.iter().filter(|c| c.selector == NO_COPY_BYTES).count() == 2
                 });

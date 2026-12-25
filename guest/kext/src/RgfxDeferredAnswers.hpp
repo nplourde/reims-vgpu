@@ -1,6 +1,6 @@
-// RgfxDeferredAnswers: the device's answers to the pipeline creates a process posts without
-// waiting (kRgfxAccelMethodSubmit with kRgfxSubmitDeferred), kept until the process takes them
-// (kRgfxAccelMethodTakeAnswers).
+// RgfxDeferredAnswers: the device's answers to the pipeline creates and the pipelines' awaits a
+// process posts without waiting (kRgfxAccelMethodSubmit with kRgfxSubmitDeferred), kept until the
+// process takes them (kRgfxAccelMethodTakeAnswers).
 //
 // The bundle posts a create that way only where the device accepted an equal one of its process
 // before: the create returns at once, its state taking that one's reflection, and only what the
@@ -14,6 +14,12 @@
 // A create posted so because the kext keeps an equal create's answer by its pipeline key
 // (kRgfxSubmitShared, RgfxSharedPipelines.hpp) holds that key in its slot: where the device does
 // not make its pipeline, answer hands the key back, for the kext to forget its kept answer.
+//
+// A PIPELINE_AWAIT is posted so too, and answered with a COMPLETE once the device has compiled its
+// pipeline, which may take a minute. Its slot is all it holds, no waiter and no thread, however
+// long that is: a thread of the process sleeps until the device has answered any of the context's
+// (any), one for all of them. Where no slot is free it is not posted, and the process asks again
+// once it has taken an answer.
 //
 // The caller holds the framebuffer's state lock around every call; a slot's seqno is read and
 // written atomically, as the post stamps it outside the lock. Header-only and free of the
@@ -44,8 +50,10 @@ public:
 
 	// A free slot for a create of context `context` (never 0), posted for the kept answer of
 	// pipeline key `key` (kKeyBytes) where `key` is not null, or -1 where every slot is held or
-	// the context holds PerContext of them.
-	int reserve(uint32_t context, const uint8_t *key = nullptr)
+	// the context holds PerContext of them. Its answer is an event of `type`: a create's
+	// PIPELINE_REFLECTION, or an await's COMPLETE.
+	int reserve(uint32_t context, const uint8_t *key = nullptr,
+	            uint32_t type = RGFX_EVT_PIPELINE_REFLECTION)
 	{
 		if (context == 0 || held(context) >= PerContext)
 			return -1;
@@ -54,6 +62,7 @@ public:
 			if (s.context != 0)
 				continue;
 			s.context = context;
+			s.type = type;
 			__atomic_store_n(&s.seqno, uint64_t{0}, __ATOMIC_RELEASE);
 			s.answered = false;
 			s.length = 0;
@@ -71,7 +80,7 @@ public:
 	// Frees slot `slot`, whose create was not posted.
 	void cancel(int slot) { m_slots[slot].context = 0; }
 
-	// Takes the answer to the create at `seqno`: its `header` (type, size and seqno) and the
+	// Takes the answer to the create or await at `seqno`: its `header` (type, size and seqno) and the
 	// `size` payload bytes at `payload` (the ring's; read once each), kept whole up to ReplyMax
 	// bytes. True where a slot waits for it. Where the slot holds a pipeline key and the answer
 	// is not a made pipeline's (its status not RGFX_PIPELINE_OK, or too short to say), the key
@@ -81,11 +90,11 @@ public:
 	{
 		if (refused != nullptr)
 			*refused = false;
-		if (header.seqno == 0 || header.type != RGFX_EVT_PIPELINE_REFLECTION)
+		if (header.seqno == 0)
 			return false;
 		for (uint32_t i = 0; i < N; i++) {
 			Slot &s = m_slots[i];
-			if (s.context == 0 || s.answered ||
+			if (s.context == 0 || s.answered || s.type != header.type ||
 			    __atomic_load_n(&s.seqno, __ATOMIC_ACQUIRE) != header.seqno)
 				continue;
 			const uint32_t head = static_cast<uint32_t>(sizeof(RgfxMsgHeader));
@@ -119,26 +128,75 @@ public:
 		return kAbsent;
 	}
 
+	// Where context `context`'s posted ones stand together: kAnswered where any is answered and
+	// not yet taken, else kWaiting where any waits, else kAbsent. One whose post has not stamped
+	// its seqno counts as neither.
+	State any(uint32_t context) const
+	{
+		State state = kAbsent;
+		for (uint32_t i = 0; i < N && context != 0; i++) {
+			const Slot &s = m_slots[i];
+			if (s.context != context)
+				continue;
+			if (s.answered)
+				return kAnswered;
+			if (__atomic_load_n(&s.seqno, __ATOMIC_ACQUIRE) != 0)
+				state = kWaiting;
+		}
+		return state;
+	}
+
 	// Copies context `context`'s answers, each whole, into the `capacity` bytes at `out`, in
 	// their seqnos' order, while they fit, freeing each slot copied: the bytes written, and in
 	// `*count` the answers. The rest stay for a later take.
 	uint32_t take(uint32_t context, uint8_t *out, uint32_t capacity, uint32_t *count)
 	{
-		uint32_t used = 0, taken = 0;
-		for (;;) {
-			Slot *first = nullptr;
-			for (uint32_t i = 0; i < N; i++) {
-				Slot &s = m_slots[i];
-				if (s.context == context && context != 0 && s.answered &&
-				    (first == nullptr || s.seqno < first->seqno))
-					first = &s;
+		static_assert(ReplyMax >= sizeof(RgfxMsgHeader), "an answer holds its header");
+		*count = 0;
+		if (context == 0 || capacity < sizeof(RgfxMsgHeader))
+			return 0;
+
+		// reserve bounds the caller's share. Collect its answered slots in one walk.
+		uint32_t ready[PerContext ? PerContext : 1];
+		uint32_t n = 0, shortest = ReplyMax;
+		for (uint32_t i = 0; i < N; i++) {
+			const Slot &s = m_slots[i];
+			if (s.context != context || !s.answered)
+				continue;
+			ready[n++] = i;
+			if (s.length < shortest)
+				shortest = s.length;
+		}
+		if (n == 0 || shortest > capacity)
+			return 0;
+
+		// A reused low slot may hold a later reply. Keep the earliest replies in
+		// order, at most as many as would fit at the shortest reply's length.
+		const uint32_t limit = capacity / shortest;
+		auto seq = [&](uint32_t i) {
+			return __atomic_load_n(&m_slots[i].seqno, __ATOMIC_ACQUIRE);
+		};
+		for (uint32_t i = 1; i < n; i++) {
+			const uint32_t slot = ready[i];
+			const uint64_t seqno = seq(slot);
+			uint32_t j = i < limit ? i : limit;
+			while (j != 0 && seqno < seq(ready[j - 1])) {
+				ready[j] = ready[j - 1];
+				j--;
 			}
-			if (first == nullptr || capacity - used < first->length)
+			ready[j] = slot;
+		}
+		if (n > limit)
+			n = limit;
+
+		uint32_t used = 0, taken = 0;
+		for (; taken < n; taken++) {
+			Slot &s = m_slots[ready[taken]];
+			if (capacity - used < s.length)
 				break;
-			memcpy(out + used, first->reply, first->length);
-			used += first->length;
-			taken++;
-			first->context = 0;
+			memcpy(out + used, s.reply, s.length);
+			used += s.length;
+			s.context = 0;
 		}
 		*count = taken;
 		return used;
@@ -156,12 +214,16 @@ public:
 		}
 	}
 
-	// Frees every slot of context `context`, answered or not: its close.
+	// Frees every slot of context `context`, answered or not: its close. One whose post has not
+	// stamped its seqno stays its thread's, which stamps it with no lock held: free, it could be
+	// another context's by then. The thread frees it, by cancel or, once it finds its context
+	// closed, by forget.
 	void drop(uint32_t context)
 	{
 		for (uint32_t i = 0; i < N; i++) {
-			if (m_slots[i].context == context)
-				m_slots[i].context = 0;
+			Slot &s = m_slots[i];
+			if (s.context == context && __atomic_load_n(&s.seqno, __ATOMIC_ACQUIRE) != 0)
+				s.context = 0;
 		}
 	}
 
@@ -195,6 +257,8 @@ private:
 		// The context the slot is held for; 0 while it is free.
 		uint32_t context;
 		uint32_t length;
+		// The event that answers it (reserve's).
+		uint32_t type;
 		// The create's seqno, 0 until its post stamps it.
 		uint64_t seqno;
 		bool answered;

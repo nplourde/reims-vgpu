@@ -1,25 +1,16 @@
 //! The raise channel: an exception as a plain value.
 //!
-//! [`Raise`] is what a raise carries and [`RaiseResult`] the channel. Each raise site decides its
-//! raise ([`on_fault`]): `Err` where a handler is always live ([`raise!`](crate::raise!)`(id)`), a
-//! death where none ever is ([`Raise::fatal`]), before any `Drop` runs, so lock guards stay held
-//! and nothing more is sent or written, and its caller's [`OnFault`] where both are reached
-//! ([`raise!`](crate::raise!)`(on => id)`). Deaths are [`death`], values kept for good
-//! [`kept`], and the scope where a death refuses its op instead [`refusals`].
+//! [`Raise`] is what a raise carries and [`RaiseResult`] the channel. A raise is `Err`, its
+//! caller's to catch or to end the process with ([`Raise::fatal`]). Deaths are [`death`], and the
+//! scope where a death refuses its op instead [`refusals`].
 
 pub mod death;
-pub mod kept;
-pub mod on_fault;
 pub mod refusals;
 
 use std::fmt;
 use std::panic::Location;
 
 pub use death::{DeathId, DeathKind, DeathSite, fatal};
-pub use kept::{Kept, keep_forever};
-pub use on_fault::OnFault;
-
-use crate::core::rt::held::Deferred;
 
 /// A raise's identity: what raised and why.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -27,6 +18,10 @@ pub enum RaiseId {
     /// An exception the platform raised at a send (a Metal or Foundation exception); the
     /// origin names the selector.
     Platform,
+    /// [`RaiseId::Platform`]'s, where the platform refused the send for want of the device's or
+    /// the host's memory: Metal ends a command buffer it has no memory for with
+    /// `MTLCommandBufferErrorOutOfMemory`.
+    Memory,
     /// A test's own raise, which dies uncaught at the site it names.
     #[cfg(any(test, feature = "testkit"))]
     Test {
@@ -41,6 +36,7 @@ impl fmt::Display for RaiseId {
             #[cfg(any(test, feature = "testkit"))]
             RaiseId::Test { name } => write!(f, "test.{name}"),
             RaiseId::Platform => f.write_str("platform.raised"),
+            RaiseId::Memory => f.write_str("platform.out-of-memory"),
         }
     }
 }
@@ -58,52 +54,14 @@ pub enum Origin {
     Boundary(&'static str),
 }
 
-/// A raise: its identity, an optional detail (diagnostics only) and its origin, and the values it
-/// carries outward ([`Raise::defer`]). A plain value: building one decides nothing, so tests
-/// build them freely. Two raises are equal by identity, detail and origin.
+/// A raise: its identity, an optional detail (diagnostics only) and its origin. A plain value:
+/// building one decides nothing, so tests build them freely.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Raise {
     id: RaiseId,
     detail: Option<Box<str>>,
     origin: Origin,
-    /// Released where a catch ends the raise, in its hold's holder
-    /// ([`Hold::land`](crate::core::rt::Hold::land)).
-    deferred: Deferred,
 }
-
-impl Clone for Raise {
-    /// The same identity, detail and origin: a kept answer thrown again (the device's
-    /// capabilities). A raise that carries values is never cloned, since each is released once.
-    fn clone(&self) -> Raise {
-        debug_assert!(self.deferred.is_empty(), "a raise that carries values");
-        Raise {
-            id: self.id,
-            detail: self.detail.clone(),
-            origin: self.origin,
-            deferred: Deferred::default(),
-        }
-    }
-}
-
-impl fmt::Debug for Raise {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut d = f.debug_struct("Raise");
-        d.field("id", &self.id)
-            .field("detail", &self.detail)
-            .field("origin", &self.origin);
-        if !self.deferred.is_empty() {
-            d.field("deferred", &self.deferred);
-        }
-        d.finish()
-    }
-}
-
-impl PartialEq for Raise {
-    fn eq(&self, other: &Raise) -> bool {
-        (self.id, &self.detail, self.origin) == (other.id, &other.detail, other.origin)
-    }
-}
-
-impl Eq for Raise {}
 
 /// The raise channel. There is no `From` between it and an expected error or a death.
 pub type RaiseResult<T> = Result<T, Raise>;
@@ -116,7 +74,6 @@ impl Raise {
             id: id.into(),
             detail: None,
             origin: Origin::Core(Location::caller()),
-            deferred: Deferred::default(),
         }
     }
 
@@ -126,7 +83,14 @@ impl Raise {
             id: RaiseId::Platform,
             detail: None,
             origin: Origin::Platform(sel),
-            deferred: Deferred::default(),
+        }
+    }
+
+    /// [`Raise::platform`]'s, for want of memory ([`RaiseId::Memory`]).
+    pub fn memory(sel: &'static str) -> Raise {
+        Raise {
+            id: RaiseId::Memory,
+            ..Raise::platform(sel)
         }
     }
 
@@ -137,7 +101,6 @@ impl Raise {
             id: RaiseId::Platform,
             detail: None,
             origin: Origin::Boundary(site),
-            deferred: Deferred::default(),
         }
     }
 
@@ -145,21 +108,6 @@ impl Raise {
     pub fn with_detail(mut self, detail: impl fmt::Display) -> Raise {
         self.detail = Some(detail.to_string().into_boxed_str());
         self
-    }
-
-    /// The same raise, carrying `v` outward: `v` is released where a catch ends the raise, in its
-    /// hold's holder ([`Hold::land`](crate::core::rt::Hold::land)), after the catcher's report, and
-    /// never if it dies. It takes its place among that holder's values at the point it was
-    /// deferred.
-    pub fn defer<T: std::any::Any + Send>(mut self, v: T) -> Raise {
-        self.deferred.push(v);
-        self
-    }
-
-    /// What it carries, for a landing frame to add its values to ([`crate::core::rt::Held::raising`])
-    /// and a catch to land ([`Hold::land`](crate::core::rt::Hold::land)).
-    pub(crate) fn deferred_mut(&mut self) -> &mut Deferred {
-        &mut self.deferred
     }
 
     /// Its identity.
@@ -182,10 +130,8 @@ impl Raise {
         death_site(self.id, self.origin)
     }
 
-    /// Dies with this raise, even under a handler: a frame that cannot carry a raise. What it
-    /// carries is never released.
-    pub fn fatal(mut self) -> ! {
-        self.deferred.forget();
+    /// Dies with this raise, even under a handler: a frame that cannot carry a raise.
+    pub fn fatal(self) -> ! {
         let id = DeathId::Raised {
             id: self.id,
             origin: self.origin,
@@ -215,12 +161,12 @@ pub(crate) fn death_site(id: RaiseId, origin: Origin) -> DeathSite {
             file: name,
             line: 0,
         },
-        (RaiseId::Platform, Origin::Core(at)) => DeathSite {
+        (RaiseId::Platform | RaiseId::Memory, Origin::Core(at)) => DeathSite {
             kind: DeathKind::UncaughtObjc,
             file: at.file(),
             line: at.line(),
         },
-        (RaiseId::Platform, Origin::Boundary(site)) => DeathSite {
+        (RaiseId::Platform | RaiseId::Memory, Origin::Boundary(site)) => DeathSite {
             kind: DeathKind::UncaughtObjc,
             file: site,
             line: 0,
@@ -238,34 +184,10 @@ impl fmt::Display for Raise {
     }
 }
 
-/// A raise of `id`, with an optional `detail`, returned from the enclosing function:
-/// - `raise!(id)` or `raise!(id, detail)` at a site no path reaches without a handler, which
-///   returns `Err`, the caller's to catch;
-/// - `raise!(on => id)` or `raise!(on => id, detail)` in a function reached both ways, whose
-///   caller says by `on` which way this call is ([`OnFault::throw`]): [`OnFault::Die`] dies here,
-///   before any `Drop` runs, and [`OnFault::Return`] returns `Err`.
-///
-/// A site no path reaches under a handler dies there, written out:
-/// `Raise::new(id).with_detail(detail).fatal()`.
-#[macro_export]
-macro_rules! raise {
-    ($on:expr => $id:expr) => {
-        return $on.throw($crate::core::raise::Raise::new($id))
-    };
-    ($on:expr => $id:expr, $detail:expr) => {
-        return $on.throw($crate::core::raise::Raise::new($id).with_detail($detail))
-    };
-    ($id:expr) => {
-        return Err($crate::core::raise::Raise::new($id))
-    };
-    ($id:expr, $detail:expr) => {
-        return Err($crate::core::raise::Raise::new($id).with_detail($detail))
-    };
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::testkit::capture::catch_death;
 
     /// Building a raise decides nothing; its detail and id read back
     #[test]
@@ -274,5 +196,25 @@ mod tests {
         assert_eq!(r.detail(), Some("no task 7"));
         assert_eq!(r.to_string(), "test.raise: no task 7");
         assert!(matches!(r.origin(), Origin::Core(_)));
+    }
+
+    /// A raise's own death dies at its site, and a platform raise's at its selector
+    #[test]
+    fn a_fatal_raise_dies_at_its_site() {
+        let a_raise = Raise::new(RaiseId::Test { name: "raise" });
+        let d = catch_death(|| -> RaiseResult<()> { a_raise.fatal() });
+        assert_eq!(
+            d.map_err(|s| (s.kind, s.file)),
+            Err((DeathKind::UnhandledRaise, "raise"))
+        );
+        let d = catch_death(|| -> RaiseResult<()> { Raise::platform("commit").fatal() });
+        assert_eq!(
+            d,
+            Err(DeathSite {
+                kind: DeathKind::UncaughtObjc,
+                file: "commit",
+                line: 0
+            })
+        );
     }
 }

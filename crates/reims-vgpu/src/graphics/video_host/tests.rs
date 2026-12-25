@@ -3,20 +3,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use reims_vgpu_graphics::wire::RGFX_VIDEO_CODEC_H264;
-#[cfg(target_os = "linux")]
-use reims_vgpu_video::core::backend::DeviceWrite;
-#[cfg(target_os = "linux")]
-use reims_vgpu_video::core::device_memory::GuestTarget;
 use reims_vgpu_video::core::device_memory::MemoryLife;
 use reims_vgpu_video::core::device_wait::Unfinished;
 use reims_vgpu_video::core::runtime::{Counted, StdRuntime};
+use reims_vgpu_vulkan::core::platform::resource::SurfaceHandle;
 use reims_vgpu_vulkan::core::testkit::FakePlatform;
 use reims_vgpu_vulkan::core::testkit::calllog::Arg;
 use reims_vgpu_vulkan::core::testkit::objects::CompleteOn;
 
-#[cfg(target_os = "linux")]
-use super::super::vaapi::{ScratchCopier, ScratchSource, stand_in_fills};
 use super::*;
+use crate::platform::counted;
 
 type P = FakePlatform;
 type FakeBuffer = <P as Platform>::Buffer;
@@ -42,11 +38,7 @@ const SHORT: [Extent; 2] = [
 ];
 
 fn buffer(p: &FakePlatform, len: u64, options: u64) -> FakeBuffer {
-    let b = (p
-        .device()
-        .new_buffer_of_length(OnFault::Return, len, options))
-    .unwrap()
-    .unwrap();
+    let b = p.device().new_buffer_of_length(len, options).unwrap();
     if options == STORAGE_SHARED {
         // SAFETY: the fake's Shared buffer holds `len` host bytes.
         unsafe { std::ptr::write_bytes(b.contents().as_ptr::<u8>(), UNTOUCHED, len as usize) };
@@ -60,24 +52,18 @@ fn bytes(b: &FakeBuffer) -> Vec<u8> {
     unsafe { std::slice::from_raw_parts(b.contents().as_ptr::<u8>(), b.length() as usize) }.to_vec()
 }
 
-/// A plane's clear to zeros as the surface cache makes it (`shapes::zeros_pass`): a render pass
-/// whose one colour attachment is `image`, loaded by a clear and stored.
-fn zeros_pass(
-    p: &FakePlatform,
-    image: &<P as Platform>::Texture,
-) -> <P as Platform>::RenderPassDescriptor {
-    use reims_vgpu_vulkan::core::platform::descriptor::RenderPassDescriptor as _;
-    use reims_vgpu_vulkan::core::platform::values::ColorAttachmentSet;
-    let pass = p.render_pass_descriptor();
-    let attachment = ColorAttachmentSet {
-        texture: Some(Some(image)),
-        load_action: Some(2),
-        store_action: Some(1),
-        ..ColorAttachmentSet::default()
-    };
-    pass.set_color_attachment(OnFault::Return, 0, &attachment)
-        .unwrap();
-    pass
+/// The argument of a render encoder's make for a plane's clear to zeros: a pass whose one colour
+/// attachment is `image`, loaded by a clear and stored.
+fn clears(image: &<P as Platform>::Texture) -> Arg {
+    use reims_vgpu_vulkan::core::platform::types::ClearColor;
+    use reims_vgpu_vulkan::core::platform::values::{AttachmentDesc, RenderPassDesc};
+    let pass: RenderPassDesc<'_, P> = RenderPassDesc::of_color(AttachmentDesc {
+        load_action: 2,
+        store_action: 1,
+        clear: ClearColor::default(),
+        ..AttachmentDesc::color(image)
+    });
+    Arg::val(&pass)
 }
 
 /// What the decoder and its pictures saw, in order.
@@ -86,6 +72,10 @@ enum Seen {
     Sets(Vec<u8>),
     /// An access unit: its host address and length.
     Unit(usize, usize),
+    /// An access unit whose picture lands nowhere.
+    Passed(Vec<u8>),
+    /// The wait for the last picture passed, so many of them waited for by then.
+    Waited(usize),
     /// A picture's landing: whether each plane's host bytes were staged.
     Landed {
         luma: bool,
@@ -143,11 +133,6 @@ enum Picture {
     /// output's device caches ([`Landing::failed_in_caches`]) where the flag says so, else in its
     /// pages. The work is kept on the landing's thread until the given flag is set.
     StallUnlent(Arc<AtomicBool>, bool),
-    /// Copied into the output's device caches by the VA-API arm's GPU copier, as it lands a
-    /// picture the driver declined to write there (`super::vaapi`'s `gpu_copy`), from a scratch
-    /// the picture leaves as the copier made it ([`Blank`]).
-    #[cfg(target_os = "linux")]
-    CopiedByGpu(Arc<Mutex<ScratchCopier<P>>>),
 }
 
 /// Where a picture of the test's waits before it lands ([`Picture::Gated`]): it says on `at` that
@@ -180,38 +165,6 @@ impl GateKey {
     /// Opens the gate.
     fn open(&self) {
         self.go.send(()).unwrap();
-    }
-}
-
-/// A 96x64 picture of 8 bits, the size of [`planes`]' luma plane, whose source leaves the
-/// copier's scratch as it was made.
-#[cfg(target_os = "linux")]
-struct Blank;
-
-#[cfg(target_os = "linux")]
-impl ScratchSource for Blank {
-    fn bit_depth(&self) -> u32 {
-        8
-    }
-
-    fn crop_origin(&self) -> (u32, u32) {
-        (0, 0)
-    }
-
-    fn coded_size(&self) -> (u32, u32) {
-        (96, 64)
-    }
-
-    fn width(&self) -> u32 {
-        96
-    }
-
-    fn height(&self) -> u32 {
-        64
-    }
-
-    fn write_into(&self, _: &GuestTarget<'_>) -> Result<DeviceWrite, BackendError> {
-        Ok(DeviceWrite::Written)
     }
 }
 
@@ -366,16 +319,6 @@ impl HostPicture<P> for Picture {
                     Err(failed)
                 }
             }
-            #[cfg(target_os = "linux")]
-            Picture::CopiedByGpu(copier) => {
-                match (copier.lock()).copy_picture(&Blank, to.luma, to.chroma)? {
-                    DeviceWrite::Written => {
-                        to.copied_by_gpu();
-                        Ok(())
-                    }
-                    DeviceWrite::Declined(why) => Err(why.into()),
-                }
-            }
         }
     }
 }
@@ -390,7 +333,28 @@ struct Decoder {
     most_unlanded: usize,
 }
 
+/// A picture that lands nowhere, which logs its wait.
+struct Passed(Log);
+
+impl PassedPicture for Passed {
+    fn wait(self: Box<Self>) -> Result<(), BackendError> {
+        let mut log = self.0.lock();
+        let waited = log.iter().filter(|s| matches!(s, Seen::Waited(_))).count();
+        log.push(Seen::Waited(waited + 1));
+        Ok(())
+    }
+}
+
 impl HostDecoder<P> for Decoder {
+    fn passes(&self) -> bool {
+        true
+    }
+
+    fn pass(&mut self, au: &[u8]) -> Result<Option<Box<dyn PassedPicture>>, BackendError> {
+        self.log.lock().push(Seen::Passed(au.to_vec()));
+        Ok(Some(Box::new(Passed(Arc::clone(&self.log)))))
+    }
+
     fn parameter_sets(&mut self, sets: &[u8]) -> Result<(), BackendError> {
         self.log.lock().push(Seen::Sets(sets.to_vec()));
         Ok(())
@@ -464,7 +428,6 @@ fn planes<'a>(
         cached: buffer.contents().is_null(),
         pages: None,
         cache: None,
-        rows_room: None,
         image: None,
         surface: None,
         #[cfg(windows)]
@@ -475,14 +438,12 @@ fn planes<'a>(
 
 fn decode<'a>(
     bitstream: &'a FakeBuffer,
-    sets: &'a [u8],
     (luma, chroma): (VideoPlane<'a, P>, VideoPlane<'a, P>),
 ) -> VideoDecode<'a, P> {
     VideoDecode {
         bitstream,
         offset: 256,
         size: 100,
-        parameter_sets: sets,
         luma,
         chroma,
         output_rows: 0,
@@ -562,14 +523,15 @@ fn a_decode_hands_its_parameter_sets_then_its_access_unit_in_place() {
     let pages = buffer(&p, 16384, STORAGE_SHARED);
     let sets = [0, 0, 0, 1, 0x67, 0x42];
     let at = bitstream.contents().addr() + 256;
+    s.parameter_sets(&sets).unwrap();
     assert_eq!(
-        s.decode(&decode(&bitstream, &sets, planes(&pages, &pages, 96)))
+        s.decode(&decode(&bitstream, planes(&pages, &pages, 96)))
             .unwrap()
             .value,
         1
     );
     assert_eq!(
-        s.decode(&decode(&bitstream, &[], planes(&pages, &pages, 96)))
+        s.decode(&decode(&bitstream, planes(&pages, &pages, 96)))
             .unwrap()
             .value,
         2
@@ -594,6 +556,121 @@ fn a_decode_hands_its_parameter_sets_then_its_access_unit_in_place() {
     assert_eq!(landed, [in_pages.clone(), in_pages]);
 }
 
+/// A session made again from what another saved hands its decoder the pictures that one kept,
+/// landing nowhere, at its next decode and before it, holding no more of them than the decoder
+/// spares; at a picture that starts afresh it hands it none. Each saves again as the first would.
+#[test]
+fn a_session_goes_on_from_what_another_saved() {
+    let p = FakePlatform::new();
+    let pages = buffer(&p, 16384, STORAGE_SHARED);
+    // An access unit of one slice, of 100 bytes with its start code: an IDR picture's, or a P's.
+    let unit = |kind: u8, n: u8| {
+        let bitstream = buffer(&p, 4096, STORAGE_SHARED);
+        let mut au = vec![n | 0x80; 100];
+        au[..5].copy_from_slice(&[0, 0, 0, 1, kind]);
+        // SAFETY: the fake's Shared buffer holds 4096 host bytes.
+        let to = unsafe { bitstream.contents().as_ptr::<u8>().add(256) };
+        // SAFETY: as above, and nothing else uses them yet.
+        unsafe { std::ptr::copy_nonoverlapping(au.as_ptr(), to, au.len()) };
+        (bitstream, au)
+    };
+    let (idr, idr_bytes) = unit(0x65, 1);
+    let (second, second_bytes) = unit(0x41, 2);
+    let (third, _) = unit(0x41, 3);
+    let hand = |s: &HostVideoSession<P>, unit: &FakeBuffer| {
+        let decode = decode(unit, planes(&pages, &pages, 96));
+        s.decode(&decode).unwrap().value
+    };
+    let first = session(&p, vec![], &Log::default());
+    hand(&first, &idr);
+    assert_eq!((first.is_savable(), first.saved()), (false, None));
+    let first = session(&p, vec![], &Log::default());
+    first.keep_for_save();
+    hand(&first, &idr);
+    hand(&first, &second);
+    assert!(first.is_savable());
+    let saved = first.saved().unwrap();
+
+    let again = |unit: &FakeBuffer| {
+        let log = Log::default();
+        let s = session_sparing(&p, vec![], &log, 1);
+        assert!(!s.restore(&saved[1..]), "bytes no session saved");
+        assert!(s.restore(&saved));
+        assert_eq!(s.saved().as_ref(), Some(&saved), "before its next decode");
+        assert_eq!(hand(&s, unit), 1);
+        let handed: Vec<_> = (log.lock().iter())
+            .filter(|seen| !matches!(seen, Seen::Landed { .. }))
+            .cloned()
+            .collect();
+        (handed, s.saved())
+    };
+    let at = |unit: &FakeBuffer| Seen::Unit(unit.contents().addr() + 256, 100);
+    let (handed, after) = again(&third);
+    assert_eq!(
+        handed,
+        [
+            Seen::Passed(idr_bytes),
+            Seen::Waited(1),
+            Seen::Passed(second_bytes),
+            Seen::Waited(2),
+            at(&third)
+        ]
+    );
+    hand(&first, &third);
+    assert_eq!(after, first.saved());
+    let (handed, after) = again(&idr);
+    assert_eq!(handed, [at(&idr)]);
+    hand(&first, &idr);
+    assert_eq!(after, first.saved());
+
+    // Parameter sets that come before the first decode go after what was kept, in their place.
+    let (sets, log) = ([0, 0, 0, 1, 0x67, 0x42], Log::default());
+    let s = session_sparing(&p, vec![], &log, 1);
+    assert!(s.restore(&saved));
+    s.parameter_sets(&sets).unwrap();
+    assert!(
+        log.lock().is_empty(),
+        "the decoder is handed what was kept first"
+    );
+    hand(&s, &third);
+    let handed: Vec<_> = (log.lock().iter())
+        .filter(|seen| !matches!(seen, Seen::Landed { .. } | Seen::Waited(_)))
+        .cloned()
+        .collect();
+    let [Seen::Passed(_), Seen::Passed(_), after @ ..] = &handed[..] else {
+        panic!("the units kept, then the rest: {handed:?}");
+    };
+    assert_eq!(after, [Seen::Sets(sets.to_vec()), at(&third)]);
+}
+
+/// Parameter sets reach the decoder whatever becomes of the picture they came with: a decode the
+/// session refuses at its take (an output plane past its buffer) leaves them in force for the
+/// next one, which comes without.
+#[test]
+fn a_refused_decodes_parameter_sets_stay_with_the_decoder() {
+    let p = FakePlatform::new();
+    let log = Log::default();
+    let s = session(&p, vec![], &log);
+    let bitstream = buffer(&p, 4096, STORAGE_SHARED);
+    let (pages, short) = (
+        buffer(&p, 16384, STORAGE_SHARED),
+        buffer(&p, 4096, STORAGE_SHARED),
+    );
+    let sets = [0, 0, 0, 1, 0x67, 0x42];
+    s.parameter_sets(&sets).unwrap();
+    let refused = s.decode(&decode(&bitstream, planes(&pages, &short, 96)));
+    assert!(refused.is_err(), "a chroma plane past its buffer");
+    let next = s.decode(&decode(&bitstream, planes(&pages, &pages, 96)));
+    assert_eq!(next.unwrap().value, 1);
+    assert!(event_of(&s).wait_until_signaled_value(1, 10_000));
+    let at = bitstream.contents().addr() + 256;
+    let handed: Vec<Seen> = (log.lock().iter())
+        .filter(|seen| !matches!(seen, Seen::Landed { .. }))
+        .cloned()
+        .collect();
+    assert_eq!(handed, [Seen::Sets(sets.to_vec()), Seen::Unit(at, 100)]);
+}
+
 /// A picture lands in the surface's pages, its crop's rows alone, the bytes past each row and
 /// past its rows as they were: by the hardware through the host bytes, and by a CPU copy.
 #[test]
@@ -608,13 +685,13 @@ fn a_picture_lands_in_the_pages_its_rows_alone() {
         buffer(&p, 16384, STORAGE_SHARED),
     );
     assert_eq!(
-        s.decode(&decode(&bitstream, &[], planes(&first, &first, 96)))
+        s.decode(&decode(&bitstream, planes(&first, &first, 96)))
             .unwrap()
             .value,
         1
     );
     assert_eq!(
-        s.decode(&decode(&bitstream, &[], planes(&second, &second, 96)))
+        s.decode(&decode(&bitstream, planes(&second, &second, 96)))
             .unwrap()
             .value,
         2
@@ -641,7 +718,7 @@ fn a_plane_in_a_device_cache_lands_staged_then_copied() {
     let bitstream = buffer(&p, 4096, STORAGE_SHARED);
     let cache = buffer(&p, 16384, PRIVATE);
     assert_eq!(
-        s.decode(&decode(&bitstream, &[], planes(&cache, &cache, 128)))
+        s.decode(&decode(&bitstream, planes(&cache, &cache, 128)))
             .unwrap()
             .value,
         1
@@ -672,7 +749,7 @@ fn a_plane_in_a_device_cache_lands_staged_then_copied() {
     // Rows narrower than their pitch: one copy a row. The luma plane in pages lands in place.
     let pages = buffer(&p, 16384, STORAGE_SHARED);
     assert_eq!(
-        s.decode(&decode(&bitstream, &[], planes(&pages, &cache, 96)))
+        s.decode(&decode(&bitstream, planes(&pages, &cache, 96)))
             .unwrap()
             .value,
         2
@@ -724,7 +801,7 @@ fn a_picture_the_gpu_copied_from_a_scratch_counts_as_staged_by_the_hardware() {
     let bitstream = buffer(&p, 4096, STORAGE_SHARED);
     let cache = buffer(&p, 16384, PRIVATE);
     let decoded = s
-        .decode(&decode(&bitstream, &[], planes(&cache, &cache, 128)))
+        .decode(&decode(&bitstream, planes(&cache, &cache, 128)))
         .unwrap();
     assert!(event_of(&s).wait_until_signaled_value(1, 10_000));
     assert!(decoded.landed.as_deref().is_some_and(|l| !l.failed()));
@@ -759,8 +836,8 @@ impl reims_vgpu_vulkan::core::platform::resource::SurfaceMemory for Acquires {
         Ok(())
     }
 
-    fn handle(&self) -> reims_vgpu_vulkan::core::platform::resource::SurfaceHandle {
-        reims_vgpu_vulkan::core::platform::resource::SurfaceHandle::DmaBuf
+    fn handle(&self) -> SurfaceHandle {
+        SurfaceHandle::DmaBuf
     }
 
     fn in_place(&self) -> bool {
@@ -798,9 +875,7 @@ impl InCache {
             height: 64,
             ..TextureDesc::default()
         });
-        let texture = (p.device().new_texture(OnFault::Return, &desc))
-            .unwrap()
-            .unwrap();
+        let texture = p.device().new_texture(&desc).unwrap();
         InCache {
             s,
             memory,
@@ -822,11 +897,10 @@ impl InCache {
             offset: 0,
             bytes_per_row: 128,
             rows: 64,
-            clear: None,
             zeros: false,
         });
         (self.s)
-            .decode(&decode(&self.bitstream, &[], (luma, chroma)))
+            .decode(&decode(&self.bitstream, (luma, chroma)))
             .unwrap()
     }
 }
@@ -999,7 +1073,7 @@ fn a_stalled_landing_whose_kept_work_writes_nothing_lent_fails_at_once() {
     let s = session(&p, answers, &log);
     let bitstream = buffer(&p, 4096, STORAGE_SHARED);
     let pages = buffer(&p, 16384, STORAGE_SHARED);
-    let d = || decode(&bitstream, &[], planes(&pages, &pages, 96));
+    let d = || decode(&bitstream, planes(&pages, &pages, 96));
     let stalled = s.decode(&d()).unwrap();
     let next = s.decode(&d()).unwrap();
     assert!(
@@ -1063,7 +1137,7 @@ fn a_stalled_landing_in_its_pages_is_signalled_once_its_kept_work_is_let_go() {
     let s = session(&p, answers, &log);
     let bitstream = buffer(&p, 4096, STORAGE_SHARED);
     let pages = buffer(&p, 16384, STORAGE_SHARED);
-    let d = || decode(&bitstream, &[], planes(&pages, &pages, 96));
+    let d = || decode(&bitstream, planes(&pages, &pages, 96));
     let held = counted(STALL_HELD_CODE);
     let stalled = s.decode(&d()).unwrap();
     let next = s.decode(&d()).unwrap();
@@ -1081,73 +1155,6 @@ fn a_stalled_landing_in_its_pages_is_signalled_once_its_kept_work_is_let_go() {
     assert_eq!(counted(STALL_HELD_CODE), held + 1);
 }
 
-/// A picture the VA-API arm's GPU copy lands in its output's device caches, whose copy's wait
-/// failed (on the stand-in device, as a lost device's does) while the copy still runs, writing
-/// the caches, fails; the copier keeps the copy on `Lingering` from the landing's thread
-/// (`super::vaapi`'s `gpu_copy`), so the session signals its value only once the copy's command
-/// buffer ends ([`hold_stalled_landing`]), the held stall counted.
-#[cfg(target_os = "linux")]
-#[test]
-fn a_landing_whose_gpu_copy_lost_its_wait_is_signalled_once_the_copy_ends() {
-    use crate::platform::counted;
-    let p = FakePlatform::new();
-    let world = p.world();
-    stand_in_fills(world);
-    world.give_dma_buf_memory(true);
-    let copier = ScratchCopier::on(&p.device(), StdRuntime::shared());
-    let copier = Arc::new(Mutex::new(copier));
-    let log = Log::default();
-    let answers = vec![Ok(Some(Picture::CopiedByGpu(Arc::clone(&copier))))];
-    let s = session(&p, answers, &log);
-    let bitstream = buffer(&p, 4096, STORAGE_SHARED);
-    // A device cache with memory, which the copy's stand-in writes: a dma-buf buffer's.
-    let cache = (p.device().new_dma_buf_buffer_of_length_padding_unobserved(
-        OnFault::Return,
-        16384,
-        PRIVATE,
-        Some(0),
-    ))
-    .expect("no raise")
-    .expect("a cache");
-    // The scratch's zero fill is waited for as any, and the copy's wait is lost.
-    p.script().after("waitUntilCompleted", 1, lost_wait());
-    let (copy_ends, stop) = (AtomicBool::new(false), AtomicBool::new(false));
-    std::thread::scope(|scope| {
-        // The device's GPU: each command buffer done at once, but the copy's, until it may end.
-        let gpu = scope.spawn(|| {
-            let clock = StdRuntime;
-            poll_until(&clock, clock.deadline_in(Duration::from_secs(20)), || {
-                for id in world.committed() {
-                    if !world.runs_stand_in(id) || copy_ends.load(Ordering::SeqCst) {
-                        let done = CommandBufferStatus::COMPLETED;
-                        world.complete(id, done, None, CompleteOn::Caller);
-                    }
-                }
-                stop.load(Ordering::SeqCst).then_some(())
-            })
-        });
-        let held = counted(STALL_HELD_CODE);
-        let stalled = s
-            .decode(&decode(&bitstream, &[], planes(&cache, &cache, 96)))
-            .unwrap();
-        assert_eq!(stalled.value, 1);
-        assert!(
-            !signalled_within(&s, 1, Duration::from_millis(500)),
-            "no signal while the copy runs"
-        );
-        assert_eq!(counted(STALL_HELD_CODE), held + 1, "the held stall");
-        copy_ends.store(true, Ordering::SeqCst);
-        assert!(
-            signalled_within(&s, 1, Duration::from_secs(10)),
-            "signalled once the copy ended"
-        );
-        assert!(stalled.landed.as_deref().is_some_and(Landed::failed));
-        assert_eq!(s.counts.lock().failed, 1);
-        stop.store(true, Ordering::SeqCst);
-        assert!(gpu.join().expect("the GPU's thread").is_some());
-    });
-}
-
 /// A copy into the output's caches that the platform makes no blit encoder for fails the
 /// picture's landing: the caches never held the picture, so its value is signalled with its
 /// command buffer failing, counted as a failure to land, and no reader is handed the caches'
@@ -1162,7 +1169,7 @@ fn a_copy_into_caches_the_platform_makes_no_blit_encoder_for_fails_the_landing()
     let bitstream = buffer(&p, 4096, STORAGE_SHARED);
     let cache = buffer(&p, 16384, PRIVATE);
     p.script().push("blitCommandEncoder", Step::Nil);
-    let unmade = (s.decode(&decode(&bitstream, &[], planes(&cache, &cache, 128)))).unwrap();
+    let unmade = (s.decode(&decode(&bitstream, planes(&cache, &cache, 128)))).unwrap();
     assert_eq!(unmade.value, 1);
     assert!(event_of(&s).wait_until_signaled_value(1, 10_000));
     assert!(
@@ -1176,7 +1183,7 @@ fn a_copy_into_caches_the_platform_makes_no_blit_encoder_for_fails_the_landing()
     assert_eq!(s.counts.lock().failed, 1);
     assert_eq!(s.counts.lock().unmade, 1, "counted in its class");
 
-    let next = (s.decode(&decode(&bitstream, &[], planes(&cache, &cache, 128)))).unwrap();
+    let next = (s.decode(&decode(&bitstream, planes(&cache, &cache, 128)))).unwrap();
     assert_eq!(next.value, 2);
     assert!(event_of(&s).wait_until_signaled_value(2, 10_000));
     assert_eq!(
@@ -1204,7 +1211,7 @@ fn a_staging_copy_into_caches_the_platform_refuses_fails_the_landing() {
     let bitstream = buffer(&p, 4096, STORAGE_SHARED);
     let cache = buffer(&p, 16384, PRIVATE);
     p.script().push(COPY, Step::Nil);
-    let refused = (s.decode(&decode(&bitstream, &[], planes(&cache, &cache, 128)))).unwrap();
+    let refused = (s.decode(&decode(&bitstream, planes(&cache, &cache, 128)))).unwrap();
     assert_eq!(refused.value, 1);
     assert!(event_of(&s).wait_until_signaled_value(1, 10_000));
     assert_eq!(
@@ -1219,103 +1226,12 @@ fn a_staging_copy_into_caches_the_platform_refuses_fails_the_landing() {
     assert_eq!(s.counts.lock().failed, 1);
     assert_eq!(s.counts.lock().unmade, 1, "counted in its class");
 
-    let next = (s.decode(&decode(&bitstream, &[], planes(&cache, &cache, 128)))).unwrap();
+    let next = (s.decode(&decode(&bitstream, planes(&cache, &cache, 128)))).unwrap();
     assert_eq!(next.value, 2);
     assert!(event_of(&s).wait_until_signaled_value(2, 10_000));
     assert!(next.landed.as_deref().is_some_and(|l| !l.failed()));
     assert_eq!(s.counts.lock().failed, 1, "the first picture's alone");
     drop(s);
-}
-
-/// A copy into the output's caches whose wait fails once it was committed (on the rt platform,
-/// a lost device), which the GPU may run still, reading the staging buffer, fails the picture's
-/// landing, its command buffer failing, and the staging buffer is kept out of use: the next
-/// picture stages in a new one, and lands as any.
-#[test]
-fn a_copy_into_caches_whose_wait_fails_keeps_its_staging_buffer_out_of_use() {
-    use reims_vgpu_vulkan::core::testkit::Step;
-    let p = FakePlatform::new();
-    p.world().set_auto_complete(Some(CompleteOn::Caller));
-    let log = Log::default();
-    let s = session(&p, vec![], &log);
-    let bitstream = buffer(&p, 4096, STORAGE_SHARED);
-    let cache = buffer(&p, 16384, PRIVATE);
-    p.script().push(
-        "waitUntilCompleted",
-        Step::Raise {
-            name: "NSInternalInconsistencyException".to_owned(),
-            reason: "the device is lost".to_owned(),
-        },
-    );
-    let failed = (s.decode(&decode(&bitstream, &[], planes(&cache, &cache, 128)))).unwrap();
-    assert_eq!(failed.value, 1);
-    assert!(event_of(&s).wait_until_signaled_value(1, 10_000));
-    assert!(
-        failed.landed.as_deref().is_some_and(Landed::failed),
-        "its command buffer completes as a picture's that did not land"
-    );
-    assert_eq!(s.counts.lock().failed, 1);
-    let first = p.call_log().calls_to(COPY);
-    assert_eq!(first.len(), 2, "the picture's copies, committed");
-
-    let next = (s.decode(&decode(&bitstream, &[], planes(&cache, &cache, 128)))).unwrap();
-    assert_eq!(next.value, 2);
-    assert!(event_of(&s).wait_until_signaled_value(2, 10_000));
-    assert!(next.landed.as_deref().is_some_and(|l| !l.failed()));
-    assert_eq!(s.counts.lock().failed, 1, "the first picture's alone");
-    let copies = p.call_log().calls_to(COPY);
-    assert_eq!(copies.len(), 4, "the next picture's copies");
-    assert_ne!(
-        copies[2].args[0], first[0].args[0],
-        "the next picture staged in a new buffer"
-    );
-    assert_eq!(copies[3].args[0], copies[2].args[0]);
-    drop(s);
-}
-
-/// What a route keeps out of use ([`OutOfUse`]) is one buffer at most: the first parked is kept,
-/// taken from its slot; at a second the route ends, for that one's reason, the buffer left in
-/// its slot; later parks end nothing more and keep nothing more, the first reason staying, and
-/// an end of another kind keeps the first reason too.
-#[test]
-fn a_route_keeps_one_buffer_out_of_use_and_ends_at_a_second() {
-    let mut out = OutOfUse::new();
-    assert_eq!((out.keeps(), out.ended()), (false, None));
-    let mut slot = Some(1);
-    assert_eq!(out.park(&mut slot, "its wait: lost"), Ok(()));
-    assert_eq!(slot, None, "taken out of use");
-    assert_eq!((out.keeps(), out.ended()), (true, None));
-
-    let mut slot = Some(2);
-    assert_eq!(
-        out.park(&mut slot, "its wait: lost again"),
-        Err("its wait: lost again".to_owned())
-    );
-    assert_eq!(slot, Some(2), "left where the route holds it");
-    assert_eq!(out.ended(), Some("its wait: lost again"));
-    for n in 3..8 {
-        let mut slot = Some(n);
-        assert_eq!(
-            out.park(&mut slot, "its wait: lost later"),
-            Err("its wait: lost again".to_owned())
-        );
-        assert_eq!(slot, Some(n));
-    }
-    assert_eq!(out.end("refused".to_owned()), "its wait: lost again");
-    assert_eq!(out.kept, Some(1), "the first alone kept");
-
-    let mut refused = OutOfUse::<u32>::new();
-    assert_eq!(refused.end("no scratch".to_owned()), "no scratch");
-    let mut slot = Some(1);
-    assert_eq!(
-        refused.park(&mut slot, "its wait: lost"),
-        Err("no scratch".to_owned())
-    );
-    assert_eq!(
-        (slot, refused.keeps()),
-        (Some(1), false),
-        "an ended route keeps none"
-    );
 }
 
 /// A stage on the stand-in device, its auto-completion `auto`, and an output of two planes in a
@@ -1327,93 +1243,18 @@ fn staging_rig(auto: Option<CompleteOn>) -> (FakePlatform, Stage<P>, DecodeOutpu
         device: p.device(),
         queue: None,
         buffer: None,
-        out_of_use: OutOfUse::new(),
         unmade: false,
     };
     let bitstream = buffer(&p, 4096, STORAGE_SHARED);
     let cache = buffer(&p, 16384, PRIVATE);
-    let output = DecodeOutput::of(&decode(&bitstream, &[], planes(&cache, &cache, 128))).unwrap();
+    let output = DecodeOutput::of(&decode(&bitstream, planes(&cache, &cache, 128))).unwrap();
     (p, stage, output, Log::default())
-}
-
-/// The stand-in device's answer to a wait on a lost device.
-fn lost_wait() -> reims_vgpu_vulkan::core::testkit::Step {
-    reims_vgpu_vulkan::core::testkit::Step::Raise {
-        name: "NSInternalInconsistencyException".to_owned(),
-        reason: "the device is lost".to_owned(),
-    }
 }
 
 const NEW_BUFFER: &str = "newBufferWithLength:options:";
 
-/// A second copy into the caches whose wait fails ends the session's staging
-/// (`Stage::copy_with_caches`): the first's staging buffer is kept out of use, the second's
-/// stays where it lies, the ending is counted (`video-staging-ended`), and each later picture
-/// that stages a plane fails at once, with no staging buffer made and no copy: copies whose
-/// waits keep failing hold two staging buffers, however many pictures come.
-#[test]
-fn a_second_copy_into_caches_whose_wait_fails_ends_the_staging() {
-    let (p, mut stage, output, log) = staging_rig(Some(CompleteOn::Caller));
-    let counted = || {
-        (reims_vgpu_vulkan::answer::counted_kinds().into_iter())
-            .find(|&(code, _)| code == STAGING_ENDED_CODE)
-            .map_or(0, |(_, n)| n)
-    };
-    let (made, ended) = (p.call_log().count(NEW_BUFFER), counted());
-    p.script().push("waitUntilCompleted", lost_wait());
-    p.script().push("waitUntilCompleted", lost_wait());
-    let first = land_in(Picture::Fill(1, Arc::clone(&log)), &output, &mut stage);
-    assert!(
-        first
-            .as_ref()
-            .is_err_and(|e| e.to_string().contains("its wait")),
-        "{first:?}"
-    );
-    assert!(stage.buffer.is_none(), "its staging buffer out of use");
-    assert!(stage.out_of_use.keeps());
-    assert_eq!(stage.out_of_use.ended(), None);
-    assert_eq!(counted(), ended);
-
-    let second = land_in(Picture::Fill(2, Arc::clone(&log)), &output, &mut stage);
-    assert!(
-        second
-            .as_ref()
-            .is_err_and(|e| e.to_string().contains("its wait")),
-        "{second:?}"
-    );
-    assert!(stage.buffer.is_some(), "the second's where it lies");
-    assert!(stage.out_of_use.keeps(), "one kept");
-    let why = stage
-        .out_of_use
-        .ended()
-        .expect("the staging ended")
-        .to_owned();
-    assert!(why.contains("its wait"), "{why}");
-    assert_eq!(counted(), ended + 1, "the ending counted");
-    let copies = p.call_log().calls_to(COPY).len();
-    assert_eq!(copies, 4, "two pictures' copies, committed");
-
-    for n in 3..6 {
-        let later = land_in(Picture::Fill(n, Arc::clone(&log)), &output, &mut stage);
-        let said = format!("no staging buffer: the session's staging ended: {why}");
-        assert!(
-            later.as_ref().is_err_and(|e| e.to_string() == said),
-            "picture {n}: {later:?}"
-        );
-    }
-    assert_eq!(p.call_log().calls_to(COPY).len(), copies, "no copy");
-    assert_eq!(p.call_log().count("commit"), 2, "nothing committed");
-    assert_eq!(
-        p.call_log().count(NEW_BUFFER) - made,
-        2,
-        "two staging buffers in all"
-    );
-    assert_eq!(counted(), ended + 1, "counted once");
-}
-
-/// A copy into the caches whose wait returns and which ended in an error (the GPU failed it and
-/// is done with it) fails its picture's landing and keeps nothing out of use: the next picture
-/// stages in the same buffer. Copies that fail so in a row keep nothing and end nothing, and the
+/// A copy into the caches that ended in an error, which the GPU is done with, fails its picture's
+/// landing, and the next picture stages in the same buffer, however many fail so in a row; the
 /// next copy that completes lands its picture.
 #[test]
 fn a_copy_into_caches_that_ends_in_an_error_stages_in_its_buffer_again() {
@@ -1436,8 +1277,6 @@ fn a_copy_into_caches_that_ends_in_an_error_stages_in_its_buffer_again() {
                     stage.buffer.is_some(),
                     "picture {n}: its staging buffer kept"
                 );
-                assert!(!stage.out_of_use.keeps(), "picture {n}: nothing out of use");
-                assert_eq!(stage.out_of_use.ended(), None, "picture {n}");
             }
         },
     );
@@ -1460,98 +1299,16 @@ fn a_copy_into_caches_that_ends_in_an_error_stages_in_its_buffer_again() {
     );
 }
 
-/// What the guest sees of a session whose staging ended: each later picture that stages a plane
-/// fails to land, its value signalled with its command buffer failing, as a picture whose copy
-/// failed does, counted as a failure to land and handed failed; the session goes on.
-#[test]
-fn a_session_whose_staging_ended_fails_each_later_staged_picture() {
-    let p = FakePlatform::new();
-    p.world().set_auto_complete(Some(CompleteOn::Caller));
-    let log = Log::default();
-    let s = session(&p, vec![], &log);
-    let bitstream = buffer(&p, 4096, STORAGE_SHARED);
-    let cache = buffer(&p, 16384, PRIVATE);
-    p.script().push("waitUntilCompleted", lost_wait());
-    p.script().push("waitUntilCompleted", lost_wait());
-    for value in 1..=4 {
-        let failed = (s.decode(&decode(&bitstream, &[], planes(&cache, &cache, 128)))).unwrap();
-        assert_eq!(failed.value, value);
-        assert!(event_of(&s).wait_until_signaled_value(value, 10_000));
-        assert!(
-            failed.landed.as_deref().is_some_and(Landed::failed),
-            "picture {value}: its command buffer completes as a picture's that did not land"
-        );
-    }
-    assert_eq!(s.counts.lock().failed, 4);
-    assert_eq!(s.counts.lock().unmade, 0, "none counted as unmade");
-    assert_eq!(
-        p.call_log().calls_to(COPY).len(),
-        4,
-        "the first two pictures' copies"
-    );
-    drop(s);
-}
-
-/// A copy into the caches whose wait returned before it finished, as the rt platform's wait
-/// returns, counted, where rt refuses it (on rt's completion thread, or in a scheduled handler:
-/// here the stand-in device's, scripted), may run on the GPU still: it is taken as one whose wait
-/// failed, never as one that ended in an error and is done. Its staging buffer is kept out of use,
-/// and a second such copy ends the session's staging, its buffer kept where it lies.
-#[test]
-fn a_copy_into_caches_whose_wait_returns_unfinished_is_kept_out_of_use_and_a_second_ends() {
-    use reims_vgpu_vulkan::core::testkit::Step;
-    let (p, mut stage, output, log) = staging_rig(None);
-    for _ in 0..2 {
-        p.script().push("waitUntilCompleted", Step::value(false));
-    }
-    let first = land_in(Picture::Fill(1, Arc::clone(&log)), &output, &mut stage);
-    assert!(
-        first
-            .as_ref()
-            .is_err_and(|e| e.to_string().contains("unfinished")),
-        "{first:?}"
-    );
-    assert!(stage.buffer.is_none(), "its staging buffer out of use");
-    assert!(stage.out_of_use.keeps());
-    assert_eq!(stage.out_of_use.ended(), None);
-    let second = land_in(Picture::Fill(2, Arc::clone(&log)), &output, &mut stage);
-    assert!(
-        second
-            .as_ref()
-            .is_err_and(|e| e.to_string().contains("unfinished")),
-        "{second:?}"
-    );
-    assert!(stage.buffer.is_some(), "the second's where it lies");
-    assert!(
-        (stage.out_of_use.ended()).is_some_and(|why| why.contains("unfinished")),
-        "the staging ended"
-    );
-}
-
 /// What a lost device leaves of a session's staged pictures on the rt platform, where it ends the
-/// copies into the caches in an error, which the device, never recovered, does at each later one
-/// (`OutOfUse`): each picture fails to land, counted ([`HANDED_FAILED_CODE`]), its failure logged
-/// once a kind (the library's logger, which counts the rest), and nothing is kept out of use or
-/// made a picture, one staging buffer for them all: the error path, never the park path. A GPU
-/// copy's from a scratch (`vaapi`'s `gpu_copy`) that ends in an error fails its picture's landing
-/// the same way.
+/// copies into the caches in an error, which the device, never recovered, does at each later one:
+/// each picture fails to land, counted ([`HANDED_FAILED_CODE`]), its failure logged once a kind
+/// (the library's logger, which counts the rest), and nothing is made a picture, one staging
+/// buffer for them all. A GPU copy's from a scratch (`vaapi`'s `gpu_copy`) that ends in an error
+/// fails its picture's landing the same way.
 #[test]
 fn a_session_whose_copies_end_in_errors_logs_once_counts_each_and_keeps_nothing() {
     use crate::graphics::tests::completing;
-    use reims_vgpu_vulkan::core::logging;
-    let counted = |code: &str| {
-        (reims_vgpu_vulkan::answer::degradation_counts().into_iter())
-            .find(|(c, _)| c == code)
-            .map_or(0, |(_, n)| n)
-    };
-    let lines = Arc::new(reims_vgpu_vulkan::core::sync::Mutex::new(
-        Vec::<String>::new(),
-    ));
-    let seen = Arc::clone(&lines);
-    assert!(logging::set_hook(
-        log::LevelFilter::Warn,
-        Box::new(move |_, _, message| seen.lock().push(message.to_owned())),
-    ));
+    let lines = reims_vgpu_vulkan::core::testkit::logs::written(log::LevelFilter::Warn);
     let p = FakePlatform::new();
     let log = Log::default();
     let s = session(&p, vec![], &log);
@@ -1563,8 +1320,7 @@ fn a_session_whose_copies_end_in_errors_logs_once_counts_each_and_keeps_nothing(
         |_| true,
         || {
             for value in 1..=4 {
-                let decoded =
-                    (s.decode(&decode(&bitstream, &[], planes(&cache, &cache, 128)))).unwrap();
+                let decoded = (s.decode(&decode(&bitstream, planes(&cache, &cache, 128)))).unwrap();
                 assert_eq!(decoded.value, value);
                 assert!(event_of(&s).wait_until_signaled_value(value, 10_000));
                 assert!(
@@ -1574,7 +1330,7 @@ fn a_session_whose_copies_end_in_errors_logs_once_counts_each_and_keeps_nothing(
             }
         },
     );
-    logging::clear_hook();
+    let lines = lines.end();
     assert_eq!(
         counted(HANDED_FAILED_CODE) - failed,
         4,
@@ -1586,7 +1342,7 @@ fn a_session_whose_copies_end_in_errors_logs_once_counts_each_and_keeps_nothing(
         1,
         "one staging buffer for every picture"
     );
-    let logged: Vec<String> = (lines.lock().iter())
+    let logged: Vec<String> = (lines.iter())
         .filter(|line| line.contains("a picture did not land: "))
         .cloned()
         .collect();
@@ -1609,7 +1365,7 @@ fn values_are_signalled_in_decode_order_once_landed() {
     let bitstream = buffer(&p, 4096, STORAGE_SHARED);
     let pages = buffer(&p, 16384, STORAGE_SHARED);
     for value in 1..=3 {
-        let d = decode(&bitstream, &[], planes(&pages, &pages, 96));
+        let d = decode(&bitstream, planes(&pages, &pages, 96));
         assert_eq!(s.decode(&d).unwrap().value, value);
     }
     assert!(key.reached(), "the first picture never reached its gate");
@@ -1638,7 +1394,7 @@ fn a_picture_of_the_stream_that_does_not_decode_lands_nothing_and_completes() {
     let bitstream = buffer(&p, 4096, STORAGE_SHARED);
     let outputs: Vec<_> = (0..4).map(|_| buffer(&p, 16384, STORAGE_SHARED)).collect();
     let decoded: Vec<_> = (outputs.iter())
-        .map(|out| (s.decode(&decode(&bitstream, &[], planes(out, out, 96)))).unwrap())
+        .map(|out| (s.decode(&decode(&bitstream, planes(out, out, 96)))).unwrap())
         .collect();
     assert_eq!(
         decoded.iter().map(|d| d.value).collect::<Vec<_>>(),
@@ -1701,7 +1457,7 @@ fn a_decode_past_the_decoder_s_spare_pictures_waits_for_the_oldest_to_land() {
     let s = session_sparing(&p, answers, &log, 2);
     let bitstream = buffer(&p, 4096, STORAGE_SHARED);
     let pages = buffer(&p, 16384, STORAGE_SHARED);
-    let d = || decode(&bitstream, &[], planes(&pages, &pages, 96));
+    let d = || decode(&bitstream, planes(&pages, &pages, 96));
     // The first lands behind its gate, and the second waits for the landing thread.
     assert_eq!(s.decode(&d()).unwrap().value, 1);
     assert_eq!(s.decode(&d()).unwrap().value, 2);
@@ -1729,7 +1485,7 @@ fn a_failed_landing_is_signalled_and_a_refusal_spends_no_value() {
     );
     let bitstream = buffer(&p, 4096, STORAGE_SHARED);
     let pages = buffer(&p, 16384, STORAGE_SHARED);
-    let d = || decode(&bitstream, &[], planes(&pages, &pages, 96));
+    let d = || decode(&bitstream, planes(&pages, &pages, 96));
     let failed = s.decode(&d()).unwrap();
     assert_eq!(failed.value, 1);
     assert!(event_of(&s).wait_until_signaled_value(1, 10_000));
@@ -1764,16 +1520,11 @@ fn each_picture_handed_the_guest_is_counted_in_its_class() {
     let s = session(&p, answers, &log);
     let bitstream = buffer(&p, 4096, STORAGE_SHARED);
     let pages = buffer(&p, 16384, STORAGE_SHARED);
-    let d = || decode(&bitstream, &[], planes(&pages, &pages, 96));
+    let d = || decode(&bitstream, planes(&pages, &pages, 96));
     for refused in [false, false, true, false, false] {
         assert_eq!(s.decode(&d()).is_err(), refused);
     }
     assert!(event_of(&s).wait_until_signaled_value(4, 10_000));
-    let counted = |code: &str| {
-        (reims_vgpu_vulkan::answer::degradation_counts().into_iter())
-            .find(|(c, _)| c == code)
-            .map_or(0, |(_, n)| n)
-    };
     let codes = [
         HANDED_LANDED_CODE,
         HANDED_FAILED_CODE,
@@ -1793,11 +1544,7 @@ fn each_picture_handed_the_guest_is_counted_in_its_class() {
 /// ([`CARRIED_CODE`]); the decode after that one lands as any.
 #[test]
 fn a_failure_after_a_completion_at_the_decode_fails_the_next_decode_alone() {
-    let counted = || {
-        (reims_vgpu_vulkan::answer::counted_kinds().into_iter())
-            .find(|&(code, _)| code == CARRIED_CODE)
-            .map_or(0, |(_, n)| n)
-    };
+    let counted = || crate::platform::counted(CARRIED_CODE);
     let before = counted();
     let p = FakePlatform::new();
     let log = Log::default();
@@ -1806,13 +1553,13 @@ fn a_failure_after_a_completion_at_the_decode_fails_the_next_decode_alone() {
     let bitstream = buffer(&p, 4096, STORAGE_SHARED);
     let cache = buffer(&p, 16384, PRIVATE);
     let pages = buffer(&p, 16384, STORAGE_SHARED);
-    let first = (s.decode(&decode(&bitstream, &[], planes(&cache, &cache, 128))))
+    let first = (s.decode(&decode(&bitstream, planes(&cache, &cache, 128))))
         .unwrap()
         .landed
         .unwrap();
     // Its command buffer's commit arms its completion's post at the decode.
     first.arm_answering();
-    let d = || decode(&bitstream, &[], planes(&pages, &pages, 96));
+    let d = || decode(&bitstream, planes(&pages, &pages, 96));
     let (next, after) = (s.decode(&d()).unwrap(), s.decode(&d()).unwrap());
     go.send(()).unwrap();
     assert!(event_of(&s).wait_until_signaled_value(3, 10_000));
@@ -1840,11 +1587,6 @@ fn a_failure_after_a_completion_at_the_decode_fails_the_next_decode_alone() {
 /// ([`CARRIED_CODE`]).
 #[test]
 fn a_failure_after_a_completion_at_the_last_decode_is_counted_untold() {
-    let counted = |kind: &str| {
-        (reims_vgpu_vulkan::answer::counted_kinds().into_iter())
-            .find(|&(code, _)| code == kind)
-            .map_or(0, |(_, n)| n)
-    };
     let (carried, untold) = (counted(CARRIED_CODE), counted(UNTOLD_CODE));
     let p = FakePlatform::new();
     let log = Log::default();
@@ -1852,7 +1594,7 @@ fn a_failure_after_a_completion_at_the_last_decode_is_counted_untold() {
     let s = session(&p, vec![Ok(Some(Picture::FailDone(gate)))], &log);
     let bitstream = buffer(&p, 4096, STORAGE_SHARED);
     let cache = buffer(&p, 16384, PRIVATE);
-    let last = (s.decode(&decode(&bitstream, &[], planes(&cache, &cache, 128))))
+    let last = (s.decode(&decode(&bitstream, planes(&cache, &cache, 128))))
         .unwrap()
         .landed
         .unwrap();
@@ -1886,7 +1628,7 @@ fn a_picture_landed_behind_its_decode_done_is_posted_then_and_signalled_once_lan
     let s = session(&p, vec![Ok(Some(picture))], &log);
     let bitstream = buffer(&p, 4096, STORAGE_SHARED);
     let cache = buffer(&p, 16384, PRIVATE);
-    let landed = (s.decode(&decode(&bitstream, &[], planes(&cache, &cache, 128))))
+    let landed = (s.decode(&decode(&bitstream, planes(&cache, &cache, 128))))
         .unwrap()
         .landed
         .unwrap();
@@ -1930,7 +1672,7 @@ fn a_picture_the_hardware_failed_lands_as_any_and_is_counted() {
     let bitstream = buffer(&p, 4096, STORAGE_SHARED);
     let pages = buffer(&p, 16384, STORAGE_SHARED);
     let decoded = s
-        .decode(&decode(&bitstream, &[], planes(&pages, &pages, 96)))
+        .decode(&decode(&bitstream, planes(&pages, &pages, 96)))
         .unwrap();
     assert!(event_of(&s).wait_until_signaled_value(1, 10_000));
     let b = bytes(&pages);
@@ -1954,7 +1696,7 @@ fn a_session_counts_its_outputs_by_their_memory_and_the_most_live_at_once() {
     let into = |life: Option<&MemoryLife>| {
         let (mut luma, chroma) = planes(&pages, &pages, 96);
         luma.cache = life.map(MemoryLife::identity);
-        s.decode(&decode(&bitstream, &[], (luma, chroma))).unwrap();
+        s.decode(&decode(&bitstream, (luma, chroma))).unwrap();
     };
     into(Some(&a));
     into(Some(&b));
@@ -1985,7 +1727,7 @@ fn a_session_times_the_cpu_s_copies() {
     let bitstream = buffer(&p, 4096, STORAGE_SHARED);
     let pages = buffer(&p, 16384, STORAGE_SHARED);
     for _ in 0..2 {
-        s.decode(&decode(&bitstream, &[], planes(&pages, &pages, 96)))
+        s.decode(&decode(&bitstream, planes(&pages, &pages, 96)))
             .unwrap();
     }
     assert!(event_of(&s).wait_until_signaled_value(2, 10_000));
@@ -2008,7 +1750,7 @@ fn an_end_waits_for_the_last_picture() {
     let bitstream = buffer(&p, 4096, STORAGE_SHARED);
     let pages = buffer(&p, 16384, STORAGE_SHARED);
     assert_eq!(
-        s.decode(&decode(&bitstream, &[], planes(&pages, &pages, 96)))
+        s.decode(&decode(&bitstream, planes(&pages, &pages, 96)))
             .unwrap()
             .value,
         1
@@ -2045,7 +1787,7 @@ fn an_output_past_its_buffer_faults_before_the_decoder() {
     let bitstream = buffer(&p, 4096, STORAGE_SHARED);
     let short = buffer(&p, 8192, STORAGE_SHARED);
     assert!(
-        s.decode(&decode(&bitstream, &[1], planes(&short, &short, 96)))
+        s.decode(&decode(&bitstream, planes(&short, &short, 96)))
             .is_err()
     );
     let cache = buffer(&p, 16384, PRIVATE);
@@ -2054,18 +1796,12 @@ fn an_output_past_its_buffer_faults_before_the_decoder() {
         cached: false,
         ..luma
     };
-    assert!(
-        s.decode(&decode(&bitstream, &[1], (uncached, chroma)))
-            .is_err()
-    );
+    assert!(s.decode(&decode(&bitstream, (uncached, chroma))).is_err());
     assert!(log.lock().is_empty());
 }
 
 /// A plane holds the op's `output_rows` where they lie in its buffer, half as many chroma rows,
-/// and its crop's rows where they do not; and no more than the rows the host's layout of the
-/// plane holds where it laid the plane out, so that a picture's rows past the plane's never run
-/// into the next plane's (a 1080p luma plane's 1088 coded rows, where chroma lies right past its
-/// 1080 in a cache laid out at the GPU's pitch).
+/// and its crop's rows where they do not.
 #[test]
 fn a_plane_holds_the_output_rows_that_lie_in_its_buffer() {
     let p = FakePlatform::new();
@@ -2076,20 +1812,8 @@ fn a_plane_holds_the_output_rows_that_lie_in_its_buffer() {
     assert_eq!(output_plane(&luma, 0).unwrap().rows_held, 64);
     // 66 chroma rows from 8192 end past the buffer's 16384 bytes.
     assert_eq!(output_plane(&chroma, 66).unwrap().rows_held, 32);
-    // Where the host laid the plane out, the rows it holds there bound it: no more than 66 rows
-    // of luma, whatever the buffer's bytes past them.
-    let laid = VideoPlane {
-        rows_room: Some(66),
-        ..planes(&pages, &pages, 96).0
-    };
-    assert_eq!(output_plane(&laid, 68).unwrap().rows_held, 66);
-    let laid = VideoPlane {
-        rows_room: Some(64),
-        ..planes(&pages, &pages, 96).0
-    };
-    assert_eq!(output_plane(&laid, 68).unwrap().rows_held, 64);
     let bitstream = buffer(&p, 4096, STORAGE_SHARED);
-    let mut d = decode(&bitstream, &[], planes(&pages, &pages, 96));
+    let mut d = decode(&bitstream, planes(&pages, &pages, 96));
     d.output_rows = 68;
     let output = DecodeOutput::of(&d).unwrap();
     assert_eq!((output.luma.rows_held, output.chroma.rows_held), (68, 34));
@@ -2152,7 +1876,7 @@ fn a_pictures_coded_rows_below_its_crop_land_in_the_rows_its_planes_hold() {
         buffer(&p, 16384, STORAGE_SHARED),
         buffer(&p, 16384, STORAGE_SHARED),
     );
-    let mut d = decode(&bitstream, &[], planes(&luma, &chroma, 96));
+    let mut d = decode(&bitstream, planes(&luma, &chroma, 96));
     d.output_rows = 68;
     s.decode(&d).unwrap();
     drop(s);
@@ -2178,12 +1902,11 @@ fn a_pictures_coded_rows_below_its_crop_are_staged_for_its_caches() {
         device: p.device(),
         queue: None,
         buffer: None,
-        out_of_use: OutOfUse::new(),
         unmade: false,
     };
     let bitstream = buffer(&p, 4096, STORAGE_SHARED);
     let (luma, chroma) = (buffer(&p, 16384, PRIVATE), buffer(&p, 16384, PRIVATE));
-    let mut d = decode(&bitstream, &[], planes(&luma, &chroma, 128));
+    let mut d = decode(&bitstream, planes(&luma, &chroma, 128));
     d.output_rows = 68;
     let output = DecodeOutput::of(&d).unwrap();
     assert_eq!((output.luma.rows_held, output.chroma.rows_held), (68, 34));
@@ -2267,7 +1990,7 @@ fn a_short_picture_lands_over_zeros_in_the_pages() {
         buffer(&p, 16384, STORAGE_SHARED),
     ];
     for output in &outputs {
-        s.decode(&decode(&bitstream, &[], planes(output, output, 96)))
+        s.decode(&decode(&bitstream, planes(output, output, 96)))
             .unwrap();
     }
     drop(s);
@@ -2299,12 +2022,11 @@ fn a_short_picture_staged_for_a_cache_lands_over_zeros() {
         device: p.device(),
         queue: None,
         buffer: None,
-        out_of_use: OutOfUse::new(),
         unmade: false,
     };
     let bitstream = buffer(&p, 4096, STORAGE_SHARED);
     let cache = buffer(&p, 16384, PRIVATE);
-    let output = DecodeOutput::of(&decode(&bitstream, &[], planes(&cache, &cache, 128))).unwrap();
+    let output = DecodeOutput::of(&decode(&bitstream, planes(&cache, &cache, 128))).unwrap();
     let log = Log::default();
     let cases = [
         (9, SHORT, Picture::CpuOnly as fn(u8, [Extent; 2]) -> Picture),
@@ -2381,12 +2103,11 @@ fn a_short_picture_the_hardware_writes_in_a_cache_has_the_plane_cleared_first() 
         device: p.device(),
         queue: None,
         buffer: None,
-        out_of_use: OutOfUse::new(),
         unmade: false,
     };
     let bitstream = buffer(&p, 4096, STORAGE_SHARED);
     let cache = buffer(&p, 16384, PRIVATE);
-    let output = DecodeOutput::of(&decode(&bitstream, &[], planes(&cache, &cache, 96))).unwrap();
+    let output = DecodeOutput::of(&decode(&bitstream, planes(&cache, &cache, 96))).unwrap();
     assert_eq!(
         land_in(Picture::InPlaceOnly(SHORT), &output, &mut stage).unwrap(),
         Way::Cache
@@ -2448,12 +2169,9 @@ fn a_short_picture_in_a_cache_s_surface_has_its_images_cleared_first() {
         start_multiple: 256,
         planes: &descs,
     };
-    let made = (p.device().new_exported_surface(OnFault::Return, &desc))
-        .unwrap()
-        .unwrap();
+    let made = p.device().new_exported_surface(&desc).unwrap();
     let laid = made.memory.layout().to_vec();
     let life = MemoryLife::new();
-    let clears = [0, 1].map(|n| zeros_pass(&p, &made.planes[n]));
     let target = |n: usize| SurfaceTarget {
         memory: Arc::clone(&made.memory),
         identity: life.identity(),
@@ -2461,14 +2179,12 @@ fn a_short_picture_in_a_cache_s_surface_has_its_images_cleared_first() {
         offset: laid[n].offset,
         bytes_per_row: laid[n].row_pitch,
         rows: descs[n].height,
-        clear: Some(clears[n].clone_ref()),
         zeros: false,
     };
     let mut stage = Stage {
         device: p.device(),
         queue: None,
         buffer: None,
-        out_of_use: OutOfUse::new(),
         unmade: false,
     };
     let bitstream = buffer(&p, 4096, STORAGE_SHARED);
@@ -2484,12 +2200,12 @@ fn a_short_picture_in_a_cache_s_surface_has_its_images_cleared_first() {
             ..chroma
         },
     );
-    let output = DecodeOutput::of(&decode(&bitstream, &[], (luma, chroma))).unwrap();
+    let output = DecodeOutput::of(&decode(&bitstream, (luma, chroma))).unwrap();
     land_in(Picture::InPlaceOnly(SHORT), &output, &mut stage).unwrap();
     let passes = p.call_log().calls_to(RENDER);
     assert_eq!(passes.len(), 2);
-    assert_eq!(passes[0].args, [Arg::obj(&clears[0])]);
-    assert_eq!(passes[1].args, [Arg::obj(&clears[1])]);
+    assert_eq!(passes[0].args, [clears(&made.planes[0])]);
+    assert_eq!(passes[1].args, [clears(&made.planes[1])]);
     assert!(p.call_log().calls_to(FILL).is_empty());
 }
 
@@ -2519,12 +2235,9 @@ fn a_picture_that_fails_to_land_in_planes_owed_zeros_has_them_cleared() {
         start_multiple: 256,
         planes: &descs,
     };
-    let made = (p.device().new_exported_surface(OnFault::Return, &desc))
-        .unwrap()
-        .unwrap();
+    let made = p.device().new_exported_surface(&desc).unwrap();
     let laid = made.memory.layout().to_vec();
     let life = MemoryLife::new();
-    let clears = [0, 1].map(|n| zeros_pass(&p, &made.planes[n]));
     let target = |n: usize, zeros: bool| SurfaceTarget {
         memory: Arc::clone(&made.memory),
         identity: life.identity(),
@@ -2532,7 +2245,6 @@ fn a_picture_that_fails_to_land_in_planes_owed_zeros_has_them_cleared() {
         offset: laid[n].offset,
         bytes_per_row: laid[n].row_pitch,
         rows: descs[n].height,
-        clear: Some(clears[n].clone_ref()),
         zeros,
     };
     let log = Log::default();
@@ -2553,7 +2265,7 @@ fn a_picture_that_fails_to_land_in_planes_owed_zeros_has_them_cleared() {
             },
         );
         let mark = p.call_log().mark();
-        let failed = s.decode(&decode(&bitstream, &[], (luma, chroma))).unwrap();
+        let failed = s.decode(&decode(&bitstream, (luma, chroma))).unwrap();
         assert!(event_of(&s).wait_until_signaled_value(value, 10_000));
         assert!(failed.landed.as_deref().is_some_and(Landed::failed));
         let calls = p.call_log().since(mark);
@@ -2562,7 +2274,7 @@ fn a_picture_that_fails_to_land_in_planes_owed_zeros_has_them_cleared() {
             .map(|c| c.args.clone())
             .collect();
         let want = match zeros {
-            true => vec![vec![Arg::obj(&clears[0])], vec![Arg::obj(&clears[1])]],
+            true => vec![vec![clears(&made.planes[0])], vec![clears(&made.planes[1])]],
             false => Vec::new(),
         };
         assert_eq!(passes, want, "zeros {zeros}");
@@ -2595,68 +2307,22 @@ fn a_4_2_0_picture_covers_half_its_rows_and_columns_of_chroma_rounded_up() {
     assert!(!Extent::NONE.covers(1, 1));
 }
 
-/// Each plane of a picture that failed to land whose cache's acquire the platform refused is
-/// counted ([`CACHE_ACQUIRE_REFUSED`]), and logged at WARN once a boot for each kind of reason:
-/// two of one and one of another make two lines.
-#[cfg(unix)]
+/// Each held stall is counted ([`STALL_HELD_CODE`]), and the first of each kind of the picture's
+/// error is logged at WARN, the rest at debug (docs/conventions.md): two kinds twice each make two
+/// lines.
 #[test]
-fn each_refused_cache_acquire_is_counted_and_logged_once_a_kind() {
-    use reims_vgpu_vulkan::core::logging;
-
-    let lines = Arc::new(Mutex::new(Vec::new()));
-    let seen = Arc::clone(&lines);
-    assert!(logging::set_hook(
-        log::LevelFilter::Warn,
-        Box::new(move |_, _, message| seen.lock().push(message.to_owned())),
-    ));
-    let before = crate::platform::counted(CACHE_ACQUIRE_REFUSED);
-    let error: BackendError = "a decode that failed".into();
-    for why in [
-        "the device was lost at its 1st wait",
-        "the device was lost at its 2nd wait",
-        "no memory for the acquire",
-    ] {
-        cache_acquire_refused(&error, why);
-    }
-    logging::clear_hook();
-    let refused = crate::platform::counted(CACHE_ACQUIRE_REFUSED) - before;
-    assert_eq!(refused, 3);
-    let lines = lines.lock().clone();
-    let said = (lines.iter())
-        .filter(|line| line.contains("the cache's acquire was refused"))
-        .count();
-    assert_eq!(said, 2, "{lines:?}");
-}
-
-/// Each session whose staging ends is counted ([`STAGING_ENDED_CODE`]), and each held stall
-/// ([`STALL_HELD_CODE`]), and the first of each kind of why, or of the picture's error, is logged
-/// at WARN, the rest at debug (docs/conventions.md): two of two kinds twice each make two lines
-/// of each.
-#[test]
-fn each_staging_end_and_held_stall_is_counted_and_logged_once_a_kind() {
-    use reims_vgpu_vulkan::core::logging;
-    use reims_vgpu_vulkan::core::sync::Mutex;
-
+fn each_held_stall_is_counted_and_logged_once_a_kind() {
     use crate::platform::counted;
     let runtime = StdRuntime::shared();
     // The hold's clock, its waits counted.
     let hold = Counted::new(StdRuntime);
     let holder = std::thread::current().id();
-    let lines = Arc::new(Mutex::new(Vec::new()));
-    let seen = Arc::clone(&lines);
-    assert!(logging::set_hook(
-        log::LevelFilter::Warn,
-        Box::new(move |_, _, message| seen.lock().push(message.to_owned())),
-    ));
-    let before = [STAGING_ENDED_CODE, STALL_HELD_CODE].map(counted);
+    let lines = reims_vgpu_vulkan::core::testkit::logs::written(log::LevelFilter::Warn);
+    let before = counted(STALL_HELD_CODE);
     let errors: [BackendError; 2] = [
         "the hardware's write ran past its deadline".into(),
         "the copies into the pages ran past their deadline".into(),
     ];
-    for _ in 0..2 {
-        staging_ended("into", "its wait: the device is lost");
-        staging_ended("out of", "its wait returned unfinished");
-    }
     for error in errors.iter().chain(&errors) {
         // A stalled write, kept until the device is done with it once the hold waits for it.
         let since = KeptMark::here();
@@ -2678,12 +2344,9 @@ fn each_staging_end_and_held_stall_is_counted_and_logged_once_a_kind() {
             "the hold never waited for the device"
         );
     }
-    logging::clear_hook();
-    let after = [STAGING_ENDED_CODE, STALL_HELD_CODE].map(counted);
-    assert_eq!([after[0] - before[0], after[1] - before[1]], [4, 4]);
-    let lines = lines.lock().clone();
+    let lines = lines.end();
+    assert_eq!(counted(STALL_HELD_CODE) - before, 4);
     let said = |what: &str| (lines.iter()).filter(|line| line.contains(what)).count();
-    let ended = said("whose wait failed: the session stages no more");
     let held = said("ran past its deadline: its failure");
-    assert_eq!((ended, held), (2, 2), "{lines:?}");
+    assert_eq!(held, 2, "{lines:?}");
 }

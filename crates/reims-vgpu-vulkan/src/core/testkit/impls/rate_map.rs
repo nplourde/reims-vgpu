@@ -4,20 +4,17 @@
 //! index); a rate map holds what it was made from. The ordered calls (`setLayer:atIndex:`, the
 //! map's copies, mappings and reset) are logged and scripted; the getters read the models.
 
-use crate::core::testkit::script::Policy;
 use std::sync::Arc;
 
 use super::super::calllog::Arg;
 use super::super::guest_ram::RawRegion;
 use super::super::objects::{Fk, LayerModel, Model, ResourceCommon, World, kind};
 use super::super::platform::FakePlatform;
-use super::fatal;
 use crate::core::host::HostPtr;
 use crate::core::platform::Platform;
 use crate::core::platform::rate_map::*;
 use crate::core::platform::types::{MtlCoordinate2D, MtlSize, SizeAndAlign};
 use crate::core::platform::values::RateMapDesc;
-use crate::core::raise::{OnFault, RaiseResult};
 
 /// A rasterization rate map's model.
 #[derive(Debug)]
@@ -51,13 +48,8 @@ impl Default for RateMapModel {
 }
 
 impl RateMap<FakePlatform> for Fk<kind::RateMap> {
-    fn copy_parameter_data(
-        &self,
-        buffer: &<FakePlatform as Platform>::Buffer,
-        offset: u64,
-    ) -> RaiseResult<()> {
-        self.act(
-            Policy::Caught,
+    fn copy_parameter_data(&self, buffer: &<FakePlatform as Platform>::Buffer, offset: u64) {
+        self.set_logged(
             "copyParameterDataToBuffer:offset:",
             vec![Arg::obj(buffer), Arg::U64(offset)],
         )
@@ -71,9 +63,8 @@ impl RateMap<FakePlatform> for Fk<kind::RateMap> {
         &self,
         physical_coordinates: MtlCoordinate2D,
         layer_index: u64,
-    ) -> RaiseResult<MtlCoordinate2D> {
-        self.thr(
-            Policy::Caught,
+    ) -> MtlCoordinate2D {
+        self.get_logged(
             "mapPhysicalToScreenCoordinates:forLayer:",
             vec![Arg::val(&physical_coordinates), Arg::U64(layer_index)],
             || physical_coordinates,
@@ -84,9 +75,8 @@ impl RateMap<FakePlatform> for Fk<kind::RateMap> {
         &self,
         screen_coordinates: MtlCoordinate2D,
         layer_index: u64,
-    ) -> RaiseResult<MtlCoordinate2D> {
-        self.thr(
-            Policy::Caught,
+    ) -> MtlCoordinate2D {
+        self.get_logged(
             "mapScreenToPhysicalCoordinates:forLayer:",
             vec![Arg::val(&screen_coordinates), Arg::U64(layer_index)],
             || screen_coordinates,
@@ -105,13 +95,10 @@ impl RateMap<FakePlatform> for Fk<kind::RateMap> {
         MtlSize::new(1, 1, 1)
     }
 
-    fn physical_size(&self, layer_index: u64) -> RaiseResult<MtlSize> {
-        self.thr(
-            Policy::Caught,
-            "physicalSizeForLayer:",
-            vec![Arg::U64(layer_index)],
-            || self.with_model(|m: &RateMapModel| m.screen_size),
-        )
+    fn physical_size(&self, layer_index: u64) -> MtlSize {
+        self.get_logged("physicalSizeForLayer:", vec![Arg::U64(layer_index)], || {
+            self.with_model(|m: &RateMapModel| m.screen_size)
+        })
     }
 
     /// Its descriptor's screen size.
@@ -120,28 +107,7 @@ impl RateMap<FakePlatform> for Fk<kind::RateMap> {
     }
 
     fn reset(&self, descriptor: &<FakePlatform as Platform>::RateMapDescriptor) {
-        fatal(self.act(
-            Policy::Fatal,
-            "resetUsingDescriptor:",
-            vec![Arg::obj(descriptor)],
-        ));
-    }
-}
-
-impl Fk<kind::RateMap> {
-    /// Makes `layerCount` answer `count`.
-    pub fn set_layer_count(&self, count: u64) {
-        self.with_model_mut(|m: &mut RateMapModel| m.layer_count = count);
-    }
-
-    /// Makes `mutability` answer `mutability`.
-    pub fn set_mutability(&self, mutability: u64) {
-        self.with_model_mut(|m: &mut RateMapModel| m.mutability = mutability);
-    }
-
-    /// Makes `parameterBufferSizeAndAlign` answer `size_and_align`.
-    pub fn set_parameter_buffer_size_and_align(&self, size_and_align: SizeAndAlign) {
-        self.with_model_mut(|m: &mut RateMapModel| m.parameter_buffer = size_and_align);
+        self.set_logged("resetUsingDescriptor:", vec![Arg::obj(descriptor)]);
     }
 }
 
@@ -150,42 +116,33 @@ impl Fk<kind::RateMap> {
 pub struct RateMapDescriptorModel {
     /// The value it was made from.
     pub desc: RateMapDesc,
-    /// What `layerCount` answers in place of the layers set ([`Fk::set_layer_count`]).
-    pub layer_count: Option<u64>,
 }
 
 impl RateMapDescriptor<FakePlatform> for Fk<kind::RateMapDescriptor> {
     fn set_layer(
         &self,
-        on: OnFault,
         layer: &<FakePlatform as Platform>::RateMapLayerDescriptor,
         layer_index: u64,
-    ) -> RaiseResult<()> {
-        self.act(
-            Policy::On(on),
+    ) {
+        self.set_logged(
             "setLayer:atIndex:",
             vec![Arg::obj(layer), Arg::U64(layer_index)],
-        )?;
+        );
         self.set_child("layer", layer_index, layer.erase());
-        Ok(())
     }
 
-    /// The count [`set_layer_count`](Fk::set_layer_count) set, else one past the highest layer
-    /// set.
+    /// One past the highest layer set.
     fn layer_count(&self) -> u64 {
-        self.with_model(|m: &RateMapDescriptorModel| m.layer_count)
-            .unwrap_or_else(|| self.layers_set())
+        self.layers_set()
     }
 
     /// The layer set at `layer_index`, nil when none is.
     fn layer(
         &self,
-        _on: OnFault,
         layer_index: u64,
-    ) -> RaiseResult<Option<<FakePlatform as Platform>::RateMapLayerDescriptor>> {
-        Ok(self
-            .get_child("layer", layer_index)
-            .and_then(|h| h.cast::<kind::RateMapLayerDescriptor>()))
+    ) -> Option<<FakePlatform as Platform>::RateMapLayerDescriptor> {
+        self.get_child("layer", layer_index)
+            .and_then(|h| h.cast::<kind::RateMapLayerDescriptor>())
     }
 }
 
@@ -210,11 +167,6 @@ impl Fk<kind::RateMapDescriptor> {
             .max()
             .unwrap_or(0)
     }
-
-    /// Makes `layerCount` answer `count`, whatever layers are set.
-    pub fn set_layer_count(&self, count: u64) {
-        self.with_model_mut(|m: &mut RateMapDescriptorModel| m.layer_count = Some(count));
-    }
 }
 
 impl RateMapLayerDescriptor for Fk<kind::RateMapLayerDescriptor> {
@@ -228,23 +180,6 @@ impl RateMapLayerDescriptor for Fk<kind::RateMapLayerDescriptor> {
 
     fn vertical_sample_storage(&self) -> HostPtr {
         self.with_model(|l: &LayerModel| l.vertical)
-    }
-}
-
-impl Fk<kind::RateMapLayerDescriptor> {
-    /// Makes `sampleCount` answer `count`; the storage stays.
-    pub fn set_sample_count(&self, count: MtlSize) {
-        self.with_model_mut(|l: &mut LayerModel| l.sample_count = count);
-    }
-
-    /// Makes `horizontalSampleStorage` answer `storage`.
-    pub fn set_horizontal_sample_storage(&self, storage: HostPtr) {
-        self.with_model_mut(|l: &mut LayerModel| l.horizontal = storage);
-    }
-
-    /// Makes `verticalSampleStorage` answer `storage`.
-    pub fn set_vertical_sample_storage(&self, storage: HostPtr) {
-        self.with_model_mut(|l: &mut LayerModel| l.vertical = storage);
     }
 }
 

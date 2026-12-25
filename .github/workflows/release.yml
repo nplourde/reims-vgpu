@@ -1,45 +1,9 @@
-# Releases of reims-vgpu's binaries (docs/development.md, "Releases"): each day at 08:00 UTC, on
-# master's head, a nightly release, tagged nightly-<version> and marked as a pre-release, and on
-# Mondays a weekly release too, tagged <version>, both from one build; a day after a Monday whose
-# run made none catches the week up. A commit's version is its committer date in UTC and the
-# first 7 characters of its hash, 2026-12-05.c5bc54c, which the binaries print
-# (crates/reims-ctl/src/build_version.rs). A release the head already has is not made again.
-# Each run then deletes, with their tags, the nightlies published more than 7 days before, but the
-# head's own; a weekly is never deleted.
-#
-# Each platform's build is scripts/install-ctl.sh, as a user's install runs it, into a staging
-# directory. The Linux builds run in Debian 13's container, so the archives link Debian 13's
-# libraries and need its glibc, release.sh's GLIBC_FLOOR, or a newer one. .github/release.sh packs
-# what the install holds into an archive, with the guest's kexts and option ROM its reims-ctl
-# embeds, and checks the archive unpacked in an empty directory, with no install and no checkout:
-# on Linux, that each of its programs loads in the container and needs no newer glibc, and on
-# every platform, that the guest's files are the bytes its reims-ctl embeds. The publish job
-# writes SHA256SUMS over the archives and attaches all of them to each release it makes.
-#
-# Beside those builds, from the same commit and with the same version, the Reims OS job builds
-# Reims OS (os/): its packages (os/build-pkgs.sh), reims-vgpu's among them, a build of the commit
-# of its own against Arch Linux's libraries rather than the Linux archive, which links Debian's;
-# and its installer ISO (os/build-iso.sh), which carries them; then it boots each of the ISO's UEFI
-# entries and its BIOS entry in a VM with KVM (os/check-boot.sh), and fails where the runner gives
-# no KVM, and checks what the installer's driver step, chwd, gives an NVIDIA card
-# (os/check-chwd.sh). The check job installs the packages in new containers (os/check-pkgs.sh).
-# Where both pass, the release gets the ISO and its package list too, and SHA256SUMS covers them;
-# where either fails, the binaries are published all the same, the release's notes say that Reims
-# OS's jobs failed, and the run ends failed.
-#
-# A push that changes this file, .github/release.sh, os/, scripts/install-ctl.sh (each platform's
-# build) or scripts/install.ps1 (which runs install-ctl.sh on a user's Windows), on any branch but
-# master, runs all of it as a test, but makes no release and no tag and deletes nothing: the steps
-# that do run only on the schedule on master (their `if`, and release.sh, which checks it again).
-# It prints the version, what each archive holds, their checksums, the commands that would make
-# the releases, with their notes, and the nightlies a scheduled run would delete. It also builds
-# the commit as a user does, with no version given, by install-ctl.sh and by that install's
-# `reims-ctl update`, whose programs must print the archive's version lines.
-#
-# A push to steelbrain/release-rehearsal, and nothing else, also rehearses a publish for real: the
-# nightly's release, tagged rehearsal-<version>, which neither the prune nor the weekly's notes
-# take, is made, read back, and deleted with its tag, which is then read back as gone. Its steps'
-# `if` and release.sh both check the ref.
+# Releases of reims-vgpu's binaries and of Reims OS (docs/development.md, "Releases"): at 08:00 UTC
+# each day, on master's head, and at 12:00 UTC where that made no nightly. Only those two runs, on
+# master, publish and delete. A push that changes this file, .github/release.sh, os/,
+# scripts/install-ctl.sh or scripts/install.ps1 on any other branch runs all of it as a test, and
+# prints what a scheduled run would do; a push to steelbrain/release-rehearsal also publishes a
+# release for real, reads it back and deletes it.
 #
 # What a job reaches: GitHub (this repository; vendor/qemu's fork at its gitlink; metal2vulkan,
 # reims-util and Ambrosia at what the tree pins; QEMU's subprojects from QEMU's mirrors on GitHub;
@@ -54,6 +18,8 @@ name: Release
 on:
   schedule:
     - cron: '0 8 * * *'
+    # The day's second run (the version job's SECOND names this line).
+    - cron: '0 12 * * *'
   push:
     branches-ignore: [master]
     paths:
@@ -82,37 +48,50 @@ jobs:
       nightly: ${{ steps.version.outputs.nightly }}
       weekly: ${{ steps.version.outputs.weekly }}
       build: ${{ steps.version.outputs.build }}
+      publish: ${{ steps.version.outputs.publish }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The choice of the nightlies to delete, on a listing of weeklies and nightlies of every
+      # kind, against its answer: here, so that a mistake shows before anything is built.
+      - name: The prune's choice, tested
+        run: .github/release.sh prune-selftest
       # A release is due where its tag is not on GitHub yet: the nightly each day, the weekly on
       # Mondays, and on any day once the newest weekly is more than 7 days old (release.sh
       # weekly-due), so a week whose Monday run failed still gets one. A scheduled run with none
-      # due builds nothing; a test builds all the same.
+      # due builds nothing; a test builds all the same. The day's second scheduled run ends here
+      # where the day's nightly is out (release.sh nightly-out).
       - name: The version, and the releases due
         id: version
         env:
           SCHEDULED: ${{ github.event_name == 'schedule' && github.ref == 'refs/heads/master' }}
+          SECOND: ${{ github.event_name == 'schedule' && github.event.schedule == '0 12 * * *' }}
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           version=$(.github/release.sh version)
           commit=$(git rev-parse HEAD)
-          weekly=$(gh release list --limit 1000 --json tagName,isPrerelease,isDraft,publishedAt |
-            .github/release.sh weekly-due "$(date -u +%s)")
+          now=$(date -u +%s)
+          listing=$(gh release list --limit 1000 --json tagName,isPrerelease,isDraft,publishedAt)
+          weekly=$(.github/release.sh weekly-due "$now" <<< "$listing")
           nightly=true
           [ -z "$(git ls-remote --tags --refs origin "refs/tags/nightly-$version")" ] || nightly=false
           [ -z "$(git ls-remote --tags --refs origin "refs/tags/$version")" ] || weekly=false
-          build=true
+          build=true publish=true
+          if [ "$SECOND" = true ] && [ "$(.github/release.sh nightly-out "$now" <<< "$listing")" = true ]; then
+            echo "today's nightly is out: this second run of the day has nothing to do"
+            nightly=false weekly=false publish=false
+          fi
           if [ "$SCHEDULED" = true ] && [ "$nightly" = false ] && [ "$weekly" = false ]; then build=false; fi
-          echo "version $version of $commit: nightly due $nightly, weekly due $weekly, build $build, scheduled on master $SCHEDULED"
+          echo "version $version of $commit: nightly due $nightly, weekly due $weekly, build $build, scheduled on master $SCHEDULED, the day's second run $SECOND"
           {
             echo "version=$version"
             echo "commit=$commit"
             echo "nightly=$nightly"
             echo "weekly=$weekly"
             echo "build=$build"
+            echo "publish=$publish"
           } >> "$GITHUB_OUTPUT"
 
   build:
@@ -125,9 +104,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # In Debian 13's container: release.sh's GLIBC_FLOOR is its glibc. The image is debian:13
-          # by its digest, the tag's index for both platforms as Docker Hub served it on 2026-12-10,
-          # so that every build runs the same system; it moves only with GLIBC_FLOOR.
+          # In Debian 13's container, whose libraries give the archive's programs no symbol that
+          # the systems they run on lack (release.sh's GLIBC_FLOOR). The image is debian:13 by its
+          # digest, the tag's index for both platforms as Docker Hub served it on 2026-12-10, so
+          # that every build runs the same system.
           - { platform: linux-x86_64, runner: ubuntu-26.04, shell: bash,
               container: 'debian:13@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2' }
           - { platform: linux-arm64, runner: ubuntu-26.04-arm, shell: bash,
@@ -158,11 +138,14 @@ jobs:
       # GitHub's Ubuntu runners hold and install-ctl.sh does not install, so that QEMU keeps its
       # -sandbox, as the archives built on those runners had it.
       - name: The container's git, sudo and libseccomp
+        timeout-minutes: 10
         if: matrix.container
         run: |
           echo 'debconf debconf/frontend select Noninteractive' | debconf-set-selections
-          apt-get update
-          apt-get install -y --no-install-recommends git ca-certificates sudo libseccomp-dev
+          packages=(git ca-certificates sudo libseccomp-dev)
+          fetch() { timeout 60 apt-get update && timeout 120 apt-get install -y --no-install-recommends --download-only "${packages[@]}"; }
+          fetch || fetch
+          apt-get install -y --no-install-recommends "${packages[@]}"
           git config --global --add safe.directory '*'
       # vendor/qemu alone, at its gitlink; none of QEMU's own submodules.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -173,21 +156,24 @@ jobs:
       # MSYS2, brought up to date as install.ps1 does before install-ctl.sh; install-ctl.sh
       # installs CLANG64's packages.
       - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
+        timeout-minutes: 10
         if: runner.os == 'Windows'
         with:
           msystem: CLANG64
           path-type: inherit
           update: true
       # A user's install, with its questions answered yes, into the staging directory: QEMU into
-      # its data directory, reims-ctl, reims-restore and, where x86-64 VMs run, reims-util into
-      # its cargo root. The host's checks for VMs are skipped: a runner runs none.
+      # its data directory, reims-ctl and, where x86-64 VMs run, reims-util into its cargo
+      # root. It may run sudo for its packages alone. The host's checks for VMs are skipped: a
+      # runner runs none.
       - name: scripts/install-ctl.sh
+        timeout-minutes: 90
         env:
           REIMS_INSTALL_SKIP_HOST_CHECKS: '1'
           XDG_DATA_HOME: ${{ runner.temp }}/stage/data
           XDG_CACHE_HOME: ${{ runner.temp }}/stage/cache
           CARGO_INSTALL_ROOT: ${{ runner.temp }}/stage/cargo
-        run: scripts/install-ctl.sh --yes
+        run: .github/release.sh install
       - name: Pack the archive
         id: pack
         run: |
@@ -212,9 +198,10 @@ jobs:
           retention-days: 7
           compression-level: 0
       # Off the schedule on master: this commit built as a user builds it, with no version given,
-      # by install-ctl.sh and by that install's `reims-ctl update`; their reims-ctl and
-      # reims-restore must print the archive's version lines.
+      # by install-ctl.sh and by that install's `reims-ctl update`; their reims-ctl must
+      # print the archive's version line.
       - name: A user's install and update print the archive's version
+        timeout-minutes: 40
         if: ${{ !(github.event_name == 'schedule' && github.ref == 'refs/heads/master') }}
         env:
           ARCHIVE: ${{ steps.pack.outputs.archive }}
@@ -250,11 +237,13 @@ jobs:
     steps:
       # git, for the checkout below to be a repository (without it, the action downloads the
       # tree as an archive): build-pkgs.sh reads the commit's version and clones it.
-      - name: Install git
+      - &install-git
+        name: Install git
+        timeout-minutes: 10
         run: |
           pacman-key --init
           pacman-key --populate archlinux
-          pacman -Syu --noconfirm --needed git
+          pacman -Syu --noconfirm --needed git || pacman -Syu --noconfirm --needed git
       # The whole tree: reims-vgpu's build clones it, and fetches vendor/qemu into the clone.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -277,8 +266,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
           compression-level: 0
-      # The ISO, its package list and SHA256SUMS, and for os/check-iso.sh, which boots it in the
-      # lab, the ISO's kernel, initramfs and volume label.
+      # The ISO, its package list and SHA256SUMS.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: reimsos-iso
@@ -333,8 +321,9 @@ jobs:
           }
 
   # Reims OS's packages installed, each check in a new container of its own: a fresh install with
-  # its first start's migrations, and pacman's refusal of a package whose bytes are not the
-  # repository's.
+  # its first start's migrations, pacman's refusal of a package whose bytes are not the
+  # repository's, an installed system that follows the releases, and the session a login to an
+  # installed Reims OS starts, on sway's headless backend.
   os-check:
     name: Reims OS's packages, ${{ matrix.mode }}
     needs: [version, os]
@@ -343,16 +332,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [fresh, corrupt]
+        mode: [fresh, corrupt, releases, session]
     container:
       image: archlinux:base-devel
     steps:
       # git, for the checkout below to fetch os/ alone.
-      - name: Install git
-        run: |
-          pacman-key --init
-          pacman-key --populate archlinux
-          pacman -Syu --noconfirm --needed git
+      - *install-git
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.version.outputs.commit }}
@@ -362,11 +347,14 @@ jobs:
         with:
           name: reimsos-repo
           path: repo
-      - name: os/check-pkgs.sh ${{ matrix.mode }}
+      - name: os/check-pkgs.sh, or for the session os/check-session.sh
         env:
           MODE: ${{ matrix.mode }}
         run: |
-          os/check-pkgs.sh "$MODE" "$RUNNER_TEMP/out" "$GITHUB_WORKSPACE/repo"
+          case $MODE in
+            session) os/check-session.sh "$RUNNER_TEMP/out" "$GITHUB_WORKSPACE/repo" ;;
+            *) os/check-pkgs.sh "$MODE" "$RUNNER_TEMP/out" "$GITHUB_WORKSPACE/repo" ;;
+          esac
           for f in "$RUNNER_TEMP"/out/*.txt; do
             if [ -f "$f" ]; then echo "== ${f##*/}"; cat "$f"; fi
           done
@@ -375,7 +363,7 @@ jobs:
     name: Publish
     needs: [version, build, os, os-check]
     if: >-
-      ${{ !cancelled() && needs.version.result == 'success'
+      ${{ !cancelled() && needs.version.result == 'success' && needs.version.outputs.publish == 'true'
       && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
     runs-on: ubuntu-26.04
     timeout-minutes: 30
@@ -386,6 +374,7 @@ jobs:
       VERSION: ${{ needs.version.outputs.version }}
       COMMIT: ${{ needs.version.outputs.commit }}
       GH_REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
       # Whether the release takes Reims OS's files: only where its build and its checks passed.
       # Its jobs' results hold nothing else here, so their failure withholds no binary.
       REIMSOS: ${{ needs.os.result == 'success' && needs.os-check.result == 'success' }}
@@ -394,10 +383,6 @@ jobs:
         with:
           ref: ${{ needs.version.outputs.commit }}
           persist-credentials: false
-      # The choice of the nightlies to delete, on a listing of weeklies and nightlies of every
-      # kind, against its answer.
-      - name: The prune's choice, tested
-        run: .github/release.sh prune-selftest
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: needs.build.result == 'success'
         with:
@@ -417,17 +402,26 @@ jobs:
           iso=reimsos-$VERSION-x86_64.iso pkgs=reimsos-$VERSION-x86_64.pkgs.txt
           grep -E " [*]?($iso|$pkgs)\$" SHA256SUMS | sha256sum -c -
           cp -- "$iso" "$pkgs" ../dist/
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.build.result == 'success' && env.REIMSOS == 'true'
+        with:
+          name: reimsos-repo
+          path: repo
+      # What installed systems update from (os/pkg/reimsos-settings/reimsos-channel).
+      - name: Reims OS's packages and their database
+        if: needs.build.result == 'success' && env.REIMSOS == 'true'
+        run: .github/release.sh repository repo dist
       - name: SHA256SUMS
         if: needs.build.result == 'success'
         working-directory: dist
         run: |
-          set -- reims-vgpu-*
+          set -- "reims-vgpu-$VERSION"-*
           [ $# = 4 ] || { ls -l; echo "::error::$# archives, not the four platforms'"; exit 1; }
-          want=0
-          [ "$REIMSOS" != true ] || want=2
-          set -- reimsos-*
-          [ -e "$1" ] || set --
-          [ $# = "$want" ] || { ls -l; echo "::error::$# of Reims OS's files, not $want"; exit 1; }
+          # Reims OS's: the ISO, its package list, three packages, and the database's two.
+          want=4
+          [ "$REIMSOS" != true ] || want=11
+          set -- *
+          [ $# = "$want" ] || { ls -l; echo "::error::$# files, not $want"; exit 1; }
           [ "$REIMSOS" = true ] || echo "::warning::Reims OS's jobs failed: the release gets the archives alone, and its notes say why"
           sha256sum -- * > SHA256SUMS
           cat SHA256SUMS
@@ -436,25 +430,17 @@ jobs:
       # Only on the schedule on master: the publishing and the deleting.
       - name: Publish the nightly
         if: github.event_name == 'schedule' && github.ref == 'refs/heads/master' && needs.version.outputs.nightly == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: .github/release.sh publish nightly "$VERSION" "$COMMIT" dist
       - name: Publish the weekly
         if: github.event_name == 'schedule' && github.ref == 'refs/heads/master' && needs.version.outputs.weekly == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: .github/release.sh publish weekly "$VERSION" "$COMMIT" dist
       - name: Delete the nightlies older than 7 days
         if: github.event_name == 'schedule' && github.ref == 'refs/heads/master'
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: .github/release.sh prune "$VERSION"
 
       # Everywhere else: what a scheduled run would do, printed.
       - name: What a scheduled run would publish and delete
         if: ${{ !(github.event_name == 'schedule' && github.ref == 'refs/heads/master') }}
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           .github/release.sh publish nightly "$VERSION" "$COMMIT" dist --dry-run
           .github/release.sh publish weekly "$VERSION" "$COMMIT" dist --dry-run
@@ -464,11 +450,7 @@ jobs:
       # deleted with its tag whatever happened before it.
       - name: Rehearse a publish
         if: github.event_name == 'push' && github.ref == 'refs/heads/steelbrain/release-rehearsal'
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: .github/release.sh rehearse "$VERSION" "$COMMIT" dist
       - name: Delete the rehearsal's release and tag
         if: always() && github.event_name == 'push' && github.ref == 'refs/heads/steelbrain/release-rehearsal'
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: .github/release.sh rehearsal-cleanup "$VERSION"

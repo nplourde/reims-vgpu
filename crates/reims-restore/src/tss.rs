@@ -11,11 +11,9 @@
 //!   `apticket.vma2macosap.im4m`, is not TSS's: it is the IPSW's
 //!   `Firmware/Manifests/restore/cryptex1/macOS Customer/apticket.vma2macosap.im4m` as it is
 //!   (the same bytes on 27.2.1);
-//! - when Apple's restore OS runs the restore, what it asks the host to have signed: the paired
-//!   recoveryOS's LocalPolicy manifest, iSCPreboot's
+//! - the paired recoveryOS's LocalPolicy manifest, iSCPreboot's
 //!   `/3D3287DE-280D-4619-AAAB-D97469CA9C71/LocalPolicy/<hash>.recovery.img4`
-//!   ([`TssClient::local_policy_ticket`]), and the requests it generates itself, Cryptex1's
-//!   among them ([`TssClient::device_request`]). The macOS volume group's own LocalPolicy
+//!   ([`TssClient::local_policy_ticket`]). The macOS volume group's own LocalPolicy
 //!   (`/<G>/LocalPolicy/<hash>.img4` and `.recovery.img4`) is not TSS's: its chain is another
 //!   root's (`.img4 test secp384r1 Root Certificate Authority`, on 14.6.1).
 //!
@@ -39,7 +37,7 @@
 use std::fmt;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use plist::{Dictionary, Value};
 
 use crate::img4::{self, Prop};
@@ -52,28 +50,23 @@ pub const TSS_URL: &str = "https://gs.apple.com/TSS/controller?action=2";
 const VERSION_INFO: &str = "libauthinstall-1104.0.9";
 
 /// The SEP nonce of Virtualization.framework's tickets (their `snon`): 20 bytes of 0xAA.
-pub const VZ_SEP_NONCE: [u8; 20] = [0xaa; 20];
+const VZ_SEP_NONCE: [u8; 20] = [0xaa; 20];
 
-/// The nonces a ticket is bound to.
+/// What a ticket is bound to beside `VZ_SEP_NONCE`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ApNonces {
     /// The AP nonce: the manifest's `BNCH`, and the Cryptex1 ticket's `cnch` where the same
     /// nonce is sent for both, as Virtualization.framework's restore does.
     pub ap_nonce: [u8; 32],
-    /// The SEP nonce: the manifest's `snon`.
-    pub sep_nonce: [u8; 20],
 }
 
 impl ApNonces {
-    /// A random AP nonce and Virtualization.framework's SEP nonce.
+    /// A random AP nonce.
     pub fn generate() -> Result<Self> {
         let mut ap_nonce = [0; 32];
         getrandom::fill(&mut ap_nonce)
             .map_err(|e| anyhow::anyhow!("no random bytes for the AP nonce: {e}"))?;
-        Ok(Self {
-            ap_nonce,
-            sep_nonce: VZ_SEP_NONCE,
-        })
+        Ok(Self { ap_nonce })
     }
 }
 
@@ -236,7 +229,9 @@ impl TssClient {
         }
     }
 
-    /// Sets how many attempts a request gets, and the wait before the second (doubling after).
+    /// Sets how many attempts a request gets, and the wait before the second (doubling after):
+    /// for the tests.
+    #[cfg(test)]
     pub fn retries(mut self, attempts: u32, backoff: Duration) -> Self {
         self.attempts = attempts.max(1);
         self.backoff = backoff;
@@ -263,48 +258,21 @@ impl TssClient {
         self.ticket(id, &req).context("the Cryptex1 ticket")
     }
 
-    /// A LocalPolicy's manifest for `ecid`, as IM4M DER, for the restore OS's
-    /// `RecoveryOSLocalPolicy` request: `args` are the request's `Arguments`, whose
-    /// `Ap,NextStageIM4MHash`, `Ap,RecoveryOSPolicyNonceHash` and `Ap,VolumeUUID` (and
-    /// `Ap,LocalBoot`, `ApNonce`, where present) go into the request. The LocalPolicy itself is
+    /// The manifest of a recoveryOS's LocalPolicy for `ecid`, as IM4M DER
+    /// ([`local_policy_request`]). The LocalPolicy itself is
     /// `img4::stitch_img4(&img4::LPOL_IM4P, &ticket)`.
     pub fn local_policy_ticket(
         &self,
         id: &Identity,
-        args: &Dictionary,
         ecid: u64,
+        args: &LocalPolicyArgs,
     ) -> Result<Vec<u8>> {
-        let req = local_policy_request(id, args, ecid)?;
+        let req = local_policy_request(id, ecid, args)?;
         self.ticket(id, &req).context("the LocalPolicy's manifest")
     }
 
-    /// TSS's answer to a request the restore OS generated itself (a `FirmwareUpdaterData`
-    /// request's `Arguments`, as `Cryptex1` and `Cryptex1LocalPolicy` send them), completed from
-    /// `id` as Apple's restore host completes it. The ticket under the request's response tag is
-    /// checked, then the whole answer returned.
-    pub fn device_request(&self, id: &Identity, arguments: &Dictionary) -> Result<Dictionary> {
-        let req = device_request(id, arguments)?;
-        let what = arguments
-            .get("MessageArgUpdaterName")
-            .and_then(Value::as_string)
-            .unwrap_or("a device-generated request");
-        let answer = self
-            .answer(id, &req)
-            .with_context(|| format!("TSS's answer to {what}"))?;
-        Ok(answer)
-    }
-
+    /// Sends `req`, and checks the ticket in TSS's answer.
     fn ticket(&self, id: &Identity, req: &Request) -> Result<Vec<u8>> {
-        let answer = self.answer(id, req)?;
-        Ok(answer
-            .get(req.ticket_key.as_str())
-            .and_then(Value::as_data)
-            .unwrap_or_default()
-            .to_vec())
-    }
-
-    /// Sends `req` and checks the ticket in TSS's answer.
-    fn answer(&self, id: &Identity, req: &Request) -> Result<Dictionary> {
         let answer = match self.send(&req.body) {
             Err(TssError::Refused {
                 status: status @ (69 | 94),
@@ -329,10 +297,8 @@ impl TssClient {
             .get(req.ticket_key.as_str())
             .and_then(Value::as_data)
             .ok_or_else(|| TssError::BadResponse(format!("no {} in its answer", req.ticket_key)))?;
-        if let Some(expected) = &req.expected {
-            expected.check(ticket)?;
-        }
-        Ok(answer)
+        req.expected.check(ticket)?;
+        Ok(ticket.to_vec())
     }
 
     /// Sends a request and returns TSS's answer, the plist after `REQUEST_STRING=`.
@@ -442,8 +408,8 @@ pub struct Request {
     pub body: Dictionary,
     /// The answer's key that holds the ticket.
     pub ticket_key: String,
-    /// What the ticket must hold, for an Image4 ticket.
-    pub expected: Option<Expected>,
+    /// What the ticket must hold.
+    pub expected: Expected,
 }
 
 /// What a ticket must hold.
@@ -538,7 +504,7 @@ pub fn ap_request(id: &Identity, kind: ApTicket, ecid: u64, n: &ApNonces) -> Res
     common_tags(&mut body, id, ecid)?;
     body.insert("@ApImg4Ticket".into(), Value::Boolean(true));
     body.insert("ApNonce".into(), Value::Data(n.ap_nonce.to_vec()));
-    body.insert("SepNonce".into(), Value::Data(n.sep_nonce.to_vec()));
+    body.insert("SepNonce".into(), Value::Data(VZ_SEP_NONCE.to_vec()));
     for (k, v) in id.dict() {
         if k.starts_with("Ap,") {
             body.insert(k.clone(), tss_value(v));
@@ -575,7 +541,7 @@ pub fn ap_request(id: &Identity, kind: ApTicket, ecid: u64, n: &ApNonces) -> Res
         any = true;
     }
     ensure!(any, "the identity has no trusted components to personalize");
-    let expected = Some(Expected::of(&body));
+    let expected = Expected::of(&body);
     Ok(Request {
         body,
         ticket_key: "ApImg4Ticket".into(),
@@ -618,7 +584,7 @@ pub fn cryptex1_request(id: &Identity, ecid: u64, nonce: &[u8; 32]) -> Result<Re
         any,
         "the identity has no Cryptex1 components: is it a macOS 13 or later IPSW?"
     );
-    let expected = Some(Expected::of(&body));
+    let expected = Expected::of(&body);
     Ok(Request {
         body,
         ticket_key: "Cryptex1,Ticket".into(),
@@ -626,149 +592,52 @@ pub fn cryptex1_request(id: &Identity, ecid: u64, nonce: &[u8; 32]) -> Result<Re
     })
 }
 
-/// The request for a LocalPolicy's manifest (the restore OS's `RecoveryOSLocalPolicy`), from the
-/// request's `Arguments`.
-pub fn local_policy_request(id: &Identity, args: &Dictionary, ecid: u64) -> Result<Request> {
-    let mut params = Dictionary::new();
-    params.insert("ApECID".into(), Value::Integer(ecid.into()));
-    for key in ["ApChipID", "ApBoardID", "ApSecurityDomain"] {
-        params.insert(key.into(), Value::Integer(id.int(key)?.into()));
-    }
-    params.insert(
-        "Ap,LocalBoot".into(),
-        args.get("Ap,LocalBoot")
-            .cloned()
-            .unwrap_or(Value::Boolean(true)),
-    );
-    params.insert("Ap,LocalPolicy".into(), local_policy_entry());
-    for key in [
-        "Ap,NextStageIM4MHash",
-        "Ap,RecoveryOSPolicyNonceHash",
-        "ApNonce",
-    ] {
-        if let Some(v) = args.get(key) {
-            params.insert(key.into(), v.clone());
-        }
-    }
-    if let Some(v) = args.get("Ap,VolumeUUID") {
-        params.insert(
-            "Ap,VolumeUUID".into(),
-            Value::Data(volume_uuid(v)?.to_vec()),
-        );
-    }
+/// What a recoveryOS's LocalPolicy is bound to besides its VM: the arguments of the restore OS's
+/// `RecoveryOSLocalPolicy` request.
+pub struct LocalPolicyArgs {
+    /// The SHA-384 of the manifest of the stage it lets boot, `Ap,NextStageIM4MHash`.
+    pub next_stage: [u8; 48],
+    /// The SHA-384 of recoveryOS's policy nonce, `Ap,RecoveryOSPolicyNonceHash`.
+    pub policy_nonce: [u8; 48],
+    /// The volume group it is for, `Ap,VolumeUUID`.
+    pub volume: uuid::Uuid,
+}
+
+/// The request for a LocalPolicy's manifest, as the restore OS's `RecoveryOSLocalPolicy` asks for
+/// it. It names no build: it covers the LocalPolicy IM4P alone, by its digest, trusted.
+pub fn local_policy_request(id: &Identity, ecid: u64, args: &LocalPolicyArgs) -> Result<Request> {
+    let mut lpol = Dictionary::new();
+    let digest = img4::sha384(&img4::LPOL_IM4P);
+    lpol.insert("Digest".into(), Value::Data(digest.to_vec()));
+    lpol.insert("Trusted".into(), Value::Boolean(true));
     let mut body = client_tags();
-    local_policy_tags(&mut body, &params)?;
-    let expected = Some(Expected::of(&body));
+    for (key, v) in [
+        ("@ApImg4Ticket", Value::Boolean(true)),
+        ("Ap,LocalBoot", Value::Boolean(true)),
+        ("Ap,LocalPolicy", Value::Dictionary(lpol)),
+        ("Ap,NextStageIM4MHash", Value::Data(args.next_stage.into())),
+        (
+            "Ap,RecoveryOSPolicyNonceHash",
+            Value::Data(args.policy_nonce.into()),
+        ),
+        (
+            "Ap,VolumeUUID",
+            Value::Data(args.volume.as_bytes().to_vec()),
+        ),
+        ("ApECID", Value::Integer(ecid.into())),
+    ] {
+        body.insert(key.into(), v);
+    }
+    for key in ["ApChipID", "ApBoardID", "ApSecurityDomain"] {
+        body.insert(key.into(), Value::Integer(id.int(key)?.into()));
+    }
+    for key in ["ApSecurityMode", "ApProductionMode"] {
+        body.insert(key.into(), Value::Boolean(true));
+    }
+    let expected = Expected::of(&body);
     Ok(Request {
         body,
         ticket_key: "ApImg4Ticket".into(),
-        expected,
-    })
-}
-
-/// The request for a `FirmwareUpdaterData` request's `Arguments`: for `Cryptex1` and
-/// `Cryptex1LocalPolicy`, the request the restore OS generated (`DeviceGeneratedRequest`) over
-/// what it reports (`MessageArgInfo`) and the identity's values it names
-/// (`DeviceGeneratedTags.BuildIdentityTags`); for another updater, the generated request as it is.
-/// The answer's ticket is under the first of `DeviceGeneratedTags.ResponseTags`.
-pub fn device_request(id: &Identity, arguments: &Dictionary) -> Result<Request> {
-    let updater = arguments
-        .get("MessageArgUpdaterName")
-        .and_then(Value::as_string)
-        .unwrap_or_default();
-    let tags = arguments
-        .get("DeviceGeneratedTags")
-        .and_then(Value::as_dictionary);
-    let response_tag = tags
-        .and_then(|t| t.get("ResponseTags"))
-        .and_then(Value::as_array)
-        .and_then(|a| a.first())
-        .and_then(Value::as_string);
-    let generated = arguments
-        .get("DeviceGeneratedRequest")
-        .and_then(Value::as_dictionary)
-        .context("the restore OS's request has no DeviceGeneratedRequest")?;
-    let mut body = client_tags();
-    if !matches!(updater, "Cryptex1" | "Cryptex1LocalPolicy") {
-        for (k, v) in generated {
-            body.insert(k.clone(), v.clone());
-        }
-        let ticket_key = response_tag
-            .with_context(|| format!("the {updater:?} request names no response tag"))?;
-        return Ok(Request {
-            body,
-            ticket_key: ticket_key.to_owned(),
-            expected: None,
-        });
-    }
-
-    let mut params = arguments
-        .get("MessageArgInfo")
-        .and_then(Value::as_dictionary)
-        .cloned()
-        .unwrap_or_default();
-    for key in tags
-        .and_then(|t| t.get("BuildIdentityTags"))
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        let Some(key) = key.as_string() else { continue };
-        if let Some(v) = id.dict().get(key) {
-            params.insert(key.to_owned(), tss_value(v));
-        }
-    }
-    for key in ["ApProductionMode", "ApSecurityMode"] {
-        if !params.contains_key(key) {
-            params.insert(key.into(), Value::Boolean(true));
-        }
-    }
-    for key in ["ApChipID", "ApBoardID"] {
-        if !params.contains_key(key) {
-            params.insert(key.into(), Value::Integer(id.int(key)?.into()));
-        }
-    }
-    for (k, v) in generated {
-        params.insert(k.clone(), v.clone());
-    }
-    for key in [
-        "ApECID",
-        "UniqueBuildID",
-        "ApChipID",
-        "ApBoardID",
-        "ApSecurityDomain",
-    ] {
-        if let Some(v) = params.get(key) {
-            body.insert(key.into(), tss_value(v));
-        }
-    }
-    let default_tag = if params.contains_key("Ap,LocalPolicy") {
-        local_policy_tags(&mut body, &params)?;
-        if let Some(v) = params.get("Ap,NextStageCryptex1IM4MHash") {
-            body.insert("Ap,NextStageCryptex1IM4MHash".into(), v.clone());
-        }
-        "ApImg4Ticket"
-    } else {
-        body.insert("@Cryptex1,Ticket".into(), Value::Boolean(true));
-        for key in ["ApSecurityMode", "ApProductionMode"] {
-            body.insert(key.into(), params[key].clone());
-        }
-        // TSS refuses a Cryptex1 request without it (status 168); see [`cryptex1_request`].
-        body.insert(
-            "Cryptex1,ProductionMode".into(),
-            params["ApProductionMode"].clone(),
-        );
-        for (k, v) in &params {
-            if k.starts_with("Cryptex1") {
-                body.insert(k.clone(), tss_value(v));
-            }
-        }
-        "Cryptex1,Ticket"
-    };
-    let expected = Some(Expected::of(&body));
-    Ok(Request {
-        body,
-        ticket_key: response_tag.unwrap_or(default_tag).to_owned(),
         expected,
     })
 }
@@ -801,59 +670,6 @@ fn common_tags(body: &mut Dictionary, id: &Identity, ecid: u64) -> Result<()> {
     body.insert("ApProductionMode".into(), Value::Boolean(true));
     body.insert("ApSecurityMode".into(), Value::Boolean(true));
     Ok(())
-}
-
-/// A LocalPolicy's tags, from `params`.
-fn local_policy_tags(body: &mut Dictionary, params: &Dictionary) -> Result<()> {
-    body.insert("@ApImg4Ticket".into(), Value::Boolean(true));
-    for key in ["Ap,LocalBoot", "Ap,LocalPolicy", "Ap,NextStageIM4MHash"] {
-        let v = params
-            .get(key)
-            .with_context(|| format!("a LocalPolicy request needs {key}"))?;
-        body.insert(key.into(), v.clone());
-    }
-    for key in ["Ap,RecoveryOSPolicyNonceHash", "Ap,VolumeUUID", "ApNonce"] {
-        if let Some(v) = params.get(key) {
-            body.insert(key.into(), v.clone());
-        }
-    }
-    for key in ["ApECID", "ApChipID", "ApBoardID", "ApSecurityDomain"] {
-        if let Some(v) = params.get(key) {
-            body.insert(key.into(), tss_value(v));
-        }
-    }
-    for key in ["ApSecurityMode", "ApProductionMode"] {
-        body.insert(
-            key.into(),
-            params.get(key).cloned().unwrap_or(Value::Boolean(true)),
-        );
-    }
-    Ok(())
-}
-
-/// The `Ap,LocalPolicy` entry: the LocalPolicy IM4P's digest, trusted.
-fn local_policy_entry() -> Value {
-    let mut lpol = Dictionary::new();
-    lpol.insert(
-        "Digest".into(),
-        Value::Data(img4::sha384(&img4::LPOL_IM4P).to_vec()),
-    );
-    lpol.insert("Trusted".into(), Value::Boolean(true));
-    Value::Dictionary(lpol)
-}
-
-/// A volume UUID as the restore OS gives it (text, or 16 bytes), as 16 bytes.
-fn volume_uuid(v: &Value) -> Result<[u8; 16]> {
-    match v {
-        Value::String(s) => Ok(*uuid::Uuid::parse_str(s)
-            .with_context(|| format!("Ap,VolumeUUID {s:?}"))?
-            .as_bytes()),
-        Value::Data(d) => d
-            .as_slice()
-            .try_into()
-            .with_context(|| format!("Ap,VolumeUUID of {} bytes", d.len())),
-        _ => bail!("Ap,VolumeUUID is neither text nor data"),
-    }
 }
 
 /// An identity's value as TSS takes it: a hex string such as `0x01` becomes an integer.
@@ -914,9 +730,8 @@ fn build_name(id: &Identity) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeMap;
-    use std::io::{Read, Write};
     use std::net::TcpListener;
 
     use super::*;
@@ -1003,7 +818,7 @@ mod tests {
     }
 
     /// A BuildManifest with a virtual Mac's install and erase identities, written from scratch.
-    fn manifest() -> Vec<u8> {
+    pub(crate) fn manifest() -> Vec<u8> {
         let ident = |variant: &str, erase: bool| {
             let mut info = Dictionary::new();
             info.insert("DeviceClass".into(), Value::String(DEVICE_CLASS.into()));
@@ -1081,7 +896,6 @@ mod tests {
     const ECID: u64 = 0xc208_f7ea_febd_c581;
     const NONCES: ApNonces = ApNonces {
         ap_nonce: [0x11; 32],
-        sep_nonce: VZ_SEP_NONCE,
     };
 
     fn keys(d: &Dictionary) -> Vec<&str> {
@@ -1130,7 +944,7 @@ mod tests {
             .filter(|k| b[*k].as_dictionary().is_some())
             .collect();
         assert_eq!(comps, ["DeviceTree", "KernelCache", "NewThing"]);
-        let expected = req.expected.as_ref().unwrap();
+        let expected = &req.expected;
         let krnl = b["KernelCache"].as_dictionary().unwrap();
         assert_eq!(keys(krnl), ["Digest", "EPRO", "ESEC", "Trusted"]);
         assert_eq!(krnl["EPRO"].as_boolean(), Some(true));
@@ -1154,7 +968,7 @@ mod tests {
         let id = bm.vma2_identity(VARIANT_ERASE).unwrap();
         let req = ap_request(&id, ApTicket::Sfr, ECID, &NONCES).unwrap();
         assert_eq!(
-            names(req.expected.as_ref().unwrap()),
+            names(&req.expected),
             [
                 "DeviceTree",
                 "KernelCache",
@@ -1190,7 +1004,7 @@ mod tests {
         assert!(!b.contains_key("KernelCache"));
         let os = b["Cryptex1,SystemOS"].as_dictionary().unwrap();
         assert_eq!(keys(os), ["Digest"]);
-        let expected = req.expected.as_ref().unwrap();
+        let expected = &req.expected;
         assert!(
             expected
                 .props
@@ -1235,7 +1049,7 @@ mod tests {
         req: &Request,
         tweak: impl FnOnce(&mut BTreeMap<String, Prop>, &mut BTreeMap<String, BTreeMap<String, Prop>>),
     ) -> Vec<u8> {
-        let expected = req.expected.as_ref().unwrap();
+        let expected = &req.expected;
         let mut props: BTreeMap<String, Prop> = expected
             .props
             .iter()
@@ -1263,7 +1077,7 @@ mod tests {
         let bm = BuildManifest::parse(&manifest()).unwrap();
         let id = bm.vma2_identity(VARIANT_INSTALL).unwrap();
         let req = ap_request(&id, ApTicket::Boot, ECID, &NONCES).unwrap();
-        let expected = req.expected.as_ref().unwrap();
+        let expected = &req.expected;
         expected.check(&ticket_for(&req, |_, _| {})).unwrap();
 
         let bad = |t: Vec<u8>, what: &str| {
@@ -1341,51 +1155,17 @@ mod tests {
         );
     }
 
-    /// Serves `answers` on a local port, one connection each; returns the URL.
-    fn serve(answers: Vec<(&'static str, String)>) -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!(
-            "http://{}/TSS/controller?action=2",
-            listener.local_addr().unwrap()
-        );
-        std::thread::spawn(move || {
-            for (status, body) in answers {
-                let (mut s, _) = listener.accept().unwrap();
-                let mut req = Vec::new();
-                let mut buf = [0; 4096];
-                // Read the headers and the body Content-Length gives.
-                loop {
-                    let n = s.read(&mut buf).unwrap();
-                    req.extend_from_slice(&buf[..n]);
-                    let text = String::from_utf8_lossy(&req);
-                    if let Some(end) = text.find("\r\n\r\n") {
-                        let len = text
-                            .lines()
-                            .find_map(|l| {
-                                l.to_ascii_lowercase()
-                                    .strip_prefix("content-length:")
-                                    .map(|v| v.trim().parse::<usize>().unwrap())
-                            })
-                            .unwrap_or(0);
-                        if req.len() >= end + 4 + len {
-                            break;
-                        }
-                    }
-                    if n == 0 {
-                        break;
-                    }
-                }
-                let head = String::from_utf8_lossy(&req).to_ascii_lowercase();
-                assert!(head.contains("user-agent: ineturl/1.0"), "{head}");
-                assert!(head.contains("<key>@apimg4ticket</key>"), "{head}");
-                let out = format!(
-                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                s.write_all(out.as_bytes()).unwrap();
-            }
+    /// Serves `answers` in turn, one to each request; returns the URL.
+    fn serve(answers: Vec<(u16, String)>) -> String {
+        let answers = std::sync::Mutex::new(answers.into_iter());
+        let s = crate::test_server::Server::start(move |_, q| {
+            assert_eq!(q.header("user-agent"), Some(crate::USER_AGENT));
+            let body = String::from_utf8_lossy(&q.body);
+            assert!(body.contains("<key>@ApImg4Ticket</key>"), "{body}");
+            let (status, body) = answers.lock().unwrap().next().expect("an answer left");
+            (status, vec![], body.into_bytes())
         });
-        url
+        s.url("/TSS/controller?action=2")
     }
 
     #[test]
@@ -1393,7 +1173,7 @@ mod tests {
         let bm = BuildManifest::parse(&manifest()).unwrap();
         let id = bm.vma2_identity(VARIANT_INSTALL).unwrap();
         let url = serve(vec![(
-            "200 OK",
+            200,
             "STATUS=94&MESSAGE=This device isn't eligible for the requested build.".into(),
         )]);
         let client = TssClient::with_url(url).retries(1, Duration::ZERO);
@@ -1428,9 +1208,9 @@ mod tests {
             String::from_utf8(xml).unwrap()
         );
         let url = serve(vec![
-            ("503 Service Unavailable", "busy".into()),
-            ("200 OK", "<html>no status</html>".into()),
-            ("200 OK", ok),
+            (503, "busy".into()),
+            (200, "<html>no status</html>".into()),
+            (200, ok),
         ]);
         let client = TssClient::with_url(url).retries(3, Duration::ZERO);
         assert_eq!(
@@ -1463,27 +1243,16 @@ mod tests {
         );
     }
 
-    fn args(pairs: &[(&str, Value)]) -> Dictionary {
-        pairs
-            .iter()
-            .map(|(k, v)| ((*k).to_owned(), v.clone()))
-            .collect()
-    }
-
     #[test]
     fn local_policy_requests_carry_the_restore_oss_arguments() {
         let bm = BuildManifest::parse(&manifest()).unwrap();
         let id = bm.vma2_identity(VARIANT_ERASE).unwrap();
-        let a = args(&[
-            ("Ap,NextStageIM4MHash", Value::Data(vec![1; 48])),
-            ("Ap,RecoveryOSPolicyNonceHash", Value::Data(vec![2; 48])),
-            (
-                "Ap,VolumeUUID",
-                Value::String("BF304653-4074-415B-8D52-3B779D769491".into()),
-            ),
-            ("SomethingElse", Value::Boolean(true)),
-        ]);
-        let req = local_policy_request(&id, &a, ECID).unwrap();
+        let args = LocalPolicyArgs {
+            next_stage: [1; 48],
+            policy_nonce: [2; 48],
+            volume: uuid::uuid!("BF304653-4074-415B-8D52-3B779D769491"),
+        };
+        let req = local_policy_request(&id, ECID, &args).unwrap();
         let b = &req.body;
         assert_eq!(
             keys(b),
@@ -1517,7 +1286,12 @@ mod tests {
             0x94, 0x91,
         ];
         assert_eq!(b["Ap,VolumeUUID"].as_data(), Some(&uuid[..]));
-        let expected = req.expected.as_ref().unwrap();
+        assert_eq!(b["Ap,NextStageIM4MHash"].as_data(), Some(&[1; 48][..]));
+        assert_eq!(
+            b["Ap,RecoveryOSPolicyNonceHash"].as_data(),
+            Some(&[2; 48][..])
+        );
+        let expected = &req.expected;
         assert!(expected.props.contains(&("ECID", Prop::Int(ECID))));
         assert_eq!(
             expected.objects,
@@ -1526,169 +1300,10 @@ mod tests {
                 img4::sha384(&img4::LPOL_IM4P).to_vec()
             )]
         );
-        // The next stage's hash is required.
-        assert!(local_policy_request(&id, &Dictionary::new(), ECID).is_err());
-    }
-
-    /// `FirmwareUpdaterData` arguments as the restore OS sends them for `updater`.
-    fn updater_args(updater: &str, generated: Dictionary, response: &str) -> Dictionary {
-        let mut tags = Dictionary::new();
-        tags.insert(
-            "BuildIdentityTags".into(),
-            Value::Array(
-                [
-                    "Cryptex1,ChipID",
-                    "Cryptex1,Version",
-                    "UniqueBuildID",
-                    "Nope",
-                ]
-                .map(|s| Value::String(s.into()))
-                .to_vec(),
-            ),
-        );
-        tags.insert(
-            "ResponseTags".into(),
-            Value::Array(vec![Value::String(response.into())]),
-        );
-        args(&[
-            ("MessageArgUpdaterName", Value::String(updater.into())),
-            (
-                "MessageArgInfo",
-                Value::Dictionary(args(&[("ApSecurityDomain", Value::Integer(1.into()))])),
-            ),
-            ("DeviceGeneratedTags", Value::Dictionary(tags)),
-            ("DeviceGeneratedRequest", Value::Dictionary(generated)),
-        ])
-    }
-
-    #[test]
-    fn cryptex1_device_requests_merge_as_the_restore_host_does() {
-        let bm = BuildManifest::parse(&manifest()).unwrap();
-        let id = bm.vma2_identity(VARIANT_ERASE).unwrap();
-        let mut os = Dictionary::new();
-        os.insert("Digest".into(), Value::Data(vec![6; 48]));
-        let generated = args(&[
-            ("ApECID", Value::Integer(ECID.into())),
-            ("Cryptex1,Nonce", Value::Data(vec![3; 32])),
-            (
-                "Cryptex1,UDID",
-                Value::Data(cryptex1_udid(0xfe00, ECID).to_vec()),
-            ),
-            ("Cryptex1,SystemOS", Value::Dictionary(os)),
-            ("ApProductionMode", Value::Boolean(false)),
-        ]);
-        let req =
-            device_request(&id, &updater_args("Cryptex1", generated, "Cryptex1,Ticket")).unwrap();
-        let b = &req.body;
-        assert_eq!(req.ticket_key, "Cryptex1,Ticket");
-        assert_eq!(b["@Cryptex1,Ticket"].as_boolean(), Some(true));
-        assert_eq!(b["ApECID"].as_unsigned_integer(), Some(ECID));
-        assert_eq!(
-            b["ApChipID"].as_unsigned_integer(),
-            Some(0xfe00),
-            "filled in from the identity"
-        );
-        assert_eq!(
-            b["ApSecurityDomain"].as_unsigned_integer(),
-            Some(1),
-            "from MessageArgInfo"
-        );
-        assert_eq!(
-            b["UniqueBuildID"].as_data(),
-            Some(&[0x42; 20][..]),
-            "a build identity tag"
-        );
-        assert_eq!(
-            b["Cryptex1,ChipID"].as_unsigned_integer(),
-            Some(0xff10),
-            "a build identity tag"
-        );
-        assert_eq!(
-            b["ApProductionMode"].as_boolean(),
-            Some(false),
-            "the generated request wins"
-        );
-        assert_eq!(
-            b["Cryptex1,ProductionMode"].as_boolean(),
-            Some(false),
-            "ApProductionMode's, where not generated"
-        );
-        assert!(b.contains_key("Cryptex1,SystemOS"));
-        assert!(
-            !b.contains_key("Cryptex1,NonceDomain"),
-            "only the tags it names come from the identity"
-        );
-        assert!(!b.contains_key("Nope"));
-        let expected = req.expected.as_ref().unwrap();
-        assert!(expected.props.contains(&("cnch", Prop::Data(vec![3; 32]))));
-        assert_eq!(names(expected), ["Cryptex1,SystemOS"]);
-    }
-
-    #[test]
-    fn cryptex1_local_policy_device_requests_are_local_policy_requests() {
-        let bm = BuildManifest::parse(&manifest()).unwrap();
-        let id = bm.vma2_identity(VARIANT_ERASE).unwrap();
-        let generated = args(&[
-            ("ApECID", Value::Integer(ECID.into())),
-            ("Ap,LocalBoot", Value::Boolean(false)),
-            ("Ap,LocalPolicy", local_policy_entry()),
-            ("Ap,NextStageIM4MHash", Value::Data(vec![4; 48])),
-            ("Ap,NextStageCryptex1IM4MHash", Value::Data(vec![5; 48])),
-        ]);
-        let req = device_request(
-            &id,
-            &updater_args(
-                "Cryptex1LocalPolicy",
-                generated,
-                "Cryptex1LocalPolicy,Ticket",
-            ),
-        )
-        .unwrap();
-        let b = &req.body;
-        assert_eq!(req.ticket_key, "Cryptex1LocalPolicy,Ticket");
-        assert_eq!(b["@ApImg4Ticket"].as_boolean(), Some(true));
-        assert!(!b.contains_key("@Cryptex1,Ticket"));
-        assert_eq!(b["Ap,LocalBoot"].as_boolean(), Some(false));
-        assert_eq!(
-            b["Ap,NextStageCryptex1IM4MHash"].as_data(),
-            Some(&[5; 48][..])
-        );
-        assert!(
-            !b.contains_key("Cryptex1,ChipID"),
-            "a local policy request carries no Cryptex1 values"
-        );
-        assert_eq!(names(req.expected.as_ref().unwrap()), ["Ap,LocalPolicy"]);
-    }
-
-    #[test]
-    fn other_device_requests_go_as_generated() {
-        let bm = BuildManifest::parse(&manifest()).unwrap();
-        let id = bm.vma2_identity(VARIANT_ERASE).unwrap();
-        let generated = args(&[
-            ("@Thing,Ticket", Value::Boolean(true)),
-            ("Thing,Nonce", Value::Data(vec![1])),
-        ]);
-        let req = device_request(&id, &updater_args("Thing", generated, "Thing,Ticket")).unwrap();
-        assert_eq!(
-            keys(&req.body),
-            [
-                "@HostPlatformInfo",
-                "@Thing,Ticket",
-                "@UUID",
-                "@VersionInfo",
-                "Thing,Nonce"
-            ]
-        );
-        assert_eq!(req.ticket_key, "Thing,Ticket");
-        assert!(req.expected.is_none());
-        let mut no_tag = updater_args("Thing", Dictionary::new(), "x");
-        no_tag.remove("DeviceGeneratedTags");
-        assert!(device_request(&id, &no_tag).is_err());
     }
 
     /// Live: asks Apple's TSS, for a random ECID, for the tickets of a build manifest's virtual
-    /// Mac: the boot, SFR and Cryptex1 tickets; a LocalPolicy's manifest; and a Cryptex1 ticket
-    /// through the restore OS's request path. Each is checked against its request; written to
+    /// Mac: the boot, SFR and Cryptex1 tickets, and a LocalPolicy's manifest. Each is checked against its request; written to
     /// `REIMS_RESTORE_LIVE_OUT` where set; and, with a directory of a fresh install's tickets in
     /// `REIMS_RESTORE_LIVE_REF` (`boot.im4m`, `sfr.im4m`, `cryptex1.im4m` and `lp.im4m`, the
     /// paired recoveryOS's LocalPolicy, an IM4M or the IMG4 holding it), compared with them: the
@@ -1730,54 +1345,14 @@ mod tests {
             tss.cryptex1_ticket(&install, ecid, &n.ap_nonce),
         );
 
-        let mut nonce_hash = [0; 16];
-        getrandom::fill(&mut nonce_hash).unwrap();
-        let lp_args = args(&[
-            ("Ap,NextStageIM4MHash", Value::Data(next_stage.to_vec())),
-            (
-                "Ap,RecoveryOSPolicyNonceHash",
-                Value::Data(img4::sha384(&nonce_hash).to_vec()),
-            ),
-            (
-                "Ap,VolumeUUID",
-                Value::String(uuid::Uuid::new_v4().hyphenated().to_string().to_uppercase()),
-            ),
-        ]);
-        keep("lp.im4m", tss.local_policy_ticket(&erase, &lp_args, ecid));
-
-        // The Cryptex1 request through the restore OS's path.
-        let host_built = cryptex1_request(&install, ecid, &n.ap_nonce).unwrap().body;
-        let generated: Dictionary = host_built
-            .iter()
-            .filter(|(k, _)| k.starts_with("Cryptex1,") || *k == "ApECID")
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        let identity_tags: Vec<Value> = install
-            .dict()
-            .keys()
-            .filter(|k| k.starts_with("Cryptex1,") || *k == "UniqueBuildID")
-            .map(|k| Value::String(k.clone()))
-            .collect();
-        let mut tags = Dictionary::new();
-        tags.insert("BuildIdentityTags".into(), Value::Array(identity_tags));
-        tags.insert(
-            "ResponseTags".into(),
-            Value::Array(vec![Value::String("Cryptex1,Ticket".into())]),
-        );
-        let updater = args(&[
-            ("MessageArgUpdaterName", Value::String("Cryptex1".into())),
-            (
-                "MessageArgInfo",
-                Value::Dictionary(args(&[("ApSecurityDomain", Value::Integer(1.into()))])),
-            ),
-            ("DeviceGeneratedTags", Value::Dictionary(tags)),
-            ("DeviceGeneratedRequest", Value::Dictionary(generated)),
-        ]);
-        keep(
-            "cryptex1-device.im4m",
-            tss.device_request(&install, &updater)
-                .map(|a| a["Cryptex1,Ticket"].as_data().unwrap_or_default().to_vec()),
-        );
+        let mut nonce = [0; 16];
+        getrandom::fill(&mut nonce).unwrap();
+        let lp_args = LocalPolicyArgs {
+            next_stage,
+            policy_nonce: img4::sha384(&nonce),
+            volume: uuid::Uuid::new_v4(),
+        };
+        keep("lp.im4m", tss.local_policy_ticket(&erase, ecid, &lp_args));
 
         println!(
             "{} {}: ECID {ecid:#018x}",

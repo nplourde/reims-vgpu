@@ -11,14 +11,13 @@
 
 use std::sync::Arc;
 
-use crate::core::platform::os::{Threads, TimerClock};
+use crate::core::platform::os::Threads;
 use crate::core::raise::death::{DeathId, DeathKind, fatal};
-
-use super::clock::WindowsClock;
 
 /// A detached thread named `name` with `stack_size` bytes of stack that runs `body`. A refused
 /// thread ends the process.
 fn spawn_thread(name: &'static str, stack_size: usize, body: Box<dyn FnOnce() + Send>) {
+    #[expect(clippy::disallowed_types, reason = "its caller gives the stack")]
     let made = std::thread::Builder::new()
         .name(name.to_owned())
         .stack_size(stack_size)
@@ -31,7 +30,7 @@ fn spawn_thread(name: &'static str, stack_size: usize, body: Box<dyn FnOnce() + 
     }
 }
 
-/// The process's threads, and its clock for timers.
+/// The process's threads.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct WindowsThreads;
 
@@ -43,14 +42,8 @@ impl WindowsThreads {
 }
 
 impl Threads for WindowsThreads {
-    /// A thread of its own: a display window's.
     fn spawn(&self, name: &'static str, stack_size: usize, body: Box<dyn FnOnce() + Send>) {
         spawn_thread(name, stack_size, body);
-    }
-
-    /// A worker named after its queue, with a GCD worker's 512 KiB of stack, as on macOS.
-    fn spawn_worker(&self, label: &'static str, body: Box<dyn FnOnce() + Send>) {
-        spawn_thread(label, crate::core::rt::queue::WORKER_STACK, body);
     }
 
     /// The walk hint ([`super::hints::hint_walk_thread`]), for a thread the platform did not
@@ -61,10 +54,6 @@ impl Threads for WindowsThreads {
 
     fn handle(&self) -> Arc<dyn Threads> {
         Arc::new(*self)
-    }
-
-    fn timer_clock(&self) -> Option<Arc<dyn TimerClock>> {
-        Some(Arc::new(WindowsClock::new()))
     }
 }
 
@@ -97,6 +86,14 @@ mod tests {
         name
     }
 
+    /// The running thread's stack, in bytes.
+    fn current_stack() -> usize {
+        let (mut low, mut high) = (0usize, 0usize);
+        // SAFETY: live out-parameters for the running thread's stack.
+        unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
+        high - low
+    }
+
     /// A spawned thread is named in full and has at least the stack asked for
     #[test]
     fn a_thread_is_named_and_sized() {
@@ -104,26 +101,10 @@ mod tests {
         WindowsThreads::new().spawn(
             "reims-vgpu.display-present",
             512 * 1024,
-            Box::new(move || {
-                let (mut low, mut high) = (0usize, 0usize);
-                // SAFETY: live out-parameters for the running thread's stack.
-                unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
-                tx.send((current_name(), high - low)).unwrap();
-            }),
+            Box::new(move || tx.send((current_name(), current_stack())).unwrap()),
         );
         let (name, size) = rx.recv_timeout(WAIT).unwrap();
         assert_eq!(name, "reims-vgpu.display-present");
         assert!(size >= 512 * 1024, "{size}");
-    }
-
-    /// A queue's worker is named after the queue
-    #[test]
-    fn a_worker_is_named_after_its_queue() {
-        let (tx, rx) = mpsc::channel();
-        WindowsThreads::new().spawn_worker(
-            "reims-vgpu.ui",
-            Box::new(move || tx.send(current_name()).unwrap()),
-        );
-        assert_eq!(rx.recv_timeout(WAIT).unwrap(), "reims-vgpu.ui");
     }
 }

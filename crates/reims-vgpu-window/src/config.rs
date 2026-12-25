@@ -27,9 +27,6 @@ pub const BUTTON_EXTRA: u32 = 1 << 4;
 /// mode `width` by `height`, with the `BUTTON_*` bits of the buttons held. `x` is below `width`
 /// and `y` below `height`: a pointer outside the image holds at its nearest edge.
 pub type PointerFn = Arc<dyn Fn(u16, u16, u16, u16, u32) + Send + Sync>;
-/// `(dy, dx)`: wheel notches. `dy` above 0 is the wheel turned away from the person (up), `dx`
-/// above 0 is to the left: the device's own direction, so the guest's scrolling setting applies.
-pub type WheelFn = Arc<dyn Fn(i32, i32) + Send + Sync>;
 /// Where a scroll event is in the gesture it belongs to, in a [`ScrollFn`]: `NSEvent.phase`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ScrollPhase {
@@ -77,8 +74,7 @@ pub struct ScrollEvent {
     pub phase: ScrollPhase,
     /// Where the event is in the momentum scrolling after its gesture.
     pub momentum: MomentumPhase,
-    /// `(dy, dx)`: the event as the wheel notches a [`WheelFn`] would have had, for a guest that
-    /// takes no smooth scrolling.
+    /// `(dy, dx)`: the event as wheel notches, for a guest that takes no smooth scrolling.
     pub notches: (i32, i32),
 }
 
@@ -90,6 +86,10 @@ pub type KeyFn = Arc<dyn Fn(u16, bool) + Send + Sync>;
 /// The person closed the window, or chose Quit, and chose Turn Off at the question the window asks
 /// first (`crate::close`): the host ends the VM.
 pub type CloseFn = Arc<dyn Fn() + Send + Sync>;
+/// The person chose Resume where the VM waits for room on the host's disk
+/// ([`vm_disk_full`](crate::vm_disk_full)): the host runs the VM again, and tells the library where
+/// it stops again.
+pub type ResumeFn = Arc<dyn Fn() + Send + Sync>;
 
 /// Where a drag in a window goes past its image's edges: onto the guest's other
 /// displays, as the guest arranges them, through their own windows' pointers
@@ -140,15 +140,38 @@ pub trait PointerMotion: Send + Sync {
     /// turned its wheel `wheel` notches up, and holds the `BUTTON_*` `buttons` after it: the
     /// guest's mouse does the same. Whether the guest took it.
     fn moved(&self, by: (i32, i32), wheel: i32, buttons: u32) -> bool;
-    /// The wheel turned `delta` notches (up, left), or, where `precise`, a precise device (a
-    /// trackpad) scrolled `delta` (up, left, in 1/256 point), in a game or not. Where the guest's
-    /// own devices take scrolling (an x86-64 guest's, whose tablet has no sideways wheel: the
-    /// reims-graphics device's `SCROLL`), they scroll, and the host's callbacks hear nothing of
-    /// it. Whether they took it.
-    fn scrolled(&self, delta: (i32, i32), precise: bool) -> bool {
-        let _ = (delta, precise);
+    /// The wheel or a trackpad scrolled, in a game or not. Where the guest's own devices take
+    /// scrolling (an x86-64 guest's, whose tablet has no sideways wheel: the reims-graphics
+    /// device's `SCROLL` and `SCROLL_STEP`), they scroll, and the host's callbacks hear nothing
+    /// of it. Whether they took it.
+    fn scrolled(&self, scroll: GuestScroll) -> bool {
+        let _ = scroll;
         false
     }
+    /// The person pressed a key or a button: what the guest still glides of the wheel's notches
+    /// ([`GuestScroll::glide`]) ends.
+    fn end_glide(&self) {}
+}
+
+/// A scroll for the guest's own devices ([`PointerMotion::scrolled`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GuestScroll {
+    /// `(up, left)`, the device's own direction: the wheel's notches, or, where `precise`, a
+    /// precise device's (a trackpad's) distance in 1/256 point.
+    pub delta: (i32, i32),
+    /// Whether it is a precise device's.
+    pub precise: bool,
+    /// Whether the notches glide, over a few of the guest's frames; else they turn the guest's
+    /// wheel whole, which an app that gives a notch with a modifier key held a meaning of its own
+    /// (a zoom) counts.
+    pub glide: bool,
+    /// Where a precise device's event is in its gesture.
+    pub phase: ScrollPhase,
+    /// Where it is in the momentum scrolling after it.
+    pub momentum: MomentumPhase,
+    /// The gesture ended and the host gives it no momentum: the guest coasts on from it. `delta` is
+    /// then the speed the fingers lifted at, in 1/256 point a second, and no distance.
+    pub coast: bool,
 }
 
 impl std::fmt::Debug for dyn PointerMotion {
@@ -180,15 +203,12 @@ pub enum Landed {
 pub struct WindowCallbacks {
     /// The pointer moved, or a button went down or up.
     pub pointer: Option<PointerFn>,
-    /// The wheel turned. Neither it nor `scroll` hears what the guest's own devices take
-    /// ([`PointerMotion::scrolled`]).
-    pub wheel: Option<WheelFn>,
     /// A key went down or up.
     pub key: Option<KeyFn>,
     /// The window was closed.
     pub close: Option<CloseFn>,
-    /// The wheel or a trackpad scrolled, smoothly and as notches. With it, scrolling comes here
-    /// and not to `wheel`.
+    /// The wheel or a trackpad scrolled, smoothly and as notches. It hears nothing of what the
+    /// guest's own devices take ([`PointerMotion::scrolled`]).
     pub scroll: Option<ScrollFn>,
     /// Where a drag goes past the image's edges, onto the guest's other displays. Without it, the
     /// drag is held at the image's edges. Taken by the SDL window on Linux and Windows and by the
@@ -198,18 +218,20 @@ pub struct WindowCallbacks {
     /// ([`crate::game`]). Without it, the pointer stays the host's absolute one. Taken by the SDL
     /// window on Linux and Windows and by the macOS window.
     pub motion: Option<Arc<dyn PointerMotion>>,
+    /// The host runs the VM again. A host that says its disk is full gives it.
+    pub resume: Option<ResumeFn>,
 }
 
 impl std::fmt::Debug for WindowCallbacks {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WindowCallbacks")
             .field("pointer", &self.pointer.is_some())
-            .field("wheel", &self.wheel.is_some())
             .field("key", &self.key.is_some())
             .field("close", &self.close.is_some())
             .field("scroll", &self.scroll.is_some())
             .field("beyond", &self.beyond.is_some())
             .field("motion", &self.motion.is_some())
+            .field("resume", &self.resume.is_some())
             .finish()
     }
 }
@@ -222,11 +244,6 @@ pub struct WindowConfig {
     /// ([`Window::offered_mode`](crate::Window::offered_mode)), which the window opens sized for
     /// until the guest sets one.
     pub mode: Option<(u16, u16)>,
-    /// The guest follows the window: the window keeps the size it opened at, or the person gave
-    /// it, and never resizes for the guest's mode, whose image it fits between black bars as it
-    /// does once the person has resized it. The reims-graphics display's window, whose guest
-    /// takes the window's size as its mode.
-    pub keeps_its_size: bool,
     /// The shape the window keeps, where it keeps one (the resolution setting's `16:9`,
     /// [`Shape`]): every size the person drags it to is a whole number of the shape's steps, so
     /// the guest is offered the window's pixels whole and the image fills it, and a size the

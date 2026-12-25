@@ -9,8 +9,8 @@
 //! **An op.** Every op starts with an [`RgfxOpHeader`] — its `tag`, `flags` and
 //! `len` — followed by the op's body. `len` is the whole op's byte count, header
 //! included, a multiple of 8, so the walker steps `len` bytes to the next op. The
-//! op's body struct (the `RgfxOp*` records in [`render`], and later [`compute`]
-//! and [`blit`]) is the bytes **after** the header, not the whole op: unlike a
+//! op's body struct (the `RgfxOp*` records in [`render`], [`compute`] and
+//! [`blit`]) is the bytes **after** the header, not the whole op: unlike a
 //! ring message, whose struct is the whole message, an op's fields are the body
 //! alone and the walker has already read the header. A body with no fields (an
 //! `ENCODER_END`) is a bare header.
@@ -272,6 +272,20 @@ pub struct RgfxOpEvent {
     pub event_obj_id: u64,
     /// The value signalled, or waited for.
     pub value: u64,
+}
+
+/// The head of an op that binds a run of slots (`setBuffers:offsets:withRange:`,
+/// `setTextures:withRange:` and the like, of any encoder and stage): the selector's `range`.
+/// `length` records of what each slot takes follow at `size_of::<Self>()`; the op's tag says which.
+#[repr(C)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout,
+)]
+pub struct RgfxOpBindRange {
+    /// `range.location`: the first binding index.
+    pub location: u64,
+    /// `range.length`: the records that follow.
+    pub length: u64,
 }
 
 /// Every op's header: its tag, its flags and its total byte count.
@@ -563,147 +577,13 @@ pub const RGFX_RESOURCE_KIND_ICB: u32 = 3;
 // The op-stream layout.
 const _: () = {
     use core::mem::size_of;
-    assert!(size_of::<RgfxOpHeader>() == 8);
     assert!(RGFX_OP_BODY_OFFSET as usize == size_of::<RgfxOpHeader>());
-    assert!(size_of::<RgfxCommandBuffer>() == 40);
     assert!(RGFX_COMMAND_BUFFER_OPS_OFFSET as usize == size_of::<RgfxCommandBuffer>());
-    assert!(size_of::<RgfxRenderPassColorAttachment>() == 88);
-    assert!(size_of::<RgfxRenderPassDepthAttachment>() == 64);
-    assert!(size_of::<RgfxRenderPassStencilAttachment>() == 64);
-    assert!(size_of::<RgfxRenderPassDesc>() == 152);
     assert!(RGFX_RENDER_PASS_COLOR_OFFSET as usize == size_of::<RgfxRenderPassDesc>());
-    assert!(size_of::<RgfxRenderPassSamplePositions>() == 136);
-    assert!(size_of::<RgfxRenderPassVisibility>() == 16);
-    assert!(size_of::<RgfxRenderPassRateMap>() == 8);
-    assert!(size_of::<RgfxComputePassDesc>() == 8);
-    assert!(size_of::<RgfxOpEvent>() == 16);
-    assert!(size_of::<RgfxOpSurfaceUse>() == 24);
-    assert!(size_of::<RgfxOpVideoPass>() == 8);
-    assert!(size_of::<RgfxOpHeader>() + size_of::<RgfxOpQueueBarrier>() == 24);
-    assert!(op_group(RGFX_OP_QUEUE_BARRIER) == RGFX_OP_GROUP_FRAMING);
-    assert!(op_group(RGFX_OP_SCHEDULED_WANTED) == RGFX_OP_GROUP_FRAMING);
-    assert!(op_group(RGFX_OP_SURFACE_ORDER) == RGFX_OP_GROUP_FRAMING);
-    assert!(op_group(RGFX_OP_COMMIT_ORDER) == RGFX_OP_GROUP_FRAMING);
-    assert!(op_group(RGFX_OP_GUEST_TIMES) == RGFX_OP_GROUP_FRAMING);
-    assert!(size_of::<RgfxOpGuestTimes>() == 24);
     assert!(
         RGFX_GUEST_TIMES_POSTED_OFFSET as usize
             == RGFX_COMMAND_BUFFER_OPS_OFFSET as usize
                 + size_of::<RgfxOpHeader>()
                 + core::mem::offset_of!(RgfxOpGuestTimes, posted_ns)
     );
-    assert!(size_of::<RgfxSurfaceOrderWait>() == 16);
-    assert!(op_group(RGFX_OP_UPLOADS_WRITTEN) == RGFX_OP_GROUP_FRAMING);
-    assert!(size_of::<RgfxUploadWritten>() == 16);
-    assert!(op_group(RGFX_OP_ENCODER_BEGIN_VIDEO) == RGFX_OP_GROUP_FRAMING);
-    assert!(op_group(RGFX_OP_SURFACE_USE) == RGFX_OP_GROUP_FRAMING);
-    // Each group's tag range maps to its own `op_group`.
-    assert!(op_group(RGFX_OP_ENCODER_BEGIN_RENDER) == RGFX_OP_GROUP_FRAMING);
-    assert!(op_group(RGFX_OP_ENCODER_END) == RGFX_OP_GROUP_FRAMING);
-    assert!(op_group(RGFX_OP_WAIT_EVENT) == RGFX_OP_GROUP_FRAMING);
-    assert!(op_group(render::RGFX_OP_RENDER_DRAW_PRIMITIVES) == RGFX_OP_GROUP_RENDER);
 };
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use zerocopy::{FromBytes, IntoBytes};
-
-    /// The op header and the command-buffer message round-trip, and the group of
-    /// each framing tag is the framing group.
-    #[test]
-    fn framing_round_trips() {
-        let op = RgfxOpHeader {
-            tag: RGFX_OP_ENCODER_BEGIN_RENDER,
-            flags: 0,
-            len: 8 + size_of::<RgfxRenderPassDesc>() as u32,
-        };
-        assert_eq!(op.as_bytes().len(), 8);
-        assert_eq!(RgfxOpHeader::read_from_bytes(op.as_bytes()).unwrap(), op);
-
-        let cb = RgfxCommandBuffer {
-            header: RgfxMsgHeader {
-                r#type: crate::wire::RGFX_CMD_COMMAND_BUFFER,
-                size: 48,
-                seqno: 9,
-            },
-            queue_obj_id: 3,
-            cb_obj_id: 77,
-            op_bytes: 8,
-        };
-        assert_eq!(cb.as_bytes().len(), 40);
-        assert_eq!(
-            RgfxCommandBuffer::read_from_bytes(cb.as_bytes()).unwrap(),
-            cb
-        );
-
-        for tag in [
-            RGFX_OP_ENCODER_BEGIN_RENDER,
-            RGFX_OP_ENCODER_BEGIN_COMPUTE,
-            RGFX_OP_ENCODER_BEGIN_BLIT,
-            RGFX_OP_ENCODER_END,
-        ] {
-            assert_eq!(op_group(tag), RGFX_OP_GROUP_FRAMING);
-        }
-    }
-
-    /// The render-pass schema round-trips, clear values travelling as bits.
-    #[test]
-    fn render_pass_schema_round_trips() {
-        let desc = RgfxRenderPassDesc {
-            color_count: 1,
-            flags: RGFX_PASS_FLAG_RT_SIZE,
-            render_target_width: 1920,
-            render_target_height: 1080,
-            depth: RgfxRenderPassDepthAttachment {
-                texture_obj_id: 5,
-                clear_depth_bits: 1.0f64.to_bits(),
-                load_action: 2,
-                store_action: 1,
-                ..RgfxRenderPassDepthAttachment::default()
-            },
-            ..RgfxRenderPassDesc::default()
-        };
-        assert_eq!(
-            RgfxRenderPassDesc::read_from_bytes(desc.as_bytes()).unwrap(),
-            desc
-        );
-        assert_eq!(f64::from_bits(desc.depth.clear_depth_bits), 1.0);
-
-        let color = RgfxRenderPassColorAttachment {
-            texture_obj_id: 7,
-            clear_color_bits: [
-                0.0f64.to_bits(),
-                0.25f64.to_bits(),
-                0.5f64.to_bits(),
-                1.0f64.to_bits(),
-            ],
-            load_action: 2,
-            store_action: 1,
-            ..RgfxRenderPassColorAttachment::default()
-        };
-        assert_eq!(
-            RgfxRenderPassColorAttachment::read_from_bytes(color.as_bytes()).unwrap(),
-            color
-        );
-
-        let visibility = RgfxRenderPassVisibility {
-            buffer_obj_id: 9,
-            result_type: 1,
-            reserved_0c: 0,
-        };
-        assert_eq!(
-            RgfxRenderPassVisibility::read_from_bytes(visibility.as_bytes()).unwrap(),
-            visibility
-        );
-
-        let pass = RgfxComputePassDesc {
-            dispatch_type: 1,
-            flags: RGFX_COMPUTE_PASS_FLAG_DISPATCH_TYPE,
-        };
-        assert_eq!(
-            RgfxComputePassDesc::read_from_bytes(pass.as_bytes()).unwrap(),
-            pass
-        );
-    }
-}

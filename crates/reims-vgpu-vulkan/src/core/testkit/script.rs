@@ -7,9 +7,10 @@
 //! setters. The steps are the outcomes a platform call can have:
 //! - `Nil` / `Error`: Metal returned nil or an `NSError` (the expected channel);
 //! - `Value`: a scripted return value (`false`, a count, a struct) in place of the model's;
-//! - `Raise`: Metal raised an `NSException`, a raise at the selector (`Raise::foreign`), decided
-//!   by the send's [`Policy`], the label the platform's answer layer gives the same send:
-//!   `Err(Raise)`, or a death at the send;
+//! - `Raise`: Metal raised an `NSException`, a raise at the selector (`Raise::foreign`): a death at
+//!   the send, or its caller's `Err(Raise)` where the platform answers a raise of it (a commit);
+//! - `RaiseMemory`: `Raise`'s, for want of memory, as the Vulkan platform answers a commit its
+//!   driver has no memory for;
 //! - `Die`: Metal, IOGPU or the driver crashed, which ends the process whatever thread it is on:
 //!   a death marker;
 //! - `Hold`: the call takes as long as the test makes it, on the thread that made it (a driver's
@@ -26,32 +27,7 @@ use crate::core::sync::{Condvar, Mutex};
 use crate::core::platform::ObjId;
 use crate::core::platform::types::NsErrorText;
 use crate::core::raise::death::{DeathId, DeathKind, DeathSite, fatal};
-use crate::core::raise::{OnFault, Raise, RaiseResult};
-
-/// What a scripted raise at a send does: the label the platform's answer layer gives the same send
-/// (the Vulkan crate's `answer::Policy`), so that the fake decides each raise as the real platform
-/// does.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Policy {
-    /// A send no path reaches without a handler: the raise is `Err`, the caller's to catch.
-    Caught,
-    /// A send no path reaches under a handler, or one whose raise dies whatever handler is live:
-    /// the raise dies at the send.
-    Fatal,
-    /// A send in a method reached both ways: the caller's [`OnFault`] decides.
-    On(OnFault),
-}
-
-impl Policy {
-    /// The raise `r` at a send of this label: `Err`, or a death at the send.
-    fn decide<T>(self, r: Raise) -> RaiseResult<T> {
-        match self {
-            Policy::Caught => Err(r),
-            Policy::Fatal => r.fatal(),
-            Policy::On(on) => on.throw(r),
-        }
-    }
-}
+use crate::core::raise::{Raise, RaiseResult};
 
 /// One scripted outcome.
 #[derive(Clone)]
@@ -70,10 +46,6 @@ pub enum Step {
     /// Metal returned nil with this `NSError` (`newLibraryWithData:error:` and friends); a
     /// method without an error out-parameter treats it as `Nil`.
     Error(NsErrorText),
-    /// A creator the platform refuses for a gap of its own, where Metal makes the object: noted
-    /// as a relayed gap ([`crate::core::platform::device::note_relayed_gap`]), then as `Error`, nil
-    /// with this `NSError` where the creator has an error out-parameter, else `Nil`.
-    Gap(NsErrorText),
     /// Metal raised `name` with `reason` at the send (6.3).
     Raise {
         /// The exception's name (`NSInvalidArgumentException`, …).
@@ -81,8 +53,10 @@ pub enum Step {
         /// The exception's reason.
         reason: String,
     },
-    /// A crash inside Metal, IOGPU or the driver (class b). `None` is the fake's marker site,
-    /// [`metal_crash_site`]; `Some` names another.
+    /// The platform refused the send for want of memory, and raised so ([`Raise::memory`]).
+    RaiseMemory,
+    /// A crash inside Metal, IOGPU or the driver (class b). `None` dies as the platform, at the
+    /// send's selector; `Some` names a site.
     Die(Option<DeathSite>),
     /// The call is held, with nothing of the fake's locked, until the test lets it go; then the
     /// model answers.
@@ -156,26 +130,16 @@ impl std::fmt::Debug for Step {
             Step::OutOfMemory => f.write_str("OutOfMemory"),
             Step::Value(_) => f.write_str("Value(..)"),
             Step::Error(e) => f.debug_tuple("Error").field(e).finish(),
-            Step::Gap(e) => f.debug_tuple("Gap").field(e).finish(),
             Step::Raise { name, reason } => f
                 .debug_struct("Raise")
                 .field("name", name)
                 .field("reason", reason)
                 .finish(),
+            Step::RaiseMemory => f.write_str("RaiseMemory"),
             Step::Die(s) => f.debug_tuple("Die").field(s).finish(),
             Step::Hold(h) => f.debug_tuple("Hold").field(h).finish(),
             Step::Stage(s) => f.debug_tuple("Stage").field(s).finish(),
         }
-    }
-}
-
-/// The death site of a scripted class-b crash at `sel`: the fake's marker, since the real crash
-/// happens inside Metal. `DeathKind::Abort` stands for Metal's abort or fault.
-pub const fn metal_crash_site(sel: &'static str) -> DeathSite {
-    DeathSite {
-        kind: DeathKind::Abort,
-        file: sel,
-        line: 0,
     }
 }
 
@@ -201,7 +165,7 @@ impl Step {
         )
     }
 
-    /// A class-b crash at the fake's marker site.
+    /// A class-b crash, as the platform's.
     pub fn crash() -> Step {
         Step::Die(None)
     }
@@ -216,14 +180,11 @@ impl Step {
 
     /// Whether the call should return nil.
     pub fn is_nil(&self) -> bool {
-        matches!(
-            self,
-            Step::Nil | Step::OutOfMemory | Step::Error(_) | Step::Gap(_)
-        )
+        matches!(self, Step::Nil | Step::OutOfMemory | Step::Error(_))
     }
 
-    /// The death this step scripts: a crash inside Metal is the platform's, at the marker
-    /// site ([`metal_crash_site`]); a named site is the code's own.
+    /// The death this step scripts: a crash inside Metal is the platform's, at the
+    /// selector `sel`; a named site is the code's own.
     fn death(&self, sel: &'static str) -> Option<DeathId> {
         match self {
             Step::Die(None) => Some(DeathId::Platform {
@@ -238,24 +199,25 @@ impl Step {
     fn raised(&self, sel: &'static str) -> Option<Raise> {
         match self {
             Step::Raise { reason, .. } => Some(Raise::foreign(sel).with_detail(reason)),
+            Step::RaiseMemory => Some(Raise::memory(sel)),
             _ => None,
         }
     }
 
     /// Applies the death and raise outcomes of a method that returns `RaiseResult<T>`: a death dies
-    /// here, and a raise is decided by `policy`, the send's label.
-    pub fn throws(&self, policy: Policy, sel: &'static str) -> RaiseResult<()> {
+    /// here, and a raise is answered.
+    pub fn throws(&self, sel: &'static str) -> RaiseResult<()> {
         if let Some(site) = self.death(sel) {
             fatal(site)
         }
         match self.raised(sel) {
-            Some(r) => policy.decide(r),
+            Some(r) => Err(r),
             None => Ok(()),
         }
     }
 
-    /// Applies the death and raise outcomes of a zero-argument getter (`send_get`, 4.6): a raise
-    /// there is a death at the send, never a `Raise`.
+    /// Applies the death and raise outcomes of a send that answers no raise: a raise there is a
+    /// death at the send, never a `Raise`.
     pub fn getter(&self, sel: &'static str) {
         if let Some(site) = self.death(sel) {
             fatal(site)
@@ -271,11 +233,10 @@ impl Step {
     /// A `RaiseResult<T>` result: the scripted value, else `model()`.
     pub fn throws_value<T: Clone + 'static>(
         &self,
-        policy: Policy,
         sel: &'static str,
         model: impl FnOnce() -> T,
     ) -> RaiseResult<T> {
-        self.throws(policy, sel)?;
+        self.throws(sel)?;
         Ok(self.get::<T>().unwrap_or_else(model))
     }
 
@@ -289,40 +250,23 @@ impl Step {
         self.get::<T>().unwrap_or_else(model)
     }
 
-    /// A creator's result (`RaiseResult<Option<T>>`): nil when scripted, else `make()`.
-    pub fn create<T>(
-        &self,
-        policy: Policy,
-        sel: &'static str,
-        make: impl FnOnce() -> Option<T>,
-    ) -> RaiseResult<Option<T>> {
-        self.throws(policy, sel)?;
-        if let Step::Gap(_) = self {
-            crate::core::platform::device::note_relayed_gap();
-        }
-        if self.is_nil() {
-            return Ok(None);
-        }
-        Ok(make())
+    /// A creator's result: nil when scripted, else `make()`.
+    pub fn create<T>(&self, sel: &'static str, make: impl FnOnce() -> Option<T>) -> Option<T> {
+        self.getter(sel);
+        if self.is_nil() { None } else { make() }
     }
 
-    /// A creator with an `NSError **` (`RaiseResult<Result<Option<T>, NsErrorText>>`): the scripted
-    /// error, nil, or `make()`.
+    /// A creator with an `NSError **`: the scripted error, nil, or `make()`.
     pub fn create_or_error<T>(
         &self,
-        policy: Policy,
         sel: &'static str,
         make: impl FnOnce() -> Option<T>,
-    ) -> RaiseResult<Result<Option<T>, NsErrorText>> {
-        self.throws(policy, sel)?;
+    ) -> Result<Option<T>, NsErrorText> {
+        self.getter(sel);
         match self {
-            Step::Error(e) => Ok(Err(e.clone())),
-            Step::Gap(e) => {
-                crate::core::platform::device::note_relayed_gap();
-                Ok(Err(e.clone()))
-            }
-            Step::Nil | Step::OutOfMemory => Ok(Ok(None)),
-            _ => Ok(Ok(make())),
+            Step::Error(e) => Err(e.clone()),
+            Step::Nil | Step::OutOfMemory => Ok(None),
+            _ => Ok(make()),
         }
     }
 }
@@ -357,8 +301,8 @@ impl Script {
         Script::default()
     }
 
-    fn add(&self, sel: &str, obj: Option<ObjId>, skip: u64, remaining: Option<u64>, step: Step) {
-        self.add_key(Key::Sel(sel.to_owned()), obj, skip, remaining, step);
+    fn add(&self, sel: &str, skip: u64, remaining: Option<u64>, step: Step) {
+        self.add_key(Key::Sel(sel.to_owned()), None, skip, remaining, step);
     }
 
     pub(super) fn add_key(
@@ -380,33 +324,23 @@ impl Script {
 
     /// The next call of `sel` (any receiver) gets `step`.
     pub fn push(&self, sel: &str, step: Step) {
-        self.add(sel, None, 0, Some(1), step);
+        self.add(sel, 0, Some(1), step);
     }
 
     /// The next `n` calls of `sel` get `step`.
     pub fn push_n(&self, sel: &str, n: u64, step: Step) {
-        self.add(sel, None, 0, Some(n), step);
+        self.add(sel, 0, Some(n), step);
     }
 
     /// Every call of `sel` gets `step` (until [`Script::clear`]).
     pub fn always(&self, sel: &str, step: Step) {
-        self.add(sel, None, 0, None, step);
-    }
-
-    /// The next call of `sel` on `obj` gets `step`.
-    pub fn push_on(&self, obj: ObjId, sel: &str, step: Step) {
-        self.add(sel, Some(obj), 0, Some(1), step);
-    }
-
-    /// Every call of `sel` on `obj` gets `step`.
-    pub fn always_on(&self, obj: ObjId, sel: &str, step: Step) {
-        self.add(sel, Some(obj), 0, None, step);
+        self.add(sel, 0, None, step);
     }
 
     /// Lets `skip` calls of `sel` run the model, then the next one gets `step`: the death or
     /// fault at call K (13.2).
     pub fn after(&self, sel: &str, skip: u64, step: Step) {
-        self.add(sel, None, skip, Some(1), step);
+        self.add(sel, skip, Some(1), step);
     }
 
     /// Forgets every entry.
@@ -491,16 +425,10 @@ mod tests {
         assert!(matches!(s.next(ObjId(1), "c"), Step::Default));
     }
 
-    /// Receiver filters and call-K skipping
+    /// The calls let past run the model, and the one after them gets the step
     #[test]
-    fn on_and_after() {
+    fn after_skips_calls() {
         let s = Script::new();
-        s.push_on(ObjId(2), "x", Step::Nil);
-        assert!(matches!(s.next(ObjId(1), "x"), Step::Default));
-        assert!(matches!(s.next(ObjId(2), "x"), Step::Nil));
-        s.always_on(ObjId(3), "y", Step::value(1u32));
-        assert_eq!(s.next(ObjId(3), "y").get::<u32>(), Some(1));
-        assert!(s.next(ObjId(4), "y").get::<u32>().is_none());
         s.after("z", 2, Step::Nil);
         assert!(matches!(s.next(ObjId(1), "z"), Step::Default));
         assert!(matches!(s.next(ObjId(1), "z"), Step::Default));
@@ -517,94 +445,68 @@ mod tests {
         assert_eq!(v.get::<u32>(), None);
         assert_eq!(v.getter_value("g", || 9u32), 9);
         assert_eq!(v.getter_value("g", || 9u64), 3);
-        assert_eq!(
-            Step::Default.throws_value(Policy::Caught, "g", || 4u8),
-            Ok(4)
-        );
+        assert_eq!(Step::Default.throws_value("g", || 4u8), Ok(4));
     }
 
     /// Nil and error for plain creators and creators with an NSError
     #[test]
     fn creators() {
-        assert_eq!(Step::Nil.create(Policy::Caught, "n", || Some(1)), Ok(None));
-        assert_eq!(
-            Step::Default.create(Policy::Caught, "n", || Some(1)),
-            Ok(Some(1))
-        );
+        assert_eq!(Step::Nil.create("n", || Some(1)), None);
+        assert_eq!(Step::Default.create("n", || Some(1)), Some(1));
         let e = NsErrorText {
             domain: "MTLLibraryErrorDomain".into(),
             code: 1,
             description: "bad".into(),
         };
+        assert_eq!(Step::Error(e.clone()).create("n", || Some(1)), None);
         assert_eq!(
-            Step::Error(e.clone()).create(Policy::Caught, "n", || Some(1)),
-            Ok(None)
+            Step::Error(e.clone()).create_or_error("n", || Some(1)),
+            Err(e)
         );
-        assert_eq!(
-            Step::Error(e.clone()).create_or_error(Policy::Caught, "n", || Some(1)),
-            Ok(Err(e))
-        );
-        assert_eq!(
-            Step::Nil.create_or_error(Policy::Caught, "n", || Some(1)),
-            Ok(Ok(None))
-        );
-        assert_eq!(
-            Step::Default.create_or_error(Policy::Caught, "n", || Some(1)),
-            Ok(Ok(Some(1)))
-        );
+        assert_eq!(Step::Nil.create_or_error("n", || Some(1)), Ok(None));
+        assert_eq!(Step::Default.create_or_error("n", || Some(1)), Ok(Some(1)));
     }
 
-    /// A raise at a `Caught` send is a Raise with the selector as origin, and at an `On(Return)`
-    /// send too
+    /// A raise at a send that answers raises is a Raise with the selector as origin
     #[test]
-    fn a_caught_raise_is_thrown() {
-        let r = Step::raise("NSInvalidArgumentException", "bad")
-            .throws(Policy::Caught, "setLineWidth:");
+    fn an_answered_raise_is_thrown() {
+        let r = Step::raise("NSInvalidArgumentException", "bad").throws("setLineWidth:");
         let t = r.unwrap_err();
         assert_eq!(
             t.origin(),
             crate::core::raise::Origin::Boundary("setLineWidth:")
         );
-        let u = Step::unrecognized("setLineWidth:").create::<u8>(
-            Policy::On(OnFault::Return),
-            "setLineWidth:",
-            || None,
-        );
-        assert!(u.is_err());
     }
 
-    /// A raise at a `Fatal` or `On(Die)` send, and a raise in a logged getter, die at the send
+    /// A raise at a creator that answers none, and in a logged getter, dies at the send
     #[test]
-    fn a_fatal_raise_dies_at_the_send() {
-        let commit = Err(DeathSite {
+    fn a_raise_no_send_answers_dies_there() {
+        let fence = Err(DeathSite {
             kind: DeathKind::UncaughtObjc,
-            file: "commit",
+            file: "newFence",
             line: 0,
         });
         let site = catch_death(|| {
-            let _ = Step::raise("N", "r").throws(Policy::Fatal, "commit");
+            let _ = Step::raise("N", "r").create::<u8>("newFence", || None);
         });
-        assert_eq!(site, commit);
-        let site = catch_death(|| {
-            let _ = Step::raise("N", "r").throws(Policy::On(OnFault::Die), "commit");
-        });
-        assert_eq!(site, commit);
+        assert_eq!(site, fence);
         let site = catch_death(|| Step::raise("N", "r").getter("iosurface"));
         assert_eq!(site.map_err(|s| s.kind), Err(DeathKind::UncaughtObjc));
     }
 
-    /// A scripted crash dies at the marker, or at a named site
+    /// A scripted crash dies at its selector, or at a named site
     #[test]
     fn die_steps() {
         let site = catch_death(|| {
-            let _ =
-                Step::crash().throws(Policy::Caught, "newTextureWithDescriptor:iosurface:plane:");
+            let _ = Step::crash().throws("newTextureWithDescriptor:iosurface:plane:");
         });
         assert_eq!(
             site,
-            Err(metal_crash_site(
-                "newTextureWithDescriptor:iosurface:plane:"
-            ))
+            Err(DeathSite {
+                kind: DeathKind::Abort,
+                file: "newTextureWithDescriptor:iosurface:plane:",
+                line: 0,
+            })
         );
         let other = DeathSite {
             kind: DeathKind::NullDeref,

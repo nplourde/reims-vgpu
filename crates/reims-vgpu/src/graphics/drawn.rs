@@ -181,7 +181,7 @@ impl DrawnPlanes {
             Err(DrawError::Unwaited(why)) => unwaited(&why),
         }
         reims_vgpu_vulkan::answer::count_kind(DRAWN_CODE);
-        reims_vgpu_vulkan::answer::count_kind_by(DRAWN_KIB_CODE, crop_bytes(frame) >> 10);
+        reims_vgpu_vulkan::answer::count_measure_by(DRAWN_KIB_CODE, crop_bytes(frame) >> 10);
         Ok(())
     }
 
@@ -229,7 +229,7 @@ impl DrawnPlanes {
             Ok(how) => waited(how),
             Err(DrawError::Failed(why)) => {
                 log::warn!(
-                    target: "reims_vgpu::graphics", kind:% = why;
+                    kind:% = why;
                     "a video cache's Direct3D 11 textures were not cleared to the zeros they \
                      owe: {why}"
                 );
@@ -239,7 +239,7 @@ impl DrawnPlanes {
         }
         if let Err(why) = memory.external_writes_done() {
             log::warn!(
-                target: "reims_vgpu::graphics", kind:% = why;
+                kind:% = why;
                 "a video cache's Direct3D 11 textures, cleared to the zeros they owe, were not \
                  said written to the platform: {why}"
             );
@@ -322,6 +322,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+    use crate::platform::counted;
 
     /// A surface's memory: how many times its planes were said written.
     #[derive(Default)]
@@ -357,11 +358,7 @@ mod tests {
     /// and its draw's why is what the landing logs (the module doc).
     #[test]
     fn a_picture_not_drawn_is_counted_by_its_code() {
-        let counted = || {
-            (reims_vgpu_vulkan::answer::counted_kinds().into_iter())
-                .find(|&(code, _)| code == UNDRAWN_CODE)
-                .map_or(0, |(_, n)| n)
-        };
+        let counted = || crate::platform::counted(UNDRAWN_CODE);
         let before = counted();
         for n in 1..=2 {
             assert_eq!(
@@ -370,7 +367,7 @@ mod tests {
             );
             assert_eq!(counted(), before + n);
         }
-        let in_counts = reims_vgpu_vulkan::answer::degradation_counts();
+        let in_counts = reims_vgpu_vulkan::answer::counts();
         assert!(
             (in_counts.iter()).any(|(code, n)| code == UNDRAWN_CODE && *n >= 2),
             "{in_counts:?}"
@@ -382,11 +379,6 @@ mod tests {
     /// one that waited on the fence's event in time is not (the module doc, "A wait that fails").
     #[test]
     fn a_wait_that_polled_is_counted_by_its_code() {
-        let counted = |of: &str| {
-            (reims_vgpu_vulkan::answer::counted_kinds().into_iter())
-                .find(|&(code, _)| code == of)
-                .map_or(0, |(_, n)| n)
-        };
         let waited_on = |on: WaitedOn, held: bool| Waited { on, held };
         for (how, code) in [
             (waited_on(WaitedOn::Polled, false), POLLED_CODE),
@@ -400,7 +392,7 @@ mod tests {
                 waited(how);
                 assert_eq!(counted(code), before + n);
             }
-            let in_counts = reims_vgpu_vulkan::answer::degradation_counts();
+            let in_counts = reims_vgpu_vulkan::answer::counts();
             assert!(
                 (in_counts.iter()).any(|(c, n)| c == code && *n >= 2),
                 "{in_counts:?}"

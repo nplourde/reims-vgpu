@@ -148,40 +148,48 @@ pub(crate) fn memory_heaps_total_of(memory: &vk::PhysicalDeviceMemoryProperties)
 }
 
 /// `architecture.name` of a device of PCI vendor `vendor` and device `device` whose driver
-/// keys its compiled pipelines by `pipeline_cache`: `vulkan_VVVV_DDDD_` and the key in hex.
+/// keys its compiled pipelines by `pipeline_cache`: `vulkan_VVVV_DDDD_`, the key in hex and
+/// `_g00x`.
 ///
 /// The name keys the guest's binary archives, so it stays the same for one GPU and driver from
 /// boot to boot, and differs where compiled pipelines differ: between GPUs, and between drivers
 /// or driver builds, which Vulkan's `pipelineCacheUUID` tells apart (a pipeline cache of another
 /// UUID is one the driver does not take). The name claims no Apple GPU (Metal's are
-/// `applegpu_gNN`); the device's families say what it supports.
+/// `applegpu_gNN` and a letter); the device's families say what it supports.
+///
+/// Programs read an Apple GPU's generation from the two characters before the last one: MLX
+/// takes the kernels of the M5's neural accelerators from generation 17 on, which the hex key
+/// read as on some driver builds and not on others. So the name ends as Apple's do, with
+/// generation 00 and a letter no Apple GPU has (theirs are p, g, s and d). It takes digits and
+/// not a word: MLX before 0.31 subtracts '0' from the two characters unchecked, by which any
+/// two letters are a generation past 500.
 pub(crate) fn architecture_name(
     vendor: u32,
     device: u32,
     pipeline_cache: [u8; vk::UUID_SIZE],
 ) -> String {
     let key: String = pipeline_cache.iter().map(|b| format!("{b:02x}")).collect();
-    format!("vulkan_{vendor:04x}_{device:04x}_{key}")
+    format!("vulkan_{vendor:04x}_{device:04x}_{key}_g00x")
 }
 
-/// `featureProfile`, `halfFPConfig`, `singleFPConfig` and `doubleFPConfig` measured on the M3 Max
-/// (macOS 27), the one device they are measured on.
-const M3_MAX_DRIVER_SIZES: [u64; 4] = [10, 0xe, 0x54, 0];
+/// `halfFPConfig`, `singleFPConfig` and `doubleFPConfig` measured on the M3 Max (macOS 27), the one
+/// device they are measured on.
+const M3_MAX_DRIVER_SIZES: [u64; 3] = [0xe, 0x54, 0];
 
-/// `featureProfile`, `halfFPConfig`, `singleFPConfig` and `doubleFPConfig` (private; SkyLight asks
-/// them) of the device this platform answers registry ID `registry_id` for:
+/// `halfFPConfig`, `singleFPConfig` and `doubleFPConfig` (private; SkyLight asks them) of the
+/// device this platform answers registry ID `registry_id` for:
 /// - on macOS, for the device this platform answers Metal's registry ID for, Metal's own answers
 ///   for that GPU ([`crate::os::default_driver_sizes`]);
 /// - else the M3 Max's ([`M3_MAX_DRIVER_SIZES`]). No Vulkan query reports them, and what Metal
 ///   answers for a family other than the M3 Max's is not measured, so every other device answers
 ///   the one measured device's values (a gap, in the graphics lane's selector sweep).
-pub(crate) fn driver_sizes(registry_id: u64) -> [Option<u64>; 4] {
+pub(crate) fn driver_sizes(registry_id: u64) -> [Option<u64>; 3] {
     let metals = if crate::os::default_registry_id() == Some(registry_id) {
         crate::os::default_driver_sizes()
     } else {
-        [None; 4]
+        [None; 3]
     };
-    let mut sizes = [None; 4];
+    let mut sizes = [None; 3];
     for ((size, metal), m3) in sizes.iter_mut().zip(metals).zip(M3_MAX_DRIVER_SIZES) {
         *size = Some(metal.unwrap_or(m3));
     }
@@ -193,7 +201,7 @@ mod tests {
     use super::*;
     use crate::core::platform::caps::FEATURE_SETS;
 
-    /// A device no Metal device stands for answers the M3 Max's feature profile and FP configs;
+    /// A device no Metal device stands for answers the M3 Max's FP configs;
     /// the one Metal's registry ID names, Metal's own (on macOS)
     #[test]
     fn driver_sizes_are_metals_or_the_m3_maxs() {
@@ -238,7 +246,10 @@ mod tests {
         key[0] = 0xab;
         key[15] = 0x01;
         let name = architecture_name(0x10de, 0x2c58, key);
-        assert_eq!(name, "vulkan_10de_2c58_ab000000000000000000000000000001");
+        assert_eq!(
+            name,
+            "vulkan_10de_2c58_ab000000000000000000000000000001_g00x"
+        );
         assert!(name.len() < 64);
         key[15] = 0x02;
         assert_ne!(architecture_name(0x10de, 0x2c58, key), name);
@@ -246,6 +257,16 @@ mod tests {
             architecture_name(0x1002, 0x2c58, [0; vk::UUID_SIZE]),
             architecture_name(0x10de, 0x2c58, [0; vk::UUID_SIZE])
         );
+    }
+
+    /// A program that reads the name as an Apple GPU's, whose generation stands before the last
+    /// letter, finds generation 0 and none of Apple's letters, whatever the driver's key
+    #[test]
+    fn the_architecture_names_no_apple_gpu_generation() {
+        for key in [0x00, 0x17, 0x99, 0xaa, 0xff] {
+            let name = architecture_name(0x1002, 0x744c, [key; vk::UUID_SIZE]);
+            assert_eq!(&name[name.len() - 3..], "00x", "{name}");
+        }
     }
 
     /// The feature sets of the M3 Max's families are the M3 Max's (measured, macOS 27.2): every

@@ -2,9 +2,11 @@
 //! creation, and advertising by set.
 //!
 //! - **Event masks.** R's LE event mask is the union of both stacks' and, on R with LE extended
-//!   advertising, Advertising Set Terminated, by which the arbiter routes a peripheral
+//!   advertising, the extended advertising reports, which the arbiter gives each stack in the
+//!   form it scans in, and Advertising Set Terminated, by which it routes a peripheral
 //!   connection that names no set. Each stack gets R's LE events as its own mask asks for them
-//!   ([`conn::for_mask`]).
+//!   ([`conn::for_mask`]), and a guest that uses advertising sets those of the extended commands
+//!   whatever its mask ([`EXTENDED_EVENTS`]).
 //! - **Creates.** R has one create at a time (volume 4, part E, 7.8.12 and 7.8.66). A stack's
 //!   create gets its Command Status at once and waits for R; R takes the host's first. The
 //!   guest's create on R yields after [`super::Config::preempt_ms`] to the host's create
@@ -23,11 +25,16 @@
 //!   and advertising back once the create ends. Meanwhile the host's own writes of them are
 //!   answered here and kept for then. The guest's random address never reaches R otherwise.
 //!   The host's LE Set Random Address while R scans for the guest alone pauses that scan for it.
-//! - **The guest's identity.** The air never carries R's public address for the guest (R12):
-//!   the guest's own address types that name the public address or a resolvable private one
-//!   are carried as random with the guest's identity address (the one its model names,
-//!   [`Arbiter::attach_guest`], or else [`super::Config::guest_address`]), and the guest's random
-//!   addresses naming R's public one are refused with Invalid HCI Command Parameters.
+//!   Any other own address type of the guest's create goes as R's public address, which is the
+//!   guest's too ([`crate::claims`]): an LE pairing's check values are made by each side's host
+//!   from both devices' addresses (volume 3, part H, 2.2), so a link under another address than
+//!   the guest's host knows as its own never pairs.
+//! - **The guest's identity.** The guest's advertising never carries R's public address, under
+//!   which the host advertises (R12): its own address types that name the public address or a
+//!   resolvable private one are carried as random with the guest's identity address (the one its
+//!   model names, [`Arbiter::attach_guest`], or else [`super::Config::guest_address`]), and the
+//!   guest's random addresses naming R's public one are refused with Invalid HCI Command
+//!   Parameters.
 //! - **Advertising.** On R with LE extended advertising, the stacks' sets are mapped onto R's
 //!   ([`crate::adv`]), and the guest's legacy advertising goes on a set of its own. R's
 //!   peripheral connections go to the set's owner, under its handle: by the set LE Enhanced
@@ -41,7 +48,7 @@ use super::{
     ADVERTISING_WITHOUT_EXTENDED, Arbiter, Creating, HOLD_CREATE, NO_GUEST_SET, NO_IDENTITY,
     PREEMPTED, PUBLIC_ADDRESS, Stack, Step, Sync, Then, Use,
 };
-use crate::adv::{self, FILTER_AT, LEGACY, OWN_AT, Onto};
+use crate::adv::{self, Address, FILTER_AT, LEGACY, OWN_AT, Onto};
 use crate::claims::{self, take};
 use crate::conn::{self, CREATE, EXT_CREATE, SET_AT};
 use crate::hci::{self, Command, handle_at, u8_at, u16_at};
@@ -61,6 +68,8 @@ const LEGACY_SCAN_RESPONSE: u16 = 0x2009;
 const LEGACY_ENABLE: u16 = 0x200a;
 /// LE Create Connection Cancel.
 pub(super) const CREATE_CANCEL: u16 = 0x200e;
+/// LE Set Default PHY.
+const DEFAULT_PHY: u16 = 0x2031;
 /// LE Set Advertising Set Random Address.
 const SET_ADDRESS: u16 = 0x2035;
 /// LE Set Extended Advertising Parameters.
@@ -76,6 +85,8 @@ const SET_REMOVE: u16 = 0x203c;
 /// LE Clear Advertising Sets.
 const SET_CLEAR: u16 = 0x203d;
 
+/// The own address type that names R's public address.
+const PUBLIC: u8 = 0x00;
 /// The own address type that names R's random address (or a set's).
 const RANDOM: u8 = 0x01;
 
@@ -83,15 +94,34 @@ const RANDOM: u8 = 0x01;
 const SET_TERMINATED: u8 = 0x12;
 /// LE Scan Request Received.
 const SCAN_REQUEST: u8 = 0x13;
-/// Advertising Set Terminated's bit in an LE event mask (subevent 0x12's, bit 17).
-const SET_TERMINATED_BIT: u64 = 1 << 17;
+/// What the arbiter asks R for in its LE event mask, beside what the stacks do, on R with LE
+/// extended advertising: LE Extended Advertising Report (subevent 0x0d, bit 12) and LE Advertising
+/// Set Terminated (0x12, bit 17).
+const OWN_EVENTS: u64 = 1 << 12 | 1 << 17;
+
+/// The LE events a guest that uses advertising sets gets whatever its LE event mask: LE Extended
+/// Advertising Report, LE Scan Timeout (subevent 0x11), LE Advertising Set Terminated and LE Scan
+/// Request Received (0x13). They come only of the extended commands: a guest that scans or
+/// advertises with the legacy ones gets none of them. A macOS guest scans with the extended commands
+/// and still asks for the subevents 1 to 5 alone (measured on macOS 26.7.2), so by its mask it would
+/// hear no advertiser.
+const EXTENDED_EVENTS: u64 = 1 << 12 | 1 << 16 | 1 << 17 | 1 << 18;
 
 /// The status Advertising Timeout, which ends high duty cycle directed advertising without a
 /// link; it is no create's.
 const ADVERTISING_TIMEOUT: u8 = 0x3c;
 
+/// LE Remote Connection Parameter Request's subevent.
+const PARAMETER_REQUEST: u8 = 0x06;
+/// LE Remote Connection Parameter Request Negative Reply.
+const REFUSE_PARAMETERS: u16 = 0x2021;
+/// The status Unsupported Remote Feature.
+const UNSUPPORTED_REMOTE_FEATURE: u8 = 0x1a;
+
 /// The kind counted where R refused the LE event mask the arbiter gave it.
 pub(super) const MASK_REFUSED: &str = "R refused the LE event mask the stacks' masks make";
+/// The kind counted where R refused the arbiter's refusal of a peer's connection parameters.
+const PARAMETERS_REFUSED: &str = "R refused the refusal of a peer's connection parameters";
 /// The kind counted where R refused a pause of its scan or advertising, for the guest's create
 /// or a list's write.
 pub(super) const PAUSE_REFUSED: &str = "R refused a pause of its scan or advertising";
@@ -102,7 +132,10 @@ pub(super) const RESTORE_REFUSED: &str = "R refused H's address, a scan or adver
 /// arbiter makes its creates with LE Create Connection from then on.
 const EXT_CREATE_FAILED: &str = "R failed LE Extended Create Connection as unknown: legacy creates";
 /// The kind counted where R refused the guest's address for one of its sets.
-const IDENTITY_REFUSED: &str = "R refused the guest's address for one of its sets";
+const ADDRESS_REFUSED: &str = "R refused the guest's address for one of its sets";
+/// The kind counted where R refused the guest's identity for one of its sets, by which a step that
+/// gives one is known too ([`Arbiter::effects`]).
+const IDENTITY_REFUSED: &str = "R refused the guest's identity for one of its sets";
 /// The kind counted where a connection's handle could not be given its owner.
 const HANDLE_NOT_GIVEN: &str = "a connection's handle past the owners table, not given";
 /// The kind counted where a peripheral connection's completion could not be held for its set.
@@ -116,8 +149,9 @@ pub(super) const SCAN_TIMEOUT: &str =
 
 /// Whether the guest may send `opcode`, an LE command without a handle: its event mask, its
 /// random address, its creates, advertising (which the arbiter refuses later on an R that
-/// cannot share it), scanning, and its entries in the filter accept list and the resolving
-/// list with address resolution.
+/// cannot share it), scanning, its entries in the filter accept list and the resolving list
+/// with address resolution, its default PHY, and what changes nothing in R (LE Encrypt, LE
+/// Rand, and the reads of its states, data length and transmit power).
 pub(super) fn guest_may(opcode: u16) -> bool {
     matches!(
         opcode,
@@ -139,6 +173,12 @@ pub(super) fn guest_may(opcode: u16) -> bool {
             | 0x2027..=0x2029
             | 0x202b..=0x202d
             | 0x204e
+            | DEFAULT_PHY
+            | 0x2017
+            | 0x2018
+            | 0x201c
+            | 0x202f
+            | 0x204b
     )
 }
 
@@ -154,6 +194,15 @@ fn set_address(r: u8, address: [u8; 6]) -> Command {
     command(SET_ADDRESS, params)
 }
 
+/// Whether LE Set Extended Advertising Enable's parameters `p` turn R's set `r` on.
+fn enables(p: &[u8], r: u8) -> bool {
+    let named = p.get(2..).unwrap_or(&[]).chunks(4);
+    u8_at(p, 0) != 0
+        && named
+            .take(usize::from(u8_at(p, 1)))
+            .any(|s| u8_at(s, 0) == r)
+}
+
 impl Arbiter {
     /// Whether R has LE extended advertising.
     pub(super) fn r_extended(&self) -> bool {
@@ -166,15 +215,11 @@ impl Arbiter {
         self.creating.as_ref().map(|k| k.stack)
     }
 
-    /// R's LE event mask as the stacks' make it: theirs, and Advertising Set Terminated on R
-    /// with LE extended advertising.
+    /// R's LE event mask as the stacks' make it: theirs, and [`OWN_EVENTS`] on R with LE extended
+    /// advertising.
     pub(super) fn wanted_mask(&self) -> u64 {
-        let terminated = if self.r_extended() {
-            SET_TERMINATED_BIT
-        } else {
-            0
-        };
-        self.masks.host | self.masks.guest | terminated
+        let own = if self.r_extended() { OWN_EVENTS } else { 0 };
+        self.masks.host | self.masks.guest | own
     }
 
     /// When the guest's create on R yields: [`super::Config::preempt_ms`] after the host's
@@ -198,9 +243,9 @@ impl Arbiter {
         self.preempt_at().is_some_and(|d| self.now >= d)
     }
 
-    /// The address the guest's create or legacy advertising with own address type `own` puts
-    /// on the air: its random address for a random type (its identity where it set none), its
-    /// identity for the others.
+    /// The address the guest's legacy advertising with own address type `own`, or its create
+    /// with a random one, puts on the air: its random address for a random type (its identity
+    /// where it set none), its identity for the others.
     fn guest_address_for(&self, own: u8) -> Option<[u8; 6]> {
         if own & RANDOM != 0 {
             self.guest_random.or(self.identity())
@@ -260,6 +305,8 @@ impl Arbiter {
                 self.host_adv = on.then(|| c.clone());
                 self.reply(stack, op, hci::SUCCESS);
             }
+            // A preference for links to come, which R has one of: the host's.
+            DEFAULT_PHY if !host => self.reply(stack, op, hci::SUCCESS),
             CREATE | EXT_CREATE => self.create(stack, c),
             CREATE_CANCEL => self.cancel(stack),
             LEGACY_PARAMS | LEGACY_DATA | LEGACY_SCAN_RESPONSE | LEGACY_ENABLE if !host => {
@@ -311,7 +358,8 @@ impl Arbiter {
             return;
         }
         let (policy, own) = conn::policy_and_own(c);
-        if stack == Stack::Guest && self.guest_address_for(own).is_none() {
+        let random = own & RANDOM != 0;
+        if stack == Stack::Guest && random && self.guest_address_for(own).is_none() {
             self.refuse(stack, op, hci::COMMAND_DISALLOWED, NO_IDENTITY);
             return;
         }
@@ -337,8 +385,9 @@ impl Arbiter {
         }
     }
 
-    /// `stack`'s create `c` goes onto R, which has none: the guest's after R's random address
-    /// is its own, R's scan and the host's legacy advertising held off meanwhile.
+    /// `stack`'s create `c` goes onto R, which has none: the guest's with R's scan and the
+    /// host's legacy advertising held off meanwhile, and where its own address type is random,
+    /// after R's random address is its own.
     pub(super) fn start_create(&mut self, stack: Stack, c: Command) {
         let extended = self.r_extended() && self.ext_create;
         let mut steps = Vec::new();
@@ -348,19 +397,24 @@ impl Arbiter {
             steps.push(Step::new(create, Then::Create(stack)));
         } else {
             let (_, own) = conn::policy_and_own(&c);
-            let Some(address) = self.guest_address_for(own) else {
+            let random = own & RANDOM != 0;
+            let address = self.guest_address_for(own).filter(|_| random);
+            if random && address.is_none() {
                 self.counts.note(NO_IDENTITY);
                 let failed = conn::failure(hci::COMMAND_DISALLOWED);
                 self.deliver_le(stack, &failed);
                 return;
-            };
+            }
             self.holds |= HOLD_CREATE;
             let pause = Then::Quiet(PAUSE_REFUSED);
             steps.push(Step::sync(Sync::ScanOff(false), pause));
             steps.push(Step::sync(Sync::HostAdv, pause));
-            let random = command(SET_RANDOM_ADDRESS, address.to_vec());
-            steps.push(Step::new(random, Then::Prefix(stack)));
-            let create = conn::create_on_r(extended, &c, Some(RANDOM));
+            if let Some(address) = address {
+                let set = command(SET_RANDOM_ADDRESS, address.to_vec());
+                steps.push(Step::new(set, Then::Prefix(stack)));
+            }
+            let own = if random { RANDOM } else { PUBLIC };
+            let create = conn::create_on_r(extended, &c, Some(own));
             steps.push(Step::new(create, Then::Create(stack)));
         }
         self.creating = Some(Creating {
@@ -458,7 +512,10 @@ impl Arbiter {
         }
     }
 
-    /// A stack's extended advertising command, on R with it: onto R's handles.
+    /// A stack's extended advertising command, on R with it: onto R's handles. Where the guest uses
+    /// advertising sets, one of its own with a random own address, which it gave none by LE Set
+    /// Advertising Set Random Address, is enabled under the address its LE Set Random Address named:
+    /// macOS sends the latter alone, and R refuses to enable a set without an address.
     fn extended(&mut self, stack: Stack, c: &Command, share: u8, public: [u8; 6]) {
         let op = c.opcode;
         let guest = stack == Stack::Guest;
@@ -478,8 +535,9 @@ impl Arbiter {
         };
         let made = new.then_some((stack, handle));
         let r = u8_at(&command.params, 0);
+        let own = u8_at(&command.params, OWN_AT);
         let mut after = None;
-        if guest && op == SET_PARAMS && u8_at(&command.params, OWN_AT) != RANDOM {
+        if guest && op == SET_PARAMS && own != RANDOM {
             let Some(identity) = self.identity() else {
                 if let Some((s, h)) = made {
                     self.sets.remove(s, h);
@@ -493,7 +551,18 @@ impl Arbiter {
             let then = Then::Quiet(IDENTITY_REFUSED);
             after = Some(Step::new(set_address(r, identity), then));
         }
-        let mut steps = vec![Step::new(command, Then::Answer(stack)).made(made)];
+        let mut steps = Vec::new();
+        let gives = guest && op == SET_ENABLE && self.uses_sets;
+        if let Some(address) = self.guest_random.filter(|_| gives) {
+            for (_, r) in self.sets.of(stack) {
+                let unset = self.sets.address(r) == Address::Unset && !self.sets.enabled(r);
+                if unset && enables(&command.params, r) {
+                    let quiet = Then::Quiet(ADDRESS_REFUSED);
+                    steps.push(Step::new(set_address(r, address), quiet));
+                }
+            }
+        }
+        steps.push(Step::new(command, Then::Answer(stack)).made(made));
         steps.extend(after);
         self.steps(stack, op, steps);
     }
@@ -591,7 +660,7 @@ impl Arbiter {
             }
             _ => {
                 if let Some(address) = address {
-                    let quiet = Then::Quiet(IDENTITY_REFUSED);
+                    let quiet = Then::Quiet(ADDRESS_REFUSED);
                     steps.push(Step::new(set_address(r, address), quiet));
                 }
                 let enable = command(SET_ENABLE, adv::legacy_enable(r, p));
@@ -618,7 +687,24 @@ impl Arbiter {
                     self.sets.remove(s, h);
                 }
             }
-            SET_PARAMS => self.sets.set_filter(u8_at(p, 0), u8_at(p, FILTER_AT)),
+            SET_PARAMS => {
+                let r = u8_at(p, 0);
+                self.sets.set_filter(r, u8_at(p, FILTER_AT));
+                // The guest's identity goes on again after parameters of a public own address type,
+                // and is off with those of a random one. An address the guest gave the set itself is
+                // lost where parameters of the public type came between, though a radio keeps it: no
+                // guest is known to go back to it.
+                if self.sets.address(r) == Address::Identity {
+                    self.sets.set_address(r, Address::Unset);
+                }
+            }
+            SET_ADDRESS if !failed => match step.then {
+                Then::Answer(Stack::Guest) => self.sets.set_address(u8_at(p, 0), Address::Given),
+                Then::Quiet(IDENTITY_REFUSED) => {
+                    self.sets.set_address(u8_at(p, 0), Address::Identity);
+                }
+                _ => {}
+            },
             SET_REMOVE if !failed => {
                 if let Some((s, h)) = self.sets.owner(u8_at(p, 0)) {
                     self.sets.remove(s, h);
@@ -654,9 +740,14 @@ impl Arbiter {
     }
 
     /// Sends `stack` the LE event `params` (its subevent first) in the form its mask asks for,
-    /// or nothing where its mask has none of it.
+    /// or nothing where its mask has none of it; a guest that uses advertising sets gets
+    /// [`EXTENDED_EVENTS`] all the same.
     pub(super) fn deliver_le(&mut self, stack: Stack, params: &[u8]) {
-        let mask = *self.masks.get(stack);
+        let always = match stack {
+            Stack::Guest if self.uses_sets => EXTENDED_EVENTS,
+            _ => 0,
+        };
+        let mask = *self.masks.get(stack) | always;
         if let Some(p) = conn::for_mask(mask, params) {
             self.send(stack.end(), h4::event(hci::LE_META, &p));
         }
@@ -691,10 +782,25 @@ impl Arbiter {
                 };
                 let handle = super::handle_of(&event);
                 if let Some(to) = handle.map_or(Some(Stack::Host), |h| self.to_of(h)) {
+                    if subevent == PARAMETER_REQUEST && !conn::allows(*self.masks.get(to), subevent)
+                    {
+                        return self.refuse_parameters(handle_at(&event.params, 1));
+                    }
                     self.deliver_le(to, &event.params);
                 }
             }
         }
+    }
+
+    /// Refuses the connection parameters that the peer on `handle` asks for, where the link's
+    /// stack does not ask for LE Remote Connection Parameter Request: a controller whose host
+    /// masks that event refuses for it, with Unsupported Remote Feature, and the peer then asks
+    /// by L2CAP (volume 6, part B, 5.1.7). R sends the event where the other stack's mask has it,
+    /// and waits for an answer, without which the link ends at its procedure's timeout.
+    fn refuse_parameters(&mut self, handle: u16) {
+        let [lo, hi] = handle.to_le_bytes();
+        let refuse = command(REFUSE_PARAMETERS, vec![lo, hi, UNSUPPORTED_REMOTE_FEATURE]);
+        self.own_step(Step::new(refuse, Then::Quiet(PARAMETERS_REFUSED)));
     }
 
     /// The create a connection's completion with `status` and role `central` ends: R's create,

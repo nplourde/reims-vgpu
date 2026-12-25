@@ -1,4 +1,4 @@
-//! The stage-3 command-buffer completion: when a command buffer finishes, the
+//! The command-buffer completion: when a command buffer finishes, the
 //! host sends the guest an [`RgfxCbComplete`] carrying the GPU times and the
 //! outcome. [`cb_complete`] builds it, mapping the host's
 //! `MTLCommandBufferError` to our `RGFX_CB_*` status one for one (the IOGPU
@@ -17,8 +17,9 @@
 //! submitted command buffer's work lands, [`cb_unlanded`] once a buffer whose
 //! video decode's picture did not land completes, [`cb_refused_named`] once a
 //! buffer that named an object whose create the host refused completes, and
-//! [`cb_failed`] when the host could not carry a command buffer out at all, so a
-//! guest blocked on it unblocks.
+//! [`cb_failed`] when the host could not carry a command buffer out at all
+//! ([`cb_out_of_memory`] where that was for want of memory), so a guest blocked on
+//! it unblocks.
 //!
 //! Each record with an error status is counted as it is made, under a code of its status and
 //! code ([`FAILED_CODES`]); every record made is posted to the guest. The count is a diagnostic
@@ -110,11 +111,9 @@ fn failed_code(status: u32, code: u32) -> &'static str {
 fn posted(record: RgfxCbComplete) -> RgfxCbComplete {
     if record.status != RGFX_CB_OK {
         let code = failed_code(record.status, record.error_code);
-        reims_vgpu_vulkan::answer::count_kind(code);
-        log::warn!(
-            target: "reims_vgpu::graphics::completion", kind:% = code;
-            "a command buffer's completion tells the guest it failed, status {} and code {} \
-             ({code}; the rest are counted)",
+        reims_vgpu_vulkan::counted_warn!(
+            code,
+            "a command buffer's completion tells the guest it failed, status {} and code {}",
             record.status,
             record.error_code
         );
@@ -150,7 +149,6 @@ fn cb_status(error: Option<&NsErrorText>) -> (u32, u32) {
         Some(status) => (status, e.code as u32),
         None => {
             log::debug!(
-                target: "reims_vgpu::graphics",
                 "a command buffer failed with {} code {}, which Metal never gives one: it fails \
                  as Metal's internal error",
                 e.domain,
@@ -174,11 +172,7 @@ pub fn cb_complete(
 ) -> RgfxCbComplete {
     let (status, error_code) = cb_status(error);
     posted(RgfxCbComplete {
-        header: RgfxMsgHeader {
-            r#type: RGFX_EVT_CB_COMPLETE,
-            size: size_of::<RgfxCbComplete>() as u32,
-            seqno,
-        },
+        header: RgfxMsgHeader::of(RGFX_EVT_CB_COMPLETE, size_of::<RgfxCbComplete>(), seqno),
         cb_obj_id,
         gpu_start_ns,
         gpu_end_ns,
@@ -239,18 +233,28 @@ pub fn cb_refused_named(
 /// carries the code as its error's, and a failed buffer whose error is
 /// `MTLCommandBufferErrorNone` (0) is one Metal never gives.
 pub fn cb_failed(cb_obj_id: u64, seqno: u64) -> RgfxCbComplete {
-    posted(RgfxCbComplete {
-        header: RgfxMsgHeader {
-            r#type: RGFX_EVT_CB_COMPLETE,
-            size: size_of::<RgfxCbComplete>() as u32,
-            seqno,
-        },
+    posted(cb_untold(cb_obj_id, seqno))
+}
+
+/// [`cb_failed`]'s record for a command buffer whose context closed before it failed: its queue
+/// ended at the close, so the record reaches no guest, and is neither logged nor counted as one
+/// that does.
+pub fn cb_untold(cb_obj_id: u64, seqno: u64) -> RgfxCbComplete {
+    RgfxCbComplete {
+        header: RgfxMsgHeader::of(RGFX_EVT_CB_COMPLETE, size_of::<RgfxCbComplete>(), seqno),
         cb_obj_id,
         gpu_start_ns: 0,
         gpu_end_ns: 0,
         status: RGFX_CB_INTERNAL,
         error_code: MTL_CB_ERROR_INTERNAL as u32,
-    })
+    }
+}
+
+/// [`cb_failed`]'s record where the platform had no memory to carry the command buffer out, as at a
+/// commit it refuses for that: Metal ends a buffer it has no memory for with
+/// `MTLCommandBufferErrorOutOfMemory`, mapped as [`cb_complete`] maps it.
+pub fn cb_out_of_memory(cb_obj_id: u64, seqno: u64) -> RgfxCbComplete {
+    cb_refused_named(cb_obj_id, seqno, 0, 0, true)
 }
 
 #[cfg(test)]
@@ -282,7 +286,7 @@ mod tests {
     /// A command buffer that ends with an error keeps the GPU times its caller hands in, as a
     /// clean finish does: every error, Metal's codes and those Metal never gives a failed buffer
     /// alike. Metal answers a buffer its GPU ran and then failed with real times that span the run
-    /// (potluck jobs m3-max-97117 and m3-max-97118, docs/graphics-kext/dgpu-oracle.md, Q54); the
+    /// (potluck jobs 97117 and 97118, docs/graphics-kext/dgpu-oracle.md, Q54); the
     /// platform gives none where the GPU ran nothing, and the record then carries 0 for each.
     #[test]
     fn a_failed_buffer_keeps_the_gpu_times_its_caller_hands_in() {
@@ -472,36 +476,5 @@ mod tests {
             one_of("command-buffers-failed-invalid-resource"),
             "a refused object named, refused for another cause"
         );
-    }
-
-    /// Each code's first failed record is logged at WARN once a boot, naming its code, and the
-    /// rest at debug: two records of one code and one of another make two lines; a record of a
-    /// buffer that completed makes none.
-    #[test]
-    fn a_failed_record_is_logged_once_for_each_code() {
-        use reims_vgpu_vulkan::core::logging;
-        use reims_vgpu_vulkan::core::sync::Mutex;
-        use std::sync::Arc;
-
-        let lines = Arc::new(Mutex::new(Vec::new()));
-        let seen = Arc::clone(&lines);
-        assert!(logging::set_hook(
-            log::LevelFilter::Warn,
-            Box::new(move |_, _, message| seen.lock().push(message.to_owned())),
-        ));
-        cb_failed(1, 1);
-        cb_complete(2, 2, 0, 0, Some(&cb_error(MTL_CB_ERROR_INTERNAL)));
-        cb_complete(3, 3, 0, 0, Some(&cb_error(MTL_CB_ERROR_TIMEOUT)));
-        cb_complete(4, 4, 0, 0, None);
-        logging::clear_hook();
-        let lines = lines.lock().clone();
-        let said: Vec<_> = (lines.iter())
-            .filter(|line| line.contains("tells the guest it failed"))
-            .collect();
-        assert_eq!(said.len(), 2, "{lines:?}");
-        let internal = "(command-buffers-failed-internal;";
-        let timeout = "(command-buffers-failed-timeout;";
-        assert!(said[0].contains(internal), "{said:?}");
-        assert!(said[1].contains(timeout), "{said:?}");
     }
 }

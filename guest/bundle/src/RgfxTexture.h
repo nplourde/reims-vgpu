@@ -32,9 +32,12 @@
 #include "reims_graphics_wire.h" // RgfxTextureDescriptor (a typedef, not a tag)
 
 #ifdef __cplusplus
+#include <memory>
+
 class RgfxRegion;
 class RgfxSerializer;
 class RgfxSlabs;
+class RgfxTextureUploads;
 #endif
 
 #ifdef __cplusplus
@@ -88,7 +91,15 @@ const RgfxTextureShareLink *_Nullable rgfxOfferedTextureShare(uint64_t kextFeatu
                                                               const RgfxTextureShareLink *kext);
 #endif
 
-@interface RgfxTexture : RgfxResource <MTLTexture>
+/// Metal's protocol of the textures a GPU driver makes (Metal's own, declared here by its name:
+/// MTLTextureSPI's members and one more, `@24@0:8Q16`; measured under macOS 27.0.1). With Metal's
+/// validation layer on, a render pass takes only such a texture, and ends the process at any
+/// other: "texture is not a MTLTextureImplementation."
+@protocol MTLTextureImplementation <MTLTexture>
+- (NSString *)formattedDescription:(NSUInteger)indent;
+@end
+
+@interface RgfxTexture : RgfxResource <MTLTextureImplementation>
 
 /// MTLTextureSPI's `swizzleKey`, which the system's GL renderer asks of every texture it samples
 /// or draws to: the four channels of `swizzle`, one byte each, red lowest, as Metal's x86 devices
@@ -151,8 +162,7 @@ const RgfxTextureShareLink *_Nullable rgfxOfferedTextureShare(uint64_t kextFeatu
 #ifdef __cplusplus
 /// Creates a Managed texture of shape `descriptor` whose CPU copy is a Shared buffer of `slabs`
 /// where given (the device took RGFX_FEATURE_MANAGED_TEXTURE_SLABS), as a device buffer of its
-/// size takes (RgfxSlabs.hpp: the process's own pages where the device takes them), else over a
-/// block of `region`, in the layout RgfxManagedLayout.hpp gives, which the guest maps:
+/// size takes (RgfxSlabs.hpp), else over a block of `region`, in the layout RgfxManagedLayout.hpp gives, which the guest maps:
 /// `replaceRegion:` writes it and tells the host the region (RGFX_CMD_TEXTURE_REPLACE_REGION),
 /// `getBytes:` reads it, and a blit encoder's synchronize has the host copy the GPU's copy into
 /// it (docs/graphics-kext/design.md, Decided 4). Serialises the copy's Shared buffer and an
@@ -228,7 +238,19 @@ const RgfxTextureShareLink *_Nullable rgfxOfferedTextureShare(uint64_t kextFeatu
 /// factory calls it on the texture it made; until then the texture answers Metal's defaults.
 - (void)rgfxTakeDescriptor:(nullable MTLTextureDescriptor *)descriptor;
 
+#ifdef __cplusplus
+/// Adds what a two-plane texture's texels are converted by, its surface's range and matrix, to its
+/// gpuResourceID (RgfxTextureWord.hpp). The factory of a texture over a surface calls it.
+- (void)rgfxTakeSurfaceFacts:(const RgfxSurfaceFacts &)facts;
+#endif
+
 @end
+
+#ifdef __cplusplus
+/// Whether a shader may read a texture's border texels, which its gpuResourceID then holds
+/// (RgfxTextureWord.hpp): by Metal 4.1's read(sampler, ...), from macOS 27.
+bool rgfxShadersReadBorders(void);
+#endif
 
 /// Ends the process, with Metal's words, at a descriptor Metal's texture descriptor validation
 /// (`-[MTLTextureDescriptorInternal validateWithDevice:]`) ends it at, as the AMD 5300M and the
@@ -333,6 +355,14 @@ void rgfxEndAtUnalignableLinearFormat(MTLPixelFormat format, id<MTLDevice> _Null
 /// The device's queue for the CPU's copies into and out of its textures, made at the first one
 /// and kept with the device; nil for a nil device.
 id<MTLCommandQueue> _Nullable rgfxCopyQueue(id<MTLDevice> _Nullable device);
+
+#ifdef __cplusplus
+/// A device whose texture uploads need not be waited for: textureUploads, null where its host
+/// orders no queue's buffers after another's (RgfxTextureUploads.hpp).
+@protocol RgfxTextureUploading <NSObject>
+- (std::shared_ptr<RgfxTextureUploads>)textureUploads;
+@end
+#endif
 
 /// A device that holds a reserve for the CPU's copies into and out of its textures whose staging
 /// buffer was refused (RgfxCopyReserve, RgfxUploads.h): RgfxMetalDevice.

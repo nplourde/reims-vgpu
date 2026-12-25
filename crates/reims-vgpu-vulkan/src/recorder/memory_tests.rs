@@ -16,11 +16,13 @@ use crate::core::platform::blit::{BlitCmd, BlitEncoder as _};
 use crate::core::platform::command::{CommandBuffer as _, CommandQueue as _};
 use crate::core::platform::compute::{ComputeCmd, ComputeEncoder as _};
 use crate::core::platform::device::GpuDevice;
+use crate::core::platform::icb::{
+    IcbRenderCmd, IndirectCommandBuffer as _, IndirectRenderCommand as _,
+};
 use crate::core::platform::resource::{Buffer as _, Heap as _, Library as _};
 use crate::core::platform::types::{MtlSize, NsRange};
-use crate::core::platform::values::{BufferDesc, HeapDesc, OptionSet};
+use crate::core::platform::values::{BufferDesc, HeapDesc, IcbDesc, OptionSet};
 use crate::core::platform::{HostRange, Platform};
-use crate::core::raise::OnFault;
 use crate::rt_platform::RtPlatform;
 
 /// The marker that makes a run of a recording test its child, which records: the test's name.
@@ -167,7 +169,7 @@ where
         },
         None,
     );
-    let heap = made.unwrap().heap.unwrap();
+    let heap = made.heap.unwrap();
     let id = id_at(heap.id().0).expect("the block is recorded");
     (heap, id)
 }
@@ -177,15 +179,15 @@ where
 fn in_block_with<P: Platform>(heap: &P::Heap, value: u8) -> P::Buffer {
     let length = IN_BLOCK.end - IN_BLOCK.start;
     let made = heap.new_buffer_of_length(length, SHARED, IN_BLOCK.start);
-    let b = made.unwrap().expect("a buffer in the block");
+    let b = made.expect("a buffer in the block");
     write_at(b.contents().addr(), 0..length, value);
     b
 }
 
 /// The pipeline of `inc_k` ([`INC`]) on `d`.
 fn inc_on<P: Platform>(d: &P::Device) -> P::ComputePipeline {
-    let library = d.new_library(INC).unwrap().unwrap().unwrap();
-    let f = library.new_function(OnFault::Return, "inc_k").unwrap();
+    let library = d.new_library(INC).unwrap().unwrap();
+    let f = library.new_function("inc_k");
     d.new_compute_pipeline_state_for_function(f.as_ref())
         .unwrap()
         .unwrap()
@@ -194,8 +196,8 @@ fn inc_on<P: Platform>(d: &P::Device) -> P::ComputePipeline {
 /// Commits on `q` a command buffer of one compute encoder that binds `c` at index 0 and runs one
 /// thread of `inc` on it, and waits for it.
 fn count_on<P: Platform>(q: &P::CommandQueue, inc: &P::ComputePipeline, c: &P::Buffer) {
-    let cb = q.command_buffer(OnFault::Return).unwrap().unwrap();
-    let e = cb.compute_encoder(OnFault::Return).unwrap().unwrap();
+    let cb = q.command_buffer().unwrap();
+    let e = cb.compute_encoder().unwrap();
     let buffers = [Some(c)];
     for cmd in [
         ComputeCmd::SetComputePipelineState { state: Some(inc) },
@@ -210,17 +212,17 @@ fn count_on<P: Platform>(q: &P::CommandQueue, inc: &P::ComputePipeline, c: &P::B
         },
         ComputeCmd::EndEncoding,
     ] {
-        assert!(e.encode(OnFault::Return, cmd).unwrap().recorded());
+        assert!(e.encode(cmd).recorded());
     }
-    cb.commit(OnFault::Return).unwrap();
-    cb.wait_until_completed(OnFault::Return).unwrap();
+    cb.commit().unwrap();
+    cb.wait_until_completed();
 }
 
 /// Commits on `q` a command buffer of one blit encoder that copies the bytes of `from`, a buffer
 /// of [`IN_BLOCK`]'s length, into `to`, and waits for it.
 fn read_on<P: Platform>(q: &P::CommandQueue, from: &P::Buffer, to: &P::Buffer) {
-    let cb = q.command_buffer(OnFault::Return).unwrap().unwrap();
-    let e = cb.blit_encoder(OnFault::Return).unwrap().unwrap();
+    let cb = q.command_buffer().unwrap();
+    let e = cb.blit_encoder().unwrap();
     let copy = BlitCmd::CopyBufferToBuffer {
         source_buffer: Some(from),
         source_offset: 0,
@@ -229,10 +231,10 @@ fn read_on<P: Platform>(q: &P::CommandQueue, from: &P::Buffer, to: &P::Buffer) {
         size: IN_BLOCK.end - IN_BLOCK.start,
     };
     for cmd in [copy, BlitCmd::EndEncoding] {
-        e.encode(OnFault::Return, cmd).unwrap().go_on();
+        e.encode(cmd).go_on();
     }
-    cb.commit(OnFault::Return).unwrap();
-    cb.wait_until_completed(OnFault::Return).unwrap();
+    cb.commit().unwrap();
+    cb.wait_until_completed();
 }
 
 /// The place in `records` of the `n`th buffer made in a block (`m2v.newBufferInBlock`), from 0.
@@ -296,7 +298,7 @@ fn on_vulkan_rt_a_cpu_write_into_a_block_buffer_a_kernel_binds_is_written_before
     let test = "recorder::memory_tests::\
                 on_vulkan_rt_a_cpu_write_into_a_block_buffer_a_kernel_binds_is_written_before_its_commit";
     in_recording_child(test, |streams| {
-        let d = rt_device();
+        let (_platform, d) = rt_device();
         kernel_reads_a_block_buffer_the_cpu_wrote::<RtPlatform>(&d, streams);
     });
 }
@@ -310,8 +312,8 @@ fn on_vulkan_rt_a_cpu_write_into_a_block_buffer_a_kernel_binds_is_written_before
 fn a_reused_block_space_holds_the_equal_bytes<P: Platform>(d: &P::Device, streams: &Path) {
     let (heap, block) = block_on::<P>(d);
     let q = d.new_command_queue().expect("a queue");
-    let to = d.new_buffer_of_length(OnFault::Return, 4096, SHARED);
-    let to = to.unwrap().expect("a Shared buffer");
+    let to = d.new_buffer_of_length(4096, SHARED);
+    let to = to.expect("a Shared buffer");
     let earlier = in_block_with::<P>(&heap, 0x5a);
     read_on::<P>(&q, &earlier, &to);
     drop(earlier);
@@ -351,7 +353,7 @@ fn on_vulkan_rt_a_buffer_in_reused_block_space_holds_the_equal_bytes_an_earlier_
     let test = "recorder::memory_tests::\
                 on_vulkan_rt_a_buffer_in_reused_block_space_holds_the_equal_bytes_an_earlier_write_recorded";
     in_recording_child(test, |streams| {
-        let d = rt_device();
+        let (_platform, d) = rt_device();
         a_reused_block_space_holds_the_equal_bytes::<RtPlatform>(&d, streams);
     });
 }
@@ -383,12 +385,12 @@ where
     // The read-back: a Private buffer filled with 2s by the GPU, copied into a buffer of the
     // block over a whole chunk, which the completion takes as the stream's with no write.
     let to = heap.new_buffer_of_length(n, SHARED, READ_BACK.start);
-    let to = to.unwrap().expect("a buffer in the block");
+    let to = to.expect("a buffer in the block");
     let base = to.contents().addr() - READ_BACK.start as usize;
-    let private = d.new_buffer_of_length(OnFault::Return, n, PRIVATE);
-    let private = private.unwrap().expect("a Private buffer");
-    let cb = q.command_buffer(OnFault::Return).unwrap().unwrap();
-    let e = cb.blit_encoder(OnFault::Return).unwrap().unwrap();
+    let private = d.new_buffer_of_length(n, PRIVATE);
+    let private = private.expect("a Private buffer");
+    let cb = q.command_buffer().unwrap();
+    let e = cb.blit_encoder().unwrap();
     for cmd in [
         BlitCmd::FillBuffer {
             buffer: &private,
@@ -404,10 +406,10 @@ where
         },
         BlitCmd::EndEncoding,
     ] {
-        e.encode(OnFault::Return, cmd).unwrap().go_on();
+        e.encode(cmd).go_on();
     }
-    cb.commit(OnFault::Return).unwrap();
-    cb.wait_until_completed(OnFault::Return).unwrap();
+    cb.commit().unwrap();
+    cb.wait_until_completed();
     // SAFETY: the read-back's chunk of the test's block, whose pages stay mapped.
     let read_back = unsafe {
         std::slice::from_raw_parts(
@@ -432,9 +434,7 @@ where
         deallocator: None,
         zero_from: None,
     });
-    let pool = pool
-        .unwrap()
-        .expect("a no-copy buffer over the block's pages");
+    let pool = pool.expect("a no-copy buffer over the block's pages");
     write_at(base, POOL, 0x7f);
     let inc = inc_on::<P>(d);
     count_on::<P>(&q, &inc, &pool);
@@ -487,7 +487,7 @@ fn on_vulkan_rt_an_equal_write_after_a_pool_buffer_write_over_a_block_is_recorde
     let test = "recorder::memory_tests::\
                 on_vulkan_rt_an_equal_write_after_a_pool_buffer_write_over_a_block_is_recorded";
     in_recording_child(test, |streams| {
-        let d = rt_device();
+        let (_platform, d) = rt_device();
         an_equal_write_after_a_pool_buffer_write_is_recorded::<RtPlatform>(&d, streams);
     });
 }
@@ -508,7 +508,7 @@ fn on_vulkan_rt_an_exported_surface_is_recorded_as_the_replay_format_s() {
     let test = "recorder::memory_tests::\
                 on_vulkan_rt_an_exported_surface_is_recorded_as_the_replay_format_s";
     in_recording_child(test, |streams| {
-        let d = rt_device();
+        let (_platform, d) = rt_device();
         // R8Unorm and RG8Unorm, sampled and rendered, each with the room below its rows a
         // video cache asks: a multiple of 64 luma rows, 32 chroma.
         let plane = |pixel_format, width, height, rows_below| SurfacePlaneDesc {
@@ -525,7 +525,7 @@ fn on_vulkan_rt_an_exported_surface_is_recorded_as_the_replay_format_s() {
             start_multiple: 256,
             planes: &planes,
         };
-        let made = (d.new_exported_surface(OnFault::Return, &desc)).expect("never a raise");
+        let made = d.new_exported_surface(&desc);
         let Some(surface) = made else {
             eprintln!("recorder-test: the device makes no dma-buf surface: nothing recorded");
             return;
@@ -595,15 +595,101 @@ fn on_vulkan_rt_an_exported_surface_is_recorded_as_the_replay_format_s() {
     });
 }
 
-/// The rt platform's default device, on the GPU the test holds.
-fn rt_device() -> <RtPlatform as Platform>::Device {
+/// A command buffer reaches what the commands of an indirect command buffer it executes name, as
+/// the CPU encoded them, and what those copied from another name: a CPU write into a block buffer
+/// that only such a command binds is in the stream before the commit of the next command buffer
+/// that executes it, and so is the write before one that executes its copy. On the rt platform's
+/// default device; where rt makes no indirect command buffer there, the test says so and checks
+/// nothing.
+#[test]
+fn on_vulkan_rt_a_cpu_write_an_indirect_command_binds_is_written_before_its_commit() {
+    let test = "recorder::memory_tests::\
+                on_vulkan_rt_a_cpu_write_an_indirect_command_binds_is_written_before_its_commit";
+    in_recording_child(test, |streams| {
+        let (_platform, d) = rt_device();
+        let desc = IcbDesc {
+            command_types: 1,
+            inherit_pipeline_state: true,
+            max_vertex_buffer_bind_count: 1,
+            ..IcbDesc::default()
+        };
+        let icb = || d.new_indirect_command_buffer(&desc, 1, 0);
+        let Some((icb, copied)) = icb().zip(icb()) else {
+            eprintln!("recorder-test: rt makes no indirect command buffer on this device");
+            return;
+        };
+        let (heap, block) = block_on::<RtPlatform>(&d);
+        let b = in_block_with::<RtPlatform>(&heap, 0x5a);
+        let length = IN_BLOCK.end - IN_BLOCK.start;
+        let command = icb.render_command(0).unwrap();
+        let bind = IcbRenderCmd::SetVertexBuffer {
+            buffer: Some(&b),
+            offset: 0,
+            index: 0,
+        };
+        command.encode(bind);
+        let q = d.new_command_queue().expect("a queue");
+        // A compute encoder executes no draws, but its call names the buffer of them.
+        let execute = |icb| {
+            let cb = q.command_buffer().unwrap();
+            let e = cb.compute_encoder().unwrap();
+            let execute = ComputeCmd::ExecuteCommandsInBuffer {
+                indirect_command_buffer: icb,
+                execution_range: NsRange::new(0, 1),
+            };
+            for cmd in [execute, ComputeCmd::EndEncoding] {
+                e.encode(cmd).go_on();
+            }
+            cb.commit().unwrap();
+            cb.wait_until_completed();
+        };
+        execute(&icb);
+        write_at(b.contents().addr(), 0..length, 0x5b);
+        execute(&icb);
+        // The copy's commit, the third, names both buffers, and so reaches the block too: the
+        // write before the fourth comes after it.
+        let cb = q.command_buffer().unwrap();
+        let e = cb.blit_encoder().unwrap();
+        let copy = BlitCmd::CopyIndirectCommandBuffer {
+            source: &icb,
+            source_range: NsRange::new(0, 1),
+            destination: &copied,
+            destination_index: 0,
+        };
+        for cmd in [copy, BlitCmd::EndEncoding] {
+            e.encode(cmd).go_on();
+        }
+        cb.commit().unwrap();
+        cb.wait_until_completed();
+        write_at(b.contents().addr(), 0..length, 0x5c);
+        execute(&copied);
+
+        let records = records_once(streams, |rs| place(rs, "commit", 3).is_some());
+        let sent = place(&records, "indirectRenderCommandAtIndex:", 0);
+        let commits = [0, 1, 2, 3].map(|n| place(&records, "commit", n).expect("a commit"));
+        assert!(sent.is_some_and(|sent| sent < commits[0]), "{sent:?}");
+        for (n, value) in [(0, 0x5a), (1, 0x5b), (2, 0x5b), (3, 0x5c)] {
+            assert_eq!(
+                in_block(&played(&records, block, commits[n])),
+                &bytes(value, IN_BLOCK.end as usize - IN_BLOCK.start as usize)[..],
+                "the stream's bytes of the buffer at commit {n}"
+            );
+        }
+    });
+}
+
+/// The rt platform, and its default device on the GPU the test holds. The caller binds the platform
+/// first, so its device drops before it: a platform's drop waits for its device to be let go of,
+/// up to 5 s while a handle of it is left.
+fn rt_device() -> (RtPlatform, <RtPlatform as Platform>::Device) {
     let platform = RtPlatform::new();
     let registry_id = platform
         .system_default_device()
         .expect("an rt device on the GPU the test holds")
         .facts()
         .registry_id;
-    platform
+    let device = platform
         .open_device(registry_id)
-        .expect("the default device")
+        .expect("the default device");
+    (platform, device)
 }
