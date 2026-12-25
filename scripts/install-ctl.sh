@@ -1246,6 +1246,70 @@ fi
 }
 [[ -z $OLD_RESTORE ]] || put_back "$RESTORE_BIN" "$OLD_RESTORE"
 [[ -x "$RESTORE_BIN" ]] || die "cargo install left no $(shown "$RESTORE_BIN")"
+# reims-wifi-radio beside them, where x86-64 VMs run: the host's Wi-Fi radio given to a
+# VM (crates/reims-ctl/src/wifi.rs starts it per VM, and QEMU's reims-wlan-pci device
+# connects to the socket it binds). A Linux-only helper, so Windows gets none. It runs as
+# the user, but needs two file capabilities - CAP_NET_ADMIN for nl80211 and the
+# interface's state, CAP_NET_RAW to put 802.11 frames on the air - which only root may
+# set on a file: asked for once with sudo. Where they are not set the helper cannot touch
+# the radio, and a VM with --wifi ends its start with the helper's log (wifi.rs), not a
+# broken VM.
+if [[ $WINDOWS != 1 ]]; then
+  say "Building reims-wifi-radio"
+  WIFI_BIN="$(dirname "$BIN")/reims-wifi-radio"
+  WIFI_TARGET="$CACHE/wifi-target"
+  (cd "$ROOT/crates/reims-wifi-radio" && CARGO_TARGET_DIR="$WIFI_TARGET" cargo build --release --locked --quiet) ||
+    die "cargo build of reims-wifi-radio failed"
+  WIFI_BUILT="$WIFI_TARGET/release/reims-wifi-radio"
+  [[ -x "$WIFI_BUILT" ]] || die "cargo build left no $(shown "$WIFI_BUILT")"
+  # File capabilities live on the file and go with any rewrite of it, so an update whose
+  # helper did not change leaves the installed one - and its capabilities, and the sudo
+  # that set them - alone. A changed one goes in by rename, which a running helper
+  # survives on the old inode; owner-only (0700), since what it can do with its
+  # capabilities is the user's business, not every local account's.
+  if [[ -x "$WIFI_BIN" ]] && cmp -s "$WIFI_BUILT" "$WIFI_BIN"; then
+    say "reims-wifi-radio unchanged: kept, with its capabilities"
+    chmod 0700 "$WIFI_BIN"
+  else
+    say "Installing reims-wifi-radio"
+    cp "$WIFI_BUILT" "$WIFI_BIN.new" && chmod 0700 "$WIFI_BIN.new" && mv -f "$WIFI_BIN.new" "$WIFI_BIN" ||
+      die "could not install $(shown "$WIFI_BIN")"
+  fi
+  # Its capabilities, where none are usable yet. getcap cannot tell the difference
+  # between caps and caps the kernel ignores: a setcap run inside a container writes
+  # a v3 xattr naming the container's root id, which the host's init user namespace
+  # drops at exec - getcap still prints it as if it worked, and the helper then hits
+  # EPERM. So where a python3 can read the xattr, ask it instead: v2, or v3 rooted
+  # at 0, with CAP_NET_ADMIN (12) and CAP_NET_RAW (13) both permitted.
+  CAPS_PY='import os,struct,sys
+try:
+  v=os.getxattr(sys.argv[1],"security.capability")
+except OSError:
+  sys.exit(1)
+rev=v[3]
+ok=(rev==2 and len(v)==20) or (rev==3 and len(v)==24 and v[20:24]==bytes(4))
+perm=struct.unpack("<I",v[4:8])[0]
+sys.exit(0 if ok and (perm&0x3000)==0x3000 else 1)'
+  if on_host command -v python3 >/dev/null 2>&1; then
+    caps_missing() { ! on_host python3 -c "$CAPS_PY" "$WIFI_BIN"; }
+  else
+    caps_missing() { ! on_host getcap "$WIFI_BIN" 2>/dev/null | grep -q cap_net_admin; }
+  fi
+  if caps_missing; then
+    if command -v setcap >/dev/null; then
+      if ask "Give reims-wifi-radio its radio capabilities (CAP_NET_ADMIN, CAP_NET_RAW) with sudo setcap?"; then
+        on_host sudo setcap 'cap_net_admin,cap_net_raw+ep' "$WIFI_BIN" ||
+          warn "sudo didn't set them: until sudo setcap 'cap_net_admin,cap_net_raw+ep' $(shown "$WIFI_BIN") runs, a VM with --wifi cannot start its helper"
+        caps_missing &&
+          warn "the capabilities are set where the host cannot use them: setcap must run as the host's root, not a container's - run on the host sudo setcap 'cap_net_admin,cap_net_raw+ep' $(shown "$WIFI_BIN") (run0 or pkexec answer a prompt instead of a password in a terminal)"
+      else
+        warn "reims-wifi-radio stays without its capabilities: a VM with --wifi cannot start its helper until sudo setcap 'cap_net_admin,cap_net_raw+ep' $(shown "$WIFI_BIN") runs"
+      fi
+    else
+      warn "no setcap on this host (libcap2-bin, libcap or similar): reims-wifi-radio cannot get CAP_NET_ADMIN and CAP_NET_RAW, so a VM with --wifi cannot start its helper"
+    fi
+  fi
+fi
 GUI="$(dirname "$BIN")/reims-ctl-gui$EXE"
 replacing "$GUI" install_ctl reims-ctl-gui
 [[ -x "$GUI" ]] || die "cargo install left no $(shown "$GUI")"
