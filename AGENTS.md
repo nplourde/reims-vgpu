@@ -487,7 +487,9 @@ concurrent work.
 
 ## Conventions
 
-- Branches are prefixed `steelbrain/`.
+- Branches are prefixed with the owner's GitHub username, `nplourde/`
+  (replacing `steelbrain/` on 2026-12-26; existing branches keep their
+  names).
 - Commit messages use an emoji prefix (`:new:`, `:bug:`, `:art:`,
   `:racehorse:`, `:fire:`, `:memo:`, `:white_check_mark:`), imperative mood,
   a subject of at most 72 characters, and a body wrapped at 80 that explains
