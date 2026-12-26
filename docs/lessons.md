@@ -638,6 +638,32 @@ says what to do.
   presence, of a class that works; and bench on the band that fails. A
   monitor on the sending radio cannot show the loss.
 
+- An exclusion answering Ok is not NM releasing the vif, and a host NM
+  that manages the phy fights over every vif the helper creates. Every
+  fresh identity vif is adopted by NM ~20 ms after its creation and
+  wpa_supplicant contends on it; while NM holds it, the helper's
+  link_up answers EBUSY - with every `nmcli device set … managed no`
+  answering success, because the failure is the hold window between
+  adoption and release, not the exclusion command. *Measured*
+  2026-12-26 (plan radio-continuity-revalidation): with
+  `/etc/NetworkManager/conf.d/wlan-unmanaged.conf` disabled (wlo1
+  NM-managed) 125 of 130 guest identity requests were refused at
+  link_up and the second AWDL slot never filled; with the conf active
+  (wlo1 unmanaged) 9 of 9 registered. The conf matches `wlo*`, never
+  the `reims…` vifs - its effect is indirect, an idle NM on the radio
+  lets each per-vif exclusion win - and the kernel-internal collision
+  behind the EBUSY hold window is not established; the host-state
+  documentation is docs/radio.md 4.4. To spot the next one: at a vif
+  operation that fails EBUSY, read NM's device table
+  (`nmcli -t -f DEVICE,STATE device`) at the failure, not only the
+  exclusion's exit status; and when toggling root-owned host config as
+  the diagnosis, record the single-variable comparison (both directions,
+  same guest, same cadence) before crediting the toggle - here the
+  conf was the lever, and the code's answer (release wait plus the
+  widened retry budget, `register_with_retries` in
+  crates/reims-wifi-radio/src/radio.rs) is sized to that measurement,
+  not to the conf.
+
 ## Reims OS
 
 - Plymouth draws text, not the splash, when the kernel has a serial console. Reims OS's live ISO boots with `console=ttyS0,115200 console=tty0` for its checks' serial log, and Plymouth then forces its text mode on every display, while systemd still logged "Started Show Plymouth Boot Screen" and the theme was in the initramfs. The fix is `plymouth.ignore-serial-consoles` on the same command line. To spot it: a splash that shows on one image and not on another that has `console=ttyS0`. The unit's start and the theme say nothing about what the screen shows; only a screendump does.

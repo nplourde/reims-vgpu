@@ -48,6 +48,13 @@
 //! Measured 2026-12-20: an EBUSY recreating the second identity left only the
 //! station live. Rollback must replay the pre-retune MACs, not that partial
 //! live list, or the guest's still-registered AWDL address disappears.
+//! Measured 2026-12-26 (plan radio-continuity-revalidation, step 1): under a
+//! host NM managing the phy, every fresh identity vif is adopted within ~20 ms
+//! of its creation and wpa_supplicant contends on it; the contention
+//! outlasts a ~1.5 s registration budget (125 of 130 guest requests refused
+//! at link_up, EBUSY, though every exclusion answered Ok). The registration's
+//! retry budget and its NM-release wait ([`register_with_retries`],
+//! [`wait_nm_release`]) are sized to that measurement.
 //!
 //! The MACs a retune replays are the caller's confirmed set, never this
 //! monitor's live list: a failed move tears the live list down partway, and
@@ -304,9 +311,16 @@ impl Monitor {
         self.ap = self
             .nl
             .new_interface(self.wiphy, &self.ap_name, IFTYPE_AP)?;
-        exclude_from_network_manager(&self.ap_name, 2)?;
-        std::thread::sleep(std::time::Duration::from_millis(250));
-        // NM can re-type between NEW_INTERFACE and the exclusion reply.
+        // NM can adopt and re-type the anchor between NEW_INTERFACE and the
+        // exclusion reply (module doc): wait out its release of the vif -
+        // the same gate the identity registration runs - then take the vif
+        // down and re-type it before bringing it up.
+        if exclude_from_network_manager(&self.ap_name, 2)? {
+            wait_nm_release(
+                &self.ap_name,
+                std::time::Duration::from_millis(NM_RELEASE_WAIT_MS),
+            );
+        }
         nl80211::link_down(&self.ap_name)?;
         self.nl.set_iftype(self.ap, IFTYPE_AP)?;
         nl80211::link_up(&self.ap_name).context("bring the AP anchor up")?;
@@ -552,38 +566,35 @@ impl crate::identity::Backend for Monitor {
         // re-types and re-addresses the fresh station vif while it holds it,
         // and the hold window answers EBUSY for the link_up (measured
         // 2026-12-20: an NM restart re-adopted the identity vifs mid-retune,
-        // and the vif's link_up failed EBUSY once, ending the run). The
-        // exclusion is re-asserted and the whole sequence retried before the
-        // identity is refused; a registration that still meets the daemon
-        // loses the identity, not the run.
-        let result = 'register: {
-            for attempt in 1..=3 {
-                let r = (|| {
-                    exclude_from_network_manager(&name, 2)?;
-                    std::thread::sleep(std::time::Duration::from_millis(250));
-                    nl80211::link_down(&name)?;
-                    self.nl.set_iftype(idx, 2)?;
-                    nl80211::link_address(&name, &mac)?;
-                    nl80211::link_up(&name)?;
-                    if interface_mac(&name)? != mac || self.nl.iftype(idx)? != 2 {
-                        bail!("identity changed during registration");
-                    }
-                    Ok(())
-                })();
-                match r {
-                    Ok(()) => break 'register Ok(()),
-                    Err(e) if attempt < 3 => {
-                        eprintln!(
-                            "{name}: identity registration refused (attempt {attempt}): \
-                             {e:#}; re-asserting the exclusion and retrying"
-                        );
-                        std::thread::sleep(std::time::Duration::from_millis(150));
-                    }
-                    Err(e) => break 'register Err(e),
-                }
+        // and the vif's link_up failed EBUSY once, ending the run). Measured
+        // 2026-12-26 (plan radio-continuity-revalidation, step 1): under a
+        // host NM actively managing the phy the collision is not transient -
+        // every fresh identity vif is adopted within ~20 ms of its creation,
+        // wpa_supplicant contends on it, and the contention outlasts the
+        // previous ~1.5 s budget: 125 of 130 guest requests were refused at
+        // link_up though every exclusion answered Ok, and the wins spread
+        // across minutes (Run A: 7 of 206) show the window is finite. The
+        // exclusion is re-asserted and the whole sequence retried per
+        // [`IDENTITY_BACKOFF_MS`] before the identity is refused; a
+        // registration that still meets the daemon loses the identity, not
+        // the run.
+        let result = register_with_retries(&name, &IDENTITY_BACKOFF_MS, |_| {
+            // Wait out the daemon's hold before operating on the vif:
+            // the blind 250 ms sleep this replaced guessed at the
+            // adoption cycle's length; the wait reads NM's own device
+            // table (see its doc).
+            if exclude_from_network_manager(&name, 2)? {
+                wait_nm_release(&name, std::time::Duration::from_millis(NM_RELEASE_WAIT_MS));
             }
-            unreachable!()
-        };
+            nl80211::link_down(&name)?;
+            self.nl.set_iftype(idx, 2)?;
+            nl80211::link_address(&name, &mac)?;
+            nl80211::link_up(&name)?;
+            if interface_mac(&name)? != mac || self.nl.iftype(idx)? != 2 {
+                bail!("identity changed during registration");
+            }
+            Ok(())
+        });
         if let Err(e) = result {
             self.nl.del_interface(idx)?;
             self.identities[slot] = None;
@@ -605,21 +616,129 @@ fn identity_name(monitor: &str, slot: usize) -> String {
     format!("{}i{slot}", &monitor[..monitor.len().min(13)])
 }
 
+/// The identity registration retry budget: five attempts, and the waits
+/// between them growing from 250 ms to 1 s. Measured 2026-12-26 (plan
+/// radio-continuity-revalidation, step 1): under a host NM actively
+/// managing the phy, the daemon's hold on a fresh identity vif - its
+/// adoption within ~20 ms of creation, wpa_supplicant's contention on
+/// the vif - outlasts the previous three-attempt ~1.5 s budget: 125 of
+/// 130 guest requests were refused at link_up though every exclusion
+/// answered Ok, and the wins spread across minutes (Run A: 7 of 206)
+/// show the window is finite. The widened budget waits the window out;
+/// the total stays bounded because the identity handler blocks the poll
+/// loop.
+const IDENTITY_ATTEMPTS: usize = 5;
+/// The waits between registration attempts, one per retry - the gaps
+/// the budget spreads its five attempts over.
+const IDENTITY_BACKOFF_MS: [u64; IDENTITY_ATTEMPTS - 1] = [250, 500, 750, 1000];
+/// The bound on one attempt's wait for NM to release the vif after its
+/// exclusion ([`wait_nm_release`]).
+const NM_RELEASE_WAIT_MS: u64 = 750;
+/// The poll interval inside that wait.
+const NM_RELEASE_POLL_MS: u64 = 50;
+
+/// Runs one registration attempt until it succeeds or the schedule runs
+/// out, waiting `backoff_ms[i]` between attempt i+1 and i+2, and returns
+/// the last refusal when the schedule is exhausted. The shape the
+/// identity registration runs under ([`crate::identity::Backend::add`] on
+/// [`Monitor`]): each attempt re-asserts the NM exclusion and retries the
+/// whole sequence, and a registration that still meets the daemon loses
+/// the identity, not the run.
+fn register_with_retries<T>(
+    name: &str,
+    backoff_ms: &[u64],
+    mut attempt: impl FnMut(usize) -> Result<T>,
+) -> Result<T> {
+    let attempts = backoff_ms.len() + 1;
+    for n in 1..=attempts {
+        match attempt(n) {
+            Ok(v) => return Ok(v),
+            Err(e) if n < attempts => {
+                eprintln!(
+                    "{name}: identity registration refused (attempt {n} of {attempts}): \
+                     {e:#}; re-asserting the exclusion and retrying"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(backoff_ms[n - 1]));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!()
+}
+
+/// Waits for NetworkManager to release `name`: polls its device table
+/// until the vif appears in it as unmanaged on two consecutive reads,
+/// bounded by `budget`. The blind 250 ms sleep this replaced guessed at
+/// the daemon's adoption cycle; the wait reads NM's own state. Two reads
+/// settle the verdict because a fresh vif is not in the table when the
+/// wait starts (NM notices it ~20 ms after its creation, measured
+/// 2026-12-26), reads unmanaged before NM adopts it (the journal's
+/// transition runs unmanaged -> unavailable), and reads unmanaged again
+/// once the exclusion lands - a single read cannot tell the first from
+/// the last. A wait that runs out is not an error: the attempt proceeds,
+/// and the retry budget decides.
+fn wait_nm_release(name: &str, budget: std::time::Duration) {
+    use std::process::{Command, Stdio};
+    let start = std::time::Instant::now();
+    let mut previous = false;
+    loop {
+        match Command::new("nmcli")
+            .args(["-t", "-f", "DEVICE,STATE", "device"])
+            .stderr(Stdio::null())
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                let now = nm_released(&String::from_utf8_lossy(&out.stdout), name);
+                if previous && now {
+                    return;
+                }
+                previous = now;
+            }
+            // nmcli gone, or NM not answering: nothing to wait for - the
+            // exclusion skipped itself already.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            _ => {}
+        }
+        if start.elapsed() >= budget {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(NM_RELEASE_POLL_MS));
+    }
+}
+
+/// Whether the device table shows `name` released: present in it, and
+/// unmanaged - a state the journal also records with a suffix once the
+/// exclusion lands (`unmanaged-user-explicit`), so the prefix decides.
+/// A vif absent from the table is not released but too early: NM has not
+/// noticed it yet.
+fn nm_released(table: &str, name: &str) -> bool {
+    table.lines().any(|line| {
+        line.split(':').next() == Some(name)
+            && line
+                .rsplit(':')
+                .next()
+                .is_some_and(|state| state.starts_with("unmanaged"))
+    })
+}
+
 /// Only our temporary netdevs are excluded. File capabilities are not needed
 /// by nmcli: it uses the logged-in user's NetworkManager D-Bus permission.
 /// An installed, running manager that refuses exclusion makes setup fail.
 /// `wait_secs` bounds nmcli's wait for the manager: the creation paths give
 /// it room to settle; the per-tick re-assertion ([`Monitor::reassert_nm_exclusion`])
 /// does not stall the loop on a manager that is restarting.
-fn exclude_from_network_manager(name: &str, wait_secs: u8) -> Result<()> {
+/// Returns whether the exclusion ran: false when there is nothing to
+/// exclude - nmcli is not installed, or the manager is not running - and
+/// the caller skips the release wait ([`wait_nm_release`]) with it.
+fn exclude_from_network_manager(name: &str, wait_secs: u8) -> Result<bool> {
     use std::process::{Command, Stdio};
     let running = Command::new("nmcli")
         .args(["--wait", "2", "-t", "-f", "RUNNING", "general"])
         .stderr(Stdio::null())
         .output();
     match running {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Ok(out) if out.stdout != b"running\n" => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Ok(out) if out.stdout != b"running\n" => return Ok(false),
         Err(e) => return Err(e.into()),
         _ => {}
     }
@@ -638,7 +757,7 @@ fn exclude_from_network_manager(name: &str, wait_secs: u8) -> Result<()> {
     {
         bail!("NetworkManager refused to release {name}");
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Whether any link in `e` carries the kernel's EBUSY: the errno a running vif
@@ -1613,5 +1732,91 @@ mod nm_tests {
         for st in ["disconnected", "unavailable", "unmanaged", "deactivating"] {
             assert!(!super::in_use(st), "{st}");
         }
+    }
+}
+
+#[cfg(test)]
+mod registration_tests {
+    use super::*;
+
+    /// The device-table read the release wait decides on: released is
+    /// present-and-unmanaged - the state with the suffix the exclusion's
+    /// landing carries included; a managed state is the exclusion not yet
+    /// landed, or NM adopting the vif; an absent vif is NM not having
+    /// noticed it yet (~20 ms after its creation, measured 2026-12-26).
+    #[test]
+    fn the_release_wait_reads_nm_s_device_table() {
+        // Identity vifs carry no colon - the table's device field is the
+        // name whole (identity_name keeps the monitor's name and a slot).
+        let table = "wlo1:disconnected\nreimstaho5e6ai1:unmanaged\n";
+        assert!(nm_released(table, "reimstaho5e6ai1"));
+        // The exclusion's landing records the state with a suffix.
+        assert!(nm_released(
+            "reimstaho5e6ai1:unmanaged-user-explicit\n",
+            "reimstaho5e6ai1"
+        ));
+        // NM holds the vif in a managed state: the exclusion has not
+        // landed, or NM is adopting the vif.
+        assert!(!nm_released(
+            "reimstaho5e6ai1:unavailable\nwlo1:disconnected\n",
+            "reimstaho5e6ai1"
+        ));
+        assert!(!nm_released(
+            "reimstaho5e6ai1:disconnected\n",
+            "reimstaho5e6ai1"
+        ));
+        // Too early: the vif is not in the table at all.
+        assert!(!nm_released("wlo1:disconnected\n", "reimstaho5e6ai1"));
+        // Another device's state never decides for this one.
+        assert!(!nm_released("wlo1:unmanaged\n", "reimstaho5e6ai1"));
+    }
+
+    /// The budget the widened registration runs under (measured
+    /// 2026-12-26, plan radio-continuity-revalidation, step 1): five
+    /// attempts - the contention window outlasts the old three - with
+    /// growing waits, and a bounded total because the identity handler
+    /// blocks the poll loop.
+    #[test]
+    fn the_registration_budget_is_widened_and_bounded() {
+        assert_eq!(IDENTITY_ATTEMPTS, 5);
+        assert_eq!(IDENTITY_BACKOFF_MS.len(), IDENTITY_ATTEMPTS - 1);
+        assert!(
+            IDENTITY_BACKOFF_MS.windows(2).all(|w| w[0] <= w[1]),
+            "the waits grow"
+        );
+        // The waits plus every attempt's release wait stay bounded.
+        let total: u64 =
+            IDENTITY_BACKOFF_MS.iter().sum::<u64>() + NM_RELEASE_WAIT_MS * IDENTITY_ATTEMPTS as u64;
+        assert!(total <= 6_500, "budget total {total} ms");
+    }
+
+    /// The retry loop's shape: an attempt that meets the daemon's hold and
+    /// wins later succeeds; one that never wins is refused after exactly
+    /// the budget - not an attempt early or late; a first-attempt success
+    /// never waits.
+    #[test]
+    fn the_retry_loop_ends_on_the_budget_not_before() {
+        // Zeroed waits: the loop's shape, not its timing.
+        let mut seen = Vec::new();
+        let outcome = register_with_retries("reimsx:i1", &[0; 4], |n| {
+            seen.push(n);
+            if n < 4 {
+                bail!("RTM_SETLINK up ... os error 16");
+            }
+            Ok(())
+        });
+        assert!(outcome.is_ok());
+        assert_eq!(seen, [1, 2, 3, 4]);
+
+        let mut attempts = 0;
+        let outcome = register_with_retries("reimsx:i1", &[0; 4], |_| -> Result<()> {
+            attempts += 1;
+            bail!("injected");
+        });
+        assert!(outcome.is_err());
+        assert_eq!(attempts, IDENTITY_ATTEMPTS);
+
+        let outcome = register_with_retries("reimsx:i1", &[0; 4], |_| Ok(()));
+        assert!(outcome.is_ok());
     }
 }

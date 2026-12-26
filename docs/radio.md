@@ -302,6 +302,37 @@ step is netlink it does itself, never a shelled-out `ip` or `iw`.
   anchor and monitor vifs and restores the host interface; a signal
   ends it at once, QEMU's absence after 30 s, and a QEMU that never
   dialled after 5 minutes.
+- **Host state: NetworkManager's adoption race.** A host NetworkManager
+  that manages the phy adopts every fresh `reims…` vif about 20 ms after
+  its creation and runs wpa_supplicant on it; while it holds the vif,
+  the helper's operations on it answer EBUSY (*measured*
+  2026-12-26: with NM managing wlo1, 125 of 130 guest identity requests
+  were refused at link_up though every nmcli exclusion answered Ok, and
+  the second AWDL slot never filled; with wlo1 unmanaged, 9 of 9
+  registered). The code's answer is in the registration: each attempt
+  re-asserts the exclusion, waits for NM's device table to show the vif
+  released, and retries on a growing, bounded schedule (five attempts,
+  ~6.5 s worst case; `register_with_retries`, `wait_nm_release`), and
+  the anchor's creation waits the release out too. Whether that
+  absorbs the race end to end on an NM-managed phy is pending its
+  verification boot; until then the measured-clean state is the one
+  below.
+
+  An operator can keep NM off the radio entirely:
+  `unmanaged-devices=interface-name:wlo*` in a file under
+  `/etc/NetworkManager/conf.d/` (root-owned, e.g. `wlan-unmanaged.conf`)
+  and a NetworkManager restart. That is reversible host state, not a
+  reims-ctl setting: remove the file and restart NM, and NM manages the
+  interface again. What the toggle touches is worth knowing before
+  flipping it: with `wlo*` unmanaged the host's own Wi-Fi leaves NM's
+  hands, and the card-sharing path (`reims-vgpu-awdl-radio`,
+  `crates/reims-vgpu-wireless`'s station module) then refuses with "the
+  host's NetworkManager manages no Wi-Fi radio" — the two radio paths
+  cannot be served from one host state at once, and the choice between
+  them is the operator's. The conf matches `wlo*`, never the `reims…`
+  vifs; its effect on the race is indirect (an idle NM on the radio
+  lets each per-vif exclusion win), and the kernel-internal collision
+  behind the EBUSY hold window is not established.
 
 The socket (`AF_UNIX`, `SOCK_SEQPACKET`, one message per datagram, a
 one-byte tag and a little-endian body; `wire.rs`, mirrored by QEMU's
