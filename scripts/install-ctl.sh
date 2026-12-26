@@ -1200,6 +1200,17 @@ install_ctl() { # its crate
 # The window is built first and replaced last: one that is open offers to start again once its file
 # is another (crates/reims-ctl/src/update.rs, binary_replaced), and is to find the new reims-ctl.
 (cd "$ROOT" && CARGO_TARGET_DIR="$BUILDS/ctl-target" cargo build --release --locked --quiet --manifest-path crates/reims-ctl-gui/Cargo.toml)
+# Build the radio helper before replacing either launcher program too. A failed
+# helper build must leave the installed launcher and its recorded QEMU together.
+if [[ $WINDOWS != 1 ]]; then
+  say "Building reims-wifi-radio"
+  WIFI_BIN="$(dirname "$BIN")/reims-wifi-radio"
+  WIFI_TARGET="$CACHE/wifi-target"
+  (cd "$ROOT/crates/reims-wifi-radio" && CARGO_TARGET_DIR="$WIFI_TARGET" cargo build --release --locked --quiet) ||
+    die "cargo build of reims-wifi-radio failed"
+  WIFI_BUILT="$WIFI_TARGET/release/reims-wifi-radio"
+  [[ -x "$WIFI_BUILT" ]] || die "cargo build left no $(shown "$WIFI_BUILT")"
+fi
 replacing "$BIN" install_ctl reims-ctl
 [[ -x "$BIN" ]] || die "cargo install left no $(shown "$BIN")"
 # reims-wifi-radio beside it, where x86-64 VMs run: the host's Wi-Fi radio given to a
@@ -1211,13 +1222,6 @@ replacing "$BIN" install_ctl reims-ctl
 # the radio, and a VM with --wifi ends its start with the helper's log (wifi.rs), not a
 # broken VM.
 if [[ $WINDOWS != 1 ]]; then
-  say "Building reims-wifi-radio"
-  WIFI_BIN="$(dirname "$BIN")/reims-wifi-radio"
-  WIFI_TARGET="$CACHE/wifi-target"
-  (cd "$ROOT/crates/reims-wifi-radio" && CARGO_TARGET_DIR="$WIFI_TARGET" cargo build --release --locked --quiet) ||
-    die "cargo build of reims-wifi-radio failed"
-  WIFI_BUILT="$WIFI_TARGET/release/reims-wifi-radio"
-  [[ -x "$WIFI_BUILT" ]] || die "cargo build left no $(shown "$WIFI_BUILT")"
   # File capabilities live on the file and go with any rewrite of it, so an update whose
   # helper did not change leaves the installed one - and its capabilities, and the sudo
   # that set them - alone. A changed one goes in by rename, which a running helper

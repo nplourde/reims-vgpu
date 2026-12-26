@@ -1868,7 +1868,8 @@ mod tests {
         assert_eq!(String::from_utf8(out.stdout).unwrap(), said);
     }
 
-    /// The installer replaces nothing until both programs are built, the window after reims-ctl, and
+    /// The installer replaces nothing until the window and radio helper are built, the window
+    /// after reims-ctl, and
     /// has the QEMU it built taken last, by the reims-ctl it installed: a build that stops leaves the
     /// install as it was, with the QEMU that matches it, and an open window that finds its file
     /// replaced starts again on the new reims-ctl.
@@ -1888,11 +1889,14 @@ mod tests {
             .collect();
         // Runs the installer's step over an earlier install, with a cargo that stops at `stops`:
         // what was built, installed and run, in order, and the programs left.
+        // Capability probes are stand-ins too: no host command or privilege
+        // change may escape this fixture.
         let run = |stops: &str| {
             let env = crate::testenv::Env::new("install-order");
             let d = &env.root;
             std::fs::create_dir_all(d.join("bin")).unwrap();
-            for program in ["reims-ctl", "reims-ctl-gui"] {
+            std::fs::create_dir_all(d.join("crates/reims-wifi-radio")).unwrap();
+            for program in ["reims-ctl", "reims-ctl-gui", "reims-wifi-radio"] {
                 let old = format!(
                     "#!/bin/sh\necho \"old {program} $1\" >>'{0}/log'\n",
                     d.display()
@@ -1903,8 +1907,14 @@ mod tests {
                 r#"#!/bin/sh
 for last; do :; done
 did="$1 $(basename "${{last%/Cargo.toml}}")"
+[ "$(basename "$PWD")" != reims-wifi-radio ] || did="$1 reims-wifi-radio"
 echo "$did" >>'{0}/log'
 [ "$did" != '{stops}' ] || exit 101
+if [ "$did" = "build reims-wifi-radio" ] && [ '{stops}' != "missing reims-wifi-radio" ]; then
+  mkdir -p "$CARGO_TARGET_DIR/release"
+  printf '#!/bin/sh\nexit 0\n' >"$CARGO_TARGET_DIR/release/reims-wifi-radio"
+  chmod +x "$CARGO_TARGET_DIR/release/reims-wifi-radio"
+fi
 [ "$1" = install ] || exit 0
 program=$(basename "$last")
 printf '#!/bin/sh\necho "new %s $1 $5" >>"%s"\n' "$program" '{0}/log' >'{0}/bin/'"$program"
@@ -1917,17 +1927,29 @@ chmod +x '{0}/bin/'"$program"
             let body = format!(
                 "set -euo pipefail\nPATH='{0}/path':$PATH CARGO_INSTALL_ROOT='{0}' ROOT='{0}'\n\
                  CACHE='{0}' BUILDS='{0}' DATA='{0}' QEMU_DIR='{0}/qemu/new' COMMIT=c\n\
-                 WINDOWS=0 EXE=\nsay() {{ :; }}\nshown() {{ echo \"$1\"; }}\ndie() {{ exit 1; }}\n\
-                 letters_fit() {{ :; }}\n{functions}{installs}",
+                  WINDOWS=0 EXE=\nsay() {{ :; }}\nshown() {{ echo \"$1\"; }}\ndie() {{ exit 1; }}\n\
+                 letters_fit() {{ :; }}\n\
+                 on_host() {{\n\
+                   case \"$1 $2\" in 'command -v'|'python3 -c') return 0 ;; esac\n\
+                   printf '%s\\n' \"unexpected host access: $*\" >&2; exit 99\n\
+                 }}\n\
+                 ask() {{ return 1; }}\n{functions}{installs}",
                 d.display()
             );
             let out = bash().args(["-c", &body]).output().unwrap();
             let log = std::fs::read_to_string(d.join("log")).unwrap();
-            let kept = std::fs::read_to_string(d.join("bin/reims-ctl"))
-                .unwrap()
-                .contains("old reims-ctl");
+            let kept = ["reims-ctl", "reims-ctl-gui", "reims-wifi-radio"].map(|program| {
+                std::fs::read_to_string(d.join("bin").join(program))
+                    .unwrap()
+                    .contains(&format!("old {program}"))
+            });
             let log: Vec<String> = log.lines().map(str::to_string).collect();
-            (out.status.success(), log, kept)
+            (
+                out.status.success(),
+                log,
+                kept,
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
         };
         let qemu = |log: &[String]| {
             log.iter()
@@ -1935,26 +1957,38 @@ chmod +x '{0}/bin/'"$program"
                 .count()
         };
 
-        let (done, log, _) = run("");
-        assert!(done, "{log:?}");
-        assert_eq!(log.len(), 4, "{log:?}");
+        let (done, log, kept, err) = run("");
+        assert!(done, "{log:?}: {err}");
+        assert_eq!(kept, [false; 3], "{log:?}");
+        assert_eq!(log.len(), 5, "{log:?}");
         assert_eq!(
-            log[..3],
+            log[..4],
             [
                 "build reims-ctl-gui",
+                "build reims-wifi-radio",
                 "install reims-ctl",
                 "install reims-ctl-gui"
             ]
         );
         assert!(
-            log[3].starts_with("new reims-ctl __record-install") && log[3].ends_with("/qemu/new"),
+            log[4].starts_with("new reims-ctl __record-install") && log[4].ends_with("/qemu/new"),
             "{log:?}"
         );
-        for stops in ["build reims-ctl-gui", "install reims-ctl"] {
-            let (done, log, kept) = run(stops);
-            assert!(!done && kept, "{stops}: {log:?}");
+        for stops in [
+            "build reims-ctl-gui",
+            "build reims-wifi-radio",
+            "missing reims-wifi-radio",
+            "install reims-ctl",
+        ] {
+            let (done, log, kept, err) = run(stops);
+            assert!(!done, "{stops}: {log:?}: {err}");
+            assert_eq!(kept, [true; 3], "{stops}: {log:?}: {err}");
             assert_eq!(qemu(&log), 0, "{stops}: {log:?}");
         }
+        let (done, log, kept, err) = run("install reims-ctl-gui");
+        assert!(!done, "{log:?}: {err}");
+        assert_eq!(kept, [false, true, false], "{log:?}: {err}");
+        assert_eq!(qemu(&log), 0, "{log:?}");
     }
 
     /// Runs `body` in bash with the installer's `set_aside` and `put_back` defined, in `dir`;

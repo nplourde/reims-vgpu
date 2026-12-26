@@ -330,6 +330,15 @@ says what to do.
 
 ## Paravirtual Wi-Fi
 
+- Adding a helper build to an installer's replacement phase changes both
+  its transaction and tests that extract that phase. The radio helper was
+  built after replacing reims-ctl; a build failure left a new launcher with
+  the old recorded QEMU. The ordering fixture also lacked the new helper
+  workspace, so it failed before checking the transaction. Model the helper
+  build and its failure in the fixture, and build it before replacing the
+  launcher. Keep capability probes isolated from the real host. Guard:
+  `the_installer_replaces_nothing_until_all_is_built_and_links_its_qemu_last`.
+
 - A Wi-Fi image-renewal test must not inherit the host's Bluetooth
   service state. `the_first_start_with_wireless_on_adds_the_wifi_cards_driver`
   passed where no sharing service was installed, but on a host with one
