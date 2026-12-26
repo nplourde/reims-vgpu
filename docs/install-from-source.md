@@ -21,7 +21,7 @@ Vulkan (on a Mac, on Mesa's KosmicKrisp, from Homebrew's `mesa`) and QEMU on it,
 installs [reims-util](https://github.com/steelbrain/reims-util) beside it; where arm64 VMs run, it
 downloads [Ambrosia](https://github.com/steelbrain/ambrosia)'s release, which `reims-ctl` checks
 against the hash it pins. `vendor/qemu` is fetched from its public repository
-(`steelbrain/qemu-reims-vgpu`), at the commit this checkout pins, and Cargo fetches metal2vulkan
+(`nplourde/qemu-reims-vgpu`), at the commit this checkout pins, and Cargo fetches metal2vulkan
 from its public repository, at the commit the workspace's `Cargo.toml` names. The app entries on
 Linux are in `~/.local/share/applications`: `reims-ctl-gui.desktop`, and `reims-vgpu.desktop`, a
 hidden one for the VMs' windows, so GNOME can remember your answer when it asks whether a window may
