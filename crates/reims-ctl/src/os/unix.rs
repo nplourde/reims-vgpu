@@ -75,9 +75,15 @@ pub fn recv_with_fd(
     msg.msg_iovlen = 1;
     msg.msg_control = control.as_mut_ptr().cast();
     msg.msg_controllen = space as _;
+    // The flag that marks the file received close-on-exec: Linux has MSG_CMSG_CLOEXEC for it;
+    // Apple's libc has no such flag, and the flag stays 0 there.
+    #[cfg(target_os = "linux")]
+    const CLOEXEC: libc::c_int = libc::MSG_CMSG_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    const CLOEXEC: libc::c_int = 0;
     let n = loop {
-        // SAFETY: msg points at live buffers; MSG_CMSG_CLOEXEC marks the received file so.
-        let n = unsafe { libc::recvmsg(s.as_raw_fd(), &mut msg, libc::MSG_CMSG_CLOEXEC) };
+        // SAFETY: msg points at live buffers; CLOEXEC marks the received file so.
+        let n = unsafe { libc::recvmsg(s.as_raw_fd(), &mut msg, CLOEXEC) };
         if n >= 0 {
             break n as usize;
         }
@@ -829,6 +835,7 @@ pub struct Detached {
 
 impl Detached {
     /// Its pid, where the first fork's child told it: None where the pid never came.
+    #[cfg(target_os = "linux")] // only the Linux helper's start reads it
     pub fn pid(&self) -> Option<i32> {
         self.pid
     }

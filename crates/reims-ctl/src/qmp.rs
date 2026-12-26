@@ -202,7 +202,7 @@ impl Qmp {
 
     /// [`Qmp::execute`], with `fd` sent beside the command (SCM_RIGHTS), as QMP's `getfd` and
     /// `add-fd` take a file: QEMU keeps its own copy, and this one stays the caller's.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")] // getfd's file, for the device Linux starts
     pub fn execute_with_fd(
         &mut self,
         command: &str,

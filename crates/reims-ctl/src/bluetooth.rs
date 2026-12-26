@@ -332,7 +332,7 @@ pub fn device_add(bus: &str) -> serde_json::Value {
 }
 
 /// Gives the running QEMU on `q` the adapter's file `fd` and adds the device on `bus`.
-#[cfg(unix)]
+#[cfg(target_os = "linux")] // the device Linux starts
 pub fn attach(q: &mut crate::qmp::Qmp, fd: std::os::fd::BorrowedFd, bus: &str) -> Result<()> {
     q.execute_with_fd("getfd", Some(json!({ "fdname": FD_NAME })), fd)?;
     q.execute("device_add", Some(device_add(bus)))?;
@@ -621,7 +621,7 @@ mod tests {
 
     /// A sysfs tree under `root` with the USB adapter 1-9 (bus 1, device 5), its HCI interface
     /// 1-9:1.0 bound to btusb where `bound`, and hci0 on it.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")] // Linux's sysfs layout, made with symlinks
     fn sysfs(root: &Path, bound: bool) {
         use std::os::unix::fs::symlink;
         let dev = root.join("devices/usb1/1-9");
@@ -653,7 +653,7 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")] // its tests fake Linux's sysfs
     fn sysfs_root(name: &str) -> PathBuf {
         let root = std::env::temp_dir().join(format!("reims-ctl-bt-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -661,7 +661,7 @@ mod tests {
     }
 
     /// hciN leads to its USB device and that device's usbfs file.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")] // usb_file_in and unbound_adapters_in are the Linux sysfs scan
     #[test]
     fn finds_the_adapters_usbfs_file() {
         let root = sysfs_root("bound");
@@ -679,7 +679,7 @@ mod tests {
 
     /// An adapter whose HCI interface has no driver, as a killed QEMU leaves it, is found to be
     /// given back.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")] // unbound_adapters_in is the Linux sysfs scan
     #[test]
     fn finds_an_adapter_left_with_no_driver() {
         let root = sysfs_root("unbound");
