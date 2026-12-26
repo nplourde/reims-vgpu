@@ -60,16 +60,20 @@
 //! drawable's present among the ways, while the compile runs, and WindowServer's next frame,
 //! which waits on the GPU for the surface's writer, would keep every app off the display until
 //! the compile ends, minutes in a compile helper. On a Mac the pipeline's create returns once it
-//! is compiled, so the surface is handed over after it. So does one with a dispatch whose pipeline
-//! is not made yet ([`super::prepass`], "Before the buffer is answered"), which a Mac makes at the
-//! state's create too, and one behind such a buffer on its queue, as an app's that computes an
-//! image in one buffer and draws it into its drawable in the next. Its process waits for nothing of
-//! its own by it: both waits end by the host's compile alone, which needs no later message of the
-//! guest's, and a buffer that waits for an event the process has yet to signal got its records at
-//! its scheduling already. A buffer that follows an upload of its process's holds a `SURFACE_ORDER`
-//! too, with no IOSurface used, and waits so as well: the op does not tell the two apart. The
-//! process that draws the display is left out: its own frame waits either way, and its thread goes
-//! on to the next.
+//! is compiled, so the surface is handed over after it. A render pipeline whose equal lives is no
+//! such compile, though its store is still to come ([`super::super::compile`], "An equal create"):
+//! nothing is compiled for it, and its buffer is answered at its take, where an OpenGL game's
+//! frame, which names a state created anew for each copy of what it drew, else waits out the walk
+//! of each copy's buffer. A buffer with a dispatch whose pipeline is not made yet
+//! ([`super::prepass`], "Before the buffer is answered"), which a Mac makes at the state's create
+//! too, waits so as well, and so does one behind such a buffer on its queue, as an app's that
+//! computes an image in one buffer and draws it into its drawable in the next. Its process waits
+//! for nothing of its own by it: both waits end by the host's compile alone, which needs no later
+//! message of the guest's, and a buffer that waits for an event the process has yet to signal got
+//! its records at its scheduling already. A buffer that follows an upload of its process's holds a
+//! `SURFACE_ORDER` too, with no IOSurface used, and waits so as well: the op does not tell the two
+//! apart. The process that draws the display is left out: its own frame waits either way, and its
+//! thread goes on to the next.
 //!
 //! A wait for a shared event whose value has already reached the requested value holds up
 //! neither record. Measured by the author of the change that made it so, on an Apple M4 Pro under
@@ -91,7 +95,14 @@
 //! posted. Its begin, on the service thread, takes them in place of its own
 //! ([`GraphicsDecoder::begin_taken`]), makes its command buffer and hands its walk and commit to
 //! the lane as it does any buffer's, and posts no second `CB_SUBMITTED`; so its commit, and every
-//! commit it orders, comes where it would had the answer been posted at its begin. One never begun
+//! commit it orders, comes where it would had the answer been posted at its begin. Buffers that do
+//! not ask may lie ahead of it on the ring, still to be taken (macOS's OpenGL commits a compute
+//! buffer that rewrites a draw's indices just ahead of the one that draws, and waits for the second
+//! alone): each takes its turn and its ticket there first, in ring order, where none need wait for
+//! anything at its take either, and its begin takes them the same way. A buffer no doorbell
+//! answered gets its place the same way on the service thread as it takes it, and its
+//! `CB_SUBMITTED` where it asks, before the rest of its begin ([`Decoders::place_at_take`]), so a
+//! doorbell may answer the buffer behind it meanwhile. One never begun
 //! (its queue gone, the device reset) lets them go with its queue's entry. A queue's command
 //! buffers made and not completed are counted ([`InFlight`]), and one is answered there only while
 //! its queue holds fewer than [`TAKE_IN_FLIGHT_MAX`], so the platform's `commandBuffer`, which
@@ -137,6 +148,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
+use reims_vgpu_graphics::DOORBELL_BUFFERS;
 use reims_vgpu_graphics::open_wait::{self, OpenWait};
 use reims_vgpu_graphics::ops::blit::{
     RGFX_BLIT_RESOURCE_TEXTURE, RGFX_OP_BLIT_COPY_INDIRECT_COMMAND_BUFFER,
@@ -166,16 +178,17 @@ use reims_vgpu_graphics::ops::{
     RGFX_OP_COMMIT_ORDER, RGFX_OP_ENCODER_BEGIN_BLIT, RGFX_OP_ENCODER_BEGIN_COMPUTE,
     RGFX_OP_ENCODER_BEGIN_RENDER, RGFX_OP_ENCODER_BEGIN_VIDEO, RGFX_OP_ENCODER_END,
     RGFX_OP_GROUP_BLIT, RGFX_OP_GROUP_COMPUTE, RGFX_OP_GROUP_FRAMING, RGFX_OP_GROUP_RENDER,
-    RGFX_OP_GROUP_VIDEO, RGFX_OP_GUEST_TIMES, RGFX_OP_QUEUE_BARRIER, RGFX_OP_SCHEDULED_WANTED,
-    RGFX_OP_SIGNAL_EVENT, RGFX_OP_SUBMITTED, RGFX_OP_SURFACE_ORDER, RGFX_OP_SURFACE_USE,
-    RGFX_OP_UPLOADS_WRITTEN, RGFX_OP_WAIT_EVENT, RGFX_PASS_FLAG_DEFAULT_RASTER_SAMPLE_COUNT,
+    RGFX_OP_GROUP_VIDEO, RGFX_OP_GUEST_TIMES, RGFX_OP_PIECES_BEFORE, RGFX_OP_QUEUE_BARRIER,
+    RGFX_OP_SCHEDULED_WANTED, RGFX_OP_SIGNAL_EVENT, RGFX_OP_SUBMITTED, RGFX_OP_SURFACE_ORDER,
+    RGFX_OP_SURFACE_USE, RGFX_OP_UPLOADS_WRITTEN, RGFX_OP_WAIT_EVENT,
+    RGFX_PASS_FLAG_DEFAULT_RASTER_SAMPLE_COUNT, RGFX_PASS_FLAG_OPENGL_MODE,
     RGFX_PASS_FLAG_RATE_MAP, RGFX_PASS_FLAG_RT_ARRAY_LENGTH, RGFX_PASS_FLAG_RT_SIZE,
     RGFX_PASS_FLAG_SAMPLE_POSITIONS, RGFX_PASS_FLAG_VISIBILITY_RESULT,
     RGFX_PASS_MAX_SAMPLE_POSITIONS, RGFX_RENDER_PASS_COLOR_OFFSET, RgfxCommandBuffer,
     RgfxComputePassDesc, RgfxOpEvent, RgfxOpHeader, RgfxOpQueueBarrier, RgfxOpSurfaceUse,
     RgfxOpVideoPass, RgfxRenderPassColorAttachment, RgfxRenderPassDesc, RgfxRenderPassRateMap,
     RgfxRenderPassSamplePositions, RgfxRenderPassVisibility, RgfxSurfaceOrderWait,
-    RgfxUploadWritten, op_group,
+    RgfxUploadWritten, ends_in_ask, op_group,
 };
 use reims_vgpu_graphics::trip;
 use reims_vgpu_graphics::wire::{
@@ -210,18 +223,21 @@ use zerocopy::{FromBytes, IntoBytes};
 use super::super::completion::{
     cb_complete, cb_failed, cb_out_of_memory, cb_refused_named, cb_unlanded, cb_untold,
 };
+use super::super::standstill::{Committed, Standstill};
 use super::super::{present, rt_now};
 use super::commit_order::Until;
 use super::completions::{CompletionTurn, Completions, Post};
+use super::early::{Early, Recording};
 use super::early_copy::EarlyCopy;
 use super::helpers::{Hand, Slots};
 use super::lane::{Lane, Turn};
+use super::own_copy::Place;
 use super::prepass::{Ahead, state_named, states_named};
 use super::sequencer::Ticket;
 use super::shares::FanOut;
 use super::split::{Estimate, PACE_WAIT_MOST, Parts, Progress, QueueRate, SplitHold};
 use super::surface_cache::shapes::ShapeRef;
-use super::surface_cache::{FENCE_REFUSED, Failure, Reach, SyncLanding, Uses};
+use super::surface_cache::{FENCE_REFUSED, Failure, Reach, SyncLanding, SyncsBefore, Uses};
 use super::surface_order::{AheadEntry, Marks, Signalled};
 use super::tables::{FOUND_A_HOLD, QueueCounts};
 use super::{
@@ -248,11 +264,26 @@ const NAMES_RECENT: usize = 8;
 /// stage and every stage before it, its render targets' writes among them.
 const RENDER_STAGE_FRAGMENT: u64 = 0x2;
 
+/// Runs `end`, which posts a command buffer's end to the guest, once its synchronizes' staged
+/// copies, `synced`, have landed, as its end with no error where `completed` says, and those that
+/// were being landed as it completed, `before`: here where there are none.
+fn posted_behind(
+    synced: Option<SyncLanding>,
+    completed: bool,
+    before: SyncsBefore,
+    end: Box<dyn FnOnce() + Send>,
+) {
+    match synced {
+        Some(synced) => synced.then(completed, Box::new(move || before.then(end))),
+        None => before.then(end),
+    }
+}
+
 /// What a command buffer's op stream does with events: the shared events it signals, whose values
 /// go to the guest as the GPU reaches them or once it finishes ([`Signals`]), the events it
 /// waits for, and the decodes of its video encoders, whose sessions' events it waits for too.
 #[derive(Default)]
-struct EventOps {
+pub(super) struct EventOps {
     /// Each (shared event, value) the buffer signals, in stream order.
     signals: Finisher,
     /// Each (event, value) the buffer waits for, in stream order.
@@ -266,6 +297,21 @@ struct EventOps {
     /// What lands its synchronizes' staged copies into surfaces' pages before its completion is
     /// posted ([`GraphicsDecoder::synchronize_surface`]).
     synced: Vec<SyncLanding>,
+}
+
+impl EventOps {
+    /// These, whose synchronizes' staged copies, where there are some, begin to land as `cb`, the
+    /// command buffer that holds them or its last part, completes, or before the handlers of one
+    /// of another queue that completed behind it
+    /// ([`super::surface_cache::SyncsLanding`]).
+    fn owed_by<P: Platform>(mut self, cb: &P::CommandBuffer) -> EventOps {
+        self.synced = Vec::from_iter(SyncLanding::join(self.synced));
+        if let [synced] = &self.synced[..] {
+            let synced = synced.clone();
+            cb.owes(Box::new(move || synced.begin(true)));
+        }
+        self
+    }
 }
 
 /// A buffer's [`Signals`], made at its first signal of a shared event and held for its completion
@@ -746,6 +792,10 @@ const LANDING_WAIT_SLICE_MS: u64 = 10;
 pub(super) struct InFlight {
     count: Arc<AtomicUsize>,
     out: Arc<AtomicUsize>,
+    /// What says that the GPU stands still ([`super::super::standstill`]).
+    stands: Arc<Standstill>,
+    /// Its number there from its commit, where it is a whole buffer's.
+    stood: Option<u64>,
     committed: bool,
     /// Its queue's buffers committed and not completed as it was committed, for the trip
     /// ([`trip::idle`]).
@@ -754,12 +804,18 @@ pub(super) struct InFlight {
 
 impl InFlight {
     /// A place in `count`, a queue's count of command buffers made and not completed, whose count
-    /// of those committed is `out`.
-    pub(super) fn new(count: &Arc<AtomicUsize>, out: &Arc<AtomicUsize>) -> InFlight {
+    /// of those committed is `out`, its commit and completion told to `stands`.
+    pub(super) fn new(
+        count: &Arc<AtomicUsize>,
+        out: &Arc<AtomicUsize>,
+        stands: &Arc<Standstill>,
+    ) -> InFlight {
         count.fetch_add(1, Ordering::AcqRel);
         InFlight {
             count: Arc::clone(count),
             out: Arc::clone(out),
+            stands: Arc::clone(stands),
+            stood: None,
             committed: false,
             depth: 0,
         }
@@ -778,12 +834,20 @@ impl InFlight {
         }
         self
     }
+
+    /// [`Self::commits`], of the guest's buffer `buffer` itself or its last part: from now on it is
+    /// one of those the GPU stands still on ([`Standstill`]).
+    fn commits_whole(mut self, buffer: Committed) -> InFlight {
+        self.stood = Some(self.stands.committed(buffer));
+        self.commits()
+    }
 }
 
 impl Drop for InFlight {
     fn drop(&mut self) {
         if self.committed {
             self.out.fetch_sub(1, Ordering::AcqRel);
+            self.stands.completed(self.stood);
         }
         self.count.fetch_sub(1, Ordering::AcqRel);
     }
@@ -806,13 +870,15 @@ fn leaving(handler: CompletedHandler, in_flight: InFlight) -> CompletedHandler {
 }
 
 /// A command buffer's walk where it may be committed in parts ([`super::split`]).
-struct Splitting {
+pub(super) struct Splitting {
     /// Its context.
     context: u32,
     /// Its queue's count of command buffers made and not completed ([`InFlight`]).
     in_flight: Arc<AtomicUsize>,
     /// Its queue's count of those committed ([`QueueCounts::out`](super::tables::QueueCounts::out)).
     out: Arc<AtomicUsize>,
+    /// What its parts' completions are told to ([`InFlight`]).
+    stands: Arc<Standstill>,
     /// When the walk of the part it is walking began.
     since: MonoTime,
     /// Its context's gate, from its first part's commit to its last ([`SplitHold`]).
@@ -885,6 +951,8 @@ struct Deal<'a, P: Platform> {
     in_flight: Arc<AtomicUsize>,
     /// Its queue's count of those committed ([`QueueCounts::out`](super::tables::QueueCounts::out)).
     out: Arc<AtomicUsize>,
+    /// What its parts' completions are told to ([`InFlight`]).
+    stands: Arc<Standstill>,
     /// This thread's chunks walked and not yet committed, at their index.
     own: Vec<Option<Walked<P>>>,
     /// The next chunk to commit.
@@ -1011,6 +1079,11 @@ pub(crate) struct Begun<P: Platform> {
     work_names: Arc<WorkNames>,
     /// The copy of its upload chunks committed ahead of its walk ([`super::early_copy`]).
     early_copy: Option<EarlyCopy>,
+    /// Its command buffer holds what its begin put there: fills of device caches, copies into the
+    /// textures it changed ([`super::own_copy`]), or waits for buffers of other queues.
+    filled: bool,
+    /// Its pieces, which came before it ([`super::early`]).
+    early: Option<Arc<Early<P>>>,
 }
 
 /// A command buffer's turn of its completion post, taken by the first of its completion handler
@@ -1081,6 +1154,18 @@ fn ahead_at_decode(take: &Take) -> Option<(u64, u64)> {
 }
 
 impl<P: Platform> Begun<P> {
+    /// Its first ops came before it, in `early`'s pieces ([`super::early`]): its walk goes on from
+    /// what is recorded of them, on one thread.
+    pub(crate) fn pieces(&mut self, early: Arc<Early<P>>) {
+        self.may_deal = false;
+        self.early = Some(early);
+    }
+
+    /// Its walk waits for no walk of its pieces', and has none of theirs to do.
+    pub(crate) fn pieces_idle(&self) -> bool {
+        self.early.as_ref().is_none_or(|early| early.idle())
+    }
+
     /// It holds a video encoder, so it is walked in its turn.
     pub(crate) fn ordered(&self) -> bool {
         self.ordered
@@ -1374,18 +1459,6 @@ impl Take {
     }
 }
 
-/// Whether the op stream `ops` ends in a `SUBMITTED`, where the bundle puts it: appended as the
-/// buffer is committed, after every op it encodes (its `SURFACE_USE` and `SURFACE_ORDER` ops go
-/// before its first). Only its last 8 bytes are read, so true also where another op's body ends
-/// in such bytes, which the scan of the ops then tells apart; a buffer that asks with its
-/// `SUBMITTED` elsewhere is answered at its take.
-fn ends_in_ask(ops: &[u8]) -> bool {
-    let header = size_of::<RgfxOpHeader>();
-    (ops.len().checked_sub(header))
-        .and_then(|at| read::<RgfxOpHeader>(&ops[at..]))
-        .is_some_and(|h| h.tag == RGFX_OP_SUBMITTED && h.len == RGFX_OP_BODY_OFFSET)
-}
-
 /// What the host takes of the op stream `ops` ([`Take`]). The scan stops at an op it cannot step
 /// past, as the walk does. `reached` sees the waits until the first one still outstanding, and
 /// `ran` the compute states it sets until the first that never ran.
@@ -1524,7 +1597,8 @@ impl<'o> Glance<'o> {
 }
 
 /// A command buffer answered `CB_SUBMITTED` on a doorbell's thread before its queue's service
-/// thread took it ([`Decoders::answer_at_doorbell`]), kept on its queue until its begin takes it
+/// thread took it ([`Decoders::answer_at_doorbell`]), or ahead of one answered there on its ring,
+/// kept on its queue until its begin takes it
 /// ([`GraphicsDecoder::begin_taken`]): what the answer took for it in the orders its begin keeps.
 /// Let go of unbegun (its queue's entry gone, the device reset), its turn passes and its ticket
 /// is given back.
@@ -1540,16 +1614,22 @@ pub(crate) struct Answered {
     /// Its context's range messages that came before the answer, where any was still to be
     /// carried out ([`super::sequencer::Sequencer::ranges_asked`]).
     ranges: Option<u64>,
-    /// Its ticket in the commit order, issued before its `CB_SUBMITTED` was posted.
-    ticket: Ticket,
+    /// Its ticket in the commit order, issued before its `CB_SUBMITTED` was posted; none where it
+    /// asks for none, as no buffer of another queue is committed after it then.
+    ticket: Option<Ticket>,
     /// Its turn in its queue's lane.
     turn: Turn,
-    /// Its `CB_SUBMITTED` was posted; else the queue's ring was busy or full, and its begin posts
-    /// it.
+    /// Its place among its process's command buffers ([`super::own_copy`]).
+    place: Place,
+    /// Its `CB_SUBMITTED` was posted; else it asks for none, or the queue's ring was busy or full,
+    /// and its begin posts it.
     posted: bool,
     /// Its `CB_SCHEDULED` was posted after it, no buffer begun before it on its queue owing its
     /// own; else its begin posts it where it may ([`Begun::post_at_take`]).
     scheduled: bool,
+    /// Its queue's service thread took it, and begins it now: the buffers behind it may be
+    /// answered meanwhile ([`Decoders::place_at_take`]).
+    taken: bool,
 }
 
 impl<P: Platform> Decoders<P> {
@@ -1565,7 +1645,8 @@ impl<P: Platform> Decoders<P> {
             && shared.surface_caches.try_downloaded(block)
     }
 
-    /// Tests: [`Self::answer_at_doorbell`], telling no one of a `SCHEDULED_WANTED`.
+    /// Tests: [`Self::answer_at_doorbell`] of `message` alone, telling no one of a
+    /// `SCHEDULED_WANTED`; whether it was answered.
     #[cfg(test)]
     pub(crate) fn answer_at_doorbell_unwanted(
         &self,
@@ -1573,10 +1654,60 @@ impl<P: Platform> Decoders<P> {
         message: &[u8],
         post: impl FnMut(&[u8]) -> bool,
     ) -> bool {
-        self.answer_at_doorbell(context, message, post, |_| {})
+        self.answer_at_doorbell(context, &[message], post, |_| {}) == Ok(1)
     }
 
-    /// Answers the `COMMAND_BUFFER` `message`, of `context`'s, at the head of its queue's ring,
+    /// Gives the `COMMAND_BUFFER` `message`, of `context`'s, its place among its queue's buffers as
+    /// the queue's service thread takes it, before the rest of its begin, and its `CB_SUBMITTED`
+    /// where it asks for it: under [`Self::answer_at_doorbell`]'s conditions, but that it need not
+    /// ask, and that one that names a compute state that never ran is left to its begin whatever
+    /// it uses, as a buffer answered behind it reads nothing of it. The buffers behind it may then
+    /// be answered while it is begun. Whether it has its place, given here or before, by an answer
+    /// it had as it waited for ring 0, and owes no `CB_SUBMITTED`: one whose record the queue's
+    /// ring had no room for has it posted by its begin, ahead of that of the buffer behind it.
+    ///
+    /// The rest of its begin may still fail once it is answered, its command buffer refused by a
+    /// lost device: the guest then gets its `CB_SUBMITTED` and its failure after it, as it does
+    /// for a buffer answered at its take whose walk fails.
+    pub(crate) fn place_at_take(
+        &self,
+        context: u32,
+        message: &[u8],
+        post: impl FnMut(&[u8]) -> bool,
+        want: impl FnMut(u64),
+    ) -> bool {
+        if !self.taken_answered(context, message) {
+            let _ = self.answer(context, &[message], true, post, want);
+        }
+        self.taken_answered(context, message)
+    }
+
+    /// Whether the `COMMAND_BUFFER` `message`, of `context`'s, which its queue's service thread
+    /// takes, has its place already ([`Answered`]): the first the queue keeps, begun next; and its
+    /// `CB_SUBMITTED` where it asks for one.
+    fn taken_answered(&self, context: u32, message: &[u8]) -> bool {
+        let (Some(m), Some(contexts)) = (
+            read::<RgfxCommandBuffer>(message),
+            self.0.contexts.try_lock(),
+        ) else {
+            return false;
+        };
+        let state = contexts.get(&context);
+        let taken = state.and_then(|state| {
+            state.try_with_live(m.queue_obj_id, |entry| {
+                let mut kept = entry.queue.as_ref()?.answered.try_lock()?;
+                let first = (kept.front_mut())
+                    .filter(|kept| kept.seqno == m.header.seqno)
+                    .filter(|kept| kept.posted || kept.ticket.is_none())?;
+                first.taken = true;
+                Some(())
+            })
+        });
+        taken.flatten().is_some()
+    }
+
+    /// Answers the last of the `COMMAND_BUFFER`s `messages`, of `context`'s, at the head of their
+    /// queue's ring, in ring order,
     /// `CB_SUBMITTED` on a doorbell's thread, before its queue's service thread takes it (the
     /// module doc), where it gets that at its take ([`Begun::submitted_at_take`]) with nothing
     /// waited for or allocated on the way: its context's work is not refused, it names a command
@@ -1590,135 +1721,177 @@ impl<P: Platform> Decoders<P> {
     /// its `COMMIT_ORDER` only buffers begun
     /// ([`super::commit_order`]), no buffer before it holds its queue, its queue holds fewer than
     /// [`TAKE_IN_FLIGHT_MAX`] command buffers made and not completed and no answered buffer not yet
-    /// begun, and each lock it takes is free, each tried. Its turn in its queue's lane and its
-    /// ticket in the commit order are taken together, or neither, and kept on its queue
-    /// ([`Answered`]), and the answer is posted through `post`, which posts a record's bytes,
+    /// begun, and each lock it takes is free, each tried. The buffers ahead of it in `messages`,
+    /// which ask for nothing, are held to the same: one that would wait at its take holds up the
+    /// last, whose place is behind it. Each one's turn in its queue's lane and its
+    /// ticket in the commit order are taken together, or neither, in ring order, and kept on its
+    /// queue
+    /// ([`Answered`]), and the last's answer is posted through `post`, which posts a record's bytes,
     /// waits for nothing and answers whether it posted it: its `CB_SUBMITTED`, then, where that
-    /// was posted and no buffer begun before it on its queue owes its `CB_SCHEDULED`
-    /// ([`Line::owes`]), its `CB_SCHEDULED`, as its take would post it
-    /// ([`Begun::post_at_take`]). False, with nothing taken, where it is not answered.
+    /// was posted and no buffer before it on its queue owes its `CB_SCHEDULED`
+    /// ([`Line::owes`], and each ahead of it here does), its `CB_SCHEDULED`, as its take would post
+    /// it ([`Begun::post_at_take`]). How many of `messages`, from the first, took their places: all
+    /// where the last is answered, and fewer where a lock was taken meanwhile. `Err`, with nothing
+    /// taken, where it is not answered, with what kept it.
     ///
-    /// `want` is told the buffer's submission seqno before its records are posted where it holds
-    /// `SCHEDULED_WANTED` ([`Take::wanted`], [`super::WantedSink`]).
+    /// `want` is told each buffer's submission seqno where it holds
+    /// `SCHEDULED_WANTED` ([`Take::wanted`], [`super::WantedSink`]), before its records are posted.
     pub(crate) fn answer_at_doorbell(
         &self,
         context: u32,
-        message: &[u8],
+        messages: &[&[u8]],
+        post: impl FnMut(&[u8]) -> bool,
+        want: impl FnMut(u64),
+    ) -> Result<usize, trip::Count> {
+        self.answer(context, messages, false, post, want)
+    }
+
+    /// [`Self::answer_at_doorbell`], or, `taken`, [`Self::place_at_take`] of `messages`' one.
+    fn answer(
+        &self,
+        context: u32,
+        messages: &[&[u8]],
+        taken: bool,
         mut post: impl FnMut(&[u8]) -> bool,
         mut want: impl FnMut(u64),
-    ) -> bool {
+    ) -> Result<usize, trip::Count> {
         let shared = &*self.0;
-        let Some(m) = read::<RgfxCommandBuffer>(message) else {
-            return false;
-        };
-        let Some(ops) = ops_of(message, &m) else {
-            return false;
-        };
-        // A stream that does not end in its ask is left to the take unread, so a buffer that
-        // does not ask costs the doorbell no scan of its ops ([`ends_in_ask`]).
-        if !ends_in_ask(ops) {
-            return false;
+        let count = messages.len();
+        if count == 0 || count > DOORBELL_BUFFERS {
+            return Err(trip::Count::AskPlain);
         }
-        let glance = Glance::of(ops);
-        if !glance.asks
-            || glance.waits
-            || context_of(m.queue_obj_id) != context
-            || shared.surface_caches.waits_for_nothing(glance.uses()) != Some(true)
-            || shared.unsettled.try_any(glance.used_blocks()) != Some(false)
-            || shared.completed_ahead.try_none_of(glance.used_blocks()) != Some(true)
-        {
-            return false;
-        }
-        if let Some(body) = glance.order {
-            let Some(order) = shared.surface_order.try_lock() else {
-                return false;
-            };
-            if !order.ready(m.queue_obj_id, Glance::order_waits(body)) {
-                return false;
+        let mut read: [Option<(RgfxCommandBuffer, Glance<'_>)>; DOORBELL_BUFFERS] =
+            [const { None }; DOORBELL_BUFFERS];
+        for (i, (message, read)) in messages.iter().zip(&mut read).enumerate() {
+            let last = i + 1 == count;
+            let m = self::read::<RgfxCommandBuffer>(message).ok_or(trip::Count::AskPlain)?;
+            let ops = ops_of(message, &m).ok_or(trip::Count::AskPlain)?;
+            // A stream that does not end in its ask is left to the take unread, so a buffer that
+            // does not ask costs the doorbell no scan of its ops ([`ends_in_ask`]).
+            let asks = last && ends_in_ask(ops);
+            if last && !asks && !taken {
+                return Err(trip::Count::AskPlain);
             }
-        }
-        if let Some(body) = glance.commit {
-            let Some(order) = shared.surface_order.try_lock() else {
-                return false;
-            };
-            if !order.commit_begun(m.queue_obj_id, Glance::order_waits(body)) {
-                return false;
+            let glance = Glance::of(ops);
+            if asks != glance.asks || context_of(m.queue_obj_id) != context {
+                return Err(trip::Count::AskPlain);
             }
+            if glance.waits {
+                return Err(trip::Count::AskEvent);
+            }
+            if shared.surface_caches.waits_for_nothing(glance.uses()) != Some(true)
+                || shared.unsettled.try_any(glance.used_blocks()) != Some(false)
+                || shared.completed_ahead.try_none_of(glance.used_blocks()) != Some(true)
+            {
+                return Err(trip::Count::AskSurface);
+            }
+            for (body, commits) in [(glance.order, false), (glance.commit, true)] {
+                let Some(body) = body else {
+                    continue;
+                };
+                let order = (shared.surface_order.try_lock()).ok_or(trip::Count::AskOrder)?;
+                let waits = Glance::order_waits(body);
+                let free = match commits {
+                    false => order.ready(m.queue_obj_id, waits),
+                    true => order.commit_begun(m.queue_obj_id, waits),
+                };
+                if !free {
+                    return Err(trip::Count::AskOrder);
+                }
+            }
+            *read = Some((m, glance));
         }
-        let Some(ranges) = shared.sequencer.ranges_asked(context, true) else {
-            return false;
-        };
+        let read = || read.iter().flatten();
+        let queue = read().next().map(|(m, _)| m.queue_obj_id);
+        let queue = queue.ok_or(trip::Count::AskPlain)?;
+        if read().any(|(m, _)| m.queue_obj_id != queue) {
+            return Err(trip::Count::AskPlain);
+        }
+        let ranges = (shared.sequencer.ranges_asked(context, true)).ok_or(trip::Count::AskQueue)?;
         // The context's table as it is now, no view taken (a view's taking allocates), with the
         // contexts' lock held, so the context is not let go of here.
-        let Some(contexts) = shared.contexts.try_lock() else {
-            return false;
-        };
-        let Some(state) = contexts.get(&context) else {
-            return false;
-        };
-        // One that uses an IOSurface and names a compute state that never ran with nothing to make
-        // is left to its take, which reads whether a dispatch waits for a make
-        // ([`super::prepass`], "Before the buffer is answered").
-        if glance.order.is_some()
-            && glance.computes
-            && state.try_all_dispatched(states_named(ops)) != Some(true)
+        let contexts = (shared.contexts.try_lock()).ok_or(trip::Count::AskQueue)?;
+        let state = contexts.get(&context).ok_or(trip::Count::AskQueue)?;
+        // One that uses an IOSurface and names a compute state that never ran with nothing to make,
+        // or is behind one that does, is left to its take, which reads whether a dispatch waits for
+        // a make ([`super::prepass`], "Before the buffer is answered").
+        if (taken || read().any(|(_, glance)| glance.order.is_some()))
+            && !(read().filter(|(_, glance)| glance.computes))
+                .all(|(_, glance)| state.try_all_dispatched(states_named(glance.ops)) == Some(true))
         {
-            return false;
+            return Err(trip::Count::AskCompile);
         }
-        let answered = state.try_with_live(m.queue_obj_id, |entry| {
+        let placed = state.try_with_live(queue, |entry| {
             let (ObjHandle::CommandQueue(_), Some(counts)) = (&entry.handle, &entry.queue) else {
-                return false;
+                return 0;
             };
+            let Some(mut kept) = counts.answered.try_lock() else {
+                return 0;
+            };
+            // Placed and not begun: none, or the one before these alone, which its queue's thread
+            // begins now, not among those in flight yet.
+            let begins = kept.len() + usize::from(counts.begins.load(Ordering::Acquire));
+            if begins != 0 && (taken || begins > 1 || kept.iter().any(|kept| !kept.taken)) {
+                return 0;
+            }
             if counts.held.load(Ordering::Acquire) != 0
                 || counts.compiles()
-                || counts.in_flight.load(Ordering::Acquire) >= TAKE_IN_FLIGHT_MAX
+                || counts.in_flight.load(Ordering::Acquire) + begins + count > TAKE_IN_FLIGHT_MAX
             {
-                return false;
+                return 0;
             }
-            let Some(mut slot) = counts.answered.try_lock() else {
-                return false;
-            };
-            if slot.is_some() {
-                return false;
+            for (i, (m, glance)) in read().enumerate() {
+                let issue = || match glance.asks {
+                    true => (shared.sequencer.issue_marked(context))
+                        .map(|(mark, ticket)| (mark, Some(ticket))),
+                    false => Some((shared.sequencer.mark(), None)),
+                };
+                let Some((turn, (mark, ticket))) = counts.lane.try_turn_with(issue) else {
+                    return i;
+                };
+                let place = state.places.take();
+                // Its place in the commit order is taken: a buffer that names it may take its own
+                // ([`super::commit_order`]).
+                counts.order.commit.begin(m.header.seqno);
+                if glance.wanted {
+                    want(m.header.seqno);
+                }
+                let record = RgfxCbSubmitted {
+                    header: RgfxMsgHeader::of(
+                        RGFX_EVT_CB_SUBMITTED,
+                        size_of::<RgfxCbSubmitted>(),
+                        m.header.seqno,
+                    ),
+                    cb_obj_id: m.cb_obj_id,
+                };
+                let posted = glance.asks && post(record.as_bytes());
+                // Every buffer of the queue taken before it is begun, and counted among the owed
+                // ([`Line::owes`]) where its record is still to come; one ahead of it here, or
+                // begun now, may owe its own.
+                let scheduled = posted
+                    && i + begins == 0
+                    && !counts.line.owes()
+                    && post(scheduled_record(m.cb_obj_id, m.header.seqno).as_bytes());
+                kept.push_back(Answered {
+                    seqno: m.header.seqno,
+                    cb_obj_id: m.cb_obj_id,
+                    resets: shared.closed.resets(),
+                    mark,
+                    ranges,
+                    ticket,
+                    turn,
+                    place,
+                    posted,
+                    scheduled,
+                    taken,
+                });
             }
-            let issue = || shared.sequencer.issue_marked(context);
-            let Some((turn, (mark, ticket))) = counts.lane.try_turn_with(issue) else {
-                return false;
-            };
-            let record = RgfxCbSubmitted {
-                header: RgfxMsgHeader::of(
-                    RGFX_EVT_CB_SUBMITTED,
-                    size_of::<RgfxCbSubmitted>(),
-                    m.header.seqno,
-                ),
-                cb_obj_id: m.cb_obj_id,
-            };
-            // Its place among the tickets is taken: a buffer that names it may take its own
-            // ([`super::commit_order`]).
-            counts.order.commit.begin(m.header.seqno);
-            if glance.wanted {
-                want(m.header.seqno);
-            }
-            let posted = post(record.as_bytes());
-            // Every buffer of the queue taken before it is begun, and counted among the owed
-            // ([`Line::owes`]) where its record is still to come.
-            let scheduled = posted
-                && !counts.line.owes()
-                && post(scheduled_record(m.cb_obj_id, m.header.seqno).as_bytes());
-            *slot = Some(Answered {
-                seqno: m.header.seqno,
-                cb_obj_id: m.cb_obj_id,
-                resets: shared.closed.resets(),
-                mark,
-                ranges,
-                ticket,
-                turn,
-                posted,
-                scheduled,
-            });
-            true
+            count
         });
-        answered == Some(true)
+        match placed {
+            Some(placed) if placed > 0 => Ok(placed),
+            _ => Err(trip::Count::AskQueue),
+        }
     }
 }
 
@@ -1768,7 +1941,7 @@ fn completed_with(handler: CompletedHandler, ordered: Option<Arc<Held>>) -> Comp
 
 /// The encoder the walk currently holds open, one at a time, between an
 /// `ENCODER_BEGIN_*` and the matching `ENCODER_END`.
-enum OpenEncoder<P: Platform> {
+pub(super) enum OpenEncoder<P: Platform> {
     /// A render encoder, and what its ops' checks read of its pass.
     Render(P::RenderEncoder, render::PassFacts),
     /// A compute encoder, and its slots that hold an object whose create the host refused.
@@ -1887,15 +2060,25 @@ impl<P: Platform> GraphicsDecoder<P> {
     }
 
     /// What the answer on a doorbell's thread took for the `COMMAND_BUFFER` `message` of the
-    /// queue whose counts are `counts`, where it answered it ([`Answered`]), taken off the queue.
-    /// One kept for another buffer, or from before a reset of the device, is let go of: the
-    /// answer is of the buffer at the head of its queue's ring, so no buffer of the queue is begun
-    /// between it and its begin.
+    /// queue whose counts are `counts`, where it answered it, or gave it its place ahead of the
+    /// one it answered ([`Answered`]), taken off the queue.
+    /// One kept for another buffer, or from before a reset of the device, is let go of, with those
+    /// kept behind it: the
+    /// answer is of the buffers at the head of its queue's ring, so no buffer of the queue is begun
+    /// between it and their begins.
     fn answered_for(&self, counts: &QueueCounts, message: &[u8]) -> Option<Answered> {
-        let answered = counts.answered.lock().take()?;
-        let m = read::<RgfxCommandBuffer>(message)?;
-        let same = m.header.seqno == answered.seqno && m.cb_obj_id == answered.cb_obj_id;
-        (same && answered.resets == self.shared.closed.resets()).then_some(answered)
+        let mut kept = counts.answered.lock();
+        let answered = kept.pop_front()?;
+        let same = read::<RgfxCommandBuffer>(message)
+            .is_some_and(|m| m.header.seqno == answered.seqno && m.cb_obj_id == answered.cb_obj_id);
+        if same && answered.resets == self.shared.closed.resets() {
+            counts.begins.store(true, Ordering::Release);
+            return Some(answered);
+        }
+        let behind = std::mem::take(&mut *kept);
+        drop(kept);
+        drop((answered, behind));
+        None
     }
 
     /// Begins the `COMMAND_BUFFER` `message` a queue's service thread takes off the ring of the
@@ -1927,8 +2110,9 @@ impl<P: Platform> GraphicsDecoder<P> {
                 Some(answered) => {
                     self.mark.set(Some(answered.mark));
                     self.ranges.set(Some(answered.ranges));
-                    *self.ticket.borrow_mut() = Some(answered.ticket);
+                    *self.ticket.borrow_mut() = answered.ticket;
                     *self.turn.borrow_mut() = Some(answered.turn);
+                    *self.place.borrow_mut() = Some(answered.place);
                     self.posted_at_doorbell.set(answered.posted);
                     self.scheduled_at_doorbell.set(answered.scheduled);
                 }
@@ -1944,6 +2128,9 @@ impl<P: Platform> GraphicsDecoder<P> {
             }
         }
         let begun = self.begin_command_buffer(device, message, drain);
+        if let Some(counts) = queue.and_then(|queue| self.queue_counts(queue)) {
+            counts.begins.store(false, Ordering::Release);
+        }
         // However far its begin got, a buffer that names it waits for it no more before its own
         // begin, only before its commit ([`super::commit_order`]); and one whose `SURFACE_ORDER`
         // names it waits no more than its prepared mark ([`Until::Prepared`]).
@@ -2318,6 +2505,10 @@ impl<P: Platform> GraphicsDecoder<P> {
                 super::commit_order::wait(&after, own.as_deref(), cancel, Until::Begun);
             }
             self.mark.set(Some(self.shared.sequencer.mark()));
+            let context = parsed
+                .as_ref()
+                .and_then(|(m, _, _)| self.context_state(context_of(m.queue_obj_id)));
+            *self.place.borrow_mut() = context.map(|context| context.places.take());
         }
         if self.ranges.get().is_none() {
             let asked = (self.context)
@@ -2328,6 +2519,9 @@ impl<P: Platform> GraphicsDecoder<P> {
         let Some((m, _, take)) = parsed else {
             return Ok(Err(DecodeError::Malformed));
         };
+        // Before anything of it names a texture: the textures its process's buffers before it gave
+        // one of the platform's own, and those it gives one itself ([`super::own_copy`]).
+        let waiting = self.decide_own_copies(device, m.queue_obj_id, take.pending_wait);
         // The queue the buffer runs on; a missing or wrong-kind queue is a
         // message-level bad reference (the op stream has not started).
         let Some(ObjHandle::CommandQueue(queue)) = self.named(m.queue_obj_id) else {
@@ -2352,6 +2546,7 @@ impl<P: Platform> GraphicsDecoder<P> {
         if let Some(escapes) = self.escapes(context_of(m.queue_obj_id)) {
             cb.reaches_escaped(&escapes);
         }
+        self.seed_own_copies(&cb);
         // A lost device names it, and the first pipeline states its encoders set, where it loses
         // it in flight ([`WorkNames`]).
         let work_names = Arc::new(WorkNames::new(m.cb_obj_id));
@@ -2365,7 +2560,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             drain.as_ref(),
         );
         super::work::command_buffer(self.context);
-        let in_flight = InFlight::new(&counts.in_flight, &counts.out);
+        let in_flight = InFlight::new(&counts.in_flight, &counts.out, &self.shared.stands);
         // Its queue's commit marks rise to it, where its begin on a queue's service thread did
         // not note it already: begun now, and committed as the message ends
         // ([`super::commit_order`]).
@@ -2464,6 +2659,7 @@ impl<P: Platform> GraphicsDecoder<P> {
         // Those GPU waits hold back none of its records, nor its queue ([`Line`]), and nor do the
         // fills of caches made at its begin: only an event's wait, or a deferred copy's, does.
         let (behind, held, whole) = hold(counts, follows || take.pending_wait, compiles);
+        drop(waiting);
         // A decode alone over device caches may post its completion at its decode.
         let ahead = (ahead_at_decode(&take))
             .filter(|_| uses.is_some() && self.sinks.ahead.is_some())
@@ -2498,6 +2694,8 @@ impl<P: Platform> GraphicsDecoder<P> {
             may_deal: take.may_deal(),
             work_names,
             early_copy,
+            filled: !take.uses.is_empty() || waits_for_order || !self.seeds.is_empty(),
+            early: None,
         };
         // A thread of its process that waits for it, or for a buffer behind it on its queue, to be
         // scheduled may ask for its record from now.
@@ -2553,11 +2751,13 @@ impl<P: Platform> GraphicsDecoder<P> {
             may_deal,
             work_names,
             early_copy,
+            filled,
+            early,
             ..
         } = begun;
         // Its walk notes the first pipeline states its encoders set in its names
         // ([`Self::pipeline_set`]).
-        *self.work_names.borrow_mut() = Some(work_names);
+        *self.work_names.borrow_mut() = Some(Arc::clone(&work_names));
         // Its video ops' waits on the CPU wait for no copy of a cache asked after its begin
         // ([`Self::wait_for_cache`]).
         self.walk_counted.set(counted);
@@ -2593,16 +2793,48 @@ impl<P: Platform> GraphicsDecoder<P> {
         if ordered {
             self.wait_turn();
         }
+        // What is recorded of its pieces ([`super::early`]), its command buffer the buffer's from
+        // here on; its begin's, where that holds anything, goes ahead of it as a part of its own.
+        self.pieces_held.set(early.is_some());
+        // Recorded again, ahead of its own ops, where a texture was changed since.
+        let again = (early.as_ref()).and_then(|early| early.outdated(self.own_changes.get()));
+        let again = again.map(|first| [&first, ops].concat());
+        let ops = again.as_deref().unwrap_or(ops);
+        let mut recorded = early.and_then(|early| early.finish());
+        let mut cb = cb;
+        let mut ahead_of_pieces = None;
+        if let Some(recorded) = recorded.as_mut() {
+            match recorded.fault.take() {
+                None => {}
+                Some(Ok(e)) => return Ok(Err(e)),
+                Some(Err(raise)) => return Err(raise),
+            }
+            if let (Some(its), Some(place)) = (recorded.cb.take(), recorded.place.take()) {
+                if let Some(escapes) = self.escapes(context_of(queue_obj_id)) {
+                    its.reaches_escaped(&escapes);
+                }
+                its.names_work(&work_names);
+                let begun = std::mem::replace(&mut cb, its);
+                ahead_of_pieces = filled.then_some((begun, place));
+            }
+        }
         // Committed in parts as it is walked, where it may be ([`super::split`]): a buffer of a
         // context whose walk is not ordered, that waits for no event and is behind none that does.
-        let mut split = (!ordered && !whole)
+        // Not one whose begin's command buffer goes ahead of its pieces': that is its one part.
+        let mut split = (!ordered && !whole && ahead_of_pieces.is_none())
             .then_some(self.context)
             .flatten()
             .map(|context| Splitting {
                 context,
                 in_flight: Arc::clone(&in_flight.count),
                 out: Arc::clone(&in_flight.out),
-                since: self.shared.platform.clock().now_mono(),
+                stands: Arc::clone(&in_flight.stands),
+                // Its first part's walk is its pieces' too.
+                since: MonoTime::from_nanos(
+                    (self.shared.platform.clock().now_mono().as_nanos()).saturating_sub(
+                        (recorded.as_ref()).map_or(0, |r| r.walked.as_nanos() as u64),
+                    ),
+                ),
                 hold: None,
                 parts: None,
                 whole: false,
@@ -2610,7 +2842,6 @@ impl<P: Platform> GraphicsDecoder<P> {
                 marks: Arc::clone(&marks),
                 paced: true,
             });
-        let mut cb = cb;
         // Dealt to two threads at once, where it may be cut and its queue holds room for a command
         // buffer of each chunk but its first ([`super::split`], "Two threads at once"); in two
         // chunks, one a thread, where work its queue committed before is not yet complete
@@ -2641,7 +2872,12 @@ impl<P: Platform> GraphicsDecoder<P> {
                 &mut events,
                 &mut split,
             )?,
-            None => self.walk_ops(ops, &mut cb, &mut events, &mut split)?,
+            None => match recorded {
+                Some(recorded) => {
+                    self.walk_after(recorded, ops, &mut cb, &mut events, &mut split)?
+                }
+                None => self.walk_ops(ops, &mut cb, &mut events, &mut split)?,
+            },
         };
         // Its decodes that land by the host's own work, kept from now, before its commit raises
         // its queue's mark, for the buffers of other queues that come after it
@@ -2656,6 +2892,16 @@ impl<P: Platform> GraphicsDecoder<P> {
         // Its parts' gate, held to its last commit, and their outcome, which its last part's
         // completion makes the buffer's.
         let (parts, split_hold) = split.map_or((None, None), |s| (s.parts, s.hold));
+        // Or the part its begin's command buffer is, ahead of its pieces': committed right before
+        // it, below.
+        let (parts, ahead_of_pieces) = match ahead_of_pieces {
+            None => (parts, None),
+            Some((begun, place)) => {
+                let parts = Arc::new(Parts::on(Arc::clone(&rate)));
+                begun.add_completion_seen_handler(parts.part_handler(place.commits(), None));
+                (Some(parts), Some(begun))
+            }
+        };
         // What it named of objects whose create the host refused, which its completion tells the
         // guest ([`GraphicsDecoder::told`]).
         let told = self.told.take();
@@ -2708,8 +2954,8 @@ impl<P: Platform> GraphicsDecoder<P> {
             )
         });
         // Register the submission and completion paths and commit: no scheduled or completed
-        // handler, so the platform posts the buffer's records from the threads that submit it
-        // and see it complete, waking no handler thread; and none to submit where its records
+        // handler, so the platform posts the buffer's records from the runtime's own threads, as
+        // they tell of it, waking no handler thread; and none to submit where its records
         // went at its take and it holds nothing.
         // Its records go at its commit where the platform may hold it, or a buffer before it on
         // its queue, for a buffer of another queue on the GPU ([`Line`]); else at its scheduling,
@@ -2723,7 +2969,7 @@ impl<P: Platform> GraphicsDecoder<P> {
         let handler = self.completed_handler(
             cb_obj_id,
             seqno,
-            events,
+            events.owed_by::<P>(&cb),
             drain,
             (false, told),
             (submitted, held.clone(), scheduled),
@@ -2746,15 +2992,26 @@ impl<P: Platform> GraphicsDecoder<P> {
         // ([`GraphicsDecoder::failed`]).
         self.failed.take().max(failure).fail::<P>(&cb);
         self.name_firsts();
+        let standing = Committed {
+            buffer: cb_obj_id,
+            queue: queue_obj_id,
+            waits: held.is_some() || behind,
+        };
         let commit = || {
             if let Some(submission) = submission {
                 cb.add_submission_handler(submission);
             }
-            cb.add_completion_seen_handler(leaving(handler, in_flight.commits()));
+            let in_flight = in_flight.commits_whole(standing);
+            cb.add_completion_seen_handler(leaving(handler, in_flight));
             if let Some(order_hold) = &order_hold {
                 order_hold.queue.fetch_add(1, Ordering::AcqRel);
             }
-            let committed = commit_holding(held.as_deref(), || cb.commit());
+            let committed = commit_holding(held.as_deref(), || {
+                if let Some(begun) = &ahead_of_pieces {
+                    begun.commit_part()?;
+                }
+                cb.commit()
+            });
             if committed.is_err()
                 && let Some(order_hold) = &order_hold
             {
@@ -2789,6 +3046,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             }
             None => commit()?,
         }
+        self.seeds.committed();
         // Committed: a buffer behind it in the commit order goes on, and so does its context's
         // next commit and its range messages held while its parts were out; so does one sent
         // after an ask's record ([`Askable`]).
@@ -2971,7 +3229,10 @@ impl<P: Platform> GraphicsDecoder<P> {
         // A lost device names the guest's command buffer it stands for, where it loses it in
         // flight ([`WorkNames`]): no encoder of it sets a pipeline state.
         cb.names_work(&Arc::new(WorkNames::new(m.cb_obj_id)));
-        let in_flight = InFlight::new(&counts.in_flight, &counts.out);
+        // The bytes of the textures the buffer gave one of the platform's own, which the buffers
+        // after it name ([`super::own_copy`]).
+        self.seed_own_copies(&cb);
+        let in_flight = InFlight::new(&counts.in_flight, &counts.out, &self.shared.stands);
         let mut events = EventOps::default();
         let carried = event_ops(ops);
         // The work its walk handed sessions, in stream order: each waited for after the event ops
@@ -3021,7 +3282,7 @@ impl<P: Platform> GraphicsDecoder<P> {
         }
         drop(handed);
         // It holds its queue as the buffer would have.
-        let (_, held, _) = hold(counts, !events.waits.is_empty(), false);
+        let (behind, held, _) = hold(counts, !events.waits.is_empty(), false);
         if let Some(held) = &held {
             let held = Arc::clone(held);
             cb.add_submission_handler(Box::new(move || held.release()));
@@ -3045,7 +3306,13 @@ impl<P: Platform> GraphicsDecoder<P> {
             Ending::of(turn),
         );
         let handler = signalling(handler, signalled);
-        cb.add_completion_seen_handler(leaving(handler, in_flight.commits()));
+        let standing = Committed {
+            buffer: m.cb_obj_id,
+            queue: queue_obj_id,
+            waits: held.is_some() || behind,
+        };
+        let in_flight = in_flight.commits_whole(standing);
+        cb.add_completion_seen_handler(leaving(handler, in_flight));
         // In the commit order where the buffer was, after its context's range messages before it
         // ([`Self::wait_to_commit`]).
         self.wait_to_commit();
@@ -3063,6 +3330,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             // Ended in error, it would not wait for the work handed off.
             commit_holding(held.as_deref(), || cb.commit())?;
         }
+        self.seeds.committed();
         if let Some(signal) = &signal_committed {
             signal.note();
         }
@@ -3222,7 +3490,10 @@ impl<P: Platform> GraphicsDecoder<P> {
     /// [`GraphicsDecoder::told`]); in its turn of its queue's completion posts
     /// ([`super::completions`]), and lets `drain` (its context's) go. Where its post at its decode
     /// took its turn first ([`Self::post_at_decode`]), it posts no record; and its decode leaves
-    /// those completed ahead of their ends as it ends (`ending`).
+    /// those completed ahead of their ends as it ends (`ending`). Where the buffer's synchronizes
+    /// have staged copies to land, or it waited for an event while another's were being landed
+    /// ([`super::surface_cache::SyncsLanding`]), the values and the completion are posted once
+    /// they are in the surfaces' pages, on the thread that landed them.
     #[allow(clippy::too_many_arguments)]
     fn completed_handler(
         &self,
@@ -3241,6 +3512,7 @@ impl<P: Platform> GraphicsDecoder<P> {
         let landings = events.landings;
         let synced = SyncLanding::join(events.synced);
         let waits = events.waits;
+        let landing = (!waits.is_empty()).then(|| Arc::clone(self.surface_caches.syncs_landing()));
         let owed = (!waits.is_empty()).then(|| {
             open_wait::owed("event", move || {
                 let whose = context.map_or(String::new(), |c| format!("context {c}'s "));
@@ -3316,8 +3588,16 @@ impl<P: Platform> GraphicsDecoder<P> {
             // The shared events the buffer signalled that no notification posted, ahead of its
             // completion, so the guest has each value before the buffer's handlers run. A
             // buffer that failed may have signalled them before its fault, and a guest waiting
-            // for one would wait for good: each is posted whatever the outcome.
-            signals.finish();
+            // for one would wait for good: each is posted whatever the outcome. A guest thread that
+            // sees one may read what the buffer synchronized, or one that it waited for did: where
+            // such a copy is still to land, they go behind it.
+            let before = landing.map_or_else(SyncsBefore::default, |landing| landing.now());
+            let signals = if synced.is_none() && before.is_empty() {
+                signals.finish();
+                None
+            } else {
+                Some(signals)
+            };
             let Ending { turn, entry, after } = ending;
             // Its synchronizes' staged copies land where it completed with no error.
             let completed = info.error.is_none();
@@ -3325,8 +3605,13 @@ impl<P: Platform> GraphicsDecoder<P> {
             // and its buffer's work is done now. What waits for its end is told once both are.
             let Some(turn) = turn.lock().take() else {
                 // Its synchronizes' staged copies land all the same.
-                if let Some(synced) = synced {
-                    synced.then(completed, Box::new(|| ()));
+                if let Some(signals) = signals {
+                    posted_behind(
+                        synced,
+                        completed,
+                        before,
+                        Box::new(move || signals.finish()),
+                    );
                 }
                 drop(entry);
                 let both = after.as_ref().map(|(both, _)| Arc::clone(both));
@@ -3398,21 +3683,17 @@ impl<P: Platform> GraphicsDecoder<P> {
                     trip::set_down(0, 0);
                 }
             });
-            // Posted once its synchronizes' staged copies are in the pages, on the caches' own
-            // threads, so a read of the pages after the completion sees them.
-            match synced {
-                Some(synced) => synced.then(
-                    completed,
-                    Box::new(move || {
-                        turn.finish(Some(post));
-                        drop(entry);
-                    }),
-                ),
-                None => {
-                    turn.finish(Some(post));
-                    drop(entry);
+            // Posted once its synchronizes' staged copies, and those it completed behind, are in
+            // the pages, on the caches' own threads, so a read of the pages after the completion
+            // sees them.
+            let end = Box::new(move || {
+                if let Some(signals) = signals {
+                    signals.finish();
                 }
-            }
+                turn.finish(Some(post));
+                drop(entry);
+            });
+            posted_behind(synced, completed, before, end);
         })
     }
 
@@ -3532,7 +3813,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             Arc::clone((s.parts).get_or_insert_with(|| Arc::new(Parts::on(Arc::clone(&s.rate)))));
         // The part's own place among its queue's command buffers, until its completion; the
         // buffer's goes on to its last part.
-        let place = InFlight::new(&s.in_flight, &s.out).commits();
+        let place = InFlight::new(&s.in_flight, &s.out, &s.stands).commits();
         let at = (walked, clock.now_mono());
         cb.add_completion_seen_handler(parts.part_handler(place, Some(at)));
         self.name_firsts();
@@ -3737,7 +4018,22 @@ impl<P: Platform> GraphicsDecoder<P> {
         split: &mut Option<Splitting>,
     ) -> RaiseResult<Result<(), DecodeError>> {
         self.walk_begins(ops);
-        self.walk_range(ops, cb, events, split)
+        self.walk_range(ops, None, cb, events, split)
+    }
+
+    /// [`Self::walk_ops`] for a command buffer whose first ops `recorded` holds, walked into `cb`
+    /// ([`super::early`]): its walk goes on from theirs, in the encoder they left open.
+    fn walk_after(
+        &self,
+        mut recorded: Recording<P>,
+        ops: &[u8],
+        cb: &mut P::CommandBuffer,
+        events: &mut EventOps,
+        split: &mut Option<Splitting>,
+    ) -> RaiseResult<Result<(), DecodeError>> {
+        self.walk_begins(ops);
+        self.take_over(&recorded.decoder);
+        self.walk_range(ops, recorded.encoder.take(), cb, events, split)
     }
 
     /// What a command buffer's walk does once, before its first op, whatever ranges it is
@@ -3761,16 +4057,17 @@ impl<P: Platform> GraphicsDecoder<P> {
         self.events_walked.set(0);
     }
 
-    /// [`Self::walk_ops`]' walk of `ops`, the whole of a command buffer's op stream or a range
-    /// of it that starts at an encoder's begin, after what it does once ([`Self::walk_begins`]).
+    /// [`Self::walk_ops`]' walk of `ops`, the whole of a command buffer's op stream, a range of it
+    /// that starts at an encoder's begin, or its rest, inside `encoder` where what is before it
+    /// left one open, after what it does once ([`Self::walk_begins`]).
     fn walk_range(
         &self,
         ops: &[u8],
+        mut encoder: Option<OpenEncoder<P>>,
         cb: &mut P::CommandBuffer,
         events: &mut EventOps,
         split: &mut Option<Splitting>,
     ) -> RaiseResult<Result<(), DecodeError>> {
-        let mut encoder: Option<OpenEncoder<P>> = None;
         let walked = refusing(|| self.walk(ops, cb, &mut encoder, events, split));
         if let Some(open) = encoder.take() {
             end_abandoned(open);
@@ -3809,6 +4106,7 @@ impl<P: Platform> GraphicsDecoder<P> {
         else {
             return self.walk_ops(ops, cb, events, split);
         };
+        let stands = &self.shared.stands;
         let ends = cuts.iter().copied().chain(std::iter::once(ops.len()));
         let chunks: Vec<Range<usize>> = (std::iter::once(0).chain(cuts.iter().copied()))
             .zip(ends)
@@ -3825,7 +4123,7 @@ impl<P: Platform> GraphicsDecoder<P> {
         for _ in 1..n {
             let room = in_flight.load(Ordering::Acquire) < TAKE_IN_FLIGHT_MAX;
             match if room { cb.part() } else { None } {
-                Some(part) => parts.push((part, InFlight::new(&in_flight, &out))),
+                Some(part) => parts.push((part, InFlight::new(&in_flight, &out, stands))),
                 None => {
                     drop(parts);
                     return self.walk_ops(ops, cb, events, split);
@@ -3879,6 +4177,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             ours,
             in_flight,
             out,
+            stands: Arc::clone(stands),
             own: (0..n).map(|_| None).collect(),
             next: 0,
             place: None,
@@ -3943,7 +4242,8 @@ impl<P: Platform> GraphicsDecoder<P> {
         let clock = self.shared.platform.clock();
         for k in (0..n).filter(|&k| !deal.helper[k]) {
             let began = clock.now_mono();
-            let outcome = self.walk_range(&ops[deal.chunks[k].clone()], cb, events, &mut None);
+            let chunk = &ops[deal.chunks[k].clone()];
+            let outcome = self.walk_range(chunk, None, cb, events, &mut None);
             let walk = clock.now_mono().saturating_duration_since(began);
             deal.stats.walk_here += walk;
             // No helper took its chunks: they are walked here, as a whole walk goes on from the
@@ -3960,7 +4260,7 @@ impl<P: Platform> GraphicsDecoder<P> {
                 }
                 let rest = &ops[deal.chunks[1].start..];
                 self.split_here(cb, split, rest)?;
-                return self.walk_range(rest, cb, events, split);
+                return self.walk_range(rest, None, cb, events, split);
             }
             let began = began.saturating_duration_since(deal.handed);
             let walked = self.walked(None, outcome, began, walk);
@@ -4028,7 +4328,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             }
             let began = clock.now_mono();
             let mut events = EventOps::default();
-            let outcome = self.walk_range(&bytes[range], &mut cb, &mut events, &mut None);
+            let outcome = self.walk_range(&bytes[range], None, &mut cb, &mut events, &mut None);
             let walk = clock.now_mono().saturating_duration_since(began);
             let began = began.saturating_duration_since(handed);
             let walked = self.walked(Some((cb, Some(place))), outcome, began, walk);
@@ -4176,8 +4476,9 @@ impl<P: Platform> GraphicsDecoder<P> {
                 Some((part, place)) => (Some(part), place),
                 None => (None, deal.place.take()),
             };
-            let place =
-                (place.unwrap_or_else(|| InFlight::new(&deal.in_flight, &deal.out))).commits();
+            let place = (place
+                .unwrap_or_else(|| InFlight::new(&deal.in_flight, &deal.out, &deal.stands)))
+            .commits();
             let parts = Arc::clone(
                 (s.parts).get_or_insert_with(|| Arc::new(Parts::on(Arc::clone(&s.rate)))),
             );
@@ -4222,7 +4523,7 @@ impl<P: Platform> GraphicsDecoder<P> {
     /// [`NAMES_RECENT`] it read is not looked at again.
     ///
     /// [`View::find_all`]: super::tables::View::find_all
-    fn find_named(&self, ops: &[u8]) {
+    pub(super) fn find_named(&self, ops: &[u8]) {
         let Some(context) = self.context else {
             return;
         };
@@ -4366,6 +4667,24 @@ impl<P: Platform> GraphicsDecoder<P> {
     /// the buffer in parts ([`Self::split_here`]), each next part then `cb`.
     fn walk(
         &self,
+        ops: &[u8],
+        cb: &mut P::CommandBuffer,
+        encoder: &mut Option<OpenEncoder<P>>,
+        events: &mut EventOps,
+        split: &mut Option<Splitting>,
+    ) -> RaiseResult<Result<(), DecodeError>> {
+        if let Err(e) = self.walk_open(ops, cb, encoder, events, split)? {
+            return Ok(Err(e));
+        }
+        if encoder.is_some() {
+            return Err(op_fault("the op stream ended with an encoder still open"));
+        }
+        Ok(Ok(()))
+    }
+
+    /// [`Self::walk`] of ops that may end inside an encoder, which is `encoder` then.
+    pub(super) fn walk_open(
+        &self,
         mut ops: &[u8],
         cb: &mut P::CommandBuffer,
         encoder: &mut Option<OpenEncoder<P>>,
@@ -4466,9 +4785,6 @@ impl<P: Platform> GraphicsDecoder<P> {
             {
                 index += 1;
             }
-        }
-        if encoder.is_some() {
-            return Err(op_fault("the op stream ended with an encoder still open"));
         }
         Ok(Ok(()))
     }
@@ -4712,6 +5028,7 @@ impl<P: Platform> GraphicsDecoder<P> {
                 *encoder = Some(match cb.render_encoder(&pass) {
                     Some(enc) => {
                         super::work::render_encoder(self.context);
+                        render::begun::<P>(&enc, &facts);
                         OpenEncoder::Render(enc, facts)
                     }
                     None => unmade(RGFX_OP_GROUP_RENDER),
@@ -4868,6 +5185,13 @@ impl<P: Platform> GraphicsDecoder<P> {
             | RGFX_OP_COMMIT_ORDER
             | RGFX_OP_GUEST_TIMES
             | RGFX_OP_UPLOADS_WRITTEN => {}
+            // The ops before it are walked ahead of it, wherever it lies ([`super::early`]).
+            RGFX_OP_PIECES_BEFORE if self.pieces_held.get() => {}
+            RGFX_OP_PIECES_BEFORE => {
+                return Err(op_fault(
+                    "PIECES_BEFORE: the pieces that came are not the buffer's",
+                ));
+            }
             _ => return Err(unknown_op(tag)),
         }
         Ok(())
@@ -4918,7 +5242,9 @@ impl<P: Platform> GraphicsDecoder<P> {
             let resolve = self.get_texture(a.resolve_texture_obj_id)?;
             // The pass may write each attachment, and each resolve texture.
             self.texture_written(a.texture_obj_id);
+            self.drawn_into(a.texture_obj_id);
             self.texture_written(a.resolve_texture_obj_id);
+            self.drawn_into(a.resolve_texture_obj_id);
             let slot = pass.colors.get_mut(i).ok_or_else(|| {
                 // Metal's raise at the subscript past the last attachment.
                 Raise::platform("objectAtIndexedSubscript:")
@@ -4968,7 +5294,11 @@ impl<P: Platform> GraphicsDecoder<P> {
             }
             off += size_of::<RgfxRenderPassSamplePositions>();
         }
-        let mut facts = render::PassFacts::default();
+        let mut facts = render::PassFacts {
+            open_gl: desc.flags & RGFX_PASS_FLAG_OPENGL_MODE != 0,
+            ..render::PassFacts::default()
+        };
+        pass.open_gl_mode_enabled = facts.open_gl;
         if desc.flags & RGFX_PASS_FLAG_VISIBILITY_RESULT != 0 {
             let v = body
                 .get(off..off + size_of::<RgfxRenderPassVisibility>())
@@ -5004,7 +5334,9 @@ impl<P: Platform> GraphicsDecoder<P> {
             let tex = self.require_texture(d.texture_obj_id)?;
             let resolve = self.get_texture(d.resolve_texture_obj_id)?;
             self.texture_written(d.texture_obj_id);
+            self.drawn_into(d.texture_obj_id);
             self.texture_written(d.resolve_texture_obj_id);
+            self.drawn_into(d.resolve_texture_obj_id);
             pass.depth = Some(AttachmentDesc {
                 texture: tex,
                 level: d.level,
@@ -5029,7 +5361,9 @@ impl<P: Platform> GraphicsDecoder<P> {
             let tex = self.require_texture(s.texture_obj_id)?;
             let resolve = self.get_texture(s.resolve_texture_obj_id)?;
             self.texture_written(s.texture_obj_id);
+            self.drawn_into(s.texture_obj_id);
             self.texture_written(s.resolve_texture_obj_id);
+            self.drawn_into(s.resolve_texture_obj_id);
             pass.stencil = Some(AttachmentDesc {
                 texture: tex,
                 level: s.level,
@@ -5065,7 +5399,7 @@ fn event_signalled(obj_id: u64, value: u64) -> RgfxEventSignalled {
 
 /// Ends `open`, an encoder a walk left open as it stopped, in a refusal scope of its own: its
 /// command buffer is never committed, and what the end answers is not the guest's.
-fn end_abandoned<P: Platform>(open: OpenEncoder<P>) {
+pub(super) fn end_abandoned<P: Platform>(open: OpenEncoder<P>) {
     let _ = refusing(|| {
         match open {
             OpenEncoder::Render(enc, _) => enc.encode(RenderCmd::EndEncoding).go_on(),
@@ -5106,7 +5440,7 @@ fn unknown_op(tag: u16) -> Raise {
 /// The op at the start of `ops`: its tag, its body and its whole length, or `None` where its
 /// header is cut short, or its length is under the body's offset, no multiple of 8, or past the
 /// stream's end, a malformed op.
-fn next_op(ops: &[u8]) -> Option<(u16, &[u8], usize)> {
+pub(super) fn next_op(ops: &[u8]) -> Option<(u16, &[u8], usize)> {
     let h = read::<RgfxOpHeader>(ops)?;
     let len = h.len as usize;
     if len < RGFX_OP_BODY_OFFSET as usize || !len.is_multiple_of(8) || len > ops.len() {
@@ -5598,15 +5932,17 @@ fn clear_color(bits: [u64; 4]) -> ClearColor {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::sync::Arc;
 
     use reims_vgpu_graphics::ops::render::{
         RGFX_OP_RENDER_DRAW_INDEXED_PRIMITIVES_BASE,
         RGFX_OP_RENDER_DRAW_INDEXED_PRIMITIVES_INSTANCES, RGFX_OP_RENDER_DRAW_PRIMITIVES_BASE,
-        RGFX_OP_RENDER_DRAW_PRIMITIVES_INSTANCES, RGFX_OP_RENDER_SET_VISIBILITY_RESULT_MODE,
-        RgfxOpDrawIndexedPrimitivesBase, RgfxOpDrawIndexedPrimitivesInstances,
-        RgfxOpDrawPrimitivesBase, RgfxOpDrawPrimitivesInstances, RgfxOpSetVisibilityResultMode,
+        RGFX_OP_RENDER_DRAW_PRIMITIVES_INSTANCES, RGFX_OP_RENDER_SET_PRIMITIVE_RESTART_ENABLED,
+        RGFX_OP_RENDER_SET_VISIBILITY_RESULT_MODE, RgfxOpDrawIndexedPrimitivesBase,
+        RgfxOpDrawIndexedPrimitivesInstances, RgfxOpDrawPrimitivesBase,
+        RgfxOpDrawPrimitivesInstances, RgfxOpSetPrimitiveRestartEnabled,
+        RgfxOpSetVisibilityResultMode,
     };
     use reims_vgpu_graphics::ops::video::{
         RGFX_OP_VIDEO_DECODE_H264, RGFX_OP_VIDEO_DECODE_H265, RgfxVideoOpDecode,
@@ -5644,7 +5980,7 @@ mod tests {
     use reims_vgpu_vulkan::core::platform::types::CommandBufferStatus;
 
     /// One op: its header then its body, `len` the whole op.
-    fn op(tag: u16, body: &[u8]) -> Vec<u8> {
+    pub(in crate::graphics::decode) fn op(tag: u16, body: &[u8]) -> Vec<u8> {
         let mut v = body_of(&RgfxOpHeader {
             tag,
             flags: 0,
@@ -5656,7 +5992,8 @@ mod tests {
 
     /// A fresh decoder with a queue (id 1), two buffers (2 vertex, 3 index) and two
     /// textures (4 colour attachment, 5 fragment) already created.
-    fn setup() -> (Arc<FakePlatform>, GraphicsDecoder<FakePlatform>) {
+    pub(in crate::graphics::decode) fn setup() -> (Arc<FakePlatform>, GraphicsDecoder<FakePlatform>)
+    {
         setup_over(0x10000)
     }
 
@@ -5739,7 +6076,7 @@ mod tests {
     }
 
     /// The reference render ops, as the op stream carries them.
-    fn render_ops() -> Vec<u8> {
+    pub(in crate::graphics::decode) fn render_ops() -> Vec<u8> {
         let mut ops = op(RGFX_OP_ENCODER_BEGIN_RENDER, &begin_render_body());
         ops.extend(op(
             RGFX_OP_RENDER_SET_RENDER_PIPELINE_STATE,
@@ -5810,7 +6147,11 @@ mod tests {
 
     /// A `COMMAND_BUFFER` message for queue 1, command buffer `cb_obj_id`, carrying
     /// `ops`.
-    fn command_buffer_message(cb_obj_id: u64, seqno: u64, ops: &[u8]) -> Vec<u8> {
+    pub(in crate::graphics::decode) fn command_buffer_message(
+        cb_obj_id: u64,
+        seqno: u64,
+        ops: &[u8],
+    ) -> Vec<u8> {
         let m = RgfxCommandBuffer {
             header: RgfxMsgHeader::of(
                 RGFX_CMD_COMMAND_BUFFER,
@@ -5828,7 +6169,7 @@ mod tests {
 
     /// A draw's two ops: `SET_VERTEX_BUFFER` of `buffer` at `offset`, index 0, then
     /// `DRAW_PRIMITIVES` of `count` triangles' vertices from `start`.
-    fn draw_ops(buffer: u64, offset: u64, start: u64) -> Vec<u8> {
+    pub(in crate::graphics::decode) fn draw_ops(buffer: u64, offset: u64, start: u64) -> Vec<u8> {
         let mut ops = op(
             RGFX_OP_RENDER_SET_VERTEX_BUFFER,
             RgfxOpSetBuffer {
@@ -5869,7 +6210,7 @@ mod tests {
     }
 
     /// A render pass of `draws`, the ops between `ENCODER_BEGIN_RENDER` and `ENCODER_END`.
-    fn pass_of(draws: &[u8]) -> Vec<u8> {
+    pub(in crate::graphics::decode) fn pass_of(draws: &[u8]) -> Vec<u8> {
         let mut ops = op(RGFX_OP_ENCODER_BEGIN_RENDER, &begin_render_body());
         ops.extend(op(
             RGFX_OP_RENDER_SET_RENDER_PIPELINE_STATE,
@@ -6579,6 +6920,10 @@ mod tests {
         /// Each decode tells of itself done before it answers, as a session whose decode ended
         /// before its command buffer's commit does.
         decoded_at_once: std::sync::atomic::AtomicBool,
+        /// The sessions have a decode's landing wait for its output's uses
+        /// ([`GraphicsVideoSession::lands_after_uses`]), and what each decode was handed of them.
+        after_uses: std::sync::atomic::AtomicBool,
+        uses: Mutex<Vec<Option<Arc<super::super::output_uses::OutputUses<FakePlatform>>>>>,
         /// Each session's event, in the order the sessions were made: a test sets it to a
         /// decode's value as the host's landing does once the picture's planes are said written
         /// (`super::super::super::video_host`).
@@ -6658,6 +7003,10 @@ mod tests {
             Ok(())
         }
 
+        fn lands_after_uses(&self) -> bool {
+            self.seen.after_uses.load(Ordering::Relaxed)
+        }
+
         fn decode(&self, d: &VideoDecode<'_, FakePlatform>) -> RaiseResult<Decoded> {
             let plane =
                 |p: &VideoPlane<'_, FakePlatform>| [p.offset, p.bytes_per_row, p.width, p.height];
@@ -6687,6 +7036,7 @@ mod tests {
                 .lock()
                 .push([pages(&d.luma), pages(&d.chroma)]);
             self.seen.output_rows.lock().push(d.output_rows);
+            self.seen.uses.lock().push(d.uses.clone());
             let landed = Arc::new(Landed::default());
             if self.seen.unlanded.load(Ordering::Relaxed) {
                 landed.fail();
@@ -8730,6 +9080,58 @@ mod tests {
         let counts = r.dec.caches().counts();
         assert_eq!(counts.user_waits, 1);
         assert_eq!(counts.user_waits_other_queues, 1);
+    }
+
+    /// A session that has the landing wait is handed a decode at once while two queues still read
+    /// its output, with what they do left to it: over once both reads ended, whatever else runs,
+    /// and nothing where the output is free. A reset of the device ends the wait for them.
+    #[test]
+    fn a_session_whose_landing_waits_is_handed_a_decode_with_its_output_s_uses() {
+        let (mut r, seen, _, _) = video_posting();
+        seen.after_uses.store(true, Ordering::Relaxed);
+        let first = writes_cached_video(100, 1, true);
+        assert_eq!(r.dec.decode(&r.device, &first).unwrap(), Ok(()));
+        assert!(seen.uses.lock()[0].is_none(), "nothing uses it yet");
+        seen.events.lock()[0].set_signaled_value(1);
+        r.p.world().complete_all(CompleteOn::Caller);
+        let read = |r: &mut super::super::surface_pages::tests::Rig, message: Vec<u8>| {
+            let before = r.p.world().committed();
+            assert_eq!(r.dec.decode(&r.device, &message).unwrap(), Ok(()));
+            let made: Vec<ObjId> = (r.p.world().committed().into_iter())
+                .filter(|id| !before.contains(id))
+                .collect();
+            assert_eq!(made.len(), 1, "the read's command buffer alone");
+            made[0]
+        };
+        let own = read(&mut r, reads_cached_video_by_blit(200, 2));
+        let other = read(&mut r, on_queue(reads_cached_video_by_blit(201, 1), 9));
+        let next = writes_cached_video(101, 3, true);
+        assert_eq!(r.dec.decode(&r.device, &next).unwrap(), Ok(()));
+        assert_eq!(seen.decodes.lock().len(), 2, "handed over at once");
+        assert_eq!(r.dec.caches().counts().user_waits, 0, "no wait on the CPU");
+        let uses = seen.uses.lock()[1].clone().expect("two reads of it");
+        // A read asked after the decode is no use the decode comes after. It begins once the
+        // picture is said landed, so it is here, before the uses this test holds the wait for.
+        seen.events.lock()[0].set_signaled_value(2);
+        let _later = read(&mut r, on_queue(reads_cached_video_by_blit(202, 2), 9));
+        for done in [own, other] {
+            assert!(!uses.ended());
+            assert!(r.p.world().complete(
+                done,
+                CommandBufferStatus::COMPLETED,
+                None,
+                CompleteOn::Caller
+            ));
+        }
+        assert!(uses.ended() && uses.wait());
+
+        let held = writes_cached_video(102, 4, true);
+        assert_eq!(r.dec.decode(&r.device, &held).unwrap(), Ok(()));
+        let uses = seen.uses.lock()[2].clone().expect("the later read");
+        assert!(!uses.ended());
+        r.dec.shared.commit_cancel.begin();
+        assert!(!uses.wait(), "a reset ends the wait");
+        r.dec.shared.commit_cancel.end();
     }
 
     /// The `COMMAND_BUFFER` `cb_obj_id` at `seqno` on queue 1 of [`cached_video_whole`]'s rig
@@ -10951,8 +11353,7 @@ mod tests {
     /// What the answer on a doorbell's thread kept on queue 1, let go of; whether there was any.
     fn let_go_of_answer(dec: &GraphicsDecoder<FakePlatform>) -> bool {
         let counts = dec.queue_counts(1).unwrap();
-        let answered = counts.answered.lock().take();
-        answered.is_some()
+        counts.answered.lock().drain(..).count() > 0
     }
 
     /// A buffer is answered on a doorbell's thread only where it gets its `CB_SUBMITTED` at its
@@ -11120,6 +11521,452 @@ mod tests {
             );
             posted.lock().clear();
         }
+    }
+
+    /// A buffer that asks, behind one of its queue that does not and that no thread has taken, is
+    /// answered on a doorbell's thread with it, calling nothing of the platform's: its
+    /// `CB_SUBMITTED` alone, as the one ahead owes its `CB_SCHEDULED`. Each begin takes its own
+    /// place, so the platform sees the calls it makes for two taken as any, in ring order, and each
+    /// gets its other records after as those do, where the one ahead faults too. Where the one
+    /// ahead would wait at its take, for an event, or the queue has room for one buffer alone,
+    /// neither is answered, with nothing taken; and one let go of takes the one behind it along.
+    #[test]
+    fn a_buffer_is_answered_at_the_doorbell_behind_one_that_does_not_ask() {
+        const SUB: u32 = RGFX_EVT_CB_SUBMITTED;
+        let (p, mut dec, posted) = posting(true);
+        let device = p.device();
+        create_events(&p, &mut dec, 0);
+        let plain = |cb: u64| command_buffer_message(cb, cb, &render_ops());
+        let answer = |dec: &GraphicsDecoder<FakePlatform>, messages: &[&[u8]]| {
+            let posted = Arc::clone(&posted);
+            dec.decoders().answer_at_doorbell(
+                0,
+                messages,
+                move |bytes| {
+                    posted.lock().push(record_of(bytes));
+                    true
+                },
+                |_| {},
+            )
+        };
+        // Carries `message` out as its queue's thread does, a stand-in for it where its walk
+        // faults; whether it did.
+        let carry_out = |dec: &mut GraphicsDecoder<FakePlatform>, message: &[u8]| {
+            let begun = dec
+                .begin_taken(&device, message, Some(1), false)
+                .unwrap()
+                .unwrap();
+            let faulted = refusing(|| dec.finish_command_buffer(&device, message, begun)).is_err();
+            if faulted {
+                assert!(dec.stand_in_for_failed(&device, message).unwrap());
+            }
+            dec.end_message();
+            faulted
+        };
+        // The one ahead a draw in a pass, then a draw with no encoder open, whose walk faults.
+        let faulty = op(
+            RGFX_OP_RENDER_DRAW_PRIMITIVES,
+            RgfxOpDrawPrimitives {
+                primitive_type: 3,
+                vertex_start: 0,
+                vertex_count: 3,
+            }
+            .as_bytes(),
+        );
+        for (at, ahead, faults) in [(100, render_ops(), false), (110, faulty, true)] {
+            let messages = |cb: u64| {
+                [
+                    command_buffer_message(cb, cb, &ahead),
+                    asking(cb + 1, cb + 1),
+                ]
+            };
+            let mark = p.call_log().mark();
+            for (n, message) in messages(at).iter().enumerate() {
+                assert_eq!(carry_out(&mut dec, message), faults && n == 0);
+            }
+            let taken = p.call_log().sels_since(mark);
+            p.world().complete_all(CompleteOn::Caller);
+            let mut records = std::mem::take(&mut *posted.lock());
+            records.retain(|r| r.0 != SUB);
+            records
+                .iter_mut()
+                .for_each(|r| (r.1, r.2) = (r.1 + 2, r.2 + 2));
+
+            let messages = messages(at + 2);
+            let mark = p.call_log().mark();
+            assert_eq!(answer(&dec, &[&messages[0], &messages[1]]), Ok(2));
+            assert!(p.call_log().sels_since(mark).is_empty(), "a platform call");
+            assert_eq!(*posted.lock(), [(SUB, at + 3, at + 3)]);
+            for (n, message) in messages.iter().enumerate() {
+                assert_eq!(carry_out(&mut dec, message), faults && n == 0);
+            }
+            assert!(!let_go_of_answer(&dec), "the begins took the places");
+            assert_eq!(p.call_log().sels_since(mark), taken);
+            p.world().complete_all(CompleteOn::Caller);
+            assert_eq!(posted.lock()[0], (SUB, at + 3, at + 3));
+            assert_eq!(
+                posted.lock()[1..],
+                records,
+                "the one ahead faults: {faults}"
+            );
+            posted.lock().clear();
+        }
+
+        let mut waits = event_op(RGFX_OP_WAIT_EVENT, 7, 1);
+        waits.extend(render_ops());
+        let waits = command_buffer_message(124, 124, &waits);
+        let refused = answer(&dec, &[&waits, &asking(125, 125)]);
+        assert_eq!(refused, Err(trip::Count::AskEvent));
+        assert!(!let_go_of_answer(&dec), "nothing taken");
+        let in_flight = Arc::clone(&dec.queue_counts(1).unwrap().in_flight);
+        in_flight.fetch_add(TAKE_IN_FLIGHT_MAX - 1, Ordering::AcqRel);
+        let refused = answer(&dec, &[&plain(124), &asking(125, 125)]);
+        assert_eq!(refused, Err(trip::Count::AskQueue));
+        in_flight.fetch_sub(TAKE_IN_FLIGHT_MAX - 1, Ordering::AcqRel);
+        assert!(posted.lock().is_empty() && !let_go_of_answer(&dec));
+
+        // The guest rewrote the one ahead: neither place is kept for another buffer.
+        assert_eq!(answer(&dec, &[&plain(124), &asking(125, 125)]), Ok(2));
+        assert!(!carry_out(&mut dec, &plain(126)));
+        assert!(!let_go_of_answer(&dec), "let go of together");
+    }
+
+    /// A buffer its queue's thread takes gets its place among the queue's before the rest of its
+    /// begin, calling nothing of the platform's, and its `CB_SUBMITTED` and `CB_SCHEDULED` where it
+    /// asks, posted once. While it is begun the one behind it is answered on a doorbell's thread,
+    /// with its `CB_SUBMITTED` alone, as the first may owe its `CB_SCHEDULED`, and no other behind
+    /// that. Each begin takes its own place, so the platform sees the calls it makes for two begun
+    /// as any, in ring order. One answered before its take keeps that answer; one that would wait
+    /// at its begin is left to it, with nothing taken.
+    #[test]
+    fn a_buffer_gets_its_place_as_its_queues_thread_takes_it() {
+        const SUB: u32 = RGFX_EVT_CB_SUBMITTED;
+        const SCHED: u32 = RGFX_EVT_CB_SCHEDULED;
+        let (p, mut dec, posted) = posting(true);
+        let device = p.device();
+        create_events(&p, &mut dec, 0);
+        let plain = |cb: u64| command_buffer_message(cb, cb, &render_ops());
+        let place = |dec: &GraphicsDecoder<FakePlatform>, message: &[u8]| {
+            let posted = Arc::clone(&posted);
+            let post = move |bytes: &[u8]| {
+                posted.lock().push(record_of(bytes));
+                true
+            };
+            dec.decoders().place_at_take(0, message, post, |_| {})
+        };
+        let carry_out = |dec: &mut GraphicsDecoder<FakePlatform>, message: &[u8]| {
+            let begun = (dec.begin_taken(&device, message, Some(1), false))
+                .unwrap()
+                .unwrap();
+            let done = dec.finish_command_buffer(&device, message, begun);
+            assert_eq!(done.unwrap(), Ok(()));
+            dec.end_message();
+        };
+
+        let mark = p.call_log().mark();
+        for message in [plain(100), asking(101, 101)] {
+            carry_out(&mut dec, &message);
+        }
+        let taken = p.call_log().sels_since(mark);
+        p.world().complete_all(CompleteOn::Caller);
+        posted.lock().clear();
+
+        let messages = [plain(102), asking(103, 103)];
+        let mark = p.call_log().mark();
+        assert!(place(&dec, &messages[0]));
+        assert!(posted.lock().is_empty(), "it asks for nothing");
+        assert!(answer(&dec, &messages[1], &posted, true));
+        assert_eq!(*posted.lock(), [(SUB, 103, 103)]);
+        assert!(!answer(&dec, &asking(104, 104), &posted, true));
+        assert!(p.call_log().sels_since(mark).is_empty(), "a platform call");
+        for message in &messages {
+            assert!(place(&dec, message), "it has its place");
+            carry_out(&mut dec, message);
+        }
+        assert!(!let_go_of_answer(&dec), "the begins took the places");
+        assert_eq!(p.call_log().sels_since(mark), taken);
+        p.world().complete_all(CompleteOn::Caller);
+        let of = |cb: u64| -> Vec<u32> {
+            (posted.lock().iter())
+                .filter_map(|r| (r.1 == cb).then_some(r.0))
+                .collect()
+        };
+        assert_eq!(
+            of(102),
+            [SCHED, RGFX_EVT_CB_COMPLETE],
+            "it asks for nothing"
+        );
+        assert_eq!(of(103), [SUB, SCHED, RGFX_EVT_CB_COMPLETE]);
+        let at = |cb: u64| (posted.lock().iter()).position(|r| (r.0, r.1) == (SCHED, cb));
+        assert!(at(102) < at(103), "scheduled in the queue's order");
+        posted.lock().clear();
+
+        // One that asks: answered here, before its begin, and once.
+        assert!(place(&dec, &asking(105, 105)));
+        assert_eq!(*posted.lock(), [(SUB, 105, 105), (SCHED, 105, 105)]);
+        carry_out(&mut dec, &asking(105, 105));
+        assert_eq!(posted.lock().len(), 2);
+        p.world().complete_all(CompleteOn::Caller);
+
+        // Behind one whose begin stands in the platform's `commandBuffer`, which counts nothing
+        // of it yet: the same.
+        posted.lock().clear();
+        let held = HeldCall::new();
+        p.script().push("commandBuffer", Step::Hold(held.clone()));
+        assert!(place(&dec, &plain(106)));
+        let mut sender = dec.decoders().sender(Some(0), dec.sinks.clone());
+        let message = plain(106);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let begun = (sender.begin_taken(&device, &message, Some(1), false))
+                    .unwrap()
+                    .unwrap();
+                let done = sender.finish_command_buffer(&device, &message, begun);
+                assert_eq!(done.unwrap(), Ok(()));
+                // Its turn passes, which the buffer behind it waits for.
+                sender.end_message();
+            });
+            assert!(held.reached(std::time::Duration::from_secs(60)));
+            // The call is let go before anything fails, as the scope waits for its thread.
+            let next = answer(&dec, &asking(107, 107), &posted, true);
+            let behind = answer(&dec, &asking(108, 108), &posted, true);
+            let records = posted.lock().clone();
+            held.open();
+            assert!(next && !behind);
+            assert_eq!(records, [(SUB, 107, 107)], "its CB_SCHEDULED alone waits");
+        });
+        carry_out(&mut dec, &asking(107, 107));
+        p.world().complete_all(CompleteOn::Caller);
+        assert!(at(106) < at(107), "scheduled in the queue's order");
+
+        // Left to the begin: a wait for an event, a held queue.
+        let mut waits = event_op(RGFX_OP_WAIT_EVENT, 7, 1);
+        waits.extend(render_ops());
+        assert!(!place(&dec, &command_buffer_message(109, 109, &waits)));
+        let held = Arc::clone(&dec.queue_counts(1).unwrap().held);
+        held.fetch_add(1, Ordering::AcqRel);
+        assert!(!place(&dec, &plain(110)), "behind a held buffer");
+        held.fetch_sub(1, Ordering::AcqRel);
+        assert!(!let_go_of_answer(&dec), "nothing taken");
+    }
+
+    /// Every order of a queue's takes, places, begins and answers on a doorbell's thread keeps the
+    /// queue's records right, for three buffers that each ask for their `CB_SUBMITTED` or do not:
+    /// one that asks gets one `CB_SUBMITTED` and one that does not gets none, each gets its
+    /// `CB_SCHEDULED` after that and then its `CB_COMPLETE`, each once, each kind's records come in
+    /// the buffers' order, and nothing taken for one is left. Each doorbell comes, or finds the
+    /// queue's completion ring full, or does not come (or finds a lock held, which is the same):
+    /// before a take, as the claim is let go, while the begin stands in the platform's
+    /// `commandBuffer`, once it is begun, and once it is committed. The claim is let go as the
+    /// device lets it go (`reims_vgpu_graphics::QueueClaim`).
+    #[test]
+    fn every_order_of_places_begins_and_answers_keeps_a_queues_records() {
+        const BUFFERS: usize = 3;
+        /// The choices of one run, and how many each step had: the next run is the next of them.
+        #[derive(Default)]
+        struct Choices(Vec<(usize, usize)>, usize);
+        impl Choices {
+            fn of(&mut self, n: usize) -> usize {
+                if self.1 == self.0.len() {
+                    self.0.push((0, n));
+                }
+                self.1 += 1;
+                self.0[self.1 - 1].0
+            }
+            fn next(&mut self) -> bool {
+                self.1 = 0;
+                while let Some((at, n)) = self.0.pop() {
+                    if at + 1 < n {
+                        self.0.push((at + 1, n));
+                        return true;
+                    }
+                }
+                false
+            }
+        }
+        /// The queue's ring as the device keeps it: how many of its buffers were taken, and how
+        /// many have a place given at a doorbell.
+        struct Ring {
+            buffers: [(Vec<u8>, bool); BUFFERS],
+            taken: usize,
+            placed: usize,
+        }
+        /// A doorbell's thread with the claim free, or this thread as it lets it go.
+        fn doorbell(
+            c: &mut Choices,
+            ring: &mut Ring,
+            dec: &GraphicsDecoder<FakePlatform>,
+            posted: &Posted,
+        ) {
+            let i = ring.taken;
+            if ring.placed > i {
+                return;
+            }
+            // The device offers the next one that asks, with those ahead of it.
+            let ahead = ring.buffers[i..].iter().position(|b| b.1);
+            let Some(ahead) = ahead.filter(|&n| n < DOORBELL_BUFFERS) else {
+                return;
+            };
+            let room = match c.of(3) {
+                0 => return,
+                way => way == 1,
+            };
+            let offered: Vec<&[u8]> = (ring.buffers[i..=i + ahead].iter())
+                .map(|b| b.0.as_slice())
+                .collect();
+            let post = push(posted, room);
+            let yes = (dec.decoders()).answer_at_doorbell(0, &offered, post, |_| {});
+            ring.placed = i + yes.unwrap_or(0);
+        }
+        fn push(posted: &Posted, room: bool) -> impl FnMut(&[u8]) -> bool {
+            let posted = Arc::clone(posted);
+            move |bytes| {
+                if room {
+                    posted.lock().push(record_of(bytes));
+                }
+                room
+            }
+        }
+
+        let (p, dec, posted) = posting(true);
+        let (mut runs, mut answered, mut seqno) = (0, 0, 1000);
+        for kinds in 0..1 << BUFFERS {
+            let mut choices = Choices::default();
+            loop {
+                let c = &mut choices;
+                let first = seqno;
+                seqno += BUFFERS as u64;
+                let mut ring = Ring {
+                    buffers: std::array::from_fn(|i| {
+                        let (at, asks) = (first + i as u64, kinds >> i & 1 == 1);
+                        let message = match asks {
+                            true => asking(at, at),
+                            false => command_buffer_message(at, at, &render_ops()),
+                        };
+                        (message, asks)
+                    }),
+                    taken: 0,
+                    placed: 0,
+                };
+                for i in 0..BUFFERS {
+                    doorbell(c, &mut ring, &dec, &posted);
+                    let (message, asks) = ring.buffers[i].clone();
+                    ring.taken = i + 1;
+                    let room = ring.placed > i || !asks || c.of(2) == 0;
+                    let post = push(&posted, room);
+                    let free = (dec.decoders()).place_at_take(0, &message, post, |_| {});
+                    if free {
+                        doorbell(c, &mut ring, &dec, &posted);
+                    }
+                    let mut service = dec.decoders().sender(Some(0), dec.sinks.clone());
+                    let begin = |service: &mut GraphicsDecoder<FakePlatform>| {
+                        let begun = service.begin_taken(&p.device(), &message, Some(1), false);
+                        begun.unwrap().unwrap()
+                    };
+                    let begun = if free && ring.placed <= i + 1 && c.of(2) == 1 {
+                        let held = HeldCall::new();
+                        p.script().push("commandBuffer", Step::Hold(held.clone()));
+                        std::thread::scope(|s| {
+                            let begins = s.spawn(|| begin(&mut service));
+                            assert!(held.reached(std::time::Duration::from_secs(60)));
+                            doorbell(c, &mut ring, &dec, &posted);
+                            held.open();
+                            begins.join().unwrap()
+                        })
+                    } else {
+                        begin(&mut service)
+                    };
+                    doorbell(c, &mut ring, &dec, &posted);
+                    let done = service.finish_command_buffer(&p.device(), &message, begun);
+                    assert_eq!(done.unwrap(), Ok(()));
+                    service.end_message();
+                    doorbell(c, &mut ring, &dec, &posted);
+                }
+                p.world().complete_all(CompleteOn::Caller);
+
+                let records = std::mem::take(&mut *posted.lock());
+                let of = |kind: u32| -> Vec<u64> {
+                    let all = records.iter().filter(|r| r.0 == kind);
+                    all.map(|r| r.1 - first).collect()
+                };
+                let all: Vec<u64> = (0..BUFFERS as u64).collect();
+                let ask: Vec<u64> = all
+                    .iter()
+                    .copied()
+                    .filter(|i| kinds >> i & 1 == 1)
+                    .collect();
+                let why = || format!("kinds {kinds:03b}, choices {:?}: {records:?}", choices.0);
+                assert_eq!(of(RGFX_EVT_CB_SUBMITTED), ask, "{}", why());
+                assert_eq!(of(RGFX_EVT_CB_SCHEDULED), all, "{}", why());
+                assert_eq!(of(RGFX_EVT_CB_COMPLETE), all, "{}", why());
+                for i in all {
+                    let mine = records.iter().filter(|r| r.1 == first + i);
+                    let mine: Vec<u32> = mine.map(|r| r.0).collect();
+                    let order = [
+                        RGFX_EVT_CB_SUBMITTED,
+                        RGFX_EVT_CB_SCHEDULED,
+                        RGFX_EVT_CB_COMPLETE,
+                    ];
+                    let skip = usize::from(kinds >> i & 1 == 0);
+                    assert_eq!(mine, order[skip..], "{}", why());
+                }
+                assert!(!let_go_of_answer(&dec), "left on the queue: {}", why());
+                assert_eq!(dec.shared.sequencer.out(), 0, "a ticket left: {}", why());
+                runs += 1;
+                answered += usize::from(ring.placed > 0);
+                if !choices.next() {
+                    break;
+                }
+            }
+        }
+        assert!(
+            runs > 1000 && answered > runs / 4,
+            "{runs} runs, {answered} answered"
+        );
+    }
+
+    /// A buffer whose begin fails gets no answer ahead of that failure: one that names no queue of
+    /// its context's, or an object that is none, one whose stream is cut short, and one of a
+    /// context closed have no place at their take, with nothing posted, and the begin then fails as
+    /// it does with no place asked for.
+    #[test]
+    fn a_buffer_whose_begin_fails_is_not_answered_before_it() {
+        let (p, mut dec, posted) = posting(true);
+        let device = p.device();
+        create_events(&p, &mut dec, 0);
+        let on = |queue: u64| {
+            let mut message = asking(120, 120);
+            let (mut m, _) = RgfxCommandBuffer::read_from_prefix(&message).unwrap();
+            m.queue_obj_id = queue;
+            message[..size_of::<RgfxCommandBuffer>()].copy_from_slice(m.as_bytes());
+            message
+        };
+        // Its op bytes say more than came.
+        let mut cut = asking(120, 120);
+        let (mut m, _) = RgfxCommandBuffer::read_from_prefix(&cut).unwrap();
+        m.op_bytes += 64;
+        cut[..size_of::<RgfxCommandBuffer>()].copy_from_slice(m.as_bytes());
+        for (message, fails) in [
+            (on(0x77), DecodeError::BadReference),
+            (on(7), DecodeError::BadReference),
+            (cut, DecodeError::Malformed),
+        ] {
+            let sink = Arc::clone(&posted);
+            let post = move |bytes: &[u8]| {
+                sink.lock().push(record_of(bytes));
+                true
+            };
+            let placed = (dec.decoders()).place_at_take(0, &message, post, |_| {});
+            assert!(!placed, "{fails:?}");
+            assert!(posted.lock().is_empty() && !let_go_of_answer(&dec));
+            let queue = read::<RgfxCommandBuffer>(&message).map(|m| m.queue_obj_id);
+            let begun = dec.begin_taken(&device, &message, queue, false).unwrap();
+            assert_eq!(begun.err(), Some(fails));
+            dec.end_message();
+            assert!(posted.lock().is_empty(), "no answer with the failure");
+        }
+        let closed = (dec.decoders()).place_at_take(9, &asking(121, 121), |_| true, |_| {});
+        assert!(!closed, "a context the host holds nothing of");
     }
 
     /// A buffer that asks for its `CB_SUBMITTED` and waits for nothing gets its `CB_SCHEDULED`
@@ -13059,7 +13906,7 @@ mod tests {
         outside("the host's buffer", buffer.gpu_address(), buffer.length());
         // The region's first 64 KiB, Shared, no pin: no known block maps them, so rt imports
         // their pages.
-        let import = dec.buffer_over_block(&device, 0, 0x1_0000, 0, None);
+        let import = dec.buffer_over_block(&device, (0, 0x1_0000), 0, None, None);
         let import = import.expect("a no-copy buffer over the region's memory");
         outside("the host's import", import.gpu_address(), import.length());
         drop(import);
@@ -13300,6 +14147,73 @@ mod tests {
             RGFX_OP_RENDER_SET_VISIBILITY_RESULT_MODE,
             RgfxOpSetVisibilityResultMode { mode, offset }.as_bytes(),
         )
+    }
+
+    /// A pass in OpenGL's mode is one to the platform, whose draws then keep OpenGL's clip space,
+    /// and any other pass is not.
+    #[test]
+    fn a_pass_in_opengl_s_mode_is_one_to_the_platform() {
+        let (_p, dec) = setup();
+        for (flags, want) in [(0, false), (RGFX_PASS_FLAG_OPENGL_MODE, true)] {
+            let body = begin_render_body();
+            let (mut head, rest) = RgfxRenderPassDesc::read_from_prefix(&body).unwrap();
+            head.flags |= flags;
+            let body = [head.as_bytes(), rest].concat();
+            let (pass, facts) = dec.build_render_pass(&body, |_| true).unwrap();
+            assert_eq!((pass.open_gl_mode_enabled, facts.open_gl), (want, want));
+        }
+    }
+
+    /// A pass in OpenGL's mode starts with lists that restart at the all-ones index as strips do;
+    /// an enabled restart there is of lists too, one not enabled of index 0 is off, and one of
+    /// another index the start again. In any other pass an op is sent as it came, for strips
+    /// alone, and none before it.
+    #[test]
+    fn a_pass_in_opengl_s_mode_restarts_its_lists() {
+        let (p, mut dec) = setup();
+        let device = p.device();
+        let restarts = [(1, 3), (0, 0xffff_ffff), (0, 0)];
+        let pass = |flags| {
+            let body = begin_render_body();
+            let (mut head, rest) = RgfxRenderPassDesc::read_from_prefix(&body).unwrap();
+            head.flags |= flags;
+            let begin = [head.as_bytes(), rest].concat();
+            let mut ops = op(RGFX_OP_ENCODER_BEGIN_RENDER, &begin);
+            for (enabled, index) in restarts {
+                let body = RgfxOpSetPrimitiveRestartEnabled {
+                    index,
+                    enabled,
+                    reserved_0c: 0,
+                };
+                let tag = RGFX_OP_RENDER_SET_PRIMITIVE_RESTART_ENABLED;
+                ops.extend(op(tag, body.as_bytes()));
+            }
+            ops.extend(op(RGFX_OP_ENCODER_END, &[]));
+            ops
+        };
+        let strips = |on, at| vec![Arg::Bool(on), Arg::U64(at)];
+        let lists = |at| vec![Arg::Bool(true), Arg::U64(at), Arg::Bool(true)];
+        let plain = vec![
+            strips(true, 3),
+            strips(false, 0xffff_ffff),
+            strips(false, 0),
+        ];
+        let gl = vec![
+            lists(0xffff_ffff),
+            lists(3),
+            lists(0xffff_ffff),
+            strips(false, 0),
+        ];
+        for (n, flags, want) in [(0, 0, plain), (1, RGFX_PASS_FLAG_OPENGL_MODE, gl)] {
+            let mark = p.call_log().mark();
+            let message = command_buffer_message(110 + n, 1, &pass(flags));
+            assert_eq!(dec.decode(&device, &message).unwrap(), Ok(()));
+            let sent: Vec<Vec<Arg>> = (p.call_log().since(mark).into_iter())
+                .filter(|c| c.sel == "setPrimitiveRestartEnabled:index:")
+                .map(|c| c.args)
+                .collect();
+            assert_eq!(sent, want, "flags {flags:#x}");
+        }
     }
 
     /// A pass over a visibility result buffer sends each mode and offset the guest sets, in both
@@ -13564,7 +14478,11 @@ mod tests {
     }
 
     /// Creates the event 6 and the shared event 7, which starts at `initial`.
-    fn create_events(p: &FakePlatform, dec: &mut GraphicsDecoder<FakePlatform>, initial: u64) {
+    pub(in crate::graphics::decode) fn create_events(
+        p: &FakePlatform,
+        dec: &mut GraphicsDecoder<FakePlatform>,
+        initial: u64,
+    ) {
         let device = p.device();
         let event = RgfxObjectCreate {
             header: RgfxMsgHeader::of(RGFX_CMD_EVENT_CREATE, size_of::<RgfxObjectCreate>(), 0),

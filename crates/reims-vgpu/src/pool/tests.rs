@@ -1209,6 +1209,85 @@ fn a_take_of_no_bytes_or_past_the_longest_is_an_invalid_argument() {
     assert_eq!(ledger.counts(), (0, 0));
 }
 
+/// A take that waits for a piece is answered while the file stderr is takes nothing: the host's
+/// word that the piece is mapped is logged, and neither the thread that logs it nor the take
+/// waits for the line's write. In a child process whose stderr is a pipe nobody reads until the
+/// child said its take is answered, and which another thread's line has filled by then, as a debug
+/// line's write that stood for 270 ms held a game's take. The lines are all there once the pipe is
+/// read
+#[test]
+fn a_take_waits_for_no_write_of_the_log() {
+    use std::io::{BufRead as _, Read as _};
+    use std::process::{Command, Stdio};
+    const CHILD: &str = "RVG_POOL_LOG_CHILD";
+    const ANSWERED: &str = "the take is answered";
+    if std::env::var_os(CHILD).is_some() {
+        reims_vgpu_vulkan::core::logging::init();
+        // Far past what a pipe holds. Its thread is not waited for: one that wrote it itself would
+        // stand until the parent reads.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a test's thread, which only logs"
+        )]
+        std::thread::spawn(|| {
+            let line = format!("{}\n", "x".repeat(4 << 20));
+            reims_vgpu_vulkan::core::logging::write_stderr(&line);
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        let host = Arc::new(Host::default());
+        let (pool, _, ledger) = live_pool(&host, LONG);
+        let calls = host.calls().len();
+        let rx = take(&ledger, 1, BLOCK_LEN + TAKE_ALIGN);
+        let asked = host.wait_for(calls + 1);
+        let Call::Add(at, _) = asked[calls] else {
+            panic!("{asked:?}");
+        };
+        pool.added(at).unwrap();
+        assert!(answer(&rx).is_some());
+        println!("{ANSWERED}");
+        return;
+    }
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "pool::tests::a_take_waits_for_no_write_of_the_log",
+        ])
+        .args(["--nocapture", "--test-threads=1"])
+        .env(CHILD, "1")
+        .env(reims_vgpu_vulkan::core::logging::ENV_VAR, "info")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+    let (tx, rx) = std::sync::mpsc::channel();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a test's thread, which only reads a pipe"
+    )]
+    let reader = std::thread::spawn(move || {
+        for line in stdout.lines() {
+            let _ = tx.send(line.unwrap());
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut answered = false;
+    while !answered && let Ok(line) = rx.recv_timeout(deadline - Instant::now()) {
+        answered = line.contains(ANSWERED);
+    }
+    let mut stderr = String::new();
+    let read = child.stderr.take().unwrap().read_to_string(&mut stderr);
+    let status = child.wait().unwrap();
+    reader.join().unwrap();
+    assert!(answered, "the take waited for the log");
+    assert!(status.success() && read.is_ok(), "{status:?} {read:?}");
+    let line = stderr.find("xxxx").expect("the long line");
+    let mapped = stderr
+        .rfind("mapped into the guest")
+        .expect("the piece's line");
+    assert!(line < mapped, "the lines are in their order");
+}
+
 /// Context 1's takes of one, two and one [`TAKE_ALIGN`], all in flight at once: a receiver of each
 /// one's number, offset and length, in the order they are answered.
 fn three_takes(ledger: &PoolLedger) -> std::sync::mpsc::Receiver<(usize, Option<(u64, u64)>)> {
@@ -2687,4 +2766,170 @@ fn a_quiesce_returns_while_a_take_s_worker_waits_for_its_next() {
     mover.join().unwrap();
     assert_eq!(quiesced, Ok(()));
     assert!(workers > 0, "the take's worker still runs");
+}
+
+/// A pool of `length` bytes whose clock the test moves, a headroom and `past` pieces above it live
+/// and empty since the clock's 0, and its delay [`RELEASE_DELAY`]: the clock stands at 0, so the
+/// pool's thread gives none back until the test moves it.
+fn emptied(host: &Arc<Host>, hand: &Hand, length: u64, past: u64) -> Pool {
+    let range = PoolConfig {
+        physical_address: BASE,
+        physical_length: length,
+    };
+    let (pool, _blocks) = pool_at(range, host, RELEASE_DELAY, hand.clock());
+    for i in 0..KEPT + past {
+        pool.grow(BLOCK_LEN);
+        host.wait_for(usize::try_from(i + 1).unwrap());
+        pool.added(BASE + i * BLOCK_LEN).unwrap();
+    }
+    pool
+}
+
+/// The clock at `d` past its 0.
+fn at(d: Duration) -> MonoTime {
+    MonoTime::from_nanos(u64::try_from(d.as_nanos()).unwrap())
+}
+
+const MS: Duration = Duration::from_millis(1);
+
+/// While the guest presents, an empty piece above the headroom stays past [`RELEASE_DELAY`]; the
+/// first [`GAP`] with nothing presented and nothing committed lets every one past the delay go
+#[test]
+fn a_drawing_guest_s_empty_pieces_go_back_at_its_first_pause() {
+    let (host, hand) = (Arc::new(Host::default()), Hand::default());
+    let pool = emptied(&host, &hand, 64 << 30, 2);
+    let shared = &pool.shared;
+    let last = RELEASE_DELAY * 4;
+    shared.presented.set(at(last));
+    shared.committed.set(at(last));
+    let st = shared.state.lock();
+    // The pool's thread looks again as the pause would be long enough.
+    assert_eq!(shared.due(&st, at(last)), (None, Some(GAP)));
+    assert_eq!(shared.due(&st, at(last + GAP - MS)), (None, Some(MS)));
+    assert_eq!(shared.due(&st, at(last + GAP)), (Some(PAST), None));
+    drop(st);
+    // The pool's thread gives both back at once, neither waiting for the other's turn or remove.
+    hand.on(last + GAP);
+    shared.wake();
+    let n = KEPT_CALLS + 2;
+    assert_eq!(
+        host.wait_for(n + 2)[n..],
+        [
+            Call::Remove(PAST, BLOCK_LEN),
+            Call::Remove(PAST + BLOCK_LEN, BLOCK_LEN)
+        ]
+    );
+    assert_eq!(pool.live(), headroom_pieces());
+}
+
+/// A piece emptied just before a pause still stands empty for [`RELEASE_DELAY`]
+#[test]
+fn a_pause_takes_back_no_piece_within_the_delay() {
+    let (host, hand) = (Arc::new(Host::default()), Hand::default());
+    let pool = emptied(&host, &hand, 64 << 30, 1);
+    pool.shared.presented.set(at(MS));
+    let st = pool.shared.state.lock();
+    let left = RELEASE_DELAY - GAP * 2;
+    assert_eq!(pool.shared.due(&st, at(GAP * 2)), (None, Some(left)));
+}
+
+/// A guest that draws with no pause gives back a piece that stood empty for [`DRAWING_DELAY`], and
+/// the next one [`RELEASE_DELAY`] after it
+#[test]
+fn a_guest_that_never_pauses_gives_its_pieces_back_one_at_a_time() {
+    let (host, hand) = (Arc::new(Host::default()), Hand::default());
+    let pool = emptied(&host, &hand, 64 << 30, 2);
+    let shared = &pool.shared;
+    let mut st = shared.state.lock();
+    let due = |st: &State, now: Duration| {
+        shared.presented.set(at(now));
+        shared.due(st, at(now))
+    };
+    let first = DRAWING_DELAY;
+    assert_eq!(due(&st, first - MS), (None, Some(MS)));
+    assert_eq!(due(&st, first), (Some(PAST), None));
+    st.send_back(PAST, at(first));
+    st.last_back = Some(at(first));
+    assert_eq!(due(&st, first), (None, Some(GAP)));
+    assert_eq!(due(&st, first + RELEASE_DELAY - MS), (None, Some(MS)));
+    let second = first + RELEASE_DELAY;
+    assert_eq!(due(&st, second), (Some(PAST + BLOCK_LEN), None));
+}
+
+/// A guest that commits command buffers and presents nothing, as a render with no window drawing
+/// does, however long ago its last present, gives its pieces back one at a time, a delay apart,
+/// never all at once; once it commits nothing for [`GAP`] the rest go
+#[test]
+fn a_guest_that_works_and_shows_nothing_gives_its_pieces_back_one_at_a_time() {
+    let (host, hand) = (Arc::new(Host::default()), Hand::default());
+    let pool = emptied(&host, &hand, 64 << 30, 3);
+    let shared = &pool.shared;
+    shared.presented.set(at(MS));
+    let mut st = shared.state.lock();
+    let due = |st: &State, now: Duration| {
+        shared.committed.set(at(now));
+        shared.due(st, at(now))
+    };
+    let first = RELEASE_DELAY;
+    assert_eq!(due(&st, first - MS), (None, Some(MS)));
+    assert_eq!(due(&st, first), (Some(PAST), None));
+    st.send_back(PAST, at(first));
+    st.last_back = Some(at(first));
+    assert_eq!(due(&st, first), (None, Some(GAP)));
+    assert_eq!(due(&st, first * 2 - MS), (None, Some(MS)));
+    assert_eq!(due(&st, first * 2), (Some(PAST + BLOCK_LEN), None));
+    st.send_back(PAST + BLOCK_LEN, at(first * 2));
+    st.last_back = Some(at(first * 2));
+    assert_eq!(due(&st, first * 2), (None, Some(GAP)));
+    let paused = first * 2 + GAP;
+    let last = PAST + 2 * BLOCK_LEN;
+    assert_eq!(shared.due(&st, at(paused)), (Some(last), None));
+}
+
+/// Where the pieces fill more than half of the pool's range, the ones past [`RELEASE_DELAY`] go
+/// back at once though the guest draws, so that a longer take finds room; at half they stay
+#[test]
+fn a_drawing_guest_holds_no_more_than_half_the_range() {
+    for (length, stays) in [
+        (2 * (KEPT + 2) * BLOCK_LEN, true),
+        (2 * (KEPT + 2) * BLOCK_LEN - 2 * MIB, false),
+    ] {
+        let (host, hand) = (Arc::new(Host::default()), Hand::default());
+        let pool = emptied(&host, &hand, length, 2);
+        pool.shared.presented.set(at(RELEASE_DELAY));
+        let st = pool.shared.state.lock();
+        let due = pool.shared.due(&st, at(RELEASE_DELAY));
+        let want = if stays {
+            (None, Some(GAP))
+        } else {
+            (Some(PAST), None)
+        };
+        assert_eq!(due, want, "{length:#x}");
+    }
+}
+
+/// A piece longer than a unit that a drawing guest emptied takes the next ask of its length: no
+/// block of the source's is taken for it, and the host maps nothing more
+#[test]
+fn a_held_piece_longer_than_a_unit_is_used_again() {
+    let (host, hand) = (Arc::new(Host::default()), Hand::default());
+    let pool = emptied(&host, &hand, 64 << 30, 0);
+    let ledger = pool.ledger();
+    let long = 2 * BLOCK_LEN;
+    let rx = take(&ledger, 1, long);
+    let calls = host.wait_for(KEPT_CALLS + 1);
+    assert_eq!(calls[KEPT_CALLS], Call::Add(PAST, long));
+    pool.added(PAST).unwrap();
+    assert_eq!(answer(&rx), Some((PAST - BASE, long)));
+    let Give::Given(carve) = ledger.give(1, PAST - BASE, long, |_, _| false) else {
+        panic!("not given");
+    };
+    ledger.free(&[carve]);
+    // Well past the delay, the guest still draws.
+    hand.on(RELEASE_DELAY * 4);
+    ledger.presented();
+    pool.shared.wake();
+    let rx = take(&ledger, 2, long);
+    assert_eq!(answer(&rx), Some((PAST - BASE, long)));
+    assert_eq!(host.calls().len(), KEPT_CALLS + 1);
 }

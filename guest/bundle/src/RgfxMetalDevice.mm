@@ -33,7 +33,9 @@
 #include <mach/mach_vm.h>
 #include <memory>
 #include <mutex>
+#include <sys/sysctl.h>
 #include <time.h>
+#include <unistd.h>
 #include <vector>
 
 #include "RgfxAllocationCount.hpp"
@@ -53,6 +55,7 @@
 #include "RgfxSerializer.hpp"
 #include "RgfxSlabs.hpp"
 #include "RgfxVideoChannel.hpp"
+#include "RgfxWireRoom.hpp"
 
 // The accelerator's user-client protocol, the kext's own header: its type, its selectors and
 // the kext's own feature bits.
@@ -571,10 +574,12 @@ bool rgfxKextSurfaceBlock(void *context, const void *plane, uint64_t length, uin
 
 // The resident pages of the surface the process maps at `base`, `length` bytes, in the task's
 // pages, which are the kernel's: true where 1 to kRgfxCarryPagesMost are, listed in `resident`
-// (RgfxDeferCarry.hpp); false where none or more are, or the query fails. It stops at the first
-// page past those.
-bool rgfxResidentPagesAt(const void *base, uint64_t length, RgfxSurfaceResident *resident)
+// (RgfxDeferCarry.hpp); false where none or more are, or the query fails, which leaves `*looked`
+// false. It stops at the first page past those.
+bool rgfxResidentPagesAt(const void *base, uint64_t length, RgfxSurfaceResident *resident,
+                         bool *looked)
 {
+	*looked = false;
 	const uint64_t page = vm_page_size;
 	const uint64_t pages = (length + page - 1) / page;
 	constexpr uint64_t kBatch = 1024;
@@ -589,9 +594,12 @@ bool rgfxResidentPagesAt(const void *base, uint64_t length, RgfxSurfaceResident 
 			return false;
 		for (uint64_t i = 0; i < count; i++)
 			if ((dispositions[i] & VM_PAGE_QUERY_PAGE_PRESENT) != 0 &&
-			    !rgfxResidentAdd(*resident, (at + i) * page, page))
+			    !rgfxResidentAdd(*resident, (at + i) * page, page)) {
+				*looked = true;
 				return false;
+			}
 	}
+	*looked = true;
 	return resident->count != 0;
 }
 
@@ -662,17 +670,19 @@ RgfxRegion::PagesAnswer rgfxKextSurfacePages(void *context, const void *base, ui
 // (RGFX_FEATURE_SURFACE_DEFERRED_CARRY): a cacheable ask with its layout lists them, where 1 to
 // kRgfxCarryPagesMost are, and the kext defers the surface fresh but for them where it proves
 // them (RgfxDeferCarry.hpp). Measured, VTDecoderXPCService writes page 0 of each new decoder
-// output before its first decode, the rest not resident.
+// output before its first decode, the rest not resident. `*looked`: the pages were looked at, to
+// the last or to the first past those a deferral carries.
 RgfxRegion::PagesAnswer rgfxKextSurfacePagesCarrying(void *context, const void *base,
                                                      uint64_t length, uint64_t size,
                                                      uint32_t surfaceId, bool cacheable,
                                                      const RgfxSurfacePagesLayout *layout,
                                                      uint64_t *offset, uint64_t *serial,
-                                                     bool *fresh, bool *cached)
+                                                     bool *fresh, bool *cached, bool *looked)
 {
 	RgfxSurfaceResident resident = {};
-	const bool listed =
-	    cacheable && layout != nullptr && rgfxResidentPagesAt(base, length, &resident);
+	*looked = false;
+	const bool listed = cacheable && layout != nullptr &&
+	                    rgfxResidentPagesAt(base, length, &resident, looked);
 	return rgfxKextSurfacePagesListing(context, base, length, size, surfaceId, cacheable, layout,
 	                                   listed ? &resident : nullptr, offset, serial, fresh,
 	                                   cached);
@@ -687,21 +697,62 @@ static_assert(RgfxRegion::kPagesWritable == kRgfxPagesWritable &&
                   RgfxRegion::kPagesWhyShift == kRgfxPagesWhyShift,
               "the region's pages block ways are the kext's");
 
+// Whether the guest has room to wire `length` more bytes (RgfxWireRoom.hpp), waiting up to 2 s for
+// it: the pages of a buffer let go of, or of a process that ended, are unwired once the device has
+// let go of them. True where the kernel gives no count. WindowServer, which draws every program's
+// windows, always has room.
+bool rgfxRoomToWire(uint64_t length)
+{
+	static RgfxWireRoom &room = *new RgfxWireRoom(); // never destroyed
+	static const uint64_t memory = [] {
+		uint64_t bytes = 0;
+		size_t size = sizeof(bytes);
+		return sysctlbyname("hw.memsize", &bytes, &size, nullptr, 0) == 0 ? bytes : 0;
+	}();
+	static const bool windowServer = [] {
+		const char *name = getprogname();
+		return name != nullptr && strcmp(name, "WindowServer") == 0;
+	}();
+	if (length < RgfxWireRoom::kLarge || memory == 0 || windowServer)
+		return true;
+	static const mach_port_t host = mach_host_self();
+	for (int waits = 0;; waits++) {
+		vm_statistics64_data_t counts = {};
+		mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+		if (host_statistics64(host, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&counts),
+		                      &count) != KERN_SUCCESS)
+			return true;
+		if (room.take(memory, static_cast<uint64_t>(counts.wire_count) * vm_kernel_page_size,
+		              length))
+			return true;
+		if (waits == 20)
+			return false;
+		usleep(100000);
+	}
+}
+
 // The region's pages block source (RgfxRegion::setPagesBlockSource): the kext's pages block of
 // the process's own memory (kRgfxAccelMethodPagesBlock) with the GPU address the device gave the
 // block's view (RgfxBuffer's bufferOverPagesOf places its buffers there), false where the kext
-// makes none, for any reason, and the memory then takes a shadow.
+// makes none, for any reason, and the memory then takes a shadow; but where the guest has too
+// little memory left to wire, the kext is asked for a block of memory that is wired already alone
+// (kRgfxPagesWiredAlready), as another process's over memory both share is, and where it makes
+// none, the app's buffer is nil.
 bool rgfxKextPagesBlock(void *context, const void *address, uint64_t length, uint32_t how,
                         uint64_t *offset, uint64_t *size, uint64_t *gpuAddress)
 {
 	io_connect_t conn = rgfxKextConn(context);
-	uint64_t in[3] = {reinterpret_cast<uintptr_t>(address), length, how};
+	const bool room = rgfxRoomToWire(length);
+	uint64_t in[3] = {reinterpret_cast<uintptr_t>(address), length,
+	                  how | (room ? 0u : static_cast<uint32_t>(kRgfxPagesWiredAlready))};
 	uint64_t out[3] = {};
 	uint32_t outCount = 3;
 	kern_return_t kr =
 	    IOConnectCallScalarMethod(conn, kRgfxAccelMethodPagesBlock, in, 3, out, &outCount);
-	if (kr != KERN_SUCCESS || outCount != 3)
+	if (kr != KERN_SUCCESS || outCount != 3) {
+		*size = room ? 0 : RgfxRegion::kPagesCannotWire;
 		return false;
+	}
 	*offset = out[0];
 	*size = out[1];
 	*gpuAddress = out[2];
@@ -730,14 +781,15 @@ bool rgfxKextPagesChunked(void *context, uint64_t length, uint8_t **bytes, uint6
 // process once the host answers its take, and its give; `context` is the kext link
 // (rgfxKextConn, whose held destroys, a slab's heap's among them, go before the give). The take
 // answers the block's address here, its pool offset, its length and its GPU address.
-int rgfxKextPoolTake(void *context, uint64_t size, uint8_t **bytes, uint64_t *offset,
-                     uint64_t *gpu_address)
+int kextPoolTake(void *context, uint64_t size, uint64_t flags, uint8_t **bytes, uint64_t *offset,
+                 uint64_t *gpu_address)
 {
 	io_connect_t conn = rgfxKextConn(context);
 	uint64_t out[4] = {};
 	uint32_t outCount = 4;
-	const kern_return_t kr =
-	    IOConnectCallScalarMethod(conn, kRgfxAccelMethodPoolTake, &size, 1, out, &outCount);
+	const uint64_t in[2] = {size, flags};
+	const kern_return_t kr = IOConnectCallScalarMethod(conn, kRgfxAccelMethodPoolTake, in,
+	                                                   flags != 0 ? 2 : 1, out, &outCount);
 	if (kr != KERN_SUCCESS)
 		return kr;
 	if (outCount != 4 || out[0] == 0)
@@ -751,6 +803,18 @@ int rgfxKextPoolTake(void *context, uint64_t size, uint8_t **bytes, uint64_t *of
 	*offset = out[1];
 	*gpu_address = out[3]; // 0 where the device gave none
 	return KERN_SUCCESS;
+}
+
+int rgfxKextPoolTake(void *context, uint64_t size, uint8_t **bytes, uint64_t *offset,
+                     uint64_t *gpu_address)
+{
+	return kextPoolTake(context, size, 0, bytes, offset, gpu_address);
+}
+
+int rgfxKextPoolTakeWriteCombined(void *context, uint64_t size, uint8_t **bytes, uint64_t *offset,
+                                  uint64_t *gpu_address)
+{
+	return kextPoolTake(context, size, kRgfxPoolTakeWriteCombined, bytes, offset, gpu_address);
 }
 
 void rgfxKextPoolGive(void *context, uint64_t offset)
@@ -1285,11 +1349,12 @@ RGFX_LOG_UNRECOGNIZED
 	if ((_caps.kextFeatures() & kRgfxKextFeatureWriteCombined) != 0)
 		_region->setWriteCombinedSource(&rgfxKextAllocWriteCombined);
 	_region->setSurfaceSource(&rgfxKextSurfaceBlock, &rgfxKextSurfaceRelease, connContext);
-	// Its asks list their surfaces' few resident pages where a deferral may carry them.
-	_region->setSurfacePagesSource((_caps.features() & RGFX_FEATURE_SURFACE_DEFERRED_CARRY) != 0
-	                                   ? &rgfxKextSurfacePagesCarrying
-	                                   : &rgfxKextSurfacePages,
-	                               _caps.linearTextureAlignment(), connContext);
+	_region->setSurfacePagesSource(&rgfxKextSurfacePages, _caps.linearTextureAlignment(),
+	                               connContext);
+	// Its first ask for a surface lists the surface's few resident pages where a deferral may
+	// carry them.
+	if ((_caps.features() & RGFX_FEATURE_SURFACE_DEFERRED_CARRY) != 0)
+		_region->setSurfacePagesLookSource(&rgfxKextSurfacePagesCarrying);
 	_region->setSurfaceWriteSource(&rgfxKextSurfaceWrites, &rgfxKextSurfaceRetire, connContext);
 	// A copy synced while a CPU held its surface locked for writing syncs again at the unlock,
 	// where the kext reads IOSurface's unlock seed (RgfxIOSurface.h).
@@ -1402,6 +1467,8 @@ RGFX_LOG_UNRECOGNIZED
 		memory.context = connContext;
 		memory.take = &rgfxKextPoolTake;
 		memory.give = &rgfxKextPoolGive;
+		if ((_caps.kextFeatures() & kRgfxKextFeaturePoolWriteCombined) != 0)
+			memory.takeWriteCombined = &rgfxKextPoolTakeWriteCombined;
 		// Its cache of slabs is sized by the guest's RAM.
 		_poolSource = std::make_unique<RgfxPoolSlabSource>(
 		    *_region, *_serializer, memory, [NSProcessInfo processInfo].physicalMemory);
@@ -1731,7 +1798,20 @@ RGFX_ANSWERS(BOOL, shouldMaximizeConcurrentCompilation,
 
 // --- limits (RgfxCaps) -------------------------------------------------------
 
-RGFX_ANSWERS(NSUInteger, maxBufferLength, _caps.size(kRgfxSizeMaxBufferLength))
+// The longest buffer the host makes, for every caller but the system's OpenGL renderer, which gets the
+// length OpenCL's largest allocation follows (rgfxGLBufferLength, RgfxGLCaller.hpp): every create past
+// the host's still answers nil, by the bundle's own calls here. Held by checkGLBufferLength
+// (tests/inherited_tests.mm).
+uint64_t rgfxMaxBufferLengthFor(const RgfxCaps &caps, const void *caller)
+{
+	const uint64_t length = caps.size(kRgfxSizeMaxBufferLength);
+	if (!rgfxCalledByGLRenderer(caller))
+		return length;
+	return rgfxGLBufferLength(length, caps.size(kRgfxSizeRecommendedMaxWorkingSetSize));
+}
+
+RGFX_ANSWERS(NSUInteger, maxBufferLength,
+             static_cast<NSUInteger>(rgfxMaxBufferLengthFor(_caps, __builtin_return_address(0))))
 RGFX_ANSWERS(NSUInteger, maxThreadgroupMemoryLength,
              _caps.valid() ? _caps.limit(kRgfxLimitMaxThreadgroupMemoryLength) : 32768)
 
@@ -2034,7 +2114,6 @@ RGFX_ANSWERS(BOOL, supportsCMPIndirectCommandBuffers, YES)
 // Whether the host makes mesh render pipelines and draws them (RgfxMeshPipelineDevice): its
 // MESH_PIPELINES feature taken.
 RGFX_ANSWERS(BOOL, rgfxMakesMeshPipelines, (_caps.features() & RGFX_FEATURE_MESH_PIPELINES) != 0)
-RGFX_ANSWERS(BOOL, rgfxDrawsGLRasterModes, _caps.flag(kRgfxFlagSupportsGLRasterModes))
 RGFX_ANSWERS(BOOL, rgfxMakesOpenCLModePipelines, (_caps.features() & RGFX_FEATURE_OPENCL_MODE) != 0)
 
 // Mesh shaders where the host makes mesh pipelines, as the M3 Max, the AMD 5300M and the Intel 630

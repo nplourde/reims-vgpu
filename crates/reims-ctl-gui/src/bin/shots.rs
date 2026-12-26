@@ -1,6 +1,7 @@
 //! Draws every page of the window into PNGs, light and dark, with no window: `shots DIR`.
 
 use iced::theme::Mode;
+use iced::{Event, mouse};
 use iced_test::simulator::Simulator;
 use reims_ctl_gui::{pages, theme};
 use std::path::Path;
@@ -15,6 +16,12 @@ fn main() {
                 ..iced::Settings::default()
             };
             let mut window: Simulator<'_, _> = Simulator::with_size(settings, app.size, app.view());
+            if let Some(menu) = &app.menu {
+                // The pointer on its first entry.
+                let at = menu.at + iced::Vector::new(30.0, 20.0);
+                window.point_at(at);
+                window.simulate([Event::Mouse(mouse::Event::CursorMoved { position: at })]);
+            }
             let shot = window.snapshot(&app.theme()).expect("draw the page");
             let file = Path::new(&dir).join(format!("{page}-{name}.png"));
             shot.matches_image(&file).expect("write the picture");

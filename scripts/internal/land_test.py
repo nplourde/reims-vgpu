@@ -1,0 +1,339 @@
+#!/usr/bin/env python3
+"""land.py's --checked: what runs again before a push, on an origin of two commits. No job is sent: the legs a
+landing would run are noted instead. Which fixes it refuses for want of a test. And a leg's script run here: its
+jobs where the landing is stopped, and a second call beside it. xtask's tests run it."""
+
+import contextlib
+import importlib.util
+import io
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location("land", HERE / "land.py")
+land = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(land)
+
+LIBRARY = "crates/reims-vgpu/src/lib.rs"
+CTL = "crates/reims-ctl/src/main.rs"
+CHEAP = ["lints", "lints-mac", "rustdoc"]
+
+
+class Origin(unittest.TestCase):
+    """An origin of one commit, and its checkout on a branch `change` with another."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        root = Path(self.dir.name).resolve()
+        for name in ("AUTHOR", "COMMITTER"):
+            os.environ[f"GIT_{name}_NAME"], os.environ[f"GIT_{name}_EMAIL"] = "Test", "test@example.invalid"
+        os.environ["GIT_CONFIG_GLOBAL"] = os.environ["GIT_CONFIG_SYSTEM"] = os.devnull
+        self.origin = f"file://{root}/origin.git"
+        self.main = root / "main"
+        self.git("init", "-q", "--bare", str(root / "origin.git"), cwd=root)
+        self.git("init", "-q", "-b", "development", str(self.main), cwd=root)
+        self.git("remote", "add", "origin", self.origin)
+        (self.main / ".gitignore").write_text("target\n")
+        self.commit("base", {LIBRARY: "// base\n", CTL: "// base\n", ".gitignore": "target\n"})
+        self.git("push", "-q", "origin", "HEAD:development", "HEAD:master")
+        self.git("checkout", "-q", "-b", "change")
+        self.commit("a change", {LIBRARY: "// changed\n"})
+        self.runs, self.during = [], None
+
+    def git(self, *words, cwd=None):
+        return subprocess.run(["git", *words], cwd=cwd or self.main, check=True, capture_output=True,
+                              text=True).stdout.strip()
+
+    def commit(self, message, files):
+        for path, text in files.items():
+            (self.main / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.main / path).write_text(text)
+        self.git("add", *files)
+        self.git("commit", "-q", "-m", message)
+
+    def move_origin(self):
+        """Another landing: reims-ctl changes on origin."""
+        at = self.git("branch", "--show-current")
+        self.git("checkout", "-q", "-b", "other", "origin/development")
+        self.commit("another landing", {CTL: "// other\n"})
+        self.git("push", "-q", "origin", "HEAD:development", "HEAD:master")
+        self.git("checkout", "-q", at)
+
+    def land(self, *words):
+        """The exit code of land.py; self.runs has the legs of each of its rounds, self.said what it printed."""
+        self.runs, said = [], io.StringIO()
+
+        def run(landing, plan, only=None):
+            self.runs.append([name for name in plan.legs if only is None or name in only])
+            if self.during:
+                self.during, during = None, self.during
+                during()
+            return True
+
+        patches = [mock.patch.object(land.Landing, "run", run), mock.patch.object(land, "machines", lambda repo: None),
+                   mock.patch.object(land, "ci_is_red", lambda url: None), mock.patch.object(land, "windows", lambda *_: 0),
+                   mock.patch.object(sys, "argv", ["land.py", *words])]
+        at = os.getcwd()
+        os.chdir(self.main)
+        try:
+            with contextlib.ExitStack() as stack, contextlib.redirect_stdout(said):
+                for patch in patches:
+                    stack.enter_context(patch)
+                return land.main()
+        finally:
+            os.chdir(at)
+            self.said = said.getvalue()
+
+
+class Checked(Origin):
+    def check_ahead(self):
+        """The tip that a call without --push found green; the change then has another message."""
+        self.assertEqual(self.land("change"), 0)
+        self.assertEqual(self.runs, [[*CHEAP, "tests-mac", "tests-gpus"]])
+        tip = self.git("rev-parse", "change")
+        self.git("commit", "-q", "--amend", "-m", "a change, said better")
+        return tip
+
+    def landed(self):
+        self.assertEqual(self.git("ls-remote", self.origin, "development").split()[0],
+                         self.git("ls-remote", self.origin, "master").split()[0])
+        return self.git("ls-remote", self.origin, "development").split()[0]
+
+    def test_the_same_tree_runs_nothing_again(self):
+        tip = self.check_ahead()
+        self.assertEqual(self.land("--push", "--checked", tip, "change"), 0)
+        self.assertEqual(self.runs, [[]])
+        self.assertEqual(self.landed(), self.git("rev-parse", "change"))
+
+    def test_a_tip_rebased_on_another_landing_runs_the_cheap_legs_again(self):
+        tip = self.check_ahead()
+        self.move_origin()
+        self.assertEqual(self.land("--push", "--checked", tip, "change"), 0)
+        self.assertEqual(self.runs, [CHEAP])
+        self.assertEqual(self.git("show", f"{self.landed()}:{CTL}", cwd=self.main), "// other")
+
+    def test_a_landing_between_the_check_of_the_tree_and_the_push_does_too(self):
+        tip = self.check_ahead()
+        self.during = self.move_origin
+        self.assertEqual(self.land("--push", "--checked", tip, "change"), 0)
+        self.assertEqual(self.runs, [[], CHEAP])
+
+    def test_a_tip_no_landing_found_green_is_refused(self):
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            self.land("--push", "--checked", "change", "change")
+        self.assertEqual(self.runs, [])
+
+
+FIXED = "pub fn f() -> u32 {\n    2\n}\n"
+WITH_TEST = FIXED + """
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn f_is_two() {
+        assert_eq!(super::f(), 2);
+    }
+}
+"""
+
+
+class Fixes(Origin):
+    """A `:bug:` commit of product code has a test in its branch, or says why not."""
+
+    def setUp(self):
+        super().setUp()
+        self.git("checkout", "-q", "-b", "fix", "origin/development")
+
+    def refused(self, *branches):
+        """What land.py says as it refuses BRANCHES, before any leg."""
+        said = io.StringIO()
+        with self.assertRaises(SystemExit) as end, contextlib.redirect_stderr(said):
+            self.land(*branches)
+        self.assertEqual((end.exception.code, self.runs), (2, []))
+        return said.getvalue()
+
+    def lands(self, *branches):
+        self.assertEqual(self.land(*branches), 0)
+        self.assertEqual(len(self.runs), 1)
+        return self.said
+
+    def test_a_fix_with_no_test_is_refused_by_name(self):
+        self.commit(":bug: Give two", {LIBRARY: FIXED})
+        said = self.refused("fix")
+        self.assertIn(":bug: Give two", said)
+        self.assertIn("No test: WHY", said)
+
+    def test_a_test_beside_the_fix_or_in_a_later_commit_is_enough(self):
+        self.commit(":bug: Give two", {LIBRARY: FIXED})
+        self.commit(":white_check_mark: Hold it", {LIBRARY: WITH_TEST})
+        self.assertNotIn("without a test", self.lands("fix"))
+        self.git("checkout", "-q", "-b", "one", "origin/development")
+        self.commit(":bug: Give two", {LIBRARY: WITH_TEST})
+        self.lands("one")
+
+    def test_a_guests_test_counts_and_a_comment_or_a_helper_does_not(self):
+        guest, its_test = "guest/kext/src/Fence.cpp", "guest/kext/tests/fence_test.cpp"
+        self.commit(":bug: Count the fence", {guest: "int f;\n", its_test: "// says nothing\n",
+                                              "crates/reims-vgpu/src/testkit/ram.rs": "pub fn ram() {}\n"})
+        self.refused("fix")
+        self.commit(":white_check_mark: Hold it", {its_test: "int main() { return 0; }\n"})
+        self.lands("fix")
+
+    def test_a_reason_in_the_message_lands_and_is_told(self):
+        self.commit(":bug: Give two\n\nNo test: only a broken card shows it,\nand no host here has one.\n\nMore.",
+                    {LIBRARY: FIXED})
+        said = self.lands("fix")
+        self.assertEqual(said.count("No test: only a broken card shows it, and no host here has one.\n"), 2)
+
+    def test_a_fix_of_tests_tools_or_docs_needs_none(self):
+        self.commit("a test", {LIBRARY: WITH_TEST})
+        self.git("push", "-q", "origin", "HEAD:development", "HEAD:master")
+        self.commit(":bug: Mend a test", {LIBRARY: WITH_TEST.replace("f_is_two", "f_gives_two")})
+        self.commit(":bug: Mend a tool", {"scripts/internal/x.sh": "true\n", "crates/reims-vgpu-video/tools/y.sh": "true\n",
+                                          "docs/z.md": "Text.\n", "crates/reims-vgpu/README.md": "Text.\n"})
+        self.lands("fix")
+
+    def test_another_branchs_test_does_not_count(self):
+        self.commit(":bug: Give two", {LIBRARY: FIXED})
+        self.git("checkout", "-q", "-b", "tested", "fix")
+        self.commit(":bug: Write three", {CTL: "// three\nfn main() {}\n", "crates/reims-ctl/tests/three.rs": "fn t() {}\n"})
+        said = self.refused("fix", "tested")
+        self.assertIn("Give two", said)
+        self.assertNotIn("Write three", said)
+
+    def test_what_origin_has_already_is_not_asked_of_the_branch(self):
+        self.commit(":bug: Give two", {LIBRARY: FIXED})
+        self.git("checkout", "-q", "-b", "again", "origin/development")
+        self.commit("another", {CTL: "// other\n"})
+        self.git("cherry-pick", "fix")
+        self.git("push", "-q", "origin", "HEAD:development", "HEAD:master")
+        self.git("checkout", "-q", "fix")
+        self.commit("more", {CTL + ".txt": "x\n"})
+        self.lands("fix")
+
+    def test_qemus_own_test_counts_for_its_fix(self):
+        qemu = self.main / "vendor/qemu"
+        qemu.mkdir(parents=True)
+        self.git("init", "-q", cwd=qemu)
+        at = []
+        for name in ("hw/display/reims.c", "hw/usb/host.c", "tests/unit/test-reims.c"):
+            (qemu / name).parent.mkdir(parents=True, exist_ok=True)
+            (qemu / name).write_text("int x;\n")
+            self.git("add", name, cwd=qemu)
+            self.git("commit", "-q", "-m", name, cwd=qemu)
+            at.append(self.git("rev-parse", "HEAD", cwd=qemu))
+        (self.main / ".git/info/exclude").write_text("vendor\n")
+
+        def move(commit, message):
+            self.git("update-index", "--add", "--cacheinfo", f"160000,{commit},vendor/qemu")
+            self.git("commit", "-q", "-m", message)
+
+        move(at[0], "QEMU")
+        self.git("push", "-q", "origin", "HEAD:development", "HEAD:master")
+        move(at[1], ":bug: Take the host's word in QEMU")
+        self.assertIn("Take the host's word", self.refused("--no-boot", "a test", "fix"))
+        move(at[2], ":white_check_mark: Hold it in QEMU")
+        self.assertEqual(self.land("--no-boot", "a test", "fix"), 0)
+
+    def test_the_products_code_that_a_test_build_has_too_is_no_test(self):
+        found = land.rust_tests('#[cfg(any(windows, test))]\nfn a() {}\n#[cfg(all(test, windows))]\nfn b() {\n    c();\n}\n'
+                                '#[cfg(not(test))]\nfn d() {}\n#[tokio::test]\nasync fn e(\n    x: u32,\n) {\n    f();\n}\n'
+                                'fn g() {}\n#[cfg(test)]\nmod tests;\n')
+        helper, test = [n for n in found if not found[n]], [n for n in found if found[n]]
+        self.assertEqual((helper, test), ([3, 4, 5, 6], [9, 10, 11, 12, 13, 14, 16, 17]))
+
+
+class Here(unittest.TestCase):
+    """A leg whose script runs beside land.py and sends its jobs itself."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.root = Path(self.dir.name).resolve()
+        (self.root / "tree").mkdir()
+        potluck = self.root / "bin/potluck"
+        potluck.parent.mkdir()
+        potluck.write_text(f'#!/bin/sh\necho "$*" >> {self.root}/potluck.said\n')
+        potluck.chmod(0o755)
+        for patch in (mock.patch.dict(os.environ, PATH=f"{potluck.parent}:{os.environ['PATH']}"),
+                      mock.patch.object(land.Landing, "head", lambda _: "0" * 40),
+                      mock.patch.object(land, "say", lambda _: None)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def landing(self):
+        return land.Landing(self.root, self.root, types.SimpleNamespace(again=[]), "base")
+
+    def begin(self, landing, script, *mended):
+        """LANDING's run of SCRIPT on a thread, and the list its exit code goes to."""
+        codes = []
+        run = ["bash", "-c", script]
+        thread = threading.Thread(target=lambda: codes.append(landing.here("cards", run, *mended)[0]))
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(landing.stopping.set)
+        return thread, codes
+
+    def until(self, path):
+        for _ in range(600):
+            if path.exists():
+                return
+            time.sleep(0.05)
+        self.fail(f"no {path.name}")
+
+    def test_a_stop_ends_the_scripts_background_and_cancels_every_job_it_sent(self):
+        landing = self.landing()
+        answers = self.root / f"{'0' * 12}-cards"
+        answers.mkdir()
+        thread, codes = self.begin(landing, f"""
+            echo 'test-archive: 1-a: job a-1'
+            echo '{{"job":"a-2"}}' > '{answers}/1-a-or-1.json'
+            sleep 300 &
+            echo $! > '{self.root}/background'
+            touch '{self.root}/ready'
+            wait""")
+        self.until(self.root / "ready")
+        landing.stopping.set()
+        thread.join(30)
+        self.assertEqual(len(codes), 1)
+        self.assertNotEqual(codes[0], 0)
+        self.assertEqual((self.root / "potluck.said").read_text(), "cancel a-1\ncancel a-2\n")
+        with self.assertRaises(ProcessLookupError):
+            for _ in range(100):  # init may take a moment to reap it
+                os.kill(int((self.root / "background").read_text()), 0)
+                time.sleep(0.05)
+
+    def test_a_second_call_waits_for_the_first_ones_cards_and_runs_none(self):
+        script = f"echo ran >> '{self.root}/runs'; until [ -e '{self.root}/go' ]; do sleep 0.05; done"
+        first, first_codes = self.begin(self.landing(), script)
+        self.until(self.root / "runs")
+        second, second_codes = self.begin(self.landing(), script)
+        time.sleep(0.5)
+        self.assertEqual(second_codes, [])
+        (self.root / "go").touch()
+        first.join(30)
+        second.join(30)
+        self.assertEqual((first_codes, second_codes), ([0], [0]))
+        self.assertEqual((self.root / "runs").read_text(), "ran\n")
+
+    def test_a_red_that_passed_alone_is_green_for_a_second_call_too(self):
+        script = f"echo ran >> '{self.root}/runs'; exit 1"
+        first, first_codes = self.begin(self.landing(), script, lambda log: True)
+        first.join(30)
+        second, second_codes = self.begin(self.landing(), script)
+        second.join(30)
+        self.assertEqual((first_codes, second_codes), ([0], [0]))
+        self.assertEqual((self.root / "runs").read_text(), "ran\n")
+
+
+if __name__ == "__main__":
+    unittest.main()

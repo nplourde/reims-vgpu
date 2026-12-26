@@ -9,7 +9,7 @@
 //! read, ends the stream.
 
 use crate::bytes::{Address, Reader};
-use crate::sequence::Slots;
+use crate::sequence::{SLOTS, Slots};
 use crate::template::Served;
 
 /// The longest message after its length: the longest frame of the link, an action frame's head and
@@ -18,8 +18,7 @@ pub const LONGEST: usize = crate::frame::LONGEST_BODY + 24 + 16;
 
 /// The channels beside 6 on which the link's nodes meet, those in the 5 GHz band, that a guest
 /// plans for: a bit each, as the device's wire has them. A guest's macOS that was told of one is in
-/// that band for half of its windows, and sends its plan again and again where the radio is not, so
-/// it is told of none but the one the radio will be on.
+/// that band for half of its windows by its own plan, whatever the radio serves.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Channels(pub u8);
 
@@ -30,6 +29,14 @@ impl Channels {
     pub const C149: Channels = Channels(2);
     /// Both.
     pub const ALL: Channels = Channels(3);
+    /// No channel, but the word in [`Order::Join`] that the end takes [`Report::Moved`]. An end of
+    /// before that word was there says nothing of it, and its radio stays on one channel.
+    pub const MOVES: Channels = Channels(0x80);
+    /// No channel, but the word in [`Report::May`] that the radio can stay on channel 149 for a whole
+    /// session, which macOS wants for AirPlay: nothing else of the host's takes the card's time. It
+    /// holds for when it is said: a host that joins a network on another channel later divides the
+    /// card's time.
+    pub const SOLO: Channels = Channels(0x40);
 
     /// The one for a radio on `channel`: none for channel 6, which every guest plans for.
     #[must_use]
@@ -39,6 +46,22 @@ impl Channels {
             149 => Channels::C149,
             _ => Channels::default(),
         }
+    }
+
+    /// These, and the word that the end takes a move.
+    #[must_use]
+    pub fn and_moves(self) -> Channels {
+        Channels(self.0 | Channels::MOVES.0)
+    }
+
+    /// Whether that word is there.
+    pub fn moves(self) -> bool {
+        self.0 & Channels::MOVES.0 != 0
+    }
+
+    /// Whether the radio can stay on one channel for a session ([`Channels::SOLO`]).
+    pub fn solo(self) -> bool {
+        self.0 & Channels::SOLO.0 != 0
     }
 
     /// Whether a guest that was told these plans for `channel` too. Every one does for channel 6.
@@ -68,7 +91,8 @@ pub enum Order {
     /// which takes some seconds.
     Can,
     /// Put a radio on the air for a node at this address, whose guest was told these channels: it
-    /// is on one of them, or on channel 6, for as long as this stream has it.
+    /// is on one of them, or on channel 6, for as long as this stream has it, and on another of
+    /// these later only where they say so ([`Channels::MOVES`]).
     Join(Address, Channels),
     /// Send this frame.
     Send {
@@ -79,6 +103,10 @@ pub enum Order {
         /// The frame, from its frame control field on.
         bytes: Vec<u8>,
     },
+    /// The guest's macOS plans to be on these channels from now on, one a slot, 0 for none. Only a
+    /// guest that was told of sessions on one channel ([`Channels::SOLO`]) has it said: for one the
+    /// radio goes where the guest plans to be, and no longer waits for data there.
+    Plans([u8; SLOTS]),
 }
 
 /// A message from the service.
@@ -90,6 +118,8 @@ pub enum Report {
     Can(bool, String),
     /// The radio is on the air, and serves this.
     Joined(Served),
+    /// The radio is on another channel from now on, and serves this.
+    Moved(Served),
     /// It can't be now: the host's own connection needs the radio, or another guest has it.
     Busy,
     /// It can't be: the host has no radio for it, or none that can have the guest's address.
@@ -144,6 +174,7 @@ impl Order {
             Order::Send { number, one, bytes } => {
                 message(2, &[&number.to_le_bytes(), &[u8::from(*one)], bytes])
             }
+            Order::Plans(channels) => message(5, &[channels]),
         }
     }
 
@@ -154,6 +185,7 @@ impl Order {
             1 => Order::Join(r.address()?, Channels(r.u8()?)),
             3 => Order::Which,
             4 => Order::Can,
+            5 => Order::Plans(r.array()?),
             2 => {
                 return Some(Order::Send {
                     number: r.array().map(u64::from_le_bytes)?,
@@ -174,6 +206,7 @@ impl Report {
             Report::May(plan) => message(6, &[&[plan.channels.0], &plan.ht, &plan.vht]),
             Report::Can(can, says) => message(7, &[&[u8::from(*can)], says.as_bytes()]),
             Report::Joined(s) => message(1, &[&[s.channel], &s.slots.0.to_le_bytes()]),
+            Report::Moved(s) => message(8, &[&[s.channel], &s.slots.0.to_le_bytes()]),
             Report::Busy => message(2, &[]),
             Report::Refused => message(3, &[]),
             Report::Heard {
@@ -197,10 +230,17 @@ impl Report {
     pub fn read(bytes: &[u8]) -> Option<Report> {
         let mut r = Reader::new(bytes);
         let report = match r.u8()? {
-            1 => Report::Joined(Served {
-                channel: r.u8()?,
-                slots: Slots(r.le16()?),
-            }),
+            kind @ (1 | 8) => {
+                let served = Served {
+                    channel: r.u8()?,
+                    slots: Slots(r.le16()?),
+                };
+                if kind == 1 {
+                    Report::Joined(served)
+                } else {
+                    Report::Moved(served)
+                }
+            }
             2 => Report::Busy,
             3 => Report::Refused,
             4 => {
@@ -287,6 +327,7 @@ mod tests {
                 one: true,
                 bytes: bytes.clone(),
             },
+            Order::Plans(std::array::from_fn(|slot| slot as u8)),
         ] {
             assert_eq!(Order::read(&whole(&order.bytes())), Some(order));
         }
@@ -302,6 +343,7 @@ mod tests {
             }),
             Report::Can(true, "It can.".into()),
             Report::Joined(served),
+            Report::Moved(served),
             Report::Busy,
             Report::Refused,
             Report::Heard {
@@ -332,6 +374,12 @@ mod tests {
         assert_eq!([6, 44, 149].map(|c| Channels::of(c).0), [0, 1, 2]);
         assert_eq!(has(Channels::C44), [true, true, false, false, false]);
         assert_eq!(has(Channels(0xff)), [true, true, true, false, false]);
+        for word in [Channels::MOVES, Channels::SOLO] {
+            assert_eq!(has(word), has(Channels::default()));
+        }
+        assert!(Channels::SOLO.solo() && !Channels::ALL.and_moves().solo());
+        assert!(!Channels::SOLO.moves());
+        assert!(Channels::C44.and_moves().moves() && !Channels::ALL.moves());
     }
 
     #[test]
@@ -361,6 +409,7 @@ mod tests {
             &[9],
             &[1, 2, 3],
             &[3, 0],
+            &[5, 6, 6],
             &[6],
             &[7, 1, 0xff],
             &[2, 0],

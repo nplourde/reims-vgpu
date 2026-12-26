@@ -64,13 +64,16 @@ public:
 	/// `gpuAddress` is the GPU address the device gave a pages block's view
 	/// (acquirePages, RGFX_FEATURE_IMPORT_ADDRESSES), which a joined block shares; 0 where it
 	/// gave none, where it answered the block before its view had one
-	/// (RGFX_FEATURE_IMPORT_ADDRESSES_LATER), and for every other block.
+	/// (RGFX_FEATURE_IMPORT_ADDRESSES_LATER), and for every other block. `cannotWire`, where `ok`
+	/// is false: a pages block refused as the guest has too little memory left to wire
+	/// (PagesBlockFn).
 	struct Block {
 		uint64_t offset;
 		volatile uint8_t *ptr;
 		uint64_t size;
 		bool ok;
 		uint64_t gpuAddress;
+		bool cannotWire;
 	};
 
 	/// A submission + completion ring pair for a queue. The offsets and data sizes
@@ -208,6 +211,18 @@ public:
 	                                      uint64_t *serial, bool *fresh, bool *cached);
 	void setSurfacePagesSource(SurfacePagesFn acquire, uint64_t alignment, void *context);
 
+	/// Where a process's first asks for a surface go instead, where set: as SurfacePagesFn, called
+	/// with its context, but it first looks for the surface's resident pages and hands the kext
+	/// the few it may defer the surface with (RgfxDeferCarry.hpp). The look takes about 0.2 ms
+	/// for each 4 MiB of the surface it goes through, and only the making of a block uses it.
+	/// `*looked` says whether it was made, whole, for the ask the kext answered.
+	typedef PagesAnswer (*SurfacePagesLookFn)(void *context, const void *base, uint64_t length,
+	                                          uint64_t size, uint32_t surfaceId, bool cacheable,
+	                                          const RgfxSurfacePagesLayout *layout,
+	                                          uint64_t *offset, uint64_t *serial, bool *fresh,
+	                                          bool *cached, bool *looked);
+	void setSurfacePagesLookSource(SurfacePagesLookFn look);
+
 	/// Where the kext learns of command buffers' writes of surfaces' shared blocks, so a CPU lock
 	/// of a surface waits for them as Metal's does (the kext's RgfxSurfaceLocks.hpp): `note` names
 	/// queue `queue`'s buffer at `seqno` and the `count` blocks it writes, two words each at
@@ -249,10 +264,13 @@ public:
 	/// The shared block in place of `size` bytes for the surface `surfaceId` of `length` bytes
 	/// at `base`, laid out as `layout` says, the one every process that holds the surface gets,
 	/// asked cached where `cacheable` (SurfacePagesFn); `*answer` says how the ask ended, and
-	/// `block.ok` is true only where it is kPagesGiven.
+	/// `block.ok` is true only where it is kPagesGiven. Asked with a look at the surface's
+	/// resident pages where `*look` (SurfacePagesLookFn), which then says whether the kext gave
+	/// the block for an ask that had one, whole.
 	SurfaceBlock acquireSurfacePages(const void *base, uint64_t length, uint64_t size,
 	                                 uint32_t surfaceId, bool cacheable,
-	                                 const RgfxSurfacePagesLayout *layout, PagesAnswer *answer);
+	                                 const RgfxSurfacePagesLayout *layout, PagesAnswer *answer,
+	                                 bool *look);
 
 	/// How a pages block's memory is (PagesBlockFn's `how`, the kext's kRgfxPagesWritable,
 	/// kRgfxPagesUnchanging, kRgfxPagesCopyOnWrite, kRgfxPagesSoleHolder and kRgfxPagesWhyShift):
@@ -274,8 +292,10 @@ public:
 	/// process, which the kext wires for the block's life and the device maps in place from the
 	/// first of them, the memory as `how` says (kPagesWritable): its region offset and size, and
 	/// the GPU address the device gave the view of its pages in `*gpuAddress`, 0 where none
-	/// (RGFX_FEATURE_IMPORT_ADDRESSES); or false where it gives none. Its blocks go back through
-	/// the block source's release (release()). Called with `context`, from any thread.
+	/// (RGFX_FEATURE_IMPORT_ADDRESSES); or false where it gives none, with kPagesCannotWire in
+	/// `*size` where the guest has too little memory left to wire (RgfxWireRoom.hpp). Its blocks
+	/// go back through the block source's release (release()). Called with `context`, from any thread.
+	static const uint64_t kPagesCannotWire = UINT64_MAX;
 	typedef bool (*PagesBlockFn)(void *context, const void *address, uint64_t length,
 	                             uint32_t how, uint64_t *offset, uint64_t *size,
 	                             uint64_t *gpuAddress);
@@ -411,6 +431,7 @@ private:
 	ReleaseFn m_surfaceRelease = nullptr;
 	void *m_surfaceContext = nullptr;
 	SurfacePagesFn m_pagesAcquire = nullptr; // the surface pages source, where set (the kext)
+	SurfacePagesLookFn m_pagesLook = nullptr; // the one that looks at the pages, where set
 	uint64_t m_pagesAlignment = 0;
 	void *m_pagesContext = nullptr;
 	PagesBlockFn m_pagesBlock = nullptr; // the pages block source, where set (the kext)

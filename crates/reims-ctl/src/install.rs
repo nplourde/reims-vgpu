@@ -635,10 +635,6 @@ pub fn library_note(qemu: &Path, said: &str) -> Option<String> {
     if let Some(note) = older_note(&list, crate::os::glibc()) {
         return Some(note);
     }
-    // macOS names the first library alone; the archive's list has every package.
-    if named.is_some_and(|l| l.starts_with(HOMEBREW)) {
-        return homebrew_note(&list, Path::new(HOMEBREW));
-    }
     let Some(named) = named else {
         return Some(format!(
             "A library of this system's is older than the one this archive's QEMU was built with, and \
@@ -649,7 +645,7 @@ pub fn library_note(qemu: &Path, said: &str) -> Option<String> {
     if !libraries.iter().any(|l| l == named) {
         libraries.insert(0, named.to_string());
     }
-    Some(packages_note(&libraries, &list, &os_release()))
+    Some(packages_note("QEMU", &libraries, &list, &os_release()))
 }
 
 /// Homebrew's directory on an Apple silicon Mac.
@@ -658,55 +654,8 @@ pub(crate) const HOMEBREW: &str = "/opt/homebrew";
 /// Where Homebrew comes from.
 pub(crate) const HOMEBREW_PAGE: &str = "https://brew.sh";
 
-/// What keeps the release archive that `qemu` lies in from running a VM on this Mac: a package of
-/// Homebrew's it needs, which isn't here. None where it needs none more, and for a QEMU built here.
-pub fn homebrew_problem(qemu: &Path) -> Option<String> {
-    let list = std::fs::read_to_string(qemu.ancestors().nth(3)?.join("THIRD-PARTY.txt")).ok()?;
-    homebrew_note(&list, Path::new(HOMEBREW))
-}
-
-/// How to install every package of Homebrew's, whose directory is `homebrew`, that `list`, a
-/// release archive's THIRD-PARTY.txt, names and this Mac lacks: in one command, and with where
-/// Homebrew itself comes from on a Mac without it. None where all are here.
-pub(crate) fn homebrew_note(list: &str, homebrew: &Path) -> Option<String> {
-    let missing: Vec<&str> = homebrew_packages(list)
-        .into_iter()
-        .filter(|p| !homebrew.join("opt").join(p).exists())
-        .collect();
-    let packages = match missing.as_slice() {
-        [] => return None,
-        [one] => format!("a package of Homebrew's that this Mac doesn't have, {one}"),
-        all => format!(
-            "packages of Homebrew's that this Mac doesn't have, {}",
-            all.join(", ")
-        ),
-    };
-    let how = brew_install(&missing, homebrew);
-    Some(format!("QEMU needs {packages}: {how}"))
-}
-
-/// The packages of Homebrew's that `list`, a Mac release archive's THIRD-PARTY.txt, says it needs,
-/// each once: those whose libraries its programs name, which `.github/release.sh` lists as
-/// "  - glib [2.90.2]" below its line on Homebrew, and those its links lead to.
-fn homebrew_packages(list: &str) -> Vec<&str> {
-    let below = list
-        .lines()
-        .skip_while(|l| !l.starts_with("- Homebrew, at "));
-    let named = (below.skip(1).take_while(|l| l.starts_with("  ")))
-        .filter_map(|l| Some(l.strip_prefix("  - ")?.split_once(" [")?.0));
-    let linked = (list.lines())
-        .filter_map(|l| l.split_once("/opt/homebrew/opt/")?.1.split_once('/'))
-        .map(|(package, _)| package);
-    let mut all = Vec::new();
-    for p in named.chain(linked) {
-        if !all.contains(&p) {
-            all.push(p);
-        }
-    }
-    all
-}
-
 /// The command that installs `packages` with Homebrew, whose directory is `homebrew`.
+#[cfg(any(target_os = "macos", all(test, unix)))]
 fn brew_install(packages: &[&str], homebrew: &Path) -> String {
     let command = format!("brew install {}", packages.join(" "));
     if homebrew.join("bin/brew").exists() {
@@ -834,9 +783,9 @@ fn not_found(trace: &str) -> Vec<String> {
     trace.lines().filter_map(name).collect()
 }
 
-/// Arch Linux's packages of the libraries a release archive's programs load, by its package lists
-/// of 2026-12-24.
-const ARCH_PACKAGES: [(&str, &[&str]); 14] = [
+/// Arch Linux's packages of the libraries a release archive's programs load, reims-ctl's window's
+/// ([`WINDOW_LIBRARIES`]) among them, by its package lists of 2026-12-24.
+const ARCH_PACKAGES: [(&str, &[&str]); 20] = [
     ("dtc", &["libfdt.so.1"]),
     ("libslirp", &["libslirp.so.0"]),
     ("spice", &["libspice-server.so.1"]),
@@ -847,16 +796,66 @@ const ARCH_PACKAGES: [(&str, &[&str]); 14] = [
     ("gtk3", &["libgtk-3.so.0", "libgdk-3.so.0"]),
     ("cairo", &["libcairo.so.2"]),
     ("gdk-pixbuf2", &["libgdk_pixbuf-2.0.so.0"]),
-    ("libx11", &["libX11.so.6"]),
+    ("libx11", &["libX11.so.6", "libX11-xcb.so.1"]),
     ("alsa-lib", &["libasound.so.2"]),
     ("libpulse", &["libpulse.so.0"]),
     ("libpipewire", &["libpipewire-0.3.so.0"]),
+    ("wayland", &["libwayland-client.so.0"]),
+    ("libxkbcommon", &["libxkbcommon.so.0"]),
+    ("libxkbcommon-x11", &["libxkbcommon-x11.so.0"]),
+    ("libxcb", &["libxcb.so.1"]),
+    ("libxcursor", &["libXcursor.so.1"]),
+    ("libxi", &["libXi.so.6"]),
 ];
 
-/// How to install `libraries`, which a release archive's QEMU loads and this system lacks: by
-/// `list`, the archive's THIRD-PARTY.txt, which names Debian's package of each, on the
-/// distribution `os_release` names, an /etc/os-release.
-pub fn packages_note(libraries: &[String], list: &str, os_release: &str) -> String {
+/// The libraries reims-ctl's window opens as it runs, on Wayland and on X11. Its program names none
+/// of them, so it starts without one and then ends: on an X11 desktop that lacks libxkbcommon-x11,
+/// as a minimal Ubuntu 24.04 does, no window came and nothing said why. With each its package of
+/// Debian and Ubuntu, in the form of a release archive's THIRD-PARTY.txt ([`packages_note`]).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const WINDOW_LIBRARIES: [&str; 2] = [
+    "- libwayland-client.so.0 [libwayland-client0]\n- libxkbcommon.so.0 [libxkbcommon0]\n",
+    "- libX11.so.6 [libx11-6]\n- libX11-xcb.so.1 [libx11-xcb1]\n- libxcb.so.1 [libxcb1]\n\
+     - libXcursor.so.1 [libxcursor1]\n- libXi.so.6 [libxi6]\n- libxkbcommon.so.0 [libxkbcommon0]\n\
+     - libxkbcommon-x11.so.0 [libxkbcommon-x11-0]\n",
+];
+
+/// Why reims-ctl's window can't open on this desktop, and what installs the libraries it lacks;
+/// None where it has them all, or there is no desktop. As the window does (winit), it takes
+/// Wayland where the session has it, and X11 else.
+#[cfg(target_os = "linux")]
+pub fn window_note() -> Option<String> {
+    let set = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+    let list = if set("WAYLAND_DISPLAY") || set("WAYLAND_SOCKET") {
+        WINDOW_LIBRARIES[0]
+    } else if set("DISPLAY") {
+        WINDOW_LIBRARIES[1]
+    } else {
+        return None;
+    };
+    window_lacks(list, crate::os::loads, &os_release())
+}
+
+/// `window_note` of the libraries of `list`, by whether each `loads`, on the distribution
+/// `os_release` names.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn window_lacks(list: &str, loads: fn(&str) -> bool, os_release: &str) -> Option<String> {
+    let names = list
+        .lines()
+        .filter_map(|l| l.strip_prefix("- ")?.split(' ').next());
+    let lacks: Vec<String> = names.filter(|l| !loads(l)).map(String::from).collect();
+    (!lacks.is_empty()).then(|| packages_note("reims-ctl's window", &lacks, list, os_release))
+}
+
+/// How to install `libraries`, which `needs_them`, a release archive's QEMU or window, loads and
+/// this system lacks: by `list`, the archive's THIRD-PARTY.txt, which names Debian's package of
+/// each, on the distribution `os_release` names, an /etc/os-release.
+pub fn packages_note(
+    needs_them: &str,
+    libraries: &[String],
+    list: &str,
+    os_release: &str,
+) -> String {
     let (what, it, the_package) = match libraries.len() {
         1 => ("a library", "it", "the package that has it"),
         _ => ("libraries", "them", "the packages that have them"),
@@ -902,7 +901,8 @@ pub fn packages_note(libraries: &[String], list: &str, os_release: &str) -> Stri
     };
     let how = how.unwrap_or_default();
     format!(
-        "QEMU needs {what} this system doesn't have, {}. To get {it}, install {the_package}{how}",
+        "{needs_them} needs {what} this system doesn't have, {}. To get {it}, install \
+         {the_package}{how}",
         libraries.join(", ")
     )
 }
@@ -920,7 +920,7 @@ mod tests {
         let list = "  - libepoxy.so.0 [libepoxy0]\n  - libgdk-3.so.0 [libgtk-3-0t64]\n  \
                     - libgtk-3.so.0 [libgtk-3-0t64]\n";
         let install = |libraries: &[String], os_release: &str| {
-            let said = packages_note(libraries, list, os_release);
+            let said = packages_note("QEMU", libraries, list, os_release);
             said.split_once("install the package")
                 .unwrap()
                 .1
@@ -951,7 +951,7 @@ mod tests {
             );
         }
         assert_eq!(
-            packages_note(&linux, list, "ID=debian\n"),
+            packages_note("QEMU", &linux, list, "ID=debian\n"),
             "QEMU needs libraries this system doesn't have, libepoxy.so.0, libgtk-3.so.0, \
              libgdk-3.so.0. To get them, install the packages that have them: sudo apt install \
              libepoxy0 libgtk-3-0t64"
@@ -972,52 +972,68 @@ mod tests {
         );
     }
 
-    /// On a Mac an archive names every package of Homebrew's it needs and the Mac lacks at once,
-    /// where the system's loader names the first library alone; and Homebrew, where that is
-    /// missing. One QEMU built here has no list, and no such line.
+    /// Where a desktop lacks a library that reims-ctl's window opens as it runs, what the window
+    /// needs and the package that has it are named, on each distribution the archives run on; with
+    /// all of them, nothing is.
     #[test]
-    fn a_mac_s_missing_packages_are_named_in_one_command() {
+    fn a_library_the_window_lacks_names_what_installs_it() {
+        let [wayland, x11] = WINDOW_LIBRARIES;
+        for list in [wayland, x11] {
+            assert_eq!(window_lacks(list, |_| true, "ID=ubuntu\n"), None);
+        }
+        let without_one = |l: &str| l != "libxkbcommon-x11.so.0";
+        for (os_release, how) in [
+            ("ID=ubuntu\n", "sudo apt install libxkbcommon-x11-0"),
+            (
+                "ID=fedora\n",
+                "sudo dnf install 'libxkbcommon-x11.so.0()(64bit)'",
+            ),
+            ("ID=arch\n", "sudo pacman -S --needed libxkbcommon-x11"),
+        ] {
+            assert_eq!(
+                window_lacks(x11, without_one, os_release).unwrap(),
+                format!(
+                    "reims-ctl's window needs a library this system doesn't have, \
+                     libxkbcommon-x11.so.0. To get it, install the package that has it: {how}"
+                )
+            );
+            assert_eq!(window_lacks(wayland, without_one, os_release), None);
+        }
+        // Each has its package on Debian and on Arch Linux.
+        for (list, debian, arch) in [
+            (
+                wayland,
+                "libwayland-client0 libxkbcommon0",
+                "wayland libxkbcommon",
+            ),
+            (
+                x11,
+                "libx11-6 libx11-xcb1 libxcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0",
+                "libx11 libxcb libxcursor libxi libxkbcommon libxkbcommon-x11",
+            ),
+        ] {
+            let none = |os_release: &str| window_lacks(list, |_| false, os_release).unwrap();
+            assert!(none("ID=debian\n").ends_with(&format!(": sudo apt install {debian}")));
+            assert!(none("ID=arch\n").ends_with(&format!(": sudo pacman -S --needed {arch}")));
+        }
+    }
+
+    /// The command that installs packages of Homebrew's, and where Homebrew itself comes from on a
+    /// Mac without it.
+    #[cfg(unix)]
+    #[test]
+    fn homebrew_is_named_where_a_mac_lacks_it() {
         let env = crate::testenv::Env::new("homebrew");
         let brew = env.root.join("homebrew");
-        let list = "Not bundled, needed at run time:\n\
-                    - Homebrew, at /opt/homebrew, with these packages, whose libraries the programs \
-                    name\n  (the version on the build host in brackets):\n  - glib [2.90.2]\n  \
-                    - pixman [0.46.4]\n- macOS 26.0 or later, the newest.\n\
-                    - Links in qemu/, to Homebrew's files, which the library loads (not bundled):\n  \
-                    - qemu/lib/a.dylib -> /opt/homebrew/opt/mesa/lib/a.dylib\n  \
-                    - qemu/lib/b.dylib -> /opt/homebrew/opt/vulkan-loader/lib/b.dylib\n";
-        let all = "QEMU needs packages of Homebrew's that this Mac doesn't have, glib, pixman, mesa, \
-                   vulkan-loader: ";
-        let command = "brew install glib pixman mesa vulkan-loader";
+        let how = || brew_install(&["mesa", "vulkan-loader"], &brew);
+        let command = "run brew install mesa vulkan-loader";
         assert_eq!(
-            homebrew_note(list, &brew).unwrap(),
-            format!("{all}install Homebrew (https://brew.sh), then run {command}")
+            how(),
+            format!("install Homebrew (https://brew.sh), then {command}")
         );
         std::fs::create_dir_all(brew.join("bin")).unwrap();
         std::fs::write(brew.join("bin/brew"), "").unwrap();
-        assert_eq!(
-            homebrew_note(list, &brew).unwrap(),
-            format!("{all}run {command}")
-        );
-        for p in ["glib", "pixman", "vulkan-loader"] {
-            std::fs::create_dir_all(brew.join("opt").join(p)).unwrap();
-        }
-        assert_eq!(
-            homebrew_note(list, &brew).unwrap(),
-            "QEMU needs a package of Homebrew's that this Mac doesn't have, mesa: run brew install \
-             mesa"
-        );
-        std::fs::create_dir_all(brew.join("opt/mesa")).unwrap();
-        assert_eq!(homebrew_note(list, &brew), None);
-        assert_eq!(homebrew_problem(&env.root.join("qemu/bin/qemu")), None);
-        // The list as .github/release.sh writes it.
-        let script = repo_file(".github/release.sh");
-        for line in [
-            "- Homebrew, at /opt/homebrew, with these packages",
-            "  - $f [$(brew list --versions",
-        ] {
-            assert!(script.contains(line), "{line}");
-        }
+        assert_eq!(how(), command);
     }
 
     /// Where no GPU's Vulkan driver is found, the message gives the packages by the distribution, and
@@ -1850,6 +1866,95 @@ mod tests {
         );
         let said: String = want.iter().map(|(n, v)| format!("{n}={v}\n")).collect();
         assert_eq!(String::from_utf8(out.stdout).unwrap(), said);
+    }
+
+    /// The installer replaces nothing until both programs are built, the window after reims-ctl, and
+    /// has the QEMU it built taken last, by the reims-ctl it installed: a build that stops leaves the
+    /// install as it was, with the QEMU that matches it, and an open window that finds its file
+    /// replaced starts again on the new reims-ctl.
+    #[cfg(unix)]
+    #[test]
+    fn the_installer_replaces_nothing_until_all_is_built_and_links_its_qemu_last() {
+        let dir = std::env::var_os("CARGO_MANIFEST_DIR")
+            .expect("CARGO_MANIFEST_DIR: run the tests with cargo");
+        let text =
+            std::fs::read_to_string(Path::new(&dir).join("../../scripts/install-ctl.sh")).unwrap();
+        let start = text.find("\nsay \"Installing reims-ctl and").unwrap();
+        let end = text.find("\n# check_note BIN").unwrap();
+        let installs = &text[start..end];
+        let functions: String = ["set_aside", "put_back", "replacing"]
+            .iter()
+            .map(|f| script_function(&text, f))
+            .collect();
+        // Runs the installer's step over an earlier install, with a cargo that stops at `stops`:
+        // what was built, installed and run, in order, and the programs left.
+        let run = |stops: &str| {
+            let env = crate::testenv::Env::new("install-order");
+            let d = &env.root;
+            std::fs::create_dir_all(d.join("bin")).unwrap();
+            for program in ["reims-ctl", "reims-ctl-gui"] {
+                let old = format!(
+                    "#!/bin/sh\necho \"old {program} $1\" >>'{0}/log'\n",
+                    d.display()
+                );
+                crate::testenv::program(&d.join("bin").join(program), &old);
+            }
+            let cargo = format!(
+                r#"#!/bin/sh
+for last; do :; done
+did="$1 $(basename "${{last%/Cargo.toml}}")"
+echo "$did" >>'{0}/log'
+[ "$did" != '{stops}' ] || exit 101
+[ "$1" = install ] || exit 0
+program=$(basename "$last")
+printf '#!/bin/sh\necho "new %s $1 $5" >>"%s"\n' "$program" '{0}/log' >'{0}/bin/'"$program"
+chmod +x '{0}/bin/'"$program"
+"#,
+                d.display()
+            );
+            std::fs::create_dir_all(d.join("path")).unwrap();
+            crate::testenv::program(&d.join("path/cargo"), &cargo);
+            let body = format!(
+                "set -euo pipefail\nPATH='{0}/path':$PATH CARGO_INSTALL_ROOT='{0}' ROOT='{0}'\n\
+                 CACHE='{0}' BUILDS='{0}' DATA='{0}' QEMU_DIR='{0}/qemu/new' COMMIT=c\n\
+                 WINDOWS=0 EXE=\nsay() {{ :; }}\nshown() {{ echo \"$1\"; }}\ndie() {{ exit 1; }}\n\
+                 letters_fit() {{ :; }}\n{functions}{installs}",
+                d.display()
+            );
+            let out = bash().args(["-c", &body]).output().unwrap();
+            let log = std::fs::read_to_string(d.join("log")).unwrap();
+            let kept = std::fs::read_to_string(d.join("bin/reims-ctl"))
+                .unwrap()
+                .contains("old reims-ctl");
+            let log: Vec<String> = log.lines().map(str::to_string).collect();
+            (out.status.success(), log, kept)
+        };
+        let qemu = |log: &[String]| {
+            log.iter()
+                .filter(|l| l.contains("__record-install"))
+                .count()
+        };
+
+        let (done, log, _) = run("");
+        assert!(done, "{log:?}");
+        assert_eq!(log.len(), 4, "{log:?}");
+        assert_eq!(
+            log[..3],
+            [
+                "build reims-ctl-gui",
+                "install reims-ctl",
+                "install reims-ctl-gui"
+            ]
+        );
+        assert!(
+            log[3].starts_with("new reims-ctl __record-install") && log[3].ends_with("/qemu/new"),
+            "{log:?}"
+        );
+        for stops in ["build reims-ctl-gui", "install reims-ctl"] {
+            let (done, log, kept) = run(stops);
+            assert!(!done && kept, "{stops}: {log:?}");
+            assert_eq!(qemu(&log), 0, "{stops}: {log:?}");
+        }
     }
 
     /// Runs `body` in bash with the installer's `set_aside` and `put_back` defined, in `dir`;

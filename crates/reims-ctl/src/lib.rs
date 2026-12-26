@@ -32,6 +32,8 @@ mod film;
 mod firmware_vars;
 mod first_boot;
 mod form;
+#[cfg(all(test, unix))]
+mod get_sh;
 mod gpu;
 mod hands;
 mod hold;
@@ -42,6 +44,7 @@ mod logs;
 mod macos;
 mod mcp;
 mod migrate;
+mod new_disk;
 mod opencore;
 mod os;
 mod outbox;
@@ -81,6 +84,8 @@ pub use tui::desktop;
 
 /// The program `reims-ctl`: runs the command its arguments name, and exits with its status.
 pub fn main() {
+    #[cfg(target_os = "macos")]
+    os::note_given();
     quiet_on_closed_stdout();
     update::note_binary();
     let cli = cli::parse();

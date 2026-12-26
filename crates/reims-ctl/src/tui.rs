@@ -14,7 +14,7 @@ pub mod desktop;
 
 use crate::cli::{self, delete_vm, describe, set_installer};
 use crate::create::{self, DiskSource, ImportMode, Spec};
-use crate::form::{self, Field, Form, opts};
+use crate::form::{self, Field, Form, Names, opts, sentence};
 use crate::gpu::GpuInfo;
 use crate::host::{Host, Os, Profile};
 use crate::release::Kind;
@@ -42,6 +42,8 @@ use ratatui::widgets::{Block, Cell, Clear, Paragraph, Row, Table, TableState, Wr
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::IsTerminal;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -94,6 +96,7 @@ pub fn run() -> Result<()> {
         }
         hook(info);
     }));
+    app.look_at_services();
     let result = app.run(&mut terminal);
     let _ = app.hand_over();
     crate::os::restore_terminal();
@@ -101,7 +104,7 @@ pub fn run() -> Result<()> {
     stop_restores();
     stop_snapshots();
     stop_compactions();
-    if crate::os::closed() {
+    if terminal_closed(crate::os::closed(), &result) {
         // What the closed terminal failed is no error, and nothing starts again without it.
         return Ok(());
     }
@@ -114,6 +117,16 @@ pub fn run() -> Result<()> {
         return restart(exe);
     }
     Ok(())
+}
+
+/// Whether the terminal closed under the interface, which ended with `result`: the signal of it came
+/// (`closed`), or a draw failed as a closed terminal's does, which can be before the signal is
+/// there. Each error the interface ends with is of its terminal: what its work fails, it shows.
+fn terminal_closed(closed: bool, result: &Result<()>) -> bool {
+    let of_terminal = |e: &(dyn std::error::Error + 'static)| {
+        (e.downcast_ref::<std::io::Error>()).is_some_and(crate::os::says_closed)
+    };
+    closed || result.as_ref().is_err_and(|e| e.chain().any(of_terminal))
 }
 
 /// Stops the restores of arm64 VMs, and the copies and conversions of x86-64 VMs' disks and
@@ -229,6 +242,8 @@ struct Said {
     line: String,
     stated: Option<Stated>,
     began: Option<Began>,
+    /// The work was to shut the VM down, whose macOS is not up yet: it asks whether to power it off.
+    not_up: bool,
 }
 
 /// What a start says, apart, for the window (desktop.rs): the terminal interface has it in the
@@ -244,6 +259,8 @@ struct Began {
     cut: Option<String>,
     /// What the start did to the VM's settings first, and why.
     done: Vec<String>,
+    /// The VM is up in its own window, with nothing left for reims-ctl to do.
+    shown: bool,
 }
 
 impl Said {
@@ -258,6 +275,7 @@ impl Said {
             line,
             stated,
             began: None,
+            not_up: false,
         }
     }
 }
@@ -268,6 +286,7 @@ impl From<String> for Said {
             line,
             stated: None,
             began: None,
+            not_up: false,
         }
     }
 }
@@ -412,6 +431,10 @@ enum Action {
     Snapshots(String),
     /// Installs the host's Bluetooth sharing service, for the VM ([`sharing_offer`]).
     InstallSharing(String),
+    /// Puts this version's sharing services in the place of the older ones ([`services_offer`]).
+    RenewServices,
+    /// Keeps the older ones, and that these were asked about.
+    PutOffServices,
     Quit,
 }
 
@@ -486,6 +509,20 @@ struct HostWireless {
     install_service: fn(Host) -> Result<String>,
 }
 
+/// What the host answers of its sharing services where they are an older install's; a test answers for
+/// it.
+#[derive(Clone, Copy)]
+struct HostServices {
+    /// The question whether to renew them; None where none is older.
+    asked: fn() -> Option<String>,
+    /// Whether the user said "not now" to it.
+    put_off: fn() -> bool,
+    /// Keeps that they did.
+    keep_put_off: fn() -> Result<()>,
+    /// Renews them, on the plain terminal.
+    renew: fn() -> Result<String>,
+}
+
 struct App {
     host: Host,
     rows: Vec<VmRow>,
@@ -500,6 +537,11 @@ struct App {
     /// What the last start of each VM said.
     began: BTreeMap<String, Began>,
     activity: BTreeMap<String, String>,
+    /// The VMs whose work under way is their start.
+    starting: BTreeMap<String, Arc<AtomicBool>>,
+    /// The last work `spawn` began of each VM: one before it, which a power-off took the VM from,
+    /// says nothing more of it.
+    last_work: BTreeMap<String, u64>,
     /// The VMs whose QMP socket a thread is asking whether QEMU paused them (probe_paused).
     probing: BTreeSet<String>,
     tx: Sender<Msg>,
@@ -525,6 +567,14 @@ struct App {
     /// open.
     wireless_on: Option<String>,
     host_wireless: HostWireless,
+    host_services: HostServices,
+    /// Whether the host's sharing services are an older install's, as the terminal interface alone
+    /// looks ([`App::look_at_services`]): the window asks about them in its own way.
+    old_services: bool,
+    /// The question whether to renew them waits until no other view is open.
+    ask_services: bool,
+    /// The run loop is to renew them, as sudo needs the terminal.
+    pending_services: bool,
     /// The macOS versions reims-util downloads, read when the first x86-64 VM's form opens.
     macos_versions: Option<Result<Vec<reims_util::Version>, String>>,
     /// Apple's catalog of IPSWs, once read.
@@ -568,6 +618,8 @@ impl App {
             brief: None,
             began: BTreeMap::new(),
             activity: BTreeMap::new(),
+            starting: BTreeMap::new(),
+            last_work: BTreeMap::new(),
             probing: BTreeSet::new(),
             tx,
             rx,
@@ -589,6 +641,15 @@ impl App {
                 offers_service: crate::wireless::can_install_the_service,
                 install_service: |host| bluetooth_sharing::install(host, &|_| true),
             },
+            host_services: HostServices {
+                asked: bluetooth_sharing::renewal_asked,
+                put_off: bluetooth_sharing::renewal_put_off,
+                keep_put_off: bluetooth_sharing::put_off_renewal,
+                renew: || bluetooth_sharing::renew(bluetooth_sharing::Asks::Terminal),
+            },
+            old_services: false,
+            ask_services: false,
+            pending_services: false,
             macos_versions: None,
             ipsw_catalog: None,
             ipsws_asked: false,
@@ -652,6 +713,9 @@ impl App {
     fn done(&mut self, vm: &str, said: Said) {
         self.say(&said.line, Level::Ok);
         self.stated = said.stated;
+        if said.not_up && self.overlay.is_none() {
+            self.ask_power_off(vm, NOT_UP);
+        }
         if let Some(b) = said.began {
             self.brief = Some(b.line.clone());
             self.began.insert(vm.to_string(), b);
@@ -772,6 +836,12 @@ impl App {
             (None, _) => Some(self.table.selected().unwrap_or(0).min(self.rows.len() - 1)),
         });
         self.read_problems();
+        if matches!(self.overlay, Some(Overlay::Form(FormKind::Create(_), _))) {
+            let taken = self.taken();
+            if let Some(Overlay::Form(_, f)) = &mut self.overlay {
+                f.set_taken(taken);
+            }
+        }
         self.last_registry = Instant::now();
         self.last_state = Instant::now();
         self.restate();
@@ -791,7 +861,7 @@ impl App {
         self.restate();
         // Devices plugged in or out show as they are.
         if let Some(Overlay::Usb { devices, .. }) = &mut self.overlay {
-            *devices = usb::host_devices();
+            *devices = usb::with_disks();
         }
         if let Some(Overlay::Disks { found, .. }) = &mut self.overlay {
             *found = disks::host_disks();
@@ -898,14 +968,13 @@ impl App {
         }
     }
 
-    /// Whether the VM named `vm` runs; where it does, says to shut it down before `then`.
-    fn runs_first(&mut self, vm: &str, then: &str) -> bool {
-        let runs = self.runs(vm);
-        if runs {
-            let s = format!("{vm} is running: shut it down first (x), then {then}");
-            self.say(&s, Level::Warn);
+    /// Whether the snapshots of the VM named `vm` wait ([`App::snapshots_wait`]), and says why.
+    fn snapshots_held(&mut self, vm: &str) -> bool {
+        let wait = self.snapshots_wait(vm);
+        if let Some(why) = &wait {
+            self.say(why, Level::Warn);
         }
-        runs
+        wait.is_some()
     }
 
     /// Takes a snapshot of the VM named `vm`, by `name` or the time it is taken. Where its raw
@@ -913,7 +982,7 @@ impl App {
     /// first, unless `copy` agreed to it.
     fn take_snapshot(&mut self, vm: &str, name: Option<String>, copy: bool) {
         let Some(v) = self.vm_named(vm) else { return };
-        if self.runs_first(vm, "take the snapshot") {
+        if self.snapshots_held(vm) {
             return;
         }
         if !copy {
@@ -971,7 +1040,7 @@ impl App {
             KeyCode::Esc | KeyCode::Char('q') => return,
             KeyCode::Char('r') => return self.open_snapshots_of(&vm),
             KeyCode::Char('t') => {
-                if !self.runs_first(&vm, "take the snapshot") {
+                if !self.snapshots_held(&vm) {
                     let field = Field::text(
                         "name",
                         "Name",
@@ -979,7 +1048,8 @@ impl App {
                         "What to call the snapshot, such as before the update. Left empty, it's \
                          named by the date and time it's taken.",
                     )
-                    .placeholder("the date and time");
+                    .placeholder("the date and time")
+                    .names(Names::Snapshot, taken_by(&items, None));
                     let form =
                         Form::new(&format!("Take a snapshot of {vm}"), "Take it", vec![field]);
                     self.overlay =
@@ -989,7 +1059,9 @@ impl App {
             }
             KeyCode::Char('n') => {
                 if let Some(s) = selected {
-                    let field = Field::text("name", "Name", &s.name, "The snapshot's new name.");
+                    let field = Field::text("name", "Name", &s.name, "The snapshot's new name.")
+                        .needed("Give it a name.")
+                        .names(Names::Snapshot, taken_by(&items, Some(&s.name)));
                     let form = Form::new(&format!("Rename {:?}", s.name), "Rename it", vec![field]);
                     self.overlay = Some(Overlay::Form(
                         FormKind::Snapshot {
@@ -1003,7 +1075,7 @@ impl App {
             }
             KeyCode::Enter => {
                 if let Some(s) = selected
-                    && !self.runs_first(&vm, "restore the snapshot")
+                    && !self.snapshots_held(&vm)
                 {
                     let copy = self
                         .vm_named(&vm)
@@ -1035,7 +1107,9 @@ impl App {
                 }
             }
             KeyCode::Char('d') | KeyCode::Delete => {
-                if let Some(s) = selected {
+                if let Some(s) = selected
+                    && !self.snapshots_held(&vm)
+                {
                     let held = items[choice].1.describe();
                     self.overlay = Some(Overlay::Confirm {
                         title: format!("Delete the snapshot {:?}?", s.name),
@@ -1078,6 +1152,7 @@ impl App {
         self.activity.insert(vm.to_string(), first.to_string());
         self.spawned += 1;
         let id = self.spawned;
+        self.last_work.insert(vm.to_string(), id);
         let tx = self.tx.clone();
         let name = vm.to_string();
         std::thread::spawn(move || {
@@ -1092,6 +1167,16 @@ impl App {
             let _ = tx.send(Msg::Done(name, id, r));
         });
         Some(id)
+    }
+
+    /// Whether the VM named `vm` starts, and was stopped meanwhile.
+    fn called_off(&self, vm: &str) -> bool {
+        (self.starting.get(vm)).is_some_and(|off| off.load(Ordering::SeqCst))
+    }
+
+    /// Whether other work of `vm`'s began after the one of `id`.
+    fn taken_over(&self, vm: &str, id: u64) -> bool {
+        self.last_work.get(vm).is_some_and(|last| *last > id)
     }
 
     /// `spawn`, for a form's submit: the form shows the work's steps until it ends.
@@ -1135,6 +1220,9 @@ impl App {
             }
             if let Some(vm) = self.pending_sharing.take() {
                 self.install_sharing(terminal, &vm)?;
+            }
+            if std::mem::take(&mut self.pending_services) {
+                self.renew_services(terminal)?;
             }
             while let Ok(m) = self.rx.try_recv() {
                 self.message(m);
@@ -1200,6 +1288,40 @@ impl App {
         Ok(())
     }
 
+    /// Looks whether the host's sharing services are an older install's, as the terminal interface
+    /// opens: it then asks once whether to renew them, unless the user said "not now" to these
+    /// before, and offers it by a key for as long as they are.
+    fn look_at_services(&mut self) {
+        self.old_services = (self.host_services.asked)().is_some();
+        self.ask_services = self.old_services && !(self.host_services.put_off)();
+        self.open_waiting();
+    }
+
+    /// Opens the question whether to renew the host's older services, where they still are older.
+    fn ask_services(&mut self) {
+        match (self.host_services.asked)() {
+            Some(asked) => self.overlay = Some(services_offer(asked)),
+            None => {
+                self.old_services = false;
+                self.say("the services are this version's already", Level::Info);
+            }
+        }
+    }
+
+    /// Renews the host's older services on the plain terminal, where sudo asks for the password:
+    /// [`services_offer`] had the yes to it.
+    fn renew_services(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
+        let HostServices { asked, renew, .. } = self.host_services;
+        match self.on_plain_terminal(terminal, renew)? {
+            Ok(said) => self.say(&said, Level::Ok),
+            Err(e) => self.failed("services", format!("{e:#}")),
+        }
+        self.old_services = asked().is_some();
+        let _ = self.reload();
+        self.open_waiting();
+        Ok(())
+    }
+
     /// Says the error `e` of `vm`'s, which shows whole where the status line cuts it.
     fn failed(&mut self, vm: &str, e: String) {
         self.say(&format!("{vm}: {e}"), Level::Error);
@@ -1226,6 +1348,7 @@ impl App {
                 // Its QEMU ended, or runs again.
                 let _ = self.reload();
             }
+            Msg::Progress(vm, id, _) if self.taken_over(&vm, id) || self.called_off(&vm) => {}
             Msg::Progress(vm, id, s) => {
                 self.say(&format!("{vm}: {s}"), Level::Info);
                 if let Some(Overlay::Form(_, f)) = &mut self.overlay
@@ -1237,7 +1360,11 @@ impl App {
                 self.activity.insert(vm, s);
             }
             Msg::Done(vm, id, r) => {
-                self.activity.remove(&vm);
+                let over = self.taken_over(&vm, id);
+                if !over {
+                    self.activity.remove(&vm);
+                    self.starting.remove(&vm);
+                }
                 // The form that started the work: open, or closed while it ran.
                 let form = match self.overlay.take() {
                     Some(Overlay::Form(kind, f)) if matches!(f.busy, Some((w, _)) if w == id) => {
@@ -1249,6 +1376,7 @@ impl App {
                     }
                 };
                 match r {
+                    _ if over && form.is_none() => {}
                     Ok(said) => {
                         self.done(&vm, said);
                         if let Some((FormKind::Create(_), f)) = &form
@@ -1358,8 +1486,9 @@ impl App {
         self.open_waiting();
     }
 
-    /// Opens a form whose work failed, shows an error the status line cut, or offers the Bluetooth
-    /// sharing service for a VM whose wireless was turned on, once no other view is open.
+    /// Opens a form whose work failed, shows an error the status line cut, offers the Bluetooth
+    /// sharing service for a VM whose wireless was turned on, or asks about older services, once no
+    /// other view is open.
     fn open_waiting(&mut self) {
         if self.overlay.is_some() {
             return;
@@ -1378,6 +1507,8 @@ impl App {
                 .is_some_and(|v| (self.host_wireless.offers_service)(&v, self.host))
         {
             self.overlay = Some(sharing_offer(vm, bluetooth_sharing::what_here(self.host)));
+        } else if std::mem::take(&mut self.ask_services) {
+            self.ask_services();
         }
     }
 
@@ -1394,7 +1525,13 @@ impl App {
             KeyCode::Left | KeyCode::Up | KeyCode::BackTab => (choice + n - 1) % n,
             KeyCode::Right | KeyCode::Down | KeyCode::Tab => (choice + 1) % n,
             KeyCode::Enter => return self.act(options[choice].1.clone()),
-            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('n') => return,
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('n') => {
+                // Closed without an answer, the question about the services is put off too.
+                if matches!(options[0].1, Action::PutOffServices) {
+                    self.act(Action::PutOffServices);
+                }
+                return;
+            }
             _ => choice,
         };
         self.overlay = Some(Overlay::Confirm {
@@ -1516,7 +1653,7 @@ impl App {
             return;
         };
         let Some(row) = self.rows.get(i) else { return };
-        let Some(&(first, _)) = vm_menu(row, all, self.host).first() else {
+        let Some(&(first, _)) = self.menu_items(&row.name, all).first() else {
             return;
         };
         // The name shows on the VM's row, past the highlight symbol.
@@ -1536,8 +1673,22 @@ impl App {
         self.rows
             .iter()
             .find(|r| r.name == name)
-            .map(|r| vm_menu(r, all, self.host))
+            .map(|r| {
+                let mut items = self.menu_of(r, all);
+                items.retain(|(c, _)| all || self.blocked(r, *c).is_none());
+                items
+            })
             .unwrap_or_default()
+    }
+
+    /// [`vm_menu`], where a VM that starts can be stopped, and not started once more.
+    fn menu_of(&self, r: &VmRow, all: bool) -> Vec<(VmCommand, &'static str)> {
+        let mut items = vm_menu(r, all, self.host);
+        if self.starting.contains_key(&r.name) && !all && r.pid.is_none() {
+            items.retain(|(c, _)| *c != VmCommand::Start);
+            items.insert(0, (VmCommand::Stop, STOP));
+        }
+        items
     }
 
     /// Does `c` to the VM named `vm`, the one a menu was opened on, which another VM may have
@@ -1578,7 +1729,7 @@ impl App {
                         .rows
                         .iter()
                         .find(|r| &r.name == vm)
-                        .map(|r| r.dir.join("launch.sh"));
+                        .map(|r| r.dir.join(cli::SCRIPT_FILE));
                     if let Some(p) = r {
                         let res =
                             std::fs::write(&p, script).and_then(|_| crate::os::set_mode(&p, 0o755));
@@ -1682,6 +1833,7 @@ impl App {
             KeyCode::Enter => self.open_menu(None, k.modifiers.contains(KeyModifiers::CONTROL)),
             KeyCode::Delete => self.ask_delete(),
             KeyCode::Char('u') => self.ask_update(),
+            KeyCode::Char('B') if self.old_services => self.ask_services(),
             KeyCode::Char('D') => self.open_downloads(),
             KeyCode::Char('r') => {
                 let _ = self.reload();
@@ -1692,6 +1844,14 @@ impl App {
     }
 
     fn command(&mut self, c: VmCommand) {
+        // What works on the VM says itself that it is busy.
+        let busy = |r: &VmRow| self.activity.contains_key(&r.name);
+        if let Some(why) = (self.selected())
+            .filter(|r| c == VmCommand::Delete || !busy(r))
+            .and_then(|r| self.blocked(r, c))
+        {
+            return self.say(&why, Level::Warn);
+        }
         match c {
             VmCommand::Start => self.start(),
             VmCommand::View => self.view_screen(),
@@ -1709,6 +1869,85 @@ impl App {
             VmCommand::Report => self.report(),
             VmCommand::UpdateOpencore => self.ask_update_opencore(),
             VmCommand::Delete => self.ask_delete(),
+        }
+    }
+
+    /// Why `c` can't be done with the VM of `row` as it is now, though its state has it in its menu:
+    /// what the command would be refused for, where that is known before it is asked for.
+    fn blocked(&self, row: &VmRow, c: VmCommand) -> Option<String> {
+        use VmCommand as C;
+        let vm = row.vm.as_ref().ok()?;
+        let name = &row.name;
+        // reims-ctl does one thing with a VM at a time. A start can be stopped, once.
+        if c == C::Stop && self.starting.contains_key(name) && !self.called_off(name) {
+            return None;
+        }
+        let alone = matches!(
+            c,
+            C::Start | C::Stop | C::Suspend | C::Resume | C::Report | C::UpdateOpencore | C::Delete
+        );
+        if let Some(step) = self.activity.get(name).filter(|_| alone) {
+            return Some(format!("{name} is busy: {step}"));
+        }
+        let state = State::of(vm, row.pid.is_some(), row.paused.is_some());
+        match (state, c) {
+            (State::Suspending, C::Stop | C::Suspend | C::Resume | C::Report) => Some(format!(
+                "{name} is being suspended, and turns off by itself once it is saved."
+            )),
+            (State::Suspended, C::Edit | C::ToggleLogs | C::Usb | C::Disks | C::UpdateOpencore) => {
+                Some(format!(
+                    "{name} is suspended, and its settings can't change until it is back. Start it \
+                 first."
+                ))
+            }
+            (State::Running | State::Paused, C::Suspend) => {
+                crate::suspend::known_refusal(vm, self.host, state == State::Paused)
+            }
+            (_, C::ViewLogs) if !vm.qemu_log().exists() && !vm.serial_log().exists() => {
+                Some(format!("{name} has not run yet, so it has no logs."))
+            }
+            _ => None,
+        }
+    }
+
+    /// Why the VM named `vm` can't be given a new snapshot now, or go back to one, or lose one.
+    fn snapshots_wait(&self, vm: &str) -> Option<String> {
+        let row = self.rows.iter().find(|r| r.name == vm)?;
+        if let Some(step) = self.activity.get(vm) {
+            return Some(format!("{vm} is busy: {step}"));
+        }
+        if row.pid.is_some() {
+            return Some(format!(
+                "{vm} is running. Stop it to take a snapshot, go back to one or delete one."
+            ));
+        }
+        let of = row.vm.as_ref().ok()?;
+        if crate::suspend::saved(of) {
+            return Some(format!(
+                "{vm} is suspended. Start it, then stop it, to take a snapshot, go back to one \
+                 or delete one."
+            ));
+        }
+        crate::first_boot::left(of).then(|| {
+            format!(
+                "{vm} has not finished its first start, and could not go back to before it. Start \
+                 it once, and stop it when macOS is up."
+            )
+        })
+    }
+
+    /// Why reims-ctl can't update itself here.
+    fn no_update() -> Option<String> {
+        match update::Source::here() {
+            Ok(update::Source::Package(p)) => Some(p.note()),
+            Ok(update::Source::Checkout) => match install::Install::load() {
+                Ok(None) => Some(format!(
+                    "no install record: run {} in your reims-vgpu checkout once",
+                    install::INSTALL_SCRIPT
+                )),
+                _ => None,
+            },
+            _ => None,
         }
     }
 
@@ -1745,12 +1984,17 @@ impl App {
             Action::Usb { vm, row } => {
                 self.overlay = Some(Overlay::Usb {
                     vm,
-                    devices: usb::host_devices(),
+                    devices: usb::with_disks(),
                     at: Some(*row),
                 })
             }
             Action::Quit => self.quit = true,
             Action::InstallSharing(vm) => self.pending_sharing = Some(vm),
+            Action::RenewServices => self.pending_services = true,
+            Action::PutOffServices => match (self.host_services.keep_put_off)() {
+                Ok(()) => self.say("not now: B updates the services later", Level::Info),
+                Err(e) => self.failed("services", format!("{e:#}")),
+            },
             Action::Snapshots(vm) => self.open_snapshots_of(&vm),
             Action::TakeSnapshot { vm, name, copy } => self.take_snapshot(&vm, name, copy),
             Action::RestoreSnapshot { vm, snapshot } => {
@@ -1797,6 +2041,9 @@ impl App {
                     return;
                 };
                 self.activity.remove(&name);
+                if let Some(called_off) = self.starting.remove(&name) {
+                    called_off.store(true, Ordering::SeqCst);
+                }
                 self.spawn(&name, "powering off", move |p| {
                     runtime::stop(&vm, true, None, |s| p(s))?;
                     let s = format!("{}: powered off", vm.name());
@@ -1827,7 +2074,10 @@ impl App {
         // What runtime::warnings finds shows in the VM's details, not here.
         let host = self.host;
         let tx = self.tx.clone();
-        self.spawn(&vm.config.name.clone(), "starting", move |p| {
+        let name = vm.config.name.clone();
+        let extras = runtime::StartExtras::default();
+        let called_off = extras.called_off.clone();
+        let work = self.spawn(&name, "starting", move |p| {
             // What the start did to its settings first, and why, follows the start's line.
             let mut said = Vec::new();
             let held = runtime::hold_to_start(&vm, p)?;
@@ -1838,12 +2088,23 @@ impl App {
             drop(held);
             // A start that fails still tells what was done to the VM first, as the move of its
             // disk to NVMe, which stays.
-            let started =
-                match runtime::start(&vm, host, false, &runtime::StartExtras::default(), p) {
-                    Ok(started) => started,
-                    Err(e) if said.is_empty() => return Err(e),
-                    Err(e) => bail!("{e:#}; before that, {}", said.join("; ")),
-                };
+            let started = match runtime::start(&vm, host, false, &extras, p) {
+                Ok(started) => started,
+                Err(e) if e.is::<runtime::CalledOff>() => {
+                    let how = match crate::suspend::saved(&vm) {
+                        true => "still suspended, as you stopped it while it started",
+                        false => "stopped before macOS was up",
+                    };
+                    let mut s = format!("{}: {how}", vm.name());
+                    for n in &said {
+                        s.push_str("; ");
+                        s.push_str(n);
+                    }
+                    return Ok(Said::stating(s, vm.name(), None));
+                }
+                Err(e) if said.is_empty() => return Err(e),
+                Err(e) => bail!("{e:#}; before that, {}", said.join("; ")),
+            };
             if started.first_boot {
                 watch_first_boot(vm.clone(), host, tx);
             }
@@ -1855,6 +2116,7 @@ impl App {
             }
             let mut heed = warned;
             heed.extend(started.notes);
+            let shown = matches!(started.window, StartWindow::Open);
             let line = match started.window {
                 StartWindow::Open => format!("{} is running", vm.name()),
                 StartWindow::NotShown => {
@@ -1874,12 +2136,16 @@ impl App {
                 heed,
                 cut: started.launch_note,
                 done: said,
+                shown: shown && !started.first_boot,
             };
             Ok(Said {
                 began: Some(began),
                 ..Said::stating(s, vm.name(), Some(started.pid))
             })
         });
+        if work.is_some() {
+            self.starting.insert(name, called_off);
+        }
     }
 
     /// Says that the VM named `name` is not running.
@@ -1887,13 +2153,41 @@ impl App {
         self.say_state(&format!("{name} is not running"), Level::Info, name, None);
     }
 
+    /// Stops the VM's start where the guest does not run yet, or can still be sent back to its
+    /// saved state: nothing is lost then, and nobody is asked. Whether that is so.
+    fn call_off(&mut self, vm: &Vm) -> bool {
+        let Some(called_off) = self.starting.get(vm.name()) else {
+            return false;
+        };
+        if runtime::pid(vm).is_some() && !crate::suspend::saved(vm) {
+            return false;
+        }
+        called_off.store(true, Ordering::SeqCst);
+        self.activity.insert(vm.name().into(), "stopping".into());
+        self.say(&format!("{}: stopping", vm.name()), Level::Info);
+        true
+    }
+
     fn stop(&mut self) {
         let Some(vm) = self.selected_vm() else { return };
+        if self.call_off(&vm) {
+            return;
+        }
+        if self.starting.contains_key(vm.name()) {
+            return self.ask_power_off(vm.name(), NOT_UP);
+        }
         if !runtime::running(&vm) {
             return self.not_running(vm.name());
         }
         let timeout = vm.config.stop_timeout();
         self.spawn(&vm.config.name.clone(), "shutting down", move |p| {
+            if runtime::no_macos_yet(&vm) {
+                let s = format!("{}: macOS isn't up yet", vm.name());
+                return Ok(Said {
+                    not_up: true,
+                    ..Said::stating(s, vm.name(), runtime::pid(&vm))
+                });
+            }
             let how = match runtime::stop(&vm, false, timeout, |s| p(s))? {
                 runtime::Off::Shut => "stopped",
                 runtime::Off::Cut => "powered off: macOS did not shut down",
@@ -1939,14 +2233,18 @@ impl App {
              up: what is unsaved in its open apps is lost."
         } else {
             "Powering off is pulling the plug: whatever the guest has not written to its disk is lost. \
-             Stop (x) asks the guest to shut down first."
+             Stop VM (x) asks the guest to shut down first."
         };
+        self.ask_power_off(&name, body);
+    }
+
+    fn ask_power_off(&mut self, name: &str, body: &str) {
         self.overlay = Some(Overlay::Confirm {
             title: format!("Power off {name}?"),
             body: body.into(),
             options: vec![
                 ("Cancel", Action::None),
-                ("Power off", Action::ForceStop(name)),
+                ("Power off", Action::ForceStop(name.into())),
             ],
             choice: 0,
         });
@@ -1978,30 +2276,44 @@ impl App {
             return;
         }
         let dir = paths::tilde(&row.dir);
-        let lost = crate::cli::also_lost(&row.dir);
-        self.overlay = Some(Overlay::Confirm {
-            title: format!("Delete {name}?"),
-            body: format!(
-                "{lost}Deleting the VM and its files removes {dir}, with its disks, for good. Keeping its \
-                 files only takes it off this list. A disk used in place, outside that directory, stays either way."
+        let keeping = (
+            "Delete it, keep its files",
+            Action::Delete {
+                vm: name.clone(),
+                keep_files: true,
+            },
+        );
+        let title = format!("Delete {name}?");
+        // Its files can't go where another VM's are among them.
+        let (body, options) = match crate::cli::files_in_use(&name, &row.dir) {
+            Some(why) => (
+                format!("Its files stay: {why}. Deleting it only takes it off this list."),
+                vec![("Cancel", Action::None), keeping],
             ),
-            options: vec![
-                ("Cancel", Action::None),
-                (
-                    "Delete it and its files",
-                    Action::Delete {
-                        vm: name.clone(),
-                        keep_files: false,
-                    },
+            None => (
+                format!(
+                    "{}Deleting the VM and its files removes {dir}, with its disks, for good. Keeping \
+                     its files only takes it off this list. A disk used in place, outside that \
+                     directory, stays either way.",
+                    crate::cli::also_lost(&row.dir)
                 ),
-                (
-                    "Delete it, keep its files",
-                    Action::Delete {
-                        vm: name,
-                        keep_files: true,
-                    },
-                ),
-            ],
+                vec![
+                    ("Cancel", Action::None),
+                    (
+                        "Delete it and its files",
+                        Action::Delete {
+                            vm: name,
+                            keep_files: false,
+                        },
+                    ),
+                    keeping,
+                ],
+            ),
+        };
+        self.overlay = Some(Overlay::Confirm {
+            title,
+            body,
+            options,
             choice: 0,
         });
     }
@@ -2058,8 +2370,10 @@ impl App {
     }
 
     fn ask_update(&mut self) {
+        if let Some(why) = App::no_update() {
+            return self.say(&why, Level::Warn);
+        }
         let source = match update::Source::here() {
-            Ok(update::Source::Package(p)) => return self.say(&p.note(), Level::Info),
             Ok(s) => s,
             Err(e) => return self.say(&format!("{e:#}"), Level::Error),
         };
@@ -2088,16 +2402,8 @@ impl App {
         }
         let i = match install::Install::load() {
             Ok(Some(i)) => i,
-            Ok(None) => {
-                self.say(
-                    &format!(
-                        "no install record: run {} in your reims-vgpu checkout once",
-                        install::INSTALL_SCRIPT
-                    ),
-                    Level::Error,
-                );
-                return;
-            }
+            // Said above.
+            Ok(None) => return,
             Err(e) => {
                 self.say(&format!("{e:#}"), Level::Error);
                 return;
@@ -2186,12 +2492,19 @@ impl App {
         if let Err(why) = usb_available(self.host, &vm) {
             return self.say(&why, Level::Warn);
         }
-        let devices = usb::host_devices();
+        let devices = usb::with_disks();
         self.overlay = Some(Overlay::Usb {
             vm: vm.config.name.clone(),
             at: self.usb_rows(vm.name(), &devices).into_iter().next(),
             devices,
         });
+    }
+
+    /// How many of the host's USB devices the VM named `vm` takes beside its webcam.
+    fn usb_most(&self, vm: &str) -> usize {
+        let vm = self.vm_named(vm);
+        let max = usb::devices_max(vm.as_ref().map_or(Profile::Q35X86_64, |v| v.config.profile));
+        max - usize::from(vm.is_some_and(|v| !v.config.webcam.is_off()))
     }
 
     /// The rows of the USB devices' view of the VM named `vm`: the host's `devices`, each
@@ -2205,7 +2518,7 @@ impl App {
 
     fn open_downloads(&mut self) {
         self.overlay = Some(Overlay::Downloads {
-            items: crate::downloads::list(),
+            items: crate::downloads::list_in_use(),
             choice: 0,
         });
     }
@@ -2251,7 +2564,7 @@ impl App {
         match k.code {
             KeyCode::Esc | KeyCode::Char('q') => return,
             KeyCode::Char('r') => {
-                devices = usb::host_devices();
+                devices = usb::with_disks();
                 self.say("rescanned this host's USB devices", Level::Info);
             }
             KeyCode::Char(' ') | KeyCode::Enter => {
@@ -2426,8 +2739,9 @@ impl App {
             Ok(script) => {
                 self.overlay = Some(Overlay::Text {
                     title: format!(
-                        "{}: the QEMU command  (w write launch.sh · y copy · Esc close)",
-                        vm.name()
+                        "{}: the QEMU command  (w write {} · y copy · Esc close)",
+                        vm.name(),
+                        cli::SCRIPT_FILE
                     ),
                     lines: script.lines().map(String::from).collect(),
                     scroll: 0,
@@ -2562,11 +2876,15 @@ impl App {
 
     /// The form of a new VM of `profile`, one the host runs.
     fn open_create_form(&mut self, profile: Profile) {
+        if let Some(why) = cannot_make(profile, self.host) {
+            return self.say(&why, Level::Error);
+        }
         if profile == Profile::VmappleArm64 {
             let options = ipsw_options(self.ipsw_catalog.as_ref());
             let first = options[0].0.clone();
             let mut fields = vec![
-                Field::text("name", "Name", "", "Letters, digits, '-', '_' and '.'."),
+                Field::text("name", "Name", "", "Letters, digits, '-', '_' and '.'.")
+                    .names(Names::Vm, self.taken()),
                 Field::choice(
                     "source",
                     "macOS from",
@@ -2585,6 +2903,7 @@ impl App {
                     "A Mac's IPSW (Tab completes), such as \
                      UniversalMac_14.6.1_23G93_Restore.ipsw, read where it is.",
                 )
+                .needed("Choose the IPSW first.")
                 .show_if("source", &["path"]),
                 Field::text(
                     "disk_size",
@@ -2605,7 +2924,8 @@ impl App {
                 "",
                 "Letters, digits, '-', '_' and '.'. Empty names a VM of downloaded macOS after it.",
             )
-            .placeholder("the macOS version's, such as tahoe"),
+            .placeholder("the macOS version's, such as tahoe")
+            .names(Names::Vm, self.taken()),
         ];
         if !matches!(self.macos_versions, Some(Ok(_))) {
             self.macos_versions = Some(reims_util::versions().map_err(|e| format!("{e:#}")));
@@ -2625,15 +2945,25 @@ impl App {
             Some(Err(e)) => (opts(&[("", "unavailable")]), e.clone()),
             None => (opts(&[("", "unavailable")]), String::new()),
         };
-        let first = options.first().map(|o| o.0.clone()).unwrap_or_default();
+        // A create refuses them, as this computer's CPU can't run them.
+        let refused: Vec<(String, String)> = (self.macos_versions.iter().flatten().flatten())
+            .filter_map(|v| {
+                let why = crate::host::without_avx2(reims_util::major(v.number()))?;
+                Some((v.slug.clone(), sentence(&why)))
+            })
+            .collect();
+        let can = |o: &&(String, String)| !refused.iter().any(|r| r.0 == o.0);
+        let first = (options.iter().find(can).or(options.first()))
+            .map(|o| o.0.clone())
+            .unwrap_or_default();
         fields.extend([
             Field::choice("source", "macOS from", opts(&[("download", "Download it from Apple"), ("installer", "An installer image of my own"), ("disk", "A disk that has macOS already")]), "download", "reims-ctl downloads the installer, makes the VM's OpenCore image and a new disk, and the VM boots into the installer."),
-            Field::choice("macos", "macOS version", options, &first, &version_help).show_if("source", &["download"]),
+            Field::choice("macos", "macOS version", options, &first, &version_help).refused(refused).show_if("source", &["download"]),
             Field::choice("installer_kind", "Installer", opts(&[("online", "Online, about 1 GB"), ("offline", "Offline, 13 to 20 GB")]), "online", "Online is Apple's recovery image: macOS downloads the newest release as it installs. Offline holds one release whole, and installs with no network. Either is kept for the next VM, and a stopped download picks up where it stopped.").show_if("source", &["download"]),
             Field::text("release", "Release", "", "Optional: an exact release of that macOS, such as 26.6.2; empty for the newest. reims-util offline-installer list lists them.").placeholder("the newest").show_if("installer_kind", &["offline"]),
-            Field::path("installer", "Installer image", "", "An installer to boot (Tab completes): a raw image, such as a recovery image's BaseSystem.img, or a DMG, converted to a raw image in the VM's directory. Once macOS is installed, eject it in the edit form (e), with the VM running or not: it goes at the VM's next start.").show_if("source", &["installer"]),
+            Field::path("installer", "Installer image", "", "An installer to boot (Tab completes): a raw image, such as a recovery image's BaseSystem.img, or a DMG, converted to a raw image in the VM's directory. Once macOS is installed, eject it in the edit form (e), with the VM running or not: it goes at the VM's next start.").needed("Choose the installer image first.").show_if("source", &["installer"]),
             Field::text("disk_size", "Disk size", &format_mib(create::DEFAULT_DISK_MIB), "The new disk's size; it takes only what the guest writes.").show_if("source", &["download", "installer"]),
-            Field::path("disk_path", "Disk image", "", "A disk image (Tab completes): qcow2 or raw, or another qemu-img reads, such as a VDI or VMDK, converted to qcow2 in the VM's directory.").show_if("source", &["disk"]),
+            Field::path("disk_path", "Disk image", "", "A disk image (Tab completes): qcow2 or raw, or another qemu-img reads, such as a VDI or VMDK, converted to qcow2 in the VM's directory.").needed("Choose the disk image first.").show_if("source", &["disk"]),
             Field::choice("disk_mode", "Use the disk by", opts(&[("copy", "Copying it (instant where the file system reflinks)"), ("in-place", "Using it in place")]), "copy", "A copy leaves the image as it was; in place, the VM writes the image itself. A copy is instant where the image and the VM's directory are on one file system that makes reflinks, such as btrfs or XFS; else it is a full copy, which says so, with its size, before it starts. An image neither qcow2 nor raw is converted, in either case, and left as it was.")
                 .show_if("source", &["disk"]),
             Field::path("opencore", "OpenCore image", "", "Empty makes one for this VM, with OVMF, presenting the Mac of the image beside an existing disk (opencore.qcow2, as a VM's directory holds them), unless the disk is copied from a VM reims-ctl has, else a Mac identity of its own. Or an OpenCore image of yours to copy, with OVMF_CODE.fd and OVMF_VARS.fd beside it, such as the one a disk of macOS booted from, which keeps its Mac's identity.")
@@ -2693,7 +3023,12 @@ impl App {
                 &create::cpus_help(),
             )
             .over(create::cpus_over()),
-            Field::text("memory", "Memory", &format_mib(c.memory_mib), "Such as 8G."),
+            Field::text(
+                "memory",
+                "Memory",
+                &format_mib(c.memory_mib),
+                "Such as 8 GB.",
+            ),
         ];
         // The displays', the resolution's, borderless's, the refresh rate's and the GPU's fields
         // are reims-vgpu's. An arm64 VM runs on nothing else, so it has them with no graphics to
@@ -2757,10 +3092,63 @@ impl App {
                      recorded."
                 ),
             ));
+            // The rows are built for the backend the VM would have once Audio is On: its own, or,
+            // where it is silent (backend "none") or on default, the host's default backend. So a
+            // VM set to "On, but silent" on a Linux host still lists its pinnable devices, rather
+            // than reading as a host that can't pin.
+            let on_backend = match c.audio.backend.as_deref() {
+                Some(crate::vm::SILENT) | None => None,
+                Some(_) => c.audio.backend.clone(),
+            };
+            let can_pin = crate::qemu::host_can_pin(&on_backend, self.host);
+            let devices = if can_pin {
+                let backend = on_backend.unwrap_or_else(|| cli::host_audio_backend(self.host));
+                crate::os::pinnable_devices(&backend)
+            } else {
+                crate::os::PinnableDevices::default()
+            };
+            let mic_help = if can_pin {
+                "Off (the microphone records silence), System default (the host's default recording \
+                 device), or a specific host device to pin it to. A pinned microphone whose \
+                 device is away records silence, never another device, and records it again \
+                 once the device is back."
+            } else {
+                "Off (the microphone records silence) or System default (the host's default \
+                 recording device). Pinning a specific device needs a Linux host (PipeWire, \
+                 PulseAudio or ALSA); this host uses the system default."
+            };
+            let speaker_help = if can_pin {
+                "Off (the speaker plays silence), System default (the host's default output \
+                 device), or a specific host device to pin it to. A pinned speaker whose device \
+                 is away uses the host's default, as a desktop does."
+            } else {
+                "Off (the speaker plays silence) or System default (the host's default output \
+                 device). Pinning a specific device needs a Linux host (PipeWire, PulseAudio or \
+                 ALSA); this host uses the system default."
+            };
+            let can_list = can_pin && devices.missing_tool.is_none();
+            fields.push(audio_stream_field(
+                "audio_input",
+                "Microphone",
+                &c.audio.input,
+                &devices.inputs,
+                can_pin,
+                can_list,
+                mic_help,
+            ));
+            fields.push(audio_stream_field(
+                "audio_output",
+                "Speaker",
+                &c.audio.output,
+                &devices.outputs,
+                can_pin,
+                can_list,
+                speaker_help,
+            ));
         }
         // Not on a Mac, where no VM is given one.
         if crate::webcam::available(c.profile, self.host).is_ok() {
-            fields.push(webcam_field(&c.webcam, &usb::host_devices()));
+            fields.push(webcam_field(&c.webcam, &c.usb, &usb::host_devices()));
         }
         fields.extend([
             Field::toggle(
@@ -2809,8 +3197,8 @@ impl App {
                 "stop_timeout",
                 "Shutdown timeout",
                 &c.stop_timeout_secs.to_string(),
-                "Seconds stop (x) waits for the guest to shut down before it powers the VM off; \
-                 0 for no limit: stop waits until the guest shuts down, and only power off \
+                "Seconds Stop VM (x) waits for the guest to shut down before it powers the VM \
+                 off; 0 for no limit: it waits until the guest shuts down, and only Power off \
                  (K) pulls the plug.",
             ),
         ]);
@@ -2857,14 +3245,16 @@ impl App {
             );
         }
         if let Some(on) = opencore::shows_picker(&vm) {
-            fields.push(Field::toggle(
+            let running = runtime::running(&vm);
+            let picker = Field::toggle(
                 "boot_selection",
                 "Boot selection",
                 on,
                 "OpenCore's boot picker at each start, to pick Recovery or another disk. Off, it \
                  boots macOS's startup disk at once. A change makes the VM a new OpenCore image \
                  presenting the same Mac, so the VM must be stopped.",
-            ));
+            );
+            fields.push(picker.fixed(running.then(|| "Stop the VM to change this.".into())));
         }
         let extra = c
             .extra_args
@@ -2982,6 +3372,32 @@ impl App {
                     apply_edit(vm, f, self.gpus.as_deref())?;
                     if vm.config.webcam != was.config.webcam {
                         crate::webcam::refuse_taken(vm)?;
+                    }
+                    // A device pin only works on a Linux backend (pipewire/pa/alsa); refuse saving
+                    // one this save newly pins where this host can't honour it, so no one chooses a
+                    // microphone and the guest records a different one. Only a pin this save
+                    // changes is refused: a pin left as it was (its row may even be hidden, with
+                    // the audio off, or absent on an arm64 VM under Windows) is the start's to
+                    // handle, which turns the microphone off and the speaker to the default.
+                    if !crate::qemu::host_can_pin(&vm.config.audio.backend, self.host) {
+                        for (label, old, new) in [
+                            (
+                                "Microphone",
+                                &was.config.audio.input,
+                                &vm.config.audio.input,
+                            ),
+                            ("Speaker", &was.config.audio.output, &vm.config.audio.output),
+                        ] {
+                            if let Some(d) = new.pinned()
+                                && new != old
+                            {
+                                bail!(
+                                    "this host's audio backend can't pin a device, so {label} \
+                                     {d:?} can't be saved: set it to off or default. Pinning a \
+                                     device needs a Linux host with PipeWire, PulseAudio or ALSA."
+                                );
+                            }
+                        }
                     }
                     let wireless = vm.config.wireless && !wireless;
                     if wireless {
@@ -3177,6 +3593,35 @@ impl App {
         Ok(s)
     }
 
+    /// The names a new VM can't have, and why: those of VMs, of one that is being made, and of a
+    /// folder that is in its way.
+    fn taken(&self) -> Vec<form::Taken> {
+        let taken = |name: &str, folder: bool, why: String| form::Taken {
+            name: name.into(),
+            why,
+            folder,
+        };
+        let vms = self.rows.iter().map(|r| {
+            let why = format!(
+                "There is a VM named {} already. Choose another name.",
+                r.name
+            );
+            taken(&r.name, false, why)
+        });
+        let made = self.activity.keys().map(|n| {
+            let why = format!("A VM named {n} is being made. Choose another name.");
+            taken(n, false, why)
+        });
+        let held = create::held_names().into_iter().map(|n| {
+            let why = format!(
+                "The folder for a VM of this name, {}, has files in it. Choose another name.",
+                paths::tilde(&create::default_dir(&n))
+            );
+            taken(&n, true, why)
+        });
+        vms.chain(made).chain(held).collect()
+    }
+
     /// `base`, or `base-2`, `base-3`… where a VM has the name, or its default directory holds
     /// files (a VM deleted with its files kept, or one whose create stopped).
     fn free_name(&self, base: &str) -> String {
@@ -3252,7 +3697,7 @@ impl App {
             Some((s, _)) if cells::width(s) + 1 > width => 2,
             _ => 1,
         };
-        let hints = key_hints();
+        let hints = key_hints(self.old_services);
         let hint_rows = if hints.width() > width { 2 } else { 1 };
         let [header, body, status, keys] = Layout::vertical([
             Constraint::Length(1),
@@ -3301,8 +3746,7 @@ impl App {
                 let rows = self.usb_rows(vm, devices);
                 let i = row_of(&rows, at, usb::Row::same);
                 let running = self.runs(vm);
-                let profile = (self.vm_named(vm)).map_or(Profile::Q35X86_64, |v| v.config.profile);
-                let max = usb::devices_max(profile);
+                let max = self.usb_most(vm);
                 draw_given(f, area, usb_view(vm, max, running, &rows, devices), i);
             }
             Some(Overlay::Disks { vm, found, own, at }) => {
@@ -3317,11 +3761,11 @@ impl App {
             }
             Some(Overlay::Downloads { items, choice }) => draw_downloads(f, area, items, *choice),
             Some(Overlay::Snapshots { vm, items, choice }) => {
-                let running = self.runs(vm);
+                let wait = self.snapshots_wait(vm);
                 let left_out = (self.vm_named(vm))
                     .map(|vm| crate::snapshot::left_out(&vm))
                     .unwrap_or_default();
-                draw_snapshots(f, area, vm, running, items, &left_out, *choice);
+                draw_snapshots(f, area, vm, wait.as_deref(), items, &left_out, *choice);
             }
             // A menu whose VM has left the list closes.
             Some(Overlay::Menu {
@@ -3534,10 +3978,10 @@ fn cut_in_status(vm: &str, e: &str) -> bool {
     e.contains('\n') || vm.chars().count() + e.chars().count() > 150
 }
 
-/// The main screen's key hints: the everyday keys, the VM's menu, and the help, which lists
-/// the rest.
-fn key_hints() -> Line<'static> {
-    let keys = [
+/// The main screen's key hints: the everyday keys, the VM's menu, B where the host's sharing
+/// services are older ones (`old_services`), and the help, which lists the rest.
+fn key_hints(old_services: bool) -> Line<'static> {
+    let mut keys = vec![
         ("n", "new"),
         ("Enter", "menu"),
         ("s", "start"),
@@ -3545,6 +3989,9 @@ fn key_hints() -> Line<'static> {
         ("u", "update"),
         ("?", "help"),
     ];
+    if old_services {
+        keys.insert(5, ("B", "services"));
+    }
     // Non-breaking spaces inside each hint, so a narrow terminal wraps between hints only.
     let mut spans = Vec::new();
     for (k, what) in keys {
@@ -3583,6 +4030,20 @@ fn sharing_offer(vm: String, what: &str) -> Overlay {
             ("Install", Action::InstallSharing(vm)),
         ],
         choice: 0,
+    }
+}
+
+/// The question whether to renew the host's older sharing services, which `asked` puts
+/// ([`bluetooth_sharing::renewal_asked`]).
+fn services_offer(asked: String) -> Overlay {
+    Overlay::Confirm {
+        title: "Update the services you installed?".into(),
+        body: format!("{asked}\n\nIf not now, B asks this again."),
+        options: vec![
+            ("Not now", Action::PutOffServices),
+            ("Update", Action::RenewServices),
+        ],
+        choice: 1,
     }
 }
 
@@ -3632,6 +4093,13 @@ fn release_offer(
 const MISSING: &str =
     "Attach the drive it is on, or put the folder back. Or take the VM off the list.";
 
+/// The label of [`VmCommand::Stop`], beside [`VmCommand::Start`]'s "Start VM".
+const STOP: &str = "Stop VM";
+
+/// What the question whether to power off a VM says where its macOS is not up yet.
+const NOT_UP: &str = "macOS isn't up yet, so nothing in the VM can shut it down. Powering off is \
+                      pulling the plug: whatever the guest has not written to its disk is lost.";
+
 /// A VM's menu: what can be done with it as it is now, each with its label. A VM whose
 /// settings do not load can only be deleted. With `all`, every command, whatever the VM's
 /// state: one that cannot be done now says why on the status line.
@@ -3650,9 +4118,9 @@ fn vm_menu(row: &VmRow, all: bool, host: Host) -> Vec<(VmCommand, &'static str)>
         .into_iter()
         .filter_map(|(c, _)| {
             let (label, now) = match c {
-                VmCommand::Start => ("Start", !running),
+                VmCommand::Start => ("Start VM", !running),
                 VmCommand::View => ("View screen in terminal", running),
-                VmCommand::Stop => ("Stop", running),
+                VmCommand::Stop => (STOP, running),
                 VmCommand::Suspend => {
                     ("Suspend to disk", running && x86_64 && host.os == Os::Linux)
                 }
@@ -3767,15 +4235,26 @@ const RESOLUTION_HELP: &str = "The size each window opens at, WIDTHxHEIGHT in th
 
 /// The webcam a VM has, of the host's `devices`: off, the first one free, or one of them, and the
 /// one it is pinned to where that is not plugged in.
-fn webcam_field(current: &Webcam, devices: &[usb::HostDevice]) -> Field {
+fn webcam_field(
+    current: &Webcam,
+    given: &[crate::vm::UsbDevice],
+    devices: &[usb::HostDevice],
+) -> Field {
     let mut options = opts(&[("off", "Off"), ("default", "The first one free")]);
+    let mut refused = Vec::new();
     for d in crate::webcam::cameras(devices) {
         let u = usb::choice_of(&d, devices);
         let label = match &u.port {
             Some(p) => format!("{} (port {p})", d.name),
             None => d.name.clone(),
         };
-        options.push((Webcam::Device(u).to_string(), label));
+        let id = Webcam::Device(u).to_string();
+        // QEMU would be told to take it twice.
+        if given.iter().any(|g| d.is(g)) {
+            let why = "It is among the VM's USB devices already. Take it back there first.";
+            refused.push((id.clone(), why.to_string()));
+        }
+        options.push((id, label));
     }
     let selected = current.to_string();
     if !options.iter().any(|o| o.0 == selected) {
@@ -3787,8 +4266,64 @@ fn webcam_field(current: &Webcam, devices: &[usb::HostDevice]) -> Field {
         options,
         &selected,
         "A USB webcam of this host's. The VM has it alone while it runs, and hears the microphone \
-         built into it, whatever Audio says. It changes at once in a running VM.",
+         built into it, even with Microphone off. It changes at once in a running VM.",
     )
+    .refused(refused)
+}
+
+/// A microphone or speaker field: Off, System default, then each host device of `devices` by the
+/// name a person knows it by ([`crate::os::PinnableDevice::label`]), the technical name stored as
+/// the value. A pinned device not in the list is kept and marked, so the person sees what is set:
+/// "(not connected)" where the host was listed and has no such device (`can_list`), or "(not
+/// checked here)" where the host's devices could not be listed (no pactl), which is not the same as
+/// absent. On a host that can't pin, only Off and System default are offered, and a device the
+/// saved config still names is shown marked.
+fn audio_stream_field(
+    key: &'static str,
+    label: &str,
+    current: &crate::vm::AudioStream,
+    devices: &[crate::os::PinnableDevice],
+    can_pin: bool,
+    can_list: bool,
+    help: &str,
+) -> Field {
+    use crate::vm::AudioStream;
+    let mut options = opts(&[("off", "Off"), ("default", "System default")]);
+    if can_pin {
+        for d in devices {
+            // Two devices of one model share a description; where it isn't unique, add the
+            // technical name so the person can tell them apart and never pick the wrong one (the
+            // set command likewise refuses an ambiguous description and asks for the name).
+            let ambiguous = !d.description.is_empty()
+                && devices
+                    .iter()
+                    .filter(|o| o.description == d.description)
+                    .count()
+                    > 1;
+            let shown = if ambiguous {
+                format!("{} ({})", d.description, d.name)
+            } else {
+                d.label().to_string()
+            };
+            options.push((d.name.clone(), shown));
+        }
+        if let AudioStream::Device(name) = current
+            && !options.iter().any(|o| o.0 == *name)
+        {
+            let mark = if can_list {
+                format!("{name} (not connected)")
+            } else {
+                format!("{name} (not checked here; install pactl to list the host's devices)")
+            };
+            options.push((name.clone(), mark));
+        }
+    } else if let AudioStream::Device(name) = current {
+        options.push((
+            name.clone(),
+            format!("{name} (this host can't pin a device)"),
+        ));
+    }
+    Field::choice(key, label, options, &current.to_string(), help).show_if("audio", &["on"])
 }
 
 /// Whether the VM has the host's Wi-Fi and Bluetooth ([`crate::wireless`]).
@@ -3804,7 +4339,8 @@ fn wireless_field(on: bool, os: Os) -> Field {
              15 and 26, or in an arm64 VM's 14.6.1, 15.6.1 and 26.6.2, where NetworkManager runs \
              it, and in x86-64 VMs Bluetooth through a sharing service, which reims-ctl offers to \
              install where it is missing, and with it AirDrop in macOS 11.7.11, 12.7.6, 13.7.8, \
-             14.8.9, 14.8.10, 15.8.2, 15.8.5 and 26.7.2, where the Wi-Fi card can do it."
+             14.8.9, 14.8.10, 15.8.2, 15.8.5, 26.6.2 and 26.7.2, where the Wi-Fi \
+             card can do it."
         }
     };
     Field::toggle("wireless", "Wireless", on, help)
@@ -3815,6 +4351,28 @@ const REFRESH_RATE_HELP: &str = "The one refresh rate, in Hz, such as 60 or 59.9
      titled window opens on, and the rates of the screen a borderless window fills. A rate above \
      the screen's is lowered to the screen's, which the VM's logs/qemu.log says. On a headless \
      start (reims-ctl start NAME --headless) it is 60 Hz.";
+
+/// The names that a snapshot can't have beside those of `items`, but for the one it has.
+fn taken_by(
+    items: &[(crate::snapshot::Snapshot, crate::snapshot::Held)],
+    own: Option<&str>,
+) -> Vec<form::Taken> {
+    (items.iter().map(|(s, _)| &s.name))
+        .filter(|n| Some(n.as_str()) != own)
+        .map(|n| form::Taken {
+            name: n.clone(),
+            why: "Another snapshot has this name.".into(),
+            folder: false,
+        })
+        .collect()
+}
+
+/// Why no VM of `profile` can be made on `host`, where no update of it mends that.
+fn cannot_make(profile: Profile, host: Host) -> Option<String> {
+    (profile == Profile::VmappleArm64)
+        .then(|| crate::host::arm64_cpu_problem(host))
+        .flatten()
+}
 
 /// The question before `row`'s drive, one of the running VM `vm`'s USB devices, is taken back: `ask` says why ([`usb::eject_first`]). Either answer shows the devices again.
 fn ask_eject(vm: String, row: usb::Row, ask: String) -> Overlay {
@@ -3886,7 +4444,7 @@ fn place_fields() -> Vec<Field> {
             "Memory",
             &format_mib(create::default_memory_mib()),
             &format!(
-                "Such as 8G; this host has {}.",
+                "Such as 8 GB; this host has {}.",
                 format_mib(create::host_memory_mib() / 1024 * 1024)
             ),
         ),
@@ -3999,6 +4557,14 @@ fn apply_edit(vm: &mut Vm, f: &Form, gpus: Option<&[GpuInfo]>) -> Result<()> {
             _ => Some(true),
         });
     }
+    // The choice's value is the stream's own text ("off", "default" or a device name), which
+    // AudioStream::from_str reads back infallibly.
+    if f.is_shown("audio_input") {
+        c.audio.input = f.choice("audio_input").parse().unwrap();
+    }
+    if f.is_shown("audio_output") {
+        c.audio.output = f.choice("audio_output").parse().unwrap();
+    }
     // Hidden on a Mac.
     if f.is_shown("webcam") {
         let picked = f.choice("webcam");
@@ -4017,11 +4583,8 @@ fn apply_edit(vm: &mut Vm, f: &Form, gpus: Option<&[GpuInfo]>) -> Result<()> {
         c.network.ssh_port = ssh_port_field(f)?;
     }
     if f.is_shown("forwards") {
-        c.network.forwards = (f.text("forwards").split([',', ' ']))
-            .filter(|typed| !typed.is_empty())
-            .map(crate::vm::Forward::parse)
-            .collect::<Result<Vec<_>>>()
-            .context("other ports")?;
+        c.network.forwards =
+            crate::vm::parse_forwards(&f.text("forwards")).context("other ports")?;
     }
     if f.is_shown("wireless") {
         c.wireless = f.toggle("wireless");
@@ -4038,11 +4601,7 @@ fn apply_edit(vm: &mut Vm, f: &Form, gpus: Option<&[GpuInfo]>) -> Result<()> {
     if f.is_shown("serial") && serial != had.unwrap_or_default() {
         c.set_serial(&serial)?;
     }
-    c.extra_env.clear();
-    for kv in crate::vm::split_args(&f.text("extra_env"), "extra environment")? {
-        let (k, v) = crate::vm::key_value(&kv, "extra environment")?;
-        c.extra_env.insert(k.into(), v.into());
-    }
+    c.extra_env = crate::vm::parse_env(&f.text("extra_env"))?;
     c.check()
 }
 
@@ -4238,7 +4797,9 @@ of its own. A VM runs reims-vgpu's own GPU device unless its settings choose ano
               reims-ctl start NAME --headless starts it with no window, for a VM used
               through v alone (reims-ctl help start)
   x           stop it: the guest is asked to shut down, and powered off if it has not
-              when its shutdown timeout ends (edit e to change it)
+              when its shutdown timeout ends (edit e to change it). Before macOS is up there
+              is nothing to ask: a VM that has not begun to run stops at once, and one that
+              has is powered off once you say so
   z           suspend it (an x86-64 VM on a Linux host): save it to disk as it is, its open
               apps with it, and end it; s brings it back where it was. Start it again before
               you update this computer's graphics driver
@@ -4268,7 +4829,7 @@ of its own. A VM runs reims-vgpu's own GPU device unless its settings choose ano
               the VM until Enter on that snapshot finishes it. More in reims-ctl
               snapshot --help
   c           show a script that starts it as start does, with the QEMU command it
-              runs, to write as launch.sh (w) or copy (y)
+              runs, to write into the VM's folder (w) or copy (y)
   v           show a running VM's screen here, in the terminal, and use its keyboard and
               mouse from here: for a host with no screen or a VM started headless, over SSH
               too. Ctrl-] comes back
@@ -4293,6 +4854,9 @@ of its own. A VM runs reims-vgpu's own GPU device unless its settings choose ano
               checkout where you built it from one. If you update it from another terminal
               while this one is open, s, n, c and U offer to restart it first: until it
               restarts, it would give VMs macOS drivers that don't match the new QEMU
+  B           update the services that share this host's Bluetooth and Wi-Fi card with VMs,
+              where the ones you installed are older than this reims-ctl. reims-ctl update
+              does it too
   r           reload the list
   ?           this help
   q           quit; running VMs keep running
@@ -4513,6 +5077,8 @@ struct GivenRow {
     notes: Vec<String>,
     given: bool,
     here: bool,
+    /// Why the VM can't be given it now.
+    why: Option<String>,
 }
 
 /// The USB devices' view of the VM `vm`, whose machine takes `max` of them.
@@ -4528,6 +5094,7 @@ fn usb_view(
     } else {
         "from its next start"
     };
+    let has = rows.iter().filter(|r| r.chosen.is_some()).count();
     // Why none is listed, where QEMU's libusb, which lists them on Windows, can't be loaded.
     let unlisted = devices.is_empty().then(usb::unlisted).flatten();
     // The hint is for devices QEMU can't open, not for one holding a disk the host uses, which the
@@ -4550,6 +5117,7 @@ fn usb_view(
                 notes: r.notes(devices),
                 given: r.chosen.is_some(),
                 here: r.device.is_some(),
+                why: usb::not_given(r, has, max),
             })
             .collect(),
         hints: closed.into_iter().collect(),
@@ -4574,6 +5142,7 @@ fn disks_view(
     } else {
         "from its next start"
     };
+    let has = rows.iter().filter(|r| r.chosen.is_some()).count();
     // What lets QEMU open the selected disk, where this user can't and the host leaves it be.
     let closed = (choice.and_then(|i| rows.get(i)))
         .and_then(|r| r.disk.as_ref())
@@ -4594,6 +5163,7 @@ fn disks_view(
                 notes: r.notes(own),
                 given: r.chosen.is_some(),
                 here: r.disk.is_some(),
+                why: disks::not_given(r, own, has, most),
             })
             .collect(),
         hints: (closed.iter().flat_map(|c| c.lines()))
@@ -4629,10 +5199,16 @@ fn draw_given(f: &mut Frame, area: Rect, v: GivenView, choice: Option<usize>) {
                 format!("  {}", r.notes.join(", "))
             }
         );
-        lines.push(row_line(text, Some(i) == choice, !r.here));
+        lines.push(row_line(
+            text,
+            Some(i) == choice,
+            !r.here || r.why.is_some(),
+        ));
     }
     lines.push(Line::from(""));
     let yellow = Style::new().fg(Color::Yellow);
+    let why = choice.and_then(|i| v.rows.get(i)?.why.clone());
+    lines.extend(why.map(|w| Line::from(w).style(yellow)));
     lines.extend(v.hints.into_iter().map(|h| Line::from(h).style(yellow)));
     lines.push(Line::from(v.keys).dim());
     let chosen = first_row + choice.unwrap_or(0);
@@ -4749,27 +5325,27 @@ fn draw_downloads(f: &mut Frame, area: Rect, items: &[crate::downloads::Item], c
     list_popup(f, area, width, inner_w, "Downloads", lines, chosen);
 }
 
-/// Draws the snapshots of the VM `vm`, `running` or not: each one's name, when it was taken and
+/// Draws the snapshots of the VM `vm`, which `wait`, or don't: each one's name, when it was taken and
 /// the space it takes, and what its snapshots leave out.
 fn draw_snapshots(
     f: &mut Frame,
     area: Rect,
     vm: &str,
-    running: bool,
+    wait: Option<&str>,
     items: &[(crate::snapshot::Snapshot, crate::snapshot::Held)],
     left_out: &[crate::snapshot::LeftOut],
     choice: usize,
 ) {
     let width = area.width.saturating_sub(4).min(110);
     let inner_w = width.saturating_sub(2) as usize;
-    let mut intro = format!(
+    let intro = format!(
         "A snapshot keeps {vm}'s disks, firmware variables and settings as they are, to go back \
-         to later. Take and restore them with the VM shut down."
+         to later. Take and restore them with the VM stopped."
     );
-    if running {
-        intro.push_str(&format!(" {vm} is running now."));
-    }
     let mut lines: Vec<Line> = vec![Line::from(intro).dim(), Line::from("")];
+    if let Some(wait) = wait {
+        lines.extend([Line::from(wait.to_string()).yellow(), Line::from("")]);
+    }
     let first_row = lines.len();
     if items.is_empty() {
         lines.push(Line::from("No snapshots yet: t takes one."));
@@ -4968,6 +5544,23 @@ mod tests {
         (child.spawn().unwrap(), std::fs::File::from(ours))
     }
 
+    /// A terminal that closed is known by the signal, and by a draw's EIO where the signal is not
+    /// there yet; another error is one.
+    #[cfg(unix)]
+    #[test]
+    fn a_draw_can_tell_of_the_closed_terminal_before_the_signal() {
+        let failed = |code| Err(std::io::Error::from_raw_os_error(code).into());
+        assert!(terminal_closed(false, &failed(libc::EIO)));
+        assert!(terminal_closed(
+            false,
+            &failed(libc::EIO).context("draw the interface")
+        ));
+        assert!(terminal_closed(true, &Ok(())));
+        assert!(terminal_closed(true, &failed(libc::ENOSPC)));
+        assert!(!terminal_closed(false, &Ok(())));
+        assert!(!terminal_closed(false, &failed(libc::ENOSPC)));
+    }
+
     /// The interface whose terminal closes ends as at a quit, its work undone first, and neither
     /// dies of the signal nor reads the dead terminal for ever. The test runs itself again on a
     /// terminal of its own, with a restore that waits to be stopped.
@@ -4990,7 +5583,9 @@ mod tests {
                 drop(restore);
             });
             std::fs::write(dir.join("ended"), format!("{:?}", run())).unwrap();
-            return;
+            // Not by a return: the test harness would print to the closed terminal, and end with
+            // 101 where that fails.
+            std::process::exit(0);
         }
         let env = crate::testenv::Env::new("tui-closed");
         let name = "tui::tests::a_closed_terminal_ends_the_interface_as_a_quit_does";
@@ -5517,6 +6112,73 @@ mod tests {
         assert_eq!((f.text("name"), f.text("disk_path")), (name, disk));
     }
 
+    /// The create form says as a name is typed that a VM has it, that one of it is being made, that
+    /// its folder is in the way, or that no VM can be called that, and is told of a VM that came
+    /// while it was open. A VM whose folder is put elsewhere can have the name of a folder.
+    #[test]
+    fn a_name_in_use_is_refused_as_it_is_typed() {
+        let env = crate::testenv::Env::new("tui-taken");
+        let dirs = |names: &[&str]| {
+            for n in names {
+                let d = create::default_dir(n);
+                std::fs::create_dir_all(&d).unwrap();
+                std::fs::write(d.join("disk.qcow2"), b"").unwrap();
+            }
+        };
+        dirs(&["kept"]);
+        std::fs::create_dir_all(create::default_dir("empty")).unwrap();
+        let register = |name: &str| {
+            Registry::change(&mut |_| {}, |r| r.add(name, &env.root.join(name))).unwrap();
+        };
+        register("tahoe");
+        let mut app = App::with(Host {
+            os: Os::Linux,
+            arch: Arch::X86_64,
+        });
+        app.macos_versions = Some(Ok(Vec::new()));
+        app.reload().unwrap();
+        app.activity.insert("made".into(), "creating".into());
+        app.open_create_form(Profile::Q35X86_64);
+        let wrong = |app: &mut App, name: &str| {
+            let Some(Overlay::Form(_, f)) = &mut app.overlay else {
+                panic!("no form is open");
+            };
+            f.set_text("name", name);
+            assert_eq!(f.any_wrong(), f.wrong("name").is_some(), "{name}");
+            f.wrong("name").unwrap_or_default()
+        };
+        assert_eq!(
+            wrong(&mut app, " tahoe "),
+            "There is a VM named tahoe already. Choose another name."
+        );
+        assert!(wrong(&mut app, "made").contains("is being made"));
+        let kept = wrong(&mut app, "kept");
+        assert!(kept.contains("kept, has files in it"), "{kept}");
+        assert!(wrong(&mut app, "my vm").starts_with("A name is 1 to 64 letters"));
+        for free in ["", "empty", "work", "tahoe-2"] {
+            assert_eq!(wrong(&mut app, free), "", "{free}");
+        }
+        if let Some(Overlay::Form(_, f)) = &mut app.overlay {
+            f.set_text("dir", "/elsewhere");
+        }
+        assert_eq!(wrong(&mut app, "kept"), "");
+        assert_ne!(wrong(&mut app, "tahoe"), "");
+
+        register("work");
+        app.reload().unwrap();
+        assert_ne!(wrong(&mut app, "work"), "");
+
+        // The terminal says it below the fields.
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let shown = terminal.backend().to_string();
+        assert!(
+            shown.contains("There is a VM named work already."),
+            "{shown}"
+        );
+    }
+
     /// The create form's storage directory typed in as its placeholder shows it, `<name>` and
     /// all, is refused in the form, which says to name the folder or leave the field empty
     #[test]
@@ -5594,7 +6256,7 @@ mod tests {
 
     #[test]
     fn key_hints_fit_an_80_column_terminal() {
-        assert!(key_hints().width() <= 80);
+        assert!([false, true].map(key_hints).iter().all(|h| h.width() <= 80));
     }
 
     /// A stopped VM's row, whose files do not exist.
@@ -6033,6 +6695,7 @@ mod tests {
             kinds: Vec::new(),
             held: false,
             serial: None,
+            holds: None,
         };
         let mouse = plugged(1, "9-1", "Mouse");
         let keyboard = plugged(2, "9-2", "Keyboard");
@@ -6143,6 +6806,7 @@ mod tests {
             kinds: vec!["storage"],
             held: false,
             serial: None,
+            holds: None,
         };
         vm.config.usb = vec![usb::choice_of(&stick, &[])];
         vm.save().unwrap();
@@ -6575,6 +7239,110 @@ mod tests {
         assert!(status.success(), "{status}");
     }
 
+    /// A host whose sharing services are an older install's, of which the user put off none.
+    const OLDER: HostServices = HostServices {
+        asked: || Some("Older ones.".into()),
+        put_off: || false,
+        keep_put_off: || Ok(()),
+        renew: || bail!("a test renews nothing"),
+    };
+
+    /// Whether the question about older services is open.
+    fn asks_of_services(app: &App) -> bool {
+        matches!(&app.overlay, Some(Overlay::Confirm { body, .. })
+            if body == "Older ones.\n\nIf not now, B asks this again.")
+    }
+
+    /// The terminal interface asks about older services as it opens, whatever its VMs have on: Enter
+    /// has the run loop renew them, and any other end of the question keeps them and that they were
+    /// asked about. B asks again, for as long as they are older.
+    #[test]
+    fn older_services_are_asked_about_as_the_interface_opens() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static KEPT: AtomicUsize = AtomicUsize::new(0);
+        let open = || {
+            let mut app = test_app(Vec::new());
+            app.host_services = HostServices {
+                keep_put_off: || {
+                    KEPT.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                },
+                ..OLDER
+            };
+            app.look_at_services();
+            assert!(asks_of_services(&app));
+            app
+        };
+        let mut app = open();
+        press(&mut app, [KeyCode::Enter]);
+        assert!(app.pending_services && app.overlay.is_none());
+        assert_eq!(KEPT.load(Ordering::Relaxed), 0);
+        let ends = [
+            vec![KeyCode::Left, KeyCode::Enter],
+            vec![KeyCode::Esc],
+            vec![KeyCode::Char('n')],
+        ];
+        for (before, keys) in ends.into_iter().enumerate() {
+            let mut app = open();
+            press(&mut app, keys);
+            assert!(!app.pending_services && app.overlay.is_none());
+            assert_eq!(KEPT.load(Ordering::Relaxed), before + 1);
+            press(&mut app, [KeyCode::Char('B')]);
+            assert!(asks_of_services(&app));
+        }
+        // Renewed meanwhile, as by an update in another terminal.
+        let mut app = open();
+        press(&mut app, [KeyCode::Esc]);
+        app.host_services.asked = || None;
+        press(&mut app, [KeyCode::Char('B')]);
+        assert!(app.overlay.is_none() && !app.old_services);
+    }
+
+    /// Services the user put off before are not asked about again, but B does; this version's own
+    /// neither are nor have the key. What is open as the interface opens comes first.
+    #[test]
+    fn services_put_off_or_not_older_are_not_asked_about() {
+        let hints = |app: &App| key_hints(app.old_services).to_string();
+        let mut app = test_app(Vec::new());
+        app.host_services = HostServices {
+            put_off: || true,
+            ..OLDER
+        };
+        app.look_at_services();
+        assert!(app.overlay.is_none() && hints(&app).contains("services"));
+        press(&mut app, [KeyCode::Char('B')]);
+        assert!(asks_of_services(&app));
+
+        let mut app = test_app(Vec::new());
+        app.host_services = HostServices {
+            asked: || None,
+            ..OLDER
+        };
+        app.look_at_services();
+        press(&mut app, [KeyCode::Char('B')]);
+        assert!(app.overlay.is_none() && !hints(&app).contains("services"));
+
+        let mut app = test_app(Vec::new());
+        app.host_services = OLDER;
+        app.overlay = Some(help());
+        app.look_at_services();
+        assert!(matches!(app.overlay, Some(Overlay::Text { .. })));
+        press(&mut app, [KeyCode::Esc]);
+        assert!(asks_of_services(&app));
+    }
+
+    /// The window, which has a card of its own for older services, shares this App and never opens the
+    /// question: none waits until the terminal interface looks for it.
+    #[test]
+    fn the_window_never_opens_the_terminals_question() {
+        let mut app = test_app(vec![vm_row("t")]);
+        app.host_services = OLDER;
+        app.open_waiting();
+        press(&mut app, [KeyCode::Char('?'), KeyCode::Esc]);
+        app.message(Msg::Done("t".into(), 1, Ok("done".to_string().into())));
+        assert!(app.overlay.is_none() && !app.old_services);
+    }
+
     /// The edit form's extra QEMU args and extra environment refuse a backslash typed outside
     /// single quotes, which the shell's quoting would drop from a Windows path.
     #[test]
@@ -6857,7 +7625,6 @@ mod tests {
             serial: None,
             #[cfg(windows)]
             openable: true,
-            #[cfg(windows)]
             holds: None,
         };
         let devices = [
@@ -6867,7 +7634,10 @@ mod tests {
             camera("3-2", (0x046d, 0x0825), "Desk Webcam", "camera"),
         ];
         let shown = |w: &str| {
-            let f = webcam_field(&Webcam::parse(w).unwrap(), &devices);
+            // The camera at 1-4 is among the VM's USB devices.
+            let given = [usb::choice_of(&devices[1], &devices)];
+            let f = webcam_field(&Webcam::parse(w).unwrap(), &given, &devices);
+            assert_eq!(f.refused.len(), 1, "{:?}", f.refused);
             let f = Form::new("t", "save", vec![f]);
             assert_eq!(f.choice("webcam"), w);
             match &f.fields[0].value {
@@ -6929,6 +7699,8 @@ mod tests {
                 "refresh_rate",
                 "gpu",
                 "audio",
+                "audio_input",
+                "audio_output",
                 "webcam",
                 "logs",
                 "log_level",
@@ -6943,17 +7715,40 @@ mod tests {
             ];
             let want = all.into_iter().filter(|k| match *k {
                 "gpu" => gpu,
-                "audio" => audio,
+                "audio" | "audio_input" | "audio_output" => audio,
                 "wireless" => wireless,
                 "webcam" => host.os == Os::Linux,
                 _ => true,
             });
             assert_eq!(keys, want.collect::<Vec<_>>(), "{host:?}");
             assert!(f.is_shown("displays") && f.is_shown("resolution"));
+            // The Microphone and Speaker rows show only with Audio on (the VM has it on). The
+            // audio choice's ids are "on"/"silent"/"off", so a rename of them would hide the rows,
+            // as one did; this checks what is shown, not only that the fields are present.
+            assert_eq!(f.is_shown("audio_input"), audio, "{host:?}");
+            assert_eq!(f.is_shown("audio_output"), audio, "{host:?}");
             let mut saved = vm.clone();
             apply_edit(&mut saved, f, None).unwrap();
             assert_eq!(saved.config, vm.config, "{host:?}");
         }
+        // Audio off or silent hides the two rows; on shows them; a pick on them is saved.
+        app.host = host(Os::Mac, Arch::Aarch64);
+        app.overlay = None;
+        app.open_edit();
+        let mut af = form(&app).clone();
+        for v in ["off", "silent"] {
+            af.choose("audio", v);
+            assert!(
+                !af.is_shown("audio_input") && !af.is_shown("audio_output"),
+                "audio {v}"
+            );
+        }
+        af.choose("audio", "on");
+        assert!(af.is_shown("audio_input") && af.is_shown("audio_output"));
+        af.choose("audio_input", "off");
+        let mut saved = vm.clone();
+        apply_edit(&mut saved, &af, None).unwrap();
+        assert_eq!(saved.config.audio.input, crate::vm::AudioStream::Off);
         for _ in 0..form(&app).fields.len() {
             if form(&app).focused_key() == "displays" {
                 break;
@@ -6976,6 +7771,131 @@ mod tests {
         apply_edit(&mut saved, form(&app), None).unwrap();
         let serial = saved.config.vmapple.unwrap().serial;
         assert_eq!(serial.as_deref(), Some("MYMAC01"));
+    }
+
+    /// The microphone and speaker fields offer Off and System default, then each host device by
+    /// the name a person knows it by; a pinned device the host no longer lists is kept, marked; and
+    /// a host that can't pin offers only Off and System default.
+    #[test]
+    fn the_audio_fields_list_the_host_devices_by_their_descriptions() {
+        use crate::os::PinnableDevice;
+        use crate::vm::AudioStream;
+        let dev = |name: &str, description: &str| PinnableDevice {
+            name: name.into(),
+            description: description.into(),
+        };
+        let devices = [
+            dev("alsa_input.pci.analog", "Built-in Audio Analog Stereo"),
+            dev("usb_mic", ""),
+        ];
+        let options = |f: &Field| match &f.value {
+            crate::form::Value::Choice { options, .. } => options.clone(),
+            _ => panic!("not a choice"),
+        };
+
+        // A pinning host: Off, System default, then each device by its description, the name
+        // stored as the value; a device without a description falls back to its name.
+        let pinned = AudioStream::Device("alsa_input.pci.analog".into());
+        let f = audio_stream_field(
+            "audio_input",
+            "Microphone",
+            &pinned,
+            &devices,
+            true,
+            true,
+            "h",
+        );
+        assert_eq!(
+            options(&f),
+            opts(&[
+                ("off", "Off"),
+                ("default", "System default"),
+                ("alsa_input.pci.analog", "Built-in Audio Analog Stereo"),
+                ("usb_mic", "usb_mic"),
+            ])
+        );
+
+        // Two devices of one model share a description: each gets its technical name added, so the
+        // person can tell them apart.
+        let twins = [
+            dev("alsa_input.usb-a", "USB Microphone"),
+            dev("alsa_input.usb-b", "USB Microphone"),
+        ];
+        let f = audio_stream_field(
+            "audio_input",
+            "Microphone",
+            &AudioStream::Default,
+            &twins,
+            true,
+            true,
+            "h",
+        );
+        assert_eq!(
+            options(&f),
+            opts(&[
+                ("off", "Off"),
+                ("default", "System default"),
+                ("alsa_input.usb-a", "USB Microphone (alsa_input.usb-a)"),
+                ("alsa_input.usb-b", "USB Microphone (alsa_input.usb-b)"),
+            ])
+        );
+
+        // A pinned device the host lists but no longer has is kept at the end, marked not
+        // connected.
+        let gone = AudioStream::Device("unplugged_mic".into());
+        let f = audio_stream_field(
+            "audio_input",
+            "Microphone",
+            &gone,
+            &devices,
+            true,
+            true,
+            "h",
+        );
+        assert_eq!(
+            options(&f).last().unwrap(),
+            &(
+                "unplugged_mic".to_string(),
+                "unplugged_mic (not connected)".to_string()
+            )
+        );
+
+        // Where the host's devices can't be listed (no pactl, can_list false), a pin is marked not
+        // checked rather than not connected: it is not known to be absent.
+        let f = audio_stream_field("audio_input", "Microphone", &gone, &[], true, false, "h");
+        assert_eq!(
+            options(&f).last().unwrap(),
+            &(
+                "unplugged_mic".to_string(),
+                "unplugged_mic (not checked here; install pactl to list the host's devices)"
+                    .to_string()
+            )
+        );
+
+        // A host that can't pin offers only Off and System default.
+        let f = audio_stream_field(
+            "audio_input",
+            "Microphone",
+            &AudioStream::Default,
+            &[],
+            false,
+            false,
+            "h",
+        );
+        assert_eq!(
+            options(&f),
+            opts(&[("off", "Off"), ("default", "System default")])
+        );
+
+        // But a saved device on such a host is shown, marked, so the person sees what is set.
+        let f = audio_stream_field("audio_output", "Speaker", &gone, &[], false, false, "h");
+        assert_eq!(
+            options(&f).last().unwrap(),
+            &(
+                "unplugged_mic".to_string(),
+                "unplugged_mic (this host can't pin a device)".to_string()
+            )
+        );
     }
 
     /// A VM's edit form shows reims-vgpu's displays, 1 to 4, and saves the one chosen; on
@@ -7062,6 +7982,163 @@ mod tests {
         );
     }
 
+    /// A command that would be refused for what is known already is not in the menu of what can be
+    /// done now, and its key says why: a suspended VM's settings stay as they are, and its snapshots
+    /// wait; one that never ran has no logs; and a VM that reims-ctl works on is left alone.
+    #[test]
+    fn what_would_be_refused_is_not_offered() {
+        use VmCommand as C;
+        let env = crate::testenv::Env::new("tui-blocked");
+        let mut row = vm_row("alpha");
+        row.dir = env.root.join("alpha");
+        if let Ok(vm) = &mut row.vm {
+            vm.dir.clone_from(&row.dir);
+        }
+        std::fs::create_dir_all(row.dir.join("logs")).unwrap();
+        let mut app = test_app(vec![row]);
+        let blocked = |app: &App, of: &[C]| -> Vec<bool> {
+            let items = app.menu_items("alpha", false);
+            of.iter()
+                .map(|c| {
+                    let why = app.blocked(&app.rows[0], *c);
+                    let listed = items.iter().any(|(i, _)| i == c);
+                    assert!(why.is_none() || !listed, "{c:?}: {why:?}");
+                    why.is_some()
+                })
+                .collect()
+        };
+        assert_eq!(blocked(&app, &[C::ViewLogs, C::Edit]), [true, false]);
+        let vm = app.rows[0].vm.clone().unwrap();
+        std::fs::write(vm.qemu_log(), "").unwrap();
+        assert_eq!(blocked(&app, &[C::ViewLogs]), [false]);
+        assert_eq!(app.snapshots_wait("alpha"), None);
+
+        std::fs::create_dir_all(vm.dir.join("suspended")).unwrap();
+        let settings = [C::Edit, C::ToggleLogs, C::UpdateOpencore];
+        assert_eq!(blocked(&app, &settings), [true; 3]);
+        assert_eq!(blocked(&app, &[C::Start, C::Delete]), [false; 2]);
+        app.command(C::Edit);
+        assert!(app.overlay.is_none());
+        let said = app.status.clone().unwrap().0;
+        assert!(said.starts_with("alpha is suspended"), "{said}");
+        let wait = app.snapshots_wait("alpha").unwrap();
+        assert!(wait.starts_with("alpha is suspended"), "{wait}");
+        std::fs::remove_dir(vm.dir.join("suspended")).unwrap();
+
+        app.activity.insert("alpha".into(), "starting".into());
+        assert_eq!(blocked(&app, &[C::Delete, C::Edit]), [true, false]);
+        app.command(C::Delete);
+        assert!(app.overlay.is_none());
+        let said = app.status.clone().unwrap().0;
+        assert_eq!(said, "alpha is busy: starting");
+        assert_eq!(app.snapshots_wait("alpha"), Some(said));
+    }
+
+    /// A VM that starts can be stopped, once: at once and unasked while no guest runs, and by a
+    /// power-off, which is asked about first, once its QEMU runs. What the start says after that is
+    /// not told of the VM.
+    #[test]
+    fn a_vm_that_starts_can_be_stopped() {
+        use VmCommand as C;
+        let env = crate::testenv::Env::new("tui-stop-starting");
+        let mut row = vm_row("alpha");
+        row.dir = env.root.join("alpha");
+        if let Ok(vm) = &mut row.vm {
+            vm.dir.clone_from(&row.dir);
+        }
+        std::fs::create_dir_all(&row.dir).unwrap();
+        let vm = row.vm.clone().unwrap();
+        let mut app = test_app(vec![row]);
+        let starts = |app: &mut App| {
+            let off = Arc::new(AtomicBool::new(false));
+            app.activity.insert("alpha".into(), "starting".into());
+            app.starting.insert("alpha".into(), off.clone());
+            off
+        };
+        let off = starts(&mut app);
+        let first = |app: &App| app.menu_items("alpha", false)[0].0;
+        assert_eq!(first(&app), C::Stop);
+        app.command(C::Stop);
+        assert!(off.load(Ordering::SeqCst));
+        assert!(app.overlay.is_none());
+        assert_eq!(app.activity["alpha"], "stopping");
+        // The start says its steps until it ends.
+        app.message(Msg::Progress("alpha".into(), 0, "a step".into()));
+        assert_eq!(app.activity["alpha"], "stopping");
+        assert_ne!(first(&app), C::Stop);
+
+        let off = starts(&mut app);
+        let mut qemu = crate::runtime::test_qemu(&vm.pidfile(), 30);
+        app.command(C::Stop);
+        assert!(!off.load(Ordering::SeqCst));
+        let Some(Overlay::Confirm { title, body, .. }) = &app.overlay else {
+            panic!("it did not ask");
+        };
+        assert_eq!(title, "Power off alpha?");
+        assert_eq!(body, NOT_UP);
+        app.spawned = 7;
+        app.act(Action::ForceStop("alpha".into()));
+        assert!(off.load(Ordering::SeqCst));
+        assert_eq!(app.activity["alpha"], "powering off");
+        app.status = None;
+        app.message(Msg::Done(
+            "alpha".into(),
+            7,
+            Ok("it started".to_string().into()),
+        ));
+        app.message(Msg::Progress("alpha".into(), 7, "a step".into()));
+        assert_eq!(app.activity["alpha"], "powering off");
+        assert!(app.status.is_none());
+        let _ = qemu.kill();
+        let _ = qemu.wait();
+    }
+
+    /// A stop of a VM whose macOS is not up yet asks whether to power it off, as nothing in it could
+    /// shut it down.
+    #[test]
+    fn a_stop_before_macos_is_up_asks_to_power_off() {
+        let mut app = test_app(vec![vm_row("alpha")]);
+        let said = Said {
+            not_up: true,
+            ..Said::stating("alpha: macOS isn't up yet".into(), "alpha", Some(1))
+        };
+        app.done("alpha", said);
+        let Some(Overlay::Confirm { body, options, .. }) = &app.overlay else {
+            panic!("it did not ask");
+        };
+        assert_eq!(body, NOT_UP);
+        assert!(matches!(&options[1].1, Action::ForceStop(n) if n == "alpha"));
+    }
+
+    /// A VM whose folder holds another's files is offered no delete of them.
+    #[test]
+    fn a_folder_with_another_vms_files_is_not_offered_to_go() {
+        let env = crate::testenv::Env::new("tui-shared");
+        let mut rows = vec![vm_row("alpha"), vm_row("beta")];
+        for r in &mut rows {
+            r.dir = env.root.join(&r.name);
+            let vm = r.vm.as_mut().unwrap();
+            vm.dir.clone_from(&r.dir);
+            std::fs::create_dir_all(&r.dir).unwrap();
+        }
+        let disk = rows[0].dir.join("beta.qcow2");
+        std::fs::write(&disk, "").unwrap();
+        rows[1].vm.as_mut().unwrap().config.disk = disk;
+        for r in &rows {
+            r.vm.as_ref().unwrap().save().unwrap();
+            Registry::change(&mut |_| {}, |reg| reg.add(&r.name, &r.dir)).unwrap();
+        }
+        let mut app = test_app(rows);
+        for (name, answers) in [("alpha", 2), ("beta", 3)] {
+            app.menu_command(name, VmCommand::Delete);
+            let Some(Overlay::Confirm { options, body, .. }) = app.overlay.take() else {
+                panic!("{name}: no question");
+            };
+            assert_eq!(options.len(), answers, "{body}");
+            assert_eq!(body.contains("is beta's"), name == "alpha", "{body}");
+        }
+    }
+
     #[test]
     fn a_right_click_or_enter_opens_a_vms_menu_whose_items_do_their_commands() {
         let mut app = test_app(vec![vm_row("alpha"), vm_row("beta")]);
@@ -7137,7 +8214,7 @@ mod tests {
     #[test]
     fn a_menu_near_the_screens_edges_stays_on_the_screen() {
         let items = [
-            (VmCommand::Start, "Start"),
+            (VmCommand::Start, "Start VM"),
             (VmCommand::Edit, "Edit settings…"),
             (VmCommand::Delete, "Delete…"),
         ];

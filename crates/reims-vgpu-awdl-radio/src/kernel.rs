@@ -15,10 +15,12 @@ use crate::netlink::{LIST, Socket};
 /// The commands sent (NL80211_CMD_*).
 mod command {
     pub const GET_WIPHY: u8 = 1;
+    pub const SET_WIPHY: u8 = 2;
     pub const GET_INTERFACE: u8 = 5;
     pub const NEW_INTERFACE: u8 = 7;
     pub const DEL_INTERFACE: u8 = 8;
     pub const START_AP: u8 = 15;
+    pub const STOP_AP: u8 = 16;
     pub const NEW_STATION: u8 = 19;
     pub const DEL_STATION: u8 = 20;
     pub const SET_BSS: u8 = 25;
@@ -26,6 +28,7 @@ mod command {
     pub const TRIGGER_SCAN: u8 = 33;
     pub const NEW_SCAN_RESULTS: u8 = 34;
     pub const SCAN_ABORTED: u8 = 35;
+    pub const ABORT_SCAN: u8 = 114;
 }
 
 /// The attributes of those commands (NL80211_ATTR_*), beside [`attribute`]'s.
@@ -36,14 +39,16 @@ mod given {
     pub const STA_AID: u16 = 16;
     pub const STA_LISTEN_INTERVAL: u16 = 18;
     pub const STA_SUPPORTED_RATES: u16 = 19;
+    pub const BASIC_RATES: u16 = 36;
+    pub const QUEUES: u16 = 37;
     pub const SCAN_FREQUENCIES: u16 = 44;
     pub const BSS: u16 = 47;
     pub const SSID: u16 = 52;
     pub const STA_FLAGS2: u16 = 67;
     pub const AP_ISOLATE: u16 = 96;
     pub const HIDDEN_SSID: u16 = 126;
-    pub const CHANNEL_WIDTH: u16 = 159;
     pub const SPLIT_WIPHY_DUMP: u16 = 174;
+    pub const WDEV: u16 = 153;
     pub const SOCKET_OWNER: u16 = 204;
 }
 
@@ -171,15 +176,27 @@ fn family(socket: &mut Socket) -> io::Result<(u16, Vec<(String, u32)>)> {
 }
 
 /// The events of the host's Wi-Fi: connections that come, move and end, access points that stop,
-/// interfaces made and deleted.
+/// interfaces made and deleted, and the searches for networks.
 ///
 /// # Errors
 /// The kernel's, or that it has no Wi-Fi.
 pub fn events() -> io::Result<Socket> {
+    events_of(&["mlme", "config", "scan"])
+}
+
+/// The events of the searches for networks, and of the joins.
+///
+/// # Errors
+/// The kernel's, or that it has no Wi-Fi.
+pub fn searches() -> io::Result<Socket> {
+    events_of(&["scan", "mlme"])
+}
+
+fn events_of(names: &[&str]) -> io::Result<Socket> {
     let mut socket = Socket::new(libc::NETLINK_GENERIC)?;
     let (_, groups) = family(&mut socket)?;
     for (name, group) in groups {
-        if ["mlme", "config"].contains(&&*name) {
+        if names.contains(&&*name) {
             socket.join(group)?;
         }
     }
@@ -195,6 +212,15 @@ impl Wifi {
         let mut socket = Socket::new(libc::NETLINK_GENERIC)?;
         let (family, _) = family(&mut socket)?;
         Ok(Wifi { socket, family })
+    }
+
+    /// One whose questions are for a family that the kernel has none of, so it refuses each.
+    #[cfg(test)]
+    pub fn of_none() -> Wifi {
+        Wifi {
+            socket: Socket::new(libc::NETLINK_GENERIC).unwrap(),
+            family: 0x3ff,
+        }
     }
 
     fn ask(&mut self, command: u8, flags: u16, a: &Attributes) -> io::Result<Vec<Vec<u8>>> {
@@ -293,18 +319,54 @@ impl Wifi {
     ) -> io::Result<u32> {
         let [name, _] = names(card);
         let index = self.make(card, GROUP_OWNER, &name, at)?;
+        self.begin(index, at, channel, mhz)?;
+        Ok(index)
+    }
+
+    /// Has the group owner numbered `owner`, at `at`, begin on the channel numbered `channel` at
+    /// `mhz`. The kernel refuses one where the rules of the place let the card start nothing.
+    ///
+    /// # Errors
+    /// The kernel's, the driver's among them.
+    pub fn begin(&mut self, owner: u32, at: Address, channel: u8, mhz: u32) -> io::Result<()> {
         let a = Attributes::default()
-            .number(attribute::IFINDEX, index)
+            .number(attribute::IFINDEX, owner)
             .number(given::BEACON_INTERVAL, BEACON.into())
             .number(given::DTIM_PERIOD, 1)
             .with(given::BEACON_HEAD, &beacon(at, channel))
             .with(given::SSID, NAME)
             .number(given::HIDDEN_SSID, 1)
             .number(attribute::WIPHY_FREQ, mhz)
-            .number(given::CHANNEL_WIDTH, 0);
+            .number(attribute::CHANNEL_WIDTH, 0);
         self.ask(command::START_AP, 0, &a)?;
-        self.isolate(index, true)?;
-        Ok(index)
+        self.isolate(owner, true)?;
+        if let Err(e) = self.ask(command::SET_BSS, 0, &basic(owner)) {
+            log::warn!("the Wi-Fi card may send at rates that not every card hears: {e}");
+        }
+        if let Err(e) = self.send_several(owner) {
+            log::warn!("the Wi-Fi card waits for its turn before each frame of the link's: {e}");
+        }
+        Ok(())
+    }
+
+    /// Has the group owner numbered `owner` send several frames of data in a row once it is its
+    /// turn, for 3 ms at most, as an access point does for video. It waits for its turn as long as
+    /// any other device does for data.
+    fn send_several(&mut self, owner: u32) -> io::Result<()> {
+        let queue = queue();
+        let a = Attributes::default().number(attribute::IFINDEX, owner);
+        let a = a.nest(given::QUEUES, &Attributes::default().nest(1, &queue));
+        self.ask(command::SET_WIPHY, 0, &a).map(drop)
+    }
+
+    /// Has the group owner numbered `owner` stop, so that it can begin on another channel. The
+    /// kernel forgets its nodes with that.
+    ///
+    /// # Errors
+    /// The kernel's.
+    pub fn stop(&mut self, owner: u32) -> io::Result<()> {
+        let a = Attributes::default().number(attribute::IFINDEX, owner);
+        self.ask(command::STOP_AP, 0, &a).map(drop)
     }
 
     /// Whether the kernel leaves the nodes of the group owner numbered `owner` apart. By itself it
@@ -356,6 +418,19 @@ impl Wifi {
             .number(attribute::IFINDEX, owner)
             .with(attribute::MAC, &peer.0);
         self.ask(command::DEL_STATION, 0, &a).map(drop)
+    }
+
+    /// Has the card give up the search for networks of the device numbered `device`. One that has
+    /// just ended is none any more.
+    ///
+    /// # Errors
+    /// The kernel's.
+    pub fn stop_search(&mut self, device: u64) -> io::Result<()> {
+        let a = Attributes::default().with(given::WDEV, &device.to_ne_bytes());
+        match self.ask(command::ABORT_SCAN, 0, &a) {
+            Err(e) if e.raw_os_error() != Some(libc::ENOENT) => Err(e),
+            _ => Ok(()),
+        }
     }
 
     /// Has the host's interface numbered `index` listen on the channel at `mhz` for a moment, and
@@ -422,6 +497,21 @@ impl Wifi {
     }
 }
 
+/// Tells the kernel which of the rates every node has are the basic ones, for the group owner
+/// numbered `owner`: 6, 12 and 24 Mbit/s, as its beacon says. A frame for a group goes out at one of
+/// them. Some drivers send such a frame at the lowest whatever rate is named for it, and at 1 Mbit/s
+/// on 2.4 GHz where the group has none, as it does by itself (`mt76_connac2_mac_tx_rate_val`, read in
+/// Linux 7.2). Between two cards on channel 6 frames at 1 Mbit/s were heard not at all in half of the
+/// tries, and in the others only after a second (measured).
+fn basic(owner: u32) -> Attributes {
+    const BASIC: u8 = 0x80;
+    let rates = RATES.iter().filter(|r| **r & BASIC != 0);
+    let rates: Vec<_> = rates.map(|r| r & !BASIC).collect();
+    Attributes::default()
+        .number(attribute::IFINDEX, owner)
+        .with(given::BASIC_RATES, &rates)
+}
+
 /// The access point's address in one of a scan's answers. None for one that is only what this
 /// service makes, on another card or computer: a guest is there, which is a node of the link's.
 fn access_point(answer: &[u8]) -> Option<Address> {
@@ -435,6 +525,19 @@ fn access_point(answer: &[u8]) -> Option<Address> {
         return None;
     }
     of(BSSID)?.1.try_into().ok().map(Address)
+}
+
+/// How the queue for data without a priority goes (NL80211_TXQ_ATTR_*): how long it may send in a
+/// row, in 32 us, the bounds of what it waits by chance, and the wait before that, in slots.
+fn queue() -> Attributes {
+    const DATA: u8 = 2;
+    let two = |n: u16| n.to_ne_bytes();
+    Attributes::default()
+        .with(1, &[DATA])
+        .with(2, &two(94))
+        .with(3, &two(15))
+        .with(4, &two(63))
+        .with(5, &[3])
 }
 
 /// The beacon's elements, up to the channel's number: no name, and the rates.
@@ -509,6 +612,14 @@ mod tests {
         assert_eq!(at(BEACON, &heard), None, "another guest's");
         let short = a.nest(given::BSS, &Attributes::default().with(1, &[2, 0]));
         assert_eq!(access_point(short.bytes()), None);
+    }
+
+    #[test]
+    fn a_group_s_basic_rates_are_ones_that_both_bands_have() {
+        // NL80211_ATTR_IFINDEX, and NL80211_ATTR_BSS_BASIC_RATES in halves of a Mbit/s.
+        let index = [8, 0, 3, 0, 7, 0, 0, 0];
+        let rates = [7, 0, 36, 0, 12, 24, 48, 0];
+        assert_eq!(basic(7).bytes(), [index, rates].concat());
     }
 
     #[test]

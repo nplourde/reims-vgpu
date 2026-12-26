@@ -764,6 +764,16 @@ pub struct Audio {
     /// (`install::default_audio_backend`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
+    /// How the VM's microphone (the input stream) is routed on the host ([`AudioStream`]): the
+    /// host's default device by default, the behaviour a VM with audio on has, so the setting adds
+    /// to it and changes nothing on its own. [`AudioStream::Off`] is the user's choice, for the
+    /// person's privacy, where the guest is to record silence.
+    #[serde(default)]
+    pub input: AudioStream,
+    /// How the VM's speaker (the output stream) is routed on the host ([`AudioStream`]): the
+    /// host's default device by default, so the VM is heard.
+    #[serde(default)]
+    pub output: AudioStream,
 }
 
 /// The backend that plays and records nothing: the guest has its sound devices all the same.
@@ -787,7 +797,87 @@ impl Default for Audio {
         Audio {
             enabled: true,
             backend: None,
+            // Both streams follow the host's default device, the behaviour a VM with audio on had
+            // before the setting existed; the setting only adds off and a pinned device to it.
+            input: AudioStream::Default,
+            output: AudioStream::Default,
         }
+    }
+}
+
+/// How one of a VM's sound streams, its microphone or its speaker, is routed on the host. The
+/// virtio sound device stays present in each case (so an x86-64 macOS guest's Safari still finds
+/// an audio device, [`VmConfig::incompatibilities`]); the setting chooses only where its samples
+/// come from or go to.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub enum AudioStream {
+    /// The stream is routed to a `none` audiodev: the device is there but it records or plays
+    /// silence. The host's microphone is never read, and the guest's output is never heard.
+    Off,
+    /// The stream follows the host's default device, on the chosen audio backend. The default, the
+    /// behaviour a VM with audio on had before the setting existed, so a VM saved then keeps it.
+    #[default]
+    Default,
+    /// The stream is pinned to the named host device. Only the Linux backends (`pipewire`, `pa`,
+    /// `alsa`) can pin a device; `coreaudio` (macOS) and `dsound` (Windows) always follow the
+    /// system default, so a start on them falls back to the default, with a warning
+    /// ([`crate::qemu::stream_fallback`]).
+    Device(String),
+}
+
+impl AudioStream {
+    /// Whether the stream is off: the device records or plays silence.
+    pub fn is_off(&self) -> bool {
+        matches!(self, AudioStream::Off)
+    }
+
+    /// The host device this stream is pinned to, where it is pinned.
+    pub fn pinned(&self) -> Option<&str> {
+        match self {
+            AudioStream::Device(d) => Some(d),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for AudioStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AudioStream::Off => f.write_str("off"),
+            AudioStream::Default => f.write_str("default"),
+            AudioStream::Device(d) => f.write_str(d),
+        }
+    }
+}
+
+impl std::str::FromStr for AudioStream {
+    type Err = std::convert::Infallible;
+
+    /// `off` and `default`, in any case of letters, are the two words; anything else is a device
+    /// name, kept as given. Taking them in any case means an old vm.toml that a past reims-ctl saved
+    /// as `Off` or `OFF` reads back as off, never as a device of that name; a host device named off
+    /// or default cannot be pinned, which the `set` command's help says.
+    fn from_str(s: &str) -> std::result::Result<AudioStream, Self::Err> {
+        Ok(match s.to_ascii_lowercase().as_str() {
+            "off" => AudioStream::Off,
+            "default" => AudioStream::Default,
+            _ => AudioStream::Device(s.to_string()),
+        })
+    }
+}
+
+impl Serialize for AudioStream {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for AudioStream {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        d: D,
+    ) -> std::result::Result<AudioStream, D::Error> {
+        let s = String::deserialize(d)?;
+        Ok(s.parse().unwrap())
     }
 }
 
@@ -1394,8 +1484,8 @@ impl VmConfig {
         if self.cpus == 0 || self.cpus > 256 {
             bail!("cpus must be 1 to 256, not {}", self.cpus);
         }
-        if self.memory_mib < 2048 {
-            bail!("memory must be at least 2 GiB, not {} MiB", self.memory_mib);
+        if self.memory_mib < LEAST_MEMORY_MIB {
+            bail!("memory must be at least 2 GB, not {} MB", self.memory_mib);
         }
         self.display.check()?;
         self.gpu.selected()?;
@@ -1557,6 +1647,12 @@ pub fn stop_timeout(secs: u64) -> Option<std::time::Duration> {
     (secs != 0).then(|| std::time::Duration::from_secs(secs))
 }
 
+/// The least memory a VM has.
+pub const LEAST_MEMORY_MIB: u64 = 2048;
+
+/// What [`check_name`] takes.
+pub const NAME_IS: &str = "1 to 64 letters, digits, '-', '_' or '.', not starting with '-' or '.'";
+
 pub fn check_name(name: &str) -> Result<()> {
     let ok = !name.is_empty()
         && name.len() <= 64
@@ -1565,9 +1661,7 @@ pub fn check_name(name: &str) -> Result<()> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
     if !ok {
-        bail!(
-            "a VM's name is 1 to 64 letters, digits, '-', '_' or '.', not starting with '-' or '.': {name:?}"
-        );
+        bail!("a VM's name is {NAME_IS}: {name:?}");
     }
     Ok(())
 }
@@ -1591,6 +1685,26 @@ pub fn check_env_name(k: &str) -> Result<()> {
 pub fn key_value<'a>(kv: &'a str, what: &str) -> Result<(&'a str, &'a str)> {
     kv.split_once('=')
         .with_context(|| format!("{what} takes KEY=VALUE, not {kv:?}"))
+}
+
+/// The forwards that the interface's field gives, as `--forward` takes each, a comma between two.
+pub fn parse_forwards(text: &str) -> Result<Vec<Forward>> {
+    text.split([',', ' '])
+        .filter(|typed| !typed.is_empty())
+        .map(Forward::parse)
+        .collect()
+}
+
+/// The variables that the interface's field gives, `KEY=VALUE` pairs as [`split_args`] reads them.
+pub fn parse_env(text: &str) -> Result<BTreeMap<String, String>> {
+    let what = "extra environment";
+    (split_args(text, what)?.iter())
+        .map(|kv| {
+            let (k, v) = key_value(kv, what)?;
+            check_env_name(k)?;
+            Ok((k.into(), v.into()))
+        })
+        .collect()
 }
 
 /// The words of `text`, one shell-quoted string as `--extra-args` and the interface's fields take
@@ -1691,7 +1805,7 @@ pub fn random_mac() -> String {
     format!("52:54:00:{:02x}:{:02x}:{:02x}", b[0], b[1], b[2])
 }
 
-/// A size such as `8G`, `8GiB`, `512M` or `1.5T`, in MiB; a bare number is GiB.
+/// A size such as `8 GB`, `8G`, `8GiB`, `512M` or `1.5T`, in MiB; a bare number is GiB.
 pub fn parse_size_mib(s: &str) -> Result<u64> {
     let t = s.trim();
     let split = t
@@ -1700,12 +1814,12 @@ pub fn parse_size_mib(s: &str) -> Result<u64> {
     let (num, unit) = t.split_at(split);
     let n: f64 = num
         .parse()
-        .with_context(|| format!("not a size: {s:?} (try 8G or 512M)"))?;
+        .with_context(|| format!("not a size: {s:?} (try 8 GB or 512 MB)"))?;
     let mul = match unit.trim().to_ascii_lowercase().as_str() {
         "" | "g" | "gb" | "gib" => 1024.0,
         "m" | "mb" | "mib" => 1.0,
         "t" | "tb" | "tib" => 1024.0 * 1024.0,
-        _ => bail!("not a size: {s:?} (try 8G or 512M)"),
+        _ => bail!("not a size: {s:?} (try 8 GB or 512 MB)"),
     };
     let mib = (n * mul).round();
     if !(1.0..=1e12).contains(&mib) {
@@ -1714,11 +1828,12 @@ pub fn parse_size_mib(s: &str) -> Result<u64> {
     Ok(mib as u64)
 }
 
+/// `mib` as reims-ctl writes sizes everywhere, "8 GB" or "1536 MB", which [`parse_size_mib`] reads.
 pub fn format_mib(mib: u64) -> String {
     if mib >= 1024 && mib.is_multiple_of(1024) {
-        format!("{}G", mib / 1024)
+        format!("{} GB", mib / 1024)
     } else {
-        format!("{mib}M")
+        format!("{mib} MB")
     }
 }
 
@@ -2312,6 +2427,99 @@ pub(crate) mod tests {
         }
     }
 
+    /// A sound stream reads back from its word: `off`, `default`, or a device name; anything that
+    /// is not one of the two words is a device, round-tripping through the config unchanged. A
+    /// device named `off` or `default` cannot be written, which is why the two words win.
+    #[test]
+    fn an_audio_stream_is_off_default_or_a_device_name() {
+        let roundtrip = |s: AudioStream| {
+            let toml = toml::to_string(&Audio {
+                input: s.clone(),
+                ..Audio::default()
+            })
+            .unwrap();
+            let back: Audio = toml::from_str(&toml).unwrap();
+            back.input
+        };
+        assert_eq!("off".parse::<AudioStream>().unwrap(), AudioStream::Off);
+        assert_eq!(
+            "default".parse::<AudioStream>().unwrap(),
+            AudioStream::Default
+        );
+        assert_eq!(
+            "USB Audio".parse::<AudioStream>().unwrap(),
+            AudioStream::Device("USB Audio".into())
+        );
+        assert_eq!(AudioStream::Off.to_string(), "off");
+        assert_eq!(AudioStream::Default.to_string(), "default");
+        assert_eq!(AudioStream::Device("hw:0".into()).to_string(), "hw:0");
+        for s in [
+            AudioStream::Off,
+            AudioStream::Default,
+            AudioStream::Device("alsa_output.pci".into()),
+        ] {
+            assert_eq!(roundtrip(s.clone()), s);
+        }
+        assert_eq!(AudioStream::Off.pinned(), None);
+        assert_eq!(AudioStream::Device("x".into()).pinned(), Some("x"));
+        assert!(AudioStream::Off.is_off() && !AudioStream::Default.is_off());
+    }
+
+    /// A save over an existing `vm.toml` keeps each microphone and speaker choice, so `set` is
+    /// never refused for a choice the file can't hold (the save refuses what does not read back as
+    /// it was given, `crate::record::text_over`). Every direction and every value, device names
+    /// with a space, a comma, quotes, a colon and non-ASCII letters among them.
+    #[test]
+    fn a_saved_audio_choice_reads_back_as_it_was_given() {
+        let base = r#"
+            name = "t"
+            profile = "q35-x86_64"
+            cpus = 2
+            memory_mib = 4096
+            disk = "disk.qcow2"
+            [q35]
+            opencore = "opencore.qcow2"
+            firmware_code = "OVMF_CODE.fd"
+            firmware_vars = "OVMF_VARS.fd"
+        "#;
+        let mut cfg: VmConfig = toml::from_str(base).unwrap();
+        let old = toml::to_string_pretty(&cfg).unwrap();
+        let devices = [
+            AudioStream::Off,
+            AudioStream::Default,
+            AudioStream::Device("Built-in Microphone".into()),
+            AudioStream::Device("alsa_output.pci, HDMI".into()),
+            AudioStream::Device("he said \"mic\"".into()),
+            AudioStream::Device("hw:CARD=PCH,DEV=0".into()),
+            AudioStream::Device("Mikrofon (Büro) 🎙".into()),
+        ];
+        for a in &devices {
+            for b in &devices {
+                cfg.audio.input = a.clone();
+                cfg.audio.output = b.clone();
+                let text =
+                    crate::record::text_over(&cfg, Path::new("vm.toml"), Some(&old), &RETIRED)
+                        .unwrap_or_else(|e| panic!("save refused for {a:?}/{b:?}: {e:#}"));
+                let back: VmConfig = toml::from_str(&text).unwrap();
+                assert_eq!(&back.audio.input, a, "input {a:?}");
+                assert_eq!(&back.audio.output, b, "output {b:?}");
+            }
+        }
+    }
+
+    /// A new VM's microphone and speaker both follow the host's default device, the behaviour a VM
+    /// with audio on had before the setting existed, so the setting changes nothing on its own; a
+    /// VM saved then, whose `vm.toml` names neither stream, reads back the same, not off.
+    #[test]
+    fn audio_streams_default_to_following_the_host_default() {
+        assert_eq!(Audio::default().input, AudioStream::Default);
+        assert_eq!(Audio::default().output, AudioStream::Default);
+        assert_eq!(AudioStream::default(), AudioStream::Default);
+        let old: Audio = toml::from_str("enabled = true\n").unwrap();
+        assert_eq!(old.input, AudioStream::Default);
+        assert_eq!(old.output, AudioStream::Default);
+    }
+
     /// A qcow2 image's version is read from its header, 2 or 3; a raw image, a file shorter than
     /// the header and a missing file have none.
     #[test]
@@ -2545,8 +2753,8 @@ pub(crate) mod tests {
         assert_eq!(parse_size_mib("1T").unwrap(), 1024 * 1024);
         assert!(parse_size_mib("eight").is_err());
         assert!(parse_size_mib("8Q").is_err());
-        assert_eq!(format_mib(8192), "8G");
-        assert_eq!(format_mib(1536), "1536M");
+        assert_eq!(format_mib(8192), "8 GB");
+        assert_eq!(format_mib(1536), "1536 MB");
     }
 
     /// A MAC is what QEMU's mac property takes, and nothing more: a ',' would add options to
@@ -3487,7 +3695,9 @@ pub(crate) mod tests {
     }
 
     /// Changes of a VM's settings made at once, as by two `reims-ctl set`, here from two threads,
-    /// each of another setting over and over, all stay; one that fails saves nothing.
+    /// each of another setting over and over, all stay; one that fails saves nothing. The two start
+    /// each change together, so that one waits for one change of the other's, however long a busy
+    /// disk makes a save, and not for all of them.
     #[test]
     fn two_changes_of_a_vms_settings_at_once_are_both_kept() {
         let env = crate::testenv::Env::new("vm-two-changes");
@@ -3498,26 +3708,24 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&vm.dir).unwrap();
         vm.save().unwrap();
         let (timeout, memory) = (vm.config.stop_timeout_secs, vm.config.memory_mib);
-        std::thread::scope(|s| {
-            s.spawn(|| {
-                for _ in 0..50 {
-                    Vm::change(&vm.dir, |vm| {
-                        vm.config.stop_timeout_secs += 1;
-                        Ok(())
-                    })
-                    .unwrap();
-                }
-            });
-            s.spawn(|| {
-                for _ in 0..50 {
-                    Vm::change(&vm.dir, |vm| {
-                        vm.config.memory_mib += 1;
-                        Ok(())
-                    })
-                    .unwrap();
-                }
-            });
+        let together = std::sync::Barrier::new(2);
+        // Each one's refusals: a panic would leave the other at the barrier.
+        let changes = |change: fn(&mut VmConfig)| -> Vec<String> {
+            let each = |_| {
+                together.wait();
+                let done = Vm::change(&vm.dir, |vm| {
+                    change(&mut vm.config);
+                    Ok(())
+                });
+                done.err().map(|e| format!("{e:#}"))
+            };
+            (0..50).filter_map(each).collect()
+        };
+        let refused = std::thread::scope(|s| {
+            let other = s.spawn(|| changes(|c| c.stop_timeout_secs += 1));
+            [changes(|c| c.memory_mib += 1), other.join().unwrap()].concat()
         });
+        assert!(refused.is_empty(), "{refused:?}");
         let failed = Vm::change(&vm.dir, |vm| -> Result<()> {
             vm.config.memory_mib = 1;
             bail!("no")
@@ -3530,12 +3738,12 @@ pub(crate) mod tests {
         );
     }
 
-    /// Two saves of the registry at once, as two reims-ctl open make them, here from two threads,
-    /// each saving a list of its own over and over: every read of the file meanwhile is one list
-    /// whole, never a mix of the two or a cut, and every save succeeds; the last rename wins.
-    #[test]
-    fn two_saves_of_the_registry_at_once_leave_one_list_whole() {
-        let _env = crate::testenv::Env::new("registry-two-saves");
+    /// Saves two lists of VMs over each other from two threads, each its own 100 times through
+    /// `save`, and gives each save's refusal, once it checked that every read of the registry
+    /// meanwhile was one list whole, never a mix of the two or a cut, and that no save left its
+    /// file behind. The two start each save together, so that one waits for one save of the other's,
+    /// however long a busy disk makes it, and not for all of them.
+    fn two_savers_of_the_registry(save: fn(&Registry) -> Result<()>) -> Vec<String> {
         let list = |name: &str| {
             let mut reg = Registry::default();
             // Many VMs, so that a write takes a while.
@@ -3548,12 +3756,15 @@ pub(crate) mod tests {
         let lists = [list("a"), list("b")];
         lists[0].save().unwrap();
         let done = std::sync::atomic::AtomicBool::new(false);
-        let (failed, torn) = std::thread::scope(|s| {
+        let together = &std::sync::Barrier::new(2);
+        let (refused, torn) = std::thread::scope(|s| {
             let savers = lists.each_ref().map(|reg| {
                 s.spawn(move || {
-                    (0..100)
-                        .filter_map(|_| reg.save().err().map(|e| format!("{e:#}")))
-                        .collect::<Vec<String>>()
+                    let each = |_| {
+                        together.wait();
+                        save(reg).err().map(|e| format!("{e:#}"))
+                    };
+                    (0..100).filter_map(each).collect::<Vec<String>>()
                 })
             });
             // How many reads were not one list whole, and the first few.
@@ -3572,22 +3783,44 @@ pub(crate) mod tests {
                 }
                 torn
             });
-            let failed: Vec<String> = savers.into_iter().flat_map(|t| t.join().unwrap()).collect();
+            let refused: Vec<String> = savers.into_iter().flat_map(|t| t.join().unwrap()).collect();
             done.store(true, std::sync::atomic::Ordering::Relaxed);
-            (failed, reader.join().unwrap())
+            (refused, reader.join().unwrap())
         });
-        assert!(
-            torn.0 == 0 && failed.is_empty(),
-            "{} reads not one list whole, as {:?}; {} saves failed, as {:?}",
-            torn.0,
-            torn.1,
-            failed.len(),
-            failed.first()
-        );
+        assert_eq!(torn.0, 0, "reads not one list whole, as {:?}", torn.1);
         assert_eq!(
             crate::record::left_beside(&paths::registry_file()),
             Vec::<PathBuf>::new()
         );
+        refused
+    }
+
+    /// Two saves of the registry at once, as two reims-ctl open make them ([`Registry::change`],
+    /// which takes the registry's lock), leave one list whole, and each succeeds.
+    #[test]
+    fn two_saves_of_the_registry_at_once_both_succeed() {
+        let _env = crate::testenv::Env::new("registry-two-saves");
+        let refused = two_savers_of_the_registry(|list| {
+            Registry::change(&mut |_| (), |now| {
+                now.clone_from(list);
+                Ok(())
+            })
+        });
+        assert!(refused.is_empty(), "{refused:?}");
+    }
+
+    /// Two saves that take no lock, as where the file system has none, leave one list whole too.
+    /// That each succeeds is no promise of reims-ctl's, whose changes of the registry take the
+    /// lock: Windows refuses a rename onto a file that another save is replacing, and a save it
+    /// refuses for [`crate::os::HELD_FILE`] fails, as one did in CI. It names the file then.
+    #[test]
+    fn two_saves_of_the_registry_without_its_lock_leave_one_list_whole() {
+        let _env = crate::testenv::Env::new("registry-two-saves-unlocked");
+        let refused = two_savers_of_the_registry(Registry::save);
+        let file = paths::registry_file().display().to_string();
+        assert!(refused.iter().all(|e| e.contains(&file)), "{refused:?}");
+        assert!(refused.len() < 200, "no save succeeded: {:?}", refused[0]);
+        assert!(cfg!(windows) || refused.is_empty(), "{refused:?}");
     }
 
     /// Two reims-ctl that change the registry at once, here two threads, one putting VMs on it and
@@ -3687,6 +3920,38 @@ pub(crate) mod tests {
         }
     }
 
+    /// A lock that can't be opened for a moment, as where a virus scanner holds it on Windows, ends
+    /// no change, also at the end of a wait for another reims-ctl: its time runs from the first open
+    /// that failed, not from the wait's start. Here its mode keeps the file from the test's user,
+    /// from before the wait's end to after it.
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_that_does_not_open_for_a_moment_ends_no_long_wait() {
+        use std::os::unix::fs::PermissionsExt;
+        if crate::os::uid() == 0 {
+            eprintln!("skipped: no mode keeps a file from root");
+            return;
+        }
+        let _env = crate::testenv::Env::new("registry-lock-held-a-moment");
+        let wait = Duration::from_secs(3);
+        let began = Instant::now();
+        let other = changing_by_another();
+        let theirs = std::thread::spawn(move || {
+            let until = |t: Duration| std::thread::sleep(t.saturating_sub(began.elapsed()));
+            let lock = paths::registry_file().with_extension("lock");
+            let mode = |m| std::fs::set_permissions(&lock, PermissionsExt::from_mode(m)).unwrap();
+            until(wait * 2 / 3);
+            mode(0o000);
+            until(wait * 4 / 3);
+            drop(other);
+            mode(0o644);
+        });
+        let ours = |reg: &mut Registry| reg.add("ours", Path::new("/vms/ours"));
+        let changed = Registry::change_within(Some(wait), &mut |_| (), ours);
+        theirs.join().unwrap();
+        changed.unwrap();
+    }
+
     /// A change waits for another's however long they take together, as long as it gets them done;
     /// and a VM just made waits past any bound, saying once for whom.
     #[test]
@@ -3717,17 +3982,15 @@ pub(crate) mod tests {
         let theirs = other.join().unwrap();
         assert_eq!(Registry::load().unwrap().vms.len(), theirs + 1);
 
-        let stuck = changing_by_another();
-        let held = std::thread::spawn(move || {
-            std::thread::sleep(CHANGE_TELL + Duration::from_millis(500));
-            drop(stuck);
-        });
+        // Let go of once the wait has said for whom it waits.
+        let mut stuck = Some(changing_by_another());
         let mut said = Vec::new();
-        Registry::change_once_free(&mut |s| said.push(s.to_string()), |reg| {
-            reg.add("made", Path::new("/vms/made"))
-        })
-        .unwrap();
-        held.join().unwrap();
+        let mut progress = |s: &str| {
+            said.push(s.to_string());
+            drop(stuck.take());
+        };
+        Registry::change_once_free(&mut progress, |reg| reg.add("made", Path::new("/vms/made")))
+            .unwrap();
         assert_eq!(
             said,
             [
@@ -4170,6 +4433,7 @@ pub(crate) mod tests {
         let mut a = Audio {
             enabled: false,
             backend: Some("pa".into()),
+            ..Audio::default()
         };
         a.hear(Some(true));
         assert_eq!((a.enabled, a.backend.as_deref()), (true, Some("pa")));

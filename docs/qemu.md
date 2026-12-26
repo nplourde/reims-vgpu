@@ -105,7 +105,9 @@ the source's `subprojects/`, which its own `.gitignore` covers.
   to Homebrew's `mesa`, whose build has it on macOS 26 and later, each
   through the formula's `opt` directory, so `brew upgrade` reaches it. A
   file Homebrew lacks is named and not linked. `scripts/install-ctl.sh`
-  makes the same links in the `lib` directory of the QEMU it installs.
+  makes the same links in the `lib` directory of the QEMU it installs, and
+  a release's archive has the files themselves there, with the libraries
+  they and QEMU load (`.github/release.sh`, `homebrew_carried`).
   Neither installs `mesa`: where Homebrew has no KosmicKrisp, no link to it
   is made, and the platform makes rt's own instance, whose device the
   system's drivers give (MoltenVK), which rt's floor refuses. On the M3 Max
@@ -1009,6 +1011,13 @@ option too. **Measured** on one NVMe SSD under btrfs (2026-12-23), 8 GiB of
 every 20 ms beside them, four runs of each QEMU in turn: the longest read of a
 run was 0.39 to 1.45 s before and 0.01 to 0.08 s now.
 
+A guest's flush waits for the host's disk. **Measured** on an NVMe SSD under
+btrfs with `compress=zstd:1` (2026-12-25), 200 s of a guest's recorded disk
+commands carried out again through the page cache with nothing else using the
+disk, one run, into a fresh file: 973 flushes took 2.7 ms at the median, 34 ms
+at the 99th percentile and 450 ms at most, and a read beside a flush 0.2, 14
+and 25 ms.
+
 With it QEMU writes how often each cluster is used as it closes the image. An
 image whose QEMU was killed is marked, and the next QEMU counts its clusters
 again before the VM starts: a 100 GiB image with a snapshot answered its first
@@ -1038,6 +1047,63 @@ guest's outstanding disk commands completed:
   through the page cache, under the inode's lock, which held every other read
   and write of the image for up to 729 ms, and the guest's reads no longer hit
   the host's page cache.
+
+The image is saved as the guest writes, and not only at its flushes. Linux
+lets writes wait in RAM up to a share of the memory (`vm.dirty_ratio`, 20 % by
+default), and a guest's flush then waits for all of them. macOS 26.7.2 panics
+43 s after it sent a flush that does not end ("nvme: 3rd party NVMe
+controller. Command timeout. Flush."), and 11.7.11 panics too, with another
+text (**measured** 2026-12-24, on a drive that let no write through). So our
+QEMU counts what a host file has not saved yet, and saves the file itself in
+rounds as the guest writes (`block/write-out.c`, on every host). A round starts
+at half of a limit, and at the whole of it the guest's next write waits for the
+round. One limit is of bytes, 4 to 256 MiB, and one of writes 4 MiB or more from
+the one before, 16 to 16,384, as a hard disk moves its head for each. A round
+that took under 0.5 s or over 1.5 s moves the limit that had it start. The
+rounds change when data goes out, never what a flush promises: a round that
+fails gives its error to the guest's next flush. QEMU's trace event
+`write_out_round` shows each round and the limits. `cache=none` and
+`cache=unsafe` have no rounds.
+
+**Measured** on 2026-12-24, one run of each, macOS 26.7.2 in a VM inside a Linux
+VM whose drive was slowed on purpose, with a kernel that lets 2 GB of writes
+wait. No guest panicked or restarted:
+
+| the load | longest flush | longest write | longest read |
+|---|---|---|---|
+| writes for 80 s, on a drive that drops from its full speed to 30 MB/s | 5.30 s | 1.54 s | 1.33 s |
+| 4,000 files of 8 KiB, a `sync` after each 40, on a drive of 150 writes a second | 1.39 s | 0.07 s | 0.09 s |
+
+The longest waits are of what a fast drive had let wait as it slowed down: up to
+256 MiB, which take 9 s at 30 MB/s. In an earlier run of the first load a flush
+waited 7.58 s and a write 8.78 s, and 128 MiB were behind again 53 s after the
+drop: a round beside a flush of the guest's found its work done and passed for a
+fast drive's. Such a round now raises no limit.
+
+Without the rounds, 6 GB written on a drive of 60 MB/s, where 3.2 GB could wait,
+had a flush wait 26.2 s, and reads and writes 24.9 s.
+
+**Measured** the same day, what the rounds cost where no drive is slow: QEMU's
+storage daemon with and without them in turn, on one NVMe SSD under btrfs that
+saves 1,086 MiB/s, medians of six runs of about 3 s, each with the flush that
+ends it counted in, and a 4 KiB read of the SSD every 10 ms beside it. The
+host's kernel let only 256 MiB wait, so without the rounds not much more could.
+
+| the load | without | with | reads beside, 99th percentile |
+|---|---|---|---|
+| 4 KiB writes all over, one at a time | 3,637 a second | 3,469 | 8.9, 2.7 ms |
+| the same, 32 at a time | 5,124 a second | 4,987 | 8.8, 7.9 ms |
+| 2 GiB in 1 MiB writes | 1,085 MiB/s | 1,116 MiB/s | 1.9, 2.4 ms |
+| small writes with a flush after each 128 | 1,514 a second | 1,441 | 1.4, 1.6 ms |
+
+The mark set before was 0.95 of the rate and 1.1 times the reads' wait. The
+rates and the median reads (0.89 to 1.01 times) met it, and the 99th percentile
+of the reads beside the last two loads missed it (1.26 and 1.18 times). Each
+QEMU had an image of its own, and what the two images' places on the drive did
+to this is **unknown**.
+
+**Unknown**: the same on a hard disk, on a network share and on a Windows
+host's drive, where the rounds have not been measured.
 
 ### Linux hosts: KVM halt polling
 
@@ -1933,6 +1999,18 @@ nothing of a real one's:
   Whether a real stick has its medium again then is its own firmware's matter,
   and not measured.
 
+**Measured** the same way with macOS 12.7.6, 13.7.8, 14.8.9 and 15.8.2 guests,
+one boot each, the same three devices and eight chosen ones that were not
+plugged in, so that each guest had three controllers:
+- macOS lists 7 USB 3 and 7 USB 2 ports on each controller, as 11.7.11 and
+  26.7.2 do.
+- The USB 2 stick came to port 13 of the first controller, the USB 3 stick to
+  port 6 of the second and the SSD to port 1 of the third; taken back and given
+  again while macOS ran, to 14, the last one, to 7, the last USB 3 one, and to 2.
+  macOS drove each at 480 Mb/s and 5 Gb/s as above.
+- macOS made a volume on each and found no fault in it at both places. With the
+  devices taken back, the host found the volumes.
+
 **A USB audio device.** macOS sets an audio interface's alternate setting as a
 stream starts and stops, a call of 0.2 to 7.9 ms on the host's usbfs, which
 holds the device's lock. So `usb-host` makes the call on a worker, not under
@@ -2034,10 +2112,9 @@ that runs, which reims-ctl marks by serial number; a usbmuxd that runs for
 another Apple device still takes them. `crates/reims-ctl/src/usb.rs`
 (`UDEV_HOLD_RULE`, `hold_ios`) says how. None of this has run on a device,
 and no x86-64 guest has been given one.
-**Unknown**: a real USB 3 device in a guest (above: emulated ones); whether
-macOS 12 to 15 guests drive a controller with 14 ports as 11.7.11 and 26.7.2
-do (above); a guest's boot with more than two controllers, of which the
-paused realize above checks QEMU's side alone.
+**Unknown**: a real USB 3 device in a guest (above: emulated ones); a guest's
+boot with more than three controllers, of which the paused realize above checks
+QEMU's side alone.
 
 ### x86-64 macOS guests: Bluetooth
 
@@ -2325,6 +2402,67 @@ rate, the device is tried again each time the guest opens the voice, which
 macOS does for every sound, and QEMU's log says once that the guest's sound
 goes nowhere and once that it plays again (`audio_get_silent` in vendor/qemu's
 `audio/audio-mixeng-be.c`).
+
+**The microphone and the speaker, each on its own.** With audio on, the VM's
+microphone (the input stream) and its speaker (the output stream) are each set
+on their own (`reims-ctl set NAME --audio-input` and `--audio-output`, or the
+Microphone and Speaker rows in the interface): `off`, `default`, or a named host
+device (`reims-ctl audio-devices` lists them). Both follow the host's default
+device by default, the behaviour a VM with audio on had before the setting
+existed, so it adds to that and changes nothing on its own; `--audio false`
+stays the master switch that gives the VM no sound devices at all.
+
+- `off` routes that stream to a `none` audiodev: the virtio device stays present,
+  so the guest sees the same sound hardware (an x86-64 macOS guest's Safari still
+  finds an audio device), but the microphone records silence, or the speaker and
+  OpenCore's boot chime play silence. The speaker off makes `snd0` the `none`
+  audiodev, shared by the output device and the chime; the microphone off gives
+  the input device its own `none` audiodev, `sndin`.
+- `default` follows the host's default device on the chosen backend, as a
+  live stream does.
+- a named device pins the stream to it (`in.name`/`out.name` on pipewire and pa,
+  `in.dev`/`out.dev` on alsa). Only the Linux backends name a device, so
+  `reims-ctl set` and the interface refuse a device on a host whose backend can't
+  pin one (`coreaudio` on macOS, `dsound` on Windows), naming why. Where the
+  speaker is live, the input shares `snd0`; where the speaker is off, a live
+  microphone gets a backend audiodev of its own, `sndin`.
+
+A microphone must never record a device the person did not choose. So a VM that
+was given a pinned microphone whose host device is absent when the VM starts
+behaves by backend. On **PipeWire** QEMU holds the pin itself: it keeps the
+device's name and records silence, never another microphone (`mic_held` in
+`crates/reims-ctl/src/qemu.rs`). On **PulseAudio** and **ALSA**, and on a
+backend that can't pin at all (`coreaudio`, `dsound`), reims-ctl starts that
+microphone **off** (the guest records silence), not moved to the system default.
+The speaker, on every backend, falls back to the host's default when its device
+is away, as a desktop does. Each is said in one line (`stream_fallback`, and
+`absent_pin_note` for the device that is gone, in `qemu.rs`).
+
+When a pinned device is unplugged while the VM runs, the backend decides whether
+the stream moves. **Read from the backends' code** (vendor/qemu's `audio/*.c`;
+no host device has been physically unplugged in a test): PulseAudio pins with
+`PA_STREAM_DONT_MOVE`, so its stream never moves to another device; ALSA opens a
+fixed PCM and does not reroute; both are safe. PipeWire connects with
+`PW_STREAM_FLAG_AUTOCONNECT` and a `PW_KEY_TARGET_OBJECT`, which WirePlumber
+would otherwise move to the default source when the target is gone; QEMU's
+PipeWire backend now also sets `PW_KEY_NODE_DONT_RECONNECT` and declines to fall
+back when the target is absent (`vendor/qemu/audio/pwaudio.c`), so a pinned
+microphone records silence while its device is away, never another one, and
+records it again once the device is back. A main-loop timer re-syncs the pinned
+capture when the source comes or goes (`qpw_pin_timer` in
+`vendor/qemu/audio/pwaudio.c`), so the reconnect does not wait on the guest
+reading.
+**Measured** with QEMU's streams and made-up devices (no guest; PipeWire with
+WirePlumber 0.5, 2026-12-24): with its device gone, the QEMU before the change
+recorded the default microphone and this one recorded none; once the device was
+back, this one recorded it again within about a second, while the before build
+stayed silent. A recording stopped and started again on the same open voice
+reused its stream, with no remake. The speaker keeps the host-default fall-back by
+design. This hold lives in QEMU, so `mic_held` trusts that the QEMU reims-ctl
+runs has it: a new reims-ctl paired with an older QEMU (through
+`REIMS_CTL_QEMU`, or an install whose QEMU build failed and left the old binary
+current) would pass `in.name` for an absent microphone and WirePlumber could
+then link the default one. Release archives pair the two builds.
 
 **Why two devices.** macOS's plug-in makes one Core Audio device of each
 virtio-snd device, with all of its streams, and starts them together. On one
@@ -3176,7 +3314,7 @@ exits, and launchd starts it again every 10 s, while the apps wait on it.
 Nothing of ours takes part: the same disk does this with no kexts of ours
 loaded.
 
-The flag comes from the disk's install: an offline install of macOS 13 leaves
+The flag comes from the disk's install: an offline install of macOS 13 left
 it on the Data volume and on /Users, and what is made in there takes it
 ([known-issues.md](known-issues.md), "macOS 13 installed with the offline
 installer doesn't reach the desktop", which has the repair from Recovery).

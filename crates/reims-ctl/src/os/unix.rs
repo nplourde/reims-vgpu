@@ -517,6 +517,62 @@ pub fn alive(pid: i32) -> bool {
     r == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
+/// The process that had a pid as it was looked at. On Linux it is held by a descriptor (pidfd), which
+/// stays that process's once it has ended and another has its pid.
+pub struct Held {
+    pid: i32,
+    #[cfg(target_os = "linux")]
+    fd: Option<std::os::fd::OwnedFd>,
+}
+
+impl Held {
+    /// The process that has the pid `pid` now.
+    pub fn of(pid: i32) -> Held {
+        Held {
+            pid,
+            #[cfg(target_os = "linux")]
+            fd: {
+                use std::os::fd::{FromRawFd, OwnedFd};
+                // SAFETY: pidfd_open takes a pid and flags, and gives a new descriptor or -1.
+                let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as i32;
+                // SAFETY: the descriptor is new, and this Held's own.
+                (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
+            },
+        }
+    }
+
+    /// Whether it stays that process, whichever has its pid later. macOS has no hold on a process
+    /// that is not this one's child.
+    pub fn keeps(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        return self.fd.is_some();
+        #[cfg(not(target_os = "linux"))]
+        false
+    }
+
+    /// [`alive`], of the process.
+    pub fn alive(&self) -> bool {
+        self.signal(0) || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+
+    /// Sends it `signal`: whether it was there to take it.
+    fn signal(&self, signal: i32) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Some(fd) = &self.fd {
+            use std::os::fd::AsRawFd;
+            let info = std::ptr::null::<libc::siginfo_t>();
+            // SAFETY: pidfd_send_signal only sends the signal to the descriptor's process, and with
+            // no siginfo it reads nothing.
+            let r = unsafe {
+                libc::syscall(libc::SYS_pidfd_send_signal, fd.as_raw_fd(), signal, info, 0)
+            };
+            return r == 0;
+        }
+        // SAFETY: kill only sends the signal, to a pid that runtime::Qemu has just looked at.
+        unsafe { libc::kill(self.pid, signal) == 0 }
+    }
+}
+
 /// Whether no process `pid` exists.
 pub fn gone(pid: i32) -> bool {
     // SAFETY: signal 0 sends nothing; it asks only whether the process exists.
@@ -691,6 +747,11 @@ pub fn may_be_qemu(_pid: i32) -> bool {
 /// reparented away from this process by a double fork, so a process that stays open never holds
 /// it as a zombie once it exits. The first fork's child sends this process the pid of the second,
 /// which runs `cmd`, before it exits, so the [`Detached`] it returns tells when `cmd` ends.
+///
+/// On macOS `cmd` gets only the descriptors that this process was given for it (`GIVEN`). macOS makes
+/// a pipe or a socket first and has it close on exec after, and a fork in between, beside a thread
+/// that starts a program or asks a QEMU, would leave `cmd` a copy. The thread would then see no end
+/// of its pipe for as long as `cmd` runs: for a QEMU, until its VM is off.
 pub fn spawn_detached(mut cmd: Command, log: std::fs::File) -> io::Result<Detached> {
     use std::io::Read;
     use std::os::fd::AsRawFd;
@@ -701,7 +762,12 @@ pub fn spawn_detached(mut cmd: Command, log: std::fs::File) -> io::Result<Detach
     // Both ends close on exec, so `cmd` holds neither.
     let (mut pids, tell) = std::io::pipe()?;
     let fd = tell.as_raw_fd();
-    // SAFETY: only async-signal-safe calls between fork and exec: setsid, fork, write, _exit.
+    #[cfg(target_os = "macos")]
+    let given = GIVEN.get().map_or(&[][..], Vec::as_slice);
+    // SAFETY: only reads this process's limit.
+    #[cfg(target_os = "macos")]
+    let end = unsafe { libc::getdtablesize() };
+    // SAFETY: only async-signal-safe calls between fork and exec: setsid, fork, fcntl, write, _exit.
     unsafe {
         cmd.pre_exec(move || {
             if libc::setsid() < 0 {
@@ -709,7 +775,14 @@ pub fn spawn_detached(mut cmd: Command, log: std::fs::File) -> io::Result<Detach
             }
             match libc::fork() {
                 -1 => Err(io::Error::last_os_error()),
-                0 => Ok(()),
+                0 => {
+                    // One that is not open is left at that.
+                    #[cfg(target_os = "macos")]
+                    for fd in (3..end).filter(|fd| !given.contains(fd)) {
+                        libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                    }
+                    Ok(())
+                }
                 pid => {
                     let b = pid.to_ne_bytes();
                     libc::write(fd, b.as_ptr().cast(), b.len());
@@ -726,6 +799,26 @@ pub fn spawn_detached(mut cmd: Command, log: std::fs::File) -> io::Result<Detach
     let mut b = [0; 4];
     let pid = pids.read_exact(&mut b).ok().map(|_| i32::from_ne_bytes(b));
     Ok(Detached { pid })
+}
+
+/// The descriptors past the first three that whoever started this process gave it, by their numbers
+/// ([`note_given`]): a shell's `3<file`, for a QEMU that one of the VM's extra arguments tells of it.
+#[cfg(target_os = "macos")]
+static GIVEN: std::sync::OnceLock<Vec<std::os::fd::RawFd>> = std::sync::OnceLock::new();
+
+/// Notes which descriptors this process was given, for [`spawn_detached`] to pass on: those open
+/// that do not close on exec. Called as the process starts, as one that a thread of its own makes
+/// can look the same for a moment.
+#[cfg(target_os = "macos")]
+pub fn note_given() {
+    // SAFETY: F_GETFD only reads a descriptor's flags, and says where there is none.
+    let stays = |fd: i32| unsafe { libc::fcntl(fd, libc::F_GETFD) } & libc::FD_CLOEXEC == 0;
+    GIVEN.get_or_init(|| {
+        let open = std::fs::read_dir("/dev/fd").into_iter().flatten().flatten();
+        open.filter_map(|e| e.file_name().to_str()?.parse().ok())
+            .filter(|fd| *fd > 2 && stays(*fd))
+            .collect()
+    });
 }
 
 /// A process [`spawn_detached`] ran.
@@ -818,14 +911,12 @@ pub const ENDS: &[super::End] = &[
     },
 ];
 
-fn sigterm(pid: i32) {
-    // SAFETY: kill only sends the signal; pid is a QEMU's, checked by runtime::pid.
-    unsafe { libc::kill(pid, libc::SIGTERM) };
+fn sigterm(p: &Held) {
+    p.signal(libc::SIGTERM);
 }
 
-fn sigkill(pid: i32) {
-    // SAFETY: as in sigterm.
-    unsafe { libc::kill(pid, libc::SIGKILL) };
+fn sigkill(p: &Held) {
+    p.signal(libc::SIGKILL);
 }
 
 /// Runs `cmd` in this process's place; returns only why it could not.
@@ -1199,6 +1290,12 @@ pub fn closed() -> bool {
     CLOSED.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// Whether `e`, of a read or write of the terminal, says that it closed: EIO, which can come before
+/// the signal that sets [`closed`].
+pub fn says_closed(e: &io::Error) -> bool {
+    e.raw_os_error() == Some(libc::EIO)
+}
+
 /// What [`at_close_while`] gives, which ends it as it drops.
 pub struct AtClose(());
 
@@ -1269,6 +1366,17 @@ impl Drop for AtInterrupt {
     }
 }
 
+/// Whether the system's loader finds the library `name` and opens it; it then stays open.
+#[cfg(target_os = "linux")]
+pub fn loads(name: &str) -> bool {
+    let Ok(name) = std::ffi::CString::new(name) else {
+        return false;
+    };
+    // SAFETY: the name is NUL-terminated, and the libraries asked for are a desktop's own, whose
+    // initialisers every program with a window there runs.
+    !unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_LAZY) }.is_null()
+}
+
 /// The version of glibc this system has; None on a system without one.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub fn glibc() -> Option<(u32, u32)> {
@@ -1312,6 +1420,80 @@ pub fn windows_build() -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A program that runs detached keeps no pipe that another thread was just making, which that
+    /// thread would wait on until the program ends, and does get the descriptor that this process
+    /// was given for it. The test runs itself again with one.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_detached_program_gets_what_it_was_given_and_no_pipe_in_the_making() {
+        use std::io::Read;
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        const CHILD: &str = "REIMS_CTL_TEST_GIVEN";
+        if let Some(given) = std::env::var_os(CHILD) {
+            note_given();
+            let env = crate::testenv::Env::new("detached-given");
+            let (mut ends, read) = ([0; 2], env.root.join("read"));
+            // SAFETY: pipe fills the two descriptors, which these then own. They stay open on exec,
+            // as std's are until it has them close.
+            let (ours, theirs) = unsafe {
+                assert_eq!(libc::pipe(ends.as_mut_ptr()), 0);
+                (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1]))
+            };
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args([
+                "-c",
+                "cat <&\"$1\" >\"$0.new\"; mv \"$0.new\" \"$0\"; exec sleep 60",
+            ]);
+            cmd.arg(&read).arg(given);
+            let log = std::fs::File::create(env.root.join("log")).unwrap();
+            let detached = spawn_detached(cmd, log).unwrap();
+            drop(theirs);
+            let mut end = libc::pollfd {
+                fd: ours.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one pollfd, alive for the call.
+            let ended = unsafe { libc::poll(&mut end, 1, 10_000) } == 1;
+            let got = crate::work::until(std::time::Duration::from_secs(10), || read.exists());
+            let runs = !detached.ended();
+            // SAFETY: a signal to the program this test started, which runs for a minute.
+            unsafe { libc::kill(detached.pid.unwrap(), libc::SIGKILL) };
+            assert!(runs, "it ended by itself");
+            assert!(ended, "it holds the pipe");
+            let mut left = Vec::new();
+            std::fs::File::from(ours).read_to_end(&mut left).unwrap();
+            assert_eq!(left, b"");
+            let log = std::fs::read_to_string(env.root.join("log")).unwrap();
+            assert!(got, "it read nothing: {log}");
+            assert_eq!(std::fs::read_to_string(&read).unwrap(), "given", "{log}");
+            return;
+        }
+        let env = crate::testenv::Env::new("detached-gives");
+        let file = env.root.join("file");
+        std::fs::write(&file, "given").unwrap();
+        let file = std::fs::File::open(&file).unwrap();
+        // SAFETY: dup gives a descriptor of its own, one that stays open on exec.
+        let given = unsafe {
+            let fd = libc::dup(file.as_raw_fd());
+            assert!(fd > 2, "{}", io::Error::last_os_error());
+            OwnedFd::from_raw_fd(fd)
+        };
+        let name = "a_detached_program_gets_what_it_was_given_and_no_pipe_in_the_making";
+        let ran = Command::new(std::env::current_exe().unwrap())
+            .args([
+                &format!("os::unix::tests::{name}"),
+                "--exact",
+                "--test-threads=1",
+            ])
+            .env(CHILD, given.as_raw_fd().to_string())
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&ran.stdout);
+        assert!(ran.status.success(), "{said}");
+        assert!(said.contains("1 passed"), "{said}");
+    }
 
     /// The first Ctrl-C under [`super::super::first_interrupt_while`] sets its flag alone; the
     /// next one sets the other, as SIGTERM does at once and a Ctrl-C does without that guard.

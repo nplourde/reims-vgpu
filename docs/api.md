@@ -21,7 +21,8 @@ Its objects are three devices:
   `crates/reims-vgpu-awdl`) on a radio that a service on the host has: a Linux host's own Wi-Fi card
   (`crates/reims-vgpu-awdl-radio`), or for tests a made-up air, which guests share over its socket.
   QEMU's `reims-wlan` is its host too, and passes the guest's frames to it rather than to a network
-  backend;
+  backend. A frame it has no room for stays in the guest's ring until its next `wake`, so a full
+  link holds the guest's TCP back and loses nothing;
 - the Bluetooth controller model (`rvg_bluetooth_device_*`), the controller of a USB Bluetooth
   adapter that the guest's own Bluetooth stack drives, with the controller's answers given by the
   library (`crates/reims-vgpu-wireless`'s `bluetooth` module). Where the host gives
@@ -201,6 +202,19 @@ driver's destructors. The host does nothing for it.
 A create refused once the GPU device is open lets go of it the same way as the last release, where
 no graphics device lives, as the host has no device to release and QEMU then exits.
 
+### Who writes the lines
+
+A thread of the library's (`reims-vgpu.log`) writes every line on stderr, in the order the lines
+were given to it, so no thread of the host's or the guest's ever waits for the file stderr is
+(the Vulkan crate's `core::logging`, `writer`). Up to 10 MiB of lines wait in memory; past 8 MiB
+debug and trace lines are left out first, and a line says how many were. The library's own ends of
+the process (a death, a panic), its hook at `exit` and an `rvg_quiesce_for_exit` that answers false
+write what waits before they go on, for 2 s at most. A lost device's report is written before the
+thread that gives it goes on. In a DLL on Windows the hook runs once the system ended the process's
+other threads, and the thread that is left writes what waits itself, waiting for nothing. A process
+that ends in any other way, by a signal or by an `abort` or `_exit` of the host's, loses the lines
+that wait then.
+
 ### The time on each line
 
 Every line the library writes on stderr starts with its time and a space: the host's wall clock
@@ -222,8 +236,9 @@ exit, again as they change (on a thread of its own, which the process's first de
 lives as long as the process, and which looks once a minute: lines that hold a new kind are written
 at the next look, ones whose counts alone grew ten minutes after the last; so the log of a host
 killed or crashed has every kind counted up to a minute before, with a count at most ten minutes
-old), and when the host asks: `rvg_write_counts`, on any thread, writes them before it returns,
-where they changed since the library last wrote them. It takes no handle, since the counts are the
+old), and when the host asks: `rvg_write_counts`, on any thread, gives them to the log's writer
+before it returns, where they changed since the library last wrote them, and the writer's thread
+puts them on stderr then, so the caller waits for no disk. It takes no handle, since the counts are the
 process's, and waits for no thread of the library's. QEMU calls it, under the BQL, when its device's
 `x-write-counts` property is set to true over QMP, which `reims-ctl report` does on a running VM
 before it zips QEMU's log, so the zip has the counts as of the report. Each call also writes the
@@ -437,8 +452,8 @@ Everything a host can set that shapes what the library does, beside the guest's 
   | `REIMS_VGPU_LOG` | the library's log lines to stderr, filtered by a level and `target=level` pairs (core's `logging`); unset, nowhere |
   | `REIMS_VGPU_WINDOW_SCREENS`, `_BORDERLESS` | a window's screen, whose refresh rate is the rate of the mode its display offers, and its style (`reims-vgpu-window`) |
   | `REIMS_VGPU_WINDOW_REFRESH_RATE` | a refresh rate in hertz, above 0 and at most 1000, such as `60` or `59.94`: every window's display offers the guest each of its sizes at that one rate alone, titled or borderless, lowered to its screen's rate where that is lower, with a warning in the log; unset, the screen's rates as above (`reims-vgpu-window`). A headless display stays at 60 Hz |
-  | `REIMS_VGPU_WINDOW_HOST_DROP_URL`, `_TOKEN` | where files dropped on a window are posted, as JSON with their paths: `http://127.0.0.1:<port>/<path>` and nothing else, and the bearer token each post carries, or none; unset, nowhere (`reims-vgpu-window`) |
-  | `REIMS_VGPU_WINDOW_DRAG_OUT_DIR` | a hook for launchers on a Windows host: the full path of a directory where a launcher stages files that are being dragged in the guest and writes a request, for the window to hand them to the host's own drag as the guest's reaches an edge of its desktop. The format is `crates/reims-vgpu-window/src/drag_out.rs`'s. Nothing in this repository writes requests, QEMU and reims-ctl included, so without a launcher that does the variable does nothing. Whatever can write to the directory can have its files dragged out; the files are marked as from the internet. A target may still read them after `dropped`, so a launcher keeps them a while. Unset, or on another host, off (`reims-vgpu-window`) |
+  | `REIMS_VGPU_WINDOW_HOST_DRAG_URL`, `_TOKEN` | a Windows window's live host-drag endpoint: the literal loopback URL `http://127.0.0.1:<port>/<path>` where its own OLE drop target reports enter (with the dragged host paths), over, leave and drop as JSON, and the bearer token those reports carry, or none. An answer other than 2xx to an enter refuses the drag, and the host shows that the files cannot drop there. The host is told of a copy as the files drop, without a wait for the launcher; the drop's answer names the effect (`copy`, `move`, `link` or `none`), which goes to the log alone. Any other URL leaves it off; unset, off, and a window takes no files, as on any other host (`reims-vgpu-window`) |
+  | `REIMS_VGPU_WINDOW_DRAG_OUT_DIR` | a hook for launchers on a Windows host: the full path of a directory where a launcher stages files and folders that are being dragged in the guest and writes a request, for the window to hand them to the host's own drag as the guest's reaches an edge of its desktop. A folder goes out whole with its tree, no links, at most 64 top-level items and 4096 entries, 16 GiB together. The format is `crates/reims-vgpu-window/src/drag_out.rs`'s. Nothing in this repository writes requests, QEMU and reims-ctl included, so without a launcher that does the variable does nothing. Whatever can write to the directory can have its files dragged out; every regular file is marked as from the internet. A target may still read them after `dropped`, so a launcher keeps them a while. Unset, or on another host, off (`reims-vgpu-window`) |
   | `REIMS_VGPU_BLUETOOTH_SETS` | read as each Bluetooth device is made: `1` says that its guest uses LE Extended Advertising's advertising sets (`reims-vgpu-wireless`'s `sharing`): the sharing service tells such a guest alone that the host's adapter has them. reims-ctl sets it where it gave the guest's macOS the boot argument that has it use them, and only there: with one and not the other macOS neither advertises nor scans over LE, or does as without both |
   | `MESA_VK_DEVICE_SELECT`, `DRI_PRIME`, `VK_LOADER_DEVICE_SELECT` | the Vulkan platform: which of the host's GPUs the library opens: the one the first variable to name a usable GPU names, by its IDs or its PCI address (the Vulkan crate's `device_choice`, which says what it opens where none names one). Mesa's device-select layer and the Vulkan loader read them too |
   | `REIMS_VGPU_TRACE` | the Vulkan platform, a diagnostic for profiling: a timeline of the device's work, a line per event, written to the file it names (core's `trace`) |
@@ -536,8 +551,9 @@ run under these:
   read;
 - the decoder's lock, with the download's answer slot, at a `SURFACE_DOWNLOAD` answered at once;
 - a command buffer's `CB_SUBMITTED` latch, wherever that is posted;
-- on a picture landing thread, the run of the video processing that copies a decoded picture into
-  its output's device caches, at the decode's completion posted as the decode is done;
+- on a picture landing thread, its session's turn to land a picture, and the run of the video
+  processing that copies a decoded picture into its output's device caches, at the decode's
+  completion posted as the decode is done;
 - the presents' queue, at a present answered at once with no window.
 
 No function of the device takes any of them, but a STATUS write of 0 and

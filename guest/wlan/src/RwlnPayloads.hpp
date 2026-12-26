@@ -45,6 +45,7 @@ enum RwlnMessage : uint32_t {
 	kRwlnDriverAvailable = 0x37,  // kRwlnAvailableSize
 	kRwlnLinkQuality = 0x27,      // kRwlnLinkQualitySize
 	kRwlnAssociated = 0x4e,       // u32 status, u32 0
+	kRwlnChannelMoved = 0x52,     // kRwlnChannelSize
 	kRwlnBeacons = 0xaf,          // kRwlnBeaconsSize
 	kRwlnScanResult = 0xc9,       // a beacon message
 #if RWLN_MACOS < 26
@@ -125,6 +126,31 @@ inline uint32_t rwlnChannelFlags(uint8_t band, uint8_t channel, uint8_t center, 
 	else
 		flags |= 0x2;
 	return flags;
+}
+
+// Whether the interface tells macOS that its network is on another channel (kRwlnChannelMoved). On
+// macOS 14 and older the family's interface has no case for that message. arm64's takes it as
+// x86-64's does; only the kext with AWDL, which plans by the channel, tells it there.
+#if RWLN_MACOS >= 15 && (defined(__x86_64__) || RWLN_AWDL)
+#define RWLN_TELLS_MOVES 1
+#else
+#define RWLN_TELLS_MOVES 0
+#endif
+
+// Whether the interface tells the family the access point it is joined to (setCurrentApAddress). The
+// family counts it as joined from then on, and so gives AWDL the network's channel: without it, AWDL
+// on macOS 15 and 26 plans as on a Mac that is on no network. macOS 14 has no such call and goes by
+// the link's state (RWLN_SAYS_CHANNEL).
+#define RWLN_TELLS_ACCESS_POINT RWLN_TELLS_MOVES
+
+// A network's channel as macOS has one: a version, the number and those flags.
+static constexpr size_t kRwlnChannelSize = 0x0c;
+inline void rwlnPutChannel(void *data, const RwlNetwork &network)
+{
+	rwlnPut<uint32_t>(data, 0, 1);
+	rwlnPut<uint32_t>(data, 4, network.channel);
+	rwlnPut<uint32_t>(data, 8,
+	                  rwlnChannelFlags(network.band, network.channel, network.center, network.width));
 }
 
 // The channels the adapter offers, 20 MHz each, to `put(band, channel)`, and how many: the host's
@@ -595,7 +621,9 @@ struct RwlnOutcome {
 static constexpr RwlnOutcome kRwlnJoined = {0, 0, 0};
 
 // The device's reason, as the family is told of it: a refused key as the key handshake a network
-// lets run out, everything else as a failure with no reason of its own.
+// lets run out, everything else with 802.11's status for a join out of time. Of a status of 1
+// macOS 26.7.2 makes the same error whatever the reason beside it, and System Settings asks for the
+// password again: right for a refused key alone.
 inline RwlnOutcome rwlnJoinFailure(uint32_t reason)
 {
 	static constexpr uint32_t kError = 0xe00002bc, kTimeout = 0xe00002d6; // kIOReturnError, -Timeout
@@ -604,9 +632,9 @@ inline RwlnOutcome rwlnJoinFailure(uint32_t reason)
 		return {1, 15, kError};
 	case RWL_JOIN_FAILED_TIMEOUT:
 	case RWL_JOIN_FAILED_NOT_FOUND:
-		return {1, 0, kTimeout};
+		return {16, 0, kTimeout};
 	default:
-		return {1, 0, kError};
+		return {16, 0, kError};
 	}
 }
 
@@ -721,12 +749,18 @@ inline uint32_t rwlnBeaconsIn(uint64_t ms, uint16_t interval)
 // 26, which stay as the caller has them. `awdl` says that the host's radio can do AWDL, which macOS
 // asks for an interface of its own only then. With a channel of 5 GHz in `channels`, it says that
 // AWDL may use both bands, and macOS asks for the channels (rwlnPutChannelsInfo); without, macOS
-// keeps AWDL to channel 6.
+// keeps AWDL to channel 6. With RWL_AWDL_SOLO there, macOS 26 on x86-64 is told that AWDL may have
+// the radio on one channel alone, and that it can receive AirPlay there.
 static constexpr uint32_t kRwlnProtectedFrames = 52; // protected management frames
 static constexpr uint32_t kRwlnPasswordKey = 75;     // WPA3's way to prove a password
 static constexpr uint32_t kRwlnSixGhzBand = 94;      // the 6 GHz band
 static constexpr uint32_t kRwlnAwdl = 32;
 static constexpr uint32_t kRwlnAwdlTwoBands = 29;
+// One channel for as long as two devices need it, which macOS 26 wants for AirPlay over AWDL.
+static constexpr uint32_t kRwlnAwdlSolo = 51;
+// AirPlay's receiver over AWDL: with it, macOS 26 marks its own AWDL frames as a receiver's while its
+// AirPlay Receiver is on, and another Mac sends its screen over AWDL to no peer without that mark.
+static constexpr uint32_t kRwlnAwdlSink = 89;
 static constexpr size_t kRwlnCapabilitiesTold = 4 + (RWLN_MACOS >= 15 ? 0x14 : RWLN_MACOS >= 14 ? 0x10 : 0x0a);
 inline void rwlnPutCapabilities(void *data, bool awdl = false, uint32_t channels = 0)
 {
@@ -742,6 +776,10 @@ inline void rwlnPutCapabilities(void *data, bool awdl = false, uint32_t channels
 	}
 	if (awdl)
 		bits[kRwlnAwdl / 8] |= 1u << kRwlnAwdl % 8;
+	if (awdl && RWLN_AWDL_AIRPLAY && (channels & RWL_AWDL_SOLO)) {
+		bits[kRwlnAwdlSolo / 8] |= 1u << kRwlnAwdlSolo % 8;
+		bits[kRwlnAwdlSink / 8] |= 1u << kRwlnAwdlSink % 8;
+	}
 	if (awdl && rwlnAwdlTwoBands(channels))
 		bits[kRwlnAwdlTwoBands / 8] |= 1u << kRwlnAwdlTwoBands % 8;
 }

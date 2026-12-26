@@ -58,6 +58,7 @@ public:
 	// False: macOS has no awdl0, and the interface stays, out of use, until the adapter goes.
 	bool publish();
 	bool there() const { return published; }
+	bool over() const { return __atomic_load_n(&stopping, __ATOMIC_ACQUIRE); } // macOS ends it
 	// The reverse, from wherever it got to. The queue and the timers stay until it is freed, as a
 	// request of macOS's may still be under way.
 	void unpublish();
@@ -135,14 +136,19 @@ private:
 	bool takeFrames();
 #if RWLN_SKYWALK
 	uint32_t submit(IOSkywalkPacket *const *packets, uint32_t count);
+#if RWLN_AWDL_COUNTS_SENT
+	void countSent(IOSkywalkPacket *packet, const uint8_t *frame);
+#endif
 #else
 	void heard(const RwlAwdlFrame &frame, const uint8_t *body, uint32_t length);
 	bool deliver(const uint8_t *frame, uint32_t length);
 	void followLink();
-	void tellPeers();
 	mbuf_t packetOf(const uint8_t *bytes, uint32_t length);
 	bool sendTaken(); // false: the device has no room for all of them
 	void giveBackTaken();
+#endif
+#if RWLN_AWDL_TELLS_PEERS
+	void tellPeers();
 #endif
 	void completeSent();
 	void restartTransmit();
@@ -197,11 +203,14 @@ private:
 	uint32_t called, asked, nothing;
 	uint32_t plain; // frames without AWDL's own header
 	static constexpr size_t kAddresses = 12; // the two in front of a frame
+#elif RWLN_AWDL_TELLS_PEERS
+	RwlnAwdlPeers peers;
 #endif
 	bool stalled; // the submission queue waits for room
 
 	bool published, enabled;
 	bool ended; // unpublished
+	bool stopping;
 	uint32_t refusals; // of the device's side in a row
 	uint32_t failures; // in all, of one that ran
 	uint32_t busies;   // how often in a row the host could not have AWDL on

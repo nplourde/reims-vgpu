@@ -6,7 +6,7 @@
 
 TEST_CXX = xcrun clang++ -std=c++17 -Wall -Wextra -Werror '-DRWLN_SRC="$(CURDIR)/src"' \
 	-DRWLN_MACOS=$(RWLN_MACOS) $(if $(AWDL),-DRWLN_AWDL=1) $(if $(filter arm64e,$(ARCH_NAME)),-DRWLN_TEST_ARM64E) -Isrc -I$(WIRE)
-TEST_DEPS = $(HEADERS) $(WIRE)/reims_wlan_wire_sizes.h src/Info.plist tests/check.hpp Makefile \
+TEST_DEPS = $(HEADERS) $(WIRE)/reims_wlan_wire_sizes.h src/Info.plist tests/check.hpp tests/source.hpp Makefile \
 	tests.mk
 TESTS = $(patsubst tests/%.cpp,$(BUILD)/tests/%,$(wildcard tests/*_test.cpp))
 
@@ -20,12 +20,21 @@ $(BUILD)/tests/wire_test: tests/wire_test.cpp $(TEST_DEPS)
 	$(TEST_CXX) -fsyntax-only -arch x86_64 -mmacosx-version-min=11.0 $<
 	$(TEST_CXX) $< -o $@
 
+# What a kext tells AWDL goes by its own architecture as well as by its release.
+$(BUILD)/tests/channel_test: tests/channel_test.cpp $(TEST_DEPS)
+	@mkdir -p $(@D)
+	$(TEST_CXX) -DRWLN_TEST_AS_KEXT=1 -fsyntax-only $(ARCH) $<
+	$(TEST_CXX) $< -o $@
+
 # Graft binds what the kext takes from Apple's Wi-Fi kexts. One such name left to the kernel's own
 # linker, for want of its class in graft*.json, keeps the whole kext out of the guest's kernel. An
 # x86-64 kext holds no such name; an arm64e one lists those Graft binds too, and `make kc-check` in
-# ../ holds it to a guest's kernel.
+# ../ holds it to a guest's kernel. macOS 11's kernel lacks a name of IOPCIDevice's that later ones have.
+# Each release's own headers are among those the objects depend on: without, an old object stayed in a kext.
 test: $(TESTS) $(BINARY) signing-test
 	$(if $(filter x86_64,$(ARCH_NAME)),@! nm -u $(BINARY) | grep -E 'IO80211|IOSkywalk' || { echo 'linked past Graft'; exit 1; })
+	$(if $(filter 11,$(RWLN_MACOS)),@! nm -u $(BINARY) | grep setBusLeadEnable || { echo 'macOS 11 has no such method'; exit 1; })
+	@test $(words $(filter $(wildcard src/abi/macos*/*.h),$(HEADERS))) -gt 0
 	@for t in $(TESTS); do $$t || exit 1; done
 	@python3 -I -B tests/layouts_check.py $(RWLN_MACOS) $(ARCH_NAME) $(BUILD)/graft/layouts.json $(if $(AWDL),awdl)
 

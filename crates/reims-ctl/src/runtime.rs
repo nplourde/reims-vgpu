@@ -44,6 +44,7 @@ use serde_json::json;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// QEMU's pid, while it runs.
@@ -60,8 +61,14 @@ pub fn pid(vm: &Vm) -> Option<i32> {
 pub fn pid_at(pidfile: &Path) -> Option<i32> {
     let written = std::fs::read_to_string(pidfile).ok()?;
     let pid: i32 = written.lines().next()?.trim().parse().ok()?;
-    if pid <= 0 || !alive(pid) || !crate::os::may_be_qemu(pid) {
-        return None;
+    (pid > 0 && alive(pid) && runs(pid, pidfile)?).then_some(pid)
+}
+
+/// Whether process `pid` is the QEMU that writes `pidfile` ([`pid_at`]); None where its command
+/// line can't be read, as while it ends.
+fn runs(pid: i32, pidfile: &Path) -> Option<bool> {
+    if !crate::os::may_be_qemu(pid) {
+        return crate::os::cmdline(pid).map(|_| false);
     }
     let sep = |b: &u8| {
         if cfg!(windows) && *b == b'/' {
@@ -77,9 +84,50 @@ pub fn pid_at(pidfile: &Path) -> Option<i32> {
         .map(sep)
         .collect();
     let cmd: Vec<u8> = crate::os::cmdline(pid)?.iter().map(sep).collect();
-    cmd.windows(needle.len())
-        .any(|w| w == needle)
-        .then_some(pid)
+    Some(cmd.windows(needle.len()).any(|w| w == needle))
+}
+
+/// A VM's QEMU from the look that found it until the work on it is done, so that nothing meant for
+/// it reaches another process: QEMU can end between two looks, and its pid go to another program.
+struct Qemu {
+    pid: i32,
+    pidfile: PathBuf,
+    process: crate::os::Held,
+    /// It was this VM's QEMU once it was held, and stays the process it was ([`crate::os::Held`]).
+    kept: bool,
+}
+
+impl Qemu {
+    /// The process that has the pid `pid`, which a look found to be `vm`'s QEMU.
+    fn of(vm: &Vm, pid: i32) -> Qemu {
+        let (pidfile, process) = (vm.pidfile(), crate::os::Held::of(pid));
+        // Read once it is held: what is read is then the held one's.
+        let kept = process.keeps() && runs(pid, &pidfile) == Some(true);
+        Qemu {
+            pid,
+            pidfile,
+            process,
+            kept,
+        }
+    }
+
+    /// Whether it has ended, its pid another process's now or none's.
+    fn ended(&self) -> bool {
+        !self.process.alive() || (!self.kept && runs(self.pid, &self.pidfile) == Some(false))
+    }
+
+    /// Whether it ended within `t`, of the time the computer was awake.
+    fn ends_in(&self, t: Duration) -> bool {
+        until(t, || self.ended())
+    }
+
+    /// Sends it `end`, one of [`crate::os::ENDS`], where the pid is still its own: looked at again
+    /// now, unless it is held.
+    fn end(&self, end: &crate::os::End) {
+        if self.kept || runs(self.pid, &self.pidfile) == Some(true) {
+            (end.send)(&self.process);
+        }
+    }
 }
 
 fn alive(pid: i32) -> bool {
@@ -940,12 +988,6 @@ fn preflight_on(
     if let Some(problem) = c.profile.whpx_problem(host, whpx) {
         bail!("{problem}");
     }
-    if host.os == Os::Mac
-        && let Ok(qemu) = crate::install::qemu_binary(c.profile)
-        && let Some(problem) = crate::install::homebrew_problem(&qemu)
-    {
-        bail!("{problem}");
-    }
     if host.os == Os::Linux
         && c.graphics() == Graphics::ReimsVgpu
         && let Some(problem) = kernel().and_then(kernel_problem)
@@ -1255,7 +1297,7 @@ pub fn map_count_note(n: u64, memory_mib: u64) -> Option<String> {
     }
     let uncopied = n.saturating_sub(16_384 + 8_192) / 256;
     Some(format!(
-        "on an NVIDIA GPU, past about {uncopied} MiB of a {} GiB guest's memory the GPU gets \
+        "on an NVIDIA GPU, past about {uncopied} MB of a {} GB guest's memory the GPU gets \
          copies of it, which is slower; sudo sysctl -w vm.max_map_count={raise}, and a file in \
          /etc/sysctl.d to keep it, avoids them",
         memory_mib / 1024
@@ -1268,16 +1310,18 @@ pub struct InstallGuide {
     /// The installer is an offline one, whose script installs its release, where any other boots
     /// Recovery, whose Reinstall macOS does.
     pub offline: bool,
-    /// The disk to erase, as Disk Utility names it.
-    pub media: String,
+    /// The disk to erase first, as Disk Utility names it: none where it is formatted already, as
+    /// reims-ctl makes a new VM's.
+    pub erase: Option<String>,
     /// The VM's network is on.
     pub network: bool,
 }
 
 /// What installing macOS takes in an x86-64 VM that has an installer; None for other VMs. An
-/// offline installer is one reims-util names `…-offline-installer.img`. The disk to erase is named
-/// as Disk Utility names it on the disk's controller ([`DiskController`]), and on SATA, where
-/// OpenCore's image and the installer have the same name, by its size too ([`sata_disk`]).
+/// offline installer is one reims-util names `…-offline-installer.img`. A disk with no APFS
+/// partition yet, such as an empty image of the user's, is erased first. It is named as Disk
+/// Utility names it on the disk's controller ([`DiskController`]), and on SATA, where OpenCore's
+/// image and the installer have the same name, by its size too ([`sata_disk`]).
 pub fn install_guide(vm: &Vm) -> Option<InstallGuide> {
     let q = vm.config.q35.as_ref()?;
     let installer = q.installer.as_ref()?;
@@ -1289,11 +1333,13 @@ pub fn install_guide(vm: &Vm) -> Option<InstallGuide> {
         // QEMU's NVMe controller's QEMU NVMe Ctrl, and on virtio-blk, which has no model, macOS's
         // AppleVirtIO names the disk Apple Inc. VirtIO Block. Only the system disk is on NVMe or
         // virtio.
-        media: match q.controller() {
-            DiskController::Ahci => sata_disk(vm, q, installer),
-            DiskController::Nvme => "QEMU NVMe Ctrl Media".to_string(),
-            DiskController::Virtio => "Apple Inc. VirtIO Block Media".to_string(),
-        },
+        erase: (!crate::macos::is_formatted(&vm.disk(), vm.config.disk_format)).then(|| {
+            match q.controller() {
+                DiskController::Ahci => sata_disk(vm, q, installer),
+                DiskController::Nvme => "QEMU NVMe Ctrl Media".to_string(),
+                DiskController::Virtio => "Apple Inc. VirtIO Block Media".to_string(),
+            }
+        }),
         network: vm.config.network.enabled,
     })
 }
@@ -1305,13 +1351,16 @@ pub fn install_guide(vm: &Vm) -> Option<InstallGuide> {
 pub fn install_steps(vm: &Vm) -> Option<String> {
     let InstallGuide {
         offline,
-        media,
+        erase,
         network,
     } = install_guide(vm)?;
+    let erase = erase.map_or(String::new(), |media| {
+        format!("Open Disk Utility, erase the VM's disk ({media}) as APFS and quit Disk Utility. ")
+    });
     let last = if offline {
-        "open Utilities > Terminal and run: sh /Volumes/Installer/install-macos.sh"
+        "Open Utilities > Terminal and run: sh /Volumes/Installer/install-macos.sh"
     } else {
-        "pick Reinstall macOS"
+        "Pick Reinstall macOS"
     };
     let name = vm.name();
     let network_off = if offline && network {
@@ -1339,8 +1388,7 @@ pub fn install_steps(vm: &Vm) -> Option<String> {
     };
     Some(format!(
         "{network_off}To install macOS, start {name}: OpenCore boots its installer into macOS \
-         Recovery. If the VM's disk is new, open Disk Utility, erase it ({media}) as APFS and \
-         quit Disk Utility. Then {last}. Once macOS is installed, {eject}."
+         Recovery. {erase}{last}. Once macOS is installed, {eject}."
     ))
 }
 
@@ -1443,6 +1491,19 @@ fn warnings_on(vm: &Vm, host: Host, aes: Option<bool>) -> Vec<String> {
             &backend,
             crate::os::sound_devices(),
         ));
+        w.extend(crate::qemu::stream_notes(&backend, &vm.config.audio));
+        // A pinned microphone or speaker the host no longer has: say the start can't honour it
+        // (the microphone records silence, the speaker uses the default). Only where a stream is
+        // pinned, so the host's devices are listed only when it matters.
+        if vm.config.audio.input.pinned().is_some() || vm.config.audio.output.pinned().is_some() {
+            let pinnable = crate::os::pinnable_devices(&backend);
+            for (which, s) in [
+                ("microphone", &vm.config.audio.input),
+                ("speaker", &vm.config.audio.output),
+            ] {
+                w.extend(crate::qemu::absent_pin_note(which, &backend, s, &pinnable));
+            }
+        }
     }
     let graphics = vm.config.graphics();
     if !graphics.library() {
@@ -1897,6 +1958,25 @@ fn context_of(
         host_cpus: crate::create::host_cpus(),
         audio_backend: default_audio_backend(vm, backends),
         sound: crate::os::sound_devices(),
+        // The host's pinnable devices on the backend this VM's streams will use, so a start sees a
+        // pinned microphone or speaker that the host no longer has. Listed only where a stream is
+        // actually pinned, so a start with audio on but nothing pinned never waits on the host's
+        // sound tools.
+        pinnable: {
+            let pinned = vm.config.audio.input.pinned().is_some()
+                || vm.config.audio.output.pinned().is_some();
+            let backend = vm
+                .config
+                .audio
+                .backend
+                .clone()
+                .unwrap_or_else(|| default_audio_backend(vm, backends));
+            if pinned && vm.config.audio.enabled && crate::qemu::backend_pins(&backend) {
+                crate::os::pinnable_devices(&backend)
+            } else {
+                crate::os::PinnableDevices::default()
+            }
+        },
         nested_vmx: crate::host::kvm_nested_vmx(),
         whpx_nested_virt_off: whpx_nested_virt_off(vm, host, &qemu),
         model_without_avx2: crate::host::host_model_without_avx2(),
@@ -3032,9 +3112,33 @@ pub struct StartExtras {
     /// KEY=VALUE sets one for the run; KEY= drops the VM's own KEY for the run and unsets
     /// nothing: QEMU still gets a KEY reims-ctl sets or inherits
     env: Vec<(String, Option<String>)>,
+    /// Set by a stop of the VM while it starts: the start ends before the guest runs, or as soon
+    /// as its QEMU is up, with [`CalledOff`]. A suspended VM's guest that runs on by then does.
+    pub called_off: Arc<AtomicBool>,
 }
 
+/// The error of a start that ended because the VM was stopped meanwhile
+/// ([`StartExtras::called_off`]).
+#[derive(Debug)]
+pub struct CalledOff;
+
+impl std::fmt::Display for CalledOff {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("it was stopped while it started")
+    }
+}
+
+impl std::error::Error for CalledOff {}
+
 impl StartExtras {
+    /// Ends the start here where it is called off.
+    fn go(&self) -> Result<()> {
+        match self.called_off.load(Ordering::SeqCst) {
+            true => Err(CalledOff.into()),
+            false => Ok(()),
+        }
+    }
+
     /// Reads `--extra-args` (one shell-quoted string) and `--env` before `prepare` runs, so a
     /// typo is refused before the start's side effects.
     pub fn parse(extra_args: Option<&str>, env: &[String]) -> Result<Self> {
@@ -3048,7 +3152,11 @@ impl StartExtras {
             crate::vm::check_env_name(k)?;
             entries.push((k.to_string(), (!v.is_empty()).then(|| v.to_string())));
         }
-        Ok(Self { args, env: entries })
+        Ok(Self {
+            args,
+            env: entries,
+            ..Self::default()
+        })
     }
 
     /// Whether there is nothing to add.
@@ -3114,6 +3222,7 @@ pub fn start_after(
     progress: &mut dyn FnMut(&str),
 ) -> Result<Started> {
     let held = hold_to_start(vm, progress)?;
+    extras.go()?;
     let _starting = crate::webcam::Starting(vm.dir.clone());
     let asked = AskedDriver::new(vm, host, extras);
     if crate::suspend::saved(vm) {
@@ -3132,13 +3241,19 @@ pub fn start_after(
         progress(&format!("the VM {note}"));
     }
     let inv = qemu::invocation(vm, &ctx)?;
-    let (pid, launch_note, notes) = run_qemu(vm, host, &ctx, &inv, left_copy, progress)?;
+    let (pid, launch_note, notes) = run_qemu(vm, host, &ctx, &inv, left_copy, extras, progress)?;
     drop(held);
+    let window = start_window(vm, &ctx, progress);
+    // Powered off meanwhile, or stopped as its QEMU was coming up.
+    if let Err(e) = extras.go() {
+        let _ = power_off(vm, pid, &mut |_: &str| {});
+        return Err(e);
+    }
     Ok(Started {
         pid,
         launch_note,
         notes,
-        window: start_window(vm, &ctx, progress),
+        window,
         first_boot,
     })
 }
@@ -3185,10 +3300,15 @@ fn bring_back(
         ..qemu::invocation(vm, &ctx)?
     };
     let loading = crate::suspend::LOADING.one();
-    let (pid, launch_note, notes) = run_qemu(vm, host, &ctx, &inv, false, progress)
-        .map_err(|e| anyhow!("{}", crate::suspend::kept(vm, &e)))?;
-    if let Err(e) = saved.load(vm, progress, crate::suspend::cancel_flag()) {
+    let (pid, launch_note, notes) = run_qemu(vm, host, &ctx, &inv, false, extras, progress)
+        .map_err(|e| match e.is::<CalledOff>() {
+            true => e,
+            false => anyhow!("{}", crate::suspend::kept(vm, &e)),
+        })?;
+    let cancel = [crate::suspend::cancel_flag(), &*extras.called_off];
+    if let Err(e) = saved.load(vm, progress, &cancel) {
         let _ = power_off(vm, pid, &mut |_: &str| {});
+        extras.go()?;
         bail!("{}", crate::suspend::kept(vm, &e));
     }
     drop(loading);
@@ -3210,13 +3330,15 @@ fn bring_back(
 /// `left_copy` is [`Ready::left_copy`]. Where another QEMU runs the VM first
 /// ([`CameUp::Another`]), as one a script of `reims-ctl command` runs, which holds the VM from no
 /// start ([`crate::hold`]), the start is refused and names it: the pid returned is one this start
-/// launched, which its caller may end.
+/// launched, which its caller may end. Of `extras` it takes only whether the start was called off,
+/// which it looks at before each try, and once QEMU is up or has ended.
 fn run_qemu(
     vm: &Vm,
     host: Host,
     ctx: &Ctx,
     inv: &Invocation,
     left_copy: bool,
+    extras: &StartExtras,
     progress: &mut dyn FnMut(&str),
 ) -> Result<(i32, Option<String>, Vec<String>)> {
     // One owner of the host's radios: a config edited by hand is refused here too, before any
@@ -3329,6 +3451,7 @@ fn run_qemu(
     let mut inv = inv.clone();
     let mut tries = 0;
     'start: loop {
+        extras.go()?;
         let mut log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -3367,6 +3490,11 @@ fn run_qemu(
         match came_up(&|| pid(vm), &answers, &detached, PID_FILE_WAIT) {
             CameUp::Another(p) => bail!("{} already runs (pid {p})", vm.name()),
             CameUp::Running(p) => {
+                if let Err(e) = extras.go() {
+                    let _ = power_off(vm, p, &mut |_: &str| {});
+                    crate::usb::let_go(&vm.config.usb);
+                    return Err(e);
+                }
                 #[cfg(target_os = "linux")]
                 if let Some((hci, fd, bus)) = &bluetooth {
                     give_bluetooth(vm, &sock, *hci, fd, bus, progress);
@@ -3400,6 +3528,10 @@ fn run_qemu(
                 said_last(&vm.qemu_log(), 15)
             ),
             CameUp::Exited => {
+                if let Err(e) = extras.go() {
+                    crate::usb::let_go(&vm.config.usb);
+                    return Err(e);
+                }
                 let log = said_last(&vm.qemu_log(), 15);
                 if let Some(every) = every_driver_after(&log, ctx.gpu_driver.as_deref(), &inv) {
                     let line = format!(
@@ -3506,13 +3638,15 @@ fn ready_to_run(
         );
     }
     crate::snapshot::finish_deletes(vm, progress);
-    // What an upgrade that was killed left.
+    // What an upgrade and an installer's conversion that were killed left.
     crate::upgrade::tidy(vm);
+    crate::create::tidy_installer_part(&vm.dir);
     // Before the firmware reads them: its variables, where a kill cut off their rewriting.
     crate::firmware_vars::put_right(vm, progress)?;
     // Before QEMU opens the disk: give back the space its image holds that the guest no longer
     // uses, where that frees at least what the copy writes.
-    let left_copy = crate::compact::at_start(vm, progress)?;
+    let left_copy = crate::compact::at_start(vm, &extras.called_off, progress)
+        .map_err(|e| extras.go().err().unwrap_or(e))?;
     // Its GPU's driver where the host has it now, saved where it moved.
     let mut found = vm.clone();
     let kept = found.config.gpu.driver_file.clone();
@@ -3950,8 +4084,9 @@ pub fn stop(
             && let Some(p) = pid(vm)
             && let Some(end) = crate::os::ENDS.last()
         {
-            (end.send)(p);
-            wait_gone(p, end_wait(end, true));
+            let qemu = Qemu::of(vm, p);
+            qemu.end(end);
+            qemu.ends_in(end_wait(end, true));
         }
     }
     let stopped = stop_qemu(vm, force, timeout, &mut progress);
@@ -3990,6 +4125,7 @@ fn stop_qemu(
         progress("not running");
         return Ok(Off::Shut);
     };
+    let qemu = Qemu::of(vm, p);
     let sock = vm.qmp_socket();
     let first_boot = !force && crate::first_boot::left(vm);
     if first_boot && timeout.is_none() {
@@ -4000,8 +4136,8 @@ fn stop_qemu(
             vm.name()
         );
     }
-    if !force && !first_boot && !has_socket(vm, p) {
-        if alive(p) {
+    if !force && !first_boot && !has_socket(vm, &qemu) {
+        if !qemu.ended() {
             bail!(unreachable(vm));
         }
         progress("shut down");
@@ -4010,7 +4146,7 @@ fn stop_qemu(
     if !force && crate::suspend::cut_off(vm) && matches!(paused(vm, PAUSE_WAIT), Ok(Some(_))) {
         if crate::suspend::saved(vm) {
             progress("it is suspended, its state whole: ending its QEMU");
-            return power_off(vm, p, &mut progress).map(|()| Off::Shut);
+            return qemu.power_off(vm, &mut progress).map(|()| Off::Shut);
         }
         progress("a suspend of it was cut off, and its guest stands still: resuming it first");
         if let Err(e) = resume(vm) {
@@ -4030,7 +4166,7 @@ fn stop_qemu(
     };
     if !force && !first_boot && failed()? {
         progress(FAILED);
-        return power_off(vm, p, &mut progress).map(|()| Off::Cut);
+        return qemu.power_off(vm, &mut progress).map(|()| Off::Cut);
     }
     if !force && !first_boot {
         let chord: Vec<_> = ["ctrl", "alt", "meta_l", "power"]
@@ -4067,7 +4203,7 @@ fn stop_qemu(
             if unreached.look_over(ASKS_WAIT) >= t * 2 {
                 break None;
             }
-            if wait_gone(p, ASK_AGAIN) {
+            if qemu.ends_in(ASK_AGAIN) {
                 progress("shut down");
                 return Ok(Off::Shut);
             }
@@ -4085,14 +4221,14 @@ fn stop_qemu(
             if timeout.is_some_and(|t| spent >= t) {
                 break;
             }
-            if !alive(p) {
+            if qemu.ended() {
                 progress("shut down");
                 return Ok(Off::Shut);
             }
             if !vm.pidfile().exists() {
                 progress(ENDING);
-                if !wait_gone(p, crate::os::QUIT_WAIT) {
-                    power_off(vm, p, &mut progress)?;
+                if !qemu.ends_in(crate::os::QUIT_WAIT) {
+                    qemu.power_off(vm, &mut progress)?;
                 }
                 progress("shut down");
                 return Ok(Off::Shut);
@@ -4146,7 +4282,7 @@ fn stop_qemu(
         _ if !force => progress(NO_SHUTDOWN),
         _ => {}
     }
-    power_off(vm, p, &mut progress).map(|()| Off::Cut)
+    qemu.power_off(vm, &mut progress).map(|()| Off::Cut)
 }
 
 /// Ends `vm` as the user's session ends or the computer shuts down: macOS is shut down as a stop
@@ -4166,8 +4302,7 @@ pub fn end_with_session(vm: &Vm, within: Duration, progress: impl FnMut(&str)) -
 
 /// Whether the running `vm` has no macOS up that could shut down: its graphics driver has not
 /// started ([`driver_started`]).
-#[cfg(any(target_os = "linux", all(unix, test)))]
-fn no_macos_yet(vm: &Vm) -> bool {
+pub fn no_macos_yet(vm: &Vm) -> bool {
     driver_started(vm) == Some(false)
 }
 
@@ -4189,11 +4324,11 @@ pub fn driver_started(vm: &Vm) -> Option<bool> {
 /// it starts, and removes it a moment before it ends.
 const SOCKET_WAIT: Duration = Duration::from_secs(5);
 
-/// Whether the control socket of `vm`, whose QEMU is `p`, is there, within [`SOCKET_WAIT`], or
-/// until `p` ends.
-fn has_socket(vm: &Vm, p: i32) -> bool {
+/// Whether the control socket of `vm`, whose QEMU is `qemu`, is there, within [`SOCKET_WAIT`], or
+/// until `qemu` ends.
+fn has_socket(vm: &Vm, qemu: &Qemu) -> bool {
     let there = || std::fs::symlink_metadata(vm.qmp_socket()).is_ok();
-    until(SOCKET_WAIT, || there() || !alive(p)) && there()
+    until(SOCKET_WAIT, || there() || qemu.ended()) && there()
 }
 
 /// What a stop says of a running VM whose control socket is gone: where it was, and the two ways
@@ -4320,33 +4455,41 @@ pub fn end_saved(vm: &Vm, p: i32) -> Result<()> {
 /// What a stop says of a QEMU that did not take its `quit`, as it goes on to end it.
 pub const UNANSWERED: &str = "QEMU does not answer: ending it";
 
-/// Powers the VM off: QMP's `quit`, then, where QEMU has not ended [`crate::os::QUIT_WAIT`] on,
-/// each of [`crate::os::ENDS`] in turn, each followed by its wait ([`end_wait`]). A QEMU that did
-/// not answer took no `quit`: it is told, and an end QEMU takes as one follows at once.
+/// [`Qemu::power_off`], of the QEMU `p` of `vm`.
 fn power_off(vm: &Vm, p: i32, progress: &mut impl FnMut(&str)) -> Result<()> {
-    let quit = qmp::run(&vm.qmp_socket(), "quit", None);
-    let unanswered = quit.as_ref().is_err_and(qmp::untaken);
-    let quit = quit.is_ok();
-    if unanswered {
-        progress(UNANSWERED);
-    }
-    let asks_again = crate::os::ENDS.first().is_some_and(|end| end.quits);
-    let wait = match unanswered && asks_again {
-        true => Duration::ZERO,
-        false => crate::os::QUIT_WAIT,
-    };
-    if wait_gone(p, wait) {
-        progress("powered off");
-        return Ok(());
-    }
-    for end in crate::os::ENDS {
-        (end.send)(p);
-        if wait_gone(p, end_wait(end, quit)) {
-            progress(end.said);
+    Qemu::of(vm, p).power_off(vm, progress)
+}
+
+impl Qemu {
+    /// Powers `vm`, whose QEMU it is, off: QMP's `quit`, then, where QEMU has not ended
+    /// [`crate::os::QUIT_WAIT`] on, each of [`crate::os::ENDS`] in turn, each followed by its wait
+    /// ([`end_wait`]). A QEMU that did not answer took no `quit`: it is told, and an end QEMU takes as
+    /// one follows at once.
+    fn power_off(&self, vm: &Vm, progress: &mut impl FnMut(&str)) -> Result<()> {
+        let quit = qmp::run(&vm.qmp_socket(), "quit", None);
+        let unanswered = quit.as_ref().is_err_and(qmp::untaken);
+        let quit = quit.is_ok();
+        if unanswered {
+            progress(UNANSWERED);
+        }
+        let asks_again = crate::os::ENDS.first().is_some_and(|end| end.quits);
+        let wait = match unanswered && asks_again {
+            true => Duration::ZERO,
+            false => crate::os::QUIT_WAIT,
+        };
+        if self.ends_in(wait) {
+            progress("powered off");
             return Ok(());
         }
+        for end in crate::os::ENDS {
+            self.end(end);
+            if self.ends_in(end_wait(end, quit)) {
+                progress(end.said);
+                return Ok(());
+            }
+        }
+        bail!("QEMU (pid {}) did not exit", self.pid)
     }
-    bail!("QEMU (pid {p}) did not exit")
 }
 
 /// How long a stop waits for QEMU to end after `end`, one of [`crate::os::ENDS`], `quit` whether
@@ -4412,8 +4555,8 @@ pub fn ram_refused(log: &str, profile: Profile, host: Host) -> Option<RamRefused
 /// `mib` of memory as the notes on a host's memory say it.
 fn gib(mib: u64) -> String {
     match mib % 1024 {
-        0 => format!("{} GiB", mib / 1024),
-        _ => format!("{:.1} GiB", mib as f64 / 1024.0),
+        0 => format!("{} GB", mib / 1024),
+        _ => format!("{:.1} GB", mib as f64 / 1024.0),
     }
 }
 
@@ -6042,7 +6185,7 @@ mod tests {
         assert!(map_count_note(8_388_608, 16 * 1024).is_none());
         let note = map_count_note(65_530, 16 * 1024).unwrap();
         assert!(
-            note.contains("past about 159 MiB of a 16 GiB guest's memory"),
+            note.contains("past about 159 MB of a 16 GB guest's memory"),
             "{note}"
         );
         assert!(note.contains("vm.max_map_count=8388608"), "{note}");
@@ -6319,7 +6462,7 @@ mod tests {
         assert_eq!(
             short_host_note("mac", 8192, 9728, false).as_deref(),
             Some(
-                "mac takes 8 GiB of RAM, which leaves this host 1.5 GiB free, so the whole \
+                "mac takes 8 GB of RAM, which leaves this host 1.5 GB free, so the whole \
                  computer may become slow or stop responding: close programs, or give the VM less \
                  with reims-ctl set mac --memory SIZE"
             )
@@ -6327,7 +6470,7 @@ mod tests {
         for free in [8192, 3584] {
             let note = short_host_note("mac", 8192, free, false).unwrap();
             let has = format!(
-                "mac takes 8 GiB of RAM, and this host has {} free",
+                "mac takes 8 GB of RAM, and this host has {} free",
                 gib(free)
             );
             assert!(note.starts_with(&has), "{note}");
@@ -6354,15 +6497,15 @@ mod tests {
         let note = memory_note("mac", 8192, Some(3584), RamRefused::Silent, false);
         assert!(
             note.starts_with("QEMU ended without an error of its own")
-                && note.contains("mac needs 8 GiB of free memory to start")
-                && note.contains("this host has 3.5 GiB available now")
+                && note.contains("mac needs 8 GB of free memory to start")
+                && note.contains("this host has 3.5 GB available now")
                 && note.contains("reims-ctl set mac --memory SIZE"),
             "{note}"
         );
         let note = memory_note("mac", 8192, Some(3584), RamRefused::Allocation, false);
         assert!(
-            note.starts_with("QEMU could not allocate the VM's RAM: mac needs 8 GiB")
-                && note.contains("this host has 3.5 GiB available now")
+            note.starts_with("QEMU could not allocate the VM's RAM: mac needs 8 GB")
+                && note.contains("this host has 3.5 GB available now")
                 && note.contains("reims-ctl set mac --memory SIZE"),
             "{note}"
         );
@@ -6525,15 +6668,15 @@ mod tests {
         );
         assert_eq!(
             note,
-            "Windows did not give mac its 32 GiB of RAM: QEMU commits all of a VM's RAM as it \
+            "Windows did not give mac its 32 GB of RAM: QEMU commits all of a VM's RAM as it \
              starts, against Windows' commit limit (the host's RAM and page file together), and \
-             Windows can commit 20.5 GiB more now. Close programs to free memory, or give it less \
+             Windows can commit 20.5 GB more now. Close programs to free memory, or give it less \
              with reims-ctl set mac --memory SIZE, and start it again"
         );
         let note = memory_note("mac", 32768, Some(40 * 1024), RamRefused::Commit, false);
         assert!(
             note.ends_with(
-                "Windows can commit 40 GiB more now, enough for it, so starting it again may \
+                "Windows can commit 40 GB more now, enough for it, so starting it again may \
                  work. If it does not, close programs to free memory, or give it less with \
                  reims-ctl set mac --memory SIZE"
             ),
@@ -7096,6 +7239,62 @@ mod tests {
         let _ = qemu.wait();
         let e = format!("{:#}", r.unwrap_err());
         assert!(e.starts_with("a is running on b's disk"), "{e}");
+    }
+
+    /// A start whose VM is stopped before its QEMU runs ends there, whatever else it would have
+    /// said of the VM, and leaves the VM free.
+    #[test]
+    fn a_start_called_off_runs_no_qemu() {
+        let env = crate::testenv::Env::new("called-off");
+        let vm = two_on_one_disk(&env).remove(0);
+        let extras = StartExtras::default();
+        extras.called_off.store(true, Ordering::SeqCst);
+        let e = start(&vm, Host::current(), false, &extras, &mut |_| {}).unwrap_err();
+        assert!(e.is::<CalledOff>(), "{e:#}");
+        assert!(!vm.qemu_log().exists());
+        drop(hold_to_start(&vm, &mut |_| {}).unwrap());
+    }
+
+    /// A start whose VM is stopped as its QEMU comes up powers that QEMU off. On macOS alone, as a
+    /// start on Linux can run QEMU in a scope of the user's own systemd.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_start_called_off_as_qemu_comes_up_powers_it_off() {
+        let env = crate::testenv::Env::new("called-off-late");
+        let vm = two_on_one_disk(&env).remove(0);
+        let host = Host::current();
+        let inv = Invocation {
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                "echo $$ > \"$0\"; sleep 30; :".into(),
+                vm.pidfile().to_string_lossy().into_owned(),
+            ],
+            env: vec![],
+            unset: vec![],
+            dirs: vec![],
+        };
+        let extras = StartExtras::default();
+        let (off, of) = (extras.called_off.clone(), vm.clone());
+        let stops = std::thread::spawn(move || {
+            assert!(until(Duration::from_secs(20), || pid(&of).is_some()));
+            off.store(true, Ordering::SeqCst);
+            // It answers QMP from here on.
+            let p = pid(&of).unwrap();
+            crate::testenv::fake_qmp(&of.qmp_socket(), move |asked| {
+                if asked["execute"] == "quit" {
+                    // SAFETY: the process this test started.
+                    unsafe { libc::kill(p, libc::SIGKILL) };
+                }
+                json!({ "return": {} })
+            })
+        });
+        let ctx = crate::qemu::tests::ctx(host);
+        let e = run_qemu(&vm, host, &ctx, &inv, false, &extras, &mut |_| {}).unwrap_err();
+        let asked = stops.join().unwrap();
+        assert!(e.is::<CalledOff>(), "{e:#}");
+        assert_eq!(pid(&vm), None);
+        assert!(asked.lock().unwrap().contains(&"quit".to_string()));
     }
 
     /// VMs a and b in the list of VMs, both on one disk and one OpenCore image, each used in
@@ -8510,21 +8709,32 @@ mod tests {
         crate::testenv::unattended_socket(&sock);
         let timeout = Duration::from_secs(4);
         let qemu = f.qemu.clone();
+        let (asked, at_asked) = std::sync::mpsc::channel();
         let guest = std::thread::spawn(move || {
-            // Past the timeout, QEMU takes connections again.
+            // QEMU takes connections again past the timeout, and well before twice that, where the
+            // stop asks no more.
             std::thread::sleep(timeout * 3 / 2);
             std::fs::rename(&away, &sock).unwrap();
-            // The guest shuts down past twice the timeout, and within it of being asked.
-            std::thread::sleep(timeout * 5 / 8);
+            // The guest shuts down well within the timeout of being asked.
+            at_asked.recv().unwrap();
+            std::thread::sleep(timeout / 4);
             let taken = qemu.lock().unwrap().take();
             let mut qemu = taken.expect("no quit was sent");
             let _ = qemu.kill();
             let _ = qemu.wait();
         });
         let mut steps = Vec::new();
-        let off = stop(&f.vm, false, Some(timeout), |s| steps.push(s.to_string())).unwrap();
+        let off = stop(&f.vm, false, Some(timeout), |s| {
+            if s == KEYS_SENT {
+                asked.send(()).unwrap();
+            }
+            steps.push(s.to_string());
+        })
+        .unwrap();
+        // The guest of a stop that never asked waits for no word of it.
+        drop(asked);
+        assert_eq!(off, Off::Shut, "{steps:?}");
         guest.join().unwrap();
-        assert_eq!(off, Off::Shut);
         assert_eq!(steps.last().unwrap(), "shut down", "{steps:?}");
         assert_eq!(steps.iter().filter(|s| *s == KEYS_SENT).count(), 1);
         // Said once, however often it asked.
@@ -9147,7 +9357,7 @@ mod tests {
             dir: d.clone(),
             config: toml::from_str(&config).unwrap(),
         };
-        let qemu = || test_qemu(&vm.pidfile(), 10);
+        let qemu = || test_qemu(&vm.pidfile(), 30);
         let mut running = qemu();
         // Outside the VM's directory on Windows, as every VM's (vm::qmp_socket_outside).
         std::fs::create_dir_all(vm.qmp_socket().parent().unwrap()).unwrap();
@@ -9161,6 +9371,10 @@ mod tests {
                 })
             })
         };
+        let until = Instant::now() + Duration::from_secs(8);
+        while asked.lock().unwrap().len() < 2 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         std::thread::sleep(Duration::from_secs(1));
         let commands = asked.lock().unwrap().clone();
         let waited = alive(running.id() as i32);
@@ -9289,6 +9503,59 @@ mod tests {
         assert!(took < crate::os::QUIT_WAIT, "{took:?}");
     }
 
+    /// A stop of a VM whose QEMU ended, and whose pid another program has since, takes the VM for
+    /// off, and leaves that program alone.
+    #[test]
+    fn a_stop_ends_no_other_program_that_has_qemu_s_pid() {
+        let f = FakeQemu::new("stop-reused", "running", false);
+        let mut q = f.qemu.lock().unwrap().take().unwrap();
+        let _ = q.kill();
+        let _ = q.wait();
+        // A program that names another VM's pid file has the pid.
+        let theirs = f.vm.pidfile().with_file_name("another.pid");
+        let mut other = test_qemu(&theirs, 60);
+        let other_pid = other.id() as i32;
+        std::fs::write(f.vm.pidfile(), other_pid.to_string()).unwrap();
+        let mut steps = Vec::new();
+        let mut say = |s: &str| steps.push(s.to_string());
+        let stopped = power_off(&f.vm, other_pid, &mut say);
+        // A stop that had looked before the pid was given away, where nothing holds the process.
+        let looked = Qemu {
+            kept: false,
+            ..Qemu::of(&f.vm, other_pid)
+        };
+        for end in crate::os::ENDS {
+            looked.end(end);
+        }
+        let again = (looked.ended(), looked.power_off(&f.vm, &mut say));
+        // What a signal does, it does at once.
+        std::thread::sleep(Duration::from_millis(300));
+        let runs_on = other.try_wait().unwrap().is_none();
+        let _ = other.kill();
+        let _ = other.wait();
+        stopped.unwrap();
+        again.1.unwrap();
+        assert!(runs_on && again.0);
+        assert_eq!(steps, ["powered off", "powered off"]);
+    }
+
+    /// The QEMU a stop holds stays the one it was: once that has ended, it is no other process
+    /// that a later signal could reach.
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn a_held_qemu_that_ended_is_no_other_process() {
+        let f = FakeQemu::new("stop-held", "running", false);
+        let mut q = f.qemu.lock().unwrap().take().unwrap();
+        let held = Qemu::of(&f.vm, q.id() as i32);
+        assert!(held.kept && !held.ended());
+        let _ = q.kill();
+        let _ = q.wait();
+        assert!(held.ended());
+        for end in crate::os::ENDS {
+            held.end(end);
+        }
+    }
+
     /// An x86-64 VM with an installer has install steps, which name the disk to erase as Disk
     /// Utility names it on the disk's controller, and on NVMe and virtio install there as on
     /// SATA; on SATA, with no image to read its size from, as one of several.
@@ -9314,7 +9581,7 @@ mod tests {
         assert!(steps.starts_with("To install macOS, start t:"), "{steps}");
         assert!(
             steps.contains(
-                "erase it (one of the QEMU HARDDISK Media; the others are the installer and \
+                "erase the VM's disk (one of the QEMU HARDDISK Media; the others are the installer and \
                  OpenCore's) as APFS"
             ),
             "{steps}"
@@ -9324,18 +9591,51 @@ mod tests {
         let steps = install_steps(&vm).unwrap();
         assert!(steps.starts_with("To install macOS, start t:"), "{steps}");
         assert!(
-            steps.contains("erase it (QEMU NVMe Ctrl Media) as APFS"),
+            steps.contains("erase the VM's disk (QEMU NVMe Ctrl Media) as APFS"),
             "{steps}"
         );
         assert!(!steps.contains("--disk-controller"), "{steps}");
         vm.config.q35.as_mut().unwrap().disk_controller = Some(DiskController::Virtio);
         let steps = install_steps(&vm).unwrap();
         assert!(
-            steps.contains("erase it (Apple Inc. VirtIO Block Media) as APFS"),
+            steps.contains("erase the VM's disk (Apple Inc. VirtIO Block Media) as APFS"),
             "{steps}"
         );
         vm.config.q35.as_mut().unwrap().installer = None;
         assert_eq!(install_steps(&vm), None);
+    }
+
+    /// A disk with an APFS volume on it, as a create makes a new one, is installed onto as it is.
+    #[test]
+    fn install_steps_erase_no_disk_that_is_formatted() {
+        let env = crate::testenv::Env::new("install-steps-formatted");
+        let config = r#"
+            name = "t"
+            profile = "q35-x86_64"
+            cpus = 2
+            memory_mib = 4096
+            disk = "disk.qcow2"
+            [q35]
+            opencore = "opencore.qcow2"
+            firmware_code = "OVMF_CODE.fd"
+            firmware_vars = "OVMF_VARS.fd"
+            installer = "installer.img"
+        "#;
+        let vm = Vm {
+            dir: env.root.clone(),
+            config: toml::from_str(config).unwrap(),
+        };
+        // Too small for a partition, then one a create makes.
+        crate::new_disk::make(&vm.disk(), 64 << 20).unwrap();
+        assert!(install_guide(&vm).unwrap().erase.is_some());
+        std::fs::remove_file(vm.disk()).unwrap();
+        crate::new_disk::make(&vm.disk(), 64 << 30).unwrap();
+        assert_eq!(install_guide(&vm).unwrap().erase, None);
+        let steps = install_steps(&vm).unwrap();
+        assert!(
+            steps.contains("into macOS Recovery. Pick Reinstall macOS. Once macOS is installed"),
+            "{steps}"
+        );
     }
 
     /// On SATA, where Disk Utility names OpenCore's image, the installer and the host's disks
@@ -9379,7 +9679,7 @@ mod tests {
         let steps = install_steps(&vm).unwrap();
         assert!(
             steps.contains(
-                "open Disk Utility, erase it (the largest QEMU HARDDISK Media, about 137 GB; the \
+                "Open Disk Utility, erase the VM's disk (the largest QEMU HARDDISK Media, about 137 GB; the \
                  others are the installer and OpenCore's) as APFS and quit Disk Utility."
             ),
             "{steps}"
@@ -9390,7 +9690,7 @@ mod tests {
         let steps = install_steps(&vm).unwrap();
         assert!(
             steps.contains(
-                "erase it (the QEMU HARDDISK Media of about 1 GB; the others are the installer \
+                "erase the VM's disk (the QEMU HARDDISK Media of about 1 GB; the others are the installer \
                  and OpenCore's) as APFS"
             ),
             "{steps}"
@@ -9405,7 +9705,7 @@ mod tests {
         let steps = install_steps(&vm).unwrap();
         assert!(
             steps.contains(
-                "erase it (the QEMU HARDDISK Media of about 275 GB; the others are the \
+                "erase the VM's disk (the QEMU HARDDISK Media of about 275 GB; the others are the \
                  installer, OpenCore's and the host's disks the VM is given) as APFS"
             ),
             "{steps}"
@@ -9414,13 +9714,13 @@ mod tests {
         vm.config.q35.as_mut().unwrap().disk_controller = Some(DiskController::Nvme);
         let steps = install_steps(&vm).unwrap();
         assert!(
-            steps.contains("erase it (QEMU NVMe Ctrl Media) as APFS"),
+            steps.contains("erase the VM's disk (QEMU NVMe Ctrl Media) as APFS"),
             "{steps}"
         );
         vm.config.q35.as_mut().unwrap().disk_controller = Some(DiskController::Virtio);
         let steps = install_steps(&vm).unwrap();
         assert!(
-            steps.contains("erase it (Apple Inc. VirtIO Block Media) as APFS"),
+            steps.contains("erase the VM's disk (Apple Inc. VirtIO Block Media) as APFS"),
             "{steps}"
         );
     }

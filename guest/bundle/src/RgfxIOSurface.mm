@@ -17,6 +17,7 @@
 #include <dispatch/dispatch.h>
 #include <map>
 #include <mutex>
+#import <objc/runtime.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1280,6 +1281,26 @@ bool misfits(const RgfxSurfaceShadow &view, size_t plane, uint64_t texel)
 	return view.inPlace && (p.offset % texel != 0 || p.pitch % texel != 0);
 }
 
+// The mark of a surface the kext gave a block for an ask that looked at its resident pages
+// (RgfxRegion::SurfacePagesLookFn). The look goes through the surface's pages, about 0.2 ms for
+// each 4 MiB, and the kext uses it only where it makes the block, so a later ask, which finds the
+// block as a rule, goes without it. Where a later ask makes a block all the same, a surface with a
+// few resident pages has them named at once, not deferred: the same pixels, later. The mark
+// lies on the process's object of the surface and goes with it, so a surface that takes an ended
+// one's ID or address is looked at.
+char kPagesLookedAtKey;
+
+bool pagesLookedAt(IOSurfaceRef surface)
+{
+	return objc_getAssociatedObject((__bridge id)surface, &kPagesLookedAtKey) != nil;
+}
+
+void notePagesLookedAt(IOSurfaceRef surface)
+{
+	objc_setAssociatedObject((__bridge id)surface, &kPagesLookedAtKey, @YES,
+	                         OBJC_ASSOCIATION_RETAIN);
+}
+
 /// The process's GPU view of every plane of `surface`, made (and, a copy, synced) on first use,
 /// for a texture over plane `viewed` of `texel` bytes a texel (viewTexel). `beside`: the copy in a
 /// block of the process's own that such a texture takes where the view in place does not fit it
@@ -1390,9 +1411,12 @@ std::shared_ptr<RgfxSurfaceShadow> shadowFor(IOSurfaceRef surface, size_t viewed
 		RgfxSurfacePagesLayout layout = {};
 		const bool laidOut = pagesLayout(surface, own, &layout);
 		RgfxRegion::PagesAnswer answer = RgfxRegion::kPagesRefused;
+		bool look = !pagesLookedAt(surface);
 		sharedBlock = region->acquireSurfacePages(IOSurfaceGetBaseAddress(surface), ownLength,
 		                                          ownSize, surfaceId, cacheable,
-		                                          laidOut ? &layout : nullptr, &answer);
+		                                          laidOut ? &layout : nullptr, &answer, &look);
+		if (look)
+			notePagesLookedAt(surface);
 		if (sharedBlock.block.ok) {
 			shadow->inPlace = true;
 			// Whoever made the block decided: a block another holder made cached is cached
@@ -1588,11 +1612,13 @@ namespace {
 // A surface the view alone holds goes at the first sweep past kKeepNs, so the keep outlives
 // neither the surface's last texture nor the process's last other hold of it by much more than
 // kKeepNs. The process's commitAndWaitUntilSubmitted calls count no composites: WindowServer makes
-// about three a composite (measured on that boot). The keep holds at most kKeepMaxViews views and
-// kKeepMaxBytes of their surfaces, the least recently textured let go first, lets go of all of
-// them at the process's memory pressure and where the kext has no room for a block (the region's
-// reclaim, rgfxIOSurfaceKeepReclaim), and keeps none a texture over it set volatile or empty
-// (setPurgeableState:). A kept view holds its surface (CFRetain) as a texture over it does, so
+// about three a composite (measured on that boot). The keep holds eight views (up to forty in
+// WindowServer, below) and at most kKeepMaxBytes of their surfaces, the least recently textured
+// let go first. It lets go of all of them at the process's memory pressure and where the kext
+// has no room for a block (the region's reclaim, rgfxIOSurfaceKeepReclaim). It also lets a view
+// go when setPurgeableState: makes a texture over it volatile or empty.
+//
+// A kept view holds its surface (CFRetain) as a texture over it does, so
 // its IOSurfaceID names no other surface, and its block, so the kext keeps the process's wire of
 // the surface's pages as for a live texture: the pages the host maps are the surface's while the
 // view is kept, and a texture made over it again is as one made while the last still lived. The
@@ -1613,14 +1639,19 @@ namespace {
 // costs no block a refusal: a texture over one of their surfaces then asks the kext for its block
 // again.
 constexpr size_t kKeepMaxViews = 8;
+constexpr size_t kKeepWideViews = 40;
 constexpr uint64_t kKeepMaxBytes = 256ull << 20;
 constexpr uint64_t kKeepNs = 50ull * 1000 * 1000;
 constexpr uint64_t kKeepHeldNs = 1000ull * 1000 * 1000;
+// How long after a view's last texture another over its surface may be the compositor's next pass
+// over the same layers: down to four passes a second.
+constexpr uint64_t kKeepPassNs = 250ull * 1000 * 1000;
 
 struct Kept {
 	std::shared_ptr<RgfxSurfaceShadow> view;
 	uint64_t until = 0;     // nowNs() at which it goes where the view alone holds its surface
 	uint64_t heldUntil = 0; // nowNs() at which it goes all the same, unless heldElsewhere
+	uint64_t passUntil = 0; // nowNs() until which a texture over it may be the next pass's
 	uint64_t bytes = 0;     // its surface's
 };
 
@@ -1666,10 +1697,51 @@ bool keepDue(const Kept &kept, uint64_t now)
 	return now >= kept.heldUntil || (now >= kept.until && viewAloneHolds(view));
 }
 
+// A pass over many layers need not keep them all. Widen only if the count limit has just cost
+// WindowServer two different views it had to make again. Remember the last 32 evictions, enough
+// for a ring of forty including the eight still kept. Nothing here holds a surface. Its id may
+// be reused, so a match can only change the limit. The registry still decides which view to give.
+struct Evictions {
+	struct Entry {
+		uint32_t id;
+		uint64_t bytes, madeNs, passUntil;
+	};
+	Entry entries[kKeepWideViews - kKeepMaxViews] = {};
+	size_t next = 0;
+	uint32_t firstId = 0;
+	uint64_t firstUntil = 0;
+
+	void record(const Kept &e)
+	{
+		entries[next] = {e.view->surfaceId, e.bytes, e.view->madeNs, e.passUntil};
+		next = (next + 1) % (kKeepWideViews - kKeepMaxViews);
+	}
+
+	bool returning(const RgfxSurfaceShadow &view, uint64_t bytes, uint64_t now)
+	{
+		for (auto &e : entries) {
+			if (e.id != view.surfaceId || now >= e.passUntil)
+				continue;
+			e.passUntil = 0; // consume even a view that lived on through a texture
+			if (e.bytes != bytes || e.madeNs == view.madeNs)
+				return false;
+			if (now < firstUntil && firstId != view.surfaceId)
+				return true;
+			firstId = view.surfaceId;
+			firstUntil = now + kKeepNs;
+			return false;
+		}
+		return false;
+	}
+};
+
 struct Keep {
 	std::mutex lock;
 	std::vector<Kept> views; // the least recently textured first
 	uint64_t bytes = 0;
+	Evictions evictions;
+	uint64_t wideUntil = 0;
+	uint64_t testNow = 0;
 	bool sweeping = false; // a sweep is due
 	dispatch_source_t pressure = nil;
 };
@@ -1680,29 +1752,60 @@ Keep &keep()
 	return *k;
 }
 
+/// The time the keep goes by: the clock's, or the tests' (rgfxIOSurfaceKeepTimeForTests).
+uint64_t keepNow(const Keep &k)
+{
+	return k.testNow ? k.testNow : nowNs();
+}
+
+/// Trim the oldest first. A byte eviction or a return to eight teaches us nothing about the
+/// count limit. Only record a view the next pass may still come back to.
+void trim(Keep &k, uint64_t now, bool learn, std::vector<std::shared_ptr<RgfxSurfaceShadow>> *gone)
+{
+	const size_t limit = k.wideUntil ? kKeepWideViews : kKeepMaxViews;
+	size_t n = 0;
+	while (k.views.size() - n > limit || k.bytes > kKeepMaxBytes) {
+		Kept &e = k.views[n++];
+		if (learn && !k.wideUntil && k.bytes <= kKeepMaxBytes && now < e.passUntil)
+			k.evictions.record(e);
+		k.bytes -= e.bytes;
+		gone->push_back(std::move(e.view));
+	}
+	if (n)
+		k.views.erase(k.views.begin(), k.views.begin() + n);
+}
+
 /// Moves out of `k` (locked) into `gone` the views due to go at `now`, or all of them.
 void expire(Keep &k, uint64_t now, bool all, std::vector<std::shared_ptr<RgfxSurfaceShadow>> *gone)
 {
-	for (auto it = k.views.begin(); it != k.views.end();) {
+	auto out = k.views.begin();
+	for (auto it = out; it != k.views.end(); ++it) {
 		if (all || keepDue(*it, now) || it->view->keepVolatile.load(std::memory_order_relaxed)) {
 			k.bytes -= it->bytes;
 			gone->push_back(std::move(it->view));
-			it = k.views.erase(it);
 		} else {
-			++it;
+			if (it != out)
+				*out = std::move(*it);
+			++out;
 		}
+	}
+	k.views.erase(out, k.views.end());
+	if (all || (k.wideUntil && now >= k.wideUntil)) {
+		k.evictions = {};
+		k.wideUntil = 0;
+		trim(k, now, false, gone);
 	}
 }
 
 /// Lets go of the views due to go at `now`, or all of them; their blocks go back outside the
-/// keep's lock, as the views die.
+/// keep's lock, as the views die. `now` 0 is the keep's own time.
 void sweep(uint64_t now, bool all)
 {
 	Keep &k = keep();
 	std::vector<std::shared_ptr<RgfxSurfaceShadow>> gone;
 	{
 		std::lock_guard<std::mutex> g(k.lock);
-		expire(k, now, all, &gone);
+		expire(k, now ? now : keepNow(k), all, &gone);
 	}
 }
 
@@ -1711,7 +1814,7 @@ void sweep(uint64_t now, bool all)
 /// textures lets its kept views go all the same.
 void armSweep(Keep &k)
 {
-	if (k.sweeping || k.views.empty())
+	if (k.sweeping || k.views.empty() || k.testNow)
 		return;
 	k.sweeping = true;
 	const bool allElsewhere = std::all_of(k.views.begin(), k.views.end(),
@@ -1724,7 +1827,8 @@ void armSweep(Keep &k)
 		{
 			std::lock_guard<std::mutex> g(kk.lock);
 			kk.sweeping = false;
-			expire(kk, nowNs(), false, &gone);
+			if (!kk.testNow)
+				expire(kk, nowNs(), false, &gone);
 			armSweep(kk);
 		}
 	});
@@ -1738,25 +1842,33 @@ void keepView(const std::shared_ptr<RgfxSurfaceShadow> &view)
 	Keep &k = keep();
 	std::vector<std::shared_ptr<RgfxSurfaceShadow>> gone;
 	std::lock_guard<std::mutex> g(k.lock);
-	const uint64_t now = nowNs();
+	const uint64_t now = keepNow(k);
+	expire(k, now, false, &gone);
+	const bool windowServer = countsClients();
+	const uint64_t bytes = IOSurfaceGetAllocSize(view->surface);
+	const bool eligible = !view->keepVolatile.load(std::memory_order_relaxed) &&
+	                      bytes <= kKeepMaxBytes;
 	auto held = std::find_if(k.views.begin(), k.views.end(),
 	                         [&](const Kept &e) { return e.view == view; });
 	if (held != k.views.end()) {
+		// Once wide there need be no more misses. Renew only on a recent hit that eight
+		// would have missed, before moving it to the most recently textured end.
+		if (eligible && k.wideUntil && now < held->passUntil &&
+		    static_cast<size_t>(k.views.end() - held) > kKeepMaxViews)
+			k.wideUntil = now + kKeepHeldNs;
 		k.bytes -= held->bytes;
-		gone.push_back(std::move(held->view));
+		// The caller holds the view until after the lock is released.
 		k.views.erase(held);
+	} else if (eligible && windowServer && !k.wideUntil &&
+	           k.evictions.returning(*view, bytes, now)) {
+		k.wideUntil = now + kKeepHeldNs;
+		k.evictions = {};
 	}
-	const uint64_t bytes = IOSurfaceGetAllocSize(view->surface);
-	if (!view->keepVolatile.load(std::memory_order_relaxed) && bytes <= kKeepMaxBytes) {
-		k.views.push_back({view, now + kKeepNs, now + kKeepHeldNs, bytes});
+	if (eligible) {
+		k.views.push_back({view, now + kKeepNs, now + kKeepHeldNs, now + kKeepPassNs, bytes});
 		k.bytes += bytes;
 	}
-	expire(k, now, false, &gone);
-	while (k.views.size() > kKeepMaxViews || k.bytes > kKeepMaxBytes) {
-		k.bytes -= k.views.front().bytes;
-		gone.push_back(std::move(k.views.front().view));
-		k.views.erase(k.views.begin());
-	}
+	trim(k, now, windowServer, &gone);
 	if (k.pressure == nil) {
 		k.pressure = dispatch_source_create(
 		    DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
@@ -1799,6 +1911,15 @@ bool rgfxIOSurfaceKeepReclaim(void)
 void rgfxIOSurfaceKeepSweepAt(uint64_t now)
 {
 	sweep(now, false);
+}
+
+void rgfxIOSurfaceKeepTimeForTests(uint64_t now)
+{
+	Keep &k = keep();
+	std::lock_guard<std::mutex> g(k.lock);
+	k.testNow = now;
+	if (!now)
+		armSweep(k);
 }
 
 void rgfxIOSurfaceKeepCountClients(bool on)
@@ -1958,7 +2079,7 @@ void rgfxIOSurfaceNoteSurfaceSeeds(bool on)
 		_shadow->keepVolatile.store(state != MTLPurgeableStateNonVolatile,
 		                            std::memory_order_relaxed);
 		if (state != MTLPurgeableStateNonVolatile)
-			sweep(nowNs(), false);
+			sweep(0, false);
 	}
 	return [super setPurgeableState:state];
 }

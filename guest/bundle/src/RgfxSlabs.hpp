@@ -176,6 +176,14 @@ public:
 	/// The memory of a slab of `size` bytes (a multiple of unit()), or false where it has none.
 	virtual bool take(uint64_t size, Memory *out) = 0;
 
+	/// A bit of a class's options beside MTLResourceOptions': its buffers are ones their maker only
+	/// writes, so their slabs hold no other buffer. Neither the host nor a buffer's options have it.
+	static constexpr uint32_t kWriteOnly = 1u << 31;
+
+	/// The memory of a slab for buffers of `options`: take's, or, of a kWriteOnly class, memory
+	/// this source maps write-combined where it can (the pool's).
+	virtual bool takeFor(uint32_t options, uint64_t size, Memory *out) { return take(size, out); }
+
 	/// Gives a slab's memory back, once no buffer lies in it and its heap is dropped.
 	virtual void give(const Memory &memory) = 0;
 
@@ -261,6 +269,10 @@ struct RgfxPoolMemory {
 	/// Gives back the block at pool offset `offset`: the kext takes it out of the process, then
 	/// gives it to the host, without waiting.
 	void (*give)(void *context, uint64_t offset) = nullptr;
+	/// As take, the block mapped write-combined: null where the kext maps none so
+	/// (kRgfxKextFeaturePoolWriteCombined).
+	int (*takeWriteCombined)(void *context, uint64_t size, uint8_t **bytes, uint64_t *offset,
+	                         uint64_t *gpu_address) = nullptr;
 };
 
 /// Slabs of the device's Shared pool (RGFX_FEATURE_POOL; docs/graphics-kext/design.md, "The
@@ -284,6 +296,10 @@ struct RgfxPoolMemory {
 /// boot to its desktop, a window dragged 31 s, and a GPU benchmark's run) the kept slabs were taken
 /// from again 5 times before the desktop and never in the drag or the benchmark.
 ///
+/// A slab of a kWriteOnly class is mapped write-combined, where the kext maps it so
+/// (takeWriteCombined): its bytes go to memory past the CPU's caches, and a read of them is slow.
+/// An app's own buffer of the WriteCombined mode lies in write-back memory as any other.
+///
 /// The take waits for the host on the thread whose buffer found no room, as Metal's newBuffer
 /// waits for the kernel's pages: takes() counts them and the time they took.
 ///
@@ -304,7 +320,8 @@ public:
 	/// What sizes the cache of this source's slabs: the constructor's `capacity`. The pool itself
 	/// holds whatever the host gives it.
 	uint64_t capacity() const override { return m_capacity; }
-	bool take(uint64_t size, Memory *out) override;
+	bool take(uint64_t size, Memory *out) override { return takeFor(0, size, out); }
+	bool takeFor(uint32_t options, uint64_t size, Memory *out) override;
 	void give(const Memory &memory) override;
 	bool makeHeap(const Memory &memory, uint32_t options, Heap *out) override;
 

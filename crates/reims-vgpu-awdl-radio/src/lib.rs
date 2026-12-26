@@ -23,13 +23,22 @@
 //! It takes a channel the connection leaves free ([`card::place`]), and on a card with one
 //! channel it gives the radio up as soon as the connection goes to another.
 //!
+//! **It goes where the guest's peer is.** The link starts on channel 6, where every node comes by,
+//! though one may be there in few slots of a round. While data flows it goes to the meeting channel
+//! where the node at its other end is most ([`reims_vgpu_awdl::follow`]), and then comes back. In a
+//! session, as macOS has for AirPlay, no node comes by channel 6, and it goes where the guest's own
+//! plan has it as soon as the guest says so. It goes only where the card may begin to send, by its
+//! driver's word of the rules of the place ([`card::others`]), and nowhere beside a connection whose
+//! channel it shares.
+//!
 //! **A card is tried first** (the module `trial`), and what came out is kept ([`memory`]): no driver
 //! says whether its card stands this. A card that stops working, then or with a guest, is left alone
 //! until the computer starts again, and one that fails twice until its kernel is another.
 //!
 //! **What a guest can send** is the link's own frames from its own address ([`gate`]), to no access
-//! point, for half of the air's time at most, every time that the card sends one counted. What it
-//! hears is the link's own frames: the kernel's filter passes nothing else up.
+//! point, for half of the air's time at most while the host uses its own connection on the card
+//! ([`busy`]) and for nine tenths else, every time that the card sends one counted. What it hears is
+//! the link's own frames: the kernel's filter passes nothing else up.
 //!
 //! The service runs with CAP_NET_ADMIN and CAP_NET_RAW, and needs no other right. What there is on
 //! every system but Linux is plain state over bytes, tested without a card.
@@ -44,13 +53,16 @@
 )]
 
 pub mod attributes;
+pub mod busy;
 pub mod card;
 #[cfg(target_os = "linux")]
 pub mod check;
+pub mod ends;
 pub mod flights;
 pub mod gate;
 #[cfg(target_os = "linux")]
 pub mod host;
+pub mod joins;
 #[cfg(target_os = "linux")]
 pub mod kernel;
 pub mod memory;
@@ -63,8 +75,11 @@ pub mod packet;
 #[cfg(target_os = "linux")]
 pub mod radio;
 pub mod radiotap;
+pub mod searches;
 #[cfg(target_os = "linux")]
 pub mod serve;
+pub mod session;
+pub mod shown;
 pub mod stamp;
 #[cfg(target_os = "linux")]
 pub mod trial;

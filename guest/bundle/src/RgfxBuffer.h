@@ -103,6 +103,11 @@ static inline BOOL RgfxMakesNoResourceOf(MTLResourceOptions options)
                                                     device:(nullable id<MTLDevice>)device
                                                 serializer:(nullable RgfxSerializer *)serializer;
 
+/// Lets command buffers draw the buffer, a Shared one ANGLE made (RgfxAngleCaller.hpp) on a GPU
+/// with memory of its own, from a copy of it there (RgfxChooseDrawCopies), while the process's
+/// copies take at most `mostBytes` together.
+- (void)rgfxLetDrawCopy:(uint64_t)mostBytes;
+
 #ifdef __cplusplus
 /// The buffer `newBufferWithLength:options:` (`bytes` null) and
 /// `newBufferWithBytes:length:options:` make: a Shared one in a range of a slab of `slabs`, which
@@ -120,6 +125,17 @@ static inline BOOL RgfxMakesNoResourceOf(MTLResourceOptions options)
                                            options:(MTLResourceOptions)options
                                              bytes:(nullable const void *)bytes
                                          maxLength:(NSUInteger)maxLength
+                                             slabs:(nullable RgfxSlabs *)slabs
+                                            device:(nullable id<MTLDevice>)device
+                                        serializer:(nullable RgfxSerializer *)serializer;
+
+/// The same, and with `writeOnly` a Shared buffer the caller only writes, which lies in
+/// write-combined memory where the kext maps it (RgfxSlabSource::kWriteOnly).
++ (nullable instancetype)bufferForDeviceWithLength:(NSUInteger)length
+                                           options:(MTLResourceOptions)options
+                                             bytes:(nullable const void *)bytes
+                                         maxLength:(NSUInteger)maxLength
+                                         writeOnly:(BOOL)writeOnly
                                              slabs:(nullable RgfxSlabs *)slabs
                                             device:(nullable id<MTLDevice>)device
                                         serializer:(nullable RgfxSerializer *)serializer;
@@ -229,6 +245,32 @@ void *_Nullable RgfxBufferContents(__unsafe_unretained id<MTLBuffer> _Nullable b
 /// The copy of app memory `resource` reaches: a no-copy buffer's, or that of the buffer under
 /// a texture, through its views; null for any other (or nil).
 std::shared_ptr<RgfxMemoryShadow> rgfxShadowOf(id _Nullable resource);
+
+class RgfxEncoder;
+
+/// How many command buffers draw a buffer, none written since, before the next draws its copy.
+constexpr uint32_t kRgfxDrawsBeforeCopy = 8;
+
+/// Records on `enc` that its command buffer draws from `buffer` (RgfxMayDrawCopy), as its vertices
+/// or its indices, the naming `at` in the op stream (RgfxEncoder::noteDrawn): the buffer's own id
+/// lies there, which stays unless the commit writes the copy's over it.
+void RgfxNoteDrawn(RgfxEncoder &enc, __unsafe_unretained RgfxBuffer *_Nonnull buffer, uint64_t at);
+
+/// The commit's choice for each buffer a command buffer draws from (RgfxNoteDrawn), before anything
+/// of the buffer is posted: the namings of one whose copy it draws are the copy's from here, which
+/// the command buffer keeps. Chosen here, not as the draw is encoded, as the CPU may write a Shared
+/// buffer until the commit, and the GPU sees it.
+///
+/// A buffer is drawn from its copy, a Managed buffer over the same bytes, by the command buffers
+/// after the kRgfxDrawsBeforeCopy that drew it with no question asked of it: its `contents`, its
+/// `virtualAddress`, its `storageMode` or didModifyRange:, each a sign of a write (RgfxAngleCaller.hpp
+/// says why each write comes with one). A question before there is a copy counts from none again. One
+/// after there is ends the copies for good (RgfxEndDrawCopies), so a buffer written now and then is
+/// copied once in its life. One lock of the buffer's orders a question against a commit: a commit
+/// that takes it after the question draws the buffer in place, and one that took it before draws
+/// what the bytes held at the commit, as the write came after it. A buffer whose copy would take the
+/// process's copies past their bound (rgfxLetDrawCopy:) stays in place for good.
+void RgfxChooseDrawCopies(RgfxEncoder &enc);
 #endif
 
 #endif // RGFX_BUFFER_H_

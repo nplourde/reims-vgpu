@@ -32,6 +32,7 @@
 //!   which a texture is where it has to know ([`GraphicsDecoder::managed_texture_place`]). The
 //!   texture's record holds the pick (`RGFX_MANAGED_TEXTURE_TWO_COPIES`), so one made again after a
 //!   suspend is what it was.
+//!   One in place that a pass draws into gets the next item's copies later ([`super::own_copy`]).
 //! - **A texture on any other GPU, or one picked so**: two copies, as Metal keeps a
 //!   discrete GPU's `Managed` resources. The object the command buffers use is the platform's own
 //!   `Managed` texture, and its CPU copy is the guest's bytes, through the `Shared` buffer over
@@ -117,6 +118,8 @@ use reims_vgpu_vulkan::counted;
 use zerocopy::IntoBytes as _;
 
 use super::super::copy_counts;
+use super::own_copy::{self, Pick, ReadBacks};
+use super::region_stretch::Placed;
 use super::surface_pages::TEARDOWN;
 use super::tables::{Entry, GuestBytes};
 use super::worker::Worker;
@@ -181,9 +184,46 @@ pub(crate) struct ManagedCopy<P: Platform> {
     /// its GPU copy holds what the uploads from its CPU copy brought, its make's, then each
     /// refill's ([`GraphicsDecoder::refill_managed`]). Unread for any other.
     pub(super) gpu_as_of: AtomicU64,
+    /// A texture over its CPU copy that may be given a texture of the platform's own once a pass
+    /// draws into it ([`super::own_copy`]); `None` for any other.
+    pub(super) pick: Option<Box<Pick<P>>>,
+    /// A texture that was given one: how often the CPU read it back; `None` for any other.
+    pub(super) own: Option<ReadBacks>,
     /// A texture of two copies, counted live on the line of the copies so far while this lives
     /// (`copy_counts::two_copies`), where that is on; `None` for any other.
     _counted: Option<copy_counts::TwoCopies>,
+}
+
+impl<P: Platform> ManagedCopy<P> {
+    /// Whether it is a texture of two copies, among them one found through its entry from before it
+    /// was given a texture of the platform's own.
+    fn is_two_copies(&self) -> bool {
+        self.cpu.is_some() || self.pick.as_ref().is_some_and(|pick| pick.is_own())
+    }
+
+    /// The guest reaches the texture otherwise than by a command buffer's ops: one in place stays
+    /// so for its life. Its own texture and the buffer over its CPU copy where it was given one
+    /// since the message took its view of the table ([`super::own_copy`]).
+    pub(super) fn keep_in_place(&self) -> Option<(P::Texture, &P::Buffer)> {
+        self.pick.as_ref().and_then(|pick| pick.keep_in_place())
+    }
+
+    /// The CPU copy of the texture `of` once it was given one of the platform's own, made as of
+    /// the device's recoveries `made_at` ([`super::own_copy`]): the same bytes, through the buffer
+    /// `cpu`.
+    pub(super) fn of_own(of: &Self, cpu: P::Buffer, made_at: u64) -> Self {
+        ManagedCopy {
+            at: of.at,
+            length: of.length,
+            cpu: Some(cpu),
+            layout: of.layout.clone(),
+            ram: of.ram,
+            gpu_as_of: AtomicU64::new(made_at),
+            pick: None,
+            own: Some(ReadBacks::default()),
+            _counted: copy_counts::two_copies(of.length),
+        }
+    }
 }
 
 /// A `MANAGED_BUFFER_CREATE`'s hold of its CPU copy's `Shared` buffer, which the deallocator of
@@ -377,7 +417,7 @@ impl<P: Platform> GraphicsDecoder<P> {
         if let Some(part) = &entry.managed_part {
             return Some(**part);
         }
-        let copy = entry.managed.as_ref().filter(|copy| copy.cpu.is_some())?;
+        let copy = (entry.managed.as_ref()).filter(|copy| copy.is_two_copies())?;
         let layout = copy.layout.as_ref()?;
         Some(ManagedPart {
             texture: obj_id,
@@ -408,16 +448,18 @@ impl<P: Platform> GraphicsDecoder<P> {
     /// A no-copy buffer of `options` over the `length` bytes at region offset `at`, which the
     /// caller checked lie in a block of the sender's, at the guest's `pin` where it has one (a
     /// BUFFER_CREATE's alike): a `Shared` buffer, or a `Managed` one over its CPU copy. It keeps
-    /// the region mapped until the platform frees it. Where the platform makes none, what its nil
-    /// was for ([`NilCause`]).
+    /// the region mapped until the platform frees it. One with no pin is the range of `stretch`,
+    /// where given, that its bytes are, and holds it ([`super::region_stretch`]). Where the
+    /// platform makes none, what its nil was for ([`NilCause`]).
     pub(super) fn buffer_over_block(
         &self,
         device: &P::Device,
-        at: u64,
-        length: u64,
+        (at, length): (u64, u64),
         options: u64,
         pin: Option<u64>,
+        stretch: Option<Placed<P>>,
     ) -> Result<P::Buffer, NilCause> {
+        let pin = pin.or(stretch.as_ref().map(|placed| placed.at));
         let keep = std::sync::Arc::clone(&self.region);
         // SAFETY: the span lies inside the region (the caller checked), which stays mapped until
         // its last reference goes; the deallocator holds one until the platform frees the buffer.
@@ -434,7 +476,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             pin_block: self.pin_block(pin, length),
             contents: Some(bytes),
             no_copy: true,
-            deallocator: Some(Box::new(move |_, _| drop(keep))),
+            deallocator: Some(Box::new(move |_, _| drop((stretch, keep)))),
             zero_from: None,
         })
     }
@@ -450,8 +492,15 @@ impl<P: Platform> GraphicsDecoder<P> {
         let options = u64::from(m.options);
         let pin = (m.gpu_address != 0).then_some(m.gpu_address);
         let kind = super::unkept::Kind::managed(self.unified());
-        let made =
-            kind.making(|| self.buffer_over_block(device, m.region_offset, m.length, options, pin));
+        let span = (m.region_offset, m.length);
+        // One with a GPU copy of its own has no address in its bytes' import.
+        let stretch = match self.unified() {
+            true => self.region_stretch(device, span),
+            false => Ok(None),
+        };
+        let made = stretch.and_then(|stretch| {
+            kind.making(|| self.buffer_over_block(device, span, options, pin, stretch))
+        });
         let buffer = match made {
             Ok(buffer) => buffer,
             Err(cause) => return Err(DecodeError::refused_for(cause).into()),
@@ -609,6 +658,8 @@ impl<P: Platform> GraphicsDecoder<P> {
             layout: None,
             ram: bytes.ram,
             gpu_as_of: AtomicU64::new(0),
+            pick: None,
+            own: None,
             _counted: None,
         });
         self.store(obj_id, entry);
@@ -734,8 +785,10 @@ impl<P: Platform> GraphicsDecoder<P> {
         if let Some(ObjHandle::Refused(refused)) = self.named(m.obj_id) {
             refused.used(m.obj_id);
         }
-        let over = (self.managed_copy(m.obj_id))
-            .is_some_and(|copy| copy.layout.is_some() && copy.cpu.is_none());
+        // The guest keeps the answer: one over its CPU copy stays there.
+        let over = (self.managed_copy(m.obj_id)).is_some_and(|copy| {
+            copy.layout.is_some() && copy.cpu.is_none() && copy.keep_in_place().is_none()
+        });
         Some((
             seqno,
             if over {
@@ -808,7 +861,8 @@ impl<P: Platform> GraphicsDecoder<P> {
                 Some(Some(texture)) => {
                     self.count_texture_pick(m.gpu_address);
                     let copy = (bytes, None, layout, made_at);
-                    return self.store_managed_texture(m.obj_id, texture, span, copy);
+                    let pick = own_copy::may_change(&m).then(|| Pick::new(m, cpu));
+                    return self.store_managed_texture(m.obj_id, texture, span, copy, pick);
                 }
                 Some(None) => log_two_copies_on_unified_memory(&m),
                 // Its record holds the pick, for the texture made again.
@@ -825,7 +879,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             Ok(texture) => {
                 self.count_texture_pick(m.gpu_address);
                 let copy = (bytes, Some(cpu), layout, made_at);
-                self.store_managed_texture(m.obj_id, texture, span, copy)
+                self.store_managed_texture(m.obj_id, texture, span, copy, None)
             }
             Err(cause) => Err(DecodeError::refused_for(cause).into()),
         }
@@ -833,13 +887,15 @@ impl<P: Platform> GraphicsDecoder<P> {
 
     /// Stores a `Managed` texture lying over `span`, and its CPU copy: the guest's bytes, the
     /// `Shared` buffer over them where the texture is a copy of its own, its layout, and the
-    /// device's recoveries as it was made.
+    /// device's recoveries as it was made; and `pick`, for one over its CPU copy that may be given a
+    /// texture of the platform's own ([`super::own_copy`]).
     fn store_managed_texture(
         &self,
         obj_id: u64,
         texture: P::Texture,
         span: Option<(u64, u64)>,
         (bytes, cpu, layout, made_at): (GuestBytes, Option<P::Buffer>, LinearLayout, u64),
+        pick: Option<Box<Pick<P>>>,
     ) -> Handled {
         let mut entry = Entry::of(ObjHandle::Texture(texture)).over(span);
         let counted = (cpu.as_ref()).and_then(|_| copy_counts::two_copies(layout.size()));
@@ -850,6 +906,8 @@ impl<P: Platform> GraphicsDecoder<P> {
             layout: Some(layout),
             ram: bytes.ram,
             gpu_as_of: AtomicU64::new(made_at),
+            pick,
+            own: None,
             _counted: counted,
         });
         self.store(obj_id, entry);
@@ -873,6 +931,12 @@ impl<P: Platform> GraphicsDecoder<P> {
         else {
             return Err(DecodeError::BadReference.into());
         };
+        // The CPU writes it: one in place stays there, where the write is all there is to do.
+        let changed = copy.keep_in_place();
+        let (texture, cpu) = match &changed {
+            Some((own, cpu)) => (own, Some(*cpu)),
+            None => (texture, copy.cpu.as_ref()),
+        };
         let Some(layout) = &copy.layout else {
             return Err(DecodeError::BadReference.into());
         };
@@ -885,7 +949,7 @@ impl<P: Platform> GraphicsDecoder<P> {
         ) else {
             return Err(DecodeError::Malformed.into());
         };
-        let Some(cpu) = &copy.cpu else {
+        let Some(cpu) = cpu else {
             return Ok(());
         };
         let three_d = texture.texture_type() == TEXTURE_TYPE_3D;
@@ -1062,6 +1126,9 @@ impl<P: Platform> GraphicsDecoder<P> {
             self.sent(copied);
             copy_counts::managed_read_back(|| layout.texel_bytes(l.size));
         }
+        if let Some(read_backs) = &copy.own {
+            read_backs.read(part.texture);
+        }
         Ok(true)
     }
 
@@ -1069,6 +1136,9 @@ impl<P: Platform> GraphicsDecoder<P> {
     /// the texture is a `Managed` one of two copies: the guest's `getBytes:` of one on a GPU that
     /// shares the CPU's memory is such a blit, and so may an app's own be.
     pub(super) fn count_managed_blit(&self, obj_id: u64, size: [u64; 3]) {
+        if let Some(read_backs) = self.managed_copy(obj_id).and_then(|copy| copy.own.as_ref()) {
+            read_backs.read(obj_id);
+        }
         copy_counts::managed_read_back(|| {
             (self.managed_copy(obj_id))
                 .filter(|copy| copy.cpu.is_some())

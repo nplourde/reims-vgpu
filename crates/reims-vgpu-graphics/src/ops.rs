@@ -104,6 +104,17 @@ pub const RGFX_OP_SURFACE_USE: u16 = 0x0007;
 /// the host reads it as it takes the buffer, before its other ops. The bundle puts it last, as it
 /// commits.
 pub const RGFX_OP_SUBMITTED: u16 = 0x0008;
+
+/// Whether the op stream `ops` ends in a [`RGFX_OP_SUBMITTED`], where the bundle puts it: appended
+/// as the buffer is committed, after every op it encodes (its `SURFACE_USE` and `SURFACE_ORDER`
+/// ops go before its first). Only its last 8 bytes are read, so true also where another op's body
+/// ends in such bytes, which a scan of the ops tells apart.
+pub fn ends_in_ask(ops: &[u8]) -> bool {
+    (ops.len().checked_sub(size_of::<RgfxOpHeader>()))
+        .and_then(|at| RgfxOpHeader::read_from_bytes(&ops[at..]).ok())
+        .is_some_and(|h| h.tag == RGFX_OP_SUBMITTED && h.len == RGFX_OP_BODY_OFFSET)
+}
+
 /// Op `ENCODER_BEGIN_VIDEO` ([`RgfxOpVideoPass`]): open a video encoder on the session the body
 /// names, for the [`video`] ops, until [`RGFX_OP_ENCODER_END`]. A command buffer with a video
 /// encoder has no other encoder.
@@ -161,6 +172,15 @@ pub const RGFX_OP_GUEST_TIMES: u16 = 0x000e;
 /// names: the bundle gives a chunk back to its pool only once the buffer that used it has
 /// completed. Before its first encoder, once.
 pub const RGFX_OP_UPLOADS_WRITTEN: u16 = 0x000f;
+/// Op `PIECES_BEFORE` ([`RgfxOpPiecesBefore`]), where the guest took
+/// [`RGFX_FEATURE_EXT_COMMAND_BUFFER_PIECES`](crate::wire::RGFX_FEATURE_EXT_COMMAND_BUFFER_PIECES):
+/// the command buffer's first ops went in its
+/// [`RGFX_CMD_COMMAND_BUFFER_PIECE`](crate::wire::RGFX_CMD_COMMAND_BUFFER_PIECE)s, on the same ring
+/// before its message, and its message's other ops follow them, inside the encoder the pieces left
+/// open where they did. Among the message's ops before its first encoder's, once; a message
+/// without it is a buffer of no pieces. A count that is not what the host took of the buffer's
+/// pieces fails the buffer.
+pub const RGFX_OP_PIECES_BEFORE: u16 = 0x0010;
 
 /// [`RgfxOpSurfaceUse::flags`]: the command buffer may write the surface.
 pub const RGFX_SURFACE_USE_WRITES: u32 = 1 << 0;
@@ -172,6 +192,16 @@ pub const RGFX_SURFACE_USE_WRITES: u32 = 1 << 0;
 /// copied into the pages: a fill would lose that buffer's writes. Set only by a guest that took
 /// [`RGFX_FEATURE_SURFACE_REFILL`](crate::wire::RGFX_FEATURE_SURFACE_REFILL).
 pub const RGFX_SURFACE_USE_REFILL: u32 = 1 << 1;
+
+/// The body of [`RGFX_OP_PIECES_BEFORE`].
+#[repr(C)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout,
+)]
+pub struct RgfxOpPiecesBefore {
+    /// The bytes of ops the buffer's pieces hold, 1 or more.
+    pub op_bytes: u64,
+}
 
 /// The body of [`RGFX_OP_SURFACE_USE`].
 #[repr(C)]
@@ -362,6 +392,13 @@ pub const RGFX_PASS_FLAG_VISIBILITY_RESULT: u32 = 1 << 4;
 /// [`RgfxRenderPassRateMap`], where the guest took
 /// [`RGFX_FEATURE_RATE_MAPS`](crate::wire::RGFX_FEATURE_RATE_MAPS).
 pub const RGFX_PASS_FLAG_RATE_MAP: u32 = 1 << 5;
+/// A pass in OpenGL's mode (`openGLModeEnabled`, SPI), which the system's OpenGL renderer sets on
+/// each of its passes. Its indexed draws restart as OpenGL's: from its start at the index type's
+/// all-ones index and under an enabled `setPrimitiveRestartEnabled:index:` at that index, lists of
+/// points, lines and triangles as well as strips, and under one that is not enabled at no index
+/// (measured on the M3 Max, macOS 27.0.1; in any other pass Metal restarts strips alone). A host
+/// that does not know the flag restarts strips alone.
+pub const RGFX_PASS_FLAG_OPENGL_MODE: u32 = 1 << 6;
 
 /// One colour attachment of a render pass (`colorAttachments[i]`). Absent (sets
 /// nothing) when `texture_obj_id` is 0.

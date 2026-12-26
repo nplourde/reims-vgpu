@@ -1,9 +1,10 @@
 # The log lines a report copies into wireless.txt, a shape a line, by who writes them. Any other line
 # is counted there and not copied, as it could name a network, a device or a person.
 #
-# {n} is a number, {hex} a hexadecimal one, {bus} a D-Bus error's name, and a section's name a line
-# of that section. {error} and {hidden} are the rest of the line, of which only an error's number is
-# copied. {asks} is a list of {asked} with how often each came, and {lefts} one of {left}.
+# {n} is a number, {hex} a hexadecimal one, {bus} a D-Bus error's name, {driver} a kernel module's,
+# and a section's name a line of that section. {error} and {hidden} are the rest of the line, of which only an error's number is
+# copied. {asks} is a list of {asked} with how often each came, {lefts} one of {left}, and {rates}
+# one of {rate}.
 #
 # The tests hold this file against the log calls of the crates that write the lines.
 
@@ -223,15 +224,29 @@ left out: frames for a node the card doesn't take: {error}
 left out: frames longer than the link has
 left out: {n} refused, {n} past the share, {n} longer than the kernel takes, {n} not sent, {n} to nodes the card won't know, {n} to nodes that aren't there, {n} too long to hear
 left out: {n} refused, {n} past the share, {n} not sent, {n} to nodes the card won't know, {n} to nodes that aren't there, {n} too long to hear
+sent: {n} frames for one node, {n} acknowledged, {n} sent again, {n} Mbit/s and {n} us each
+data heard for the VM: {n} frames, {n} sent again, {rates}
+data heard for the VM: {n} frames, {n} sent again
+what nodes near said of themselves: {n} frames, {n} sent again, {rates}
+what nodes near said of themselves: {n} frames, {n} sent again
+a node asks for block acknowledgement, which the direct link has none of
+block acknowledgement was asked for {n} times, {n} of them by another network's address, {n} declined
 the host's Wi-Fi is not watched: {error}
+the host's searches are not watched: {error}
+the Wi-Fi card doesn't stop the host's search for networks: {error}
+the host's searches for networks wait while a file goes over the link
+the host's searches stopped: {n}
 an interface of an earlier run was still there
 a VM's process sent what is no message
 the Wi-Fi card is tried once
 the Wi-Fi card was tried: {found}
 the Wi-Fi card is left alone until the computer starts again: it didn't say what became of its frames, or ended the direct link by itself
-the Wi-Fi card stopped working with a VM's direct link: it gets none until the computer starts again
-the Wi-Fi card stopped with a VM's direct link, and works again
-the Wi-Fi card's own connection doesn't stand a VM's direct link
+the Wi-Fi card is left alone from now on: it stopped, or the connection was lost
+the Wi-Fi card stopped working with a VM's direct link, and gets none any more
+the Wi-Fi card stopped with a VM's direct link, and works again: it gets none any more
+the Wi-Fi card crashed with a VM's direct link: it gets none any more
+the host's own connection, beside a VM's direct link: {over}
+the host's own connection was lost as the Wi-Fi card took a VM's direct link: the card gets none any more
 what was found out about the Wi-Fi card is not kept: {error}
 the Wi-Fi card is shared with a VM's direct link, on channel {n}
 no radio for a VM's direct link: {why}
@@ -244,6 +259,16 @@ the Wi-Fi card is the host's alone again: {end}
 a VM's process doesn't read what its link hears
 a VM's packets longer than {n} bytes stay off its direct link: the kernel leaves its interface at 1500: {error}
 the Wi-Fi card doesn't take the direct link: {error}
+the Wi-Fi card doesn't take the direct link to channel {n}: {error}
+the Wi-Fi card may send at rates that not every card hears: {error}
+the Wi-Fi card waits for its turn before each frame of the link's: {error}
+the direct link goes to channel {n}, where its node is in {n} of 16 slots, from channel {n}, where it is in {n}
+the direct link goes to channel {n}
+the direct link leaves channel {n}: {off}
+the direct link: {off}
+the Wi-Fi card is tried again on another channel: {off}
+the direct link doesn't leave its channel: {error}
+the direct link is on no channel: {error}
 a node is not forgotten: {error}
 the networks in reach are not known: {error}
 an interface is left to the kernel to delete: {error}
@@ -251,11 +276,17 @@ systemd was not told the service is ready: {error}
 thread '{hidden}
 
 [why]
-the Wi-Fi card stopped working with it since the computer started
+the Wi-Fi card stopped working with it
 the Wi-Fi card doesn't say what becomes of its frames, or ends it by itself
-the host's own connection doesn't stand it
+the Wi-Fi card stopped with it once, or the host's own connection was lost
+the host uses the Wi-Fi card itself, and its driver {driver} wasn't shown to stand both
+the host uses the Wi-Fi card itself, and its driver wasn't shown to stand both
+a Wi-Fi card with the driver {driver} may stop for good with it
+the kernel doesn't name the Wi-Fi card's driver
+the computer used it a moment ago. Wait a minute, and start the VM again
 the Wi-Fi card's driver refuses it
 the Wi-Fi card is being tried
+the host joins a network, or is about to
 the Wi-Fi card has one channel, and the computer's connection needs it
 the Wi-Fi card's driver has no second link beside a connection
 the Wi-Fi card's driver doesn't let programs listen to other devices
@@ -272,18 +303,55 @@ the kernel doesn't say how its Wi-Fi is
 the card stopped it
 the host's own connection needs its channel
 the host's own connection is gone
+the host uses the card itself
+its frames don't go out there
+it failed to go to a channel
+
+[over]
+ended, with no reason given
+ended, reason {n} from the network
+ended, reason {n} from this computer
+lost, reason {n} from the network
+lost, reason {n} from this computer
+
+[rate]
+older rate {n}
+802.11n MCS {n}
+802.11ac MCS {n} x{n}
+
+[off]
+It stays off channel {n}, where the computer is connected: the connection takes neighbouring channels in, and the rules for this place let the card only listen on one of them.
+It stays off channel {n} until the computer's connection changes: the card gave no sign there that it sent anything.
 
 [found]
 Can
+Alone
 Cannot
 Lost
 Silent
 Hung
 
+[bands]
+2.4 or 5
+2.4
+5
+
 [card]
 This computer's Wi-Fi card can carry AirDrop for a VM beside its own connection.
 This computer's Wi-Fi card can carry AirDrop for a VM only while the computer is connected on channel 6, 44 or 149, as the card has one channel.
+This computer's Wi-Fi card can carry AirDrop for a VM beside its own connection. {off}
+This computer's Wi-Fi card can carry AirDrop for a VM only while the computer is connected on channel 6, 44 or 149, as the card has one channel. {off}
+This computer's Wi-Fi card can carry AirDrop for a VM as long as the computer doesn't use that card itself, for a connection or a hotspot.
+This computer's Wi-Fi card can carry AirDrop for a VM as long as the computer doesn't use that card itself, for a connection or a hotspot. {off}
+This computer's Wi-Fi card can carry AirDrop for a VM, also while the computer is connected on {bands} GHz.
+This computer's Wi-Fi card can carry AirDrop for a VM, also while the computer is connected on {bands} GHz. {off}
+AirDrop for VMs is off for now while this computer uses its Wi-Fi card this way: we have shown that the card's driver {driver} keeps a connection beside AirDrop's link on {bands} GHz, and not on another band or with a hotspot. To use AirDrop, connect the computer there or by cable, turn off its hotspot, and start the VM a minute later.
+AirDrop for VMs is off for now while this computer uses its Wi-Fi card: we haven't shown yet that the card's driver {driver} keeps a connection beside AirDrop's link. To use AirDrop, connect the computer by cable, disconnect it from Wi-Fi, turn off its hotspot, and start the VM a minute later.
+AirDrop for VMs is off for now while this computer uses its Wi-Fi card: we haven't shown yet that the card's driver keeps a connection beside AirDrop's link. To use AirDrop, connect the computer by cable, disconnect it from Wi-Fi, turn off its hotspot, and start the VM a minute later.
+AirDrop for VMs is off for now on this computer's Wi-Fi card: the card has one channel, and we haven't shown yet that its driver {driver} keeps a connection beside AirDrop's link.
+AirDrop for VMs is off for now on this computer's Wi-Fi card: the card has one channel, and we haven't shown yet that its driver keeps a connection beside AirDrop's link.
 This computer's Wi-Fi card can't carry AirDrop for a VM here: it may start no link of its own on channel 6, 44 or 149.
+AirDrop for VMs is off for now on this computer's Wi-Fi card, whether the computer uses the card or not: in our test, a card whose driver is of the same family as this one's, {driver}, stopped, didn't come back by itself and held up the computer's network. We haven't found out why yet.
 This computer has no Wi-Fi card.
 This computer's Wi-Fi card can't carry AirDrop for a VM: its driver has no second link beside a connection.
 This computer's Wi-Fi card can't carry AirDrop for a VM: its driver doesn't let programs listen to other devices, which AirDrop needs.
@@ -298,6 +366,7 @@ awdl: the radio's service takes no frames
 awdl: the radio's service doesn't answer
 awdl: left out: {left}
 awdl: left out in all: {lefts}
+awdl: data heard: {n} joined frames of {n} packets, {n} copies
 station: the guest's Wi-Fi driver made its first request
 station: the driver of the card says: it knows this macOS, and has started
 station: the driver of the card says: it does not know this macOS, whose Wi-Fi types it knows, and does not start
@@ -411,7 +480,6 @@ the guest's frames too short for a header
 the guest's frames that aren't plain IPv6
 the guest's frames from another address
 the guest's packets of a wrong length
-the guest's packets past the queue
 the guest's packets whose node didn't come
 frames the radio lost
 times that jumped

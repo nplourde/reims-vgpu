@@ -251,6 +251,16 @@
 // completed. Before its first encoder, once.
 #define RGFX_OP_UPLOADS_WRITTEN 15
 
+// Op `PIECES_BEFORE` ([`RgfxOpPiecesBefore`]), where the guest took
+// [`RGFX_FEATURE_EXT_COMMAND_BUFFER_PIECES`](crate::wire::RGFX_FEATURE_EXT_COMMAND_BUFFER_PIECES):
+// the command buffer's first ops went in its
+// [`RGFX_CMD_COMMAND_BUFFER_PIECE`](crate::wire::RGFX_CMD_COMMAND_BUFFER_PIECE)s, on the same ring
+// before its message, and its message's other ops follow them, inside the encoder the pieces left
+// open where they did. Among the message's ops before its first encoder's, once; a message
+// without it is a buffer of no pieces. A count that is not what the host took of the buffer's
+// pieces fails the buffer.
+#define RGFX_OP_PIECES_BEFORE 16
+
 // [`RgfxOpSurfaceUse::flags`]: the command buffer may write the surface.
 #define RGFX_SURFACE_USE_WRITES (1 << 0)
 
@@ -301,6 +311,14 @@
 // [`RgfxRenderPassRateMap`], where the guest took
 // [`RGFX_FEATURE_RATE_MAPS`](crate::wire::RGFX_FEATURE_RATE_MAPS).
 #define RGFX_PASS_FLAG_RATE_MAP (1 << 5)
+
+// A pass in OpenGL's mode (`openGLModeEnabled`, SPI), which the system's OpenGL renderer sets on
+// each of its passes. Its indexed draws restart as OpenGL's: from its start at the index type's
+// all-ones index and under an enabled `setPrimitiveRestartEnabled:index:` at that index, lists of
+// points, lines and triangles as well as strips, and under one that is not enabled at no index
+// (measured on the M3 Max, macOS 27.0.1; in any other pass Metal restarts strips alone). A host
+// that does not know the flag restarts strips alone.
+#define RGFX_PASS_FLAG_OPENGL_MODE (1 << 6)
 
 // Where the colour attachment array starts in an `ENCODER_BEGIN_RENDER` op's
 // body: right after the fixed [`RgfxRenderPassDesc`].
@@ -1722,19 +1740,21 @@
 // [`RGFX_FEATURE_EXT_DISPLAY_RATE`], [`RGFX_FEATURE_EXT_DISPLAY_CONNECT`],
 // [`RGFX_FEATURE_EXT_STOP_REQUEST`], [`RGFX_FEATURE_EXT_QUEUE_COUNT`],
 // [`RGFX_FEATURE_EXT_TEXTURE_CREATOR`], [`RGFX_FEATURE_EXT_RESUMED`],
-// [`RGFX_FEATURE_EXT_MANAGED_PLACE`]): a guest that sees one of the others may send the messages
-// it names, and the host carries out nothing else for a guest that does, so a guest that never
-// reads it gets the wire it had before. It reads [`RGFX_FEATURE_EXT_SHARED_TEXTURE_NAMES`],
-// [`RGFX_FEATURE_EXT_SURFACE_HOLD`], [`RGFX_FEATURE_EXT_DISPLAY_RATE`],
-// [`RGFX_FEATURE_EXT_DISPLAY_CONNECT`], [`RGFX_FEATURE_EXT_STOP_REQUEST`],
-// [`RGFX_FEATURE_EXT_QUEUE_COUNT`], [`RGFX_FEATURE_EXT_TEXTURE_CREATOR`],
-// [`RGFX_FEATURE_EXT_RESUMED`], [`RGFX_FEATURE_EXT_MANAGED_PLACE`] and
-// [`RGFX_FEATURE_EXT_PIPELINE_AWAIT`] where the host offers them;
-// 0 from a host older than it, as at any offset a host does not know. A write is ignored. Bit 1 is
-// offered by no host: hosts built before the hold word left the block's header offered
-// `SURFACE_HOLD` there, with the word in the header, and kexts built before it take it; a write of
-// it takes nothing, so such a kext and this host, or this kext and such a host, take no hold. Bit
-// 9 is offered by no host either, and is not to be used again.
+// [`RGFX_FEATURE_EXT_MANAGED_PLACE`], [`RGFX_FEATURE_EXT_MANAGED_OWN_COPY`],
+// [`RGFX_FEATURE_EXT_COMMAND_BUFFER_PIECES`]): a guest that sees one of the others may send the messages it names, and the host carries out nothing else for
+// a guest that does, so a guest that never reads it gets the wire it had before. It reads
+// [`RGFX_FEATURE_EXT_SHARED_TEXTURE_NAMES`], [`RGFX_FEATURE_EXT_SURFACE_HOLD`],
+// [`RGFX_FEATURE_EXT_DISPLAY_RATE`], [`RGFX_FEATURE_EXT_DISPLAY_CONNECT`],
+// [`RGFX_FEATURE_EXT_STOP_REQUEST`], [`RGFX_FEATURE_EXT_QUEUE_COUNT`],
+// [`RGFX_FEATURE_EXT_TEXTURE_CREATOR`], [`RGFX_FEATURE_EXT_RESUMED`],
+// [`RGFX_FEATURE_EXT_MANAGED_PLACE`], [`RGFX_FEATURE_EXT_PIPELINE_AWAIT`],
+// [`RGFX_FEATURE_EXT_MANAGED_OWN_COPY`] and
+// [`RGFX_FEATURE_EXT_COMMAND_BUFFER_PIECES`] where the host offers them; 0 from a host older than
+// it, as at any offset a host does not know. A write is ignored. Bit 1 is offered by no host:
+// hosts built before the hold word left the block's header offered `SURFACE_HOLD` there, with the
+// word in the header, and kexts built before it take it; a write of it takes nothing, so such a
+// kext and this host, or this kext and such a host, take no hold. Bit 9 is offered by no host
+// either, and is not to be used again.
 #define RGFX_REG_FEATURES_EXT 88
 
 // `DRIVER_FEATURES_EXT`, RW: the feature bits 64 to 95 the guest's driver took of those
@@ -1742,11 +1762,12 @@
 // [`RGFX_FEATURE_EXT_DISPLAY_RATE`], [`RGFX_FEATURE_EXT_DISPLAY_CONNECT`],
 // [`RGFX_FEATURE_EXT_STOP_REQUEST`], [`RGFX_FEATURE_EXT_QUEUE_COUNT`],
 // [`RGFX_FEATURE_EXT_TEXTURE_CREATOR`], [`RGFX_FEATURE_EXT_RESUMED`],
-// [`RGFX_FEATURE_EXT_MANAGED_PLACE`]). A write takes the bits written that `FEATURES_EXT` offers
-// and that are taken, and a read answers the bits taken. As at `DRIVER_FEATURES_LO`, a write while
-// `STATUS` reads [`RGFX_STATUS_DRIVER_READY`] is ignored, and a reset clears it. A guest that
-// never writes it (the option ROM, a kext built before it) gets the wire it had before; a host
-// older than it reads 0 there and ignores a write, as at any offset it does not know.
+// [`RGFX_FEATURE_EXT_MANAGED_PLACE`], [`RGFX_FEATURE_EXT_MANAGED_OWN_COPY`],
+// [`RGFX_FEATURE_EXT_COMMAND_BUFFER_PIECES`]). A write takes the bits written that `FEATURES_EXT` offers and that are taken, and a read answers the bits
+// taken. As at `DRIVER_FEATURES_LO`, a write while `STATUS` reads [`RGFX_STATUS_DRIVER_READY`] is
+// ignored, and a reset clears it. A guest that never writes it (the option ROM, a kext built
+// before it) gets the wire it had before; a host older than it reads 0 there and ignores a write,
+// as at any offset it does not know.
 #define RGFX_REG_DRIVER_FEATURES_EXT 92
 
 // `FEATURES_EXT` bit 0, feature bit 64, `SHARED_TEXTURE_NAMES`: ring 0 carries
@@ -1908,7 +1929,7 @@
 // every submission that uses it. The guest predicts nothing, and asks which it is with
 // [`RGFX_CMD_MANAGED_TEXTURE_PLACE`] where it has to know: whether the CPU's reads of the texture
 // read its CPU copy. The pick stays for the texture's life, a suspend and a resume of the VM among
-// it. A guest that does not take it is told nothing, and its creates are carried out as before. A
+// it, but as [`RGFX_FEATURE_EXT_MANAGED_OWN_COPY`] says. A guest that does not take it is told nothing, and its creates are carried out as before. A
 // host offers it where its GPU shares the CPU's memory, as every `Managed` texture is two copies
 // on any other; the x86-64 and arm64e kexts take it.
 #define RGFX_FEATURE_EXT_MANAGED_PLACE (1 << 10)
@@ -1919,6 +1940,25 @@
 // pipeline, as Metal does: the create's own reply comes before the driver's last step. Used with
 // no take. Every host offers it.
 #define RGFX_FEATURE_EXT_PIPELINE_AWAIT (1 << 11)
+
+// `FEATURES_EXT` bit 12, feature bit 76, `MANAGED_OWN_COPY`, taken in
+// [`RGFX_REG_DRIVER_FEATURES_EXT`] beside [`RGFX_FEATURE_EXT_MANAGED_PLACE`]. Where the guest took
+// both, the host may make two copies of a `Managed` texture it laid over its CPU copy, once a
+// command buffer draws into it or a blit writes it, as a GPU draws into the copy's rows slowly: from
+// a later command buffer on the texture is an image of the GPU's own, which starts with the
+// texture's bytes. It never does once it answered a [`RGFX_CMD_MANAGED_TEXTURE_PLACE`] of the
+// texture, or carried out a [`RGFX_CMD_TEXTURE_REPLACE_REGION`] or a [`RGFX_CMD_TEXTURE_VIEW`] of
+// it. The image is at an index of the host's own, as command buffers in flight read the texture
+// through the index its create gave: a guest that takes this gives a shader's argument buffer the
+// index of a view of such a texture, and never the texture's. A host offers it with
+// `MANAGED_PLACE`; the x86-64 and arm64e kexts take it.
+#define RGFX_FEATURE_EXT_MANAGED_OWN_COPY (1 << 12)
+
+// `FEATURES_EXT` bit 13, feature bit 77, `COMMAND_BUFFER_PIECES`, taken in
+// [`RGFX_REG_DRIVER_FEATURES_EXT`]. Where the guest took it, a queue's submission ring carries
+// [`RGFX_CMD_COMMAND_BUFFER_PIECE`]: the first ops of a command buffer its process still encodes,
+// so the host records them before the buffer's commit rather than after it. Every host offers it.
+#define RGFX_FEATURE_EXT_COMMAND_BUFFER_PIECES (1 << 13)
 
 // A [`RGFX_REG_GUEST_BUNDLE`] value's bundle field: the kext's own version's bundle is on disk,
 // and the accelerator registered for it.
@@ -2933,6 +2973,45 @@
 // without it. The host answers nothing for the ask itself.
 #define RGFX_CMD_SCHEDULED_ASK 771
 
+// Command `COMMAND_BUFFER_PIECE` ([`RgfxCommandBufferPiece`], a per-queue submission ring), where
+// the guest took [`RGFX_FEATURE_EXT_COMMAND_BUFFER_PIECES`]: the next ops of the command buffer
+// `cb_obj_id`, which its process still encodes, in a block of the process's own. A buffer's
+// pieces come in the order of its ops, and its [`RGFX_CMD_COMMAND_BUFFER`] after them, on the
+// same ring, carries the ops that follow theirs, with an
+// [`RGFX_OP_PIECES_BEFORE`](crate::ops::RGFX_OP_PIECES_BEFORE) among its first ops: the buffer is
+// then the pieces' ops and its own, one after another, as if its message held them all. A piece
+// ends at an op's end, and may end inside an encoder. The host may record a piece's ops as it
+// comes, but nothing of the buffer runs, is answered or takes a place in its queue's order before
+// its `COMMAND_BUFFER`, where a fault of a piece's ops shows too. A piece holds the ops of render
+// encoders alone, and may start with an
+// [`RGFX_OP_UPLOADS_WRITTEN`](crate::ops::RGFX_OP_UPLOADS_WRITTEN) ([`RGFX_PIECE_MAY_RUN`]). The
+// host reads the block as it takes the piece, and the process keeps it until the buffer completes.
+// A buffer that is never committed is let go of with a last piece, [`RGFX_PIECE_ABANDONED`]; its
+// queue's end lets go of it too. A queue has at most [`RGFX_PIECED_BUFFERS_MAX`] buffers with
+// pieces and no `COMMAND_BUFFER` yet, whose pieces hold at most [`RGFX_PIECED_BYTES_MAX`] bytes of
+// ops: the buffer of a piece past either fails at its `COMMAND_BUFFER`. Not answered.
+#define RGFX_CMD_COMMAND_BUFFER_PIECE 772
+
+// How many command buffers of a queue may have pieces ([`RGFX_CMD_COMMAND_BUFFER_PIECE`]) and no
+// `COMMAND_BUFFER` yet.
+#define RGFX_PIECED_BUFFERS_MAX 8
+
+// How many bytes of ops the pieces of those buffers of a queue may hold in all.
+#define RGFX_PIECED_BYTES_MAX (16 << 20)
+
+// [`RgfxCommandBufferPiece::flags`]: the piece holds no ops, and its buffer will not be
+// committed: the host drops what it recorded of it.
+#define RGFX_PIECE_ABANDONED (1 << 0)
+
+// [`RgfxCommandBufferPiece::flags`]: the host may start the GPU on the buffer's ops up to this
+// piece's end before the buffer's `COMMAND_BUFFER` comes: its process changes nothing they read
+// until the buffer completes, and commits the buffer. A `Managed` buffer the process writes for
+// them is named, with the bytes written so far, by an
+// [`RGFX_OP_UPLOADS_WRITTEN`](crate::ops::RGFX_OP_UPLOADS_WRITTEN) at the piece's start; the
+// `COMMAND_BUFFER`'s own names every byte again. Leave, not order: a host that starts nothing
+// early carries the buffer out as without it.
+#define RGFX_PIECE_MAY_RUN (1 << 1)
+
 // Event `CB_COMPLETE` ([`RgfxCbComplete`], a per-queue completion ring): a
 // command buffer finished, with its status and GPU times.
 #define RGFX_EVT_CB_COMPLETE 1024
@@ -3729,11 +3808,6 @@
 // H.264 in display order where the guest selects which pictures may be references
 // ([`RGFX_VIDEO_ENCODE_INTERACTIVE`](crate::ops::video::RGFX_VIDEO_ENCODE_INTERACTIVE)).
 #define RGFX_VIDEO_ENCODE_CAP_INTERACTIVE (1 << 2)
-
-// Beside [`RGFX_VIDEO_ENCODE_CAP_INTERACTIVE`]: such sessions are the only ones the entry takes,
-// at a constant QP. The guest's own software encodes any other better than the host does. The
-// entry's `rate_controls` is 0, which a guest that does not know this flag reads as no encoder.
-#define RGFX_VIDEO_ENCODE_CAP_INTERACTIVE_ALONE (1 << 3)
 
 // A pipeline reflection reply's status: the pipeline was created.
 #define RGFX_PIPELINE_OK 0
@@ -4569,6 +4643,25 @@ typedef struct {
   // The message's length: a multiple of 8.
   uint64_t byte_length;
 } RgfxCommandBufferInRegion;
+
+// `COMMAND_BUFFER_PIECE`: `op_bytes` bytes of whole ops at region offset `region_offset`, the ops
+// of command buffer `cb_obj_id` that follow the `before` bytes its pieces before this one hold.
+// A span outside the processes' blocks, or a `before` that is not what the host took of the
+// buffer, is a guest protocol error: the buffer then fails at its `COMMAND_BUFFER`.
+typedef struct {
+  // [`RGFX_CMD_COMMAND_BUFFER_PIECE`].
+  RgfxMsgHeader header;
+  // The command buffer's guest-picked id, which its `RgfxCommandBuffer` carries.
+  uint64_t cb_obj_id;
+  // Where the ops start in the device's region: 8-aligned. 0 with [`RGFX_PIECE_ABANDONED`].
+  uint64_t region_offset;
+  // The bytes of ops in the buffer's pieces before this one.
+  uint64_t before;
+  // The ops' length: a multiple of 8, 0 with [`RGFX_PIECE_ABANDONED`].
+  uint32_t op_bytes;
+  // `RGFX_PIECE_*`: [`RGFX_PIECE_ABANDONED`], [`RGFX_PIECE_MAY_RUN`].
+  uint32_t flags;
+} RgfxCommandBufferPiece;
 
 // `COMPLETE`: a command's answer.
 typedef struct {
@@ -6425,6 +6518,12 @@ typedef struct {
   uint64_t before;
 } RgfxOpMemoryBarrierWithScope;
 
+// The body of [`RGFX_OP_PIECES_BEFORE`].
+typedef struct {
+  // The bytes of ops the buffer's pieces hold, 1 or more.
+  uint64_t op_bytes;
+} RgfxOpPiecesBefore;
+
 // The body of [`RGFX_OP_QUEUE_BARRIER`]: raw `MTLStages`.
 typedef struct {
   // The stages of the work before the barrier that the work after it waits for.
@@ -6515,10 +6614,11 @@ typedef struct {
 } RgfxOpSetLineWidth;
 
 // `setPrimitiveRestartEnabled:index:` (SPI): where the encoder's indexed line and triangle strips
-// restart from here on. `enabled` 1: at `index` alone, or at the index type's all-ones index where
-// that is less. `enabled` 0 and `index` 0: at no index, which a guest sends only where
-// [`RgfxDeviceInfo::flags`](crate::wire::RgfxDeviceInfo::flags) says its host draws it. `enabled` 0
-// and any other `index`: at the index type's all-ones index, as with no op.
+// restart from here on, and its lists too in a pass in OpenGL's mode
+// ([`RGFX_PASS_FLAG_OPENGL_MODE`](crate::ops::RGFX_PASS_FLAG_OPENGL_MODE)). `enabled` 1: at `index`
+// alone, or at the index type's all-ones index where that is less. `enabled` 0 and `index` 0: at no
+// index, which a guest sends only in such a pass. `enabled` 0 and any other `index`: at the index
+// type's all-ones index, as with no op.
 typedef struct {
   // The restart index, or with `enabled` 0 which of the two it asks for.
   uint64_t index;
@@ -8285,15 +8385,14 @@ typedef struct {
 typedef struct {
   // The rate controls taken, a bit `1 << RGFX_VIDEO_RATE_*` each
   // ([`RGFX_VIDEO_RATE_CQP`](crate::ops::video::RGFX_VIDEO_RATE_CQP)), as the host's API lists
-  // them for the codec's profiles. 0 where the entry takes interactive sessions alone
-  // ([`RGFX_VIDEO_ENCODE_CAP_INTERACTIVE_ALONE`]).
+  // them for the codec's profiles.
   uint32_t rate_controls;
   // The most consecutive B pictures an encode takes
   // ([`RgfxVideoEncodeSettings::b_frames`](crate::ops::video::RgfxVideoEncodeSettings)).
   uint32_t max_b_frames;
   // `RGFX_VIDEO_ENCODE_CAP_*`: [`RGFX_VIDEO_ENCODE_CAP_IN_PLACE`],
-  // [`RGFX_VIDEO_ENCODE_CAP_REORDERED`], [`RGFX_VIDEO_ENCODE_CAP_INTERACTIVE`],
-  // [`RGFX_VIDEO_ENCODE_CAP_INTERACTIVE_ALONE`].
+  // [`RGFX_VIDEO_ENCODE_CAP_REORDERED`], [`RGFX_VIDEO_ENCODE_CAP_INTERACTIVE`].
+  // Bit 3 stays 0: some guest drivers read it as an entry of interactive sessions alone.
   // Zero from a host older than these.
   uint32_t flags;
   // Zero.

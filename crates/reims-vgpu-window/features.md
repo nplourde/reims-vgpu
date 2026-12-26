@@ -29,9 +29,9 @@ them; its `manual` checks are on a Linux host's guest boot.
 | `resolution=16:9` | the shape the window keeps ("A shape kept" below; reims-ctl's `--resolution 16:9`, the C API's `ratio_width` and `ratio_height`); with several displays one for each, sizes and shapes mixed (`resolution=16:9,,2560x1440` keeps display 0's window at 16:9 and leaves display 1's free) |
 | `displays=2` | the reims-graphics device's displays, 1 to 4, a window each (QEMU's reims-graphics-pci property; 1 by default) |
 | `connected=1` | the displays plugged in, display i at bit i, on a device whose displays have a connected state (x86-64 guests; QEMU's reims-graphics-pci property, also set while the VM runs; 0, no connected state, by default): a window each only while plugged in ("Opening") |
-| `REIMS_VGPU_WINDOW_HOST_DROP_URL=http://127.0.0.1:7311/host-drop` | files dropped on a window are posted there, the launcher's bridge ("On Linux" below); the literal loopback URL and nothing else, off when unset |
-| `REIMS_VGPU_WINDOW_HOST_DROP_TOKEN=…` | the bearer token such a post carries; none when unset or empty |
-| `REIMS_VGPU_WINDOW_DRAG_OUT_DIR=C:\Users\me\staged` | on a Windows host, a hook for launchers: files a launcher stages there for a drag that leaves the guest go out as the host's own drag ("Files dragged out of the guest" below); a full path, off when unset. Nothing in this repository stages files or writes requests there |
+| `REIMS_VGPU_WINDOW_HOST_DRAG_URL=http://127.0.0.1:7311/host-drag` | a Windows window with its own OLE drop target reports live drag enter/over/leave/drop events there; the literal loopback URL and nothing else, off when unset |
+| `REIMS_VGPU_WINDOW_HOST_DRAG_TOKEN=…` | the bearer token such drag events carry; none when unset or empty |
+| `REIMS_VGPU_WINDOW_DRAG_OUT_DIR=C:\Users\me\staged` | on a Windows host, a hook for launchers: files and folders a launcher stages there for a drag that leaves the guest go out as the host's own drag ("Files and folders dragged out of the guest" below); a full path, off when unset. Nothing in this repository stages files or writes requests there |
 
 Unset or unparsable values give the defaults below.
 `test: env::unset_or_unparsable_values_are_the_defaults`,
@@ -1233,46 +1233,58 @@ runtime's own device. The switches above apply, and `resolution=` too.
   `test: surface::an_expose_of_a_shown_window_asks_a_draw`,
   `manual` (X11 with no compositing manager: cover part of the window with
   another during a boot's still screen and uncover it)
-- Files dragged from the host's file manager onto a window are posted, as
-  JSON, to the launcher bridge the environment names: the loopback endpoint
-  `REIMS_VGPU_WINDOW_HOST_DROP_URL` (`http://127.0.0.1:<port>/<path>`), with
-  `REIMS_VGPU_WINDOW_HOST_DROP_TOKEN` as the post's bearer token. Each post
-  carries the display dropped on, the drop's place over that window's image
-  as fractions (clamped to it, with whether it fell on the image at all) and
-  the dropped paths. The place is the pointer's: where the host tells whole
-  pixels (Windows, X11), the centre of the pixel the files fell on. A failed
-  post is logged with the endpoint's status or
-  the I/O fault alone: never the token, never a path, and no debug print of
-  the window's settings shows the token. One worker thread
-  posts the drops in turn, each within 5 s, reading no more of an answer
-  than its first 256 bytes for the status line; where 8 drops already wait,
-  a new drop is not posted, and the count of drops not posted is logged,
-  with no path. With no endpoint set,
-  SDL's drop events are left as SDL has them and the window ignores every
-  drop, as it did before host drops. Whatever listens on that port on the
-  host receives each post: the dropped files' full paths, the display
-  dropped on, the drop's place and the token. A loopback address cannot
-  prove who is listening: any program on the host, another user's among
-  them, that takes the port before the intended one gets the same posts.
-  `test: host_drop::with_no_endpoint_sdls_drop_events_are_left_alone`,
-  `test: host_drop::a_completed_drop_carries_its_files_at_the_complete_point`,
-  `test: native::sdl_thread::sdl::dropped_files_land_on_the_guest_pixel_under_the_pointer`,
-  `test: host_drop::only_a_literal_loopback_http_url_is_an_endpoint`,
-  `test: host_drop::a_request_is_the_post_byte_for_byte`,
-  `test: host_drop::a_post_is_sent_and_only_its_status_answered`,
-  `test: host_drop::a_full_queue_drops_the_newest_and_counts_it`,
-  `test: host_drop::an_answer_with_no_line_end_is_refused`,
-  `test: host_drop::a_trickled_answer_ends_at_the_deadline`,
-  `test: env::the_host_drop_url_is_the_loopback_url_or_off`,
-  `test: env::the_host_drop_token_is_the_trimmed_value_or_none`,
-  `test: env::the_token_never_shows_in_debug`
-- Files dragged out of the guest, on a Windows host, for a launcher that
-  names a directory in `REIMS_VGPU_WINDOW_DRAG_OUT_DIR`: the window takes the
-  guest's drag over as the host's own (OLE's, `CF_HDROP`, a copy) of files
-  the launcher staged for it, and drops them where the person lets go. The
-  launcher writes `request` (`gen=<number>`, then a full path a line) and,
-  once the files are whole, `ready` (`gen=<number>`); the window writes
-  `taken` as it takes the request and `result`, `dropped` or `cancelled`
+- Files dragged from the host's file manager onto a Windows window are a
+  live OLE drop target of the window's own, for a launcher that names an
+  endpoint: `IDropTarget` reads `CF_HDROP` on enter (at most 64 files) and
+  reports enter (with the paths), over, leave and drop as JSON to the
+  loopback endpoint `REIMS_VGPU_WINDOW_HOST_DRAG_URL`
+  (`http://127.0.0.1:<port>/<path>`), with
+  `REIMS_VGPU_WINDOW_HOST_DRAG_TOKEN` as the bearer token. The pointer's
+  place is its normalized position over the window's image. One worker
+  thread sends the reports in order, each within 2 s and a drop within 10 s,
+  and the window's thread waits for none. Every enter, leave and drop is
+  sent, a leave too where the window goes with a drag over it; a move that
+  still waits gives way to the next. The host shows a copy while the
+  pointer is over the image, and is told of a copy as the files drop, before
+  the launcher has the drop; never of a move, after which a file manager may
+  delete the files. Where the launcher refuses the enter, or none is there,
+  the host shows from then on that the files cannot drop there. A drop's
+  answer names the effect (`copy`, `move`, `link` or `none`), for the log
+  alone: where a drop fails or its answer names none, the person saw the
+  files taken and they do not arrive, and the log says so. Telling them is
+  the launcher's part. The log never has the token or a path. SDL's own drop
+  events stay off, so SDL's drop target does not replace the window's; with
+  no endpoint, and on any other host, a window takes no files.
+  Whatever listens on that port of the host gets the files' full paths and
+  the token: a loopback address does not prove who is listening, and any
+  program that takes the port before the launcher, another user's among
+  them, gets the same reports.
+  `test: host_drag::an_event_is_json_with_escaped_paths_and_no_token`,
+  `test: host_drag::an_answer_names_the_effect_or_none`,
+  `test: host_drag::only_a_literal_loopback_http_url_is_an_endpoint`,
+  `test: host_drag::json_strings_escape_what_json_escapes`,
+  `test: host_drag::drop_sessions_replace_leave_and_drop_the_active_drag`,
+  `test: host_drag::a_drag_the_launcher_refuses_is_offered_nothing`,
+  `test: host_drag::a_waiting_move_gives_way_and_no_other_event_does`,
+  `test: host_drag::a_drop_is_posted_without_waiting_for_its_answer`,
+  `test: host_drag::a_drops_answer_ends_at_its_effect_or_the_deadline`,
+  `test: host_drag::a_non_finite_fraction_is_written_as_zero`,
+  `test: native::windows::drop::a_source_is_told_of_a_copy_or_nothing`,
+  `test: env::the_host_drag_url_is_the_loopback_url_or_off`,
+  `test: env::the_host_drag_token_is_the_trimmed_value_or_none`,
+  `test: env::the_token_never_shows_in_debug`,
+  `manual` (a drag from Explorer onto a VM window: enter/over/leave/drop
+  over the image, a cancelled drag, a drop whose launcher answers late, and
+  a drag with no launcher at the endpoint; still to do: no drag from Explorer
+  has been made since the window stopped waiting for the drop's answer)
+- Files and folders dragged out of the guest, on a Windows host, for a
+  launcher that names a directory in `REIMS_VGPU_WINDOW_DRAG_OUT_DIR`: the
+  window takes the guest's drag over as the host's own (OLE's, `CF_HDROP`, a
+  copy) of files and folders the launcher staged for it, and drops them where
+  the person lets go. A folder goes out whole with its tree, empty folders
+  included. The launcher writes `request` (`gen=<number>`, then a full path a
+  line) and, once the files are whole, `ready` (`gen=<number>`); the window
+  writes `taken` as it takes the request and `result`, `dropped` or `cancelled`
   (`src/drag_out.rs` has the format). Nothing in this repository writes
   requests, so with no launcher that does, the variable does nothing.
   The window takes a request only while the left button alone is held and
@@ -1280,12 +1292,17 @@ runtime's own device. The switches above apply, and `resolution=` too.
   a drag toward another display of the guest's, or in one, stays the
   guest's. It looks at each press and release of the button, and every
   50 ms while the drag is at the edge, and never waits for the files: until
-  `ready` the drag stays the guest's. A request that waits as the button
-  goes down or up is answered `cancelled`. A request goes out whole or not at
-  all: at most 64 regular files, 16 GiB together, that lie in the directory
-  and are reached through no link, each marked as from the internet (the Mark
-  of the Web) before the drag starts. In the guest the drag ends with
-  nothing dropped: Escape is pressed there as the host's drag starts, and
+  `ready`, and until a thread of the request's own has looked them through
+  and marked them, the drag stays the guest's and the window goes on. They
+  go out once the drag is at the edge then, with the button still down.
+  A request that waits as the button goes down or up is answered
+  `cancelled`, and so is a taken one whose button went up before its files
+  went out, once that thread is done with them. A request goes out whole or not at
+  all: at most 64 top-level files or folders, 4096 entries and 16 GiB
+  together, that lie in the directory and are reached through no link, each
+  regular file marked as from the internet (the Mark of the Web) before the
+  drag starts, including the files inside a folder. In the guest the drag ends
+  with nothing dropped: Escape is pressed there as the host's drag starts, and
   the button goes up after it. The VM's own windows take no drop of the
   host's drag. Escape cancels the host's drag,
   and so does the window's end. While the host's drag runs, the guest runs
@@ -1295,19 +1312,27 @@ runtime's own device. The switches above apply, and `resolution=` too.
   drag, a drag ends in the guest as ever.
   `test: drag_out::a_request_is_taken_once_its_files_are_ready`,
   `test: drag_out::a_request_left_behind_is_cancelled`,
-  `test: drag_out::a_refused_request_is_answered`,
-  `test: drag_out::only_regular_files_in_the_directory_go_out`,
+  `test: drag_out::a_refused_request_goes_nowhere`,
+  `test: drag_out::a_taken_request_goes_out_once_marked_at_the_edge`,
+  `test: drag_out::a_request_whose_press_ends_goes_nowhere`,
+  `test: drag_out::only_regular_files_and_folders_in_the_directory_go_out`,
+  `test: drag_out::a_folder_tree_carries_its_files_and_no_link`,
   `test: drag_out::no_link_goes_out`,
+  `test: drag_out::no_junction_goes_out`,
   `test: native::windows::drag::a_file_is_marked_as_from_the_internet`,
+  `test: drag_out::a_folder_goes_out_with_every_file_marked`,
   `test: drag_out::the_exchange_is_looked_at_only_in_a_drag_at_the_edge`,
   `test: drag_out::a_query_cancels_on_escape_or_the_end_drops_on_button_up_and_drags_while_held`,
   `test: input::a_drag_may_leave_the_guest_at_an_edge_with_the_left_button_alone`,
   `test: input::a_drag_toward_another_display_stays_in_the_guest`,
   `test: env::the_drag_out_directory_is_a_full_path_or_off`,
+  `test: native::windows::drop::a_window_takes_no_drag_out_of_the_vm`,
   `test: native::windows::drag::the_hdrop_payload_is_the_header_then_wide_paths_and_a_last_nul`,
   `manual` (on a Windows host: files staged by hand, dragged from the guest
-  to an Explorer window and to the desktop, cancelled with Escape, and the
-  VM turned off in a drag)
+  to an Explorer window and to the desktop, a folder of thousands of files,
+  one let go before they are marked, cancelled with Escape, and the VM
+  turned off in a drag; still to do: no drag out has been made by hand since
+  folders go out and a thread of the request's own marks the files)
 - Nothing is presented while the compositor suspends the window (Wayland's
   suspended state, as KWin and Mutter set it for a covered window or one on
   another desktop): from SDL's occluded event until it is exposed again, the

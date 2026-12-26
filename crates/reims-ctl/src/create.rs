@@ -428,6 +428,22 @@ pub fn default_dir(name: &str) -> PathBuf {
     paths::default_vms_dir().join(name)
 }
 
+/// The names whose [`default_dir`] a create refuses, as it holds something: a VM's files that a
+/// delete kept, or the person's own. Not one that an interrupted create left, which the next
+/// removes.
+pub fn held_names() -> Vec<String> {
+    let Ok(dirs) = std::fs::read_dir(paths::default_vms_dir()) else {
+        return Vec::new();
+    };
+    dirs.flatten()
+        .filter(|d| {
+            std::fs::read_dir(d.path()).is_ok_and(|mut held| held.next().is_some())
+                && !d.path().join(CREATING).exists()
+        })
+        .filter_map(|d| d.file_name().into_string().ok())
+        .collect()
+}
+
 /// What the create form's empty storage directory shows in place of the VM's name: its
 /// placeholder is the default, `default: <default vms dir>/<name>` (tui.rs, `place_fields`).
 pub const NAME_PLACEHOLDER: &str = "<name>";
@@ -513,10 +529,9 @@ fn create_until(
     }
     // So is a QEMU that can't start, as a release archive's on a system that lacks a library of its.
     if let Ok(qemu) = install::qemu_binary(profile)
-        && let Some(why) = install::homebrew_problem(&qemu)
-            .or_else(|| Some(format!("{:#}", install::qemu_version(&qemu).err()?)))
+        && let Err(why) = install::qemu_version(&qemu)
     {
-        progress(&format!("{} won't start here yet: {why}", spec.name));
+        progress(&format!("{} won't start here yet: {why:#}", spec.name));
     }
     // And a host with no GPU a VM can run on.
     if graphics == Graphics::ReimsVgpu
@@ -1016,12 +1031,21 @@ struct Claim {
 /// much later), or the marker cannot be opened (on Windows, one that a finished create removed
 /// while its handle stays open), or the filesystem takes no lock.
 fn left_by_interrupted(dir: &Path) -> Option<std::fs::File> {
+    left_and_locked(dir, reims_restore::download::try_lock_let_go)
+}
+
+/// [`left_by_interrupted`], whose marker `lock` locks, as
+/// [`reims_restore::download::try_lock_let_go`] does.
+fn left_and_locked(
+    dir: &Path,
+    mut lock: impl FnMut(&std::fs::File) -> std::io::Result<bool>,
+) -> Option<std::fs::File> {
     let marker = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open(dir.join(CREATING))
         .ok()?;
-    let taken = reims_restore::download::try_lock_let_go(&marker);
+    let taken = lock(&marker);
     matches!(taken, Ok(true)).then_some(marker)
 }
 
@@ -1109,7 +1133,7 @@ fn too_large(fs: &str, dir: &Path, size: u64, what: &str, then: &str) -> Option<
     let largest = largest_file(fs)?;
     (size > largest).then(|| {
         format!(
-            "{} is on a FAT file system ({fs}), which holds no file of 4 GiB or more, and {what}: \
+            "{} is on a FAT file system ({fs}), which holds no file of 4 GB or more, and {what}: \
              {then}",
             paths::tilde(dir)
         )
@@ -1508,9 +1532,9 @@ fn convert_disk(
 fn gib(bytes: u64) -> String {
     let g = bytes as f64 / (1u64 << 30) as f64;
     if g.fract() == 0.0 {
-        format!("{g} GiB")
+        format!("{g} GB")
     } else {
-        format!("{g:.1} GiB")
+        format!("{g:.1} GB")
     }
 }
 
@@ -1654,7 +1678,7 @@ fn base_config(spec: &Spec, profile: Profile, disk: PathBuf, disk_format: ImageF
         gpu: spec.gpu.clone(),
         audio: Audio {
             enabled: spec.audio,
-            backend: None,
+            ..Audio::default()
         },
         network: Network {
             enabled: spec.network,
@@ -1674,21 +1698,6 @@ fn base_config(spec: &Spec, profile: Profile, disk: PathBuf, disk_format: ImageF
         bluetooth: None,
         wifi: None,
     }
-}
-
-fn qemu_img(profile: Profile, args: &[&std::ffi::OsStr]) -> Result<()> {
-    let img = install::qemu_img(profile)?;
-    let out = Command::new(&img)
-        .args(args)
-        .output()
-        .with_context(|| format!("run {}", img.display()))?;
-    if !out.status.success() {
-        bail!(
-            "qemu-img failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    Ok(())
 }
 
 /// What a create that gives macOS on an existing disk a new OpenCore image presenting a Mac of
@@ -1909,18 +1918,9 @@ fn make_q35(
     let (disk, disk_format) = match spec.disk.clone() {
         Some(DiskSource::New { size_mib }) => {
             progress("creating the disk");
-            let d = dir.join("disk.qcow2");
-            qemu_img(
-                Profile::Q35X86_64,
-                &[
-                    "create".as_ref(),
-                    "-q".as_ref(),
-                    "-f".as_ref(),
-                    "qcow2".as_ref(),
-                    d.as_os_str(),
-                    format!("{size_mib}M").as_ref(),
-                ],
-            )?;
+            // With no QEMU here the VM would not start.
+            install::qemu_img(Profile::Q35X86_64)?;
+            crate::new_disk::make(&dir.join("disk.qcow2"), size_mib << 20)?;
             (PathBuf::from("disk.qcow2"), ImageFormat::Qcow2)
         }
         Some(DiskSource::Existing { path, mode }) => match made.foreign {
@@ -2191,7 +2191,7 @@ fn installer_media_until(
             paths::tilde(&img)
         );
     }
-    let part = dir.join(format!("{INSTALLER_COPY}.part"));
+    let part = installer_part(dir);
     let _awake = crate::awake::hold();
     let converted = convert_dmg(src, &part, progress, cancel);
     if let Err(e) = converted {
@@ -2216,6 +2216,23 @@ fn installer_media_until(
         return Err(e).with_context(|| format!("rename {}", part.display()));
     }
     Ok(PathBuf::from(INSTALLER_COPY))
+}
+
+/// What an installer DMG's conversion writes, in the VM's directory `dir`, until it is whole.
+fn installer_part(dir: &Path) -> PathBuf {
+    dir.join(format!("{INSTALLER_COPY}.part"))
+}
+
+/// Removes the part that a conversion ended by a kill or a power cut left in the VM's directory
+/// `dir`, up to 20 GB that nothing else would remove but the next DMG's conversion. One written
+/// within the last day stays: another reims-ctl may be writing it, and takes minutes.
+pub fn tidy_installer_part(dir: &Path) {
+    let part = installer_part(dir);
+    let written = std::fs::metadata(&part).and_then(|m| m.modified());
+    let old = |t: std::time::SystemTime| t.elapsed().is_ok_and(|e| e.as_secs() > 24 * 60 * 60);
+    if written.is_ok_and(old) {
+        let _ = std::fs::remove_file(&part);
+    }
 }
 
 /// Converts the DMG `src` to the raw image `dst` with qemu-img, telling `progress` the raw
@@ -2802,14 +2819,14 @@ mod tests {
     #[test]
     fn only_fat_holds_no_file_of_4_gib() {
         let dir = Path::new("/media/u/STICK/vms/t");
-        let what = "the VM's disk grows to 128 GiB";
+        let what = "the VM's disk grows to 128 GB";
         for fs in ["vfat", "msdos", "fat", "FAT", "FAT32"] {
             assert_eq!(too_large(fs, dir, FAT_LARGEST, what, PUT_ELSEWHERE), None);
             assert_eq!(
                 too_large(fs, dir, FAT_LARGEST + 1, what, PUT_ELSEWHERE),
                 Some(format!(
-                    "{} is on a FAT file system ({fs}), which holds no file of 4 GiB or more, and \
-                     the VM's disk grows to 128 GiB: put the VM on another file system (--dir)",
+                    "{} is on a FAT file system ({fs}), which holds no file of 4 GB or more, and \
+                     the VM's disk grows to 128 GB: put the VM on another file system (--dir)",
                     paths::tilde(dir)
                 ))
             );
@@ -2823,8 +2840,8 @@ mod tests {
                 "{fs}"
             );
         }
-        assert_eq!(gib(4 << 30), "4 GiB");
-        assert_eq!(gib(9 << 29), "4.5 GiB");
+        assert_eq!(gib(4 << 30), "4 GB");
+        assert_eq!(gib(9 << 29), "4.5 GB");
     }
 
     /// Stopped, as by Ctrl-C, the conversion of a DMG installer leaves none of the gigabytes it
@@ -2863,6 +2880,25 @@ mod tests {
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
     }
 
+    /// The part of a DMG's conversion that a kill cut off goes a day later, at the VM's next
+    /// start; one written just now stays, as another reims-ctl may be writing it.
+    #[test]
+    fn an_old_part_of_an_installer_goes_and_a_new_one_stays() {
+        let env = crate::testenv::Env::new("installer-part");
+        let part = installer_part(&env.root);
+        tidy_installer_part(&env.root);
+        std::fs::write(&part, "x").unwrap();
+        tidy_installer_part(&env.root);
+        assert!(part.exists());
+        let days = Duration::from_secs(2 * 24 * 60 * 60);
+        let file = std::fs::File::options().write(true).open(&part).unwrap();
+        file.set_modified(std::time::SystemTime::now() - days)
+            .unwrap();
+        drop(file);
+        tidy_installer_part(&env.root);
+        assert!(!part.exists());
+    }
+
     /// A DMG installer's raw copy that the VM's directory, on FAT, can't hold is refused before
     /// qemu-img writes it.
     #[cfg(unix)]
@@ -2891,8 +2927,8 @@ mod tests {
         assert_eq!(
             format!("{e:#}"),
             format!(
-                "{} is on a FAT file system (FAT32), which holds no file of 4 GiB or more, and the \
-                 raw copy of Install.dmg is 8 GiB: convert it to a raw image on another file \
+                "{} is on a FAT file system (FAT32), which holds no file of 4 GB or more, and the \
+                 raw copy of Install.dmg is 8 GB: convert it to a raw image on another file \
                  system, which the VM uses in place",
                 paths::tilde(&dir)
             )
@@ -2938,7 +2974,7 @@ mod tests {
         };
         let fat = |at: &Path, fs: &str, what: &str, then: &str| {
             format!(
-                "{} is on a FAT file system ({fs}), which holds no file of 4 GiB or more, and \
+                "{} is on a FAT file system ({fs}), which holds no file of 4 GB or more, and \
                  {what}: {then}",
                 paths::tilde(at)
             )
@@ -2946,7 +2982,7 @@ mod tests {
         let given = on_file_system(&[(&stick, "vfat")]);
         assert_eq!(
             refused(new(4 << 10, false)),
-            fat(&dir, "vfat", "the VM's disk grows to 4 GiB", PUT_ELSEWHERE)
+            fat(&dir, "vfat", "the VM's disk grows to 4 GB", PUT_ELSEWHERE)
         );
         // A copy of a qcow2 image grows to its guest's size.
         let image = env.root.join("big.qcow2");
@@ -2968,7 +3004,7 @@ mod tests {
             fat(
                 &dir,
                 "vfat",
-                "the copy of big.qcow2 grows to 8 GiB",
+                "the copy of big.qcow2 grows to 8 GB",
                 PUT_ELSEWHERE
             )
         );
@@ -2990,7 +3026,7 @@ mod tests {
             fat(
                 &stick,
                 "vfat",
-                "the disk held.qcow2 grows to 8 GiB",
+                "the disk held.qcow2 grows to 8 GB",
                 "move it to another file system"
             )
         );
@@ -3048,8 +3084,8 @@ mod tests {
         assert_eq!(
             e,
             format!(
-                "{} is on a FAT file system (msdos), which holds no file of 4 GiB or more, and the \
-                 disk disk.qcow2 grows to 8 GiB: move it to another file system",
+                "{} is on a FAT file system (msdos), which holds no file of 4 GB or more, and the \
+                 disk disk.qcow2 grows to 8 GB: move it to another file system",
                 paths::tilde(&dir)
             )
         );
@@ -4361,7 +4397,9 @@ esac
     /// the create says so before it makes anything, and goes on once that VM is shut down. The lock
     /// held here is the one QEMU takes to write, a read lock on the file's byte 101 that belongs to
     /// the open file (block/file-posix.c, RAW_LOCK_PERM_BASE and BLK_PERM_WRITE). A lock on the byte
-    /// before, which a QEMU that only reads the disk takes too, refuses nothing.
+    /// before, which a QEMU that only reads the disk takes too, refuses nothing. The lock is
+    /// taken off, not left to the file's close: a child that another test's thread forked meanwhile
+    /// has the open file too, until it runs its program, and would hold the lock on until then.
     #[cfg(unix)]
     #[test]
     fn a_disk_open_in_another_programs_qemu_is_not_copied() {
@@ -4383,26 +4421,30 @@ esac
             let free = || hold_source(&spec(), &mut |_| {}).unwrap().is_none();
             assert!(free(), "{name}");
             let theirs = std::fs::File::open(&disk).unwrap();
-            let hold = |byte| {
+            let set = |kind, byte| {
                 // SAFETY: a flock of zeroes is one, and its fields are set below.
                 let mut lock: libc::flock = unsafe { std::mem::zeroed() };
-                lock.l_type = libc::F_RDLCK as _;
+                lock.l_type = kind;
                 lock.l_whence = libc::SEEK_SET as _;
                 (lock.l_start, lock.l_len) = (byte, 1);
                 // SAFETY: an open file's descriptor and a flock that outlives the call.
                 let took = unsafe { libc::fcntl(theirs.as_raw_fd(), libc::F_OFD_SETLK, &lock) };
                 assert_eq!(took, 0, "{}", std::io::Error::last_os_error());
             };
-            hold(100);
+            set(libc::F_RDLCK as _, 100);
             assert!(free(), "{name}: only read");
-            hold(101);
+            set(libc::F_RDLCK as _, 101);
             let e = create(spec(), linux_x86_64(), &mut |_| {}).unwrap_err();
             let e = e.to_string();
             let says = format!("{name} is open in another program");
             assert!(e.contains(&says), "{e}");
             assert!(!made.exists());
+            // As in a child not at its exec yet: the same open file.
+            let child = theirs.try_clone().unwrap();
+            set(libc::F_UNLCK as _, 101);
             drop(theirs);
             assert!(free(), "{name}: let go of");
+            drop(child);
         }
     }
 
@@ -4606,7 +4648,7 @@ esac
     /// A claim's lock outlives the claim while a child forked meanwhile holds the marker open,
     /// until the child execs (flock's lock is the open file's, which the fork shares): the next
     /// create waits for it, and takes what the ended create left. A clone of the marker's
-    /// descriptor, let go 100 ms after the claim ends, stands in for the child.
+    /// descriptor, let go while the marker's lock is waited for, stands in for the child.
     #[test]
     fn a_lock_a_forked_child_holds_on_is_waited_out() {
         let _env = crate::testenv::Env::new("claim-held");
@@ -4614,16 +4656,18 @@ esac
         let _ = std::fs::remove_dir_all(&d);
         let first = claim(&d, &mut |_| {}).unwrap();
         std::fs::write(d.join("disk.qcow2"), b"made").unwrap();
-        let child = first._marker.try_clone().unwrap();
+        let mut child = Some(first._marker.try_clone().unwrap());
         drop(first);
-        let exec = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(100));
-            drop(child);
+        let left = left_and_locked(&d, |marker| {
+            let mut execs = || drop(child.take());
+            reims_restore::download::try_lock_pausing(marker, &mut execs)
         });
+        assert!(left.is_some());
+        assert!(child.is_none(), "the child held it on");
+        drop(left);
         assert!(check_free(&d).is_ok());
         let second = claim(&d, &mut |_| {}).unwrap();
         assert!(!d.join("disk.qcow2").exists());
-        exec.join().unwrap();
         drop(second);
         std::fs::remove_dir_all(&d).unwrap();
     }
@@ -4800,7 +4844,7 @@ esac
             progress: &mut dyn FnMut(&str),
             cancel: &std::sync::atomic::AtomicBool,
         ) -> Result<PathBuf> {
-            assert!(!matches!(self, Fake::Large), "a 15 GiB IPSW downloaded");
+            assert!(!matches!(self, Fake::Large), "a 15 GB IPSW downloaded");
             progress("Downloading macOS 27.2.1 (26B131): 0%");
             if let Fake::StopsDownloading = self {
                 while !cancel.load(std::sync::atomic::Ordering::SeqCst) {
@@ -4853,7 +4897,7 @@ esac
                     )
                 }
                 Fake::Damaged => bail!("Firmware/a.im4p's CRC-32 is 00000001: the IPSW is damaged"),
-                Fake::Large => panic!("a 15 GiB IPSW restored"),
+                Fake::Large => panic!("a 15 GB IPSW restored"),
                 Fake::WaitsForCancel | Fake::StopsDownloading => {
                     while !cancel.load(std::sync::atomic::Ordering::SeqCst) {
                         std::thread::sleep(std::time::Duration::from_millis(5));
@@ -4912,8 +4956,8 @@ esac
         assert_eq!(
             format!("{e:#}"),
             format!(
-                "{} is on a FAT file system (msdos), which holds no file of 4 GiB or more, and the \
-                 VM's disk is 64 GiB: put the VM on another file system (--dir)",
+                "{} is on a FAT file system (msdos), which holds no file of 4 GB or more, and the \
+                 VM's disk is 64 GB: put the VM on another file system (--dir)",
                 paths::tilde(&dir)
             )
         );
@@ -4930,8 +4974,8 @@ esac
         assert_eq!(
             format!("{e:#}"),
             format!(
-                "{} is on a FAT file system (vfat), which holds no file of 4 GiB or more, and the \
-                 IPSW of macOS 27.2.1 (26B131) is 15 GiB: move it to another file system for the \
+                "{} is on a FAT file system (vfat), which holds no file of 4 GB or more, and the \
+                 IPSW of macOS 27.2.1 (26B131) is 15 GB: move it to another file system for the \
                  download",
                 paths::tilde(&installers)
             )
@@ -4950,9 +4994,9 @@ esac
         for (size_mib, refused) in [
             (
                 30 << 10,
-                "a 30.0 GiB disk is too small for macOS: give it at least 32.0 GiB",
+                "a 30 GB disk is too small for macOS: give it at least 32 GB",
             ),
-            (4 << 20, "a 4096.0 GiB disk is too large: the largest disk"),
+            (4 << 20, "a 4096 GB disk is too large: the largest disk"),
         ] {
             let spec = Spec {
                 ipsw: Some("latest".into()),

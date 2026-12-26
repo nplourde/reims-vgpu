@@ -46,6 +46,7 @@ type Groups<'a> = Vec<(&'a str, Group<'a>)>;
 /// The radio's side and NetworkManager's.
 struct Played {
     follower: Follower,
+    files: Files,
     asked: Incoming,
     says: UnixStream,
     reports: Arc<Mutex<Vec<String>>>,
@@ -198,10 +199,13 @@ impl Played {
                 station(report);
             }
         };
-        let mut follower = Follower::new(Arc::new(told), Some("sam".into()), false);
+        let files = Files::default();
+        let user = Some("sam".into());
+        let mut follower = Follower::new(Arc::new(told), files.clone(), user, false);
         follower.begin(ours);
         Played {
             follower,
+            files,
             asked: Incoming::new(theirs.try_clone().unwrap()),
             says: theirs,
             reports,
@@ -607,6 +611,32 @@ fn a_scan_that_fails_stops_or_never_ends() {
     played.follower.scan(None, played.now);
     played.after(Duration::from_secs(20));
     assert_eq!(played.reports(), ["scan failed"], "never answered");
+}
+
+/// A scan takes the radio off the direct link's channel too.
+#[test]
+fn no_scan_for_the_guest_starts_while_a_file_goes_over_its_direct_link() {
+    let mut played = Played::on(false);
+    let asks = |played: &mut Played| {
+        played.follower.scan(None, played.now);
+        let (names, calls) = played.named();
+        let asked = names.iter().any(|name| name == "RequestScan");
+        if asked {
+            played.answer(&calls, "RequestScan", &[]);
+            played.change(RADIO, WIRELESS, &[("LastScan", Arg::Long(6000))]);
+        }
+        assert_eq!(
+            played.reports(),
+            ["heard Attic Loft"],
+            "each has its answer"
+        );
+        asked
+    };
+    assert!(asks(&mut played));
+    played.files.went(played.now);
+    assert!(!asks(&mut played));
+    played.now += Duration::from_secs(2);
+    assert!(asks(&mut played), "once the file is there");
 }
 
 /// A scan takes the radio off its channel, and some lose the link by it.
@@ -2426,8 +2456,8 @@ struct Place(PathBuf);
 
 impl Place {
     fn new(name: &str) -> Place {
-        // Not TMPDIR's folder: a socket's path has 107 bytes at most.
-        let place = PathBuf::from(format!("/tmp/reims-nm-{}-{name}", std::process::id()));
+        let name = format!("reims-nm-{}-{name}", std::process::id());
+        let place = crate::test_socket::path(&name);
         std::fs::create_dir(&place).unwrap();
         Place(place)
     }
@@ -2495,7 +2525,7 @@ fn it_logs_in_runs_and_ends_with_its_handle() {
     let names = played_bus(&path);
     let (to, reported) = mpsc::channel();
     let reports: Reports = Arc::new(move |report| to.send(show(&report)).unwrap_or(()));
-    let mut radio = NetworkManager::on(path, reports, false).unwrap();
+    let mut radio = NetworkManager::on(path, reports, Files::default(), false).unwrap();
     assert_eq!(reported.try_recv().as_deref(), Ok("up Attic"));
     // With no join there is nothing to give up.
     radio.give_up_join();
@@ -2514,7 +2544,8 @@ fn nothing_the_guest_does_ends_the_hosts_own_connection() {
     let place = Place::new("station");
     let path = place.0.join("bus");
     let names = played_bus(&path);
-    let station = Station::new(|| {}, |reports| NetworkManager::on(path, reports, false)).unwrap();
+    let started = |reports| NetworkManager::on(path, reports, Files::default(), false);
+    let station = Station::new(|| {}, started).unwrap();
     let request = |kind: u32, body: &[u8]| {
         let head = [kind, 16 + body.len() as u32, 0, 0];
         let head = head.into_iter().flat_map(u32::to_le_bytes);
@@ -2549,7 +2580,7 @@ fn a_bus_that_is_not_there_or_does_not_answer_is_no_hang() {
     let place = Place::new("silent");
     let path = place.0.join("bus");
     let start = |path: &Path| {
-        let error = NetworkManager::on(path.into(), Arc::new(|_| {}), false)
+        let error = NetworkManager::on(path.into(), Arc::new(|_| {}), Files::default(), false)
             .err()
             .unwrap();
         *error.get_ref().unwrap().downcast_ref::<Refusal>().unwrap()
@@ -2576,7 +2607,7 @@ fn a_real_bus_takes_the_login_and_the_calls() {
     while !path.exists() && now() < until {
         std::thread::sleep(Duration::from_millis(20));
     }
-    let started = NetworkManager::on(path, Arc::new(|_| {}), false);
+    let started = NetworkManager::on(path, Arc::new(|_| {}), Files::default(), false);
     daemon.kill().unwrap();
     daemon.wait().unwrap();
     let error = started.err().unwrap();
@@ -2589,7 +2620,7 @@ fn a_real_bus_takes_the_login_and_the_calls() {
 #[test]
 #[ignore = "reads the host's NetworkManager"]
 fn the_hosts_network_manager_is_read() {
-    let mut follower = Follower::new(Arc::new(|_| {}), user(), true);
+    let mut follower = Follower::new(Arc::new(|_| {}), Files::default(), user(), true);
     let read = connect(Path::new(SYSTEM_BUS), &mut follower);
     assert!(read.is_ok());
     println!("the radio: {:?}", follower.ready());

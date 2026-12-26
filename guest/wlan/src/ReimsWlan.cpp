@@ -5,9 +5,12 @@
 #include "ReimsWlanAwdl.hpp"
 #include "ReimsWlanInterface.hpp"
 #include "RwlnBuild.hpp"
+#include "RwlnCapture.hpp"
+#include "RwlnGate.hpp"
 #include "RwlnPayloads.hpp"
 #include "RwlnTypes.hpp"
 
+#include <IOKit/IOCommandGate.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/network/IONetworkMedium.h>
 #include <libkern/version.h>
@@ -216,13 +219,13 @@ bool ReimsWlan::start(IOService *provider)
 		device.close();
 		return false;
 	}
-	providerLoop = provider->getWorkLoop();
-	if (!providerLoop)
-		providerLoop = IOWorkLoop::workLoop();
+	startLoop = provider->getWorkLoop();
+	if (!startLoop)
+		startLoop = IOWorkLoop::workLoop();
 	else
-		providerLoop->retain();
+		startLoop->retain();
 	// Without a log and a fault reporter the kernel panics as the adapter starts.
-	if (!providerLoop || !createWorkQueue() || !makeLogger() || !makeFaultReporter()) {
+	if (!startLoop || !createWorkQueue() || !makeLogger() || !makeFaultReporter()) {
 		IOLog("ReimsWlan: not started: no work queue, log or fault reporter\n");
 		device.close();
 		return false;
@@ -232,7 +235,7 @@ bool ReimsWlan::start(IOService *provider)
 		device.close();
 		return false;
 	}
-	baseStarted = true;
+	shareGate();
 
 	// One medium, Wi-Fi's automatic one: the network stack fails its media requests without any.
 	OSDictionary *media = OSDictionary::withCapacity(1);
@@ -344,9 +347,16 @@ bool ReimsWlan::makeInterface()
 	// The capture pipes start once the interface is registered: one that never starts panics at
 	// the first fault macOS reports, and one started earlier holds the interface's start up.
 	IOService *owner = getProvider();
-	if (!startCapture(logPipe, owner) || !startCapture(faultPipe, owner) ||
-	    !startCapture(faultStream, owner))
-		IOLog("ReimsWlan: macOS's capture of Wi-Fi faults did not start\n");
+	const uint32_t captures = rwlnStartCaptures([this, owner](RwlnCapture which) {
+		return startCapture(which == kRwlnLogPipe     ? static_cast<void *>(logPipe)
+		                    : which == kRwlnFaultPipe ? static_cast<void *>(faultPipe)
+		                                              : static_cast<void *>(faultStream),
+		                    owner);
+	});
+	setProperty("Captures", captures, 32);
+	if (captures != kRwlnCaptures)
+		IOLog("ReimsWlan: macOS's capture of the Wi-Fi log (1) and faults (6) started only in part: %u\n",
+		      captures);
 	// The network stack now attaches the interface and names it.
 	made->deferBSDAttach(false);
 	return true;
@@ -363,50 +373,33 @@ void ReimsWlan::dropInterface()
 }
 
 #if RWLN_AWDL
-IOReturn ReimsWlan::makeAwdl(const uint8_t address[6], char *name, size_t size)
+ReimsWlanAwdl *ReimsWlan::startAwdl(const uint8_t address[6])
 {
-	ReimsWlanAwdl *held = heldAwdl();
-	if (held && !held->there()) { // macOS ends it, or it could not be made
-		held->release();
-		return kIOReturnError;
+	ReimsWlanAwdl *made = ReimsWlanAwdl::withController(this, &device.awdl, address);
+	if (made && !made->begin()) {
+		made->detach(this);
+		OSSafeReleaseNULL(made);
 	}
-	if (!held) {
-		static const uint8_t kNone[6] = {};
-		if (!device.awdlOffered())
-			return kIOReturnUnsupported;
-		if ((address[0] & 1) || memcmp(address, kNone, 6) == 0)
-			return kIOReturnBadArgument;
-		if (!device.makeAwdl())
-			return kIOReturnNoMemory;
-		ReimsWlanAwdl *made = ReimsWlanAwdl::withController(this, &device.awdl, address);
-		if (!made || !made->begin()) {
-			if (made)
-				made->detach(this);
-			OSSafeReleaseNULL(made);
-			device.awdl.drop();
-			return kIOReturnError;
-		}
-		// Once started it goes the way macOS ends it, also where the rest of it could not be made.
-		awdl = made;
-		if (!made->publish()) {
-			device.awdl.drop();
-			return kIOReturnError;
-		}
-		setAwdlInterface(made);
-		// The network stack now attaches the interface and names it.
-		made->deferBSDAttach(false);
-		held = heldAwdl();
-	}
-	// It may have no name yet: awdl0 is what it will get.
-	if (!held)
-		return kIOReturnError;
-	const char *const now = held->getBSDName();
-	strlcpy(name, now && *now ? now : "awdl0", size);
-	held->release();
-	return kIOReturnSuccess;
+	return made;
 }
 
+void ReimsWlan::showAwdl(ReimsWlanAwdl *made)
+{
+	setAwdlInterface(made);
+	// The network stack now attaches the interface and names it.
+	made->deferBSDAttach(false);
+}
+
+void ReimsWlan::hideAwdl(ReimsWlanAwdl *) { setAwdlInterface(nullptr); }
+
 #if RWLN_MACOS < 15
+void ReimsWlan::tellAwdlChannel(void *channel)
+{
+	ReimsWlanAwdl *const own = direct.now();
+	if (own && own->there())
+		own->reportDataPathEvents(kRwlnChannelMoved, channel, kRwlnChannelSize, true);
+}
+
 IOReturn ReimsWlan::setVirtualHardwareAddress(IO80211VirtualInterface *of, ether_addr *address)
 {
 	ReimsWlanAwdl *held = heldAwdl();
@@ -416,46 +409,6 @@ IOReturn ReimsWlan::setVirtualHardwareAddress(IO80211VirtualInterface *of, ether
 	return result;
 }
 #endif
-
-// The interface, retained, or none.
-ReimsWlanAwdl *ReimsWlan::heldAwdl()
-{
-	ReimsWlanAwdl *held = nullptr;
-	workQueue->runAction(
-	    [](OSObject *owner, void *to, void *, void *, void *) -> IOReturn {
-		    auto *self = static_cast<ReimsWlan *>(owner);
-		    if (self->awdl)
-			    self->awdl->retain();
-		    *static_cast<ReimsWlanAwdl **>(to) = self->awdl;
-		    return kIOReturnSuccess;
-	    },
-	    this, &held, nullptr, nullptr, nullptr);
-	return held;
-}
-
-// The adapter's, as it goes, and the interface's own, where macOS ends that alone. The adapter keeps
-// the interface until the rings are freed, as makeAwdl makes no other meanwhile: it would be given
-// the rings that go. The interrupt's handler looks at it under the gate.
-void ReimsWlan::dropAwdl()
-{
-	if (!awdl || __atomic_exchange_n(&awdlGoes, true, __ATOMIC_ACQ_REL))
-		return;
-	ReimsWlanAwdl *const gone = awdl;
-	if (gone) {
-		gone->unpublish();
-		setAwdlInterface(nullptr);
-		device.awdl.drop();
-		workQueue->runAction(
-		    [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
-			    static_cast<ReimsWlan *>(owner)->awdl = nullptr;
-			    return kIOReturnSuccess;
-		    },
-		    this, nullptr, nullptr, nullptr, nullptr);
-	}
-	__atomic_store_n(&awdlGoes, false, __ATOMIC_RELEASE);
-	if (gone)
-		gone->release();
-}
 
 IO80211DynamicBufferPool *ReimsWlan::awdlHeard()
 {
@@ -469,17 +422,12 @@ IO80211DynamicBufferPool *ReimsWlan::awdlHeard()
 	return heardPool;
 }
 
-void ReimsWlan::interrupted()
-{
-	if (awdl)
-		awdl->serviceSoon();
-}
 #endif
 
 void ReimsWlan::stop(IOService *provider)
 {
 #if RWLN_AWDL
-	dropAwdl();
+	stopAwdl();
 #endif
 	device.stop();
 	dropInterface();
@@ -489,7 +437,8 @@ void ReimsWlan::stop(IOService *provider)
 void ReimsWlan::free()
 {
 #if RWLN_AWDL
-	dropAwdl();
+	if (direct.now())
+		dropAwdl(nullptr);
 #endif
 	dropInterface();
 #if RWLN_MACOS >= 15
@@ -500,8 +449,11 @@ void ReimsWlan::free()
 	drop(faultPipe);
 	drop(logStream);
 	drop(logPipe);
+	// The network controller takes its gate off the loop it started with.
+	if (gateShared)
+		rwlnMoveGate(getCommandGate(), startLoop);
 	OSSafeReleaseNULL(workQueue);
-	OSSafeReleaseNULL(providerLoop);
+	OSSafeReleaseNULL(startLoop);
 	device.close();
 	super::free();
 }
@@ -515,9 +467,23 @@ bool ReimsWlan::createWorkQueue()
 
 IO80211WorkQueue *ReimsWlan::getWorkQueue() const { return workQueue; }
 
-IOWorkLoop *ReimsWlan::getWorkLoop() const
+// The queue, but as the network controller starts: it asks the loop for its thread then, and panics
+// on the queue, which has none.
+IOWorkLoop *ReimsWlan::getWorkLoop() const { return gateShared ? workQueue : startLoop; }
+
+// The network controller has made its command gate on the loop it started with, and keeps it there.
+// macOS's Wi-Fi family goes through that gate with the queue's gate held, and waits there with the
+// queue's let go. On a loop of its own the command gate stayed closed meanwhile: a request that then
+// took the queue waited for the command gate, what the first one waited for needed the queue, and
+// Wi-Fi hung until the next boot. So the command gate moves to the queue, before macOS has an
+// interface to ask anything of.
+void ReimsWlan::shareGate()
 {
-	return baseStarted ? workQueue : providerLoop;
+	gateShared = true;
+	const bool one = rwlnMoveGate(getCommandGate(), static_cast<IOWorkLoop *>(workQueue));
+	setProperty("Gates", one ? 1 : 2, 32);
+	if (!one)
+		IOLog("ReimsWlan: the network controller's gate is not on the Wi-Fi queue\n");
 }
 
 CCLogStream *ReimsWlan::getLogger() const { return reinterpret_cast<CCLogStream *>(logStream); }

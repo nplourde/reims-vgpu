@@ -1,0 +1,1149 @@
+#!/usr/bin/env python3
+"""Lands finished branches: freezes one tip, runs the checks its changes ask for as potluck jobs,
+and moves origin's development and master to it.
+
+  scripts/internal/land.py [--push] [--boot CMD]... BRANCH...
+  scripts/internal/land.py --dry-run BRANCH... | --range BASE..TIP
+
+1. Freeze: BRANCHes are rebased, in their order, on origin's development, in a worktree of their
+   own, whose HEAD is the tip that every job runs (target/land/<landing> in the main checkout, with
+   the jobs' logs beside it). A branch that
+   descends from it already keeps its commits, so a merge of a user's pull request stays a merge.
+   The branches themselves are left as they are.
+2. Plan: the changed paths give the legs (plan(), below), as AGENTS.md's "Checking a change" does.
+   What GitHub's CI covers gets no leg: docs/development.md, "CI".
+   A branch with a fix of product code, a `:bug:` commit, and no test added or changed in it is
+   refused, but where the fix's message has a line `No test: WHY`, which the landing prints.
+3. The cheap legs run first, together. One red stops the landing there.
+4. The other legs run together. The first red cancels the rest. A GPU leg whose few failing tests
+   pass when run once more, by themselves on the card, is green.
+5. Origin is read again. Where it moved, the tip is rebased, and a leg runs again only where what
+   came in asks for it too. A leg both do not ask for keeps its result.
+6. With --push, development and master move to the tip in one push, without force, and are read
+   back. The main checkout's development follows where it is checked out and clean, and the Windows
+   host's tests run after it, but where a later landing that runs them too gets there first.
+
+  --push        push once every leg is green; without it the landing ends there
+  --boot CMD    a guest boot as a leg: CMD runs here with the shell, in the frozen tree, with
+                LAND_TIP set, dispatches its own potluck job and passes with exit 0
+  --no-boot WHY the plan asks for a boot and the change cannot alter what a guest sees: say why
+  --skip LEG=WHY
+                the plan asks for LEG (or "windows", the Windows host's tests) and the change cannot
+                affect it: say why, as AGENTS.md's "Checking a change" asks. That it was green at another
+                tip is no such reason: --checked
+  --checked TIP every leg of an earlier call, without --push, was green at TIP: a leg it ran runs again only
+                where the tree to be pushed is not TIP's, and then the cheap ones always, and another where
+                the difference asks for it. The trees are compared after the last rebase
+  --fixes-ci    this landing mends the red run on master, which otherwise stops a push
+  --card KIND=ID/NODE
+                the tests on the GPUs of KIND run on that card alone, for a change that is about it
+  --after TIP   stack on TIP, the tip of a landing still under way, and check now: the push waits until
+                origin has TIP. Where that landing ends red, stop this one
+  --again LEG   run LEG again though its job at this tip ended
+  --dry-run     print the legs and their commands, and dispatch nothing
+  --range A..B  with --dry-run, the legs of a range already in the history
+
+A second call for the same branches on the same development joins the jobs the first queued. A call that is
+stopped (SIGINT, SIGTERM) or meets a red leg cancels its jobs; one that is killed leaves them to a second call.
+Exit: 0 landed (or green, without --push); 1 a red leg, or a push refused; 2 nothing started;
+4 landed, and the Windows host's tests are red.
+
+Machines: git's configuration names those that a leg of each kind may take, one value each, in the order to
+try them, and a landing takes the first with room, leaving one that a queued job wants to itself where there
+is another:
+  git config --add land.linux "node=NAME"
+  git config --add land.nvidia "node=NAME gpu=ID"
+The kinds are linux; lints (a Linux machine with cbindgen); amd, nvidia, intel; conformance, a VA-API card for
+h264-check.sh and hevc-check.sh; and mac. linux and lints need a machine named. Without one of the others, the
+Linux GPUs' tests leave that kind out and say so, and the Mac's legs go to any. Every job goes through
+dispatch.sh, which sends none to a machine of land.never: that names those that take no job of ours, or `none`.
+land.macdriver "DIRECTORY@COMMIT" is a repository to carry to the Mac with KosmicKrisp in it
+(scripts/internal/mac-tests.sh), where Homebrew's mesa is not installed. land.streams is a directory every
+Linux machine has, where the conformance suite keeps its streams between runs
+(scripts/internal/conformance.sh).
+"""
+
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+KINDS = {"mac": "macos gpu=apple", "linux": "linux", "lints": "linux", "amd": "linux gpu=amd", "conformance": "linux gpu=amd"}
+
+# --------------------------------------------------------------------------------------------
+# What a change asks for.
+
+DOC_FEATURES = "reims-vgpu-vulkan/testkit,reims-vgpu/testkit,reims-vgpu-window/sdl-no-link"
+RUSTDOC = "cargo doc --workspace --no-deps --document-private-items --keep-going"
+WINDOWS = "x86_64-pc-windows-gnullvm"
+CTL = ("crates/reims-ctl", "crates/reims-ctl-gui", "crates/reims-restore")
+
+
+class Step:
+    """One potluck job of a leg: its shell lines, and what it reserves: about twice the RAM it was seen to
+    take out of kache's store, as what a machine has free decides when it starts."""
+
+    def __init__(self, body, minutes, ram, cpu=16, gpu=False):
+        self.body, self.minutes, self.ram, self.cpu, self.gpu = body, minutes, ram, cpu, gpu
+
+
+class Leg:
+    """A leg: the kind of machine it takes and its steps, each in the workspace of the one before."""
+
+    def __init__(self, kind, steps, cheap=False):
+        self.kind, self.steps, self.cheap = kind, steps, cheap
+
+
+class Archive:
+    """The library's tests on Linux GPUs, of the kinds named: scripts/internal/test-archive.sh builds them
+    once for the tip and runs them on each card. It runs here, in the frozen tree, and dispatches its own jobs."""
+
+    cheap = False
+
+    def __init__(self, kinds, *arguments):
+        self.kinds, self.arguments = kinds, arguments
+
+
+# In the order they are printed.
+LEGS = {
+    # The lints of the crates the change reaches (xtask/src/since.rs), for Linux and Windows, and xtask's
+    # tests, which hold the docs and the records to the code.
+    "lints": Leg("lints", [Step(
+        "cargo xtask header --check\ncargo xtask check --lints --since $LAND_BASE\ncargo nextest run -p xtask",
+        25, 7)], cheap=True),
+    # Clippy and rustdoc for the Mac, whose files no other system reads. No lint runs on the Mac: it is a
+    # person's computer, and three landings' lints there at once brought it to a load of 240.
+    "lints-mac": Leg("linux", [Step("scripts/internal/mac-lints.sh library", 25, 6)], cheap=True),
+    "rustdoc": Leg("linux", [Step(
+        "export RUSTDOCFLAGS='-D warnings'\n"
+        f"rustup target add {WINDOWS}\n"
+        f"{RUSTDOC} --features {DOC_FEATURES}\n"
+        f"{RUSTDOC} --features {DOC_FEATURES} --target {WINDOWS}",
+        20, 5)], cheap=True),
+    "ctl-lints": Leg("linux", [Step("scripts/internal/mac-lints.sh ctl", 25, 6)], cheap=True),
+    "ctl-tests": Leg("linux", [Step("\n".join(
+        f"cargo nextest run --no-fail-fast --manifest-path {w}/Cargo.toml --workspace" for w in CTL),
+        30, 8)]),
+    "tests-mac": Leg("mac", [
+        Step("scripts/internal/mac-tests.sh build", 40, 7),
+        Step("scripts/internal/mac-tests.sh device", 20, 5, gpu=True),
+    ]),
+    "tests-gpus": Archive(("amd", "nvidia", "intel")),
+    "video-amd": Archive(("amd",), "--run-ignored", "only", "-E", "package(reims-vgpu-video) & test(/^vaapi::/)"),
+    "video-nvidia": Archive(("nvidia",), "--run-ignored", "only", "-E", "package(reims-vgpu-video) & test(/^nvidia::/)"),
+    "conformance": Leg("conformance", [Step("scripts/internal/conformance.sh", 60, 7, gpu=True)]),
+    "videotoolbox": Leg("mac", [Step("crates/reims-vgpu-video/tools/vt-check.sh", 40, 12, gpu=True)]),
+}
+DEVICE_LEGS = ("tests-mac", "tests-gpus")
+
+LIBRARY = r"Cargo\.(toml|lock)|rust-toolchain\.toml|\.cargo/|\.config/|clippy\.toml|rustfmt\.toml"
+# Each rule: the paths it takes, and the legs they ask for. A path takes every rule it matches.
+RULES = [(re.compile(pattern), legs) for pattern, legs in (
+    # The library's workspace. The crates with a test that makes a GPU device, and what they build
+    # from, take the GPU legs. The tests of the others run on GitHub's three systems.
+    (rf"^({LIBRARY}|xtask/|tests/|crates/reims-vgpu[^/]*/)", ("lints", "lints-mac", "rustdoc")),
+    (rf"^({LIBRARY}|tests/|crates/reims-vgpu(-vulkan|-c|-graphics|-video)?/(?!tools/))", DEVICE_LEGS),
+    (r"^crates/reims-vgpu(-video/(?!tools/)|/src/(video|graphics/(vaapi|video)))", ("video-amd",)),
+    (r"^crates/reims-vgpu(-video/(?!tools/)|/src/(video|graphics/(nvidia|video)))", ("video-nvidia",)),
+    (r"^crates/reims-vgpu-video/src/(vaapi|codec)", ("conformance",)),
+    (r"^crates/reims-vgpu(-video/src/(videotoolbox|codec)|/src/graphics/videotoolbox)", ("videotoolbox",)),
+    # reims-ctl, and what its tests hold it to or its build carries. They run on one host here, as
+    # they fail on every host alike when that moves without it.
+    (r"^(crates/reims-(ctl|ctl-gui|restore)/|Makefile$)", ("ctl-lints", "ctl-tests")),
+    (r"^(crates/reims-vgpu-(wireless|awdl|awdl-radio|bt-arbiter)/|crates/reims-vgpu-graphics/include/"
+     r"|guest/(prebuilt|prebuilt-arm64e|wlan)/|firmware/|scripts/[^/]*$|rust-toolchain\.toml)", ("ctl-tests",)),
+    # The records of the prebuilt ROM and kext sets, which prove that they build, and README.md.
+    (r"^(guest/|firmware/|README\.md$)", ("lints",)),
+)]
+# Paths that ask for no leg by themselves. A path neither here nor in a rule takes every library leg.
+NONE = re.compile(r"^(docs/|os/|assets/|scripts/internal/|\.github/|LICENSES?|vendor/qemu$|\.git[a-z]+$|[^/]+\.md$"
+                  r"|crates/.*\.md$|guest/.*\.md$|firmware/.*\.md$)")
+TEXT = re.compile(r"\.md$|^assets/|^LICENSES?")
+
+# What only a guest's boot checks (AGENTS.md, "Checking a change").
+BOOTS = [(re.compile(pattern), why) for pattern, why in (
+    (r"^vendor/qemu$", "QEMU moved"),
+    (r"^crates/reims-vgpu/src/graphics/(device_info|guest_drivers)\.rs$"
+     r"|^crates/reims-vgpu-vulkan/src/(rt_platform/answers|gpu/caps)\.rs$", "what the guest's device is told"),
+    (r"^crates/reims-vgpu-c/include/", "the C API QEMU calls"),
+    (r"^crates/reims-ctl/src/qemu\.rs$", "the QEMU command reims-ctl builds"),
+    (r"^scripts/(install-ctl\.sh|install\.ps1)$", "the installer: an install, and a boot of a VM"),
+    (r"^firmware/ambrosia/.*\.(c|h|S|plist)$", "the module an arm64 guest's firmware runs"),
+)]
+DEATHS = re.compile(r"^[-+](?!\s*//).*\b(fatal(_with_detail)?|unrepresentable|metal_reads_near_null)\(", re.M)
+CI_SKIP = re.compile(r"\[(ci skip|skip ci|no ci|skip actions|actions skip)\]|^skip-checks: *true", re.I | re.M)
+
+
+def git(*args, cwd=None, check=True):
+    r = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    if check and r.returncode != 0:
+        stop(f"git {' '.join(args)}: {r.stderr.strip() or r.stdout.strip()}")
+    return r.stdout.strip() if check else r
+
+
+def stop(text, code=2):
+    print(f"land: {text}", file=sys.stderr, flush=True)
+    os._exit(code) if threading.current_thread() is not threading.main_thread() else sys.exit(code)
+
+
+def say(text):
+    print(f"{time.strftime('%H:%M:%S')} {text}", flush=True)
+
+
+class Plan:
+    """What the paths changed from BASE to TIP ask for: `legs`, `boots` (why, for each) and `notes`."""
+
+    def __init__(self, repo, base, tip):
+        self.paths = [p for p in git("diff", "--no-renames", "--name-only", base, tip, cwd=repo).splitlines() if p]
+        legs, unknown = set(), []
+        for path in self.paths:
+            asked = [r for r in RULES if r[0].search(path)]
+            if TEXT.search(path) and path != "README.md":
+                # Text asks for a leg only where a test reads it, below.
+                asked = []
+            elif not asked and not NONE.search(path):
+                unknown.append(path)
+            legs.update(leg for _, names in asked for leg in names)
+        if unknown:
+            legs.update(("lints", "lints-mac", "rustdoc", *DEVICE_LEGS))
+        # A file the tests read by its path, wherever it is.
+        ctl_dirs = [f"{w}/*.rs" for w in CTL]
+        others = ["*.rs", *(f":!{w}" for w in CTL)]
+        read_by_ctl = self.read(repo, tip, ctl_dirs)
+        read_by_library = self.read(repo, tip, others)
+        if read_by_ctl:
+            legs.add("ctl-tests")
+        self.legs = [name for name in LEGS if name in legs]
+        self.unknown = unknown
+
+        self.boots = sorted({why for path in self.paths for pattern, why in BOOTS if pattern.search(path)})
+        vulkan = [p for p in self.paths if re.search(r"^crates/reims-vgpu(-vulkan)?/src/(?!.*tests?[/.]).*\.rs$", p)]
+        if vulkan and DEATHS.search(git("diff", "-U0", base, tip, "--", *vulkan, cwd=repo)):
+            self.boots.append("what ends the process")
+        self.pin = "Cargo.toml" in self.paths and pin(repo, base) != pin(repo, tip)
+        if self.pin:
+            self.boots.append("metal2vulkan's pin moved")
+        self.windows = any(leg in self.legs for leg in DEVICE_LEGS)
+        # What GitHub's CI has to run for: a text that reims-ctl's tests alone read was checked here.
+        self.code = [p for p in self.paths if not TEXT.search(p) or p in read_by_library]
+
+    def read(self, repo, tip, where):
+        """The changed paths outside the crates' sources that a string of the sources at WHERE ends with."""
+        paths = [p for p in self.paths if not p.endswith(".rs")]
+        found = set()
+        for at in range(0, len(paths), 200):
+            some = paths[at:at + 200]
+            names = [x for p in some for x in ("-e", p + '"')]
+            hits = git("grep", "-ohF", *names, tip, "--", *where, cwd=repo, check=False).stdout
+            found.update(p for p in some if p + '"' in hits)
+        return found
+
+    def show(self, repo):
+        print(f"{len(self.paths)} changed paths")
+        for name in self.legs:
+            leg = LEGS[name]
+            if isinstance(leg, Archive):
+                print(f"\n{name} (after the cheap ones; one build, then {', '.join(leg.kinds)})\n  "
+                      + shlex.join(archive_line(leg, repo)[0]))
+                continue
+            print(f"\n{name} ({'cheap, first' if leg.cheap else 'after the cheap ones'}; {leg.kind})")
+            for step in leg.steps:
+                print("  " + shlex.join(dispatch_line(leg, step, KINDS[leg.kind].split())) + " -- bash -lc '...'")
+                print("    " + step.body.replace("\n", "\n    "))
+        for path in self.unknown:
+            print(f"\nno rule names {path}: every library leg")
+        for why in self.boots:
+            print(f"\na guest's boot: {why}: --boot CMD, or --no-boot WHY")
+        if self.windows:
+            print("\nafter the push: scripts/internal/windows-tests.sh")
+        if self.pin:
+            print("\nmetal2vulkan's pin moved: where its range changes what a device without the attachment feedback "
+                  "loop does, give windows-tests.sh as a --boot too (AGENTS.md, \"Landing work\")")
+        if not self.legs and not self.boots:
+            print("no leg: GitHub's CI covers it, or nothing builds from it")
+
+
+# --------------------------------------------------------------------------------------------
+# A fix has its test (AGENTS.md, "Rules for changing code").
+
+PRODUCT = re.compile(r"^(crates|guest|firmware)/|^vendor/qemu$")
+# What a build writes, and the tools beside the product.
+NO_PRODUCT = re.compile(r"/tools/|/prebuilt(-arm64e)?/|/metallibs/")
+# Files of tests, and of what tests run on, which are no tests by themselves.
+TESTS = re.compile(r"(^|/)(tests?|conformance|[a-z0-9_-]+[-_]tests?)(/|\.[a-z]+$)")
+TEST_HELPERS = re.compile(r"(^|/)(testkit|testenv|test_[a-z0-9_]+)(/|\.rs$)")
+# `any(linux, test)` is the product's too, but beside the testkit's feature.
+RUST_TEST = re.compile(r"^( *)#\[((?:[a-z_]+::)*test|cfg\((?:test|all\((?!.*not\(test\))(?:.*\W)?test\W.*"
+                       r"|any\(test, feature = \"testkit\"\))\))\]$")
+FIX = re.compile(r"^(:bug:|\U0001f41b)")
+NO_TEST = re.compile(r"^No test: *(\S.*(?:\n.*\S.*)*)", re.M)
+
+
+def rust_tests(text):
+    """The lines of TEXT, a Rust file as rustfmt leaves it, that only a test build has: {line: whether it is a test's,
+    a `#[test]` or in a module of them, and not only a helper's}."""
+    lines, found, at = text.splitlines(), {}, 0
+    while at < len(lines):
+        begins = RUST_TEST.match(lines[at])
+        if not begins:
+            at += 1
+            continue
+        indent, item = begins[1], at + 1
+        while item < len(lines) and re.match(r" *(#\[|//)", lines[item]):
+            item += 1
+        end = item
+        if item < len(lines) and not re.search(r"[;,}]$", lines[item]):
+            closes = re.compile(rf"{indent}[}})\]](?!.*[{{(]$)")
+            end = next((n for n in range(item + 1, len(lines)) if closes.match(lines[n])), len(lines) - 1)
+        test = not begins[2].startswith("cfg") or (
+            item < len(lines) and re.match(r" *(pub(\(.*?\))? )?mod ", lines[item]) is not None)
+        found.update({n + 1: test for n in range(at, end + 1)})
+        at = end + 1
+    return found
+
+
+def changed(repo, commit):
+    """What COMMIT changes: (whether product code, whether it adds to a test)."""
+    product = tests = False
+    old = f"{commit}^"
+    diff = git("diff", "-U0", "--no-renames", "--no-ext-diff", "--no-color", old, commit, cwd=repo, check=False).stdout
+    for part in re.split(r"^diff --git ", diff, flags=re.M)[1:]:
+        path = re.match(r"a/(.*) b/\1$", part.splitlines()[0])
+        path = path[1] if path else part.splitlines()[0]
+        if path == "vendor/qemu":
+            names = qemu(repo, old, commit)
+            tests |= any(n.startswith("tests/") for n in names)
+            product |= any(not n.startswith("tests/") for n in names)
+            continue
+        sides = {"-": {}, "+": {}}
+        if path.endswith(".rs"):
+            for sign, at in (("-", old), ("+", commit)):
+                sides[sign] = rust_tests(git("show", f"{at}:{path}", cwd=repo, check=False).stdout)
+        numbers = {"-": 0, "+": 0}
+        for line in part.splitlines():
+            hunk = re.match(r"@@ -(\d+)(?:,\d+)? \+(\d+)", line)
+            if hunk:
+                numbers = {"-": int(hunk[1]), "+": int(hunk[2])}
+                continue
+            sign = line[:1]
+            if sign not in sides or not numbers["+"] and not numbers["-"]:
+                continue
+            number, numbers[sign] = numbers[sign], numbers[sign] + 1
+            if not re.search(r"^\s*(?!//)\S", line[1:]):
+                continue  # blank, or a comment
+            if TESTS.search(path) or sides[sign].get(number):
+                tests |= sign == "+"
+            elif PRODUCT.search(path) and not (NO_PRODUCT.search(path) or TEST_HELPERS.search(path) or TEXT.search(path)
+                                               or number in sides[sign]):
+                product = True
+    return product, tests
+
+
+def qemu(repo, old, new):
+    """The files that vendor/qemu's move from OLD to NEW changes, from the main checkout's submodule."""
+    where = Path(checkout(repo)) / "vendor/qemu"
+    commits = [git("rev-parse", f"{at}:vendor/qemu", cwd=repo) for at in (old, new)]
+    if not (where / ".git").exists():
+        stop(f"vendor/qemu moved, and {where} has no QEMU to read its commits in")
+    r = git("diff", "--name-only", *commits, cwd=where, check=False)
+    if r.returncode != 0:
+        stop(f"vendor/qemu moved from {commits[0][:12]} to {commits[1][:12]}, which {where} does not have: fetch them there")
+    return r.stdout.splitlines()
+
+
+def fixes_without_tests(repo, base, branches):
+    """The fixes of product code, `:bug:` commits, on the BRANCHES to land on BASE that no test holds: [(what to say of it,
+    whether its message says why)]. A test may stand in any commit of the fix's branch, but not in another's."""
+    found, before = [], []
+    for branch in branches:
+        commits = git("rev-list", "--reverse", "--no-merges", "--right-only", "--cherry-pick", f"{base}...{branch}",
+                      *(f"^{b}" for b in before), cwd=repo).split()
+        before.append(branch)
+        seen = [(c, git("log", "-1", "--format=%B", c, cwd=repo), *changed(repo, c)) for c in commits]
+        tested = any(tests for _, _, _, tests in seen)
+        for commit, message, product, _ in seen:
+            subject, why = message.splitlines()[0] if message else "", NO_TEST.search(message)
+            if FIX.search(subject) and product and (why or not tested):
+                found.append((f"{commit[:10]} {subject}" + (f"\n    No test: {' '.join(why[1].split())}" if why else ""),
+                              bool(why)))
+    return found
+
+
+def refuse_untested(repo, base, branches):
+    """What a landing says of its fixes without a test; one whose message has no `No test: WHY` stops it."""
+    found = fixes_without_tests(repo, base, branches)
+    bare = [text for text, why in found if not why]
+    if bare:
+        stop("a fix of product code needs a test in its branch, or a line `No test: WHY` in its message (AGENTS.md, "
+             "\"Rules for changing code\"):\n  " + "\n  ".join(bare))
+    return [text for text, _ in found]
+
+
+def pin(repo, commit):
+    """The metal2vulkan commit COMMIT's Cargo.toml names."""
+    found = re.search(r'^metal2vulkan[^\n]*rev = "([0-9a-f]{40})"', git("show", f"{commit}:Cargo.toml", cwd=repo), re.M)
+    return found.group(1) if found else None
+
+
+# --------------------------------------------------------------------------------------------
+# potluck.
+
+# potluck's dispatch, which refuses a machine that takes no job of ours. The one beside this script, as a
+# frozen tree may be from before it.
+DISPATCH = Path(__file__).resolve().parent / "dispatch.sh"
+
+
+def machines(repo):
+    """Stops where git's configuration does not say which machines take no job of ours, or names one of them
+    for a leg, or names none for the Linux legs, whose jobs potluck would then place on any."""
+    if not DISPATCH.is_file():
+        stop(f"no {DISPATCH}: every job goes through it")
+    never = {n.lower() for n in git("config", "--get-all", "land.never", cwd=repo, check=False).stdout.split()}
+    if not never:
+        stop("git's configuration names no land.never, the machines that take no job of ours, or none (dispatch.sh)")
+    for kind in ("linux", "lints", "amd", "nvidia", "intel", "conformance"):
+        for words in git("config", "--get-all", f"land.{kind}", cwd=repo, check=False).stdout.splitlines():
+            node = dict(w.split("=", 1) for w in words.split() if "=" in w).get("node", "")
+            if not node or node.lower() in never:
+                stop(f"land.{kind} {words!r}: {'a machine of land.never' if node else 'no node=NAME'}")
+        if kind in ("linux", "lints") and git("config", "--get-all", f"land.{kind}", cwd=repo, check=False).returncode:
+            stop(f"git's configuration names no machine for land.{kind}, whose jobs potluck would place on any")
+
+
+def dispatch_line(leg, step, words):
+    """The dispatch of STEP on the machine WORDS names: `gpu=ID`, or a fact as `--on` takes it."""
+    line = [str(DISPATCH), "--json", "--timeout", f"{step.minutes}m", "--ram", str(step.ram),
+            "--cpu", str(step.cpu), "--priority", "5", "--kill-on-stall", "--without-submodule", "vendor/qemu"]
+    if len(leg.steps) > 1 or step.gpu:
+        line += ["--hold", "1h"]
+    for word in words:
+        if word.startswith("gpu=") and step.gpu:
+            line += ["--gpu", word[4:]]
+        elif not word.startswith("gpu=") or word[4:] in ("amd", "nvidia", "intel", "apple"):
+            line += ["--on", word]
+    return line
+
+
+def shell(body):
+    """BODY as a job runs it: each line stops it, in the developer's environment, with no core dumps."""
+    return ("echo \"land: workspace $(basename \"$PWD\")\"\n"
+            f". scripts/internal/dev-env.sh\nulimit -c 0\n(set -e\n{body}\n)\nrc=$?\n"
+            "git checkout -q -- Cargo.lock\nexit $rc")
+
+
+def free(words, ram, nodes):
+    """Whether the machine WORDS names could start a job of RAM GiB on their GPU now."""
+    want = dict(w.split("=", 1) for w in words if "=" in w)
+    node = nodes.get(want.get("node"))
+    if node is None or node["exclusive_job"] or node["ram_capacity_mib"] - node["ram_reserved_mib"] < ram * 1024:
+        return False
+    busy = [g for g in node["facts"]["gpus"] if g["id"] in node["gpus_busy"]]
+    return not any(want.get("gpu") == g["alias"] or g["id"].startswith(want.get("gpu", "-")) for g in busy)
+
+
+def place(kind, ram, repo, workspace=None):
+    """(the words of a machine of KIND, whether it has RAM GiB and its GPU free now): the one WORKSPACE is
+    on, where a step before made one; else of those git's configuration names the first with room, else the
+    first that no job has to itself or waits for so; else any."""
+    choices = [v.split() for v in git("config", "--get-all", f"land.{kind}", cwd=repo, check=False).stdout.splitlines()]
+    if workspace:  # NODE-wNUMBER
+        choices = [c for c in choices if f"node={workspace.rpartition('-w')[0]}" in c]
+    if len(choices) < 2:
+        return (choices[0] if choices else KINDS.get(kind, "").split()), False
+    status = subprocess.run(["potluck", "status", "--json"], capture_output=True, text=True).stdout
+    try:
+        status = json.loads(status)
+        # A machine is left to a job that waits to have it alone: each job that starts there meanwhile
+        # keeps it waiting, and behind one that holds the line none starts.
+        held = {j["spec"]["on"].get("node") for j in status["queued"]
+                if j["spec"]["request"]["exclusive"] or j["spec"].get("hold_line")}
+        nodes = {n["facts"]["node"]: {**n, "exclusive_job": n["exclusive_job"] or n["facts"]["node"] in held}
+                 for n in status["nodes"] if n["alive"]}
+    except (ValueError, KeyError):
+        return choices[0], False
+    for words in choices:
+        if free(words, ram, nodes):
+            return words, True
+    shared = [c for c in choices if any(f"node={n}" in c and not at["exclusive_job"] for n, at in nodes.items())]
+    return (shared or choices)[0], False
+
+
+def driver(repo):
+    """What carries the Mac's Vulkan driver, where git's configuration names it."""
+    named = git("config", "--get", "land.macdriver", cwd=repo, check=False).stdout.strip()
+    if not named:
+        return []
+    where, _, commit = named.rpartition("@")
+    name = re.sub(r"[^A-Za-z0-9_]", "_", Path(where).name)
+    return ["--carry", named, "--env", f"MAC_DRIVER={name}@{commit}"]
+
+
+def runtime(main, tip):
+    """What carries metal2vulkan at the commit TIP pins, from its checkout beside MAIN: a job then builds on a
+    commit that is not public yet (dev-env.sh). published() still holds the push until it is."""
+    beside, rev = Path(main).parent / "metal2vulkan", pin(main, tip)
+    here = beside.is_dir() and git("cat-file", "-e", f"{rev}^{{commit}}", cwd=beside, check=False).returncode == 0
+    return [f"{beside}@{rev}"] if here else []
+
+
+def archive_line(leg, repo, cards=()):
+    """(the call of test-archive.sh for LEG, the kinds that no machine is named for). It is given every machine
+    of a kind, but where CARDS (--card) names one, that with room now first."""
+    def machines(kind, ram, form):
+        choices = [v.split() for v in git("config", "--get-all", f"land.{kind}", cwd=repo, check=False).stdout.splitlines()]
+        first = place(kind, ram, repo)[0]
+        named = [dict(w.split("=", 1) for w in c if "=" in w) for c in sorted(choices, key=lambda c: c != first)]
+        return ",".join(form.format(**c) for c in named if "node" in c and ("gpu" in c or "gpu" not in form))
+
+    line, missing = ["scripts/internal/test-archive.sh", "--build-on", machines("linux", 9, "{node}") or "NODE"], []
+    named = dict(c.split("=", 1) for c in cards)
+    for kind in leg.kinds:
+        card = named.get(kind) or machines(kind, 6, "{gpu}/{node}")
+        if card:
+            line.append(card)
+        else:
+            missing.append(kind)
+    return line + (["--", *leg.arguments] if leg.arguments else []), missing
+
+
+FAILED = re.compile(r"^\s+(?:TRY \d+ )?(?:FAIL|SIG[A-Z]+|ABORT|TIMEOUT) \[[^\]]*\] +(?:\( *\d+/\d+\) +)?(\S+) +(\S+)$", re.M)
+
+
+# kache refusing to compile a unit at all, which the job sent again does not meet: 2 of 9 builds of the docs in
+# a new workspace did, on two machines, and its daemon gave up a C file on the Mac with nine jobs there
+# (kache 2.6.0, 2026-12-25).
+KACHE = re.compile(r"^kache: the existing OUT_DIR for \S+ links to a sealed build-script run"
+                   r"|^\s*error: daemon compilation did not complete; the compiler will not be run again locally", re.M)
+
+
+class Landing:
+    """The legs of one frozen tip."""
+
+    def __init__(self, repo, out, options, base):
+        self.repo, self.out, self.options, self.base = repo, out, options, base
+        self.tree = out / "tree"
+        self.runtime = []
+        self.stopping = threading.Event()
+        self.lock = threading.Lock()
+        self.live = set()
+
+    def head(self):
+        return git("rev-parse", "HEAD", cwd=self.tree)
+
+    def job(self, name, number, leg, step, words, extra=(), body=None, retry=""):
+        """(exit code, its log's path, its workspace) of one job."""
+        tip = self.head()
+        text = shell((body or step.body).replace("$LAND_BASE", self.base))
+        log = self.out / f"{tip[:12]}-{name}-{number}.log"
+        again = f"-{int(time.time())}" if name in self.options.again else retry
+        key = (f"land-{tip[:12]}-{name}-{number}-{hashlib.sha256(' '.join([*words, text]).encode()).hexdigest()[:8]}"
+               f"{again}")
+        (self.out / f"{tip[:12]}-{name}.on").write_text(" ".join(words))
+        carry = (driver(self.repo) if "mac-tests.sh build" in text else []) + [
+            x for named in self.runtime for x in ("--carry", named)]
+        streams = git("config", "--get", "land.streams", cwd=self.repo, check=False).stdout.strip()
+        if streams and "conformance.sh" in text:
+            carry += ["--env", f"STREAMS={streams}"]
+        line = dispatch_line(leg, step, words) + [*extra, *carry] + ["--key", key, "--label", f"land={name}",
+                                                                "--", "bash", "-lc", text]
+        answer = log.with_suffix(".dispatch")
+        # dispatch returns once the job starts: its id is read from its output meanwhile.
+        with open(answer, "w") as f:
+            sent = subprocess.Popen(line, cwd=self.tree, stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+        job = None
+        while job is None:
+            found = re.search(r'"job": ?"([\w-]+)"', answer.read_text())
+            if found:
+                job = found.group(1)
+            elif sent.poll() is not None:
+                found = re.search(r'"job": ?"([\w-]+)"', answer.read_text())
+                if not found:
+                    log.write_text(answer.read_text())
+                    return 2, log, None
+            else:
+                time.sleep(1)
+        with self.lock:
+            self.live.add(job)
+        say(f"{name}: job {job} ({' '.join(words)}{', step ' + str(number) if len(leg.steps) > 1 else ''})")
+        asked = told = time.time()
+        while True:
+            code = subprocess.run(["potluck", "wait", "-q", "--max-wait", "30s", job], capture_output=True,
+                                  stdin=subprocess.DEVNULL).returncode
+            if self.stopping.is_set():
+                subprocess.run(["potluck", "cancel", job], capture_output=True, stdin=subprocess.DEVNULL)
+                code = 130
+                break
+            if code != 3:
+                break
+            # One that still waits, while another machine has room, goes there.
+            if number == 1 and self.waits(job):
+                other, room = place(leg.kind, max(s.ram for s in leg.steps), self.repo)
+                if room and other != words:
+                    say(f"{name}: job {job} still waits, and {other[0]} has room")
+                    subprocess.run(["potluck", "cancel", job], capture_output=True, stdin=subprocess.DEVNULL)
+                    return self.job(name, number, leg, step, other, extra, body, retry)
+            if time.time() - told > 900 and self.waits(job):
+                told = time.time()
+                why = re.findall(r"^(waits.*|first in line.*)$", self.why(job), re.M)
+                say(f"{name}: job {job} has waited {(told - asked) / 60:.0f} min: {'; '.join(why) or 'in the queue'}")
+        with self.lock:
+            self.live.discard(job)
+        with open(log, "w") as f:
+            subprocess.run(["potluck", "logs", job], stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+        why = "was cancelled or lost its machine" if code in (125, 130) else None
+        if code and KACHE.search(log.read_text(errors="replace")):
+            why = "met a fault of kache's, not the tree's"
+        if why and not retry and not self.stopping.is_set():
+            say(f"{name}: job {job} {why}: sent once more")
+            return self.job(name, number, leg, step, words, extra, body, "-2")
+        sent.wait()
+        found = re.search(r"^land: workspace (\S+)$", log.read_text(errors="replace"), re.M)
+        return code, log, found.group(1) if found else None
+
+    def why(self, job):
+        return subprocess.run(["potluck", "why", job], capture_output=True, text=True, stdin=subprocess.DEVNULL).stdout
+
+    def waits(self, job):
+        return f"job {job} is queued" in self.why(job)
+
+    def alone(self, name, leg, words, workspace, log, body):
+        """Whether the tests that failed in LOG pass run once more, by BODY, by themselves on the card. The rest of
+        the machine is not held: on one that builds share, that waited over an hour."""
+        failed = sorted(set(FAILED.findall(log.read_text(errors="replace"))))
+        if not (0 < len(failed) <= 10):
+            return False
+        say(f"{name}: {len(failed)} failed, run once more alone: {', '.join(t for _, t in failed)}")
+        tests = " | ".join(f"(binary_id(={binary}) & test(={test}))" for binary, test in failed)
+        code, _, _ = self.job(name, f"alone-{workspace}", leg, Step("", 15, 8, gpu=True), words,
+                              ("--workspace", workspace), body(tests))
+        return code == 0
+
+    def archive(self, name, leg):
+        """(exit code, log) of one of test-archive.sh's legs."""
+        line, missing = archive_line(leg, self.repo, self.options.card)
+        for kind in missing:
+            say(f"{name}: NOT RUN on {kind}: git's configuration names no machine for it (land.{kind})")
+        logs = self.out / f"{self.head()[:12]}-{name}"
+        code, log = self.here(name, ["env", "PRIORITY=5", f"OUT={logs}", f"LANE=land-{name}",
+                                     *(f"CARRY={named}" for named in self.runtime), *line],
+                              lambda log: self.cards_alone(name, leg, log))
+        if code == 0:  # each card's is held for a run again of what failed
+            for workspace in re.findall(r"^     done with it: potluck release (\S+)$", log.read_text(errors="replace"), re.M):
+                subprocess.run(["potluck", "release", workspace], capture_output=True, stdin=subprocess.DEVNULL)
+        return code, log
+
+    def cards_alone(self, name, leg, log):
+        """Whether every card that LOG says is red had a few failures alone, and those pass when run once more by
+        themselves, in the workspace that has the archive."""
+        ignored = " --run-ignored all" if "--run-ignored" in leg.arguments else ""
+        cards = re.findall(r"^FAIL (\S+?)/(\S+) \(exit \d+\).*, log (\S+)$", log.read_text(errors="replace"), re.M)
+        passed = []
+        for gpu, node, at in cards:
+            workspace = re.search(r"^test-archive: run .*, workspace (\S+)$", Path(at).read_text(errors="replace"), re.M)
+            passed.append(bool(workspace) and self.alone(
+                name, Leg("linux", []), [f"node={node}", f"gpu={gpu}"], workspace.group(1), Path(at),
+                lambda tests: f"scripts/internal/test-archive.sh --job run - 1/1{ignored} -E {shlex.quote(tests)}"))
+        return bool(passed) and all(passed)
+
+    def here(self, name, command, mended=lambda log: False):
+        """(exit code, log) of COMMAND run here, in the frozen tree, whose red MENDED may turn green. What it passed
+        at this tip it need not again, and where another call runs it, this one waits for that and then takes its
+        answer or runs it itself."""
+        log = self.out / f"{self.head()[:12]}-{name}.log"
+        green = log.with_suffix(".green")
+        with open(log.with_suffix(".lock"), "w") as lock:
+            told = False
+            while not taken(lock):
+                if self.stopping.is_set():
+                    return 130, log
+                if not told:
+                    say(f"{name}: another call runs it: waits for that")
+                    told = True
+                time.sleep(1)
+            if green.exists() and name not in self.options.again:
+                return 0, log
+            say(f"{name}: {shlex.join(command)}")
+            with open(log, "w") as f:
+                # In a process group of its own: a script's parts in the background end with it.
+                run = subprocess.Popen(command, cwd=self.tree, stdin=subprocess.DEVNULL, stdout=f,
+                                       stderr=subprocess.STDOUT, start_new_session=True,
+                                       env={**os.environ, "LAND_TIP": self.head()})
+                while run.poll() is None:
+                    if self.stopping.is_set():
+                        end_group(run)
+                        for job in jobs_of(log):
+                            subprocess.run(["potluck", "cancel", job], capture_output=True, stdin=subprocess.DEVNULL)
+                    time.sleep(1)
+            code = run.returncode
+            if code and not self.stopping.is_set() and mended(log):
+                code = 0
+            if code == 0:
+                green.touch()
+        return code, log
+
+    def run_leg(self, name):
+        """(NAME, whether it is green)."""
+        start = time.time()
+        log, code = None, 0
+        if name in self.boots:
+            code, log = self.here(name, ["bash", "-c", self.boots[name]])
+        elif isinstance(LEGS[name], Archive):
+            code, log = self.archive(name, LEGS[name])
+        else:
+            leg = LEGS[name]
+            workspace, ram = None, max(s.ram for s in leg.steps)
+            for number, step in enumerate(leg.steps, 1):
+                words, _ = place(leg.kind, ram, self.repo, workspace)
+                on = self.out / f"{self.head()[:12]}-{name}.on"
+                if on.exists() and not workspace and name not in self.options.again:
+                    words = on.read_text().split()  # where a call before sent it
+                code, log, at = self.job(name, number, leg, step, words, ("--workspace", workspace) if workspace else ())
+                workspace = at or workspace
+                if code not in (0, 130) and step.gpu and workspace and name == "tests-mac" and self.alone(
+                        name, leg, words, workspace, log, lambda tests: "cargo nextest run --profile ci --workspace "
+                        f"--no-fail-fast --ignore-default-filter -E {shlex.quote(tests)}"):
+                    code = 0
+                if code:
+                    break
+            if workspace and code == 0:  # another is held for its hour, where a second call goes on
+                subprocess.run(["potluck", "release", workspace], capture_output=True, stdin=subprocess.DEVNULL)
+        minutes = (time.time() - start) / 60
+        if self.stopping.is_set() and code:
+            say(f"{name}: stopped")
+        elif code:
+            say(f"{name}: RED, exit {code}, {minutes:.1f} min, {log}")
+            print("    " + "\n    ".join(reds(log)), flush=True)
+        else:
+            say(f"{name}: green, {minutes:.1f} min")
+        return name, code == 0
+
+    def run(self, plan, only=None):
+        """Whether the legs of PLAN (those in ONLY alone, where given) are green."""
+        legs = [name for name in plan.legs if only is None or name in only]
+        self.boots = {}
+        if only is None or "boot" in only:
+            self.boots = {f"boot-{n}": command for n, command in enumerate(self.options.boot, 1)}
+        legs += self.boots
+        cheap = [name for name in legs if name in LEGS and LEGS[name].cheap]
+        rest = [name for name in legs if name not in cheap]
+        for stage, names in (("cheap legs", cheap), ("legs", rest)):
+            if names is rest and "lints" in cheap and "ctl-tests" not in rest and self.reaches_ctl():
+                rest.append("ctl-tests")
+            if not names:
+                continue
+            say(f"{stage}: {', '.join(names)}")
+            green = True
+            with ThreadPoolExecutor(len(names)) as pool:
+                for done in [pool.submit(self.finish, name, stage == "legs") for name in names]:
+                    green &= done.result()
+            if not green:
+                return False
+        return True
+
+    def reaches_ctl(self):
+        """Whether the lints said that the change reaches reims-ctl, by a path RULES does not have."""
+        said = re.search(r"^check: this change reaches `make check-ctl`.*: (.*)$",
+                         (self.out / f"{self.head()[:12]}-lints-1.log").read_text(errors="replace"), re.M)
+        if not said:
+            return False
+        for leg, _, why in (x.partition("=") for x in self.options.skip):
+            if leg == "ctl-tests":
+                say(f"ctl-tests: skipped: {why}")
+                return False
+        say(f"ctl-tests too: {said.group(1)}")
+        return True
+
+    def finish(self, name, stops):
+        _, green = self.run_leg(name)
+        if not green and stops:
+            self.stopping.set()
+        return green
+
+    def cancel(self):
+        self.stopping.set()
+        with self.lock:
+            for job in self.live:
+                subprocess.run(["potluck", "cancel", job], capture_output=True, stdin=subprocess.DEVNULL)
+
+
+def taken(lock):
+    """Whether this process has the lock on the file LOCK now, which its end lets go of."""
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except BlockingIOError:
+        return False
+
+
+def end_group(run):
+    """Ends RUN and every process of its group, and returns once RUN ended: it sends no job after that."""
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(run.pid, signal.SIGTERM)
+    try:
+        run.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(run.pid, signal.SIGKILL)
+        run.wait()
+
+
+def jobs_of(log):
+    """The jobs a script run here sent: those LOG names, and those of the dispatches' answers beside it, where
+    test-archive.sh leaves them, one sent as the script ended among them."""
+    jobs = re.findall(r": job (\S+)$", log.read_text(errors="replace"), re.M)
+    for answer in sorted(log.with_suffix("").glob("*.json")):
+        jobs += re.findall(r'"job": ?"([\w-]+)"', answer.read_text(errors="replace"))
+    return list(dict.fromkeys(jobs))
+
+
+def reds(log):
+    """The lines of LOG that say what failed, or its last."""
+    lines = [x for x in log.read_text(errors="replace").splitlines() if not x.startswith("potluck: ")]
+    told = [x for x in lines if re.search(r"^\s+(FAIL|SIG[A-Z]+|TIMEOUT) \[|^\s+Summary \[", x)]
+    told = told or [x for x in lines if re.search(r"^error|: stale|differs from|^Diff in|^check-ctl: failed", x)]
+    return [x[:200] for x in (told[:15] or lines[-8:])]
+
+
+# --------------------------------------------------------------------------------------------
+# Origin.
+
+def checkout(repo):
+    """The main checkout: REPO's, or where REPO is a clone of one on this machine, that one."""
+    while True:
+        main = git("worktree", "list", "--porcelain", cwd=repo).splitlines()[0][len("worktree "):]
+        url = git("remote", "get-url", "--push", "origin", cwd=main)
+        if not Path(url).is_dir():
+            return main
+        repo = url
+
+
+def remote_heads(url):
+    heads = {}
+    for line in git("ls-remote", "--heads", url, "development", "master").splitlines():
+        sha, ref = line.split()
+        heads[ref.rpartition("/")[2]] = sha
+    return heads
+
+
+def rebase(tree, base, commit, name, after=None):
+    """Puts COMMIT on BASE in TREE, from AFTER on where given. One that descends from BASE is taken as it is."""
+    git("reset", "-q", "--hard", commit, cwd=tree)
+    if git("merge-base", "--is-ancestor", base, commit, cwd=tree, check=False).returncode == 0:
+        return
+    fork = after or git("merge-base", base, commit, cwd=tree)
+    if git("rev-list", "--merges", f"{fork}..{commit}", cwd=tree):
+        stop(f"{name} holds a merge and is behind {base[:12]}: make its merge again on that")
+    for attempt in range(3):
+        # The files just written can look changed until git reads them again, on network storage above all.
+        git("update-index", "-q", "--really-refresh", cwd=tree, check=False)
+        # It leaves out what BASE has already.
+        r = git("rebase", "-q", *(("--onto", base, after) if after else (base,)), cwd=tree, check=False)
+        if r.returncode == 0:
+            return
+        names = git("diff", "--name-only", "--diff-filter=U", cwd=tree)
+        git("rebase", "--abort", cwd=tree, check=False)
+        if names:
+            stop(f"{name} conflicts with {base[:12]} in {names.replace(chr(10), ', ')}: rebase it by hand")
+        time.sleep(1)
+    stop(f"{name} on {base[:12]}: {r.stderr.strip()}")
+
+
+def freeze(repo, main, url, branches, after):
+    """(the landing's directory, the base): its tree holds BRANCHES rebased on origin's development, or on AFTER."""
+    commits = [git("rev-parse", "--verify", f"{b}^{{commit}}", cwd=repo) for b in branches]
+    base = after or remote_heads(url)["development"]
+    name = hashlib.sha256(" ".join([base, *commits]).encode()).hexdigest()[:12]
+    out = Path(main) / "target/land" / name
+    tree = out / "tree"
+    if not (out / "frozen").exists():
+        remove(main, out)  # what a freeze that did not end left
+        out.mkdir(parents=True, exist_ok=True)
+        # A worktree of the main checkout, not a clone: potluck keeps a copy of each repository on
+        # each machine, by its path, and a clone's would be copied whole before its first job.
+        if not after:
+            git("fetch", "-q", "--no-tags", url, base, cwd=main)
+        if repo != main:
+            git("fetch", "-q", "--no-tags", str(repo), *branches, cwd=main)
+        git("worktree", "add", "-q", "-b", f"steelbrain/landing-{name}", str(tree), base, cwd=main)
+        at = base
+        for branch, commit in zip(branches, commits):
+            rebase(tree, at, commit, branch)
+            at = git("rev-parse", "HEAD", cwd=tree)
+        (out / "frozen").write_text(f"{base} {at}\n")
+    return out, base
+
+
+def remove(main, out):
+    """Removes the landing's worktree and branch; its logs stay."""
+    git("worktree", "remove", "--force", str(out / "tree"), cwd=main, check=False)
+    git("branch", "-q", "-D", f"steelbrain/landing-{out.name}", cwd=main, check=False)
+    (out / "frozen").unlink(missing_ok=True)
+
+
+def moved(url, after, landing):
+    """Origin's development, once it has AFTER, another landing's tip, or a commit that AFTER is not built on."""
+    told = time.time() - 900
+    while True:
+        now = remote_heads(url)["development"]
+        if not after or now == after or git("merge-base", "--is-ancestor", now, after, cwd=landing.tree,
+                                            check=False).returncode:
+            return now
+        if time.time() - told >= 900:
+            told = time.time()
+            say(f"every leg is green at {landing.head()}: it waits for {after[:12]} to land")
+        time.sleep(20)
+
+
+def refuse_skip(tree, plan):
+    """GitHub runs nothing for a push whose last commit says [ci skip], so code never ends in one."""
+    if plan.code and CI_SKIP.search(git("log", "-1", "--format=%B", cwd=tree)):
+        stop(f"the tip's last commit says [ci skip], and {plan.code[0]} changed: GitHub's CI would not run. "
+             "Put that commit before the code's, or leave the mark out")
+
+
+def ci_is_red(url):
+    """The newest ended run of GitHub's CI on master, where it is red."""
+    repo = re.sub(r"^.*github\.com[:/]|\.git$", "", url)
+    r = subprocess.run(["gh", "run", "list", "-R", repo, "--workflow", "CI", "--branch", "master", "--status", "completed",
+                        "--limit", "20", "--json", "conclusion,headSha,url"], capture_output=True, text=True)
+    if r.returncode != 0:
+        say(f"GitHub's CI could not be read: {r.stderr.strip()}")
+        return None
+    ended = [x for x in json.loads(r.stdout) if x["conclusion"] in ("success", "failure", "timed_out")]
+    return ended[0] if ended and ended[0]["conclusion"] != "success" else None
+
+
+def published(tree, plan):
+    """Refuses a tip that names a commit of QEMU's or metal2vulkan's that nobody else can fetch."""
+    tip = git("rev-parse", "HEAD", cwd=tree)
+    named = []
+    if "vendor/qemu" in plan.paths:
+        url = git("config", "--blob", f"{tip}:.gitmodules", "submodule.vendor/qemu.url", cwd=tree)
+        named.append(("vendor/qemu", url, git("rev-parse", f"{tip}:vendor/qemu", cwd=tree), "refs/heads/*"))
+    if plan.pin:
+        url = re.search(r'^metal2vulkan[^\n]*git = "([^"]+)"', git("show", f"{tip}:Cargo.toml", cwd=tree), re.M).group(1)
+        named.append(("metal2vulkan", url, pin(tree, tip), "refs/heads/development"))
+    for name, url, commit, heads in named:
+        if any(line.startswith(commit) for line in git("ls-remote", url, heads).splitlines()):
+            continue
+        # Its history without files, in a repository beside the tree: a partial clone's jobs cannot copy it.
+        bare = tree.parent / "published.git"
+        git("init", "-q", "--bare", str(bare))
+        git("fetch", "-q", "--no-tags", "--filter=tree:0", url, f"+{heads}:{heads}", cwd=bare)
+        on = git("for-each-ref", "--contains", commit, heads.rstrip("*"), cwd=bare, check=False)
+        if on.returncode != 0 or not on.stdout:
+            stop(f"{name}'s {commit[:12]} is not on {heads} of {url}: push it there first", 1)
+
+
+def push(main, tree, url):
+    """Whether development and master moved to TREE's HEAD; False where origin moved meanwhile."""
+    tip = git("rev-parse", "HEAD", cwd=tree)
+    r = git("push", "--atomic", "--no-tags", url, f"{tip}:refs/heads/development", f"{tip}:refs/heads/master",
+            cwd=tree, check=False)
+    print(r.stdout + r.stderr, flush=True)
+    now = remote_heads(url)
+    if r.returncode != 0:
+        if "fetch first" in r.stderr or "non-fast-forward" in r.stderr:
+            return False
+        stop("the push was refused, and nothing moved", 1)
+    if now != {"development": tip, "master": tip}:
+        stop(f"after the push origin says {now}, not {tip}", 1)
+    say(f"landed {tip}")
+    git("fetch", "-q", "origin", cwd=main, check=False)
+    if git("branch", "--show-current", cwd=main) == "development" and not git("status", "--porcelain", cwd=main):
+        r = git("merge", "-q", "--ff-only", tip, cwd=main, check=False)
+        say(f"{main}: development " + ("follows" if r.returncode == 0 else f"does not follow: {r.stderr.strip().splitlines()[-1]}"))
+    else:
+        say(f"{main} is not on a clean development: left as it is")
+    return True
+
+
+def windows(main, out, url):
+    """The exit code of the Windows host's tests at the landed tip; None where a later landing replaced them."""
+    tip = git("rev-parse", "HEAD", cwd=out / "tree")
+    log = out / "windows-tests.log"
+    with open(log, "w") as f:
+        run = subprocess.Popen(["bash", "scripts/internal/windows-tests.sh"], cwd=out / "tree", stdout=f,
+                               stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env={**os.environ, "OUT": str(out)})
+        while run.poll() is None:
+            time.sleep(30)
+            jobs = re.findall(r"^windows-tests: (?:build|tests) (\S+)", log.read_text(errors="replace"), re.M)
+            why = [subprocess.run(["potluck", "why", j], capture_output=True, text=True).stdout for j in jobs]
+            if any(re.search(r"^job \S+ is (running|starting)", w, re.M) for w in why):
+                continue
+            heads = git("ls-remote", "--heads", url, "development", cwd=main, check=False).stdout.split()
+            if jobs and heads and heads[0] != tip:
+                git("fetch", "-q", "--no-tags", url, heads[0], cwd=main, check=False)
+                if Plan(main, tip, heads[0]).windows:
+                    for job in reversed(jobs):
+                        subprocess.run(["potluck", "cancel", job], capture_output=True, stdin=subprocess.DEVNULL)
+                    run.terminate()
+                    run.wait()
+                    return None
+    return run.returncode
+
+
+def note_green(out, landing, plan):
+    """Leaves beside the logs which legs the green tip has behind it, for --checked."""
+    legs = [*plan.legs, *(["boot"] if landing.options.boot else [])]
+    (out / f"{landing.head()[:12]}-every-leg").write_text(" ".join(legs) + "\n")
+
+
+def noted(main, tip):
+    """The legs that note_green() left for TIP."""
+    notes = list((Path(main) / "target/land").glob(f"*/{tip[:12]}-every-leg"))
+    if not notes:
+        stop(f"--checked {tip[:12]}: no landing here ended with every leg green at it")
+    return notes[0].read_text().split()
+
+
+def unchecked(tree, plan, tip, checked, done):
+    """The legs of PLAN to run at TIP, where those of DONE were green at CHECKED (--checked)."""
+    if git("rev-parse", f"{tip}^{{tree}}", cwd=tree) == git("rev-parse", f"{checked}^{{tree}}", cwd=tree):
+        return [name for name in plan.legs if name not in done]
+    came = Plan(tree, checked, tip)
+    return [name for name in plan.legs if name not in done or LEGS[name].cheap or name in came.legs]
+
+
+def leave_out(plan, skips):
+    """PLAN without the legs that --skip names, each said with its reason."""
+    for leg, _, why in (x.partition("=") for x in skips):
+        if leg in plan.legs or (leg == "windows" and plan.windows):
+            say(f"{leg}: skipped: {why}")
+        plan.legs = [name for name in plan.legs if name != leg]
+        plan.windows = plan.windows and leg != "windows"
+    return plan
+
+
+def main():
+    p = argparse.ArgumentParser(usage="land.py [--push] [--boot CMD]... BRANCH...", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("branches", nargs="*")
+    for flag in ("--push", "--fixes-ci", "--dry-run"):
+        p.add_argument(flag, action="store_true")
+    for flag in ("--boot", "--again", "--card", "--skip"):
+        p.add_argument(flag, action="append", default=[])
+    p.add_argument("--no-boot")
+    p.add_argument("--after")
+    p.add_argument("--checked")
+    p.add_argument("--range")
+    o = p.parse_args()
+    repo = git("rev-parse", "--show-toplevel")
+    if bool(o.range) == bool(o.branches) or (o.range and not o.dry_run):
+        p.error("branches to land, or --dry-run --range BASE..TIP")
+    if any(leg not in (*LEGS, "windows") or not why.strip() for leg, _, why in (x.partition("=") for x in o.skip)):
+        p.error("--skip LEG=WHY, LEG one of " + ", ".join((*LEGS, "windows")))
+
+    if o.dry_run:
+        if o.range:
+            pairs = [o.range.split("..")]
+        else:
+            head = git("rev-parse", "origin/development", cwd=repo)
+            pairs = [(git("merge-base", head, b, cwd=repo), b) for b in o.branches]
+        for base, tip in pairs:
+            print(f"== {base}..{tip}")
+            Plan(repo, base, tip).show(repo)
+            for text, why in fixes_without_tests(repo, base, [tip]):
+                print(f"\na fix without a test{'' if why else ', which stops a landing'}: {text}")
+        return 0
+
+    machines(repo)
+    main_checkout = checkout(repo)
+    url = git("remote", "get-url", "--push", "origin", cwd=main_checkout)
+    if o.push and not o.fixes_ci:
+        red = ci_is_red(url)
+        if red:
+            stop(f"GitHub's CI is red at {red['headSha'][:12]} ({red['url']}): mend it first (--fixes-ci for that landing)")
+    after = git("rev-parse", "--verify", f"{o.after}^{{commit}}", cwd=main_checkout) if o.after else None
+    checked = git("rev-parse", "--verify", f"{o.checked}^{{commit}}", cwd=main_checkout) if o.checked else None
+    done = noted(main_checkout, checked) if checked else []
+    out, base = freeze(repo, main_checkout, url, o.branches, after)
+    landing = Landing(repo, out, o, base)
+    tree = landing.tree
+    say(f"frozen: {landing.head()} on {base[:12]}, {out}")
+    plan = Plan(tree, base, landing.head())
+    refuse_skip(tree, plan)
+    untested = refuse_untested(main_checkout, base, [git("rev-parse", b, cwd=repo) for b in o.branches])
+    if plan.boots and not o.boot and not o.no_boot and "boot" not in done:
+        stop(f"the change asks for a guest's boot ({'; '.join(plan.boots)}): --boot CMD, or --no-boot WHY")
+    if o.no_boot:
+        say(f"no boot: {o.no_boot}")
+    def tell_untested():
+        for text in untested:
+            say(f"a fix without a test: {text}")
+
+    tell_untested()
+    leave_out(plan, o.skip)
+    if plan.pin or o.after:  # the landing before may hold a pin
+        landing.runtime = runtime(main_checkout, landing.head())
+    elif o.push:
+        published(tree, plan)
+    only = None
+    if checked:
+        only = unchecked(tree, plan, landing.head(), checked, done) + (["boot"] if o.boot else [])
+        say(f"checked at {checked[:12]}; to run: {', '.join(only) or 'nothing, the tree is the same'}")
+    # A stop of the script ends its jobs too, and first, as the legs' threads wait for them.
+    def end(number, frame):
+        landing.stopping.set()
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, end)
+    signal.signal(signal.SIGINT, end)
+    try:
+        while True:
+            if not landing.run(plan, only):
+                say("not landed")
+                return 1
+            now = moved(url, after if o.push else None, landing)
+            if now == base or (after and not o.push):
+                note_green(out, landing, plan)
+                if not o.push:
+                    tell_untested()
+                    say(f"every leg is green at {landing.head()}; --push lands it")
+                    return 0
+                if plan.pin:
+                    published(tree, plan)
+                if push(main_checkout, tree, url):
+                    tell_untested()
+                    break
+                now = remote_heads(url)["development"]
+            # What came in was checked as it landed, so only a leg that both sides ask for is run again.
+            git("fetch", "-q", "--no-tags", url, now, cwd=tree)
+            before = landing.head()
+            rebase(tree, now, before, "the landing", after)
+            after = None
+            came = Plan(tree, before, landing.head())
+            base, plan = now, leave_out(Plan(tree, now, landing.head()), o.skip)
+            landing.base = base
+            refuse_skip(tree, plan)
+            only = [name for name in plan.legs if name in came.legs or (checked and LEGS[name].cheap)]
+            only += ["boot"] if plan.boots and came.boots else []
+            say(f"origin moved to {now[:12]}: the tip is {landing.head()}; to run again: {', '.join(only) or 'nothing'}")
+    except KeyboardInterrupt:
+        landing.cancel()
+        say("stopped, its jobs cancelled")
+        return 1
+    if not plan.windows or any("windows-tests.sh" in command for command in o.boot):
+        remove(main_checkout, out)
+        return 0
+    say("the Windows host's tests")
+    code = windows(main_checkout, out, url)
+    remove(main_checkout, out)
+    say("the Windows host's tests: " + ("left to a later landing" if code is None else "green" if code == 0
+                                        else f"RED, mend it forward, {out / 'windows-tests.log'}"))
+    return 4 if code else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

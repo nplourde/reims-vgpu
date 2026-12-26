@@ -7,37 +7,71 @@ the Windows host's exception for merges among them, are
 
 ## Agents and lanes
 
-- **Keep agents few**: as many as the critical path needs, each stopped when
-  its work is done.
+- **Keep agents few**: as many as the critical path needs and at most 15 live
+  at once, each stopped when its work is done.
 - Lanes split by feature, never by vendor, and a check fans out one leg per
   GPU kind at once.
 
 ## The merge pipeline
 
-- When the merge pipeline is idle and any finished lane waits, start a run
-  with every finished lane at once; lanes still running form the next batch.
-  Add no lane once a batch's checks start. The moment its last check passes,
-  merge it into its target, or report it ready where the owner holds that
-  branch's merges.
-- When a batch fails, take the failing lane out and run the rest as the next
-  batch; the lane rejoins once fixed.
-- Log each lane's finish and merge times in the checklist file. If a finished
-  lane waits more than one pipeline run for its own run to start, fix the
+A landing is one run of `scripts/internal/land.py BRANCH...`, whose header
+says what it does and takes. `--dry-run` prints its checks and their jobs and
+starts none.
+
+- When no landing runs and any finished lane waits, start one with every
+  finished lane at once; lanes still running form the next. That one need not
+  wait for the end of the first: `--after TIP` stacks it on the first's frozen
+  tip and starts its checks, and it pushes once the first has landed. Stop it
+  where the first ends red.
+- **One frozen tip.** The script rebases the lanes on origin's `development`
+  and freezes that tip: no lane and no fix joins it afterwards.
+- **Cheap checks first.** The lints and rustdoc run before anything long
+  starts. One red there, or the first red after them, ends the landing.
+- **Green lands by itself.** With `--push` the script moves origin's
+  `development` and `master` to the tip as the last check passes, and the main
+  checkout's `development` after them. No person's word stands between.
+- When a landing fails, take the failing lane out and land the rest; the lane
+  rejoins once fixed.
+- Where origin moves meanwhile, the script rebases the tip and runs again
+  only the checks that both sides' changes ask for.
+- **Checked ahead, pushed later.** A tip that a call without `--push` found
+  green is pushed with `--checked TIP`, never with a `--skip` that says so: the
+  script compares TIP's tree with the one it pushes, after the last rebase, and
+  runs the cheap checks again where they differ.
+- **After the push, GitHub's CI** runs what the landing left to it
+  ([development.md](development.md), "CI"). Read its run when it ends. A red one
+  is mended forward at once, before the next landing: `--push` refuses while
+  master's newest ended run is red, but with `--fixes-ci`, for the mend.
+- **Push in batches.** On master a run ends before the next starts, and one that
+  still waits is dropped for a newer. So what finishes while a landing runs
+  goes out together in the next, not in a push for each lane.
+- Log each lane's finish and landing times in the checklist file. If a
+  finished lane waits more than one landing for its own to start, fix the
   pipeline before starting more lanes.
-- Report progress as merged commit hashes and each finished lane's wait. A
+- Report progress as landed commit hashes and each finished lane's wait. A
   plan is not progress.
 
 ## Queues and polls
 
+- potluck alone decides what runs when. A job says what it needs (a GPU, its
+  RAM, the whole machine) and how urgent it is (`--priority`: a landing's
+  legs 5, a lane's jobs 3), and nobody writes permits, tokens or bookings for
+  it. Where two jobs must not meet, the dispatch says so.
 - Never let an agent block on a command that returns only when a queued job
   starts: submit and poll, or time out near the expected wait. Every 15
   minutes, check each agent and remote job, and act on any with no new
   output.
-- On a first-in-first-out queue without backfill, submit a whole-machine job
-  only when that machine has nothing running or queued; otherwise it holds
-  the head of the queue while the machine drains. Submit short jobs before
-  long ones.
-- Shared test machines serve the merge pipeline first: queue measurements
-  only while no pipeline job waits, since queue wait grows steeply as a
-  machine nears full use. Run a harness on its shortest case before a long
-  run, and stop a series at a harness fault until it is fixed.
+- Keep a branch's builds on one node, in one workspace. Dispatch its first
+  job with `--hold`; the next tip's goes there with `--workspace ID
+  --advance`, which checks the new commit out over the kept `target/`, so
+  cargo compiles only what changed, and a job at the same tip (the tests
+  after their build) with `--workspace ID` alone. `--advance` takes only a
+  commit that descends from the workspace's: after a rebase, start a new one,
+  which kache fills from the node's store. Release a workspace when its
+  branch lands. Tests that several GPUs run are built once for all of them,
+  with `scripts/internal/test-archive.sh` ([development.md](development.md),
+  "One build for several GPUs").
+- A job that takes a whole machine (`--exclusive --hold-line`) holds back
+  every job behind it there: 15 minutes at most.
+- Run a harness on its shortest case before a long run, and stop a series at
+  a harness fault until it is fixed.

@@ -5,9 +5,10 @@ use crate::app::{App, Filling, Message, Page, Picture, Step};
 use iced::Size;
 use iced::theme::Mode;
 use iced::widget::image;
+use iced_test::simulator::Simulator;
 use reims_ctl::desktop::{
-    Answer, Board, Check, Device, Dialog, Download, Look, Mend, Problem, Shot, TextOf, Tone,
-    samples,
+    Answer, Board, Check, Device, Dialog, Download, Look, Os, Problem, Services, Shot, TextOf,
+    Tone, samples,
 };
 
 const X86_64: &str = "q35-x86_64";
@@ -39,28 +40,7 @@ pub fn settings() -> Filling {
 }
 
 fn checks() -> Vec<Check> {
-    let check = |what: &str, detail: &str| Check {
-        ok: true,
-        what: what.into(),
-        detail: detail.into(),
-        can_turn_on: false,
-        mend: None,
-    };
-    vec![
-        check(
-            "host",
-            "Linux on x86-64, runs q35-x86_64 and vmapple-arm64 VMs",
-        ),
-        check("cpu", "AMD Ryzen 7 8745H, with AVX2"),
-        check(
-            "qemu",
-            "~/.local/share/reims-ctl/qemu/bin/qemu-system-x86_64 (11.2.0)",
-        ),
-        check("kernel", "7.2.4"),
-        check("kvm", "/dev/kvm opens"),
-        check("udmabuf", "/dev/udmabuf opens"),
-        check("gpu", "AMD Radeon 780M Graphics (RADV PHOENIX)"),
-    ]
+    samples::checks(Os::Linux, &samples::doctor(&[]))
 }
 
 /// The board of the VM as it runs its first install, or before.
@@ -75,7 +55,7 @@ fn installing(running: bool) -> Board {
         use reims_ctl::desktop::VmCommand as C;
         vm.menu
             .retain(|(c, _)| !matches!(c, C::Start | C::Delete | C::UpdateOpencore));
-        vm.menu.insert(0, (C::Stop, "Stop".into()));
+        vm.menu.insert(0, (C::Stop, "Stop VM".into()));
         vm.menu.insert(1, (C::Suspend, "Suspend to disk".into()));
         vm.menu.push((C::PowerOff, "Power off…".into()));
     }
@@ -133,62 +113,47 @@ pub fn all(mode: Mode, desktop: Option<(u32, u32, Vec<u8>)>) -> Vec<(&'static st
     empty.checks = Some(checks());
     add("02-welcome", empty.clone(), &same);
     let mut wrong = empty.clone();
-    wrong.checks.get_or_insert_default().push(Check {
-        ok: false,
-        what: "kernel".into(),
-        detail: "Linux 7.1.3: a VM on reims-vgpu needs Linux 7.2 or later, as an older one hands \
-                 an AMD GPU the wrong pages of the guest's memory"
-            .into(),
-        can_turn_on: false,
-        mend: None,
-    });
-    wrong.checks.get_or_insert_default().push(Check {
-        ok: false,
-        what: "kvm".into(),
-        detail: "/dev/kvm: permission denied: add yourself to the kvm group (sudo usermod -aG kvm \
-                 $USER) and log in again"
-            .into(),
-        can_turn_on: false,
-        mend: None,
-    });
+    wrong.checks = Some(samples::checks(
+        Os::Linux,
+        &samples::doctor(&[
+            "FAIL kernel: this host runs Linux 6.12, and a VM on reims-vgpu's GPU needs Linux 7.2 \
+             or later: before 7.2 a udmabuf over large pages is malformed, and an AMD GPU is bound \
+             to the wrong pages of the guest's memory. Install a newer kernel, then start the VM \
+             again. Debian 13 has one in its backports: add trixie-backports to apt's sources \
+             (https://backports.debian.org/Instructions/), then sudo apt install -t \
+             trixie-backports linux-image-amd64, and restart",
+            "FAIL /dev/kvm: Permission denied (os error 13): add yourself to the kvm group (sudo \
+             usermod -aG kvm $USER) and log in again",
+            "FAIL /dev/udmabuf: You can't open /dev/udmabuf (Permission denied (os error 13)): the \
+             guest's memory reaches the GPU through it, and without it the guest can crash at \
+             higher resolutions, at 4K even at its desktop. Add yourself to the kvm group that \
+             owns it (sudo usermod -aG kvm $USER) and log in again",
+        ]),
+    ));
     add("03-welcome-problem", wrong.clone(), &same);
     let mut windows = empty.clone();
-    windows.checks = Some(vec![Check {
-        ok: false,
-        what: "hypervisor platform".into(),
-        detail: "the Windows Hypervisor Platform, which x86-64 VMs run on, is off: turn it on in \
-                 Windows Features (optionalfeatures), then restart Windows. If you have just \
-                 turned it on, it works after the restart"
-            .into(),
-        can_turn_on: true,
-        mend: None,
-    }]);
+    windows.checks = Some(samples::checks(
+        Os::Windows,
+        &[
+            "ok   host: Windows on x86-64, runs q35-x86_64 and vmapple-arm64 VMs",
+            "FAIL hypervisor platform: the Windows Hypervisor Platform, which x86-64 VMs run on, \
+             is off: turn it on in Windows Features (optionalfeatures), then restart Windows. If \
+             you have just turned it on, it works after the restart",
+        ],
+    ));
     add("04-welcome-windows", windows, &same);
-    let brew = "brew install glib gnutls libslirp pixman mesa vulkan-loader";
-    let mac = |how: &str, mend: Mend| Check {
-        ok: false,
-        what: "qemu".into(),
-        detail: format!(
-            "QEMU needs packages of Homebrew's that this Mac doesn't have, glib, gnutls, \
-             libslirp, pixman, mesa, vulkan-loader: {how} {brew}"
-        ),
-        can_turn_on: false,
-        mend: Some(mend),
-    };
+    let mac = |line: &str| Some(samples::checks(Os::Mac, &[line]));
     let mut lacks = empty.clone();
-    let vulkan = Check {
-        ok: false,
-        what: "vulkan".into(),
-        detail: "the driver's file is missing: run brew install mesa vulkan-loader (VMs run on \
-                 mesa's KosmicKrisp Vulkan driver, which needs macOS 26 or later)"
-            .into(),
-        can_turn_on: false,
-        mend: None,
-    };
-    lacks.checks = Some(vec![mac("run", Mend::Install(brew.into())), vulkan]);
+    lacks.checks = mac(
+        "FAIL vulkan: no libvulkan_kosmickrisp.dylib beside QEMU: run brew install mesa \
+         vulkan-loader (VMs run on mesa's KosmicKrisp Vulkan driver, which needs macOS 26 or later)",
+    );
     add("05-welcome-mac-packages", lacks.clone(), &same);
-    let how = "install Homebrew (https://brew.sh), then run";
-    lacks.checks = Some(vec![mac(how, Mend::GetHomebrew)]);
+    lacks.checks = mac(
+        "FAIL vulkan: no libvulkan_kosmickrisp.dylib beside QEMU: install Homebrew \
+         (https://brew.sh), then run brew install mesa vulkan-loader (VMs run on mesa's \
+         KosmicKrisp Vulkan driver, which needs macOS 26 or later)",
+    );
     add("06-welcome-mac-homebrew", lacks, &same);
 
     add("10-create-macos", samples::create(X86_64), &same);
@@ -253,9 +218,85 @@ pub fn all(mode: Mode, desktop: Option<(u32, u32, Vec<u8>)>) -> Vec<(&'static st
         pictured(a);
         a.size = Size::new(780.0, 540.0);
     });
+    let mut old = installed(true);
+    let services = Services {
+        said: "this computer's Bluetooth sharing and AirDrop services are out of date".into(),
+        touches: Some(
+            "During the update: Bluetooth devices of tahoe, and this computer's own, disconnect \
+             for some seconds. They stay paired, and Bluetooth comes back by itself."
+                .into(),
+        ),
+        put_off: false,
+        busy: false,
+    };
+    old.services = Some(services.clone());
+    add("28-vm-old-services", old.clone(), &pictured);
+    old.services = Some(Services {
+        busy: true,
+        ..services.clone()
+    });
+    add("29-vm-updating-services", old, &pictured);
+
+    let mut starts = installed(false);
+    let card = &mut starts.vms[0];
+    (card.look, card.starting) = (Look::Busy, true);
+    card.word = "starting".into();
+    card.menu[0] = (reims_ctl::desktop::VmCommand::Stop, "Stop VM".into());
+    add("38-vm-starting", starts.clone(), &same);
+    let asks = Dialog::Question {
+        title: "Power off tahoe?".into(),
+        body: "macOS isn't up yet, so nothing in the VM can shut it down. Powering off is pulling \
+               the plug: whatever the guest has not written to its disk is lost."
+            .into(),
+        answers: vec![
+            Answer {
+                label: "Cancel".into(),
+                grave: false,
+                cancels: true,
+            },
+            Answer {
+                label: "Power off".into(),
+                grave: true,
+                cancels: false,
+            },
+        ],
+    };
+    add("39-vm-starting-question", with(starts, asks), &same);
+
+    add("34-vm-menu", installed(false), &|a| {
+        right_click(a, "tahoe");
+    });
+    let running = installed(true);
+    add("35-vm-menu-running", running, &|a| {
+        pictured(a);
+        right_click(a, "tahoe");
+    });
+
+    let mut suspended = installed(false);
+    let card = &mut suspended.vms[0];
+    (card.look, card.word) = (Look::Suspended, "suspended".into());
+    if let Some(more) = &mut card.more {
+        more.state = "suspended since 2026-12-25 09:14:03: Start VM brings it back where it was. \
+                      Do that before you update this computer's graphics driver or its system: \
+                      after an update it can't be brought back, only booted fresh, and what was \
+                      unsaved in its open apps is lost"
+            .into();
+    }
+    let why = "tahoe is suspended, and its settings can't change until it is back. Start it first.";
+    use reims_ctl::desktop::VmCommand as C;
+    card.blocked = [C::Edit, C::Usb, C::Disks, C::ToggleLogs, C::UpdateOpencore]
+        .map(|c| (c, why.to_string()))
+        .to_vec();
+    add("36-vm-suspended", suspended.clone(), &|a| a.advanced = true);
+    add("37-vm-menu-suspended", suspended, &|a| {
+        right_click(a, "tahoe");
+    });
 
     add("30-settings", samples::settings(), &same);
     add("31-settings-all", samples::settings(), &every);
+    // Audio on, with a microphone and a speaker pinned to host devices: the Microphone and Speaker
+    // rows show the chosen devices.
+    add("33-settings-audio", samples::settings_audio(), &every);
     add("32-settings-leaving", samples::settings(), &|a| {
         let _ = a.update(Message::Text("cpus", "3".into()));
         let _ = a.update(Message::Page(Page::Host));
@@ -296,30 +337,34 @@ pub fn all(mode: Mode, desktop: Option<(u32, u32, Vec<u8>)>) -> Vec<(&'static st
         taken: taken.into(),
         space: space.into(),
     };
-    add(
-        "41-snapshots",
+    let snapshots = |running: bool, wait: Option<&str>| {
         with(
-            installed(false),
+            installed(running),
             Dialog::Snapshots {
                 vm: "tahoe".into(),
-                running: false,
+                wait: wait.map(String::from),
                 rows: vec![
                     shot("before the update", "2026-12-20 18:03:11", "1.2 GB"),
                     shot("clean install", "2026-12-12 09:41:52", "310 MB"),
                 ],
                 left_out: Vec::new(),
             },
-        ),
-        &same,
-    );
-    let device = |name: &str, what: &str, notes: &[&str], given, here| Device {
+        )
+    };
+    add("41-snapshots", snapshots(false, None), &same);
+    let runs = "tahoe is running. Stop it to take a snapshot, go back to one or delete one.";
+    add("45-snapshots-running", snapshots(true, Some(runs)), &same);
+    let device = |name: &str, what: &str, note: &str, given, why: Option<&str>| Device {
         key: what.into(),
         name: name.into(),
         what: what.into(),
-        notes: notes.iter().map(ToString::to_string).collect(),
+        notes: vec![note.into()],
         given,
-        here,
+        here: true,
+        why_not: why.map(String::from),
     };
+    let used = "This computer uses the disk on it: mounted at /run/media/ada/PHOTOS. Eject it here \
+                first.";
     add(
         "42-usb",
         with(
@@ -333,8 +378,8 @@ pub fn all(mode: Mode, desktop: Option<(u32, u32, Vec<u8>)>) -> Vec<(&'static st
                     .into(),
                 none: None,
                 rows: vec![
-                    device("Apple iPhone", "05ac:12a8", &[], true, false),
-                    device("SanDisk Ultra", "0781:5581", &["holds a disk this computer uses"], false, true),
+                    device("Apple iPhone", "05ac:12a8", "PTP/MTP", true, None),
+                    device("SanDisk Ultra", "0781:5581", "storage", false, Some(used)),
                 ],
                 hints: Vec::new(),
             },
@@ -346,12 +391,21 @@ pub fn all(mode: Mode, desktop: Option<(u32, u32, Vec<u8>)>) -> Vec<(&'static st
         with(
             installed(false),
             Dialog::Downloads {
-                rows: vec![Download {
-                    name: "macOS-Tahoe-26-online-installer.dmg".into(),
-                    what: "macOS Tahoe 26 online installer".into(),
-                    size: "1.1 GB".into(),
-                }],
-                total: "1.1 GB".into(),
+                rows: vec![
+                    Download {
+                        name: "macOS-Tahoe-26-online-installer.dmg".into(),
+                        what: "macOS Tahoe 26 online installer".into(),
+                        size: "1.1 GB".into(),
+                        in_use: None,
+                    },
+                    Download {
+                        name: "macOS-Sequoia-15-online-installer.dmg".into(),
+                        what: "macOS Sequoia 15 online installer".into(),
+                        size: "1 GB".into(),
+                        in_use: Some("sequoia boots from it: take it out first".into()),
+                    },
+                ],
+                total: "2.1 GB".into(),
             },
         ),
         &same,
@@ -371,7 +425,20 @@ pub fn all(mode: Mode, desktop: Option<(u32, u32, Vec<u8>)>) -> Vec<(&'static st
         ),
         &same,
     );
-    add("50-host", wrong, &|a| a.page = Page::Host);
+    wrong.services = Some(Services {
+        touches: None,
+        put_off: true,
+        ..services
+    });
+    add("50-host", wrong.clone(), &|a| a.page = Page::Host);
+    wrong.services = None;
+    wrong.checks = Some(checks());
+    wrong.no_update = Some(
+        "reims-ctl and its QEMU are packages of this system, whose updates replace them: run sudo \
+         pacman -Syu to update them"
+            .into(),
+    );
+    add("51-host-packaged", wrong, &|a| a.page = Page::Host);
     let mut names = installed(false);
     names.vms[0].name = "仮想マシン テスト جهاز 🍎".into();
     names.selected = Some(names.vms[0].name.clone());
@@ -379,10 +446,33 @@ pub fn all(mode: Mode, desktop: Option<(u32, u32, Vec<u8>)>) -> Vec<(&'static st
     pages
 }
 
+/// Clicks what shows `label` with the mouse's right button, at the start of it, and has the App
+/// take what that says; what it said.
+pub fn right_click(app: &mut App, label: &str) -> Vec<Message> {
+    use iced::mouse::{Button, Event};
+    let mut w: Simulator<'_, _> =
+        Simulator::with_size(iced::Settings::default(), app.size, app.view());
+    let at = match w.find(label) {
+        Ok(found) => found.visible_bounds().unwrap_or(found.bounds()),
+        Err(e) => panic!("{label}: {e}"),
+    };
+    w.point_at(iced::Point::new(at.x + 24.0, at.center_y()));
+    w.simulate([
+        iced::Event::Mouse(Event::ButtonPressed(Button::Right)),
+        iced::Event::Mouse(Event::ButtonReleased(Button::Right)),
+    ]);
+    let said: Vec<Message> = w.into_messages().collect();
+    for m in said.clone() {
+        let _ = app.update(m);
+    }
+    said
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iced_test::simulator::Simulator;
+    use crate::popup::Did;
+    use crate::view;
     use reims_ctl::desktop::{Ask, VmCommand};
 
     fn window(app: &App) -> Simulator<'_, Message> {
@@ -429,6 +519,103 @@ mod tests {
         assert!(form.toggle("network"));
     }
 
+    /// A name that a VM has is refused where it is typed, with why, and nothing goes on from there
+    /// until it is another; what the session refuses of a name that was taken since is said at the
+    /// last step.
+    #[test]
+    fn a_name_in_use_is_refused_where_it_is_typed() {
+        let mut app = app(samples::create(X86_64), Mode::Dark);
+        click(&mut app, "Next");
+        let _ = app.update(Message::Text("name", "tahoe".into()));
+        let said = "There is a VM named tahoe already. Choose another name.";
+        assert!(window(&app).find(said).is_ok());
+        assert!(click(&mut app, "Next").is_empty());
+        assert_eq!(app.filling.as_ref().unwrap().step, Step::Size);
+        let _ = app.update(Message::Text("name", "tahoe-2".into()));
+        assert!(window(&app).find(said).is_err());
+        click(&mut app, "Next");
+        assert_eq!(app.filling.as_ref().unwrap().step, Step::Check);
+        click(&mut app, "Back");
+        // The VM came meanwhile: the session's form knows it, and the window's then too.
+        let mut board = samples::create(X86_64);
+        let Some(Dialog::Form { id, form, .. }) = &mut board.dialog else {
+            panic!("no form");
+        };
+        *id = app.filling.as_ref().unwrap().id;
+        form.set_taken(vec![reims_ctl::desktop::Taken {
+            name: "tahoe-2".into(),
+            why: "It is there now.".into(),
+            folder: false,
+        }]);
+        app.told(board);
+        assert!(window(&app).find("It is there now.").is_ok());
+        assert!(click(&mut app, "Next").is_empty());
+    }
+
+    /// What Create or Save would refuse is said beside its field, among the options that are out of
+    /// sight too, and neither goes on until it is mended.
+    #[test]
+    fn a_wrong_value_is_said_where_it_is_typed() {
+        let mut new = app(samples::create(X86_64), Mode::Dark);
+        let _ = new.update(Message::Choose("source", "disk".into()));
+        assert!(click(&mut new, "Next").is_empty());
+        let _ = new.update(Message::Choose("source", "download".into()));
+        click(&mut new, "Next");
+        assert!(window(&new).find("SSH port").is_err());
+        let _ = new.update(Message::Text("ssh_port", "ssh".into()));
+        assert!(window(&new).find("SSH port").is_ok());
+        assert!(click(&mut new, "Next").is_empty());
+
+        let mut set = app(samples::settings(), Mode::Dark);
+        let _ = set.update(Message::Text("cpus", "many".into()));
+        assert!(
+            window(&set)
+                .find("Give a number of cores, from 1 to 256.")
+                .is_ok()
+        );
+        assert!(click(&mut set, "Save").is_empty());
+        let _ = set.update(Message::Text("cpus", "4".into()));
+        let _ = set.update(Message::Text("stop_timeout", "soon".into()));
+        assert!(window(&set).find("Shutdown timeout").is_ok());
+        assert!(click(&mut set, "Save").is_empty());
+        let _ = set.update(Message::Text("stop_timeout", "60".into()));
+        assert!(matches!(click(&mut set, "Save")[..], [Message::Submit]));
+    }
+
+    /// What would be refused for what is known already is grey, with why beside it.
+    #[test]
+    fn what_would_be_refused_is_grey_and_says_why() {
+        let pages = all(Mode::Dark, None);
+        let page = |n: &str| &pages.iter().find(|p| p.0 == n).unwrap().1;
+        let said = |page: &App, label: &str| {
+            let mut w = window(page);
+            w.click(label).unwrap();
+            w.into_messages().count()
+        };
+        // The one device the VM can be given is the computer's own.
+        let usb = page("42-usb");
+        assert_eq!(said(usb, "Take back"), 1);
+        assert_eq!(said(usb, "Give to the VM"), 0);
+        let Some(Dialog::Given { rows, .. }) = usb.board.as_ref().unwrap().dialog.clone() else {
+            panic!("no list");
+        };
+        assert!(
+            window(usb)
+                .find(rows[1].why_not.clone().unwrap().as_str())
+                .is_ok()
+        );
+        let shots = page("45-snapshots-running");
+        assert_eq!(said(shots, "Take a snapshot"), 0);
+        assert_eq!(said(shots, "Go back to it"), 0);
+        assert_eq!(said(shots, "Rename"), 1);
+        let suspended = page("36-vm-suspended");
+        assert_eq!(said(suspended, "Settings"), 0);
+        assert_eq!(said(suspended, "Snapshots"), 1);
+        let update = page("51-host-packaged");
+        assert_eq!(said(update, "Update reims-ctl"), 0);
+        assert_eq!(said(update, "Copy"), 1);
+    }
+
     /// The advanced options are out of sight until they are asked for.
     #[test]
     fn every_option_is_one_switch_away() {
@@ -448,6 +635,260 @@ mod tests {
         assert!(!network(&app));
         let _ = app.update(Message::Choose("installer_kind", "online".into()));
         assert!(network(&app));
+    }
+
+    /// The board of the sample VM in the state `look`, as the list has it.
+    fn state(look: Look) -> Board {
+        use VmCommand as C;
+        let up = matches!(look, Look::Running | Look::Paused);
+        let mut board = installed(up);
+        let card = &mut board.vms[0];
+        card.look = look;
+        match look {
+            Look::Paused => card.menu.insert(1, (C::Resume, "Resume".into())),
+            Look::Broken => card.menu = vec![(C::Delete, "Take off the list…".into())],
+            _ => {}
+        }
+        board
+    }
+
+    /// What a menu's entries read, a grey one in brackets.
+    fn read(app: &App) -> Vec<String> {
+        let menu = app.menu.as_ref().expect("no menu is open");
+        let read = |e: &Option<crate::app::Entry>| match e {
+            Some(e) if e.does.is_some() => e.label.clone(),
+            Some(e) => format!("({})", e.label),
+            None => "-".into(),
+        };
+        menu.entries.iter().map(read).collect()
+    }
+
+    /// The menu of the sample VM on `board`, as [`read`].
+    fn menu_of(board: Board) -> Vec<String> {
+        let mut app = app(board, Mode::Dark);
+        right_click(&mut app, "tahoe");
+        read(&app)
+    }
+
+    /// The first entry starts a VM that is off or suspended and stops one that runs; what can't be
+    /// done now is grey, so no entry fails.
+    #[test]
+    fn a_vms_menu_has_what_can_be_done_with_it() {
+        let off = ["Start VM", "Create shortcut", "-", "Settings", "Delete…"];
+        assert_eq!(menu_of(state(Look::Stopped)), off);
+        assert_eq!(menu_of(state(Look::Suspended)), off);
+        let runs = ["Stop VM", "Create shortcut", "-", "Settings", "(Delete…)"];
+        assert_eq!(menu_of(state(Look::Running)), runs);
+        assert_eq!(menu_of(state(Look::Paused))[0], "Resume");
+        // One that can't go on is stopped.
+        let mut failed = state(Look::Paused);
+        failed.vms[0].menu.retain(|(c, _)| *c != VmCommand::Resume);
+        assert_eq!(menu_of(failed)[0], "Stop VM");
+        let gone = [
+            "(Start VM)",
+            "(Create shortcut)",
+            "-",
+            "(Settings)",
+            "Take off the list…",
+        ];
+        assert_eq!(menu_of(state(Look::Broken)), gone);
+
+        let mut busy = state(Look::Busy);
+        assert_eq!(menu_of(busy.clone())[0], "(Start VM)");
+        assert_eq!(menu_of(busy.clone())[4], "(Delete…)");
+        // One that starts can be stopped, and says why it can't once it was.
+        busy.vms[0].starting = true;
+        busy.vms[0].menu[0] = (VmCommand::Stop, "Stop VM".into());
+        assert_eq!(menu_of(busy.clone())[0], "Stop VM");
+        let mut stops = busy.clone();
+        stops.vms[0].blocked = vec![(VmCommand::Stop, "tahoe is busy: stopping".into())];
+        assert_eq!(menu_of(stops)[0], "(Stop VM)");
+        (busy.vms[0].starting, busy.vms[0].running) = (false, true);
+        assert_eq!(menu_of(busy)[0], "(Stop VM)");
+    }
+
+    #[test]
+    fn a_vm_that_is_not_made_yet_has_no_menu() {
+        let mut board = state(Look::Busy);
+        board.vms[0].making = true;
+        let mut app = app(board, Mode::Dark);
+        right_click(&mut app, "tahoe");
+        assert!(app.menu.is_none());
+    }
+
+    /// The right button selects the VM it opens the menu of, and opens it at the pointer.
+    #[test]
+    fn a_right_click_selects_the_vm() {
+        let mut board = state(Look::Stopped);
+        let mut other = board.vms[0].clone();
+        other.name = "ventura".into();
+        board.vms.push(other);
+        let mut app = app(board, Mode::Dark);
+        app.page = Page::Host;
+        right_click(&mut app, "ventura");
+        assert_eq!(app.page, Page::Vm);
+        let menu = app.menu.clone().unwrap();
+        assert_eq!(menu.vm, "ventura");
+        // And on another one it goes there.
+        let said = right_click(&mut app, "tahoe");
+        assert!(
+            matches!(
+                &said[..],
+                [
+                    Message::Popup(Did::Pointed(_)),
+                    Message::Popup(Did::Closed),
+                    Message::Menu(vm)
+                ] if vm == "tahoe"
+            ),
+            "{said:?}"
+        );
+        let moved = app.menu.unwrap();
+        assert_eq!(moved.vm, "tahoe");
+        assert!(moved.at.y < menu.at.y && moved.id != menu.id);
+    }
+
+    /// Where the first entry of the open menu is: one "Start VM" of two on the page.
+    fn first_entry(app: &App) -> iced::Point {
+        app.menu.as_ref().unwrap().at + iced::Vector::new(30.0, 20.0)
+    }
+
+    /// The menu of a VM that is off, open; what `events` of the person say then, from the pointer
+    /// at the first entry.
+    fn at_the_menu(events: impl IntoIterator<Item = iced::Event>) -> (App, Vec<Message>) {
+        let mut app = app(state(Look::Stopped), Mode::Dark);
+        right_click(&mut app, "tahoe");
+        let mut w = window(&app);
+        w.point_at(first_entry(&app));
+        w.simulate(events);
+        let said: Vec<Message> = w.into_messages().collect();
+        for m in said.clone() {
+            let _ = app.update(m);
+        }
+        (app, said)
+    }
+
+    fn picks(said: &[Message], i: usize) -> bool {
+        matches!(said, [Message::Popup(Did::Picked(n))] if *n == i)
+    }
+
+    /// A pick does its thing once, however often the person clicks or presses Enter.
+    #[test]
+    fn a_menus_entry_is_picked_once() {
+        use iced::keyboard::key::Named;
+        use iced_test::simulator::{click, tap_key};
+        let twice = click().chain(click()).chain(tap_key(Named::Enter, None));
+        let (app, said) = at_the_menu(twice);
+        assert!(picks(&said, 0), "{said:?}");
+        assert!(app.menu.is_none());
+        let does = view::entries(&app.board.as_ref().unwrap().vms[0]);
+        let ask = |i: usize| does[i].clone().unwrap().does.unwrap().ask("tahoe".into());
+        assert!(matches!(ask(0), Ask::Vm(vm, VmCommand::Start) if vm == "tahoe"));
+        assert!(matches!(ask(1), Ask::Shortcut(vm) if vm == "tahoe"));
+        assert!(matches!(ask(3), Ask::Vm(_, VmCommand::Edit)));
+        assert!(matches!(ask(4), Ask::Vm(_, VmCommand::Delete)));
+    }
+
+    #[test]
+    fn a_menu_takes_the_keyboard() {
+        use iced::keyboard::key::Named;
+        use iced_test::simulator::press_key;
+        let keys = |k: &[Named]| at_the_menu(k.iter().map(|k| press_key(*k, None))).1;
+        assert!(picks(&keys(&[Named::ArrowDown, Named::Enter]), 0));
+        assert!(picks(
+            &keys(&[Named::ArrowDown, Named::ArrowDown, Named::Enter]),
+            1
+        ));
+        // Over the line between.
+        assert!(picks(&keys(&[Named::End, Named::ArrowUp, Named::Enter]), 3));
+        assert!(picks(&keys(&[Named::ArrowUp, Named::Enter]), 4));
+        assert!(keys(&[Named::Enter]).is_empty());
+        let said = keys(&[Named::ArrowDown, Named::Escape, Named::Enter]);
+        assert!(
+            matches!(said[..], [Message::Popup(Did::Closed)]),
+            "{said:?}"
+        );
+        // Tab does not go on in the page under it.
+        let (mut app, _) = at_the_menu([]);
+        assert_eq!(app.update(Message::Key(crate::app::Key::Next)).units(), 0);
+        assert!(app.menu.is_some());
+    }
+
+    /// It closes at a click elsewhere, which does nothing else, as the page scrolls, and as the
+    /// window loses the focus or changes its size.
+    #[test]
+    fn a_menu_closes() {
+        use iced::mouse;
+        use iced_test::simulator::click;
+        let closes = |said: &[Message]| matches!(said, [Message::Popup(Did::Closed)]);
+        let wheel = iced::Event::Mouse(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 },
+        });
+        for event in [
+            wheel,
+            iced::Event::Window(iced::window::Event::Unfocused),
+            iced::Event::Window(iced::window::Event::Resized(Size::new(900.0, 600.0))),
+        ] {
+            let (app, said) = at_the_menu([event]);
+            assert!(closes(&said) && app.menu.is_none(), "{said:?}");
+        }
+        let (app, _) = at_the_menu([]);
+        // The page's own button, where a page without the menu has it.
+        let page = crate::pages::app(state(Look::Stopped), Mode::Dark);
+        let start = window(&page).find("Start VM").unwrap().bounds();
+        let mut w = window(&app);
+        w.point_at(start.center());
+        w.simulate(click());
+        let said: Vec<Message> = w.into_messages().collect();
+        assert!(closes(&said), "{said:?}");
+        // A press on it that is let go elsewhere, and one on a grey entry, pick nothing.
+        let mut running = opened(state(Look::Running));
+        let mut w = window(&running);
+        w.click("Delete…").unwrap();
+        assert_eq!(w.into_messages().count(), 0);
+        // Where the VM ended meanwhile, the entry is another one: no click meant it.
+        running.told(state(Look::Running));
+        assert!(running.menu.is_some());
+        running.told(state(Look::Stopped));
+        assert!(running.menu.is_none());
+        let mut asked = opened(state(Look::Stopped));
+        asked.told(with(
+            state(Look::Stopped),
+            Dialog::Question {
+                title: "Close?".into(),
+                body: String::new(),
+                answers: Vec::new(),
+            },
+        ));
+        assert!(asked.menu.is_none());
+    }
+
+    fn opened(board: Board) -> App {
+        let mut app = app(board, Mode::Dark);
+        right_click(&mut app, "tahoe");
+        app
+    }
+
+    /// The right button held from the row to an entry picks that as it is let go; let go where it
+    /// went down, it leaves the menu open.
+    #[test]
+    fn a_menu_can_be_dragged_through() {
+        use iced::mouse::{Button, Event};
+        let press = iced::Event::Mouse(Event::ButtonPressed(Button::Right));
+        let lift = iced::Event::Mouse(Event::ButtonReleased(Button::Right));
+        let (app, said) = at_the_menu([lift.clone()]);
+        assert!(said.is_empty() && app.menu.is_some(), "{said:?}");
+        let (_, said) = at_the_menu([press, lift]);
+        assert!(picks(&said, 0), "{said:?}");
+    }
+
+    /// What was filled in is asked for before a menu of another VM takes its page away.
+    #[test]
+    fn a_menu_loses_no_changes() {
+        let mut app = app(samples::settings(), Mode::Dark);
+        let _ = app.update(Message::Text("cpus", "3".into()));
+        right_click(&mut app, "tahoe");
+        assert!(app.menu.is_none() && app.leaving.is_some());
+        assert_eq!(app.filling.as_ref().unwrap().form.text("cpus"), "3");
     }
 
     /// What is filled in stays as the board comes again, and another form replaces it.

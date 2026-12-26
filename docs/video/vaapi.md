@@ -376,6 +376,15 @@ from its take to its signal, over issuing the runs with no wait on the
 decode: 5.70 and 5.06 ms against 4.99 and 4.85 ms in two 1080p60 plays
 each, the guest's frame counts and presents equal (**measured**
 2026-12-02, iHD 26.3.5, potluck job 78524).
+Into a device cache, the reims-graphics device's arm waits for the decode
+and tells the guest of it before it issues the run. On i915 the sync of a
+decode's surface ends only once the runs that read it have, and a run waits
+there for all the GPU work that names its target's memory. anv names all the
+memory a Vulkan device holds in each submission, used or not, so that is all
+of the guest's work queued before it ([bugs.md](bugs.md), B107). For the
+same reason a run's end is asked there of the surface it read
+(`Display::done_once_read`): its target counts as busy for the work queued
+since.
 
 **What radeonsi takes**, measured with a probe on libva (not in this
 repository) on both AMD GPUs (Mesa 26.2.4, 2026-10-24), each import
@@ -502,10 +511,10 @@ answers for the device (`rt_platform::HostGpu`). The arm
      as a dma-buf, where the arm writes into caches (the driver's check of
      decodes into targets passed a codec, or the import check a format) and
      this picture was not decoded there: its codec and format failed the
-     check, as HEVC Main 10 into P010 does on an RX 550's radeonsi (a
-     picture whose reference's target was overwritten), and every kind does
-     on iHD, whose decodes write their render target Y-tiled
-     ([bugs.md](bugs.md), U30), or its planes do not lie as a target's
+     check, as HEVC Main 10 into P010 does on an RX 550's radeonsi (the
+     check's stream decodes wrong there from its second picture, into the
+     driver's own surfaces too), and every kind does on iHD, whose decodes
+     write their render target Y-tiled ([bugs.md](bugs.md), U30), or its planes do not lie as a target's
      must. iHD's run writes a cache's surface, whose luma plane lies at its
      memory's first byte and its chroma plane whole rows after it, a
      picture whose rows are not whole 64 bytes (1080 wide) out to the next
@@ -609,7 +618,10 @@ answers for the device (`rt_platform::HostGpu`). The arm
   ([bugs.md](bugs.md), D38).
 - **Surfaces.** A picture holds its decode surface until it lands, and
   the session holds no more pictures unlanded than the decoder's spare
-  frames (`SPARE_FRAMES`, 2). The decoder's pool makes a surface only for
+  frames (`SPARE_FRAMES`, 30: half a second at 60 a second), nor than
+  384 MiB of them past two. The pictures past the first wait so only while
+  the GPU is busy with other work, as their copies into their caches are
+  the GPU's. The decoder's pool makes a surface only for
   a picture decoded into one of its own ("Surfaces and readback"): a
   reference, or a picture given no cache target. So a session whose
   pictures land in caches holds surfaces only for its references and the
@@ -1918,6 +1930,14 @@ and the oracles below:
 crates/reims-vgpu-video/tools/h264-check.sh /dev/dri/renderD128
 crates/reims-vgpu-video/tools/hevc-check.sh /dev/dri/renderD128
 ```
+
+With `RVGV_TARGETS=1` each decodes the same streams into targets
+(`common/framemd5.rs`'s `--targets`): each picture of a codec and format
+the driver's check passes, references too, goes into memory of the
+example's, is hashed there and is written over at once, and the memory
+written over last takes the next picture. So a driver that read one
+reference from its target would fail. A picture that went elsewhere ends
+the run. Run both ways after a change to the decoders.
 
 Streams, references and logs go to `build/h264-check/` and
 `build/hevc-check/` (or `RVGV_H264_OUT` and `RVGV_HEVC_OUT`), which are

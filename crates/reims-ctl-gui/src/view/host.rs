@@ -1,13 +1,13 @@
-//! This computer: the welcome while there is no VM, and what reims-ctl doctor finds.
+//! This computer: the welcome while there is no VM, and what is found of it.
 
-use super::{E, body, button, card, commands, heading, named, problem, quiet, small, title};
+use super::{E, body, button, card, commands, heading, problem, problem_with, quiet, small, title};
 use crate::app::Message;
 use crate::icon;
 use crate::theme::STRONG;
 use crate::widget::Look;
 use iced::widget::{column, container, row, space, text};
 use iced::{Center, Fill};
-use reims_ctl::desktop::{Ask, Board, Check, Mend};
+use reims_ctl::desktop::{Ask, Board, Check, Mend, Services, sentence};
 
 /// The window's first page.
 pub fn welcome(board: &Board) -> E<'_> {
@@ -21,18 +21,12 @@ pub fn welcome(board: &Board) -> E<'_> {
         ),
     ]
     .spacing(18)
-    .max_width(560);
+    .max_width(560)
+    .push(opening(board));
     // What stands in a VM's way comes before the button that makes one.
     if !bad.is_empty() {
-        let mends = bad.iter().find(|c| c.mend.is_some());
-        let told = |c: &&&Check| !mends.is_some_and(|m| *m != **c && c.mended_with(m));
-        let list = bad.iter().filter(told).map(|c| {
-            let what = named(&c.what);
-            let said = match c.detail.starts_with(&what) {
-                true => c.detail.clone(),
-                false => format!("{what}: {}", c.detail),
-            };
-            column![problem(&said)]
+        let list = bad.iter().map(|c| {
+            column![problem(&c.detail)]
                 .spacing(10)
                 .push(turn_on(board, c))
                 .push(mend(c))
@@ -42,12 +36,13 @@ pub fn welcome(board: &Board) -> E<'_> {
             .push(heading("Look at this first"))
             .push(column(list).spacing(10));
     }
-    all = match board.kinds.first() {
-        Some(k) => all.push(
+    all = match (super::kind(board), board.kinds.first()) {
+        (Some(k), _) => all.push(
             button(Look::Main, Some(icon::PLUS), "Create your first VM")
                 .on(Message::Ask(Ask::Create(k.id))),
         ),
-        None => all.push(problem("reims-ctl can't run VMs on this computer.")),
+        (None, Some(k)) => all.push(k.why_not.as_deref().map(problem)),
+        (None, None) => all.push(problem("reims-ctl can't run VMs on this computer.")),
     };
     if board.checks.is_none() {
         all = all.push(small("Checking this computer…"));
@@ -81,15 +76,25 @@ pub fn page(board: &Board) -> E<'_> {
             list
         }
     });
+    all = all.push(board.services.as_ref().map(|s| services(s, false)));
     all = all.push(
         row![
             button(Look::Plain, Some(icon::REFRESH), "Check again")
                 .on_maybe(board.checks.is_some().then_some(Message::Ask(Ask::Check))),
-            button(Look::Plain, Some(icon::DOWNLOAD), "Update reims-ctl")
-                .on(Message::Ask(Ask::Update)),
+            button(Look::Plain, Some(icon::DOWNLOAD), "Update reims-ctl").on_maybe(
+                board
+                    .no_update
+                    .is_none()
+                    .then_some(Message::Ask(Ask::Update))
+            ),
         ]
         .spacing(10),
     );
+    all = all.push(board.no_update.as_deref().map(|why| {
+        column![small(super::capital(&sentence(why)))]
+            .spacing(10)
+            .push(commands(why))
+    }));
     let about = format!("{} · reims-ctl {}", board.host, board.version);
     super::page(
         column![title("This computer"), quiet(about)]
@@ -98,6 +103,27 @@ pub fn page(board: &Board) -> E<'_> {
         all.into(),
         None,
     )
+}
+
+/// The notice of old [`Services`] that stands over the window's first page, until the person puts
+/// their update off: then it is on this computer's page alone.
+pub fn opening(board: &Board) -> Option<E<'_>> {
+    let old = board.services.as_ref().filter(|s| !s.put_off);
+    old.map(|s| services(s, true))
+}
+
+/// Old [`Services`], with what updates them, and `later`, where it can wait.
+fn services(s: &Services, later: bool) -> E<'_> {
+    let label = if s.busy { "Updating…" } else { "Update now" };
+    let renew = (!s.busy).then_some(Message::Ask(Ask::RenewServices));
+    let mut row = row![button(Look::Plain, None, label).on_maybe(renew)].spacing(10);
+    if later && !s.busy {
+        row = row.push(button(Look::Quiet, None, "Not now").on(Message::Ask(Ask::ServicesLater)));
+    }
+    let row = row.push(small("Your system may ask for your password."));
+    let below = column![].spacing(10).push(s.touches.as_deref().map(small));
+    let below = below.push(row.align_y(Center));
+    problem_with(&s.said, Some(below.into()))
 }
 
 /// The button that has Homebrew install what `c` says this Mac lacks, or that leads to Homebrew.
@@ -147,10 +173,10 @@ fn check<'a>(board: &'a Board, c: &'a Check) -> E<'a> {
     let detail = small(c.detail.as_str())
         .width(Fill)
         .wrapping(text::Wrapping::WordOrGlyph);
-    let commands = (!c.ok).then(|| commands(&c.detail)).flatten();
+    let commands = commands(&c.detail);
     row![
         icon::small(i, 18.0, color),
-        text(named(&c.what)).font(STRONG).size(13).width(170),
+        text(c.what.as_str()).font(STRONG).size(13).width(170),
         column![detail]
             .spacing(10)
             .push(commands)

@@ -2,8 +2,8 @@
 //! in it while that is to do, and behind one switch all the rest.
 
 use super::{
-    E, EDGE, PAGE, SIDE, body, button, capital, card, error, fact, heading, named, problem_with,
-    progress, quiet, small, title,
+    E, EDGE, PAGE, SIDE, body, button, capital, card, error, fact, heading, host, named,
+    problem_with, progress, quiet, small, title,
 };
 use crate::app::{App, Message};
 use crate::icon::{self, Icon};
@@ -11,7 +11,7 @@ use crate::theme::{self, MONO, STRONG, tones};
 use crate::widget::{Look as Button, press};
 use iced::widget::{column, container, image, row, space, text};
 use iced::{Center, Color, Element, Fill, FillPortion, Size, Theme, border};
-use reims_ctl::desktop::{Ask, Card, Look, More, Problem, VmCommand};
+use reims_ctl::desktop::{Ask, Board, Card, Look, More, Problem, VmCommand};
 
 /// What is offered beside the main thing to do, in this order, with the icon and label of each.
 const BESIDE: &[(VmCommand, Icon, &str)] = &[
@@ -21,7 +21,7 @@ const BESIDE: &[(VmCommand, Icon, &str)] = &[
     (VmCommand::Usb, icon::USB, "USB devices"),
 ];
 
-pub fn page<'a>(app: &'a App, card: &'a Card) -> E<'a> {
+pub fn page<'a>(app: &'a App, board: &'a Board, card: &'a Card) -> E<'a> {
     let head = row![
         column![title(card.name.as_str()), state(card)]
             .spacing(3)
@@ -38,7 +38,7 @@ pub fn page<'a>(app: &'a App, card: &'a Card) -> E<'a> {
         guide: None,
     };
     let more = card.more.as_ref().unwrap_or(&NONE);
-    let mut all = column![].spacing(18);
+    let mut all = column![].spacing(18).push(host::opening(board));
     if card.look == Look::Busy {
         let mut work = column![progress(&capital(&card.word))].spacing(12);
         if let Some(secs) = card.save_within {
@@ -46,6 +46,9 @@ pub fn page<'a>(app: &'a App, card: &'a Card) -> E<'a> {
                 "Save your work in its window now: reims-ctl shuts it down without asking after \
                  {secs} s."
             )));
+        }
+        if !card.making {
+            work = work.push(small("What is grey waits until this is done."));
         }
         if card.start_now {
             work = work.push(
@@ -85,10 +88,11 @@ pub fn page<'a>(app: &'a App, card: &'a Card) -> E<'a> {
 /// Turns its sound devices on.
 fn sound(card: &Card) -> E<'_> {
     let turn = |label, heard| {
-        button(Button::Plain, None, label).on(Message::Ask(Ask::Sound {
+        let ask = Ask::Sound {
             vm: card.name.clone(),
             heard,
-        }))
+        };
+        button(Button::Plain, None, label).on_maybe(changes_now(card).then_some(Message::Ask(ask)))
     };
     row![
         turn("Turn audio on", true),
@@ -127,7 +131,12 @@ fn height(app: &App, card: &Card) -> f32 {
     let notices: f32 = (card.more.iter().flat_map(|m| &m.problems))
         .map(notice)
         .sum();
-    (app.size.height - 330.0 - notices).max(250.0)
+    let old = app
+        .board
+        .as_ref()
+        .and_then(host::opening)
+        .map_or(0.0, |_| 118.0);
+    (app.size.height - 330.0 - notices - old).max(250.0)
 }
 
 /// How wide the page is: a wide window has the screen as large as its height takes, and the rest
@@ -165,49 +174,63 @@ fn state(card: &Card) -> E<'_> {
     if card.cpus > 0 {
         s.push_str(&format!(
             " · {} CPU cores · {} of memory",
-            card.cpus,
-            gigabytes(&card.memory)
+            card.cpus, card.memory
         ));
     }
     quiet(s).into()
 }
 
-/// "12G", as reims-ctl writes sizes, as a person does.
-fn gigabytes(s: &str) -> String {
-    match s.strip_suffix('G') {
-        Some(n) => format!("{n} GB"),
-        None => s.to_string(),
-    }
-}
-
-fn has(card: &Card, c: VmCommand) -> bool {
+pub fn has(card: &Card, c: VmCommand) -> bool {
     card.menu.iter().any(|(m, _)| *m == c)
 }
 
-fn told(card: &Card, c: VmCommand) -> Message {
-    Message::Ask(Ask::Vm(card.name.clone(), c))
+/// What does `c` to the VM; None where that would be refused now.
+fn told(card: &Card, c: VmCommand) -> Option<Message> {
+    let can = card.why_not(c).is_none();
+    can.then(|| Message::Ask(Ask::Vm(card.name.clone(), c)))
+}
+
+/// Whether work that changes the VM's settings can begin now.
+fn changes_now(card: &Card) -> bool {
+    card.look != Look::Busy && super::can_edit(card)
+}
+
+/// Why those of `of`, each with its label, can't be done now, where the page does not say so
+/// already of the VM's work under way.
+fn why_grey<'a>(card: &Card, of: impl Iterator<Item = (VmCommand, &'a str)>) -> Option<E<'a>> {
+    let mut whys: Vec<(&str, Vec<&str>)> = Vec::new();
+    for (c, label) in of.filter(|_| card.look != Look::Busy) {
+        let Some(why) = card.why_not(c) else { continue };
+        match whys.iter_mut().find(|(w, _)| *w == why) {
+            Some((_, labels)) => labels.push(label),
+            None => whys.push((why, vec![label])),
+        }
+    }
+    let said =
+        (whys.iter()).map(|(why, labels)| small(format!("{}: {why}", labels.join(", "))).into());
+    (!whys.is_empty()).then(|| column(said.collect::<Vec<E>>()).spacing(4).into())
 }
 
 /// The one thing to do next.
 fn main_button(card: &Card) -> E<'_> {
-    if card.look == Look::Busy {
+    if card.look == Look::Busy && !card.starting {
         return space().into();
     }
     let (look, i, label, c) = if has(card, VmCommand::Resume) {
         (Button::Main, icon::PLAY, "Resume", VmCommand::Resume)
-    } else if card.look == Look::Suspended {
-        (Button::Main, icon::PLAY, "Continue", VmCommand::Start)
     } else if has(card, VmCommand::Start) {
-        (Button::Main, icon::PLAY, "Start", VmCommand::Start)
+        (Button::Main, icon::PLAY, "Start VM", VmCommand::Start)
     } else if has(card, VmCommand::Stop) {
-        (Button::Plain, icon::POWER, "Shut down", VmCommand::Stop)
+        (Button::Plain, icon::POWER, "Stop VM", VmCommand::Stop)
     } else if let Some((c, label)) = (card.menu.first()).filter(|_| card.look == Look::Broken) {
         // All that can be done with one that doesn't read, or whose folder is not there.
-        return button(Button::Plain, None, label).on(told(card, *c)).into();
+        return button(Button::Plain, None, label)
+            .on_maybe(told(card, *c))
+            .into();
     } else {
         return space().into();
     };
-    button(look, Some(i), label).on(told(card, c)).into()
+    button(look, Some(i), label).on_maybe(told(card, c)).into()
 }
 
 /// Its first display as last taken, or that it is off.
@@ -285,39 +308,48 @@ fn guide<'a>(card: &'a Card, g: &'a reims_ctl::desktop::InstallGuide) -> E<'a> {
         ]
         .into()
     } else {
-        body("Choose Reinstall macOS and follow it. The VM restarts a few times by itself.").into()
+        let disk = match g.erase {
+            Some(_) => "the disk you erased",
+            None => "Macintosh HD",
+        };
+        body(format!(
+            "Choose Reinstall macOS and follow it. Pick {disk} when it asks for one. The VM \
+             restarts a few times by itself.",
+        ))
+        .into()
     };
-    let steps: Vec<(E, bool)> = vec![
-        (
-            body("Start the VM, and pick a language in its window.").into(),
-            card.running,
-        ),
-        (
-            body(format!(
-                "Open Disk Utility and select {}. Click Erase, and choose the format APFS. Then \
-                 quit Disk Utility.",
-                // A name as Disk Utility shows it, or a sentence that says which.
-                match g.media.ends_with("Media") {
-                    true => format!("\"{}\"", g.media),
-                    false => g.media.clone(),
-                }
-            ))
-            .into(),
-            false,
-        ),
-        (last, false),
-        (
-            column![
-                body("When you see the macOS desktop, take the installer out."),
-                button(Button::Plain, Some(icon::CHECK), "macOS is installed").on_maybe(
-                    (card.look != Look::Busy).then(|| Message::Ask(Ask::Eject(card.name.clone())))
-                ),
-            ]
-            .spacing(10)
-            .into(),
-            false,
-        ),
-    ];
+    let mut steps: Vec<(E, bool)> = vec![(
+        body("Start the VM, and pick a language in its window.").into(),
+        card.running,
+    )];
+    steps.extend(g.erase.as_ref().map(|media| {
+        let what = body(format!(
+            "Open Disk Utility and select {}. Click Erase, and choose the format APFS. Then quit \
+             Disk Utility.",
+            // A name as Disk Utility shows it, or a sentence that says which.
+            match media.ends_with("Media") {
+                true => format!("\"{media}\""),
+                false => media.clone(),
+            }
+        ));
+        (what.into(), false)
+    }));
+    steps.push((last, false));
+    steps.push((
+        column![
+            body("When you see the macOS desktop, take the installer out."),
+            button(Button::Plain, Some(icon::CHECK), "macOS is installed").on_maybe(
+                changes_now(card).then(|| Message::Ask(Ask::Eject(card.name.clone())))
+            ),
+            small(
+                "If macOS says it cannot identify your keyboard, click Continue there and press the \
+                 keys it asks for. It asks once.",
+            ),
+        ]
+        .spacing(10)
+        .into(),
+        false,
+    ));
     let rows = steps.into_iter().enumerate().map(|(i, (what, done))| {
         let n: E = if done {
             icon::small(icon::CHECK, 18.0, |t| t.good)
@@ -354,10 +386,14 @@ fn beside(card: &Card) -> E<'_> {
         .filter(|(c, ..)| has(card, *c))
         .map(|(c, i, label)| {
             button(Button::Plain, Some(*i), label)
-                .on(told(card, *c))
+                .on_maybe(told(card, *c))
                 .into()
         });
-    row(buttons).spacing(10).wrap().vertical_spacing(10).into()
+    let labels = BESIDE.iter().map(|(c, _, label)| (*c, *label));
+    column![row(buttons).spacing(10).wrap().vertical_spacing(10)]
+        .push(why_grey(card, labels))
+        .spacing(8)
+        .into()
 }
 
 /// All else that can be done with it, and its settings as they are.
@@ -380,13 +416,20 @@ fn rest<'a>(app: &'a App, card: &'a Card, more: &'a More) -> E<'a> {
         return open.into();
     }
     let main = [VmCommand::Start, VmCommand::Stop, VmCommand::Resume];
-    let buttons = (card.menu.iter())
-        .filter(|(c, _)| !main.contains(c) && !BESIDE.iter().any(|b| b.0 == *c))
+    let others = || {
+        let beside = |c: &VmCommand| BESIDE.iter().any(|b| b.0 == *c);
+        (card.menu.iter()).filter(move |(c, _)| !main.contains(c) && !beside(c))
+    };
+    let buttons = others()
         .map(|(c, label)| {
             let grave = matches!(c, VmCommand::Delete | VmCommand::PowerOff);
             let look = if grave { Button::Grave } else { Button::Plain };
-            button(look, None, label).on(told(card, *c)).into()
-        });
+            button(look, None, label).on_maybe(told(card, *c)).into()
+        })
+        .chain(super::shortcut(card).map(|make| {
+            let label = super::SHORTCUT;
+            button(Button::Plain, None, label).on(make).into()
+        }));
     let facts = std::iter::once(("state", more.state.as_str()))
         .chain(more.facts.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .map(|(k, v)| fact(named(k), v));
@@ -398,12 +441,11 @@ fn rest<'a>(app: &'a App, card: &'a Card, more: &'a More) -> E<'a> {
                 .extend(said),
         )
     });
-    column![
-        open,
-        row(buttons).spacing(10).wrap().vertical_spacing(10),
-        super::card(column(facts).spacing(8)),
-    ]
-    .spacing(14)
-    .push(started)
-    .into()
+    let labels = others().map(|(c, label)| (*c, label.as_str()));
+    column![open, row(buttons).spacing(10).wrap().vertical_spacing(10)]
+        .push(why_grey(card, labels))
+        .push(super::card(column(facts).spacing(8)))
+        .spacing(14)
+        .push(started)
+        .into()
 }

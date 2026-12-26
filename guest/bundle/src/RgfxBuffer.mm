@@ -17,8 +17,10 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <unordered_map>
 
 #include "RgfxLog.hpp"
+#include "RgfxEncoder.hpp"
 #include "RgfxManagedLayout.hpp"
 #include "RgfxMemoryShadow.hpp"
 #include "RgfxRegion.hpp"
@@ -222,6 +224,23 @@ void rgfxOwesEscapeNote(RgfxBuffer *buffer, MTLResourceOptions options)
 }
 } // namespace
 
+std::atomic<bool> gRgfxAnyDrawCopies{false};
+
+// The bytes of the process's draw copies, and the most they may take (rgfxLetDrawCopy:).
+static std::atomic<uint64_t> gDrawCopyBytes{0};
+static std::atomic<uint64_t> gDrawCopyMost{0};
+
+// The slow path of RgfxAskedOf.
+static void rgfxDrawCopyAsked(RgfxBuffer *buffer);
+
+/// A question that may come with a write of `buffer`'s bytes by the CPU (RgfxChooseDrawCopies): a
+/// load for a buffer drawn from no copy.
+static inline void RgfxAskedOf(__unsafe_unretained RgfxBuffer *buffer)
+{
+	if (__atomic_load_n(&buffer->_rgfxDrawCopies, __ATOMIC_RELAXED) != 0)
+		rgfxDrawCopyAsked(buffer);
+}
+
 @interface RgfxBuffer () <RgfxMetalBufferInternals>
 @end
 
@@ -269,6 +288,18 @@ void rgfxOwesEscapeNote(RgfxBuffer *buffer, MTLResourceOptions options)
 	// (RGFX_FEATURE_IMPORT_ADDRESSES_LATER): `_gpuAddress` is 0 until its first read asks the
 	// host (RgfxSerializer::pagesBufferAddress), and holds the answer from then on.
 	BOOL _asksAddress;
+	// The buffer's copy to draw from, where it may have one (`_rgfxDrawCopies`,
+	// RgfxChooseDrawCopies): under the lock, but for the count's load and the noted stamp, relaxed.
+	// The command buffers that drew the buffer since a question was last asked of it, the
+	// questions asked, the copy once there is one, and the stamp (RgfxEncoder::keepStamp) of the
+	// last command buffer that noted a draw of it.
+	os_unfair_lock _drawLock;
+	uint32_t _draws;
+	uint32_t _drawAsks;
+	RgfxBuffer *_drawCopy;
+	uint64_t _drawNoted;
+	// A copy: its bytes in gDrawCopyBytes, given back as it goes; 0 for any other buffer.
+	uint64_t _drawCopyBytes;
 	// Held while the buffer's escape note is posted (rgfxNoteEscape:), so a thread whose act
 	// comes while another's posts it returns only once it has gone. No post path takes it.
 	os_unfair_lock _escapeLock;
@@ -392,6 +423,25 @@ void rgfxOwesEscapeNote(RgfxBuffer *buffer, MTLResourceOptions options)
                                    device:(id<MTLDevice>)device
                                serializer:(RgfxSerializer *)serializer
 {
+	return [self bufferForDeviceWithLength:length
+	                               options:options
+	                                 bytes:bytes
+	                             maxLength:maxLength
+	                             writeOnly:NO
+	                                 slabs:slabs
+	                                device:device
+	                            serializer:serializer];
+}
+
++ (instancetype)bufferForDeviceWithLength:(NSUInteger)length
+                                  options:(MTLResourceOptions)options
+                                    bytes:(const void *)bytes
+                                maxLength:(NSUInteger)maxLength
+                                writeOnly:(BOOL)writeOnly
+                                    slabs:(RgfxSlabs *)slabs
+                                   device:(id<MTLDevice>)device
+                               serializer:(RgfxSerializer *)serializer
+{
 	if (length == 0 || (maxLength != 0 && length > maxLength) || RgfxMakesNoResourceOf(options))
 		return nil;
 	if (!rgfxCpuStorage(options)) {
@@ -411,7 +461,8 @@ void rgfxOwesEscapeNote(RgfxBuffer *buffer, MTLResourceOptions options)
 	const uint32_t resolved = static_cast<uint32_t>(
 	    RgfxResolveHazardTracking(options, MTLResourceHazardTrackingModeTracked));
 	RgfxSlabs::Range range;
-	if (!slabs->take(length, resolved, bytes != nullptr ? length : 0, &range))
+	if (!slabs->take(length, writeOnly ? resolved | RgfxSlabSource::kWriteOnly : resolved,
+	                 bytes != nullptr ? length : 0, &range))
 		return nil;
 	if (bytes != nullptr)
 		std::memcpy(range.contents, bytes, length);
@@ -510,16 +561,29 @@ void rgfxOwesEscapeNote(RgfxBuffer *buffer, MTLResourceOptions options)
 	// a shadow in a slab below, which never writes back to read-only memory.
 	const bool managed = (options & MTLResourceStorageModeMask) == MTLResourceStorageModeManaged;
 	if (pointer != nullptr && (writable || !managed) && region->hasPagesBlocks()) {
+		bool cannotWire = false;
 		RgfxBuffer *inPlace = [RgfxBuffer bufferOverPagesOf:pointer
 		                                             length:length
 		                                            options:options
 		                                           writable:writable
+		                                         cannotWire:&cannotWire
 		                                        deallocator:appDeallocator
 		                                             region:region
 		                                             device:device
 		                                         serializer:serializer];
 		if (inPlace != nil)
 			return inPlace;
+		// The guest has too little memory left to wire: nil, as Metal answers a buffer it cannot
+		// place. A shadow would take the bytes again.
+		if (cannotWire) {
+			static std::atomic<bool> logged;
+			if (!logged.exchange(true))
+				rgfxLogLine(@"RgfxBuffer: Metal makes no buffer over %lu MiB of the program's memory: "
+				             "too little of this Mac's memory would be left unwired (the process's "
+				             "first)",
+				            static_cast<unsigned long>(length >> 20));
+			return nil;
+		}
 	}
 	// The GPU's copy is a range of a slab, as a device buffer of these options takes
 	// (RgfxSlabs.hpp). The shadow writes all of it from the memory, so only a null pointer's is
@@ -571,7 +635,8 @@ void rgfxOwesEscapeNote(RgfxBuffer *buffer, MTLResourceOptions options)
 
 // A no-copy buffer over the app's own pages (bufferWithBytesNoCopy): a pages block of them, and a
 // buffer over its view at the pointer's offset in its page, which keeps the block until the host
-// has dropped the buffer. Nil where the kext gives no block, or the device never got a create.
+// has dropped the buffer. Nil where the kext gives no block, or the device never got a create;
+// `*cannotWire` is set where the guest has too little memory left to wire (RgfxWireRoom.hpp).
 // A Managed one is a Managed buffer whose CPU copy is a Shared one over the view
 // (MANAGED_BUFFER_CREATE), which the host makes two copies where its GPU has memory of its own,
 // as Metal keeps the AMD 5300M's no-copy Managed buffer (its GPU sees a CPU write only after a
@@ -600,6 +665,7 @@ void rgfxOwesEscapeNote(RgfxBuffer *buffer, MTLResourceOptions options)
                            length:(NSUInteger)length
                           options:(MTLResourceOptions)options
                          writable:(bool)writable
+                       cannotWire:(bool *)cannotWire
                       deallocator:(void (^)(void *, NSUInteger))appDeallocator
                            region:(RgfxRegion *)region
                            device:(id<MTLDevice>)device
@@ -608,6 +674,7 @@ void rgfxOwesEscapeNote(RgfxBuffer *buffer, MTLResourceOptions options)
 	const MTLResourceOptions hostOptions = writable ? options : options | kBit24;
 	const uint32_t join = (hostOptions & kBit24) != 0 ? kPagesJoinBit24 : kPagesJoin;
 	RgfxRegion::Block block = region->acquirePages(pointer, length, writable, join);
+	*cannotWire = !block.ok && block.cannotWire;
 	if (!block.ok)
 		return nil;
 	// The block's view starts at the page of the pointer's first byte, of the kext's page.
@@ -718,6 +785,13 @@ void rgfxOwesEscapeNote(RgfxBuffer *buffer, MTLResourceOptions options)
 
 RGFX_ANSWERS(std::shared_ptr<RgfxMemoryShadow>, rgfxShadow, _shadow)
 
+- (void)rgfxLetDrawCopy:(uint64_t)mostBytes
+{
+	gDrawCopyMost.store(mostBytes, std::memory_order_relaxed);
+	gRgfxAnyDrawCopies.store(true, std::memory_order_relaxed);
+	__atomic_store_n(&_rgfxDrawCopies, 1, __ATOMIC_RELAXED);
+}
+
 - (instancetype)initWithObjId:(uint64_t)objId
                    gpuAddress:(uint64_t)gpuAddress
                        length:(NSUInteger)length
@@ -730,6 +804,7 @@ RGFX_ANSWERS(std::shared_ptr<RgfxMemoryShadow>, rgfxShadow, _shadow)
 		_gpuAddress = gpuAddress;
 		_length = length;
 		_options = options;
+		_drawLock = OS_UNFAIR_LOCK_INIT;
 		_contents = nullptr;
 		_ownsContents = YES;
 		// A Private buffer's bytes are the GPU's alone: `contents` answers NULL, as Metal
@@ -759,6 +834,7 @@ RGFX_ANSWERS(std::shared_ptr<RgfxMemoryShadow>, rgfxShadow, _shadow)
 		_gpuAddress = gpuAddress;
 		_length = length;
 		_options = options;
+		_drawLock = OS_UNFAIR_LOCK_INIT;
 		_contents = contents; // into the region, or the caller's no-copy pages
 		_ownsContents = NO;
 		_hostDeallocator = [deallocator copy];
@@ -768,6 +844,10 @@ RGFX_ANSWERS(std::shared_ptr<RgfxMemoryShadow>, rgfxShadow, _shadow)
 
 - (void)dealloc
 {
+	// The copy goes before what it lies over.
+	_drawCopy = nil;
+	if (_drawCopyBytes != 0)
+		gDrawCopyBytes.fetch_sub(_drawCopyBytes, std::memory_order_relaxed);
 	// The device buffer's own pages are the guest's alone. The host drops the buffer as the app
 	// lets it go, after any command buffer that names it (each keeps it while it runs), and only
 	// then is the memory under a region-backed one given back (its block, or the no-copy
@@ -791,7 +871,12 @@ RGFX_ANSWERS(std::shared_ptr<RgfxMemoryShadow>, rgfxShadow, _shadow)
 
 // --- MTLBuffer ---------------------------------------------------------------
 
-RGFX_ANSWERS(void *, contents, _contents)
+- (void *)contents
+{
+	RgfxAskedOf(self);
+	return _contents;
+}
+
 RGFX_ANSWERS(NSUInteger, length, _length)
 
 // The bytes the buffer takes, whole 4 KiB pages, as both x86-64 Macs' GPUs answer
@@ -802,6 +887,7 @@ RGFX_ANSWERS(NSUInteger, allocatedSize, _allocatedSize != 0 ? _allocatedSize : _
 
 - (uint64_t)gpuAddress
 {
+	RgfxEndDrawCopies(self); // a shader may write through it
 	RgfxEscapes(self, RGFX_BUFFER_ESCAPED_GPU_ADDRESS);
 	uint64_t at = __atomic_load_n(&_gpuAddress, __ATOMIC_RELAXED);
 	// Where the host placed it, asked of the host at the first read, which answers once the
@@ -851,6 +937,8 @@ RGFX_ANSWERS(NSUInteger, allocatedSize, _allocatedSize != 0 ? _allocatedSize : _
 // keeps the state it is told (RgfxResource).
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state
 {
+	if (state != MTLPurgeableStateKeepCurrent)
+		RgfxEndDrawCopies(self);
 	if (_noCopy) {
 		return MTLPurgeableStateNonVolatile;
 	}
@@ -874,8 +962,15 @@ RGFX_ANSWERS(NSUInteger, allocatedSize, _allocatedSize != 0 ? _allocatedSize : _
 }
 
 // The modes `resourceOptions` holds: an app reads `storageMode` to tell a Managed buffer, whose
-// writes it names with didModifyRange:.
-RGFX_RESOURCE_MODES
+// writes it names with didModifyRange:. ANGLE asks it after each write, of any buffer
+// (RgfxAngleCaller.hpp).
+RGFX_RESOURCE_MODES_BUT_STORAGE
+- (MTLStorageMode)storageMode
+{
+	RgfxAskedOf(self);
+	return static_cast<MTLStorageMode>((self.resourceOptions & MTLResourceStorageModeMask) >>
+	                                   MTLResourceStorageModeShift);
+}
 
 // --- the resource SPI (RgfxMetalPrivate.h) ---------------------------------------------
 
@@ -886,6 +981,7 @@ RGFX_RESOURCE_SPI
 // offset there, which for a Private heap, at NULL, is the offset itself.
 - (void *)virtualAddress
 {
+	RgfxAskedOf(self);
 	if (_contents == nullptr && self.heap != nil) {
 		return reinterpret_cast<void *>(static_cast<uintptr_t>(self.rgfxHeapPlacement));
 	}
@@ -894,6 +990,7 @@ RGFX_RESOURCE_SPI
 
 - (void)didModifyRange:(NSRange)range
 {
+	RgfxAskedOf(self);
 	// A Managed buffer's contents are its CPU copy, in the process's memory: the host copies the
 	// range to the GPU's copy before any command buffer committed after this, on any queue
 	// (RGFX_CMD_BUFFER_DID_MODIFY_RANGE). A Shared or Private buffer has nothing to tell, as
@@ -1368,6 +1465,134 @@ RGFX_ANSWERS(IOSurfaceRef, _aneIOSurface, nullptr)
 }
 
 RGFX_ANSWERS(NSString *, description, [self formattedDescription:0])
+
+// The draw copies (RgfxChooseDrawCopies), inside the class's implementation for its variables.
+
+static void rgfxDrawCopyAsked(RgfxBuffer *buffer)
+{
+	// Let go past the lock: its destroy is posted then, unless a command buffer keeps it.
+	NS_VALID_UNTIL_END_OF_SCOPE __unused RgfxBuffer *gone = nil;
+	os_unfair_lock_lock(&buffer->_drawLock);
+	__atomic_store_n(&buffer->_draws, 0, __ATOMIC_RELAXED);
+	buffer->_drawAsks++;
+	if (buffer->_drawCopy != nil) {
+		gone = buffer->_drawCopy;
+		buffer->_drawCopy = nil;
+		__atomic_store_n(&buffer->_rgfxDrawCopies, 0, __ATOMIC_RELAXED);
+	}
+	os_unfair_lock_unlock(&buffer->_drawLock);
+}
+
+void RgfxEndDrawCopiesOf(RgfxResource *resource)
+{
+	RgfxBuffer *buffer = (RgfxBuffer *)resource;
+	// Let go past the lock: its destroy is posted then, unless a command buffer keeps it.
+	NS_VALID_UNTIL_END_OF_SCOPE __unused RgfxBuffer *gone = nil;
+	os_unfair_lock_lock(&buffer->_drawLock);
+	__atomic_store_n(&buffer->_rgfxDrawCopies, 0, __ATOMIC_RELAXED);
+	gone = buffer->_drawCopy;
+	buffer->_drawCopy = nil;
+	os_unfair_lock_unlock(&buffer->_drawLock);
+}
+
+void RgfxNoteDrawn(RgfxEncoder &enc, __unsafe_unretained RgfxBuffer *buffer, uint64_t at)
+{
+	// Short of the count its command buffer only counts, once.
+	if (__atomic_load_n(&buffer->_draws, __ATOMIC_RELAXED) < kRgfxDrawsBeforeCopy) {
+		if (__atomic_load_n(&buffer->_drawNoted, __ATOMIC_RELAXED) == enc.keepStamp())
+			return;
+		at = RgfxEncoder::kNoNaming;
+	}
+	__atomic_store_n(&buffer->_drawNoted, enc.keepStamp(), __ATOMIC_RELAXED);
+	enc.noteDrawn((__bridge const void *)buffer, at);
+}
+
+// A Managed buffer over the bytes of `buffer`: nil where the process's copies would take more than
+// they may, or the route takes no create.
+static RgfxBuffer *rgfxMakeDrawCopy(__unsafe_unretained RgfxBuffer *buffer)
+{
+	RgfxSerializer *serializer = buffer->_serializer;
+	if (serializer == nullptr)
+		return nil;
+	const uint64_t bytes = buffer->_length;
+	if (gDrawCopyBytes.fetch_add(bytes, std::memory_order_relaxed) + bytes >
+	    gDrawCopyMost.load(std::memory_order_relaxed)) {
+		gDrawCopyBytes.fetch_sub(bytes, std::memory_order_relaxed);
+		return nil;
+	}
+	const MTLResourceOptions options =
+	    (buffer->_options & ~MTLResourceStorageModeMask) | MTLResourceStorageModeManaged;
+	const RgfxCreated made = serializer->createManagedBuffer(
+	    buffer->_objId, buffer->_length, static_cast<uint32_t>(options), buffer->_length,
+	    RgfxSerializer::kDefaultAddressAlign, 0, buffer->_gpuAddress);
+	if (made.obj_id == 0 || serializer->refused(made)) {
+		gDrawCopyBytes.fetch_sub(bytes, std::memory_order_relaxed);
+		return nil;
+	}
+	RgfxBuffer *copy = [[RgfxBuffer alloc] initWithObjId:made.obj_id
+	                                          gpuAddress:made.gpu_address
+	                                              length:buffer->_length
+	                                             options:options
+	                                            contents:buffer->_contents
+	                                         deallocator:nil
+	                                              device:buffer.device
+	                                          serializer:serializer];
+	if (copy != nil) {
+		copy->_ownsAddress = !made.sharesAddress;
+		copy->_drawCopyBytes = bytes;
+	}
+	return copy;
+}
+
+// The copy a command buffer about to be committed draws `buffer` from, nil for the buffer itself,
+// asked once for each command buffer that draws from it, which this counts. The copy is made with
+// the lock let go, as the create's post may wait for the host to take what the control ring holds:
+// a question asked meanwhile then waits for no post. One is seen as the lock is taken again by the
+// count of them, however many command buffers drew the buffer since: the host may have read the
+// bytes before the write that came with it, so what was made is let go, this command buffer draws
+// in place, and a later one asks again.
+static RgfxBuffer *rgfxDrawCopyOf(__unsafe_unretained RgfxBuffer *buffer)
+{
+	bool tried = false;
+	uint32_t asks = 0; // as the making was decided
+	for (RgfxBuffer *made = nil;; made = rgfxMakeDrawCopy(buffer), tried = true) {
+		RgfxBuffer *copy = nil;
+		bool make = false;
+		os_unfair_lock_lock(&buffer->_drawLock);
+		if (buffer->_rgfxDrawCopies != 0 && buffer->_draws < kRgfxDrawsBeforeCopy) {
+			__atomic_store_n(&buffer->_draws, buffer->_draws + 1, __ATOMIC_RELAXED);
+		} else if (buffer->_rgfxDrawCopies != 0) {
+			const bool written = tried && buffer->_drawAsks != asks;
+			if (buffer->_drawCopy == nil && !written)
+				buffer->_drawCopy = made;
+			copy = buffer->_drawCopy;
+			make = copy == nil && !tried;
+			asks = buffer->_drawAsks;
+			if (copy == nil && tried && !written) // none to be had: it stays in place
+				__atomic_store_n(&buffer->_rgfxDrawCopies, 0, __ATOMIC_RELAXED);
+		}
+		os_unfair_lock_unlock(&buffer->_drawLock);
+		if (!make)
+			return copy; // one made and not taken goes here, past the lock
+	}
+}
+
+void RgfxChooseDrawCopies(RgfxEncoder &enc)
+{
+	// One choice for each buffer, so a command buffer names it by one id throughout.
+	std::unordered_map<const void *, uint64_t> chosen;
+	for (const RgfxEncoder::Drawn &d : enc.takeDrawn()) {
+		const auto [at, first] = chosen.emplace(d.buffer, 0);
+		if (first) {
+			if (RgfxBuffer *copy = rgfxDrawCopyOf((__bridge RgfxBuffer *)d.buffer)) {
+				at->second = copy->_objId;
+				enc.keep((__bridge const void *)copy, true);
+			}
+		}
+		if (at->second != 0 && d.at != RgfxEncoder::kNoNaming)
+			enc.renameAt(d.at, at->second);
+	}
+}
 
 // Inside the class's implementation, for its _contents, which -contents answers: no message, so
 // ARC neither retains nor autoreleases the buffer (RgfxBuffer.h). Another object's -contents is

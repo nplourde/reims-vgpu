@@ -83,6 +83,7 @@ enum {
 	// for a why with writable or unchanging memory, and for memory named a sole holder's that is
 	// not named unchanging alone; kIOReturnNotPermitted for memory named a sole holder's whose pages
 	// a writable block of the kext's covers, or while a block of writable memory is being made;
+	// kIOReturnCannotWire for memory to be wired already (kRgfxPagesWiredAlready) that is not;
 	// kIOReturnNoSpace or kIOReturnNoResources where the region or the kext's table has no room
 	// for the block.
 	kRgfxAccelMethodPagesBlock = 4,
@@ -160,8 +161,10 @@ enum {
 	// feature word lacks RGFX_FEATURE_POOL_ADDRESSES. The kext posts the context's POOL_TAKE and
 	// waits for its answer however long the host takes, then maps the block into the process,
 	// read and write and write-back, as its own range: every byte of it reads zero, the host's
-	// zeroing at the take. The process names the block by its pool offset (HEAP_OVER_POOL) and
-	// gives it back through PoolGive; the context's close gives back every block it still holds.
+	// zeroing at the take. A second input, where the kext's word holds
+	// kRgfxKextFeaturePoolWriteCombined, is the take's flags (kRgfxPoolTakeWriteCombined). The
+	// process names the block by its pool offset (HEAP_OVER_POOL) and gives it back through
+	// PoolGive; the context's close gives back every block it still holds.
 	// kIOReturnUnsupported where the device has no pool; kIOReturnBadArgument for 0 bytes or
 	// past RGFX_POOL_TAKE_MAX, or where the context is not open; kIOReturnNoMemory where the
 	// pool has no room for the block (RGFX_STATUS_REFUSED) or the process got no mapping of it,
@@ -417,6 +420,9 @@ enum {
 // unchanging, in the bits from
 // kRgfxPagesWhyShift (kRgfxPagesWhyMask), why not: one of the wire's RGFX_PAGES_WHY_* values, a
 // diagnostic the block's SURFACE_PAGES carries to the host (RGFX_SURFACE_PAGES_WHY_SHIFT).
+// kRgfxPagesWiredAlready, with any memory: the guest has too little memory left to wire
+// (the bundle's RgfxWireRoom.hpp), so the block is made only over memory that a pages block
+// wires already, another process's over memory both map among them.
 enum {
 	kRgfxPagesWritable = 1 << 0,
 	kRgfxPagesUnchanging = 1 << 1,
@@ -424,6 +430,7 @@ enum {
 	kRgfxPagesSoleHolder = 1 << 3,
 	kRgfxPagesHowBits =
 	    kRgfxPagesWritable | kRgfxPagesUnchanging | kRgfxPagesCopyOnWrite | kRgfxPagesSoleHolder,
+	kRgfxPagesWiredAlready = 1 << 4,
 	kRgfxPagesWhyShift = 8,
 	kRgfxPagesWhyMask = 0xf << kRgfxPagesWhyShift,
 };
@@ -570,6 +577,21 @@ enum {
 	// pipeline; set only where the device offers RGFX_FEATURE_EXT_PIPELINE_AWAIT in FEATURES_EXT
 	// (rgfxAwaitKextWord, RgfxSubmitGate.hpp); the x86-64 and arm64e kexts.
 	kRgfxKextFeaturePipelineAwait = 1 << 29,
+	// COMMAND_BUFFER_PIECE on a queue's own submission ring, which the bundle writes itself: the
+	// first ops of a command buffer its process still encodes; set only where the kext took
+	// RGFX_FEATURE_EXT_COMMAND_BUFFER_PIECES in DRIVER_FEATURES_EXT (rgfxPiecesKextWord,
+	// RgfxSurfaceHold.hpp); the x86-64 and arm64e kexts.
+	kRgfxKextFeatureCommandBufferPieces = 1 << 30,
+	// PoolTake's (16) second input, kRgfxPoolTakeWriteCombined: the block mapped write-combined;
+	// the x86-64 kext (RgfxRegionMapping.hpp).
+	kRgfxKextFeaturePoolWriteCombined = 1ull << 32,
+};
+
+// PoolTake's flags.
+enum {
+	// The process's mapping of the block is write-combined (kIOMapWriteCombineCache), for bytes
+	// the process only writes; write-back without it.
+	kRgfxPoolTakeWriteCombined = 1 << 0,
 };
 
 // Where a cached block's header holds its surface's CPU generation, a 64-bit count the kext
@@ -632,7 +654,7 @@ static inline int rgfxAccelCallTakes(unsigned selector, unsigned ins, unsigned o
 	case kRgfxAccelMethodPrivateTake:
 		return ins == 1 && outs == 2;
 	case kRgfxAccelMethodPoolTake:
-		return ins == 1 && (outs == 3 || outs == 4);
+		return (ins == 1 || ins == 2) && (outs == 3 || outs == 4);
 	case kRgfxAccelMethodSharedTextureExport:
 		return ins == 3 && outs == 1;
 	case kRgfxAccelMethodSharedTextureImport:

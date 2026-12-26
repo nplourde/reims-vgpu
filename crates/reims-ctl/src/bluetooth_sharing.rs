@@ -14,14 +14,17 @@
 //! computer's Wi-Fi card can do AirDrop: a program and two units of its own, which run as a user
 //! systemd makes up for them, with the rights over the network a Wi-Fi card is shared by.
 //!
-//! Nothing here runs unless the user asks for it: [`install`] says first what it installs
-//! ([`what`]) and runs one shell script through one `sudo`, and [`remove`] takes all of it out.
+//! Nothing here is installed unless the user asks for it: [`install`] says first what it installs
+//! ([`what`]) and runs one shell script as root ([`Asks`]), and [`remove`] takes all of it out.
+//! [`renew`] puts this install's programs in the place of an older install's. It takes the user's
+//! password as well: root's copies could follow the user's files by themselves only by a service
+//! of root's that runs what it finds there, which gives root to every program of the user's.
 
 use crate::airdrop;
 use crate::bluetooth_address::Address;
 use crate::bluetooth_advertising::{self, SETS};
 use crate::host::{Host, Os, Profile};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -41,8 +44,8 @@ pub const AIRDROP_SOCKET: &str = "/run/reims-vgpu-awdl-radio/guests";
 /// reads, and which adapter it took first ([`ADAPTER`]).
 const STATE: &str = "/var/lib/reims-vgpu-bt-arbiter";
 /// What AirDrop's service wrote down of each Wi-Fi card, root's alone to read, and the link to it,
-/// as systemd places them for a service of a made-up user. A renewal keeps it, so a card that hung
-/// stays off until the service is removed.
+/// as systemd places them for a service of a made-up user. A renewal keeps it, so a card that
+/// cost the computer its connection, or stopped, stays off until the service is removed.
 const AIRDROP_KEPT: [&str; 2] = [
     "/var/lib/private/reims-vgpu-awdl-radio",
     "/var/lib/reims-vgpu-awdl-radio",
@@ -56,6 +59,14 @@ const LISTENERS: &str = "/proc/net/unix";
 const CONTROLLERS: &str = "/sys/class/bluetooth";
 /// There where systemd runs the host (sd_booted(3)).
 const SYSTEMD: &str = "/run/systemd/system";
+
+/// A line of AirDrop's service unit, which says what cards the program beside it leaves alone: one
+/// that this computer uses, but where the card's driver was shown to stand that and a network
+/// joined beside the link, and one of MediaTek's always. A service without it did not, and on some
+/// cards that ended the computer's connection or stopped the card: reims-ctl never starts one
+/// ([`Files::airdrop_is_older`]).
+const KEEPS_OFF: &str = "# Keeps off a Wi-Fi card that this computer uses, unless its driver was shown \
+                         to stand both and a join, and off a MediaTek card always.";
 
 /// The command that installs the service, or renews it.
 pub const INSTALL: &str = "reims-ctl bluetooth-sharing install";
@@ -74,8 +85,8 @@ reims-ctl installs two system services, once, with sudo:
 They run only while they are needed. Only programs you run can reach them.
 Bluetooth's runs as root and may control network and Bluetooth adapters.
 AirDrop's may change this host's network settings, which it needs to share the Wi-Fi card. It
-touches your Wi-Fi card only, and can read AirDrop's own radio frames and no other traffic. It tries
-the card once, for some seconds, right after the install.
+touches your Wi-Fi card only, and can read AirDrop's own radio frames and no other traffic. For now
+it leaves the card alone while this host uses it for a Wi-Fi connection or a hotspot.
 This host goes on using its Bluetooth and Wi-Fi. Its Bluetooth devices drop for a few seconds when a
 VM starts to share them, and again when the service ends, 5 minutes after the last VM stopped.
 A VM with wireless on can connect to Bluetooth devices you paired with this host, such as headphones
@@ -97,6 +108,10 @@ A VM with wireless on can connect to Bluetooth devices you paired with this host
 or a phone, without asking you again. Such a device may then reconnect to the VM while the VM runs,
 and not to this host. So turn wireless on only for VMs you trust.
 reims-ctl bluetooth-sharing remove takes it out again.";
+
+/// The file, in reims-ctl's settings, with the version of the services whose renewal the user put
+/// off ([`put_off_renewal`]).
+const PUT_OFF: &str = "services-put-off";
 
 /// What it asks then.
 pub const QUESTION: &str = "Install it now with sudo?";
@@ -364,6 +379,12 @@ impl Files {
         self.state_of(&self.airdrop)
     }
 
+    /// Whether AirDrop's service is installed and is one from before [`KEEPS_OFF`].
+    pub fn airdrop_is_older(&self) -> bool {
+        let unit = std::fs::read_to_string(&self.airdrop.service_unit).unwrap_or_default();
+        self.airdrop.is_there() && !unit.lines().any(|line| line == KEEPS_OFF)
+    }
+
     fn state_of(&self, service: &Service) -> State {
         if !service.socket_unit.exists() {
             State::NotInstalled
@@ -403,10 +424,15 @@ impl Files {
     /// Which services at hand are older than an install of `program`, with AirDrop's beside it, for
     /// `user`. None where Bluetooth's is not at hand: what is said of that comes first.
     fn old(&self, program: &Path, user: u32) -> Option<Old> {
-        if self.state() != State::Ready {
+        self.old_where(program, user, State::Ready)
+    }
+
+    /// [`Files::old`] of the services that stand as `at_hand`.
+    fn old_where(&self, program: &Path, user: u32, at_hand: State) -> Option<Old> {
+        if self.state() != at_hand {
             return None;
         }
-        let airdrop = self.airdrop_state() == State::Ready
+        let airdrop = self.airdrop_state() == at_hand
             && self.airdrop_stale(&program.with_file_name(airdrop::NAME), user);
         match (self.stale(program, user), airdrop) {
             (true, true) => Some(Old::Both),
@@ -414,6 +440,42 @@ impl Files {
             (false, true) => Some(Old::AirDrop),
             (false, false) => None,
         }
+    }
+
+    /// The services that are `old` and their programs, `program` and `airdrop`, as an install puts
+    /// them there for `user`.
+    fn renewed<'a>(
+        &self,
+        old: Old,
+        program: &'a Path,
+        airdrop: &'a Path,
+        user: u32,
+    ) -> Result<(Vec<Part<'_>>, Vec<&'a Path>)> {
+        let mut parts = Vec::new();
+        let mut programs = Vec::new();
+        if old.bluetooth() {
+            parts.push(self.bluetooth_part(user, size(program)?));
+            programs.push(program);
+        }
+        if old.airdrop() {
+            parts.push(self.airdrop_part(user, size(airdrop)?));
+            programs.push(airdrop);
+        }
+        Ok((parts, programs))
+    }
+
+    /// The version of the services an install of `program`, with AirDrop's beside it, puts there for
+    /// `user`: a hash of the programs and the units. None where `program` can't be read.
+    fn version(&self, program: &Path, user: u32) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(std::fs::read(program).ok()?);
+        hash.update(std::fs::read(program.with_file_name(airdrop::NAME)).unwrap_or_default());
+        for part in [self.bluetooth_part(user, 0), self.airdrop_part(user, 0)] {
+            hash.update(part.socket_text);
+            hash.update(part.service_text);
+        }
+        Some(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
     }
 
     /// The Bluetooth sharing service for `user`, whose program has `size` bytes. It can't have a
@@ -465,7 +527,8 @@ impl Files {
     /// kernel's settings stay open to it, as it turns IPv6 off on the interfaces it makes.
     fn airdrop_part(&self, user: u32, size: u64) -> Part<'_> {
         let own = format!(
-            "DynamicUser=yes\n\
+            "{KEEPS_OFF}\n\
+             DynamicUser=yes\n\
              StateDirectory={}\n\
              AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW\n\
              CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW\n\
@@ -552,6 +615,110 @@ impl Old {
         format!(
             "this host's {services} from an earlier version of reims-vgpu: {INSTALL} renews {them}"
         )
+    }
+
+    /// [`Old::says`], to root.
+    fn says_to_root(self) -> String {
+        format!(
+            "{}. Run that as the user who runs the VMs, without sudo",
+            self.says()
+        )
+    }
+
+    fn bluetooth(self) -> bool {
+        self != Old::AirDrop
+    }
+
+    fn airdrop(self) -> bool {
+        self != Old::Bluetooth
+    }
+
+    /// Their names, for a sentence that begins with them.
+    fn names(self) -> &'static str {
+        match self {
+            Old::Bluetooth => "The Bluetooth sharing service is",
+            Old::AirDrop => "The AirDrop service is",
+            Old::Both => "The Bluetooth sharing and AirDrop services are",
+        }
+    }
+
+    /// What an update says before it renews them, with what that does to the VMs that `run`.
+    fn begins(self, run: &[(String, crate::wireless::Uses)]) -> String {
+        let begins = format!("Updating this host's {}. {}", self.named(), self.sudo());
+        let lines: Vec<_> = std::iter::once(begins).chain(self.touches(run)).collect();
+        lines.join("\n")
+    }
+
+    /// What the terminal interface says as it asks whether to renew them.
+    fn asked(self, run: &[(String, crate::wireless::Uses)]) -> String {
+        let newer = if self == Old::Both {
+            "newer ones"
+        } else {
+            "a newer one"
+        };
+        let asked = format!(
+            "You installed this host's {} with an earlier version of reims-vgpu, and this version \
+             brings {newer}. {}",
+            self.named(),
+            self.sudo()
+        );
+        let parts: Vec<_> = std::iter::once(asked).chain(self.touches(run)).collect();
+        parts.join("\n\n")
+    }
+
+    fn named(self) -> &'static str {
+        match self {
+            Old::Bluetooth => "Bluetooth sharing service",
+            Old::AirDrop => "AirDrop service",
+            Old::Both => "Bluetooth sharing and AirDrop services",
+        }
+    }
+
+    /// Why a renewal at a terminal takes a password.
+    fn sudo(self) -> String {
+        let programs = match self {
+            Old::Both => "programs they run",
+            _ => "program it runs",
+        };
+        format!("sudo may ask for your password, as only root can replace the {programs}.")
+    }
+
+    /// What a renewal of them does to the VMs that `run`, each with what it has of the services;
+    /// None where it does nothing to any.
+    ///
+    /// A renewed service stops first. The link a VM's adapter has to Bluetooth's then ends, and the
+    /// adapter tells macOS that it failed: macOS drops its links and resets it, and it links again,
+    /// all by itself and under the same address, so that macOS keeps its pairings. After a stop of
+    /// 16 s it was linked again 5 s after the service's return, and a mouse was back 1 s later
+    /// (measured on macOS 26.7.2). The driver of its Wi-Fi card asks for the radio again 5 s after
+    /// it lost it (guest/wlan/src/RwlnAwdl.hpp, `rwlnAwdlAgainMs`); whether macOS goes on with a
+    /// file it was sending is not measured.
+    fn touches(self, run: &[(String, crate::wireless::Uses)]) -> Option<String> {
+        let names = |has: &dyn Fn(&crate::wireless::Uses) -> bool| {
+            let names: Vec<_> = run.iter().filter(|(_, u)| has(u)).map(|(n, _)| n).collect();
+            let (last, first) = names.split_last()?;
+            Some(match first {
+                [] => last.to_string(),
+                _ => {
+                    let first: Vec<_> = first.iter().map(|n| n.as_str()).collect();
+                    format!("{} and {last}", first.join(", "))
+                }
+            })
+        };
+        let bluetooth = names(&|u| self.bluetooth() && u.bluetooth).map(|vms| {
+            format!(
+                "Bluetooth devices of {vms}, and this host's own, disconnect for some seconds. They \
+                 stay paired, and Bluetooth comes back by itself."
+            )
+        });
+        let airdrop = names(&|u| self.airdrop() && u.airdrop).map(|vms| {
+            format!(
+                "A file under way over AirDrop in {vms} may not arrive: send it again. AirDrop comes \
+                 back by itself."
+            )
+        });
+        let said: Vec<_> = bluetooth.into_iter().chain(airdrop).collect();
+        (!said.is_empty()).then(|| said.join(" "))
     }
 }
 
@@ -751,6 +918,96 @@ pub fn renewal() -> Option<String> {
     Old::here().map(Old::says)
 }
 
+/// What the [`renew`] of the services that [`renewal`] tells of does to the VMs that run now, in
+/// whole sentences; None where none of them uses those services.
+pub fn renewal_touches() -> Option<String> {
+    Old::here()?.touches(&that_run())
+}
+
+/// What an update says before it has [`renew`] ask for the password at the terminal; None where
+/// [`renewal`] tells of nothing.
+pub fn renewal_begins() -> Option<String> {
+    let begins = Old::here()?.begins(&that_run());
+    Some(format!("{begins}{}", why_now("\n", &Files::host())))
+}
+
+/// What the terminal interface says as it asks whether to renew them; None where [`renewal`] tells of
+/// nothing.
+pub fn renewal_asked() -> Option<String> {
+    let asked = Old::here()?.asked(&that_run());
+    Some(format!("{asked}{}", why_now("\n\n", &Files::host())))
+}
+
+/// Why a renewal is not to wait, after `apart`, where the AirDrop service in `files` is one that no
+/// VM is given ([`Files::airdrop_is_older`]); else nothing.
+fn why_now(apart: &str, files: &Files) -> String {
+    if !files.airdrop_is_older() {
+        return String::new();
+    }
+    format!(
+        "{apart}The earlier AirDrop service can cut this computer off its Wi-Fi. VMs \
+         you start from now on don't use it, and one that runs already does until it is updated."
+    )
+}
+
+/// The user's VMs, each with what it uses of the services now.
+fn that_run() -> Vec<(String, crate::wireless::Uses)> {
+    let vms = crate::vm::Registry::load().unwrap_or_default().vms;
+    (vms.iter())
+        .filter_map(|e| crate::vm::Vm::load(&e.dir).ok())
+        .map(|vm| (vm.name().to_string(), crate::wireless::uses(&vm)))
+        .collect()
+}
+
+/// Whether the user said "not now" to a renewal ([`put_off_renewal`]) and the services this install
+/// carries are still those of then: the next ones are asked about again.
+pub fn renewal_put_off() -> bool {
+    let put_off = std::fs::read_to_string(put_off_file()).ok();
+    put_off.is_some_and(|version| carried_version().is_some_and(|now| now == version.trim()))
+}
+
+/// Keeps that the user said "not now" to the renewal of the services this install carries.
+pub fn put_off_renewal() -> Result<()> {
+    let version = carried_version().context("no service to renew with")?;
+    let file = put_off_file();
+    if let Some(folder) = file.parent() {
+        std::fs::create_dir_all(folder).with_context(|| folder.display().to_string())?;
+    }
+    crate::record::replace(&file, format!("{version}\n").as_bytes())
+        .with_context(|| format!("write {}", file.display()))
+}
+
+fn put_off_file() -> PathBuf {
+    crate::paths::config_dir().join(PUT_OFF)
+}
+
+/// [`renewal`] for root, as in `sudo reims-ctl update`, for whom no service is: of the user's whose
+/// they are, who is to renew them.
+pub fn renewal_told_to_root() -> Option<String> {
+    let files = Files::host();
+    let whose = owner(&files.bluetooth.socket).filter(|_| user() == 0)?;
+    let old = files.old_where(&beside_qemu().ok()?, whose, State::AnotherUsers)?;
+    Some(old.says_to_root())
+}
+
+/// The user whose the file at `path` is.
+#[cfg(unix)]
+fn owner(path: &Path) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().map(|m| m.uid())
+}
+
+/// No Windows host has the service.
+#[cfg(windows)]
+fn owner(_: &Path) -> Option<u32> {
+    None
+}
+
+/// The version of the services this install carries.
+fn carried_version() -> Option<String> {
+    Files::host().version(&beside_qemu().ok()?, user())
+}
+
 /// How the service stands on this host, for `reims-ctl bluetooth-sharing`.
 pub fn status(host: Host) -> String {
     if host.os != Os::Linux {
@@ -780,7 +1037,7 @@ pub fn status(host: Host) -> String {
     let airdrop = match airdrop_here(host) {
         Some((_, card)) => {
             let old = matches!(old, Some(Old::AirDrop | Old::Both));
-            let says = airdrop::service_says(&card, files.airdrop_state(), old);
+            let says = airdrop::service_says(&card, &files, old);
             format!(" {says}")
         }
         None => String::new(),
@@ -813,6 +1070,42 @@ pub fn installable(host: Host) -> Result<PathBuf> {
     beside_qemu()
 }
 
+/// What asks the user for the password that an install as root takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Asks {
+    /// sudo, at the terminal reims-ctl runs in.
+    Terminal,
+    /// The desktop, in a window of its own, by polkit's pkexec.
+    Window,
+}
+
+/// Puts this install's services in the place of the older ones that [`renewal`] tells of, and
+/// returns what was done. It asks nothing but the password, by `asks`, and installs none that was
+/// not there.
+pub fn renew(asks: Asks) -> Result<String> {
+    let program = installable(Host::current())?;
+    let files = Files::host();
+    let Some(old) = files.old(&program, user()) else {
+        return Ok("The services are this version's already".into());
+    };
+    let airdrop = program.with_file_name(airdrop::NAME);
+    let (parts, programs) = files.renewed(old, &program, &airdrop, user())?;
+    put_there(&parts, &programs, asks).map_err(|e| match e.downcast::<NoDialog>() {
+        Ok(e) => NoDialog(format!("Not updated: {e}")).into(),
+        Err(e) => anyhow!("Not updated: {e:#}"),
+    })?;
+    for part in &parts {
+        if files.state_of(part.service) != State::Ready {
+            bail!(
+                "{} is updated, but it is stopped (systemctl status {0} says why): {INSTALL} \
+                 starts it again",
+                part.service.name
+            );
+        }
+    }
+    Ok(format!("{} updated", old.names()))
+}
+
 /// Installs the service for the user that runs reims-ctl, or renews it, and AirDrop's with it where
 /// this computer's Wi-Fi card can do it, once `confirm` said yes to what it does.
 pub fn install(host: Host, confirm: &dyn Fn(&str) -> bool) -> Result<String> {
@@ -822,27 +1115,13 @@ pub fn install(host: Host, confirm: &dyn Fn(&str) -> bool) -> Result<String> {
         return Ok("Nothing was installed".into());
     }
     let files = Files::host();
-    let size = |program: &Path| {
-        let there = std::fs::metadata(program).with_context(|| program.display().to_string());
-        there.map(|m| m.len())
-    };
     let mut parts = vec![files.bluetooth_part(user(), size(&program)?)];
     if let Some(airdrop) = &airdrop {
         parts.push(files.airdrop_part(user(), size(airdrop)?));
     }
-    let mut programs = Command::new("cat")
-        .arg("--")
-        .arg(&program)
-        .args(&airdrop)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .spawn()
-        .context("run cat")?;
-    let from = programs.stdout.take().map_or(Stdio::null(), Stdio::from);
-    let done = as_root(&install_script(&parts), from, "");
-    // It ended as its reader did.
-    let _ = programs.wait();
-    done?;
+    let programs = std::iter::once(&program).chain(&airdrop);
+    let programs: Vec<_> = programs.map(PathBuf::as_path).collect();
+    put_there(&parts, &programs, Asks::Terminal)?;
     if files.state() != State::Ready {
         bail!("the Bluetooth sharing service is installed, but {NOT_LISTENING}");
     }
@@ -851,7 +1130,9 @@ pub fn install(host: Host, confirm: &dyn Fn(&str) -> bool) -> Result<String> {
     }
     match files.airdrop_state() {
         State::Ready => {
-            println!("Trying this host's Wi-Fi card for AirDrop, which takes some seconds");
+            println!(
+                "Asking about this host's Wi-Fi card for AirDrop, which can take some seconds"
+            );
             // The first question to the service, while the user is there.
             let says = airdrop_here(host).map(|(_, card)| format!(". {}", card.says));
             let says = says.unwrap_or_default();
@@ -865,6 +1146,32 @@ pub fn install(host: Host, confirm: &dyn Fn(&str) -> bool) -> Result<String> {
             airdrop::NAME
         ),
     }
+}
+
+/// The size of the program `program`.
+fn size(program: &Path) -> Result<u64> {
+    let there = std::fs::metadata(program).with_context(|| program.display().to_string());
+    there.map(|m| m.len())
+}
+
+/// Runs the script that installs `parts` from their `programs`, as root.
+fn put_there(parts: &[Part], programs: &[&Path], asks: Asks) -> Result<()> {
+    let mut read = Command::new("cat")
+        .arg("--")
+        .args(programs)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .context("run cat")?;
+    let from = read.stdout.take().map_or(Stdio::null(), Stdio::from);
+    let script = install_script(parts);
+    let done = match asks {
+        Asks::Terminal => as_root(&script, from, ""),
+        Asks::Window => by_the_desktop("pkexec".as_ref(), &script, from),
+    };
+    // It ended as its reader did.
+    let _ = read.wait();
+    done
 }
 
 /// Takes the service out, and what it kept, and AirDrop's where it is there.
@@ -919,6 +1226,67 @@ fn as_root(script: &str, input: Stdio, leaves: &str) -> Result<()> {
         Err(e) => Err(e).context("run sudo"),
         Ok(s) if !s.success() => bail!("sudo did not finish it ({s}){leaves}"),
         Ok(_) => Ok(()),
+    }
+}
+
+/// Why the desktop asked for no password: it has nothing that does, as a session with no polkit
+/// agent. A terminal can ask for it.
+#[derive(Debug)]
+pub struct NoDialog(String);
+
+impl std::fmt::Display for NoDialog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NoDialog {}
+
+/// What [`by_the_desktop`] has pkexec's shell run: the script it is given, any failure of which is a
+/// 1, as 126 and 127 are pkexec's own.
+const ITS_FAILURE: &str = "/bin/sh -c \"$0\" || exit 1";
+
+/// The last word of what pkexec runs, which the shell ignores: the desktop's question shows the
+/// command by its first 38 characters and its last 37, so it ends in this.
+const WHAT_FOR: &str = "reims-ctl updates your VMs' services";
+
+/// Runs the shell script `script` as root by polkit's `pkexec`, with `input` as its standard input:
+/// the desktop asks for the password in a window of its own. pkexec never asks on the terminal this
+/// was started from, which the user need not see.
+fn by_the_desktop(pkexec: &Path, script: &str, input: Stdio) -> Result<()> {
+    let mut asked = Command::new(pkexec);
+    asked
+        .args(["--disable-internal-agent", "/bin/sh", "-c", ITS_FAILURE])
+        .args([script, WHAT_FOR])
+        // One that /etc/shells has not, pkexec refuses.
+        .env_remove("SHELL")
+        .stdin(input)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let ended = match asked.output() {
+        Err(e) if e.kind() == ErrorKind::NotFound => bail!(NoDialog(format!(
+            "this desktop has no pkexec to ask for your password with. Run {INSTALL} in a terminal"
+        ))),
+        ended => ended.context("run pkexec")?,
+    };
+    let said = String::from_utf8_lossy(&ended.stderr);
+    match ended.status.code() {
+        Some(0) => Ok(()),
+        // pkexec(1), "RETURN VALUE".
+        Some(126) => bail!("the question for the password was closed"),
+        // pkexec's own words for a wrong password, and for a user who may not run it at all. Its 127
+        // is also that nothing here could ask.
+        Some(127) if said.contains("Not authorized") => {
+            bail!("no administrator's password was given")
+        }
+        Some(127) => bail!(NoDialog(format!(
+            "this desktop has nothing that asks for your password. Run {INSTALL} in a terminal, \
+             which asks for it there"
+        ))),
+        _ => {
+            let last = said.lines().rfind(|l| !l.trim().is_empty());
+            bail!("{}", last.unwrap_or("the install ended early"))
+        }
     }
 }
 

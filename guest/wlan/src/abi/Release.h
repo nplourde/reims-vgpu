@@ -37,6 +37,42 @@
 #define RWLN_TYPES 0
 #endif
 
+// Whether the kext with AWDL tells the family the channel of each link and each move
+// (../RwlnLink.hpp, saysChannel), which macOS 14 and older need for AWDL to have it.
+#if RWLN_MACOS < 15 && RWLN_AWDL
+#define RWLN_SAYS_CHANNEL 1
+#else
+#define RWLN_SAYS_CHANNEL 0
+#endif
+
+// Whether another Mac may show its screen in the guest over AWDL (../RwlnPayloads.hpp,
+// rwlnPutCapabilities): in macOS 26 on x86-64. No arm64 guest has been tried with it.
+#if RWLN_MACOS >= 26 && !defined(__arm64e__) && !defined(RWLN_TEST_ARM64E)
+#define RWLN_AWDL_AIRPLAY 1
+#else
+#define RWLN_AWDL_AIRPLAY 0
+#endif
+
+// Whether macOS waits for an answer of the driver's to a request about a peer (../RwlnAwdl.hpp).
+#define RWLN_AWDL_TELLS_PEERS (!RWLN_SKYWALK || RWLN_AWDL_AIRPLAY)
+
+// Whether macOS is told only of the windows that its own plan has (../RwlnAwdl.hpp, told): macOS 14
+// and newer on x86-64, where that has run.
+#if RWLN_MACOS >= 14 && !defined(__arm64e__) && !defined(RWLN_TEST_ARM64E)
+#define RWLN_AWDL_KEEPS_PLAN 1
+#else
+#define RWLN_AWDL_KEEPS_PLAN 0
+#endif
+
+// Whether macOS is told of each frame that goes to one peer (../ReimsWlanAwdl.cpp, countSent). What
+// the method for it does was read in macOS 26, 15 and 14 on x86-64, and not on arm64. The family of
+// macOS 13 and older counts the frames itself, as the driver takes them from its queues.
+#if RWLN_AWDL && RWLN_SKYWALK && !defined(__arm64e__) && !defined(RWLN_TEST_ARM64E)
+#define RWLN_AWDL_COUNTS_SENT 1
+#else
+#define RWLN_AWDL_COUNTS_SENT 0
+#endif
+
 #if RWLN_AWDL
 #define ReimsWlan ReimsWlanDirect
 #define ReimsWlanInterface ReimsWlanDirectInterface

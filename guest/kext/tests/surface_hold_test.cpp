@@ -63,12 +63,24 @@ int main()
 	check(RGFX_FEATURE_EXT_MANAGED_PLACE == (1u << 10), "the host's pick is bit 10");
 	check(rgfxDriverFeaturesExt(RGFX_FEATURE_EXT_MANAGED_PLACE) == RGFX_FEATURE_EXT_MANAGED_PLACE,
 	      "the host's pick taken where offered, by both kexts");
+	// The host's later pick of an image of its own for one (bit 12), taken where offered by both.
+	check(RGFX_FEATURE_EXT_MANAGED_OWN_COPY == (1u << 12), "the later pick is bit 12");
+	check(rgfxDriverFeaturesExt(RGFX_FEATURE_EXT_MANAGED_OWN_COPY) ==
+	          RGFX_FEATURE_EXT_MANAGED_OWN_COPY,
+	      "the later pick taken where offered, by both kexts");
+	// A long command buffer's first ops ahead of its commit (bit 13), taken where offered by both
+	// kexts (rgfxPiecesKextWord).
+	check(RGFX_FEATURE_EXT_COMMAND_BUFFER_PIECES == (1u << 13), "the pieces are bit 13");
+	check(rgfxDriverFeaturesExt(RGFX_FEATURE_EXT_COMMAND_BUFFER_PIECES) ==
+	          RGFX_FEATURE_EXT_COMMAND_BUFFER_PIECES,
+	      "the pieces taken where offered, by both kexts");
 	check(rgfxDriverFeaturesExt(~0u) ==
 	          (RGFX_FEATURE_EXT_SURFACE_HOLD | RGFX_FEATURE_EXT_DISPLAY_RATE |
 	           RGFX_FEATURE_EXT_STOP_REQUEST | RGFX_FEATURE_EXT_QUEUE_COUNT |
 	           RGFX_FEATURE_EXT_TEXTURE_CREATOR |
 	           (RGFX_GUEST_ARM64 ? 0u : RGFX_FEATURE_EXT_RESUMED) |
-	           RGFX_FEATURE_EXT_MANAGED_PLACE),
+	           RGFX_FEATURE_EXT_MANAGED_PLACE | RGFX_FEATURE_EXT_MANAGED_OWN_COPY |
+	           RGFX_FEATURE_EXT_COMMAND_BUFFER_PIECES),
 	      "no unknown bit taken");
 	// Displays connected or not (bit 4): the x86-64 kext takes it only where BAR 5 maps the
 	// scanouts' whole span, where the displays after display 0 then scan out; the arm64e kext
@@ -130,6 +142,22 @@ int main()
 	      "taken: the host's pick");
 	check(rgfxManagedPlaceKextWord(kRgfxKextFeaturePagesBlock | kRgfxKextFeatureManagedPlace,
 	                               RGFX_FEATURE_EXT_TEXTURE_CREATOR) == kRgfxKextFeaturePagesBlock,
+	      "not taken: none");
+	// Each of them, taken and not, keeps the bits past the word's low half.
+	const uint64_t high = kRgfxKextFeaturePoolWriteCombined | 1ull << 63;
+	for (const uint32_t taken : {0u, ~0u})
+		check((rgfxManagedPlaceKextWord(
+		           rgfxCreatorKextWord(rgfxHoldKextWord(~0ull, taken), taken), taken) &
+		       high) == high,
+		      "the high bits kept");
+
+	// And the pieces only where COMMAND_BUFFER_PIECES was taken.
+	check(rgfxPiecesKextWord(kRgfxKextFeaturePagesBlock,
+	                         RGFX_FEATURE_EXT_COMMAND_BUFFER_PIECES) ==
+	          (kRgfxKextFeaturePagesBlock | kRgfxKextFeatureCommandBufferPieces),
+	      "taken: the pieces");
+	check(rgfxPiecesKextWord(kRgfxKextFeaturePagesBlock | kRgfxKextFeatureCommandBufferPieces,
+	                         RGFX_FEATURE_EXT_MANAGED_PLACE) == kRgfxKextFeaturePagesBlock,
 	      "not taken: none");
 
 	// The flag: a texture over a buffer, where the kext took the hold.

@@ -30,6 +30,11 @@
 //! line shows that has one (a read of guest memory, a question to Metal) is read before the line,
 //! whether or not it is written.
 //!
+//! **No thread waits for the file stderr is.** A line for stderr is given to the log's writer, a
+//! thread of its own, with its time ([`writer`]): a disk that stands holds up no thread that works
+//! for the guest, and none that holds a lock. What the process's end does for the lines still
+//! waiting, and what can be lost, is there.
+//!
 //! **A warn or error line is written once per kind.** Such a line says a fallback, a refusal or a
 //! failure, whose cause may come again at every event that meets it (a guest's message, a frame,
 //! an object's release). This logger writes the first line of each kind at its level, and each
@@ -45,15 +50,17 @@
 //! and trace lines, are written as they come: a line at info is never on a path every event takes
 //! (docs/conventions.md).
 
+mod writer;
+
 use std::fmt::Write as _;
-use std::io::Write as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, UNIX_EPOCH};
 
 use log::{Level, LevelFilter, Log, Metadata, Record};
 
-use crate::core::sync::Mutex;
+use crate::core::sync::{Mutex, lock_unless_orphaned};
+use writer::{Room, Writer};
 
 /// The environment variable that turns the stderr logger on, and holds its filter.
 pub const ENV_VAR: &str = "REIMS_VGPU_LOG";
@@ -219,11 +226,68 @@ fn civil_from_days(days: u64) -> (u64, u64, u64) {
     (yoe + era * 400 + u64::from(month <= 2), month, day)
 }
 
-/// Writes `lines`, whole lines with their newlines, one or several, on stderr, each after their
-/// time ([`LineTime::now`]) and a space ([`timed`]), in one write, so they never interleave with
-/// another thread's: how each line of the library's reaches stderr (the module docs).
+/// The process's writer of stderr.
+static STDERR: Writer = Writer::new(crate::os::write_stderr, crate::os::threads_ended);
+
+/// Has `lines`, whole lines with their newlines, one or several, written on stderr, each after
+/// their time ([`LineTime::now`]) and a space ([`timed`]), in one write, so they never interleave
+/// with another thread's: how each line of the library's reaches stderr (the module docs). It
+/// waits for no write ([`writer`]).
 pub fn write_stderr(lines: &str) {
-    let _ = std::io::stderr().write_all(timed(LineTime::now(), lines).as_bytes());
+    give(Room::Kept, lines);
+}
+
+/// [`write_stderr`] for the line the process ends with: it is written, and every line before it,
+/// before this returns, unless the file takes nothing for [`writer::FINISH_BOUND`].
+pub fn write_last(lines: &str) {
+    give(Room::Last, lines);
+    finish();
+}
+
+/// Waits until every line given so far is on stderr, [`writer::FINISH_BOUND`] at most and once a
+/// process at that: for the process's end ([`writer`]), and for a test's child that writes on stderr
+/// itself and has its lines read in order with the library's.
+pub fn finish() {
+    STDERR.finish();
+}
+
+/// Waits for a tenth of a second at most until every line given so far is on stderr, for a fault's
+/// handler: it takes no lock and allocates nothing. `pause` sleeps a millisecond.
+pub fn settle_in_a_fault(pause: impl Fn()) {
+    for _ in 0..100 {
+        if STDERR.unwritten() == 0 {
+            return;
+        }
+        pause();
+    }
+}
+
+/// Waits until every line given so far is on stderr, [`writer::FINISH_BOUND`] at most, in a process
+/// that goes on: after a lost device's report, which no end of the process may lose, a crash of the
+/// driver's right behind it among them.
+pub fn settle() {
+    STDERR.settle();
+}
+
+/// The process's end began: no line waits longer than [`writer::FINISH_BOUND`] for another thread
+/// from here on ([`writer`]).
+pub fn end() {
+    STDERR.end();
+}
+
+/// Has a thread take the queue's lock, give `lines` under it and keep it for good, for a test's
+/// child: what an ended thread leaves, or one that stands.
+#[cfg(test)]
+pub(crate) fn keep_the_lock(lines: &str) {
+    STDERR.keep_the_lock(timed(LineTime::now(), lines));
+}
+
+fn give(room: Room, lines: &str) {
+    if STDERR.give(room, timed(LineTime::now(), lines)) {
+        // The exit waits for what is not written yet, in a process that never arms the exit gate
+        // too.
+        crate::exit_gate::arm_the_log();
+    }
 }
 
 /// `lines`, each after `time` and a space: a block of several lines, which one write puts on
@@ -495,7 +559,7 @@ impl Log for Logger {
             return;
         }
         // The hook is called without the lock: it may write lines of its own, or be replaced.
-        let hook = self.hook.lock().clone();
+        let hook = self.hook();
         let up_to = self.level(record.target(), hook.as_ref().map(|(level, _)| *level));
         if record.level() > up_to {
             return;
@@ -503,7 +567,9 @@ impl Log for Logger {
         // A warn or error line after its kind's first is a debug line, counted (the module
         // docs).
         let site = Site::of(record);
-        let first = (site.as_ref()).is_none_or(|site| self.kinds.lock().note(site));
+        let first = (site.as_ref()).is_none_or(|site| {
+            lock_unless_orphaned(&self.kinds).is_none_or(|mut kinds| kinds.note(site))
+        });
         let level = if first { record.level() } else { Level::Debug };
         if level > up_to {
             return;
@@ -511,13 +577,18 @@ impl Log for Logger {
         let mut message = String::new();
         // A `Display` impl that fails leaves what it wrote.
         let _ = write!(message, "{}", record.args());
-        if let (true, Some(site)) = (first, &site) {
-            self.kinds.lock().describe(site, record.target(), &message);
+        if let (true, Some(site)) = (first, &site)
+            && let Some(mut kinds) = lock_unless_orphaned(&self.kinds)
+        {
+            kinds.describe(site, record.target(), &message);
         }
         write_to(hook, level, record.target(), &message);
     }
 
-    fn flush(&self) {}
+    /// Waits for the lines given to stderr's writer ([`finish`]).
+    fn flush(&self) {
+        finish();
+    }
 }
 
 /// Writes `message`, a line of `level` and `target` the filter passed, to `hook`, or to stderr
@@ -525,20 +596,34 @@ impl Log for Logger {
 fn write_to(hook: Option<HookEntry>, level: Level, target: &str, message: &str) {
     match hook {
         Some((_, hook)) => hook(level, target, message),
-        None => write_stderr(&stderr_line(level, target, message)),
+        None => {
+            let room = if level >= Level::Debug {
+                Room::Detail
+            } else {
+                Room::Kept
+            };
+            give(room, &stderr_line(level, target, message));
+        }
     }
 }
 
 impl Logger {
+    /// The hook, if there is one, and none where an ended thread held its lock
+    /// ([`lock_unless_orphaned`]).
+    fn hook(&self) -> Option<HookEntry> {
+        lock_unless_orphaned(&self.hook).and_then(|hook| hook.clone())
+    }
+
     /// Writes the line counting the lines that came after their kind's first since the last
     /// such line, where any did ([`Kinds::repeats`]): a summary, at info, under
     /// [`REPEATS_TARGET`], where the filter takes it.
     fn write_repeats(&self) {
-        let hook = self.hook.lock().clone();
+        let hook = self.hook();
         if Level::Info > self.level(REPEATS_TARGET, hook.as_ref().map(|(level, _)| *level)) {
             return;
         }
-        let Some(line) = self.kinds.lock().repeats() else {
+        let kinds = lock_unless_orphaned(&self.kinds);
+        let Some(line) = kinds.and_then(|mut kinds| kinds.repeats()) else {
             return;
         };
         write_to(hook, Level::Info, REPEATS_TARGET, &line);

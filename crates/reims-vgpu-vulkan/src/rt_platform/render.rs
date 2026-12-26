@@ -30,13 +30,14 @@
 //!   `uint` at its position there (the position itself without one). An indexed patch draw's
 //!   control point `j` of that patch is the vertex the index at `patch_id * N + j` of its
 //!   control-point index buffer names, `N` the function's control points per patch, each index
-//!   of the state's control-point index type. Metal's refusals, each drawing nothing, counted
-//!   (`rt-refused-metal`): a patch index buffer offset that is not a multiple of 4
-//!   (`Refusal::PatchIndexBufferOffset`), a control-point index buffer offset that is not a
-//!   multiple of the index size (`Refusal::ControlPointIndexBufferOffset`), a patch draw through
-//!   a state whose control-point index type is not `None` (`Refusal::PatchDrawWithIndexType`),
-//!   and an indexed patch draw through one whose type is `None`
-//!   (`Refusal::IndexedPatchDrawWithoutIndexType`).
+//!   of the state's control-point index type. A function that states no count (`[[patch(quad)]]`)
+//!   has the draw's `numberOfPatchControlPoints`, which changes nothing for any other. Metal's
+//!   refusals, each drawing nothing, counted (`rt-refused-metal`): a patch index buffer offset
+//!   that is not a multiple of 4 (`Refusal::PatchIndexBufferOffset`), a control-point index buffer
+//!   offset that is not a multiple of the index size (`Refusal::ControlPointIndexBufferOffset`), a
+//!   patch draw through a state whose control-point index type is not `None`
+//!   (`Refusal::PatchDrawWithIndexType`), and an indexed patch draw through one whose type is
+//!   `None` (`Refusal::IndexedPatchDrawWithoutIndexType`).
 //! - **Attribute strides** (`setVertexBufferOffset:attributeStride:atIndex:`,
 //!   `setVertexBuffers:offsets:attributeStrides:withRange:`) are rt's stride-taking binds, which
 //!   keep the stride with the binding: a layout of `MTLBufferLayoutStrideDynamic` at the slot
@@ -130,12 +131,19 @@
 //!   its last vertex. `setTriangleFillMode:` 2: a triangle is drawn as its vertices' points, of one
 //!   pixel. `setPrimitiveRestartEnabled:index:`: the encoder's indexed line and triangle strips
 //!   restart at that index alone, at none, or at the all-ones index as Metal's do
-//!   ([`primitive_restart`]); lists don't, and an indirect command buffer's strips restart at the
-//!   all-ones index under each. The guest's renderer is given those settings only where rt draws all
-//!   three on the host's device (`Flags`' `supports_gl_raster_modes`), once a process. So a process
-//!   goes on sending them on a device that lacks one only where its VM was resumed there: rt then
-//!   refuses the last vertex, or an index that is not the all-ones one, counted, the first with its
-//!   line on stderr, and draws as before the call, and it fills the triangles of points.
+//!   ([`primitive_restart`]). Lists do where the command says so, as a pass in OpenGL's mode has
+//!   it, on a device whose lists can (`Device::supports_primitive_restart_in_lists`); on another
+//!   the strips alone restart, and the index is a vertex in a list. An indirect command buffer's
+//!   strips restart at the all-ones index under each. The descriptor's `openGLModeEnabled` is the
+//!   pass's: its draws keep z from -w to w, at the depths the viewport gives them, where the device
+//!   can (`Device::supports_open_gl_depth_mode`), but for a viewport whose depth at -w would lie
+//!   outside 0 to 1, where rt clips a draw whose depth shows at 0 as any other: such a one is a
+//!   renderer's that maps z itself. The guest's renderer is given those settings only where rt
+//!   draws all four on the host's device (`Flags`' `supports_gl_raster_modes`), once a process. So
+//!   a process goes on sending them on a device that lacks one only where its VM was resumed there:
+//!   rt then refuses the last vertex, or an index that is not the all-ones one, counted, the first
+//!   with its line on stderr, and draws as before the call, it fills the triangles of points, and
+//!   it clips at 0.
 //! - **Metal's refusals**, each encoding nothing, counted (`rt-refused-metal`): a draw with no
 //!   pipeline state set, or with nil set since; a value no Metal enumeration has (a primitive,
 //!   index or fill type, a cull mode, a winding, a depth clip mode, a store action, a visibility
@@ -668,9 +676,17 @@ impl RtRenderEncoder {
             RenderCmd::SetTessellationFactorScale { scale } => {
                 e.set_tessellation_factor_scale(scale);
             }
-            RenderCmd::SetPrimitiveRestartEnabled { enabled, index } => {
-                e.set_primitive_restart(primitive_restart(enabled, index))?;
-            }
+            RenderCmd::SetPrimitiveRestartEnabled {
+                enabled,
+                index,
+                lists,
+            } => match e.set_primitive_restart(primitive_restart(enabled, index, lists)) {
+                // A device whose lists can't restart: its strips do.
+                Err(rt::Error::Unsupported(rt::Gap::Draw {
+                    kind: rt::DrawKind::PrimitiveRestartInLists,
+                })) => e.set_primitive_restart(primitive_restart(enabled, index, false))?,
+                set => set?,
+            },
             RenderCmd::SetVertexAmplificationCount { view_mappings } => {
                 unbuilt_unless(view_mappings.len() <= 1)?;
             }
@@ -969,12 +985,15 @@ fn set(pipeline: &Option<RtObj<RtRenderPipeline>>) -> Result<(), Stop> {
     }
 }
 
-/// rt's restart of indexed strips for the device's op of `setPrimitiveRestartEnabled:index:`
+/// rt's restart of indexed draws for the device's op of `setPrimitiveRestartEnabled:index:`
 /// ([`RenderCmd::SetPrimitiveRestartEnabled`]).
-fn primitive_restart(enabled: bool, index: u64) -> rt::PrimitiveRestart {
+fn primitive_restart(enabled: bool, index: u64, lists: bool) -> rt::PrimitiveRestart {
+    // rt takes the index type's all-ones index where it is less, as an index past 32 bits is.
+    let at = u32::try_from(index).unwrap_or(u32::MAX);
     match (enabled, index) {
-        // rt takes the index type's all-ones index where it is less, as an index past 32 bits is.
-        (true, _) => rt::PrimitiveRestart::Index(u32::try_from(index).unwrap_or(u32::MAX)),
+        (true, _) if lists && at == u32::MAX => rt::PrimitiveRestart::AllOnesInLists,
+        (true, _) if lists => rt::PrimitiveRestart::IndexInLists(at),
+        (true, _) => rt::PrimitiveRestart::Index(at),
         (false, 0) => rt::PrimitiveRestart::Never,
         (false, _) => rt::PrimitiveRestart::AllOnes,
     }
@@ -1675,8 +1694,8 @@ mod tests {
     use crate::core::platform::values::{
         AttachmentDesc, AttributeDesc, BufferLayoutDesc, ColorAttachmentDesc, DepthStencilDesc,
         FullMeshRenderPipelineDesc, FullRenderPipelineDesc, HeapDesc, MeshFields, OptionSet,
-        RenderFields, RenderPassDesc, ResolveDesc, SamplerDesc, TessellationDesc, TextureDesc,
-        VertexDesc,
+        PrivateRenderDesc, RenderFields, RenderPassDesc, ResolveDesc, SamplerDesc,
+        TessellationDesc, TextureDesc, VertexDesc,
     };
     use crate::rt_platform::blit::REPORTED;
     use crate::rt_platform::unbuilt::RtRefusal;
@@ -1687,6 +1706,10 @@ mod tests {
     /// A vertex function fed through a vertex descriptor: attribute 0 a `float2` position, 1 a
     /// normalized `uchar4` colour.
     const VDESC: &[u8] = include_bytes!("../../../../tests/shaders/render_vdesc.metallib");
+
+    /// A vertex function whose positions, whole ones, come from buffer 0 and whose colour from
+    /// buffer 1.
+    const VBUF: &[u8] = include_bytes!("../../../../tests/shaders/render_vbuf.metallib");
 
     /// A fragment function that returns the interpolated colour.
     const COLOR: &[u8] = include_bytes!("../../../../tests/shaders/render_color.metallib");
@@ -3492,6 +3515,188 @@ mod tests {
         assert_eq!(drawn(&fixed, vec![strided(&[24])]), every(green));
     }
 
+    /// A draw in a pass in OpenGL's mode keeps z from -w to w, clipped before and after, and in any
+    /// other pass z from 0 to w, whatever the pipeline's own property of the name says; on a device
+    /// without the mode's depths every pass is the other kind. The viewport is the one macOS's
+    /// OpenGL renderer sets under the settings that leave the mapping to the driver.
+    #[test]
+    fn a_pass_in_opengl_s_mode_keeps_opengl_s_depths_on_vulkan() {
+        let platform = RtPlatform::new();
+        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        let queue = device.new_command_queue().expect("a command queue");
+        let target = device.new_texture(&platform.texture_descriptor(&TextureDesc {
+            width: 4,
+            height: 4,
+            usage: 5,
+            ..TextureDesc::default()
+        }));
+        let target = target.expect("a render target");
+        let floats = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|f| f.to_le_bytes()).collect() };
+        let green = shared(&device, &floats(&[0.0, 1.0, 0.0, 1.0]));
+        let drawn = |state: &RtObj<RtRenderPipeline>, open_gl_mode_enabled: bool, z: f32| {
+            let corners = [[-1.0, -1.0], [3.0, -1.0], [-1.0, 3.0]];
+            let corners: Vec<f32> = (corners.iter())
+                .flat_map(|&[x, y]| [x, y, z, 1.0])
+                .collect();
+            let corners = shared(&device, &floats(&corners));
+            let buffer = |buffer, index| RenderCmd::SetVertexBuffer {
+                buffer: Some(buffer),
+                offset: 0,
+                index,
+            };
+            let made = queue.command_buffer().expect("a command buffer");
+            let pass = RenderPassDesc {
+                open_gl_mode_enabled,
+                ..pass(&target, 2)
+            };
+            let draw = vec![
+                RenderCmd::SetRenderPipelineState {
+                    pipeline_state: Some(state),
+                },
+                RenderCmd::SetViewport {
+                    viewport: MtlViewport {
+                        origin_x: 0.0,
+                        origin_y: 0.0,
+                        width: 4.0,
+                        height: 4.0,
+                        znear: 0.5,
+                        zfar: 1.0,
+                    },
+                },
+                buffer(&corners, 0),
+                buffer(&green, 1),
+                RenderCmd::primitives(TRIANGLE, 0, 3),
+            ];
+            assert_eq!(run(&made, &pass, draw), CommandBufferStatus::COMPLETED);
+            let mut texels = [0u8; 64];
+            target.read_pixels(&mut texels, 16);
+            assert!(texels.chunks(4).all(|t| *t == texels[..4]), "z {z}");
+            texels[1] == 255
+        };
+        let has = device.rt().supports_open_gl_depth_mode();
+        for own in [false, true] {
+            let vertex = function(&device, VBUF, "render_vbuf");
+            let fragment = function(&device, COLOR, "render_color");
+            let mut desc = FullRenderPipelineDesc::new(&vertex, Some(&fragment));
+            desc.fields.private_state = Some(PrivateRenderDesc {
+                open_gl_mode_enabled: own,
+                ..PrivateRenderDesc::default()
+            });
+            let color = ColorAttachmentDesc {
+                pixel_format: 70,
+                ..ColorAttachmentDesc::default()
+            };
+            desc.fields.colors = vec![(0, color)];
+            let state = device.new_render_pipeline_state_full(&desc);
+            let state = state.expect("a render state").expect("a render state");
+            for (z, in_gl, in_metal) in [
+                (-1.5, false, false),
+                (-1.0, true, false),
+                (-0.5, true, false),
+                (0.0, true, true),
+                (1.0, true, true),
+                (1.5, false, false),
+            ] {
+                let want = if has { in_gl } else { in_metal };
+                assert_eq!(drawn(&state, true, z), want, "OpenGL's pass, z {z}");
+                assert_eq!(drawn(&state, false, z), in_metal, "Metal's pass, z {z}");
+            }
+        }
+    }
+
+    /// A pass in OpenGL's mode with a depth attachment draws at OpenGL's depths to its end where a
+    /// walk would cut it, its viewport set once at its start, as macOS's OpenGL renderer sets it.
+    /// Lost at the cut, every later draw in the nearer half of the depths was clipped away: a
+    /// game's 2D layer from some draw on, in about one frame of fifty.
+    #[test]
+    fn a_pass_in_opengl_s_mode_keeps_its_depths_over_a_cut_on_vulkan() {
+        let platform = RtPlatform::new();
+        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        if !device.rt().supports_open_gl_depth_mode() {
+            eprintln!("skipped: the device lacks VK_EXT_depth_clip_control: no OpenGL's depths");
+            return;
+        }
+        let queue = device.new_command_queue().expect("a command queue");
+        let texture = |pixel_format, resource_options| {
+            let made = device.new_texture(&platform.texture_descriptor(&TextureDesc {
+                pixel_format,
+                width: 4,
+                height: 4,
+                usage: 5,
+                resource_options,
+                ..TextureDesc::default()
+            }));
+            made.expect("a target")
+        };
+        let (target, depth) = (texture(70, None), texture(252, Some(2 << 4)));
+        let floats = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|f| f.to_le_bytes()).collect() };
+        // The left half of the target, then the right one, both at z = -0.5.
+        let half = |x: f32| {
+            let corners = [[x, -1.0], [x + 1.0, -1.0], [x, 1.0]];
+            let others = [[x + 1.0, -1.0], [x + 1.0, 1.0], [x, 1.0]];
+            (corners.into_iter().chain(others)).flat_map(|[x, y]| [x, y, -0.5, 1.0])
+        };
+        let halves: Vec<f32> = half(-1.0).chain(half(0.0)).collect();
+        let corners = shared(&device, &floats(&halves));
+        let green = shared(&device, &floats(&[0.0, 1.0, 0.0, 1.0]));
+        let vertex = function(&device, VBUF, "render_vbuf");
+        let fragment = function(&device, COLOR, "render_color");
+        let mut desc = FullRenderPipelineDesc::new(&vertex, Some(&fragment));
+        let color = ColorAttachmentDesc {
+            pixel_format: 70,
+            ..ColorAttachmentDesc::default()
+        };
+        desc.fields.colors = vec![(0, color)];
+        desc.fields.depth_pixel_format = 252;
+        let state = device.new_render_pipeline_state_full(&desc);
+        let state = state.expect("a render state").expect("a render state");
+
+        let pass = RenderPassDesc {
+            open_gl_mode_enabled: true,
+            depth: Some(AttachmentDesc {
+                load_action: 2,
+                store_action: 1,
+                ..AttachmentDesc::depth(&depth)
+            }),
+            ..pass(&target, 2)
+        };
+        let mut cb = queue.command_buffer().expect("a command buffer");
+        let encoder = cb.render_encoder(&pass).expect("an encoder");
+        let encode = |cmd| assert_eq!(encoder.encode(cmd), Encoded::RECORDED);
+        encode(RenderCmd::SetRenderPipelineState {
+            pipeline_state: Some(&state),
+        });
+        encode(RenderCmd::SetViewport {
+            viewport: MtlViewport {
+                origin_x: 0.0,
+                origin_y: 0.0,
+                width: 4.0,
+                height: 4.0,
+                znear: 0.5,
+                zfar: 1.0,
+            },
+        });
+        for (index, buffer) in (0..).zip([&corners, &green]) {
+            encode(RenderCmd::SetVertexBuffer {
+                buffer: Some(buffer),
+                offset: 0,
+                index,
+            });
+        }
+        encode(RenderCmd::primitives(TRIANGLE, 0, 6));
+        cb = cb.split_pass(&encoder).unwrap().expect("a cut");
+        encode(RenderCmd::primitives(TRIANGLE, 6, 6));
+        encode(RenderCmd::EndEncoding);
+        assert_eq!(cb.commit(), Ok(()));
+        cb.wait_until_completed();
+        assert_eq!(cb.status(), CommandBufferStatus::COMPLETED);
+        let mut texels = [0u8; 64];
+        target.read_pixels(&mut texels, 16);
+        for (at, texel) in texels.chunks(4).enumerate() {
+            assert_eq!(texel[1], 255, "column {}, row {}", at % 4, at / 4);
+        }
+    }
+
     /// Render encoders clear, load and store their pass's attachment, draw through a pipeline
     /// state and a vertex buffer bound to them, and write their draws' visibility results; what
     /// rt has no form of is counted as its piece, what Metal's validation stops as Metal's
@@ -3715,10 +3920,12 @@ mod tests {
             RenderCmd::SetPrimitiveRestartEnabled {
                 enabled: false,
                 index: 0,
+                lists: false,
             },
             RenderCmd::SetPrimitiveRestartEnabled {
                 enabled: true,
                 index: 0xffff_ffff,
+                lists: false,
             },
             // Two views amplified: not built.
             RenderCmd::SetVertexAmplificationCount {
@@ -3772,16 +3979,21 @@ mod tests {
     }
 
     /// The restart op as rt takes it: an index alone where it is enabled, one past 32 bits as the
-    /// all-ones index; not enabled, none for index 0 and the all-ones index, Metal's, for the index
-    /// every guest set sends.
+    /// all-ones index, and of lists too where the command says so; not enabled, none for index 0
+    /// and the all-ones index, Metal's, for the index every guest set sends.
     #[test]
     fn a_restart_op_is_an_index_none_or_metal_s() {
-        use rt::PrimitiveRestart::{AllOnes, Index, Never};
-        assert!(matches!(primitive_restart(true, 0), Index(0)));
-        assert!(matches!(primitive_restart(true, 3), Index(3)));
-        assert!(matches!(primitive_restart(true, u64::MAX), Index(u32::MAX)));
-        assert!(matches!(primitive_restart(false, 0), Never));
-        assert!(matches!(primitive_restart(false, 0xffff_ffff), AllOnes));
+        use rt::PrimitiveRestart::{AllOnes, AllOnesInLists, Index, IndexInLists, Never};
+        assert!(matches!(primitive_restart(true, 0, false), Index(0)));
+        assert!(matches!(primitive_restart(true, 3, false), Index(3)));
+        let past = primitive_restart(true, u64::MAX, false);
+        assert!(matches!(past, Index(u32::MAX)));
+        assert!(matches!(primitive_restart(true, 3, true), IndexInLists(3)));
+        let past = primitive_restart(true, u64::from(u32::MAX), true);
+        assert!(matches!(past, AllOnesInLists));
+        assert!(matches!(primitive_restart(false, 0, false), Never));
+        let all_ones = primitive_restart(false, 0xffff_ffff, false);
+        assert!(matches!(all_ones, AllOnes));
     }
 
     /// What an encoder takes none of is refused, each by its own rule: a value no Metal
@@ -3830,8 +4042,11 @@ mod tests {
             texture: None,
             index,
         };
-        let restart =
-            |enabled, index| RenderCmd::<RtPlatform>::SetPrimitiveRestartEnabled { enabled, index };
+        let restart = |enabled, index| RenderCmd::<RtPlatform>::SetPrimitiveRestartEnabled {
+            enabled,
+            index,
+            lists: false,
+        };
         let refused = [
             (
                 RenderCmd::SetFrontFacingWinding {
@@ -3898,6 +4113,12 @@ mod tests {
             restart(true, 0xffff_ffff),
             restart(false, 0),
             restart(false, 0xffff_ffff),
+            // Of lists too, as a pass in OpenGL's mode starts, on a device whose lists can't as well.
+            RenderCmd::SetPrimitiveRestartEnabled {
+                enabled: true,
+                index: 0xffff_ffff,
+                lists: true,
+            },
             RenderCmd::SetProvokingVertexMode { mode: 0 },
             RenderCmd::SetTriangleFillMode { fill_mode: 2 },
         ];
@@ -5205,16 +5426,17 @@ mod tests {
     /// storage element, a draw whose fragment function writes a texture beyond its slots (through
     /// an argument buffer) is rt's refusal, which draws nothing and is counted under
     /// `rt-refused-gap`, as the compute encoder's dispatch of a kernel that writes the same texture
-    /// at a slot is, wherever that dispatch is, and also for an 8-bit sRGB texture and an `A8Unorm`
-    /// one, whose write beyond the slots has no storage element on any device (rt's storage
-    /// aliases, `StorageElementCase::SlotAlias`, where a slot's write is stored). A kernel's write
-    /// of that texture at a slot is stored through its UNORM twin exactly where the device's own
+    /// at a slot is, wherever that dispatch is and nowhere else. A kernel's write of an 8-bit sRGB
+    /// texture at a slot is stored through its UNORM twin exactly where the device's own
     /// answers say so ([`twin_stores`]), and is rt's refusal, counted, elsewhere: a driver that
     /// makes no such extended image for an 8-bit sRGB texture made for shader writes leaves it no
     /// storage element (rt's known gaps of textures; Intel's Windows driver on the UHD 630 answers
     /// no). The same draw before the declaration, after a declaration for reading alone, and after
     /// a declared write of a texture with a storage element draws, and so does a draw of a function
-    /// that reaches no texture beyond its slots after the declared write.
+    /// that reaches no texture beyond its slots after the declared write. Where a slot's write of
+    /// the format is stored, so is the draw's write through the argument buffer of a texture of
+    /// that format, declared written: an 8-bit sRGB one's and an `A8Unorm` one's too, which rt
+    /// stores through another format's view, as Metal stores both.
     #[test]
     fn a_draw_after_a_declared_write_of_a_texture_with_no_storage_element_is_refused_on_vulkan() {
         // `MTLResourceUsageRead`, `MTLResourceUsageWrite` and `MTLRenderStageFragment`.
@@ -5252,10 +5474,11 @@ mod tests {
         };
         let every = |texel: [u8; 4]| -> [u8; 64] { std::array::from_fn(|i| texel[i % 4]) };
         let (red, green) = (every([255, 0, 0, 255]), every([0, 255, 0, 255]));
-        // A new 1 x 1 Shared `RGBA8Unorm` texture of shader-read and shader-write usage, which
-        // reads zero, and a Shared argument buffer of its resource ID.
-        let fresh = || {
+        // A new 1 x 1 Shared texture of `pixel_format` and of shader-read and shader-write usage,
+        // which reads zero, and a Shared argument buffer of its resource ID.
+        let fresh_of = |pixel_format: u64| {
             let written = texture(TextureDesc {
+                pixel_format,
                 usage: 3,
                 resource_options: Some(0),
                 ..TextureDesc::default()
@@ -5270,6 +5493,8 @@ mod tests {
             }
             (written, argument)
         };
+        // One of `RGBA8Unorm`.
+        let fresh = || fresh_of(70);
         let texel = |written: &RtObj<RtTexture>| {
             let mut texel = [0u8; 4];
             written.read_pixels(&mut texel, 4);
@@ -5323,21 +5548,16 @@ mod tests {
             });
             let unstored = stores_none(&candidate);
             // `RGBA8Unorm_sRGB` and `BGRA8Unorm_sRGB`: stored at a slot through the UNORM twin
-            // exactly where the device's answers say so, and no storage element beyond the
-            // slots.
-            let twin = twin_stores(&device, format);
-            let srgb8 = twin.is_some();
-            if let Some(stored) = twin {
+            // exactly where the device's answers say so.
+            if let Some(stored) = twin_stores(&device, format) {
                 eprintln!("{format}: the device stores a slot's write through its twin: {stored}");
                 assert_eq!(
                     !unstored, stored,
                     "{format}: whether a slot's write is stored"
                 );
             }
-            // An 8-bit sRGB texture and an `A8Unorm` one, which rt holds in red, have no storage
-            // element at their resource IDs on any device, whether or not a slot's write is
-            // stored (through rt's storage alias of the format, where the device has one).
-            let declared_refused = unstored || srgb8 || format == 1;
+            // A texture has beyond the slots the storage element it has at one.
+            let declared_refused = unstored;
             let declared = [Some(ResourceRef::Texture(&candidate))];
 
             // A declared write, then the draw: rt's gap where the texture has no storage
@@ -5432,6 +5652,27 @@ mod tests {
             if declared_refused {
                 refused.push(format);
             }
+
+            // A draw that writes a texture of the format itself through the argument buffer, the
+            // write declared: stored where a slot's write of such a texture is, magenta's codes
+            // the same in UNORM and sRGB, and its alpha alone in `A8Unorm`'s one byte.
+            let own_refused = stores_none(&fresh_of(format).0);
+            let (written, argument) = fresh_of(format);
+            let declared_written = [Some(ResourceRef::Texture(&written))];
+            let before = counted(gap);
+            let mut cmds = vec![RenderCmd::UseResources {
+                resources: &declared_written,
+                usage: WRITE,
+            }];
+            cmds.extend(drawn(&writing, &vertices, &argument));
+            assert_eq!(run(&made(), &pass(&target, 2), cmds), done);
+            assert_eq!(counted(gap), before + u64::from(own_refused), "{format}");
+            let written_texel = match (own_refused, format) {
+                (true, _) => [0; 4],
+                (false, 1) => [255, 0, 0, 0],
+                (false, _) => magenta,
+            };
+            assert_eq!(texel(&written), written_texel, "{format}: its own write");
         }
         eprintln!("the pixel formats a declared write refused draws after: {refused:?}");
     }
@@ -6135,11 +6376,10 @@ mod tests {
     /// what a kernel encoded of the rest. A command's `reset` and the buffer's `resetWithRange:`
     /// leave the commands they name drawing nothing, their buffers unbound, and no other; a
     /// command reset draws again once it is encoded again. A draw draws the primitive type its
-    /// call names: a triangle strip, plain and indexed. Refused, each counted: an indexed strip
-    /// where the device runs the commands as indirect draws over their records (rt's gap); a draw
-    /// of a primitive type Metal has none of, one of no index buffer, of indices at an
-    /// odd byte or of a value past 32 bits, after which the command draws nothing; a pipeline
-    /// state and a buffer past the descriptor's bind count, after which it draws as before; a
+    /// call names: a triangle strip, plain and indexed. Refused, each counted: a draw of a
+    /// primitive type Metal has none of, one of no index buffer, of indices at an odd byte or of a
+    /// value past 32 bits, after which the command draws nothing; a pipeline state and a buffer
+    /// past the descriptor's bind count, after which it draws as before; a
     /// command or a range past the buffer's; an attribute stride other than the static one, of a
     /// buffer made without `supportDynamicAttributeStride`, the slot as it was. A command's barrier
     /// begins an execution of its own on the device, and a cleared one none. Where rt makes no
@@ -6317,9 +6557,8 @@ mod tests {
         assert_eq!(each(), [blue, red, blue, red]);
         assert_eq!(since(), [0, 0, 0], "nothing refused");
 
-        // A strip of four corners covers the target, which a triangle of the first three does not;
-        // an indexed one does where the device generates the commands, and is rt's gap, the
-        // command then drawing nothing, where they run as indirect draws over their records.
+        // A strip of four corners covers the target, which a triangle of the first three does not,
+        // and so does an indexed one.
         let quad = [[-1.0, -1.0], [1.0, -1.0], [-1.0, 1.0], [1.0, 1.0]];
         let quad = quad.map(|[x, y]| [x, y, 0.0, 1.0]);
         let quad = &shared(&device, &floats(quad.as_flattened()));
@@ -6350,14 +6589,9 @@ mod tests {
             base_vertex: 0,
             base_instance: 0,
         };
-        let (strips, gaps) = if over_records(&device) {
-            (red, 1)
-        } else {
-            (blue, 0)
-        };
         encoded_by_cpu(icb, 0, [corners(), colour(16), strip]);
-        assert_eq!(drawn(0, 1), strips);
-        assert_eq!(since(), [0, gaps, 0]);
+        assert_eq!(drawn(0, 1), blue);
+        assert_eq!(since(), [0, 0, 0], "nothing refused");
         // Metal's refusals, each over a draw of the command's that drew: the command then draws
         // nothing.
         let refused = [
@@ -6373,7 +6607,7 @@ mod tests {
             encoded_by_cpu(icb, 0, [draw]);
             assert_eq!(drawn(0, 1), red, "{what}");
         }
-        assert_eq!(since(), [metal, gaps, 0]);
+        assert_eq!(since(), [metal, 0, 0]);
         // A pipeline state, and buffers past the one vertex and the one fragment slot: Metal's,
         // and the command draws as before.
         encode_all();
@@ -6395,7 +6629,7 @@ mod tests {
         metal += refused.len().to_u64();
         encoded_by_cpu(icb, 0, refused);
         assert_eq!(drawn(0, 1), green);
-        assert_eq!(since(), [metal, gaps, 0]);
+        assert_eq!(since(), [metal, 0, 0]);
         // Commands and a range past the buffer's four, whose commands stay as they were; and a
         // compute command, which no buffer of draws has.
         for index in [4, 1 << 32, u64::MAX] {
@@ -6407,7 +6641,7 @@ mod tests {
         assert!(icb.compute_command(0).is_none());
         metal += 6;
         assert_eq!(each(), [green, blue, green, blue]);
-        assert_eq!(since(), [metal, gaps, 0]);
+        assert_eq!(since(), [metal, 0, 0]);
 
         // The static attribute stride binds as no stride does. Another stride is Metal's refusal,
         // the buffer made to take none.
@@ -6419,10 +6653,10 @@ mod tests {
         };
         encoded_by_cpu(icb, 1, [strided(u64::MAX)]);
         assert_eq!(drawn(1, 1), blue);
-        assert_eq!(since(), [metal, gaps, 0]);
+        assert_eq!(since(), [metal, 0, 0]);
         encoded_by_cpu(icb, 2, [strided(16)]);
         assert_eq!(drawn(2, 1), green);
-        assert_eq!(since(), [metal + 1, gaps, 0]);
+        assert_eq!(since(), [metal + 1, 0, 0]);
 
         // The four commands are one execution on the device, and two with a barrier on command 1.
         let runs = |what: &str| {
@@ -6437,7 +6671,7 @@ mod tests {
         encoded_by_cpu(icb, 1, [IcbRenderCmd::ClearBarrier]);
         assert_eq!(runs("the barrier cleared"), 0);
         assert_eq!(each(), [green, blue, green, blue]);
-        assert_eq!(since(), [metal + 1, gaps, 0]);
+        assert_eq!(since(), [metal + 1, 0, 0]);
     }
 
     /// A command of a buffer made with `supportDynamicAttributeStride` draws a state whose vertex

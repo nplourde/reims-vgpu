@@ -282,6 +282,7 @@ impl Played {
                     station(report);
                 }
             }),
+            Files::default(),
             Box::new(move || {
                 let all = opens.lock().fails.get("all").copied();
                 let service: Box<dyn Calls> = Box::new(Service(opens.clone()));
@@ -1523,7 +1524,7 @@ fn a_station_on_the_radio() {
                 to(report);
                 let _ = reports.send(shown);
             });
-            on(to, opened)
+            on(to, Files::default(), opened)
         };
         let station = Station::new(|| {}, make).unwrap();
         let hear = || hears.recv_timeout(WAIT).unwrap();
@@ -1561,7 +1562,8 @@ fn a_host_without_a_radio() {
     let refused = |with: World| {
         let (told, _) = mpsc::channel();
         let world = Arc::new(Mutex::new(with));
-        let error = on(Arc::new(|_| {}), opens(world, told)).err().unwrap();
+        let started = on(Arc::new(|_| {}), Files::default(), opens(world, told));
+        let error = started.err().unwrap();
         let refusal = *error.get_ref().unwrap().downcast_ref::<Refusal>().unwrap();
         (error.kind(), refusal)
     };

@@ -29,8 +29,10 @@ use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
 use reims_vgpu_awdl::Address;
-use reims_vgpu_awdl::end::{Counts, End, Event};
+use reims_vgpu_awdl::end::{Came, Counts, End, Event, MOST_WAITING, Tried};
+use reims_vgpu_awdl::flow::Flow;
 use reims_vgpu_awdl::frame::{IPV6, LONGEST_PACKET, Refused};
+use reims_vgpu_awdl::sequence::SLOTS;
 use reims_vgpu_awdl::service::{Channels, Inbox, Order, Plan, Report};
 
 use records::{Asked, Request, State as Told};
@@ -64,8 +66,10 @@ pub struct Link {
 }
 
 /// How long the service may take to answer a guest that turned AWDL on, from the start of its stream
-/// on. The guest is told that there is no radio then, and asks again by itself.
-const JOINS: Duration = Duration::from_secs(5);
+/// on: it keeps one waiting while the host joins a network (`WAITS` in crates/reims-vgpu-awdl-radio/
+/// src/serve.rs). The guest is told that there is no radio then, and asks again by itself. The tests
+/// wait for a shorter while.
+const JOINS: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 15 });
 
 /// The longest a write to the service waits: the service reads all the time, and the guest's
 /// frames are worth nothing later.
@@ -200,28 +204,48 @@ enum Power {
         end: Box<End>,
         /// When the guest's clock of microseconds started.
         start: Instant,
+        /// Whether a file goes.
+        flow: Flow,
     },
+}
+
+/// A data frame for one node goes or comes at `now`, by the clock that began at `start`.
+fn data(flow: &mut Flow, files: &Files, start: Instant, now: Instant) {
+    let at = micros(start, now);
+    flow.data(at);
+    if flow.goes(at) {
+        files.went(now);
+    }
 }
 
 struct State {
     connect: Connect,
     /// What the guest was told to plan for.
     plan: Plan,
+    files: Files,
     power: Power,
     /// The stream while there is one, and its number, so that a word of an older one is told
     /// apart.
     write: Option<Link>,
     stream: u64,
+    /// Where the guest would be in each window, as the stream was told.
+    planned: Option<[u8; SLOTS]>,
     events: VecDeque<Vec<u8>>,
     frames: VecDeque<Vec<u8>>,
     /// The end may hold more than found room in these two.
     held: bool,
+    /// The host has a frame of the guest's that found no room.
+    turned_back: bool,
     /// The guest's frames that came while AWDL was off.
     early: u64,
     /// What was left out since AWDL came on, as the log last looked, in [`State::left_out`]'s order.
     said: [u64; LEFT_OUT],
     /// The same of every time before, since the device's last reset.
     before: [u64; LEFT_OUT],
+    /// How the other nodes' data came before AWDL was off last, since the device's last reset.
+    came: Came,
+    /// What became of the guest's data, by the slot it went out in, in the same time.
+    tried: [Tried; SLOTS],
     /// What the log has said once each, as why the guest had no radio: it asks again and again.
     warned: Vec<&'static str>,
     /// The device is gone, and the thread is to end.
@@ -250,6 +274,26 @@ fn now() -> Instant {
     Instant::now()
 }
 
+/// The files that go over a guest's direct link. The guest's [`Awdl`] notes them, and the host's
+/// Wi-Fi, which has a clone of the same, asks, as its scans take the radio away from them.
+#[derive(Clone, Default)]
+pub struct Files(Arc<Mutex<Option<Instant>>>);
+
+impl Files {
+    /// One went at `at`.
+    pub(crate) fn went(&self, at: Instant) {
+        *self.0.lock() = Some(at);
+    }
+
+    /// Whether one goes at `now`.
+    #[cfg(any(target_os = "linux", windows, test))]
+    pub(crate) fn go(&self, now: Instant) -> bool {
+        let went = *self.0.lock();
+        let since = went.and_then(|went| now.checked_duration_since(went));
+        since.is_some_and(|since| since < IDLE)
+    }
+}
+
 /// The microseconds from `start` until `at`.
 fn micros(start: Instant, at: Instant) -> u64 {
     u64::try_from(at.saturating_duration_since(start).as_micros()).unwrap_or(u64::MAX)
@@ -268,7 +312,9 @@ impl Awdl {
     /// AWDL the guest has not turned on yet, which is told of `plan` for good, the one
     /// [`plan_at`] gives. `connect` makes a stream to the service with the
     /// radio each time the guest turns it on, on a thread of its own. `wake` is called, on any thread and under no lock of
-    /// this device's, as an event comes where none waits to be taken, or a frame where none does.
+    /// this device's, as an event comes where none waits to be taken, or a frame where none does,
+    /// and as there is room again after [`Self::send`] had none. The files that go are noted in
+    /// `files`.
     ///
     /// # Errors
     /// The host's, where it starts no thread.
@@ -276,20 +322,26 @@ impl Awdl {
         wake: impl Fn() + Send + Sync + 'static,
         connect: impl Fn() -> io::Result<Link> + Send + Sync + 'static,
         plan: Plan,
+        files: Files,
     ) -> io::Result<Awdl> {
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 connect: Arc::new(connect),
                 plan,
+                files,
                 power: Power::Off,
                 write: None,
                 stream: 0,
+                planned: None,
                 events: VecDeque::new(),
                 frames: VecDeque::new(),
                 held: false,
+                turned_back: false,
                 early: 0,
                 said: [0; LEFT_OUT],
                 before: [0; LEFT_OUT],
+                came: Came::default(),
+                tried: [Tried::default(); SLOTS],
                 warned: Vec::new(),
                 over: false,
             }),
@@ -322,9 +374,14 @@ impl Awdl {
     }
 
     /// Sends one of the guest's Ethernet frames. The link carries IPv6 from the guest's own
-    /// address, and nothing else: any other frame is dropped and counted, by its cause.
-    pub fn send(&self, frame: &[u8]) {
-        self.shared.with(|state, _| state.send(frame));
+    /// address, and nothing else: any other frame is dropped and counted, by its cause. False where
+    /// there is no room for this one, which stays the caller's: `wake` is called once there is, or
+    /// once AWDL is off.
+    #[must_use]
+    pub fn send(&self, frame: &[u8]) -> bool {
+        let mut taken = true;
+        self.shared.with(|state, _| taken = state.send(frame));
+        taken
     }
 
     /// The next event for the guest, a record of the wire, where one waits that is no longer than
@@ -345,6 +402,7 @@ impl Awdl {
             state.log_all();
             state.events.clear();
             state.frames.clear();
+            state.turned_back = false; // the guest's rings are gone, and what waited there
         });
     }
 }
@@ -362,8 +420,8 @@ impl Drop for Awdl {
 }
 
 impl Shared {
-    /// Runs `body` on the state, sends what is due, and wakes the host where it left the first
-    /// event or the first frame that waits.
+    /// Runs `body` on the state, sends what is due, and wakes the host where that left the first
+    /// event or the first frame that waits, or room for a frame that had none.
     fn with(self: &Arc<Self>, body: impl FnOnce(&mut State, &Arc<Shared>)) {
         let wake = {
             let mut state = self.state.lock();
@@ -481,10 +539,22 @@ impl State {
         [self.events.is_empty(), self.frames.is_empty()]
     }
 
-    /// Whether events or frames wait of a kind that `none` did of. The host takes one kind after
-    /// the other, so each is told of by itself.
-    fn came(&self, none: [bool; 2]) -> bool {
-        self.none().iter().zip(none).any(|(now, was)| was && !now)
+    /// Whether the host is to be woken: events or frames wait of a kind that `none` did of, or
+    /// there is room for the frame it has. The host takes one kind after the other, so each is told
+    /// of by itself.
+    fn came(&mut self, none: [bool; 2]) -> bool {
+        let room = self.turned_back && self.has_room();
+        self.turned_back &= !room;
+        room || self.none().iter().zip(none).any(|(now, was)| was && !now)
+    }
+
+    /// Whether it is worth the host's while to go on with the guest's frames: half the queue is
+    /// free, so that it isn't woken for each one, or AWDL is off and takes them all.
+    fn has_room(&self) -> bool {
+        match &self.power {
+            Power::On { end, .. } => end.held() <= MOST_WAITING / 2,
+            Power::Off | Power::Asked { .. } => true,
+        }
     }
 
     /// One of the device's own answers.
@@ -512,7 +582,14 @@ impl State {
         }
         self.said = [0; LEFT_OUT];
         self.early = 0;
+        if let Power::On { end, .. } = &self.power {
+            self.came.add(end.came());
+            for (all, tried) in self.tried.iter_mut().zip(end.tried()) {
+                all.add(tried);
+            }
+        }
         self.power = Power::Off;
+        self.planned = None;
         if let Some(link) = self.write.take() {
             (link.close)();
         }
@@ -572,7 +649,7 @@ impl State {
         self.stream += 1;
         let stream = self.stream;
         let connect = Arc::clone(&self.connect);
-        let join = Order::Join(address, self.plan.channels).bytes();
+        let join = Order::Join(address, self.plan.channels.and_moves()).bytes();
         let shared: Weak<Shared> = Arc::downgrade(shared);
         thread("reims-vgpu.awdl-radio", move || {
             let link = connect().and_then(|mut link| {
@@ -612,12 +689,14 @@ impl State {
                 self.power = Power::On {
                     end: Box::new(End::new(address, served, 0)),
                     start: at,
+                    flow: Flow::default(),
                 };
                 self.state(Told::On, address);
                 for request in since {
                     self.ask(request);
                 }
             }
+            (Report::Moved(served), Power::On { end, .. }) => end.serve(served),
             (Report::Refused, Power::Asked { address, .. }) => {
                 let address = *address;
                 self.off();
@@ -631,12 +710,17 @@ impl State {
                     signal,
                     bytes,
                 },
-                Power::On { end, start },
+                Power::On { end, start, flow },
             ) => {
+                if matches!(bytes[..], [0x08 | 0x88, _, _, _, to, ..] if to & 1 == 0) {
+                    data(flow, &self.files, *start, at);
+                }
                 let heard = micros(*start, at).saturating_sub(ago.into());
                 end.heard(&bytes, heard, exact, signal);
             }
-            (Report::Sent { number, heard }, Power::On { end, .. }) => end.sent(number, heard),
+            (Report::Sent { number, heard }, Power::On { end, start, .. }) => {
+                end.sent(number, heard, micros(*start, at));
+            }
             // A word that fits no question.
             _ => {}
         }
@@ -644,12 +728,13 @@ impl State {
 
     /// One of the guest's requests to the end.
     fn ask(&mut self, request: Request) {
-        let Power::On { end, start } = &mut self.power else {
+        let Power::On { end, start, .. } = &mut self.power else {
             return;
         };
         let at = micros(*start, now());
         match request {
-            Request::Power(_) | Request::Wish => {}
+            Request::Power(_) => {}
+            Request::Wish(channels) => self.plans(channels),
             Request::Role(standing) => end.follow(standing),
             Request::Asked { id, asked } => {
                 let taken = match asked {
@@ -681,19 +766,38 @@ impl State {
         }
     }
 
-    fn send(&mut self, frame: &[u8]) {
-        if let Power::On { end, start } = &mut self.power {
-            end.ethernet(frame, micros(*start, now()));
-        } else {
-            self.early = self.early.saturating_add(1);
+    /// Tells the service where the guest would be, as that changes, where the guest was told of
+    /// sessions on one channel: macOS sets the same again every second.
+    fn plans(&mut self, channels: [u8; SLOTS]) {
+        if !self.plan.channels.solo() || self.planned.replace(channels) == Some(channels) {
+            return;
         }
+        let order = Order::Plans(channels).bytes();
+        // A stream that takes no more fails at the next frame, which ends the link.
+        if let Some(link) = &mut self.write {
+            let _ = link.write.write_all(&order);
+        }
+    }
+
+    /// Whether the frame was taken.
+    fn send(&mut self, frame: &[u8]) -> bool {
+        if let Power::On { end, start, flow } = &mut self.power {
+            let now = now();
+            if frame.first().is_some_and(|to| to & 1 == 0) {
+                data(flow, &self.files, *start, now);
+            }
+            self.turned_back = end.ethernet(frame, micros(*start, now)).is_err();
+            return !self.turned_back;
+        }
+        self.early = self.early.saturating_add(1);
+        true
     }
 
     /// Sends what is due, takes what is ready for the guest, and says when to do so again.
     fn turn(&mut self) -> Instant {
         let idle = now() + IDLE;
         let mut failed = false;
-        if let Power::On { end, start } = &mut self.power {
+        if let Power::On { end, start, .. } = &mut self.power {
             while let Some(send) = end.next_frame(micros(*start, now())) {
                 let order = Order::Send {
                     number: send.number,
@@ -721,7 +825,7 @@ impl State {
         self.log_counts();
         self.ready();
         match &self.power {
-            Power::On { end, start } => {
+            Power::On { end, start, .. } => {
                 let at = micros(*start, now());
                 let next = Duration::from_micros(end.wakes_at(at));
                 start.checked_add(next).map_or(idle, |t| t.min(idle))
@@ -733,7 +837,7 @@ impl State {
 
     /// Takes what the end has for the guest, as far as there is room.
     fn ready(&mut self) {
-        let Power::On { end, start } = &mut self.power else {
+        let Power::On { end, start, .. } = &mut self.power else {
             return;
         };
         let at = micros(*start, now());
@@ -796,8 +900,8 @@ impl State {
             ),
             ("the guest's frames from another address", c.guest_source),
             ("the guest's packets of a wrong length", c.guest_length),
-            ("the guest's packets past the queue", c.full),
             ("the guest's packets whose node didn't come", c.late),
+            ("the guest's packets no node acknowledged", c.unheard),
             ("frames the radio lost", c.lost),
             ("times that jumped", c.time),
         ]
@@ -826,6 +930,32 @@ impl State {
             .collect();
         if !all.is_empty() {
             log::info!(target: "reims_vgpu::awdl", "awdl: left out in all: {}", all.join(", "));
+        }
+        let Came {
+            joined,
+            parts,
+            copies,
+        } = std::mem::take(&mut self.came);
+        if joined > 0 || copies > 0 {
+            log::info!(
+                target: "reims_vgpu::awdl",
+                "awdl: data heard: {joined} joined frames of {parts} packets, {copies} copies"
+            );
+        }
+        let tried = std::mem::take(&mut self.tried);
+        let slots: Vec<_> = (0_u32..)
+            .zip(tried)
+            .filter_map(|(slot, t)| {
+                let each = t.took.checked_div(t.frames)?;
+                Some(format!("{slot}: {}/{}/{each}", t.frames, t.unheard))
+            })
+            .collect();
+        if !slots.is_empty() {
+            log::info!(
+                target: "reims_vgpu::awdl",
+                "awdl: data sent by slot, frames/not acknowledged/us each: {}",
+                slots.join(", ")
+            );
         }
     }
 }

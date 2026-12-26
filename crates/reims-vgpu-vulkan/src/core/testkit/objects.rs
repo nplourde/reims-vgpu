@@ -29,7 +29,7 @@ use std::borrow::BorrowMut;
 use std::cell::Cell;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 
 use crate::core::platform::values::BufferDeallocator;
 use crate::core::sync::{Condvar, Mutex, MutexGuard};
@@ -369,6 +369,9 @@ pub struct CommandBufferModel {
     pub handlers: Vec<CompletedHandler>,
     /// The completion-seen handlers, in the order added: run before the completed handlers.
     pub seen: Vec<CompletedHandler>,
+    /// What it owes the command buffers that complete behind it (`CommandBuffer::owes`): run
+    /// before its handlers as it completes with no error, or by [`World::pay_owed`].
+    pub owes: Vec<Box<dyn FnOnce() + Send>>,
     /// The scheduled handlers, in the order added: run at commit, on the committing thread.
     pub scheduled: Vec<ScheduledHandler>,
     /// The submission handlers, in the order added: run at commit, on the committing thread,
@@ -648,6 +651,9 @@ pub struct FakeObj {
     handles: AtomicI64,
     state: Mutex<State>,
     cv: Condvar,
+    /// What [`RenderPipeline::hold`](crate::core::platform::resource::RenderPipeline::hold) gave
+    /// it, held as long as it lives.
+    pub(super) held: OnceLock<Arc<dyn Any + Send + Sync>>,
 }
 
 impl std::fmt::Debug for FakeObj {
@@ -1569,6 +1575,7 @@ impl World {
                 ..State::default()
             }),
             cv: Condvar::new(),
+            held: OnceLock::new(),
         });
         let mut reg = self.registry.lock();
         reg.retain(|w| w.strong_count() > 0);
@@ -2041,6 +2048,19 @@ impl World {
         }
     }
 
+    /// The GPU passed the end of the committed buffer `id`, its handlers yet to run: what it owes
+    /// those behind it (`CommandBuffer::owes`) runs, as the Vulkan platform runs it before the
+    /// handlers of one that completed behind it.
+    pub fn pay_owed(&self, id: ObjId) {
+        let mut owes = Vec::new();
+        if let Some(h) = self.find(id)
+            && let Model::CommandBuffer(m) = &mut h.obj().state.lock().model
+        {
+            owes = std::mem::take(&mut m.owes);
+        }
+        owes.into_iter().for_each(|work| work());
+    }
+
     /// Completes every committed buffer successfully, in commit order.
     pub fn complete_all(&self, on: CompleteOn) -> usize {
         let ids = self.committed();
@@ -2193,7 +2213,12 @@ pub fn complete_obj(
         m.error = error.clone();
         // Before its handlers, as the Vulkan platform's runtime gives it back.
         drop(m.place.take());
-        let mut handlers = std::mem::take(&mut m.seen);
+        let owes = std::mem::take(&mut m.owes);
+        let mut handlers: Vec<CompletedHandler> = Vec::new();
+        if error.is_none() {
+            handlers.push(Box::new(move |_| owes.into_iter().for_each(|work| work())));
+        }
+        handlers.append(&mut m.seen);
         handlers.append(&mut m.handlers);
         (
             handlers,

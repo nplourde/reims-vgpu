@@ -1,19 +1,23 @@
 //! The rt platform's command buffers ([`RtCommandBuffer`]): rt's, each recorded as it is encoded
 //! and handed to rt's submit thread at its commit.
 //!
-//! - **Handlers.** rt runs a command buffer's scheduled handlers on its submit thread before the
-//!   submission goes to the driver (after it, for one that presents a drawable), one held at
-//!   `Committed` for a shared event's value among them, once the submit thread stages it; and its
-//!   completed handlers on its completion thread, each kind in the order added. (That is the thread
-//!   that waits on the GPU, `m2v-complete`, or, for what the host makes due while it waits,
-//!   `m2v-host`: one at a time, so handlers and notifications follow one another as on one.) Core's
+//! - **Handlers.** rt runs a command buffer's scheduled handlers once its submit thread has
+//!   scheduled it (for one that presents a drawable, once its submission has gone to the driver),
+//!   and its completed handlers after them, once the GPU has finished it, each kind in the order
+//!   added. All run on the threads of rt's completion side, called its completion thread here: the
+//!   one that waits on the GPU, `m2v-complete`, `m2v-host` for what comes due while it waits, or an
+//!   `m2v-standby` while a handler keeps one of those. A queue's handlers run one at a time, in its
+//!   order. Those of two queues, and notifications, begin in the order they came due, one once the
+//!   one before it returned, has run for 10 ms or waits in a call of rt's: so two may overlap, and
+//!   nothing that one owes another queue is left to its handler (`super::owed_merges`). Core's
 //!   submission handlers run before its scheduled handlers, and its completion-seen handlers before
 //!   its completed handlers, whatever the order they were added in: so the command buffer holds
 //!   each kind until its commit, which hands rt one scheduled handler that runs the submission
 //!   handlers and then the scheduled ones, and one completed handler that runs the completion-seen
-//!   handlers and then the completed ones. A submission handler therefore runs on rt's submit
-//!   thread, never inside the commit. A handler added after the commit is Metal's refusal
-//!   (its validation stops it): counted (`rt-refused-metal`), and it never runs.
+//!   handlers and then the completed ones. A submission handler therefore runs on rt's completion
+//!   thread, never inside the commit, and does not hold the submission back. A handler added after
+//!   the commit is Metal's refusal (its validation stops it): counted (`rt-refused-metal`), and it
+//!   never runs.
 //! - **What a completed handler learns**: rt's status and error then, and its GPU times, in
 //!   nanoseconds of rt's host clock (`metal2vulkan_runtime::host_time`); none where either is 0,
 //!   as for a command buffer that ended with an error. rt's errors are Metal's
@@ -75,7 +79,10 @@
 //!   what its blits read and write, by the guest's ids and the host's roles (a window
 //!   swapchain's image, the scanout's import, ...); and what the oldest's encoders name: its
 //!   render passes' attachments, the heaps and resources they declare and the buffers they bind
-//!   (`super::fault`'s docs, "The command buffers in flight"). Then, where the library set one
+//!   (`super::fault`'s docs, "The command buffers in flight"). Then come the lines of what each
+//!   decoder kept of the guest's pipeline states, those the command buffers not complete set and
+//!   those created or ended near the last completion (`super::fault`'s docs, "The guest's
+//!   pipeline states"). Then, where the library set one
 //!   ([`at_loss`]), a line of what the GPU's other users in the process answer, given the
 //!   device's DXGI adapter: on Windows, why each Direct3D device the library's video holds on
 //!   that adapter was removed, read there and nowhere else. Each commit adds its command buffer
@@ -123,9 +130,12 @@
 //!   (`reims-vgpu.rt-handed-on`), one at a time, in the order rt's thread handed them on; and so
 //!   do those of every command buffer rt completes while handlers handed on have not yet run, so
 //!   each queue's completed handlers run in the order rt completes its command buffers, as
-//!   before. `waitUntilCompleted` returns once they ran, as rt's does for those it runs; on that
-//!   queue, as on rt's thread, it answers at once for a command buffer completed and is rt's
-//!   refusal for one not yet completed (`WaitOnOwnThread`), which would wait for itself.
+//!   before. So do those of a command buffer that completes while a merge is due that an earlier
+//!   one owes, of whichever queue, and the merge runs first (`super::owed_merges`): rt may begin
+//!   its handlers before it has begun the other's. `waitUntilCompleted` returns once they ran, as
+//!   rt's does for those it runs; on that queue, as on rt's thread, it answers at once for a
+//!   command buffer completed and is rt's refusal for one not yet completed (`WaitOnOwnThread`),
+//!   which would wait for itself.
 //! - **What it keeps**: the pipeline states its encoders set ([`Kept`]), from their set until it
 //!   completes, released after its completed handlers ran. It keeps no texture or sampler state:
 //!   an index of the platform's own their release gives back waits for every command buffer
@@ -208,6 +218,7 @@ use super::blit::{RtBlitEncoder, Stop};
 use super::compute::RtComputeEncoder;
 use super::device::RtDevice;
 use super::diag::{Use, Uses};
+use super::owed_merges::OwedMerges;
 use super::render::RtRenderEncoder;
 use super::texture::{RtTexture, refused_metal};
 use super::tiled::Takes;
@@ -522,12 +533,12 @@ impl SettleMark {
 }
 
 /// rt's completed handler that runs `handlers`, a command buffer's (the module's docs, "Handed
-/// on"): on rt's completion thread, unless `merges` (the first of them merges a copy back) or
-/// handlers handed on are yet to run, when it hands them on to [`HANDED_ON`], `handed` holding
-/// them yet to run until they ran. Once they ran, wherever they ran, the command buffer settles
-/// (`settle`). Each run there is a step of the exit gate
-/// (`crate::exit_gate`), and parks for good once the process's exit closed it. A run on rt's
-/// thread is timed (`super::handler_times`). Its `card`'s record is made as it enters
+/// on"): on rt's completion thread, unless `merges` (the first of them merges a copy back),
+/// handlers handed on are yet to run or a merge `owed` is due, when it hands them on to
+/// [`HANDED_ON`], behind the merges due, `handed` holding them yet to run until they ran. Once they
+/// ran, wherever they ran, the command buffer settles (`settle`). Each run there is a step of the
+/// exit gate (`crate::exit_gate`), and parks for good once the process's exit closed it. A run on
+/// rt's thread is timed (`super::handler_times`). Its `card`'s record is made as it enters
 /// (`core::trip`).
 fn hand_on(
     handlers: impl FnOnce(&rt::CommandBuffer) + Send + 'static,
@@ -535,6 +546,7 @@ fn hand_on(
     handed: Arc<Handed>,
     card: Option<Arc<crate::core::trip::Card>>,
     settle: Arc<SettleMark>,
+    owed: Arc<OwedMerges>,
 ) -> impl FnOnce(&rt::CommandBuffer) + Send + 'static {
     move |made: &rt::CommandBuffer| {
         // rt's completion thread posts the guest's completions and raises its interrupt from the
@@ -560,7 +572,12 @@ fn hand_on(
                 made.gpu_end_time(),
             )
         });
-        if !merges && HANDED.load(Ordering::SeqCst) == 0 {
+        #[cfg(test)]
+        if let Some(stop) = merges.then(|| owed.stop.lock().take()).flatten() {
+            stop();
+        }
+        let due = owed.due();
+        if !merges && due.is_empty() && HANDED.load(Ordering::SeqCst) == 0 {
             crate::core::trip::set_handler(entered, false, gpu, end);
             super::handler_times::time(|| handlers(made));
             crate::core::trip::set_handler(0, false, None, 0);
@@ -581,6 +598,7 @@ fn hand_on(
                 crate::exit_gate::stay()
             };
             let was = RUNS_HANDED.replace(true);
+            (due.iter()).for_each(|(commands, merge)| merge.run(commands));
             crate::core::trip::set_handler(entered, true, gpu, end);
             handlers(&made);
             crate::core::trip::set_handler(0, false, None, 0);
@@ -855,8 +873,11 @@ impl DeviceLoss {
         if self.said.swap(true, Ordering::SeqCst) {
             return;
         }
-        // The loss's time, as the host has it (`super::fault`'s docs).
-        let when = super::fault::wall_now();
+        // The time of these lines, as the host has it (`super::fault`'s docs) and on rt's clock.
+        // They may be written about a second after rt met the loss, 1.08 s in a stand-in loss: a
+        // completion is counted back from here. rt's own time of the loss already holds how long
+        // the driver took to tell of it, 5 and 11 s after the GPU stopped.
+        let (when, now) = (super::fault::wall_now(), rt::host_time());
         let open = self.open.load(Ordering::SeqCst).max(0);
         let LossCause { loss, timing } = cause();
         let at = match &loss {
@@ -869,7 +890,14 @@ impl DeviceLoss {
              makes the device again ({DEVICE_LOST})\n",
             self.gpu
         ));
-        // When the loss came against the GPU's last completion rt saw.
+        // How long ago the last completion rt saw came.
+        let idle = (timing.as_ref()).map_or(0, |timing| {
+            (timing.last_completion).map_or(0, |last| now.saturating_sub(last))
+        });
+        let held: Vec<rt::BoundState> = (timing.iter())
+            .flat_map(|timing| timing.unfinished.iter().flat_map(|cb| &cb.pipelines))
+            .filter_map(|held| held.state)
+            .collect();
         let timing = match timing {
             Some(timing) => timing.to_string(),
             None => "rt gave no time of the loss".to_owned(),
@@ -888,10 +916,26 @@ impl DeviceLoss {
         for line in self.flights.lines(&self.gpu, when) {
             say_lost(&line);
         }
+        // What the decoders kept of the guest's pipeline states, those the command buffers in
+        // flight held among them (`super::fault`).
+        let fault = loss.as_ref().and_then(|loss| loss.fault.as_deref());
+        for line in self.watch.pipelines(&self.gpu, fault, &held, (when, idle)) {
+            say_lost(&line);
+        }
+        // The heaps' budgets as the last look before the loss saw them (`super::heaps`).
+        if let Some(heaps) = super::heaps::text() {
+            say_lost(&format!(
+                "reims-vgpu: the rt platform's device on {}, at its loss: {heaps}\n",
+                self.gpu
+            ));
+        }
         // What the GPU's other users answer, read here alone (`at_loss`).
         if let Some(line) = AT_LOSS.get() {
             say_lost(&line(self.luid));
         }
+        // The report is in the log before anything else happens here: a driver that lost its device
+        // may crash next, and no crash waits for the log's writer.
+        crate::core::logging::settle();
     }
 }
 
@@ -942,6 +986,8 @@ struct Held {
     seen: Vec<Handler>,
     /// Core's completed handlers.
     completed: Vec<Handler>,
+    /// What it owes the command buffers that complete behind it (`CommandBuffer::owes`).
+    owes: Vec<Box<dyn FnOnce() + Send>>,
     /// In a process that records, the recorder's hook of its commit, run first of the handlers
     /// that can tell the guest of its completion ([`crate::recorder::RecCommandBuffer`]).
     recorder: Option<Box<dyn FnOnce() + Send>>,
@@ -1456,7 +1502,7 @@ impl RtObj<RtCommandBuffer> {
             }
             // Before the handlers are taken: the recorder's hook joins them (`rec_on_seen`).
             crate::recorder::before_commit(&recorded_call, self);
-            let (mut submission, scheduled, mut seen, completed, recorder, signals) = {
+            let (mut submission, scheduled, mut seen, completed, owes, recorder, signals) = {
                 let mut held = self.held.lock();
                 if held.committed {
                     drop(held);
@@ -1470,6 +1516,7 @@ impl RtObj<RtCommandBuffer> {
                     take(&mut held.scheduled),
                     take(&mut held.seen),
                     take(&mut held.completed),
+                    std::mem::take(&mut held.owes),
                     held.recorder.take(),
                     std::mem::take(&mut held.signals),
                 )
@@ -1517,6 +1564,15 @@ impl RtObj<RtCommandBuffer> {
                     }
                 }),
             );
+            // First of all, as the GPU may have nothing in flight then alone (`super::merge`).
+            #[cfg(target_os = "linux")]
+            if !self.device.known_blocks().merges().idle() {
+                let device = self.device.clone_ref();
+                seen.insert(
+                    0,
+                    Box::new(move |_made: &rt::CommandBuffer| super::merge::completed(&device)),
+                );
+            }
             let (reads_unbound, writes_unbound) =
                 (self.rt.reads_unbound(), self.rt.writes_unbound());
             let escaped = match self.escapes.get() {
@@ -1532,8 +1588,38 @@ impl RtObj<RtCommandBuffer> {
             super::copied::refine_writes(&mut copies, &self.rt, writes_unbound);
             let merges = super::copied::writes(&copies);
             let flights = Arc::clone(&self.failure.loss.flights);
+            // Listed as owed from here where it writes the pages, so what completes behind it on
+            // the GPU finds it whichever of their handlers rt begins first (`super::owed_merges`).
+            let mut listed = Vec::new();
             if let Some(merge) = super::copied::merging(&copies, flights, self.resets) {
-                seen.insert(0, Box::new(merge));
+                if merges {
+                    let merge = Box::new(move |_made: &rt::CommandBuffer| merge());
+                    let owing = self.device.owed_merges().owe(&self.rt, merge);
+                    listed.push(Arc::clone(owing.merge()));
+                    seen.insert(
+                        0,
+                        Box::new(move |made: &rt::CommandBuffer| owing.merge().run(made)),
+                    );
+                } else {
+                    seen.insert(0, Box::new(move |_made: &rt::CommandBuffer| merge()));
+                }
+            }
+            // What core has it owe the same way, begun by whichever completes first. One its caller
+            // failed runs on the GPU like any other, so what is behind it finds it done, as it does
+            // one that ended in error: neither makes good what it owes.
+            for work in owes {
+                let failed = self.kept.3.clone();
+                let work = move |made: &rt::CommandBuffer| {
+                    if made.error().is_none() && !failed.holds() {
+                        work();
+                    }
+                };
+                let owing = self.device.owed_merges().owe(&self.rt, Box::new(work));
+                listed.push(Arc::clone(owing.merge()));
+                seen.insert(
+                    0,
+                    Box::new(move |made: &rt::CommandBuffer| owing.merge().run(made)),
+                );
             }
             if ends {
                 // Core's handlers, after the platform's own.
@@ -1558,7 +1644,7 @@ impl RtObj<RtCommandBuffer> {
             let committed = || -> Result<(), rt::Error> {
                 if !submission.is_empty() {
                     let handlers = run(submission);
-                    // rt's submit thread posts onto the guest's queues and raises its interrupt
+                    // rt's completion thread posts onto the guest's queues and raises its interrupt
                     // from the handlers it runs: on the guest's wake path
                     // (`crate::os::ask_wake_slice`).
                     let asking = move |made: &rt::CommandBuffer| {
@@ -1577,6 +1663,7 @@ impl RtObj<RtCommandBuffer> {
                     handed,
                     card.clone(),
                     settles,
+                    Arc::clone(self.device.owed_merges()),
                 ))?;
                 super::copied::declare(&self.rt, &escaped, writes_unbound)?;
                 super::copied::copy_in(&copies);
@@ -1632,6 +1719,10 @@ impl RtObj<RtCommandBuffer> {
             match committed() {
                 Ok(()) => {}
                 Err(error) => {
+                    // Its handlers, which rt drops unrun with it, hold the list's entry of it.
+                    for listed in &listed {
+                        self.device.owed_merges().withdraw(listed);
+                    }
                     // rt's ranges are named still, for its next commit that names each buffer.
                     taken.give_back();
                     let raise = rt_raise(sel, &error);
@@ -1670,7 +1761,8 @@ impl RtObj<RtCommandBuffer> {
                 left.handlers.into_iter().for_each(|handler| handler(made));
             };
             let settle = SettleMark::new(&self.failure.loss.flights);
-            hand_on(run, merges, Arc::default(), None, settle)
+            let owed = Arc::clone(self.device.owed_merges());
+            hand_on(run, merges, Arc::default(), None, settle, owed)
         };
         let stood_in = || -> Result<(), rt::Error> {
             let cb = self.queue.command_buffer()?;
@@ -1682,6 +1774,14 @@ impl RtObj<RtCommandBuffer> {
             ends(true)(&self.rt);
         }
     }
+}
+
+/// Whether rt is told that a pass is in OpenGL's mode, where the guest says so: on a device that
+/// has the mode's depths (`takes`, its `Device::supports_open_gl_depth_mode`). rt refuses such a
+/// pass on any other, where it is drawn as Metal's others are instead: a VM resumed there still has
+/// programs that ask for it, and macOS's OpenGL renderer asks for it under every settings.
+fn keeps_opengl_s_depths(says: bool, takes: bool) -> bool {
+    says && takes
 }
 
 impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
@@ -1697,11 +1797,19 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
         self.hold("addScheduledHandler:", |h| &mut h.scheduled, handler);
     }
 
-    /// Run first of the scheduled handlers, on rt's submit thread as the command buffer is
+    /// Run first of the scheduled handlers, on rt's completion thread once the command buffer is
     /// scheduled: rt fixes its place in its queue's order at the commit.
     fn add_submission_handler(&self, block: ScheduledHandler) {
         let handler = scheduled(block);
         self.hold("addSubmissionHandler", |h| &mut h.submission, handler);
+    }
+
+    /// Listed at the commit among the merges the device's command buffers owe
+    /// (`super::owed_merges`).
+    fn owes(&self, work: Box<dyn FnOnce() + Send>) {
+        let mut held = self.held.lock();
+        debug_assert!(!held.committed, "owed before the commit");
+        held.owes.push(work);
     }
 
     /// Run first of the completed handlers, on rt's completion thread.
@@ -1828,6 +1936,10 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
                     Ok(rt_pass) => rt_pass,
                     Err(why) => return refused_metal(sel, &why),
                 };
+                rt_pass.open_gl_mode_enabled = keeps_opengl_s_depths(
+                    pass.open_gl_mode_enabled,
+                    self.queue.device().supports_open_gl_depth_mode(),
+                );
                 let mut encoder = self.rt.render_command_encoder(&rt_pass);
                 if let Err(error) = &encoder
                     && super::descriptor::refuses_sample_positions(error)
@@ -1903,8 +2015,8 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
     }
 
     /// rt's wait, then the wait for its completed handlers handed on ([`hand_on`]); none,
-    /// counted, where rt refuses it (in a scheduled handler, or on rt's completion thread for a
-    /// command buffer not yet completed, which it would never see), and so on the queue of
+    /// counted, where rt refuses it (in a handler of its own queue, which it completes behind), and
+    /// so for any command buffer not yet completed on the queue of
     /// handlers handed on, as on rt's thread (the module's docs, "Handed on"); and none where rt
     /// refused its commit, as it has ended. In a process that records, it returns once the
     /// recorder took what the command buffer's GPU work wrote
@@ -2389,6 +2501,75 @@ mod tests {
         assert!(
             next.ends_with(&format!(" at its loss: {timing}\n")),
             "{next:?}"
+        );
+    }
+
+    /// On the GPU the test holds, the decoders are asked for the pipeline states created near the
+    /// last completion rt saw by its time on the wall clock, however long after the loss the lines
+    /// are written: here 0.3 s after both
+    #[test]
+    #[allow(clippy::disallowed_methods)] // test scaffolding: the report's delay
+    fn a_late_report_asks_by_the_last_completion_s_time_on_vulkan() {
+        use crate::rt_platform::fault::{LiveObjects, Walked};
+        /// When each ask said the last completion came.
+        struct Asked(Mutex<Vec<u64>>);
+        impl LiveObjects for Asked {
+            fn walk(&self) -> Walked {
+                Walked::default()
+            }
+            fn live(&self) -> bool {
+                true
+            }
+            fn pipelines(&self, _: &[u64], stopped: u64) -> Vec<String> {
+                self.0.lock().push(stopped);
+                Vec::new()
+            }
+        }
+        let platform = RtPlatform::new();
+        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        let asked = Arc::new(Asked(Mutex::new(Vec::new())));
+        device.watch_faults(asked.clone());
+        let queue = device.new_command_queue().expect("a command queue");
+        let filled = device.new_buffer_of_length(64, 0).expect("a buffer");
+        // With work on the GPU: rt counts the end of a command buffer without any as no completion.
+        let ran = || {
+            let made = queue.command_buffer().expect("a command buffer");
+            let blit = made.blit_encoder().expect("a blit encoder");
+            let fill = BlitCmd::FillBuffer {
+                buffer: &filled,
+                range: NsRange::new(0, 64),
+                value: 0x5a,
+            };
+            for command in [fill, BlitCmd::EndEncoding] {
+                assert_eq!(
+                    blit.encode(command),
+                    crate::core::platform::Encoded::RECORDED
+                );
+            }
+            assert_eq!(made.commit(), Ok(()));
+            made.wait_until_completed();
+        };
+        let before = super::super::fault::wall_now();
+        ran();
+        let after = super::super::fault::wall_now();
+        assert_eq!(device.rt().loss_timing(), None, "no loss before the report");
+        device.rt().report_loss(rt::DeviceLoss {
+            call: "vkQueuePresentKHR",
+            result: ash::vk::Result::ERROR_DEVICE_LOST,
+            fault: None,
+        });
+        let timing = device.rt().loss_timing().expect("rt's timing of the loss");
+        assert!(timing.last_completion.is_some(), "{timing}");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        ran();
+        let asked = asked.0.lock().clone();
+        // The two clocks are read one after the other.
+        let slack = 1_000_000;
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert!(
+            (before.saturating_sub(slack)..=after + slack).contains(&asked[0]),
+            "{} is not within {before} to {after}",
+            asked[0]
         );
     }
 
@@ -2891,8 +3072,9 @@ mod tests {
     /// refuses ends in error all the same: once its queue's command buffer before it has ended, not
     /// before, its signal is made, so the command buffer of another queue that waits for it runs,
     /// and its completion-seen and completed handlers run in that order with Metal's
-    /// `MTLCommandBufferErrorInternal` (1) and no GPU times, its scheduled handler never. On a
-    /// quiesced device, which takes no command buffer in its place either, its handlers run too
+    /// `MTLCommandBufferErrorInternal` (1) and no GPU times, its scheduled handler never. What it
+    /// owes (`owes`) never runs, and goes with it. On a quiesced device, which takes no command
+    /// buffer in its place either, its handlers run too
     #[test]
     fn a_refused_commit_that_ends_runs_its_handlers_on_vulkan() {
         const WITHIN: std::time::Duration = std::time::Duration::from_secs(20);
@@ -2911,8 +3093,13 @@ mod tests {
         assert_eq!(waits.commit(), Ok(()));
 
         let (tell, told) = std::sync::mpsc::channel();
+        let owed = Arc::new(());
         let ending = || {
             let made = made(&queue);
+            let owes = Arc::clone(&owed);
+            made.owes(Box::new(move || {
+                panic!("owed by a refused commit, {}", Arc::strong_count(&owes))
+            }));
             let see = |which: &'static str| -> CompletedHandler {
                 let tell = tell.clone();
                 Box::new(move |info: CompletedInfo| {
@@ -2951,6 +3138,8 @@ mod tests {
         waits.wait_until_completed();
         assert_eq!(waits.status(), CommandBufferStatus::COMPLETED);
         drop(open);
+        drop(refused);
+        assert_eq!(Arc::strong_count(&owed), 1, "kept past its command buffer");
 
         let last = ending();
         // Whatever it answers, rt takes no commit after it.
@@ -3055,15 +3244,81 @@ mod tests {
         assert_eq!((made.status(), answered(made.error())), failed);
     }
 
-    /// On the GPU the test holds: rt's submit and completion threads run a command buffer's
-    /// scheduled and completed handlers, which post onto the guest's queues and raise its
-    /// interrupt, so each runs them with the wake slice (`crate::os::ask_wake_slice`), under the
-    /// name rt gives it, which the slice's lines know it by. A rename of rt's threads, a handler
-    /// moved off them, or one run before the thread asked shows here. Either thread that completes
-    /// may run the completed handler: `m2v-host` does where the other still waits on the GPU.
+    /// On the GPU the test holds: what a command buffer owes (`owes`) runs before the handlers of
+    /// one of another queue that waited for it by an event, though its own handlers are behind an
+    /// earlier one of their queue that stays until then, and it runs once. What one that ends in
+    /// error owes is dropped unrun with its handlers.
+    #[test]
+    fn what_a_command_buffer_owes_runs_before_one_that_waited_for_it_completes_on_vulkan() {
+        use crate::core::platform::event::EventRef;
+
+        let platform = RtPlatform::new();
+        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        let queue = || device.new_command_queue().expect("a command queue");
+        let (queue, other) = (queue(), queue());
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let note = |name: &'static str| {
+            let ran = Arc::clone(&ran);
+            move || ran.lock().push(name)
+        };
+        let (begin, began) = std::sync::mpsc::channel();
+        let (go, stopped) = std::sync::mpsc::channel::<()>();
+        let (end, ended) = std::sync::mpsc::channel();
+        let stays = queue.command_buffer().expect("a command buffer");
+        stays.add_completed_handler(Box::new(move |_: CompletedInfo| {
+            let _ = begin.send(());
+            let seen = stopped.recv_timeout(std::time::Duration::from_secs(2));
+            let _ = end.send(seen.is_ok());
+        }));
+        assert_eq!(stays.commit(), Ok(()));
+        assert_eq!(began.recv(), Ok(()));
+
+        let event = device.new_event().expect("an event");
+        let first = queue.command_buffer().expect("a command buffer");
+        let (owed, own) = (note("owed"), note("own"));
+        first.owes(Box::new(owed));
+        first.add_completed_handler(Box::new(move |_: CompletedInfo| own()));
+        first.encode_signal(Some(EventRef::Event(&event)), 1);
+        assert_eq!(first.commit(), Ok(()));
+
+        let second = other.command_buffer().expect("a command buffer");
+        assert_eq!(second.encode_wait(Some(EventRef::Event(&event)), 1), Ok(()));
+        let waiter = note("waiter");
+        second.add_completed_handler(Box::new(move |_: CompletedInfo| {
+            waiter();
+            let _ = go.send(());
+        }));
+        assert_eq!(second.commit(), Ok(()));
+        second.wait_until_completed();
+        assert_eq!(ended.recv(), Ok(true), "the waiter's ran in the stop");
+        first.wait_until_completed();
+        assert_eq!(*ran.lock(), ["owed", "waiter", "own"]);
+
+        let failed = queue.command_buffer().expect("a command buffer");
+        failed.owes(Box::new(note("owed by one that failed")));
+        failed.fail_internal();
+        failed.encode_signal(Some(EventRef::Event(&event)), 2);
+        assert_eq!(failed.commit(), Ok(()));
+        let last = other.command_buffer().expect("a command buffer");
+        assert_eq!(last.encode_wait(Some(EventRef::Event(&event)), 2), Ok(()));
+        assert_eq!(last.commit(), Ok(()));
+        failed.wait_until_completed();
+        last.wait_until_completed();
+        assert_eq!(failed.status(), CommandBufferStatus::ERROR);
+        assert_eq!(*ran.lock(), ["owed", "waiter", "own"]);
+    }
+
+    /// On the GPU the test holds: rt's completion side runs a command buffer's scheduled and
+    /// completed handlers, which post onto the guest's queues and raise its interrupt, so each
+    /// runs with the wake slice (`crate::os::ask_wake_slice`), under a name rt gives a thread of
+    /// that side, which the slice's lines know it by. A rename of rt's threads, a handler moved off
+    /// them, or one run before the thread asked shows here. Any of them may run either: `m2v-host`
+    /// does where `m2v-complete` waits on the GPU.
     #[cfg(target_os = "linux")]
     #[test]
-    fn rt_s_submit_and_completion_threads_run_handlers_with_the_wake_slice_on_vulkan() {
+    fn rt_s_completion_threads_run_handlers_with_the_wake_slice_on_vulkan() {
+        use crate::rt_platform::device::STANDBY_THREADS;
+
         let platform = RtPlatform::new();
         let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
         let queue = device.new_command_queue().expect("a command queue");
@@ -3075,26 +3330,23 @@ mod tests {
             let name = std::thread::current().name().map(str::to_owned);
             ran.lock().push((handler, name, crate::os::own_slice()));
         };
-        let (on_submit, on_complete) = (Arc::clone(&ran), Arc::clone(&ran));
-        let scheduled: ScheduledHandler = Box::new(move || note(&on_submit, "scheduled"));
+        let (at_schedule, at_end) = (Arc::clone(&ran), Arc::clone(&ran));
+        let scheduled: ScheduledHandler = Box::new(move || note(&at_schedule, "scheduled"));
         let completed: CompletedHandler =
-            Box::new(move |_: CompletedInfo| note(&on_complete, "completed"));
+            Box::new(move |_: CompletedInfo| note(&at_end, "completed"));
         made.add_scheduled_handler(scheduled);
         made.add_completed_handler(completed);
         assert_eq!(made.commit(), Ok(()));
         made.wait_until_completed();
         let wake = crate::os::WAKE_SLICE_NS;
-        let thread = |name: &str| Some(name.to_owned());
         let ran = ran.lock();
-        let on_host = (ran.get(1)).is_some_and(|(_, name, _)| *name == thread("m2v-host"));
-        let completes = if on_host { "m2v-host" } else { "m2v-complete" };
-        assert_eq!(
-            *ran,
-            [
-                ("scheduled", thread("m2v-submit"), wake),
-                ("completed", thread(completes), wake),
-            ]
-        );
+        let kinds: Vec<_> = ran.iter().map(|(kind, _, slice)| (*kind, *slice)).collect();
+        assert_eq!(kinds, [("scheduled", wake), ("completed", wake)]);
+        for (kind, name, _) in ran.iter() {
+            let completes = ["m2v-complete", "m2v-host", STANDBY_THREADS];
+            let name = name.as_deref().unwrap_or("unnamed");
+            assert!(completes.contains(&name), "{kind} on {name}");
+        }
     }
 
     /// Command buffers on the GPU the test holds: handlers in core's order whatever the order
@@ -3195,7 +3447,8 @@ mod tests {
         nil.wait_until_completed();
         assert_eq!(nil.status(), CommandBufferStatus::COMPLETED);
 
-        // A wait in a scheduled handler: rt's refusal on a rule of its own.
+        // A wait in a scheduled handler for its own command buffer's end: rt's refusal on a rule of
+        // its own.
         let (ours, before) = (RtRefusal::Ours.code(), counted(metal));
         let ours_before = counted(ours);
         let waiter = made(&queue);
@@ -3444,5 +3697,15 @@ mod tests {
         assert_eq!(bytes(&read), filled, "the fills ran");
         let unfilled = vec![0x11; READ.to_usize()];
         assert_eq!(bytes(&out), unfilled, "the copy read before the fills");
+    }
+
+    /// A pass in OpenGL's mode is one to rt only on a device that takes it, as rt refuses it on any
+    /// other: there the guest's OpenGL draws would all be lost.
+    #[test]
+    fn a_device_without_opengl_s_depths_gets_no_pass_in_its_mode() {
+        assert!(keeps_opengl_s_depths(true, true));
+        assert!(!keeps_opengl_s_depths(true, false));
+        assert!(!keeps_opengl_s_depths(false, true));
+        assert!(!keeps_opengl_s_depths(false, false));
     }
 }

@@ -4,6 +4,7 @@
 
 #include "ReimsWlan.hpp"
 
+#include <IOKit/IOCommandGate.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMessage.h>
 #include <IOKit/pwr_mgt/IOPM.h>
@@ -107,6 +108,16 @@ bool stationAddress(const uint8_t address[6])
 }
 
 } // namespace
+
+void rwlnSayGate(IOService *interface, const ReimsWlan *adapter, const IOWorkLoop *its)
+{
+	const IOWorkLoop *const own = adapter->getWorkLoop();
+	const IOCommandGate *const gate = adapter->getCommandGate();
+	const bool one = its == own && gate && gate->getWorkLoop() == own;
+	interface->setProperty("OneGate", one ? 1 : 2, 32);
+	if (!one)
+		IOLog("ReimsWlan: %s is on another gate than its adapter\n", interface->getName());
+}
 
 uint64_t ReimsWlanInterface::uptimeMs()
 {
@@ -277,6 +288,7 @@ bool ReimsWlanInterface::makeSources()
 	for (IOEventSource *source : all)
 		if (!source || queue->addEventSource(source) != kIOReturnSuccess)
 			return false;
+	takes = true;
 	return true;
 }
 
@@ -330,6 +342,7 @@ bool ReimsWlanInterface::publish()
 			what = "the network stack refused it";
 	}
 	if (!what) {
+		rwlnSayGate(this, controller, queue);
 		registerService(kIOServiceAsynchronous);
 		setRunningState(false);
 		// From here on the guest has Wi-Fi, and the device's state says so to the host. One that
@@ -372,10 +385,13 @@ bool ReimsWlanInterface::startDevice()
 // The reverse of publish(), from wherever it got to.
 void ReimsWlanInterface::unpublish()
 {
-	if (!queue)
+	if (!queue || ended)
 		return;
-	gated([this] {
-		published = enabled = false;
+	const IOReturn first = gated([this]() -> IOReturn {
+		if (ended)
+			return kIOReturnNotOpen;
+		ended = true;
+		published = enabled = takes = false;
 		device->stop();
 #if RWLN_SKYWALK
 		while (sentCount && sentQueue && sentQueue->enqueuePackets(&sent[sentCount - 1], 1, 0) ==
@@ -385,6 +401,8 @@ void ReimsWlanInterface::unpublish()
 #endif
 		return kIOReturnSuccess;
 	});
+	if (first != kIOReturnSuccess)
+		return;
 	if (sleepInterest) {
 		sleepInterest->remove(); // waits for a call under way
 		sleepInterest = nullptr;
@@ -421,11 +439,6 @@ void ReimsWlanInterface::unpublish()
 			queue->removeEventSource(each);
 #endif
 	drop(interrupt);
-	drop(passTimer);
-	drop(scanTimer);
-	drop(joinTimer);
-	drop(retryTimer);
-	drop(reportTimer);
 #if RWLN_SKYWALK
 	for (IOSkywalkTxSubmissionQueue *&each : submissions)
 		drop(each);
@@ -434,7 +447,6 @@ void ReimsWlanInterface::unpublish()
 	drop(unusedQueue);
 	drop(pool);
 #endif
-	drop(queue);
 }
 
 void ReimsWlanInterface::stop(IOService *provider)
@@ -446,6 +458,13 @@ void ReimsWlanInterface::stop(IOService *provider)
 void ReimsWlanInterface::free()
 {
 	unpublish();
+	// Until here a call may still reach a timer: IOKit has one that is off its loop do nothing.
+	drop(passTimer);
+	drop(scanTimer);
+	drop(joinTimer);
+	drop(retryTimer);
+	drop(reportTimer);
+	drop(queue);
 	if (linkLock)
 		IOLockFree(linkLock);
 #if RWLN_MACOS < 15
@@ -638,7 +657,11 @@ bool ReimsWlanInterface::deliver(const uint8_t *frame, uint32_t length)
 
 // --- The device's side --------------------------------------------------------------------------
 
-void ReimsWlanInterface::serviceSoon() { passTimer->setTimeoutUS(0); }
+void ReimsWlanInterface::serviceSoon()
+{
+	if (published)
+		passTimer->setTimeoutUS(0);
+}
 
 void ReimsWlanInterface::service()
 {
@@ -650,6 +673,10 @@ void ReimsWlanInterface::service()
 		joinAborted = false;
 		tell(kRwlnJoinAborted, nullptr, 0);
 	}
+#if RWLN_MACOS >= 15
+	if (scanEnd.tells())
+		onScanDone(RWL_SCAN_OK);
+#endif
 	// Before the device's events: one may be a link that comes up.
 	if (hostLink.ends())
 		withdraw();
@@ -676,6 +703,12 @@ void ReimsWlanInterface::service()
 	}
 	if (enabled && hostLink.due())
 		takeSoon();
+#if RWLN_SAYS_CHANNEL
+	if (hostLink.saysNoChannel())
+		sayChannel(false);
+	if (hostLink.saysChannel())
+		sayChannel(true);
+#endif
 	const Frames frames = takeFrames();
 	restartTransmit();
 	if (device->transmit.broken || device->request.broken || device->receive.broken ||
@@ -907,10 +940,23 @@ void ReimsWlanInterface::onLink(const RwlHeader &header, uint32_t length)
 #endif
 		withdraw();
 	}
+#if RWLN_TELLS_MOVES || RWLN_SAYS_CHANNEL
+	uint8_t was[kRwlnChannelSize], is[kRwlnChannelSize];
+	rwlnPutChannel(was, network);
+	rwlnPutChannel(is, now);
+#endif
 	IOLockLock(linkLock);
 	network = now;
 	memcpy(elements, record + sizeof(RwlLink), now.elements_length);
 	IOLockUnlock(linkLock);
+	// macOS asks for the channel as the link comes up, and AWDL plans by it from then on.
+#if RWLN_TELLS_MOVES
+	if (hostLink.told && memcmp(was, is, sizeof(is)) != 0)
+		tell(kRwlnChannelMoved, is, sizeof(is));
+#elif RWLN_SAYS_CHANNEL
+	if (memcmp(was, is, sizeof(is)) != 0)
+		hostLink.channelMoved();
+#endif
 	quality = rwlnGet<RwlQuality>(record, offsetof(RwlLink, quality));
 	hostLink.came(answers);
 	takeDue = false; // a try that is far off gives way to one that comes soon
@@ -949,7 +995,7 @@ void ReimsWlanInterface::takeIn(uint32_t ms)
 // the request holds after it.
 void ReimsWlanInterface::takeLink()
 {
-	gated([this] {
+	asked([this] {
 		if (uptimeMs() < takeAt)
 			return kIOReturnSuccess; // put off while this waited for the gate
 		takeDue = false;
@@ -1019,12 +1065,16 @@ void ReimsWlanInterface::takeLink()
 // macOS 14 takes a link that came up by itself, so the host's is told of as one of the driver's.
 void ReimsWlanInterface::takeLink()
 {
-	gated([this] {
+	asked([this] {
 		if (uptimeMs() < takeAt)
 			return kIOReturnSuccess; // put off while this waited for the gate
 		takeDue = false;
-		if (published && hostLink.due() && enabled && powered && joinId == 0)
+		if (published && hostLink.due() && enabled && powered && joinId == 0) {
 			announce();
+#if RWLN_SAYS_CHANNEL
+			serviceSoon();
+#endif
+		}
 		return kIOReturnSuccess;
 	});
 }
@@ -1057,6 +1107,13 @@ void ReimsWlanInterface::announce()
 	taking = false;
 	counters.linkUps++;
 	qualityAt = uptimeMs();
+#if RWLN_TELLS_ACCESS_POINT
+	// AWDL looks for the network's channel as the link comes up, and asks for it (getCHANNEL) only
+	// where the interface has an access point.
+	uint8_t accessPoint[6];
+	memcpy(accessPoint, network.bssid, sizeof(accessPoint));
+	setCurrentApAddress(reinterpret_cast<ether_addr *>(accessPoint));
+#endif
 	controller->setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive,
 	                          controller->getSelectedMedium(), quality.transmit_kbps * 1000ull);
 	setState(true);
@@ -1074,11 +1131,33 @@ void ReimsWlanInterface::announce()
 	reportSoon();
 }
 
+#if RWLN_SAYS_CHANNEL
+// AWDL asks for the channel (getCHANNEL) at a number the family did not have.
+void ReimsWlanInterface::sayChannel(bool there)
+{
+	alignas(4) uint8_t is[kRwlnChannelSize] = {};
+	if (there)
+		rwlnPutChannel(is, network);
+	else
+		rwlnPut<uint32_t>(is, 0, 1);
+	controller->setInfraChannel(reinterpret_cast<apple80211_channel *>(is));
+#if RWLN_MACOS == 14
+	// Its family sends AWDL that as a message through the controller, which passes on none. AWDL gets
+	// it from awdl0, and then reads the channel said above. A link's end it reads by itself.
+	if (there)
+		controller->tellAwdlChannel(is);
+#endif
+}
+#endif
+
 void ReimsWlanInterface::withdraw()
 {
 	hostLink.ended();
 	device->link(false);
 	counters.linkDowns++;
+#if RWLN_TELLS_ACCESS_POINT
+	setCurrentApAddress(nullptr); // an address of zeros would count as one
+#endif
 	controller->setLinkStatus(kIONetworkLinkValid, nullptr, 0);
 	setState(false);
 #if RWLN_MACOS >= 15
@@ -1302,9 +1381,11 @@ void ReimsWlanInterface::followAddress(__ifnet *netif)
 
 // --- The registry's counters --------------------------------------------------------------------
 
+// Outside the gate, as what reads for macOS's family does not wait for it.
 void ReimsWlanInterface::reportSoon()
 {
-	if (reportTimer && !__atomic_exchange_n(&reporting, true, __ATOMIC_RELAXED))
+	if (__atomic_load_n(&published, __ATOMIC_ACQUIRE) &&
+	    !__atomic_exchange_n(&reporting, true, __ATOMIC_RELAXED))
 		reportTimer->setTimeoutMS(1000);
 }
 

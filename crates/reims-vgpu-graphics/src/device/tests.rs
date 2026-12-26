@@ -2306,6 +2306,9 @@ impl Host for QueueTestHost {
     fn features(&self) -> u64 {
         RGFX_FEATURE_SCHEDULED_ASK
     }
+    fn features_ext(&self) -> u32 {
+        RGFX_FEATURE_EXT_COMMAND_BUFFER_PIECES
+    }
     fn raise_interrupt(&self, vector: u32) {
         self.vectors.lock().push(vector);
     }
@@ -2313,6 +2316,15 @@ impl Host for QueueTestHost {
         let (ask, _) = RgfxScheduledAsk::read_from_prefix(message).unwrap();
         self.handed.lock().push(ask.header.r#type);
         self.buffers.lock().push(message.to_vec());
+    }
+    fn command_buffer_piece(
+        &self,
+        _completion: &crate::device::CompletionPoster,
+        piece: &RgfxCommandBufferPiece,
+        ops: Vec<u8>,
+    ) {
+        self.handed.lock().push(piece.header.r#type);
+        self.buffers.lock().push(ops);
     }
     fn context_closed(&self, context: u32, answer: crate::device::CompleteAnswer) {
         self.closed.lock().push(context);
@@ -2904,6 +2916,69 @@ fn hands_no_destroy_after_the_close(
         !log[closed..].contains(&(RGFX_CMD_OBJECT_DESTROY, QUEUE)),
         "a destroy handed after the close: {log:?}"
     );
+}
+
+/// A `COMMAND_BUFFER_PIECE` hands the host the ops in the block it names, in its place among the
+/// queue's command buffers, and one that abandons its buffer none, reading no block. One that
+/// names no whole ops, or no block its process holds, is refused, and so is every piece of a guest
+/// that did not take `COMMAND_BUFFER_PIECES`; the ring goes on each time, and nothing is posted.
+#[test]
+fn a_command_buffer_s_pieces_are_taken_from_their_blocks() {
+    const QUEUE: u64 = (5 << RGFX_CONTEXT_OBJ_ID_SHIFT) | 1;
+    const BLOCK: u64 = QUEUE_COMPLETE + 0x10_0000;
+    const OTHER: u64 = BLOCK + 0x10_0000;
+    let piece = |region_offset, op_bytes, flags| {
+        let size = size_of::<RgfxCommandBufferPiece>();
+        RgfxCommandBufferPiece {
+            header: RgfxMsgHeader::of(RGFX_CMD_COMMAND_BUFFER_PIECE, size, 0),
+            cb_obj_id: 100,
+            region_offset,
+            before: 0,
+            op_bytes,
+            flags,
+        }
+        .as_bytes()
+        .to_vec()
+    };
+    for took in [true, false] {
+        let seen = QueueTestSeen::new();
+        let mut rig = Rig::with_host(seen.host());
+        if took {
+            (rig.device).mmio_write(
+                RGFX_REG_DRIVER_FEATURES_EXT.into(),
+                RGFX_FEATURE_EXT_COMMAND_BUFFER_PIECES,
+            );
+        }
+        rig.start();
+        let seqno = send_queue_create(&mut rig, QUEUE);
+        assert_eq!(rig.complete(), (seqno, RGFX_STATUS_OK));
+        rig.send(block_message(RGFX_CMD_BLOCK_GRANT, 5, BLOCK, 0x1_0000));
+        rig.send(block_message(RGFX_CMD_BLOCK_GRANT, 6, OTHER, 0x1_0000));
+        let ops: Vec<u8> = (0..32).collect();
+        rig.region().write(BLOCK + 64, &ops);
+        rig.region().write(OTHER, &ops);
+        let mut at = publish_queue_message(&rig, 0, 1, piece(BLOCK + 64, 32, 0));
+        for (n, refused) in [(BLOCK + 60, 32), (BLOCK, 0), (BLOCK, 12), (OTHER, 32)]
+            .into_iter()
+            .enumerate()
+        {
+            at = publish_queue_message(&rig, at, 2 + n as u64, piece(refused.0, refused.1, 0));
+        }
+        at = publish_queue_message(&rig, at, 6, command_buffer(QUEUE, 100, 6));
+        publish_queue_message(&rig, at, 7, piece(0, 0, RGFX_PIECE_ABANDONED));
+        let events = queue_events(&rig, 1);
+        assert_eq!((events[0].1, events[0].2), (6, 100));
+        wait_queue_idle(&rig);
+        let handed = seen.handed.lock().clone();
+        let (piece, buffer) = (RGFX_CMD_COMMAND_BUFFER_PIECE, RGFX_CMD_COMMAND_BUFFER);
+        if took {
+            assert_eq!(handed, [RGFX_CMD_QUEUE_CREATE, piece, buffer, piece]);
+            assert_eq!(seen.buffers.lock()[0], ops);
+            assert_eq!(seen.buffers.lock()[2], Vec::<u8>::new());
+        } else {
+            assert_eq!(handed, [RGFX_CMD_QUEUE_CREATE, buffer]);
+        }
+    }
 }
 
 /// A `COMMAND_BUFFER_IN_REGION` hands the host the whole `COMMAND_BUFFER` message in the block it
@@ -4335,6 +4410,13 @@ struct Taking {
     /// Each command buffer answered on a doorbell's thread, by seqno: whether its `CB_SUBMITTED`
     /// was posted there.
     answered: Mutex<HashMap<u64, bool>>,
+    /// The command buffers that gave their places there ahead of one answered, in order.
+    ahead: Mutex<Vec<u64>>,
+    /// Give command buffers their places as their queue's thread takes them
+    /// ([`Host::place_command_buffer`]).
+    places: AtomicBool,
+    /// The command buffers offered a place there, in order.
+    placed: Mutex<Vec<u64>>,
     /// While set, a `BUFFER_CREATE` or a `COMMAND_BUFFER` handed to the host waits.
     shut: AtomicBool,
     /// While set, a `BUFFER_CREATE` handed to the host waits.
@@ -4515,11 +4597,16 @@ impl Host for TakingHost {
             completion.post(cb_complete(header.seqno, cb.cb_obj_id).as_bytes());
         }
     }
-    fn answer_command_buffer(&self, completion: &CompletionPoster, message: &[u8]) -> bool {
+    fn answer_command_buffer(&self, completion: &CompletionPoster, messages: &[&[u8]]) -> usize {
         if !self.0.takes.load(Ordering::SeqCst) {
-            return false;
+            return 0;
         }
-        let (cb, _) = RgfxCommandBuffer::read_from_prefix(message).unwrap();
+        let (asker, ahead) = messages.split_last().unwrap();
+        for message in ahead {
+            let (cb, _) = RgfxCommandBuffer::read_from_prefix(message).unwrap();
+            self.0.ahead.lock().push(cb.cb_obj_id);
+        }
+        let (cb, _) = RgfxCommandBuffer::read_from_prefix(asker).unwrap();
         let seqno = cb.header.seqno;
         let posted = completion.try_post(cb_submitted(seqno, cb.cb_obj_id).as_bytes());
         let first = self.0.answered.lock().insert(seqno, posted).is_none();
@@ -4527,12 +4614,35 @@ impl Host for TakingHost {
         if let Some(hook) = self.0.on_answer.lock().take() {
             hook();
         }
-        true
+        messages.len()
+    }
+    fn place_command_buffer(&self, _completion: &CompletionPoster, message: &[u8]) -> bool {
+        let (cb, _) = RgfxCommandBuffer::read_from_prefix(message).unwrap();
+        self.0.placed.lock().push(cb.cb_obj_id);
+        self.0.places.load(Ordering::SeqCst)
     }
 }
 
-/// An empty `COMMAND_BUFFER` `cb_obj_id` of queue `queue`, with seqno `seqno`.
+/// A `COMMAND_BUFFER` `cb_obj_id` of queue `queue`, with seqno `seqno`, that asks for its
+/// `CB_SUBMITTED` and does nothing else.
 fn command_buffer(queue: u64, cb_obj_id: u64, seqno: u64) -> Vec<u8> {
+    use crate::ops::{RGFX_OP_BODY_OFFSET, RGFX_OP_SUBMITTED, RgfxOpHeader};
+    let ask = RgfxOpHeader {
+        tag: RGFX_OP_SUBMITTED,
+        flags: 0,
+        len: RGFX_OP_BODY_OFFSET,
+    };
+    let mut message = plain_buffer(queue, cb_obj_id, seqno);
+    let (mut cb, _) = RgfxCommandBuffer::read_from_prefix(&message).unwrap();
+    cb.op_bytes = size_of_val(&ask) as u64;
+    message[..size_of::<RgfxCommandBuffer>()].copy_from_slice(cb.as_bytes());
+    message.extend_from_slice(ask.as_bytes());
+    set_size_of(&mut message);
+    message
+}
+
+/// An empty `COMMAND_BUFFER` `cb_obj_id` of queue `queue`, with seqno `seqno`: it asks for nothing.
+fn plain_buffer(queue: u64, cb_obj_id: u64, seqno: u64) -> Vec<u8> {
     use crate::ops::RGFX_COMMAND_BUFFER_OPS_OFFSET;
     RgfxCommandBuffer {
         header: RgfxMsgHeader::of(
@@ -4705,6 +4815,141 @@ fn an_answered_command_buffer_waits_for_no_later_ring_0_message() {
         "carried out while the create is held"
     );
     taking.hold_creates.store(false, Ordering::SeqCst);
+}
+
+/// A command buffer the host gives its place as its queue's thread takes it leaves the queue's
+/// claim free before it is handed over: a doorbell write for the queue's next buffer, which asks,
+/// answers that one while the first is still being begun. One the host gives none holds the claim
+/// until then, and the next waits for its take. Each is offered its place once, in ring order,
+/// ahead of its hand-over.
+#[test]
+fn a_buffer_given_its_place_at_its_take_holds_up_no_answer() {
+    const QUEUE: u64 = (5 << RGFX_CONTEXT_OBJ_ID_SHIFT) | 1;
+    for places in [true, false] {
+        let taking = Arc::new(Taking::default());
+        taking.takes.store(true, Ordering::SeqCst);
+        taking.places.store(places, Ordering::SeqCst);
+        let rig = taking_rig(&taking, QUEUE);
+        wait_parked(&rig);
+        taking.shut.store(true, Ordering::SeqCst);
+        let at = publish_unrung(&rig, 0, &[plain_buffer(QUEUE, 100, 1)]);
+        rig.device
+            .mmio_write(RGFX_REG_DOORBELL.into(), QUEUE_SUBMIT as u32);
+        let handed = |taking: &Taking| taking.handed.lock().contains(&RGFX_CMD_COMMAND_BUFFER);
+        assert!(eventually(|| handed(&taking)), "handed over, and held");
+        publish_unrung(&rig, at, &[command_buffer(QUEUE, 101, 2)]);
+        rig.device
+            .mmio_write_taking(RGFX_REG_DOORBELL.into(), QUEUE_SUBMIT as u32);
+        let answered = taking.answered.lock().clone();
+        taking.shut.store(false, Ordering::SeqCst);
+        assert_eq!(
+            answered,
+            HashMap::from_iter(places.then_some((2, true))),
+            "answered while the first is held, given its place: {places}"
+        );
+        let carried = || -> Vec<u64> { taking.carried.lock().iter().map(|c| c.0).collect() };
+        assert!(eventually(|| carried() == [100, 101]), "{:?}", carried());
+        assert_eq!(*taking.placed.lock(), [100, 101]);
+    }
+}
+
+/// A doorbell write through `mmio_write_taking` for a command buffer that asks answers it on the
+/// writing thread behind buffers of its queue that do not ask, still on the ring: the host is
+/// offered them with it, in ring order, and the queue's thread then hands each over, in order,
+/// waiting for no ring-0 message published after the answer; the next buffer that asks, behind
+/// them, is offered once they are taken. Behind as many as [`DOORBELL_BUFFERS`] it is left to the
+/// queue's thread, and so is one behind another kind of message.
+#[test]
+fn a_doorbell_write_answers_a_command_buffer_behind_ones_that_do_not_ask() {
+    const QUEUE: u64 = (5 << RGFX_CONTEXT_OBJ_ID_SHIFT) | 1;
+    let taking = Arc::new(Taking::default());
+    taking.takes.store(true, Ordering::SeqCst);
+    let mut rig = taking_rig(&taking, QUEUE);
+    taking.hold_creates.store(true, Ordering::SeqCst);
+    wait_parked(&rig);
+    // A create of its process's, published on ring 0 inside the answer.
+    let mut create = object_message(RGFX_CMD_BUFFER_CREATE, QUEUE + 1);
+    let seqno = rig.seqno + 1;
+    create[8..16].copy_from_slice(&seqno.to_le_bytes());
+    set_size_of(&mut create);
+    let data = u64::from(RGFX_CONTROL_RING_DATA_SIZE);
+    let at = RGFX_CONTROL_SUBMIT_OFFSET + 256 + rig.produced % data;
+    let produced = rig.produced + create.len() as u64;
+    let region = Arc::clone(&rig.device.shared.region);
+    *taking.on_answer.lock() = Some(Box::new(move || {
+        region.write(at, &create);
+        (region.atomic_u64(RGFX_CONTROL_SUBMIT_OFFSET)).store(produced, Ordering::SeqCst);
+    }));
+    let at = publish_unrung(
+        &rig,
+        0,
+        &[
+            plain_buffer(QUEUE, 100, 1),
+            plain_buffer(QUEUE, 101, 2),
+            command_buffer(QUEUE, 102, 3),
+        ],
+    );
+    let ring = |rig: &Rig| {
+        rig.device
+            .mmio_write_taking(RGFX_REG_DOORBELL.into(), QUEUE_SUBMIT as u32);
+    };
+    ring(&rig);
+    assert_eq!(
+        queue_events(&rig, 0).first(),
+        Some(&(RGFX_EVT_CB_SUBMITTED, 3, 102)),
+        "the CB_SUBMITTED is posted before the doorbell write returns"
+    );
+    assert_eq!(*taking.answered.lock(), HashMap::from([(3, true)]));
+    assert_eq!(*taking.ahead.lock(), [100, 101]);
+    // Carried out while the create, handed to the host now, is held there.
+    (rig.produced, rig.seqno) = (produced, seqno);
+    rig.device
+        .mmio_write(RGFX_REG_DOORBELL.into(), RGFX_CONTROL_RING_ID);
+    let carried = |taking: &Taking| -> Vec<u64> {
+        let carried = taking.carried.lock();
+        carried.iter().map(|c| c.0).collect()
+    };
+    assert!(
+        eventually(|| carried(&taking) == [100, 101, 102]),
+        "in ring order: {:?}",
+        carried(&taking)
+    );
+    taking.hold_creates.store(false, Ordering::SeqCst);
+    assert!(eventually(|| taking
+        .handed
+        .lock()
+        .contains(&RGFX_CMD_BUFFER_CREATE)));
+
+    // As many plain ones ahead as an offer holds buffers.
+    wait_control_parked(&rig);
+    wait_parked(&rig);
+    let mut full: Vec<Vec<u8>> = (0..DOORBELL_BUFFERS as u64)
+        .map(|n| plain_buffer(QUEUE, 110 + n, 4 + n))
+        .collect();
+    full.push(command_buffer(QUEUE, 120, 9));
+    let at = publish_unrung(&rig, at, &full);
+    ring(&rig);
+    assert!(eventually(|| carried(&taking).last() == Some(&120)));
+    assert_eq!(
+        taking.answered.lock().len(),
+        1,
+        "left to the queue's thread"
+    );
+
+    // Behind a message that is no command buffer, which the queue's thread hands on first.
+    wait_parked(&rig);
+    let mut ask = vec![0; size_of::<RgfxScheduledAsk>()];
+    ask[..4].copy_from_slice(&RGFX_CMD_SCHEDULED_ASK.to_le_bytes());
+    ask[8..16].copy_from_slice(&10u64.to_le_bytes());
+    set_size_of(&mut ask);
+    publish_unrung(&rig, at, &[ask, command_buffer(QUEUE, 121, 11)]);
+    ring(&rig);
+    assert!(eventually(|| carried(&taking).last() == Some(&121)));
+    assert_eq!(
+        taking.answered.lock().len(),
+        1,
+        "left to the queue's thread"
+    );
 }
 
 /// A doorbell write through `mmio_write_taking` leaves the buffer to the queue's thread where the

@@ -1,5 +1,5 @@
 //! The QEMU command line a VM runs: one [`Invocation`], which `start` runs and `command`
-//! prints as a shell script, so a printed script runs the VM as reims-ctl does, which on Linux
+//! prints as a script, so a printed script runs the VM as reims-ctl does, which on Linux
 //! runs it in a systemd user scope of its own ([`crate::runtime::launch`]).
 //!
 //! Every VM gets:
@@ -201,6 +201,12 @@ pub struct Ctx {
     pub audio_backend: String,
     /// The host's sound devices ([`input_apart`], [`sound_note`]).
     pub sound: crate::os::SoundDevices,
+    /// The host's pinnable sound devices now, on the VM's audio backend ([`crate::os::pinnable_devices`]):
+    /// so a start can see that a pinned microphone or speaker is absent from the host and record
+    /// silence or fall to the default rather than another device ([`stream_present`]). Empty with
+    /// `missing_tool` where the host can't list them (no pactl), where a pin is then trusted as
+    /// given and left to the session manager.
+    pub pinnable: crate::os::PinnableDevices,
     /// Whether the host's KVM offers VMX to guests ([`crate::host::kvm_nested_vmx`]).
     pub nested_vmx: bool,
     /// Whether an x86-64 VM on WHPX runs in a partition without nested virtualization
@@ -1088,6 +1094,26 @@ pub fn input_apart(backend: &str, devices: crate::os::SoundDevices) -> bool {
     backend == "dsound" && !devices.input
 }
 
+/// Whether `backend` can pin the host device a stream uses ([`crate::vm::AudioStream::Device`]):
+/// the Linux backends name a device (pipewire and pa by `name`, alsa by `dev`); `coreaudio`
+/// (macOS) and `dsound` (Windows) always follow the system default, so a start on them falls back
+/// to it, with a warning ([`stream_fallback`]).
+pub fn backend_pins(backend: &str) -> bool {
+    matches!(backend, "pipewire" | "pa" | "alsa")
+}
+
+/// The audiodev option that pins direction `dir` (`in` or `out`) to host device `name` on
+/// `backend`: `in.name`/`out.name` for pipewire and pa, `in.dev`/`out.dev` for alsa; empty for a
+/// backend that cannot pin ([`backend_pins`]), so the stream follows the system default there.
+fn pin_opt(backend: &str, dir: &str, name: &str) -> String {
+    let key = match backend {
+        "pipewire" | "pa" => "name",
+        "alsa" => "dev",
+        _ => return String::new(),
+    };
+    format!(",{dir}.{key}={}", opt(name))
+}
+
 /// The `-audiodev` of `snd0` on `backend`. The backends that take float samples open each voice at
 /// the rate and in the format of the guest's stream (`fixed-settings=off`), so that a host at the
 /// guest's rate gets the guest's samples as they are, those over full scale among them. QEMU's
@@ -1108,22 +1134,111 @@ fn audiodev(backend: &str) -> String {
     format!("{},id=snd0{own}", opt(backend))
 }
 
-/// The codec OpenCore's boot chime plays on (`ahead-ms` is reims-vgpu's QEMU's).
+/// The `-audiodev` of `sndin`, a backend audiodev carrying the input stream alone: used where the
+/// speaker is off, so `snd0` is `none`, but the microphone is live. It opens its capture voice at
+/// the guest's rate and format, as [`audiodev`]'s does.
+fn in_audiodev(backend: &str) -> String {
+    let own = match backend {
+        "pipewire" | "pa" | "alsa" | "dsound" | "sdl" | "none" | "coreaudio" => {
+            ",in.fixed-settings=off"
+        }
+        _ => "",
+    };
+    format!("{},id=sndin{own}", opt(backend))
+}
+
+/// The codec OpenCore's boot chime plays on (`ahead-ms` is reims-vgpu's QEMU's). It plays on
+/// `snd0`, the output audiodev, so the chime is silent where the speaker is off, as the guest's
+/// own output is.
 const CHIME_CODEC: &str = "hda-output,bus=hda.0,audiodev=snd0,ahead-ms=4000";
 
-/// The VM's audio backend and its two virtio sound devices (the module doc): one with an output
-/// stream alone and one with an input stream alone, which records from an audiodev of its own,
-/// `none`, where [`input_apart`] says so. At `slots`, the output's and the input's, where given
-/// (q35's); where QEMU puts them otherwise (vmapple's).
+/// The VM's audio backend and its two virtio sound devices (the module doc): one output device on
+/// `snd0`, and one input device whose audiodev the VM's settings choose. Each of the speaker
+/// ([`crate::vm::Audio::output`]) and the microphone ([`crate::vm::Audio::input`]) is off, follows
+/// the host's default device, or is pinned to a named one ([`crate::vm::AudioStream`]):
+/// - the speaker off makes `snd0` a `none` audiodev, so the output device and the chime are
+///   silent; else `snd0` is the backend's, with the pinned device where there is one;
+/// - the microphone off, or [`input_apart`] on DirectSound, gives the input device its own `none`
+///   audiodev, `sndin`, so it records silence; else, where the speaker is on, the input shares
+///   `snd0`; where the speaker is off, the input gets a backend audiodev of its own, `sndin`.
+///
+/// A device pinned on a backend that cannot pin ([`backend_pins`]) follows the system default
+/// instead, which [`pin_opt`] gives as the empty option; the start warns of it ([`stream_fallback`]).
+/// At `slots`, the output's and the input's, where given (q35's); where QEMU puts them otherwise
+/// (vmapple's).
 fn virtio_sound(vm: &Vm, ctx: &Ctx, slots: Option<(&str, &str)>) -> Vec<String> {
     let backend = audio_backend(vm, ctx);
-    let input_apart = input_apart(backend, ctx.sound);
-    let mut a = vec!["-audiodev".to_string(), audiodev(backend)];
-    if input_apart {
+    let audio = &vm.config.audio;
+    let output_off = audio.output.is_off();
+    let can_pin = backend_pins(backend);
+    let missing = ctx.pinnable.missing_tool.is_some();
+    // A pinned stream whose host device the host no longer has, seen before QEMU starts: the
+    // microphone then records silence (`input_none` below) and the speaker falls to the default
+    // (`spk_absent` drops its name), never another device. Where the host can't list its devices,
+    // the pin is trusted as given and left to the session manager ([`stream_present`]).
+    let mic_absent = !stream_present(&audio.input, &ctx.pinnable.inputs, missing, can_pin);
+    let spk_absent = !stream_present(&audio.output, &ctx.pinnable.outputs, missing, can_pin);
+    // On PipeWire, QEMU holds a pinned microphone to its source itself: with the device absent it
+    // keeps the pin and records silence, never another microphone, so the pin is passed as given
+    // rather than dropped. Only PipeWire does this; PulseAudio and ALSA have no such hold, so there
+    // an absent pin records silence here (`input_none`).
+    let mic_held = backend == "pipewire" && audio.input.pinned().is_some();
+    // The input records silence where the microphone is off, where it is pinned to a device this
+    // backend can't pin or the host no longer has and QEMU does not hold it (so the guest never
+    // records a different microphone than the one chosen, [`stream_fallback`]), or on DirectSound
+    // with no recording device.
+    let input_none = audio.input.is_off()
+        || (audio.input.pinned().is_some() && !can_pin)
+        || (mic_absent && !mic_held)
+        || input_apart(backend, ctx.sound);
+    // A pinned device's option, empty where its host device is gone so the stream follows the
+    // system default.
+    let pin = |dir: &str, s: &crate::vm::AudioStream, absent: bool| {
+        s.pinned()
+            .filter(|_| !absent)
+            .map_or(String::new(), |d| pin_opt(backend, dir, d))
+    };
+
+    let mut a = Vec::new();
+    // snd0: the guest's output and OpenCore's chime; `none`, silent, where the speaker is off.
+    let snd0 = if output_off {
+        "none,id=snd0".to_string()
+    } else {
+        // The input shares snd0 where it is live, so its pin goes on snd0 too. On PipeWire the pin
+        // is kept even when the device is absent (QEMU holds it); elsewhere an absent pin is gone.
+        let in_pin = if input_none {
+            String::new()
+        } else {
+            pin("in", &audio.input, mic_absent && !mic_held)
+        };
+        format!(
+            "{}{}{in_pin}",
+            audiodev(backend),
+            pin("out", &audio.output, spk_absent)
+        )
+    };
+    a.extend(["-audiodev".to_string(), snd0]);
+
+    // The input device's audiodev: its own `none` where it records silence; a backend audiodev of
+    // its own where the speaker is off (snd0 is then `none`); else snd0, shared with the output.
+    let input = if input_none {
         a.extend(["-audiodev".to_string(), "none,id=sndin".to_string()]);
-    }
+        "sndin"
+    } else if output_off {
+        a.extend([
+            "-audiodev".to_string(),
+            format!(
+                "{}{}",
+                in_audiodev(backend),
+                pin("in", &audio.input, mic_absent && !mic_held)
+            ),
+        ]);
+        "sndin"
+    } else {
+        "snd0"
+    };
+
     let at = |slot: Option<&str>| slot.map_or(String::new(), |s| format!(",addr={s}"));
-    let input = if input_apart { "sndin" } else { "snd0" };
     a.extend([
         "-device".to_string(),
         format!(
@@ -1137,6 +1252,113 @@ fn virtio_sound(vm: &Vm, ctx: &Ctx, slots: Option<(&str, &str)>) -> Vec<String> 
         ),
     ]);
     a
+}
+
+/// Whether a stream can be honoured as set on `backend` with the host's devices now: a stream that
+/// is off or follows the default always can; a pinned one only where `backend` can pin (`can_pin`)
+/// and the host has a device of that name among `list` (the direction's pinnable devices), or where
+/// the host can't list its devices (`missing`), when the pin is trusted as given and left to the
+/// session manager. A pinned stream a backend can't pin at all is handled apart ([`stream_fallback`]),
+/// so this returns true there and leaves that path to decide.
+fn stream_present(
+    stream: &crate::vm::AudioStream,
+    list: &[crate::os::PinnableDevice],
+    missing: bool,
+    can_pin: bool,
+) -> bool {
+    match stream.pinned() {
+        None => true,
+        Some(d) => !can_pin || missing || list.iter().any(|x| x.name == d),
+    }
+}
+
+/// The warning a start and `show` give where a VM's pinned microphone or speaker is not among the
+/// host's devices now, so the start can't honour it: the microphone is turned off (records silence)
+/// and the speaker falls to the system default, never another device ([`stream_present`],
+/// [`virtio_sound`]). `pinnable` is the host's pinnable devices on `backend`; none where the host
+/// can't list them (the pin is trusted then) or the stream is off, follows the default, or its
+/// device is present. `which` is "microphone" or "speaker".
+pub fn absent_pin_note(
+    which: &str,
+    backend: &str,
+    stream: &crate::vm::AudioStream,
+    pinnable: &crate::os::PinnableDevices,
+) -> Option<String> {
+    let can_pin = backend_pins(backend);
+    let missing = pinnable.missing_tool.is_some();
+    let list = if which == "microphone" {
+        &pinnable.inputs
+    } else {
+        &pinnable.outputs
+    };
+    let device = stream.pinned()?;
+    if stream_present(stream, list, missing, can_pin) {
+        return None;
+    }
+    let effect = if which == "microphone" {
+        if backend == "pipewire" {
+            // QEMU holds the pin on PipeWire and takes the device up when it appears: a timer
+            // re-syncs the pinned capture, so no VM restart is needed ([`virtio_sound`], QEMU's
+            // pwaudio).
+            "so the guest records silence rather than another device until you connect it, which \
+             it then records"
+        } else {
+            "so the microphone is off and the guest records silence rather than another device"
+        }
+    } else {
+        "so the speaker uses the system default"
+    };
+    Some(format!(
+        "this host has no {which} named {device:?} now (it may be unplugged, or the pin was made \
+         on another computer), {effect}; reims-ctl audio-devices lists the devices there are, and \
+         set the {which} to one of them, or to off or default"
+    ))
+}
+
+/// The warning a start and `show` give where a VM arrives with a stream pinned to a host device
+/// but its audio `backend` cannot pin one ([`backend_pins`]): a `set` on a host that can pin made
+/// the pin, and the VM then started on one that cannot (`coreaudio`, `dsound`). The microphone is
+/// turned off there, never moved to another device, so the guest records silence rather than a
+/// microphone the person did not choose; the speaker falls back to the system default. `which` is
+/// "microphone" or "speaker". None where the stream is off or follows the default, or where the
+/// backend can pin.
+pub fn stream_fallback(which: &str, backend: &str, s: &crate::vm::AudioStream) -> Option<String> {
+    // A `none` backend is a VM set silent, or a host with no sound server at all ([`silent_note`]
+    // says that one): nothing records or plays there, so a pin cannot "fall back" to anything and
+    // there is nothing to warn about -- least of all that a Linux host is needed, which it may be.
+    let device = s
+        .pinned()
+        .filter(|_| !backend_pins(backend) && backend != crate::vm::SILENT)?;
+    let effect = if which == "microphone" {
+        "so the microphone is off and the guest records silence rather than another device"
+    } else {
+        "so the speaker uses the system default"
+    };
+    Some(format!(
+        "this host's {backend} audio backend can't pin a device, {effect}, not {device:?}; a \
+         Linux host with PipeWire, PulseAudio or ALSA can pin one"
+    ))
+}
+
+/// The warnings a start and `show` give of a VM's audio streams on `backend`: each pinned stream
+/// the backend can't honour ([`stream_fallback`]).
+pub fn stream_notes(backend: &str, audio: &crate::vm::Audio) -> Vec<String> {
+    [("microphone", &audio.input), ("speaker", &audio.output)]
+        .into_iter()
+        .filter_map(|(which, s)| stream_fallback(which, backend, s))
+        .collect()
+}
+
+/// Whether a VM with audio backend `backend` (its own, or none for the host's default) can pin a
+/// host device on `host` now: a named backend that pins ([`backend_pins`]), or, with none named,
+/// only a Linux host (its default is PipeWire, PulseAudio or ALSA; macOS's coreaudio and Windows'
+/// dsound always follow the system default). Used to refuse a device at `set` time, where the pin
+/// would never be honoured.
+pub fn host_can_pin(backend: &Option<String>, host: Host) -> bool {
+    match backend {
+        Some(b) => backend_pins(b),
+        None => host.os == Os::Linux,
+    }
 }
 
 /// What a start and `show` say where macOS refused the VM's QEMU, whose log is `log`, the
@@ -1385,12 +1607,106 @@ impl Invocation {
         s.push_str(&format!("exec \"$@\" >> {log} 2>&1\n"));
         s
     }
+
+    /// [`Invocation::start_script`] for Windows, whose shells run no `#!/bin/sh`: a command file
+    /// (`.cmd`), which cmd, PowerShell and a double click run. It has the QEMU command once, in
+    /// the variable QEMU, an option and its value to a line, and gives it to `ready` and runs it
+    /// from there.
+    ///
+    /// Refused where a line would be longer than cmd takes ([`CMD_LINE`]), a value holds a line's
+    /// end, which no command file can give a program, or `dir` is on a network share, which cmd
+    /// can't have as its folder.
+    pub fn command_file(
+        &self,
+        comment: &str,
+        ready: &[String],
+        dir: &Path,
+        log: &Path,
+    ) -> Result<String> {
+        let mut values = (self.args.iter())
+            .chain(self.env.iter().map(|(_, v)| v))
+            .chain(ready);
+        if values.any(|v| v.contains(['\r', '\n'])) {
+            bail!(
+                "a value in its command holds a line's end, which no command file of Windows' can \
+                 give QEMU: reims-ctl start runs it"
+            );
+        }
+        if dir.to_string_lossy().starts_with(r"\\") {
+            bail!(
+                "its folder, {}, is on a network share, where a command file of Windows' can't \
+                 start it: reims-ctl start runs it",
+                dir.display()
+            );
+        }
+        let mut lines = vec!["@echo off".to_string()];
+        for line in comment.lines() {
+            lines.push(format!("rem {}", line.replace('%', "%%")));
+        }
+        lines.push("setlocal DisableDelayedExpansion".into());
+        // cmd reads the command twice: as the variable is set, and where it is used.
+        let twice = |a: &str| match a.contains('"') {
+            true => cmd_escaped(&cmd_argument(a)),
+            false => cmd_argument(a),
+        };
+        let mut command = format!("set QEMU={}", twice(&self.program.to_string_lossy()));
+        for flag in flags_quoted(&self.args, twice) {
+            command.push_str(" ^\r\n  ");
+            command.push_str(&flag);
+        }
+        let taken = command.len();
+        lines.push(command);
+        let mut readies: Vec<String> = ready.iter().map(|a| cmd_argument(a)).collect();
+        for (k, v) in &self.env {
+            readies.push("--set".into());
+            readies.push(cmd_argument(&format!("{k}={v}")));
+        }
+        for k in &self.unset {
+            readies.push("--unset".into());
+            readies.push(cmd_argument(k));
+        }
+        // With no number, `exit /b` after `||` ends the file as one that succeeded.
+        let ready = format!("{} -- %QEMU% || exit /b 1", readies.join(" "));
+        if taken + ready.len() > CMD_LINE {
+            bail!(
+                "its command is longer than a command file of Windows' can give a program: \
+                 reims-ctl start runs it"
+            );
+        }
+        lines.push(ready);
+        for k in &self.unset {
+            lines.push(format!("set \"{k}=\""));
+        }
+        for (k, v) in &self.env {
+            let value = v.replace('%', "%%");
+            lines.push(match v.contains('"') {
+                true => format!("set {k}={}", cmd_escaped(&value)),
+                false => format!("set \"{k}={value}\""),
+            });
+        }
+        let path = |p: &Path| p.to_string_lossy().replace('%', "%%");
+        lines.push(format!("cd /d \"{}\" || exit /b 1", path(dir)));
+        lines.push(format!("%QEMU% >> \"{}\" 2>&1", path(log)));
+        // cmd reads the file in the console's code page, which is seldom UTF-8.
+        if lines.iter().any(|l| !l.is_ascii()) {
+            lines.insert(1, "chcp 65001 >nul".into());
+        }
+        Ok(lines.join("\r\n") + "\r\n")
+    }
 }
+
+/// The most characters of a line that cmd takes, its variables' values in their places.
+const CMD_LINE: usize = 8191;
 
 /// `args` as flags, quoted for a shell ([`quote`]): each option with the value after it, where
 /// one follows that does not start with `-`, and any other argument alone. The printed scripts
 /// write them one a line ([`Invocation::shell_script`], [`Invocation::start_script`]).
 pub fn flags(args: &[String]) -> Vec<String> {
+    flags_quoted(args, quote)
+}
+
+/// [`flags`], each argument quoted by `quote`.
+fn flags_quoted(args: &[String], quote: impl Fn(&str) -> String) -> Vec<String> {
     let mut flags = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -1410,6 +1726,45 @@ pub fn quote(s: &str) -> String {
     shlex::try_quote(s)
         .map(|c| c.into_owned())
         .unwrap_or_else(|_| format!("'{}'", s.replace('\'', "'\\''")))
+}
+
+/// `s` as an argument on a line of a command file, from which a program reads `s` again: in quotes,
+/// in which cmd takes every character but `%` for itself, and with a backslash before a quote of
+/// its own, as Windows' programs read their command lines. cmd takes such a quote for the end of
+/// the others, so there each character that means something to cmd has a `^` before it instead.
+fn cmd_argument(s: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || r"-_./\:=,+@".contains(c);
+    if !s.is_empty() && s.chars().all(plain) {
+        return s.into();
+    }
+    let mut quoted = String::from("\"");
+    let mut backslashes = 0;
+    for c in s.replace('%', "%%").chars() {
+        if c == '"' {
+            quoted.push_str(&r"\".repeat(backslashes + 1));
+        }
+        backslashes = if c == '\\' { backslashes + 1 } else { 0 };
+        quoted.push(c);
+    }
+    quoted.push_str(&r"\".repeat(backslashes));
+    quoted.push('"');
+    match s.contains('"') {
+        true => cmd_escaped(&quoted),
+        false => quoted,
+    }
+}
+
+/// `text` with a `^` before each character that means something to cmd outside quotes, which it
+/// takes away as it reads the line.
+fn cmd_escaped(text: &str) -> String {
+    let mut escaped = String::new();
+    for c in text.chars() {
+        if "\"^&|<>()".contains(c) {
+            escaped.push('^');
+        }
+        escaped.push(c);
+    }
+    escaped
 }
 
 #[cfg(test)]
@@ -1490,6 +1845,13 @@ pub(crate) mod tests {
             sound: crate::os::SoundDevices {
                 output: true,
                 input: true,
+            },
+            // The tests can't list the host's real devices, so pins are trusted (missing_tool), as
+            // on a host without pactl; `the_microphone_and_speaker_fall_back_when_the_pin_is_gone`
+            // sets explicit device lists to drive the absent-pin path.
+            pinnable: crate::os::PinnableDevices {
+                missing_tool: Some("pactl"),
+                ..Default::default()
             },
             nested_vmx: false,
             whpx_nested_virt_off: false,
@@ -3534,6 +3896,324 @@ pub(crate) mod tests {
         }
     }
 
+    /// The default microphone and speaker, both following the host's default, build the audiodevs
+    /// a VM had before the setting existed: one backend `snd0` the output and the input share, and
+    /// no `sndin`. The setting adds to the old behaviour and changes nothing on its own.
+    #[test]
+    fn the_default_streams_keep_the_old_audiodevs() {
+        let a = invocation(&q35_vm(), &ctx(linux())).unwrap().args;
+        assert!(
+            has(
+                &a,
+                &[
+                    "-audiodev",
+                    "pipewire,id=snd0,out.fixed-settings=off,out.voices=2,in.fixed-settings=off"
+                ]
+            ),
+            "{a:?}"
+        );
+        assert!(!a.iter().any(|x| x.contains("sndin")), "{a:?}");
+        assert!(has(
+            &a,
+            &[
+                "-device",
+                "virtio-sound-pci,id=audioin,audiodev=snd0,addr=0x8,streams=1,input-streams=1"
+            ]
+        ));
+    }
+
+    /// Each of the microphone and the speaker is off (silent on a `none` audiodev), follows the
+    /// host's default, or is pinned to a named device. The device and the chime stay present in
+    /// every case, so the guest sees the same sound hardware; only where their samples come from
+    /// or go to changes.
+    #[test]
+    fn the_microphone_and_speaker_are_off_default_or_pinned() {
+        use crate::vm::AudioStream::{Default, Device, Off};
+        let args = |input, output| {
+            let mut vm = q35_vm();
+            vm.config.audio.input = input;
+            vm.config.audio.output = output;
+            invocation(&vm, &ctx(linux())).unwrap().args
+        };
+        let out_dev =
+            |id: &str| format!("virtio-sound-pci,id=audio,audiodev={id},addr=0x7,streams=1");
+        let in_dev = |id: &str| {
+            format!("virtio-sound-pci,id=audioin,audiodev={id},addr=0x8,streams=1,input-streams=1")
+        };
+        let snd0 = "pipewire,id=snd0,out.fixed-settings=off,out.voices=2,in.fixed-settings=off";
+
+        // Microphone off: its device records silence on a `none` audiodev of its own; the speaker
+        // keeps snd0, and the chime plays on snd0.
+        let a = args(Off, Default);
+        assert!(has(&a, &["-audiodev", snd0]), "{a:?}");
+        assert!(has(&a, &["-audiodev", "none,id=sndin"]), "{a:?}");
+        assert!(has(&a, &["-device", &in_dev("sndin")]), "{a:?}");
+        assert!(has(&a, &["-device", &out_dev("snd0")]), "{a:?}");
+        assert!(
+            a.iter().any(|x| x.contains("audiodev=snd0,ahead-ms")),
+            "{a:?}"
+        );
+
+        // Speaker off: snd0 is `none`, so the output device and the chime are silent; the
+        // microphone, still live, gets a backend audiodev of its own.
+        let a = args(Default, Off);
+        assert!(has(&a, &["-audiodev", "none,id=snd0"]), "{a:?}");
+        assert!(
+            has(
+                &a,
+                &["-audiodev", "pipewire,id=sndin,in.fixed-settings=off"]
+            ),
+            "{a:?}"
+        );
+        assert!(has(&a, &["-device", &in_dev("sndin")]), "{a:?}");
+        assert!(has(&a, &["-device", &out_dev("snd0")]), "{a:?}");
+
+        // Both off: snd0 is `none` and the microphone records silence on its own `none`.
+        let a = args(Off, Off);
+        assert!(has(&a, &["-audiodev", "none,id=snd0"]), "{a:?}");
+        assert!(has(&a, &["-audiodev", "none,id=sndin"]), "{a:?}");
+
+        // Both pinned: pipewire names the device on each direction; the input shares snd0, so its
+        // name goes on snd0 too, and there is no sndin.
+        let a = args(Device("usb-mic".into()), Device("hdmi-out".into()));
+        assert!(
+            has(
+                &a,
+                &[
+                    "-audiodev",
+                    &format!("{snd0},out.name=hdmi-out,in.name=usb-mic")
+                ]
+            ),
+            "{a:?}"
+        );
+        assert!(!a.iter().any(|x| x.contains("sndin")), "{a:?}");
+
+        // Speaker pinned, microphone off: out.name on snd0, input on its own `none`.
+        let a = args(Off, Device("hdmi-out".into()));
+        assert!(
+            has(&a, &["-audiodev", &format!("{snd0},out.name=hdmi-out")]),
+            "{a:?}"
+        );
+        assert!(has(&a, &["-audiodev", "none,id=sndin"]), "{a:?}");
+
+        // Speaker off, microphone pinned: snd0 none, input on its own backend audiodev with the
+        // pinned device named.
+        let a = args(Device("usb-mic".into()), Off);
+        assert!(has(&a, &["-audiodev", "none,id=snd0"]), "{a:?}");
+        assert!(
+            has(
+                &a,
+                &[
+                    "-audiodev",
+                    "pipewire,id=sndin,in.fixed-settings=off,in.name=usb-mic"
+                ]
+            ),
+            "{a:?}"
+        );
+    }
+
+    /// ALSA names a device with `dev`, not `name`; a comma in a device name is doubled, as any
+    /// QEMU option value is ([`opt`]).
+    #[test]
+    fn alsa_pins_by_dev_and_a_comma_is_doubled() {
+        use crate::vm::AudioStream::{Default, Device};
+        let mut vm = q35_vm();
+        vm.config.audio.backend = Some("alsa".into());
+        vm.config.audio.output = Device("hw:CARD=PCH,DEV=0".into());
+        vm.config.audio.input = Default;
+        let a = invocation(&vm, &ctx(linux())).unwrap().args;
+        assert!(
+            a.iter()
+                .any(|x| x.contains("alsa,id=snd0") && x.contains("out.dev=hw:CARD=PCH,,DEV=0")),
+            "{a:?}"
+        );
+    }
+
+    #[test]
+    fn a_silent_or_serverless_backend_gives_no_pin_fall_back_warning() {
+        use crate::vm::AudioStream::Device;
+        let pin = Device("some-device".into());
+        // Backend "none" is a VM set silent, or a host with no sound server: nothing records or
+        // plays, so there is nothing to fall back from and no warning -- least of all that a Linux
+        // host is needed, which this may be.
+        assert!(stream_fallback("microphone", crate::vm::SILENT, &pin).is_none());
+        assert!(stream_fallback("speaker", crate::vm::SILENT, &pin).is_none());
+        // A backend that genuinely can't pin (macOS coreaudio) still warns.
+        assert!(stream_fallback("microphone", "coreaudio", &pin).is_some());
+    }
+
+    /// A pinned microphone or speaker whose host device is gone when the VM starts: reims-ctl sees
+    /// it before QEMU does. On PipeWire QEMU holds the microphone pin itself (it records silence,
+    /// never another microphone), so the pin is kept as given; on other backends (ALSA here) there
+    /// is no such hold, so the microphone records silence on its own `none` audiodev. The speaker
+    /// drops its name to the system default on every backend (an output may be moved). A present
+    /// device is pinned as given; where the host can't list its devices (no pactl), the pin is
+    /// trusted and left to the session manager.
+    #[test]
+    fn the_microphone_and_speaker_fall_back_when_the_pin_is_gone() {
+        use crate::vm::AudioStream::Device;
+        let dev = |name: &str| crate::os::PinnableDevice {
+            name: name.into(),
+            description: String::new(),
+        };
+        let args = |pinnable: crate::os::PinnableDevices, backend: Option<&str>| {
+            let mut vm = q35_vm();
+            vm.config.audio.input = Device("mic-here".into());
+            vm.config.audio.output = Device("spk-here".into());
+            vm.config.audio.backend = backend.map(Into::into);
+            let ctx = Ctx {
+                pinnable,
+                ..ctx(linux())
+            };
+            invocation(&vm, &ctx).unwrap().args
+        };
+        let gone = || crate::os::PinnableDevices {
+            missing_tool: None,
+            ..crate::os::PinnableDevices::default()
+        };
+
+        // Both present (PipeWire, the default): the pins are honoured, their names on snd0.
+        let present = crate::os::PinnableDevices {
+            inputs: vec![dev("mic-here")],
+            outputs: vec![dev("spk-here")],
+            missing_tool: None,
+        };
+        let a = args(present, None);
+        assert!(
+            a.iter()
+                .any(|x| x.contains("out.name=spk-here") && x.contains("in.name=mic-here")),
+            "present pins should be named: {a:?}"
+        );
+
+        // Both gone, PipeWire: QEMU holds the microphone, so its pin (in.name) is KEPT and it is
+        // not silenced here; the speaker still drops its name to the default.
+        let a = args(gone(), None);
+        assert!(a.iter().any(|x| x.contains("in.name=mic-here")), "{a:?}");
+        assert!(!has(&a, &["-audiodev", "none,id=sndin"]), "{a:?}");
+        assert!(!a.iter().any(|x| x.contains("out.name=")), "{a:?}");
+
+        // Both gone, ALSA: no such hold, so the microphone records silence on its own `none`
+        // audiodev, its name dropped; the speaker drops its name too.
+        let a = args(gone(), Some("alsa"));
+        assert!(has(&a, &["-audiodev", "none,id=sndin"]), "{a:?}");
+        assert!(
+            !a.iter()
+                .any(|x| x.contains("in.dev=") || x.contains("in.name=")),
+            "{a:?}"
+        );
+        assert!(
+            !a.iter()
+                .any(|x| x.contains("out.dev=") || x.contains("out.name=")),
+            "{a:?}"
+        );
+
+        // The host can't list its devices (no pactl): the pin is trusted and left to the session
+        // manager, so the names are still emitted.
+        let cant = crate::os::PinnableDevices {
+            missing_tool: Some("pactl"),
+            ..crate::os::PinnableDevices::default()
+        };
+        let a = args(cant, None);
+        assert!(
+            a.iter()
+                .any(|x| x.contains("out.name=spk-here") && x.contains("in.name=mic-here")),
+            "a pin is trusted where the host can't list devices: {a:?}"
+        );
+    }
+
+    /// A device pinned on a backend that can't pin (coreaudio, dsound): the microphone is turned
+    /// off, so the guest records silence rather than a device the person did not choose, and the
+    /// speaker falls back to the system default; the start warns of each ([`stream_fallback`]).
+    /// The Linux backends pin, and `host_can_pin` says where a `set` may name one.
+    #[test]
+    fn a_pin_the_backend_cannot_honour_is_off_for_the_mic_and_default_for_the_speaker() {
+        use crate::vm::AudioStream::Device;
+        for backend in ["coreaudio", "dsound"] {
+            assert!(!backend_pins(backend));
+            assert_eq!(pin_opt(backend, "out", "thing"), "");
+            let mic = stream_fallback("microphone", backend, &Device("thing".into())).unwrap();
+            assert!(
+                mic.contains("microphone is off")
+                    && mic.contains("silence")
+                    && mic.contains(backend),
+                "{mic}"
+            );
+            let spk = stream_fallback("speaker", backend, &Device("thing".into())).unwrap();
+            assert!(
+                spk.contains("system default") && spk.contains(backend),
+                "{spk}"
+            );
+        }
+        for backend in ["pipewire", "pa", "alsa"] {
+            assert!(backend_pins(backend));
+            assert!(stream_fallback("microphone", backend, &Device("thing".into())).is_none());
+            assert!(stream_fallback("speaker", backend, &Device("thing".into())).is_none());
+        }
+        // Off and default never warn, on any backend.
+        assert!(stream_fallback("speaker", "coreaudio", &crate::vm::AudioStream::Off).is_none());
+        assert!(
+            stream_fallback("speaker", "coreaudio", &crate::vm::AudioStream::Default).is_none()
+        );
+        // host_can_pin: a Linux host (or a named Linux backend) pins; macOS and Windows do not.
+        let h = |os| Host {
+            os,
+            arch: Arch::X86_64,
+        };
+        assert!(host_can_pin(&None, h(Os::Linux)));
+        assert!(!host_can_pin(&None, h(Os::Mac)));
+        assert!(!host_can_pin(&None, h(Os::Windows)));
+        assert!(host_can_pin(&Some("pipewire".into()), h(Os::Mac)));
+        assert!(!host_can_pin(&Some("dsound".into()), h(Os::Linux)));
+    }
+
+    /// A microphone pinned on a backend that can't pin (a VM set on Linux, started on macOS or
+    /// Windows) records silence on its own `none` audiodev -- never another device. The speaker
+    /// pinned there falls back to the shared backend audiodev with no device name.
+    #[test]
+    fn an_unpinnable_microphone_is_off_not_another_device() {
+        use crate::vm::AudioStream::{Default, Device};
+        let mut vm = arm64_vm();
+        vm.config.audio.enabled = true;
+        vm.config.audio.backend = Some("coreaudio".into());
+        vm.config.audio.input = Device("Some USB Mic".into());
+        vm.config.audio.output = Default;
+        let a = invocation(&vm, &arm64_ctx(mac())).unwrap().args;
+        assert!(has(&a, &["-audiodev", "none,id=sndin"]), "{a:?}");
+        assert!(!a.iter().any(|x| x.contains("Some USB Mic")), "{a:?}");
+        assert!(
+            has(
+                &a,
+                &[
+                    "-device",
+                    "virtio-sound-pci,id=audioin,audiodev=sndin,streams=1,input-streams=1"
+                ]
+            ),
+            "{a:?}"
+        );
+    }
+
+    /// A speaker pinned on a Mac's coreaudio builds snd0 with no device name (the fallback), and
+    /// coreaudio keeps its one output voice, as an arm64 VM has.
+    #[test]
+    fn coreaudio_ignores_a_pin_and_follows_the_default() {
+        let mut vm = arm64_vm();
+        vm.config.audio.enabled = true;
+        vm.config.audio.backend = Some("coreaudio".into());
+        vm.config.audio.output = crate::vm::AudioStream::Device("Studio Display".into());
+        let a = invocation(&vm, &arm64_ctx(mac())).unwrap().args;
+        assert!(
+            has(
+                &a,
+                &[
+                    "-audiodev",
+                    "coreaudio,id=snd0,out.fixed-settings=off,in.fixed-settings=off"
+                ]
+            ),
+            "{a:?}"
+        );
+        assert!(!a.iter().any(|x| x.contains("name=")), "{a:?}");
+    }
+
     /// Where its VM names no backend and the default is `none` though QEMU has a backend for a
     /// host's sound server or device, none of them answered, and the start says in one line that
     /// the guest's sound devices are silent; not where one answered, nor where QEMU has none of
@@ -4415,6 +5095,163 @@ pub(crate) mod tests {
              unset Y\nexport X='1 2'\ncd '/v/a b' || exit\n\
              exec \"$@\" >> '/v/a b/logs/qemu.log' 2>&1\n"
         );
+    }
+
+    /// On Windows the script is a command file that does the same: the QEMU command in a variable,
+    /// which the readying gets and the last line runs. A value with a quote of its own is written
+    /// so that it comes through both readings of the line. What cmd can't run is refused.
+    #[test]
+    fn a_command_file_readies_the_vm_through_reims_ctl_then_runs_qemu_into_its_log() {
+        let mut inv = Invocation {
+            program: r"C:\q\qemu.exe".into(),
+            args: ["-name", "a & b", "-S", "-x", r#"{"k":1}"#, "-y", "5%"]
+                .map(String::from)
+                .to_vec(),
+            env: vec![("X".into(), "1 2".into()), ("Z".into(), "a\"b".into())],
+            unset: vec!["Y".into()],
+            dirs: vec![],
+        };
+        let ready = [r"C:\Program Files\reims-ctl.exe", "__prepare-start", "t"].map(String::from);
+        let (dir, log) = (Path::new(r"D:\a b"), Path::new(r"D:\a b\logs\qemu.log"));
+        let file = |inv: &Invocation| inv.command_file("hello", &ready, dir, log);
+        let expected = [
+            "@echo off",
+            "rem hello",
+            "setlocal DisableDelayedExpansion",
+            r"set QEMU=C:\q\qemu.exe ^",
+            r#"  -name "a & b" ^"#,
+            "  -S ^",
+            r#"  -x ^^^"{\^^^"k\^^^":1}^^^" ^"#,
+            r#"  -y "5%%""#,
+            concat!(
+                r#""C:\Program Files\reims-ctl.exe" __prepare-start t --set "X=1 2" "#,
+                r#"--set ^"Z=a\^"b^" --unset Y -- %QEMU% || exit /b 1"#
+            ),
+            r#"set "Y=""#,
+            r#"set "X=1 2""#,
+            r#"set Z=a^"b"#,
+            r#"cd /d "D:\a b" || exit /b 1"#,
+            r#"%QEMU% >> "D:\a b\logs\qemu.log" 2>&1"#,
+            "",
+        ];
+        assert_eq!(file(&inv).unwrap(), expected.join("\r\n"));
+        // Read as UTF-8 where it holds more than ASCII, and refused where cmd can't hold it.
+        inv.args.push("é".into());
+        let head = "@echo off\r\nchcp 65001 >nul\r\nrem hello\r\n";
+        assert!(file(&inv).unwrap().starts_with(head));
+        inv.args.push("a\nb".into());
+        assert!(file(&inv).unwrap_err().to_string().contains("a line's end"));
+        inv.args.clear();
+        let share = inv.command_file("hello", &ready, Path::new(r"\\pc\vms\t"), log);
+        assert!(share.unwrap_err().to_string().contains("a network share"));
+        inv.args = vec!["x".repeat(CMD_LINE)];
+        assert!(file(&inv).unwrap_err().to_string().contains("longer"));
+    }
+
+    /// The command file run by Windows' own cmd: the readying and QEMU, here this test program,
+    /// which writes down what it is given ([`tells_what_it_is_given`]), get each argument and
+    /// variable whole, QEMU runs in the VM's directory and writes to its log, and a readying that
+    /// fails runs no QEMU.
+    #[cfg(windows)]
+    #[test]
+    fn a_command_file_gives_qemu_each_argument_whole() {
+        let env = crate::testenv::Env::new("command-file");
+        let dir = env.root.join("a & b! é");
+        std::fs::create_dir_all(dir.join("logs")).unwrap();
+        let (log, told) = (dir.join("logs").join("qemu.log"), env.root.join("told"));
+        let this = std::env::current_exe().unwrap();
+        let odd = [
+            "a b",
+            "",
+            r"C:\a b\",
+            r#"{"driver":"x & y","n":[1,2]}"#,
+            r#"a\"b"#,
+            "5%",
+            "%PATH%",
+            "^",
+            "a|b>c<d&e",
+            "(x)",
+            "!x!",
+            "é",
+            r#"one"quote & more"#,
+        ];
+        let teller = [
+            "qemu::tests::tells_what_it_is_given",
+            "--exact",
+            "--nocapture",
+            "--",
+        ];
+        let args: Vec<String> = teller.iter().chain(&odd).map(|a| a.to_string()).collect();
+        let inv = Invocation {
+            program: this.clone(),
+            args: args.clone(),
+            env: vec![
+                ("REIMS_CTL_X".into(), r#"1 "2" & 50% é"#.into()),
+                ("REIMS_CTL_TOLD".into(), told.to_string_lossy().into_owned()),
+            ],
+            unset: vec!["REIMS_CTL_Y".into()],
+            dirs: vec![],
+        };
+        let mut ready = vec![this.to_string_lossy().into_owned()];
+        ready.extend(teller.map(String::from));
+        let script = dir.join("launch.cmd");
+        let text = inv.command_file("50% & more", &ready, &dir, &log);
+        std::fs::write(&script, text.unwrap()).unwrap();
+        let run = |told: &Path| {
+            std::process::Command::new(&script)
+                .env("REIMS_CTL_TOLD", told)
+                .env("REIMS_CTL_Y", "set")
+                .output()
+                .unwrap()
+        };
+        let out = run(&told);
+        assert!(out.status.success(), "{out:?}");
+        let told_of = |what: &str| -> Vec<Vec<String>> {
+            let text = std::fs::read_to_string(&told).unwrap();
+            let runs = text.lines().map(|l| serde_json::from_str(l).unwrap());
+            let runs: Vec<serde_json::Value> = runs.collect();
+            let list = |r: &serde_json::Value| serde_json::from_value(r[what].clone()).unwrap();
+            runs.iter().map(list).collect()
+        };
+        let given = told_of("args");
+        let [readied, ran] = &given[..] else {
+            panic!("{given:?}");
+        };
+        assert_eq!(ran[..], odd);
+        let command = readied.iter().position(|a| a == "--").unwrap() + 1;
+        assert_eq!(readied[command], this.to_string_lossy());
+        assert_eq!(readied[command + 1..], args);
+        assert!(readied.contains(&format!("REIMS_CTL_X={}", inv.env[0].1)));
+        let here = dir.to_string_lossy().into_owned();
+        let expected = [inv.env[0].1.clone(), "unset".into(), here];
+        assert_eq!(told_of("ran")[1], expected);
+        assert!(std::fs::read_to_string(&log).unwrap().contains("told"));
+        // The readying's own path to write to is none it can write, so it fails.
+        std::fs::remove_file(&log).unwrap();
+        let out = run(&env.root.join("nowhere").join("told"));
+        assert!(!out.status.success() && !log.exists(), "{out:?}");
+    }
+
+    /// Not a test: what the command file above runs in the place of reims-ctl and QEMU. It writes
+    /// the arguments after its own, two of its variables and its directory, a line of JSON a run,
+    /// into the file `REIMS_CTL_TOLD` names, and does nothing where that is not set.
+    #[cfg(windows)]
+    #[test]
+    fn tells_what_it_is_given() {
+        let Some(told) = std::env::var_os("REIMS_CTL_TOLD") else {
+            return;
+        };
+        let args: Vec<String> = std::env::args().skip_while(|a| a != "--").skip(1).collect();
+        let of = |name: &str| std::env::var(name).unwrap_or("unset".into());
+        let here = std::env::current_dir().unwrap();
+        let here = here.to_string_lossy().into_owned();
+        let ran = [of("REIMS_CTL_X"), of("REIMS_CTL_Y"), here];
+        let line = serde_json::json!({ "args": args, "ran": ran });
+        let mut file = (std::fs::OpenOptions::new().create(true).append(true))
+            .open(told)
+            .unwrap();
+        std::io::Write::write_all(&mut file, format!("{line}\n").as_bytes()).unwrap();
+        println!("told");
     }
 
     #[test]

@@ -4,6 +4,8 @@
 //! during which no guest gets the radio: a guest's process waits for no answer longer than some
 //! seconds, and is told at once that the radio is busy.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -13,15 +15,23 @@ use std::sync::mpsc::{Receiver, sync_channel};
 use std::time::{Duration, Instant};
 
 use reims_vgpu_awdl::Address;
+use reims_vgpu_awdl::element;
+use reims_vgpu_awdl::flow::Flow;
+use reims_vgpu_awdl::follow::Follow;
 use reims_vgpu_awdl::frame::{self, Is, copy_for};
-use reims_vgpu_awdl::sequence::Slots;
+use reims_vgpu_awdl::sequence::{Sequence, Slots};
 use reims_vgpu_awdl::service::{Channels, Inbox, Order, Plan, Report};
 use reims_vgpu_awdl::template::Served;
 
-use crate::card::{Card, Interface, No, place, plan};
+use crate::card::{
+    self, Card, Interface, LeftOut, MEETING, No, connections, others, own, place, plan, planned,
+    too_wide,
+};
 use crate::check;
+use crate::ends;
 use crate::gate::{self, Often};
 use crate::host::{self, Seat};
+use crate::joins::{self, Joins, Sign};
 use crate::kernel::{self, Wifi, names};
 use crate::memory::{Found, Memory};
 use crate::near;
@@ -29,7 +39,10 @@ use crate::netlink::Socket;
 use crate::pace::{Frame, Turn};
 use crate::packet::{self, Packets};
 use crate::radio::{Place, Radio};
-use crate::radiotap;
+use crate::radiotap::{self, How};
+use crate::searches::{self, Searches};
+use crate::session::{self, Asked};
+use crate::shown::{self, Use};
 use crate::trial::{self, After};
 
 /// The most guests' processes at once. One has the radio, and the others are told so.
@@ -44,18 +57,32 @@ const IDLE: u64 = 30_000_000;
 /// How often the radio is looked after with no event about it, in microseconds.
 const LOOKS: u64 = 2_000_000;
 
+/// How long a card whose driver was not shown to keep a connection is left alone, in microseconds,
+/// after the computer was last seen to use it: a network that comes back finds the card free.
+const QUIET: u64 = 60_000_000;
 /// How long a card is left alone, in microseconds, after a try that came to nothing.
 const AGAIN: u64 = 30_000_000;
 /// How long a guest or a user that asked whether the card can waits at the most, in microseconds: a
 /// try takes less, and the asker has to have its answer before it gives up ([`check`]).
 const ANSWERS: u64 = 17_000_000;
 
+/// How often the host's searches are looked after while the link has a radio, in microseconds.
+const SEARCHES: u64 = 20_000;
 /// How often the addresses in reach that are no node's are looked up again, in microseconds.
 const LOOKS_AROUND: u64 = 10_000_000;
 /// How often a guest gets the radio, in microseconds, and how many times at once: each has the card
 /// make and delete two interfaces.
 const JOINS: u64 = 3_000_000;
 const JOINS_AT_ONCE: u64 = 6;
+/// How long a guest that asks for the radio while the host joins a network is kept waiting for its
+/// answer, in microseconds: less than its process waits (`JOINS` in crates/reims-vgpu-wireless/src/
+/// awdl.rs), and a guest told "busy" is back only after five seconds or more.
+const WAITS: u64 = 12_000_000;
+/// How long after a card gave the link up for a join it is asked whether it crashed, in microseconds:
+/// a driver may take a moment to leave what tells of that.
+const DOUBTS: u64 = 5_000_000;
+/// How often a guest that waits for the end of a join is looked after, in milliseconds.
+const WAITS_LOOKS: i32 = 200;
 
 /// The file of what was found out about the cards.
 const CARDS: &str = "cards";
@@ -112,6 +139,15 @@ impl std::fmt::Display for Counts {
     }
 }
 
+/// A meeting channel of a card's, and the host's connections on that card at the time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Spot {
+    card: u32,
+    channel: u8,
+    mhz: u32,
+    connections: Vec<Interface>,
+}
+
 /// The radio a guest has, and what the card is asked by whether it still works once it is given up.
 struct InUse {
     radio: Radio,
@@ -119,8 +155,169 @@ struct InUse {
     seat: Option<Seat>,
     station: Option<Interface>,
     mhz: u32,
+    /// Whether the host's connection was lost since, by nobody's choice.
+    lost: bool,
+    /// What the card's crashes had left before ([`Seat::dumps`]).
+    dumps: BTreeSet<OsString>,
+    /// What the guest was told of as it started.
+    channels: Channels,
     /// When the addresses in reach were looked up.
     around: u64,
+    /// The channels it may be on in turn, by their numbers and frequencies, none where it stays, and
+    /// which of them is best now.
+    may: Vec<(u8, u32)>,
+    /// And those of the session that the guest plans now ([`planned`]).
+    planned: Vec<(u8, u32)>,
+    /// The frequency it started on.
+    first: u32,
+    follow: Follow,
+    /// Whether a file goes, and the host's searches beside it: how they are heard of, when that was
+    /// last, and how many were stopped. None where they aren't, or a card doesn't stop.
+    flow: Flow,
+    searches: Searches,
+    heard_of: Option<Socket>,
+    searched: u64,
+    stopped: u64,
+    sent: Sent,
+    came: Came,
+    /// The frames by which the nodes near find each other.
+    presence: Came,
+}
+
+/// Why a card gets no link because of what the computer does with it, by its `driver` and what is
+/// `known` of it: `uses` are the computer's now, and `lately` says that it had one a moment ago
+/// that the driver was not shown to stand. A verdict that is against the card is another reason.
+fn kept_off(driver: &str, known: Option<Found>, uses: &[Use], lately: bool) -> Option<Why> {
+    let bad = known.is_some_and(|found| found != Found::Can);
+    if bad {
+        None
+    } else if !uses.is_empty() {
+        (!shown::keeps(driver, uses)).then(|| Why::InUse(driver.into()))
+    } else if lately && !shown::on_every_band(driver) {
+        let says = "the computer used it a moment ago. Wait a minute, and start the VM again";
+        Some(Why::Now(says.into()))
+    } else {
+        None
+    }
+}
+
+impl InUse {
+    /// Whether the link may stay on the card beside these uses of the host's.
+    fn stays(&self, uses: &[Use]) -> bool {
+        let driver = self.seat.as_ref().map(|seat| &*seat.driver);
+        uses.is_empty() || shown::keeps(driver.unwrap_or_default(), uses)
+    }
+
+    /// Whether the card crashed since it has the link.
+    fn crashed(&self) -> bool {
+        let dumps = self.seat.as_ref().map(Seat::dumps);
+        dumps.is_some_and(|dumps| !dumps.is_subset(&self.dumps))
+    }
+
+    /// Takes the channels of the session that the guest plans now, where there is one.
+    fn takes_the_plan(&mut self) {
+        let Some(plan) = self.follow.session() else {
+            self.planned.clear();
+            return;
+        };
+        if let Ok(there) = self.radio.there() {
+            self.planned = planned(&self.card, &there, &plan, self.first);
+        }
+    }
+}
+
+/// What became of the frames for one node, for the log: how fast the link was, and why.
+#[derive(Clone, Copy, Debug, Default)]
+struct Sent {
+    frames: u64,
+    heard: u64,
+    /// How many more times they were sent.
+    retries: u64,
+    /// Those with a rate, and the sum of the rates in halves of a Mbit/s.
+    rated: u64,
+    rates: u64,
+    /// The sum of the times until their outcomes, in microseconds.
+    took: u64,
+}
+
+impl Sent {
+    fn add(&mut self, got: &radiotap::Got<'_>, took: u64) {
+        let more = |of: &mut u64, by: u64| *of = of.saturating_add(by);
+        more(&mut self.frames, 1);
+        more(&mut self.heard, u64::from(got.sent == Some(true)));
+        more(&mut self.retries, got.retries.unwrap_or(0).into());
+        more(&mut self.rated, u64::from(got.rate.is_some()));
+        more(&mut self.rates, got.rate.unwrap_or(0).into());
+        more(&mut self.took, took);
+    }
+}
+
+impl std::fmt::Display for Sent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mean = |sum: u64, of: u64| sum.checked_div(of).unwrap_or(0);
+        write!(
+            f,
+            "{} frames for one node, {} acknowledged, {} sent again, {} Mbit/s and {} us each",
+            self.frames,
+            self.heard,
+            self.retries,
+            mean(self.rates, self.rated) / 2,
+            mean(self.took, self.frames)
+        )
+    }
+}
+
+/// How many frames came or went at each rate.
+#[derive(Clone, Debug, Default)]
+struct Rates(BTreeMap<How, u64>);
+
+impl Rates {
+    fn add(&mut self, how: Option<How>) {
+        if let Some(how) = how {
+            let of = self.0.entry(how).or_default();
+            *of = of.saturating_add(1);
+        }
+    }
+}
+
+impl std::fmt::Display for Rates {
+    /// The four that most had, the first of them the one with the most.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut all: Vec<_> = self.0.iter().collect();
+        all.sort_by_key(|(_, count)| std::cmp::Reverse(**count));
+        let mut all = all.into_iter().take(4);
+        all.try_for_each(|(how, count)| write!(f, ", {count} by {how}"))
+    }
+}
+
+/// How frames of the nodes' came, for the log.
+#[derive(Clone, Debug, Default)]
+struct Came {
+    frames: u64,
+    /// Those marked as sent before.
+    again: u64,
+    rates: Rates,
+}
+
+impl Came {
+    fn add(&mut self, got: &radiotap::Got<'_>) {
+        const AGAIN: u8 = 0x08;
+        self.frames = self.frames.saturating_add(1);
+        let again = got.frame.get(1).is_some_and(|flags| flags & AGAIN != 0);
+        self.again = self.again.saturating_add(u64::from(again));
+        self.rates.add(got.how);
+    }
+}
+
+impl std::fmt::Display for Came {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Came {
+            frames,
+            again,
+            rates,
+        } = self;
+        write!(f, "{frames} frames, {again} sent again{rates}")
+    }
 }
 
 /// Why there is no radio.
@@ -130,25 +327,67 @@ enum Why {
     No(No),
     /// It was tried, and is not to be used.
     Tried(Found),
+    /// The computer uses it, and its driver, of this name where the kernel tells it, was not shown to
+    /// stand that.
+    InUse(String),
+    /// Its driver, of this name, gets no link ([`shown::stops`]).
+    Stops(String),
     /// It is being tried, or asked whether it still works.
     Trying,
+    /// The host joins a network with it.
+    Joins,
     /// Something that may pass.
     Now(String),
+}
+
+impl Why {
+    /// Whether it may pass, so that a guest does well to ask again.
+    fn may_pass(&self) -> bool {
+        match self {
+            Why::No(no) => *no == No::Now,
+            Why::Now(_) | Why::Trying | Why::Joins | Why::InUse(_) => true,
+            Why::Tried(_) | Why::Stops(_) => false,
+        }
+    }
+
+    /// The reason to give where the cards before gave this one and another gives `next`: one that may
+    /// pass before one that doesn't, whichever card comes first.
+    fn or(self, next: Why) -> Why {
+        let says_more = !matches!(next, Why::No(_)) || self == Why::No(No::Card);
+        if next.may_pass() || !self.may_pass() && says_more {
+            next
+        } else {
+            self
+        }
+    }
 }
 
 impl std::fmt::Display for Why {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Why::No(no) => write!(f, "{no}"),
-            Why::Tried(Found::Hung) => {
-                f.write_str("the Wi-Fi card stopped working with it since the computer started")
-            }
+            Why::Tried(Found::Hung) => f.write_str("the Wi-Fi card stopped working with it"),
             Why::Tried(Found::Silent) => f.write_str(
                 "the Wi-Fi card doesn't say what becomes of its frames, or ends it by itself",
             ),
-            Why::Tried(Found::Lost) => f.write_str("the host's own connection doesn't stand it"),
+            Why::Tried(Found::Lost) => f.write_str(
+                "the Wi-Fi card stopped with it once, or the host's own connection was lost",
+            ),
             Why::Tried(_) => f.write_str("the Wi-Fi card's driver refuses it"),
+            Why::InUse(driver) => {
+                let named = check::named(driver);
+                write!(
+                    f,
+                    "the host uses the Wi-Fi card itself, and its driver{named} wasn't shown to \
+                     stand both"
+                )
+            }
+            Why::Stops(driver) => write!(
+                f,
+                "a Wi-Fi card with the driver {driver} may stop for good with it"
+            ),
             Why::Trying => f.write_str("the Wi-Fi card is being tried"),
+            Why::Joins => f.write_str("the host joins a network, or is about to"),
             Why::Now(why) => f.write_str(why),
         }
     }
@@ -159,7 +398,7 @@ fn once(found: Found) -> &'static str {
     match found {
         Found::Can => "it can",
         Found::Cannot => "its driver refused",
-        Found::Lost => "the connection was lost as it was tried",
+        Found::Lost => "it stopped, or the connection was lost",
         Found::Silent => {
             "it didn't say what became of its frames, or ended the direct link by itself"
         }
@@ -181,12 +420,46 @@ enum Done {
 /// What the second thread is at.
 struct Work {
     seat: Seat,
-    /// Whether it is a try, and since when.
-    tries: bool,
+    /// Where it tries the card, None where it only asks whether that still works, and since when.
+    tries: Option<Spot>,
     since: u64,
     /// Its stream's other end goes with the thread.
     ends: UnixStream,
     done: Receiver<Done>,
+}
+
+/// What a card that gave the link up is asked by whether it still works: the card, the host's own
+/// interface there, the channel's frequency, and what its crashes had left before.
+struct Doubt {
+    /// When it gave the link up.
+    since: u64,
+    open: Open,
+    seat: Seat,
+    card: Card,
+    station: Option<Interface>,
+    mhz: u32,
+}
+
+/// What is not settled yet about a card that gave the link up: whether the host had lost its
+/// connection, and what the card's crashes had left before the link came.
+#[derive(Debug, Default, PartialEq)]
+struct Open {
+    lost: bool,
+    dumps: BTreeSet<OsString>,
+}
+
+impl Open {
+    /// This of the card named `card`, with what was still open about an `older` time. A crash of then
+    /// may have left its dump only as the link was back, and was there already when that began.
+    fn with(self, card: &str, older: Option<(String, Open)>) -> Open {
+        match older {
+            Some((of, older)) if of == card => Open {
+                lost: self.lost || older.lost,
+                dumps: older.dumps,
+            },
+            _ => self,
+        }
+    }
 }
 
 struct Guest {
@@ -194,6 +467,8 @@ struct Guest {
     inbox: Inbox,
     unread: Vec<u8>,
     has_radio: bool,
+    /// Since when it waits for the radio while the host joins a network, and what it asked for.
+    waits: Option<(u64, Address, Channels)>,
     /// Since when it waits to be told whether the card can, None where it doesn't.
     asks: Option<u64>,
     gone: bool,
@@ -208,6 +483,9 @@ struct Service {
     memory: Memory,
     /// From when on a card may be tried.
     tries: u64,
+    /// The channels on which a card was silent, each left out while the host's connections on the
+    /// card stay as they were.
+    silent: Vec<Spot>,
     /// What a guest was told last to plan for.
     plan: Plan,
     counts: Counts,
@@ -215,8 +493,13 @@ struct Service {
     /// Since when there is no guest.
     alone: u64,
     joins: Often,
-    /// How many times in a row the host's connection went away because of the link.
-    costs: u32,
+    /// The joins of each card's host, by the card's number.
+    hosts: BTreeMap<u32, Joins>,
+    /// A card that lost the host's connection with the link on it, to be asked whether it still works
+    /// where no connection comes back.
+    doubt: Option<Doubt>,
+    /// When the computer was last seen to use each card, by its number.
+    seen: BTreeMap<u32, u64>,
     /// Why there was no radio for a guest, as the log last said so: a guest asks every few seconds.
     no: String,
 }
@@ -285,12 +568,15 @@ pub fn run(given: Given) -> io::Result<()> {
         work: None,
         memory,
         tries: 0,
+        silent: Vec::new(),
         plan: Plan::default(),
         counts: Counts::default(),
         start: now(),
         alone: 0,
         joins: Often::new(JOINS, JOINS_AT_ONCE),
-        costs: 0,
+        hosts: BTreeMap::new(),
+        doubt: None,
+        seen: BTreeMap::new(),
         no: String::new(),
     };
     let result = service.serve();
@@ -356,7 +642,10 @@ impl Service {
             let turn = self.radio.as_ref();
             let turn = turn.and_then(|r| r.radio.wait(self.now()));
             let turn = turn.map_or(1000, |us| (us / 1000).saturating_add(1).min(1000));
-            let until = libc::c_int::try_from(turn).unwrap_or(1000);
+            let mut until = libc::c_int::try_from(turn).unwrap_or(1000);
+            if self.guests.iter().any(|g| g.waits.is_some()) {
+                until = until.min(WAITS_LOOKS);
+            }
             // SAFETY: the list is live and of the length given.
             let ready = unsafe { libc::poll(waits.as_mut_ptr(), count, until) };
             if ready < 0 {
@@ -371,7 +660,7 @@ impl Service {
             if came(0) {
                 return Ok(());
             }
-            let changed = came(2) && self.events.as_ref().is_some_and(Socket::events);
+            let changed = came(2) && self.events();
             self.look(changed);
             if came(3) {
                 self.hear();
@@ -385,12 +674,17 @@ impl Service {
                     self.listen(n);
                 }
             }
+            self.stop_searches();
             self.send_held();
+            self.leave_the_silent();
+            self.follow();
             if came(1) {
                 self.accept();
             }
             self.part();
             self.answer_the_late();
+            self.join_the_waiting();
+            self.settle_the_doubt();
             if self.given.ends
                 && self.guests.is_empty()
                 && self.work.is_none()
@@ -411,6 +705,7 @@ impl Service {
                 inbox: Inbox::default(),
                 unread: Vec::new(),
                 has_radio: false,
+                waits: None,
                 asks: None,
                 gone: false,
             });
@@ -485,7 +780,13 @@ impl Service {
                 self.say_can(None);
                 return;
             }
-            Order::Join(address, channels) => self.join(n, address, channels),
+            Order::Join(address, channels) => {
+                let now = self.now();
+                match self.join(n, address, channels, now) {
+                    Some(report) => report,
+                    None => return,
+                }
+            }
             Order::Send { number, one, bytes } => {
                 let has_radio = self.guests.get(n).is_some_and(|g| g.has_radio);
                 let frame = Frame { number, one, bytes };
@@ -497,28 +798,51 @@ impl Service {
                 let Some(heard) = outcome else { return };
                 Report::Sent { number, heard }
             }
+            Order::Plans(channels) => {
+                let has_radio = self.guests.get(n).is_some_and(|g| g.has_radio);
+                if let Some(used) = self.radio.as_mut().filter(|_| has_radio) {
+                    used.follow.plans(Sequence::over(channels));
+                    used.takes_the_plan();
+                }
+                return;
+            }
         };
         if let Some(guest) = self.guests.get_mut(n) {
             guest.write(&answer.bytes());
         }
     }
 
-    /// The place a guest that was told of `channels` has now. Where `tries`, a card nobody tried is
-    /// tried first: there is no place until that is done.
+    /// The place a guest that was told of `channels` has now, or would have were the link free. Where
+    /// `tries`, a card nobody tried is tried first: there is no place until that is done.
     fn place(&mut self, channels: Channels, tries: bool) -> Result<Place, Why> {
         let asks = "the host's Wi-Fi can't be asked";
         let mut wifi = Wifi::new().map_err(passing(asks))?;
         let mut cards = wifi.cards().map_err(passing(asks))?;
         cards.retain(|c| self.given.card.is_none_or(|n| n == c.number));
         let mut why = Why::No(No::Card);
-        for card in cards {
-            let there = wifi.interfaces().map_err(passing(asks))?;
+        for mut card in cards {
+            // The kernel names every real card's driver while the card has one, so there is no name as
+            // the card comes or goes. Without it nothing says whether the link may be on the card.
+            let Some(seat) = Seat::of(card.number).filter(|seat| !seat.driver.is_empty()) else {
+                let says = "the kernel doesn't name the Wi-Fi card's driver";
+                why = why.or(Why::Now(says.into()));
+                continue;
+            };
+            if shown::stops(&seat.driver) {
+                why = why.or(Why::Stops(seat.driver));
+                continue;
+            }
+            let mut there = wifi.interfaces().map_err(passing(asks))?;
+            // A guest that starts while another has the link is told what the card can do, and not of
+            // the one channel the link is on just then.
+            if let Some(used) = &self.radio {
+                used.radio.leave_its_own_out(&mut there);
+            }
+            self.leave_out(&mut card, &there);
             let (channel, mhz) = match place(&card, &there, channels) {
                 Ok(at) => at,
                 Err(no) => {
-                    if no == No::Now || why == Why::No(No::Card) {
-                        why = Why::No(no);
-                    }
+                    why = why.or(Why::No(no));
                     continue;
                 }
             };
@@ -529,21 +853,32 @@ impl Service {
                 channel,
                 mhz,
             };
-            // One the kernel has no folder of can't be known again.
-            let Some(seat) = Seat::of(card.number) else {
-                return Ok(here);
-            };
-            match self.memory.of(&seat.name, &host::release(), &host::start()) {
+            let known = self.known(&seat);
+            let seat_card = here.card.number;
+            let now = self.now();
+            let uses = card::uses(&here.card, &here.there);
+            let lately =
+                (self.seen.get(&seat_card)).is_some_and(|at| now.saturating_sub(*at) < QUIET);
+            if let Some(off) = kept_off(&seat.driver, known, &uses, lately) {
+                if !uses.is_empty() {
+                    self.seen.insert(seat_card, now);
+                }
+                why = why.or(off);
+                continue;
+            }
+            match known {
                 Some(Found::Can) => return Ok(here),
                 None if !tries => return Ok(here),
                 None if self.now() < self.tries => {
-                    why = Why::Now("it was tried a moment ago, and that came to nothing".into());
+                    let says = "it was tried a moment ago, and that came to nothing";
+                    why = why.or(Why::Now(says.into()));
                 }
+                None if self.joins_on(seat_card) => why = why.or(Why::Joins),
                 None => {
                     self.try_card(seat, here)?;
                     return Err(Why::Trying);
                 }
-                Some(found) => why = Why::Tried(found),
+                Some(found) => why = why.or(Why::Tried(found)),
             }
         }
         Err(why)
@@ -552,11 +887,17 @@ impl Service {
     fn try_card(&mut self, seat: Seat, here: Place) -> Result<(), Why> {
         log::info!("the Wi-Fi card is tried once");
         self.plan = plan(&here.card, &here.there);
+        let spot = Spot {
+            card: here.card.number,
+            channel: here.channel,
+            mhz: here.mhz,
+            connections: connections(&here.card, &here.there),
+        };
         (self.memory).begins(&seat.name, &host::release(), &host::start());
         self.keep();
         let packets = Arc::clone(&self.given.packets);
         let of = seat.clone();
-        self.start(seat, true, move || {
+        self.start(seat, Some(spot), move || {
             Done::Tried(trial::run(&of, here, &packets))
         })
         .map_err(passing("no thread to try the card on"))
@@ -566,7 +907,7 @@ impl Service {
     fn start(
         &mut self,
         seat: Seat,
-        tries: bool,
+        tries: Option<Spot>,
         find_out: impl FnOnce() -> Done + Send + 'static,
     ) -> io::Result<()> {
         let (ends, its) = UnixStream::pair()?;
@@ -596,17 +937,26 @@ impl Service {
         let Some(work) = self.work.take() else { return };
         let seat = work.seat;
         let mut nothing = None;
-        match work.done.recv() {
-            Ok(Done::Tried(Ok(found))) => {
+        // Off channel 6 it may be the rules that keep the card from sending, which says nothing about
+        // the card: it is tried on another channel before anything is held against it.
+        let elsewhere = work.tries.filter(|at| at.mhz != MEETING[0].1);
+        match (work.done.recv(), elsewhere) {
+            (Ok(Done::Tried(Ok(Found::Silent))), Some(at)) => {
+                self.is_silent(at);
+                self.memory.let_be(&seat.name);
+                self.keep();
+            }
+            (Ok(Done::Tried(Ok(found))), _) => {
                 log::info!("the Wi-Fi card was tried: {found:?}");
-                self.note(&seat, found, false);
-                // One that isn't good is no verdict at once, and is not tried again at once.
+                self.note(&seat, found);
+                // One that isn't good may be no verdict yet, and is not tried again at once.
                 if found != Found::Can {
                     self.tries = self.now().saturating_add(AGAIN);
                 }
-                let holds = (self.memory).of(&seat.name, &host::release(), &host::start());
-                if holds.is_none() {
+                if self.known(&seat).is_none() {
                     nothing = Some(once(found).into());
+                } else if found.is_for_good() {
+                    log::warn!("the Wi-Fi card is left alone from now on: {}", once(found));
                 } else if found == Found::Silent {
                     log::warn!(
                         "the Wi-Fi card is left alone until the computer starts again: {}",
@@ -614,25 +964,23 @@ impl Service {
                     );
                 }
             }
-            Ok(Done::Tried(Err(why))) => nothing = Some(why),
-            Ok(Done::After(After::Hung)) => {
+            (Ok(Done::Tried(Err(why))), _) => nothing = Some(why),
+            (Ok(Done::After(After::Hung)), _) => {
                 log::warn!(
-                    "the Wi-Fi card stopped working with a VM's direct link: it gets none until \
-                     the computer starts again"
+                    "the Wi-Fi card stopped working with a VM's direct link, and gets none any more"
                 );
-                self.note(&seat, Found::Hung, false);
+                self.note(&seat, Found::Hung);
             }
-            Ok(Done::After(After::Again)) => {
-                log::warn!("the Wi-Fi card stopped with a VM's direct link, and works again");
-                self.note(&seat, Found::Lost, false);
+            (Ok(Done::After(After::Again)), _) => {
+                log::warn!(
+                    "the Wi-Fi card stopped with a VM's direct link, and works again: it gets none \
+                     any more"
+                );
+                self.note(&seat, Found::Lost);
             }
-            Ok(Done::After(_)) if self.costs >= 2 => {
-                log::warn!("the Wi-Fi card's own connection doesn't stand a VM's direct link");
-                self.note(&seat, Found::Lost, true);
-            }
-            Ok(Done::After(_)) => {}
+            (Ok(Done::After(_)), _) => {}
             // It ended with no word, as it broke.
-            Err(_) => nothing = Some("the try broke off".into()),
+            (Err(_), _) => nothing = Some("the try broke off".into()),
         }
         if nothing.is_some() {
             self.tries = self.now().saturating_add(AGAIN);
@@ -646,7 +994,7 @@ impl Service {
     /// than one does: the card may be what holds it up.
     fn leave_the_try(&mut self) {
         let Some(work) = self.work.take() else { return };
-        if work.tries && self.now().saturating_sub(work.since) < ANSWERS {
+        if work.tries.is_some() && self.now().saturating_sub(work.since) < ANSWERS {
             self.memory.let_be(&work.seat.name);
             self.keep();
         }
@@ -678,14 +1026,15 @@ impl Service {
         }
     }
 
-    /// Keeps what was found out about a card, where `sure` as a verdict at once.
-    fn note(&mut self, seat: &Seat, found: Found, sure: bool) {
+    /// What holds for the card at `seat`, None for one that is to be tried.
+    fn known(&self, seat: &Seat) -> Option<Found> {
+        (self.memory).of(&seat.name, &host::release(), &host::start())
+    }
+
+    /// Keeps what was found out about a card.
+    fn note(&mut self, seat: &Seat, found: Found) {
         let (release, start) = (host::release(), host::start());
-        if sure {
-            self.memory.settle(&seat.name, found, &release, &start);
-        } else {
-            self.memory.note(&seat.name, found, &release, &start);
-        }
+        self.memory.note(&seat.name, found, &release, &start);
         self.keep();
     }
 
@@ -707,8 +1056,8 @@ impl Service {
         }
     }
 
-    /// Whether the card can carry the link, and a sentence for the host's user. None while it is
-    /// being tried. Where `why` is given it couldn't be tried.
+    /// Whether the card can carry the link, and [`check::Says::lines`] for the host's user. None while
+    /// it is being tried. Where `why` is given it couldn't be tried.
     fn can(&mut self, why: Option<Why>) -> Option<(String, bool)> {
         let place = if let Some(why) = why {
             Err(why)
@@ -719,30 +1068,44 @@ impl Service {
         } else {
             self.place(Channels::ALL, true).map(drop)
         };
-        let asked = || check::driver_s(self.given.card).map_err(passing("the kernel"));
+        let only = self.given.card;
+        let asked = |service: &mut Service| {
+            let said = check::driver_s(only, |card, there| {
+                if let Some(used) = &service.radio {
+                    used.radio.leave_its_own_out(there);
+                }
+                service.leave_out(card, there);
+                Seat::of(card.number).map_or_else(Default::default, |seat| check::Stands {
+                    driver: seat.driver,
+                })
+            });
+            said.map_err(passing("the kernel"))
+        };
         let why = match place {
-            Ok(()) | Err(Why::No(_)) => match asked() {
-                Ok(said) => return Some(said),
+            Ok(()) | Err(Why::No(_) | Why::InUse(_) | Why::Stops(_)) => match asked(self) {
+                Ok(mut said) => {
+                    let of = |s: &&Spot| only.is_none_or(|n| n == s.card);
+                    for spot in self.silent.iter().filter(of) {
+                        said.says = format!("{} {}", said.says, LeftOut::Silent.says(spot.channel));
+                    }
+                    return Some((said.lines(), said.can));
+                }
                 Err(why) => why,
             },
             Err(Why::Trying) => return None,
             Err(why) => why,
         };
         let says = match why {
-            Why::Tried(Found::Hung) => {
-                "This computer's Wi-Fi card stopped working when AirDrop for a VM was tried on it, so \
-                 it stays off until the computer starts again."
+            Why::Tried(Found::Hung | Found::Lost) => {
+                "AirDrop for VMs is off: this computer's Wi-Fi card stopped when it carried \
+                 AirDrop's link, or lost the computer's connection, which can have interrupted it \
+                 for some seconds. It isn't tried again."
                     .into()
             }
             Why::Tried(Found::Silent) => {
                 "This computer's Wi-Fi card was tried twice with AirDrop for a VM, and didn't say \
                  what became of its frames, or ended it by itself, so it stays off until the \
                  computer starts again."
-                    .into()
-            }
-            Why::Tried(Found::Lost) => {
-                "This computer's Wi-Fi card can't carry AirDrop for a VM: it was tried, and the \
-                 computer's own connection didn't stand it."
                     .into()
             }
             Why::Tried(_) => {
@@ -758,65 +1121,244 @@ impl Service {
         Some((says, false))
     }
 
-    /// Gives the guest numbered `n` the radio, where there is one and no other guest has it.
-    fn join(&mut self, n: usize, address: Address, channels: Channels) -> Report {
+    /// Answers the guests that wait for the radio while the host joins a network, as soon as that is
+    /// over, or they waited for long enough.
+    fn join_the_waiting(&mut self) {
+        for n in 0..self.guests.len() {
+            let waits = self.guests.get_mut(n).and_then(|g| g.waits.take());
+            let Some((since, address, channels)) = waits else {
+                continue;
+            };
+            if let Some(report) = self.join(n, address, channels, since)
+                && let Some(guest) = self.guests.get_mut(n)
+            {
+                guest.write(&report.bytes());
+            }
+        }
+    }
+
+    /// The host's own stations now, and whether the connection of each stands: None where it has none.
+    fn stations(&mut self) -> Vec<(Interface, Option<bool>)> {
+        let there = match &mut self.radio {
+            Some(used) => used.radio.there(),
+            None => Wifi::new().and_then(|mut wifi| wifi.interfaces()),
+        };
+        let its = there.unwrap_or_default().into_iter();
+        let stands = |i: &Interface| (!i.on.is_empty()).then(|| host::carries(&i.name));
+        its.filter(|i| i.kind == card::STATION)
+            .map(|i| (i.clone(), stands(&i)))
+            .collect()
+    }
+
+    /// Takes in what events said of the host's joins, by the numbers of a card and its interface.
+    fn take_the_signs(&mut self, signs: &[(u32, u32, Sign)]) {
+        if signs.is_empty() {
+            return;
+        }
+        let (now, stations) = (self.now(), self.stations());
+        for (card, interface, sign) in signs {
+            if !stations.iter().any(|(i, _)| i.index == Some(*interface)) {
+                continue;
+            }
+            let stands =
+                |(i, stands): &(Interface, Option<bool>)| i.card == *card && *stands == Some(true);
+            let stands = stations.iter().any(stands);
+            if *sign == Sign::Ended {
+                self.seen.insert(*card, now);
+            }
+            (self.hosts.entry(*card).or_default()).heard(*sign, stands, now);
+        }
+    }
+
+    /// Whether the host joins a network on the card numbered `card`, or is about to.
+    fn joins_on(&mut self, card: u32) -> bool {
+        let (now, stations) = (self.now(), self.stations());
+        let its = |is: bool| {
+            let its =
+                |(i, stands): &(Interface, Option<bool>)| i.card == card && *stands == Some(is);
+            stations.iter().any(its)
+        };
+        let (stands, made) = (its(true), its(false));
+        if stands || made {
+            self.seen.insert(card, now);
+        }
+        let host = self.hosts.entry(card).or_default();
+        // One that is being made, which no event told of: the service was not there yet.
+        if made && !stands && !host.go_on(false, now) {
+            host.heard(Sign::Steps, false, now);
+        }
+        host.go_on(stands, now)
+    }
+
+    /// Settles whether a card that gave the link up for a join still works. One that crashed gets the
+    /// link no more. One that lost the host's connection is asked, once the host has had time to join
+    /// again and is on no network.
+    fn settle_the_doubt(&mut self) {
+        let now = self.now();
+        let of = |doubt: &Doubt| {
+            (now.saturating_sub(doubt.since) >= DOUBTS).then_some(doubt.card.number)
+        };
+        let Some(card) = self.doubt.as_ref().and_then(of) else {
+            return;
+        };
+        if self.work.is_some() || self.joins_on(card) {
+            return;
+        }
+        let Some(doubt) = self.doubt.take() else {
+            return;
+        };
+        if !doubt.seat.dumps().is_subset(&doubt.open.dumps) {
+            log::warn!("the Wi-Fi card crashed with a VM's direct link: it gets none any more");
+            self.note(&doubt.seat, Found::Lost);
+            if self
+                .radio
+                .as_ref()
+                .is_some_and(|used| used.card.number == card)
+            {
+                self.let_go("the card stopped it");
+            }
+            return;
+        }
+        if !doubt.open.lost {
+            return;
+        }
+        let there = Wifi::new().and_then(|mut wifi| wifi.interfaces());
+        if card::connections(&doubt.card, &there.unwrap_or_default()).is_empty() {
+            self.ask_after(doubt);
+        }
+    }
+
+    /// Has the second thread ask a card that gave the link up whether it still works.
+    fn ask_after(&mut self, doubt: Doubt) {
+        let seat = doubt.seat.clone();
+        let ask = move || {
+            let Doubt {
+                seat,
+                card,
+                station,
+                mhz,
+                open,
+                ..
+            } = doubt;
+            let after = trial::after(&seat, &card, station.as_ref(), mhz);
+            let crashed = !seat.dumps().is_subset(&open.dumps);
+            Done::After(match after {
+                After::Works | After::Unknown | After::Down if crashed => After::Again,
+                after => after,
+            })
+        };
+        if let Err(e) = self.start(seat, None, ask) {
+            log::warn!("the Wi-Fi card isn't asked whether it still works: {e}");
+        }
+    }
+
+    /// Gives the guest numbered `n` the radio, where there is one and no other guest has it. None where
+    /// it is kept waiting, since `since`, as the host joins a network.
+    fn join(
+        &mut self,
+        n: usize,
+        address: Address,
+        channels: Channels,
+        since: u64,
+    ) -> Option<Report> {
         if self.radio.is_some() || self.work.is_some() {
-            return Report::Busy;
+            return Some(Report::Busy);
         }
         let around = Wifi::new().and_then(|mut wifi| wifi.networks());
         let Ok(around) = around else {
             self.say_no("the host's Wi-Fi can't be asked");
-            return Report::Busy;
+            return Some(Report::Busy);
         };
         if !gate::is_guests(address, &[around, kernel::addresses(true)].concat()) {
             self.say_no("its address is not one for a VM's");
-            return Report::Refused;
+            return Some(Report::Refused);
         }
         let made = self.place(channels, true).and_then(|place| {
+            if self.joins_on(place.card.number) {
+                return Err(Why::Joins);
+            }
             let (card, mhz, channel) = (place.card.clone(), place.mhz, place.channel);
+            let wide = too_wide(&card, &place.there);
             let station = trial::station(&card, &place.there);
+            // An end that takes no move is told of none.
+            let may = if channels.moves() {
+                others(&card, &place.there, channels, mhz)
+            } else {
+                Vec::new()
+            };
+            let seat = Seat::of(card.number);
+            let dumps = seat.as_ref().map(Seat::dumps).unwrap_or_default();
             let now = self.now();
             if !self.joins.may(now) {
                 return Err(Why::Now("it is asked for too often".into()));
             }
+            let its = own(&card, &place.there).map(|(channel, _)| channel);
             let radio = Radio::make(place, address, &self.given.packets, now);
             let mut radio =
                 radio.map_err(passing("the Wi-Fi card doesn't take the direct link"))?;
             radio.look_around();
-            let seat = Seat::of(card.number);
+            let mut follow = Follow::new(channel);
+            follow.own(its);
             let used = InUse {
                 radio,
                 card,
                 seat,
                 station,
                 mhz,
+                lost: false,
+                dumps,
+                channels,
                 around: now,
+                may,
+                planned: Vec::new(),
+                first: mhz,
+                follow,
+                flow: Flow::default(),
+                searches: Searches::default(),
+                heard_of: kernel::searches()
+                    .inspect_err(|e| log::warn!("the host's searches are not watched: {e}"))
+                    .ok(),
+                searched: now,
+                stopped: 0,
+                sent: Sent::default(),
+                came: Came::default(),
+                presence: Came::default(),
             };
-            Ok((used, channel))
+            Ok((used, channel, wide))
         });
         match made {
-            Ok((radio, channel)) => {
+            Ok((radio, channel, wide)) => {
                 self.no.clear();
                 log::info!(
                     "the Wi-Fi card is shared with a VM's direct link, on channel {channel}"
                 );
+                if let Some(channel) = wide {
+                    log::info!("the direct link: {}", LeftOut::Wide.says(channel));
+                }
                 self.radio = Some(radio);
                 if let Some(guest) = self.guests.get_mut(n) {
                     guest.has_radio = true;
                 }
-                Report::Joined(Served {
+                Some(Report::Joined(Served {
                     channel,
                     slots: Slots::ALL,
-                })
+                }))
+            }
+            Err(Why::Joins) if self.now().saturating_sub(since) < WAITS => {
+                if let Some(guest) = self.guests.get_mut(n) {
+                    guest.waits = Some((since, address, channels));
+                }
+                None
             }
             Err(why) => {
                 if why != Why::Trying {
                     self.say_no(&why.to_string());
                 }
-                match why {
-                    Why::No(No::Now) | Why::Now(_) | Why::Trying => Report::Busy,
-                    _ => Report::Refused,
-                }
+                Some(if why.may_pass() {
+                    Report::Busy
+                } else {
+                    Report::Refused
+                })
             }
         }
     }
@@ -847,6 +1389,7 @@ impl Service {
         let frame = Frame { bytes, ..frame };
         // What the card never said anything of makes room.
         radio.count_the_lost(now);
+        radio.shares(now);
         // An action frame waits for nothing, and would be lost to its node's few.
         let takes = !frame.one
             || radio.takes(frame.to())
@@ -872,8 +1415,9 @@ impl Service {
     fn send_held(&mut self) {
         loop {
             let now = self.now();
-            let radio = self.radio.as_mut();
-            let Some((frame, goes)) = radio.and_then(|r| r.radio.next(now)) else {
+            let Some(used) = &mut self.radio else { return };
+            used.radio.shares(now);
+            let Some((frame, goes)) = used.radio.next(now) else {
                 return;
             };
             let number = frame.number;
@@ -891,15 +1435,167 @@ impl Service {
         }
     }
 
+    /// Has the radio go where the node that its guest exchanges data with is most, and come back,
+    /// and tells the guest.
+    fn follow(&mut self) {
+        let now = self.now();
+        let Some(used) = &mut self.radio else { return };
+        let may: Vec<_> = used.may.iter().chain(&used.planned).copied().collect();
+        let numbers: Vec<_> = may.iter().map(|(channel, _)| *channel).collect();
+        let from = used.follow.channel();
+        let Some(channel) = used.follow.next(&numbers, now) else {
+            return;
+        };
+        let Some(to) = may.iter().copied().find(|(c, _)| *c == channel) else {
+            return;
+        };
+        let slots = |channel| used.follow.slots(channel, now).unwrap_or(0);
+        let (there, here) = (slots(channel), slots(from));
+        let went = self.go(to);
+        let Some(used) = &mut self.radio else { return };
+        match went {
+            Some(true) => {
+                log::info!(
+                    "the direct link goes to channel {channel}, where its node is in {there} of 16 \
+                     slots, from channel {from}, where it is in {here}"
+                );
+                used.follow.moved(channel, now);
+            }
+            // Not there again.
+            Some(false) => {
+                used.may.retain(|(c, _)| *c != channel);
+                used.planned.retain(|(c, _)| *c != channel);
+                used.card.leave_out(to.1);
+            }
+            None => self.look(true),
+        }
+    }
+
+    /// Has the radio go to the channel `to`, by its number and frequency, and tells the guest.
+    /// Whether it did, None where it is on no channel now.
+    fn go(&mut self, to: (u8, u32)) -> Option<bool> {
+        let now = self.now();
+        let used = self.radio.as_mut()?;
+        let (went, lost) = used
+            .radio
+            .go(to, now)
+            .inspect_err(|e| log::warn!("the direct link is on no channel: {e}"))
+            .ok()?;
+        let numbers = lost.iter().filter_map(|f| f.number);
+        let sent = |number| Report::Sent {
+            number,
+            heard: false,
+        };
+        let mut news: Vec<Report> = numbers.map(sent).collect();
+        if went {
+            let (channel, mhz) = to;
+            used.mhz = mhz;
+            news.push(Report::Moved(Served {
+                channel,
+                slots: Slots::ALL,
+            }));
+        }
+        if let Some(guest) = self.guests.iter_mut().find(|g| g.has_radio) {
+            for report in news {
+                guest.write(&report.bytes());
+            }
+        }
+        Some(went)
+    }
+
+    /// Has the link leave a channel on which none of its frames go out, for one the card has a place
+    /// for it on. A guest whose end takes no move, or a card with no other place, loses the radio:
+    /// the guest asks for it again.
+    fn leave_the_silent(&mut self) {
+        let now = self.now();
+        let Some(used) = &mut self.radio else { return };
+        used.radio.count_the_lost(now);
+        used.radio.ask(&self.given.packets, now);
+        let (Some(why), (channel, mhz)) = (used.radio.mute(), used.radio.at()) else {
+            return;
+        };
+        log::warn!(
+            "the direct link leaves channel {channel}: {}",
+            why.says(channel)
+        );
+        let there = used.radio.there().unwrap_or_default();
+        if why == LeftOut::Silent {
+            let spot = Spot {
+                card: used.card.number,
+                channel,
+                mhz,
+                connections: connections(&used.card, &there),
+            };
+            used.card.leave_out(mhz);
+            self.silent.push(spot);
+        }
+        let to = place(&used.card, &there, used.channels);
+        let to = to.ok().filter(|_| used.channels.moves());
+        if let Some(to) = to
+            && self.go(to) == Some(true)
+            && let Some(used) = &mut self.radio
+        {
+            let (channel, mhz) = to;
+            log::info!("the direct link goes to channel {channel}");
+            used.first = mhz;
+            used.may = others(&used.card, &there, used.channels, mhz);
+            used.follow = used.follow.again(channel);
+            used.follow
+                .own(own(&used.card, &there).map(|(channel, _)| channel));
+            used.takes_the_plan();
+            return;
+        }
+        self.let_go("its frames don't go out there");
+    }
+
+    /// Has the link stay off the channel at `at`, where the card was silent.
+    fn is_silent(&mut self, at: Spot) {
+        log::warn!(
+            "the Wi-Fi card is tried again on another channel: {}",
+            LeftOut::Silent.says(at.channel)
+        );
+        self.silent.push(at);
+    }
+
+    /// Leaves out the channels on which `card` was silent, for as long as the host's connections on
+    /// it are what they were then.
+    fn leave_out(&mut self, card: &mut Card, there: &[Interface]) {
+        let (now, number) = (connections(card, there), card.number);
+        self.silent
+            .retain(|s| s.card != number || s.connections == now);
+        for spot in self.silent.iter().filter(|s| s.card == number) {
+            card.leave_out(spot.mhz);
+        }
+    }
+
+    /// Gives the card back, and tells the guest that had it. What to ask the card by.
+    fn let_go(&mut self, why: &str) -> Option<(Seat, Card, Option<Interface>, u32)> {
+        let used = self.give_back(why);
+        for guest in self.guests.iter_mut().filter(|g| g.has_radio) {
+            guest.has_radio = false;
+            guest.write(&Report::Busy.bytes());
+            guest.gone = true;
+        }
+        used
+    }
+
     /// Gives a frame to the card. Its outcome, None for one node's: the card tells that later. No
     /// node acknowledges a group's frame, and some drivers never say that it is out.
     fn transmit(&mut self, frame: Frame) -> Option<bool> {
+        self.look_again();
         let to = frame.to();
         let Frame { number, one, bytes } = frame;
         let now = self.now();
-        let Some(InUse { radio, card, .. }) = &mut self.radio else {
+        let Some(used) = &mut self.radio else {
             return Some(false);
         };
+        let InUse {
+            radio,
+            card,
+            follow,
+            flow,
+            ..
+        } = used;
         // A group's data goes to each node near, and only so: some cards never send it. It is paid
         // for by the copy.
         let data = !one && !Frame::acts(&bytes);
@@ -926,11 +1622,11 @@ impl Service {
             let lasts = gate::airtime(copy.len());
             if radio.pace.share.take_ahead(lasts, now) && radio.know(node, now).is_ok() {
                 let whole = radiotap::for_one(&copy);
-                if let Err(e) = self.given.packets.send(&whole) {
+                if let Err(e) = radio.send(&self.given.packets, &copy, &whole) {
                     untaken(&mut self.counts, whole.len(), &e);
                     continue;
                 }
-                radio.flights.add(None, copy, now);
+                radio.has(None, copy, now);
                 radio.near.copied(node, now);
                 copies = copies.saturating_add(1);
             }
@@ -939,6 +1635,11 @@ impl Service {
             return Some(copies > 0);
         }
         if one {
+            follow.met(to, now);
+            if !Frame::acts(&bytes) {
+                follow.data(to, now);
+                flow.data(now);
+            }
             radio.near.written(to, now);
             if !radio.answers(to, now) {
                 self.counts.absent = self.counts.absent.saturating_add(1);
@@ -955,14 +1656,14 @@ impl Service {
         let whole = if one {
             radiotap::for_one(&bytes)
         } else {
-            radiotap::for_all(&bytes, card.antennas)
+            radiotap::for_all(&bytes, card.antennas, radio.at().1)
         };
-        if let Err(e) = self.given.packets.send(&whole) {
+        if let Err(e) = radio.send(&self.given.packets, &bytes, &whole) {
             untaken(&mut self.counts, whole.len(), &e);
             return Some(false);
         }
         if one {
-            radio.flights.add(Some(number), bytes, now);
+            radio.has(Some(number), bytes, now);
             return None;
         }
         Some(true)
@@ -977,51 +1678,214 @@ impl Service {
             };
             let now = u64::try_from(now().saturating_duration_since(self.start).as_micros());
             let now = now.unwrap_or(u64::MAX);
-            let (Some(InUse { radio, .. }), Some(got)) = (&mut self.radio, radiotap::read(got))
-            else {
+            let (Some(used), Some(got)) = (&mut self.radio, radiotap::read(got)) else {
                 continue;
             };
+            let InUse {
+                radio,
+                follow,
+                flow,
+                sent,
+                came,
+                presence,
+                ..
+            } = used;
             let from = got.frame.get(10..16);
-            let report = if let Some(heard) = got.sent {
-                let Some(number) = radio.outcome(&got, now).and_then(|f| f.number) else {
+            let reports = if let Some(heard) = got.sent {
+                let Some(flight) = radio.outcome(&got, now) else {
                     continue;
                 };
-                Report::Sent { number, heard }
+                sent.add(&got, now.saturating_sub(flight.since));
+                let Some(number) = flight.number else {
+                    continue;
+                };
+                vec![Report::Sent { number, heard }]
             } else if from == Some(&radio.address.0) {
                 continue;
+            } else if session::is(got.frame) {
+                if let Some(asked) = session::asked(got.frame, radio.address) {
+                    self.decline(&asked, now);
+                }
+                continue;
             } else {
-                if !gate::carried(got.frame) {
+                let frames = gate::heard(got.frame);
+                if frames.is_empty() {
                     count(&mut self.counts.long, "frames longer than the link has");
                     continue;
                 }
-                // A whole frame by which nodes find each other, from no access point.
-                let acts = frame::read(got.frame).is_ok_and(|f| matches!(f.is, Is::Action(_)));
-                if let Some(from) = from.and_then(|a| a.try_into().ok()).map(Address)
-                    && acts
-                    && radio.is_node(from)
-                {
-                    radio.near.heard(from, got.signal, now);
-                    radio.heard(from);
+                let from = from.and_then(|a| a.try_into().ok()).map(Address);
+                if let Some(from) = from.filter(|from| radio.is_node(*from)) {
+                    if got.frame.get(4..10) == Some(&radio.address.0) {
+                        follow.met(from, now);
+                    }
+                    match frame::read(got.frame).map(|f| f.is) {
+                        // A whole frame by which nodes find each other, from no access point.
+                        Ok(Is::Action(a)) => {
+                            radio.near.heard(from, got.signal, now);
+                            radio.heard(from);
+                            presence.add(&got);
+                            let said = element::first(&a.elements, element::SEQUENCE);
+                            if let Some(said) = said.and_then(|e| Sequence::read(e.value)) {
+                                follow.heard(from, said, now);
+                            }
+                        }
+                        Ok(Is::Data(_)) if got.frame.get(4..10) == Some(&radio.address.0) => {
+                            follow.data(from, now);
+                            flow.data(now);
+                            came.add(&got);
+                        }
+                        _ => {}
+                    }
                 }
-                Report::Heard {
-                    ago: got.time.map_or(0, |time| radio.stamp.ago(time, now)),
+                let ago = got.time.map_or(0, |time| radio.stamp.ago(time, now));
+                let report = |bytes| Report::Heard {
+                    ago,
                     exact: got.time.is_some(),
                     signal: got.signal,
-                    bytes: got.frame.to_vec(),
-                }
+                    bytes,
+                };
+                frames.into_iter().map(report).collect()
             };
             if let Some(guest) = self.guests.iter_mut().find(|g| g.has_radio) {
-                guest.write(&report.bytes());
+                for report in reports {
+                    guest.write(&report.bytes());
+                }
             }
         }
+    }
+
+    /// Declines the session that a node `asked` for, unless the kernel answers it.
+    fn decline(&mut self, asked: &Asked, now: u64) {
+        self.look_again();
+        let Some(InUse { radio, .. }) = &mut self.radio else {
+            return;
+        };
+        if radio.sessions == session::Counts::default() {
+            log::info!("a node asks for block acknowledgement, which the direct link has none of");
+        }
+        radio.sessions.add(asked);
+        let Some(answer) = &asked.answer else { return };
+        let frame = Frame {
+            number: 0,
+            one: true,
+            bytes: answer.clone(),
+        };
+        let to = frame.to();
+        let lasts = gate::airtime(answer.len());
+        if !radio.is_node(to)
+            || !radio.declines.may(now)
+            || !radio.flights.room()
+            || !radio.pace.share.take_ahead(lasts, now)
+            || radio.know(to, now).is_err()
+        {
+            return;
+        }
+        let whole = radiotap::for_one(answer);
+        if let Err(e) = radio.send(&self.given.packets, answer, &whole) {
+            untaken(&mut self.counts, whole.len(), &e);
+            return;
+        }
+        radio.has(None, frame.bytes, now);
+        radio.sessions.declined = radio.sessions.declined.saturating_add(1);
+    }
+
+    /// Has the card give up the host's own searches for networks while a file goes.
+    fn stop_searches(&mut self) {
+        let now = self.now();
+        let Some(used) = &mut self.radio else { return };
+        if now.saturating_sub(used.searched) < SEARCHES {
+            return;
+        }
+        used.searched = now;
+        let Some(events) = &used.heard_of else { return };
+        events.take(|event| {
+            if let Some(word) = used.radio.word(event) {
+                used.searches.heard(word, now);
+            }
+        });
+        let (goes, lost) = (used.flow.goes(now), used.radio.lost_the_connection());
+        let (_, mhz) = used.radio.at();
+        let Some(search) = used.searches.stops(goes, lost, mhz, now) else {
+            return;
+        };
+        if let Err(e) = used.radio.stop_search(search) {
+            log::warn!("the Wi-Fi card doesn't stop the host's search for networks: {e}");
+            used.heard_of = None;
+            return;
+        }
+        if used.stopped == 0 {
+            log::info!("the host's searches for networks wait while a file goes over the link");
+        }
+        used.stopped = used.stopped.saturating_add(1);
+    }
+
+    /// Looks whether the radio is still what it was right before a frame goes, where the kernel said
+    /// anything since: once it took the group owner away, as it does when the host sleeps, the card
+    /// has none of its nodes either ([`gate::unfit`]).
+    fn look_again(&mut self) {
+        if self.events() {
+            self.look(true);
+        }
+    }
+
+    /// Reads what the kernel says of the host's Wi-Fi, and says whether it said anything but that a
+    /// search comes or goes. A connection
+    /// that nobody ended, and that is lost right after the link came to the card or to its channel,
+    /// is the link's doing: the card gets none any more.
+    fn events(&mut self) -> bool {
+        let Some(events) = &self.events else {
+            return false;
+        };
+        let card = self.radio.as_ref().map(|used| used.card.number);
+        let (mut lost, mut signs, mut heard, mut others) = (false, Vec::new(), 0_u64, 0_u64);
+        let any = events.take(|event| {
+            heard = heard.saturating_add(1);
+            let sign = joins::sign(event);
+            signs.extend(sign);
+            if !searches::is_one(event) || matches!(sign, Some((_, _, Sign::Searches))) {
+                others = others.saturating_add(1);
+            }
+            let end = ends::end(event).filter(|end| Some(end.card) == card);
+            let Some(end) = end else { return };
+            log::info!("the host's own connection, beside a VM's direct link: {end}");
+            lost |= !end.chosen;
+        });
+        let now = self.now();
+        self.take_the_signs(&signs);
+        if let Some(used) = self.radio.as_mut().filter(|_| lost) {
+            used.lost = true;
+        }
+        if lost
+            && self
+                .radio
+                .as_ref()
+                .is_some_and(|used| used.radio.is_new(now))
+        {
+            log::warn!(
+                "the host's own connection was lost as the Wi-Fi card took a VM's direct link: the \
+                 card gets none any more"
+            );
+            self.leave_the_card("the host's own connection is gone");
+        }
+        // Where there were too many to keep, the kernel says that alone.
+        any && (heard == 0 || others > 0)
+    }
+
+    /// Gives the card back for good, as it stopped or lost the host's connection with the link on it.
+    fn leave_the_card(&mut self, why: &str) {
+        if let Some(seat) = self.radio.as_ref().and_then(|used| used.seat.clone()) {
+            self.note(&seat, Found::Lost);
+        }
+        self.let_go(why);
     }
 
     /// Whether the radio is still what it was, on an event of the host's Wi-Fi's and now and then.
     fn look(&mut self, changed: bool) {
         let now = self.now();
-        let Some(InUse { radio, around, .. }) = &mut self.radio else {
+        let Some(used) = &mut self.radio else {
             return;
         };
+        let InUse { radio, around, .. } = &mut *used;
         if !changed && now.saturating_sub(radio.looked) < LOOKS {
             return;
         }
@@ -1032,38 +1896,110 @@ impl Service {
             radio.look_around();
         }
         let stands = radio.stands(now);
-        match radio.cost_the_connection(now) {
-            Some(true) if stands.is_err() => self.costs = self.costs.saturating_add(1),
-            Some(false) => self.costs = 0,
-            _ => {}
+        if used.crashed() {
+            log::warn!("the Wi-Fi card crashed with a VM's direct link: it gets none any more");
+            self.leave_the_card("the card stopped it");
+            return;
         }
+        let number = used.card.number;
+        if stands.is_ok() && self.joins_on(number) {
+            self.leave_for_a_join();
+            return;
+        }
+        let Some(used) = &mut self.radio else { return };
         let Err(why) = stands else {
+            let there = used.radio.there().unwrap_or_default();
+            if !used.stays(&card::uses(&used.card, &there)) {
+                self.seen.insert(number, now);
+                self.let_go("the host uses the card itself");
+                return;
+            }
+            self.look_beside();
             return;
         };
-        let used = self.give_back(&why.to_string());
-        for guest in self.guests.iter_mut().filter(|g| g.has_radio) {
-            guest.has_radio = false;
-            guest.write(&Report::Busy.bytes());
-            guest.gone = true;
-        }
+        let dumps = std::mem::take(&mut used.dumps);
+        let used = self.let_go(&why.to_string());
         // A card that stopped by itself may have stopped altogether.
         let Some((seat, card, station, mhz)) = used else {
             return;
         };
-        let of = seat.clone();
-        let ask = move || Done::After(trial::after(&of, &card, station.as_ref(), mhz));
-        if let Err(e) = self.start(seat, false, ask) {
-            log::warn!("the Wi-Fi card isn't asked whether it still works: {e}");
+        self.ask_after(Doubt {
+            since: now,
+            open: Open { lost: true, dumps },
+            seat,
+            card,
+            station,
+            mhz,
+        });
+    }
+
+    /// Gives the card back for as long as the host joins a network, whatever its driver: where that
+    /// was not shown to keep both, the link stays off for the connection too. Where the host lost
+    /// its connection with the link on the card, that may have stopped: it is asked later, as a
+    /// question now would keep the host from joining.
+    fn leave_for_a_join(&mut self) {
+        let Some(used) = &mut self.radio else { return };
+        let open = Open {
+            lost: used.lost,
+            dumps: std::mem::take(&mut used.dumps),
+        };
+        let why = "the host joins a network, or is about to";
+        let left = self.let_go(why);
+        let since = self.now();
+        let older = self.doubt.take();
+        self.doubt = left.map(|(seat, card, station, mhz)| Doubt {
+            since,
+            open: open.with(&seat.name, older.map(|d| (d.seat.name, d.open))),
+            seat,
+            card,
+            station,
+            mhz,
+        });
+    }
+
+    /// Has the radio go by where the host's own connection is now.
+    fn look_beside(&mut self) {
+        let Some(used) = &mut self.radio else { return };
+        if !used.channels.moves() {
+            return;
         }
+        let Ok(there) = used.radio.there() else {
+            return;
+        };
+        let its = own(&used.card, &there).map(|(channel, _)| channel);
+        used.follow.own(its);
+        let may = others(&used.card, &there, used.channels, used.first);
+        // A connection that came to the link's first channel leaves it none to choose from. A link
+        // that is on another then has its way back still.
+        if !may.is_empty() || used.follow.channel() == used.follow.home() {
+            used.may = may;
+        }
+        used.takes_the_plan();
     }
 
     /// Gives the card back, and says what to ask it by.
     fn give_back(&mut self, why: &str) -> Option<(Seat, Card, Option<Interface>, u32)> {
         let used = self.radio.take()?;
+        let sessions = used.radio.sessions;
         used.radio.end();
         log::info!("the Wi-Fi card is the host's alone again: {why}");
         // Each VM's own, so its log says the whole of what it lost.
         log::info!("left out: {}", std::mem::take(&mut self.counts));
+        if used.sent.frames > 0 {
+            log::info!("sent: {}", used.sent);
+        }
+        if used.came.frames > 0 {
+            log::info!("data heard for the VM: {}", used.came);
+        }
+        if used.presence.frames > 0 {
+            log::info!("what nodes near said of themselves: {}", used.presence);
+        }
+        if sessions != session::Counts::default() {
+            log::info!("block acknowledgement was asked for {sessions}");
+        }
+        if used.stopped > 0 {
+            log::info!("the host's searches stopped: {}", used.stopped);
+        }
         Some((used.seat?, used.card, used.station, used.mhz))
     }
 }
@@ -1090,5 +2026,101 @@ impl Guest {
             log::warn!("a VM's process doesn't read what its link hears");
             self.gone = true;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_card_that_the_computer_uses_is_kept_off_unless_its_driver_was_shown() {
+        let five = [Use {
+            connection: true,
+            mhz: 5220,
+        }];
+        let of = |driver, known, used: bool, lately| {
+            kept_off(driver, known, if used { &five } else { &[] }, lately)
+        };
+        let shown = "mac80211_hwsim";
+        for driver in ["iwlmld", ""] {
+            // Also where an earlier version tried it beside a connection, and wrote that down.
+            for known in [None, Some(Found::Can)] {
+                let off = of(driver, known, true, false);
+                assert!(off == Some(Why::InUse(driver.into())), "{driver:?}");
+                let off = of(driver, known, false, true);
+                assert!(matches!(off, Some(Why::Now(_))), "{driver:?}");
+                assert!(of(driver, known, false, false).is_none(), "{driver:?}");
+            }
+        }
+        for used in [true, false] {
+            assert!(of(shown, None, used, true).is_none());
+            assert!(of(shown, Some(Found::Can), used, true).is_none());
+            // Its verdict is the reason to tell.
+            for bad in [Found::Lost, Found::Hung, Found::Silent, Found::Cannot] {
+                assert!(of("iwlmld", Some(bad), used, true).is_none());
+            }
+        }
+        let says = |driver: &str| Why::InUse(driver.into()).to_string();
+        assert!(says("iwlmld").contains("its driver iwlmld wasn't shown"));
+        assert!(says("").contains("its driver wasn't shown"));
+        let says = Why::Stops("mt7921e".into()).to_string();
+        assert!(says.contains("the driver mt7921e may stop"), "{says}");
+    }
+
+    #[test]
+    fn a_card_that_gives_the_link_up_twice_answers_for_the_first_time_too() {
+        let open = |lost, dumps: &[&str]| Open {
+            lost,
+            dumps: dumps.iter().map(OsString::from).collect(),
+        };
+        // It crashed with the first link, and the dump was there as the second came.
+        let second = || open(false, &["old", "crash"]);
+        let first = |lost| Some(("a".to_string(), open(lost, &["old"])));
+        assert_eq!(second().with("a", first(false)), open(false, &["old"]));
+        // The connection it lost then is still to be asked about.
+        assert_eq!(second().with("a", first(true)), open(true, &["old"]));
+        let lost = open(true, &[]).with("a", first(false));
+        assert_eq!(lost, open(true, &["old"]));
+        // Another card's is none of its own, and there may be none.
+        assert_eq!(second().with("b", first(true)), second());
+        assert_eq!(second().with("a", None), second());
+    }
+
+    #[test]
+    fn of_two_cards_the_one_that_may_pass_gives_the_reason_in_either_order() {
+        let none = || Why::No(No::Card);
+        let said = |cards: [&Why; 2]| {
+            cards
+                .into_iter()
+                .fold(none(), |why, next| why.or(next.clone()))
+        };
+        let passing = [
+            Why::InUse("iwlmld".into()),
+            Why::Now("made up".into()),
+            Why::Joins,
+            Why::No(No::Now),
+        ];
+        let lasting = [
+            Why::Stops("mt7921e".into()),
+            Why::Tried(Found::Lost),
+            Why::No(No::Listener),
+        ];
+        for one in &passing {
+            for other in &lasting {
+                for cards in [[one, other], [other, one]] {
+                    assert!(said(cards) == *one, "{cards:?}");
+                    assert!(said(cards).may_pass());
+                }
+            }
+        }
+        let [stops, tried, no] = &lasting;
+        for one in [stops, tried] {
+            assert!(
+                said([one, no]) == *one && said([no, one]) == *one,
+                "{one:?}"
+            );
+        }
+        assert!(none().or(stops.clone()) == *stops && !stops.may_pass());
     }
 }

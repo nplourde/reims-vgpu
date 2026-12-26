@@ -42,10 +42,13 @@ reims-vgpu's `graphics` module holds the arms themselves: `graphics/nvidia.rs`,
 - **`HostVideoSession`** (`graphics/video_host.rs`) is both arms' session, as no runtime queue
   carries their work. The arm gives a `HostDecoder`, which starts the
   hardware's work, and a `HostPicture` for each picture, which writes it into its output. The
-  session lands the pictures in decode order on a thread of its own
+  session lands the pictures in decode order on threads of its own
   (`reims-vgpu.graphics-video-land`), copies a plane the arm staged in host bytes into its
-  device cache on a runtime queue, and signals each decode's value once its picture is there. It holds no
-  more pictures unlanded than the decoder spares (`HostDecoder::most_unlanded`).
+  device cache on a runtime queue, and signals each decode's value once its picture is there, after
+  the one before it. One thread lands at a time, but where a picture's decode is done and nothing
+  is left of its landing but GPU work into its caches, another thread lands the next picture
+  beside it, so that no decode waits for a busy GPU. The session holds no more pictures unlanded
+  than the decoder spares (`HostDecoder::most_unlanded`), nor than 384 MiB of them past two.
 - **`HostEncodeSession`** (`graphics/video_host/encode.rs`) is both arms' encode session. The
   arm gives a `HostEncoder`, which encodes a frame from the source's planes into the bitstream
   buffer, and its `EncodeChecks`, which the thread that takes the command buffer asks what the
@@ -134,7 +137,9 @@ The decoders against software references, stream by stream, on the host's hardwa
 `tools/hevc-check.sh [render node]`: each stream's frames, decoded by `examples/h264-framemd5`
 and `examples/hevc-framemd5` from its MP4 and its Annex B form, against ffmpeg's software
 decode, MD5 by MD5, and the streams the decoder must refuse refused ([vaapi.md](vaapi.md),
-"Testing"). Beside the streams, each script writes `refused.txt`, the streams the decoder refuses
+"Testing"). With `RVGV_TARGETS=1` each picture is decoded into memory of the example's, as the arm
+decodes it into a guest's output, and written over as soon as it is read, while the stream still
+predicts from it. Beside the streams, each script writes `refused.txt`, the streams the decoder refuses
 on every host, a line each with the pictures it decodes before its refusal and what the refusal
 says, and hevc-check.sh `range-extensions.txt`, the range extensions' streams. The tests that
 decode the streams elsewhere, `vaapi::va::d3d11`'s on the Windows host and reims-vgpu's VA-API

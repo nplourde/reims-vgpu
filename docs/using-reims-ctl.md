@@ -10,7 +10,7 @@ Apple and sets the VM up for you, or uses a disk that already has macOS on it.
 
 Open `reims-ctl` from your apps, or run `reims-ctl-gui`: press **New VM**, pick a macOS, go through
 the steps and press **Create**. It downloads the installer from Apple and makes the VM's OpenCore
-image and disk; then press **Start**. In a terminal, `reims-ctl` does the same: press `n`, pick a
+image and disk; then press **Start VM**. In a terminal, `reims-ctl` does the same: press `n`, pick a
 macOS version and press Ctrl-S, then `s` to start it. Or from a shell:
 
 ```sh
@@ -21,10 +21,17 @@ reims-ctl create mac --macos 26.6.2 --offline --network false --start
 ```
 
 The VM boots into macOS Recovery, which first asks which language to use, as a Mac does
-(`--prev-lang en-US:0` at create picks one for it). Open Disk Utility, erase the VM's disk
-(the QEMU NVMe Ctrl Media, about 137 GB on a new VM; the others are the installer and
-OpenCore's) as APFS, and pick Reinstall macOS; with the offline installer, run
-`sh /Volumes/Installer/install-macos.sh` in Terminal instead. Once macOS is installed,
+(`--prev-lang en-US:0` at create picks one for it). Pick Reinstall macOS, and Macintosh HD as the
+disk; with the offline installer, run `sh /Volumes/Installer/install-macos.sh` in Terminal
+instead. A new VM's disk comes formatted for macOS, so there is no need to erase it in Disk Utility.
+Should an installer show no disk to install onto, erase the VM's disk there as APFS (the QEMU NVMe
+Ctrl Media; the others are the installer and OpenCore's).
+
+At the first login macOS says that it can't identify your QEMU device, as it does on a Mac with a
+keyboard not made by Apple. The keyboard works all the same. Click Continue and press the two keys
+it asks for, so that macOS knows which layout yours has: quit instead, and it asks at every login.
+
+Once macOS is installed,
 `reims-ctl eject mac` takes the installer out at the VM's next start, so there's no need to stop
 the VM first, and `reims-ctl set mac --network` turns the network of one made without it on
 again. Downloads are kept for your next VM, in `~/.local/share/reims-ctl/installers`
@@ -69,17 +76,23 @@ finishes the VM the next time.
 
 `reims-ctl-gui` is a window, and `reims-ctl` with no command the same interface in a terminal. In
 either you create a VM, start it (each of its displays opens in a window), stop it (the guest shuts
-down, or is powered off after a timeout), edit its CPUs, memory, displays (up to four), resolution,
+down, or is powered off after a timeout; before macOS is up, it is powered off once you say so), edit its CPUs, memory, displays (up to four), resolution,
 borderless windows, GPU, audio and logs, change its installer, print the exact QEMU command it runs,
 and zip its logs with the host's details into Downloads for a bug report. A VM asking for more vCPUs
 than the host has threads gets one for each thread.
+
+Right-click a VM in the window's list to start or stop it, open its settings or delete it. **Create
+shortcut** there puts a shortcut with the VM's name on your desktop, which starts the VM without
+opening reims-ctl first. reims-ctl's window opens then only if the VM can't start, already runs, or
+takes a while. On a desktop that shows no icons, as GNOME's own, the shortcut is in your Desktop
+folder.
 
 ```sh
 reims-ctl list                  # the VMs and whether they run
 reims-ctl suspend mac           # save it to disk with its open apps and end it; start brings it back
 reims-ctl resume mac            # free space first: a VM pauses when this host's disk fills up
 reims-ctl set mac --memory 12G --resolution 1920x1080   # applies at the next start
-reims-ctl command mac           # a shell script that starts it as start does, with the QEMU command it runs
+reims-ctl command mac           # a script that starts it as start does, with the QEMU command it runs; on Windows add -o mac.cmd
 reims-ctl screenshot mac        # save what its screen shows as a PNG
 reims-ctl mcp-server mac        # let an AI client use its screen, mouse and keyboard: docs/mcp-server.md
 reims-ctl report mac            # logs, settings, the host's details and its vulkaninfo, zipped, for a bug report
@@ -89,14 +102,34 @@ reims-ctl update                # see install.md, "Update"
 `reims-ctl help` lists every command; every option takes `--name value` or `--name=value`.
 
 On a Linux host, a VM can use your computer's Wi-Fi, and an x86-64 one its Bluetooth, and AirDrop
-where the Wi-Fi card can do it. On a Windows host, an x86-64 VM can use your PC's Wi-Fi. See
-[wireless.md](wireless.md).
+and AirPlay to the VM where the Wi-Fi card can do them and, for now, your computer doesn't use that
+card itself. On a Windows host, an x86-64 VM can use your PC's Wi-Fi. See [wireless.md](wireless.md).
 
 A VM can use a USB webcam of a Linux host's, a laptop's built-in one too where it is a USB device.
 It is off by default. `reims-ctl webcams` lists the webcams, and `reims-ctl set mac --webcam default`
 gives the VM the first one that is free, or `--webcam` with a number of the list that one. While the
 VM runs, the webcam and its microphone are the guest's alone. `reims-ctl webcams --help` says the
 rest, and what has been tried.
+
+A VM's microphone and speaker each follow your computer's default sound device, or you can set each
+one off (it stays silent) or pin it to a named device. `reims-ctl audio-devices` lists the host's
+microphones and speakers, and `reims-ctl set mac --audio-input NAME` or `--audio-output NAME` pins
+one (`off` and `default` are the other two choices); pinning a named device needs a Linux host. A
+pinned microphone records that one device, never another. On PipeWire, while its device is unplugged
+it records silence and records that device again once you plug it back in; on PulseAudio or ALSA, a
+device absent when the VM starts stays silent until the VM's next start. A pinned
+speaker whose device is away uses your computer's default instead, as your desktop does. One caveat,
+as with webcams: where you have two microphones of the same model, the host can swap their names
+when you unplug and replug one or restart the computer, so a pinned name may come to mean the other;
+set it again from `reims-ctl audio-devices` if that happens.
+
+If you installed the services that share your computer's Bluetooth and Wi-Fi card with VMs, and they
+are from an earlier version than `reims-ctl`, both interfaces offer to update them as they open. The
+window's **Update now** has your desktop ask for your password, or opens a terminal that does where
+the desktop has no such dialog; in the terminal interface, Enter does it and `sudo` may ask. After
+"Not now", in either, neither asks again until the next version of the services: until then the
+window has the button under **This computer**, and `B` opens the terminal interface's question.
+`reims-ctl update` updates them too.
 
 ### Suspend a VM
 

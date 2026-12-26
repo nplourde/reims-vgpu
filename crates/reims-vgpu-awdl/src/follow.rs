@@ -1,0 +1,642 @@
+//! Which channel a radio that is on one at a time is best on: the one where the nodes its guest
+//! exchanges data with are most.
+//!
+//! Every node visits channel 6, but one that has a second meeting channel, or an access point on
+//! another channel, may be there in few slots: a Mac in 5 of 16, and in 149 in 7, or in 1 and 2
+//! (measured on one). A radio that stays on 6 has as few for a file. So it starts where it meets
+//! everyone, moves while there is much to carry, and goes back once nothing is. It doesn't come by
+//! channel 6 in between: each visit stops the transfer for as long as it lasts, so a node that is on
+//! channel 6 alone finds it after the transfer.
+//!
+//! Best of all is the channel of the host's own connection ([`Follow::own`]), where a node names
+//! it, as it does where both use one access point: the card has no other channel to serve then, so
+//! a slot there is worth two elsewhere, and a phone that sends or takes a file goes to its access
+//! point's channel for 15 of 16 slots where the other one is there.
+//!
+//! A session, as macOS has for AirPlay, is planned by both sides from the same moment on, for the
+//! channels of their two networks and for 149, before the first packet of it (measured: 24 ms apart).
+//! It alone has no slot on channel 6, where every other plan of macOS's has at least one, so a radio
+//! that stays there hears nothing more of the other. The guest's own plan says it
+//! ([`Follow::plans`]): the radio goes at once where that is most, and comes back as it ends.
+//! Where the guest's process says no plan, it goes where a node that its guest just exchanged a
+//! frame with is in every slot, as in a session with no network on either side.
+//!
+//! A Mac follows in part: with 6 as the channel both are on, 4 of its slots are there that go to
+//! 149 or its access point's channel once this radio says that one (by all four plans that one said
+//! in 1,574 frames, and by its code). So each move shows how many slots of a node come along, and
+//! the host's own channel is worth those too. No other is: a radio leaves a channel only for one that
+//! a node is on more by what it says itself. A Mac that said for a moment that it is on 149 in 2
+//! slots and on 6 in 1 did come along to 6, but to 5 slots, and was on 149 in 7 to 11 before and
+//! after (measured).
+
+use std::collections::BTreeMap;
+
+use crate::bytes::Address;
+use crate::peers::MOST;
+use crate::sequence::{SLOTS, Sequence, Slots};
+
+/// The channel every node visits, but in a session.
+const MEETS: u8 = 6;
+/// How many data frames within [`WHILE`] to or from a node are a transfer. What finds a device and
+/// agrees with it is less.
+const MANY: u32 = 16;
+/// The time they are counted in, in microseconds.
+const WHILE: u64 = 1_000_000;
+/// How long a node counts as exchanging data after that, in microseconds: a pause between two
+/// files is shorter, and a radio that is back is found again.
+const BUSY: u64 = 5_000_000;
+/// How much better another channel must be, as a move costs some of a round: a third at least, and
+/// this many halves of a slot.
+const MORE: u32 = 2;
+/// And for how long in a row, in microseconds: a node says its channels some nine times a second,
+/// and is in between two of its plans for a moment.
+const HOLDS: u64 = 500_000;
+/// The shortest time between two moves, in microseconds. Each move more doubles it, up to four
+/// times as long, so that a node that changes all the time moves the radio seldom.
+const RESTS: u64 = 5_000_000;
+const DOUBLES: u32 = 2;
+/// How many slots of a node come along with this radio at most, and how long after a move they are
+/// counted, in microseconds.
+const ALONG: u32 = 4;
+const SETTLES: u64 = 2_000_000;
+
+/// One node.
+#[derive(Clone, Debug)]
+struct Node {
+    sequence: Sequence,
+    /// How many of its slots came along at the last move.
+    along: u32,
+    /// The last move: to which channel, in how many slots it was there before, and when.
+    moved: Option<(u8, u32, u64)>,
+    heard: u64,
+    /// The data frames since a moment.
+    data: (u32, u64),
+    /// Until when it counts as exchanging data.
+    busy: u64,
+    /// The same by any frame between the two, where it is on one channel alone.
+    met: u64,
+}
+
+impl Node {
+    /// In how many slots it is on `channel`.
+    fn on(&self, channel: u8) -> u32 {
+        self.sequence.on(channel).count()
+    }
+
+    /// Whether the radio goes by it at `now`: a transfer is under way, or it began a session on one
+    /// channel.
+    fn counts(&self, now: u64) -> bool {
+        self.busy > now || self.met > now && self.sequence.whole()
+    }
+}
+
+/// The nodes near, and the channel the radio is on.
+#[derive(Clone, Debug)]
+pub struct Follow {
+    home: u8,
+    /// The host's connection's channel.
+    own: Option<u8>,
+    channel: u8,
+    nodes: BTreeMap<Address, Node>,
+    /// The guest's own plan while that is a session's.
+    session: Option<Sequence>,
+    /// The channel that is better, and since when.
+    better: Option<(u8, u64)>,
+    /// When it may move again, and how often it moved from home.
+    rests: u64,
+    moves: u32,
+}
+
+impl Follow {
+    /// For a radio that starts on `home`, where it meets every node.
+    pub fn new(home: u8) -> Follow {
+        Follow {
+            home,
+            own: None,
+            channel: home,
+            nodes: BTreeMap::new(),
+            session: None,
+            better: None,
+            rests: 0,
+            moves: 0,
+        }
+    }
+
+    /// For the same guest's radio that starts again on `home`.
+    #[must_use]
+    pub fn again(&self, home: u8) -> Follow {
+        Follow {
+            session: self.session,
+            ..Follow::new(home)
+        }
+    }
+
+    /// The channel it starts on, and goes back to.
+    pub fn home(&self) -> u8 {
+        self.home
+    }
+
+    /// The channel it is on.
+    pub fn channel(&self) -> u8 {
+        self.channel
+    }
+
+    /// The host's own connection is on `channel`, or there is none.
+    pub fn own(&mut self, channel: Option<u8>) {
+        self.own = channel;
+    }
+
+    /// The channel of the host's own connection.
+    #[cfg(test)]
+    pub fn is_own(&self) -> Option<u8> {
+        self.own
+    }
+
+    /// The guest itself plans to be on the channels of `sequence` from now on.
+    pub fn plans(&mut self, sequence: Sequence) {
+        self.session = (sequence.on(MEETS).none() && !sequence.empty()).then_some(sequence);
+    }
+
+    /// The channels of the session that the guest plans now.
+    pub fn session(&self) -> Option<[u8; SLOTS]> {
+        self.session.map(|s| s.channels())
+    }
+
+    /// The node at `from` said at `now` that it is on the channels of `sequence`.
+    pub fn heard(&mut self, from: Address, sequence: Sequence, now: u64) {
+        if let Some(node) = self.nodes.get_mut(&from) {
+            (node.sequence, node.heard) = (sequence, now);
+            if let Some((channel, before, at)) = node.moved
+                && now.saturating_sub(at) >= SETTLES
+            {
+                let after = sequence.on(channel).count();
+                node.along = after.saturating_sub(before).min(ALONG);
+                node.moved = None;
+            }
+            return;
+        }
+        if self.nodes.len() >= MOST {
+            let age = |n: &Node| (n.busy.max(n.met), n.heard);
+            let oldest = self.nodes.iter().min_by_key(|(_, n)| age(n));
+            let Some(oldest) = oldest.map(|(a, _)| *a) else {
+                return;
+            };
+            self.nodes.remove(&oldest);
+        }
+        let node = Node {
+            sequence,
+            along: 0,
+            moved: None,
+            heard: now,
+            data: (0, now),
+            busy: 0,
+            met: 0,
+        };
+        self.nodes.insert(from, node);
+    }
+
+    /// A frame for one went to, or came from, the node at `with`.
+    pub fn met(&mut self, with: Address, now: u64) {
+        if let Some(node) = self.nodes.get_mut(&with) {
+            node.met = now.saturating_add(BUSY);
+        }
+    }
+
+    /// That frame was data.
+    pub fn data(&mut self, with: Address, now: u64) {
+        let Some(node) = self.nodes.get_mut(&with) else {
+            return;
+        };
+        let (count, since) = &mut node.data;
+        if now.saturating_sub(*since) >= WHILE {
+            (*count, *since) = (0, now);
+        }
+        *count = count.saturating_add(1);
+        if *count >= MANY {
+            node.busy = now.saturating_add(BUSY);
+        }
+    }
+
+    /// In how many slots of a round the node that exchanges data and is on `channel` least is
+    /// there. None where no node does. In a session those are the guest's own, as both sides plan it
+    /// alike.
+    pub fn slots(&self, channel: u8, now: u64) -> Option<u32> {
+        if let Some(session) = &self.session {
+            return Some(session.on(channel).count());
+        }
+        let busy = self.nodes.values().filter(|n| n.counts(now));
+        busy.map(|n| n.on(channel)).min()
+    }
+
+    /// The same once the radio is on `channel`. To the host's own come the slots along that came at
+    /// the last move, but where the node isn't there by itself.
+    fn slots_then(&self, channel: u8, now: u64) -> Option<u32> {
+        if self.session.is_some() {
+            return self.slots(channel, now);
+        }
+        let busy = self.nodes.values().filter(|n| n.counts(now));
+        let then = |n: &Node| {
+            let there = n.on(channel);
+            if channel == self.channel || Some(channel) != self.own || there == 0 {
+                return there;
+            }
+            there.saturating_add(n.along.min(n.on(self.channel)))
+        };
+        busy.map(then).min()
+    }
+
+    /// What `channel` is worth, in halves of a slot: a card whose connection is elsewhere has half
+    /// of its time for it.
+    fn worth(&self, channel: u8, now: u64) -> Option<u32> {
+        let whole = self.own.is_none_or(|own| own == channel);
+        let of = |slots: u32| slots.saturating_mul(if whole { 2 } else { 1 });
+        self.slots_then(channel, now).map(of)
+    }
+
+    /// The channel to move to at `now`, of those in `may`, which are the ones the radio may send
+    /// on. None where it stays.
+    pub fn next(&mut self, may: &[u8], now: u64) -> Option<u8> {
+        let Some(here) = self.worth(self.channel, now) else {
+            self.better = None;
+            if self.channel == self.home {
+                self.moves = 0;
+                return None;
+            }
+            return may.contains(&self.home).then_some(self.home);
+        };
+        let worth = |channel: u8| self.worth(channel, now).unwrap_or(0);
+        // Of two that are as good, the first named.
+        let best = may.iter().copied().rev().max_by_key(|c| worth(*c));
+        let better = |worth: u32| {
+            worth >= here.saturating_add(MORE) && worth.saturating_mul(3) >= here.saturating_mul(4)
+        };
+        let best = best.filter(|c| *c != self.channel && better(worth(*c)));
+        let Some(best) = best else {
+            self.better = None;
+            return None;
+        };
+        let since = match self.better {
+            Some((channel, since)) if channel == best => since,
+            _ => now,
+        };
+        self.better = Some((best, since));
+        // One that is there alone is in no slot here, and isn't between two plans.
+        let whole = self.slots(best, now) == Some(Slots::ALL.count());
+        // Nor is a session that is in no slot here, and nothing of it comes until the radio goes.
+        let silent = self.session.is_some_and(|s| s.on(self.channel).none());
+        let holds = if whole || silent { 0 } else { HOLDS };
+        let rested = now >= self.rests || silent;
+        (rested && now.saturating_sub(since) >= holds).then_some(best)
+    }
+
+    /// The radio is on `channel` since `now`.
+    pub fn moved(&mut self, channel: u8, now: u64) {
+        for node in self.nodes.values_mut().filter(|n| n.counts(now)) {
+            node.moved = Some((channel, node.on(channel), now));
+        }
+        (self.channel, self.better) = (channel, None);
+        // It came back as nothing was to carry, so the next file finds it ready to move.
+        if channel == self.home && self.slots(channel, now).is_none() {
+            (self.rests, self.moves) = (now, 0);
+            return;
+        }
+        let times = 1_u64.checked_shl(self.moves.min(DOUBLES)).unwrap_or(1);
+        self.rests = now.saturating_add(RESTS.saturating_mul(times));
+        self.moves = self.moves.saturating_add(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sequence::Slots;
+
+    const ALL: [u8; 3] = [6, 44, 149];
+    const S: u64 = 1_000_000;
+
+    fn node(n: u8) -> Address {
+        Address([2, 0, 0, 0, 0, n])
+    }
+
+    /// A sequence with each channel in so many slots, one channel after the other.
+    fn sequence(of: &[(u8, usize)]) -> Sequence {
+        let mut bytes = Sequence::one(0, Slots::default()).bytes();
+        let channels = of.iter().flat_map(|(c, n)| std::iter::repeat_n(*c, *n));
+        for (slot, channel) in channels.enumerate() {
+            bytes[6 + 2 * slot] = channel;
+        }
+        Sequence::read(&bytes).unwrap()
+    }
+
+    /// What the Mac said that was measured.
+    fn mac() -> Sequence {
+        sequence(&[(6, 5), (149, 7), (157, 4)])
+    }
+
+    /// Goes on for `lasts` with `node` saying `says` and, where it `talks`, 50 data frames a
+    /// second, and gives each move and when it was.
+    fn goes(
+        f: &mut Follow,
+        n: u8,
+        says: Sequence,
+        talks: bool,
+        now: &mut u64,
+        lasts: u64,
+    ) -> Vec<(u64, u8)> {
+        let (start, mut moves) = (*now, Vec::new());
+        while *now < start + lasts {
+            f.heard(node(n), says, *now);
+            if talks {
+                f.data(node(n), *now);
+            }
+            if let Some(channel) = f.next(&ALL, *now) {
+                moves.push((*now - start, channel));
+                f.moved(channel, *now);
+            }
+            *now += 20_000;
+        }
+        moves
+    }
+
+    #[test]
+    fn it_goes_where_a_mac_is_most_while_a_file_goes_and_comes_back() {
+        let (mut f, mut now) = (Follow::new(6), 0);
+        assert!(goes(&mut f, 1, mac(), false, &mut now, 30_000_000).is_empty());
+        let moves = goes(&mut f, 1, mac(), true, &mut now, 15_000_000);
+        let [(at, 149)] = moves[..] else {
+            panic!("{moves:?}");
+        };
+        assert!((500_000..1_000_000).contains(&at), "{at}");
+        let moves = goes(&mut f, 1, mac(), false, &mut now, 30_000_000);
+        let [(at, 6)] = moves[..] else {
+            panic!("{moves:?}");
+        };
+        assert!((4_000_000..6_000_000).contains(&at), "{at}");
+        // The next file right after that waits no longer than the first.
+        let (mut f, mut now) = (Follow::new(6), 0);
+        goes(&mut f, 1, mac(), true, &mut now, 5_000_000);
+        while f.channel() != 6 {
+            goes(&mut f, 1, mac(), false, &mut now, 20_000);
+        }
+        let moves = goes(&mut f, 1, mac(), true, &mut now, 5_000_000);
+        assert!(
+            matches!(moves[..], [(at, 149)] if at < 1_000_000),
+            "{moves:?}"
+        );
+    }
+
+    #[test]
+    fn the_host_s_own_channel_is_worth_twice_as_much() {
+        // The access point both use: 4 slots with a card's whole time, against 7 with half of it.
+        let all = [157, 6, 44, 149];
+        let first = |own: Option<u8>, says: Sequence, may: &[u8]| {
+            let mut f = Follow::new(6);
+            f.own(own);
+            (0..500).find_map(|n| {
+                let now = n * 20_000;
+                f.heard(node(1), says, now);
+                f.data(node(1), now);
+                f.next(may, now)
+            })
+        };
+        assert_eq!(first(None, mac(), &all), Some(149));
+        assert_eq!(first(Some(157), mac(), &all), Some(157));
+        // Not where the card may not begin to send there.
+        assert_eq!(first(Some(157), mac(), &all[1..]), Some(149));
+        // Where the two use different access points, it goes where the node is most.
+        assert_eq!(first(Some(36), mac(), &[36, 6, 44, 149]), Some(149));
+        let phone = sequence(&[(36, 15), (6, 1)]);
+        assert_eq!(first(Some(36), phone, &[36, 6]), Some(36));
+        assert_eq!(first(Some(6), mac(), &all[1..]), None);
+    }
+
+    /// A Mac whose access point is on 157 while a file goes, by where the other side is.
+    fn follows(on: u8) -> Sequence {
+        match on {
+            149 => sequence(&[(6, 1), (149, 11), (157, 4)]),
+            157 => sequence(&[(6, 1), (149, 7), (157, 8)]),
+            _ => mac(),
+        }
+    }
+
+    #[test]
+    fn it_goes_on_to_the_host_s_own_channel_where_a_mac_s_slots_come_along() {
+        let run = |own: Option<u8>, says: fn(u8) -> Sequence| {
+            let (mut f, mut moves) = (Follow::new(6), Vec::new());
+            f.own(own);
+            for n in 0..2_500 {
+                let now = n * 20_000;
+                // As the file begins it is on its access point's channel in no slot yet.
+                let first = sequence(&[(6, 2), (149, 4)]);
+                let says = if n < 60 { first } else { says(f.channel()) };
+                f.heard(node(1), says, now);
+                f.data(node(1), now);
+                let may: &[u8] = if own.is_some() {
+                    &[157, 6, 44, 149]
+                } else {
+                    &ALL
+                };
+                if let Some(channel) = f.next(may, now) {
+                    moves.push(channel);
+                    f.moved(channel, now);
+                }
+            }
+            moves
+        };
+        assert_eq!(run(Some(157), follows), [149, 157]);
+        assert_eq!(run(None, follows), [149]);
+        // One that doesn't: it is on 149 more, and stays in 4 on the other.
+        let stays = |_| sequence(&[(6, 1), (149, 11), (157, 4)]);
+        assert_eq!(run(Some(157), stays), [149, 157, 149], "it tries once");
+    }
+
+    #[test]
+    fn it_goes_at_once_where_a_session_on_one_channel_begins_and_comes_back() {
+        let (mut f, mut now) = (Follow::new(6), S);
+        let few = sequence(&[(6, 2), (149, 2)]);
+        let whole = sequence(&[(149, 16)]);
+        // A stranger's session is not this radio's.
+        f.heard(node(2), whole, now);
+        f.heard(node(1), few, now);
+        f.met(node(1), now);
+        assert_eq!(f.next(&ALL, now), None);
+        // One frame of the two, and no data yet.
+        now += 100_000;
+        f.heard(node(1), whole, now);
+        assert_eq!(f.next(&[6, 44], now), None, "the link may not be there");
+        assert_eq!(f.next(&ALL, now), Some(149));
+        f.moved(149, now);
+        for _ in 0..30 {
+            now += S;
+            f.heard(node(1), whole, now);
+            assert_eq!(f.next(&ALL, now), None);
+            f.met(node(1), now);
+        }
+        // The session is over: back at once by a plan that has no slot there, and by silence.
+        let mut over = f.clone();
+        over.heard(node(1), sequence(&[(6, 16)]), now);
+        over.met(node(1), now);
+        assert_eq!(over.next(&ALL, now), Some(6));
+        f.heard(node(1), few, now);
+        assert_eq!(f.next(&ALL, now), Some(6));
+        // Beside a file with a node that is on 6 alone it stays.
+        let mut f = Follow::new(6);
+        f.heard(node(1), whole, now);
+        f.heard(node(2), sequence(&[(6, 16)]), now);
+        f.met(node(1), now);
+        (0..MANY).for_each(|_| f.data(node(2), now));
+        assert_eq!(f.next(&ALL, now), None);
+    }
+
+    #[test]
+    fn it_goes_at_once_where_its_own_guest_plans_a_session_and_comes_back() {
+        let twice = |half: [u8; 8]| Sequence::over(std::array::from_fn(|slot| half[slot % 8]));
+        let idle = twice([6, 0, 149, 0, 0, 0, 0, 0]);
+        let first = |own: Option<u8>, plan: Sequence| {
+            let (mut f, may) = (Follow::new(6), [own.unwrap_or(6), 6, 44, 149]);
+            f.own(own);
+            f.plans(idle);
+            assert_eq!(f.next(&may, S), None);
+            f.plans(plan);
+            let to = f.next(&may, S);
+            if let Some(to) = to {
+                f.moved(to, S);
+                assert_eq!(f.next(&may, 60 * S), None, "nothing said of the other yet");
+            }
+            to
+        };
+        // Both on 157, on two networks, on none, and in the 2.4 GHz band.
+        let on_157 = twice([157, 157, 149, 149, 157, 157, 157, 157]);
+        assert_eq!(first(Some(157), on_157), Some(157));
+        let two = twice([149, 149, 149, 149, 36, 36, 157, 157]);
+        assert_eq!(
+            [157, 36].map(|c| first(Some(c), two)),
+            [Some(157), Some(36)]
+        );
+        assert_eq!(first(None, twice([149; 8])), Some(149));
+        assert_eq!(
+            first(Some(6), twice([149, 149, 149, 149, 6, 6, 6, 6])),
+            None
+        );
+
+        // Right after another move, and beside a file with a node that is on 6 alone: nothing of the
+        // session comes until it goes.
+        let may = [157, 6, 44, 149];
+        let mut f = Follow::new(6);
+        f.own(Some(157));
+        f.heard(node(2), sequence(&[(6, 16)]), S);
+        (0..MANY).for_each(|_| f.data(node(2), S));
+        f.moved(6, S);
+        assert!(f.rests > S);
+        assert_eq!(f.next(&may, S), None);
+        f.plans(on_157);
+        assert_eq!(f.next(&may, S), Some(157));
+        f.moved(157, S);
+        // The card tried again on another channel is the same guest's.
+        assert_eq!(f.again(6).next(&may, S), Some(157));
+        f.plans(idle);
+        f.plans(on_157);
+        assert_eq!(f.next(&may, 2 * S), None);
+        // It ends, and a guest that is on no channel for a moment has none.
+        for over in [idle, twice([0; 8])] {
+            let mut f = f.clone();
+            f.plans(over);
+            assert_eq!(f.next(&may, 10 * S), Some(6));
+        }
+    }
+
+    #[test]
+    fn it_stays_where_a_mac_has_more_of_its_few_slots() {
+        // Slots came along to 149. Then the Mac is hardly there for a while, and less so on 6.
+        let (mut f, mut now) = (Follow::new(6), 0);
+        let first = sequence(&[(6, 2), (149, 4)]);
+        let moves = goes(&mut f, 1, first, true, &mut now, 1_000_000);
+        assert!(matches!(moves[..], [(_, 149)]), "{moves:?}");
+        assert!(goes(&mut f, 1, follows(149), true, &mut now, 20_000_000).is_empty());
+        assert_eq!(f.nodes[&node(1)].along, ALONG);
+        let few = sequence(&[(6, 1), (149, 2)]);
+        assert!(goes(&mut f, 1, few, true, &mut now, 60_000_000).is_empty());
+        // Where it says itself that it is on another more, the radio goes there.
+        let other = sequence(&[(6, 5), (149, 2)]);
+        let moves = goes(&mut f, 1, other, true, &mut now, 5_000_000);
+        assert!(matches!(moves[..], [(_, 6)]), "{moves:?}");
+    }
+
+    #[test]
+    fn it_leaves_the_host_s_own_channel_where_the_node_is_not_there() {
+        let mut f = Follow::new(6);
+        f.own(Some(36));
+        f.moved(36, 0);
+        let mut now = RESTS;
+        f.heard(node(1), mac(), now);
+        (0..MANY).for_each(|_| f.data(node(1), now));
+        let moves = goes(&mut f, 1, mac(), true, &mut now, 10_000_000);
+        assert!(matches!(moves[..], [(_, 149)]), "{moves:?}");
+    }
+
+    #[test]
+    fn a_long_transfer_is_not_stopped_by_a_visit_to_channel_6() {
+        let (mut f, mut now) = (Follow::new(6), 0);
+        let moves = goes(&mut f, 1, mac(), true, &mut now, 300_000_000);
+        assert!(matches!(moves[..], [(_, 149)]), "{moves:?}");
+        let moves = goes(&mut f, 1, mac(), false, &mut now, 10_000_000);
+        assert!(matches!(moves[..], [(_, 6)]), "back after it, {moves:?}");
+    }
+
+    #[test]
+    fn it_stays_where_another_channel_is_hardly_better_or_not_allowed() {
+        let (mut f, mut now) = (Follow::new(6), 0);
+        let one_more = sequence(&[(6, 5), (149, 6)]);
+        assert!(goes(&mut f, 1, one_more, true, &mut now, 30_000_000).is_empty());
+        for _ in 0..100 {
+            f.heard(node(1), mac(), now);
+            f.data(node(1), now);
+            assert_eq!(f.next(&[6, 44], now), None);
+            now += 20_000;
+        }
+    }
+
+    #[test]
+    fn a_peer_that_stays_on_6_keeps_the_radio_on_6() {
+        let (mut f, mut now) = (Follow::new(6), 0);
+        for on in [16, 5, 1] {
+            let says = sequence(&[(6, on)]);
+            assert!(goes(&mut f, 1, says, true, &mut now, 60_000_000).is_empty());
+        }
+        // Beside a Mac that would rather have it on 149 too.
+        for _ in 0..1_000 {
+            for (n, says) in [(1, mac()), (2, sequence(&[(6, 16)]))] {
+                f.heard(node(n), says, now);
+                f.data(node(n), now);
+            }
+            assert_eq!(f.next(&ALL, now), None);
+            now += 20_000;
+        }
+    }
+
+    #[test]
+    fn a_node_that_changes_all_the_time_moves_it_seldom() {
+        let (mut f, mut now, mut moves) = (Follow::new(6), 0, 0);
+        for n in 0..600 {
+            let on = if n % 2 == 0 { 149 } else { 6 };
+            let says = sequence(&[(on, 16)]);
+            moves += goes(&mut f, 1, says, true, &mut now, 1_000_000).len();
+        }
+        assert!((3..=60).contains(&moves), "{moves} in 10 minutes");
+    }
+
+    #[test]
+    fn strangers_fill_no_memory_and_push_no_busy_node_out() {
+        let mut f = Follow::new(6);
+        f.heard(node(1), mac(), 0);
+        for _ in 0..MANY {
+            f.data(node(1), 0);
+        }
+        for n in 0..10_000_u32 {
+            let [_, _, a, b] = n.to_be_bytes();
+            f.heard(Address([6, 0, 0, 0, a, b]), mac(), 1);
+        }
+        assert_eq!(f.nodes.len(), MOST);
+        assert_eq!(f.slots(149, 2), Some(7));
+    }
+}

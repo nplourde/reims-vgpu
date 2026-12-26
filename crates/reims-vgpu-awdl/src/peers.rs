@@ -5,10 +5,12 @@
 //! keeps out data from nodes that never sent the link's own frames.
 
 use std::collections::BTreeMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 use crate::bytes::Address;
-use crate::clock::{Clock, Moment, Timers};
+use crate::clock::{Clock, Stay, Timers};
 use crate::element::{self, Element};
+use crate::frame::MOST_JOINED;
 use crate::sequence::{Sequence, Slots};
 
 /// The most nodes kept, more than a room of Apple devices awake at once. A new one past them is
@@ -23,12 +25,61 @@ pub const SILENT: u64 = 5_000_000;
 struct Peer {
     /// Its time, by its own frames: a node of another group has windows of its own.
     clock: Clock,
+    /// The channels it says it is on.
+    sequence: Option<Sequence>,
     /// The slots it is on this radio's channel in.
     here: Slots,
     /// When it was last heard.
     heard: u64,
-    /// The number of the last frame heard from it.
+    /// The last action frame and the last data frame heard from it, which are numbered apart.
+    said: Last,
+    gave: Last,
+}
+
+/// The number of the last frame of a kind heard from a node, and what came under it. A node may join
+/// several packets in one frame. A card then hands each on as a frame of its own, all under the one
+/// number, and all as sent again where the whole was: which part each is, no listener is told
+/// (Linux's `iwl_mvm_rx_mpdu_mq` and `mt76_rx_complete`). So a part is told from a copy by what is
+/// in it.
+#[derive(Clone, Debug, Default)]
+struct Last {
     number: Option<u16>,
+    /// A hash of each part, [`MOST_JOINED`] at most: anyone near can send such frames.
+    parts: Vec<u64>,
+}
+
+/// What a frame, or a packet in one, is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    /// The first under its number.
+    First,
+    /// One more under it: the how manieth.
+    Another(usize),
+    /// It came before.
+    Copy,
+}
+
+impl Last {
+    /// Takes what came under `number`, in a frame that says it was sent `again`.
+    fn take(&mut self, number: u16, again: bool, part: &[u8]) -> Part {
+        if self.number != Some(number) {
+            self.number = Some(number);
+            self.parts.clear();
+        }
+        let mut hash = DefaultHasher::new();
+        part.hash(&mut hash);
+        let part = hash.finish();
+        if again && self.parts.contains(&part) {
+            return Part::Copy;
+        }
+        if self.parts.len() < MOST_JOINED {
+            self.parts.push(part);
+        }
+        match self.parts.len() {
+            0 | 1 => Part::First,
+            many => Part::Another(many),
+        }
+    }
 }
 
 /// The nodes heard.
@@ -44,6 +95,14 @@ impl Peers {
         Peers {
             channel,
             peers: BTreeMap::new(),
+        }
+    }
+
+    /// The radio is on `channel` from now on.
+    pub fn serve(&mut self, channel: u8) {
+        self.channel = channel;
+        for peer in self.peers.values_mut() {
+            peer.here = (peer.sequence).map_or(Slots::default(), |s| s.on(channel));
         }
     }
 
@@ -64,9 +123,11 @@ impl Peers {
         }
         let peer = self.peers.entry(from).or_insert(Peer {
             clock: Clock::new(now),
+            sequence: None,
             here: Slots::default(),
             heard: now,
-            number: None,
+            said: Last::default(),
+            gave: Last::default(),
         });
         peer.heard = now;
         let value = |kind| element::first(elements, kind).map(|e| e.value);
@@ -75,6 +136,7 @@ impl Peers {
         }
         if let Some(sequence) = value(element::SEQUENCE).and_then(Sequence::read) {
             peer.here = sequence.on(self.channel);
+            peer.sequence = Some(sequence);
         }
         true
     }
@@ -90,28 +152,32 @@ impl Peers {
         }
     }
 
-    /// Whether a known node's frame `number` came before, given that it says it was sent `again`.
-    pub fn twice(&mut self, from: Address, number: u16, again: bool) -> bool {
-        let Some(peer) = self.peers.get_mut(&from) else {
-            return false;
-        };
-        let twice = again && peer.number == Some(number);
-        peer.number = Some(number);
-        twice
+    /// Whether a known node's action frame `number` came before, given that it says it was sent
+    /// `again`. A copy of the frame before the last is not told, here or of data.
+    pub fn twice(&mut self, from: Address, number: u16, again: bool, body: &[u8]) -> bool {
+        let peer = self.peers.get_mut(&from);
+        peer.is_some_and(|p| p.said.take(number, again, body) == Part::Copy)
     }
 
-    /// The moment of `to`'s own time, where it is on this radio's channel now.
-    pub fn here(&self, to: Address, now: u64) -> Option<Moment> {
+    /// What `packet` is among those of a known node's data frame `number`, given that it says it was
+    /// sent `again`.
+    pub fn part(&mut self, from: Address, number: u16, again: bool, packet: &[u8]) -> Part {
+        let peer = self.peers.get_mut(&from);
+        peer.map_or(Part::First, |p| p.gave.take(number, again, packet))
+    }
+
+    /// How long `to` has been on this radio's channel and stays there, by its own time. None
+    /// where it isn't there now.
+    pub fn here(&self, to: Address, now: u64) -> Option<Stay> {
         let peer = self.peers.get(&to)?;
-        let m = peer.clock.at(now);
         let known = now.saturating_sub(peer.heard) < SILENT;
-        (known && peer.here.has(m.slot())).then_some(m)
+        known.then(|| peer.clock.at(now).stay(peer.here)).flatten()
     }
 
     /// As [`Peers::here`], of the node that is here longest from now on.
-    pub fn any_here(&self, now: u64) -> Option<Moment> {
+    pub fn any_here(&self, now: u64) -> Option<Stay> {
         let here = self.peers.keys().filter_map(|to| self.here(*to, now));
-        here.max_by_key(|m| m.to_next())
+        here.max_by_key(|stay| stay.left)
     }
 
     /// How many are known.
@@ -165,6 +231,17 @@ mod tests {
     }
 
     #[test]
+    fn a_node_is_here_by_its_last_word_once_the_radio_moved() {
+        let mut p = Peers::new(6);
+        assert!(heard(&mut p, node(1), Slots(1 << 8), 100));
+        let at = |slot: u64| ROUND + slot * SLOT + SLOT / 2;
+        p.serve(149);
+        assert_eq!(p.here(node(1), at(8)), None);
+        p.serve(6);
+        assert!(p.here(node(1), at(8)).is_some() && p.here(node(1), at(7)).is_none());
+    }
+
+    #[test]
     fn a_silent_node_is_gone_and_data_keeps_one() {
         let mut p = Peers::new(6);
         heard(&mut p, node(1), Slots::ALL, 0);
@@ -192,8 +269,28 @@ mod tests {
     fn a_frame_sent_again_counts_once() {
         let mut p = Peers::new(6);
         heard(&mut p, node(1), Slots::ALL, 0);
-        assert!(!p.twice(node(1), 16, false));
-        assert!(p.twice(node(1), 16, true));
-        assert!(!p.twice(node(1), 32, true), "the first of them was missed");
+        assert!(!p.twice(node(1), 16, false, b"one"));
+        assert_eq!(p.part(node(1), 0, false, b"data between"), Part::First);
+        assert!(p.twice(node(1), 16, true, b"one"));
+        assert!(
+            !p.twice(node(1), 32, true, b"one"),
+            "the first of them was missed"
+        );
+        assert!(p.twice(node(1), 32, true, b"one"));
+    }
+
+    #[test]
+    fn what_is_kept_of_one_number_has_an_end() {
+        let mut p = Peers::new(6);
+        heard(&mut p, node(1), Slots::ALL, 0);
+        let mut part = |n: usize| p.part(node(1), 16, true, &n.to_le_bytes());
+        assert_eq!(part(0), Part::First);
+        for n in 1..2 * MOST_JOINED {
+            assert_eq!(part(n), Part::Another(MOST_JOINED.min(n + 1)));
+        }
+        assert_eq!(part(1), Part::Copy);
+        assert_eq!(p.peers[&node(1)].gave.parts.len(), MOST_JOINED);
+        assert_eq!(p.part(node(1), 32, false, b"one"), Part::First);
+        assert_eq!(p.peers[&node(1)].gave.parts.len(), 1);
     }
 }

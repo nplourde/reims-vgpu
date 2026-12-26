@@ -181,10 +181,13 @@ or has no player for them at all:
   the guest: your GPU's AV1 decoder doesn't decode 4:4:4 or 4:2:2, and its 12-bit pictures would
   lose two bits on the way to the guest.
 - **HEVC encoding on Intel Mac guests, on some GPUs.** An Intel Mac guest encodes HEVC on your
-  GPU if your GPU encodes HEVC at both 8 and 10 bits, at the sizes your GPU encodes, and can
-  encode a frame over again in its place. On a Linux host, GPUs that encode through VA-API can.
-  On a Linux or a Windows host, NVIDIA GPUs can where their driver allows it. With any other GPU,
-  the guest encodes HEVC in software.
+  GPU, at the sizes your GPU encodes, if your GPU can encode a frame over again in its place. On a
+  Linux host, GPUs that encode through VA-API can. On a Linux or a Windows host, NVIDIA GPUs can
+  where their driver allows it. With any other GPU, the guest encodes HEVC in software.
+- **HEVC encoding on Intel Mac guests, where your GPU encodes HEVC at 8 bits only.** An AMD Radeon
+  RX 550 is one such GPU. The guest encodes HEVC on it only for an app that insists on hardware
+  encoding, and only at 8 bits. For every other app, macOS uses its own software encoder, at 8 and
+  10 bits: if it put the GPU first, some apps' 10-bit video would fail or come out at 8 bits.
 - **HEVC encoding on a Windows host with an Intel or AMD GPU.** There the guest encodes HEVC in
   software. Your GPU decodes it, and encodes H.264 where its driver does what macOS asks of it. We
   haven't tried that on an AMD GPU.
@@ -316,8 +319,9 @@ records can have gaps of about 0.01 s, more so while the VM also plays sound.
 The programs in our Windows archive aren't signed, and Windows checks unsigned programs in two ways:
 
 - **SmartScreen** looks at files you downloaded with a browser, and can show "Windows protected your
-  PC" when you start one. If you trust the download, choose **Run anyway**. To avoid the question,
-  clear Windows' mark on the zip before you unpack it, in PowerShell:
+  PC" when you start one. If you trust the download, choose **More info**, then **Run anyway**.
+  [The install command](install.md#install) downloads without a browser, so it's never asked about.
+  To avoid the question for a zip, clear Windows' mark on it before you unpack it, in PowerShell:
 
   ```powershell
   Unblock-File .\reims-vgpu-<version>-windows-x86_64.zip
@@ -451,10 +455,11 @@ scp -P 2222 you@127.0.0.1:notes.txt .      # out of it
 A VM is behind your host, the way your computers are behind your router. It reaches the internet
 and the machines on your network, but they can't reach it, except at a port you forward to it. It
 also can't find them by itself, so printers and file servers don't show up in its lists, and names
-that end in `.local` don't work. Use their IP addresses instead. AirPlay, Handoff, Sidecar and
-Continuity Camera don't work either, because they find your other devices the same way. An iPhone's
-Screen Mirroring to the VM is AirPlay too, so it doesn't work. AirDrop works only in some VMs with
-wireless on ([AirDrop](wireless.md#airdrop)).
+that end in `.local` don't work. Use their IP addresses instead. AirPlay over your
+network, Handoff, Sidecar and Continuity Camera don't work either, because they find your other
+devices the same way. [AirDrop](wireless.md#airdrop), and in macOS 26
+[AirPlay to the VM](wireless.md#airplay-to-the-vm), go straight from one device to the other and work
+only in some VMs with wireless on.
 
 ## Apple's iPhone Mirroring doesn't work in a VM
 
@@ -471,6 +476,10 @@ VM's disk alone, without macOS, on a Linux host's NVMe SSD, none waited longer t
 four runs of 8 GB each. Seldom, where macOS writes very much at just the wrong moment, a read can
 still wait until a save is done, which took up to 1.6 seconds there. Nothing is lost, and the VM goes
 on by itself.
+
+On a drive slower than macOS writes, such as a hard disk or a small SSD, a large copy or install in
+the VM runs at the drive's own speed after its first moments. The VM holds macOS back there on
+purpose: macOS restarts by itself if its disk takes too long to save.
 
 ## Your Wi-Fi and Bluetooth in a VM have limits
 
@@ -502,7 +511,8 @@ VM](wireless.md)):
   computer moves to it too, and when you disconnect from it in the guest, your computer does too. A
   network your computer joined stays when the guest leaves it.
 - macOS leaves your computer's network by itself at times: as you log in or wake the guest, when you
-  save another network, and 3 seconds after sound on Bluetooth headphones ends. Wi-Fi comes back by
+  save another network, on a slow VM as you turn Wi-Fi on, and 3 seconds after sound on Bluetooth
+  headphones ends. Wi-Fi comes back by
   itself, mostly within 1 to 3 seconds, but connections can break. When macOS leaves several times in
   a row, each wait is longer, up to 30 seconds. After a usual login that makes about 10 seconds in
   all, and more on a busy or slow computer. The guest uses its wired network meanwhile. When you
@@ -538,9 +548,9 @@ VM](wireless.md)):
   your computer's 6 GHz connection. The same goes for some things in the later releases: in macOS 26
   joining a WPA3-only network and one on 6 GHz, in macOS 15 using your computer's 6 GHz connection,
   and in both staying connected while your computer moves between access points of one network.
-- Bluetooth turns on in macOS 11.7.11, 12.7.6, 13.7.8, 14.8.9, 14.8.10, 15.7.9, 15.8.2, 15.8.5 and
-  26.7.2, the releases we tried it in. We've paired devices only in macOS 13.7.8, 15.8.2 and 26.7.2,
-  and haven't tried a mouse or headset from a shop yet. In macOS 26.7.2, a second Linux computer
+- Bluetooth turns on in macOS 11.7.11, 12.7.6, 13.7.8, 14.8.9, 14.8.10, 15.7.9, 15.8.2, 15.8.5,
+  26.6.2 and 26.7.2, the releases we tried it in. We've paired devices only in macOS 13.7.8, 15.8.2
+  and 26.7.2, and haven't tried a mouse or headset from a shop yet. In macOS 26.7.2, a second Linux computer
   played a mouse over real Bluetooth: it moved the guest's pointer, and connected again by itself
   after the Bluetooth sharing service had stopped and come back. In macOS 15.8.2 and 26.7.2 we've
   also paired a simulated mouse and a simulated headset, without a radio, and in macOS 13.7.8 a
@@ -575,6 +585,29 @@ VM](wireless.md)):
   at a time. In macOS 12.7.6, 13.7.8, 14.8.9 and 14.8.10, a VM received files from a macOS 26 VM,
   but couldn't send it any ([AirDrop](wireless.md#airdrop)). `reims-ctl show` says whether a VM has
   it. The guest has to be discoverable by Everyone, unless it has an Apple Account.
+- AirDrop in a VM is off for now while your computer uses its Wi-Fi card itself, for a connection or a
+  hotspot. On one computer, whose Intel card uses the driver `iwlmld`, the card stopped when AirDrop
+  was tried beside the computer's connection, and the computer was off its Wi-Fi for some seconds. To
+  use AirDrop, connect your computer by cable, disconnect it from Wi-Fi, turn off its hotspot, and
+  start the VM a minute later ([AirDrop](wireless.md#airdrop)). Wi-Fi in the VM isn't affected.
+- With a MediaTek Wi-Fi card, AirDrop and AirPlay in a VM are off for now, whether your computer
+  uses the card or not. That's any card whose driver's name begins with `mt76` or `mt79`, such as
+  `mt7921e`, USB adapters included. In our test such a card stopped as the computer joined a network
+  while AirDrop's link was on the card. It held up the computer's network, and didn't work again even
+  after the computer was restarted. We don't know yet why. `reims-ctl show` says so for your card. If
+  you installed AirDrop's service before, update `reims-ctl`: VMs you start then no longer use the
+  earlier service. A VM that runs meanwhile does, so shut it down first.
+- A file that the VM sends or receives by AirDrop breaks off when your computer joins a Wi-Fi network,
+  and AirDrop stays off in the VM while your computer is connected there. Within about three
+  minutes after you disconnect, the VM has AirDrop again, and you can send the file once more.
+- If AirDrop's service is from a nightly before 26 December 2026, your computer could lose its Wi-Fi
+  as the service was installed and as a VM started. Update `reims-ctl`: VMs you start then no longer
+  use that service. A VM that runs meanwhile does, so shut it down, or renew the service with
+  `reims-ctl bluetooth-sharing install`. If your card stopped or lost the connection once, AirDrop
+  stays off for that card. `reims-ctl bluetooth-sharing remove` takes the service out, and the one
+  that shares your Bluetooth with it.
+- While the VM sends or receives a file by AirDrop on a 5 GHz channel, a device that uses only
+  2.4 GHz for AirDrop can't find the VM. It can again a few seconds after the transfer.
 - In macOS 14, another device can appear in the VM's AirDrop right after it sent the VM a file. If
   you send a file to it then, macOS shows no error, but nothing arrives. To get a file out of such a
   VM, run `reims-ctl receive mac ~/from-mac`: macOS gets an empty disk named OUTBOX. Copy the file to
@@ -658,6 +691,20 @@ was the driver's allocation. On a Radeon RX 550, an app waited 65 ms, 64.4 ms of
 We measured these before a change to how QEMU handles such a request, and we'll update them once
 we've measured again. The driver's part stays either way. We don't know of a workaround yet.
 
+## A program that needs nearly all of the VM's memory for its GPU work gets an error
+
+Every buffer of an OpenCL program, and many a large one of other programs, such as a language model
+that runs on the GPU, keeps its full size of the VM's memory for as long as the program holds it. A
+buffer that would leave the rest of macOS less than 768 MB isn't made, and the program shows an
+error or ends, where it would stop the whole VM. In a VM of 8 GB, that is after about 6 GB of
+buffers, and in one of 4 GB after about 2 GB. Give the VM more memory to run the program (Shut Down,
+then the VM's edit form). To see whether this happened since the VM started, run this in the guest's
+Terminal:
+
+```sh
+log show --last boot --predicate 'eventMessage CONTAINS "makes no buffer over"'
+```
+
 ## Preview and Quick Look quit when they show a 3D model on an Apple silicon guest
 
 On an Apple silicon (arm64) guest running macOS 27, opening a 3D model, such as a `.usdz` file, in
@@ -686,6 +733,30 @@ it's still slow or wrong with such a build, please tell us, with the log.
 A game that uses a tessellation shader and a geometry shader together still has its shapes worked
 out on the processor. macOS does that on a real Mac too.
 
+## Xonotic waits for your GPU at High effects and above
+
+At its High, Ultra and Ultimate effects, Xonotic runs slower in a VM than on your computer itself,
+most of all in crowded scenes. The game fades the glow around a light by how much of the light you
+can see, and it asks your GPU that for each light. On Linux the GPU can use the answer itself, and the
+game goes on. macOS's OpenGL has no way to do that, so the game stops in the middle of each frame
+until the GPU has finished drawing what came before. It would do the same on a real Mac.
+
+To turn it off, open Settings in the game, then Effects, and clear "Fade coronas according to
+visibility". That works at once. At the Low, Medium and Normal effects it's already off.
+
+The lights still glow. The game then works out by itself whether something solid in the map is
+between you and the light, and shows the whole glow or none of it. So the glow doesn't shine through
+walls, but it appears and disappears at once instead of fading at an edge, and a player who walks in
+front of a light doesn't hide its glow.
+
+We played the game's own timed demo in a VM on Linux with a Radeon RX 7900 XTX, at 1920x1080 and
+Ultra effects:
+
+| | with the fading | without it |
+|---|---|---|
+| the whole demo | 4.9 ms a frame | 4.0 ms a frame |
+| its eight slowest scenes | 10.9 ms a frame | 6.4 ms a frame |
+
 ## In OpenGL, the corners of shapes drawn as points are one pixel wide
 
 Builds from December 25 on draw OpenGL apps in an Intel Mac guest with less work for your processor,
@@ -693,32 +764,9 @@ where your GPU's driver can do it. An app that draws shapes as points with `glPo
 `GL_POINT` then gets one pixel for each corner, and `glPointSize` doesn't change that. Points an app
 draws as points keep their size.
 
-An app can turn on primitive restart, which ends a strip of triangles at a chosen index and starts
-the next. Strips and fans do that right. A plain list of triangles, lines or points with that index
-inside it doesn't: the index is drawn as a corner, so shapes after it come out wrong. We don't know
-of an app that does this, and we're working on it. If something looks wrong in an OpenGL app that
-older builds drew right, please tell us which app it is.
-
 With an AMD GPU on Linux, a shader that asks which side of a shape it draws (`gl_FrontFacing`) is
 told "the front" for both sides of shapes drawn as points or lines, because of a fault in the GPU's
 driver, Mesa.
-
-## LuxMark's heaviest scenes stop with an error
-
-LuxMark renders 3D scenes with very large OpenCL programs. Builds from December 25 on run the
-programs of most of its scenes, which older builds refused. We tried the scenes in macOS 26.7.2, on
-a Radeon 780M and an RTX 2080:
-
-- **LuxMark 3.1:** LuxBall HDR and Neumann TLM-102 SE run on both, and pass LuxMark's own check of
-  the picture. Hotel lobby runs on the 780M, but not on the RTX 2080: NVIDIA's driver needs more
-  memory to compile one of its programs than the 3 GB we let a compile take.
-- **LuxMark 4.0 alpha 0:** Wallpaper runs on both, and passes the same check. Hall Bench and Food
-  stop on both: translating or compiling one of their programs for the GPU takes more memory than
-  we allow for one program.
-
-Where a scene can't run, LuxMark says `OpenCL ERROR: clCreateKernel(-48)`. The VM and your other
-apps keep running. We're working on making these programs smaller. Until then, use the scenes that
-run.
 
 ## Ray tracing and Apple GPU features are off in a VM
 
@@ -788,15 +836,22 @@ If you write the program, compile with `MPSGraphOptimizationLevel0`, or use macO
 
 ## macOS 13 installed with the offline installer doesn't reach the desktop
 
-If you chose the offline installer for macOS 13 (`--macos 13.7.8 --offline`, or Offline in the
-create form), macOS installs, but it can't make your account's home folder. Setup Assistant takes
-your name and password and then stays on Select Your Time Zone. After a restart, the login window
-takes your password and shows only a spinner. macOS's own installer marks the top of the disk as
-protected, and macOS then refuses new folders in Users and in Volumes, so discs, disk images and
-files you send don't show up in Finder either. We saw all this on macOS 13.7.8. macOS 13 installed
-with the online installer, which is the default, doesn't have this problem.
+This is fixed for new VMs. A VM installed by an older reims-ctl keeps the problem until you repair it:
+one by release 2026-12-22.6f5b0c8 or an earlier one, or by a nightly up to 25 December 2026.
 
-You can repair such a VM, and keep the account you made:
+With those, macOS 13 from the offline installer (`--macos 13.7.8 --offline`, or Offline in the
+create form) installs, but it can't make your account's home folder. Setup Assistant takes your name
+and password and then stays on Select Your Time Zone. After a restart, the login window takes your
+password and shows only a spinner. macOS's own installer marks the top of the disk as protected, and
+macOS then refuses new folders in Users and in Volumes, so discs, disk images and files you send
+don't show up in Finder either. We saw all this on macOS 13.7.8. With the online installer, which is
+the default, macOS 13 makes the home folder.
+
+Before you make a new VM, run `reims-ctl update`, or `reims-ctl update --channel nightly` if no newer
+weekly release is out yet. An offline installer you already downloaded is mended as you create the
+VM, with no new download.
+
+You can repair an installed VM, and keep the account you made:
 
 1. Shut it down, with Shut Down in the login window or `reims-ctl stop NAME`.
 2. Run `reims-ctl update-opencore NAME --boot-selection`, and start the VM. A row of disks comes up
@@ -1211,10 +1266,11 @@ one is out.
 
 ### You need macOS 26 or later to run VMs
 
-On a Mac, reims-vgpu runs on Mesa's KosmicKrisp Vulkan driver, which comes with Homebrew's `mesa`.
-Homebrew builds KosmicKrisp only on macOS 26 and later, so on a Mac running macOS 15 or earlier,
-VMs don't start: QEMU finds no GPU it can use and stops. `scripts/install-ctl.sh` installs `mesa`
-for you on macOS 26 and later, and tells you when your Mac's macOS is too old. We've booted arm64
+On a Mac, reims-vgpu runs on Mesa's KosmicKrisp Vulkan driver, in the build Homebrew makes of it for
+macOS 26 and later. On a Mac running macOS 15 or earlier VMs don't start: QEMU finds no GPU it can
+use and stops. The prebuilt archive carries the driver. Building from source,
+`scripts/install-ctl.sh` installs Homebrew's `mesa` for you on macOS 26 and later, and tells you
+when your Mac's macOS is too old. We've booted arm64
 macOS 27.0.1 to its desktop this way on an M3 Max.
 
 ### macOS may ask whether the VM can reach your local network

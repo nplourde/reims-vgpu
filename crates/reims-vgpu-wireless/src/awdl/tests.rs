@@ -1,6 +1,6 @@
 use std::mem::{offset_of, size_of};
 use std::os::fd::AsRawFd;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use reims_vgpu_awdl::hub::Hub;
 use reims_vgpu_awdl::{element, frame};
@@ -24,30 +24,40 @@ const PATIENCE: Duration = Duration::from_secs(20);
 /// A guest: its device's host side, and what its kext took from it.
 struct Guest {
     awdl: Awdl,
+    files: Files,
     woken: Arc<AtomicUsize>,
     events: Vec<Vec<u8>>,
 }
 
 impl Guest {
     fn new(connect: impl Fn() -> io::Result<Link> + Send + Sync + 'static) -> Guest {
+        Guest::told(on_44(), connect)
+    }
+
+    fn told(plan: Plan, connect: impl Fn() -> io::Result<Link> + Send + Sync + 'static) -> Guest {
         let woken = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&woken);
         let wake = move || {
             count.fetch_add(1, Ordering::Relaxed);
         };
+        let files = Files::default();
         Guest {
-            awdl: Awdl::new(wake, connect, on_44()).unwrap(),
+            awdl: Awdl::new(wake, connect, plan, files.clone()).unwrap(),
+            files,
             woken,
             events: Vec::new(),
         }
     }
 
-    /// One on the made-up air, as its stream `number`.
+    /// One on the made-up air, as its stream `number`, under 16, and as one 16 further on each time
+    /// it turns AWDL on again: the stream before may still be ending then, and takes what has its
+    /// number off the air.
     fn on(hub: &Hub, number: u32) -> Guest {
-        let hub = hub.clone();
+        let (hub, next) = (hub.clone(), AtomicU32::new(number));
         Guest::new(move || {
             let (ours, its) = UnixStream::pair()?;
             let hub = hub.clone();
+            let number = next.fetch_add(16, Ordering::Relaxed);
             thread("test-air", move || hub.serve(number, its))?;
             let close = ours.try_clone()?;
             Ok(Link {
@@ -103,6 +113,50 @@ impl Guest {
         }
         panic!("no Ethernet frame came");
     }
+
+    /// Sends `frame` as the device does, which keeps one that finds no room until the next wake.
+    fn sends(&self, frame: &[u8]) {
+        let end = now() + PATIENCE;
+        loop {
+            let before = self.woken.load(Ordering::Relaxed);
+            if self.awdl.send(frame) {
+                return;
+            }
+            while self.woken.load(Ordering::Relaxed) == before {
+                assert!(now() < end, "no wake came");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    /// Sends packets to a node that isn't heard yet until one finds no room, and says which that
+    /// was, and how often the host was woken before it. A frame the guest's template sends has a
+    /// place too while the radio has it, so there can be room for fewer than [`MOST_WAITING`].
+    fn fill(&self) -> (usize, usize) {
+        let mut n = 0;
+        loop {
+            let before = self.woken.load(Ordering::Relaxed);
+            if !self.awdl.send(&packet(TWO, n)) {
+                assert!((MOST_WAITING / 2..=MOST_WAITING).contains(&n), "{n}");
+                return (n, before);
+            }
+            n += 1;
+        }
+    }
+
+    fn count(&self, what: &str) -> u64 {
+        let all = self.awdl.shared.state.lock().left_out();
+        all.iter().find(|(name, _)| *name == what).unwrap().1
+    }
+}
+
+/// The Ethernet frame of [`ONE`]'s IPv6 packet numbered `n`.
+fn packet(to: [u8; 6], n: usize) -> Vec<u8> {
+    let mut f = [to, ONE].concat();
+    f.extend(IPV6.to_be_bytes());
+    f.extend([0x60; 60]);
+    f[20..24].copy_from_slice(&(n as u32).to_be_bytes());
+    f
 }
 
 fn word(record: &[u8], at: usize) -> u32 {
@@ -165,6 +219,16 @@ fn template(id: u32, elements: &[u8]) -> Vec<u8> {
         [(offset_of!(RwlAwdlTemplate, period), &110_u32.to_le_bytes())];
     let size = size_of::<RwlAwdlTemplate>();
     request(RWL_AWDL_REQUEST_TEMPLATE, id, size, &fields, elements)
+}
+
+/// The guest would be on `channels`, a channel and its band in each window.
+fn sequence(channels: [(u8, u8); SLOTS]) -> Vec<u8> {
+    let at = |window| offset_of!(RwlAwdlSequence, windows) + window * size_of::<RwlAwdlChannel>();
+    let places = channels.map(|(channel, band)| [channel, band]);
+    let fields = places.iter().enumerate();
+    let fields: Vec<(usize, &[u8])> = fields.map(|(n, p)| (at(n), &p[..])).collect();
+    let size = size_of::<RwlAwdlSequence>();
+    request(RWL_AWDL_REQUEST_SEQUENCE, 0, size, &fields, &[])
 }
 
 fn send(id: u32, to: [u8; 6], elements: &[u8]) -> Vec<u8> {
@@ -246,14 +310,30 @@ fn meet(mut one: Guest, mut two: Guest) {
         f.extend([first; 60]);
         f
     };
-    one.awdl.send(&ethernet(0x0800, 0x45));
-    one.awdl.send(&ethernet(IPV6, 0x60));
+    assert!(one.awdl.send(&ethernet(0x0800, 0x45)));
+    assert!(one.awdl.send(&ethernet(IPV6, 0x60)));
     assert_eq!(two.frame(), ethernet(IPV6, 0x60));
     assert!(two.woken.load(Ordering::Relaxed) > 0);
 
     one.awdl.request(&power(0, ONE));
     one.events.clear();
     assert_eq!(one.state(), (RWL_AWDL_OFF, ONE));
+}
+
+#[test]
+fn a_file_is_noted_for_the_host_s_wi_fi_of_the_guest_it_goes_from() {
+    let hub = Hub::new(6, 0);
+    let (mut one, two) = (Guest::on(&hub, 1), Guest::on(&hub, 2));
+    one.awdl.request(&power(1, ONE));
+    assert_eq!(one.state(), (RWL_AWDL_ON, ONE));
+    assert!(one.awdl.send(&packet(TWO, 0)));
+    assert!(!one.files.go(now()), "one packet is no file");
+    for n in 1..32 {
+        assert!(one.awdl.send(&packet(TWO, n)));
+    }
+    assert!(one.files.go(now()));
+    assert!(!one.files.go(now() + IDLE), "it is over");
+    assert!(!two.files.go(now()), "another guest's");
 }
 
 #[test]
@@ -273,7 +353,7 @@ fn a_guest_with_no_service_is_told_so_and_can_ask_again() {
 /// A socket's path of this test's own.
 fn socket(name: &str) -> String {
     let name = format!("rvg-awdl-{}-{name}", std::process::id());
-    std::env::temp_dir().join(name).to_str().unwrap().into()
+    crate::test_socket::path(&name).to_str().unwrap().into()
 }
 
 #[test]
@@ -366,6 +446,64 @@ fn what_the_guest_asks_before_the_radio_is_there_is_asked_after() {
 }
 
 #[test]
+fn the_service_is_told_where_the_guest_would_be_as_that_changes() {
+    // What the service of a guest that was told `channels` reads after its join, until a frame.
+    let told = |channels: u8| {
+        let (give, take) = std::sync::mpsc::channel();
+        let give = Mutex::new(give);
+        let plan = Plan {
+            channels: Channels(channels),
+            ..Plan::default()
+        };
+        let mut guest = Guest::told(plan, move || {
+            let (ours, its) = UnixStream::pair()?;
+            let _ = give.lock().send(its);
+            let close = ours.try_clone()?;
+            Ok(Link {
+                read: Box::new(ours.try_clone()?),
+                write: Box::new(ours),
+                close: Box::new(move || drop(close.shutdown(std::net::Shutdown::Both))),
+            })
+        });
+        guest.awdl.request(&power(1, ONE));
+        // Asked before the radio is there, and twice as macOS does every second.
+        let of = |n: usize, there| if n % 8 == 0 { there } else { (0, 0) };
+        let idle = sequence(std::array::from_fn(|n| of(n, (6, RWL_BAND_2))));
+        guest.awdl.request(&idle);
+        guest.awdl.request(&idle);
+        let mut its = take.recv_timeout(PATIENCE).unwrap();
+        its.set_read_timeout(Some(PATIENCE)).unwrap();
+        let on = reims_vgpu_awdl::template::Served {
+            channel: 6,
+            slots: reims_vgpu_awdl::sequence::Slots::ALL,
+        };
+        its.write_all(&Report::Joined(on).bytes()).unwrap();
+        assert_eq!(guest.state(), (RWL_AWDL_ON, ONE));
+        // A session, with one window where no radio of the link can be.
+        let session = |n| [(157, RWL_BAND_5), (37, RWL_BAND_6)][usize::from(n == 3)];
+        guest.awdl.request(&sequence(std::array::from_fn(session)));
+        guest.awdl.request(&idle);
+        guest.awdl.request(&send(5, TWO, &elements(b"\x03\x03one")));
+        let (mut inbox, mut buffer, mut plans) = (Inbox::default(), [0; 4096], Vec::new());
+        loop {
+            match inbox.message().unwrap().map(|m| Order::read(&m).unwrap()) {
+                Some(Order::Plans(channels)) => plans.push(channels),
+                Some(Order::Send { .. }) => return plans,
+                Some(_) => {}
+                None => {
+                    let len = its.read(&mut buffer).unwrap();
+                    inbox.take(&buffer[..len]);
+                }
+            }
+        }
+    };
+    let idle = std::array::from_fn(|n| if n % 8 == 0 { 6 } else { 0 });
+    let session = std::array::from_fn(|n| if n == 3 { 0 } else { 157 });
+    assert_eq!(told(0x43), [idle, session, idle]);
+    assert!(told(3).is_empty(), "it was told of no session");
+}
+
+#[test]
 fn a_malformed_request_is_dropped() {
     let guest = Guest::new(|| panic!("a malformed request turned AWDL on"));
     let good = power(1, ONE);
@@ -421,6 +559,77 @@ fn the_host_is_woken_for_events_while_frames_wait_and_for_what_the_link_held_bac
     woken(&guest, before);
 }
 
+/// macOS's TCP sends a file in runs far longer than the queue: each packet past it is held back, as
+/// a loss would slow the file down.
+#[test]
+fn a_file_longer_than_the_queue_loses_no_packet() {
+    let hub = Hub::new(6, 0);
+    let (mut one, mut two) = (Guest::on(&hub, 1), Guest::on(&hub, 2));
+    one.turn_on(ONE);
+    two.turn_on(TWO);
+    one.awdl.request(&template(1, &elements(b"\x03\x03one")));
+    let of_one = |e: &[u8]| six(e, offset_of!(RwlAwdlFrame, from)) == ONE;
+    two.event(RWL_AWDL_EVENT_FRAME, of_one);
+
+    // The other guest is heard of once the queue is full, as this air takes a frame at once.
+    let all: Vec<_> = (0..4 * MOST_WAITING).map(|n| packet(TWO, n)).collect();
+    let (first, _) = one.fill();
+    two.awdl.request(&template(1, &elements(b"\x03\x03two")));
+    let mut got = Vec::new();
+    for frame in &all[first..] {
+        one.sends(frame);
+        got.extend(std::iter::from_fn(|| two.awdl.receive(FRAME_MAX)));
+    }
+    while got.len() < all.len() {
+        got.push(two.frame());
+    }
+    assert!(got == all, "each packet, in order");
+}
+
+#[test]
+fn packets_for_a_node_that_left_hold_up_the_others_for_a_while_alone() {
+    let hub = Hub::new(6, 0);
+    let mut guest = Guest::on(&hub, 1);
+    guest.turn_on(ONE);
+    guest.fill();
+    guest.sends(&packet([0x33, 0x33, 0, 0, 0, 0xfb], 0));
+    let late = guest.count("the guest's packets whose node didn't come");
+    assert!(late >= MOST_WAITING as u64 / 2, "{late}");
+}
+
+#[test]
+fn a_service_that_ends_takes_the_packets_that_had_no_room() {
+    let hub = Hub::new(6, 0);
+    let mut guest = Guest::on(&hub, 1);
+    guest.turn_on(ONE);
+    let (_, before) = guest.fill();
+    let state = guest.awdl.shared.state.lock();
+    (state.write.as_ref().unwrap().close)();
+    drop(state);
+    let end = now() + PATIENCE;
+    while guest.awdl.shared.state.lock().turned_back
+        || guest.woken.load(Ordering::Relaxed) == before
+    {
+        assert!(now() < end, "no wake came");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(guest.awdl.send(&packet(TWO, 0)));
+    assert_eq!(guest.count("the guest's frames while AWDL was off"), 1);
+    assert_eq!(guest.state(), (RWL_AWDL_BUSY, [0; 6]));
+}
+
+#[test]
+fn a_reset_forgets_that_a_packet_had_no_room() {
+    let hub = Hub::new(6, 0);
+    let mut guest = Guest::on(&hub, 1);
+    guest.turn_on(ONE);
+    guest.fill();
+    assert!(guest.awdl.shared.state.lock().turned_back);
+    guest.awdl.reset();
+    assert!(!guest.awdl.shared.state.lock().turned_back);
+    assert!(guest.awdl.send(&packet(TWO, 0)));
+}
+
 #[test]
 fn a_guest_that_asks_and_never_listens_fills_no_memory() {
     let guest = Guest::new(|| Err(io::ErrorKind::NotFound.into()));
@@ -445,6 +654,7 @@ fn a_guest_is_told_of_the_radio_s_channels_and_put_on_those_alone() {
     // The service's channels are the device's register's.
     let bits = [Channels::C44, Channels::C149].map(|c| u32::from(c.0));
     assert_eq!(bits, [RWL_AWDL_CHANNEL_44, RWL_AWDL_CHANNEL_149]);
+    assert_eq!(u32::from(Channels::SOLO.0), RWL_AWDL_SOLO);
     // The guests here were told of 44.
     assert_eq!([6, 44, 149].map(clock_s), [Some(6), Some(44), None]);
 
@@ -488,12 +698,12 @@ fn a_frame_left_out_is_counted_until_the_device_is_reset() {
     let hub = Hub::new(6, 0);
     let mut guest = Guest::on(&hub, 1);
     let arp = [&TWO[..], &ONE[..], &[8, 6], &[0; 28]].concat();
-    guest.awdl.send(&arp);
+    assert!(guest.awdl.send(&arp));
     let off = "the guest's frames while AWDL was off";
     assert_eq!(counted(&guest), [(off, 1, 0)]);
     guest.turn_on(ONE);
-    guest.awdl.send(&arp);
-    guest.awdl.send(&arp);
+    assert!(guest.awdl.send(&arp));
+    assert!(guest.awdl.send(&arp));
     let other = "the guest's frames that aren't plain IPv6";
     assert_eq!(counted(&guest), [(off, 0, 1), (other, 2, 0)]);
     guest.turn_on(TWO);

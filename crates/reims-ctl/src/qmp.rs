@@ -10,7 +10,7 @@
 //! and Linux has the next connect wait for room: a QEMU that stands still accepts none, so a
 //! connect ends at its timeout too ([`crate::os::connect_within`]).
 
-use crate::os::UnixStream;
+use crate::os::{UnixStream, unless_closed};
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
@@ -76,6 +76,12 @@ impl Unanswered {
     }
 }
 
+/// Whether `e`, an error reading or writing the socket, says that QEMU closed the connection.
+fn closed(e: &std::io::Error) -> bool {
+    use ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset};
+    matches!(e.kind(), BrokenPipe | ConnectionReset | ConnectionAborted)
+}
+
 impl Qmp {
     pub fn connect(socket: &Path, timeout: Duration) -> Result<Qmp> {
         let s = crate::os::connect_within(socket, timeout);
@@ -92,8 +98,13 @@ impl Qmp {
             Unanswered::of(&e, socket, timeout)
                 .map_or_else(|| anyhow::Error::new(e).context(why), anyhow::Error::new)
         })?;
-        s.set_read_timeout(Some(timeout))?;
-        s.set_write_timeout(Some(timeout))?;
+        Qmp::over(s, socket, timeout)
+    }
+
+    /// The client over `s`, its connection to the QEMU on `socket`.
+    fn over(s: UnixStream, socket: &Path, timeout: Duration) -> Result<Qmp> {
+        unless_closed(s.set_read_timeout(Some(timeout)))?;
+        unless_closed(s.set_write_timeout(Some(timeout)))?;
         let mut q = Qmp {
             reader: BufReader::new(s.try_clone()?),
             writer: s,
@@ -115,6 +126,7 @@ impl Qmp {
         match self.next_line() {
             Ok(Some(v)) => Ok(v),
             Ok(None) => bail!("QMP closed the connection"),
+            Err(e) if closed(&e) => bail!("QMP closed the connection"),
             Err(e) => Err(self.failed(e)),
         }
     }
@@ -150,7 +162,7 @@ impl Qmp {
     /// does when it is killed or crashes. QEMU sends each event to every client in command mode,
     /// which [`Qmp::connect`] leaves this one in.
     pub fn shutdown_reason(&mut self) -> Result<Option<String>> {
-        self.reader.get_ref().set_read_timeout(None)?;
+        unless_closed(self.reader.get_ref().set_read_timeout(None))?;
         loop {
             if let Some(reason) = self.shut_down() {
                 return Ok(Some(reason));
@@ -158,14 +170,7 @@ impl Qmp {
             match self.next_line() {
                 Ok(None) => return Ok(None),
                 Ok(Some(_)) => {}
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
-                    ) =>
-                {
-                    return Ok(None);
-                }
+                Err(e) if closed(&e) => return Ok(None),
                 Err(e) => return Err(self.failed(e)),
             }
         }
@@ -230,7 +235,10 @@ impl Qmp {
         let wrote = self.writer.write_all(&bytes);
         #[cfg(test)]
         trace::note(&self.socket, || trace::wrote(command, &wrote));
-        if let Err(e) = wrote {
+        // Where QEMU has closed the connection, what it wrote before is still read, and then the end.
+        if let Err(e) = wrote
+            && !closed(&e)
+        {
             return Err(self.failed(e));
         }
         loop {
@@ -456,6 +464,7 @@ mod tests {
     /// past the connection's timeout; where QEMU closes the connection first, it gives none.
     #[test]
     fn the_wait_for_shutdown_gives_its_reason() {
+        const TIMEOUT: Duration = Duration::from_secs(2);
         let dir = crate::testenv::SocketDir::new("qmp-shutdown");
         let sock = dir.0.join("fb.sock");
         let listener = crate::os::UnixListener::bind(&sock).unwrap();
@@ -466,24 +475,73 @@ mod tests {
                   \"guest-reset\"}}\n",
                 b"",
             ];
-            for (mut conn, last) in listener.incoming().map_while(Result::ok).zip(events) {
+            // The first past the connection's timeout, which is long enough for a loaded host to
+            // answer in.
+            let waits = [TIMEOUT * 3 / 2, Duration::ZERO];
+            let events = events.into_iter().zip(waits);
+            for (mut conn, (last, wait)) in listener.incoming().map_while(Result::ok).zip(events) {
                 let _ = conn.write_all(b"{\"QMP\": {}}\n");
                 let mut reader = BufReader::new(conn.try_clone().unwrap());
                 let mut line = String::new();
                 let _ = reader.read_line(&mut line);
                 let _ = conn.write_all(b"{\"return\": {}}\n");
-                std::thread::sleep(Duration::from_millis(300));
+                std::thread::sleep(wait);
                 let _ = conn.write_all(last);
             }
         });
-        let reset = Qmp::connect(&sock, Duration::from_millis(100))
+        let reset = Qmp::connect(&sock, TIMEOUT)
             .and_then(|mut q| q.shutdown_reason())
             .map_err(|e| format!("{e:#}"));
-        let closed = Qmp::connect(&sock, Duration::from_millis(100))
+        let closed = Qmp::connect(&sock, TIMEOUT)
             .and_then(|mut q| q.shutdown_reason())
             .map_err(|e| format!("{e:#}"));
         assert_eq!(reset, Ok(Some("guest-reset".to_string())));
         assert_eq!(closed, Ok(None));
+    }
+
+    /// A connection to a socket of a test's own, and QEMU's end of it.
+    fn connection(dir: &crate::testenv::SocketDir) -> (PathBuf, UnixStream, UnixStream) {
+        let sock = dir.0.join("qmp.sock");
+        let listener = crate::os::UnixListener::bind(&sock).unwrap();
+        let client = UnixStream::connect(&sock).unwrap();
+        let qemu = listener.incoming().next().unwrap().unwrap();
+        (sock, client, qemu)
+    }
+
+    /// Where QEMU ended before the wait for its SHUTDOWN begins, the wait gives the event it left,
+    /// or none, and is no error: macOS sets no timeout on such a connection.
+    #[test]
+    fn a_qemu_that_has_ended_leaves_its_shutdown_or_none() {
+        let event = "{\"event\": \"SHUTDOWN\", \"data\": {\"reason\": \"guest-shutdown\"}}\n";
+        for (left, reason) in [(event, Some("guest-shutdown")), ("", None)] {
+            let dir = crate::testenv::SocketDir::new("qmp-ended");
+            let (sock, client, mut qemu) = connection(&dir);
+            qemu.write_all(b"{\"QMP\": {}}\n{\"return\": {}, \"id\": 1}\n")
+                .unwrap();
+            let mut q = Qmp::over(client, &sock, Duration::from_secs(5)).unwrap();
+            let mut qemu = BufReader::new(qemu);
+            qemu.read_line(&mut String::new()).unwrap();
+            qemu.get_mut().write_all(left.as_bytes()).unwrap();
+            drop(qemu);
+            let said = q.shutdown_reason().map_err(|e| format!("{e:#}"));
+            assert_eq!(said, Ok(reason.map(str::to_string)), "{left:?}");
+        }
+    }
+
+    /// A QEMU that ended right after it took the connection closed it, whether it had said its
+    /// greeting or not, and the error says that alone
+    #[test]
+    fn a_qemu_that_ends_as_it_is_connected_to_closed_the_connection() {
+        for greeting in ["", "{\"QMP\": {}}\n"] {
+            let dir = crate::testenv::SocketDir::new("qmp-ends");
+            let (sock, client, mut qemu) = connection(&dir);
+            qemu.write_all(greeting.as_bytes()).unwrap();
+            drop(qemu);
+            let e = Qmp::over(client, &sock, Duration::from_secs(5)).err();
+            let e = e.map(|e| format!("{e:#}"));
+            let says = Some("QMP closed the connection".to_string());
+            assert_eq!(e, says, "{greeting:?}");
+        }
     }
 
     /// The QEMU that `REIMS_CTL_TEST_QEMU` names answers this client on its `-qmp unix:` socket,

@@ -47,6 +47,27 @@
 //! each piece that goes back is an event of it, `poolback`, with its length and how long it stood
 //! empty.
 //!
+//! **While the guest draws.** A driver may hold the device's submits for the whole of a free,
+//! longer the longer the block: on an RTX 2080 one of 16 MiB took 10.2 ms at the median and
+//! 32.9 ms at most, and a game that let go of some 20 pieces at once drew frames of 40 to 100 ms
+//! (**measured**, 12-25). So what an empty piece above the headroom waits for depends on what the
+//! guest does ([`Shared::due`]):
+//! - Nothing presented and no command buffer committed for [`GAP`], as between a game's maps, on a
+//!   desktop that stands still and after an app quits: every piece past [`RELEASE_DELAY`] goes, at
+//!   once. A submit that comes meanwhile may wait for the frees under way.
+//! - Command buffers committed, but nothing presented for [`GAP`], as in a render or an export with
+//!   no window drawing: the pieces past [`RELEASE_DELAY`] go one at a time, that delay apart, so
+//!   the work waits for one free every 5 s at most.
+//! - A surface presented within [`GAP`]: the pieces stay, and a take that fits one uses it again,
+//!   with no allocation. One that stood empty for [`DRAWING_DELAY`], where the guest never paused,
+//!   goes back, one at a time as above.
+//!
+//! So a guest that draws may hold every piece it emptied in the last [`DRAWING_DELAY`], and those
+//! still waiting for their turns, until its first pause of [`GAP`]. The pool's range, which the
+//! guest's RAM bounds, bounds them further: where its pieces fill more than half of it, those past
+//! [`RELEASE_DELAY`] go at once whatever the guest does, so that the pieces held leave a longer
+//! take its room.
+//!
 //! # Release
 //!
 //! The pool gives a block back to the source only once the guest's mapping of its piece is gone.
@@ -107,8 +128,7 @@ mod takes;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ptr::NonNull;
 use std::sync::Arc;
-#[cfg(test)]
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -258,6 +278,22 @@ pub const TAKE_WAIT_CODES: [(&str, &str); 5] = [
 /// one of 256 MiB for 51 ms, **measured**). So a piece is one unit, and a take longer than a piece
 /// has a piece of its own length, rounded up to 64 KiB, its allocation made in its growth.
 ///
+/// Where the host's free memory is in pieces, Linux compacts it for the driver's allocations of
+/// 2 MiB and longer, and a submit waits meanwhile. On a Radeon 780M beside an idle
+/// guest, with 14 to 17 GiB free but 23 to 583 free blocks of 2 MiB, 16 MiB of Shared memory, taken
+/// 16 times in each of three runs (**measured**, 12-25, kernel 7.3.8):
+///
+/// | in allocations of | direct compactions a run | longest take, ms | longest submit, ms |
+/// |---|---|---|---|
+/// | 16 MiB | 24 to 108 | 10.1 to 29.5 | 9.7 to 29.2 |
+/// | 4 MiB | 35 to 115 | 12.0 to 65.5 | 6.8 to 27.5 |
+/// | 2 MiB | 57 to 118 | 43.5 to 54.5 | 12.9 to 26.7 |
+/// | 1 MiB | none | 1.5 to 3.0 | 0.2 to 1.0 |
+/// | 512 KiB | none | 1.9 to 2.5 | 0.5 to 1.1 |
+///
+/// With 1,488 or more free blocks of 2 MiB no length made it compact, on a 780M or
+/// an RX 550.
+///
 /// On a Radeon 780M a growth of 256 MiB (rt's take, the host's add and its populate) took at
 /// most 10.5, 2.3 and 76.0 ms, and a boot with a desktop, a browser, video and two 3D benchmarks
 /// took nothing longer than 16 MiB and carved at most 73 MiB at once outside the benchmarks
@@ -280,9 +316,18 @@ pub const HEADROOM: u64 = 64 << 20;
 /// multiple of it past the piece ([`first_fit`]).
 pub const PIECE_ALIGN: u64 = 2 << 20;
 
-/// How long a piece stays empty, with a lower piece empty too, before its block goes back to the
-/// source (the module doc's "Headroom and giving blocks back").
+/// How long a piece stays empty above the headroom before its block goes back to the source (the
+/// module doc's "Headroom and giving blocks back"), where the guest does not draw, and the time
+/// between two that go back one at a time (its "While the guest draws").
 pub const RELEASE_DELAY: Duration = Duration::from_secs(5);
+
+/// How long the guest presents nothing, or commits no command buffer, before the pool takes it to
+/// have paused (the module doc's "While the guest draws"). A game at 2 frames a second still draws.
+pub const GAP: Duration = Duration::from_millis(500);
+
+/// How long a piece above the headroom stays empty before it goes back where the guest never
+/// pauses its drawing (the module doc's "While the guest draws").
+pub const DRAWING_DELAY: Duration = Duration::from_secs(300);
 
 /// A block's number, never reused while its source lives (metal2vulkan-runtime's `BlockId`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -650,7 +695,7 @@ struct Bell {
     /// How many times a waiter went to sleep: for the tests, which wait for the release's end to
     /// sleep on a keep.
     #[cfg(test)]
-    slept: std::sync::atomic::AtomicU64,
+    slept: AtomicU64,
 }
 
 impl Bell {
@@ -774,6 +819,8 @@ struct State {
     /// The device is quiesced ([`Pool::quiesce`]): no piece goes back until [`Pool::go_on`], as a
     /// save or a load names each it holds, however long its bytes take.
     still: bool,
+    /// When the last piece set out on its way back to the source.
+    last_back: Option<MonoTime>,
     /// The device was released: the host removed every piece it added.
     closed: bool,
     /// A take the range held no room for was logged, the pool's first: the rest are counted
@@ -969,6 +1016,25 @@ impl State {
     }
 }
 
+/// When the guest last did something, 0 before its first: written with no lock, as each present
+/// and each commit writes it.
+#[derive(Default)]
+struct Last(AtomicU64);
+
+impl Last {
+    /// It does it at `now`.
+    fn set(&self, now: MonoTime) {
+        self.0.store(now.as_nanos().max(1), Ordering::Relaxed);
+    }
+
+    /// Until when it counts as doing it, where that is past `now`: [`GAP`] after its last.
+    fn until(&self, now: MonoTime) -> Option<MonoTime> {
+        let at = self.0.load(Ordering::Relaxed);
+        let until = MonoTime::from_nanos(at).saturating_add(GAP);
+        (at != 0 && until > now).then_some(until)
+    }
+}
+
 /// The pool's shared part: what the thread, the device and the holds hold.
 struct Shared {
     range: PoolConfig,
@@ -980,6 +1046,10 @@ struct Shared {
     release_delay: Duration,
     /// The platform's monotonic clock.
     now: PoolNow,
+    /// When the guest last presented a surface ([`PoolLedger::presented`]).
+    presented: Last,
+    /// When the guest last committed a command buffer ([`PoolLedger::committed`]).
+    committed: Last,
     state: Mutex<State>,
     changed: Condvar,
     /// What the pool's thread and the release's end sleep on ([`Bell`]), rung at every change
@@ -1126,6 +1196,8 @@ impl Pool {
             host,
             release_delay,
             now,
+            presented: Last::default(),
+            committed: Last::default(),
             state: Mutex::new(State {
                 source: Some(Arc::clone(&source)),
                 ..State::default()
@@ -1198,12 +1270,12 @@ impl Pool {
                 return Err(Error::InvalidArgument);
             }
         }
-        log::info!(
-            "pool: {} MiB at {physical_address:#x} mapped into the guest",
-            p.block.len >> 20
-        );
         let len = p.block.len;
         drop(st);
+        log::info!(
+            "pool: {} MiB at {physical_address:#x} mapped into the guest",
+            len >> 20
+        );
         let piece = trail::Held::over(None, None, [(physical_address, len)]);
         trail::record(trail::Kind::PoolMapped, piece);
         // A take may wait for it.
@@ -1700,6 +1772,7 @@ impl Shared {
             if let Some(at) = due {
                 let piece = (st.pieces.get(&at)).map(|p| (p.block.len, p.empty_since));
                 st.send_back(at, now);
+                st.last_back = Some(now);
                 MutexGuard::unlocked(&mut st, || {
                     log::info!("pool: the empty piece at {at:#x} goes back to the source");
                     if let Some((len, since)) = piece {
@@ -1764,15 +1837,32 @@ impl Shared {
     }
 
     /// The piece whose block goes back now, if any, and how long until the next may: of the
-    /// empty pieces the guest may use, every one above the headroom ([`State::empties`]), once
-    /// empty for the delay; none while the device is quiesced ([`State::still`]).
+    /// empty pieces the guest may use, those above the headroom ([`State::empties`]), once empty
+    /// for as long as what the guest does asks (the module doc's "While the guest draws"); none
+    /// while the device is quiesced ([`State::still`]). A present and a commit only put a piece's
+    /// time off, so neither wakes the pool's thread.
     fn due(&self, st: &State, now: MonoTime) -> (Option<u64>, Option<Duration>) {
         if st.still {
             return (None, None);
         }
+        let held = (st.pieces.values()).fold(0, |all: u64, p| all.saturating_add(p.block.len));
+        let roomy = held <= self.range.physical_length / 2;
+        let drawing = self.presented.until(now).filter(|_| roomy);
+        let working = self.committed.until(now).filter(|_| roomy);
+        // The turn of a piece that goes alone.
+        let turn = (st.last_back).map(|at| at.saturating_add(self.release_delay));
         let empty = (st.empties()).filter_map(|(at, p, headroom)| {
             let since = p.empty_since.filter(|_| !headroom)?;
-            Some((at, since.saturating_add(self.release_delay)))
+            let past = since.saturating_add(self.release_delay);
+            // Where the guest works, its own turn, or before that the end of the pause that lets
+            // it go with the rest, where the guest does nothing more until then.
+            let (alone, until) = match (drawing, working) {
+                (None, None) => return Some((at, past)),
+                (Some(until), _) => (since.saturating_add(DRAWING_DELAY), until),
+                (None, Some(until)) => (past, until),
+            };
+            let alone = turn.map_or(alone, |turn| alone.max(turn));
+            Some((at, alone.min(until.max(past))))
         });
         let mut next: Option<Duration> = None;
         for (at, when) in empty {

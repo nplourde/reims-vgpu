@@ -40,6 +40,9 @@
 #include "RwlnHeard.hpp"
 #endif
 #include "RwlnLink.hpp"
+#if RWLN_MACOS >= 15
+#include "RwlnScan.hpp"
+#endif
 #include "RwlnPayloads.hpp"
 #if RWLN_SKYWALK
 #include "abi/IO80211InfraProtocol.h"
@@ -150,9 +153,20 @@ private:
 		    },
 		    this, &work, nullptr, nullptr, nullptr);
 	}
+	// gated(), for what needs the timers. macOS's family has the interface before they are made and
+	// until it is freed, and nothing says that it asks for nothing meanwhile: what it asks then is
+	// refused, with nothing touched. From the timers on it is taken, as macOS may ask as soon as the
+	// interface is registered.
+	template <typename Work> IOReturn asked(Work work)
+	{
+		return gated([this, &work]() -> IOReturn {
+			return takes ? static_cast<IOReturn>(work()) : kIOReturnNotReady;
+		});
+	}
 
 	bool makeQueues();
 	bool makeSources();
+	// The queue and the timers stay until the interface is freed, as a request may still be under way.
 	void unpublish();
 
 	// The device's side, under the gate.
@@ -194,6 +208,9 @@ private:
 	// Tells macOS of the link the host has, once the data path is up.
 	void announce();
 	void withdraw();
+#if RWLN_SAYS_CHANNEL
+	void sayChannel(bool there);
+#endif
 	void setState(bool up);
 	// Has macOS ask for the link the host has: soon, and then on a thread of its own.
 	void takeSoon();
@@ -232,6 +249,8 @@ private:
 	bool stalled; // the submission queues wait for room
 
 	bool published; // registered, and the device started
+	bool takes;     // the timers are there, and the interface has not ended
+	bool ended;     // unpublished
 	bool enabled;   // the data path is up
 	bool powered;   // as macOS last asked
 	bool readyDue;  // macOS is still to hear that the adapter is up
@@ -239,6 +258,9 @@ private:
 	uint32_t lastId, scanId, joinId; // 0: none runs
 	uint8_t joinAt[6];               // the access point the join asked for
 	bool joinAborted;                // the family is owed the end of a join it gave up
+#if RWLN_MACOS >= 15
+	RwlnScanEnd scanEnd;
+#endif
 	uint32_t secretSlot; // the slot index of a join the device has not taken yet
 	bool secretKept;
 

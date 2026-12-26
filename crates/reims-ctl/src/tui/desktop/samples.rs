@@ -51,12 +51,20 @@ pub(super) fn desk() -> Desk {
         problems: None,
     }];
     app.table.select(Some(0));
-    Desk::new(app, tx)
+    let mut desk = Desk::new(app, tx);
+    desk.no_update = None;
+    desk
 }
 
-/// The VM, with nothing open.
+/// The VM, with nothing open: its disk, which does not exist, as a create makes one.
 pub fn vm() -> Board {
-    desk().board()
+    let mut board = desk().board();
+    for more in board.vms.iter_mut().filter_map(|c| c.more.as_mut()) {
+        if let Some(guide) = &mut more.guide {
+            guide.erase = None;
+        }
+    }
+    board
 }
 
 /// The form of a new VM of the [`Kind`] of the id `kind`.
@@ -76,4 +84,61 @@ pub fn settings() -> Board {
     let mut desk = desk();
     desk.app.open_edit();
     desk.board()
+}
+
+/// The VM's settings with audio on and a microphone and a speaker pinned to host devices, for the
+/// picture of the Microphone and Speaker rows (the window and the terminal share this form).
+pub fn settings_audio() -> Board {
+    let mut desk = desk();
+    if let Ok(vm) = &mut desk.app.rows[0].vm {
+        vm.config.audio.input = crate::vm::AudioStream::Device("Yeti Stereo Microphone".into());
+        vm.config.audio.output = crate::vm::AudioStream::Device("Studio Display Speakers".into());
+    }
+    desk.app.open_edit();
+    desk.board()
+}
+
+/// What the window says of a computer of `os` whose lines reims-ctl doctor has as `lines`.
+pub fn checks(os: Os, lines: &[&str]) -> Vec<Check> {
+    let arch = match os {
+        Os::Mac => crate::host::Arch::Aarch64,
+        _ => crate::host::Arch::X86_64,
+    };
+    let lines: Vec<String> = lines.iter().map(ToString::to_string).collect();
+    checks::checks_of(Host { os, arch }, &lines)
+}
+
+/// `reims-ctl doctor`'s lines on an x86-64 Linux computer that has all a VM needs, but as `other`
+/// has them.
+pub fn doctor(other: &[&'static str]) -> Vec<&'static str> {
+    let what = |l: &str| l[4..].trim().split(": ").next().map(String::from);
+    let mut lines = vec![
+        "ok   host: Linux on x86-64, runs q35-x86_64 and vmapple-arm64 VMs",
+        "ok   files: settings in ~/.config/reims-ctl, VMs and QEMU in ~/.local/share/reims-ctl",
+        "ok   cpu: AMD Ryzen 7 8745H w/ Radeon 780M Graphics, with AVX2",
+        "ok   qemu: /home/ada/.local/share/reims-ctl/qemu/bin/qemu-system-x86_64 (11.2.0)",
+        "ok   audio backends: pipewire, pa, alsa (default pipewire)",
+        "ok   qemu for vmapple-arm64 VMs: /home/ada/.local/share/reims-ctl/qemu/bin/\
+         qemu-system-aarch64 (11.2.0)",
+        "ok   audio backends: pipewire, pa, alsa (default pipewire)",
+        "ok   ambrosia: 0.4.1 is not downloaded yet: an arm64 VM's start downloads it",
+        "ok   arm64 bundle: the arm64 guest's kexts and the device's module for Ambrosia",
+        "ok   release: 2026-12-25.0a1b2c3, following the weekly releases",
+        "ok   kernel: Linux 7.2",
+        "ok   /dev/kvm: usable",
+        "ok   /dev/udmabuf: usable",
+        "ok   vm.max_map_count: 1048576",
+        "ok   lru_gen min_ttl_ms: 0",
+        "ok   vulkan: AMD Radeon 780M Graphics (RADV PHOENIX) (integrated, radeon_icd.json); \
+         llvmpipe (LLVM 22.1.0, 256 bits) (cpu, lvp_icd.json)",
+        "ok   usb: 3 devices to pass through (reims-ctl usb)",
+        "ok   desktop session: found",
+        "ok   reims-util: /home/ada/.local/bin/reims-util (reims-util 2026-12-25.03cc8f5)",
+    ];
+    for l in &mut lines {
+        if let Some(o) = other.iter().find(|o| what(o) == what(l)) {
+            *l = o;
+        }
+    }
+    lines
 }

@@ -5,7 +5,7 @@
 const FIRST: usize = 8;
 /// Each field's alignment and size, by its bit, up to the last whose place this reads. A field not
 /// known ends the reading, as nothing after it can be placed.
-const FIELDS: [(usize, usize); 18] = [
+const FIELDS: [(usize, usize); 22] = [
     (8, 8), // the radio's time
     (1, 1), // flags
     (1, 1), // rate
@@ -24,6 +24,10 @@ const FIELDS: [(usize, usize); 18] = [
     (2, 2), // transmit flags
     (1, 1),
     (1, 1), // retries
+    (4, 8),
+    (1, 3),  // 802.11n's rate
+    (4, 8),  // which aggregate it came in
+    (2, 12), // 802.11ac's rate
 ];
 /// The bits of the fields that are read.
 const TIME: usize = 0;
@@ -33,6 +37,8 @@ const SIGNAL: usize = 5;
 const ANTENNA: usize = 11;
 const SENT: usize = 15;
 const RETRIES: usize = 17;
+const HT: usize = 19;
+const VHT: usize = 21;
 /// The word of what is there goes on in the next word.
 const MORE: u32 = 1 << 31;
 /// And there the fields' numbers start again.
@@ -44,6 +50,37 @@ const BAD: u8 = 0x40;
 const FAILED: u16 = 1;
 /// The rate of a frame for a group, 6 Mbit/s in halves of one: any node of either band can hear it.
 pub const GROUPS_RATE: u8 = 12;
+/// The rate to name for it in the 5 GHz band, 24 Mbit/s, so that Intel's cards send 6. The kernel
+/// gives the driver a named rate as its place in the band's list, which starts with 6 there. Intel's
+/// drivers look that place up in their list of all rates, where the four that only the 2.4 GHz band
+/// has come first (`iwl_mvm_get_inject_tx_rate` and `iwl_mld_get_inject_tx_rate`, read in Linux 6.6
+/// to 7.3): 6 Mbit/s becomes 1, which the 5 GHz band doesn't have, and 24 becomes 6. Of 264 frames
+/// for all from an Intel card on channel 44 another card heard none with 6 named and each with 24,
+/// at 6 (measured). A driver that looks it up right sends 24, which every card of the band takes.
+const NAMED_ON_5_GHZ: u8 = 48;
+/// A frequency between the 2.4 GHz band's channels and the 5 GHz band's, in MHz.
+const BETWEEN: u32 = 3000;
+/// How a frame came, or was sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum How {
+    /// At one of the older rates, in halves of a Mbit/s.
+    Older(u8),
+    /// By 802.11n, with its MCS, which has the number of streams in it.
+    Ht(u8),
+    /// By 802.11ac, with its MCS and how many streams.
+    Vht(u8, u8),
+}
+
+impl std::fmt::Display for How {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            How::Older(halves) => write!(f, "older rate {}", halves / 2),
+            How::Ht(mcs) => write!(f, "802.11n MCS {mcs}"),
+            How::Vht(mcs, streams) => write!(f, "802.11ac MCS {mcs} x{streams}"),
+        }
+    }
+}
+
 /// A frame from the listener.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Got<'a> {
@@ -56,6 +93,8 @@ pub struct Got<'a> {
     pub sent: Option<bool>,
     /// Of a frame at one of the older rates, that rate in halves of a Mbit/s.
     pub rate: Option<u8>,
+    /// How it came or was sent, where the header says.
+    pub how: Option<How>,
     /// Of a frame that was sent here, how many more times it was.
     pub retries: Option<u8>,
     /// The frame, without its check sequence.
@@ -108,12 +147,20 @@ pub fn read(bytes: &[u8]) -> Option<Got<'_>> {
         frame
     };
     let whole = |bit: usize| fields.get(bit).copied().flatten();
+    // The first byte of each says what of the rest is known, and the second of 802.11n's is flags.
+    let how = match (whole(HT), whole(VHT), first(RATE)) {
+        (Some([known, _, mcs]), ..) if known & 2 != 0 => Some(How::Ht(*mcs)),
+        (_, Some([_, _, _, _, user, ..]), _) => Some(How::Vht(user >> 4, user & 15)),
+        (.., Some(rate)) => Some(How::Older(rate)),
+        _ => None,
+    };
     Some(Got {
         time: (whole(TIME).and_then(<[u8]>::first_chunk).copied()).map(u64::from_le_bytes),
         signal: first(SIGNAL).map(u8::cast_signed),
         sent: (whole(SENT).and_then(<[u8]>::first_chunk).copied())
             .map(|flags| u16::from_le_bytes(flags) & FAILED == 0),
         rate: first(RATE),
+        how,
         retries: first(RETRIES),
         frame,
     })
@@ -131,8 +178,14 @@ pub fn for_one(frame: &[u8]) -> Vec<u8> {
 /// `frame` as the listener sends it to a group: at a rate all can hear, and by the first two of the
 /// card's `antennas`, a bit each. With none named a driver picks one and keeps it, which on one card
 /// was one that no other heard: of 90 frames each, 0 were heard with none named, 73 with both. One
-/// that the card doesn't have is never named, as a driver may pass it on as it is.
-pub fn for_all(frame: &[u8], antennas: u32) -> Vec<u8> {
+/// that the card doesn't have is never named, as a driver may pass it on as it is. The channel is
+/// at `mhz`.
+pub fn for_all(frame: &[u8], antennas: u32, mhz: u32) -> Vec<u8> {
+    let rate = if mhz > BETWEEN {
+        NAMED_ON_5_GHZ
+    } else {
+        GROUPS_RATE
+    };
     let has = |antenna: u8| (antennas >> antenna & 1 != 0).then_some(antenna);
     let (first, second) = match (has(0), has(1)) {
         (None, second) => (second, None),
@@ -151,7 +204,7 @@ pub fn for_all(frame: &[u8], antennas: u32) -> Vec<u8> {
         b.extend((1_u32 << ANTENNA).to_le_bytes());
     }
     // The rate, the antenna, no wish about how it is sent, and the other antenna.
-    b.extend([GROUPS_RATE, first.unwrap_or(0), 0, 0]);
+    b.extend([rate, first.unwrap_or(0), 0, 0]);
     b.extend(second);
     b.extend(frame);
     b
@@ -186,6 +239,25 @@ mod tests {
         assert_eq!(got.frame, [0xd0, 0, 1, 2], "its check sequence is cut off");
         b[16] |= BAD;
         assert_eq!(read(&b), None);
+    }
+
+    #[test]
+    fn a_frame_says_how_it_came() {
+        // The receive flags, and 802.11n's three bytes behind them.
+        let mut b = header(&[1 << 14 | 1 << 19], &[0, 0, 7, 0, 15]);
+        b.extend([8, 0]);
+        let got = read(&b).unwrap();
+        assert_eq!((got.how, got.frame), (Some(How::Ht(15)), &[8, 0][..]));
+        // An aggregate's eight bytes from the next multiple of four, and 802.11ac's twelve.
+        let fields = [&[0; 8][..], &[0x44, 0, 4, 4, 0x92, 0, 0, 0, 0, 0, 0, 0]].concat();
+        let mut b = header(&[1 << 20 | 1 << 21], &fields);
+        b.extend([8, 0]);
+        let got = read(&b).unwrap();
+        assert_eq!((got.how, got.frame), (Some(How::Vht(9, 2)), &[8, 0][..]));
+        let b = header(&[1 << 2], &[108]);
+        let got = read(&b).unwrap();
+        assert_eq!((got.how, got.rate), (Some(How::Older(108)), Some(108)));
+        assert_eq!(How::Older(108).to_string(), "older rate 54");
     }
 
     #[test]
@@ -231,7 +303,7 @@ mod tests {
         assert_eq!((got.sent, got.rate), (Some(true), None));
         assert_eq!(got.frame, [1, 2, 3]);
         for antennas in 0..16 {
-            let all = for_all(&[1, 2, 3], antennas);
+            let all = for_all(&[1, 2, 3], antennas, 2437);
             let got = read(&all).unwrap();
             assert_eq!((got.sent, got.rate), (Some(true), Some(GROUPS_RATE)));
             assert_eq!(got.frame, [1, 2, 3]);
@@ -240,7 +312,7 @@ mod tests {
 
     #[test]
     fn a_frame_for_a_group_names_the_antennas_the_card_has_and_no_other() {
-        let head = |antennas: u32| for_all(&[], antennas);
+        let head = |antennas: u32| for_all(&[], antennas, 2437);
         // The very head that was measured on a card with two.
         let both = [
             0,
@@ -275,6 +347,25 @@ mod tests {
             assert_eq!(
                 head(none),
                 [0, 0, 12, 0, 4, 0x80, 0, 0, GROUPS_RATE, 0, 0, 0]
+            );
+        }
+    }
+
+    #[test]
+    fn on_5_ghz_a_frame_for_a_group_names_the_rate_that_intel_s_driver_sends_as_6() {
+        // The band's rates in Mbit/s, as every card has them, and those of Intel's driver's table.
+        let band = [6, 9, 12, 18, 24, 36, 48, 54];
+        let table = [1, 2, 5, 11, 6, 9, 12, 18, 24, 36, 48, 54];
+        for mhz in [5180, 5220, 5745, 5805] {
+            let rate = read(&for_all(&[], 0b11, mhz)).unwrap().rate.unwrap();
+            let place = band.iter().position(|r| r * 2 == rate).unwrap();
+            assert_eq!(table[place] * 2, GROUPS_RATE, "{mhz}");
+        }
+        // On 2.4 GHz a rate has one place in both.
+        for mhz in [2412, 2437, 2472] {
+            assert_eq!(
+                read(&for_all(&[], 0b11, mhz)).unwrap().rate,
+                Some(GROUPS_RATE)
             );
         }
     }

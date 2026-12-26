@@ -17,7 +17,8 @@
 //! **What an entry is.** An object's handle, the region span it lies over, the CPU copy of a
 //! `Managed` one, where a texture over an IOSurface plane lies in its buffer, and a queue's counts:
 //! all set when it is made, and never changed while it is in the table, but for a compute state's
-//! note that it ran ([`Entry::dispatched`]). Each entry is boxed, so it stays where it is while the
+//! note that it ran ([`Entry::dispatched`]) and what became of a `Managed` texture that may get
+//! a texture of the platform's own, whose entry another then replaces ([`super::own_copy`]). Each entry is boxed, so it stays where it is while the
 //! table changes, and a view lends it out without a count taken or a lock held.
 //!
 //! **When an entry goes.** An entry removed (a destroy, an id made again, the context's close or
@@ -51,12 +52,13 @@
 //! begun finds its context closed or its queue gone, and runs nothing.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use parking_lot::RwLock;
+use reims_vgpu_graphics::DOORBELL_BUFFERS;
 use reims_vgpu_vulkan::core::collections::KeyBuild;
 use reims_vgpu_vulkan::core::host::HostPtr;
 use reims_vgpu_vulkan::core::platform::Platform;
@@ -110,11 +112,18 @@ pub(crate) struct QueueCounts {
     pub(crate) completions: Arc<super::completions::Completions>,
     /// Where its command buffers' walks and commits run, each in its turn.
     pub(crate) lane: Arc<Lane>,
-    /// The command buffer at the head of its ring answered on a doorbell's thread, until its
-    /// begin takes what the answer took for it ([`super::cmdbuf::Answered`]); where it is never
-    /// begun, let go of as its context's close takes the entry out
-    /// ([`super::GraphicsDecoder::close_tables`]), else with the queue's entry.
-    pub(crate) answered: Mutex<Option<super::cmdbuf::Answered>>,
+    /// The command buffer at the head of its ring answered on a doorbell's thread, behind those
+    /// ahead of it that got their places with it, in ring order, each until its
+    /// begin takes what the answer took for it ([`super::cmdbuf::Answered`]); those never
+    /// begun are let go of as its context's close takes the entry out
+    /// ([`super::GraphicsDecoder::close_tables`]), else with the queue's entry. Made with room for
+    /// every buffer an answer places and the one its queue's thread begins meanwhile, as an answer
+    /// allocates nothing.
+    pub(crate) answered: Mutex<VecDeque<super::cmdbuf::Answered>>,
+    /// A command buffer given its place before is taken off `answered` and is still being begun:
+    /// not among those in flight yet, nor among those owed a `CB_SCHEDULED` ([`Self::line`]). Set
+    /// with `answered` locked.
+    pub(crate) begins: AtomicBool,
 }
 
 impl QueueCounts {
@@ -133,7 +142,8 @@ impl QueueCounts {
             line: Arc::default(),
             completions: Arc::default(),
             lane,
-            answered: Mutex::default(),
+            answered: Mutex::new(VecDeque::with_capacity(DOORBELL_BUFFERS + 1)),
+            begins: AtomicBool::new(false),
         }
     }
 
@@ -439,6 +449,10 @@ pub(crate) struct Retired {
     pub(crate) in_flight: Option<&'static str>,
 }
 
+/// What [`Context::change`] did: where the new entry lies, the table's clock at the change, and what
+/// it replaced, to let go of.
+pub(crate) type Changed<P> = (NonNull<Entry<P>>, u64, Option<Removed<P>>);
+
 /// An entry removed from the table, owned by whoever lets it go.
 pub(crate) struct Removed<P: Platform> {
     id: u64,
@@ -721,6 +735,9 @@ pub(crate) struct Context<P: Platform> {
     /// its command buffers syncs at its commit ([`super::escape`]): each object adds its copy at
     /// its first note, a heap at its make, and takes it off at its drop.
     pub(crate) escapes: EscapedCopies,
+    /// Its command buffers in the order of their places, and the `Managed` textures they are to
+    /// give a texture of the platform's own ([`super::own_copy`]).
+    pub(crate) places: Arc<super::own_copy::Places>,
 }
 
 /// Tells the object `entry` holds, which a table stores under `id`, and its `Managed` CPU copy,
@@ -805,6 +822,7 @@ impl<P: Platform> Context<P> {
             managed_recoveries: Mutex::new(0),
             escaped_copies: Arc::default(),
             escapes: EscapedCopies::default(),
+            places: Arc::default(),
         }
     }
 
@@ -866,6 +884,32 @@ impl<P: Platform> Context<P> {
         let replaced = (t.live.insert(id, owned))
             .and_then(|old| t.retire(id, old, &mut self.views.lock(), pending));
         (at, replaced)
+    }
+
+    /// Stores what `make` makes of `id`'s live entry in its place, under the table's lock: where it
+    /// lies, the table's clock at the change, and what it replaced, to let go of as
+    /// [`Self::insert_after`]'s. A view taken before the change that would name the old entry may be
+    /// told of the new one ([`Self::stored_for`]); told nothing, it names the old one. `None` where
+    /// the id names no entry, or `make` makes none.
+    pub(crate) fn change(
+        &self,
+        id: u64,
+        pending: Vec<Pending>,
+        make: impl FnOnce(&Entry<P>) -> Option<Entry<P>>,
+    ) -> Option<Changed<P>> {
+        let mut t = self.tables.write();
+        let (seen, new) = {
+            let old = t.live.get(&id)?.entry();
+            (old.seen, make(old)?)
+        };
+        let (at, replaced) = self.insert_in(&mut t, id, new, Some(seen), pending);
+        Some((at, t.clock, replaced))
+    }
+
+    /// The clock at which the oldest view open now was taken, or the table's where none is.
+    pub(crate) fn oldest_view(&self) -> u64 {
+        let clock = self.clock();
+        (self.views.lock().open.first_key_value()).map_or(clock, |(&at, _)| at)
     }
 
     /// The table's clock now: a view taken now is taken at it ([`View::take`]).

@@ -407,6 +407,16 @@ fn an_update_of_either_program_is_told_of_as_that_service() {
     assert_eq!(carry("b2", "a1"), Some(Old::Bluetooth));
     assert_eq!(carry("b2", "a2"), Some(Old::Both));
     assert_eq!(carry("b1", "a2"), Some(Old::AirDrop));
+    // Root is told of them as another user's, by whose units they are older.
+    let to_root = |user, at_hand| files.old_where(&carried, user, at_hand);
+    assert_eq!(to_root(1000, State::AnotherUsers), None);
+    assert_eq!(to_root(1000, State::Ready), Some(Old::AirDrop));
+    assert_eq!(owner(&files.bluetooth.socket), Some(crate::os::uid()));
+    assert_eq!(
+        Old::AirDrop.says_to_root(),
+        "this host's AirDrop service is from an earlier version of reims-vgpu: reims-ctl \
+         bluetooth-sharing install renews it. Run that as the user who runs the VMs, without sudo"
+    );
     fs::remove_file(&airdrops).unwrap();
     assert_eq!(files.old(&carried, 1000), None);
     listen(&[&files.bluetooth]);
@@ -430,6 +440,263 @@ fn an_update_of_either_program_is_told_of_as_that_service() {
         ),
     ] {
         assert_eq!(old.says(), says);
+    }
+}
+
+/// The AirDrop service as the nightlies before [`KEEPS_OFF`] installed it tries a card beside the
+/// computer's own connection as soon as anything asks it. After an update of reims-ctl nothing does:
+/// its program goes by the card's driver, `show` and `bluetooth-sharing` say what is to be done, and a
+/// VM's start names no socket of it. A VM that ran through the update still has it, and the update
+/// says so. Once the service is renewed it is asked and given again.
+#[test]
+fn an_airdrop_service_from_before_is_asked_nothing_and_given_to_no_vm() {
+    use crate::wireless::{Halves, Uses};
+    let env = crate::testenv::Env::new("bluetooth-airdrop-older");
+    let files = files(&env.root);
+    let bin = env.root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let qemu = bin.join("qemu-system-x86_64");
+    crate::testenv::program(&qemu, "#!/bin/sh\necho '  awdl=<str>'\n");
+    // What it is asked with. Without a socket named to it, it asks the installed service.
+    let asked = env.root.join("asked");
+    let script = format!(
+        "#!/bin/sh\necho \"$*\" >> '{}'\necho \"This computer's card says so.\"\n",
+        asked.display()
+    );
+    let airdrops = crate::testenv::program(&bin.join(airdrop::NAME), &script);
+    let carried = bin.join(NAME);
+    fs::write(&carried, "b1").unwrap();
+    let asks = || fs::read_to_string(&asked).unwrap_or_default();
+
+    // The nightly's: its unit has no word of what its program keeps off.
+    let user = crate::os::uid();
+    let install = |unit: &dyn Fn(String) -> String, airdrop: &[u8]| {
+        let both = env.root.join("both");
+        fs::write(&both, [b"b1", airdrop].concat()).unwrap();
+        let mut parts = [
+            files.bluetooth_part(user, 2),
+            files.airdrop_part(user, airdrop.len() as u64),
+        ];
+        let text = std::mem::take(&mut parts[1].service_text);
+        parts[1].service_text = unit(text);
+        let input = Stdio::from(fs::File::open(&both).unwrap());
+        assert!(run(&env.root, &install_script(&parts), input).0);
+    };
+    // Those of one day: they kept off fewer cards.
+    let first = "# Keeps off a Wi-Fi card that this computer uses, unless its driver was shown to \
+                 stand both";
+    for more in [".", ", and off a MediaTek card always."] {
+        let line = format!("{first}{more}");
+        install(&|text| text.replace(KEEPS_OFF, &line), b"a0");
+        assert!(files.airdrop_is_older(), "{line}");
+    }
+    install(&|text| text.replace(&format!("{KEEPS_OFF}\n"), ""), b"a0");
+    let mut list = String::new();
+    for service in [&files.bluetooth, &files.airdrop] {
+        fs::write(&service.socket, "").unwrap();
+        let path = service.socket.display();
+        list += &format!("0: 00000002 00000000 00010000 0001 01 1234 {path}\n");
+    }
+    fs::write(&files.listeners, list).unwrap();
+    assert_eq!(files.airdrop_state(), State::Ready);
+
+    let linux = Host {
+        os: Os::Linux,
+        arch: crate::host::Arch::X86_64,
+    };
+    let both = Halves {
+        wifi: Ok(()),
+        bluetooth: Ok(()),
+    };
+    let vm = || airdrop::with_files(&files, Profile::Q35X86_64, linux, &qemu, both).unwrap();
+    let start = vm();
+    assert_eq!(start.given, Err(airdrop::No::Older));
+    let says = start.says();
+    assert!(
+        says.contains("can cut this computer off its Wi-Fi") && says.contains(INSTALL),
+        "{says}"
+    );
+    assert_eq!(asks(), "--check --guests /dev/null\n");
+    let card = airdrop::Card {
+        says: "It can.".into(),
+        can: true,
+        airplay: None,
+    };
+    assert!(airdrop::service_says(&card, &files, true).contains(INSTALL));
+    // It is offered to be renewed, and why, and what of a VM that runs.
+    assert_eq!(files.old(&carried, user), Some(Old::AirDrop));
+    let runs = [(
+        "Tahoe".to_string(),
+        Uses {
+            bluetooth: true,
+            airdrop: true,
+        },
+    )];
+    let touched = Old::AirDrop.touches(&runs).unwrap();
+    assert!(touched.contains("in Tahoe"), "{touched}");
+    let why = why_now("\n", &files);
+    assert!(
+        why.contains("one that runs already does until it is updated"),
+        "{why}"
+    );
+
+    let new = fs::read(&airdrops).unwrap();
+    install(&|text| text, &new);
+    assert_eq!(files.old(&carried, user), None);
+    fs::remove_file(&asked).unwrap();
+    assert_eq!(vm().given, Ok(()));
+    assert_eq!(asks(), "--check\n");
+    assert_eq!(why_now("\n", &files), "");
+}
+
+/// A renewal puts the new program of each older service there and no other's: with AirDrop's alone
+/// older, the one that serves Bluetooth goes on. What AirDrop's wrote down of the Wi-Fi cards stays, so
+/// that one which cost the computer its connection isn't tried again by the new program.
+#[test]
+fn a_renewal_replaces_the_older_services_alone() {
+    let env = crate::testenv::Env::new("bluetooth-renew");
+    let files = files(&env.root);
+    let folder = env.root.join("carried");
+    fs::create_dir_all(&folder).unwrap();
+    let (bluetooth, airdrop) = (folder.join(NAME), folder.join(airdrop::NAME));
+    let put = |old| {
+        let (parts, programs) = files.renewed(old, &bluetooth, &airdrop, 1000).unwrap();
+        let bytes: Vec<u8> = programs.iter().flat_map(|p| fs::read(p).unwrap()).collect();
+        let input = env.root.join("input");
+        fs::write(&input, bytes).unwrap();
+        let opened = Stdio::from(fs::File::open(&input).unwrap());
+        run(&env.root, &install_script(&parts), opened)
+    };
+    fs::write(&bluetooth, "b1").unwrap();
+    fs::write(&airdrop, "a1").unwrap();
+    assert!(put(Old::Both).0);
+    let [kept, link] = &files.airdrop_kept;
+    fs::create_dir_all(kept).unwrap();
+    fs::write(kept.join("cards"), "a card, for good").unwrap();
+    symlink(kept, link).unwrap();
+    fs::write(&bluetooth, "b2").unwrap();
+    fs::write(&airdrop, "a2 longer").unwrap();
+    let there =
+        || [&files.bluetooth, &files.airdrop].map(|s| fs::read_to_string(&s.program).unwrap());
+    let (done, ran) = put(Old::AirDrop);
+    assert!(done && !ran.contains(NAME), "{ran}");
+    assert_eq!(there(), ["b1", "a2 longer"]);
+    let (done, ran) = put(Old::Bluetooth);
+    assert!(done && !ran.contains(airdrop::NAME), "{ran}");
+    assert_eq!(there(), ["b2", "a2 longer"]);
+    let still = fs::read_to_string(link.join("cards"));
+    assert_eq!(still.unwrap(), "a card, for good");
+}
+
+/// A "not now" holds for the services this install carries then: another program of either, or
+/// another user's units, is another version.
+#[test]
+fn a_version_is_of_both_programs_and_their_units() {
+    let env = crate::testenv::Env::new("bluetooth-version");
+    let files = files(&env.root);
+    let program = env.root.join(NAME);
+    assert_eq!(files.version(&program, 1000), None);
+    fs::write(&program, "b1").unwrap();
+    let version = |user| files.version(&program, user).unwrap();
+    let alone = version(1000);
+    fs::write(env.root.join(airdrop::NAME), "a1").unwrap();
+    let both = version(1000);
+    assert!(both == version(1000) && both.len() == 64);
+    assert!(both != alone && both != version(1001));
+    fs::write(&program, "b2").unwrap();
+    assert_ne!(both, version(1000));
+    // Nothing was put off here, and with no service to renew with nothing can be.
+    let nothing = "there is no service to put off";
+    assert!(
+        !renewal_put_off() && put_off_renewal().is_err(),
+        "{nothing}"
+    );
+}
+
+/// What a renewal does to the VMs that run is said of those that use the service it replaces, and
+/// nothing where none does.
+#[test]
+fn a_renewal_says_what_it_does_to_the_vms_that_run() {
+    use crate::wireless::Uses;
+    let vm = |name: &str, bluetooth, airdrop| (name.to_string(), Uses { bluetooth, airdrop });
+    let run = [
+        vm("a", true, true),
+        vm("b", false, false),
+        vm("c", true, false),
+    ];
+    let bluetooth = |vms| {
+        format!(
+            "Bluetooth devices of {vms}, and this host's own, disconnect for some seconds. They \
+             stay paired, and Bluetooth comes back by itself."
+        )
+    };
+    let airdrop = "A file under way over AirDrop in a may not arrive: send it again. AirDrop comes \
+                   back by itself.";
+    assert_eq!(Old::Bluetooth.touches(&run), Some(bluetooth("a and c")));
+    assert_eq!(Old::AirDrop.touches(&run).as_deref(), Some(airdrop));
+    let both = format!("{} {airdrop}", bluetooth("a"));
+    assert_eq!(Old::Both.touches(&run[..2]), Some(both));
+    assert_eq!(Old::Both.touches(&run[1..2]), None);
+    assert_eq!(Old::AirDrop.touches(&run[1..]), None);
+    // An update says it after what it asks the password for.
+    let begins = "Updating this host's AirDrop service. sudo may ask for your password, as only \
+                  root can replace the program it runs.";
+    assert_eq!(Old::AirDrop.begins(&run[1..]), begins);
+    assert_eq!(Old::AirDrop.begins(&run), format!("{begins}\n{airdrop}"));
+    // So does the terminal interface's question.
+    let asked = "You installed this host's Bluetooth sharing and AirDrop services with an earlier \
+                 version of reims-vgpu, and this version brings newer ones. sudo may ask for your \
+                 password, as only root can replace the programs they run.";
+    assert_eq!(Old::Both.asked(&run[1..2]), asked);
+    let touched = format!("{asked}\n\n{} {airdrop}", bluetooth("a"));
+    assert_eq!(Old::Both.asked(&run[..1]), touched);
+}
+
+/// The desktop's question for the password runs the script with the programs on its input, and each
+/// way it can end without one is told in words of its own. A stand-in for pkexec runs what it is
+/// given as the test's user.
+#[test]
+fn the_desktop_asks_for_the_password() {
+    let env = crate::testenv::Env::new("bluetooth-pkexec");
+    let pkexec = env.root.join("pkexec");
+    let asked = |stand_in: &str, script: &str| {
+        crate::testenv::program(&pkexec, &format!("#!/bin/sh\n{stand_in}\n"));
+        let input = env.root.join("input");
+        fs::write(&input, "the program").unwrap();
+        let opened = Stdio::from(fs::File::open(&input).unwrap());
+        by_the_desktop(&pkexec, script, opened).map_err(|e| format!("{e:#}"))
+    };
+    let runs = "[ \"$1\" = --disable-internal-agent ] || exit 9\nshift\nexec \"$@\"";
+    let out = env.root.join("out");
+    let copies = format!("cat >'{}'", out.display());
+    assert_eq!(asked(runs, &copies), Ok(()));
+    assert_eq!(fs::read_to_string(&out).unwrap(), "the program");
+    // The script's own end, whatever its number.
+    for code in [1, 126, 127] {
+        let fails = format!("echo first >&2; echo 'what was there is back' >&2; exit {code}");
+        assert_eq!(asked(runs, &fails), Err("what was there is back".into()));
+    }
+    let refused = |code: u8| asked(&format!("echo Error >&2; exit {code}"), &copies).unwrap_err();
+    assert_eq!(refused(126), "the question for the password was closed");
+    assert!(refused(127).starts_with("this desktop has nothing that asks for your password. "));
+    assert!(refused(127).contains(INSTALL));
+    fs::remove_file(&pkexec).unwrap();
+    let none = by_the_desktop(&pkexec, &copies, Stdio::null()).unwrap_err();
+    assert!(none.to_string().contains("no pkexec") && none.to_string().contains(INSTALL));
+    // A terminal can ask where the desktop can't; one the person closed or mistyped in is not asked
+    // again.
+    assert!(none.is::<NoDialog>());
+    let as_another = "Error executing command as another user:";
+    for (code, says, no_dialog) in [
+        (127, "No authentication agent found.", true),
+        (127, "Not authorized", false),
+        (126, "Request dismissed", false),
+        (1, "", false),
+    ] {
+        let stand_in = format!("#!/bin/sh\necho '{as_another} {says}' >&2\nexit {code}\n");
+        crate::testenv::program(&pkexec, &stand_in);
+        let e = by_the_desktop(&pkexec, "", Stdio::null()).unwrap_err();
+        assert_eq!(e.is::<NoDialog>(), no_dialog, "{code} {says}");
     }
 }
 
@@ -547,6 +814,8 @@ fn what_is_installed_is_what_was_said() {
     ];
     assert_eq!(files.airdrop_kept, places.map(PathBuf::from));
     assert!(airdrop.contains("DynamicUser=yes\n"));
+    // By this line a reims-ctl knows that it may ask the program beside it.
+    assert!(airdrop.lines().any(|line| line == KEEPS_OFF));
     assert!(airdrop.contains("CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW\n"));
 }
 

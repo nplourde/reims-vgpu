@@ -61,6 +61,15 @@ void channels()
 	          rwlnChannelFlags(RWL_BAND_6, 101, 103, 80) == 0x2400 &&
 	          rwlnChannelFlags(RWL_BAND_6, 5, 15, 160) == 0x2800,
 	      "6 GHz, its widths, and no radar there");
+	RwlNetwork at = {};
+	at.band = RWL_BAND_5;
+	at.channel = 100;
+	at.center = 106;
+	at.width = 80;
+	uint32_t moved[kRwlnChannelSize / 4 + 1] = {0, 0, 0, 7};
+	rwlnPutChannel(moved, at);
+	check(moved[0] == 1 && moved[1] == 100 && moved[2] == (0x10 | 0x100 | 0x400) && moved[3] == 7,
+	      "a network's channel, in 12 bytes");
 	std::vector<uint8_t> list(8 + 12 * kRwlnChannelsMax);
 	const uint32_t n = rwlnPutChannels(list.data());
 	check(n == (kIs.sixGhz ? 97 : 38) && n <= kRwlnChannelsMax &&
@@ -407,7 +416,7 @@ void link()
 	rwlnPutLinkStatus(d, bssid, false);
 	check(d[6] == 0 && rwlnGet<uint32_t>(d, 8) == 1, "a link down");
 	rwlnPutJoinDone(d, bssid, rwlnJoinFailure(RWL_JOIN_FAILED_OTHER));
-	check(rwlnGet<uint16_t>(d, 0) == 1 && d[5] == 2 && d[10] == 7 &&
+	check(rwlnGet<uint16_t>(d, 0) == 16 && d[5] == 2 && d[10] == 7 &&
 	          rwlnGet<uint32_t>(d, 0x14) == 0xe00002bc,
 	      "a join that failed");
 	rwlnPutConnected(d, bssid, rwlnJoinFailure(RWL_JOIN_FAILED_KEY));
@@ -415,8 +424,11 @@ void link()
 	          rwlnGet<uint32_t>(d, 0xc) == 0xe00002bc,
 	      "a refused key ends the join");
 	check(rwlnJoinFailure(RWL_JOIN_FAILED_TIMEOUT).driver == 0xe00002d6 &&
-	          rwlnJoinFailure(~0u).status == 1,
+	          rwlnJoinFailure(~0u).status == 16,
 	      "every reason is a failure");
+	check(rwlnJoinFailure(RWL_JOIN_FAILED_TIMEOUT).status == 16 &&
+	          rwlnJoinFailure(RWL_JOIN_FAILED_NOT_FOUND).status == 16,
+	      "macOS asks for the password again after a refused key alone");
 	rwlnPutFirstBeacon(d, bssid);
 	check(d[4] == 2 && d[9] == 7, "a first beacon");
 	rwlnPutConnected(d, bssid, kRwlnJoined);
@@ -458,11 +470,17 @@ void link()
 	      "WPA3's protected management frames and its password, on macOS 26");
 	// The block is shorter on macOS 13, 12 and 11, and ends before that bit.
 	check((kIs.capabilities > 4 + 94 / 8 && does(94)) == kIs.sixGhz, "the 6 GHz band, on macOS 26");
-	check(!does(32) && !does(29), "AWDL only where the host has it");
+	check(!does(32) && !does(29) && !does(51), "AWDL only where the host has it");
 	rwlnPutCapabilities(can.data(), true);
-	check(does(32) && !does(29) && can[end] == 0xee, "where the host has it");
+	check(does(32) && !does(29) && !does(51) && can[end] == 0xee, "where the host has it");
 	rwlnPutCapabilities(can.data(), true, RWL_AWDL_CHANNEL_149);
-	check(does(29), "and on two bands where the host may use the second");
+	check(does(29) && !does(51), "and on two bands where the host may use the second");
+	rwlnPutCapabilities(can.data(), true, RWL_AWDL_SOLO);
+	check(!does(29) && does(51) == !!RWLN_AWDL_AIRPLAY &&
+	          (kIs.capabilities <= 4 + 89 / 8 || does(89) == !!RWLN_AWDL_AIRPLAY) && can[end] == 0xee,
+	      "on one channel alone, and AirPlay's receiver, where the radio has the time, on macOS 26");
+	rwlnPutCapabilities(can.data(), false, RWL_AWDL_SOLO);
+	check(!does(32) && !does(51), "and never without AWDL");
 	check(rwlnLinkMeasure(-60) == 100 && rwlnLinkMeasure(-80) == 50 && rwlnLinkMeasure(-90) == 20,
 	      "the network stack's measure");
 }

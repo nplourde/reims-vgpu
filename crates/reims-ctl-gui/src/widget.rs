@@ -1,10 +1,10 @@
 //! The widgets iced has not: a button the keyboard reaches ([`Press`]), and a page that takes
-//! nothing while a question lies over it ([`Inert`]).
+//! nothing while a question lies over it ([`Inert`]). [`crate::popup`] is a third.
 
 use crate::theme::{Tones, tones};
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::widget::{self, Operation, Tree, Widget, operation::Focusable, tree};
-use iced::advanced::{Clipboard, Renderer as _, Shell, renderer};
+use iced::advanced::{Clipboard, Renderer as _, Shell, overlay, renderer};
 use iced::keyboard::{self, key};
 use iced::{
     Border, Color, Element, Event, Length, Padding, Rectangle, Renderer, Shadow, Size, Theme,
@@ -32,6 +32,7 @@ pub enum Look {
 pub struct Press<'a, Message> {
     content: Element<'a, Message>,
     on_press: Option<Message>,
+    on_right: Option<Message>,
     look: Look,
     padding: Padding,
     width: Length,
@@ -46,6 +47,7 @@ pub fn press<'a, Message>(
     Press {
         content: content.into(),
         on_press: None,
+        on_right: None,
         look,
         padding: match look {
             Look::Bare => Padding::ZERO,
@@ -66,6 +68,12 @@ impl<Message> Press<'_, Message> {
 
     pub fn on_maybe(mut self, message: Option<Message>) -> Self {
         self.on_press = message;
+        self
+    }
+
+    /// Says `message` as the mouse's right button goes down on it.
+    pub fn on_right(mut self, message: Message) -> Self {
+        self.on_right = Some(message);
         self
     }
 
@@ -220,6 +228,17 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Press<'_, Message> {
         let state = tree.state.downcast_mut::<State>();
         let shown = layout.bounds().intersection(viewport);
         let over = shown.is_some_and(|b| cursor.is_over(b));
+        if let Some(message) = &self.on_right
+            && matches!(
+                event,
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right))
+            )
+            && over
+            && !shell.is_event_captured()
+        {
+            shell.publish(message.clone());
+            shell.capture_event();
+        }
         if let Some(message) = &self.on_press {
             match event {
                 Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
@@ -399,7 +418,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Inert<'_, Message> {
         _renderer: &Renderer,
         _viewport: &Rectangle,
         _translation: Vector,
-    ) -> Option<iced::advanced::overlay::Element<'b, Message, Theme, Renderer>> {
+    ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
         None
     }
 }

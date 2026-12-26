@@ -8,8 +8,16 @@ use crate::radiotap::GROUPS_RATE;
 
 /// An action frame's type, and a data frame's without a priority: the two kinds that ends send.
 const KINDS: [u8; 2] = [0xd0, 0x08];
-/// The most a guest's frames may be ahead of their share of the air, in microseconds.
-const AHEAD: u64 = 250_000;
+/// The air that a guest's data may take ahead of its share while the host uses its own connection,
+/// in microseconds, whatever the guest left unused before: a call of the host's would hear more.
+/// What is with the card counts in it as sent at [`RATE`], and keeps a card busy that sends faster.
+const AHEAD: u64 = 20_000;
+/// The same while the host doesn't: a node that is on the channel in seven slots of 16 in a row gets
+/// frames all that time, and the rest of the time pays for them.
+const AHEAD_ALONE: u64 = 50_000;
+/// The same for a frame that goes before others that wait, by which nodes find each other. Eight
+/// that a node which is gone did not hear cost some 90 ms once the card has said so.
+const AHEAD_OF_OTHERS: u64 = 100_000;
 
 /// Whether an address is one a guest can be on the air with: one node's, made by software, and
 /// none of those `taken` by the host itself or by an access point in reach, whose place it would
@@ -63,6 +71,34 @@ pub fn passes(bytes: &[u8], own: Address) -> Option<Address> {
     (from == own && to != own && to != Address([0; 6])).then_some(to)
 }
 
+/// An action or data frame's header, and the most a driver takes after it: the longest frame that
+/// is not several joined (IEEE80211_MAX_DATA_LEN).
+const HEADER: usize = 24;
+const MOST: usize = 2304;
+
+/// What of `frame` a card's driver is not made for, None where nothing is. Every frame the service
+/// sends goes by this, its own and a guest's, as mac80211 checks none that comes from a listener.
+/// Intel's driver complains in the kernel's log, which stays marked until the host restarts, of one
+/// for a node that the card doesn't have as one of the group owner's, `known`, and of one that is
+/// too long (`iwl_mvm_get_ctrl_vif_queue` and `iwl_mvm_tx_skb_non_sta`, read in Linux 7.3), and of
+/// a priority or a rate that these two kinds of frames can't have.
+pub fn unfit(frame: &[u8], known: impl FnOnce(Address) -> bool) -> Option<&'static str> {
+    let head = frame.first_chunk::<HEADER>();
+    let Some([kind, flags, _, _, a, b, c, d, e, f, ..]) = head else {
+        return Some("it is not whole");
+    };
+    let to = Address([*a, *b, *c, *d, *e, *f]);
+    if !KINDS.contains(kind) || *flags != 0 {
+        Some("it is of a kind the link has none of")
+    } else if frame.len() > HEADER.saturating_add(MOST) {
+        Some("it is too long")
+    } else if to.is_one_node() && !known(to) {
+        Some("it is for a node the card doesn't know")
+    } else {
+        None
+    }
+}
+
 /// `frame` with nothing in the two fields that are the card's to write: how long everyone on the
 /// channel is to stay silent for it, which a card may send as it stands, and its number.
 pub fn cleared(mut frame: Vec<u8>) -> Vec<u8> {
@@ -75,10 +111,21 @@ pub fn cleared(mut frame: Vec<u8>) -> Vec<u8> {
 }
 
 /// Whether a frame heard is short enough for the guest's end, which ends the stream at a message
-/// that is longer than its longest: an action frame's head and longest body. A longer one is an
-/// aggregate, which nothing sends a node that says nothing of taking them.
-pub fn carried(frame: &[u8]) -> bool {
+/// that is longer than its longest: an action frame's head and longest body.
+fn carried(frame: &[u8]) -> bool {
     frame.len() <= LONGEST_BODY.saturating_add(24)
+}
+
+/// What the guest's end gets of a frame heard: the frame itself, or where that is too long, and
+/// several packets are joined in it, a frame for each. Most cards take such a one apart themselves.
+/// Nothing of another frame that is too long.
+pub fn heard(frame: &[u8]) -> Vec<Vec<u8>> {
+    if carried(frame) {
+        return vec![frame.to_vec()];
+    }
+    let mut parts = frame::apart(frame).unwrap_or_default();
+    parts.retain(|part| carried(part));
+    parts
 }
 
 /// The rate that is taken for a frame for one node before the card says, 12 Mbit/s in halves of one.
@@ -101,7 +148,8 @@ pub fn airtime(len: usize) -> u64 {
     once(len, RATE)
 }
 
-/// The same for a frame for a group, which goes out once.
+/// The same for a frame for a group, which goes out once. It is counted at the slowest rate it goes
+/// out at, though a faster one may be named (`radiotap::for_all`).
 pub fn airtime_for_all(len: usize) -> u64 {
     once(len, GROUPS_RATE)
 }
@@ -117,28 +165,47 @@ pub fn kept(len: usize, rate: Option<u8>, retries: Option<u8>, heard: bool) -> u
     once(len, rate.unwrap_or(RATE)).saturating_mul(tries)
 }
 
-/// A guest's share of the air: half of the time.
+/// A guest's share of the air: half of the time while the host uses its own connection on the card,
+/// and nine tenths while it doesn't. Among others' devices the card waits its turn for each frame as
+/// any does.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Share {
     /// When the frames sent so far are paid for.
     paid: u64,
+    /// Whether the host leaves its own connection alone.
+    alone: bool,
 }
 
 impl Share {
-    /// Whether a frame that lasts `lasts` may go at `now`, both in microseconds. It is paid for
-    /// with twice its time.
-    pub fn take(&mut self, lasts: u64, now: u64) -> bool {
-        self.within(AHEAD, lasts, now)
+    /// Whether the host leaves its own connection alone from now on.
+    pub fn is_alone(&mut self, alone: bool) {
+        self.alone = alone;
     }
 
-    /// The same for one that goes before others that wait: it may be as far ahead again.
+    /// The air that data may take ahead.
+    fn ahead(&self) -> u64 {
+        if self.alone { AHEAD_ALONE } else { AHEAD }
+    }
+
+    /// What a frame that lasts `lasts` is paid for with.
+    fn cost(&self, lasts: u64) -> u64 {
+        let more = if self.alone { lasts / 9 } else { lasts };
+        lasts.saturating_add(more)
+    }
+
+    /// Whether a frame that lasts `lasts` may go at `now`, both in microseconds.
+    pub fn take(&mut self, lasts: u64, now: u64) -> bool {
+        self.within(self.ahead(), lasts, now)
+    }
+
+    /// The same for one that goes before others that wait: it may be further ahead.
     pub fn take_ahead(&mut self, lasts: u64, now: u64) -> bool {
-        self.within(AHEAD.saturating_mul(2), lasts, now)
+        self.within(AHEAD_OF_OTHERS, lasts, now)
     }
 
     fn within(&mut self, ahead: u64, lasts: u64, now: u64) -> bool {
         let paid = self.after(lasts, now);
-        let fits = paid <= now.saturating_add(ahead);
+        let fits = paid <= now.saturating_add(self.cost(ahead));
         if fits {
             self.paid = paid;
         }
@@ -148,23 +215,22 @@ impl Share {
     /// When all is paid for once a frame that lasts `lasts` went at `now`.
     fn after(&self, lasts: u64, now: u64) -> u64 {
         let paid = self.paid.max(now);
-        paid.saturating_add(lasts.saturating_mul(2))
+        paid.saturating_add(self.cost(lasts))
     }
 
     /// A frame that was taken for lasting `taken` lasted `kept`, as is known at `now`.
     pub fn settle(&mut self, taken: u64, kept: u64, now: u64) {
-        let twice = |lasts: u64| lasts.saturating_mul(2);
         self.paid = if kept >= taken {
-            let paid = self.paid.max(now);
-            paid.saturating_add(twice(kept.saturating_sub(taken)))
+            self.after(kept.saturating_sub(taken), now)
         } else {
-            self.paid.saturating_sub(twice(taken.saturating_sub(kept)))
+            self.paid
+                .saturating_sub(self.cost(taken.saturating_sub(kept)))
         };
     }
 
     /// How long from `now` until a frame that lasts `lasts` may go.
     pub fn wait(&self, lasts: u64, now: u64) -> u64 {
-        let until = now.saturating_add(AHEAD);
+        let until = now.saturating_add(self.cost(self.ahead()));
         self.after(lasts, now).saturating_sub(until)
     }
 }
@@ -216,6 +282,34 @@ mod tests {
     }
 
     #[test]
+    fn no_frame_goes_that_a_driver_is_not_made_for() {
+        let all = |_: Address| true;
+        let one = |to: Address| to == PEER;
+        let data = write_data(PEER, ME, 7, &[0x60; 60]);
+        for good in [action(Address::ALL, ME), action(PEER, ME), data.clone()] {
+            assert_eq!(unfit(&good, one), None);
+        }
+        // For a node that was forgotten, or never known, whatever the frame. A group is no node.
+        for lost in [action(PEER, ME), data.clone()] {
+            assert!(unfit(&lost, |_| false).is_some());
+        }
+        assert_eq!(unfit(&action(Address::ALL, ME), |_| false), None);
+        for len in 0..HEADER {
+            assert!(unfit(&data[..len], all).is_some());
+        }
+        // One with a priority, which may be none there is or say that packets are joined, a control
+        // frame, and one whose header is longer.
+        for (at, value) in [(0, 0x88), (0, 0xb4), (1, 0x80), (1, 3)] {
+            let mut bad = data.clone();
+            bad[at] = value;
+            assert!(unfit(&bad, all).is_some());
+        }
+        let long = |len: usize| [&data[..HEADER], &vec![0; len]].concat();
+        assert_eq!(unfit(&long(MOST), all), None);
+        assert!(unfit(&long(MOST + 1), all).is_some());
+    }
+
+    #[test]
     fn no_frame_silences_the_channel() {
         for good in [action(PEER, ME), write_data(PEER, ME, 7, &[0x60; 60])] {
             let mut bad = good.clone();
@@ -258,6 +352,30 @@ mod tests {
     }
 
     #[test]
+    fn a_joined_frame_that_is_too_long_reaches_the_guest_in_parts() {
+        let packets = [[0x60; 1500], [0x61; 1500], [0x62; 1500]];
+        let mut whole = write_data(ME, PEER, 0, &[])[..24].to_vec();
+        whole[0] = 0x88;
+        whole.extend([0x80, 0]);
+        for packet in packets {
+            whole.extend([ME.0, PEER.0].concat());
+            whole.extend(1516_u16.to_be_bytes());
+            whole.extend(&write_data(ME, PEER, 7, &packet)[24..]);
+            whole.extend([0; 2]);
+        }
+        let parts = heard(&whole);
+        let came = parts.iter().map(|p| match frame::read(p).unwrap().is {
+            Is::Data(d) => d.packets,
+            Is::Action(_) => panic!(),
+        });
+        assert!(parts.iter().all(|p| carried(p)));
+        assert!(came.eq(packets.map(|p| vec![(ME, p.to_vec())])));
+        assert_eq!(heard(&whole[..whole.len() - 3]), [[0; 0]; 0], "cut short");
+        assert_eq!(heard(&whole[..2328]), [&whole[..2328]], "short enough");
+        assert_eq!(heard(&[0xd0; 2329]), [[0; 0]; 0]);
+    }
+
+    #[test]
     fn a_guest_s_address_is_made_by_software_and_is_not_the_host_s() {
         assert!(is_guests(ME, &[PEER]));
         assert!(!is_guests(ME, &[PEER, ME]));
@@ -276,7 +394,7 @@ mod tests {
     }
 
     #[test]
-    fn a_guest_that_sends_all_the_time_has_half_of_it() {
+    fn a_guest_that_sends_all_the_time_has_half_of_it_or_nearly_all_where_the_host_sends_nothing() {
         let mut share = Share::default();
         let mut sent = 0;
         for now in (0..10_000_000).step_by(100) {
@@ -284,10 +402,26 @@ mod tests {
                 sent += 1_000;
             }
         }
-        assert!((5_000_000..5_200_000).contains(&sent), "{sent}");
-        // It saves nothing up in a quiet time but one burst.
-        let burst = (0..1_000).filter(|_| share.take(1_000, 60_000_000)).count();
-        assert_eq!(burst, 125);
+        assert!((4_990_000..5_030_000).contains(&sent), "{sent}");
+        // It saves nothing up in a quiet time but what a call doesn't hear.
+        for (alone, at, most) in [(false, 60_000_000, 20), (true, 61_000_000, 50)] {
+            share.is_alone(alone);
+            assert_eq!((0..1_000).filter(|_| share.take(1_000, at)).count(), most);
+        }
+        // The host begins to use its connection: the guest waits until it is within its bound.
+        share.is_alone(false);
+        assert!(!share.take(1_000, 61_000_000) && share.wait(1_000, 61_000_000) < 20_000);
+        let (mut share, mut sent) = (Share::default(), [0, 0]);
+        for now in (0..20_000_000).step_by(100) {
+            let host_sends = now >= 10_000_000;
+            share.is_alone(!host_sends);
+            while share.take(1_000, now) {
+                sent[usize::from(host_sends)] += 1_000;
+            }
+        }
+        assert!((8_990_000..9_060_000).contains(&sent[0]), "{sent:?}");
+        // From the moment on that the host sends.
+        assert!((4_990_000..5_030_000).contains(&sent[1]), "{sent:?}");
     }
 
     #[test]
@@ -303,6 +437,40 @@ mod tests {
     }
 
     #[test]
+    fn a_node_that_is_there_in_some_slots_gets_all_of_their_air_while_the_host_sends_nothing() {
+        // A slot is 64 TU. The card has one frame after the other.
+        let there = |slots: u64, now: u64| now / 65_536 % 16 < slots;
+        let sent = |alone: bool, slots: u64| {
+            let (mut share, mut free, mut sent) = (Share::default(), 0, 0);
+            share.is_alone(alone);
+            for now in (0..16 * 65_536 * 10).step_by(50) {
+                if there(slots, now) && now >= free && share.take(350, now) {
+                    (free, sent) = (now + 350, sent + 350);
+                }
+            }
+            sent * 100 / (slots * 65_536 * 10)
+        };
+        assert!(sent(true, 5) >= 99 && sent(true, 7) >= 99);
+        assert!((52..=62).contains(&sent(false, 5)));
+    }
+
+    #[test]
+    fn nodes_can_still_find_each_other_after_eight_frames_that_no_node_heard() {
+        for alone in [false, true] {
+            let mut share = Share::default();
+            share.is_alone(alone);
+            let (taken, kept) = (airtime(1428), kept(1428, None, None, false));
+            for _ in 0..8 {
+                assert!(share.take(taken, 0));
+            }
+            for _ in 0..8 {
+                share.settle(taken, kept, 0);
+            }
+            assert!(!share.take(taken, 0) && share.take_ahead(airtime(300), 0));
+        }
+    }
+
+    #[test]
     fn frames_that_no_node_hears_have_half_of_the_time_too() {
         // Each lasts ten times what it is taken for, and its outcome comes that much later.
         let (mut share, mut free, mut sent) = (Share::default(), 0, 0);
@@ -314,13 +482,13 @@ mod tests {
                 share.settle(taken, kept, now);
             }
         }
-        assert!((10_000_000..10_400_000).contains(&sent), "{sent}");
+        assert!((9_980_000..10_100_000).contains(&sent), "{sent}");
         // What cost less gives the rest back, and saves nothing up.
         let mut share = Share::default();
-        assert!(share.take(100_000, 0));
-        share.settle(100_000, 10_000, 0);
-        assert_eq!(share.after(0, 0), 20_000);
-        share.settle(100_000, 0, 1_000_000);
+        assert!(share.take(20_000, 0) && !share.take(1, 0));
+        share.settle(20_000, 2_000, 0);
+        assert_eq!(share.after(0, 0), 4_000);
+        share.settle(20_000, 0, 1_000_000);
         assert_eq!(share.after(0, 1_000_000), 1_000_000);
     }
 }

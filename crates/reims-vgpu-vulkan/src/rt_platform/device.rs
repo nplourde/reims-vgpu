@@ -81,8 +81,10 @@ use super::answers::{self, Facts};
 use super::argument;
 use super::buffer::{self, KnownBlocks};
 use super::command::DeviceLoss;
+use super::guess::Guessed;
 use super::heap;
 use super::library::{self, RtLibrary};
+use super::owed_merges::OwedMerges;
 use super::pipeline::{self, Numbering};
 use super::queue::RtQueue;
 use super::render_pipeline;
@@ -94,6 +96,9 @@ use super::{RtObj, RtPlatform};
 /// The log target of the device's lines.
 const TARGET: &str = "reims_vgpu_vulkan::rt_platform";
 
+/// The runtime's thread that submits a device's work.
+const SUBMIT_THREAD: &str = "m2v-submit";
+
 /// The threads the runtime serves a device with, which it starts itself with the device: the one
 /// that submits, the one that hears of each completion, the one that does its work for what the
 /// host makes due while it waits on the GPU, the one that destroys and the one that makes memory.
@@ -101,12 +106,22 @@ const TARGET: &str = "reims_vgpu_vulkan::rt_platform";
 /// (architecture 6.5). The runtime's other threads end with a call that waits for them, which
 /// their panic goes on in, or do nothing a caller waits for.
 pub const RUNTIME_THREADS: [&str; 5] = [
-    "m2v-submit",
+    SUBMIT_THREAD,
     "m2v-complete",
     "m2v-host",
     "m2v-reaper",
     "m2v-blocks",
 ];
+
+/// The runtime's threads that take the place of the one that hears of each completion while a
+/// handler keeps that one, as many as it starts for the purpose, all of this name.
+pub const STANDBY_THREADS: &str = "m2v-standby";
+
+/// Whether a thread of the runtime's named `name` serves a device: one of those it starts with it
+/// ([`RUNTIME_THREADS`]) or of those it starts in their place ([`STANDBY_THREADS`]).
+pub fn serves_a_device(name: &str) -> bool {
+    RUNTIME_THREADS.contains(&name) || name == STANDBY_THREADS
+}
 
 /// One of rt's figures on the counts line.
 struct Figure {
@@ -246,6 +261,8 @@ counts! {
     "rt-resolves" resolves;
     "rt-resolve-copies" resolve_copies, degrades;
     "rt-resolve-copy-bytes" resolve_copy_bytes;
+    "rt-aside-copies" aside_copies, degrades;
+    "rt-aside-copy-bytes" aside_copy_bytes;
     "rt-plane-copies-in" plane_copies_in, degrades;
     "rt-plane-copy-in-bytes" plane_copy_in_bytes;
     "rt-plane-copies-out" plane_copies_out, degrades;
@@ -270,7 +287,6 @@ counts! {
     "rt-early-passes-vertex-write" early_passes_vertex_write;
     "rt-early-passes-vertex-address" early_passes_vertex_address;
     "rt-early-passes-execution" early_passes_execution;
-    "rt-early-passes-visibility" early_passes_visibility;
     "rt-early-passes-remembered" early_passes_remembered;
     "rt-unread-texture-declarations" unread_texture_declarations, degrades;
     "rt-sparse-binds" sparse_binds;
@@ -869,8 +885,14 @@ pub struct RtDevice {
     /// The fills of the stages rt refuses for a compile not in its store (`super::stage`), which
     /// its encoders' dispatches wait for.
     stage_fills: Arc<StageFills<StageKey>>,
+    /// The libraries its held creates' guesses were handed out for (`super::guess`).
+    guessed: Guessed,
     /// rt's `DeviceOptions::host_memory_limit` it was opened with.
     memory_limit: Option<u64>,
+    /// The merges its command buffers owe the guest's pages (`super::owed_merges`).
+    owed_merges: Arc<OwedMerges>,
+    /// Its heaps' budgets looked at while it lives (`super::heaps`).
+    _heaps: Option<super::heaps::Watch>,
 }
 
 /// Where a device's GPU lies on the host, as Vulkan answers it, which the host's video opens its
@@ -890,6 +912,11 @@ pub struct HostGpu {
 }
 
 impl RtDevice {
+    /// The merges its command buffers owe the guest's pages (`super::owed_merges`).
+    pub(super) fn owed_merges(&self) -> &Arc<OwedMerges> {
+        &self.owed_merges
+    }
+
     /// rt's device.
     pub fn rt(&self) -> &rt::Device {
         &self.rt
@@ -933,6 +960,11 @@ impl RtDevice {
     /// The fills of the stages rt refuses for a compile not in its store (`super::stage`).
     pub fn stage_fills(&self) -> &Arc<StageFills<StageKey>> {
         &self.stage_fills
+    }
+
+    /// The libraries its held creates' guesses were handed out for (`super::guess`).
+    pub(super) fn guessed(&self) -> &Guessed {
+        &self.guessed
     }
 
     /// Its history of released ranges (`super::fault`), which the tables' objects record their
@@ -1258,6 +1290,10 @@ pub fn open(page_size: u64, host_memory_limit: Option<u64>) -> Result<RtObj<RtDe
     let memory_limit = options.host_memory_limit;
     let shared_limit = memory_limit.filter(|_| shares);
     let device = rt::Device::new(physical, options)?;
+    // A guest's commit waits for rt's submit thread, which runs none of the platform's code to ask
+    // for itself (`crate::os`'s "The wake slice"): it is there, and named, once the device is.
+    #[cfg(target_os = "linux")]
+    crate::os::give_wake_slice(SUBMIT_THREAD);
     // Where it binds no several dma-bufs behind one buffer, a view more than one holds is mapped
     // from its files from the first (`buffer`'s docs, "Pages no pin takes").
     #[cfg(target_os = "linux")]
@@ -1333,6 +1369,8 @@ pub fn open(page_size: u64, host_memory_limit: Option<u64>) -> Result<RtObj<RtDe
         facts.name, facts.vendor_id, facts.device_id
     );
     let known = KnownBlocks::default();
+    // SAFETY: the instance listed the device.
+    let heaps = unsafe { super::heaps::watch(&instance, physical.raw()) };
     // rt's record of the last command buffers, which a loss's lines read from the device where
     // rt read no report of the fault (`super::fault`).
     let recorded = device.clone();
@@ -1361,7 +1399,10 @@ pub fn open(page_size: u64, host_memory_limit: Option<u64>) -> Result<RtObj<RtDe
         host_gpu,
         loss,
         stage_fills,
+        guessed: Guessed::default(),
         memory_limit,
+        owed_merges: Arc::default(),
+        _heaps: heaps,
     }))
 }
 
@@ -1378,9 +1419,13 @@ struct RtForms<'a> {
     /// `unified_layouts`, under which every image's home is the general layout,
     /// `pipeline_libraries`, under which each render content's `VkPipeline`s are links of its
     /// graphics pipeline libraries, `raster_order`, under which a device without the feedback
-    /// loop orders a subpass's reads of its own colours as input attachments within a draw, and
-    /// `wide_lines`, without which every line is 1 pixel wide.
-    floor: [(&'static str, bool); 15],
+    /// loop orders a subpass's reads of its own colours as input attachments within a draw,
+    /// `wide_lines`, without which every line is 1 pixel wide, and
+    /// `buffer_device_address_capture_replay`, under which the pool's memory can be made again at
+    /// its address: AMD's driver for Windows keeps such memory at the top of the address space,
+    /// and builds that made it there lost the device at addresses that mixed that range's high
+    /// byte with the other memory's low bits.
+    floor: [(&'static str, bool); 16],
     /// The translator's profile's `limits().max_compute_shared_memory_size`.
     max_compute_shared_memory_size: u32,
     /// The profile's `push_window()`.
@@ -1423,7 +1468,8 @@ impl<'a> RtForms<'a> {
                 unified_layouts,
                 pipeline_libraries,
                 raster_order,
-                wide_lines
+                wide_lines,
+                buffer_device_address_capture_replay
             ),
             max_compute_shared_memory_size: profile.limits().max_compute_shared_memory_size,
             push_window: profile.push_window(),
@@ -1682,6 +1728,7 @@ fn facts(
             device.supports_provoking_vertex_mode(),
             device.supports_triangle_fill_mode(rt::TriangleFillMode::Points),
             device.supports_primitive_restart_index(),
+            device.supports_open_gl_depth_mode(),
         ),
         raster_order_groups: floor.features.interlock.fragment_shader_pixel_interlock == vk::TRUE,
         mesh_shaders: render_pipeline::makes_mesh_states(device),
@@ -2831,6 +2878,7 @@ mod tests {
                 ("pipeline_libraries", false),
                 ("raster_order", true),
                 ("wide_lines", false),
+                ("buffer_device_address_capture_replay", true),
             ],
             max_compute_shared_memory_size: 65536,
             push_window: 256,
@@ -2845,9 +2893,9 @@ mod tests {
              maximal_reconvergence false, subgroup_uniform_control_flow true, \
              texel_offset_operand false, attachment_reads true, feedback_loop false, \
              tile_image_color_read false, unified_layouts true, pipeline_libraries false, \
-             raster_order true, wide_lines false; profile: max_compute_shared_memory_size 65536, \
-             push_window 256, subgroups [32, 64]; unified_memory false; driver_bugs \
-             [PipelineLibraries]"
+             raster_order true, wide_lines false, buffer_device_address_capture_replay true; \
+             profile: max_compute_shared_memory_size 65536, push_window 256, subgroups [32, 64]; \
+             unified_memory false; driver_bugs [PipelineLibraries]"
         );
     }
 
@@ -3383,6 +3431,18 @@ mod tests {
         let mut known = RUNTIME_THREADS;
         known.sort_unstable();
         assert_eq!(named, known);
+    }
+
+    /// The runtime's submit thread, which every commit of the guest's waits for, runs with the wake
+    /// slice from the device's making, before any command buffer: it may run no handler of ours,
+    /// from which it could ask. A rename of it shows here
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_runtime_s_submit_thread_has_the_wake_slice_from_the_device_s_making_on_vulkan() {
+        let platform = RtPlatform::new();
+        let _device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        let slices = crate::os::slices_of(SUBMIT_THREAD);
+        assert_eq!(slices, [crate::os::WAKE_SLICE_NS]);
     }
 
     /// The rt platform's device on the GPU the test holds: made once and answered at every ask,

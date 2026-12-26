@@ -1,0 +1,288 @@
+#!/usr/bin/env bash
+# The workspace's tests on several Linux GPUs from one build. A job that holds no GPU builds the
+# test binaries into an archive (`cargo nextest archive`), then one job per card, all at once,
+# unpacks it and runs the tests on that card, compiling nothing:
+#
+#   scripts/internal/test-archive.sh --build-on NODE[,NODE...] CARD[/NODE][,CARD[/NODE]...]...
+#     [-- NEXTEST-ARGS...]
+#
+# CARD is what `potluck dispatch --gpu` takes, best a vendor:device, and /NODE the machine it must
+# be in, where several have one. With several joined by commas, the first to have room does the
+# work: the first named is asked alone for ten seconds, then all of them. A machine that a queued
+# job wants to itself is not asked where another is named. NEXTEST-ARGS go to `cargo nextest run`
+# in each card's job (`-E 'package(reims-vgpu-vulkan)'`, `--run-ignored only`). It runs from a clean
+# checkout, at its HEAD, prints each card's result and fails where the build or a card's tests did.
+# A test that lacks what it needs on a card says `skipped: ` and why, and passes: the result has how
+# many did, and the reasons.
+#
+# The archive goes from the build to the runs over network storage every Linux node mounts at the
+# same path (DIR/test-archives below), in a directory of the run's own, where it stays only until
+# each card's job has copied it into its workspace: the last to do so removes the directory. A job
+# that never gets there leaves it, and the next build removes any older than two days. Each half
+# first checks that a network share is mounted there, and stops with the node's name where none is,
+# so that no archive lands on a node's own disk.
+#
+# A card's job runs on the GPU it holds and opens no other: it names the card to the library
+# (MESA_VK_DEVICE_SELECT) and to the VA-API tests (RVG_VAAPI_NODE), offers Vulkan its vendor's
+# driver alone and CUDA nothing unless it is an NVIDIA card. An NVIDIA card's tests run under
+# nextest's `nvidia` profile (.config/nextest.toml). No job leaves core dumps: the death tests
+# crash on purpose.
+#
+# Environment: PRIORITY (the jobs' potluck priority, default 3), LANE (their `lane` label, default
+# test-archive), BUILD_RAM and TEST_RAM (GiB each job reserves, default 9 and 6), OUT (where the
+# jobs' logs go, default target/test-archive), CARRY (CHECKOUT@COMMIT, a metal2vulkan not public yet,
+# which the build takes: dev-env.sh). A card's workspace stays held for an hour, with the archive in it,
+# for a run again of what failed; the script prints the command.
+#
+# In a job it runs as `test-archive.sh --job build DIR` or `--job run DIR CARD/CARDS [NEXTEST-ARGS...]`,
+# the job for the CARDth of CARDS, each of which copies the archive.
+set -uo pipefail
+
+share=/lab
+here=${POTLUCK_NODE:-$(uname -n)}
+root=$share/test-archives
+say() { echo "test-archive: $*"; }
+die() { echo "test-archive: $*" >&2; exit 1; }
+
+# need_share: ends the job unless $share is a network file system's mount on this machine. The
+# directory alone is not enough: it may be there with nothing mounted. Reading it first mounts it
+# where systemd does so on use.
+need_share() {
+  timeout 30 ls "$share/" > /dev/null 2>&1
+  findmnt --noheadings --types nfs,nfs4 --mountpoint "$share" > /dev/null ||
+    die "$here has no network share mounted at $share, over which the archive travels"
+}
+
+# said_skipped: nextest's output, run with --success-output immediate, without what the tests that
+# passed printed, and at its end how many of them said that they skipped themselves, by reason.
+said_skipped() {
+  awk '
+    /^ +[A-Z][A-Z +0-9-]* \[/ { passed = $1 == "PASS" || $1 == "LEAK"; if (passed) print; test++; }
+    /^(────| +Summary \[)/ { passed = 0 }
+    !passed { print; fflush() }
+    passed && (/^ +skipped: / || /: skipped$/) {
+      sub(/^ +(skipped: )?/, ""); sub(/: skipped$/, "")
+      reasons[$0]++
+      if (last != test) { tests++; last = test }
+    }
+    END {
+      if (tests) printf "test-archive: %d of the tests that passed skipped themselves\n", tests
+      for (why in reasons) printf "test-archive: skipped by %d: %s\n", reasons[why], why
+    }'
+}
+
+cd "$(dirname "${BASH_SOURCE[0]}")/../.." || exit 1
+
+# ---------------------------------------------------------------------------------------------
+# In a job.
+if [ "${1:-}" = --job ]; then
+  job=${2:?--job build or run} dir=${3:?--job $2 DIR}
+  shift 3
+  ulimit -c 0
+  file=target/tests.tar.zst
+  head=$(git rev-parse HEAD)
+  mkdir -p target
+  . scripts/internal/dev-env.sh
+  say "$job ${head:0:12} on $here, workspace $(basename "$PWD")"
+  case $job in
+    build)
+      need_share
+      # Directories of runs that ended before every card took its copy.
+      find "$root" -mindepth 1 -maxdepth 1 -type d -mmin +2880 -exec rm -r {} + 2> /dev/null
+      SECONDS=0
+      cargo nextest archive --workspace --archive-file "$file" || die "the build failed"
+      built=$SECONDS
+      mkdir -p "$dir" && cp "$file" "$dir/tests.part" && echo "$head" > "$dir/commit" &&
+        mv "$dir/tests.part" "$dir/tests.tar.zst" || die "writing $dir failed"
+      say "built $head in $built s, $(($(wc -c < "$file") / 1048576)) MiB, copied in $((SECONDS - built)) s"
+      ;;
+    run)
+      card=${1:?--job run DIR CARD/CARDS}
+      shift
+      SECONDS=0
+      if [ ! -f "$file" ]; then # a run again in the same workspace has it
+        need_share
+        [ -f "$dir/tests.tar.zst" ] || die "$dir/tests.tar.zst is gone"
+        [ "$(cat "$dir/commit")" = "$head" ] || die "$dir is another commit's archive"
+        cp "$dir/tests.tar.zst" "$file.part" && mv "$file.part" "$file" || die "copying the archive failed"
+        : > "$dir/taken.${card%/*}"
+        taken=("$dir"/taken.*)
+        [ ${#taken[@]} -lt "${card#*/}" ] || rm -r "$dir"
+      fi
+      copied=$SECONDS
+
+      gpu=${POTLUCK_GPUS:-}
+      case $gpu in
+        *,*) die "the job holds several GPUs ($gpu): it must hold the one to test" ;;
+        *:*@*) ;;
+        *) die "the job holds no GPU" ;;
+      esac
+      id=${gpu%%@*} pci=${gpu#*@}
+      export MESA_VK_DEVICE_SELECT="$id!"
+      node=$(readlink -f "/dev/dri/by-path/pci-$pci-render") && export RVG_VAAPI_NODE="$node"
+      profile=default driver=
+      case $id in
+        10de:*) profile=nvidia driver=nvidia_icd ;;
+        1002:*) driver=radeon_icd ;;
+        8086:*) driver=intel_icd ;;
+      esac
+      [ -n "$driver" ] || die "no Vulkan driver known for $id"
+      [ "$driver" = nvidia_icd ] || export CUDA_VISIBLE_DEVICES=-1
+      VK_DRIVER_FILES=$(ls /etc/vulkan/icd.d/$driver*.json /usr/share/vulkan/icd.d/$driver*.json 2> /dev/null | head -1)
+      [ -n "$VK_DRIVER_FILES" ] || die "no $driver*.json in Vulkan's driver directories"
+      export VK_DRIVER_FILES
+
+      # Unpacked in the workspace, so runs of one archive on one node share nothing.
+      rm -rf target/tests && mkdir target/tests || exit 1
+      say "GPU $id at $pci, profile $profile, $VK_DRIVER_FILES"
+      cargo-nextest nextest run --archive-file "$file" --extract-to target/tests \
+        --workspace-remap . --profile "$profile" --no-fail-fast --success-output immediate "$@" 2>&1 | said_skipped
+      rc=${PIPESTATUS[0]}
+      say "tests exit $rc, copied in $copied s, unpacked and ran in $((SECONDS - copied)) s"
+      exit $rc
+      ;;
+    *) die "--job build or run" ;;
+  esac
+  exit 0
+fi
+
+# ---------------------------------------------------------------------------------------------
+# Where it was started.
+usage() {
+  echo "usage: scripts/internal/test-archive.sh --build-on NODE[,NODE...] CARD[/NODE][,CARD[/NODE]...]... [-- NEXTEST-ARGS...]" >&2
+  exit 2
+}
+build_on=
+cards=()
+while [ $# -gt 0 ]; do
+  case $1 in
+    --build-on) build_on=${2:-}; shift; shift || usage ;;
+    --) shift; break ;;
+    -*) usage ;;
+    *) cards+=("$1"); shift ;;
+  esac
+done
+[ -n "$build_on" ] && [ ${#cards[@]} -gt 0 ] || usage
+
+commit=$(git rev-parse HEAD) || exit 1
+dir=$root/${commit:0:12}-$(date +%s)-$$
+out=${OUT:-target/test-archive}
+mkdir -p "$out"
+common=(--json --kill-on-stall --without-submodule vendor/qemu --priority "${PRIORITY:-3}"
+  --label "lane=${LANE:-test-archive}")
+script=scripts/internal/test-archive.sh
+
+# send NAME PLACE DISPATCH-ARGS...: dispatches a job to PLACE (NODE, CARD/NODE or CARD), and leaves its
+# id in $id and what the dispatch said in $out/NAME.json.
+send() {
+  local name=$1 place=$2 on=(--on linux)
+  shift 2
+  case $place in *:*) on+=(--gpu "${place%%/*}") ;; esac
+  case $place in
+    */*) on+=(--on "node=${place#*/}") ;;
+    *:*) ;;
+    *) on+=(--on "node=$place") ;;
+  esac
+  scripts/internal/dispatch.sh "${common[@]}" "${on[@]}" "$@" > "$out/$name.json" 2> "$out/$name.err" ||
+    { cat "$out/$name.json" "$out/$name.err" >&2; return 125; }
+  id=$(sed -n 's/.*"job":"\([^"]*\)".*/\1/p' "$out/$name.json" | head -1)
+  [ -n "$id" ] || { cat "$out/$name.json" "$out/$name.err" >&2; return 125; }
+  say "$name: job $id"
+}
+
+# unclaimed PLACE[,PLACE...]: how many of the places are on no machine that a queued job wants to
+# itself, or all where each is on one, and then all of them, those first.
+unclaimed() {
+  potluck status --json 2> /dev/null | python3 -I -c '
+import json, sys
+places = sys.argv[1].split(",")
+try:
+    queued = json.load(sys.stdin)["queued"]
+    wanted = {j["spec"]["on"].get("node") for j in queued
+              if j["spec"]["request"]["exclusive"] or j["spec"].get("hold_line")}
+except (ValueError, KeyError):
+    wanted = set()
+places.sort(key=lambda p: p.rpartition("/")[2] in wanted)
+own = sum(p.rpartition("/")[2] not in wanted for p in places)
+print(own or len(places), ",".join(places))' "$1"
+}
+
+# job NAME PLACE[,PLACE...] DISPATCH-ARGS...: has the first of the places with room do the job, waits,
+# and returns its exit code, its log in $out/NAME.log and the place in $out/NAME.place. It is sent to
+# the first place, after 10 s to the others on machines that no job waits to have to itself, and after
+# a minute to every one: a job there keeps the one that waits from starting, but the machines left to
+# this one were full for that minute.
+job() {
+  local name=$1 places at=0 n id state ids=() began=$SECONDS own to
+  read -r own places <<< "$(unclaimed "$2")"
+  IFS=, read -ra places <<< "$places"
+  shift 2
+  send "$name" "${places[0]}" "$@" || return
+  ids=("$id")
+  while [ ${#places[@]} -gt 1 ]; do
+    to=1
+    [ $((SECONDS - began)) -lt 10 ] || to=$own
+    [ $((SECONDS - began)) -lt 60 ] || to=${#places[@]}
+    for ((n = ${#ids[@]}; n < to; n++)); do
+      send "$name-or-$n" "${places[n]}" "$@" || id=
+      ids+=("$id")
+    done
+    for n in "${!ids[@]}"; do
+      [ -n "${ids[n]}" ] || continue
+      state=$(potluck why "${ids[n]}" 2> /dev/null | sed -n "s/^job ${ids[n]} //p" | head -1)
+      case $state in "" | *queued*) ;; *) at=$n; break 2 ;; esac
+    done
+    sleep 3
+  done
+  for n in "${!ids[@]}"; do
+    [ "$n" = "$at" ] || [ -z "${ids[n]}" ] || potluck cancel "${ids[n]}" > /dev/null 2>&1
+  done
+  echo "${places[at]}" > "$out/$name.place"
+  [ ${#ids[@]} = 1 ] || say "$name: ${places[at]} has room"
+  potluck wait "${ids[at]}" > "$out/$name.log" 2>&1
+}
+
+start=$(date +%s)
+job build "$build_on" --timeout 30m --ram "${BUILD_RAM:-9}" --cpu 16 ${CARRY:+--carry "$CARRY"} -- \
+  bash -lc "exec $script --job build '$dir'"
+rc=$?
+grep '^test-archive: ' "$out/build.log"
+[ $rc = 0 ] || { tail -40 "$out/build.log" >&2; die "the build's job failed ($rc), its log $out/build.log"; }
+
+args=
+[ $# = 0 ] || args=$(printf ' %q' "$@")
+number=0
+for card in "${cards[@]}"; do
+  number=$((number + 1))
+  name=$number-${card//[^A-Za-z0-9]/-}
+  (
+    job "$name" "$card" --timeout 30m --ram "${TEST_RAM:-6}" --cpu 16 --hold 1h -- \
+      bash -lc "exec $script --job run '$dir' $number/${#cards[@]}$args"
+    echo $? > "$out/$name.rc"
+  ) &
+done
+wait
+
+failed=0 number=0
+for card in "${cards[@]}"; do
+  number=$((number + 1))
+  name=$number-${card//[^A-Za-z0-9]/-}
+  rc=$(cat "$out/$name.rc")
+  card=$(cat "$out/$name.place" 2> /dev/null || echo "$card")
+  summary=$(grep -a 'Summary \[' "$out/$name.log" 2> /dev/null | tail -1 | sed 's/^ *//')
+  workspace=$(sed -n 's/^test-archive: run .*, workspace //p' "$out/$name.log" 2> /dev/null | head -1)
+  skipped=$(sed -n 's/^test-archive: \([0-9]*\) of the tests that passed skipped themselves$/\1/p' "$out/$name.log" 2> /dev/null)
+  [ -z "$skipped" ] || summary="$summary, of them $skipped skipped themselves"
+  if [ "$rc" = 0 ]; then
+    echo "PASS $card: $summary"
+  else
+    failed=1
+    [ -n "$summary" ] || summary="no tests ran: $(grep -a '^test-archive: ' "$out/$name.log" 2> /dev/null | tail -1)"
+    echo "FAIL $card (exit $rc): $summary, log $out/$name.log"
+    [ -z "$workspace" ] || echo "     again: potluck dispatch --timeout 30m --ram ${TEST_RAM:-6} --gpu ${card%%/*} --workspace $workspace --without-submodule vendor/qemu -- bash -lc \"exec $script --job run - 1/1 -E 'test(=NAME)'\""
+  fi
+  sed -n 's/^test-archive: \(skipped by .*\)$/     \1/p' "$out/$name.log" 2> /dev/null
+  [ -z "$workspace" ] || echo "     done with it: potluck release $workspace"
+done
+echo "$(($(date +%s) - start)) s in all"
+exit $failed

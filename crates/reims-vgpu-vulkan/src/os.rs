@@ -53,6 +53,23 @@ use windows as host_os;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+/// Whether the system ended every thread of the process but this one, at its exit, and what one
+/// writes on stderr then (`os/windows/exit.rs`).
+#[cfg(windows)]
+pub(crate) use host_os::{threads_ended, write_stderr};
+/// Whether the system ended every thread of the process but this one before the exit handlers run:
+/// never here, where they run while the others go on.
+#[cfg(not(windows))]
+pub(crate) fn threads_ended() -> bool {
+    false
+}
+/// Writes `bytes` on stderr, in one write where the file takes them so. What it does not take is
+/// lost: there is nowhere else to say it.
+#[cfg(not(windows))]
+pub(crate) fn write_stderr(bytes: &[u8]) {
+    let _ = std::io::Write::write_all(&mut std::io::stderr(), bytes);
+}
+
 #[cfg(unix)]
 use home::cache_directory as host_cache_directory;
 #[cfg(windows)]
@@ -66,6 +83,8 @@ pub use compile_helper::{GuestRamHeld, hold_guest_ram};
 /// (`os/linux/vm.rs`).
 #[cfg(target_os = "linux")]
 pub use host_os::RegionMemory;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use host_os::Scattered;
 #[cfg(test)]
 pub(crate) use host_os::allocate_aliasable;
 /// The calling thread, one on the guest's wake path, asks for the user-initiated QoS class, the
@@ -73,6 +92,9 @@ pub(crate) use host_os::allocate_aliasable;
 /// (`os/macos/hints.rs`, "The wake path").
 #[cfg(target_os = "macos")]
 pub use host_os::ask_wake_slice;
+/// Asks for the wake slice for the process's threads of a name, on Linux (`os/linux/hints.rs`).
+#[cfg(target_os = "linux")]
+pub(crate) use host_os::give_wake_slice;
 /// The calling thread keeps its whole name for the pacing line, which Linux cuts at 15 bytes
 /// (`os/linux/thread_times.rs`).
 #[cfg(target_os = "linux")]
@@ -81,14 +103,14 @@ pub(crate) use host_os::keep_thread_name;
 /// more is followed by a trim of the heap on a thread of its own, which hands back to Linux the
 /// memory the make's translation left free (`os/linux/heap_trim.rs`); nothing on other hosts.
 pub use host_os::make_ended;
-/// The calling thread's CPU slice, for the tests of the threads that ask for the wake slice, on
-/// Linux (`os/linux/hints.rs`).
-#[cfg(all(test, target_os = "linux"))]
-pub(crate) use host_os::own_slice;
 /// The calling thread, one on the guest's wake path, asks the scheduler for the shortest CPU slice
 /// it grants, on Linux (`os/linux/hints.rs`, "The wake slice"); and the slice it asks.
 #[cfg(target_os = "linux")]
 pub use host_os::{WAKE_SLICE_NS, ask_wake_slice};
+/// The calling thread's CPU slice, and those of the process's threads of a name, for the tests of
+/// the threads that ask for the wake slice, on Linux (`os/linux/hints.rs`).
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use host_os::{own_slice, slices_of};
 /// The calling thread, one on the guest's wake path, keeps its scheduling: Windows takes no
 /// request for a thread's CPU slice.
 #[cfg(windows)]
@@ -128,9 +150,10 @@ pub(crate) use host_os::{PAGE, mapped, writable};
 /// Whether some of a range's pages lie in a view mapped through a dma-buf, which no kernel pin
 /// takes, as the rt platform asks before it hands rt their pointer, and dma-bufs of a range's
 /// pages cut for rt to bind behind one buffer where one dma-buf does not hold them, on Linux
-/// (`os/linux/device_lend.rs`).
+/// (`os/linux/device_lend.rs`). And one dma-buf of several imports' pages, and how many runs of
+/// file pages a range is.
 #[cfg(target_os = "linux")]
-pub(crate) use host_os::{dma_bufs_of_host, through_dma_bufs};
+pub(crate) use host_os::{dma_buf_of_members, dma_bufs_of_host, runs_behind, through_dma_bufs};
 /// The settings, from the rt platform's device as it is made and at rt's first refusal of a
 /// view's one dma-buf, of views mapped from their files for the imports of their pages, on Linux
 /// (`os/linux/import.rs`).

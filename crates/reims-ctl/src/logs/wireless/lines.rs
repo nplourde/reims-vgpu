@@ -73,6 +73,10 @@ fn fill(shape: &str, line: &str) -> Option<String> {
     match name {
         "n" => run(|c| c.is_ascii_digit(), 20),
         "hex" => run(|c| c.is_ascii_digit() || matches!(c, 'a'..='f'), 8),
+        "driver" => run(
+            |c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_',
+            40,
+        ),
         "bus" => [
             "org.freedesktop.DBus.Error.",
             "org.freedesktop.NetworkManager.",
@@ -84,6 +88,7 @@ fn fill(shape: &str, line: &str) -> Option<String> {
         "hidden" => whole("(not shown)".into()),
         "asks" => whole(list(line, &["{asked} x{n}", "{asked} x{n} ({n} bytes)"])),
         "lefts" => whole(list(line, &["{left} ({n})"])),
+        "rates" => whole(list(line, &["{n} by {rate}"])),
         section => {
             let filled = (shapes().get(section)?.iter())
                 .find_map(|one| fill(&format!("{one}{after}"), line))?;
@@ -206,16 +211,41 @@ mod tests {
             "left out: 0 refused, 1 past the share, 2 longer than the kernel takes, 3 not sent, 4 \
              to nodes the card won't know, 5 to nodes that aren't there, 6 too long to hear",
             "no radio for a VM's direct link: the Wi-Fi card is being tried",
+            "no radio for a VM's direct link: the host uses the Wi-Fi card itself, and its driver \
+             iwlmld wasn't shown to stand both",
+            "no radio for a VM's direct link: a Wi-Fi card with the driver mt7921e may stop for good \
+             with it",
+            "the host's own connection, beside a VM's direct link: lost, reason 4 from this computer",
+            "the direct link goes to channel 157, where its node is in 15 of 16 slots, from channel \
+             6, where it is in 1",
+            "data heard for the VM: 900 frames, 12 sent again, 880 by older rate 54",
+            "data heard for the VM: 900 frames, 12 sent again, 880 by 802.11ac MCS 7 x2, 20 by \
+             older rate 6",
+            "data heard for the VM: 900 frames, 12 sent again",
+            "what nodes near said of themselves: 40 frames, 0 sent again, 39 by older rate 6, 1 by \
+             older rate 24",
         ] {
             says("airdrop", whole, Some(whole));
         }
         let again = "the host's Wi-Fi card is Anna's again";
         says("airdrop", again, None);
         says("airdrop", "the Wi-Fi card was tried: Anna", None);
+        let named =
+            "the host's own connection, beside a VM's direct link: lost, reason 4 from Anna";
+        says("airdrop", named, None);
         says(
             "airdrop",
             "the Wi-Fi card doesn't take the direct link: Anna's phone",
             Some("the Wi-Fi card doesn't take the direct link: (its text is not shown)"),
+        );
+        says(
+            "airdrop",
+            "what nodes near said of themselves: 3 frames, 0 sent again, 2 by older rate 6, 1 by \
+             Anna's phone",
+            Some(
+                "what nodes near said of themselves: 3 frames, 0 sent again, 2 by older rate 6, 1 \
+                 more (not shown)",
+            ),
         );
         let refused = std::io::Error::from_raw_os_error(1);
         says(

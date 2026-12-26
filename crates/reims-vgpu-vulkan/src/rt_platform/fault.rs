@@ -149,8 +149,17 @@
 //! already, a load of its id and its role and, where the list's last name is another, a look
 //! through the at most [`IDS_KEPT`] names it keeps.
 //!
+//! **The guest's pipeline states** ([`FaultWatch::pipelines`]): lines after those, of what each
+//! decoder kept of the last creates and ends of its pipeline states ([`LiveObjects::pipelines`],
+//! `reims_vgpu`'s `graphics::makes`): the creates of the states that the command buffers in
+//! flight at the loss held, by rt's timing of it (`LossTiming::unfinished`), whatever they set and
+//! however many of their queue came after them, and of those that rt's record says a command
+//! buffer not complete set, one the loss ended among them, by which their ids there are read; and
+//! what was created or ended from 3 s before the last completion rt saw to 1 s after it.
+//!
 //! **What is kept before the loss.** The tables are walked at the loss, with no record of them
-//! kept before it beside the history of their objects' releases.
+//! kept before it beside the history of their objects' releases and the decoders' record of
+//! their pipeline states' creates and ends.
 //!
 //! **Bounded waits.** The lines are written on the thread that reads the first failed command
 //! buffer's error, rt's completion thread among them, which a lock's holder may be waiting for: a
@@ -800,6 +809,25 @@ impl Recent {
         }
         text
     }
+}
+
+/// The guest's ids of the pipeline states that rt's record of the last command buffers, `recent`,
+/// names of those not complete: not retired, or retired with the loss, as rt ends them before the
+/// lines are written where the driver gave no report. Before them `held`, the states that rt says
+/// the command buffers in flight at the loss held. Each once, in the order given.
+fn set_and_open(recent: &[Recent], held: &[rt::BoundState]) -> Vec<u64> {
+    let open = |r: &&Recent| {
+        !r.retired || matches!(r.error, Some(rt::CommandBufferError::DeviceLost { .. }))
+    };
+    let mut ids = Vec::new();
+    let set = (recent.iter().filter(open)).flat_map(|r| r.first.iter().chain(&r.last));
+    for state in held.iter().chain(set) {
+        let (rt::BoundState::Compute(id) | rt::BoundState::Render(id)) = *state;
+        if id != 0 && !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ids
 }
 
 /// The lines of rt's record of the last command buffers, `recent`, each after `head` and with its
@@ -1763,6 +1791,11 @@ pub trait LiveObjects: Send + Sync {
     fn walk(&self) -> Walked;
     /// Whether the tables are still there: false once their decoder went.
     fn live(&self) -> bool;
+    /// What the decoder kept of the guest's pipeline states' creates and ends, a line's text each
+    /// with no newline (`reims_vgpu`'s `graphics::makes`): of `used`, the ids of those the command
+    /// buffers not complete set, and of what came near `stopped`, when the last completion was
+    /// seen, on the wall clock in nanoseconds.
+    fn pipelines(&self, used: &[u64], stopped: u64) -> Vec<String>;
 }
 
 /// What a live buffer of the tables adds: its range, or, for one in an exported block of its own,
@@ -2142,6 +2175,37 @@ impl FaultWatch {
         lines
     }
 
+    /// The lines of what the decoders kept of the guest's pipeline states ([`LiveObjects::pipelines`])
+    /// for the device on `gpu`, written at `at` on the wall clock, each with its own `\n`: of
+    /// `held`, which the command buffers in flight held, of those rt's record of the last command
+    /// buffers, as `fault` holds it or the watch reads it, says a command buffer not complete set,
+    /// and of what came near the last completion rt saw, `idle` nanoseconds before `at`, `at`
+    /// itself where it saw none.
+    pub fn pipelines(
+        &self,
+        gpu: &str,
+        fault: Option<&rt::DeviceFault>,
+        held: &[rt::BoundState],
+        (at, idle): (u64, u64),
+    ) -> Vec<String> {
+        let recent: Vec<Recent> = match (fault, &self.recent) {
+            (Some(fault), _) => fault.recent.iter().map(Recent::from).collect(),
+            (None, Some(recent)) => recent(),
+            (None, None) => Vec::new(),
+        };
+        let used = set_and_open(&recent, held);
+        let tables = (self.tables.lock().iter())
+            .filter(|t| t.live())
+            .cloned()
+            .collect::<Vec<_>>();
+        (tables.iter())
+            .flat_map(|table| table.pipelines(&used, at.saturating_sub(idle)))
+            .map(|line| {
+                format!("reims-vgpu: the rt platform's device on {gpu}, at its loss: {line}\n")
+            })
+            .collect()
+    }
+
     /// What the host sees now: the live objects of the tables' walk, and what it saw and did not,
     /// as the line says it.
     fn seen(&self) -> (Vec<LiveObject>, Vec<ExportedObject>, String) {
@@ -2406,6 +2470,10 @@ mod tests {
 
         fn live(&self) -> bool {
             self.live
+        }
+
+        fn pipelines(&self, used: &[u64], stopped: u64) -> Vec<String> {
+            vec![format!("used {used:x?}, stopped at {stopped}")]
         }
     }
 
@@ -3700,5 +3768,55 @@ mod tests {
         // An empty record: the one line.
         let empty = FaultWatch::new(Vec::new, Allocations::default());
         assert_eq!(empty.lines("GPU (1002:744c)", None, LOSS), lines[..1]);
+    }
+
+    /// A decoder still there is asked for its record of the guest's pipeline states, by those the
+    /// command buffers in flight held and those one that had not retired set, or one the loss
+    /// ended, each once, and by when the last completion came, the time of the lines where rt saw
+    /// none; one that went, and a state no guest id tags, are not
+    #[test]
+    fn a_loss_asks_the_decoders_of_the_pipeline_states_set_and_not_complete() {
+        let recent = |retired, first: &[u64], last: &[u64]| Recent {
+            queue: 1,
+            tag: 0x200_0000_0031,
+            committed: 0,
+            retired,
+            error: None,
+            binds: 9,
+            first: first.iter().map(|&id| rt::BoundState::Render(id)).collect(),
+            last: last.iter().map(|&id| rt::BoundState::Compute(id)).collect(),
+            at: 1,
+        };
+        let record = vec![
+            recent(true, &[0x41], &[]),
+            recent(false, &[0x42, 0, 0x43], &[0x44]),
+            recent(false, &[0x43], &[0x45]),
+            Recent {
+                error: Some(rt::CommandBufferError::DeviceLost { in_flight: true }),
+                ..recent(true, &[0x46], &[])
+            },
+        ];
+        let watch = FaultWatch::new(move || record.clone(), Allocations::default());
+        for live in [true, false] {
+            watch.watch(Arc::new(Tables {
+                objects: Vec::new(),
+                exported: Vec::new(),
+                unwalked: Vec::new(),
+                live,
+            }));
+        }
+        let held = [0x47, 0, 0x44].map(rt::BoundState::Render);
+        assert_eq!(
+            watch.pipelines("GPU (1002:744c)", None, &held, (LOSS, 10 * MS)),
+            [format!(
+                "reims-vgpu: the rt platform's device on GPU (1002:744c), at its loss: used \
+                 [47, 44, 42, 43, 45, 46], stopped at {}\n",
+                LOSS - 10 * MS
+            )]
+        );
+        assert_eq!(
+            FaultWatch::default().pipelines("GPU (1002:744c)", None, &[], (LOSS, 0)),
+            Vec::<String>::new()
+        );
     }
 }

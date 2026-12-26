@@ -466,11 +466,10 @@ The M3 also runs a creator's handler after the creator returns, on the global de
 (`com.apple.root.default-qos`) *(class 3 that it runs after the return; class 2 which queue)*.
 
 Our stack: `commitAndWaitUntilSubmitted` and `waitUntilScheduled` return at submission
-(c95fca750), and handlers run on the process's completion thread in Metal's order. A buffer
-`commitAndWaitUntilSubmitted` commits asks for its submission (`CB_SUBMITTED`, design.md,
-"Submitted"), and the call returns at the host's answer: as the host takes it, or at the signal
-for one that waits on an event or is behind one that does, so an idle queue's buffer returns while it
-is still `Committed`, as on all three. The host
+(c95fca750), and handlers run on the process's completion thread in Metal's order.
+`commitAndWaitUntilSubmitted` returns as its buffer goes on its queue's ring (design.md, "Submitted
+as it is posted"), or at the signal for one that waits on an event or is behind one that does, so an
+idle queue's buffer returns while it is still `Committed`, as on all three. The host
 sends the platform's GPU times, from which the bundle answers `GPUStartTime` and `GPUEndTime`,
 and the async creators run their create and handler on the global default-QoS queue, after the
 creator returns, as the M3 does.
@@ -478,7 +477,7 @@ creator returns, as the M3 does.
 
 ## Q8: errors and refusals
 
-Probe: `oracle_errors DEVICE [purgeable|creates|residency|timeout|bounds]`.
+Probe: `oracle_errors DEVICE [purgeable|creates|residency|timeout|bounds|libraries]`.
 
 | failure | AMD | Intel 630 |
 |---|---|---|
@@ -536,6 +535,23 @@ nil: a buffer of a length, of bytes or over the caller's bytes, a heap, the tile
 device's no-copy buffer), and a Placement heap's buffer or texture past the heap's size, the
 texture's bytes the host's answer to `heapTextureSizeAndAlignWithDescriptor:`. Nil costs the host
 least, and is what the app's resource then shows. **Relaxation: none.**
+
+The libraries that cannot be made (`libraries`, each step in a child process of its own), on the M3
+Max under macOS 27.0.1; the x86 Macs are not measured. Each answer is nil with an error of
+`MTLLibraryErrorDomain` whose `userInfo` holds its description alone:
+
+| library | code | description |
+|---|---|---|
+| nil data | 1 | "data should not be null" |
+| no bytes, in memory or as a file | 1 | "Invalid library file (unexpected end of file)" |
+| 64 bytes of 0 or of 0xA5, or a .metallib cut at 16 bytes, at half or 1 byte short, in memory or as a file | 1 | "Invalid library file" |
+| `newDefaultLibraryWithBundle:error:` of a bundle that holds none | 6 | "no default library was found" |
+
+A .metallib whose functions' bitcode is overwritten is made, with all its functions' names.
+`newDefaultLibrary` of a process that has none is nil.
+
+Our stack: the same errors (`RgfxLibraryFile.h`), `tests/metal_tools_tests.mm` holding them, but for
+a .metallib whose bitcode does not match its hash, which the host refuses as an invalid library file.
 
 ## Q9: limits and formats
 
@@ -2371,7 +2387,13 @@ the colour encoded by the sRGB curve first: grey 0.5 encodes to 0.7354, and 16 +
 whose BT.601 codes at the video range are 174.1, 157.4 and 90.05, and 696.4 for the 10-bit luma
 (arithmetic on these eight colours alone; the 10-bit pass rounds that luma up).
 
-What our stack does: the runtime (metal2vulkan 20f7e82bbe) stores neither twin's writes. It
+Since metal2vulkan e01468efe1 a texture of 523 is made, read as Metal reads it, and drawn into,
+blended and cleared, its store giving every code Metal stored in that runtime's conformance cases but
+a blend's; so are 520 and 525 (`ycbcr_conversion` in
+`crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs`). 527 is still unbuilt. What follows was measured
+before that.
+
+What our stack did: the runtime (metal2vulkan 20f7e82bbe) stores neither twin's writes. It
 refuses a kernel's or a fragment function's write through one at the slot's bind, and a pass
 into one at its creation, so the dispatch, the draw or the pass ends the process, naming the
 refusal; a blit into one from a buffer completes *(class 4: Metal stores them; these bytes went

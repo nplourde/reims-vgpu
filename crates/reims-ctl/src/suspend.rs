@@ -769,46 +769,111 @@ pub fn supported(vm: &Vm, host: Host) -> Result<()> {
     Ok(())
 }
 
-/// Refuses a command whose disks do not outlive its QEMU: an installer's drive, by the id
-/// [`crate::qemu`] gives it whatever the installer is, or a disk whose writes are lost.
-fn refuse_command(name: &str, args: &[String]) -> Result<()> {
-    if args.iter().any(|a| a.starts_with("id=installer,")) {
-        bail!(
-            "{name} runs with its installer, which goes at a start after it is ejected: once macOS \
-             is installed, eject it (reims-ctl eject {name}) if you have not yet, then stop and \
-             start {name}, and suspend it then"
-        );
-    }
+/// What of the command a VM runs with keeps it from being suspended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Keeps {
+    /// An installer's drive, by the id [`crate::qemu`] gives it whatever the installer is.
+    Installer,
+    /// A disk whose writes are lost as its QEMU ends.
+    LostWrites,
+    /// The host's Wi-Fi or Bluetooth.
+    Radio,
+}
+
+fn keeps(args: &[String]) -> Option<Keeps> {
     let lost = |a: &String| a == "-snapshot" || a.split(',').any(|o| o == "snapshot=on");
-    if args.iter().any(lost) {
-        bail!(
-            "{name} runs with -snapshot, or a disk with snapshot=on, whose writes are lost as \
-             QEMU ends: it can't be suspended"
-        );
-    }
-    let host_radio = |a: &String| {
+    let radio = |a: &String| {
         let device = a.split(',').next().unwrap_or_default();
         device == crate::wireless::WIFI_DEVICE || device == crate::wireless::BLUETOOTH_DEVICE
     };
-    if args.iter().any(host_radio) {
-        bail!(
-            "{name} runs with this host's Wi-Fi or Bluetooth, whose connections can't be saved, so \
-             it can't be suspended: shut it down instead (reims-ctl stop {name}), or turn wireless \
-             off (reims-ctl set {name} --wireless false), start it again and suspend it then"
-        );
+    if args.iter().any(|a| a.starts_with("id=installer,")) {
+        Some(Keeps::Installer)
+    } else if args.iter().any(lost) {
+        Some(Keeps::LostWrites)
+    } else {
+        args.iter().any(radio).then_some(Keeps::Radio)
     }
-    Ok(())
+}
+
+/// Why the running `vm`, `paused` or not, can't be suspended as it is, a sentence or two for beside
+/// what suspends it: as far as that is known without asking its QEMU, which [`suspend`] does.
+pub fn known_refusal(vm: &Vm, host: Host, paused: bool) -> Option<String> {
+    let name = vm.name();
+    if paused {
+        return Some(format!(
+            "{name} is paused, and only a VM that runs can be suspended."
+        ));
+    }
+    if vm.config.profile.accel(host) != "kvm" {
+        return Some(format!("{name} runs without KVM, which a suspend needs."));
+    }
+    if !vm.config.host_disks.is_empty() {
+        return Some(format!(
+            "{name} has a whole disk of this host's, which may change while {name} is suspended."
+        ));
+    }
+    if !vm.config.usb.is_empty() || vm.config.webcam.pinned().is_some() {
+        let devices = crate::usb::host_devices();
+        if let Some(d) = usb_storage(vm, &devices) {
+            return Some(format!(
+                "{name} has the USB disk {}. Eject it in macOS, and take it back first.",
+                d.name
+            ));
+        }
+    }
+    let (_, args) = running_command(runtime::pid(vm)?).ok()?;
+    Some(match keeps(&args)? {
+        Keeps::Installer => format!(
+            "{name} runs with its installer. Once macOS is installed, take the installer out, \
+             and stop and start {name}."
+        ),
+        Keeps::LostWrites => {
+            format!("{name} runs with -snapshot, and loses what it wrote as it ends.")
+        }
+        Keeps::Radio => {
+            format!("{name} uses this host's Wi-Fi or Bluetooth, whose connections can't be saved.")
+        }
+    })
+}
+
+/// Refuses a command whose disks do not outlive its QEMU, or whose radios can't be saved
+/// ([`Keeps`]).
+fn refuse_command(name: &str, args: &[String]) -> Result<()> {
+    match keeps(args) {
+        None => Ok(()),
+        Some(Keeps::Installer) => bail!(
+            "{name} runs with its installer, which goes at a start after it is ejected: once macOS \
+             is installed, eject it (reims-ctl eject {name}) if you have not yet, then stop and \
+             start {name}, and suspend it then"
+        ),
+        Some(Keeps::LostWrites) => bail!(
+            "{name} runs with -snapshot, or a disk with snapshot=on, whose writes are lost as \
+             QEMU ends: it can't be suspended"
+        ),
+        Some(Keeps::Radio) => bail!(
+            "{name} runs with this host's Wi-Fi or Bluetooth, whose connections can't be saved, so \
+             it can't be suspended: stop it instead (reims-ctl stop {name}), or turn wireless \
+             off (reims-ctl set {name} --wireless false), start it again and suspend it then"
+        ),
+    }
+}
+
+/// The USB disk of `devices` that `vm` is given, if any.
+fn usb_storage<'a>(
+    vm: &Vm,
+    devices: &'a [crate::usb::HostDevice],
+) -> Option<&'a crate::usb::HostDevice> {
+    let webcam = vm.config.webcam.pinned();
+    let given = |d: &crate::usb::HostDevice| vm.config.usb.iter().chain(webcam).any(|u| d.is(u));
+    devices
+        .iter()
+        .find(|d| d.kinds.contains(&"storage") && given(d))
 }
 
 /// Refuses a VM that has one of the host's USB disks: the guest would find it gone, as if pulled
 /// out, with what it had not written yet lost.
 fn refuse_usb_storage(vm: &Vm, devices: &[crate::usb::HostDevice]) -> Result<()> {
-    let webcam = vm.config.webcam.pinned();
-    let given = |d: &crate::usb::HostDevice| vm.config.usb.iter().chain(webcam).any(|u| d.is(u));
-    let has = devices
-        .iter()
-        .find(|d| d.kinds.contains(&"storage") && given(d));
-    match has {
+    match usb_storage(vm, devices) {
         Some(d) => bail!(
             "{0} has the USB disk {1}, which a suspend would pull out of it: eject it in macOS, \
              take it back (reims-ctl usb {0} --remove {2}), then suspend",
@@ -1161,8 +1226,8 @@ impl Packing {
             let qemu = listener.incoming().next().context("no connection")?;
             let _ = std::fs::remove_file(at);
             let mut qemu = qemu.context("QEMU's connection")?;
-            // macOS refuses it where QEMU has closed its end already, whose reads wait for nothing.
-            let _ = qemu.set_read_timeout(Some(packed::LOOK));
+            crate::os::unless_closed(qemu.set_read_timeout(Some(packed::LOOK)))
+                .context("QEMU's connection")?;
             packed::pack(&mut qemu, &mut file, &count, &stopped)
         });
         Ok(Packing {
@@ -1222,8 +1287,8 @@ impl Unpacking {
         let qemu = crate::os::UnixStream::connect(&socket);
         let _ = std::fs::remove_file(&socket);
         let mut qemu = qemu.context("connect to QEMU")?;
-        // Refused as above, where QEMU is gone: the writes say so.
-        let _ = qemu.set_write_timeout(Some(packed::LOOK));
+        crate::os::unless_closed(qemu.set_write_timeout(Some(packed::LOOK)))
+            .context("QEMU's connection")?;
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&stop);
         let thread = std::thread::spawn(move || packed::unpack(&file, &mut qemu, &stopped));
@@ -1704,7 +1769,12 @@ impl Saved {
     /// ended. QEMU opens the VM's disks for writing only at its `cont` (a VM with an incoming
     /// state holds them inactive), so until then they stay byte for byte as they were. Setting
     /// `cancel` before it is loaded is such an error.
-    pub fn load(&self, vm: &Vm, progress: &mut dyn FnMut(&str), cancel: &AtomicBool) -> Result<()> {
+    pub fn load(
+        &self,
+        vm: &Vm,
+        progress: &mut dyn FnMut(&str),
+        cancel: &[&AtomicBool],
+    ) -> Result<()> {
         let mut q = Qmp::connect(&vm.qmp_socket(), QMP_WAIT)?;
         progress("bringing it back where it was");
         self.load_on(&mut q, vm, cancel)?;
@@ -1715,24 +1785,23 @@ impl Saved {
     /// Finishes a [`Self::load`] into the VM's QEMU at `q` that was cut off, as its reims-ctl was
     /// killed: from its start where QEMU was not told of the state yet, else once QEMU has it all.
     pub fn finish_load(&self, vm: &Vm, q: &mut Qmp) -> Result<()> {
-        let none = AtomicBool::new(false);
         match q.execute("query-migrate", None)?["status"].as_str() {
-            None | Some("none") => self.load_on(q, vm, &none)?,
+            None | Some("none") => self.load_on(q, vm, &[])?,
             // It waits for a packed state on its socket, or that reims-ctl went as it connected.
             Some("setup") if self.record.version != RECORD_UNPACKED => {
                 match Unpacking::start(vm, &self.dir.join(STATE)) {
-                    Ok(unpacking) => self.run_loaded(q, vm, &none, Some(unpacking))?,
+                    Ok(unpacking) => self.run_loaded(q, vm, &[], Some(unpacking))?,
                     Err(nobody) => {
                         std::thread::sleep(CONNECTED_WAIT);
                         if q.execute("query-migrate", None)?["status"] == "setup" {
                             return Err(nobody);
                         }
-                        self.run_loaded(q, vm, &none, None)?;
+                        self.run_loaded(q, vm, &[], None)?;
                     }
                 }
             }
             // It has it all, or tells that its state broke off as that reims-ctl went.
-            Some(_) => self.run_loaded(q, vm, &none, None)?,
+            Some(_) => self.run_loaded(q, vm, &[], None)?,
         }
         self.back(vm, q);
         Ok(())
@@ -1745,7 +1814,7 @@ impl Saved {
         let _ = std::fs::remove_dir_all(vm.dir.join(USED));
     }
 
-    fn load_on(&self, q: &mut Qmp, vm: &Vm, cancel: &AtomicBool) -> Result<()> {
+    fn load_on(&self, q: &mut Qmp, vm: &Vm, cancel: &[&AtomicBool]) -> Result<()> {
         let state = self.dir.join(STATE);
         let packed = self.record.version != RECORD_UNPACKED;
         let uri = if packed {
@@ -1768,11 +1837,11 @@ impl Saved {
         &self,
         q: &mut Qmp,
         vm: &Vm,
-        cancel: &AtomicBool,
+        cancel: &[&AtomicBool],
         mut unpacking: Option<Unpacking>,
     ) -> Result<()> {
         loop {
-            if cancel.load(Ordering::SeqCst) {
+            if cancel.iter().any(|c| c.load(Ordering::SeqCst)) {
                 bail!("it was interrupted");
             }
             let s = q.execute("query-migrate", None)?;

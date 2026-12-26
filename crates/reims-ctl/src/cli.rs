@@ -7,6 +7,7 @@ use crate::host::{Host, Profile};
 use crate::piece::{self, Piece};
 use crate::runtime::State;
 use crate::screen::{self, Area, Cut, FrameDir, Target};
+use crate::update::Services;
 use crate::view::keys::Mods;
 use crate::vm::{self, Registry, Vm, format_mib, parse_size_mib};
 use crate::{
@@ -401,7 +402,8 @@ pub enum Cmd {
         /// The VMs the client may see; all of them where none is named
         names: Vec<String>,
     },
-    /// Print a shell script that starts a VM as reims-ctl start does: it has reims-ctl ready the
+    /// Print a script that starts a VM as reims-ctl start does, a shell script, and on Windows a
+    /// command file, to save with -o NAME.cmd and run: it has reims-ctl ready the
     /// VM first, as a start does (its OpenCore image's drivers, its logs), then runs the QEMU
     /// command start runs, its output going to the VM's logs/qemu.log. Where the command start
     /// runs has changed since the script was printed, as after a change of the VM's settings,
@@ -553,6 +555,11 @@ pub enum Cmd {
     },
     /// Check the host and the install
     Doctor,
+    /// List the host sound devices a VM's microphone or speaker can be pinned to
+    /// (set VM --audio-input/--audio-output). Pinning needs a Linux host with PipeWire,
+    /// PulseAudio or ALSA; on macOS and Windows a stream always uses the system default
+    #[command(name = "audio-devices")]
+    AudioDevices,
     /// The interactive interface (what reims-ctl runs with no command)
     Tui,
     #[command(name = "__vulkan-probe", hide = true)]
@@ -591,8 +598,8 @@ pub enum Cmd {
     #[command(name = "__shutdown-lock", hide = true)]
     ShutdownLock { name: String, pid: i32 },
     /// What an update of a prebuilt release runs of the new reims-ctl: downloads the Ambrosia it
-    /// boots arm64 VMs on, where there is such a VM, and names a Bluetooth sharing service that is
-    /// older than it
+    /// boots arm64 VMs on, where there is such a VM, and renews a Bluetooth sharing or AirDrop
+    /// service that is older than it
     #[command(name = "__fetch-ambrosia", hide = true)]
     FetchAmbrosia,
     #[command(name = "__record-install", hide = true)]
@@ -817,7 +824,8 @@ fn report_help() -> String {
          logs/qemu.log is an earlier start's), and whether its GPU wrote what it counted so far \
          into qemu.log for the report; on a Windows host, display-resets.txt, the display driver \
          resets and GPU hangs Windows logged and the live kernel dumps it wrote around the VM's \
-         last run, with their times, to set beside qemu.log's; wireless.txt, why the VM has or \
+         last run, and the first blue screens since that run began, with their times, to set \
+         beside qemu.log's; wireless.txt, why the VM has or \
          lacks Wi-Fi, Bluetooth and AirDrop; and logs/, the end of each of its logs, where \
          qemu.log says which commits of reims-vgpu and metal2vulkan the VM's GPU ran on.\n\n\
          wireless.txt is there with wireless off too. Its first lines have what most often \
@@ -1508,8 +1516,8 @@ pub struct Settings {
     /// Wi-Fi in macOS 11 to 15 and 26, or in an arm64 VM's 14.6.1, 15.6.1 and 26.6.2, where
     /// NetworkManager runs it; Bluetooth in x86-64 VMs, once the sharing service is installed
     /// (reims-ctl bluetooth-sharing install), and with it AirDrop in macOS 11.7.11, 12.7.6, 13.7.8,
-    /// 14.8.9, 14.8.10, 15.8.2, 15.8.5 and 26.7.2, where the Wi-Fi card can do it. Windows hosts:
-    /// x86-64 VMs only, Wi-Fi only, in macOS 15 and 26
+    /// 14.8.9, 14.8.10, 15.8.2, 15.8.5, 26.6.2 and 26.7.2, where the Wi-Fi card can do it. Windows
+    /// hosts: x86-64 VMs only, Wi-Fi only, in macOS 15 and 26
     #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     pub wireless: Option<bool>,
     /// Forward this port on 127.0.0.1 to the guest's SSH port; 0 for none
@@ -1656,6 +1664,19 @@ pub struct SetArgs {
     /// running VM (Linux hosts; x86-64 VMs on Windows)
     #[arg(long, value_name = "off|default|WEBCAM")]
     pub webcam: Option<String>,
+    /// The VM's microphone: off (it records silence), default (the host's default recording
+    /// device), or the name of a host device to pin it to (reims-ctl audio-devices lists them).
+    /// Pinning a device needs a Linux host (PipeWire, PulseAudio or ALSA); macOS and Windows
+    /// always use the system default. A device named off or default can't be pinned. A
+    /// pinned microphone whose device is away records silence, never another device, and records
+    /// it again once the device is back
+    #[arg(long, value_name = "off|default|DEVICE")]
+    pub audio_input: Option<String>,
+    /// The VM's speaker: off (it plays silence), default (the host's default output device), or
+    /// the name of a host device to pin it to. A pinned speaker whose device is away uses the
+    /// host's default, as a desktop does. Pinning needs a Linux host, as --audio-input does
+    #[arg(long, value_name = "off|default|DEVICE")]
+    pub audio_output: Option<String>,
     /// An arm64 VM's serial number, 1 to 31 letters and digits, or new for a random one: macOS and
     /// the apps in it then take the VM for another Mac
     #[arg(long, value_name = "SERIAL|new")]
@@ -2118,13 +2139,13 @@ pub fn main(cli: Cli) -> Result<i32> {
             }
         }
         Cmd::Doctor => return doctor(host),
+        Cmd::AudioDevices => return audio_devices(host),
         Cmd::Tui => unreachable!(),
         Cmd::VulkanProbe => return Ok(gpu::probe_main()),
         Cmd::FetchAmbrosia => {
-            let service = bluetooth_sharing::renewal;
-            for note in after_an_update(&registered_vms(), service) {
-                println!("{note}");
-            }
+            after_an_update(&registered_vms(), &Services::here(), &mut |line| {
+                println!("{line}");
+            });
         }
         #[cfg(target_os = "linux")]
         Cmd::ShutdownLock { name, pid } => {
@@ -2173,9 +2194,7 @@ pub fn main(cli: Cli) -> Result<i32> {
                 Ok(())
             })?;
             crate::app_entry::install();
-            if let Some(older) = update::older_service(bluetooth_sharing::renewal) {
-                println!("{older}");
-            }
+            Services::here().renew(&mut |line| println!("{line}"));
         }
     }
     Ok(0)
@@ -2215,11 +2234,19 @@ fn command(
     Ok(())
 }
 
+/// The name the interface writes a VM's script under in its directory ([`start_script`]).
+pub const SCRIPT_FILE: &str = if cfg!(windows) {
+    "launch.cmd"
+} else {
+    "launch.sh"
+};
+
 /// The script `reims-ctl command` prints for `vm`, which the interface shows and writes too: it
 /// starts the VM as `reims-ctl start` does, having this reims-ctl ready it first
 /// (`__prepare-start`, [`prepare_start`]), with the QEMU command the start runs
 /// ([`runtime::invocation_for_print`]); with `headless`, as `start --headless` does
-/// ([`qemu::Invocation::start_script`]). It hands the readying what it is written from
+/// ([`qemu::Invocation::start_script`]; [`qemu::Invocation::command_file`] on a Windows host, whose
+/// shells run no other). It hands the readying what it is written from
 /// ([`runtime::script_inputs`]), which stops it where the command a start runs has changed since,
 /// and `extra_args` and `env`, the `--extra-args` and `--env` `vm` was given in memory, for the
 /// readying to give the start too.
@@ -2249,6 +2276,9 @@ pub fn start_script(
         ready.extend(["--env".to_string(), kv.clone()]);
     }
     let comment = script_comment(vm, headless);
+    if host.os == crate::host::Os::Windows {
+        return inv.command_file(&comment, &ready, &vm.dir, &vm.qemu_log());
+    }
     Ok(inv.start_script(&comment, &ready, &vm.dir, &vm.qemu_log()))
 }
 
@@ -2809,6 +2839,14 @@ pub fn delete_vm(name: &str, keep_files: bool) -> Result<String> {
     }
 }
 
+/// Why the files of the VM `name`, in `dir`, can't be deleted with it: another VM's are among them.
+/// None where they can, or where that can't be told, which [`delete_vm`] says.
+pub fn files_in_use(name: &str, dir: &Path) -> Option<String> {
+    let reg = Registry::load().ok()?;
+    let (other, file) = used_inside(&reg, name, dir).ok()??;
+    Some(format!("{} is {other}'s", paths::tilde(&file)))
+}
+
 /// A VM other than `name` that `dir` holds, or one of whose files it holds (a disk used in
 /// place, say): the VM, and its directory or that file. An error where it finds none and another
 /// VM's settings don't read, whose files could be there; a VM whose directory was deleted has none.
@@ -3085,7 +3123,17 @@ pub fn describe(vm: &Vm, host: Host, paused: Option<&runtime::Paused>) -> Vec<(S
             _ if !c.audio.enabled => "off".into(),
             Some(why) => format!("off: {why}"),
             None => {
-                let on = c.audio.backend.clone().unwrap_or_else(|| "on".into());
+                let mut on = c.audio.backend.clone().unwrap_or_else(|| "on".into());
+                // The microphone and speaker are said only where one is not the default, to keep
+                // the usual line short.
+                let say = |s: &vm::AudioStream| match s.pinned() {
+                    Some(d) => format!("{d:?}"),
+                    None => s.to_string(),
+                };
+                let a = &c.audio;
+                if a.input != vm::AudioStream::Default || a.output != vm::AudioStream::Default {
+                    on = format!("{on}; mic {}, speaker {}", say(&a.input), say(&a.output));
+                }
                 match crate::qemu::refused_note(&runtime::run_log(&vm.qemu_log())) {
                     Some(refused) => format!("{on}; {refused}"),
                     None => on,
@@ -3121,8 +3169,11 @@ pub fn describe(vm: &Vm, host: Host, paused: Option<&runtime::Paused>) -> Vec<(S
             "wireless",
             crate::wireless::gives(c.profile, host.os).into(),
         );
-        if let Some(says) = crate::wireless::airdrop_says(vm, host) {
-            add("AirDrop", says);
+        if let Some((airdrop, airplay)) = crate::wireless::airdrop_says(vm, host) {
+            add("AirDrop", airdrop);
+            if let Some(says) = airplay {
+                add("AirPlay", says);
+            }
         }
     }
     let named = |name: &str, id: String| match name {
@@ -3282,6 +3333,7 @@ pub fn set_installer(
     let said = match (&path, running) {
         (Some(p), false) => format!("{name}: {} attached for the next start", paths::tilde(p)),
         (Some(_), true) => format!("{name}: the installer changes at the next start"),
+        (None, _) if old.is_none() => format!("{name} has no installer set"),
         (None, false) => format!("{name}: installer removed"),
         (None, true) => format!("{name}: the installer goes at the next start"),
     };
@@ -3296,9 +3348,116 @@ fn same_file(a: &Path, b: &Path) -> bool {
     )
 }
 
+/// Resolves a `--audio-input`/`--audio-output` value to an [`vm::AudioStream`], refusing anything
+/// that would pin a host device the person did not choose. `off` and `default`, in any case of
+/// letters, are the two words; an empty value is refused. Otherwise it is a device, matched against
+/// the host's pinnable `which` devices ("microphone" or "speaker"), which `list_audio` lists, by
+/// its technical name or (case-insensitively) its description, and the match's technical name is
+/// what is saved -- so a pasted description resolves to its name. A value that matches nothing is
+/// refused, listing what the host has, so a typo, "none", or an oddly-cased "Off" can never become
+/// a silent pin to a different device. Where this host can't pin at all ([`qemu::host_can_pin`]) a
+/// device is refused outright; where it can pin but can't list its devices (no pactl), an
+/// exact-looking name is taken as given, with a warning that it can't be checked here.
+fn resolve_audio_stream(
+    flag: &str,
+    which: &str,
+    value: &str,
+    backend: &Option<String>,
+    host: Host,
+    list_audio: &dyn Fn(&Option<String>, Host) -> crate::os::PinnableDevices,
+) -> Result<vm::AudioStream> {
+    let v = value.trim();
+    match v.to_ascii_lowercase().as_str() {
+        "off" => return Ok(vm::AudioStream::Off),
+        "default" => return Ok(vm::AudioStream::Default),
+        _ => {}
+    }
+    if v.is_empty() {
+        bail!(
+            "{flag} needs off, default, or a host device; an empty value is refused. reims-ctl \
+             audio-devices lists the devices to pin."
+        );
+    }
+    // A VM set silent has backend "none", which can't pin; but the pin is for when it is heard, so
+    // resolve it against the backend the VM would have once On (its own, or the host's default),
+    // as the settings form does. Only a host that truly can't pin (macOS, Windows) is refused.
+    const HOST_DEFAULT: Option<String> = None;
+    let backend = match backend.as_deref() {
+        Some(crate::vm::SILENT) => &HOST_DEFAULT,
+        _ => backend,
+    };
+    if !crate::qemu::host_can_pin(backend, host) {
+        bail!(
+            "this host's audio backend can't pin a device, so {flag} {value:?} is refused: set it \
+             to off or default. Pinning a device needs a Linux host with PipeWire, PulseAudio or \
+             ALSA."
+        );
+    }
+    let devices = list_audio(backend, host);
+    let list = if which == "microphone" {
+        &devices.inputs
+    } else {
+        &devices.outputs
+    };
+    if let Some(d) = list.iter().find(|d| d.name == v) {
+        return Ok(vm::AudioStream::Device(d.name.clone()));
+    }
+    let by_desc: Vec<&crate::os::PinnableDevice> = list
+        .iter()
+        .filter(|d| !d.description.is_empty() && d.description.eq_ignore_ascii_case(v))
+        .collect();
+    match by_desc.as_slice() {
+        [d] => return Ok(vm::AudioStream::Device(d.name.clone())),
+        [_, _, ..] => bail!(
+            "{flag} {value:?} names more than one {which} by its description; pass the name in \
+             parentheses that reims-ctl audio-devices lists."
+        ),
+        [] => {}
+    }
+    if let Some(tool) = devices.missing_tool {
+        // Without the tool to list them, a name can't be checked, and one the host doesn't have
+        // would make the guest record or play the host's default device. Rather than save such a
+        // name with a false promise, refuse until the tool is there.
+        bail!(
+            "{flag} {value:?} can't be checked here: the host's sound devices could not be listed \
+             ({tool} is not installed, or is present but did not run -- a PipeWire or PulseAudio \
+             host without pipewire-pulse), and a name that is not among them would fall back to \
+             the host's default device. Install {tool} (in the package pulseaudio-utils or \
+             libpulse) and, with PipeWire, pipewire-pulse, or set {flag} to off or default."
+        );
+    }
+    let have: Vec<String> = list
+        .iter()
+        .map(|d| {
+            if d.description.is_empty() {
+                d.name.clone()
+            } else {
+                format!("{} ({})", d.description, d.name)
+            }
+        })
+        .collect();
+    let listing = if have.is_empty() {
+        format!("this host lists no {which} to pin")
+    } else {
+        format!("the host's {which}s are:\n  {}", have.join("\n  "))
+    };
+    bail!(
+        "{flag} {value:?} matches no host device, so it is refused and nothing is saved. \
+         {listing}\nPass off, default, or a name above; reims-ctl audio-devices lists them."
+    );
+}
+
 /// Gives `vm` the settings `a` names: its GPU is `gpu`, the one `a` names, and a sound backend is
-/// refused where it is not among `backends`, those of the VM's QEMU.
-fn apply_set(vm: &mut Vm, a: &SetArgs, gpu: Option<vm::Gpu>, backends: &[String]) -> Result<()> {
+/// refused where it is not among `backends`, those of the VM's QEMU. `list_audio` lists the host's
+/// pinnable sound devices, to resolve a `--audio-input`/`--audio-output` device ([`resolve_audio_stream`]).
+fn apply_set(
+    vm: &mut Vm,
+    a: &SetArgs,
+    gpu: Option<vm::Gpu>,
+    backends: &[String],
+    host: Host,
+    list_audio: &dyn Fn(&Option<String>, Host) -> crate::os::PinnableDevices,
+) -> Result<()> {
     let c = &mut vm.config;
     let given = &a.settings;
     if let Some(n) = given.cpus {
@@ -3345,6 +3504,30 @@ fn apply_set(vm: &mut Vm, a: &SetArgs, gpu: Option<vm::Gpu>, backends: &[String]
     }
     if let Some(b) = &a.audio_backend {
         c.audio.backend = (b != "auto" && !b.is_empty()).then(|| b.clone());
+    }
+    // Each stream is resolved against the host's own devices, so nothing but off, default, or a
+    // device the host really has can be saved: a typo, "none", an odd-cased "Off", an empty value
+    // or a pasted description never becomes a silent pin to a device the person did not choose
+    // ([`resolve_audio_stream`]).
+    if let Some(s) = &a.audio_input {
+        c.audio.input = resolve_audio_stream(
+            "--audio-input",
+            "microphone",
+            s,
+            &c.audio.backend,
+            host,
+            list_audio,
+        )?;
+    }
+    if let Some(s) = &a.audio_output {
+        c.audio.output = resolve_audio_stream(
+            "--audio-output",
+            "speaker",
+            s,
+            &c.audio.backend,
+            host,
+            list_audio,
+        )?;
     }
     if let Some(b) = given.network {
         c.network.enabled = b;
@@ -3462,7 +3645,9 @@ fn set(a: SetArgs, host: Host) -> Result<()> {
             crate::usb::refuse_in_use_here(&pinned)?;
             crate::webcam::refuse_taken(vm)?;
         }
-        apply_set(vm, &a, gpu, &backends)?;
+        apply_set(vm, &a, gpu, &backends, host, &|b, h| {
+            crate::os::pinnable_devices(&b.clone().unwrap_or_else(|| host_audio_backend(h)))
+        })?;
         if a.settings.wireless == Some(true) {
             crate::wireless::check_vm(vm, host)?;
         }
@@ -4025,6 +4210,65 @@ fn doctor(host: Host) -> Result<i32> {
     })
 }
 
+/// The host's audio backend, as a VM that names none takes it at a start
+/// ([`install::default_audio_backend`]): the first QEMU on this host that answers gives the
+/// backends it was built with; where none does, the default decides among the usual ones.
+pub(crate) fn host_audio_backend(host: Host) -> String {
+    let backends = Profile::supported_on(host)
+        .iter()
+        .find_map(|&p| install::qemu_binary(p).ok())
+        .map(|q| install::audio_backends(&q))
+        .unwrap_or_default();
+    install::default_audio_backend(&backends, &crate::os::SoundHost::current())
+}
+
+/// `reims-ctl audio-devices`: the host sound devices a VM's microphone and speaker can be pinned
+/// to. Only the Linux backends pin a device ([`qemu::backend_pins`]); macOS and Windows always
+/// use the system default, which this says.
+fn audio_devices(host: Host) -> Result<i32> {
+    let backend = host_audio_backend(host);
+    if !qemu::backend_pins(&backend) {
+        println!(
+            "this host's audio ({backend}) follows the system default; a specific device can't \
+             be pinned here. Set a VM's microphone or speaker to off or default, such as\n  \
+             reims-ctl set VM --audio-input off\nPinning a device needs a Linux host with \
+             PipeWire, PulseAudio or ALSA."
+        );
+        return Ok(0);
+    }
+    let devices = crate::os::pinnable_devices(&backend);
+    println!("host audio backend: {backend}");
+    let show = |title: &str, which: &str, devs: &[crate::os::PinnableDevice]| {
+        println!("\n{title} (reims-ctl set VM --audio-{which} NAME):");
+        if devs.is_empty() {
+            if let Some(tool) = devices.missing_tool {
+                println!(
+                    "  could not list the host's devices: {tool} is not installed, or is present \
+                          but did not run (a PipeWire or PulseAudio host without pipewire-pulse). \
+                          Install {tool} (in the package pulseaudio-utils or libpulse) and, with \
+                          PipeWire, pipewire-pulse, to pin a device."
+                );
+            } else {
+                println!("  none found");
+            }
+        }
+        for d in devs {
+            if d.description.is_empty() {
+                println!("  {}", d.name);
+            } else {
+                println!("  {}  ({})", d.description, d.name);
+            }
+        }
+    };
+    show("microphones", "input", &devices.inputs);
+    show("speakers", "output", &devices.outputs);
+    println!(
+        "\nThe name in parentheses is what to pass to --audio-input/--audio-output.\n\
+         off records or plays silence; default follows the host's default device."
+    );
+    Ok(0)
+}
+
 /// [`doctor`]'s lines, on a host whose GPUs are `gpus`, for a report: it offers nothing.
 pub fn doctor_lines(host: Host, gpus: &[gpu::GpuInfo]) -> String {
     doctor_checks(host, gpus).join("\n")
@@ -4102,6 +4346,7 @@ fn doctor_on(
     if let Some((ok, detail)) = crate::host::arm64_cpu_line(host) {
         line(ok, "cpu", detail);
     }
+    let mut said = None;
     for &p in Profile::supported_on(host) {
         // The default profile's QEMU is "qemu", as it was before a host ran two.
         let what = if p == profile {
@@ -4115,7 +4360,7 @@ fn doctor_on(
                 let version = match install::qemu_version(&q) {
                     Ok(version) => version,
                     Err(why) => {
-                        line(false, what, format!("{} can't start: {why:#}", q.display()));
+                        line(false, what, cant_start(&q, format!("{why:#}"), &mut said));
                         continue;
                     }
                 };
@@ -4301,6 +4546,13 @@ fn doctor_on(
         crate::host::Os::Mac => {}
         crate::host::Os::Linux | crate::host::Os::Other => {}
     }
+    // reims-ctl's own window, which ends without a word where the desktop lacks a library of its.
+    #[cfg(target_os = "linux")]
+    if crate::app_entry::has_window()
+        && let Some(note) = install::window_note()
+    {
+        line(false, "window", note);
+    }
     if profile == Profile::Q35X86_64 {
         // What makes a new VM's OpenCore image, with its OVMF, and downloads its installer.
         match reims_util::binary() {
@@ -4440,8 +4692,8 @@ const MAC_VULKAN: [(&str, &str); 2] = [
 
 /// doctor's Vulkan line on a Mac, of the QEMU binary `qemu`. The library in it loads each of
 /// [`MAC_VULKAN`] from beside the binary or from `../lib`, the first there (rt_driver.rs), where
-/// scripts/install-ctl.sh, `make qemu` and a release archive put links to the files of Homebrew's
-/// mesa and vulkan-loader. Ok where both are there, naming each link's file; a failure naming each
+/// scripts/install-ctl.sh and `make qemu` put links to the files of Homebrew's mesa and
+/// vulkan-loader, and a release archive the files themselves. Ok where both are there, naming each link's file; a failure naming each
 /// link whose file is missing, as mesa's is until it is installed, and each not there at all, as
 /// an install leaves KosmicKrisp before macOS 26, whose mesa has none. Without KosmicKrisp the
 /// library finds no GPU device it can use, and a VM does not start.
@@ -4563,12 +4815,11 @@ fn fetch_ambrosia(vms: &[Vm]) -> Option<String> {
     ))
 }
 
-/// What the new reims-ctl does and tells as an update of a prebuilt release ends, on a host with
-/// `vms`: [`fetch_ambrosia`], then that the sharing service is an older install's, where `service`
-/// says so ([`update::older_service`]).
-fn after_an_update(vms: &[Vm], service: impl FnOnce() -> Option<String>) -> Vec<String> {
-    let older = || update::older_service(service);
-    fetch_ambrosia(vms).into_iter().chain(older()).collect()
+/// What the new reims-ctl does as an update of a prebuilt release ends, on a host with `vms`, and
+/// tells `out`: [`fetch_ambrosia`], then the renewal of older `services`.
+fn after_an_update(vms: &[Vm], services: &Services, out: &mut dyn FnMut(String)) {
+    fetch_ambrosia(vms).into_iter().for_each(&mut *out);
+    services.renew(out);
 }
 
 /// Whether the VM's start opens the library's window: on reims-vgpu's own device, unless its
@@ -4577,6 +4828,17 @@ fn opens_window(vm: &Vm) -> bool {
     let env = &vm.config.extra_env;
     let headless = env.get("REIMS_VGPU_WINDOW").is_some_and(|v| v == "0");
     vm.config.graphics().library() && !headless
+}
+
+/// doctor's line on a QEMU, `q`, that can't start, for `why`. A host's two QEMUs lack the same
+/// libraries, so what to install is `said` with the first of them alone.
+fn cant_start(q: &Path, why: String, said: &mut Option<String>) -> String {
+    if said.as_ref() == Some(&why) {
+        return format!("{} can't start either, for the same reason", q.display());
+    }
+    let line = format!("{} can't start: {why}", q.display());
+    *said = Some(why);
+    line
 }
 
 /// doctor's line on the desktop a VM's window opens on, `session` whether this process has one:
@@ -4805,7 +5067,7 @@ mod tests {
     }
 
     /// doctor's Vulkan line on a Mac, of a QEMU whose ../lib links to stand-ins of Homebrew's
-    /// mesa and vulkan-loader, as an install's and a release archive's do: a failure naming the
+    /// mesa and vulkan-loader, as an install's do: a failure naming the
     /// link to mesa's missing KosmicKrisp, as on a Mac without mesa; ok with both, naming each
     /// link's file; both broken links named with the fix once; a driver not there at all, as an
     /// install leaves it before macOS 26, named; and one beside the binary taken first, as the
@@ -5000,6 +5262,24 @@ mod tests {
         assert!(fails().contains("Run reims-ctl update"));
         std::fs::write(env.root.join("THIRD-PARTY.txt"), "").unwrap();
         assert!(fails().contains("QEMU needs a library this system doesn't have, libfdt.so.1."));
+    }
+
+    /// A host's second QEMU that lacks what the first does says so without the packages again; one
+    /// with a reason of its own names it.
+    #[test]
+    fn doctor_names_what_two_qemus_lack_once() {
+        let mut said = None;
+        let mut line = |q: &str, why: &str| cant_start(Path::new(q), why.into(), &mut said);
+        let lacks = "QEMU needs a library: sudo apt install libfdt1";
+        assert_eq!(
+            line("/q/x86", lacks),
+            format!("/q/x86 can't start: {lacks}")
+        );
+        assert_eq!(
+            line("/q/arm", lacks),
+            "/q/arm can't start either, for the same reason"
+        );
+        assert_eq!(line("/q/arm", "gone"), "/q/arm can't start: gone");
     }
 
     /// `create --help`'s examples head the x86-64 guest's by the host's own system where it
@@ -5222,6 +5502,145 @@ mod tests {
             Some(Cmd::Set(a)) => *a,
             _ => unreachable!(),
         }
+    }
+
+    /// `set --audio-input`/`--audio-output` take off, default, or a device name, and leave a
+    /// stream alone where the flag is not given. `--audio false` stays the master switch. A device
+    /// name is refused on a host whose backend can't pin (macOS, Windows), so no one chooses a
+    /// microphone and the guest records a different one.
+    #[test]
+    fn set_takes_the_microphone_and_speaker_off_default_or_a_device() {
+        use vm::AudioStream::{Default, Device, Off};
+        let linux = Host {
+            os: crate::host::Os::Linux,
+            arch: crate::host::Arch::X86_64,
+        };
+        let mac = Host {
+            os: crate::host::Os::Mac,
+            arch: crate::host::Arch::Aarch64,
+        };
+        // The host the resolver sees: one microphone and one speaker, each with a name and a
+        // description, listed where the host can pin.
+        let dev = |name: &str, description: &str| crate::os::PinnableDevice {
+            name: name.into(),
+            description: description.into(),
+        };
+        let devices = |_backend: &Option<String>, h: Host| {
+            if h.os == crate::host::Os::Linux {
+                crate::os::PinnableDevices {
+                    inputs: vec![dev("alsa_input.usb-mic", "USB Microphone")],
+                    outputs: vec![dev("alsa_output.pci-0000_00_1f.3", "Built-in Audio")],
+                    missing_tool: None,
+                }
+            } else {
+                crate::os::PinnableDevices::default()
+            }
+        };
+        let try_apply = |argv: &[&str], host| {
+            let a = set_args(argv);
+            let mut vm = Vm {
+                dir: "/vms/t".into(),
+                config: toml::from_str(&config("")).unwrap(),
+            };
+            apply_set(&mut vm, &a, None, &[], host, &devices).map(|()| vm.config.audio)
+        };
+        let apply = |argv: &[&str]| try_apply(argv, linux).unwrap();
+        let err = |argv: &[&str], host| format!("{:#}", try_apply(argv, host).unwrap_err());
+
+        // A device is refused where the host can't pin at all (macOS); off and default are fine
+        // there, in any case of letters.
+        assert!(
+            err(
+                &["reims-ctl", "set", "t", "--audio-input", "USB Microphone"],
+                mac
+            )
+            .contains("can't pin a device")
+        );
+        assert_eq!(
+            try_apply(&["reims-ctl", "set", "t", "--audio-input", "OFF"], mac)
+                .unwrap()
+                .input,
+            Off
+        );
+        assert_eq!(
+            try_apply(&["reims-ctl", "set", "t", "--audio-output", "Default"], mac)
+                .unwrap()
+                .output,
+            Default
+        );
+
+        // Nothing given: the streams keep the config's defaults (both follow the host default).
+        let a = apply(&["reims-ctl", "set", "t"]);
+        assert_eq!((a.input, a.output), (Default, Default));
+        // off and default in any case of letters.
+        assert_eq!(
+            apply(&["reims-ctl", "set", "t", "--audio-input", "Off"]).input,
+            Off
+        );
+        assert_eq!(
+            apply(&["reims-ctl", "set", "t", "--audio-output", "default"]).output,
+            Default
+        );
+
+        // A device by its technical name, and by its description (resolved to the name).
+        assert_eq!(
+            apply(&[
+                "reims-ctl",
+                "set",
+                "t",
+                "--audio-input",
+                "alsa_input.usb-mic"
+            ])
+            .input,
+            Device("alsa_input.usb-mic".into())
+        );
+        assert_eq!(
+            apply(&["reims-ctl", "set", "t", "--audio-input", "USB Microphone"]).input,
+            Device("alsa_input.usb-mic".into())
+        );
+        assert_eq!(
+            apply(&["reims-ctl", "set", "t", "--audio-output", "Built-in Audio"]).output,
+            Device("alsa_output.pci-0000_00_1f.3".into())
+        );
+
+        // Anything the host does not have is refused and nothing is saved: a typo, "none", an empty
+        // value, or a word the person meant as off. Each refusal lists what there is.
+        for bad in ["usb-mic", "none", "", "Built-in", "USB Mic"] {
+            let e = err(&["reims-ctl", "set", "t", "--audio-input", bad], linux);
+            assert!(e.contains("refused"), "{bad:?}: {e}");
+        }
+        // A microphone's description does not name a speaker.
+        assert!(
+            err(
+                &["reims-ctl", "set", "t", "--audio-output", "USB Microphone"],
+                linux
+            )
+            .contains("refused")
+        );
+
+        // Where the host can't list its devices (no pactl), a device is refused, not saved on a
+        // promise: a name that isn't there would fall back to the host's default device.
+        let no_tool = |_: &Option<String>, _: Host| crate::os::PinnableDevices {
+            missing_tool: Some("pactl"),
+            ..crate::os::PinnableDevices::default()
+        };
+        let mut vm = Vm {
+            dir: "/vms/t".into(),
+            config: toml::from_str(&config("")).unwrap(),
+        };
+        let e = apply_set(
+            &mut vm,
+            &set_args(&["reims-ctl", "set", "t", "--audio-input", "some.device"]),
+            None,
+            &[],
+            linux,
+            &no_tool,
+        )
+        .unwrap_err();
+        assert!(format!("{e:#}").contains("pactl is not installed"), "{e:#}");
+
+        // The master switch is separate and keeps working.
+        assert!(!apply(&["reims-ctl", "set", "t", "--audio", "false"]).enabled);
     }
 
     /// `start --headless` is the start's alone, off unless given; its help names the viewer, the
@@ -5712,18 +6131,26 @@ mod tests {
         };
         let headless = script(true);
         assert!(
-            headless.contains("\nexport REIMS_VGPU_WINDOW=0\n"),
+            headless.contains(if cfg!(windows) {
+                "\nset \"REIMS_VGPU_WINDOW=0\"\r\n"
+            } else {
+                "\nexport REIMS_VGPU_WINDOW=0\n"
+            }),
             "{headless}"
         );
         assert!(!headless.contains("REIMS_VGPU_WINDOW=1"), "{headless}");
         assert!(
-            headless.contains("\n# Headless: no window opens;"),
+            headless.contains(" Headless: no window opens;"),
             "{headless}"
         );
         std::fs::write(dir.join(vm::CONFIG_FILE), config("")).unwrap();
         let windowed = script(false);
         assert!(
-            windowed.contains("\nunset REIMS_VGPU_WINDOW\n"),
+            windowed.contains(if cfg!(windows) {
+                "\nset \"REIMS_VGPU_WINDOW=\"\r\n"
+            } else {
+                "\nunset REIMS_VGPU_WINDOW\n"
+            }),
             "{windowed}"
         );
         assert!(!windowed.contains("REIMS_VGPU_WINDOW=0"), "{windowed}");
@@ -5774,7 +6201,11 @@ mod tests {
         .unwrap();
         let script = std::fs::read_to_string(&out).unwrap();
         assert!(
-            script.contains("export WAYLAND_DISPLAY=wayland-1"),
+            script.contains(if cfg!(windows) {
+                "\nset \"WAYLAND_DISPLAY=wayland-1\"\r\n"
+            } else {
+                "\nexport WAYLAND_DISPLAY=wayland-1\n"
+            }),
             "{script}"
         );
         assert!(script.contains("127.0.0.1:15,display=gfx"), "{script}");
@@ -6551,26 +6982,56 @@ mod tests {
         assert!(own(&command));
     }
 
-    /// The new reims-ctl names a sharing service of an older install as an update ends, with the
-    /// one command that renews it, whatever VMs there are, and after what it says of the arm64
-    /// VMs' firmware; it says nothing of one that is its own or not there.
+    /// The new reims-ctl renews the services of an older install as an update ends, after what it
+    /// says of the arm64 VMs' firmware, and says first what it does. With no terminal it asks for
+    /// no password, and where one is refused the services stay: it names the command then. It
+    /// neither does nor says anything where they are its own or not there.
     #[test]
-    fn an_update_names_an_older_bluetooth_sharing_service() {
+    fn an_update_renews_older_services() {
         let _env = Env::new("update-old-service");
-        let told = "this host's Bluetooth sharing service is from an earlier version of \
-                    reims-vgpu: reims-ctl bluetooth-sharing install renews it";
-        let older = || Some(told.to_string());
+        let told = "this host's AirDrop service is from an earlier version of reims-vgpu: reims-ctl \
+                    bluetooth-sharing install renews it";
+        let ran = std::cell::Cell::new(0);
+        let tells = |vms: &[Vm], old: bool, terminal: bool, sudo: bool| {
+            ran.set(0);
+            let services = Services {
+                older: &|| old.then(|| told.to_string()),
+                begins: &|| Some("Updating it too".into()),
+                renewed: &|| {
+                    ran.set(ran.get() + 1);
+                    match sudo {
+                        true => Ok("The AirDrop service is updated".into()),
+                        false => bail!("Not updated: sudo did not finish it"),
+                    }
+                },
+                terminal,
+            };
+            let mut lines = Vec::new();
+            after_an_update(vms, &services, &mut |line| lines.push(line));
+            (ran.get(), lines)
+        };
         let named = format!("warning: {told}");
-        assert_eq!(after_an_update(&[], older), [named.as_str()]);
-        assert!(after_an_update(&[], || None).is_empty());
+        let begins = "Updating it too".to_string();
+        let done = "The AirDrop service is updated".to_string();
+        let refused = "warning: Not updated: sudo did not finish it".to_string();
+        assert_eq!(
+            tells(&[], true, true, true),
+            (1, vec![begins.clone(), done])
+        );
+        assert_eq!(
+            tells(&[], true, true, false),
+            (1, vec![begins, refused, named.clone()])
+        );
+        assert_eq!(tells(&[], true, false, true), (0, vec![named.clone()]));
+        assert_eq!(tells(&[], false, true, true), (0, Vec::new()));
         let mut vm = Vm {
             dir: "/nonexistent/reims-ctl/t".into(),
             config: toml::from_str(&config("")).unwrap(),
         };
         vm.config.profile = Profile::VmappleArm64;
-        let notes = after_an_update(&[vm], older);
-        assert_eq!(notes.len(), 2, "{notes:?}");
-        assert_eq!(notes[1], named);
+        let (_, lines) = tells(&[vm], true, false, true);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[1], named);
     }
 
     /// doctor fails on /dev/kvm only where a VM this host runs needs KVM: on x86-64 Linux an
@@ -6660,9 +7121,13 @@ mod tests {
         assert_eq!(installer(&vm), Some(user.clone()));
         assert!(!copy.exists());
         // An installer used in place is never deleted.
-        set_installer(&mut vm, None, &mut quiet).unwrap();
+        let said = set_installer(&mut vm, None, &mut quiet).unwrap();
+        assert_eq!(said, "t: installer removed");
         assert_eq!(installer(&vm), None);
         assert!(user.is_file());
+        // With none in it, nothing is said to be removed.
+        let said = set_installer(&mut vm, None, &mut quiet).unwrap();
+        assert_eq!(said, "t has no installer set");
 
         // What was saved while it ran stays: here, while a DMG would convert.
         let mut stale = vm.clone();

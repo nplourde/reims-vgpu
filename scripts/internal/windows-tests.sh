@@ -39,6 +39,13 @@
 # MINIBASE (KEY names another, for a run again of jobs that ended), and the tests' key adds the
 # build's job.
 #
+# Without NEXTEST-ARGS the tests' job then runs the tests named for Vulkan once more. GPU drivers
+# keep the shaders they compiled on the disk and take another path where they find one there: Intel's
+# driver died in a pipeline's create that way, and the run that had compiled the same shaders passed.
+# The second run finds what the first compiled.
+#
+# The tests' job keeps the machine's screen on while it runs (scripts/internal/windows-screen.ps1).
+#
 # TEST_RAM's default is 1.25 times the largest commit charge the tests' job was measured at: runs
 # peaked at 14.7 to 18.1 GiB, then one at 20.7 GiB (potluck job 56017), and a job that
 # reserved 20 was ended over memory at 20.1 GiB (job 61085).
@@ -96,7 +103,24 @@ if [ -n "$job" ]; then
       [ -n "${POTLUCK_GPUS:-}" ] || { echo "windows-tests: the tests' job holds no GPU" >&2; exit 1; }
       [ "$(cat "$built" 2>/dev/null)" = "$(git rev-parse HEAD)" ] ||
         { echo "windows-tests: no build of this commit passed in this workspace" >&2; exit 1; }
+      # The window's tests present to the machine's screen, which sleeps after hours with no input: a
+      # window's frames then reach no capture and come at a third of their rate (docs/lessons.md).
+      mark=target/windows-screen.state
+      rm -f "$mark"
+      powershell -NoProfile -ExecutionPolicy Bypass -File scripts/internal/windows-screen.ps1 \
+        -Keep "$(cygpath -w "$PWD/$mark")" > /dev/null &
+      screen=$!
+      for _ in $(seq 1 60); do [ -s "$mark" ] && break; sleep 1; done
+      echo "== windows-tests: the screen is $(cat "$mark" 2>/dev/null || echo unknown)"
       cargo nextest run --target "$target" "${args[@]}" --no-fail-fast "$@"
+      rc=$?
+      if [ $# = 0 ]; then
+        echo "== windows-tests: the Vulkan tests again, on the shaders the driver kept"
+        cargo nextest run --target "$target" "${args[@]}" --no-fail-fast --no-tests=pass \
+          -E 'test(/vulkan/)' || rc=$?
+      fi
+      kill "$screen" 2>/dev/null
+      (exit "$rc")
       ;;
     *) echo "windows-tests: --job build|test" >&2; exit 2 ;;
   esac
@@ -142,7 +166,7 @@ dispatch() {
   local opts=()
   while [ "$1" != -- ]; do opts+=("$1"); shift; done
   shift
-  potluck dispatch --json "${common[@]}" --label "leg=$name" "${opts[@]}" \
+  scripts/internal/dispatch.sh --json "${common[@]}" --label "leg=$name" "${opts[@]}" \
     -- bash scripts/internal/windows-tests.sh "$@" > "$out/$head-$name.dispatch" 2>&1 &
   local id=
   for _ in $(seq 1 120); do
@@ -199,7 +223,7 @@ if ! wait_job "$build" "$out/$head-build.log"; then
 fi
 wait_job "$test" "$out/$head-test.log"
 rc=$?
-grep -aE '^ +(FAIL|SIGSEGV|SIGABRT|TIMEOUT) \[|^ +Summary|^mini-base: this|^== windows-tests' "$out/$head-test.log" | tail -40
+grep -aE '^ +(FAIL|ABORT|SIGSEGV|SIGABRT|TIMEOUT) \[|^ +Summary|^mini-base: this|^== windows-tests' "$out/$head-test.log" | tail -40
 potluck why "$test" 2>&1 | grep -E 'peak memory'
 echo "windows-tests: exit $rc; workspace $workspace held for an hour (potluck release $workspace ends it)"
 exit "$rc"

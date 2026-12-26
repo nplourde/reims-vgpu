@@ -16,6 +16,7 @@ driver 13.4, on CachyOS) unless they say otherwise.
 |---|---|
 | Loading the driver's libraries, and the function tables | `src/dl.rs`, `src/nvidia/dl.rs` |
 | The CUDA driver API: a GPU, its primary context, copies | `src/nvidia/cuda.rs`, `src/nvidia/cuda/ffi.rs` |
+| The context's life: open while a session uses it | `src/nvidia/on_demand.rs` |
 | NVDEC's binding: caps, decoder, pictures, mapping, status, reconfiguration | `src/nvidia/nvdec.rs`, `src/nvidia/nvdec/ffi.rs`, `src/nvidia/nvdec/ffi/vp9.rs` |
 | An NVDEC decoder and its pictures: surfaces, stand-ins, the copy out | `src/nvidia/nvdec/decoder.rs` |
 | The codec module's accelerators on NVDEC, one a codec | `src/nvidia/nvdec/h264.rs`, `hevc.rs`, and AV1's, for VideoToolbox's decoders alone ([devices.md](devices.md), "AV1 on arm64 guests"), `av1.rs` with its binding `src/nvidia/nvdec/ffi/av1.rs`, and VP9's, likewise, `vp9.rs` |
@@ -153,6 +154,45 @@ picture, in decode order, and the planes of the output surface it lands in.
 The device's arm chooses the runtime device's own GPU, by its PCI address,
 where it is NVIDIA's and CUDA opens it (`graphics/video_choice.rs`).
 
+- **The GPU's context is open only while a session uses it**
+  (`nvidia::OnDemand`), and for a minute after the last one. An idle
+  context holds some GPUs' memory below its full clock: with it retained, a
+  Vulkan load that fills an RTX 2080 ran at 6,800 of 7,000 MHz and took 3.2 %
+  longer (2.710 to 2.796 ms a command buffer), and was back at its full clock
+  and time at once after the release (**measured**, potluck job 128168). An RTX
+  3090 did the same: 9,501 of 9,751 MHz, blits 2.7 % and copies 1.6 % longer
+  (**measured**, job 128838). An RTX 5080's clocks under such a load were the
+  same either way (job 128140). Under a load that leaves the GPU idle most of
+  the time the context does the opposite, as it holds the clocks up: a command
+  buffer took 0.166 ms with it and 0.42 to 0.67 ms without on the RTX 3090,
+  0.348 and 0.512 ms on the RTX 2080, 0.183 and 0.252 ms on the RTX 5080 (the
+  same jobs). Letting it go gives a light load the clocks a native host gives
+  it, and so longer command buffers than it had beside the context. The
+  arm opens the context as the device is made, for the caps and the trial
+  import below, and lets it go when no session comes; before that it has NVDEC
+  answer the caps that only a stream's check asks, so that the check opens
+  nothing. A session opens it again on a thread of its own as the session is
+  made: 0.09 to 0.3 s, and 479 ms on a host that ran three builds
+  (**measured**). The first picture waits for that, on a thread of the
+  session's (`reims-vgpu.graphics-video-open`), as an encoder's first frame
+  does on its encode thread and a VideoToolbox decoder's on its session's. No
+  thread that takes or commits a guest's command buffers waits, and no lock is
+  held meanwhile ("While the hardware opens",
+  `crates/reims-vgpu/src/graphics/video_host.rs`), so what waits in the guest is
+  what waits for that picture. **What it costs**: one opening, where a
+  video starts after a minute without one. On an RTX 2080 beside nothing else,
+  two boots each way (**measured**, job 130560, with a linger of ten seconds),
+  the first picture was then decoded 121 to 155 ms after the app began to make
+  its session, against 7 to 10 ms with the context kept open, so 0.11 to 0.15 s
+  later. A player's video played 0.13 s later; in one of the two boots 0.26 s,
+  nearly half of it before its session was made. No picture was dropped after
+  that, and a session made while the context lingered started as before.
+  **What it gains**: a full load ran at 7,000 MHz in place of 6,800 in the same
+  boots, 1.2 % less time a command buffer in the guest; on the RTX 3090 the
+  clocks and times above; on the RTX 5080 nothing. Letting it go drops the kept
+  decoders, the registrations of guest memory and the imported caches, which a
+  later session makes again. A session that an app keeps open but idle, as a
+  paused video's in a browser, keeps the context open.
 - **The access unit, in place.** The codec module's decoder parses it where it
   lies, in the host bytes of the guest's bitstream buffer, and hands NVDEC each
   picture's slices, units of the access unit's own bytes. Where they lie in it

@@ -52,6 +52,11 @@ impl Slots {
         Slots(self.0 & other.0)
     }
 
+    /// How many there are.
+    pub fn count(self) -> u32 {
+        self.0.count_ones()
+    }
+
     /// Whether there are none.
     pub fn none(self) -> bool {
         self.0 == 0
@@ -65,18 +70,23 @@ const HEAD: usize = 6;
 impl Sequence {
     /// `channel` in every slot of `slots`, and no channel in the others.
     pub fn one(channel: u8, slots: Slots) -> Sequence {
-        let mut entries = [Entry::default(); SLOTS];
-        for (slot, entry) in entries.iter_mut().enumerate() {
+        let mut channels = [0; SLOTS];
+        for (slot, c) in channels.iter_mut().enumerate() {
             if slots.has(slot) {
-                *entry = Entry {
-                    channel,
-                    other: class(channel),
-                };
+                *c = channel;
             }
         }
+        Sequence::over(channels)
+    }
+
+    /// The channel of each slot in turn, 0 for none.
+    pub fn over(channels: [u8; SLOTS]) -> Sequence {
         Sequence {
             form: Form::Classed,
-            entries,
+            entries: channels.map(|channel| Entry {
+                channel,
+                other: class(channel),
+            }),
         }
     }
 
@@ -142,6 +152,22 @@ impl Sequence {
         Slots(bits)
     }
 
+    /// The channel of each slot in turn, 0 for none.
+    pub fn channels(&self) -> [u8; SLOTS] {
+        self.entries.map(|e| e.channel)
+    }
+
+    /// Whether it is on no channel at all.
+    pub fn empty(&self) -> bool {
+        self.entries.iter().all(|e| e.channel == 0)
+    }
+
+    /// Whether it is on one channel in every slot.
+    pub fn whole(&self) -> bool {
+        let first = self.entries.first().map_or(0, |e| e.channel);
+        first != 0 && self.on(first) == Slots::ALL
+    }
+
     /// The same sequence as a radio serves it that stays on `channel` and is there in `slots`: that
     /// channel in those slots, as this sequence writes it where it does, and none in the others. A
     /// peer sends into every slot it believes both are on, so a slot named and not served loses
@@ -191,6 +217,19 @@ mod tests {
         15, 3, 0, 3, 0xff, 0xff, 44, 0x80, 44, 0x80, 44, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6,
         0x51, 44, 0x80, 44, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     ];
+
+    /// macOS drops a node whose sequence names a channel with operating class 0.
+    #[test]
+    fn a_sequence_of_several_channels_has_the_class_of_each() {
+        let mut channels = [0; SLOTS];
+        channels[..5].copy_from_slice(&[6, 44, 149, 157, 0]);
+        let s = Sequence::over(channels);
+        let bytes = [6, 81, 44, 115, 149, 124, 157, 124, 0, 0];
+        assert_eq!(s.bytes()[HEAD..HEAD + 10], bytes);
+        assert_eq!(Sequence::read(&s.bytes()), Some(s));
+        assert_eq!(s.on(149), Slots(0b100));
+        assert_eq!(Sequence::one(6, Slots::ALL), Sequence::over([6; SLOTS]));
+    }
 
     #[test]
     fn a_sequence_reads_and_writes_the_same_bytes() {

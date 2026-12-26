@@ -12,7 +12,8 @@
 //! - **A restart of strips at their all-ones index**, which the device's op writes as a
 //!   `setPrimitiveRestartEnabled:index:` that is not enabled of an index other than 0
 //!   ([`RenderCmd::SetPrimitiveRestartEnabled`]), is a `setPrimitiveRestartEnabled:`: a player plays
-//!   the other that is not enabled as no restart, which Metal has no call for.
+//!   the other that is not enabled as no restart, which Metal has no call for. One whose lists
+//!   restart too has a third argument, YES.
 //! - **Objects** are their stream ids where the stream made them, else nil, counted as the text's
 //!   `Unrecorded(..)` and `ObjId(..)` of an unknown pointer are.
 
@@ -160,6 +161,7 @@ impl<P: Platform> Command for RenderCmd<'_, P> {
             Self::SetPrimitiveRestartEnabled {
                 enabled: false,
                 index: 1..,
+                ..
             } => "setPrimitiveRestartEnabled:",
             _ => self.selector(),
         }
@@ -250,10 +252,18 @@ impl<P: Platform> Command for RenderCmd<'_, P> {
             C::SetPrimitiveRestartEnabled {
                 enabled: false,
                 index: 1..,
+                ..
             } => vec![Value::Bool(false)],
-            C::SetPrimitiveRestartEnabled { enabled, index } => {
-                vec![Value::Bool(*enabled), uint(*index)]
-            }
+            C::SetPrimitiveRestartEnabled {
+                enabled,
+                index,
+                lists: false,
+            } => vec![Value::Bool(*enabled), uint(*index)],
+            C::SetPrimitiveRestartEnabled {
+                enabled,
+                index,
+                lists: true,
+            } => vec![Value::Bool(*enabled), uint(*index), Value::Bool(true)],
             C::SetFrontFacingWinding {
                 front_facing_winding,
             } => vec![uint(*front_facing_winding)],
@@ -446,7 +456,8 @@ pub fn icb_command<C: Command>(cmd: &C, cx: &mut Cx<'_>) -> Value {
     Value::Map(vec![(cmd.sel().to_owned(), Value::List(args))])
 }
 
-/// `m2v.setPass`'s set: the objects, then the values.
+/// `m2v.setPass`'s set: the objects, then the values. `openGlModeEnabled` is there only for a pass
+/// in OpenGL's mode, so a stream with none plays in a player that does not know the key.
 pub fn pass_set<P: Platform>(s: &RenderPassDesc<'_, P>, cx: &mut Cx<'_>) -> Value {
     let given = |v: u32| {
         if v == 0 {
@@ -455,7 +466,7 @@ pub fn pass_set<P: Platform>(s: &RenderPassDesc<'_, P>, cx: &mut Cx<'_>) -> Valu
             uint(u64::from(v))
         }
     };
-    map([
+    let mut set = map([
         ("visibilityResultBuffer", cx.opt(s.visibility_result_buffer)),
         ("rasterizationRateMap", cx.opt(s.rasterization_rate_map)),
         ("visibilityResultType", given(s.visibility_result_type)),
@@ -474,7 +485,11 @@ pub fn pass_set<P: Platform>(s: &RenderPassDesc<'_, P>, cx: &mut Cx<'_>) -> Valu
         ("threadgroupMemoryLength", Value::Nil),
         ("tileWidth", Value::Nil),
         ("tileHeight", Value::Nil),
-    ])
+    ]);
+    if let (true, Value::Map(pairs)) = (s.open_gl_mode_enabled, &mut set) {
+        pairs.push(("openGlModeEnabled".to_owned(), Value::Bool(true)));
+    }
+    set
 }
 
 /// An attachment's set: the two textures, the values every attachment has, then its own.

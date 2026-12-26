@@ -132,11 +132,13 @@ It was built in stages, which the sections are named after:
      device has `RGFX_FEATURE_SURFACE_PAGES`, the host reads and writes a
      surface's own guest pages (Decided 14, "The pages"), through the guest
      RAM's map QEMU gives it.
-   - VRAM mapped into the guest was considered and dropped. It needed
-     resizable BAR, and was good for guest writes only:
+   - VRAM mapped into the guest was considered and dropped. It needs
+     resizable BAR, and is good for guest writes only:
      measured on amdgpu, CPU reads from VRAM run at 15 MiB/s with memcpy,
-     against about 10 GiB/s for writes. It returns only if a measured frame
-     shows the GPU's reads of Shared memory across PCIe costing.
+     against about 10 GiB/s for writes. It was built and measured for the
+     vertices an OpenGL game streams, and dropped again: the CPU's writes
+     cost what the GPU's reads saved (docs/lessons.md, "The platform and the
+     runtime").
    - The BAR is one host memory region that the device reserves at start and
      registers with KVM once. Its blocks are ranges inside it, so making or
      freeing one never changes the VM's memory map. The pool's blocks do not
@@ -875,7 +877,12 @@ It was built in stages, which the sections are named after:
         zeros (5 to 7 ms of the guest's each). Where the kext took
         `RGFX_FEATURE_SURFACE_DEFERRED_CARRY`, the bundle's cacheable ask lists
         after the layout the surface's resident pages it finds in its mapping
-        (`mach_vm_page_range_query`), 16 at most, and the kext defers a surface
+        (`mach_vm_page_range_query`), 16 at most, until the kext has given the
+        process a block for an ask that looked for them: the look takes about
+        0.2 ms for each 4 MiB of the surface, and the kext uses it only to make
+        a block, so the process's later asks go without it (a mark on its
+        object of the surface, `guest/bundle/src/RgfxIOSurface.mm`). The kext
+        defers a surface
         fresh but for them: under the same read, the fresh test's own verdict on
         its counts with as many pages resident as listed and none compressed or
         paged out (so where nothing is counted nothing is carried), the listed
@@ -1062,22 +1069,21 @@ It was built in stages, which the sections are named after:
       NVENC, or VideoToolbox. The driver decodes
       H.264 and HEVC, each where the host's caps list it; HEVC in the profiles
       they list (Main into NV12, Main 10 into P010). It encodes H.264 where
-      the caps list an H.264 encoder with a rate control, or one of
-      low-latency sessions alone ("Low-latency H.264 as a pair", below), and
-      the accelerator then publishes `IOGVAH264EncodeCapabilities`, with the
-      ratings of an AMD Mac's (`VTRating` 350, `VTQualityRating` 50 on a Radeon
-      Pro 5300M's, macOS 26.7.1): AppleGVA's `h264.gva` is listed as hardware,
-      and a session requiring hardware is made and encodes on the host's
-      encoder. Those ratings do not rank it: VideoToolbox lists `h264.gva` at
-      400 whatever they say and its own software encoder at 200, so a session
-      that names no encoder gets `h264.gva` too (**measured**, macOS 26.7.2 and
-      11.7.11 guests, Iris Xe host, 2026-12-24). On a host that decodes
-      and encodes no H.264 it publishes `IOGVAEncoderRestricted` in their place
+      the caps list an H.264 encoder with a rate control, and the accelerator
+      then publishes `IOGVAH264EncodeCapabilities`, with the ratings of an AMD
+      Mac's (`VTRating` 350, `VTQualityRating` 50 on a Radeon Pro 5300M's,
+      macOS 26.7.1): AppleGVA's `h264.gva` is listed as hardware, and a
+      session requiring hardware is made and encodes on the host's encoder.
+      Those ratings do not rank it: VideoToolbox lists `h264.gva` at 400
+      whatever they say and its own software encoder at 200, so a session that
+      names no encoder gets `h264.gva` too (**measured**, macOS 26.7.2 and
+      11.7.11 guests, Iris Xe host, 2026-12-24). On a host that decodes and
+      encodes no H.264 it publishes `IOGVAEncoderRestricted` in their place
       (`rgfxHidesH264Encoder`), with which VideoToolbox keeps `h264.gva` off
       its list; without it the encoder was listed there, and no session that
       required it could be made (**measured**, macOS 26.7.2 guest, RTX 3090
-      host with its NVENC library hidden, 2026-12-17). It encodes HEVC
-      Main, and Main 10 where the host has it too, where the caps list an HEVC
+      host with its NVENC library hidden, 2026-12-17). It encodes HEVC Main,
+      and Main 10 where the host has it too, where the caps list an HEVC
       encoder with a constant QP, through the HEVC encoder plug-in's Intel
       route ("HEVC encode takes the plug-in's Intel route", below).
     - **Routing:** AppleGVA hands a session to the AMD driver only on the
@@ -1262,11 +1268,7 @@ It was built in stages, which the sections are named after:
       later, as macOS 11 makes no such session whatever is listed, keyed by
       the release's major as the kexts key a release, never by a build
       (`interactiveRelease`), where the host's H.264 entry lists NV12,
-      constant QP and `RGFX_VIDEO_ENCODE_CAP_INTERACTIVE`. Where the entry has
-      `RGFX_VIDEO_ENCODE_CAP_INTERACTIVE_ALONE` in place of a rate control, the
-      driver lists the three and no ordinary H.264 encode (0x800 of function
-      0x20), and macOS codes every other session in its own software. The
-      analysis pass
+      constant QP and `RGFX_VIDEO_ENCODE_CAP_INTERACTIVE`. The analysis pass
       sends nothing. The final pass's block is checked at each schedule before
       any of it is taken, its own bitstream buffer first, as
       [video/devices.md](../video/devices.md) ("An encode") lists; a block
@@ -2440,6 +2442,11 @@ only where no negotiation can carry it.
   bundle as their feature bit 1 << 28 `ManagedPlace`.
 - Bit 75, `PIPELINE_AWAIT`: "When an asynchronous create's handler is called",
   below.
+- Bit 76, `MANAGED_OWN_COPY`: "Managed storage", below. The kexts take it where
+  they take `MANAGED_PLACE`, whose feature bit tells the bundle of both.
+- Bit 77, `COMMAND_BUFFER_PIECES`: "A command buffer in pieces", below. The
+  kexts pass it to the bundle as their feature bit 1 << 30
+  `CommandBufferPieces`.
 
 **BAR2: the region.** A 64-bit prefetchable BAR over host memory (1 GiB),
 mapped write-back by the guest. The device places the control rings at fixed
@@ -5337,7 +5344,12 @@ device's life, and the kext reads it once.
   64 MiB of empty pieces ahead of the takes from the kext's take of `POOL`
   on (`Host::pool_taken`), each 16 MiB, metal2vulkan-runtime's unit, so a take
   grows the pool only where those pieces have no room for it, as a take longer
-  than a unit does. The answer is
+  than a unit does. An empty piece above them goes back to rt 5 s after it
+  emptied, but while the guest presents, such pieces stay until its first half
+  second with no present and no committed command buffer, or for 5 minutes,
+  since a driver's free may hold a frame's submits; a guest that commits and
+  presents nothing gives them back one every 5 s (`pool.rs`, "While the guest
+  draws"). The answer is
   the block's offset in the pool and its length, the bytes asked for rounded
   up to 64 KiB, every byte zero, or `REFUSED` where the pool has no room;
   where the guest took `POOL_ADDRESSES` (below), also its GPU address. The
@@ -5552,6 +5564,22 @@ the range before each commit that uses it, with no compare, so the GPU's writes
 to the range are dropped at the next such commit, as Metal's are dropped. The
 bundle counts the commits that sync each kind, the bytes and the time, and logs
 the process's totals at the info level within a minute of a change.
+
+**The memory a large no-copy buffer leaves.** The kext wires a no-copy buffer's
+pages for the buffer's life, and wired pages can be neither compressed nor
+written out, so large ones take memory from the whole guest: each buffer of
+Apple's OpenCL is such a one (measured: 5 GiB of buffers wired 5 GiB of a macOS
+26.7.2 guest's 8), and a guest of 8 GiB with 7 GiB of them stopped (macOS
+11.7.10). So the bundle makes one of 16 MiB or more only where it leaves 768 MiB
+of the guest's memory unwired, whoever wired the rest, by the kernel's own count
+of wired pages (`RgfxWireRoom.hpp`, which says what a guest did with less).
+Where it would leave less, the bundle waits up to 2 s for memory on its way back
+(a released buffer's, an ended process's), then asks the kext for a block over
+memory another block wires already (`kRgfxPagesWiredAlready`), as another
+process's over memory both map is. The kext refuses any other, and the app's
+buffer is nil, as Metal answers one it cannot place, with no copy in a slab; the
+bundle logs a process's first. Smaller buffers and WindowServer's are made as
+before.
 
 **Unchanging pages.** Read-only memory under a no-copy buffer is read from a
 copy where the host's GPU cannot import it as it is, so memory that provably
@@ -5877,6 +5905,37 @@ a texture's a Shared buffer of the slabs where the device takes
 - Ring 0 is carried out before any later command buffer of the process, on any
   queue, so a range message is ordered before every command buffer committed
   after it, as Metal promises.
+- **ANGLE's Shared buffers are drawn from a Managed copy.** WebKit and Chromium
+  run WebGL on ANGLE, which keeps what a page fills once, as most meshes are, in
+  Shared buffers, but for AMD's vendor alone, where they are Managed. On a GPU
+  with memory of its own each draw then read the whole mesh over the bus: on a
+  Radeon RX 550, a page of 57 MB of meshes took 21 ms of GPU time a frame, and
+  2.7 ms with the meshes in the card's memory. AMD's vendor is not stated for it: ANGLE
+  then also stages every update of a buffer in a blit of its own, which ends the
+  render pass (21 command buffers a frame for 3 on a page of 300 updates). So
+  the bundle keeps the copy, and the app sees the Shared buffer it asked for.
+  - Which buffers: a Shared one ANGLE's image makes (`RgfxAngleCaller.hpp`) on a
+    GPU that does not share the CPU's memory. The command buffer after the eighth
+    that drew it, as vertices or indices, with no question asked of it, draws
+    from a Managed buffer the bundle makes over the same bytes
+    (`MANAGED_BUFFER_CREATE`), and so does each one after.
+  - Every CPU write of ANGLE's comes with a question of the buffer: its
+    `contents` before, its `storageMode` after. One asked before there is a copy
+    starts the count again; one asked later puts the buffer back in place for
+    good, so a buffer is drawn from one copy at most.
+  - The draws are encoded with the buffer's own id, and the commit writes the
+    copy's over it (`RgfxChooseDrawCopies`), so a write between the two is drawn,
+    as Metal draws it. The buffer's lock orders a question against a commit.
+    The copy is made with the lock let go, and is dropped if a question came
+    meanwhile, as the host may have read the bytes before the write.
+  - A process's copies take a quarter of the GPU's recommended working set at
+    most; a buffer past it stays in place. A driver may make room on a full card
+    by moving other memory out over the bus, so its refusal is no bound.
+  - What the GPU may write, or reach by an address, has no copy again, a draw
+    encoded before that in the same command buffer included: a buffer bound to
+    any stage but the vertex one or at an index the vertex function may write, a
+    blit's destination, one named by an indirect command buffer or used with a
+    write usage, one whose `gpuAddress` was read, and one under a texture.
 - Where the platform refuses a buffer, or a texture's GPU copy, the create is
   refused, as Metal's answers nil. Metal makes Managed resources past a
   discrete GPU's memory (measured on the AMD 5300M: 12 GiB of Managed buffers,
@@ -5941,6 +6000,27 @@ a texture's a Shared buffer of the slabs where the device takes
     texture's create among them, and waits for no GPU work. With no answer the
     read goes as for two copies, which is right either way, and the next one
     asks again. The process's other CPU writes and its creates ask nothing.
+  - A texture in place is a linear image in the guest's pages, which a GPU
+    draws into more slowly than into its own: on a Radeon 780M the passes into
+    a game's two such targets took 0.79 ms a frame in place and 0.68 ms in the
+    GPU's own (measured). So the host makes two copies of one in place that
+    a render pass's attachment or a blit writes, where the guest took
+    `MANAGED_OWN_COPY`: at a later command buffer's
+    begin it gives it an image of the GPU's own, which that buffer fills with
+    the texture's bytes before anything else
+    (`crates/reims-vgpu/src/graphics/decode/own_copy.rs`). It does not where
+    the usage lets no pass draw into it, where its hazards are untracked, or
+    once the CPU or the app reached it another way: a `replaceRegion:`, a view
+    of it, the ask above, whose `OK` stands for the texture's life. While a
+    command buffer of the process waits for an event, it waits for a later
+    begin.
+  - The host sees no read of `gpuResourceID`, and buffers in flight read the
+    texture in place through the index the guest gave it, so the image is at
+    an index of the host's. The bundle therefore answers a texture's
+    `gpuResourceID`, where it could be given one, with that of a view of it
+    the bundle makes at the first read and keeps for the texture's life
+    (`-[RgfxTexture rgfxShaderIndex]`): the view keeps the texture in place, or
+    is one of the image where it has one.
   - The texture's record in a suspended VM's file holds the host's pick, as
     the two copies' flag (`RGFX_MANAGED_TEXTURE_TWO_COPIES`, which a guest's
     create may not hold), so the texture made again, on this GPU or another,
@@ -6017,9 +6097,10 @@ opens the `Platform` command buffer and walks the ops:
   it at the count it holds (Decided 14, "The device cache"). One naming a
   block with no cache does nothing.
 - `SUBMITTED` (no body), where the device has `CB_SUBMITTED`: the buffer is
-  committed by `commitAndWaitUntilSubmitted`, or by a queue one of whose
+  committed by a `commitAndWaitUntilSubmitted` that does not return at its post
+  ("Submitted as it is posted", below), or by a queue one of whose
   buffers has presented a drawable ("Present hold", below), and asks for its
-  `CB_SUBMITTED` ("Submitted", below). The bundle puts it last, as it commits; the host reads
+  `CB_SUBMITTED` ("Submitted", below). The bundle puts it last, as it posts; the host reads
   it as it takes the buffer, before its other ops.
 - `GUEST_TIMES` (made, committed and posted, each the guest's clock), where
   the guest took `GUEST_TIMES`: first in the stream, once, a diagnostic the
@@ -6081,9 +6162,74 @@ back at each completion beyond a few kept cost a later buffer a block
 allocation, a mapping into the process and a grant and release on the control
 ring. Measured on an RTX 5080 host, an out-of-line buffer costs what an inline
 one does, about 2.1 to 2.5 us a dispatch, up to 2000 in flight either way.
-Encoders do not stream as they end yet (Decided 3): that needs a command buffer
-in several messages, which the wire does not have. The whole buffer goes at its commit. Metal sets no maximum size, so
-nothing is refused for size.
+Metal sets no maximum size, so nothing is refused for size.
+
+**A command buffer in pieces.** Where the guest took `COMMAND_BUFFER_PIECES`,
+the first ops of a buffer its process still encodes go to the host before its
+commit, in `COMMAND_BUFFER_PIECE` messages on its queue's submission ring
+(0x304: the buffer's `ObjId`, the block and the length of the piece's ops, and
+how many bytes of ops the pieces before it held). Its `COMMAND_BUFFER` then
+carries the ops after them, and a `PIECES_BEFORE` op ahead of its first
+encoder's with the bytes of ops its pieces held. The host records a piece as it
+comes, so at the commit only the last ops are left to walk, and the GPU gets the
+buffer that much sooner: at ultra settings an OpenGL game's one long render pass
+took 0.55 ms to walk after its commit, on an RTX 2080 host (measured).
+- To the guest the buffer is the one its message would have been had it held
+  every op. A piece is answered nothing, takes no place in its queue's order,
+  commits nothing and waits for nothing. The buffer's turn, its waits, the
+  fills of the device caches it uses and its answers are its
+  `COMMAND_BUFFER`'s. A fault of a piece's ops shows at the buffer's commit.
+- A buffer whose pieces were all handed to its recording may get its place and
+  its `CB_SUBMITTED` ahead of its begin, at its doorbell or as its queue's
+  thread takes it, as one of no pieces may: a recorded piece holds nothing a
+  begin waits for. One with a piece that was kept gets both at its begin. Where
+  a piece faulted, the guest gets the `CB_SUBMITTED` and then the buffer's
+  failure, as for any fault of a walk.
+- The host records on, on the queue's lane, while a piece holds render encoders
+  and their ops alone. The first that holds anything else, an indirect command
+  buffer's commands, or the name of a pipeline still compiling, ends the
+  recording: its ops and those after it are kept, and walked at the commit. A
+  queue records one buffer at a time, and keeps the pieces of any other.
+- What a piece's ops name is what its context's table held as the piece was
+  taken, after every ring-0 message published before it, as for a command
+  buffer ("What a walk sees").
+- The host copies a piece out of its block as it takes it. The process keeps the
+  block until the buffer completes.
+- A buffer that is never committed is let go of by a last piece,
+  `RGFX_PIECE_ABANDONED`, or with its queue, its process or the device's reset:
+  its encoder is ended and its host command buffer dropped, uncommitted.
+- What a queue keeps is bounded: 8 buffers with pieces and no `COMMAND_BUFFER`
+  yet, and 16 MiB of ops in their pieces. The buffer of a piece past either
+  fails at its commit.
+- A suspend's snapshot holds a buffer still encoded as its pieces' ops; the VM
+  that resumes from it walks them at the buffer's commit.
+- `RGFX_PIECE_MAY_RUN` leaves the host free to start the GPU on the ops so far
+  before the commit. No guest sets it and no host acts on it yet.
+
+How: `decode/early.rs`.
+
+The bundle sends a piece each time a buffer's ops fill 32 KiB, on the thread
+that encodes, and posts the creates it holds first, as a commit does. A buffer
+of fewer ops sends none, and its message is what it is without the bit. One
+buffer a queue sends pieces at a time, at most 8 MiB of them. The buffer's rest
+goes whole at its commit from the first op that is not a render encoder's, or
+is an indirect command buffer's draw, from a parallel pass's sub-encoder, from
+the first naming of a buffer that the commit may draw from its copy in the
+card's memory ("ANGLE's Shared buffers are drawn from a Managed copy", above,
+whose id a piece already sent could not take), and from a piece that would have
+to wait: the ring full, or no block to be had. The
+pieces of a buffer lie one after another in blocks of its queue's pool. Those
+of a buffer let go of go back once a later buffer of the queue has completed,
+as the host may still have to read them. How: the bundle's `RgfxPieces`.
+
+It sends them only where the app waits for the queue's GPU work, as they bring
+nothing sooner to an app that does not, and cost its thread 0.05 ms a frame of
+3.5 buffers (measured: an OpenGL game at normal settings, a 26.7.2 guest on a
+Radeon 780M host). A wait is a sleep of the thread between a commit's
+return and the making of the queue's next buffer, 0.1 ms or more and longer than
+the thread ran there, that ends within 0.2 ms of the completion of a buffer of
+the queue. The queue's next buffer sends pieces where the waits come to 40 us a
+buffer or more, averaged over about the last 64. How: `RgfxQueueWaits`.
 
 **Command buffers in flight.** A queue holds `maxCommandBufferCount` buffers
 (64 by default) alive and not completed. `-commandBuffer` blocks past that, as
@@ -6201,8 +6347,37 @@ a scheduled handler, which no thread waits on, runs at the buffer's scheduling.
 Without it a guest's GPU process waited 1.3 to 1.5 ms a time through a window's
 live resize (a 780M host, macOS 26.7.2; measured).
 
+**Submitted as it is posted.** `commitAndWaitUntilSubmitted` returns as the buffer goes on its
+queue's ring, with no word from the host, where nothing holds the buffer. Metal's call returns once
+the buffer is submitted, in about 0.1 ms (dgpu-oracle.md, Q7), and what an app may rest on from
+then on is set at the post here:
+- A buffer committed afterwards on another queue of the process names this one, and the host
+  commits it after ("Commit order").
+- An IOSurface it uses names it, so what reads the surface next, in any process, the display's
+  present and a CPU lock among them, waits for it ("Surface order"; §14, "CPU locks").
+- A CPU write of a `Managed` resource told of afterwards (`didModifyRange:`, `replaceRegion:`) is
+  not seen by it. The host orders such a message behind the buffers it has taken ("Range
+  messages"), so the message waits in the process for the host's take of each buffer whose call
+  returned so: the bundle posts the buffer's `SCHEDULED_ASK`, and sends the message at its
+  `CB_SCHEDULED` (`guest/bundle/src/RgfxOwedTakes.hpp`).
+- The buffer is `Committed`, and its scheduled handlers run at its `CB_SCHEDULED`, as Metal's may
+  at the return.
+
+Three buffers ask the host instead, and the call returns at their `CB_SUBMITTED` ("Submitted",
+below):
+- one that waits for an event not at its value as the process knows it, or is behind one on its
+  queue: Metal's call returns at the signal;
+- one that uses an IOSurface where the host may still be compiling a pipeline it runs, or one
+  before it on its queue runs. The bundle takes a pipeline for compiled once a buffer that named it,
+  or an equal of it, has completed, and cannot tell for one an indirect command buffer names;
+- one of a queue past the 256 whose buffers the process's others name.
+
+Apple's OpenGL renderer makes the call for each `glCopyTexSubImage2D`: 7 a frame in one game at its
+highest settings, which waited 0.46 ms of a 6.2 ms frame in them on an RTX 2080 host, though the
+host answered most inside the doorbell write (measured).
+
 **Submitted** (per-queue completion ring), where the device has `CB_SUBMITTED` (`FEATURES_LO`
-bit 2; every host sets it). A command buffer committed by `commitAndWaitUntilSubmitted` carries a
+bit 2; every host sets it). A command buffer whose call does not return at its post carries a
 `SUBMITTED` op, and the host posts its `CB_SUBMITTED` record (the command-buffer `ObjId`, at the
 buffer's seqno; 24 bytes) once, ahead of its `CB_SCHEDULED` and `CB_COMPLETE`: as soon as the
 host takes it, before it walks the buffer's ops and before the fills of device caches it makes
@@ -6222,7 +6397,11 @@ answered before the driver's compile, where a Mac's returns after it. Answered a
 buffer's process would hand the surface over, its drawable's present among the ways ("Present
 hold"), and WindowServer's next frames, which wait on the GPU for the surface's writer, would
 keep every app off the display until the compile ended. The buffers of the process that draws the
-display are left out: its frame waits for them either way.
+display are left out: its frame waits for them either way. So is a render pipeline that no compile
+is run for, one whose create equals that of a pipeline made and still living ("Known pipeline
+creates"): its buffer is answered at its take, and its walk waits for the pipeline's store
+(`a_surface_s_buffer_naming_an_equal_of_a_living_pipeline_is_answered_as_it_is_taken`). Apple's
+OpenGL renderer creates its copies' state anew for every copy between textures.
 
 A guest whose bundle sends no such op never sees the event,
 and a bundle sends it only where the bit is set, which it reads in the device info's
@@ -7328,7 +7507,15 @@ lowering draws what Metal's own does (`guest/bundle/tools/gl_probe.m`,
 `gl_inject.mm`). An on-screen context's drawable is the IOGPU base's, over the
 kext's GL drawable and window surface ("A GL window", below). OpenCL lists a
 GPU for every accelerator that names an `IOGLBundleName`, and runs its kernels
-through the same renderer.
+through the same renderer. It answers a quarter of the device's
+`maxBufferLength` as its largest allocation (`CL_DEVICE_MAX_MEM_ALLOC_SIZE`),
+the one use the renderer makes of that length (macOS 27.0.1's x86-64 slice;
+OpenGL reads it nowhere), so the renderer reads a longer one than the 2 GiB
+every other caller does: what a Mac with the host GPU's memory answers, but at
+most four times the longest buffer the host makes, so the host makes every
+allocation OpenCL allows (`rgfxGLBufferLength`, `RgfxGLCaller.hpp`). macOS 11's
+OpenCL does not follow that length: 11.7.10 answered 1 GiB on a card of 4 GiB
+and on one of 24 GiB (measured; macOS 12 to 15 are not).
 
 **The renderer's settings.** The renderer picks a set of per-vendor settings
 for a device when it makes its first context (macOS
@@ -7361,11 +7548,16 @@ that answers none ("Unknown GPU!!"). Among what the settings decide:
   the Apple and AMD settings, from its own indices, and GL's restart state and
   index are then the encoder's (`setPrimitiveRestartEnabled:index:`, sent for
   each encoder under every settings; read from the renderer of macOS 26.7.2).
-  Metal's own calls restart strips alone, and GL's lists restart all the same:
-  the M3 Max passes gl_cases' restart-list (measured, macOS 27.0.1), and there
-  as in a guest the renderer sends the index and draws the list as it is
-  (traced, macOS 27.0.1 and 11.7.11 to 14.8.9). The Vulkan platform restarts
-  strips alone, so the case fails in a guest whose renderer has AMD's settings.
+  It draws a list with a restart index in it as it is too (traced, macOS 27.0.1
+  and 11.7.11 to 14.8.9). Metal restarts strips alone, but in a pass whose
+  descriptor has the private `openGLModeEnabled`, which the renderer sets on each
+  of its passes, a restart is OpenGL's. Measured on the M3 Max (macOS 27.0.1),
+  for lists of points, lines and triangles and for strips alike: enabled, they
+  restart at the index; not enabled, at none; with no call, at the all-ones
+  index. The bundle tells the host of such a pass (`RGFX_PASS_FLAG_OPENGL_MODE`),
+  and the Vulkan platform restarts its lists on a device that can
+  (`VK_EXT_primitive_topology_list_restart`); on another the index is a vertex
+  in a list.
 - Whether GL's `GL_POINT` polygon mode goes to the encoder as
   `setTriangleFillMode:` 2, which no public `MTLTriangleFillMode` names. The
   Apple, AMD and Intel settings send it. Measured with a triangle at mode 2: the
@@ -7385,6 +7577,33 @@ that answers none ("Unknown GPU!!"). Among what the settings decide:
   alone.
 - Whether it keeps `supportsForceSeamsOnCubemaps`' answer: the Apple settings
   alone; every other vendor's drop it.
+- Who maps GL's clip space, z from -w to w, to the viewport's depths. Under
+  NVIDIA's settings the renderer's vertex functions write z = (z + w) / 2, and
+  the viewport has glDepthRange's depths. Under AMD's they write GL's own z,
+  and the viewport's near depth is the middle of glDepthRange's: the driver's
+  usual mapping then lands right, and the driver has to keep the z under 0,
+  which Metal clips. It does so in a pass whose descriptor has
+  `openGLModeEnabled`, under every settings. Measured with plain Metal calls on
+  the M3 Max (macOS 27.0.1), for triangles, lines and points alike, with near
+  and far the viewport's depths:
+  - `MTLDepthClipModeClip` keeps z from -w to w, and `MTLDepthClipModeClamp`
+    all, its stored depth held between 2 near - far and far, and 0 and 1;
+  - the depth is near + (far - near) z / w, as in any pass;
+  - the pipeline's property of the same name changes neither. Each pipeline the
+    renderer sets in such a pass has it, and two of gl_cases' are set in a pass
+    without it, whose draws Metal clips at 0 (counted in macOS 26.7.2).
+
+  The bundle tells the host of the pass (`RGFX_PASS_FLAG_OPENGL_MODE`), and the
+  Vulkan platform draws it so where the device has `VK_EXT_depth_clip_control`,
+  with a viewport from 2 near - far to far. Where that begins outside 0 to 1,
+  as under NVIDIA's settings, it clips a draw whose depth shows (in a depth
+  buffer or to the fragment shader) at 0, where Metal draws what the renderer
+  has mapped to a z under 0 at the depth 0 and GL clips it. A draw whose depth
+  does not show keeps it, as Metal's: nearer than the near plane, it is drawn
+  (gl_cases' nodepth-too-near, forced to NVIDIA's settings). On a host that
+  clipped every draw at 0 a guest under AMD's settings lost all that lay nearer
+  than the middle of its depth range, and VLC's film, drawn at z = -1, was
+  black. gl_cases' ortho-* and nodepth-* cases check this.
 - The largest point the renderer draws (`updateRenderPointSettings` clamps
   GL's point size to it): 16 pixels under Apple5's settings, 64 under every
   other set.
@@ -7406,22 +7625,25 @@ alone is answered a `name` of no vendor on either guest, from macOS 15 on,
 `guest/bundle/src/RgfxMpsCaller.hpp`). On an arm64 guest it answers the host
 GPU's vendor, and "AMD" for any other (`rgfxVendorNameOf`). It answers no
 Apple family short of Apple7 (`crates/reims-vgpu/src/graphics/device_info.rs`).
+
 So its x86-64 guests get AMD's settings where the host draws all that they
-leave to the encoder, and NVIDIA's elsewhere, as the 5300M does. The renderer
+leave to the driver, and NVIDIA's elsewhere, as the 5300M does. The renderer
 picks AMD's by the device's `className` alone, the name of AMD's older driver's
 class, so the device answers that name to the renderer's own code and its own
 class name to every other caller (`guest/bundle/src/RgfxGLCaller.hpp`): Metal,
 Core Image, WindowServer, Metal Performance Shaders and apps see no change. It
 answers it where the device info's `flags` say the host draws under a last
-provoking vertex, points for polygons and a restart at any index or none (the
-Vulkan platform's `answers::gl_raster_modes`: `VK_EXT_provoking_vertex`,
-`fillModeNonSolid` and `VK_EXT_primitive_restart_index`). A host that lacks one,
-or an older one, says no, and its guests keep NVIDIA's settings. The renderer
-asks once a process, so an app that was running when its VM was saved keeps the
-settings it had, on whatever host the VM resumes: with AMD's on a device that
-draws no last vertex, its flat inputs come from the first, counted, with one
-line in the log. What a program loses by AMD's settings is glPointSize under
-`glPolygonMode(GL_POINT)` alone; points drawn as points keep their size.
+provoking vertex, points for polygons, a restart at any index or none, and
+OpenGL's clip space (the Vulkan platform's `answers::gl_raster_modes`:
+`VK_EXT_provoking_vertex`, `fillModeNonSolid`, `VK_EXT_primitive_restart_index`
+and `VK_EXT_depth_clip_control`). A host that lacks one, or an older one, says
+no, and its guests keep NVIDIA's settings. The renderer asks once a process, so
+an app that was running when its VM was saved keeps the settings it had, on
+whatever host the VM resumes: with AMD's on a device that draws no last vertex,
+its flat inputs come from the first, counted, with one line in the log, and on
+one without OpenGL's clip space it loses the nearer half of its depths. What a
+program loses by AMD's settings is glPointSize under `glPolygonMode(GL_POINT)`
+alone; points drawn as points keep their size.
 
 Its arm64 guests get NVIDIA's settings, or Intel's on an
 Intel host. An arm64 guest on the M3 Max gets NVIDIA's

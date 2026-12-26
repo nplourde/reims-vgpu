@@ -582,7 +582,9 @@ messages an adapter's firmware causes.
   (`ReimsWlanAwdl.cpp`), over the device's second side, which has registers and rings of its own.
   macOS 13 and older hand its frames over as buffers and not through rings of their own
   (`ReimsWlanAwdlEthernet.cpp`). There the driver itself brings the link up, and macOS sends nothing
-  to anyone near until the driver has said that it is on its list. The device says whether the host
+  to anyone near until the driver has said that it is on its list. macOS 14 and later plan the link's
+  windows for data only while the driver tells of frames sent to one peer (`countSent`), and leave
+  most of them empty else. The device says whether the host
   has AWDL and on which channels; where it has none, macOS is told of none. Graft binds a kext as a
   whole, so what only AWDL takes from macOS is in these: where Graft refuses one, the plain kext of
   that macOS, which comes after it with a lower score, takes the device. reims-ctl
@@ -621,13 +623,14 @@ messages an adapter's firmware causes.
   builds `src/RwlnBuild.hpp` lists. A build is listed once a guest has run on it: macOS 26.6.1,
   26.7.2 and 26.7.5, each through a login, joins, a person's disconnect, Wi-Fi off and on, and a
   wake; macOS 15.8.2, 14.8.9, 13.7.8, 12.7.6 and 11.7.11 through the same, and 15.7.9 through a
-  login, a join, and Wi-Fi off and on; and 15.8.5 through a login, a join, a person's disconnect and
-  an AirDrop transfer each way, and 14.8.10, whose kernel is 14.8.9's, through the same but for
-  AirDrop, by which it only received, all of these on made-up networks and with no real radio; and
+  login, a join, and Wi-Fi off and on; and 26.6.2 through the same as 26.7.2 but for the wake, and
+  an AirDrop transfer each way; and 15.8.5 through a login, a join, a person's disconnect and an
+  AirDrop transfer each way, and 14.8.10, whose kernel is 14.8.9's, through the same but for AirDrop, by
+  which it only received, all of these on made-up networks and with no real radio; and
   arm64 macOS 26.6.2 through a login, joins, Wi-Fi off and on, and a restart, and 14.6.1 through a
   login, joins, and Wi-Fi off and on, on made-up networks too. One that lies between two of those is
   listed without a run where its Wi-Fi is the same as theirs in all that the kext uses: macOS 15.8,
-  15.8.1, 15.8.3, 15.8.4, 26.7.3 and 26.7.4. On another one, Graft refuses it by
+  15.8.1, 15.8.3, 15.8.4, 26.7, 26.7.1, 26.7.3 and 26.7.4. On another one, Graft refuses it by
   name where a class has another size or slot count, or its unanswered requests are in another order
   than in Apple's own Wi-Fi driver, whose classes `src/graft.json` names as siblings. Where all of
   that is the same the kext refuses by itself, as neither can tell that a request's data is laid out
@@ -659,6 +662,8 @@ messages an adapter's firmware causes.
 - **One gate**: the family's work queue's. Its timers, and with them each pass over the device's
   rings, run on a kernel thread that holds the gate and is not the queue's own, where the family
   panics on a change of the link.
+  The network controller's command gate is moved to the same queue (`shareGate`): on another loop
+  the two gates wait for each other as Wi-Fi is turned off with AWDL on.
 - **The link is the host's** (`src/RwlnLink.hpp`). Joined from the guest, macOS is told of it as the
   join's answer. One the host has by itself is told only once macOS has asked to join it, which the
   kext has it do through the family (`takeLink`), with no password asked and none saved. Where the
@@ -937,6 +942,9 @@ testkits, which the crates' dev-dependencies turn on. On a Mac the check also ru
 and on Linux it runs clippy for `x86_64-pc-windows-gnullvm` too, the Windows the library ships for,
 which type-checks every Windows file the same way.
 
+With `--since REV`, clippy and the tests take only the crates the changes since REV reach
+([development.md](development.md), "Build and test"), and the rest runs as it does without.
+
 ### 13.2 The testkit
 
 `core::testkit`, under `cfg(any(test, feature = "testkit"))`:
@@ -981,13 +989,21 @@ Apple's paravirtualized device.
 ## 14. Diagnostics
 
 - **A line**: `log::error!`, `warn!`, `info!` or `debug!`, under its module's path as its target,
-  synchronously on the caller's thread. Warn is guest or host input refused and handled, error a
+  formatted on the caller's thread and, for stderr, written by the log's own
+  (`reims-vgpu.log`, `core/logging/writer.rs`): no thread waits for the file stderr is. A host's
+  hook is called on the caller's thread. Warn is guest or host input refused and handled, error a
   failure the host's operator should see, info lifecycle, and debug detail.
 - **Its arguments** are evaluated only when a logger takes the line. A value a line shows whose read
   has an effect (guest memory, which can die; a question to Metal) is read before the line,
   unconditionally and in the same order, so the process does the same with logging on or off.
 - **Where lines go** is `logging.rs`'s: the host's own `log` logger, or with `REIMS_VGPU_LOG` the
   library's, to stderr.
+- **What waits is bounded and written at the end.** Past 8 MiB waiting, debug and trace lines are
+  left out first, and one line counts them. A death, a panic of the library's, the exit and a
+  quiesce that has the host end with `_exit` write what waits before they go on, for 2 s at most.
+  A signal's death loses what waits. In a DLL on Windows,
+  whose exit handlers run once the system ended the other threads, the thread that is left writes
+  it and waits for nothing (`os/windows/exit.rs`).
 - **Once per kind.** The library's logger writes a warn or error line, and an info line that names
   a `kind`, once per kind: its call site and the class of the cause it names
   (`kind:% = error`), the later ones at debug and counted. Its count of them, and the degradation
@@ -1047,7 +1063,9 @@ the length asked (rt's 64 KiB, or the GPU's `bufferImageGranularity` where large
 and carves stay on 64 KiB. The pool keeps 64 MiB of empty pieces as headroom
 (`HEADROOM`), from the guest driver's take of `POOL` on (`Host::pool_taken`), so the guest's first
 takes find them, and gives a piece above them that stays empty past `RELEASE_DELAY` back to the
-source, which keeps it ready or frees it. Before a block goes back the pool takes its piece out of
+source, which keeps it ready or frees it. While the guest draws, those pieces stay until its first
+half second with no present and no commit, or 5 minutes, as a driver's free may hold a frame's
+submits (`pool.rs`, "While the guest draws"). Before a block goes back the pool takes its piece out of
 the lookups, asks the host to remove it (`pool_remove`) once the device's holds on it are gone, and
 gives the block back once the host says it is out (`pool_removed`), its thread waiting for neither
 meanwhile, so the source may free any block it gets back at once: no guest access and no thread

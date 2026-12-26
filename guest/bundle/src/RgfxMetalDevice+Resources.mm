@@ -7,6 +7,7 @@
 #import "RgfxMetalDevice+Resources.h"
 #include "RgfxLog.hpp"
 
+#include "RgfxAngleCaller.hpp"
 #import "RgfxBlockCall.h"
 #import "RgfxBuffer.h"
 #import "RgfxHeap.h"
@@ -24,6 +25,7 @@
 #include "RgfxSerializer.hpp"
 
 #import <objc/message.h>
+#include "RgfxGLCaller.hpp"
 
 #include <cstdio>
 #include <mutex>
@@ -103,6 +105,19 @@ const char *bufferCause(NSUInteger length, MTLResourceOptions options, NSUIntege
 	return "no room in the slabs, or the device never got the create";
 }
 
+// Lets `buffer` be drawn from a copy in the GPU's memory (RgfxChooseDrawCopies) where the code at
+// `caller` is ANGLE's, the buffer is Shared, and the GPU has memory of its own. The process's copies
+// take a quarter of what the GPU recommends at most: a driver may take memory past a full card's by
+// moving what lies there out over the bus, the frame's own targets among it, where a mesh left in
+// place costs its own reads alone.
+void letDrawCopy(RgfxMetalDevice *device, id<MTLBuffer> buffer, MTLResourceOptions options,
+                 const void *caller)
+{
+	if (buffer != nil && (options & MTLResourceStorageModeMask) == MTLResourceStorageModeShared &&
+	    ![device hasUnifiedMemory] && rgfxCalledByAngle(caller))
+		[(RgfxBuffer *)buffer rgfxLetDrawCopy:[device recommendedMaxWorkingSetSize] / 4];
+}
+
 // Why the device's no-copy buffer factory answered nil for `length` (RgfxBuffer's
 // bufferWithBytesNoCopy:..., which says no more).
 const char *noCopyCause(NSUInteger length, NSUInteger maxLength)
@@ -125,16 +140,22 @@ const char *noCopyCause(NSUInteger length, NSUInteger maxLength)
 	// A Shared buffer in a slab of the device region, which the host sees in place, a Managed
 	// one with its CPU copy there, a Private one the GPU's alone; none where Metal makes none, nor
 	// where the region has no room (RgfxBuffer.h).
+	// The OpenGL renderer's stream buffers lie in write-combined memory: a frame's data written
+	// there takes no room in the CPU's caches from the app's own.
+	const BOOL streamed = length >= kRgfxGLStreamBytes && options == 0 &&
+	                      rgfxCalledByGLStreams(__builtin_return_address(0));
 	id<MTLBuffer> buffer = [RgfxBuffer bufferForDeviceWithLength:length
 	                                                     options:options
 	                                                       bytes:nullptr
 	                                                   maxLength:[self maxBufferLength]
+	                                                   writeOnly:streamed
 	                                                       slabs:[self slabs]
 	                                                      device:self
 	                                                  serializer:[self serializer]];
 	if (buffer == nil)
 		noteNil("newBufferWithLength:options:",
 		        bufferCause(length, options, [self maxBufferLength]), bufferAsked(length, options));
+	letDrawCopy(self, buffer, options, __builtin_return_address(0));
 	return RgfxCounted(self, buffer);
 }
 
@@ -162,6 +183,7 @@ const char *noCopyCause(NSUInteger length, NSUInteger maxLength)
 		            ? "bytes for a Private buffer"
 		            : bufferCause(length, options, [self maxBufferLength]),
 		        bufferAsked(length, options));
+	letDrawCopy(self, buffer, options, __builtin_return_address(0));
 	return RgfxCounted(self, buffer);
 }
 

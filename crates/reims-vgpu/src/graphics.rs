@@ -88,9 +88,11 @@ use reims_vgpu_graphics::wire::{
     RGFX_EVT_COMPLETE, RGFX_FEATURE_BUFFER_ESCAPED, RGFX_FEATURE_CB_SUBMITTED,
     RGFX_FEATURE_COMMIT_ORDER, RGFX_FEATURE_CURSOR_COLOR, RGFX_FEATURE_DISPLAY_COLOR,
     RGFX_FEATURE_DISPLAY_POWER, RGFX_FEATURE_DISPLAY_SCALE, RGFX_FEATURE_DOORBELL_ASKS,
-    RGFX_FEATURE_DOORBELL_PAGES, RGFX_FEATURE_DYNAMIC_LIBRARIES, RGFX_FEATURE_EXT_DISPLAY_RATE,
-    RGFX_FEATURE_EXT_MANAGED_PLACE, RGFX_FEATURE_EXT_PIPELINE_AWAIT, RGFX_FEATURE_EXT_QUEUE_COUNT,
-    RGFX_FEATURE_EXT_RESUMED, RGFX_FEATURE_EXT_SHARED_TEXTURE_NAMES, RGFX_FEATURE_EXT_STOP_REQUEST,
+    RGFX_FEATURE_DOORBELL_PAGES, RGFX_FEATURE_DYNAMIC_LIBRARIES,
+    RGFX_FEATURE_EXT_COMMAND_BUFFER_PIECES, RGFX_FEATURE_EXT_DISPLAY_RATE,
+    RGFX_FEATURE_EXT_MANAGED_OWN_COPY, RGFX_FEATURE_EXT_MANAGED_PLACE,
+    RGFX_FEATURE_EXT_PIPELINE_AWAIT, RGFX_FEATURE_EXT_QUEUE_COUNT, RGFX_FEATURE_EXT_RESUMED,
+    RGFX_FEATURE_EXT_SHARED_TEXTURE_NAMES, RGFX_FEATURE_EXT_STOP_REQUEST,
     RGFX_FEATURE_EXT_SURFACE_HOLD, RGFX_FEATURE_EXT_TEXTURE_CREATOR,
     RGFX_FEATURE_FUNCTION_POINTERS, RGFX_FEATURE_GUEST_TIMES, RGFX_FEATURE_HOST_TIME,
     RGFX_FEATURE_ICB_SLOTS, RGFX_FEATURE_ICB_SLOTS_IN_PAGES, RGFX_FEATURE_IMPORT_ADDRESSES,
@@ -106,18 +108,18 @@ use reims_vgpu_graphics::wire::{
     RGFX_FEATURE_SURFACE_DEFERRED, RGFX_FEATURE_SURFACE_DEFERRED_CARRY, RGFX_FEATURE_SURFACE_ORDER,
     RGFX_FEATURE_SURFACE_PAGES, RGFX_FEATURE_SURFACE_REFILL, RGFX_FEATURE_TEXTURE_DID_MODIFY_DATA,
     RGFX_FEATURE_UNCHANGING_PAGES, RGFX_FEATURE_UNSHARED_QUEUES, RGFX_FEATURE_UPLOADS_WRITTEN,
-    RGFX_FEATURE_VT_MESSAGES, RGFX_RESOURCE_ID_SMALL_CHUNK, RGFX_RESOURCE_ID_SMALL_CHUNKS,
-    RGFX_SCANOUTS_SPAN, RGFX_STATUS_INVALID_ARGUMENT, RGFX_STATUS_NOT_FOUND, RGFX_STATUS_OK,
-    RGFX_STATUS_REFUSED, RGFX_VIDEO_CAPS_CODECS, RGFX_VIDEO_CAPS_OFFSET,
-    RGFX_VIDEO_CAPS_OUTPUT_CACHED, RGFX_VIDEO_CAPS_VERSION, RGFX_VIDEO_CODEC_H264,
-    RGFX_VIDEO_CODEC_HEVC, RGFX_VIDEO_CODEC_VP9, RGFX_VIDEO_DECODE, RGFX_VIDEO_ENCODE,
-    RGFX_VIDEO_H264_BASELINE, RGFX_VIDEO_H264_HIGH, RGFX_VIDEO_H264_MAIN, RGFX_VIDEO_HEVC_MAIN,
-    RGFX_VIDEO_HEVC_MAIN_10, RGFX_VIDEO_VP9_PROFILE_0, RGFX_VIDEO_VP9_PROFILE_2,
-    RGFX_VT_STATUS_MALFORMED, RgfxBlockGrant, RgfxBlockRelease, RgfxBufferOverPages,
-    RgfxCbComplete, RgfxCbScheduled, RgfxCbSubmitted, RgfxColorEntry, RgfxComplete,
-    RgfxDisplayColor, RgfxEventSignalled, RgfxLibraryLookup, RgfxMsgHeader, RgfxPageRun,
-    RgfxPoolGive, RgfxPoolTake, RgfxPrivateGive, RgfxPrivateTake, RgfxScheduledAsk,
-    RgfxSharedEventName, RgfxSurfacePages, RgfxSurfacePagesLayout, RgfxVideoCaps,
+    RGFX_FEATURE_VT_MESSAGES, RGFX_PIECE_ABANDONED, RGFX_RESOURCE_ID_SMALL_CHUNK,
+    RGFX_RESOURCE_ID_SMALL_CHUNKS, RGFX_SCANOUTS_SPAN, RGFX_STATUS_INVALID_ARGUMENT,
+    RGFX_STATUS_NOT_FOUND, RGFX_STATUS_OK, RGFX_STATUS_REFUSED, RGFX_VIDEO_CAPS_CODECS,
+    RGFX_VIDEO_CAPS_OFFSET, RGFX_VIDEO_CAPS_OUTPUT_CACHED, RGFX_VIDEO_CAPS_VERSION,
+    RGFX_VIDEO_CODEC_H264, RGFX_VIDEO_CODEC_HEVC, RGFX_VIDEO_CODEC_VP9, RGFX_VIDEO_DECODE,
+    RGFX_VIDEO_ENCODE, RGFX_VIDEO_H264_BASELINE, RGFX_VIDEO_H264_HIGH, RGFX_VIDEO_H264_MAIN,
+    RGFX_VIDEO_HEVC_MAIN, RGFX_VIDEO_HEVC_MAIN_10, RGFX_VIDEO_VP9_PROFILE_0,
+    RGFX_VIDEO_VP9_PROFILE_2, RGFX_VT_STATUS_MALFORMED, RgfxBlockGrant, RgfxBlockRelease,
+    RgfxBufferOverPages, RgfxCbComplete, RgfxCbScheduled, RgfxCbSubmitted, RgfxColorEntry,
+    RgfxCommandBufferPiece, RgfxComplete, RgfxDisplayColor, RgfxEventSignalled, RgfxLibraryLookup,
+    RgfxMsgHeader, RgfxPageRun, RgfxPoolGive, RgfxPoolTake, RgfxPrivateGive, RgfxPrivateTake,
+    RgfxScheduledAsk, RgfxSharedEventName, RgfxSurfacePages, RgfxSurfacePagesLayout, RgfxVideoCaps,
     RgfxVideoCodecCaps, RgfxVideoEncodeCaps,
 };
 use reims_vgpu_graphics::{
@@ -137,7 +139,7 @@ use reims_vgpu_vulkan::core::platform::event::SharedEvent as _;
 use reims_vgpu_vulkan::core::platform::made_again::{self, Number};
 use reims_vgpu_vulkan::core::platform::os::clock::{Clock as _, Deadline, MonoTime};
 use reims_vgpu_vulkan::core::platform::resource::Texture;
-use reims_vgpu_vulkan::core::platform::stage::{self, FillEnd};
+use reims_vgpu_vulkan::core::platform::stage::{self, FillEnd, Held};
 use reims_vgpu_vulkan::core::platform::types::{CommandBufferStatus, MtlOrigin, MtlSize};
 use reims_vgpu_vulkan::core::platform::values::TextureDesc;
 use reims_vgpu_vulkan::core::platform::{Handle, Platform};
@@ -147,7 +149,7 @@ use reims_vgpu_vulkan::core::sync::Mutex;
 use reims_vgpu_vulkan::core::work::SerialQueue;
 use reims_vgpu_vulkan::first_time;
 use reims_vgpu_vulkan::rt_platform::RestoreFence;
-use reims_vgpu_vulkan::rt_platform::device::RUNTIME_THREADS;
+use reims_vgpu_vulkan::rt_platform::device::serves_a_device;
 use reims_vgpu_vulkan::rt_platform::fault::Role;
 use reims_vgpu_window::{FrameSink, Window, WindowConfig, geometry};
 use zerocopy::{FromBytes, IntoBytes};
@@ -164,6 +166,7 @@ pub(crate) use crate::graphics::compile::{
 };
 use crate::graphics::completion::{cb_failed, cb_out_of_memory};
 use crate::graphics::decode::answers::Answer;
+use crate::graphics::decode::early::EarlyBuffers;
 use crate::graphics::decode::prepass::{Ahead, Prepass, WalkEnd};
 use crate::graphics::decode::shares::ListenSink;
 use crate::graphics::decode::surface_pages::PagesOf;
@@ -217,6 +220,7 @@ mod fault_walk;
 #[cfg(any(target_os = "linux", windows, test))]
 mod gather;
 mod guest_drivers;
+mod makes;
 #[cfg(windows)]
 mod media_foundation;
 #[cfg(any(target_os = "linux", windows))]
@@ -227,6 +231,7 @@ mod rt_window;
 mod sink;
 mod slow_answers;
 mod snapshot;
+mod standstill;
 mod summary;
 mod trip;
 #[cfg(any(target_os = "linux", windows))]
@@ -1111,6 +1116,11 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
             // One that knows a pages block's view's import as a block answers the view's address
             // with the import's (`decode::surface_pages`, "Addresses the host gives").
             if let Some(imports) = view_imports {
+                // The guest writes a stretch of the region while it is imported
+                // (`decode::region_stretch`).
+                if !platform.imports_write_pages() {
+                    decoder.set_region_imports(Arc::clone(&imports));
+                }
                 decoder.set_view_imports(imports);
             }
             // Each texture over a device cache is a view of its shape's image, the platform's
@@ -1304,6 +1314,7 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
                 device: gpu_device,
                 presents,
                 queue_sinks: RwLock::default(),
+                early: EarlyBuffers::default(),
                 presented,
                 colors: (0..count).map(|_| Mutex::default()).collect(),
                 pool,
@@ -1342,6 +1353,7 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
                 | RGFX_FEATURE_EXT_TEXTURE_CREATOR
                 | RGFX_FEATURE_EXT_RESUMED
                 | RGFX_FEATURE_EXT_PIPELINE_AWAIT
+                | RGFX_FEATURE_EXT_COMMAND_BUFFER_PIECES
                 | managed_features(unified_memory)
                 // A device of one memory may make an image in place over the guest's
                 // pages it imports by copying the bytes out and back, so it offers the hold that
@@ -2034,6 +2046,8 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
             )
         })?;
         control.icb_worker.flush();
+        // No command buffer still encoded is left recorded: its pieces' ops are walked at its commit.
+        control.early.end_recordings();
         let decoder = control.decoder();
         decoder.flush_workers();
         // Before the flush too, which waits for the work that may write a cache with no bound.
@@ -2281,6 +2295,7 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
                         staging: staging.lock().clone(),
                     })
                     .collect(),
+                early: control.early.saved(),
                 live_values,
             };
             let export_time = control.pool.now().saturating_duration_since(started);
@@ -2864,6 +2879,9 @@ struct GraphicsControl<P: ApiPlatform> {
     /// made for ([`Self::queue_sinks`]). An entry goes with its queue's destroy, its context's
     /// close or the device's reset.
     queue_sinks: RwLock<HashMap<u64, (CompletionPoster, Sinks)>>,
+    /// The command buffers whose first ops came and which are not committed yet (`decode::early`).
+    /// A buffer goes with its queue's destroy, its context's close and a reset too.
+    early: EarlyBuffers<P>,
     /// Each display colour's `DISPLAY_COLOR` parts staged since the display's last present, which
     /// its next one takes (`color`): on the display's presents' lane, in ring order with them.
     /// Display `i`'s at index `i`.
@@ -4160,6 +4178,9 @@ impl<P: ApiPlatform> GraphicsControl<P> {
             self.queue_sinks
                 .write()
                 .retain(|&queue, _| decode::context_of(queue) != context);
+            // The command buffers its processes were still encoding, before its blocks go: what is
+            // recorded of them names some.
+            self.early.close(context);
             // Its blocks of the Shared pool go back to it once its command buffers have finished,
             // before the kext hears of the close's end.
             let gone = (self.shared_pool.as_ref())
@@ -4431,6 +4452,7 @@ impl<P: ApiPlatform> GraphicsControl<P> {
                 self.private_blocks.reset();
                 self.presents.reset();
                 self.queue_sinks.write().clear();
+                self.early.end(|_| true);
                 for color in &self.colors {
                     color.lock().reset();
                 }
@@ -5086,6 +5108,7 @@ impl<P: ApiPlatform> GraphicsControl<P> {
         };
         self.decoder()
             .restore_shares(&snap.shares, &events, &listen);
+        self.early.restore(&snap.early);
         Ok(())
     }
 
@@ -5378,12 +5401,15 @@ impl<P: ApiPlatform> GraphicsControl<P> {
                 let answers = taken_at.is_some() && decoder.answers_create(message);
                 if r#type == RGFX_CMD_OBJECT_DESTROY {
                     let (_, _, obj_id) = message_identity(message);
-                    self.pending.cancel(obj_id);
+                    if self.pending.cancel(obj_id) {
+                        decoder.makes().destroyed(obj_id);
+                    }
                     // Ring 0 ends the queue's service. The queue's thread hands us its destroy
                     // with its own poster, even where the decoder made no handle for it.
                     if poster.queue_obj_id() == Some(obj_id) {
                         self.presents.queue_gone(obj_id);
                         self.queue_sinks.write().remove(&obj_id);
+                        self.early.end(|queue| queue == obj_id);
                     }
                 }
                 // An ICB_WRITE's records and an ICB_SLOTS's slots run on the control ring, ahead
@@ -5480,8 +5506,8 @@ impl<P: ApiPlatform> GraphicsControl<P> {
         let signal: SignalSink = Arc::new(move |record: RgfxEventSignalled, then: Then| {
             signal_poster.post_unwaiting(record.as_bytes(), Some(then));
         });
-        // A buffer's submission handler posts these, on rt's submit thread or, for a buffer rt fails
-        // before it takes its work, on the thread that finds it complete. A buffer's transition to
+        // A buffer's submission handler posts these, on rt's completion thread, or, for a buffer rt
+        // fails before it takes its work, its completion handler. A buffer's transition to
         // scheduled, and every later one of its queue, waits for its submission handlers, and a wait
         // for room there would hold the record's mutex, which the buffer's completion handler takes:
         // none waits.
@@ -5655,6 +5681,11 @@ impl<P: ApiPlatform> GraphicsControl<P> {
             if poster.stale() {
                 return;
             }
+            // Its first ops, where they came before it.
+            let (message, early) = match poster.queue_obj_id() {
+                Some(queue) => self.early.commit(queue, message),
+                None => (message, None),
+            };
             let sinks = self.queue_sinks(poster);
             let mut decoder = (self.decoders).sender(Some(sender_context(poster, &message)), sinks);
             // Alone on its ring as it is taken: nothing behind it waits for the service thread.
@@ -5670,15 +5701,22 @@ impl<P: ApiPlatform> GraphicsControl<P> {
             // One that uses an IOSurface, of a process that does not draw the display, waits for
             // its compiles, and those of the buffers before it on its queue, before it is
             // answered: a pipeline's one names, or one a dispatch waits for, which the begin reads.
+            // A pipeline whose equal lives is stored with nothing compiled ([`Pending::compiles`]).
             let holds = self.pool.favoured() != Some(sender_context(poster, &message));
-            (decoder.hold_for_makes).set(holds && awaited.is_empty());
+            let compiles = self.pending.compiles(&awaited);
+            (decoder.hold_for_makes).set(holds && !compiles);
             // From before its begin, which reads it, until that wait ends.
-            let compiling = (queue.filter(|_| holds && !awaited.is_empty()))
-                .and_then(|queue| decoder.compiling(queue));
+            let compiling =
+                (queue.filter(|_| holds && compiles)).and_then(|queue| decoder.compiling(queue));
             let mut begun =
                 refusing(|| decoder.begin_taken(&self.device, &message, queue, to_lane));
             let read = match &mut begun {
-                Ok(Ok(b)) => b.take_read(),
+                Ok(Ok(b)) => {
+                    if let Some(early) = early {
+                        b.pieces(early);
+                    }
+                    b.take_read()
+                }
                 _ => None,
             };
             let (ahead, waits) = read.unwrap_or_default();
@@ -5814,6 +5852,7 @@ impl<P: ApiPlatform> GraphicsControl<P> {
         let begun_whole = matches!(&begun, Ok(Ok(_)));
         let here = match &begun {
             Ok(Ok(_)) if !walk.made || !walk.awaited.is_empty() => false,
+            Ok(Ok(b)) if !b.pieces_idle() => false,
             Ok(Ok(b)) if b.ordered() => decoder.turn_is_next(),
             Ok(Ok(_)) => {
                 (message.len() <= self.inline_walk_max.load(Ordering::Relaxed) || walk.alone)
@@ -5888,6 +5927,11 @@ impl<P: ApiPlatform> GraphicsControl<P> {
                     Ok(Err(e)) => Ok(Err(e)),
                     Err(raise) => Err(raise),
                 };
+                // The pool gives its empty pieces back between the guest's work (`pool`, "While the
+                // guest draws").
+                if let Some(pool) = &control.shared_pool {
+                    pool.committed();
+                }
                 // Committed to rt: the presents' late-show lines keep when, with its walk's start.
                 if let (Some(walked), Some(queue)) = (walked, poster.queue_obj_id())
                     && matches!(outcome, Ok(Ok(())))
@@ -5946,45 +5990,137 @@ impl<P: ApiPlatform> GraphicsControl<P> {
         message.len() > self.inline_walk_max.load(Ordering::Relaxed)
     }
 
-    /// [`Host::answer_command_buffer`]: answers the `COMMAND_BUFFER` `message` of the queue
-    /// `poster` posts onto `CB_SUBMITTED`, on a doorbell's thread or on the lane's thread that ends
+    /// [`Host::answer_command_buffer`]: answers the last of the `COMMAND_BUFFER`s `messages` of
+    /// the queue `poster` posts onto `CB_SUBMITTED`, on a doorbell's thread or on the lane's
+    /// thread that ends
     /// its queue's thread's wait for ring 0, before the queue's service thread hands it over,
     /// where it gets that at its take and nothing need be waited for or allocated (`decode`'s
-    /// [`Decoders::answer_at_doorbell`]): it runs on that queue, no
-    /// reset is under way, every lock it takes is free, each tried, no pipeline it names is still
-    /// compiling, and no no-copy buffer of its context is being made on the surface worker
+    /// [`Decoders::answer_at_doorbell`]): each runs on that queue, no
+    /// reset is under way, every lock it takes is free, each tried, no pipeline one names is still
+    /// compiling but one whose equal lives ([`Pending::no_compile_named_by`]), and no no-copy
+    /// buffer of its context is being made on the surface worker
     /// ([`Self::start_over_pages`]), which its begin waits for. Its `CB_SUBMITTED` is
     /// posted through `poster` waiting for nothing, and its `CB_SCHEDULED` after it where no buffer
     /// before it on its queue owes its own, once
-    /// its turn in its queue's lane and its ticket in the commit order are taken, which its begin
+    /// its turn in its queue's lane and its ticket in the commit order are taken, after those of
+    /// the buffers ahead of it, which each one's begin
     /// on the service thread takes in their place ([`Self::begin_command_buffer`]), so the
     /// guest's later buffers are committed after it as they would be had it been answered there.
-    fn answer_command_buffer(&self, poster: &CompletionPoster, message: &[u8]) -> bool {
-        // The host sees the buffer: the presents' late-show lines keep when (`present`).
+    /// How many of `messages`, from the first, took theirs.
+    fn answer_command_buffer(&self, poster: &CompletionPoster, messages: &[&[u8]]) -> usize {
+        use reims_vgpu_graphics::trip::{Count, note};
+        let placed = self.answer_buffers(poster, messages, false);
+        note(match placed {
+            Ok(placed) if placed == messages.len() => Count::Answered,
+            Ok(_) => Count::AskQueue,
+            Err(why) => why,
+        });
+        placed.unwrap_or(0)
+    }
+
+    /// [`Host::place_command_buffer`]: the `COMMAND_BUFFER` `message`'s place among its queue's
+    /// buffers as the queue's service thread takes it, and its answer where it asks for one
+    /// (`decode`'s [`Decoders::place_at_take`]), under [`Self::answer_command_buffer`]'s
+    /// conditions.
+    fn place_command_buffer(&self, poster: &CompletionPoster, message: &[u8]) -> bool {
+        self.answer_buffers(poster, &[message], true) == Ok(1)
+    }
+
+    /// [`Self::answer_command_buffer`], or, `taken`, [`Self::place_command_buffer`] of the one:
+    /// how many took their places, or what kept them.
+    fn answer_buffers(
+        &self,
+        poster: &CompletionPoster,
+        messages: &[&[u8]],
+        taken: bool,
+    ) -> Result<usize, reims_vgpu_graphics::trip::Count> {
+        use reims_vgpu_graphics::trip::Count;
+        let Some(asker) = messages.last() else {
+            return Ok(0);
+        };
+        // The host sees the buffers: the presents' late-show lines keep when (`present`).
         if let Some(queue) = poster.queue_obj_id() {
-            self.presents
-                .buffer_seen(queue, message_identity(message).1);
+            for message in messages {
+                self.presents
+                    .buffer_seen(queue, message_identity(message).1);
+            }
         }
-        if foreign_queue(poster, message) || !self.pending.none_named_by(message) {
-            return false;
+        if (messages.iter()).any(|message| {
+            foreign_queue(poster, message) || !self.pending.no_compile_named_by(message)
+        }) {
+            return Err(Count::AskCompile);
         }
-        let context = sender_context(poster, message);
+        // One whose first ops came before it, and are not all with its recording, is answered as it
+        // is begun: what its begin waits for is in them, and nothing here has read them.
+        if let Some(queue) = poster.queue_obj_id()
+            && !(messages.iter()).all(|message| self.early.recorded_whole(queue, message))
+        {
+            return Err(Count::AskPlain);
+        }
+        let context = sender_context(poster, asker);
         if (self.pages_buffers).try_any(std::iter::once(pages_context(context))) != Some(false) {
-            return false;
+            return Err(Count::AskSurface);
         }
         // No reset under way: the decoder's reset lets go of what the answer keeps on the queue.
         let Some(_gate) = self.reset_gate.try_read() else {
-            return false;
+            return Err(Count::AskCompile);
         };
         if poster.stale() {
-            return false;
+            return Err(Count::AskCompile);
         }
-        (self.decoders).answer_at_doorbell(
-            context,
-            message,
-            |record| poster.try_post(record),
-            |seqno| poster.want_scheduled(seqno),
-        )
+        let post = |record: &[u8]| poster.try_post(record);
+        let want = |seqno| poster.want_scheduled(seqno);
+        match taken {
+            true => {
+                let placed = (self.decoders).place_at_take(context, asker, post, want);
+                Ok(usize::from(placed))
+            }
+            false => (self.decoders).answer_at_doorbell(context, messages, post, want),
+        }
+    }
+
+    /// [`Host::command_buffer_piece`]: takes `ops`, those of `piece`, of a command buffer the
+    /// process of the queue `poster` posts onto still encodes, on the queue's service thread, and
+    /// has the queue's lane record them where they may be (`decode::early`); or lets go of the
+    /// buffer, where the piece says it is abandoned.
+    fn command_buffer_piece(
+        &self,
+        poster: &CompletionPoster,
+        piece: &RgfxCommandBufferPiece,
+        ops: Vec<u8>,
+    ) {
+        let Some(queue) = poster.queue_obj_id() else {
+            return;
+        };
+        entry::run(|| {
+            // As a command buffer's ([`Self::begin_command_buffer`]): held to the end of its walk.
+            let carried = Carried {
+                _gate: self.reset_gate.read_arc(),
+                _walk: (self.walks).begin(queue, piece.header.seqno),
+            };
+            if poster.stale() {
+                return;
+            }
+            if piece.flags & RGFX_PIECE_ABANDONED != 0 {
+                self.early.abandon(queue, piece.cb_obj_id);
+                return;
+            }
+            // Asked before the piece's view of the tables is taken: a pipeline stored between the
+            // two is in it.
+            let compiles = self.pending.named_in(&ops);
+            let context = decode::context_of(queue);
+            let decoder = (self.decoders).sender(Some(context), self.queue_sinks(poster));
+            let taken = (self.early).take(&decoder, queue, piece, ops, compiles);
+            if let Some((early, lane)) = taken {
+                lane.run(Box::new(move || {
+                    entry::run(|| {
+                        early.record();
+                        drop(early);
+                        drop(carried);
+                    });
+                }));
+            }
+        });
     }
 
     /// [`Host::scheduled_ask`]: a thread of the process of the queue `poster` posts onto waits for
@@ -6022,7 +6158,7 @@ impl<P: ApiPlatform> GraphicsControl<P> {
             let decoder = self.sender(poster, message);
             let prepared = decoder
                 .prepare_pipeline(message)
-                .map(|job| (self.pending.begin(job.obj_id), job));
+                .map(|job| (self.pending.begin(job.obj_id, job.key()), job));
             // One the bundle posted unanswered stands refused: its draws are dropped, and the
             // command buffers that name it run the rest and fail with Metal's invalid-resource
             // error (`decode::refused`). Under the reset gate, as every store is.
@@ -6061,6 +6197,8 @@ impl<P: ApiPlatform> GraphicsControl<P> {
         };
         let of = CompileOf::new(CompileKind::Pipeline, job.obj_id);
         let what = job.what().to_owned();
+        let again = job.key().is_some_and(|key| self.pending.made_lives(key));
+        self.decoder().makes().created(job.obj_id, &what, again);
         let me = Arc::clone(self);
         let poster = poster.clone();
         if let Err(compile) = self.pool.submit_described(
@@ -6075,11 +6213,14 @@ impl<P: ApiPlatform> GraphicsControl<P> {
     /// Compiles a prepared pipeline create, pending under `ticket`, under a library
     /// entry, with no lock held, and settles it ([`Self::settle`]).
     ///
-    /// A compute create whose make the platform refused for a stage whose compile runs outside
-    /// the process, naming the stage's fill ([`stage::making`]), is held instead: it stays
-    /// pending, the pool's thread let go, until that fill ends ([`Self::held_end`]), and is then
-    /// made again, `remade`, once. A remade create settles whatever its make answers, a refusal
-    /// counted ([`compile::HELD_CREATE_REFUSED`]).
+    /// A compute create whose make the platform refused for a stage whose compile runs outside the
+    /// process, naming the stage's fill ([`stage::making`]), is held instead: it stays pending, the
+    /// pool's thread let go, until that fill ends ([`Self::held_end`]), and is then made again,
+    /// `remade`, once; or, after a guess's fill (`FillEnd::Guessed`), as for the first time, as the
+    /// store may have let go of what that filled. The guesses the platform hands out with the
+    /// refusal, at the creates that may follow, go to the pool behind every other compile. A remade
+    /// create settles whatever its make answers, a refusal counted
+    /// ([`compile::HELD_CREATE_REFUSED`]).
     fn compile(
         self: &Arc<Self>,
         job: PipelineJob<P>,
@@ -6090,9 +6231,9 @@ impl<P: ApiPlatform> GraphicsControl<P> {
         entry::run(|| {
             let creating = Creating::of(&job, ticket);
             let again = if remade { None } else { job.again() };
-            let (compiled, fill) = stage::making(|| compile_refusing::<P>(&self.device, job));
-            match (fill, again) {
-                (Some(fill), Some(again)) if compiled.is_refused() => {
+            let (compiled, held) = stage::making(|| compile_refusing::<P>(&self.device, job));
+            match (held, again) {
+                (Some(Held { fill, guesses }), Some(again)) if compiled.is_refused() => {
                     log::info!(
                         "a pipeline create (seqno {}, object {:#x}) waits for its stage's fill",
                         creating.seqno,
@@ -6100,6 +6241,14 @@ impl<P: ApiPlatform> GraphicsControl<P> {
                     );
                     // What asks for it meanwhile moves its make again ahead.
                     self.pool.hold_create(creating.obj_id);
+                    for guess in guesses {
+                        // Its fill waits for nothing here: one the pool has no thread for is not
+                        // made.
+                        let of = CompileOf::new(CompileKind::Guess, creating.obj_id);
+                        let _ = self
+                            .pool
+                            .submit(of, Box::new(move || Self::guess_alone(guess)));
+                    }
                     let me = Arc::clone(self);
                     fill.on_end(move |end| me.held_end(end, again, creating, poster, compiled));
                 }
@@ -6113,8 +6262,20 @@ impl<P: ApiPlatform> GraphicsControl<P> {
         });
     }
 
+    /// Runs `guess`, at a create that may follow a held one, in a refusal scope of its own: a death
+    /// or a panic in it, over a kernel no program asked for yet, ends that guess alone, and the
+    /// create it guessed at, if one comes, says what it met.
+    fn guess_alone(guess: stage::Guess) {
+        entry::run(|| {
+            if let Err(refusal) = reims_vgpu_vulkan::core::raise::refusals::refusing(guess) {
+                log::info!("a guess at a later pipeline create ended: {refusal}");
+            }
+        });
+    }
+
     /// The end of the fill a held compute create waits for ([`Self::compile`]), on the thread
-    /// that ends it, or at once where it had ended. Where it filled the store and no destroy,
+    /// that ends it, or at once where it had ended. Where it filled the store, for the create or
+    /// for a guess at it, and no destroy,
     /// close or reset cancelled the create, its make, `again`, is made again on the pool; after a
     /// breach or a failed fill, or the create's cancel, the make's first refusal, `first`,
     /// settles it there ([`Self::settle`]), counted after a breach or a failed fill
@@ -6152,13 +6313,14 @@ impl<P: ApiPlatform> GraphicsControl<P> {
         let what = again.what().to_owned();
         let me = Arc::clone(self);
         let settle = move || {
-            if end == FillEnd::Filled && me.pending.live(creating.ticket) {
+            let filled = matches!(end, FillEnd::Filled | FillEnd::Guessed);
+            if filled && me.pending.live(creating.ticket) {
                 drop(first);
-                me.compile(again, creating.ticket, poster, true);
+                me.compile(again, creating.ticket, poster, end == FillEnd::Filled);
             } else {
                 entry::run(|| {
                     drop(again);
-                    if end != FillEnd::Filled {
+                    if !filled {
                         reims_vgpu_vulkan::answer::count_kind(compile::HELD_CREATE_REFUSED);
                     }
                     me.settle(first, creating, &poster);
@@ -6235,8 +6397,8 @@ impl<P: ApiPlatform> GraphicsControl<P> {
             ..
         } = creating;
         let live = || self.pending.live(ticket);
-        if live() {
-            compiled.finish(seqno);
+        if live() && compiled.finish(seqno) {
+            compiled.hold(|key| self.pending.made(key));
         }
         // Stored where no destroy, close or reset cancelled it and its ticket is its id's newest,
         // under the lock of its table, which its destroy removes from after cancelling it; a reset
@@ -6778,6 +6940,10 @@ impl<P: ApiPlatform> GraphicsControl<P> {
             answer.answer(RGFX_STATUS_INVALID_ARGUMENT);
             return;
         };
+        // The pool keeps its empty pieces while the guest draws (`pool`, "While the guest draws").
+        if let Some(pool) = &self.shared_pool {
+            pool.presented();
+        }
         if iosurface_id == 0 {
             let color = staging.lock().take();
             self.presents
@@ -7036,15 +7202,13 @@ impl<P: ApiPlatform> Host for CallbackHost<P> {
         reims_vgpu_vulkan::core::trace::event(kind, values);
     }
 
-    /// Where the trace is on, on the runtime's threads: its submit thread, which runs a command
-    /// buffer's submission and scheduled handlers, and its completion thread, which runs its
-    /// completed handlers but those handed on (`reims-vgpu.rt-handed-on`), post onto the buffer's
-    /// queue's ring and raise its vector inline; the others run no handler.
+    /// Where the trace is on, on the runtime's threads: those of its completion side, which run a
+    /// command buffer's handlers but the completed ones handed on (`reims-vgpu.rt-handed-on`),
+    /// post onto the buffer's queue's ring and raise its vector inline; the others run no
+    /// handler.
     fn times_posts_here(&self) -> bool {
         reims_vgpu_vulkan::core::trace::on()
-            && std::thread::current()
-                .name()
-                .is_some_and(|name| RUNTIME_THREADS.contains(&name))
+            && std::thread::current().name().is_some_and(serves_a_device)
     }
 
     fn ring_degraded(&self, kind: RingDegradation) {
@@ -7131,6 +7295,8 @@ impl<P: ApiPlatform> Host for CallbackHost<P> {
         let decoder = self.control.decoder();
         decoder.set_managed_at_copy(taken & RGFX_FEATURE_MANAGED_AT_COPY != 0);
         decoder.set_surface_hold(taken_ext & RGFX_FEATURE_EXT_SURFACE_HOLD != 0);
+        let own_copies = RGFX_FEATURE_EXT_MANAGED_PLACE | RGFX_FEATURE_EXT_MANAGED_OWN_COPY;
+        decoder.set_own_copies(taken_ext & own_copies == own_copies);
     }
 
     fn pool_take(&self, take: &RgfxPoolTake, answer: PoolAnswer) {
@@ -7232,8 +7398,24 @@ impl<P: ApiPlatform> Host for CallbackHost<P> {
         stepped(|| (self.control).handle_metal(completion, Cow::Owned(message), Some(claim)));
     }
 
-    fn answer_command_buffer(&self, completion: &CompletionPoster, message: &[u8]) -> bool {
-        stepped(|| self.control.answer_command_buffer(completion, message))
+    fn answer_command_buffer(&self, completion: &CompletionPoster, messages: &[&[u8]]) -> usize {
+        stepped(|| self.control.answer_command_buffer(completion, messages))
+    }
+
+    fn place_command_buffer(&self, completion: &CompletionPoster, message: &[u8]) -> bool {
+        stepped(|| self.control.place_command_buffer(completion, message))
+    }
+
+    fn command_buffer_piece(
+        &self,
+        completion: &CompletionPoster,
+        piece: &RgfxCommandBufferPiece,
+        ops: Vec<u8>,
+    ) {
+        stepped(|| {
+            (self.control).wait_for_pages_buffers(completion, piece.as_bytes());
+            (self.control).command_buffer_piece(completion, piece, ops);
+        });
     }
 
     fn scheduled_ask(&self, completion: &CompletionPoster, message: &[u8]) {
@@ -8547,13 +8729,14 @@ fn managed_at_copy(unified: bool, pins_in_blocks: bool, pool: bool) -> u64 {
     }
 }
 
-/// `MANAGED_PLACE` where the GPU shares the CPU's memory (`unified`): a one-level 2D `Managed`
+/// `MANAGED_PLACE` and `MANAGED_OWN_COPY` where the GPU shares the CPU's memory (`unified`): a one-level 2D `Managed`
 /// texture there lies over its CPU copy only where the GPU uses the copy's bytes in place, which
-/// the host picks as it makes the texture (`decode::managed`). On a GPU of its own memory every
+/// the host picks as it makes the texture (`decode::managed`), and may pick again once a pass draws
+/// into it (`decode::own_copy`). On a GPU of its own memory every
 /// `Managed` texture is two copies, and there is nothing to pick.
 fn managed_features(unified: bool) -> u32 {
     if unified {
-        RGFX_FEATURE_EXT_MANAGED_PLACE
+        RGFX_FEATURE_EXT_MANAGED_PLACE | RGFX_FEATURE_EXT_MANAGED_OWN_COPY
     } else {
         0
     }

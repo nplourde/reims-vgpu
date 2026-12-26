@@ -14,8 +14,10 @@
 //! window's keyboard grab is let go for the drag: SDL's hook would keep Escape from OLE's loop
 //! (read from SDL 3.4.22's code, `WIN_KeyboardHookProc`).
 //!
-//! The VM's own windows take no drop meanwhile: SDL makes each a drop target, which would take the
-//! files back into the VM's window and have them told as dropped.
+//! The VM's own windows take no drop meanwhile ([`running`]): where a launcher takes files dropped on
+//! them (`super::drop`), each is a drop target, which would take the files back into the VM and have
+//! them told as dropped. SDL makes none of them one: its drop events stay off
+//! (`crate::sdl::gate_drop_events`).
 
 use std::cell::{Cell, RefCell};
 use std::mem::ManuallyDrop;
@@ -24,8 +26,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use sdl3_sys::everything::{
-    SDL_EVENT_DROP_FILE, SDL_EVENT_DROP_TEXT, SDL_EventEnabled, SDL_GetTicks,
-    SDL_GetWindowKeyboardGrab, SDL_ResetKeyboard, SDL_SetEventEnabled, SDL_SetWindowKeyboardGrab,
+    SDL_GetTicks, SDL_GetWindowKeyboardGrab, SDL_ResetKeyboard, SDL_SetWindowKeyboardGrab,
 };
 use windows::Win32::Foundation::{
     DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, DV_E_FORMATETC, E_NOTIMPL,
@@ -45,7 +46,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, 
 use windows::core::{BOOL, HRESULT, Result, implement};
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
 
-use crate::drag_out::{Continue, Exchange, LOOK_MS, Pass, Watch, continue_drag};
+use crate::drag_out::{Continue, Exchange, LOOK_MS, Pass, Step, Taken, Watch, continue_drag};
 use crate::handle::Window;
 use crate::sdl::shell::{each_open, with_shell};
 
@@ -58,6 +59,16 @@ thread_local! {
     static LIFT: Cell<Option<(u64, u64)>> = const { Cell::new(None) };
     /// When the UI thread looks at the exchange.
     static WATCH: RefCell<Watch> = RefCell::new(Watch::default());
+    /// The request taken and not answered yet, on the UI thread.
+    static TAKEN: RefCell<Option<Taken>> = const { RefCell::new(None) };
+    /// Whether OLE's drag of files out of a window runs ([`running`]).
+    static RUNNING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether the host drags files out of one of the VM's windows, on the UI thread, which every
+/// window's drop target is called on: none takes them back.
+pub(super) fn running() -> bool {
+    RUNNING.get()
 }
 
 /// The window a drag that may leave the guest is under way in, and whether it is at an edge of
@@ -86,7 +97,9 @@ pub(in super::super) fn wait() -> Option<i32> {
 
 /// One pass of the UI thread, between its events, over the drag-out's exchange
 /// (`crate::drag_out`): it takes a request whose files are ready while the guest's drag is at an
-/// edge of its desktop, and runs the host's drag of them. Nothing with no exchange named.
+/// edge of its desktop, has a thread look them through and mark them, and once that thread is done
+/// and the button still down, with the drag at the edge, runs the host's drag of them. Nothing with
+/// no exchange named.
 pub(in super::super) fn pass() {
     let Some(dir) = crate::env::settings().drag_out_dir.as_deref() else {
         return;
@@ -106,24 +119,38 @@ pub(in super::super) fn pass() {
     let exchange = Exchange::new(dir);
     let drag = dragging();
     let (held, leaving) = (drag.is_some(), drag.is_some_and(|(_, leaving)| leaving));
-    match WATCH.with_borrow_mut(|watch| watch.pass(held, leaving, now)) {
-        Pass::Nothing => {}
-        Pass::Cancel => exchange.cancel(),
-        Pass::Look => {
-            if let Some((id, _)) = drag
-                && button_down()
-                && let Some((generation, files)) = exchange.take()
-            {
-                let marked = files.iter().try_for_each(|file| mark(file));
-                if let Err(error) = &marked {
-                    log::warn!(
-                        kind:% = error.kind();
-                        "a drag-out request is refused: a file is not marked as from the internet: {error}"
-                    );
-                }
-                exchange.answer(generation, marked.is_ok() && drag_out(id, &files));
+    let look = match WATCH.with_borrow_mut(|watch| watch.pass(held, leaving, now)) {
+        Pass::Nothing => false,
+        Pass::Cancel => {
+            TAKEN.with_borrow(|taken| taken.iter().for_each(Taken::abandon));
+            exchange.cancel();
+            false
+        }
+        Pass::Look => true,
+    };
+    // One request at a time: the next waits until the one taken is answered.
+    let step = TAKEN.with_borrow(|taken| {
+        let taken = taken.as_ref()?;
+        Some((taken.generation, taken.step(leaving && button_down())))
+    });
+    match step {
+        Some((_, Step::Wait)) => {}
+        Some((generation, step)) => {
+            TAKEN.set(None);
+            let dropped = match (step, drag) {
+                (Step::Drag(files), Some((id, _))) => drag_out(id, &files),
+                _ => false,
+            };
+            exchange.answer(generation, dropped);
+        }
+        None if look && button_down() => {
+            if let Some((generation, paths)) = exchange.take() {
+                let done = super::super::sdl_thread::make_a_pass;
+                let taken = Taken::start(generation, dir.to_path_buf(), paths, mark, done);
+                TAKEN.set(Some(taken));
             }
         }
+        None => {}
     }
 }
 
@@ -161,19 +188,7 @@ fn drag_out(id: u64, files: &[PathBuf]) -> bool {
         window.title(),
         files.len()
     );
-    // SDL's windows are drop targets while either event is on.
-    let drops = [SDL_EVENT_DROP_FILE.0, SDL_EVENT_DROP_TEXT.0]
-        // SAFETY: SDL's video runs on this thread; its event types are its own constants.
-        .map(|kind| (kind, unsafe { SDL_EventEnabled(kind) }));
-    for (kind, _) in drops {
-        // SAFETY: as above.
-        unsafe { SDL_SetEventEnabled(kind, false) };
-    }
     let (answer, effect) = ole_drag(files, Arc::clone(&window));
-    for (kind, enabled) in drops {
-        // SAFETY: as above.
-        unsafe { SDL_SetEventEnabled(kind, enabled) };
-    }
     let dropped = answer == DRAGDROP_S_DROP && effect != DROPEFFECT_NONE;
     log::info!(
         "window {:?}: the drag out of the guest ended ({answer:?}): {}",
@@ -191,15 +206,22 @@ fn drag_out(id: u64, files: &[PathBuf]) -> bool {
 /// (read from SDL 3.4.22's code, `WIN_VideoInit`): OLE's answer, an error where it did not start,
 /// and the effect the drag ended with.
 fn ole_drag(files: &[PathBuf], window: Arc<Window>) -> (HRESULT, DROPEFFECT) {
-    let data: IDataObject = DragFiles {
-        bytes: hdrop_payload(files),
-    }
-    .into();
+    let data = data_of(files);
     let source: IDropSource = DragSource { window }.into();
     let mut effect = DROPEFFECT_NONE;
+    RUNNING.set(true);
     // SAFETY: both objects live for the call, and `effect` is its out parameter.
     let answer = unsafe { DoDragDrop(&data, &source, DROPEFFECT_COPY, &mut effect) };
+    RUNNING.set(false);
     (answer, effect)
+}
+
+/// The data object of a drag of `files`.
+fn data_of(files: &[PathBuf]) -> IDataObject {
+    DragFiles {
+        bytes: hdrop_payload(files),
+    }
+    .into()
 }
 
 /// The Windows `CF_HDROP` (`DROPFILES`) payload of `paths`: a 20-byte header (`pFiles = 20`,
@@ -433,8 +455,22 @@ impl IEnumFORMATETC_Impl for FormatEtcEnumerator_Impl {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    /// What `enter` answers of the data object of a drag of `files`, first as from another program,
+    /// then as the one that runs out of the VM's own window.
+    pub(in super::super) fn entered<T>(
+        files: &[PathBuf],
+        enter: impl Fn(&IDataObject) -> T,
+    ) -> [T; 2] {
+        let data = data_of(files);
+        let others = enter(&data);
+        RUNNING.set(true);
+        let own = enter(&data);
+        RUNNING.set(false);
+        [others, own]
+    }
 
     /// A file is marked as from the internet, its own bytes as they were
     #[test]

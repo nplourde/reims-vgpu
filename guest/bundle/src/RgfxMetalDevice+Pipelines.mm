@@ -10,6 +10,7 @@
 #import "RgfxBinaryArchive.h"
 #import "RgfxBlockCall.h"
 #import "RgfxComputePipelineState.h"
+#import "RgfxDescriptorRead.h"
 #import "RgfxDynamicLibrary.h"
 #import "RgfxInterop.h"
 #import "RgfxLibrary.h"
@@ -213,11 +214,24 @@ std::map<RgfxShadowKey, id<MTLLibrary>> &keptShadows()
 	if (lib == nil && error) {
 		if (status == kRgfxNoAnswer)
 			*error = RgfxMakeError(RgfxMetalErrorRingFull, @"library: the device ring stayed full");
+		else if (status == RGFX_STATUS_REFUSED)
+			// The host read the bytes and they are no library: its make parses them and asks the GPU
+			// nothing, so neither a lost device nor the GPU's memory answers so.
+			*error = RgfxInvalidLibraryError(length);
 		else
+			// The create was not carried out (a message or a chunk the host does not take), which
+			// says nothing of the bytes.
 			*error = RgfxMakeError(RgfxMetalErrorRefused,
-			                       [NSString stringWithFormat:@"library: the device refused the "
+			                       [NSString stringWithFormat:@"library: the device did not make the "
 			                                                  @"library (status %u)",
 			                                                  status]);
+	}
+	if (lib == nil && status != kRgfxNoAnswer) {
+		static const int refusedSite = 0;
+		if (rgfxLogFirst(&refusedSite))
+			rgfxLogLine(@"RGFX: library: the device refused a library of %lu bytes, status %u (logged "
+			            @"once a process)",
+			            (unsigned long)length, status);
 	}
 	return lib;
 }
@@ -227,7 +241,7 @@ std::map<RgfxShadowKey, id<MTLLibrary>> &keptShadows()
 {
 	if (data == nil) {
 		if (error)
-			*error = RgfxMakeError(RgfxMetalErrorInvalidDescriptor, @"newLibraryWithData: nil data");
+			*error = RgfxNullLibraryDataError();
 		return nil;
 	}
 	// Map the (possibly non-contiguous) dispatch_data_t to one byte range, then
@@ -525,9 +539,7 @@ std::map<RgfxShadowKey, id<MTLLibrary>> &keptShadows()
 	NSURL *url = [bundle URLForResource:@"default" withExtension:@"metallib"];
 	if (url == nil) {
 		if (error)
-			*error = RgfxMakeError(RgfxMetalErrorInvalidDescriptor,
-			                       [NSString stringWithFormat:@"no default.metallib in %@",
-			                                                  bundle.bundlePath]);
+			*error = RgfxNoDefaultLibraryError();
 		return nil;
 	}
 	return [self newLibraryWithURL:url error:error];
@@ -843,7 +855,7 @@ static State rgfxUnlessRefused(State state, NSError *__autoreleasing *error)
 {
 	id<MTLRenderPipelineState> state = [self rgfxRenderPipelineForDescriptor:descriptor options:options error:error];
 	if (reflection)
-		*reflection = state != nil ? RgfxRenderPipelineReflectionOf(descriptor.vertexFunction, descriptor.vertexDescriptor,
+		*reflection = state != nil ? RgfxRenderPipelineReflectionOf(descriptor.vertexFunction, RgfxVertexInputOf(descriptor),
 		                                                            descriptor.fragmentFunction, options)
 		                           : nil;
 	return state;
@@ -1109,7 +1121,7 @@ static State rgfxUnlessRefused(State state, NSError *__autoreleasing *error)
 	                                                                   error:error];
 	if (reflection)
 		*reflection = state != nil ? RgfxComputePipelineReflectionOf(descriptor.computeFunction,
-		                                                             descriptor.stageInputDescriptor, options)
+		                                                             RgfxStageInputOf(descriptor), options)
 		                           : nil;
 	return state;
 }
@@ -1130,7 +1142,7 @@ static State rgfxUnlessRefused(State state, NSError *__autoreleasing *error)
 		MTLComputePipelineReflection *reflection = nil;
 		if (state != nil)
 			reflection = RgfxComputePipelineReflectionOf(descriptor.computeFunction,
-			                                             descriptor.stageInputDescriptor, options);
+			                                             RgfxStageInputOf(descriptor), options);
 		[self rgfxOnceCompiled:state
 		                  call:^{
 			                  if (completionHandler)
@@ -1194,7 +1206,7 @@ static State rgfxUnlessRefused(State state, NSError *__autoreleasing *error)
 			MTLComputePipelineDescriptor *d = descriptor;
 			state = [self rgfxComputePipelineForDescriptor:d options:options error:&err];
 			if (state != nil)
-				reflection = RgfxComputePipelineReflectionOf(d.computeFunction, d.stageInputDescriptor, options);
+				reflection = RgfxComputePipelineReflectionOf(d.computeFunction, RgfxStageInputOf(d), options);
 		} else {
 			RGFX_UNSUPPORTED_ERROR(&err, "precompiled compute pipelines of another descriptor");
 		}

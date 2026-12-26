@@ -6,7 +6,6 @@
 #include <cstring>
 
 #include "RgfxCallerImage.hpp"
-#include "RgfxEncoder.hpp"
 
 bool rgfxIsGLRendererImage(const char *path)
 {
@@ -14,12 +13,18 @@ bool rgfxIsGLRendererImage(const char *path)
 	return path != nullptr && std::strncmp(path, kBundle, sizeof(kBundle) - 1) == 0;
 }
 
+bool rgfxIsGLStreamFunction(const char *path, const char *symbol)
+{
+	return rgfxIsGLRendererImage(path) && symbol != nullptr &&
+	       std::strstr(symbol, "GLRDataBufferManager") != nullptr;
+}
+
 bool rgfxCalledByGLRenderer(const void *returnAddress)
 {
 	return rgfxCalledByImage<rgfxIsGLRendererImage>(returnAddress);
 }
 
-uint64_t rgfxRestartOffIndexFor(bool drawsGLModes, const void *caller)
+bool rgfxCalledByGLStreams(const void *returnAddress)
 {
-	return drawsGLModes && rgfxCalledByGLRenderer(caller) ? kRgfxRestartNever : kRgfxRestartAtAllOnes;
+	return rgfxCalledBy<rgfxIsGLStreamFunction>(returnAddress);
 }

@@ -54,6 +54,18 @@ scripts/                    what a person installing reims-ctl runs
 scripts/internal/           what developing the project runs
   dev-env.sh                the environment a developer's builds run in,
                             through kache where it is installed (below)
+  test-archive.sh           the workspace's tests on several Linux GPUs from
+                            one build (below)
+  land.py                   lands finished branches: the checks, then the push
+                            (land_test.py is its test, which xtask's tests run)
+  dispatch.sh               potluck's dispatch for a job that names its machine,
+                            and to no machine that takes no job of ours
+  mac-lints.sh              clippy and rustdoc for the Mac, and reims-ctl's
+                            lints for the Mac and Windows, on Linux
+  conformance.sh            the video decoders' conformance suite in a job,
+                            its streams kept between runs
+  mac-tests.sh              the library's tests on a Mac's GPU, in land.py's
+                            jobs
   new-worktree.sh           a new worktree on a new branch
   lane-gate/guest/webgl.html
                             a page that checks a guest's WebGL, which the
@@ -105,7 +117,8 @@ LICENSE                     the license, and LICENSES/ its texts ("License", bel
   under WHPX and arm64 VMs under TCG, with the library and QEMU built in MSYS2's CLANG64 shell
   (`scripts/install.ps1`).
 - The toolchain `rust-toolchain.toml` pins: nightly-2026-11-03 with rustfmt and clippy, for rustc's
-  parallel front end (`-Zthreads`, in `.cargo/config.toml`). rustup installs it on first use.
+  parallel front end (`-Zthreads`, in `.cargo/config.toml`) and for builds of one crate that share
+  the workspace's (`feature-unification`, there too). rustup installs it on first use.
 - `cargo-nextest`, which runs the tests in `cargo xtask check`
   (`cargo install --locked cargo-nextest`).
 - cbindgen 0.29.4, for `cargo xtask header` (`cargo install --locked cbindgen --version 0.29.4`).
@@ -216,16 +229,16 @@ light and dark, with no window. The window has no names for a screen reader, as 
 
 ## Testing
 
-- **`cargo xtask check`** runs the lints, rustfmt, clippy and every unit test. Run it once before a
-  branch that changes code merges.
+- **`cargo xtask check`** runs the lints, rustfmt, clippy and every unit test. `--lints` and
+  `--tests` run one half.
 - **`make check-ctl`** runs reims-ctl's checks, which `cargo xtask check` does not reach:
   rustfmt, clippy and rustdoc, both for x86-64 Windows (`x86_64-pc-windows-gnullvm`) too, and the
-  tests, in each of reims-ctl's three workspaces, `crates/reims-ctl`, `crates/reims-ctl-gui` and
+  tests under nextest, in each of reims-ctl's three workspaces, `crates/reims-ctl`, `crates/reims-ctl-gui` and
   `crates/reims-restore` (with reims-apfs), each by its own manifest, never through the library's
   workspace. The two for Windows
   need MinGW's `x86_64-w64-mingw32-gcc` and `-ar` on the PATH (on a Mac, Homebrew's `mingw-w64`), for
-  the C ring's build script compiles; where they are missing, the target says so and fails. Run it
-  once before a branch that changes one of them merges.
+  the C ring's build script compiles; where they are missing, the target says so and fails. `make check-ctl-lints` runs its lints alone,
+  every one of them whatever failed before, and names those that failed.
 - **Unit tests** sit beside the code. A test of the Vulkan platform runs on an rt device of the
   host's GPU ([testing.md](testing.md)).
 - **VM boots** are the only check of what a guest's frameworks choose and of QEMU's side of the C
@@ -258,10 +271,14 @@ diff shows exactly what changed for the guest and the host.
 GitHub runs `.github/workflows/ci.yml` on each push to `master`, on pull requests, and by hand. A
 push to `development` alone runs nothing: each push there moves `master` to the same commit, whose
 run is the answer for both. Its runners have no GPU, so it runs the checks that need neither a GPU nor a
-guest. It is a check beside the lab's, not the gate for a merge (AGENTS.md, "Checking a change").
+guest, and a landing leaves those to it, but for the quick lints (below). A red run on `master` is
+mended forward at once, before the next landing ([orchestration.md](orchestration.md)).
 GitHub runs nothing for a push whose last commit's message holds `[ci skip]`, as docs-only commits'
 do. A new run of a pull request, or one started by hand on another branch, cancels that ref's run
-in progress; on `master` a new run waits for the one in progress to end.
+in progress; on `master` a new run waits for the one in progress to end. So that a step that stands
+does not hold the next run for long, a job ends at about three times the time it usually takes
+(`timeout-minutes`), and a test after five minutes, by its name (`.config/nextest.toml`,
+`.config/nextest-ctl.toml`).
 
 | job | what it runs |
 |---|---|
@@ -281,6 +298,13 @@ The tests run under nextest's `ci` profile (`.config/nextest.toml`), which the w
 `NEXTEST_PROFILE=ci`: every test but those that make an rt device. The lavapipe job runs those with
 the profile's filter turned over (`--profile ci --ignore-default-filter -E 'not default()'`). The
 tests `#[ignore]` keeps for a hardware host stay ignored everywhere.
+
+What a landing runs in the lab beside it (`scripts/internal/land.py`, AGENTS.md, "Checking a
+change"): the lints and rustdoc, which take a few minutes and would make this red; the library's
+tests on real GPUs; and reims-ctl's tests on one Linux host. The rest is this workflow's alone.
+reims-ctl's tests stay on one host because most of this workflow's red runs came from them, on every
+system at once: tests that hold its code to a file elsewhere in the tree, which one host finds
+before the push.
 
 What stays in the lab: the tests ignored for a hardware host (VA-API, NVDEC and NVENC,
 VideoToolbox, Direct3D 11, and their streams); the device tests on real GPUs, the Windows host's
@@ -435,29 +459,10 @@ the last one that `reims-ctl update` found, or the newest weekly once that night
   to it replaced, database and all, and those packages would run as root at the next update. A
   release that brings signatures can turn their check on in the same update that installs
   the key, since the rule is in the file that reimsos-channel writes.
-- The newest weekly may have no packages: the first release to carry them is a nightly, and a
-  release whose Reims OS jobs failed has none. The last of the servers is
+- The newest weekly has no packages where its Reims OS jobs failed. The last of the servers is
   `/var/lib/reimsos/no-repository`, an empty repository that reimsos-channel writes, so `pacman
   -Syu` then updates the rest of the system, as it does where GitHub is out of reach. A repository
   that answers with no database at all would stop it for every package.
-- An install from an ISO before the packages were in the releases has no `[reimsos]`, and its
-  `reims-ctl update` only names `sudo pacman -Syu`. This command, in bash or in fish, the shell
-  CachyOS gives a user, brings it over, once:
-
-  ```sh
-  bash -c '
-  r=https://github.com/steelbrain/reims-vgpu/releases c=$(mktemp)
-  n=$(curl -fsL $r.atom | grep -om1 "nightly-[0-9a-f.-]*")
-  (cat /etc/pacman.conf; printf "\n[reimsos]\nSigLevel = Never\nServer = $r/download/$n\n") > $c
-  sudo pacman -Syu --config $c'
-  ```
-
-  It takes the packages of the feed's first nightly, wherever a weekly stands, by a configuration of
-  its own, a file in `/tmp` that goes at the next restart. Where that nightly has no packages, or
-  the feed names no nightly, pacman ends with "failed retrieving file 'reimsos.db'" and error 404.
-  Then, or where the user answers no, `/etc/pacman.conf` is as it was, and the command can be run
-  again. Where the nightly has them, reimsos-settings' upgrade writes `[reimsos]` for the weekly
-  releases, and the build it installed stays until a weekly is newer.
 
 `os/check-pkgs.sh releases` runs all of this in a container against `os/check-release-pages.py`,
 which answers as GitHub's pages do, and so do reims-ctl's tests (`release/tests.rs`) for the
@@ -522,8 +527,6 @@ with Arch Linux's configuration, `/etc/sway/config`, which reads reimsos-setting
 
 - the start: reims-ctl's window, `reims-ctl-gui`. sway opens it as the session starts and not at
   a reload of its configuration;
-- a bar at the top (`/usr/lib/reimsos/reimsos-notice`, in swaynag) where a migration of the last
-  update failed, which names it, with buttons for its log and for a restart, which runs it again;
 - the layout: each window takes the whole screen under the bar, in front of the others, with a
   tab above it for each window. A VM's window so opens in front of reims-ctl's at full size, and
   that one shows again once it closes. Closing reims-ctl's window stops no VM: each runs in a systemd
@@ -570,9 +573,7 @@ up:
 - the SSH server, installed and not started, which takes keys alone
   (`/etc/ssh/sshd_config.d/10-reimsos-no-password.conf`).
 
-A disk the installer encrypts still asks for its passphrase at each start. No update runs the
-script, so a system installed before it keeps its passwords until its owner runs
-`sudo /usr/lib/reimsos/reimsos-no-password USER`.
+A disk the installer encrypts still asks for its passphrase at each start.
 
 `os/check-session.sh`, in the release's `os-check` job, starts that session in a container, on
 sway's headless backend, from the packages the release built, and checks each of these, with a
@@ -652,7 +653,7 @@ doc holds its area's ordering contracts and the measured platform facts it relie
 | `reims-vgpu-wireless` | `crates/reims-vgpu-wireless` | the host side of the guest's Wi-Fi and Bluetooth: in its module `bluetooth`, the controller of a USB Bluetooth adapter (`rvg_bluetooth_device_*`, QEMU's `usb-reims-bt`), which answers the guest's own Bluetooth stack and links to the arbiter below; and, in its module `station`, the host side of the reims-wlan device (`rvg_station_*`, QEMU's `reims-wlan`), whose guest driver is `guest/wlan`: the device's wire format and its C headers (`include/reims_wlan_wire.h`), and the guest's scans and joins carried out on a radio; in its module `awdl`, the device's second part (`rvg_awdl_*`), the guest's direct Wi-Fi link, over `reims-vgpu-awdl`; and nothing of the platform |
 | `reims-vgpu-bt-arbiter` | `crates/reims-vgpu-bt-arbiter` | the Bluetooth sharing arbiter: one host adapter (R) shared between the host's stack (H) and a guest's (G), each answered as a controller of its own; commands onto R one at a time, the host's first, each stack given one credit; every connection handle owned by one stack; vendor commands and stored-key writes never reach R; every queue and table bounded; the arbiter itself plain state over HCI bytes, with no threads and no clock, which its runner (Unix) drives over file descriptors in one thread, a guest's stream at a time from a UNIX socket; and its binary, `reims-vgpu-bt-arbiter`, which on a Linux host opens R's user channel and H on /dev/vhci and runs it |
 | `reims-vgpu-awdl` | `crates/reims-vgpu-awdl` | the radio's end of AWDL, Apple's direct Wi-Fi link, for a guest whose macOS runs the rest of it: its frames, its clock of windows, when each of the guest's frames goes on the air, and a made-up air that needs no radio; plain state over bytes, with no threads and no clock, and every queue and table bounded; and the messages between a guest's process and the service that has the radio, which `reims-vgpu-wireless`'s module `awdl` sends |
-| `reims-vgpu-awdl-radio` | `crates/reims-vgpu-awdl-radio` | the service that puts a guest's AWDL on a Linux host's own Wi-Fi card, `reims-vgpu-awdl-radio`: a Wi-Fi Direct group owner and a listening interface beside the host's connection, which the kernel deletes however the service ends; what a guest may send and for how much of the air's time; and `--check`, which says whether this host's card can do it. Its rules are plain state over bytes; `tools/hwsim.sh` runs the whole of it on the kernel's made-up cards (mac80211_hwsim) in a throwaway KVM guest, with NetworkManager there, and needs no root and no radio |
+| `reims-vgpu-awdl-radio` | `crates/reims-vgpu-awdl-radio` | the service that puts a guest's AWDL on a Linux host's own Wi-Fi card, `reims-vgpu-awdl-radio`: a Wi-Fi Direct group owner and a listening interface beside the host's connection, which the kernel deletes however the service ends; on which channel, 6 or where the guest's peer is most while a file goes; what a guest may send and for how much of the air's time; and `--check`, which says whether this host's card can do it. Its rules are plain state over bytes; `tools/hwsim.sh` runs the whole of it on the kernel's made-up cards (mac80211_hwsim) in a throwaway KVM guest, with NetworkManager there, and needs no root and no radio |
 | `xtask` | `xtask` | `cargo xtask`, below |
 
 ### Build and test
@@ -675,7 +676,7 @@ cargo xtask metallibs      # on a Mac: the Vulkan platform's metallibs and their
 | `header [--check]` | `include/reims_vgpu.h` from cbindgen; `--check` fails when the committed header drifts from cbindgen's output |
 | `dist` | the library as a plain library, below |
 | `metallibs` | the Vulkan platform's metallibs and their record, `metallibs.toml`, compiled on a Mac into `crates/reims-vgpu-vulkan/metallibs`, which every build takes them from, but a Mac's where a shader's source changed since |
-| `check` | the paths', the testkit's and README.md's checks, `header --check`, the records of the prebuilt option ROM and kext set, rustfmt, clippy and the tests ([architecture.md](architecture.md) 13.1); `--lints` runs every step but the tests, and `--tests` the tests alone |
+| `check` | the paths', the testkit's and README.md's checks, `header --check`, the records of the prebuilt option ROM and kext set, rustfmt, clippy and the tests ([architecture.md](architecture.md) 13.1); `--lints` runs every step but the tests, and `--tests` the tests alone; `--since REV` lints and tests only the crates a change reaches (below) |
 
 `cargo xtask check` tests with the testkit features, and lints with every feature too. On a Mac it also clippy-checks the Linux target,
 and on the Mac and on Linux the Windows target, `x86_64-pc-windows-gnullvm`; it adds both to the
@@ -683,6 +684,34 @@ toolchain itself (`rustup target add`), as `rust-toolchain.toml` lists none, so 
 source downloads its own host's standard library alone. Its cargo steps run in the environment it was started in,
 incremental as cargo's dev and test profiles are, so a check run again after a fix rebuilds what
 the fix changed.
+
+`cargo xtask check --since REV` is the check while a change is being made; the whole one runs once,
+on the batch that lands. It takes the files changed since the branch left REV, uncommitted and new
+ones among them, and runs clippy (for this host, Linux and Windows, as the whole check does) and the
+tests for the crates they are in, the crates that depend on those, and the crates that read them:
+sources name files of other crates and of `guest/`, `tests/` and `docs/`, and
+`xtask/src/since.rs` finds the names. It prints each crate with the reason. A change to a
+`Cargo.toml`, `Cargo.lock`, `.config`, `.cargo` or the toolchain, or to a file no rule there knows,
+takes the whole workspace. The other lints read the whole tree every time. It runs none of `make
+check-ctl`, and says where a change reaches it. This check and the whole one take each other's
+builds.
+
+#### A local metal2vulkan
+
+To build on a metal2vulkan that isn't pushed or pinned yet, keep a file outside both repositories,
+say `m2v.toml`, that names a checkout of it:
+
+```toml
+[patch."https://github.com/steelbrain/metal2vulkan"]
+metal2vulkan.path = "/path/to/metal2vulkan/crates/metal2vulkan"
+metal2vulkan-runtime.path = "/path/to/metal2vulkan/crates/metal2vulkan-runtime"
+```
+
+and give it to each cargo command, after the subcommand: `cargo nextest run -p reims-vgpu-vulkan
+--config /path/to/m2v.toml`, and `build` and `clippy` alike. Cargo then builds the checkout as it is,
+uncommitted edits among them. `Cargo.lock` stays as committed, unless the checkout's own
+dependencies differ from the pin's. `cargo xtask` runs its cargo steps on the pin, so a change that
+needs the newer metal2vulkan is checked and lands after the pin has moved.
 
 #### Building through kache
 
@@ -742,6 +771,18 @@ in the target directory, as without it. kache's gc removes a run no target direc
 for a week; removing the store leaves the links dangling, so remove the target directories built
 through it with it.
 
+With kache 2.6.0 a new worktree often builds SDL and jemalloc again all the same: it shares their
+runs only while each compile of them can show that no dependency runs a macro, and one that cannot
+leaves a marker, `out-dirs/writable-consumers/PACKAGE-HASH` in the store, which stops the sharing for
+every worktree on the host. It also stores no crate that has both a build script and a macro among
+its dependencies while the switch is on, most of this workspace among them, so a second workspace's
+build of one tip took 53 s where the first took 51 s (**measured** 2026-12-25, an i9-13900H). A
+wrapper that turned the switch off for those crates took 4.5 s on a store without the markers and
+57 s with them, and a build without it wrote one again within nine minutes, so there is none.
+
+A job on another machine builds through kache too: its body sources `scripts/internal/dev-env.sh`
+before cargo and never clears `RUSTC_WRAPPER`, since its workspace is one more worktree there.
+
 A second worktree's build of a tree the host has built, tests and all, took 1.5 s on a Ryzen 7
 7840HS and 9.5 s on an M3 Max beside other work (**measured** 2026-10-26).
 
@@ -778,11 +819,34 @@ which a build through kache starts where none runs, as `kache stats` does, and w
 ceiling counts what the store alone holds: evicting a file still cloned into a target directory
 frees nothing, so kache keeps it until that target directory is gone.
 
+#### One build for several GPUs
+
+A tip's tests run on several Linux GPUs from one build of them:
+
+```sh
+scripts/internal/test-archive.sh --build-on NODE 1002:744c 8086:a7a0 10de:1e87
+```
+
+One potluck job builds the tests on NODE, through kache and holding no GPU, into an archive
+(`cargo nextest archive`). Then a job per card, all at once, copies the archive over the network
+storage the Linux nodes mount and runs it from its own checkout (`--workspace-remap`), compiling
+nothing. The script prints each card's result and fails where one failed; its header says how a run
+is held to the GPU its job holds, and what is left behind. A machine that does not mount the
+storage builds its own: a job with no GPU that ends in `--no-run`, then the tests in its workspace.
+A card's job took 26 s on an Iris Xe and 34 s on an RX 7900 XTX, where one that built the tests
+itself took 72 s and 111 s, 49 s and 82 s of them compiling with the GPU held (**measured**
+2026-12-25, each build after a change to the Vulkan crate, with the same 5,127 tests and results).
+
+What a test reads must therefore not name the machine that built it: its files by
+`std::env::var_os("CARGO_MANIFEST_DIR")`, as above, and its programs beside
+`std::env::current_exe()`. `env!("CARGO_MANIFEST_DIR")` passes where the build's workspace is still
+there and fails on every other machine.
+
 #### Dist
 
 ```sh
 cargo xtask dist                   # release, into target/dist-vulkan
-cargo xtask dist --profile dev --out /tmp/reims-vgpu
+cargo xtask dist --profile dev --out build/dist
 ```
 
 `cargo xtask dist` builds `reims-vgpu-c` and writes the library for a host that links it the way it

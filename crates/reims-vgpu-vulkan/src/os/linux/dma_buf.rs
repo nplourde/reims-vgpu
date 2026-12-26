@@ -446,6 +446,56 @@ pub(crate) fn of_ranges(ranges: &[(u64, u64)]) -> Result<OwnedFd, Refusal> {
     })
 }
 
+/// One dma-buf of `members`, each the whole pages of a first byte and a length, in their order,
+/// each padded with zeroed pages to a multiple of `granule`, so that each starts at one: with its
+/// length. The pad is one granule of memory of the dma-buf's own, which every member's pad is, so a
+/// GPU write past one's end reaches no guest page. Refused where a byte of them has no file behind
+/// it, or they are more than one dma-buf takes.
+pub(crate) fn of_members(members: &[(u64, u64)], granule: u64) -> Result<(OwnedFd, u64), Refusal> {
+    let mut runs: Vec<Run<Arc<OwnedFd>>> = Vec::new();
+    let mut spare: Option<Arc<OwnedFd>> = None;
+    let mut bytes = 0;
+    for &(first, length) in members {
+        add_runs(&mut runs, first, length)?;
+        let pad = length.next_multiple_of(granule) - length;
+        bytes += length + pad;
+        if pad == 0 {
+            continue;
+        }
+        let file = match &spare {
+            Some(file) => Arc::clone(file),
+            None => Arc::clone(spare.insert(vm::memfd(granule).map_err(Refusal::NoFile)?)),
+        };
+        runs.push(Run {
+            file,
+            offset: 0,
+            length: pad,
+        });
+    }
+    let device = device()?;
+    let pieces = runs.len().to_u64();
+    within_limits(
+        |limits| match pieces <= limits.pieces && bytes <= limits.bytes {
+            true => create(device, &runs),
+            false => Err(Refusal::Limit {
+                pieces,
+                bytes,
+                granule: bytes,
+                limits,
+            }),
+        },
+    )
+    .map(|fd| (fd, bytes))
+}
+
+/// The runs of file pages behind the `length` bytes from `first`, whole pages; `None` where a byte
+/// has no file behind it.
+pub(crate) fn runs_behind(first: u64, length: u64) -> Option<u64> {
+    let mut runs = Vec::new();
+    add_runs(&mut runs, first, length).ok()?;
+    Some(runs.len().to_u64())
+}
+
 /// Whether one dma-buf takes the pages `pieces` show, in order, a view's: refused, with their runs
 /// of file pages, where they are more runs, or more bytes, than one takes. A run of file pages
 /// that goes on from one piece into the next counts once, as [`add_runs`] makes it one. Asked as
@@ -668,6 +718,129 @@ fn create(device: &OwnedFd, runs: &[Run<Arc<OwnedFd>>]) -> Result<OwnedFd, Refus
 #[cfg(test)]
 pub(super) static MADE: AtomicU64 = AtomicU64::new(0);
 
+/// What guest buffers lie over where the guest's memory is in pieces, for the tests of a dma-buf of
+/// several members, with every page's bytes its own.
+#[cfg(test)]
+pub(crate) mod scattered {
+    use super::vm;
+    use crate::core::num::{ToU64 as _, ToUsize as _};
+    use crate::core::platform::os::vm::{HostAddr, HostVm as _};
+
+    /// The pages of each of the two files.
+    const FILE: u64 = 512;
+
+    /// Members over the pages of two files of the test's own, which the process ends with.
+    pub(crate) struct Scattered {
+        /// The host's page size.
+        pub(crate) page: u64,
+        /// The two files, mapped whole.
+        files: [HostAddr; 2],
+        /// Each member's first byte, and the numbers of its pages in its order: those of the first
+        /// file from 0, the second's behind them.
+        pub(crate) members: Vec<(HostAddr, Vec<u64>)>,
+    }
+
+    impl Scattered {
+        /// The member of ten pages, each a run of its own, the last first.
+        pub(crate) const REVERSED: usize = 1;
+
+        /// Eight members: one of 300 pages in 225 runs out of order, half of them two pages that
+        /// touch and the others two that do so backwards; ten pages backwards; one that shares two
+        /// pages with the first and has one of the second file; 64 KiB of one run on 4 KiB pages,
+        /// mapped by no view; pages at offsets that follow on, in two files; every other page; a
+        /// page twice; and two pages that touch, which the second member has too.
+        pub(crate) fn new() -> Self {
+            let page = vm::page_size();
+            let files = [(); 2].map(|()| vm::allocate_aliasable(FILE * page).unwrap());
+            let big = (0..150u64).map(|i| i * 67 % 150).flat_map(|group| {
+                let (first, second) = (3 * group, 3 * group + 1);
+                match group % 2 {
+                    0 => [first, second],
+                    _ => [second, first],
+                }
+            });
+            let whole: Vec<u64> = (480..496).collect();
+            let lists = [
+                big.collect(),
+                (460..470).rev().collect(),
+                vec![1, FILE + 88, 15],
+                whole.clone(),
+                vec![470, FILE + 471, 472],
+                vec![500, 502, 504],
+                vec![476, 476, 477],
+                vec![460, 461],
+            ];
+            let mut all = Scattered {
+                page,
+                files,
+                members: Vec::new(),
+            };
+            for pages in lists {
+                let first = match pages == whole {
+                    true => all.at(whole[0]),
+                    false => {
+                        let vm = vm::LinuxVm::new();
+                        let view = (vm.allocate_anywhere(pages.len().to_u64() * page)).unwrap();
+                        let runs: Vec<_> = pages.iter().map(|&n| (all.at(n), page)).collect();
+                        assert!(vm.remap_runs_shared_overwrite(view, &runs).is_ok());
+                        view
+                    }
+                };
+                all.members.push((first, pages));
+            }
+            all
+        }
+
+        /// The first byte of page `n`, in its file's mapping.
+        fn at(&self, n: u64) -> HostAddr {
+            self.files[(n / FILE).to_usize()].wrapping_add(n % FILE * self.page)
+        }
+
+        /// The bytes of page `n` in `round`: no other page's, nor another round's.
+        pub(crate) fn pattern(&self, n: u64, round: u32) -> Vec<u8> {
+            let n = u32::try_from(n).unwrap();
+            let words = u32::try_from(self.page / 4).unwrap();
+            (0..words)
+                .flat_map(|word| ((round << 28) | (n << 12) | word).to_le_bytes())
+                .collect()
+        }
+
+        /// The pages of both files, by their numbers.
+        fn pages(&self) -> std::ops::Range<u64> {
+            0..2 * FILE
+        }
+
+        /// The CPU writes each page of both files its bytes of `round`.
+        pub(crate) fn write(&self, round: u32) {
+            for n in self.pages() {
+                let bytes = self.pattern(n, round);
+                // SAFETY: a page of the test's own files, which no work of the GPU's uses now.
+                unsafe {
+                    (self.at(n).as_ptr::<u8>())
+                        .copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+                }
+            }
+        }
+
+        /// The pages of the members `of` hold their bytes of `round`, as the CPU reads them in
+        /// their files, and every other page its of `others`.
+        pub(crate) fn shows(&self, of: &[usize], round: u32, others: u32) {
+            for n in self.pages() {
+                let named = of.iter().any(|&member| self.members[member].1.contains(&n));
+                // SAFETY: a page of the test's own files, which no work of the GPU's uses now.
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(self.at(n).as_ptr::<u8>(), self.page.to_usize())
+                };
+                let round = if named { round } else { others };
+                assert!(
+                    bytes == self.pattern(n, round),
+                    "page {n}, of a member {named}"
+                );
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::core::num::ToUsize as _;
@@ -736,6 +909,111 @@ mod tests {
             offset,
             length,
         }
+    }
+
+    /// One dma-buf of several ranges' pages shows each at its granule, a write through it reaches
+    /// that range's page alone, and one past a range's end none
+    #[test]
+    fn a_dma_buf_of_members_shows_each_at_its_granule() {
+        const GRANULE: u64 = 0x1_0000;
+        if !udmabuf() {
+            return;
+        }
+        let page = vm::page_size();
+        let ranges = [3 * page, GRANULE, page].map(|length| {
+            let made = super::super::vm::RegionMemory::new(length).unwrap();
+            (made, length)
+        });
+        let at = |n: usize| ranges[n].0.base().addr().to_u64();
+        let members: Vec<_> = (0..3).map(|n| (at(n), ranges[n].1)).collect();
+        for (n, (memory, length)) in ranges.iter().enumerate() {
+            // SAFETY: the memory's own bytes, which nothing else reaches.
+            unsafe { memory.base().write_bytes(n as u8 + 1, length.to_usize()) };
+        }
+        let (fd, length) = of_members(&members, GRANULE).unwrap();
+        assert_eq!(length, 3 * GRANULE);
+        let made = DmaBufChunk {
+            file: Arc::new(fd),
+            length,
+        };
+        for (n, (_, length)) in (0..).zip(&ranges) {
+            for at in [0, length - 1] {
+                assert_eq!(u64::from(read_through(&made, n * GRANULE + at)), n + 1);
+            }
+        }
+        write_through(&made, 3 * page, 0x55);
+        write_through(&made, 2 * GRANULE + 7, 0x66);
+        // SAFETY: as above.
+        let byte =
+            |n: usize, at: u64| unsafe { ranges[n].0.base().add(at.to_usize()).read_volatile() };
+        assert_eq!([byte(0, 3 * page - 1), byte(1, 0), byte(2, 0)], [1, 2, 3]);
+        assert_eq!(byte(2, 7), 0x66);
+    }
+
+    /// One dma-buf of members in many runs, out of order, touching, in two files and over pages of
+    /// each other's, names each member's own page at each place of it: every byte is read there and
+    /// written there, those of the pages beside them are not, and the pads are zeros
+    #[test]
+    fn a_dma_buf_of_scattered_members_names_each_page_in_its_place() {
+        const GRANULE: u64 = 0x1_0000;
+        if !udmabuf() {
+            return;
+        }
+        let all = scattered::Scattered::new();
+        let page = all.page;
+        let ranges: Vec<_> = (all.members.iter())
+            .map(|(first, pages)| (first.addr().to_u64(), pages.len() as u64 * page))
+            .collect();
+        let (fd, length) = of_members(&ranges, GRANULE).unwrap();
+        // SAFETY: a fresh shared mapping of the whole dma-buf.
+        let mapped = unsafe {
+            let prot = libc::PROT_READ | libc::PROT_WRITE;
+            let fd = fd.as_raw_fd();
+            libc::mmap(
+                std::ptr::null_mut(),
+                length.to_usize(),
+                prot,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            )
+        };
+        assert_ne!(mapped, libc::MAP_FAILED);
+        // SAFETY: inside the mapping above, for the places below its length.
+        let at = |place: usize| unsafe { mapped.cast::<u8>().add(place) };
+        // SAFETY: as above, and nothing writes the pages while the bytes are compared.
+        let shows = |place, bytes: &[u8]| unsafe {
+            std::slice::from_raw_parts(at(place), bytes.len()) == bytes
+        };
+
+        let page = page.to_usize();
+        let (mut start, mut starts) = (0, Vec::new());
+        all.write(1);
+        for (m, (_, pages)) in all.members.iter().enumerate() {
+            for (i, &n) in pages.iter().enumerate() {
+                assert!(
+                    shows(start + i * page, &all.pattern(n, 1)),
+                    "page {i} of member {m}: not {n}"
+                );
+            }
+            starts.push(start);
+            let end = start + pages.len() * page;
+            start = end.next_multiple_of(GRANULE.to_usize());
+            assert!(shows(end, &vec![0; start - end]), "member {m}'s pad");
+        }
+        assert_eq!(start, length.to_usize());
+        for (m, (_, pages)) in all.members.iter().enumerate() {
+            for (i, &n) in pages.iter().enumerate() {
+                let bytes = all.pattern(n, 2);
+                let there = at(starts[m] + i * page);
+                // SAFETY: a page of the mapping, which nothing else uses meanwhile.
+                unsafe { there.copy_from_nonoverlapping(bytes.as_ptr(), page) };
+            }
+            all.shows(&[m], 2, 1);
+            all.write(1);
+        }
+        // SAFETY: the mapping above, read no more.
+        unsafe { libc::munmap(mapped, length.to_usize()) };
     }
 
     /// Runs within the limits make one chunk; past them, chunks as full as the limits let, cut

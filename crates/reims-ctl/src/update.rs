@@ -22,12 +22,13 @@
 //! system's updates replace it, and `update` names the command that runs them.
 
 use crate::ask::{LIMIT, LONG, ask_within};
+use crate::bluetooth_sharing;
 use crate::host::{Host, Os};
 use crate::install::Install;
 use crate::install::Packaged;
 use crate::paths;
 use crate::release::{self, Kind, Site, archive, system};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -211,22 +212,12 @@ pub fn update(channel: Option<Channel>, go_on: impl FnOnce(&str) -> bool) -> Res
             let exe = restart_path(std::env::current_exe()?);
             system::update(&p, &program, &exe, &Site::new(), kind)
         }
-        Source::Package(p) => bail!("{}", p.note()),
+        Source::Package(p) => Err(packages_own(&p, &Services::here(), &mut |l| {
+            println!("{l}")
+        })),
     }?;
     if let Some(slower) = slower_start(Host::current()).filter(|_| done == Outcome::Updated) {
         println!("{slower}");
-    }
-    if done == Outcome::Updated && prebuilt {
-        // The new reims-ctl's, whose Ambrosia and Bluetooth sharing service this one does not know;
-        // it says itself what failed, and that the service installed is older. A checkout's says
-        // that as it records its install.
-        let new = restart_path(std::env::current_exe()?);
-        let _ = run_on_console(Command::new(new).arg("__fetch-ambrosia"));
-    }
-    if done == Outcome::Current
-        && let Some(older) = older_service(crate::bluetooth_sharing::renewal)
-    {
-        println!("{older}");
     }
     if done == Outcome::Updated {
         let vms = crate::vm::Registry::load().unwrap_or_default().vms;
@@ -235,15 +226,68 @@ pub fn update(channel: Option<Channel>, go_on: impl FnOnce(&str) -> bool) -> Res
             println!("{old}");
         }
     }
+    // Last, as sudo waits for a password.
+    if done == Outcome::Updated && prebuilt {
+        // The new reims-ctl's, whose Ambrosia and Bluetooth sharing service this one does not know;
+        // it says itself what failed, and renews the service. A checkout's does that as it records
+        // its install.
+        let new = restart_path(std::env::current_exe()?);
+        let _ = run_on_console(Command::new(new).arg("__fetch-ambrosia"));
+    }
+    if done == Outcome::Current {
+        Services::here().renew(&mut |line| println!("{line}"));
+    }
     Ok(done)
 }
 
-/// What an update says at its end of a Bluetooth sharing or AirDrop service that is older than the
-/// reims-ctl there is then, with the command that renews it: the update leaves the services as they
-/// are, as an install of them takes sudo. `service` says it ([`crate::bluetooth_sharing::renewal`]),
-/// in the reims-ctl the update installed, which knows its own service's units.
-pub fn older_service(service: impl FnOnce() -> Option<String>) -> Option<String> {
-    service().map(|older| format!("warning: {older}"))
+/// The Bluetooth sharing and AirDrop services, as an update ends: the user installed them, so it
+/// renews older ones without a question of its own ([`Services::renew`]). The reims-ctl the update
+/// installed does it, which carries their new programs.
+pub struct Services<'a> {
+    /// That they are older than this reims-ctl, with the command that renews them
+    /// ([`bluetooth_sharing::renewal`]), told to root as well.
+    pub older: &'a dyn Fn() -> Option<String>,
+    /// What is said before they are renewed ([`bluetooth_sharing::renewal_begins`]).
+    pub begins: &'a dyn Fn() -> Option<String>,
+    /// Renews them, for which sudo may ask for a password at the terminal
+    /// ([`bluetooth_sharing::renew`]).
+    pub renewed: &'a dyn Fn() -> Result<String>,
+    /// Whether someone is at a terminal to type one, who is not root: the services are a user's.
+    pub terminal: bool,
+}
+
+impl Services<'_> {
+    /// This host's.
+    pub fn here() -> Services<'static> {
+        use std::io::IsTerminal;
+        Services {
+            older: &|| {
+                bluetooth_sharing::renewal().or_else(bluetooth_sharing::renewal_told_to_root)
+            },
+            begins: &bluetooth_sharing::renewal_begins,
+            renewed: &|| bluetooth_sharing::renew(bluetooth_sharing::Asks::Terminal),
+            terminal: std::io::stdin().is_terminal()
+                && std::io::stdout().is_terminal()
+                && !crate::release::system::is_root(),
+        }
+    }
+
+    /// Renews them where they are older, and gives `out` what to tell. Without a terminal, or where
+    /// that fails, as with no password given, they stay as they are, and the command that renews
+    /// them is told: the update is done all the same.
+    pub fn renew(&self, out: &mut dyn FnMut(String)) {
+        let Some(older) = (self.older)() else {
+            return;
+        };
+        if self.terminal {
+            (self.begins)().into_iter().for_each(&mut *out);
+            match (self.renewed)() {
+                Ok(done) => return out(done),
+                Err(e) => out(format!("warning: {e:#}")),
+            }
+        }
+        out(format!("warning: {older}"));
+    }
 }
 
 /// What the user of `host` is told of the VMs' next starts after an update. On a Mac a new build's
@@ -255,6 +299,14 @@ pub fn slower_start(host: Host) -> Option<&'static str> {
         "The next start of each VM may be slower once, while this Mac compiles its graphics \
          shaders again.",
     )
+}
+
+/// The error of an update of a package whose system's updates alone replace it: that says nothing of
+/// the `services` that share this host's radios, so older ones are renewed here first
+/// ([`Services::renew`]).
+fn packages_own(p: &Packaged, services: &Services, out: &mut dyn FnMut(String)) -> anyhow::Error {
+    services.renew(out);
+    anyhow!("{}", p.note())
 }
 
 /// Updates from the checkout, first switching it to `channel`'s branch where one is given. Where
@@ -599,6 +651,28 @@ pub fn restart_path(exe: PathBuf) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A package that its system's updates replace is not updated here, but the older services are
+    /// renewed all the same, before the error that names the system's command.
+    #[test]
+    fn a_package_has_its_older_services_renewed() {
+        let packaged = Packaged {
+            update: "sudo pacman -Syu".into(),
+            channels: None,
+        };
+        for (old, says) in [(true, &["begins", "done"][..]), (false, &[])] {
+            let services = Services {
+                older: &|| old.then(|| "older".into()),
+                begins: &|| Some("begins".into()),
+                renewed: &|| Ok("done".into()),
+                terminal: true,
+            };
+            let mut lines = Vec::new();
+            let e = packages_own(&packaged, &services, &mut |line| lines.push(line));
+            assert_eq!(lines, says);
+            assert_eq!(e.to_string(), packaged.note());
+        }
+    }
 
     /// The way of an update is told from what is beside reims-ctl's `bin`: a system's package, with
     /// a program that follows the releases or without, whose note then names the system's own

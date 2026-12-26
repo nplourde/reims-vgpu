@@ -1,14 +1,28 @@
 //! What the host's files say of a card: which it is, whether it is still plugged in, and whether
 //! Wi-Fi is switched off.
 
+use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+use crate::shown;
+
+/// How many packets the interface called `name` has sent.
+pub fn sent(name: &str) -> Option<u64> {
+    let of = Path::new("/sys/class/net").join(name);
+    word(&of.join("statistics/tx_packets"))?.parse().ok()
+}
 
 /// A card as it sits in the computer.
 #[derive(Clone, Debug)]
 pub struct Seat {
     /// The card's place, driver and maker's numbers, with none of its own address.
     pub name: String,
+    /// Its driver's name ([`shown::named`]).
+    pub driver: String,
+    /// Its maker's number and its own, as the kernel writes them.
+    numbers: String,
     /// The kernel's folder of the card's Wi-Fi.
     wifi: PathBuf,
     /// And of the device it is.
@@ -33,7 +47,31 @@ fn end(link: &Path) -> Option<String> {
 impl Seat {
     /// That of the card numbered `card`.
     pub fn of(card: u32) -> Option<Seat> {
-        Seat::within(Path::new("/sys/class/ieee80211"), card)
+        let mut seat = Seat::within(Path::new("/sys/class/ieee80211"), card)?;
+        let loaded = |module: &str| Path::new("/sys/module").join(module).exists();
+        seat.driver = shown::named(&seat.driver, &seat.numbers, loaded);
+        // The tests', whose cards all have one driver.
+        #[cfg(feature = "testkit")]
+        if let Ok(driver) = std::env::var("RVG_TEST_DRIVER") {
+            seat.driver = driver;
+        }
+        Some(seat)
+    }
+
+    /// What drivers have left of this card's crashes, by the kernel's names for it, each for some
+    /// minutes (drivers/base/devcoredump.c). One more than before is a crash since, which the driver
+    /// may have mended by itself.
+    pub fn dumps(&self) -> BTreeSet<OsString> {
+        self.dumps_in(Path::new("/sys/class/devcoredump"))
+    }
+
+    fn dumps_in(&self, all: &Path) -> BTreeSet<OsString> {
+        let its = |dump: &fs::DirEntry| {
+            let of = fs::canonicalize(dump.path().join("failing_device"));
+            of.is_ok_and(|of| of == self.device)
+        };
+        let all = fs::read_dir(all).into_iter().flatten().flatten();
+        all.filter(its).map(|dump| dump.file_name()).collect()
     }
 
     fn within(cards: &Path, card: u32) -> Option<Seat> {
@@ -52,6 +90,8 @@ impl Seat {
         let driver = end(&device.join("driver")).unwrap_or_default();
         Some(Seat {
             name: format!("{place} {numbers} {driver}"),
+            driver,
+            numbers,
             wifi,
             device,
         })
@@ -87,6 +127,13 @@ pub fn up(name: &str) -> bool {
     flags.is_some_and(|f| f & 1 != 0)
 }
 
+/// Whether the interface named `name` carries what is sent: a station's does once its connection
+/// stands, its keys agreed on (RFC 2863's "up", which who joins tells the kernel then).
+pub fn carries(name: &str) -> bool {
+    let is = word(&Path::new("/sys/class/net").join(name).join("operstate"));
+    is.is_some_and(|is| !["down", "dormant", "lowerlayerdown", "notpresent"].contains(&&*is))
+}
+
 /// The kernel's release.
 pub fn release() -> String {
     word(Path::new("/proc/sys/kernel/osrelease")).unwrap_or_default()
@@ -104,7 +151,9 @@ mod tests {
 
     #[test]
     fn a_card_is_named_by_its_place_and_numbers() {
-        let root = std::env::temp_dir().join(format!("rvg-seat-{}", std::process::id()));
+        // The links below name what they lead to in full.
+        let dir = std::path::absolute(std::env::temp_dir()).unwrap();
+        let root = dir.join(format!("rvg-seat-{}", std::process::id()));
         let write = |path: &str, text: &str| {
             let path = root.join(path);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -139,7 +188,17 @@ mod tests {
         let (pci, usb) = (of(0).unwrap(), of(7).unwrap());
         assert_eq!(pci.name, "0000:02:00.0 0x1:0x2 one");
         assert_eq!(usb.name, "1-4:1.0 0a:0b ");
+        assert_eq!((&*pci.driver, &*usb.driver), ("one", ""));
+        assert_eq!((&*pci.numbers, &*usb.numbers), ("0x1:0x2", "0a:0b"));
         assert!(of(1).is_none());
+        // A crash of its own, and one of another device's.
+        let dumps = root.join("dumps");
+        assert!(pci.dumps_in(&dumps).is_empty());
+        for (name, of) in [("devcd1", "pci/0000:02:00.0"), ("devcd2", "usb/1-4")] {
+            write(&format!("dumps/{name}/data"), "");
+            symlink(root.join(of), dumps.join(name).join("failing_device")).unwrap();
+        }
+        assert_eq!(pci.dumps_in(&dumps), BTreeSet::from(["devcd1".into()]));
         assert_eq!(pci.number(), None);
         write("pci/0000:02:00.0/ieee80211/phy4/index", "4\n");
         assert_eq!(pci.number(), Some(4));

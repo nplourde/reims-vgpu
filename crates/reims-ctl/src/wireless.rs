@@ -626,8 +626,33 @@ fn as_it_runs(halves: Halves, has_the_card: impl Fn() -> bool) -> Halves {
 
 /// Whether `vm` runs with the Wi-Fi card, by its QEMU's command.
 fn runs_with_the_card(vm: &Vm) -> bool {
-    let command = crate::runtime::pid(vm).and_then(crate::os::cmdline);
-    command.is_some_and(|c| String::from_utf8_lossy(&c).contains(WIFI_DEVICE))
+    command(vm).is_some_and(|c| c.contains(WIFI_DEVICE))
+}
+
+/// The command of the QEMU `vm` runs on, while it runs.
+fn command(vm: &Vm) -> Option<String> {
+    let command = crate::runtime::pid(vm).and_then(crate::os::cmdline)?;
+    Some(String::from_utf8_lossy(&command).into_owned())
+}
+
+/// What a VM that runs has of the host's sharing services.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Uses {
+    pub bluetooth: bool,
+    pub airdrop: bool,
+}
+
+/// What `vm` has of them now: nothing where it doesn't run.
+pub fn uses(vm: &Vm) -> Uses {
+    command(vm).map_or_else(Uses::default, |c| used(&c))
+}
+
+/// What the QEMU of this `command` has of them.
+fn used(command: &str) -> Uses {
+    Uses {
+        bluetooth: command.contains(BLUETOOTH_DEVICE),
+        airdrop: command.contains(bluetooth_sharing::AIRDROP_SOCKET),
+    }
 }
 
 /// The devices a start of `vm` on `host` gives it.
@@ -657,11 +682,11 @@ fn airdrop_lacks(vm: &Vm, halves: Halves, host: Host) -> Option<airdrop::No> {
     airdrop::lacks_the_service(profile, host, &qemu, halves)
 }
 
-/// Whether `vm`, with wireless on, has AirDrop on `host`, and why not; None where nothing is to be
-/// said of it.
-pub fn airdrop_says(vm: &Vm, host: Host) -> Option<String> {
+/// Whether `vm`, with wireless on, has AirDrop on `host`, and why not, and the same of AirPlay where
+/// there is something to say; None where nothing is to be said of either.
+pub fn airdrop_says(vm: &Vm, host: Host) -> Option<(String, Option<String>)> {
     let halves = as_it_runs(of(vm, host)?.ok()?, || runs_with_the_card(vm));
-    airdrop_with(vm.config.profile, halves, host).map(|a| a.says())
+    airdrop_with(vm.config.profile, halves, host).map(|a| (a.says(), a.airplay_says()))
 }
 
 /// The drivers of its Wi-Fi card `vm`'s OpenCore image is to have for a start on `host`.
@@ -780,8 +805,10 @@ pub fn left_out(vm: &Vm, host: Host) -> Vec<String> {
             let given = || given().filter(|_| !vm.config.usb.is_empty());
             said.extend(two_adapters(vm.config.profile, host.os, vm.name(), given));
             // The one install that renews the service puts AirDrop's there too.
-            let airdrop = || airdrop_lacks(vm, halves, host).map(|no| format!("No AirDrop: {no}"));
-            said.extend(renewal.flatten().or_else(airdrop));
+            let airdrop = airdrop_lacks(vm, halves, host);
+            let older = airdrop == Some(airdrop::No::Older);
+            let airdrop = airdrop.map(|no| format!("No AirDrop: {no}"));
+            said.extend(renewal.flatten().filter(|_| !older).or(airdrop));
             if halves.wifi.is_ok() && host.os == Os::Windows {
                 said.extend(no_networks_of(vm, crate::os::wifi_location()));
             }

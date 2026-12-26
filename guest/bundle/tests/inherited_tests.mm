@@ -20,9 +20,7 @@
 // Intel UHD 630), and the arm64 device's set of its own; the refusals Metal answers at a URL before it reads it
 // (checkUrlRefusals); the device's `name` from the host's GPU name, on either guest
 // (checkName), the other name MPS's code gets (checkMpsName) and the other class name the OpenGL
-// renderer's gets (checkGLClassName), and where a restart of strips that is off is sent
-// (checkGLRestart); its default sample positions
-// (checkSamplePositions); and that each call Metal's device ends the process at for its argument
+// renderer's gets (checkGLClassName); its default sample positions (checkSamplePositions); and that each call Metal's device ends the process at for its argument
 // ends it, in a process of its own (`inherited_tests --dies CASE BUNDLE`), with SIGABRT and
 // Metal's words on stderr.
 #import <Foundation/Foundation.h>
@@ -452,7 +450,8 @@ void checkMpsName(const char *bundle)
 // another): for an address in the renderer the class it takes AMD's settings by, where the device
 // info says the host draws under GL's modes, and the device's own where it says no, as an older
 // host's does; for the code of OpenGL's framework, Metal, MPS, Core Image, SkyLight and this program
-// the device's own on either host.
+// the device's own on either host. And the device's maxBufferLength for the same code: the renderer's
+// the length OpenCL's largest allocation follows, the others' the host's.
 void checkGLClassName(const char *bundle)
 {
 	using Load = bool (*)(void *caps, const RgfxDeviceInfo &info);
@@ -462,8 +461,11 @@ void checkGLClassName(const char *bundle)
 	const auto classNameFor =
 	    image ? reinterpret_cast<ClassNameFor>(dlsym(image, "_Z22rgfxDeviceClassNameForRK8RgfxCapsPKvP8NSString"))
 	          : nullptr;
-	if (load == nullptr || classNameFor == nullptr) {
-		fail(@"the bundle exports no RgfxCaps::load or no rgfxDeviceClassNameFor");
+	using LengthFor = uint64_t (*)(const void *caps, const void *caller);
+	const auto lengthFor =
+	    image ? reinterpret_cast<LengthFor>(dlsym(image, "_Z22rgfxMaxBufferLengthForRK8RgfxCapsPKv")) : nullptr;
+	if (load == nullptr || classNameFor == nullptr || lengthFor == nullptr) {
+		fail(@"the bundle exports no RgfxCaps::load, rgfxDeviceClassNameFor or rgfxMaxBufferLengthFor");
 		return;
 	}
 	const struct {
@@ -485,6 +487,8 @@ void checkGLClassName(const char *bundle)
 		memset(&info, 0, sizeof(info));
 		info.version = RGFX_DEVICE_INFO_VERSION;
 		info.flags[kRgfxFlagSupportsGLRasterModes] = draws;
+		info.sizes[kRgfxSizeMaxBufferLength] = 2ull << 30;
+		info.sizes[kRgfxSizeRecommendedMaxWorkingSetSize] = 8ull << 30;
 		if (!load(caps, info)) {
 			fail(@"RgfxCaps::load refused a device info");
 			continue;
@@ -504,35 +508,11 @@ void checkGLClassName(const char *bundle)
 				fail([NSString stringWithFormat:@"the class name for %s's code, where the host draws GL's modes: %d, "
 				                                @"answers %@ (want %@)",
 				                                c.image != nullptr ? c.image : "this program", draws, got, want]);
+			const uint64_t length = lengthFor(caps, code), wanted = (c.renderer ? 6ull : 2ull) << 30;
+			if (length != wanted)
+				fail([NSString stringWithFormat:@"maxBufferLength for %s's code answers %llu (want %llu)",
+				                                c.image != nullptr ? c.image : "this program", length, wanted]);
 		}
-	}
-}
-
-// The restart index of a setPrimitiveRestartEnabled:index: that is not enabled (src/RgfxGLCaller.hpp):
-// none, index 0, for the system's OpenGL renderer where the host draws OpenGL's modes, whose restart
-// is then off, and the all-ones index, Metal's own restart, for any other caller and on any other
-// host.
-void checkGLRestart(const char *bundle)
-{
-	using IndexFor = uint64_t (*)(bool drawsGLModes, const void *caller);
-	void *image = dlopen(bundle, RTLD_NOW | RTLD_NOLOAD);
-	const auto indexFor =
-	    image ? reinterpret_cast<IndexFor>(dlsym(image, "_Z22rgfxRestartOffIndexForbPKv")) : nullptr;
-	void *gl = dlopen(
-	    "/System/Library/Extensions/AppleMetalOpenGLRenderer.bundle/Contents/MacOS/AppleMetalOpenGLRenderer", RTLD_NOW);
-	const void *renderer = gl ? dlsym(gl, "gldCreateContext") : nullptr;
-	if (indexFor == nullptr || renderer == nullptr) {
-		fail(@"the bundle exports no rgfxRestartOffIndexFor, or the renderer no gldCreateContext");
-		return;
-	}
-	const void *here = reinterpret_cast<const void *>(&checkGLRestart);
-	for (int twice = 0; twice < 2; twice++) { // the second answers are the kept ones
-		if (indexFor(true, renderer) != 0 || indexFor(false, renderer) != 0xffffffffu ||
-		    indexFor(true, here) != 0xffffffffu || indexFor(false, here) != 0xffffffffu)
-			fail([NSString stringWithFormat:@"a restart that is off is sent as %llx for the renderer where the host "
-			                                @"draws OpenGL's modes, %llx elsewhere, and as %llx and %llx for this program",
-			                                indexFor(true, renderer), indexFor(false, renderer), indexFor(true, here),
-			                                indexFor(false, here)]);
 	}
 }
 
@@ -677,7 +657,6 @@ int main(int argc, char **argv)
 		checkName(device, argv[1]);
 		checkMpsName(argv[1]);
 		checkGLClassName(argv[1]);
-		checkGLRestart(argv[1]);
 		checkSamplePositions(device, argv[1]);
 		for (const Death &d : kDeaths)
 			checkDies(d, argv[1]);

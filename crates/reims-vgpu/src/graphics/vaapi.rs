@@ -32,13 +32,15 @@
 //!   last (a reference's). The picture is then there once its decode is done and the platform
 //!   acquired what the driver wrote (`Buffer::external_write_done`, which the device's next
 //!   submission records before its commands), and nothing is copied. Each reason a session's
-//!   pictures are not, of a cache made so, is logged once. The platform's exported memory is not
-//!   the driver's to touch between its acquire and the driver's next write of a whole picture
-//!   (the rt platform's `rt_platform::export`, "The acquire"), so only a picture no later picture
-//!   predicts from is decoded into its cache: a reference picture is decoded into a surface of
-//!   the decoder's own, which the decoder reads it from as a reference, and lands in its cache by
-//!   the first way below. Each session counts the pictures of each role it asked a cache for, and
-//!   logs them at its end.
+//!   pictures are not, of a cache made so, is logged once. A picture later ones predict from is
+//!   decoded there too, as a Mac's decoder writes it into the guest's surface: the guest may write
+//!   the cache, or have another picture decoded into it, while the stream still predicts from it,
+//!   and the platform reads it, so the driver may not read the reference there. The check passes
+//!   only a driver that reads it elsewhere (its first three steps). What reads it is the stand-in
+//!   for a lost frame of a stream that allows no gap (the VA crate's `VaH264::conceal`), a copy of
+//!   what the cache holds by then: the frame before, or what the guest had written over it. A
+//!   session counts the pictures it asked a cache for that later ones predict from, and those none
+//!   does, and those of each decoded there, and logs them at its end.
 //! - **Otherwise a picture lands** in the output's planes one of three ways, each the fallback at
 //!   the last's refusal, the session counting each:
 //!   1. **In the surface's pages or its device cache, by the driver's video processing** (the VA
@@ -1106,8 +1108,8 @@ impl<P: Platform> CacheTargets<P> {
         match cache_writes(&checks, writes) {
             Err(why) => return declined(&why),
             Ok(CacheWrites::Decodes) => log::info!(
-                "hardware video: {NAME}: pictures no later picture predicts from are decoded into \
-                 device caches where the driver's check passed: {}",
+                "hardware video: {NAME}: pictures are decoded into device caches where the driver's \
+                 check passed: {}",
                 checks.summary()
             ),
             Ok(CacheWrites::VideoProcessing) => log::info!(
@@ -1123,19 +1125,23 @@ impl<P: Platform> CacheTargets<P> {
         })
     }
 
+    /// Whether the driver's check of decodes into targets passed a format of `codec`.
+    fn decodes(&self, codec: TargetCodec) -> bool {
+        self.checks.passed_any(codec)
+    }
+
     /// What gives a decode of `codec` into `output` its picture's target: `None` where the
-    /// driver's check passed none of the codec's formats, where the output's planes do not both
-    /// lie in one device cache made for the host's video ([`OutputPlane::cache`]), and for a
-    /// reference picture (module doc). Each reason a picture's target is not given then is logged
-    /// once a process, but the check's, which the open logged, and the picture's role is counted
-    /// in `roles`.
+    /// driver's check passed none of the codec's formats, and where the output's planes do not both
+    /// lie in one device cache made for the host's video ([`OutputPlane::cache`]). Each reason a
+    /// picture's target is not given then is logged once a process, but the check's, which the open
+    /// logged, and the picture's role is counted in `roles`.
     fn target_for(
         self: &Arc<Self>,
         codec: TargetCodec,
         output: &DecodeOutput<P>,
         roles: &Arc<RoleCounts>,
     ) -> Option<TargetFor> {
-        if !self.checks.passed_any(codec) {
+        if !self.decodes(codec) {
             return None;
         }
         let (luma, chroma) = (&output.luma, &output.chroma);
@@ -1157,10 +1163,8 @@ impl<P: Platform> CacheTargets<P> {
             Arc::clone(roles),
         );
         Some(Box::new(move |shape, role| {
-            if !roles.count(role) {
-                return None;
-            }
             let made = targets.target(codec, shape, &cache, &buffer, planes);
+            roles.count(role, made.is_ok());
             made.map_err(|why| outside_its_cache(&why)).ok()
         }))
     }
@@ -1388,6 +1392,10 @@ impl<P: Platform> CacheTargets<P> {
         None
     }
 
+    fn decodes(&self, _codec: TargetCodec) -> bool {
+        match self.never {}
+    }
+
     fn target_for(
         self: &Arc<Self>,
         _codec: TargetCodec,
@@ -1399,35 +1407,47 @@ impl<P: Platform> CacheTargets<P> {
 }
 
 /// A decode session's counts of the pictures it asked a device cache for, by role (module doc),
-/// logged at its end where it asked any.
+/// and of those decoded into theirs, logged at its end where it asked any.
 #[derive(Debug, Default)]
 struct RoleCounts {
-    references: AtomicU64,
-    non_references: AtomicU64,
+    references: AsksOfCaches,
+    non_references: AsksOfCaches,
+}
+
+/// The pictures of one role asked a cache for, and those of them decoded into it.
+#[derive(Debug, Default)]
+struct AsksOfCaches {
+    asked: AtomicU64,
+    decoded: AtomicU64,
 }
 
 impl RoleCounts {
-    /// Counts a picture of `role` asked a cache for; whether it is decoded into its cache, as a
-    /// picture no later one predicts from alone is.
+    /// Counts a picture of `role` asked a cache for, and whether it is `decoded` into it.
     #[cfg(unix)]
-    fn count(&self, role: PictureRole) -> bool {
-        let counter = match role {
+    fn count(&self, role: PictureRole, decoded: bool) {
+        let counts = match role {
             PictureRole::NonReference => &self.non_references,
             PictureRole::Reference => &self.references,
         };
-        counter.fetch_add(1, Ordering::Relaxed);
-        role == PictureRole::NonReference
+        counts.asked.fetch_add(1, Ordering::Relaxed);
+        counts
+            .decoded
+            .fetch_add(u64::from(decoded), Ordering::Relaxed);
     }
 
     /// The line a session logs at its end, where it asked a cache for any picture.
     fn line(&self) -> Option<String> {
-        let references = self.references.load(Ordering::Relaxed);
-        let non_references = self.non_references.load(Ordering::Relaxed);
-        (references > 0 || non_references > 0).then(|| {
+        let [references, non_references] = [&self.references, &self.non_references].map(|counts| {
+            (
+                counts.asked.load(Ordering::Relaxed),
+                counts.decoded.load(Ordering::Relaxed),
+            )
+        });
+        (references.0 > 0 || non_references.0 > 0).then(|| {
             format!(
-                "hardware video: {NAME}: a session's pictures for device caches: {references} \
-                 references, decoded in the decoder's own surfaces, and {non_references} \
-                 non-references"
+                "hardware video: {NAME}: a session's pictures for device caches: {} references, \
+                 {} decoded into them, and {} non-references, {} decoded into them",
+                references.0, references.1, non_references.0, non_references.1
             )
         })
     }
@@ -1584,8 +1604,15 @@ impl<P: Platform> HostDecoder<P> for VaDecoder<P> {
         Ok(frame.map(|frame| Box::new(VaPassed(frame)) as Box<dyn PassedPicture>))
     }
 
-    /// A picture holds its decode surface until it lands, and the decoder's pool keeps its spare
-    /// surfaces for the frames its caller holds.
+    /// Where the driver's check of decodes into targets passed a format of its codec.
+    fn decodes_into_outputs(&self) -> bool {
+        (self.targets.as_ref())
+            .zip(self.stream.target_codec())
+            .is_some_and(|(targets, codec)| targets.decodes(codec))
+    }
+
+    /// A picture holds its decode surface until it lands, and the decoder's pool makes one more
+    /// where none is free, as many as [`SPARE_FRAMES`] beyond its own.
     fn most_unlanded(&self) -> usize {
         SPARE_FRAMES
     }
@@ -1956,7 +1983,14 @@ impl PassedPicture for VaPassed {
 }
 
 impl<P: Platform> HostPicture<P> for VaPicture<P> {
-    fn land(self: Box<Self>, to: &mut Landing<'_, P>) -> Result<(), BackendError> {
+    fn is_decoded(&mut self) -> bool {
+        self.frame.landing_begins();
+        self.frame.sync().is_ok()
+    }
+
+    fn land(mut self: Box<Self>, to: &mut Landing<'_, P>) -> Result<(), BackendError> {
+        // The time it waited for its landing, behind the pictures before it, is none of its work's.
+        self.frame.landing_begins();
         // Decoded into its output's cache: there once its decode is done, and the device's
         // reads of the cache see it once the platform acquired what the driver wrote. A decode
         // that failed is said written all the same; one that stalled once the work the stall
@@ -1971,6 +2005,7 @@ impl<P: Platform> HostPicture<P> for VaPicture<P> {
             }
             to.luma.external_write_done()?;
             to.decoded_there();
+            to.decode_done();
             return Ok(());
         }
         // Into its cache's surface over Direct3D 11 textures: drawn there from the shared
@@ -2003,6 +2038,12 @@ impl<P: Platform> HostPicture<P> for VaPicture<P> {
             // left is the runs' GPU work into the caches, which the output's readers wait for.
             #[cfg(unix)]
             Some(targets) if to.luma.cached || to.chroma.cached => {
+                // Told of before the run is issued: on i915 the decode's surface is done only
+                // once the run that reads it is, and the run waits there for all the GPU work of
+                // the process issued before it (`docs/video/bugs.md`, B107).
+                if self.frame.sync().is_ok() {
+                    to.told_decoded();
+                }
                 match targets.in_cache(to.luma, to.chroma, bit_depth, coded) {
                     Ok((layout, bytes)) => {
                         to.writes_only(processed(&self.frame, &layout, bit_depth))?;

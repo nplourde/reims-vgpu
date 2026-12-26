@@ -173,7 +173,7 @@ bool RgfxPoolSlabSource::serves(uint32_t options, uint64_t size, bool dedicated)
 	return dedicated || size <= kSlabMax;
 }
 
-bool RgfxPoolSlabSource::take(uint64_t size, Memory *out)
+bool RgfxPoolSlabSource::takeFor(uint32_t options, uint64_t size, Memory *out)
 {
 	if (m_memory.take == nullptr || size == 0 || size % kUnit != 0 || size > kTakeMax)
 		return false;
@@ -181,7 +181,9 @@ bool RgfxPoolSlabSource::take(uint64_t size, Memory *out)
 	uint64_t offset = 0;
 	uint64_t gpuAddress = 0;
 	const auto from = std::chrono::steady_clock::now();
-	const int kr = m_memory.take(m_memory.context, size, &bytes, &offset, &gpuAddress);
+	const bool combined = (options & kWriteOnly) != 0 && m_memory.takeWriteCombined != nullptr;
+	const int kr = (combined ? m_memory.takeWriteCombined
+	                         : m_memory.take)(m_memory.context, size, &bytes, &offset, &gpuAddress);
 	const uint64_t us = static_cast<uint64_t>(
 	    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() -
 	                                                          from)
@@ -388,10 +390,11 @@ RgfxSlabs::Slab *RgfxSlabs::makeSlab(uint64_t size, uint32_t options, bool dedic
                                      bool *refused)
 {
 	RgfxSlabSource::Memory memory;
-	if (!m_source.take(size, &memory))
+	if (!m_source.takeFor(options, size, &memory))
 		return nullptr;
 	RgfxSlabSource::Heap heap;
-	if (m_source.heaped(options) && !m_source.makeHeap(memory, options, &heap)) {
+	if (m_source.heaped(options) &&
+	    !m_source.makeHeap(memory, options & ~RgfxSlabSource::kWriteOnly, &heap)) {
 		m_source.give(memory);
 		*refused = true; // the device never got the heap: no smaller slab gets one either
 		return nullptr;

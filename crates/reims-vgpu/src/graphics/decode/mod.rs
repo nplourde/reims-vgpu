@@ -226,6 +226,7 @@ mod dispatch_cost;
 #[cfg(test)]
 pub(super) mod draw_cost;
 mod dynamic_library;
+pub(crate) mod early;
 mod early_copy;
 mod escape;
 mod function_table;
@@ -240,11 +241,14 @@ mod managed;
 mod names;
 pub(crate) mod object_blocks;
 mod op_body;
+pub(crate) mod output_uses;
+mod own_copy;
 mod pipeline_key;
 pub(crate) mod prepass;
 mod rate_map;
 pub(crate) mod record;
 pub(crate) mod refused;
+mod region_stretch;
 mod render;
 mod sequencer;
 pub(crate) mod shared_textures;
@@ -1126,6 +1130,17 @@ impl<P: Platform> InFlightRead<P> {
 }
 
 impl<P: Platform> TableWalk<P> {
+    /// The lines of the decoder's record of its pipeline states' creates and ends
+    /// ([`super::makes::Makes::lines`]); none where the decoder is gone.
+    pub(crate) fn pipelines(&self, used: &[u64], stopped: u64) -> Vec<String> {
+        let Some(shared) = self.0.upgrade() else {
+            return Vec::new();
+        };
+        let makes = Arc::clone(&shared.makes);
+        let_go_off_thread(shared);
+        makes.lines(used, stopped)
+    }
+
     /// Whether the decoder's state is still there.
     pub(crate) fn is_live(&self) -> bool {
         self.0.strong_count() > 0
@@ -1260,9 +1275,14 @@ pub(crate) struct Shared<P: Platform> {
     /// CPU copy's address, which the platform keeps, or the buffer is kept where it made it
     /// ([`GraphicsDecoder::set_managed_at_copy`]).
     managed_at_copy: AtomicBool,
+    /// Whether the guest's driver took `MANAGED_OWN_COPY`
+    /// ([`GraphicsDecoder::set_own_copies`]).
+    own_copies: AtomicBool,
     /// The views of the IOSurfaces whose blocks name their own guest pages ([`surface_pages`]),
     /// under their lock, whose long holds are logged ([`surface_pages::ViewsLock`]).
     surface_views: surface_pages::ViewsLock<P>,
+    /// The region's stretches imported whole ([`region_stretch`]).
+    region_stretches: Mutex<region_stretch::Stretches<P>>,
     /// The device's resets so far, the views' count ([`surface_pages::SurfaceViews::resets`]):
     /// raised under the views' lock at the reset, and read without it, Acquire, at a
     /// `SURFACE_PAGES`' begin on ring 0 ([`GraphicsDecoder::begin_surface_pages`]).
@@ -1400,6 +1420,10 @@ pub(crate) struct Shared<P: Platform> {
     /// that went on waiting, one before each slice of a wait (for the tests).
     #[cfg(test)]
     pace_waits: std::sync::atomic::AtomicU64,
+    /// The last creates and ends of the guest's pipeline states, for a lost device's report.
+    makes: Arc<super::makes::Makes>,
+    /// Says that the GPU stands still, by the oldest command buffer committed.
+    stands: Arc<super::standstill::Standstill>,
     /// The device's BAR 2 region: the host memory the over-host-memory buffers
     /// and heaps are placed over. Held so it stays mapped while the decoder's
     /// objects live; declared last so the contexts drop before it (a buffer
@@ -1461,6 +1485,7 @@ impl<P: Platform> Shared<P> {
                     .unwrap_or_default();
                 // Under the states' lock, so no state is made for it after this.
                 self.closed.close(context);
+                self.makes.closed(context);
                 let mut closing = self.closing.lock();
                 closing.retain(|_, d| d.strong_count() > 0);
                 closing.insert(context, Arc::downgrade(&drain));
@@ -1851,11 +1876,20 @@ pub struct GraphicsDecoder<P: Platform> {
     /// ([`Self::command_buffer_drain`]).
     drain: RefCell<Option<Arc<Drain>>>,
     /// The waits its command buffer makes for buffers of other queues, taken at its begin, for
-    /// the work the host starts off it ([`Self::wait_for_order_on_cpu`]).
+    /// the work the host starts off it ([`Self::wait_for_order_on_cpu`], [`Self::output_uses`]).
     order_waits: RefCell<Vec<surface_order::OrderWait<P>>>,
     /// The queues of its process its command buffer is committed after, each with the seqno its
     /// `COMMIT_ORDER` named, taken at its begin ([`commit_order`]).
     commit_after: RefCell<Vec<(Arc<surface_order::Marks>, u64)>>,
+    /// The command buffer's place among its process's, from its taking until it decides which
+    /// textures it finds and makes ([`own_copy`]).
+    place: RefCell<Option<own_copy::Place>>,
+    /// The copies the command buffer owes the textures it gave one of the platform's own, until it
+    /// or its first part is committed ([`own_copy`]).
+    seeds: own_copy::Seeds<P>,
+    /// How many textures its process's command buffers had changed so when it decided
+    /// ([`own_copy::Places::changes`]).
+    own_changes: Cell<u64>,
     /// Its command buffer's queue's marks and its seqno, from its begin: the queue's begun mark
     /// rises to the seqno once it takes its place among the tickets, and its commit mark as the
     /// message ends, before its turn passes ([`commit_order`]).
@@ -1932,6 +1966,9 @@ pub struct GraphicsDecoder<P: Platform> {
     /// How many of its command buffer's event ops (`WAIT_EVENT`, `SIGNAL_EVENT`) its walk has
     /// passed: where each hand-off lies among them ([`video::HandOff::events_before`]).
     events_walked: Cell<usize>,
+    /// The command buffer's first ops came before it and are walked, or are ahead of its message's
+    /// ([`early`]): its `PIECES_BEFORE` is met.
+    pieces_held: Cell<bool>,
 }
 
 /// The slice of a wait for a lock within the time `within` answers left ([`taken_within`]).
@@ -1964,6 +2001,7 @@ impl<P: Platform> Drop for GraphicsDecoder<P> {
     fn drop(&mut self) {
         self.end_ask(false);
         self.note_committed();
+        self.seeds.end();
     }
 }
 
@@ -2032,6 +2070,11 @@ fn body_of<T: IntoBytes + zerocopy::Immutable>(message: &T) -> Vec<u8> {
 }
 
 impl<P: Platform> GraphicsDecoder<P> {
+    /// Its record of the last creates and ends of the guest's pipeline states.
+    pub(crate) fn makes(&self) -> &Arc<super::makes::Makes> {
+        &self.shared.makes
+    }
+
     /// The decoder's tables, held weakly, for the walk at its device's loss
     /// (`super::fault_walk`).
     pub(crate) fn table_walk(&self) -> TableWalk<P> {
@@ -2110,6 +2153,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             pins_in_blocks: AtomicBool::new(false),
             refuses_shared_heaps: AtomicBool::new(false),
             managed_at_copy: AtomicBool::new(false),
+            own_copies: AtomicBool::new(false),
             surface_views: surface_pages::ViewsLock::new(
                 surface_pages::SurfaceViews::new(
                     Arc::clone(&views_let_go),
@@ -2118,6 +2162,7 @@ impl<P: Platform> GraphicsDecoder<P> {
                 ),
                 Arc::clone(&views_now),
             ),
+            region_stretches: Mutex::default(),
             views_resets,
             guest_memory: OnceLock::new(),
             views_age: OnceLock::new(),
@@ -2175,6 +2220,8 @@ impl<P: Platform> GraphicsDecoder<P> {
             cache_wait_looks: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             pace_waits: std::sync::atomic::AtomicU64::new(0),
+            makes: Arc::default(),
+            stands: super::standstill::Standstill::watched(),
             region,
         });
         // What the decoder holds, in the host's summary where it is on (`summary::kept`).
@@ -2219,6 +2266,9 @@ impl<P: Platform> GraphicsDecoder<P> {
             drain: RefCell::new(None),
             order_waits: RefCell::new(Vec::new()),
             commit_after: RefCell::new(Vec::new()),
+            place: RefCell::new(None),
+            seeds: own_copy::Seeds::default(),
+            own_changes: Cell::new(0),
             committed: RefCell::new(None),
             recent: Recent::new(),
             recording: record::Recording::default(),
@@ -2238,6 +2288,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             untaken: RefCell::new(None),
             handed_off: RefCell::new(Vec::new()),
             events_walked: Cell::new(0),
+            pieces_held: Cell::new(false),
         }
     }
 
@@ -2263,6 +2314,45 @@ impl<P: Platform> GraphicsDecoder<P> {
         let twin = GraphicsDecoder::on(Arc::clone(&self.shared), self.context, self.sinks.clone());
         *twin.views.borrow_mut() = self.views.borrow().iter().map(View::twin).collect();
         twin
+    }
+
+    /// A handle on this decoder's state that walks the pieces of a command buffer of the message's
+    /// context, on queue `queue` ([`early`]): it names what each piece's handle does
+    /// ([`Self::name_through`]), and has nothing else of the message's.
+    fn for_pieces(&self, queue: u64) -> Self {
+        let walks = GraphicsDecoder::on(Arc::clone(&self.shared), self.context, self.sinks.clone());
+        walks.walk_queue.set(queue);
+        walks
+    }
+
+    /// The views the message names through, which it names nothing through from here on.
+    fn take_views(&self) -> Vec<View<P>> {
+        self.recent.clear();
+        self.views.take()
+    }
+
+    /// Names through `views`, letting go of those before them. No name found before is held: each
+    /// op of a walk holds its own while it runs alone.
+    fn name_through(&self, views: Vec<View<P>>) {
+        self.recent.clear();
+        drop(self.views.replace(views));
+    }
+
+    /// Takes over what `pieces`, the walk of the command buffer's pieces, noted, as this handle's
+    /// walk goes on from it ([`early`]).
+    fn take_over(&self, pieces: &Self) {
+        self.shapes_written.replace(pieces.shapes_written.take());
+        self.shapes_named.replace(pieces.shapes_named.take());
+        self.over_caches.replace(pieces.over_caches.take());
+        self.failed.set(pieces.failed.get());
+        self.told.set(pieces.told.get());
+        self.encoder_shapes.replace(pieces.encoder_shapes.take());
+        (self.encoder_unshaped).replace(pieces.encoder_unshaped.take());
+        self.slot_shapes.replace(pieces.slot_shapes.take());
+        self.slot_pipeline.set(pieces.slot_pipeline.get());
+        self.slot_addresses.replace(pieces.slot_addresses.take());
+        self.in_blit.set(pieces.in_blit.get());
+        self.firsts.set(pieces.firsts.get());
     }
 
     /// A handle on this decoder's state for a message from `context`, its records going to
@@ -2291,6 +2381,9 @@ impl<P: Platform> GraphicsDecoder<P> {
         // its ring's order ([`commit_order`]).
         self.note_committed();
         self.commit_after.get_mut().clear();
+        self.place.get_mut().take();
+        self.seeds.end();
+        self.own_changes.set(0);
         self.turn.get_mut().take();
         self.posted_at_doorbell.set(false);
         self.walk_queue.set(0);
@@ -2304,6 +2397,7 @@ impl<P: Platform> GraphicsDecoder<P> {
         self.untaken.get_mut().take();
         self.handed_off.get_mut().clear();
         self.events_walked.set(0);
+        self.pieces_held.set(false);
     }
 
     /// The walk about to run makes `untaken`, its pre-pass's shapes no compile thread took, at
@@ -4544,7 +4638,9 @@ impl<P: Platform> GraphicsDecoder<P> {
     }
 
     /// Notes a part a walk committed before its buffer's last, which `parts_cut` counts in tests.
+    /// The part holds the copies the buffer owes ([`own_copy`]), as they are at its head.
     pub(crate) fn note_part_cut(&self) {
+        self.seeds.committed();
         #[cfg(test)]
         self.shared
             .parts_cut
@@ -4738,7 +4834,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             // so no begin can still take such an answer ([`tables`]).
             for r in &removed {
                 if let Some(counts) = &r.entry().queue {
-                    drop(counts.answered.lock().take());
+                    drop(std::mem::take(&mut *counts.answered.lock()));
                 }
             }
             objects = removed;
@@ -5187,6 +5283,10 @@ impl<P: Platform> GraphicsDecoder<P> {
                 let queue = (self.context_state(context_of(m.obj_id))).and_then(|c| {
                     c.with_live(m.obj_id, |e| match &e.handle {
                         ObjHandle::CommandQueue(q) => Some(q.clone_ref()),
+                        ObjHandle::RenderPipeline(_) | ObjHandle::ComputePipeline(_) => {
+                            self.shared.makes.destroyed(m.obj_id);
+                            None
+                        }
                         _ => None,
                     })
                     .flatten()
@@ -5377,9 +5477,11 @@ impl<P: Platform> GraphicsDecoder<P> {
                 // At the guest's address, which its pointers to the buffer hold, as a
                 // BUFFER_CREATE's is.
                 let pin = (m.gpu_address != 0).then_some(m.gpu_address);
-                let made = unkept::Kind::Region.making(|| {
+                let span = (m.region_offset, m.length);
+                let made = self.region_stretch(device, span).and_then(|stretch| {
                     let options = m.options.into();
-                    self.buffer_over_block(device, m.region_offset, m.length, options, pin)
+                    unkept::Kind::Region
+                        .making(|| self.buffer_over_block(device, span, options, pin, stretch))
                 });
                 let buffer = match made {
                     Ok(buffer) => buffer,
@@ -6795,6 +6897,11 @@ impl<P: Platform> PipelineJob<P> {
         &self.what
     }
 
+    /// The create's key, where it has one.
+    pub(crate) fn key(&self) -> Option<&PipelineKey> {
+        self.key.as_ref()
+    }
+
     /// Another job of the same compute pipeline create, its handles taken again, to make it once
     /// more after its stage's fill (`GraphicsControl::compile`); `None` for a render or mesh
     /// create, whose make no stage's fill holds.
@@ -7188,15 +7295,15 @@ impl<P: Platform> CompiledPipeline<P> {
     /// failure ([`FINISH_FAILED`]): counted, the first of the process logged at warn, it changes
     /// nothing the create answers, and the pipeline is stored as made, its draws and dispatches
     /// making what the finish left again at their encode and, where that make fails too, failing
-    /// as an encode the platform refuses.
-    pub(crate) fn finish(&self, seqno: u64) {
+    /// as an encode the platform refuses. Whether it succeeded, or had nothing to finish.
+    pub(crate) fn finish(&self, seqno: u64) -> bool {
         let finished = match &self.handle {
             Some(ObjHandle::RenderPipeline(pipeline)) => refusing(|| Ok(pipeline.finish())),
             Some(ObjHandle::ComputePipeline(pipeline)) => refusing(|| Ok(pipeline.finish())),
-            _ => return,
+            _ => return true,
         };
         let Err(error) = finished.unwrap_or_else(|raise| Err(raise.to_string())) else {
-            return;
+            return true;
         };
         reims_vgpu_vulkan::counted_warn!(
             FINISH_FAILED,
@@ -7205,6 +7312,15 @@ impl<P: Platform> CompiledPipeline<P> {
              encode",
             self.obj_id
         );
+        false
+    }
+
+    /// Has a made render pipeline whose create has a key hold what `token` answers for the key,
+    /// as long as it lives ([`RenderPipeline::hold`]); any other holds nothing.
+    pub(crate) fn hold(&self, token: impl FnOnce(PipelineKey) -> Arc<()>) {
+        if let (Some(ObjHandle::RenderPipeline(pipeline)), Some(key)) = (&self.handle, self.key) {
+            pipeline.hold(token(key));
+        }
     }
 }
 
@@ -12969,20 +13085,7 @@ lacks {part}"
             .iter()
             .enumerate()
             .map(|(n, constants)| {
-                let mut bytes = compute_create(100 + n as u64);
-                let name = b"optional_constant";
-                let at = bytes.len() as u32;
-                bytes.extend_from_slice(name);
-                bytes.resize(bytes.len().next_multiple_of(8), 0);
-                let constants_at = bytes.len() as u32;
-                bytes.extend_from_slice(constants.as_bytes());
-                let size = bytes.len() as u32;
-                edit_head(&mut bytes, |m: &mut RgfxComputePipelineCreate| {
-                    m.header.size = size;
-                    (m.name_offset, m.name_len) = (at, name.len() as u32);
-                    (m.constants_offset, m.constant_count) = (constants_at, constants.len() as u32);
-                });
-                bytes
+                compute_create_with(100 + n as u64, "optional_constant", constants)
             })
             .collect();
         int_kernel_through_the_decoder::<P>(&[OPTIONAL_CONSTANT], creates)
@@ -13036,6 +13139,42 @@ lacks {part}"
         int_kernel_through_the_decoder::<P>(&[LINKED_CALLER, LINKED_OPTIONAL], creates)
     }
 
+    /// The create of library `obj_id` of `bytes`.
+    fn library_create(obj_id: u64, bytes: &[u8]) -> Vec<u8> {
+        let mut m = RgfxLibraryCreate {
+            header: RgfxMsgHeader::of(
+                RGFX_CMD_LIBRARY_CREATE,
+                (RGFX_LIBRARY_BYTES_OFFSET as usize + bytes.len()).next_multiple_of(8),
+                obj_id,
+            ),
+            obj_id,
+            byte_length: bytes.len() as u64,
+            ..RgfxLibraryCreate::default()
+        }
+        .as_bytes()
+        .to_vec();
+        m.extend_from_slice(bytes);
+        m.resize(m.len().next_multiple_of(8), 0);
+        m
+    }
+
+    /// The compute create of `obj_id` of library 1's `name` with `constants`.
+    fn compute_create_with(obj_id: u64, name: &str, constants: &[RgfxFunctionConstant]) -> Vec<u8> {
+        let mut bytes = compute_create(obj_id);
+        let at = bytes.len() as u32;
+        bytes.extend_from_slice(name.as_bytes());
+        bytes.resize(bytes.len().next_multiple_of(8), 0);
+        let constants_at = bytes.len() as u32;
+        bytes.extend_from_slice(constants.as_bytes());
+        let size = bytes.len() as u32;
+        edit_head(&mut bytes, |m: &mut RgfxComputePipelineCreate| {
+            m.header.size = size;
+            (m.name_offset, m.name_len) = (at, name.len() as u32);
+            (m.constants_offset, m.constant_count) = (constants_at, constants.len() as u32);
+        });
+        bytes
+    }
+
     /// What the kernel of each of `creates` (compute creates of objects 100 and up, in order)
     /// writes to the first `int` of a buffer of zeros at its index 0, one thread, made through
     /// the decoder on `P` over `libraries` (objects 1 and up): `None` where the create is refused.
@@ -13063,21 +13202,7 @@ lacks {part}"
                 .push((r.reflection.obj_id, r.reflection.status));
         }));
         for (n, bytes) in libraries.iter().enumerate() {
-            let obj_id = 1 + n as u64;
-            let mut m = RgfxLibraryCreate {
-                header: RgfxMsgHeader::of(
-                    RGFX_CMD_LIBRARY_CREATE,
-                    (RGFX_LIBRARY_BYTES_OFFSET as usize + bytes.len()).next_multiple_of(8),
-                    obj_id,
-                ),
-                obj_id,
-                byte_length: bytes.len() as u64,
-                ..RgfxLibraryCreate::default()
-            }
-            .as_bytes()
-            .to_vec();
-            m.extend_from_slice(bytes);
-            m.resize(m.len().next_multiple_of(8), 0);
+            let m = library_create(1 + n as u64, bytes);
             assert_eq!(dec.decode(&device, &m).unwrap(), Ok(()));
         }
         let mut made = Vec::new();
@@ -13175,6 +13300,109 @@ lacks {part}"
             linked_optional_through_the_decoder::<reims_vgpu_vulkan::RtPlatform>(&cases),
             [Some(7), Some(5)]
         );
+    }
+
+    /// The tests' kernels past the platform's stage bound (`tests/shaders/compute_heavy.metal`).
+    const HEAVY: &[u8] = include_bytes!("../../../../../tests/shaders/compute_heavy.metallib");
+
+    /// From the wire, a library of large kernels and creates of them: the create held for its
+    /// kernel's compile in the helper guesses at the library's other large kernel alone, whose
+    /// stage it asks the helper for, and the later create of that kernel, under the same key, asks
+    /// for no helper again. A create that gives constant values, or none of a constant its kernel
+    /// declares, guesses at nothing, and that kernel is not guessed at.
+    ///
+    /// On a device whose driver keeps no pipeline cache data (lavapipe's), rt makes no stage past
+    /// its bound, with or without a helper: there each create is refused with no fill asked for and
+    /// nothing held, and the rest is skipped.
+    #[test]
+    fn on_vulkan_a_held_create_s_guess_is_the_later_create_s_own_stage() {
+        use crate::platform::ApiPlatform as _;
+        use metal2vulkan_runtime as rt;
+        use reims_vgpu_vulkan::core::platform::stage::{Asked, Site, making};
+        use reims_vgpu_vulkan::core::sync::Mutex;
+        let platform = reims_vgpu_vulkan::RtPlatform::process();
+        let device = platform.metal_device(None).unwrap();
+        // Each fill asked for, by its key and site; none ends.
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let theirs = Arc::clone(&asked);
+        device
+            .stage_fills()
+            .start_with(Box::new(move |key, site, done| {
+                theirs.lock().push((key.clone(), site, done));
+                Box::new(|| {})
+            }));
+        let mut dec = GraphicsDecoder::<reims_vgpu_vulkan::RtPlatform>::new(
+            Arc::clone(&platform),
+            Arc::new(crate::platform::test_region(&*platform, 0x10000)),
+        );
+        assert_eq!(
+            dec.decode(&device, &library_create(1, HEAVY)).unwrap(),
+            Ok(())
+        );
+        // How many guesses the create of `name` with `constants`, refused, hands out, each run;
+        // `None` where it is not held.
+        let mut create = |name: &str, constants: &[RgfxFunctionConstant]| -> Option<usize> {
+            let bytes = compute_create_with(100, name, constants);
+            let (decoded, held) = making(|| dec.decode(&device, &bytes).unwrap());
+            assert_eq!(decoded, Err(DecodeError::Refused), "{name}");
+            let guesses = held?.guesses;
+            let handed = guesses.len();
+            for guess in guesses {
+                guess();
+            }
+            Some(handed)
+        };
+        let mut value = [0; reims_vgpu_graphics::wire::RGFX_FUNCTION_CONSTANT_VALUE_BYTES];
+        value[..4].copy_from_slice(&5f32.to_le_bytes());
+        let shift = RgfxFunctionConstant {
+            index: 0,
+            data_type: 3,
+            value,
+        };
+        let sites = || -> Vec<Site> { asked.lock().iter().map(|(_, site, _)| *site).collect() };
+
+        // rt's own answer for one of the kernels, which asks for no fill.
+        let heavy = rt::Library::from_metallib(HEAVY).unwrap();
+        let heavy = rt::FunctionDescriptor::new(heavy.function("heavy_first").unwrap());
+        let heavy = rt::ComputePipelineDescriptor::new(rt::StageSource::Function(heavy));
+        let answer = (device.rt()).new_compute_pipeline_state(&heavy, |_| Ok(Vec::new()));
+        if let Err(rt::Error::Unsupported(rt::Gap::StageSize {
+            cause: rt::StageGap::NoPipelineCache,
+            ..
+        })) = answer
+        {
+            for name in ["heavy_first", "heavy_second", "heavy_shifted"] {
+                assert_eq!(create(name, &[]), None, "{name}");
+            }
+            assert_eq!(sites(), []);
+            eprintln!("skipped: the device's driver keeps no pipeline cache data: no create held");
+            return;
+        }
+
+        assert_eq!(create("heavy_shifted", &[shift]), Some(0));
+        assert_eq!(create("heavy_shifted", &[]), Some(0));
+        assert_eq!(sites(), [Site::Make; 2]);
+
+        assert_eq!(create("heavy_first", &[]), Some(1));
+        let after = [Site::Make, Site::Make, Site::Make, Site::Guess];
+        assert_eq!(sites(), after);
+        let guessed = || asked.lock()[3].2.ask().now();
+        assert_eq!(guessed(), Asked::Guessed);
+
+        assert_eq!(create("heavy_second", &[]), Some(0));
+        assert_eq!(
+            sites(),
+            after,
+            "the later create asked for a fill of its own"
+        );
+        assert_eq!(
+            guessed(),
+            Asked::Now,
+            "the later create did not join the guess"
+        );
+        let keys: std::collections::HashSet<_> =
+            asked.lock().iter().map(|(key, ..)| key.clone()).collect();
+        assert_eq!(keys.len(), 4);
     }
 
     /// The Vulkan crate's metallib of the readers of a texture (its `ycbcr_probe.metal`), which a

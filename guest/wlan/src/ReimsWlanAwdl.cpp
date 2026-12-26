@@ -53,7 +53,130 @@ uint64_t uptime()
 	return now;
 }
 
+// Under the adapter's gate. An adapter that never started may have none, and nobody asks it then.
+template <typename Work> void underGate(ReimsWlan *adapter, Work work)
+{
+	IOWorkLoop *const gate = adapter->getWorkLoop();
+	if (!gate) {
+		work();
+		return;
+	}
+	gate->runAction(
+	    [](OSObject *, void *context, void *, void *, void *) -> IOReturn {
+		    (*static_cast<Work *>(context))();
+		    return kIOReturnSuccess;
+	    },
+	    adapter, &work, nullptr, nullptr, nullptr);
+}
+
 } // namespace
+
+// --- The adapter's ------------------------------------------------------------------------------
+
+// Who makes and who ends the interface is settled under the gate (RwlnOne.hpp). Neither takes the gate
+// for the work itself: the family may wait for another thread in any call here, and lets go of a gate
+// that it came with.
+
+IOReturn ReimsWlan::makeAwdl(const uint8_t address[6], char *name, size_t size)
+{
+	bool makes = false;
+	underGate(this, [this, &makes] { makes = direct.begins(); });
+	if (makes)
+		if (const IOReturn result = newAwdl(address); result != kIOReturnSuccess)
+			return result;
+	ReimsWlanAwdl *held = heldAwdl();
+	const bool there = held && held->there(); // not where it is being made or ended, or was refused
+	if (there) {
+		// It may have no name yet: awdl0 is what it will get.
+		const char *const now = held->getBSDName();
+		strlcpy(name, now && *now ? now : "awdl0", size);
+	}
+	OSSafeReleaseNULL(held);
+	return there ? kIOReturnSuccess : kIOReturnError;
+}
+
+IOReturn ReimsWlan::newAwdl(const uint8_t address[6])
+{
+	static const uint8_t kNone[6] = {};
+	IOReturn result = kIOReturnSuccess;
+	ReimsWlanAwdl *made = nullptr;
+	if (!device.awdlOffered())
+		result = kIOReturnUnsupported;
+	else if ((address[0] & 1) || memcmp(address, kNone, 6) == 0)
+		result = kIOReturnBadArgument;
+	else if (!device.makeAwdl())
+		result = kIOReturnNoMemory;
+	else if (!(made = startAwdl(address)))
+		result = kIOReturnError;
+	if (!made) {
+		device.awdl.drop();
+		underGate(this, [this] { direct.gone(); });
+		return result;
+	}
+	underGate(this, [this, made] { direct.shows(made); });
+	// Once started it goes the way macOS ends it, also where the rest of it could not be made.
+	const bool there = made->publish();
+	if (there)
+		showAwdl(made);
+	else
+		device.awdl.drop();
+	bool stays = false;
+	underGate(this, [this, made, &stays] { stays = direct.made(made->over()); });
+	if (!stays)
+		endAwdl(made);
+	return there && stays ? kIOReturnSuccess : kIOReturnError;
+}
+
+void ReimsWlan::dropAwdl(ReimsWlanAwdl *which)
+{
+	ReimsWlanAwdl *gone = nullptr;
+	underGate(this, [this, which, &gone] { gone = direct.ends(which); });
+	if (gone)
+		endAwdl(gone);
+}
+
+// The adapter keeps the interface until the rings are freed, as another made meanwhile would be given
+// the rings that go.
+void ReimsWlan::endAwdl(ReimsWlanAwdl *gone)
+{
+	gone->unpublish();
+	hideAwdl(gone);
+	device.awdl.drop();
+	underGate(this, [this] { direct.gone(); });
+	gone->release();
+}
+
+void ReimsWlan::stopAwdl()
+{
+	constexpr uint32_t kWaitMs = 10000;
+	dropAwdl(nullptr);
+	bool none = false;
+	for (uint32_t ms = 0; ms < kWaitMs; ms++) {
+		underGate(this, [this, &none] { none = direct.none(); });
+		if (none)
+			return;
+		IOSleep(1);
+	}
+	IOLog("ReimsWlan: AWDL has not ended as its adapter goes\n");
+}
+
+ReimsWlanAwdl *ReimsWlan::heldAwdl()
+{
+	ReimsWlanAwdl *held = nullptr;
+	underGate(this, [this, &held] {
+		held = direct.now();
+		if (held)
+			held->retain();
+	});
+	return held;
+}
+
+// On the gate, as the station's interrupt runs there.
+void ReimsWlan::interrupted()
+{
+	if (ReimsWlanAwdl *const own = direct.now())
+		own->serviceSoon();
+}
 
 uint64_t ReimsWlanAwdl::uptimeUs()
 {
@@ -192,6 +315,7 @@ bool ReimsWlanAwdl::publish()
 		unpublish();
 		return false;
 	}
+	rwlnSayGate(this, controller, queue);
 	registerService(kIOServiceAsynchronous);
 	setRunningState(false);
 #else // macOS 13's family has registered it by now
@@ -203,6 +327,7 @@ bool ReimsWlanAwdl::publish()
 		unpublish();
 		return false;
 	}
+	rwlnSayGate(this, controller, getWorkLoop());
 #endif
 	// As with the station's (ReimsWlanInterface::publish), the network stack holds the interface by
 	// now, so it stays where the device refuses its side: one that hears nobody, until the device
@@ -266,8 +391,10 @@ void ReimsWlanAwdl::unpublish()
 
 void ReimsWlanAwdl::stop(IOService *provider)
 {
-	unpublish();
-	controller->dropAwdl(); // which may stay, and make another
+	// The adapter ends it, or whoever makes it does, who looks at over(): one thread alone. The adapter
+	// may stay, and make another.
+	__atomic_store_n(&stopping, true, __ATOMIC_RELEASE);
+	controller->dropAwdl(this);
 	super::stop(provider);
 }
 
@@ -380,6 +507,9 @@ uint32_t ReimsWlanAwdl::submit(IOSkywalkPacket *const *packets, uint32_t count)
 			if (!(side->transmitBuffer(ring.slot())[0] & 1)) {
 				one = true;
 				counters.sentToOne++;
+#if RWLN_AWDL_COUNTS_SENT
+				countSent(packet, side->transmitBuffer(ring.slot()));
+#endif
 			}
 			ring.filled(length);
 			counters.sent++;
@@ -390,8 +520,8 @@ uint32_t ReimsWlanAwdl::submit(IOSkywalkPacket *const *packets, uint32_t count)
 	}
 	if (ring.publish())
 		side->ring(1u << RWL_RING_TRANSMIT);
-	if (IO80211PeerManager *const peers = one ? getPeerManager() : nullptr)
-		peers->setLastUnicastTxLinkActivity(uptime());
+	if (IO80211PeerManager *const manager = one ? getPeerManager() : nullptr)
+		manager->setLastUnicastTxLinkActivity(uptime());
 	bool again = sentCount != 0;
 	if (n < count) {
 		stalled = true;
@@ -402,6 +532,23 @@ uint32_t ReimsWlanAwdl::submit(IOSkywalkPacket *const *packets, uint32_t count)
 		serviceSoon();
 	return n;
 }
+
+#if RWLN_AWDL_COUNTS_SENT
+// macOS counts a frame to one peer only where its driver says that it goes. While that count grows it
+// plans the link's windows for data, and else as for a link with nothing to send, which leaves most of
+// them empty.
+void ReimsWlanAwdl::countSent(IOSkywalkPacket *packet, const uint8_t *frame)
+{
+	uint8_t to[6]; // the frame's first bytes
+	memcpy(to, frame, sizeof(to));
+	// macOS writes and reads there, at most 45 bytes in where that was read. The kext loads on a few
+	// builds where it was not, so this is as much as macOS's own driver gives.
+	uint64_t scratch[24] = {};
+	constexpr auto kBestEffort = static_cast<apple80211_wme_ac>(0);
+	logSkywalkTxReqPacket(reinterpret_cast<IO80211NetworkPacket *>(packet),
+	                      reinterpret_cast<PacketSkywalkScratch *>(scratch), to, kBestEffort, true);
+}
+#endif
 
 void ReimsWlanAwdl::completeSent()
 {
@@ -456,8 +603,8 @@ bool ReimsWlanAwdl::takeFrames()
 	if (ring.giveBack())
 		side->ring(1u << RWL_RING_RECEIVE);
 #if RWLN_SKYWALK // macOS 13's family sees it itself
-	if (IO80211PeerManager *const peers = one ? getPeerManager() : nullptr)
-		peers->setLastUnicastRxLinkActivity(uptime());
+	if (IO80211PeerManager *const manager = one ? getPeerManager() : nullptr)
+		manager->setLastUnicastRxLinkActivity(uptime());
 #else
 	(void)one;
 #endif
@@ -478,6 +625,8 @@ void ReimsWlanAwdl::service()
 		return;
 #if !RWLN_SKYWALK
 	followLink();
+#endif
+#if RWLN_AWDL_TELLS_PEERS
 	tellPeers();
 #endif
 	// First, as macOS may wait to send until these are back.
@@ -639,8 +788,8 @@ void ReimsWlanAwdl::onClock(const RwlAwdlClock &said)
 	windowTimer->setTimeoutUS(0);
 }
 
-// A window's start and end, which macOS hears of in the windows the host is somewhere. It holds its
-// election at an end.
+// A window's start and end, which macOS hears of as RwlnAwdlClock::told says. It holds its election at
+// an end.
 void ReimsWlanAwdl::onWindow()
 {
 	if (!published || !on || !clock.known)
@@ -649,24 +798,31 @@ void ReimsWlanAwdl::onWindow()
 	const uint32_t which = clock.windowAt(now);
 	const uint64_t start = clock.startAt(now);
 	const auto into = static_cast<uint32_t>(now - start);
+	const auto end = [&](uint64_t at) {
+		uint8_t message[kRwlnAwdlWindowEndSize];
+		rwlnPutAwdlWindowEnd(message, static_cast<uint32_t>(at));
+		tell(kRwlnAwdlWindowEnd, message, sizeof(message));
+		counters.ends++;
+		windowOpen = false;
+	};
 	if (which != lastWindow) {
 		lastWindow = which;
-		if (windowOpen) {
-			uint8_t message[kRwlnAwdlWindowEndSize];
-			rwlnPutAwdlWindowEnd(message, static_cast<uint32_t>(start));
-			tell(kRwlnAwdlWindowEnd, message, sizeof(message));
-			counters.ends++;
-			windowOpen = false;
-		}
-		const RwlAwdlChannel &at = clock.channel(which);
+		if (windowOpen)
+			end(start);
+		const RwlnAwdlClock::Told told = clock.told(which, sequence);
 		if (into > kLate) {
 			counters.late++;
-		} else if (at.channel) {
+		} else if (told != RwlnAwdlClock::kNothing) {
+			const RwlAwdlChannel none = {};
+			const RwlAwdlChannel &at = told == RwlnAwdlClock::kServed ? clock.channel(which) : none;
 			uint8_t message[kRwlnAwdlWindowStartSize];
 			rwlnPutAwdlWindowStart(message, which, static_cast<uint32_t>(start), role, at);
 			tell(kRwlnAwdlWindowStart, message, sizeof(message));
 			counters.starts++;
 			windowOpen = true;
+			// macOS may send in an open window, and the host is not where a peer would hear it.
+			if (told == RwlnAwdlClock::kEmpty)
+				end(now);
 		}
 	}
 	windowTimer->setTimeoutUS(RwlnAwdlClock::kWindow - into + 100);
@@ -999,6 +1155,33 @@ IOReturn ReimsWlanAwdl::setAWDL_OOB_REQUEST(apple80211_awdl_oob_request *data)
 		return kIOReturnSuccess;
 	});
 }
+
+#if RWLN_SKYWALK && RWLN_AWDL_TELLS_PEERS
+// The driver needs no list of its own: a frame says whom it is for. macOS hears so once this has
+// returned (ReimsWlanAwdlEthernet.cpp has macOS 13's, 12's and 11's).
+IOReturn ReimsWlanAwdl::setPEER_CACHE_CONTROL(apple80211_peer_cache_control *data)
+{
+	RWLN_TAKE(setPEER_CACHE_CONTROL);
+	return gated([this, data]() -> IOReturn {
+		const RwlnAwdlPeer peer = rwlnReadAwdlPeer(data);
+		if (peer.done && !peers.ask(peer))
+			return kIOReturnNoResources;
+		serviceSoon();
+		return kIOReturnSuccess;
+	});
+}
+
+void ReimsWlanAwdl::tellPeers()
+{
+	// One that macOS asks for as it hears of another waits for the next pass.
+	RwlnAwdlPeer peer;
+	for (uint32_t left = peers.waiting(); left && peers.next(peer); left--) {
+		uint8_t message[kRwlnAwdlPeerDoneSize];
+		rwlnPutAwdlPeerDone(message, peer);
+		tell(kRwlnAwdlPeerDone, message, sizeof(message));
+	}
+}
+#endif
 
 // --- The registry -------------------------------------------------------------------------------
 

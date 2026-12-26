@@ -6,13 +6,17 @@
 // Each case prints "NAME: pass" or "NAME: FAIL (got r,g,b,a, want r,g,b,a)" (with the link log
 // where the program does not link), and the last line counts them. The cases run in a 4.1 core
 // context, except those named legacy-*, which run in a legacy one. Those named msaa-* draw into a
-// framebuffer of 4 samples, resolved into the one read, and those named point-* draw points. A
-// case with a draw of its own (the provoking-vertex, primitive-restart, polygon-mode,
-// transform-feedback and multi-draw cases) draws with it in place of the quad, and may check more
-// pixels than the centre; one whose GL lacks what it draws prints "NAME: skip (why)" and is not
-// counted. GL_CASES_RENDERER=TEXT runs the cases on the first renderer whose GL_RENDERER string
-// holds TEXT (offline renderers included), or on macOS's software renderer where TEXT is "software",
-// and -v prints the renderer each context runs on. It makes no window.
+// framebuffer of 4 samples, resolved into the one read, and those named point-* draw points. Those
+// named ortho-* draw at a depth of GL's whole clip space, -w to w, under a depth test, and what
+// they leave in the depth buffer is checked too; those named nodepth-* draw at one with no depth
+// buffer. nodepth-too-near fails on a Mac too where the renderer has NVIDIA's settings (forced on
+// an Apple M3 Max): it maps the near plane to 0 itself, and Metal clips at -w in its passes.
+// A case with a draw of its own (the provoking-vertex, primitive-restart, polygon-mode,
+// transform-feedback, multi-draw and validated-class cases) draws with it in place of the quad, and
+// may check more pixels than the centre; one whose GL lacks what it draws prints "NAME: skip (why)"
+// and is not counted. GL_CASES_RENDERER=TEXT runs the cases on the first renderer whose GL_RENDERER
+// string holds TEXT (offline renderers included), or on macOS's software renderer where TEXT is
+// "software", and -v prints the renderer each context runs on. It makes no window.
 // Our own code.
 #define GL_SILENCE_DEPRECATION 1
 #import <Foundation/Foundation.h>
@@ -96,6 +100,40 @@ static void setupTexture(GLuint p) {
 	glActiveTexture(GL_TEXTURE0);
 	texture2D(GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 2, 2, px, GL_NEAREST);
 	glUniform1i(glGetUniformLocation(p, "t"), 0);
+}
+
+// The projection of the ortho-* cases, and a depth test against a buffer cleared to `cleared`.
+static void orthoDepth(GLuint p, GLclampd cleared, GLenum test) {
+	const float m[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, -0.2f, 0, 0, 0, -1, 1};
+	glUniformMatrix4fv(glGetUniformLocation(p, "m"), 1, GL_FALSE, m);
+	glClearDepth(cleared);
+	glClear(GL_DEPTH_BUFFER_BIT);
+	glDepthFunc(test);
+	glEnable(GL_DEPTH_TEST);
+}
+static void setupOrtho(GLuint p) { orthoDepth(p, 1, GL_LESS); }
+// The same projection with no depth buffer: the framebuffer's is taken off.
+static void setupOrthoNoDepth(GLuint p) {
+	orthoDepth(p, 1, GL_LESS);
+	glDisable(GL_DEPTH_TEST);
+	glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, 0);
+}
+static void setupOrthoReversed(GLuint p) { orthoDepth(p, 0, GL_GEQUAL); }
+static void setupOrthoCleared03(GLuint p) { orthoDepth(p, 0.3, GL_LESS); }
+static void setupOrthoCleared02(GLuint p) { orthoDepth(p, 0.2, GL_LESS); }
+// Window depths from 0.4 to 0.6: the quad's 0.25 is at 0.45.
+static void setupOrthoRange(GLuint p) {
+	orthoDepth(p, 1, GL_LESS);
+	glDepthRange(0.4, 0.6);
+}
+// Every depth at 0.3; and the range the other way round, where the quad's 0.25 is at 0.75.
+static void setupOrthoRangeSingle(GLuint p) {
+	orthoDepth(p, 1, GL_LESS);
+	glDepthRange(0.3, 0.3);
+}
+static void setupOrthoRangeReversed(GLuint p) {
+	orthoDepth(p, 1, GL_LESS);
+	glDepthRange(1, 0);
 }
 
 // Linear filtering of a 2x1 texture, black then white, sampled at its middle: grey.
@@ -588,6 +626,22 @@ static int drawRestartOff(GLuint p, const char **skip) {
 	return 1;
 }
 
+// The list of drawRestartList restarted at the 16-bit all-ones index, and with restart off, where
+// that index is a vertex: triangle (3, 4, 5) covers pixel (60, 32).
+static int drawRestartListAllOnes(GLuint p, const char **skip) {
+	restartVertices(p, 0x10000, 0xffff);
+	glEnable(GL_PRIMITIVE_RESTART);
+	glPrimitiveRestartIndex(0xffff);
+	restartDrawAs(GL_TRIANGLES, GL_UNSIGNED_SHORT, 0xffff);
+	return 1;
+}
+static int drawRestartListOff(GLuint p, const char **skip) {
+	restartVertices(p, 0x10000, 0xffff);
+	glDisable(GL_PRIMITIVE_RESTART);
+	restartDrawAs(GL_TRIANGLES, GL_UNSIGNED_SHORT, 0xffff);
+	return 1;
+}
+
 // The strip drawn with restart on at 3, then again with restart off: the second draws vertex 3, so
 // the centre is covered.
 static int drawRestartOnThenOff(GLuint p, const char **skip) {
@@ -661,6 +715,46 @@ static int drawLegacyPolygonModes(GLuint p, const char **skip) {
 #define FS41(body) "#version 410\nin vec2 uv; out vec4 o;\n" body
 // One point of 32 pixels centred at window (32, 24): the centre pixel's coordinate in it is
 // (0.516, 0.234) from the upper-left origin and (0.516, 0.766) from the lower-left.
+// A program that reads whole numbers, `k` in its vertex function and `c` in its fragment function,
+// validated while a vertex array with floats at k's place is bound, as RuneLite's GPU plugin validates
+// each program it makes: macOS's renderer makes the pipeline of the two there and then. Where it is
+// refused, the renderer goes to software, vertices and pixels both, and the quad is not drawn here.
+// The draw is with whole numbers at k's place.
+static int drawValidatedClass(GLuint p, const char **skip) {
+	const struct {
+		float p[2], f[2];
+		GLint k;
+	} v[4] = {{{-1, -1}, {1, 1}, 5}, {{1, -1}, {1, 1}, 5}, {{-1, 1}, {1, 1}, 5}, {{1, 1}, {1, 1}, 5}};
+	const GLuint k = (GLuint)glGetAttribLocation(p, "k");
+	GLuint vao[2] = {0, 0}, vbo = 0;
+	glGenVertexArrays(2, vao);
+	glGenBuffers(1, &vbo);
+	glBindBuffer(GL_ARRAY_BUFFER, vbo);
+	glBufferData(GL_ARRAY_BUFFER, sizeof v, v, GL_STATIC_DRAW);
+	for (int i = 0; i < 2; i++) {
+		glBindVertexArray(vao[i]);
+		glEnableVertexAttribArray(0);
+		glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof v[0], 0);
+		glEnableVertexAttribArray(k);
+		if (i == 0)
+			glVertexAttribPointer(k, 2, GL_FLOAT, GL_FALSE, sizeof v[0], (const void *)offsetof(__typeof__(v[0]), f));
+		else
+			glVertexAttribIPointer(k, 1, GL_INT, sizeof v[0], (const void *)offsetof(__typeof__(v[0]), k));
+	}
+	CGLContextObj ctx = CGLGetCurrentContext();
+	GLint before[2] = {0, 0}, after[2] = {0, 0}, valid = 0;
+	CGLGetParameter(ctx, kCGLCPGPUVertexProcessing, &before[0]);
+	CGLGetParameter(ctx, kCGLCPGPUFragmentProcessing, &before[1]);
+	glBindVertexArray(vao[0]);
+	glValidateProgram(p);
+	glGetProgramiv(p, GL_VALIDATE_STATUS, &valid);
+	CGLGetParameter(ctx, kCGLCPGPUVertexProcessing, &after[0]);
+	CGLGetParameter(ctx, kCGLCPGPUFragmentProcessing, &after[1]);
+	glBindVertexArray(vao[1]);
+	if (valid && after[0] >= before[0] && after[1] >= before[1]) glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+	return 1;
+}
+
 #define VSPOINT "#version 410\nin vec2 p; void main() { gl_PointSize = 32.0; gl_Position = vec4(0.0, -0.25, 0.5, 1.0); }\n"
 #define FSPOINT "#version 410\nout vec4 o; void main() { o = vec4(gl_PointCoord, 0.0, 1.0); }\n"
 // A flat colour from each vertex's.
@@ -674,7 +768,33 @@ static int drawLegacyPolygonModes(GLuint p, const char **skip) {
 #define WHITE {255, 255, 255, 255}
 #define RESTART_MORE {{4, 4, {255, 255, 255, 255}}, {60, 60, {255, 255, 255, 255}}}, 2
 
+// The quad seen orthographically, `eye` units before the eye, whose near plane is at 0 and far plane
+// at 10: GL's clip space holds z from -1 (eye 0) to 1 (eye 10), and the window depth, which the
+// fragment shader writes as its red, is (z + 1) / 2.
+#define VSORTHO(eye) "#version 410\nin vec2 p; uniform mat4 m; void main() { gl_Position = m * vec4(p, -(" eye "), 1.0); }\n"
+#define FSDEPTH "#version 410\nout vec4 o; void main() { o = vec4(gl_FragCoord.z, 1.0, 0.0, 1.0); }\n"
+#define FSPLAIN "#version 410\nout vec4 o; void main() { o = vec4(1.0); }\n"
+
 static const Case kCases[] = {
+    {"ortho-near-plane", VSORTHO("0.0"), FSDEPTH, setupOrtho, 0, {0, 255, 0, 255}, 1},
+    {"ortho-near-half", VSORTHO("2.5"), FSDEPTH, setupOrtho, 0, {64, 255, 0, 255}, 1},
+    {"ortho-middle", VSORTHO("5.0"), FSDEPTH, setupOrtho, 0, {128, 255, 0, 255}, 1},
+    {"ortho-far-half", VSORTHO("7.5"), FSDEPTH, setupOrtho, 0, {191, 255, 0, 255}, 1},
+    {"ortho-too-near", VSORTHO("-1.0"), FSDEPTH, setupOrtho, 0, CLEARED, 1},
+    {"ortho-too-far", VSORTHO("11.0"), FSDEPTH, setupOrtho, 0, CLEARED, 1},
+    {"ortho-reversed-near-plane", VSORTHO("0.0"), FSDEPTH, setupOrthoReversed, 0, {0, 255, 0, 255}, 1},
+    {"ortho-reversed-near-half", VSORTHO("2.5"), FSDEPTH, setupOrthoReversed, 0, {64, 255, 0, 255}, 1},
+    {"ortho-reversed-middle", VSORTHO("5.0"), FSDEPTH, setupOrthoReversed, 0, {128, 255, 0, 255}, 1},
+    {"ortho-reversed-far-half", VSORTHO("7.5"), FSDEPTH, setupOrthoReversed, 0, {191, 255, 0, 255}, 1},
+    {"ortho-nearer-than-cleared", VSORTHO("2.5"), FSDEPTH, setupOrthoCleared03, 0, {64, 255, 0, 255}, 1},
+    {"ortho-farther-than-cleared", VSORTHO("2.5"), FSDEPTH, setupOrthoCleared02, 0, CLEARED, 1},
+    {"ortho-depth-range", VSORTHO("2.5"), FSDEPTH, setupOrthoRange, 0, {115, 255, 0, 255}, 1},
+    {"ortho-depth-range-single", VSORTHO("2.5"), FSDEPTH, setupOrthoRangeSingle, 0, {77, 255, 0, 255}, 1},
+    {"ortho-depth-range-reversed", VSORTHO("2.5"), FSDEPTH, setupOrthoRangeReversed, 0, {191, 255, 0, 255}, 1},
+    {"ortho-depth-range-reversed-near", VSORTHO("0.1"), FSDEPTH, setupOrthoRangeReversed, 0, {252, 255, 0, 255}, 1},
+    {"nodepth-near-half", VSORTHO("2.5"), FSPLAIN, setupOrthoNoDepth, 0, WHITE, 0},
+    {"nodepth-too-near", VSORTHO("-1.0"), FSPLAIN, setupOrthoNoDepth, 0, CLEARED, 1},
+    {"nodepth-too-far", VSORTHO("11.0"), FSPLAIN, setupOrthoNoDepth, 0, CLEARED, 1},
     {"constant", VS41, FS41("void main() { o = vec4(0.25, 0.5, 0.75, 1.0); }"), NULL, 0, {64, 128, 191, 255}, 1},
     {"varying", VS41, FS41("void main() { o = vec4(uv, 0.0, 1.0); }"), NULL, 0, {128, 128, 0, 255}, 2},
     {"fragcoord", VS41, FS41("void main() { o = vec4(gl_FragCoord.xy / 64.0, 0.0, 1.0); }"), NULL, 0, {129, 129, 0, 255}, 2},
@@ -750,6 +870,8 @@ static const Case kCases[] = {
      "#version 120\nvoid main() { gl_FragColor = gl_Color; }\n", setupTwoSide, 0, {255, 0, 0, 255}, 0},
     {"legacy-fixed-quads", NULL, NULL, setupLegacyTexture, GL_QUADS, {255, 255, 255, 255}, 0},
     {"legacy-fixed-polygon", NULL, NULL, NULL, GL_POLYGON, {255, 128, 0, 255}, 1},
+    {"validated-class", "#version 410\nin vec2 p; in int k; flat out int c; void main() { c = k; gl_Position = vec4(p, 0.5, 1.0); }\n",
+     "#version 410\nflat in int c; out vec4 o; void main() { o = vec4(float(c) / 5.0, 0.0, 0.0, 1.0); }\n", NULL, 0, RED, 0, drawValidatedClass},
     {"provoking-last", VSFLAT, FSFLAT, NULL, 0, {0, 0, 255, 255}, 0, drawProvokingTriangle},
     {"provoking-first", VSFLAT, FSFLAT, setupFirstVertex, 0, {255, 0, 0, 255}, 0, drawProvokingTriangle},
     {"provoking-strip-last", VSFLAT, FSFLAT, NULL, 0, {255, 255, 255, 255}, 0, drawProvokingStrip, 40, 40,
@@ -778,6 +900,8 @@ static const Case kCases[] = {
     {"restart-index8", VS41, FSWHITE, NULL, 0, CLEARED, 0, drawRestartIndex8, 0, 0, RESTART_MORE},
     {"restart-fan", VS41, FSWHITE, NULL, 0, CLEARED, 0, drawRestartFan, 0, 0, RESTART_MORE},
     {"restart-list", VS41, FSWHITE, NULL, 0, CLEARED, 0, drawRestartList, 60, 32, RESTART_MORE},
+    {"restart-list-allones", VS41, FSWHITE, NULL, 0, CLEARED, 0, drawRestartListAllOnes, 60, 32, RESTART_MORE},
+    {"restart-list-off", VS41, FSWHITE, NULL, 0, WHITE, 0, drawRestartListOff, 60, 32, RESTART_MORE},
     {"restart-flat-last", VSFLAT, FSFLAT, NULL, 0, CLEARED, 0, drawRestartFlat, 0, 0, {{4, 4, BLUE}, {60, 60, BLUE}}, 2},
     {"restart-flat-first", VSFLAT, FSFLAT, setupFirstVertex, 0, CLEARED, 0, drawRestartFlat, 0, 0, {{4, 4, RED}, {60, 60, RED}}, 2},
     {"restart-line", VS41, FSWHITE, NULL, 0, CLEARED, 0, drawRestartLines, 0, 0, {{8, 32, WHITE}, {56, 32, WHITE}}, 2},
@@ -983,6 +1107,16 @@ static int runCase(const Case *c) {
 	if (!pass)
 		snprintf(detail, sizeof detail, " (%d,%d) got %u,%u,%u,%u, want %u,%u,%u,%u, glGetError 0x%x;", x, y, got[0], got[1],
 		         got[2], got[3], c->want[0], c->want[1], c->want[2], c->want[3], e);
+	// An ortho-* case that draws leaves in the depth buffer the depth it wrote as its red.
+	if (strncmp(c->name, "ortho-", 6) == 0 && c->want[1] == 255) {
+		float depth = -1;
+		glReadPixels(x, y, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &depth);
+		if (fabsf(depth * 255 - (float)c->want[0]) > (float)c->tolerance) {
+			const size_t used = strlen(detail);
+			snprintf(detail + used, sizeof detail - used, " depth %g, want %g;", (double)depth, c->want[0] / 255.0);
+			pass = NO;
+		}
+	}
 	for (int m = 0; m < c->moreCount; m++) {
 		uint8_t more[4] = {0};
 		glReadPixels(c->more[m].x, c->more[m].y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, more);

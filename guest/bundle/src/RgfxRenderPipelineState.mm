@@ -13,6 +13,9 @@
 #include <utility>
 #include <vector>
 
+#include <objc/message.h>
+
+#import "RgfxDescriptorRead.h"
 #import "RgfxFunction.h"
 #import "RgfxGLFunction.h"
 #import "RgfxMetalError.h"
@@ -80,8 +83,9 @@ uint32_t fillColors(MTLRenderPipelineColorAttachmentDescriptorArray *attachments
                     RgfxColorAttachmentDesc (&colors)[8])
 {
 	uint32_t ncolor = 0;
+	const auto entries = RgfxEntriesOf(attachments);
 	for (uint32_t i = 0; i < 8; i++) {
-		MTLRenderPipelineColorAttachmentDescriptor *ca = attachments[i];
+		MTLRenderPipelineColorAttachmentDescriptor *ca = entries[i];
 		if (ca.pixelFormat == MTLPixelFormatInvalid) {
 			continue;
 		}
@@ -193,16 +197,30 @@ void fillSize(uint32_t (&out)[3], MTLSize size)
 	out[2] = wire32(size.depth);
 }
 
-// The descriptor's value of its private property `key` (Apple SPI), read by key-value coding
-// where the descriptor answers its getter (`key` or `is<Key>`); nil where it answers neither.
-NSNumber *privateValue(MTLRenderPipelineDescriptor *d, NSString *key)
+// A private property of a render pipeline's descriptor (Apple SPI), with the two names its getter may
+// have, `key` and `is<Key>`: looked up once, as Apple's OpenGL renderer makes a pipeline for each copy
+// of the screen into a texture, five a frame in a game.
+struct PrivateProperty {
+	explicit PrivateProperty(NSString *name)
+	    : key(name), getter(NSSelectorFromString(name)),
+	      isGetter(NSSelectorFromString([NSString
+	          stringWithFormat:@"is%@%@", [name substringToIndex:1].uppercaseString,
+	                           [name substringFromIndex:1]]))
+	{
+	}
+
+	__unsafe_unretained NSString *key; // a literal
+	SEL getter;
+	SEL isGetter;
+};
+
+// The descriptor's value of `property`, read by key-value coding where the descriptor answers its
+// getter; nil where it answers neither name.
+NSNumber *privateValue(MTLRenderPipelineDescriptor *d, const PrivateProperty &property)
 {
-	NSString *is = [NSString stringWithFormat:@"is%@%@", [key substringToIndex:1].uppercaseString,
-	                                          [key substringFromIndex:1]];
-	if (![d respondsToSelector:NSSelectorFromString(key)] &&
-	    ![d respondsToSelector:NSSelectorFromString(is)])
+	if (![d respondsToSelector:property.getter] && ![d respondsToSelector:property.isGetter])
 		return nil;
-	id v = [d valueForKey:key];
+	id v = [d valueForKey:property.key];
 	return [v isKindOfClass:[NSNumber class]] ? v : nil;
 }
 
@@ -216,7 +234,7 @@ MTLLinkedFunctions *stageLinkedFunctions(id descriptor, SEL getter)
 {
 	if (![descriptor respondsToSelector:getter])
 		return nil;
-	return [descriptor valueForKey:NSStringFromSelector(getter)];
+	return reinterpret_cast<MTLLinkedFunctions *(*)(id, SEL)>(objc_msgSend)(descriptor, getter);
 }
 
 // Collects the linked functions of each stage of `descriptor` into the stage's list. The refusal
@@ -251,23 +269,26 @@ NSError *collectLinked(id descriptor, id<MTLDevice> device,
 // ones, a coverage of 1, logic operation 0 and the flags off.
 RgfxRenderPipelinePrivateState privateStateOf(MTLRenderPipelineDescriptor *d)
 {
-	RgfxRenderPipelinePrivateState s = {};
-	NSNumber *v = privateValue(d, @"sampleMask");
-	s.sample_mask = v != nil ? v.unsignedLongLongValue : UINT64_MAX;
-	const float coverage = (v = privateValue(d, @"sampleCoverage")) != nil ? v.floatValue : 1.0f;
-	std::memcpy(&s.sample_coverage, &coverage, sizeof(coverage));
-	s.logic_operation = (v = privateValue(d, @"logicOperation")) != nil ? wire32(v.unsignedLongValue) : 0;
-	const struct {
-		NSString *key;
+	static const PrivateProperty sampleMask(@"sampleMask"), sampleCoverage(@"sampleCoverage"),
+	    logicOperation(@"logicOperation");
+	static const struct {
+		PrivateProperty property;
 		uint32_t flag;
 	} flags[] = {
-	    {@"openGLModeEnabled", RGFX_PRIVATE_RENDER_OPENGL_MODE},
-	    {@"sampleCoverageInvert", RGFX_PRIVATE_RENDER_SAMPLE_COVERAGE_INVERT},
-	    {@"logicOperationEnabled", RGFX_PRIVATE_RENDER_LOGIC_OPERATION},
-	    {@"depthStencilWriteDisabled", RGFX_PRIVATE_RENDER_DEPTH_STENCIL_WRITE_DISABLED},
+	    {PrivateProperty(@"openGLModeEnabled"), RGFX_PRIVATE_RENDER_OPENGL_MODE},
+	    {PrivateProperty(@"sampleCoverageInvert"), RGFX_PRIVATE_RENDER_SAMPLE_COVERAGE_INVERT},
+	    {PrivateProperty(@"logicOperationEnabled"), RGFX_PRIVATE_RENDER_LOGIC_OPERATION},
+	    {PrivateProperty(@"depthStencilWriteDisabled"),
+	     RGFX_PRIVATE_RENDER_DEPTH_STENCIL_WRITE_DISABLED},
 	};
+	RgfxRenderPipelinePrivateState s = {};
+	NSNumber *v = privateValue(d, sampleMask);
+	s.sample_mask = v != nil ? v.unsignedLongLongValue : UINT64_MAX;
+	const float coverage = (v = privateValue(d, sampleCoverage)) != nil ? v.floatValue : 1.0f;
+	std::memcpy(&s.sample_coverage, &coverage, sizeof(coverage));
+	s.logic_operation = (v = privateValue(d, logicOperation)) != nil ? wire32(v.unsignedLongValue) : 0;
 	for (const auto &f : flags)
-		if (privateValue(d, f.key).boolValue)
+		if (privateValue(d, f.property).boolValue)
 			s.flags |= f.flag;
 	return s;
 }
@@ -286,6 +307,7 @@ RgfxRenderPipelinePrivateState privateStateOf(MTLRenderPipelineDescriptor *d)
 @implementation RgfxRenderPipelineState {
 	// Its functions' arguments; null where unknown.
 	std::shared_ptr<const RgfxAirFunction> _vertexAir;
+	uint32_t _vertexMayWrite; // rgfxBuffersMayWrite of it
 	std::shared_ptr<const RgfxAirFunction> _fragmentAir;
 	// A mesh render pipeline's: its object and mesh functions' arguments (none for a vertex and
 	// fragment pipeline), whether it has an object function, the sizes its descriptor required,
@@ -424,7 +446,7 @@ RgfxRenderPipelinePrivateState privateStateOf(MTLRenderPipelineDescriptor *d)
 	// Vertex descriptor (optional): scan for the in-use layouts and attributes.
 	std::vector<RgfxVertexBufferLayout> layouts;
 	std::vector<RgfxVertexAttribute> attributes;
-	MTLVertexDescriptor *vd = descriptor.vertexDescriptor;
+	MTLVertexDescriptor *vd = RgfxVertexInputOf(descriptor);
 	if (vd != nil) {
 		for (NSUInteger i = 0; i < kMaxVertexBuffers; i++) {
 			MTLVertexBufferLayoutDescriptor *l = vd.layouts[i];
@@ -476,6 +498,7 @@ RgfxRenderPipelinePrivateState privateStateOf(MTLRenderPipelineDescriptor *d)
 		state->_supportIndirectCommandBuffers = descriptor.supportIndirectCommandBuffers;
 		[state rgfxTakeRoundingOf:descriptor];
 		state->_vertexAir = stageArguments(descriptor.vertexFunction);
+		state->_vertexMayWrite = rgfxBuffersMayWrite(state->_vertexAir.get());
 		state->_fragmentAir = stageArguments(descriptor.fragmentFunction);
 		[state rgfxTakePost:post known:known];
 	}
@@ -653,6 +676,7 @@ RgfxRenderPipelinePrivateState privateStateOf(MTLRenderPipelineDescriptor *d)
 		state->_meshAir = stageArguments(descriptor.meshFunction);
 		state->_fragmentAir = stageArguments(descriptor.fragmentFunction);
 		state->_vertexAir = stageArguments(nil);
+		state->_vertexMayWrite = rgfxBuffersMayWrite(state->_vertexAir.get());
 		if ([descriptor respondsToSelector:@selector(requiredThreadsPerObjectThreadgroup)]) {
 			state->_requiredObject = descriptor.requiredThreadsPerObjectThreadgroup;
 			state->_requiredMesh = descriptor.requiredThreadsPerMeshThreadgroup;
@@ -672,6 +696,7 @@ RGFX_ANSWERS(std::shared_ptr<const RgfxAirFunction>, rgfxMeshAirFunction,
 {
 	RgfxStageArguments a;
 	a.vertex = _vertexAir.get();
+	a.vertexMayWrite = _vertexMayWrite;
 	a.fragment = _fragmentAir.get();
 	a.object = _mesh ? _objectAir.get() : noStageArguments().get();
 	a.mesh = _mesh ? _meshAir.get() : noStageArguments().get();

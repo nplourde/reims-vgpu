@@ -8,13 +8,16 @@ mod lists;
 mod settings;
 pub mod vm;
 
-use crate::app::{App, Message, Page};
+use crate::app::{App, Does, Entry, Message, Page};
 use crate::icon::{self, Icon};
+use crate::popup;
 use crate::theme::{self, MONO, STRONG, Tones, tones};
 use crate::widget::{Look as Button, inert, press};
 use iced::widget::{column, container, row, scrollable, space, stack, text};
 use iced::{Center, Color, Element, Fill, Length, Shrink, Theme, border};
-use reims_ctl::desktop::{Answer, Ask, Board, Card, Dialog, Look, Purpose, TextOf, Tone, sentence};
+use reims_ctl::desktop::{
+    Answer, Ask, Board, Card, Dialog, Kind, Look, Purpose, TextOf, Tone, VmCommand, sentence,
+};
 
 type E<'a> = Element<'a, Message>;
 
@@ -52,7 +55,7 @@ pub fn window(app: &App) -> E<'_> {
             container(over).center(Fill).padding(24).style(theme::veil)
         ]
         .into(),
-        None => stack![page, space()].into(),
+        None => stack![page, context_menu(app)].into(),
     }
 }
 
@@ -88,14 +91,14 @@ fn main<'a>(app: &'a App, board: &'a Board) -> E<'a> {
         }) => lists::given(vm, *disks, intro, none.as_deref(), rows, hints),
         Some(Dialog::Snapshots {
             vm,
-            running,
+            wait,
             rows,
             left_out,
-        }) => lists::snapshots(vm, *running, rows, left_out),
+        }) => lists::snapshots(vm, wait.as_deref(), rows, left_out),
         Some(Dialog::Downloads { rows, total }) => lists::downloads(rows, total),
         _ if app.page == Page::Host => host::page(board),
         _ => match selected(board) {
-            Some(card) => vm::page(app, card),
+            Some(card) => vm::page(app, board, card),
             None => host::welcome(board),
         },
     }
@@ -143,17 +146,21 @@ fn sidebar<'a>(app: &'a App, board: &'a Board) -> E<'a> {
         ]
         .spacing(11)
         .align_y(Center);
-        press(side_look(on), line)
+        let line = press(side_look(on), line)
             .on(Message::Select(v.name.clone()))
             .padding([8, 12])
-            .width(Fill)
-            .into()
+            .width(Fill);
+        match v.making {
+            // It is no VM yet: there is nothing to do with it but look at its work.
+            true => line.into(),
+            false => line.on_right(Message::Menu(v.name.clone())).into(),
+        }
     });
     let mut list = column![].spacing(2);
     list = list.extend(vms);
     let new = button(Button::Plain, Some(icon::PLUS), "New VM")
         .width(Fill)
-        .on_maybe(board.kinds.first().map(|k| Message::Ask(Ask::Create(k.id))));
+        .on_maybe(kind(board).map(|k| Message::Ask(Ask::Create(k.id))));
     let side = column![
         row![icon::project(30.0), text("reims-ctl").font(STRONG).size(17)]
             .spacing(11)
@@ -181,6 +188,94 @@ fn sidebar<'a>(app: &'a App, board: &'a Board) -> E<'a> {
         .height(Fill)
         .style(theme::side)
         .into()
+}
+
+/// The menu of a VM in the sidebar, as it is open or not.
+fn context_menu(app: &App) -> E<'_> {
+    let Some(menu) = &app.menu else {
+        return popup::closed(Message::Popup).into();
+    };
+    // What goes with the VM itself is apart from what is done with it as it is.
+    let rows = menu.entries.iter().map(|e| match e {
+        Some(e) => popup::Row::Entry {
+            label: &e.label,
+            on: e.does.is_some(),
+            first: e.first,
+        },
+        None => popup::Row::Line,
+    });
+    popup::open(menu.id, menu.at, rows, Message::Popup).into()
+}
+
+/// What the menu of the VM `card` has, None for a line between: always the same rows, the grey ones
+/// of which can't be done now.
+pub fn entries(card: &Card) -> Vec<Option<Entry>> {
+    let idle = card.look != Look::Busy;
+    let entry = |label: &str, does: Option<Does>| {
+        Some(Entry {
+            label: label.to_string(),
+            does,
+            first: None,
+        })
+    };
+    // reims-ctl does one thing with a VM at a time, but stops one that starts.
+    let now = |c| {
+        let in_time = idle || (c == VmCommand::Stop && card.starting);
+        let can = vm::has(card, c) && in_time && card.why_not(c).is_none();
+        can.then_some(Does::Command(c))
+    };
+    let before = |e: Option<Entry>, first, wait: bool| {
+        e.map(|e| Entry {
+            first: (wait && idle && e.does.is_none()).then_some(first),
+            ..e
+        })
+    };
+    let first = if now(VmCommand::Resume).is_some() {
+        entry("Resume", now(VmCommand::Resume))
+    } else if card.running || card.starting {
+        entry("Stop VM", now(VmCommand::Stop))
+    } else {
+        entry("Start VM", now(VmCommand::Start))
+    };
+    let delete = card.menu.iter().find(|(c, _)| *c == VmCommand::Delete);
+    let edit = Does::Command(VmCommand::Edit);
+    vec![
+        first,
+        entry(SHORTCUT, shortcut(card).map(|_| Does::Shortcut)),
+        None,
+        before(
+            entry("Settings", can_edit(card).then_some(edit)),
+            "Start it first",
+            card.look == Look::Suspended,
+        ),
+        before(
+            entry(
+                delete.map_or("Delete…", |(_, label)| label),
+                now(VmCommand::Delete),
+            ),
+            "Stop it first",
+            card.running,
+        ),
+    ]
+}
+
+/// Whether the settings of the VM `card` can change now.
+fn can_edit(card: &Card) -> bool {
+    vm::has(card, VmCommand::Edit) && card.why_not(VmCommand::Edit).is_none()
+}
+
+/// The kind of VM that is made where the person picks none, this computer's own.
+pub fn kind(board: &Board) -> Option<&Kind> {
+    board.kinds.first().filter(|k| k.why_not.is_none())
+}
+
+/// What makes a shortcut to a VM, by the VM's menu and among what can be done with it.
+const SHORTCUT: &str = "Create shortcut";
+
+/// What that asks for; None for a VM that can't be started, or is not made yet.
+fn shortcut(card: &Card) -> Option<Message> {
+    let there = !card.making && card.look != Look::Broken;
+    there.then(|| Message::Ask(Ask::Shortcut(card.name.clone())))
 }
 
 /// How a row of the sidebar looks: the one shown stands out.
@@ -372,6 +467,17 @@ fn quiet<'a>(s: impl text::IntoFragment<'a>) -> iced::widget::Text<'a> {
 
 fn small<'a>(s: impl text::IntoFragment<'a>) -> iced::widget::Text<'a> {
     text(s).size(13).line_height(1.45).style(quiet_style)
+}
+
+/// Why what is beside it can't be done.
+fn why_not<'a>(why: &str) -> iced::widget::Text<'a> {
+    let color = |theme: &Theme| text::Style {
+        color: Some(tones(theme).warn),
+    };
+    text(why.to_string())
+        .size(13)
+        .line_height(1.45)
+        .style(color)
 }
 
 fn quiet_style(theme: &Theme) -> text::Style {

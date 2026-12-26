@@ -214,6 +214,25 @@ fn a_running_vm_with_the_card_is_not_told_of_this_session() {
     assert_eq!(as_it_runs(gone, || panic!("asked of QEMU")), gone);
 }
 
+/// What a VM that runs has of the sharing services is read off its QEMU's command, whose arguments a
+/// NUL ends each, and one that doesn't run has nothing of them.
+#[test]
+fn a_running_vm_says_which_services_it_uses() {
+    let used = |args: &[&str]| used(&args.join("\0"));
+    let of = |bluetooth, airdrop| Uses { bluetooth, airdrop };
+    let (wifi, bluetooth) = ("reims-wlan,id=wlan", "usb-reims-bt,id=bt,bus=btusb.0");
+    assert_eq!(used(&["qemu", "-device", wifi]), of(false, false));
+    assert_eq!(
+        used(&["-device", wifi, "-device", bluetooth]),
+        of(true, false)
+    );
+    let airdrop = format!("{wifi},awdl={}", bluetooth_sharing::AIRDROP_SOCKET);
+    assert_eq!(
+        used(&["-device", &airdrop, "-device", bluetooth]),
+        of(true, true)
+    );
+}
+
 /// A VM with its network off gets no Wi-Fi, and one on a QEMU without the card none either; its
 /// Bluetooth is a matter of its own: the adapter first, then QEMU's, then the service.
 #[test]
@@ -627,7 +646,7 @@ fn a_macos_without_a_driver_is_named() {
         says(x86, &["27.0"]).unwrap(),
         "No Wi-Fi in macOS 27.0: we have no driver for its Wi-Fi card yet, so the VM stays online \
          over its wired network. Wi-Fi works in macOS 11.7.11, 12.7.6, 13.7.8, 14.8.9, 14.8.10, \
-         15.7.9, 15.8.2, 15.8.5, 26.6.1, 26.7.2 and 26.7.5"
+         15.7.9, 15.8.2, 15.8.5, 26.6.1, 26.6.2, 26.7.2 and 26.7.5"
     );
     let older = says(x86, &["14.3.1", "15.6.1"]).unwrap();
     assert!(older.contains("in macOS 14.3.1 and 15.6.1: we"), "{older}");
@@ -653,6 +672,9 @@ fn a_macos_without_a_driver_is_named() {
     assert_eq!(no_driver(x86, Some(&[build("15.8.1", "24H32")])), None);
     assert_eq!(no_driver(x86, Some(&[build("15.8.3", "24H241")])), None);
     assert_eq!(no_driver(x86, Some(&[build("15.8.4", "24H326")])), None);
+    assert_eq!(no_driver(x86, Some(&[build("26.6.2", "25G83")])), None);
+    assert_eq!(no_driver(x86, Some(&[build("26.7", "25G229")])), None);
+    assert_eq!(no_driver(x86, Some(&[build("26.7.1", "25G241")])), None);
     assert_eq!(no_driver(x86, Some(&[build("26.7.3", "25G342")])), None);
     assert_eq!(no_driver(x86, Some(&[build("26.7.4", "25G429")])), None);
     assert_eq!(no_driver(x86, Some(&[build("11.7.10", "20G1427")])), None);

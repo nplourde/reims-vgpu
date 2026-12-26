@@ -38,8 +38,8 @@ encoders on any GPU, whatever `vaon12` encodes (`open_on_rt` in
 `crates/reims-vgpu/src/graphics/vaapi.rs` opens with `encodes: false`): rt imports no shared
 Direct3D 12 texture, which an encoder's input would be written through. Beside its decoders the
 arm encodes H.264 on the encoder the GPU's driver gives Windows through Media Foundation
-(`graphics/media_foundation.rs`, "H.264 through Media Foundation" below), for low-latency
-sessions alone, where that encoder does what they ask.
+(`graphics/media_foundation.rs`, "H.264 through Media Foundation" below), where that encoder does
+what a guest's sessions ask.
 
 On a Mac host the device's video is VideoToolbox's arm (`graphics/videotoolbox.rs`), and it is
 an arm64 guest's alone, as no x86-64 guest runs on a Mac host: it serves the guest's paravirtual
@@ -394,9 +394,7 @@ below):
   frames in the order a guest's encoder codes them ("An encode", below);
   `RGFX_VIDEO_ENCODE_CAP_INTERACTIVE` on the H.264 entry of both, VA-API's where its driver
   lists a constant QP for H.264, whose sessions take frames in display order with the guest
-  choosing which P pictures are references ("An encode", below);
-  `RGFX_VIDEO_ENCODE_CAP_INTERACTIVE_ALONE` beside it, with no rate control listed, where the
-  entry takes no other session, which no arm's does; and
+  choosing which P pictures are references ("An encode", below); and
   `RGFX_VIDEO_ENCODE_CAP_IN_PLACE` where the arm codes a frame in
   place of the last one: always on VA-API; on NVENC where NVENC says it
   codes a frame without advancing its state (`NV_ENC_CAPS_DISABLE_ENC_STATE_ADVANCE`) for every
@@ -444,25 +442,35 @@ entry serves VideoToolbox's paravirtual decoders alone ("Which hardware"), and a
   of another codec than its session's, where its parameter sets run past its end or its access
   unit past its buffer, and where it names no texture over a plane.
 - **The work starts at once**, after the session's earlier work, on the host's thread that
-  takes the command buffer. It does not wait for the buffer's earlier encoders, since the
-  guest's video driver encodes none before it. It does wait, on the CPU, for the buffers of
-  other queues the command buffer runs after (its `SURFACE_ORDER`), so a decode whose output
-  another process still reads lands once that read is done. And it waits, on the CPU, for the
-  host's own work on an output's device cache, its last fill and a copy of its last picture into
-  the pages still in flight, and then for the command buffers committed before it that used the
-  cache with no video op, of every queue, its own buffer's queue among them: the session's work
-  runs off the queues, so the queue's order of its buffers' GPU work does not hold it, as it
-  would on a Mac's GPU. Each queue's latest such buffer is the cache's mark for that queue, the
-  value of the queue's end event at its end; a decode waits for every mark, an encode, which
-  only reads its source, for the writers' alone. An output that lies in the pages and no device
-  cache keeps no marks, and its decode waits for none ([known-issues.md](../known-issues.md), "A
-  decoded video picture can mix with the next one in a rare case"). The caches' summary
-  line counts these waits, the longest, and the other queues' uses they found in flight. Each
-  wait lasts as long as that takes, as a Mac's video work waits for the GPU's
-  earlier work on its surface: a GPU slowed by other work slows the picture and fails nothing.
-  Each ends as the platform sees its command buffer complete, failed where the device was lost;
-  only a reset of the device ends the wait sooner, faulting the op. A wait past 2 s is named in
-  the log.
+  takes the command buffer, or, while the host's video hardware is still opening for the session
+  (an NVIDIA GPU's context, [nvidia.md](nvidia.md)), on a thread that waits for that, the command
+  buffer committed meanwhile; a decode refused then fails its command buffer as a picture that
+  does not land does. It does not wait for the buffer's earlier encoders, since the
+  guest's video driver encodes none before it. It does wait, on the CPU, for the host's own
+  work on an output's device cache, its last fill and a copy of its last picture into the pages
+  still in flight.
+- **The picture lands after the guest's GPU work on its output** (`decode/output_uses.rs`): the
+  buffers of other queues the command buffer runs after (its `SURFACE_ORDER`), another
+  process's read among them, and the command buffers committed before it that used the output's
+  device cache with no video op, of every queue, its own buffer's queue among them: the
+  session's work runs off the queues, so the queue's order of its buffers' GPU work does not
+  hold it, as it would on a Mac's GPU. Where the hardware decodes into surfaces of its own (iHD,
+  NVDEC, and a codec or format radeonsi's check of decodes into targets refused), the decode
+  does not wait for them: on VA-API the guest is told of the picture as the hardware finishes it,
+  and its copy into the output waits. Where it decodes straight into the output, the decode waits
+  on the CPU before it starts, as a copy in its place would wait for its own turn on the busy GPU.
+  An encode waits so too. Each queue's latest such buffer is the cache's mark for that queue, the
+  value of the queue's end event at its end; a decode's picture waits for every mark, an encode,
+  which only reads its source, for the writers' alone. An output that lies in the pages and no
+  device cache keeps no marks, and its picture waits for none
+  ([known-issues.md](../known-issues.md), "A decoded video picture can mix with the next one in a
+  rare case"). A session's end line counts the pictures whose landings waited, with the longest
+  wait, and the caches' summary line the waits on the CPU, the longest, and the other queues'
+  uses they found in flight. Each wait lasts as long as that takes, as a Mac's video work waits
+  for the GPU's earlier work on its surface: a GPU slowed by other work slows the picture and
+  fails nothing. Each ends as the platform sees its command buffer complete, failed where the
+  device was lost; only a reset of the device ends the wait sooner, failing the picture's landing
+  or faulting the op. A wait past 2 s is named in the log.
 - **The access unit is read in place**, in the guest's buffer, where it starts and ends at the
   entry's `bitstream_alignment`; elsewhere the arm copies it. The parameter sets the op carries
   are handed to the decoder before its planes are looked at: the guest's driver sends each set
@@ -522,11 +530,11 @@ entry serves VideoToolbox's paravirtual decoders alone ("Which hardware"), and a
   runtime's own line for the refusal.
 - **A failed picture's output holds what the driver wrote** where the driver writes the output
   itself: a picture decoded into its output's cache, and one the driver's video processing
-  copies there or into the pages, which on VA-API is issued right behind its decode and copies
-  the decode surface whatever the decode answers (the VA crate's `zero_copy.rs`), the rt
-  platform's references among them. So does a picture NVDEC answers failed (below). Where the
-  runtime device's GPU or the CPU copies a picture, VA-API's last two ways, each waits for the
-  decode first, and a failed picture is not copied: its output holds what it held before.
+  copies there or into the pages, which on VA-API copies the decode surface whatever the decode
+  answers (the VA crate's `zero_copy.rs`), the rt platform's references among them. So does a
+  picture NVDEC answers failed (below). Where the runtime device's GPU or the CPU copies a
+  picture, VA-API's last two ways, each waits for the decode first, and a failed picture is not
+  copied: its output holds what it held before.
 - **A picture NVDEC answers failed**, H.264's or HEVC's, lands as NVDEC left it, its command
   buffer completing as any, and the pictures after it decode from it, as a Mac's hardware
   decoders hand such a picture on with no error ([nvidia.md](nvidia.md), "A picture NVDEC
@@ -581,19 +589,8 @@ access unit AppleGVA reads as the final pass's schedule returns, with no status 
 (**cited**: pull request 285, measured there on an x86-64 macOS 26.7.3 guest, 25G342). The
 guest's video driver lists the pair on an x86-64
 guest of Darwin 21 or later (`kern.osrelease`; macOS 12 to 26), where the host's H.264
-entry lists NV12, constant QP and `RGFX_VIDEO_ENCODE_CAP_INTERACTIVE`, or has that flag and
-`RGFX_VIDEO_ENCODE_CAP_INTERACTIVE_ALONE`. On a host whose entry does neither, such a session fails
-([bugs.md](bugs.md), B106).
-
-Of a host with `RGFX_VIDEO_ENCODE_CAP_INTERACTIVE_ALONE`, whose encoder is offered for these
-sessions and no other, as no arm's is now, the driver lists the pair and not the ordinary H.264
-encode. macOS then
-codes low-latency sessions on the driver and the rest in its own software: 60 of 60 frames of each
-low-latency session came from the driver, with one temporal layer and with two, an ordinary
-session and a 720p export were coded in software, and an ordinary session that required hardware
-was refused at its create, −12903, as where the host encodes no H.264 (**measured**, macOS 26.7.2
-guest, Iris Xe on Linux, 2026-12-24, potluck job 120057). Such an entry's `rate_controls` is 0, so a
-guest driver older than the flag lists neither.
+entry lists NV12, constant QP and `RGFX_VIDEO_ENCODE_CAP_INTERACTIVE`. On a host whose entry does
+not, such a session fails ([bugs.md](bugs.md), B106).
 
 Beside the pair it lists a process function (function 2, sub-ID 0x800), without which a session
 with low-latency rate control fails at its create (−12903), though AppleGVA schedules none for one.
@@ -648,8 +645,10 @@ buffer of an encode session's process (reims-vgpu's `graphics/video_host/encode.
   for no level (`codec::encode`'s `choose_level` and `level_holds`). A macOS 26.7.2 guest that
   mirrors its screen to an AirPlay receiver asks for 2880x1620 at H.264's 4.1. Apple's own encoders
   on an M3 Max take such a level and fail every frame, the software one with -10386 and the
-  hardware one with -12902 (**measured**, macOS 27.0.1, 2026-12-24); what an x86 Mac's does is not
-  measured. A Mac's own VideoToolbox, which a Mac host encodes on, is asked the level as it is.
+  hardware one with -12902 (**measured**, macOS 27.0.1, 2026-12-24). An x86 Mac's AppleGVA checks
+  the level, logs that it does not hold the stream and gives the driver the level as asked
+  (**read**, macOS 26.7.2); what level the driver's stream then says is not measured. A Mac's own
+  VideoToolbox, which a Mac host encodes on, is asked the level as it is.
 - **The frame is encoded** on the session's encode thread (`reims-vgpu.graphics-video-encode`),
   in the order the encodes were taken, once the command buffer's waits are done. The runtime
   device's GPU copies its two planes, where they lie, in the surface's pages or its device
@@ -792,7 +791,7 @@ runtime device's DXGI adapter, from NV12, whatever its vendor
 | arm | access unit in place | a picture lands | layout asked of the guest |
 |---|---|---|---|
 | NVDEC | at any place and length | by one CUDA copy a plane: into the output's device caches, through CUDA's import of their memory, where the flag is set; into the pages, where CUDA registers their view; else read back and copied by the CPU | none |
-| VA-API | at any place and length | decoded into the output's device cache, where the driver's check of decodes into targets passed the codec and format and the cache's memory is a dma-buf (on the rt platform, only a picture no later picture predicts from: a reference is decoded into a surface of the decoder's own); else by the driver's video processing into the pages, or into such a cache through its memory, where the import check passed for the format and the planes meet its alignment (iHD's way into every cache: its decodes fail the check); else by the runtime device's GPU, where the open made a copier: on Linux, for planes in a device cache outside its surface, the driver's video processing writes the picture into a scratch of the session's that lies as the driver's imports must, and the GPU copies the crop from it into the cache (a cache in CoreVideo's layout, which radeonsi's imports refuse, among them); else read back and copied by the CPU. The caches are made dma-bufs where either check passed anything | granularity [2, 2], the import check's alignment |
+| VA-API | at any place and length | decoded into the output's device cache, where the driver's check of decodes into targets passed the codec and format and the cache's memory is a dma-buf, a picture later ones predict from too, as the check passes only a driver that reads its references elsewhere; else by the driver's video processing into the pages, or into such a cache through its memory, where the import check passed for the format and the planes meet its alignment (iHD's way into every cache: its decodes fail the check); else by the runtime device's GPU, where the open made a copier: on Linux, for planes in a device cache outside its surface, the driver's video processing writes the picture into a scratch of the session's that lies as the driver's imports must, and the GPU copies the crop from it into the cache (a cache in CoreVideo's layout, which radeonsi's imports refuse, among them); else read back and copied by the CPU. The caches are made dma-bufs where either check passed anything | granularity [2, 2], the import check's alignment |
 
 Both run in reims-vgpu's host video session (`graphics/video_host.rs`, [backends.md](backends.md),
 "The traits"): a plane in a device cache the arm does not write itself takes its picture staged

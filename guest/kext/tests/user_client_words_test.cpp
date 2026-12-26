@@ -332,6 +332,9 @@ static void features()
 		uint64_t(1) << 27, // not used
 		kRgfxKextFeatureManagedPlace,
 		kRgfxKextFeaturePipelineAwait,
+		kRgfxKextFeatureCommandBufferPieces,
+		uint64_t(1) << 31, // not used
+		kRgfxKextFeaturePoolWriteCombined,
 	};
 	for (unsigned i = 0; i < sizeof(bits) / sizeof(bits[0]); i++)
 		CHECK(bits[i] == uint64_t(1) << i);
@@ -416,6 +419,7 @@ static const Call kReleased[] = {
 	{kRgfxAccelMethodSurfaceSeeds, 1, 2},
 	{kRgfxAccelMethodPoolTake, 1, 3},
 	{kRgfxAccelMethodPoolTake, 1, 4},
+	{kRgfxAccelMethodPoolTake, 2, 4},
 	{kRgfxAccelMethodPoolGive, 1, 0},
 	{kRgfxAccelMethodPrivateTake, 1, 2},
 	{kRgfxAccelMethodPrivateGive, 2, 0},

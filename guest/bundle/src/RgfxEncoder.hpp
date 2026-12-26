@@ -38,6 +38,7 @@
 #ifndef RGFX_ENCODER_HPP_
 #define RGFX_ENCODER_HPP_
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -113,6 +114,10 @@ private:
 	size_t m_count = 0;
 };
 
+/// A queue's command buffers whose first ops go to the host before they are committed
+/// (RgfxPieces.hpp).
+class RgfxPieces;
+
 /// The kinds of render state an encoder sets that Metal gives a defined default at each
 /// encoder's start (MTLRenderCommandEncoder.h; for the two SPI setters, what an encoder draws
 /// before any call), each with the op that sets it: what a parallel pass sets back between its
@@ -140,9 +145,8 @@ enum : uint32_t {
 /// restarts at the lesser of the index and 0xffff, a 32-bit one at the index (measured on an
 /// Intel UHD 630, macOS 26.7.1, and the host's runtime's on an M4).
 constexpr uint64_t kRgfxRestartAtAllOnes = 0xffffffffu;
-/// The index of one, not enabled, after which the strips restart at no index, OpenGL's own meaning
-/// of a restart that is off: sent only for the system's OpenGL renderer, where the host draws
-/// OpenGL's modes (rgfxRestartOffIndexFor).
+/// The index of one, not enabled, after which the draws restart at no index: what a restart that
+/// is off means in a pass in OpenGL's mode (RGFX_PASS_FLAG_OPENGL_MODE), and sent in one alone.
 constexpr uint64_t kRgfxRestartNever = 0;
 
 /// The size of a render pass's target, which Metal's default viewport and scissor rectangle
@@ -163,9 +167,10 @@ struct RgfxRenderTargetSize {
 /// past that, what there is of it is copied there at once, and the rest is still built in the
 /// builder's own buffer, a piece of kPiece bytes that stays in the CPU's nearest cache: a full
 /// piece is copied to its place in the block in one run, and the commit copies the last piece alone.
-/// No op is changed once it is made: the header and the ops a commit puts first lie at the
-/// message's start, in the block's room for them. No op is built in the block itself: the host
-/// read the block's lines last, and an op written there cost 2 to 8 ns more than in the builder's
+/// No op is changed once it is made, but for the id of a buffer drawn from its copy, which the
+/// commit writes over the buffer's own (renameAt): the header and the ops a commit puts first lie
+/// at the message's start, in the block's room for them. No op is built in the block itself: the
+/// host read the block's lines last, and an op written there cost 2 to 8 ns more than in the builder's
 /// buffer (encode_probe, 10,000 calls a buffer, a 26.7.2 guest of a Ryzen host). A block pieces go
 /// to is write-back memory, as the message is read back out of one it outgrows (roomInBlock); one a
 /// whole message is copied to at the commit is write-combined where the kext maps parts so. Each op
@@ -216,6 +221,25 @@ public:
 		m_blocks = std::move(blocks);
 		m_sizeHint = hint;
 	}
+
+	/// Where the kext took COMMAND_BUFFER_PIECES: the queue's `pieces` (borrowed; null for none, the
+	/// default), through which every
+	/// RgfxPieces::kPieceOps bytes of the op stream go to the host as they are made, at the op that
+	/// would go past them. The message then holds the ops after them, behind a PIECES_BEFORE that
+	/// counts theirs. From the first ops a piece does not take (rgfxPieceTakes), a parallel pass's
+	/// segment, a piece that did not go, or the first op put first at the commit, no more go. A
+	/// buffer of fewer ops sends none. One whose builder goes with pieces sent and no message
+	/// posted is told abandoned. Set once, before the first op.
+	void setPieces(RgfxPieces *pieces);
+	/// The bytes of ops sent in pieces.
+	uint64_t piecedBytes() const { return m_pieced; }
+	/// Moves the blocks the buffer's pieces lie in to `blocks`, and with them those the queue's
+	/// abandoned buffers left (RgfxPieces::takeLeft): the caller's before the message is posted,
+	/// given back to the pool as the buffer completes, or left (leavePieceBlocks) where it never
+	/// went on its ring.
+	void takePieceBlocks(std::vector<RgfxMessageBlock> &blocks);
+	/// Leaves `blocks` to the queue, as the host may still have to read them (RgfxPieces::leave).
+	void leavePieceBlocks(std::vector<RgfxMessageBlock> &blocks);
 
 	// --- framing --------------------------------------------------------------
 
@@ -358,10 +382,12 @@ public:
 	}
 
 	/// The finished message's length: the header, the op stream and the surface uses before it,
-	/// and the guest's times finish() puts first (stampGuestTimes).
+	/// and the guest's times and the count of its pieces' ops finish() puts first (stampGuestTimes,
+	/// setPieces). The pieces' ops are not in it.
 	uint64_t messageSize() const
 	{
-		return RGFX_COMMAND_BUFFER_OPS_OFFSET + opBytes() + (m_timesPending ? kGuestTimesBytes : 0);
+		return RGFX_COMMAND_BUFFER_OPS_OFFSET + opBytes() + (m_timesPending ? kGuestTimesBytes : 0) +
+		       (m_pieced != 0 && !m_piecesTold ? kPiecesBeforeBytes : 0);
 	}
 
 	/// The bytes the message holds before it grows, or before it goes to a larger block.
@@ -378,7 +404,7 @@ public:
 	/// or for good where it is given none.
 	bool inBlock() const { return m_inBlock; }
 
-	/// The op-stream bytes appended so far (the message size less the header).
+	/// The op-stream bytes the message holds so far (its size less the header).
 	uint64_t opBytes() const { return m_sent + static_cast<uint64_t>(m_cur - m_ops) + m_prefix; }
 
 	/// Where the op stream starts, the surface uses put first, then the ops: opBytes() of it lie
@@ -411,6 +437,16 @@ public:
 	}
 	/// The uses recorded so far, which the caller now holds.
 	std::vector<std::shared_ptr<void>> takeSurfaceUses() { return std::move(m_surfaceUses); }
+	/// Records that the command buffer runs a pipeline the host is not known to have compiled:
+	/// `compiled`, false as yet, or null where the caller cannot tell which it runs (an indirect
+	/// command buffer's), once for a run of the same one. Held until taken.
+	void noteCompile(const std::shared_ptr<std::atomic<bool>> &compiled)
+	{
+		if (m_compiles.empty() || m_compiles.back() != compiled)
+			m_compiles.push_back(compiled);
+	}
+	/// The compiles recorded so far, which the caller now holds.
+	std::vector<std::shared_ptr<std::atomic<bool>>> takeCompiles() { return std::move(m_compiles); }
 	/// Records that a draw or dispatch of the command buffer may write a texture through an
 	/// argument buffer: its function's arguments are unknown, or one of its argument buffers
 	/// writes textures (RgfxSurfaceBindings::noteWrites). A texture a residency set holds is
@@ -510,6 +546,49 @@ public:
 		if (m_keep != nullptr)
 			m_named[namedSlot(object)] = {object, id};
 	}
+	/// A naming of a buffer the command buffer draws from, which its commit may answer with the
+	/// buffer's copy in the GPU's memory (the Metal shell's RgfxChooseDrawCopies): the buffer,
+	/// borrowed as the command buffer keeps it, and where in the op stream its id lies (kNoNaming: the
+	/// command buffer draws from it, and no naming is to change).
+	struct Drawn {
+		const void *buffer;
+		uint64_t at;
+	};
+	static constexpr uint64_t kNoNaming = UINT64_MAX;
+	/// The bytes of ops so far, from the first op an encoder made, those sent in pieces among them:
+	/// where the next op goes, even one whose room sends a piece first.
+	uint64_t streamBytes() const
+	{
+		return m_pieced + (m_inBlock ? m_sent : 0) + static_cast<uint64_t>(m_cur - m_ops);
+	}
+	/// Records a Drawn. Nothing in a segment, whose ops move as it is joined, nor where nothing is
+	/// kept (no keeper): every naming stays the buffer's own. From a naming the commit may change,
+	/// no more ops go in pieces (setPieces): one a piece took would be drawn from the buffer
+	/// itself, which on a GPU with memory of its own costs far more than its later start.
+	void noteDrawn(const void *buffer, uint64_t at)
+	{
+		if (m_ring == nullptr || m_keep == nullptr)
+			return;
+		m_drawn.push_back({buffer, at});
+		if (at != kNoNaming)
+			endPieces();
+	}
+	/// The namings recorded so far, which the caller now holds.
+	std::vector<Drawn> takeDrawn() { return std::move(m_drawn); }
+	/// Writes `id` over the id at `at` in the stream (streamBytes as its op was put, plus its place
+	/// in the op), in the block where the message went to one a piece at a time. Nothing where a
+	/// COMMAND_BUFFER_PIECE took the op (setPieces): the host has it as it was put.
+	void renameAt(uint64_t at, RgfxObjId id)
+	{
+		if (at < m_pieced)
+			return;
+		at -= m_pieced;
+		uint8_t *to = m_ops + at;
+		if (m_inBlock)
+			to = at < m_sent ? const_cast<uint8_t *>(m_block.ptr) + m_blockOps + at
+			                 : m_ops + (at - m_sent);
+		std::memcpy(to, &id, sizeof(id));
+	}
 	/// Records that the command buffer uses the copy of app memory `shadow` (a no-copy
 	/// buffer's; RgfxMemoryShadow.hpp), which its commit syncs in, and, where `writes`, its
 	/// completion writes back. Held until taken.
@@ -555,6 +634,22 @@ private:
 	static constexpr size_t kGuestTimesBytes = RGFX_OP_BODY_OFFSET + sizeof(RgfxOpGuestTimes);
 	/// Puts the guest's times first where they are to go (stampGuestTimes), once: whether it did.
 	bool prependGuestTimes();
+	/// The bytes the count of the pieces' ops takes in the stream.
+	static constexpr size_t kPiecesBeforeBytes = RGFX_OP_BODY_OFFSET + sizeof(RgfxOpPiecesBefore);
+
+	/// finish()'s post of the message.
+	bool postMessage(uint64_t *out_seqno, const std::function<void()> &whileWaiting,
+	                 const std::function<void(uint64_t)> &beforePublish, RgfxMessageBlock *held,
+	                 RgfxPublishVia *via);
+	/// Sends the ops in the builder's own buffer as a piece, whole: whether they went.
+	bool sendPiece();
+	/// No op from here goes in a piece: the builder's own buffer grows as with none (setPieces).
+	void endPieces();
+	/// Where ops go in pieces, ends the room for them at a piece's length, or `n` bytes past the
+	/// last op where that is more.
+	void endRoomAtPiece(size_t n);
+	/// Tells the host that the pieces sent are of no message, where any were.
+	void abandonPieces();
 
 	// The render state the op `tag` sets (kRgfxRenderState*), 0 for any other op.
 	static constexpr uint32_t renderStateOf(uint16_t tag)
@@ -693,6 +788,15 @@ private:
 	std::shared_ptr<RgfxMessageBlocks> m_blocks;
 	std::shared_ptr<RgfxMessageStores> m_stores;
 	uint64_t m_sizeHint = 0;
+	// The queue's pieces (setPieces), whether the next ops may still go in one, the bytes of ops
+	// sent, whether the stream holds their count, and the blocks they lie in, the last one filled
+	// so far.
+	RgfxPieces *m_pieces = nullptr;
+	bool m_piecing = false;
+	bool m_piecesTold = false;
+	uint64_t m_pieced = 0;
+	uint64_t m_pieceFilled = 0;
+	std::vector<RgfxMessageBlock> m_pieceBlocks;
 	uint32_t m_renderStateSet = 0;
 	// Whether an encoder is open (encoderOpen).
 	bool m_encoderOpen = false;
@@ -701,6 +805,8 @@ private:
 	std::vector<std::shared_ptr<void>> m_surfaceUses;
 	std::vector<std::shared_ptr<void>> m_surfaceSyncs;
 	std::vector<RgfxShadowUse> m_shadowUses;
+	std::vector<std::shared_ptr<std::atomic<bool>>> m_compiles;
+	std::vector<Drawn> m_drawn;
 	bool m_indirectTextureWrites = false;
 	void (*m_keep)(void *, const void *, bool) = nullptr;
 	void *m_keepContext = nullptr;
