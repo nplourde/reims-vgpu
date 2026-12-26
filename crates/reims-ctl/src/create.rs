@@ -3285,7 +3285,10 @@ esac
     }
 
     /// A converted disk is written to the host's disk before it is the VM's: where it can't be,
-    /// here as its file takes no writer, the conversion fails and leaves nothing.
+    /// here as its file takes no writer, the conversion fails and leaves nothing. The stand-in
+    /// leaves it a link to its own directory rather than a file a mode forbids writers on: root
+    /// writes any file whatever its mode (CAP_DAC_OVERRIDE), and this suite runs as root in its
+    /// build environment.
     #[cfg(unix)]
     #[test]
     fn a_converted_disk_is_synced_before_it_is_the_vms() {
@@ -3296,7 +3299,7 @@ esac
         let script = std::fs::read_to_string(&q.img).unwrap();
         let shut = script.replace(
             "*) exit 1 ;;\nesac\n",
-            "*) exit 1 ;;\nesac\nchmod 0400 \"$dst\"\n",
+            "*) exit 1 ;;\nesac\nln -sf . \"$dst\"\n",
         );
         assert_ne!(script, shut);
         let f = Foreign {
