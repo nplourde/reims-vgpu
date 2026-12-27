@@ -3486,7 +3486,20 @@ fn run_qemu(
         let detached = crate::os::spawn_detached(cmd, log)
             .with_context(|| format!("run {}", run.program.display()))?;
 
-        let answers = || qmp::Qmp::connect(&sock, Duration::from_secs(2)).is_ok();
+        // The connection the readiness probe leaves, for the Bluetooth attach to run on: QEMU
+        // answers one QMP client at a time — while a client is connected its listener takes no
+        // new one, and it re-arms only once its main loop has seen the client leave — so a fresh
+        // connect within that window queues unaccepted, hears no greeting and can end at its
+        // timeout (qmp.rs). In the loop, so a retry's `continue 'start` never carries a
+        // connection of the try before into the next.
+        let ready = std::cell::RefCell::new(None);
+        let answers = || match qmp::Qmp::connect(&sock, Duration::from_secs(2)) {
+            Ok(q) => {
+                ready.borrow_mut().replace(q);
+                true
+            }
+            Err(_) => false,
+        };
         match came_up(&|| pid(vm), &answers, &detached, PID_FILE_WAIT) {
             CameUp::Another(p) => bail!("{} already runs (pid {p})", vm.name()),
             CameUp::Running(p) => {
@@ -3497,7 +3510,15 @@ fn run_qemu(
                 }
                 #[cfg(target_os = "linux")]
                 if let Some((hci, fd, bus)) = &bluetooth {
-                    give_bluetooth(vm, &sock, *hci, fd, bus, progress);
+                    give_bluetooth(
+                        vm,
+                        &sock,
+                        *hci,
+                        fd,
+                        bus,
+                        ready.borrow_mut().take(),
+                        progress,
+                    );
                 }
                 #[cfg(target_os = "linux")]
                 {
@@ -3578,7 +3599,9 @@ impl Drop for RadioGuard<'_> {
 }
 
 /// Gives the running QEMU on `sock` the host's controller `hciN`, its USB adapter's file `fd`, as
-/// `usb-bt-hci` on `bus` (bluetooth.rs). A failure leaves the VM running without it, and says
+/// `usb-bt-hci` on `bus` (bluetooth.rs). The connection is the one the readiness probe left,
+/// `ready`, where the start's wait made one, with the attach's own 5 s set over it; where none was
+/// left, it connects afresh with the same. A failure leaves the VM running without it, and says
 /// so in the progress and the VM's log.
 #[cfg(target_os = "linux")]
 fn give_bluetooth(
@@ -3587,11 +3610,17 @@ fn give_bluetooth(
     hci: u16,
     fd: &std::os::fd::OwnedFd,
     bus: &str,
+    ready: Option<qmp::Qmp>,
     progress: &mut dyn FnMut(&str),
 ) {
     use std::os::fd::AsFd;
-    let given = qmp::Qmp::connect(sock, Duration::from_secs(5))
-        .and_then(|mut q| crate::bluetooth::attach(&mut q, fd.as_fd(), bus));
+    let given = match ready {
+        Some(mut q) => q
+            .set_timeout(Duration::from_secs(5))
+            .and_then(|()| crate::bluetooth::attach(&mut q, fd.as_fd(), bus)),
+        None => qmp::Qmp::connect(sock, Duration::from_secs(5))
+            .and_then(|mut q| crate::bluetooth::attach(&mut q, fd.as_fd(), bus)),
+    };
     let line = match given {
         Ok(()) => format!("Bluetooth: the host's hci{hci} is the guest's while the VM runs"),
         Err(e) => format!("Bluetooth: hci{hci} not given ({e:#}); the VM runs without it"),
@@ -9465,6 +9494,257 @@ mod tests {
             refused.starts_with(&lead) && refused.len() > lead.len(),
             "{refused}"
         );
+    }
+
+    /// What the scripted QEMU of the handoff tests saw of the Bluetooth attach.
+    #[cfg(target_os = "linux")]
+    #[derive(Debug)]
+    struct Handoff {
+        /// The connections it took: the readiness probe's, and only that where the attach reuses.
+        accepted: usize,
+        /// A second connection arrived in the watch after the client left: a start that connects
+        /// afresh instead of reusing the probe's connection, as the bug did.
+        second_in_watch: bool,
+        /// The client went silent past the server's read timeout without leaving.
+        silent: bool,
+        /// Commands that are not `qmp_capabilities`, `getfd` or `device_add`.
+        unexpected: Vec<String>,
+        /// The name `getfd` gave the adapter's file.
+        getfd_name: Option<String>,
+        /// What the file received beside `getfd` is, by `/proc/self/fd`, where it is one.
+        got_file: Option<PathBuf>,
+        /// The `device_add` arguments, and how many `device_add` there were.
+        device_add: Option<serde_json::Value>,
+        device_adds: usize,
+    }
+
+    /// What `fd` is, by `/proc/self/fd`: the path of the file the descriptor opens.
+    #[cfg(target_os = "linux")]
+    fn fd_path(fd: &std::os::fd::OwnedFd) -> PathBuf {
+        use std::os::fd::AsRawFd;
+        std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd())).unwrap()
+    }
+
+    /// The scripted QEMU of the handoff tests: it serves QEMU's socket as QEMU serves it, one
+    /// client at a time (qmp.rs) — greets the connection it takes, answers its `qmp_capabilities`,
+    /// then the attach's `getfd`, keeping the file that comes beside the line (SCM_RIGHTS: the
+    /// file travels with the line's first bytes, and a BufReader's line reader would read those
+    /// bytes past the file), and `device_add`, until the client leaves. Then it watches the
+    /// socket a bounded moment for a second client: a start that connects afresh instead of
+    /// reusing has queued its connect before the watch begins, give_bluetooth having returned, so
+    /// the first poll sees it; the watch's length is a bound, not a wait for anything.
+    ///
+    /// Its reads carry a timeout of their own: a client that goes silent without leaving ends the
+    /// watch, and the test says the QEMU went silent instead of hanging.
+    #[cfg(target_os = "linux")]
+    fn serve_handoff(listener: crate::os::UnixListener) -> Handoff {
+        let mut report = Handoff {
+            accepted: 0,
+            second_in_watch: false,
+            silent: false,
+            unexpected: Vec::new(),
+            getfd_name: None,
+            got_file: None,
+            device_add: None,
+            device_adds: 0,
+        };
+        let mut conn = listener.accept().unwrap().0;
+        report.accepted = 1;
+        let _ = conn.set_read_timeout(Some(Duration::from_secs(10)));
+        let _ = conn.write_all(b"{\"QMP\": {}}\n");
+        // Lines are read by hand with recvmsg, which keeps the file beside a `getfd`; a BufReader
+        // would read the line's bytes and drop the file.
+        let mut buf = [0u8; 4096];
+        let mut line: Vec<u8> = Vec::new();
+        let mut beside: Option<std::os::fd::OwnedFd> = None;
+        loop {
+            let read = match crate::os::recv_with_fd(&conn, &mut buf) {
+                Ok(read) => read,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    report.silent = true;
+                    break;
+                }
+                Err(e) => panic!("the scripted QEMU's read failed: {e}"),
+            };
+            if read.0 == 0 {
+                break; // The client left.
+            }
+            beside = read.1.or(beside);
+            line.extend_from_slice(&buf[..read.0]);
+            while let Some(end) = line.iter().position(|b| *b == b'\n') {
+                let one: Vec<u8> = line.drain(..=end).collect();
+                let asked: serde_json::Value = serde_json::from_slice(&one)
+                    .unwrap_or_else(|e| panic!("a line that is not JSON: {e}"));
+                let command = asked["execute"].as_str().unwrap_or_default();
+                let mut reply = json!({ "return": {} });
+                match command {
+                    "qmp_capabilities" => {}
+                    "getfd" => {
+                        report.getfd_name =
+                            asked["arguments"]["fdname"].as_str().map(str::to_string);
+                        report.got_file = beside.take().map(|f| fd_path(&f));
+                    }
+                    "device_add" => {
+                        report.device_add = Some(asked["arguments"].clone());
+                        report.device_adds += 1;
+                    }
+                    other => report.unexpected.push(other.to_string()),
+                }
+                reply["id"] = asked["id"].clone();
+                let mut bytes = serde_json::to_vec(&reply).unwrap();
+                bytes.push(b'\n');
+                conn.write_all(&bytes).unwrap();
+            }
+        }
+        drop(conn);
+        // The watch: a bounded window for a second client, after the first has left — when QEMU's
+        // main loop would have seen it go and released the listener.
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline {
+            match listener.accept() {
+                Ok(_) => {
+                    report.second_in_watch = true;
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::yield_now(),
+                Err(e) => panic!("the scripted QEMU's watch failed: {e}"),
+            }
+        }
+        report
+    }
+
+    /// The Bluetooth attach runs on the connection the readiness probe left: QEMU's socket
+    /// chardev takes no new client while one is connected, and re-arms its listener only once
+    /// its main loop has seen the probe's client leave, so a fresh connect in that window queues
+    /// unaccepted, hears no greeting and can end at its timeout (qmp.rs) — how a start once lost
+    /// the host's controller. The start keeps the
+    /// probe's connection for the attach: exactly one connection and handshake — the probe's
+    /// greeting and capabilities — then `getfd` and `device_add` on it, and the adapter's file
+    /// stays the caller's. A start that drops the probe and connects afresh fails here three
+    /// ways: the watch catches the second connection, the progress and the log carry the
+    /// failure's line instead of the success's, and no `getfd` or `device_add` was recorded.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_bluetooth_attach_runs_on_the_readiness_connection() {
+        let dir = crate::testenv::SocketDir::new("bt-handoff");
+        let sock = dir.0.join("qmp.sock");
+        let listener = crate::os::UnixListener::bind(&sock).unwrap();
+        // The VM the attach writes its verdict to: a start's log exists by the time it attaches.
+        let vm_dir = dir.0.join("vm");
+        std::fs::create_dir_all(vm_dir.join("logs")).unwrap();
+        std::fs::write(vm_dir.join("logs").join("qemu.log"), "").unwrap();
+        // The adapter's file: what a start opens as the controller (bluetooth.rs), here any file.
+        let adapter = vm_dir.join("adapter");
+        std::fs::write(&adapter, b"usbfs").unwrap();
+        let vm = Vm {
+            dir: vm_dir,
+            config: crate::vm::tests::x86_64_config(),
+        };
+        let file = std::fs::File::open(&adapter).unwrap();
+        let fd = std::os::fd::OwnedFd::from(file);
+        let fd_is = fd_path(&fd);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let report = serve_handoff(listener);
+            done_tx.send(report).unwrap();
+        });
+        // The readiness probe: what the start's wait builds while QEMU comes up, and keeps.
+        let probe = qmp::Qmp::connect(&sock, Duration::from_secs(2)).unwrap();
+        let mut said = Vec::new();
+        give_bluetooth(&vm, &sock, 0, &fd, "usb-1", Some(probe), &mut |s| {
+            said.push(s.to_string())
+        });
+        // The server's report, within a bound of its own: a server that hangs is a test failure,
+        // not a hung test.
+        let report = done_rx
+            .recv_timeout(Duration::from_secs(15))
+            .unwrap_or_else(|_| {
+                panic!("the scripted QEMU did not report within 15 s; its thread may have panicked")
+            });
+        assert_eq!(
+            (report.accepted, report.second_in_watch, report.silent),
+            (1, false, false),
+            "{report:?}"
+        );
+        assert!(report.unexpected.is_empty(), "{report:?}");
+        assert_eq!(report.getfd_name.as_deref(), Some("bt0-usb"));
+        assert_eq!(report.got_file.as_ref(), Some(&fd_is));
+        assert_eq!(report.device_adds, 1);
+        assert_eq!(
+            report.device_add,
+            Some(crate::bluetooth::device_add("usb-1"))
+        );
+        assert_eq!(
+            said,
+            vec!["Bluetooth: the host's hci0 is the guest's while the VM runs"]
+        );
+        let log = std::fs::read_to_string(vm.qemu_log()).unwrap();
+        assert!(
+            log.contains("reims-ctl: Bluetooth: the host's hci0 is the guest's while the VM runs"),
+            "{log}"
+        );
+        // The caller's descriptor is still its own: the scripted QEMU took a copy, not this one.
+        assert_eq!(fd_path(&fd), fd_is);
+    }
+
+    /// Where the readiness probe never answered — the start's wait ended and left no connection —
+    /// the attach connects afresh with its own 5 s, hears nothing (QEMU answers one client at a
+    /// time while another holds its socket, qmp.rs), and leaves the VM running without the
+    /// controller, saying so in the progress and the VM's log: the degraded state a start must
+    /// not hide, in the exact line a host's log recorded. The wait is the attach's own, in full:
+    /// a probe's shorter timeout would give up before its time, and no bound at all would hang
+    /// the start.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_bluetooth_attach_with_no_connection_left_waits_its_timeout_and_says_why() {
+        let dir = crate::testenv::SocketDir::new("bt-silent");
+        let sock = dir.0.join("qmp.sock");
+        // QEMU's socket while another client is connected to it: it accepts no other (qmp.rs).
+        let _held = crate::os::UnixListener::bind(&sock).unwrap();
+        let vm_dir = dir.0.join("vm");
+        std::fs::create_dir_all(vm_dir.join("logs")).unwrap();
+        std::fs::write(vm_dir.join("logs").join("qemu.log"), "").unwrap();
+        let adapter = vm_dir.join("adapter");
+        std::fs::write(&adapter, b"usbfs").unwrap();
+        let vm = Vm {
+            dir: vm_dir,
+            config: crate::vm::tests::x86_64_config(),
+        };
+        let file = std::fs::File::open(&adapter).unwrap();
+        let fd = std::os::fd::OwnedFd::from(file);
+        let fd_is = fd_path(&fd);
+        let mut said = Vec::new();
+        let waited = Instant::now();
+        give_bluetooth(&vm, &sock, 0, &fd, "usb-1", None, &mut |s| {
+            said.push(s.to_string())
+        });
+        let waited = waited.elapsed();
+        assert!(
+            waited >= Duration::from_secs(5),
+            "the attach gave up after {} s, before its timeout",
+            waited.as_secs_f64()
+        );
+        let why = format!(
+            "QEMU did not answer on {} in 5 s: QEMU answers one QMP client at a time, and no \
+             other while a program stays connected to that socket",
+            sock.display()
+        );
+        assert_eq!(
+            said,
+            vec![format!(
+                "Bluetooth: hci0 not given ({why}); the VM runs without it"
+            )]
+        );
+        let log = std::fs::read_to_string(vm.qemu_log()).unwrap();
+        assert!(
+            log.contains(&format!(
+                "reims-ctl: Bluetooth: hci0 not given ({why}); the VM runs without it"
+            )),
+            "{log}"
+        );
+        // The caller's descriptor is still its own: nothing was given, and nothing taken.
+        assert_eq!(fd_path(&fd), fd_is);
     }
 
     /// A QEMU that does not answer is said to, and ended at once, where a stop once waited for the

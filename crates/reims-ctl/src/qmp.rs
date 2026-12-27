@@ -122,6 +122,19 @@ impl Qmp {
         Ok(q)
     }
 
+    /// Sets the client's timeout on both directions of its connection: one kept from an earlier
+    /// connect carries that connect's timeout, and a command given over it later may wait longer
+    /// than that. The timeout the client reports with an [`Unanswered`] is this one, so it is set
+    /// last, where a failure leaves the object as it was. Only the Linux start keeps a connection
+    /// over to the Bluetooth attach ([`crate::runtime`]'s `give_bluetooth`), so it exists there.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn set_timeout(&mut self, timeout: Duration) -> Result<()> {
+        unless_closed(self.reader.get_ref().set_read_timeout(Some(timeout)))?;
+        unless_closed(self.writer.set_write_timeout(Some(timeout)))?;
+        self.timeout = timeout;
+        Ok(())
+    }
+
     fn read(&mut self) -> Result<Value> {
         match self.next_line() {
             Ok(Some(v)) => Ok(v),
