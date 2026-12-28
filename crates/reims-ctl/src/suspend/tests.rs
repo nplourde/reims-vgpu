@@ -386,6 +386,93 @@ fn a_failed_save_whose_guest_does_not_run_on_says_the_way_on() {
     }
 }
 
+/// The VMs a user can have, each in a directory of its own with the files that kind has, and what its
+/// QEMU runs on: an x86-64 one, macOS's or a Linux's, whose files are the same; an arm64 one that
+/// reims-ctl restored; one from another app, whose macOS needs no patches of ours; and one whose
+/// restored auxiliary storage is gone, as QEMU never reads it once it has its copy
+fn each_kind(env: &Env) -> Vec<(&'static str, Vm, Vec<String>)> {
+    let x86 = vm(env);
+    let args = [&x86.disk(), &x86.dir.join("opencore.qcow2")]
+        .map(|f| format!("file={},if=none", escaped(f)));
+    let mut kinds = vec![("x86-64", x86, args.to_vec())];
+    let arm64 = crate::snapshot::tests::arm64_vm(env);
+    for (kind, files) in [
+        ("restored", &["aux.img", "config.cpio"][..]),
+        ("another app's", &["aux.img"]),
+        ("without its aux.img", &[]),
+    ] {
+        let mut vm = arm64.clone();
+        vm.dir = env.root.join(kind);
+        std::fs::create_dir_all(&vm.dir).unwrap();
+        let (bios, bundle) = (vm.dir.join("ambrosia.bin"), vm.dir.join("bundle.cpio"));
+        let had = files.iter().map(|f| vm.dir.join(f));
+        for f in had.chain([vm.disk(), vm.aux_trimmed(), bios.clone(), bundle.clone()]) {
+            std::fs::write(f, "a file").unwrap();
+        }
+        let args = [
+            BIOS.into(),
+            bios.to_str().unwrap().to_owned(),
+            format!("loader,file={},force-raw=on", escaped(&bundle)),
+            format!("file={},if=pflash,format=raw", escaped(&vm.aux_trimmed())),
+            format!("file={},if=none", escaped(&vm.disk())),
+        ];
+        kinds.push((kind, vm, args.to_vec()));
+    }
+    kinds
+}
+
+/// Every kind of VM is saved whole and read back; and where a file is missing that its start would
+/// need, or QEMU could write its memory nowhere, that is refused while the guest still runs: QEMU is
+/// not told to stop it, and no minutes of a save are thrown away
+#[test]
+fn what_would_throw_a_save_away_is_refused_before_the_guest_stops() {
+    let env = Env::new("suspend-kinds");
+    let tries = |vm: &Vm, args: &[String]| {
+        let fake = Fake::new("sus-kinds", |command, _| {
+            (command == "query-migrate").then(|| Ok(json!({ "status": "completed" })))
+        });
+        let mut record = record(vm);
+        record.program = vm.disk();
+        record.args = args.to_vec();
+        let answer = save(&mut fake.connect(), vm, record, &mut |_| {}, &GO, &|| false);
+        (
+            answer.map_err(|e| format!("{e:#}")),
+            fake.said.lock().unwrap().split_off(1),
+        )
+    };
+    for (kind, vm, args) in each_kind(&env) {
+        let named = files_named(&args);
+        assert!(named.len() >= 2, "{kind}");
+        for f in &named {
+            let aside = f.with_extension("aside");
+            std::fs::rename(f, &aside).unwrap();
+            let (answer, said) = tries(&vm, &args);
+            let why = answer.unwrap_err();
+            assert!(
+                why.starts_with("t was not suspended, and runs on: "),
+                "{kind}: {why}"
+            );
+            assert_eq!(said, Vec::<String>::new(), "{kind}: {}", f.display());
+            assert!(!vm.dir.join(PART).exists() && !saved(&vm), "{kind}");
+            std::fs::rename(&aside, f).unwrap();
+        }
+        let (answer, said) = tries(&vm, &args);
+        assert_eq!(answer, Ok(()), "{kind}");
+        assert_eq!(said.first().map(String::as_str), Some("stop"), "{kind}");
+        let held = open(&vm).unwrap().record.files;
+        // Nor does what QEMU never reads keep it from coming back.
+        if vm.config.vmapple.is_some() {
+            assert_eq!(
+                held.len(),
+                2,
+                "{kind}: its disk and its auxiliary storage's copy"
+            );
+            std::fs::write(vm.ambrosia_config(), "another").unwrap();
+            open(&vm).unwrap();
+        }
+    }
+}
+
 /// What QEMU or its graphics device would refuse as a save begins is refused before anything of
 /// it: no command changes the VM. A QEMU whose device lacks the property is from before an update,
 /// and the way out is told; one with vmware-svga in its place can't be suspended, and one without
@@ -1384,6 +1471,88 @@ fn the_qemu_a_vm_ran_on_is_kept() {
     );
     let again = keep_qemu(&dir, &program, now.clone()).unwrap();
     assert_eq!(again, (program, now));
+}
+
+/// An arm64 VM's firmware and the configuration that firmware reads lie outside QEMU's build, where
+/// an update puts others: both are kept with the QEMU, the command names them there, and a start
+/// refuses a state whose firmware is gone. No start holds them for files the guest writes
+#[test]
+fn an_arm64_vm_s_firmware_is_kept() {
+    let env = Env::new("suspend-firmware");
+    let vm = vm(&env);
+    let root = std::fs::canonicalize(&env.root).unwrap();
+    let (exe, bios) = (root.join("qemu"), root.join("ambrosia,1.bin"));
+    let config = root.join("Config-1.cpio");
+    for f in [&exe, &bios, &config] {
+        std::fs::write(f, f.file_name().unwrap().to_str().unwrap()).unwrap();
+    }
+    let args: Vec<String> = [
+        BIOS,
+        bios.to_str().unwrap(),
+        "-device",
+        &format!("loader,file={},addr=0x1,force-raw=on", escaped(&config)),
+        "-device",
+        "virtio-net-pci,netdev=net0,romfile=",
+    ]
+    .map(String::from)
+    .to_vec();
+    let dir = std::fs::canonicalize(&vm.dir).unwrap();
+    let (program, now) = keep_qemu(&dir, &exe, args.clone()).unwrap();
+    assert_eq!(program, exe, "a QEMU the user named stays where it is");
+    let kept = dir.join(QEMU);
+    let (kept_bios, kept_config) = (kept.join("ambrosia,1.bin"), kept.join("Config-1.cpio"));
+    assert_eq!(now[1], kept_bios.to_str().unwrap());
+    let loader = format!(
+        "loader,file={},addr=0x1,force-raw=on",
+        escaped(&kept_config)
+    );
+    assert_eq!((&now[3], &now[5]), (&loader, &args[5]));
+    std::fs::remove_file(&bios).unwrap();
+    std::fs::remove_file(&config).unwrap();
+    assert_eq!(std::fs::read(&kept_bios).unwrap(), b"ambrosia,1.bin");
+    assert_eq!(std::fs::read(&kept_config).unwrap(), b"Config-1.cpio");
+    assert!(!super::files_of(&vm, &now).contains(&kept_config));
+
+    let record = Record {
+        program,
+        args: now,
+        ..record(&vm)
+    };
+    record.names_what_is_there().unwrap();
+    std::fs::remove_file(&kept_bios).unwrap();
+    let gone = format!("{:#}", record.names_what_is_there().unwrap_err());
+    assert!(
+        gone.contains("ambrosia,1.bin, is no longer there"),
+        "{gone}"
+    );
+}
+
+/// An x86-64 VM is suspended with KVM and an arm64 one where QEMU emulates its CPU, both on Linux
+/// alone; what else runs a VM's CPU is refused, in the interface as at the command
+#[test]
+fn what_runs_a_vm_s_cpu_decides_whether_it_is_suspended() {
+    use crate::host::{Arch, Os};
+    let env = Env::new("suspend-cpu");
+    let x86 = vm(&env);
+    let mut arm64 = x86.clone();
+    arm64.config.profile = Profile::VmappleArm64;
+    let on = |os, arch| Host { os, arch };
+    let pc = on(Os::Linux, Arch::X86_64);
+    for vm in [&x86, &arm64] {
+        assert_eq!(unsaved_cpu(vm, pc), None);
+        assert_eq!(supported(vm, pc).is_ok(), cfg!(target_os = "linux"));
+        assert_eq!(known_refusal(vm, pc, false), None);
+    }
+    let others = [
+        (&x86, on(Os::Windows, Arch::X86_64), "without KVM"),
+        (&arm64, on(Os::Linux, Arch::Aarch64), "own arm64 CPU"),
+        (&arm64, on(Os::Mac, Arch::Aarch64), "own arm64 CPU"),
+    ];
+    for (vm, host, why) in others {
+        let told = known_refusal(vm, host, false).unwrap();
+        assert!(told.starts_with("t runs ") && told.contains(why), "{told}");
+        assert!(supported(vm, host).is_err());
+    }
 }
 
 /// A suspended VM whose kept QEMU is not the installed one is said to be on the older build, with

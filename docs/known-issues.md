@@ -1000,6 +1000,14 @@ once (Ctrl+Alt+Super, Ctrl+Alt+Win on Windows, or ⌃⌥⌘ on a Mac). The point
 until macOS shows its cursor again, which it does when the recording or share stops, even if you
 switch to another window and back meanwhile.
 
+## A very fast mouse can turn a game's camera further in an emulated VM
+
+When a game holds the pointer in a VM whose CPU is emulated, such as an Apple silicon VM on an x86-64
+host, macOS gets a very fast mouse's movement in at most about 250 steps a second. macOS moves the
+pointer further for a larger step, so with a mouse that reports 1000 times a second the camera may
+turn up to about twice as far for the same movement. Without this, clicks in a game reached our test VM
+up to 18 seconds late. If the camera turns too far, lower the mouse sensitivity in the game.
+
 ## A very large pointer stops growing on an Intel Mac guest at a 2x size
 
 On an Intel (x86-64) macOS guest at a 2x (HiDPI) display size, macOS's pointer grows to about twice
@@ -1226,8 +1234,9 @@ disk in the folder it deletes, and that disk would be lost.
 
 ## Some VMs can't be suspended
 
-`reims-ctl suspend` works for Intel Mac guests on Linux, with KVM and an AMD or Intel GPU. Where it
-can't save a VM it says why, and the VM runs on as it was. These are the usual cases:
+`reims-ctl suspend` works on Linux with an AMD or Intel GPU: for Intel Mac guests with KVM, and for
+arm64 guests on an x86-64 computer, which emulates their CPU. Where it can't save a VM it says why,
+and the VM runs on as it was. These are the usual cases:
 
 - **An NVIDIA GPU.** Its driver can't give a VM its graphics memory back where it was.
 - **An app is recording or playing a video that a suspend can't save.** A video that plays or is

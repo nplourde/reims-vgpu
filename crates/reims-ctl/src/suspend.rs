@@ -10,10 +10,11 @@
 //!   file (0600), from before its first byte, no log or report takes either, and both go once
 //!   the VM is back.
 //! - `suspended-qemu/`: the QEMU the VM ran on, its build's whole directory (hard links where the
-//!   file system makes them, else copies) and its device's option ROM. Another build of the
-//!   library refuses the state, so an update of reims-ctl, which replaces QEMU, leaves the way
-//!   back whole. A VM brought back runs on it, and the VM's next boot removes it. One that is only
-//!   ever suspended so stays on it, which reims-ctl says once another is installed ([`old_build`]).
+//!   file system makes them, else copies), its device's option ROM, and an arm64 VM's firmware and
+//!   that firmware's configuration. Another build of the library refuses the state, so an update of
+//!   reims-ctl, which replaces QEMU, leaves the way back whole. A VM brought back runs on it, and
+//!   the VM's next boot removes it. One that is only ever suspended so stays on it, which reims-ctl
+//!   says once another is installed ([`old_build`]).
 //!
 //! A suspend builds `suspended.part/` and renames it into place last, once the state and the
 //! record are on the disk; QEMU quits after that. Any failure before the rename removes it and
@@ -700,7 +701,11 @@ fn stand(
     while_it_passes(&mut until, cancel, progress, |_| refuse_now(&mut q, name))?;
     crate::disc::take_out(&mut q, name)?;
     crate::outbox::take_out(&mut q, name)?;
-    let tsc_frequency = tsc_frequency(&mut q)?;
+    let tsc_frequency = match vm.config.profile {
+        Profile::Q35X86_64 => tsc_frequency(&mut q)?,
+        // An emulated arm64 CPU's counter runs at a frequency of the machine's own.
+        Profile::VmappleArm64 => 0,
+    };
     for left in [PART, USED] {
         let _ = steps::remove_dir_all(vm.dir.join(left));
     }
@@ -772,17 +777,28 @@ fn not_running(vm: &Vm, status: &str) -> String {
     )
 }
 
+/// What runs the CPU of `vm` on `host` that keeps it from being suspended, a clause after its name:
+/// an x86-64 VM is saved with KVM, and an arm64 one where QEMU emulates its CPU.
+fn unsaved_cpu(vm: &Vm, host: Host) -> Option<&'static str> {
+    let profile = vm.config.profile;
+    match (profile, profile.accel(host)) {
+        (Profile::Q35X86_64, "kvm") | (Profile::VmappleArm64, "tcg") => None,
+        (Profile::Q35X86_64, _) => Some("runs without KVM, which a suspend needs"),
+        (Profile::VmappleArm64, _) => Some(
+            "runs on this computer's own arm64 CPU, and in this version an arm64 VM can be \
+             suspended only on an x86-64 computer, which emulates its CPU",
+        ),
+    }
+}
+
 /// Refuses a VM this version does not suspend.
 pub fn supported(vm: &Vm, host: Host) -> Result<()> {
     let name = vm.name();
-    if vm.config.profile != Profile::Q35X86_64 {
-        bail!("{name} is an arm64 VM, and only x86-64 VMs can be suspended in this version");
-    }
     if !cfg!(target_os = "linux") {
         bail!("suspend works only on Linux in this version");
     }
-    if vm.config.profile.accel(host) != "kvm" {
-        bail!("{name} runs without KVM, and only a VM that runs with it can be suspended");
+    if let Some(why) = unsaved_cpu(vm, host) {
+        bail!("{name} {why}");
     }
     if !vm.config.host_disks.is_empty() {
         bail!(
@@ -828,8 +844,8 @@ pub fn known_refusal(vm: &Vm, host: Host, paused: bool) -> Option<String> {
             "{name} is paused, and only a VM that runs can be suspended."
         ));
     }
-    if vm.config.profile.accel(host) != "kvm" {
-        return Some(format!("{name} runs without KVM, which a suspend needs."));
+    if let Some(why) = unsaved_cpu(vm, host) {
+        return Some(format!("{name} {why}."));
     }
     if !vm.config.host_disks.is_empty() {
         return Some(format!(
@@ -1134,6 +1150,7 @@ fn save(
     gone: &dyn Fn() -> bool,
 ) -> Result<()> {
     let name = vm.name();
+    could_be_whole(vm, &record).map_err(|e| runs_on_for(name, &format!("{e:#}")))?;
     // A shutdown of the computer waits for the save for a minute or two at most, then kills it.
     progress("saving: leave the computer on until this ends");
     let part = vm.dir.join(PART);
@@ -1165,6 +1182,28 @@ fn save(
              reims-ctl resume {name} tries again"
         )),
     }
+}
+
+/// Refuses, while the guest still runs, what would keep the save of `vm` with `record` from being
+/// whole once its memory is written: a file missing that a start would need, or whose state a
+/// record can't hold, and a socket QEMU can't write to. [`save_stopped`] asks the same again at its
+/// end, as minutes pass until then.
+fn could_be_whole(vm: &Vm, record: &Record) -> Result<()> {
+    record.names_what_is_there()?;
+    let files = stamps(vm, record)?;
+    toml::to_string(&Record {
+        files,
+        ..record.clone()
+    })?;
+    socket_uri(vm)?;
+    state_socket(vm).map(drop)
+}
+
+/// The files whose change `vm`, suspended with `record`, does not come back from, as they are now.
+fn stamps(vm: &Vm, record: &Record) -> Result<Vec<Stamp>> {
+    (files_of(vm, &record.args).iter())
+        .map(|f| Stamp::of(f))
+        .collect()
 }
 
 /// [`save`] once the VM stands still.
@@ -1218,9 +1257,7 @@ fn save_stopped(
     packing.finish()?;
     record.names_what_is_there()?;
     // QEMU has written the disks' last blocks and let go of them: nothing changes them now.
-    record.files = (files_of(vm, &record.args).iter())
-        .map(|f| Stamp::of(f))
-        .collect::<Result<_>>()?;
+    record.files = stamps(vm, &record)?;
     // The sync takes seconds on a slow disk, and looks at no cancel.
     progress("saving: writing it to the disk");
     // Windows writes a file out only through a handle that may write it, and renames no
@@ -1393,12 +1430,20 @@ fn runs_on(kept: &Path, exe: &Path, args: &[String]) -> bool {
 /// ([`Vm::files`]) and each other disk that `args` have QEMU write, as one of its extra arguments
 /// names, whose file system its guest holds in memory too. One it only reads is left out, and so
 /// is a device of the host's, whose file tells no change.
+///
+/// Two of an arm64 VM's own are none of them, and not every such VM has them: the auxiliary storage
+/// its restore left, as QEMU has the copy [`Vm::aux_trimmed`], and [`Vm::ambrosia_config`], which a
+/// boot alone reads.
 fn files_of(vm: &Vm, args: &[String]) -> Vec<PathBuf> {
     use crate::paths::real;
     let on = |a: &str, key: &str| option_value(a, key).is_some_and(|(_, v)| v == "on");
     let mut files = vm.files();
+    if let Some(a) = &vm.config.vmapple {
+        let unread = [vm.path(&a.aux), vm.ambrosia_config()];
+        files.retain(|f| !unread.contains(f));
+    }
     for a in args {
-        if on(a, "readonly") || on(a, "read-only") {
+        if on(a, "readonly") || on(a, "read-only") || a.starts_with(LOADER) {
             continue;
         }
         let named = ["file", "filename"]
@@ -1415,10 +1460,37 @@ fn files_of(vm: &Vm, args: &[String]) -> Vec<PathBuf> {
 
 /// The files that `args` have QEMU open: its disks, its firmware and its devices' option ROMs.
 fn files_named(args: &[String]) -> Vec<PathBuf> {
+    let bios = (args.iter().zip(args.iter().skip(1)))
+        .filter(|(option, _)| *option == BIOS)
+        .map(|(_, path)| PathBuf::from(path));
     (args.iter())
         .flat_map(|a| ["file", "filename", "romfile"].map(|key| file_named(a, key)))
         .flatten()
+        .chain(bios)
         .collect()
+}
+
+/// The option that names an arm64 VM's firmware, by its path as it is.
+const BIOS: &str = "-bios";
+/// How the device begins that puts a file into an arm64 VM's memory: the configuration its firmware
+/// takes our kexts from.
+const LOADER: &str = "loader,";
+
+/// The file that `args[at]` names of what reims-ctl keeps outside a build's directory, and which an
+/// update of it may remove: a device's option ROM, an arm64 VM's firmware and that firmware's
+/// configuration. Where in the argument it is named, and the path.
+fn beside_build(args: &[String], at: usize) -> Option<(std::ops::Range<usize>, PathBuf)> {
+    let a = args.get(at)?;
+    if at > 0 && args[at - 1] == BIOS {
+        return Some((0..a.len(), PathBuf::from(a)));
+    }
+    let key = if a.starts_with(LOADER) {
+        "file"
+    } else {
+        "romfile"
+    };
+    let (named, path) = option_value(a, key)?;
+    (!path.is_empty()).then(|| (named, PathBuf::from(path.replace(",,", ","))))
 }
 
 /// The file option `key` of `arg`, a QEMU option's, names by its whole path.
@@ -1458,18 +1530,24 @@ fn keep_qemu(dir: &Path, exe: &Path, args: Vec<String>) -> Result<(PathBuf, Vec<
         }
         _ => exe.to_path_buf(),
     };
-    for a in &mut args {
-        let Some((at, rom)) = option_value(a, "romfile") else {
+    for i in 0..args.len() {
+        let Some((at, from)) = beside_build(&args, i) else {
             continue;
         };
-        let from = PathBuf::from(rom.replace(",,", ","));
-        if from.as_os_str().is_empty() || from.starts_with(&kept) {
+        if from.starts_with(&kept) {
             continue;
         }
-        let to = kept.join(from.file_name().context("a romfile that names no file")?);
+        let to = kept.join(from.file_name().context("an argument names no file")?);
         crate::copy::file(&from, &to, &mut |_| {})
             .with_context(|| format!("keep {}", crate::paths::tilde(&from)))?;
-        a.replace_range(at, &escaped(&to));
+        // `-bios` takes its path as it is, commas and all.
+        let bios = i > 0 && args[i - 1] == BIOS;
+        let to = if bios {
+            to.to_string_lossy().into_owned()
+        } else {
+            escaped(&to)
+        };
+        args[i].replace_range(at, &to);
     }
     Ok((program, args))
 }
@@ -1748,20 +1826,43 @@ pub fn put_in(vm: &Vm, from: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Refuses `files`, those whose change `vm` does not come back from, where one is none of `kept`, the
+/// VM's that a snapshot keeps: another disk's data.
+fn all_kept<'a>(
+    vm: &Vm,
+    files: impl IntoIterator<Item = &'a PathBuf>,
+    kept: &[PathBuf],
+) -> Result<()> {
+    let real = crate::paths::real;
+    let ours = |f: &Path| kept.iter().any(|k| real(k) == real(f));
+    match files.into_iter().find(|f| !ours(f)) {
+        None => Ok(()),
+        Some(f) => bail!(
+            "{} has {} too, which no snapshot keeps, and it would not fit its memory later",
+            vm.name(),
+            crate::paths::tilde(f)
+        ),
+    }
+}
+
+/// The arguments of the QEMU the running `vm` runs on.
+pub fn arguments(vm: &Vm) -> Result<Vec<String>> {
+    let pid = runtime::pid(vm).with_context(|| format!("{} is not running", vm.name()))?;
+    Ok(running_command(pid)?.1)
+}
+
+/// Refuses, before `vm`, which runs on `args`, is suspended for a snapshot, what [`unsettle`] would
+/// refuse once its memory is written: `kept` are the VM's files that the snapshot keeps.
+pub fn could_keep(vm: &Vm, args: &[String], kept: &[PathBuf]) -> Result<()> {
+    all_kept(vm, &files_of(vm, args), kept)
+}
+
 /// Says that reims-ctl changes the files of the suspended `vm` from now ([`Record::changing`]), for
 /// a snapshot of it. A file another disk's data is in, which no snapshot keeps, is refused: `kept`
 /// are the VM's that one keeps.
 pub fn unsettle(vm: &Vm, kept: &[PathBuf]) -> Result<()> {
     let mut r = read(vm)?;
-    let real = crate::paths::real;
-    let ours = |f: &Stamp| kept.iter().any(|k| real(k) == real(&f.path));
-    if let Some(f) = r.files.iter().find(|f| !ours(f)) {
-        bail!(
-            "{} has {} too, which no snapshot keeps, and it would not fit its memory later",
-            vm.name(),
-            crate::paths::tilde(&f.path)
-        );
-    }
+    all_kept(vm, r.files.iter().map(|f| &f.path), kept)?;
     r.changing = true;
     write_record(&vm.dir.join(DIR).join(RECORD), &r)
 }

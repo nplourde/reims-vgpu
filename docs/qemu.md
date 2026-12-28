@@ -2644,6 +2644,18 @@ input. macOS 26 for x86-64 ships no Intel HDA driver, so
 the codec plays the chime alone. `AppleUSBAudio`, which macOS does ship,
 drives a `usb-audio` device on the xHCI controller, output only.
 
+**A USB sound card's volume.** No VM of reims-ctl's has a `usb-audio` device.
+Its volume goes from -48 to 0 dB, over which macOS spreads its slider, and a
+level plays at the decibels the guest set (`/xhci/pci/usb-audio/volume` in
+tests/qtest/usb-hcd-xhci-test.c). **Measured** in a 26.7.2 guest: a quarter of
+the slider plays 24 dB under the full volume, as on the virtio device. With
+upstream's range, -128 to 8 dB played as a linear scale, it was 6 dB under.
+
+A VM with a `usb-audio` device can be suspended while it plays: the stream,
+the volume and the mute come back with it (`/xhci/pci/usb-audio/save`;
+**measured** in the same guest, whose player went on by itself). The up to
+32 ms of sound that wait in the device are lost.
+
 **A VM needs an output device.** Without one, a Media Source stream with an
 audio track fails in Safari with `MEDIA_ERR_DECODE` within 0.1 s of its first
 data, muted or not, so YouTube shows "An error occurred"; a video-only stream
@@ -4099,7 +4111,7 @@ with other jobs: with and without signing SSH answered after 145 to 340 s.
 A saved state of QEMU's says how its guest's pointers were signed, and a QEMU
 that loads it goes on that way; one from before the property refuses a state
 saved with it (`VM subsection 'cpu/pauth-null' in 'cpu' does not exist`).
-reims-ctl suspends no arm64 VM.
+reims-ctl keeps the QEMU a VM was suspended on until its next boot.
 
 ### arm64 guests: the clock
 
@@ -4144,6 +4156,10 @@ waits until 4 ms after the guest's last read, and the moves that come meanwhile
 join it, so the guest has at most 250 a second. A press, a release and a scroll
 step are never held. reims-ctl asks QEMU for the property first
 (`runtime::tablet_holds`), as one without it would end at its start.
+
+While a game holds the pointer, the moves come from the device's own mouse, and
+the library joins them alike for a guest under TCG
+([graphics-kext/design.md](graphics-kext/design.md), "A pointer for games").
 
 A guest on the host's own CPU keeps every move. **Measured** under HVF with
 macOS 26.6.2, 1000 moves a second sent over QMP: without the hold the guest had
